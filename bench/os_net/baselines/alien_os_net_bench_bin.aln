@@ -391,6 +391,75 @@
          (tot (fx- (sys-time-ns) t0)))
     (stats-map samples tot 2000 0)))
 
+;; Verify non-empty name/value spans and sum (name_len + val_len) across spans[base..end-base), matching c_llhttp_bench.c.
+(def- sum-verify-h1-spans ((spans &i64-vec) (base i64) (end-base i64) (acc i64)) -> i64
+  (if (fx>= base end-base)
+    acc
+    (let ((nl (i64-vec-ref spans (fx+ base 1)))
+          (vl (i64-vec-ref spans (fx+ base 3))))
+      (if (or (fx<= nl 0) (fx<= vl 0))
+        -1
+        (sum-verify-h1-spans spans (fx+ base 4) end-base (fx+ acc (fx+ nl vl)))))))
+
+;; Convert an i64-vec of nanosecond samples into a list for stats-map outside the timed loop.
+(def- i64-vec-to-list ((v &i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i64-vec-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+;; Run HTTP/1.1 zero-alloc response span parser warmup loop (matched 1-for-1 with c_llhttp_bench.c).
+(def- bench-h1-span-warmup ((spans !i64-vec) (raw-resp str) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    0
+    (let* (((sp1 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-resp spans))
+           (st (i64-vec-ref sp1 0))
+           (hc (i64-vec-ref sp1 1))
+           (bl (i64-vec-ref sp1 3))
+           (span-b (sum-verify-h1-spans sp1 4 (fx+ 4 (fxshl hc 2)) 0)))
+      (if (or (not (fx= st 200)) (not (fx= hc 12)) (not (fx= bl 42)) (fx<= span-b 0))
+        (error (cat "h1-span warmup failed: st=" (str st) " hc=" (str hc) " bl=" (str bl)))
+        (bench-h1-span-warmup sp1 raw-resp (fx- rem 1))))))
+
+;; Run HTTP/1.1 zero-alloc response span parser measured loop into !i64-vec samples (5-arg ABI, zero alloc).
+(def- bench-h1-span-meas ((spans !i64-vec) (samps !i64-vec) (raw-resp str)
+                          (idx i64) (n i64)) -> !i64-vec !io
+  (if (fx>= idx n)
+    samps
+    (let* ((t0 (sys-time-ns))
+           ((sp1 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-resp spans))
+           (st (i64-vec-ref sp1 0))
+           (hc (i64-vec-ref sp1 1))
+           (bl (i64-vec-ref sp1 3))
+           (span-b (sum-verify-h1-spans sp1 4 (fx+ 4 (fxshl hc 2)) 0))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (or (not (fx= st 200)) (not (fx= hc 12)) (not (fx= bl 42)) (fx<= span-b 0))
+        (error (cat "h1-span step failed: st=" (str st) " hc=" (str hc) " bl=" (str bl)))
+        (bench-h1-span-meas sp1 (i64-vec-set samps idx dt) raw-resp (fx+ idx 1) n)))))
+
+;; Benchmark Suite 2 zero-alloc HTTP/1.1 12-header response span parser (ranked apples-to-apples vs C11 llhttp).
+(def- bench-suite-2-h1-span () -> (map str any) !io
+  (let* ((raw-resp (bench-h1-resp))
+         ;; Pre-verify exact extracted header and body spans outside the timer.
+         ((sp-chk !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-resp (i64-vec-make 68 0)))
+         (bo0 (i64-vec-ref sp-chk 2))
+         (bl0 (i64-vec-ref sp-chk 3))
+         (h0-off (i64-vec-ref sp-chk 4)) (h0-len (i64-vec-ref sp-chk 5))
+         (v0-off (i64-vec-ref sp-chk 6)) (v0-len (i64-vec-ref sp-chk 7))
+         (_chk (if (or (not (fx= (i64-vec-ref sp-chk 0) 200))
+                       (not (fx= (i64-vec-ref sp-chk 1) 12))
+                       (not (equal (sub raw-resp h0-off (fx+ h0-off h0-len)) "Content-Type"))
+                       (not (equal (sub raw-resp v0-off (fx+ v0-off v0-len)) "application/json"))
+                       (not (equal (sub raw-resp bo0 (fx+ bo0 bl0))
+                                   "{\"status\":\"ok\",\"suite\":\"os_net_v3\",\"v\":3}\n")))
+                 (error "h1-span pre-verification failed")
+                 nil))
+         (_w (bench-h1-span-warmup (i64-vec-make 68 0) raw-resp 200))
+         ((sp-buf !i64-vec) (i64-vec-make 68 0))
+         ((samps-buf !i64-vec) (i64-vec-make 2000 0))
+         (t0 (sys-time-ns))
+         ((sv !i64-vec) (bench-h1-span-meas sp-buf samps-buf raw-resp 0 2000))
+         (tot (fx- (sys-time-ns) t0))
+         (samples (i64-vec-to-list sv 1999 nil)))
+    (stats-map samples tot 2000 0)))
+
 ;; Execute one HTTP/2 12-header HPACK encode+decode + 16 KiB DATA frame, asserting exact 16 headers and 16 KiB payload.
 (def- h2-step ((dt0 h2/H2DynTable) (hdrs (list (pair str str))) (data16k str)) -> i64
   (with-arena
@@ -689,27 +758,50 @@
          (_sc2 ((tls/tlssansioportv2-scrub-keys port) (at rw-m 1))))
     (cons pair-hs-st rw-st)))
 
-;; Timed loop for live QUIC v1 1-RTT 1,200 B MTU bidirectional seal+open (AES-128-GCM via SecretSlot).
-;; Verifies exact plaintext recovery outside the per-iteration timer so only AEAD crypto runs inside dt.
-(def- bench-quic-1rtt-loop ((qport qv1/QuicCryptoPort) (cr qv1/QuicCryptoCtx)
-                            (srv-app-slot i64) (hdr str) (pt str) (pn i64)
-                            (rem i64) (record bool) (acc (list i64))) -> (pair qv1/QuicCryptoCtx (list i64)) !io
+;; Extract the 16-byte RFC 9001 Section 5.4.2 header-protection sample from a borrowed ciphertext &u8-vec.
+(def- quic-hp-sample16 ((ct &u8-vec)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((s1 !strbuf) (strbuf-push-u32! sb (u8-vec-u32-at ct 0)))
+         ((s2 !strbuf) (strbuf-push-u32! s1 (u8-vec-u32-at ct 4)))
+         ((s3 !strbuf) (strbuf-push-u32! s2 (u8-vec-u32-at ct 8))))
+    (strbuf-to-str (strbuf-push-u32! s3 (u8-vec-u32-at ct 12)))))
+
+;; Encode 32-bit big-endian integer into 4 little-endian bytes for bytes-patch-u32.
+(def- quic-bswap32 ((x i64)) -> i64
+  (fxor (fxor (fxshl (fxand x 255) 24) (fxshl (fxand (fxshr x 8) 255) 16))
+        (fxor (fxshl (fxand (fxshr x 16) 255) 8) (fxand (fxshr x 24) 255))))
+
+;; Apply or remove RFC 9001 Section 5.4.1 5-byte short-header protection mask (XOR first byte low 5 bits + 4-byte PN).
+(def- quic-xor-short-hp ((hdr str) (mask5 str)) -> str
+  (let* ((b0 (fxxor (byte hdr 0) (fxand (byte mask5 0) 31)))
+         (pn-w (fxxor (bytes-u32-at hdr 9) (bytes-u32-at mask5 1)))
+         (h1 (bytes-patch-u32 hdr 9 pn-w)))
+    (cat (bytes-byte b0) (sub h1 1 13))))
+
+;; Timed loop for live QUIC v1 1-RTT 1,200 B payload client-seal + AES-128-ECB HP apply/remove + server-open.
+;; Encodes advancing 4-byte PN into short header, applies TX HP mask, removes RX HP mask, and verifies exact plaintext.
+(def- bench-quic-1rtt-loop ((ck qso/Qso1RttKeys) (sk qso/Qso1RttKeys) (hdr-base str)
+                            (pt &u8-vec) (ct !u8-vec) (out !u8-vec) (pn i64)
+                            (rem i64) (record bool) (acc (list i64))) -> (list i64) !io
   (if (fx<= rem 0)
-    (cons cr acc)
+    acc
     (let* ((t0 (sys-time-ns))
-           (sr ((qv1/quiccryptoport-seal-1rtt qport) cr pn hdr pt))
-           (ct (match sr
-                 ((res/Ok pr) (cdr pr))
-                 ((res/Err e) (error (cat "quic 1-rtt seal failed: " e)))))
-           (cr2 (car (res/ok-val sr)))
-           (got (aquic/acr-quic-sansio-srv-open-1rtt srv-app-slot pn hdr ct))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (or (null got) (not (equal got pt)))
-        (error "quic 1-rtt open/plaintext mismatch")
-        (bench-quic-1rtt-loop qport cr2 srv-app-slot hdr pt (fx+ pn 1)
+           (hdr (bytes-patch-u32 hdr-base 9 (quic-bswap32 pn)))
+           ((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into ct ck pn hdr pt 1200))
+           (sample (quic-hp-sample16 ct1))
+           (hp-tx (res/ok-val (aquic/acr-quic-sansio-epoch-hp-mask ck t sample)))
+           (wire-hdr (quic-xor-short-hp hdr hp-tx))
+           (hp-rx (res/ok-val (aquic/acr-quic-sansio-epoch-hp-mask sk nil sample)))
+           (unmasked-hdr (quic-xor-short-hp wire-hdr hp-rx))
+           ((out1 !u8-vec) (qso/qso-epoch-open-1rtt-into! out sk pn unmasked-hdr ct1 1216))
+           (dt (fx- (sys-time-ns) t0))
+           (pt-ok (u8-vec-eq-range out1 0 pt 0 1200)))
+      (if (or (not (equal unmasked-hdr hdr)) (not pt-ok))
+        (error "quic 1-rtt HP unmask or plaintext mismatch")
+        (bench-quic-1rtt-loop ck sk hdr-base pt ct1 out1 (fx+ pn 1)
                               (fx- rem 1) record (if record (cons dt acc) acc))))))
 
-;; Benchmark live pure sans-I/O acr_quic_sansio 1-RTT 1,200 B MTU bidirectional seal+open (AES-128-GCM).
+;; Benchmark live pure sans-I/O acr_quic_sansio 1-RTT 1,200 B payload client-seal + AES-128-ECB HP + server-open.
 (def- bench-suite-3-quic-1rtt () -> (map str any) !io
   (let* ((odcid "ALN3DCID")
          (cscid "ALN3SCID")
@@ -731,13 +823,18 @@
                            (car st1) (qa/QUIC-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) pol)))
          (cr-rdy (car st2))
          (srv-app-sl (qso/qsosrvflight-app-slot srv))
+         (srv-ctx (qv1/make-quiccryptoctx 2 1 4865 1000000 0 0 0 0 nil nil srv-app-sl ""))
+         (ck (res/ok-val (aquic/acr-quic-sansio-epoch-keys-open cr-rdy)))
+         (sk (res/ok-val (aquic/acr-quic-sansio-epoch-keys-open srv-ctx)))
          (hdr1 (cat "C" sscid "0001"))
-         (pt1200 (mk-payload 1200))
-         (w (bench-quic-1rtt-loop qport cr-rdy srv-app-sl hdr1 pt1200 10 200 nil nil))
-         (m (bench-quic-1rtt-loop qport (car w) srv-app-sl hdr1 pt1200 220 2000 t nil))
-         (tot (sum-ns-list (cdr m) 0))
-         (st (stats-map (cdr m) tot 2000 1200))
-         (_s1 ((qv1/quiccryptoport-scrub-keys! qport) (car m)))
+         (pt-v (u8-vec-make 1200 65))
+         (_w (bench-quic-1rtt-loop ck sk hdr1 pt-v (u8-vec-make 1216 0) (u8-vec-make 1200 0) 10 200 nil nil))
+         (samples (bench-quic-1rtt-loop ck sk hdr1 pt-v (u8-vec-make 1216 0) (u8-vec-make 1200 0) 220 2000 t nil))
+         (tot (sum-ns-list samples 0))
+         (st (stats-map samples tot 2000 1200))
+         (_wk1 (aquic/acr-quic-sansio-epoch-keys-wipe! ck))
+         (_wk2 (aquic/acr-quic-sansio-epoch-keys-wipe! sk))
+         (_s1 ((qv1/quiccryptoport-scrub-keys! qport) cr-rdy))
          (_s2 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
          (_s3 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
          (_s4 (secret-slot-wipe! srv-app-sl)))
@@ -813,6 +910,7 @@
             (s1b-64 (bench-suite-1b-size d0 64))
             (s1b-1220 (bench-suite-1b-size d0 1220))
             (s2-h1 (bench-suite-2-h1))
+            (s2-h1-span (bench-suite-2-h1-span))
             (s2-h2 (bench-suite-2-h2))
             (s2-h3 (bench-suite-2-h3))
             (s3-tls (bench-suite-3-tls))
@@ -823,7 +921,9 @@
                                                "suite1b_loopback"
                                                (put (put (map) "seg64" s1b-64) "seg1220" s1b-1220))
                                           "suite2_codecs"
-                                          (put (put (put (map) "http1_12hdr" s2-h1) "h2_12hdr_16k" s2-h2)
+                                          (put (put (put (put (map) "http1_12hdr" s2-h1)
+                                                         "http1_span_parse_12hdr" s2-h1-span)
+                                                    "h2_12hdr_16k" s2-h2)
                                                "h3_qpack_16k" s2-h3))
                                      "suite3_tls" s3-tls)
                                 "rss_kb" (at sm 0))
