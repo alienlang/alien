@@ -1,13 +1,13 @@
 # Typed Alien-S Open Roadmap Design: First-Class Freestanding Bare-Metal Targets & Direct Mechanized Lean 4 Extraction
 
-- **Status:** approved (v7; unanimous 3-way adversarial review APPROVE: 0C/0H/0M/0L across Claude Opus 5.5, Gemini 4 Neon, and GPT-6.2 Sol).
+- **Status:** implemented (all Track A freestanding targets, glue migrations, Track B alien-lean --alien-s extractor, and Init-only Lean 4 extracted proof suites shipped).
 - **Builds on:** [`docs/ALIEN-S.md`](ALIEN-S.md), [`docs/AIR.md`](AIR.md), [`docs/MULTI-TARGET.md`](MULTI-TARGET.md), [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md), [`docs/ALIEN-OS-FORMAL-EXTRACT.md`](ALIEN-OS-FORMAL-EXTRACT.md), and [`docs/DESIGN-REVIEW.md`](DESIGN-REVIEW.md).
 
 ---
 
 ## 1. Motivation, Scope, and Non-Goals
 
-Typed Alien-S already compiles Ring-0 KVM microkernel leaves, ARM64 GICv3/VirtIO-MMIO HAL drivers, Stage-1 verified-boot kernels, hardware desktop compositor leaves, and core portable runtime leaves through `AIR-L` on both x86-64 and AArch64. Two open roadmap items remain in [`docs/ALIEN-S.md`](ALIEN-S.md#open-roadmap):
+Typed Alien-S already compiles Ring-0 KVM microkernel leaves, ARM64 GICv3/VirtIO-MMIO HAL drivers, Stage-1 verified-boot kernels, hardware desktop compositor leaves, and core portable runtime leaves through `AIR-L` on both x86-64 and AArch64. This design specifies the two roadmap tracks shipped in [`docs/ALIEN-S.md`](ALIEN-S.md#freestanding-bare-metal-targets--direct-lean-4-extraction):
 
 1. **Track A: First-class freestanding bare-metal compiler targets (`x86-64-none`, alias `x86_64-none`, and `aarch64-none`)** removing per-example compiler-concatenation, ad-hoc ELF/flat-binary packing, `.incbin` wrapper, and MIR-dump glue.
 2. **Track B: Direct mechanized Lean 4 extraction over Typed Alien-S modules** inside `build/alien-lean` (`--alien-s`) and `build/alien --lean --alien-s`, covering the full Typed Alien-S surface (checked slice/struct accesses, unified stepped MMIO/fence/ISA transaction traces, 64-bit atomics, and `(attrs isr)`) and adding new Init-only Lean 4.36.0 extracted proof suites extending [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md).
