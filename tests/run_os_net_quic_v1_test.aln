@@ -114,7 +114,7 @@
                           (qv1/quiccryptoctx-session-id cr) (qv1/quiccryptoctx-gen cr)
                           (qv1/quiccryptoctx-suite-id cr) (qv1/quiccryptoctx-aead-limit cr)
                           nx-rx nx-tx nx-ph nx-tx-ph t (qv1/quiccryptoctx-scrubbed cr)
-                          (qv1/quiccryptoctx-opaque-handle cr)))))))
+                          (qv1/quiccryptoctx-opaque-handle cr) (qv1/quiccryptoctx-hs-state cr)))))))
          (ku-adv-tx-fn
           (lambda ((cr qv1/QuicCryptoCtx))
             (res/Ok (qv1/make-quiccryptoctx
@@ -123,7 +123,7 @@
                       (qv1/quiccryptoctx-rx-ku-epoch cr) (fx+ (qv1/quiccryptoctx-tx-ku-epoch cr) 1)
                       (qv1/quiccryptoctx-cur-rx-phase cr) (fx- 1 (qv1/quiccryptoctx-cur-tx-phase cr))
                       (qv1/quiccryptoctx-prev-key-live cr) (qv1/quiccryptoctx-scrubbed cr)
-                      (qv1/quiccryptoctx-opaque-handle cr)))))
+                      (qv1/quiccryptoctx-opaque-handle cr) (qv1/quiccryptoctx-hs-state cr)))))
          (tls-fn
           (lambda ((cr qv1/QuicCryptoCtx) (sp i64) (rx str) (tpol qv1/QuicTlsPolicy))
             (let* ((empty-f (qv1/make-quictlsfacts 0 0 0 0 0 "" 0 0))
@@ -152,7 +152,7 @@
                       (qv1/quiccryptoctx-rx-ku-epoch cr) (qv1/quiccryptoctx-tx-ku-epoch cr)
                       (qv1/quiccryptoctx-cur-rx-phase cr) (qv1/quiccryptoctx-cur-tx-phase cr)
                       (qv1/quiccryptoctx-prev-key-live cr) (qv1/quiccryptoctx-scrubbed cr)
-                      (fx+ (qv1/quiccryptoctx-opaque-handle cr) 1)))))
+                      (fx+ (qv1/quiccryptoctx-opaque-handle cr) 1) (qv1/quiccryptoctx-hs-state cr)))))
          (scrub-fn
           (lambda ((cr qv1/QuicCryptoCtx))
             (qv1/make-quiccryptoctx
@@ -160,7 +160,7 @@
               (qv1/quiccryptoctx-suite-id cr) (qv1/quiccryptoctx-aead-limit cr)
               (qv1/quiccryptoctx-rx-ku-epoch cr) (qv1/quiccryptoctx-tx-ku-epoch cr)
               (qv1/quiccryptoctx-cur-rx-phase cr) (qv1/quiccryptoctx-cur-tx-phase cr)
-              nil t 0))))
+              nil t 0 ""))))
     (qv1/make-quiccryptoport
       open-fn seal-init-fn open-fn seal-hs-fn open-fn open-fn open-cand-fn
       ku-commit-fn ku-adv-tx-fn seal-1rtt-fn
@@ -177,7 +177,7 @@
 ;; Build a fresh QuicConn + established state for unit testing 1-RTT, Q8, CC, and Close.
 (def- make-est-conn ((port qv1/QuicCryptoPort)) -> qv1/QuicConn
   (let* ((cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
@@ -445,7 +445,7 @@
 (def- test-retry-vn-reset-path-replay ((ok bool)) -> bool !io
   (let* ((port (make-mock-quic-port "ALN3DCID" "" "RETRYSC1" "h3" t))
          (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
@@ -511,7 +511,7 @@
 (def- test-pre-verified-budget-pto-cc ((ok bool)) -> bool !io
   (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
          (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
@@ -608,7 +608,7 @@
          (ping-pl (encode-frames-list (list (qv1/QFrmPing)) (strbuf-new 8)))
          ;; Handshake open-hs failure charges conn_aead_fail_count (0 -> 1)
          (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (auth-ok (qv1/make-quicauthctx 1 1 1 0 1 1))
@@ -824,7 +824,7 @@
 (def- test-reg-space-retry-stream ((ok bool)) -> bool !io
   (let* ((port (make-mock-quic-port "ALN3DCID" "SRVSCI01" "" "h3" t))
          (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (auth-tx (qv1/make-quicauthctx 1 1 1 0 1 0))
@@ -988,7 +988,7 @@
          ;; 4. M6: Retry calls rekey-initial (bumps opaque-handle) and resets Initial CRYPTO RX/TX buf;
          ;; L2: pre-verified Initial TLS step does NOT install stateless-reset token!
          (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
-                                      0 0 0 0 nil nil 1))
+                                      0 0 0 0 nil nil 1 ""))
          (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example"
                                                    "ALN3DCID" "ALN3SCID" 4 cr0)))
          (c1 (car (res/ok-val (qv1/os-net-quic-emit-initial c0 port auth-tx "CH"))))
