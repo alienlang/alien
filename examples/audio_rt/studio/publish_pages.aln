@@ -470,9 +470,9 @@
 ;; Maximum raw byte size ratchet for each pure-Alien Web Worker utility Wasm module.
 (def- worker-wasm-max-bytes ((name str)) -> i64
   (cond
-    ((equal name "opus_audition.wasm") 307200)
-    ((equal name "audio_export.wasm") 143360)
-    (t 307200)))
+    ((equal name "opus_audition.wasm") 266240)
+    ((equal name "audio_export.wasm") 76800)
+    (t 266240)))
 
 ;; Verify the 2 pure-Alien Web Worker utility Wasm modules, returning `(list expected-filename)`.
 (def- verify-worker-modules ((out-dir str) (ks (list str)) (wmods any) (acc (list str))) -> (list str) (!fs-ro !try)
