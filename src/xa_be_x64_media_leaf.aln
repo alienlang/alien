@@ -295,17 +295,50 @@
                (add-ri 0 1) (cmp-ri 0 16) (jcc "b" 19) (sub-ri 4 16))))
     (xa-asm (xa-r4x-vxmm-mem aa nil 2 4 64) (label 18))))
 
+;; Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+(def- xa-r4x-macc-st1-lane (acc preg cymm)
+  (let* ((a0 (xa-asm (xa-r4x-vxmm-mem acc nil 2 preg 0) (add-ri preg 16)))
+         (a1 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a0 2 0 1 0 49 3 2 -1) 2 0 1 3 64 3 cymm -1) 1 0 1 0 254 0 3 -1)))
+    (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a1 1 0 0 4 115 3 2 8)
+          2 0 1 0 49 4 4 -1) 2 0 1 4 64 4 cymm -1) 1 0 1 1 254 1 4 -1)))
+
+;; Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+;; Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+(def- xa-r4x-macc-avx-st1 (acc)
+  (let* ((a0 (xa-asm acc (mov-rm 3 2 0) (cmp-ri 3 2) (jcc "b" 34) (cmp-ri 3 4) (jcc "a" 34)
+               (mov-rm 0 2 48) (cmp-ri 0 1) (jcc "ne" 34)
+               (mov-rm 0 2 56) (cmp-ri 0 1) (jcc "ne" 34)
+               (cmp-ri 3 3) (jcc "b" 35) (mov-rm 0 2 64) (cmp-ri 0 1) (jcc "ne" 34)
+               (cmp-ri 3 4) (jcc "b" 35) (mov-rm 0 2 72) (cmp-ri 0 1) (jcc "ne" 34)
+               (label 35) (mov-rm 8 6 0) (mov-rm 9 6 8)))
+         (a1 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a0 (mov-rm 0 2 16)) 11 0) 2 0 1 0 88 11 11 -1))
+         (a2 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a1 (mov-rm 0 2 24)) 12 0) 2 0 1 0 88 12 12 -1))
+         (a3 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a2 (cmp-ri 3 3) (jcc "b" 31)
+               (mov-rm 10 6 16) (mov-rm 0 2 32)) 13 0) 2 0 1 0 88 13 13 -1))
+         (a4 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a3 (cmp-ri 3 4) (jcc "b" 31)
+               (mov-rm 11 6 24) (mov-rm 0 2 40)) 14 0) 2 0 1 0 88 14 14 -1))
+         (a5 (xa-r4x-vex (xa-r4x-vex (xa-asm a4 (label 31)) 1 0 1 0 111 0 9 -1) 1 0 1 0 111 1 9 -1))
+         (a6 (xa-r4x-macc-st1-lane (xa-r4x-macc-st1-lane a5 8 11) 9 12))
+         (a7 (xa-r4x-macc-st1-lane (xa-asm a6 (cmp-ri 3 2) (jcc "e" 33)) 10 13))
+         (a8 (xa-r4x-macc-st1-lane (xa-asm a7 (cmp-ri 3 3) (jcc "e" 33)) 11 14))
+         (a9 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-asm a8 (label 33))
+               1 0 1 0 226 0 10 -1) 1 0 1 1 226 1 10 -1) 1 0 1 0 107 0 1 -1)
+               3 1 1 0 0 0 0 216) 1 0 1 0 103 0 0 -1) 3 1 1 0 0 0 0 216)))
+    (xa-asm (xa-r4x-vxmm-mem a9 t 0 7 0) (add-ri 7 16) (sub-ri 1 16) (jcc "ne" 31) (vzeroupper) (jmp 29)
+            (label 34))))
+
 ;; Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-;; AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+;; AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
 ;; SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
 (def- xa-r4x-macc-avx-body (acc)
-  (let* ((a0 (xa-r4x-st32s (xa-r4x-st32s (xa-r4x-st32s acc 0 0 '(100925952 235670024 -2139062144 -2139062144))
+  (let* ((a3 (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm acc (mov-rm 0 2 80)) 9 0) 2 0 1 0 88 9 9 -1)
+               (mov-rm 0 2 88)) 10 0))
+         (as (xa-r4x-macc-avx-st1 a3))
+         (a0 (xa-r4x-st32s (xa-r4x-st32s (xa-r4x-st32s as 0 0 '(100925952 235670024 -2139062144 -2139062144))
                0 16 '(33685504 101057540 168429576 235801612))
                0 32 '(201851904 -2139062144 -2139062144 -2139062144)))
          (a1 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem a0 nil 6 4 0) nil 7 4 16) nil 8 4 32))
-         (a3 (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a1 (mov-rm 0 2 80)) 9 0) 2 0 1 0 88 9 9 -1)
-               (mov-rm 0 2 88)) 10 0))
-         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-asm a3
+         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-asm a1
                (mov-rm 0 6 0) (mov-mr 4 80 0) (mov-rm 0 6 8) (mov-mr 4 88 0)
                (mov-rm 0 6 16) (mov-mr 4 96 0) (mov-rm 0 6 24) (mov-mr 4 104 0)
                (label 1)) 1 0 1 0 111 0 9 -1) 1 0 1 0 111 1 9 -1)

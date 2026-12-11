@@ -3163,10 +3163,25 @@ function xaAirRtW1r5FdctRoutine() {
                 [[sym("fl"), sym("i64"), [sym("call"), "rt_w1f_media_hw_flags"]]],
                 [
                   sym("if"),
-                  [sym("!="), [sym("and"), sym("fl"), 12n], 0n],
                   [
-                    sym("let"),
+                    sym("and"),
+                    [sym("!="), [sym("and"), sym("fl"), 12n], 0n],
+                    [sym(">="), sym("coff"), 0n],
+                    [sym("<"), sym("coff"), 4294967296n]
+                  ],
+                  [
+                    sym("let*"),
                     [
+                      [
+                        sym("coff_m"),
+                        sym("i64"),
+                        [
+                          sym("if"),
+                          [sym("!="), [sym("and"), sym("fl"), 8n], 0n],
+                          [sym("or"), sym("coff"), 4294967296n],
+                          sym("coff")
+                        ]
+                      ],
                       [
                         sym("hd"),
                         sym("i64"),
@@ -3174,7 +3189,7 @@ function xaAirRtW1r5FdctRoutine() {
                           sym("call"),
                           "rt_r5_fdct8x8_hw",
                           sym("wsp"),
-                          sym("coff"),
+                          sym("coff_m"),
                           sym("sp"),
                           sym("stride"),
                           sym("qp"),

@@ -308,8 +308,12 @@
       ((fx>= (u8-vec-ref rp si) pn) nil)
       (t (check-pal8-u8 rp (fx+ si 1) end pn))))
 
-  ;; Expands validated 8-bit palette indices from flat string raw[si..end) to RGB24 in dst[doff..), 4 pixels per step.
-  (def- pal8-rgb-str ((raw str) (si i64) (end i64) (ptab i32-vec) (dst !u8-vec) (doff i64)) -> !u8-vec
+  ;; Expands 8-bit palette indices from flat string raw[si..end) to RGB24 in dst[doff..), 4 pixels per step.
+  ;; Pure self-tail-recursive leaf loop so ptab LUT bounds checks and dst writability hoist out of the row loop;
+  ;; returns an empty !u8-vec sentinel (sound because valid PNGs have w,h >= 1 -> len(dst) >= 3) if any index >= pn
+  ;; (mapped to -1 in ptab[pn..255], accumulated via bitwise OR `fxor` so any bad index sets the sign bit of bad).
+  (def- pal8-rgb-str ((raw str) (si i64) (end i64) (ptab i32-vec)
+                      (dst !u8-vec) (doff i64) (bad i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ si 4) end)
        (let* ((q (bytes-u32-at raw si))
@@ -318,13 +322,18 @@
               ((d1 !u8-vec) (u8-vec-set-u32 dst doff (fxor p0 (fxshl (fxand p1 255) 24))))
               (p2 (i32-vec-ref ptab (fxand (fxshr q 16) 255)))
               ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ doff 4) (fxor (fxshr p1 8) (fxshl (fxand p2 65535) 16))))
-              (p3 (i32-vec-ref ptab (fxshr q 24))))
+              (p3 (i32-vec-ref ptab (fxand (fxshr q 24) 255))))
          (pal8-rgb-str raw (fx+ si 4) end ptab
-                       (u8-vec-set-u32 d2 (fx+ doff 8) (fxor (fxshr p2 16) (fxshl p3 8))) (fx+ doff 12))))
+                       (u8-vec-set-u32 d2 (fx+ doff 8) (fxor (fxshr p2 16) (fxshl p3 8))) (fx+ doff 12)
+                       (fxor bad (fxor (fxor p0 p1) (fxor p2 p3))))))
       ((fx< si end)
-       (let* ((p0 (i32-vec-ref ptab (byte raw si)))
-              ((d1 !u8-vec) (u8-vec-set-u16 dst doff (fxand p0 65535))))
-         (pal8-rgb-str raw (fx+ si 1) end ptab (u8-vec-set d1 (fx+ doff 2) (fxshr p0 16)) (fx+ doff 3))))
+       (let ((p0 (i32-vec-ref ptab (byte raw si))))
+         (if (fx< p0 0)
+           (u8-vec-make 0 0)
+           (let (((d1 !u8-vec) (u8-vec-set-u16 dst doff (fxand p0 65535))))
+             (pal8-rgb-str raw (fx+ si 1) end ptab (u8-vec-set d1 (fx+ doff 2) (fxshr p0 16))
+                           (fx+ doff 3) bad)))))
+      ((fx< bad 0) (u8-vec-make 0 0))
       (t dst)))
 
   ;; Expands validated 8-bit palette indices from flat string raw[si..end) to RGBA32 in dst[doff..), 4 pixels per step.
@@ -375,13 +384,18 @@
                    (is-none (or (fx= ft 0) (and (fx= ft 2) (not has-prev))))
                    (next-needs-prev (and (fx< (fx+ y 1) h) (fx>= (byte raw (fx+ si w)) 2))))
               (if (and is-none (not next-needs-prev))
-                (if (and (fx< pn 256) (not (check-pal8-str raw si (fx+ si w) pn)))
-                  (res/Err "png: palette index out of range")
-                  (let (((d1 !u8-vec)
-                         (if (pal8ctx-has-a cx)
-                           (pal8-rgba-str raw si (fx+ si w) (pal8ctx-ptab cx) dst doff)
-                           (pal8-rgb-str raw si (fx+ si w) (pal8ctx-ptab cx) dst doff))))
-                    (decode-pal8-rows cx (fx+ si w) rowpair d1 (fx+ y 1))))
+                (if (pal8ctx-has-a cx)
+                  (if (and (fx< pn 256) (not (check-pal8-str raw si (fx+ si w) pn)))
+                    (res/Err "png: palette index out of range")
+                    (decode-pal8-rows cx (fx+ si w) rowpair
+                                      (pal8-rgba-str raw si (fx+ si w) (pal8ctx-ptab cx) dst doff) (fx+ y 1)))
+                  (let ((ptab (pal8ctx-ptab cx)))
+                    (if (fx>= (i32-vec-len ptab) 256)
+                      (let (((d1 !u8-vec) (pal8-rgb-str raw si (fx+ si w) ptab dst doff 0)))
+                        (if (fx= (u8-vec-len d1) 0)
+                          (res/Err "png: palette index out of range")
+                          (decode-pal8-rows cx (fx+ si w) rowpair d1 (fx+ y 1))))
+                      (res/Err "png: palette index out of range"))))
                 (let* ((cur-off (if (fx= (fxand y 1) 0) 0 w))
                        (prev-off (fx- w cur-off))
                        ((rp1 !u8-vec)
@@ -398,7 +412,8 @@
   (def- decode-pal8-fast ((st PngSt) (raw str) (w i64) (h i64) (och i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
     (let* ((pn (pngst-plte-n st))
            (has-a (pngst-has-trns st))
-           (ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-a pn 0 (i32-vec-make 256 0)))
+           (ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-a pn 0
+                                 (i32-vec-make 256 (if has-a 0 -1))))
            (out-rb (fx* w och))
            ((dst !u8-vec) (u8-vec-make (fx* h out-rb) 0))
            ((rp !u8-vec) (u8-vec-make (fxshl w 1) 0))
