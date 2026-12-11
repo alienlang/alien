@@ -2558,7 +2558,8 @@ func xaAirWproofRetargetFnOpt(ss any, tw any, gefs any, cps any, subst any, fi a
 					return sfs0
 				}
 			}()
-			have0 := xaAirWproofFactsUnion(sfs, w3)
+			sfs1 := func() any { if ((gefs == nil) && alTruthy(xaAirWproofAnyShapeP(efs))) { return xaAirWproofFactsUnion(sfs, xaAirWproofShapeUp(efs, sfs, nil)) }; return sfs }()
+			have0 := xaAirWproofFactsUnion(sfs1, w3)
 			have := xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, nil))
 			return xaAirWproofRetargetFnOpt(
 				alTail(ss),
@@ -2568,7 +2569,7 @@ func xaAirWproofRetargetFnOpt(ss any, tw any, gefs any, cps any, subst any, fi a
 				subst,
 				fi,
 				fn,
-				func() any { if alTruthy(xaAirWproofFactsSubP(efs, have)) { return alPut(acc, xaAirWproofSiteKey(alVecRef(s, 0), alVecRef(s, 1)), []any{xaAirWproofTwinName(alVecRef(s, 2)), xaAirWproofWits(efs, sfs, nil)}) }; return acc }(),
+				func() any { if alTruthy(xaAirWproofFactsSubP(efs, have)) { return alPut(acc, xaAirWproofSiteKey(alVecRef(s, 0), alVecRef(s, 1)), []any{xaAirWproofTwinName(alVecRef(s, 2)), xaAirWproofWits(efs, sfs1, nil)}) }; return acc }(),
 			)
 		}
 	}
@@ -3107,7 +3108,7 @@ func xaAirWproofCertifyCore(fns any, dataKinds any, keepFin any) any {
 				fns1 := xaAirWproofMergeFinal(fns, finM2, nil)
 				wr := xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, map[any]any{}), finM2, dataKinds, tw0, 4, nm)
 				tw := alHead(wr)
-				sl := alTail(wr)
+				sl := xaAirWproofSlAddExtraShape(fns1, finM2, nm, tw, sfsM, alTail(wr))
 				sm := xaAirWproofAllSites(sl, finM2, tw, map[any]any{})
 				live := xaAirWproofLive(mapKeys(finM2), sm, map[any]any{})
 				if (alLen(live) == 0) {

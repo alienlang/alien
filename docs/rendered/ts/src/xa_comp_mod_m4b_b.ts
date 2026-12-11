@@ -1389,7 +1389,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(head(wcr), modData);
   const ptw = (
-    (prof === null)
+    (al_truthy(xaCmodO2P(cmod0)) && (prof === null))
       ? xaAirPwfPtwParPrep(head(wcr), dataKinds, modData, fnLblMap0)
       : [head(wcr), null, null]
   );

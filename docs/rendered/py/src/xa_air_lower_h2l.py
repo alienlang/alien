@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3666,6 +3666,47 @@ def xa_air_wproof_sl_keys(sl, m: dict[Any, Any]) -> dict[Any, Any]:
         return m
     else:
         return xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), True))
+
+# Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+# local
+# !unique: acc: !map, -> !map
+def xa_air_wproof_tw_extra_shape(ks, tw, sfs_m, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xa_air_wproof_tw_extra_shape(tail(ks), tw, sfs_m, (
+            map_put(acc, k, True)
+            if ((not (k in sfs_m)) and al_truthy(xa_air_wproof_any_shape_p(tw.get(k))))
+            else acc
+        ))
+
+# Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+# local
+def xa_air_wproof_sl_add_sh_loop(fns, fm, nm, tsh, sl_m, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        k = xa_air_fn_name(fn)
+        if (k in sl_m):
+            return xa_air_wproof_sl_add_sh_loop(tail(fns), fm, nm, tsh, sl_m, acc)
+        else:
+            blks = xa_air_fn_blocks(fn)
+            role = xa_air_wproof_role_blks(blks, 0, al_len(blks), fm, tsh, True, 0)
+            return xa_air_wproof_sl_add_sh_loop(tail(fns), fm, nm, tsh, sl_m, (
+                cons(cons(k, xa_air_wproof_fn_sites(fn, fm, nm)), acc)
+                if ((not al_num_eq((role & 4), 0)) and (not al_num_eq((role & 8), 0)))
+                else acc
+            ))
+
+# Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+def xa_air_wproof_sl_add_extra_shape(fns, fm, nm, tw, sfs_m, sl):
+    tsh = xa_air_wproof_tw_extra_shape(map_keys(tw), tw, sfs_m, {})
+    if al_num_eq(al_len(tsh), 0):
+        return sl
+    else:
+        return xa_air_wproof_sl_add_sh_loop(fns, fm, nm, tsh, xa_air_wproof_sl_keys(sl, {}), sl)
 
 # True when SSA name `nm` starts with `"l_"` (may collide with H2L fresh names).
 # local

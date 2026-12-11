@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4410,6 +4410,54 @@ export function xaAirWproofSlKeys(sl: unknown, m: ReadonlyMap<unknown, unknown>)
     return m;
   } else {
     return xaAirWproofSlKeys(tail(sl), mapPut(m, head(head(sl)), true));
+  }
+}
+
+/** Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins). */
+// local
+/** @unique acc: !map, -> !map */
+function xaAirWproofTwExtraShape(ks: unknown, tw: unknown, sfsM: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaAirWproofTwExtraShape(tail(ks), tw, sfsM, (
+      ((!sfsM.has(k)) && al_truthy(xaAirWproofAnyShapeP((tw.get(k) ?? null))))
+        ? mapPut(acc, k, true)
+        : acc
+    ));
+  }
+}
+
+/** Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`. */
+// local
+function xaAirWproofSlAddShLoop(fns: unknown, fm: unknown, nm: unknown, tsh: unknown, slM: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const k = xaAirFnName(fn);
+    if (slM.has(k)) {
+      return xaAirWproofSlAddShLoop(tail(fns), fm, nm, tsh, slM, acc);
+    } else {
+      const blks = xaAirFnBlocks(fn);
+      const role = xaAirWproofRoleBlks(blks, 0n, al_len(blks), fm, tsh, true, 0n);
+      return xaAirWproofSlAddShLoop(tail(fns), fm, nm, tsh, slM, (
+        ((!((role & 4n) === 0n)) && (!((role & 8n) === 0n)))
+          ? cons(cons(k, xaAirWproofFnSites(fn, fm, nm)), acc)
+          : acc
+      ));
+    }
+  }
+}
+
+/** Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`. */
+export function xaAirWproofSlAddExtraShape(fns: unknown, fm: unknown, nm: unknown, tw: unknown, sfsM: unknown, sl: unknown): unknown {
+  const tsh = xaAirWproofTwExtraShape(mapKeys(tw), tw, sfsM, new Map());
+  if ((al_len(tsh) === 0n)) {
+    return sl;
+  } else {
+    return xaAirWproofSlAddShLoop(fns, fm, nm, tsh, xaAirWproofSlKeys(sl, new Map()), sl);
   }
 }
 

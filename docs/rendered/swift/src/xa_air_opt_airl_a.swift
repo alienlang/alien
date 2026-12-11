@@ -3184,7 +3184,7 @@ private func xaAirPwfPtwValParamP(_ ps: Any?) -> Any? {
     }
 }
 
-/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 private func xaAirPwfPtwEligP(_ fn: Any?) -> Any? {
     let nm = xaAirFnName(fn)
     let nl = Int64(nm.count)
@@ -3197,6 +3197,7 @@ private func xaAirPwfPtwEligP(_ fn: Any?) -> Any? {
         !(xaAirVHasAttrP(at, "acr-preempt") != nil) &&
         !(xaAirVHasAttrP(at, "wproof-calls") != nil) &&
         !(xaAirVHasAttrP(at, "ffi-export") != nil) &&
+        !(xaAirPtwForbidAttrP(fn) != nil) &&
         !(nl >= 5 && stringEqAt(nm, nl - 5, "__pwf") != nil) &&
         xaAirPwfPtwValParamP(xaAirBlkParams(bs[0])) != nil)
 }
@@ -3464,7 +3465,7 @@ func xaAirPwfPtwTag(_ lfns: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 /// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 func xaAirPwfPtwParPrep(_ hfuncs: Any?, _ dataKinds: Any?, _ modData: Any?, _ flm0: Any?) -> Any? {
     let sc = xaAirPwfPtwScanAll(hfuncs, [:], [:], nil)
@@ -3490,7 +3491,7 @@ func xaAirPwfPtwParPrep(_ hfuncs: Any?, _ dataKinds: Any?, _ modData: Any?, _ fl
                     return xaAirOptParStripIdx(m.1, nil)
                 }
             }())
-            let mid = xaAirPtwModPass(pre, modData)
+            let mid = xaAirPtwModPassSafe(pre, modData)
             if mid == pre {
                 return [hfuncs, nil, nil]
             } else {

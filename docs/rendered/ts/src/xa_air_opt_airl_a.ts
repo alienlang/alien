@@ -2027,7 +2027,7 @@ function xaAirPwfPtwValParamP(ps: unknown): unknown {
   }
 }
 
-/** Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L). */
+/** Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants. */
 // local
 function xaAirPwfPtwEligP(fn: unknown): unknown {
   const nm = xaAirFnName(fn);
@@ -2049,8 +2049,12 @@ function xaAirPwfPtwEligP(fn: unknown): unknown {
                           ? (
                             (!(al_truthy(xaAirVHasAttrP(at, "ffi-export"))))
                               ? (
-                                (!((nl >= 5n) && al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf"))))
-                                  ? xaAirPwfPtwValParamP(xaAirBlkParams(al_vec_ref(bs, 0n)))
+                                (!al_truthy(xaAirPtwForbidAttrP(fn)))
+                                  ? (
+                                    (!((nl >= 5n) && al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf"))))
+                                      ? xaAirPwfPtwValParamP(xaAirBlkParams(al_vec_ref(bs, 0n)))
+                                      : null
+                                  )
                                   : null
                               )
                               : null
@@ -2318,7 +2322,7 @@ export function xaAirPwfPtwTag(lfns: unknown, acc: unknown): unknown {
 
 /**
  * Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
- * only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+ * only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
  * retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
  */
 export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData: unknown, flm0: unknown): unknown {
@@ -2345,7 +2349,7 @@ export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData:
             return xaAirOptParStripIdx(tail(m), null);
           })()
       );
-      const mid = xaAirPtwModPass(pre, modData);
+      const mid = xaAirPtwModPassSafe(pre, modData);
       if (al_eq(mid, pre)) {
         return [hfuncs, null, null];
       } else {
