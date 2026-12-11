@@ -1,18 +1,19 @@
-;;; lib/os_net_host_state.aln -- Acyclic data-only host-loop state & pure helper shard (v2).
+;;; lib/os_net_host_state.aln -- Acyclic pure host-loop state & helper shard (v3).
 ;;;
-;;; Data-only host-adapter state shard (zero !io functions; compiles with --caps none --strict-types).
+;;; Pure host-adapter state shard (zero !io functions; compiles with --caps none --strict-types).
 ;;; Exact imports: os_access, os_net_abi, os_net_profiles, os_net_core_state, os_net_core_pipe,
-;;; os_net_http1, os_net_flow, os_net_tls_host, os_fs_store, os_fs_core, result.
+;;; os_net_http1, os_net_flow, os_net_tls_host, os_net_quic_v1, os_fs_store, os_fs_core, result.
 ;;; Breaks the host_loop -> host_http -> host_resolve -> host_state acyclic DAG cleanly so every
 ;;; host shard stays well under the 2,000 LOC Wave R0 cap with zero waivers.
-;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 1.2, 9.4.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.2, 5.3, 9.1.
 
 (module os_net_host_state
   (export
-    ;; Constants (Sections 4.3, 5.3, 6.2, 6.4)
+    ;; Constants (Sections 4.3, 5.3, 6.2, 6.4; v3 transport selectors)
     HOST-LOOP-DEFAULT-TIMEOUT-MS HOST-LOOP-DOH-CONNECT-MS HOST-LOOP-DOH-READ-MS
     HOST-LOOP-MAX-REDIRECT-HOPS HOST-LOOP-MAX-CHUNK-BYTES
-    ;; State, step & result structs (NO functions or effects stored in any struct)
+    TRANSPORT-DEFAULT TRANSPORT-H3
+    ;; State, step & result structs
     HostRxStream make-hostrxstream hostrxstream-p
     hostrxstream-handle hostrxstream-handle-gen hostrxstream-op-id hostrxstream-conn-id
     hostrxstream-is-tls hostrxstream-h-tls hostrxstream-h-tcp hostrxstream-parser
@@ -22,8 +23,10 @@
     hostloopstate-pipe hostloopstate-keys hostloopstate-fs
     hostloopstate-ca-ders hostloopstate-ca-pem
     hostloopstate-tls-conns hostloopstate-tcp-conns hostloopstate-flow-ctxs
-    hostloopstate-rx-streams
-    HostLoopStep HostStepRequest HostStepRequestV2 HostStepSlotInfo HostStepCloseRetire
+    hostloopstate-rx-streams hostloopstate-quic-port hostloopstate-op-transport-prefs
+    hostloopstate-quic-udp-fn
+    HostLoopStep HostStepRequest HostStepRequestV2 HostStepRequestV3
+    HostStepSlotInfo HostStepCloseRetire
     HostStepOpen HostStepFlowExport HostStepPoll HostStepSend HostStepRecv HostStepClose
     HostStepQuarantineLatch
     HostLoopResult make-hostloopresult hostloopresult-p
@@ -35,6 +38,9 @@
     ;; State updaters & provenance sync
     os-net-host-loop-with-pipe os-net-host-loop-with-fs os-net-host-loop-with-keys
     os-net-host-loop-with-now os-net-host-loop-sync-fs-prov
+    os-net-host-loop-with-quic-port os-net-host-loop-with-quic-udp-fn
+    os-net-host-loop-set-op-transport-pref os-net-host-loop-get-op-transport-pref
+    os-net-host-loop-clear-op-transport-pref os-net-host-loop-clear-all-transport-prefs
     sync-dom-prov-in sync-all-doms-in with-handles with-rx-streams loop-res max-i64
     ;; Pure cross-shard policy, address & header helpers
     find-resolver-spec find-pinset-pins peer-addr-to-literal ipv4-dotted-to-bytes
@@ -48,12 +54,13 @@
   (import os_net_http1 :as h1)
   (import os_net_flow :as flow)
   (import os_net_tls_host :as th)
+  (import os_net_quic_v1 :as qv1)
   (import os_fs_store :as fss)
   (import os_fs_core :as fsc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Constants & Data Structures (Sections 2.3, 4.3, 4.4, 6.2)
+  ;; 1. Constants & Data Structures (Sections 2.3, 4.3, 4.4, 6.2; v3 Section 5.3)
   ;; ---------------------------------------------------------------------------
 
   ;; Default hosted connect/read timeout in milliseconds (10 s).
@@ -71,6 +78,12 @@
   ;; Maximum TX/RX reservation unit size in bytes (64 KiB, Section 4.1).
   (def HOST-LOOP-MAX-CHUNK-BYTES () -> i64 65536)
 
+  ;; Default transport preference: TCP+TLS (offers ["http/1.1"] in Wave anet-v3-3).
+  (def TRANSPORT-DEFAULT () -> i64 0)
+
+  ;; Explicit QUIC/HTTP/3 transport preference (PIN-only tls_mode == 3, fail-closed, zero fallback).
+  (def TRANSPORT-H3 () -> i64 1)
+
   ;; Active resumable credit-gated HTTP/1.1 RX stream state (data only; Sections 4.6, 6.4).
   (struct HostRxStream
     (handle i64)
@@ -86,8 +99,8 @@
     (pending-bytes str)
     (completed bool))
 
-  ;; Authoritative hosted broker loop state (data only; no functions or effects stored).
-  (struct HostLoopState
+  ;; Internal authoritative hosted broker loop state carrying v1/v2 fields plus v3 QUIC/H3 state.
+  (struct HostLoopStateRec
     (pipe pipe/NetPipeState)
     (keys flow/FlowKeyTable)
     (fs fss/FsStore)
@@ -96,9 +109,53 @@
     (tls-conns (map i64 th/TlsConnHandle))
     (tcp-conns (map i64 th/TcpConnHandle))
     (flow-ctxs (map i64 flow/FlowCtx))
-    (rx-streams (map i64 HostRxStream)))
+    (rx-streams (map i64 HostRxStream))
+    (quic-port (res/Option qv1/QuicCryptoPort))
+    (op-transport-prefs (map i64 i64))
+    (quic-udp-fn (res/Option (fn (str i64 str i64) (res/Result (list str) str)))))
 
-  ;; Typed step requests accepted by the host broker loop entry points (v1 + v2 additive steps).
+  ;; Public HostLoopState alias preserving all existing 9-argument constructors and accessors.
+  (type HostLoopState HostLoopStateRec)
+
+  ;; Construct HostLoopState with default quic-port = None, empty op-transport-prefs, quic-udp-fn = None.
+  (def make-hostloopstate ((p pipe/NetPipeState) (kt flow/FlowKeyTable) (fs fss/FsStore)
+                           (cd (list str)) (cp str) (tls (map i64 th/TlsConnHandle))
+                           (tcp (map i64 th/TcpConnHandle)) (fc (map i64 flow/FlowCtx))
+                           (rx (map i64 HostRxStream))) -> HostLoopState
+    (make-hostloopstaterec p kt fs cd cp tls tcp fc rx (res/None) (map) (res/None)))
+
+  ;; True iff x is a HostLoopState record.
+  (def (hostloopstate-p a) ((x a)) -> bool (hostloopstaterec-p x))
+  ;; Return NetPipeState of HostLoopState.
+  (def hostloopstate-pipe ((x HostLoopState)) -> pipe/NetPipeState (hostloopstaterec-pipe x))
+  ;; Return FlowKeyTable of HostLoopState.
+  (def hostloopstate-keys ((x HostLoopState)) -> flow/FlowKeyTable (hostloopstaterec-keys x))
+  ;; Return FsStore of HostLoopState.
+  (def hostloopstate-fs ((x HostLoopState)) -> fss/FsStore (hostloopstaterec-fs x))
+  ;; Return CA DER list of HostLoopState.
+  (def hostloopstate-ca-ders ((x HostLoopState)) -> (list str) (hostloopstaterec-ca-ders x))
+  ;; Return CA PEM string of HostLoopState.
+  (def hostloopstate-ca-pem ((x HostLoopState)) -> str (hostloopstaterec-ca-pem x))
+  ;; Return active TLS handle map of HostLoopState.
+  (def hostloopstate-tls-conns ((x HostLoopState)) -> (map i64 th/TlsConnHandle) (hostloopstaterec-tls-conns x))
+  ;; Return active TCP handle map of HostLoopState.
+  (def hostloopstate-tcp-conns ((x HostLoopState)) -> (map i64 th/TcpConnHandle) (hostloopstaterec-tcp-conns x))
+  ;; Return active FlowCtx map of HostLoopState.
+  (def hostloopstate-flow-ctxs ((x HostLoopState)) -> (map i64 flow/FlowCtx) (hostloopstaterec-flow-ctxs x))
+  ;; Return active HostRxStream map of HostLoopState.
+  (def hostloopstate-rx-streams ((x HostLoopState)) -> (map i64 HostRxStream) (hostloopstaterec-rx-streams x))
+  ;; Return optional injected QuicCryptoPort of HostLoopState.
+  (def hostloopstate-quic-port ((x HostLoopState)) -> (res/Option qv1/QuicCryptoPort)
+    (hostloopstaterec-quic-port x))
+  ;; Return per-op transport-pref map persisted across K13 redirect hops.
+  (def hostloopstate-op-transport-prefs ((x HostLoopState)) -> (map i64 i64)
+    (hostloopstaterec-op-transport-prefs x))
+  ;; Return optional injected UDP datagram exchange callback for QUIC/H3 loopback tests.
+  (def hostloopstate-quic-udp-fn ((x HostLoopState))
+    -> (res/Option (fn (str i64 str i64) (res/Result (list str) str)))
+    (hostloopstaterec-quic-udp-fn x))
+
+  ;; Typed step requests accepted by the host broker loop entry points (v1 + v2 + v3 additive steps).
   (data HostLoopStep
     (HostStepRequest (caller cs/NetCaller) (slot-id i64) (url str) (method str)
                      (headers (list (pair str str))) (body str)
@@ -107,6 +164,11 @@
                        (dispatch-id i64) (url str) (method str)
                        (headers (list (pair str str))) (body str)
                        (redirect-limit i64) (drain-redirect-head-only bool) (timeout-ms i64))
+    (HostStepRequestV3 (caller cs/NetCaller) (slot-id i64) (expected-slot-epoch i64)
+                       (dispatch-id i64) (url str) (method str)
+                       (headers (list (pair str str))) (body str)
+                       (redirect-limit i64) (drain-redirect-head-only bool)
+                       (timeout-ms i64) (transport-pref i64))
     (HostStepSlotInfo (caller cs/NetCaller) (slot-id i64))
     (HostStepCloseRetire (caller cs/NetCaller) (handle i64) (handle-gen i64) (deadline-ms i64))
     (HostStepOpen (caller cs/NetCaller) (slot-id i64) (url str) (timeout-ms i64))
@@ -139,44 +201,107 @@
   ;; 2. State Updaters & AlienFS Provenance Synchronization (Sections 4.1, 4.5)
   ;; ---------------------------------------------------------------------------
 
-  ;; Replace NetPipeState inside HostLoopState.
+  ;; Replace NetPipeState inside HostLoopState while preserving v3 QUIC/H3 fields.
   (def os-net-host-loop-with-pipe ((hst HostLoopState) (p pipe/NetPipeState)) -> HostLoopState
-    (make-hostloopstate p (hostloopstate-keys hst) (hostloopstate-fs hst)
-                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
-                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
-                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+    (make-hostloopstaterec p (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
 
-  ;; Replace FsStore inside HostLoopState.
+  ;; Replace FsStore inside HostLoopState while preserving v3 QUIC/H3 fields.
   (def os-net-host-loop-with-fs ((hst HostLoopState) (fs-st fss/FsStore)) -> HostLoopState
-    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) fs-st
-                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
-                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
-                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) fs-st
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
 
-  ;; Replace FlowKeyTable inside HostLoopState.
+  ;; Replace FlowKeyTable inside HostLoopState while preserving v3 QUIC/H3 fields.
   (def os-net-host-loop-with-keys ((hst HostLoopState) (kt flow/FlowKeyTable)) -> HostLoopState
-    (make-hostloopstate (hostloopstate-pipe hst) kt (hostloopstate-fs hst)
-                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
-                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
-                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+    (make-hostloopstaterec (hostloopstate-pipe hst) kt (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
 
   ;; Advance monotonic boot-relative now_ms on the host broker state.
   (def os-net-host-loop-with-now ((hst HostLoopState) (now-ms i64)) -> HostLoopState
     (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-now (hostloopstate-pipe hst) now-ms)))
 
+  ;; Inject or clear the optional QuicCryptoPort on HostLoopState.
+  (def os-net-host-loop-with-quic-port ((hst HostLoopState) (qp (res/Option qv1/QuicCryptoPort))) -> HostLoopState
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           qp (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
+
+  ;; Inject or clear the optional UDP datagram exchange callback on HostLoopState.
+  (def os-net-host-loop-with-quic-udp-fn
+      ((hst HostLoopState) (ufn (res/Option (fn (str i64 str i64) (res/Result (list str) str))))) -> HostLoopState
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           ufn))
+
+  ;; Record transport-pref for op-id so K13 redirect hops preserve the caller's transport selection.
+  (def os-net-host-loop-set-op-transport-pref ((hst HostLoopState) (op-id i64) (pref i64)) -> HostLoopState
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst)
+                           (put (hostloopstate-op-transport-prefs hst) op-id pref)
+                           (hostloopstate-quic-udp-fn hst)))
+
+  ;; Look up persisted transport-pref for op-id, defaulting to TRANSPORT-DEFAULT (0).
+  (def os-net-host-loop-get-op-transport-pref ((hst HostLoopState) (op-id i64)) -> i64
+    (let ((m (hostloopstate-op-transport-prefs hst)))
+      (if (has m op-id) (get m op-id) (TRANSPORT-DEFAULT))))
+
+  ;; Remove persisted transport-pref entry for retired op-id.
+  (def os-net-host-loop-clear-op-transport-pref ((hst HostLoopState) (op-id i64)) -> HostLoopState
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst)
+                           (del (hostloopstate-op-transport-prefs hst) op-id)
+                           (hostloopstate-quic-udp-fn hst)))
+
+  ;; Clear all persisted per-op transport preferences (used on quarantine latch).
+  (def os-net-host-loop-clear-all-transport-prefs ((hst HostLoopState)) -> HostLoopState
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (map)
+                           (hostloopstate-quic-udp-fn hst)))
+
   ;; Update active TLS/TCP handle maps and FlowCtx map inside HostLoopState.
   (def with-handles ((hst HostLoopState) (tls-m (map i64 th/TlsConnHandle))
                      (tcp-m (map i64 th/TcpConnHandle)) (fmap (map i64 flow/FlowCtx))) -> HostLoopState
-    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
-                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
-                        tls-m tcp-m fmap (hostloopstate-rx-streams hst)))
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           tls-m tcp-m fmap (hostloopstate-rx-streams hst)
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
 
   ;; Replace active resumable RX streams map inside HostLoopState.
   (def with-rx-streams ((hst HostLoopState) (rxm (map i64 HostRxStream))) -> HostLoopState
-    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
-                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
-                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
-                        (hostloopstate-flow-ctxs hst) rxm))
+    (make-hostloopstaterec (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                           (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                           (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                           (hostloopstate-flow-ctxs hst) rxm
+                           (hostloopstate-quic-port hst) (hostloopstate-op-transport-prefs hst)
+                           (hostloopstate-quic-udp-fn hst)))
 
   ;; Construct a HostLoopResult with empty head, empty bytes, and no FlowCtx.
   (def loop-res ((hst HostLoopState) (out abi/NetOutcome)) -> HostLoopResult
