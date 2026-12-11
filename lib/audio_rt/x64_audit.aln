@@ -217,7 +217,38 @@
          (fx= (rd-u32 ro off) lo) (fx= (rd-u32 ro (fx+ off 4)) hi)
          (fx= (rd-u32 ro (fx+ off 8)) lo) (fx= (rd-u32 ro (fx+ off 12)) hi)))
 
-  ;; Independently verify exact bit patterns of all 18 pinned `.rodata` constants in `ro` (H1).
+  ;; Parse a lowercase hex digit byte to `0..15`, or `-1` on invalid character.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; Parse 8 lowercase hex characters starting at `pos` in `s` to a 32-bit unsigned fixnum, or `-1`.
+  (def- parse-hex8 ((s str) (pos i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i 8) acc
+      (let ((d (hex-val (byte s (fx+ pos i)))))
+        (if (fx< d 0) -1 (parse-hex8 s pos (fx+ i 1) (fxor (fxshl acc 4) d))))))
+
+  ;; Verify every `Lx64_c32_<hex8>` and `Lx64_c64_<hex16>` symbol in `syms` matches its `.rodata` bit pattern.
+  (def- audit-rodata-lit-bits ((ro str) (syms (list od/DecSym)) (errs (list str))) -> (list str)
+    (if (null syms) errs
+      (let* ((s (car syms))
+             (nm (od/decsym-name s))
+             (off (od/decsym-val s))
+             (e (cond
+                  ((and (starts-with-p nm "Lx64_c32_") (fx= (len nm) 17))
+                   (let ((w (parse-hex8 nm 9 0 0)))
+                     (if (and (fx>= w 0) (check-ro-u32x4 ro off w)) ""
+                       (cat "x64_audit: float32 literal constant bit mismatch for " nm))))
+                  ((and (starts-with-p nm "Lx64_c64_") (fx= (len nm) 25))
+                   (let ((hi (parse-hex8 nm 9 0 0)) (lo (parse-hex8 nm 17 0 0)))
+                     (if (and (fx>= hi 0) (fx>= lo 0) (check-ro-u64x2 ro off lo hi)) ""
+                       (cat "x64_audit: float64 literal constant bit mismatch for " nm))))
+                  (t ""))))
+        (audit-rodata-lit-bits ro (cdr syms) (add-err errs e)))))
+
+  ;; Independently verify exact bit patterns of all 19 pinned `.rodata` constants plus IR float literals (H1).
   (def- audit-rodata-const-bits ((ro str) (syms (list od/DecSym))) -> (list str)
     (let* ((chk4 (lambda ((nm str) (w i64)) -> str
                    (if-some (s (find-sym syms nm))
@@ -240,6 +271,7 @@
                      (funcall chk4x4 "Lx64_qnan_f32" 2143289344)
                      (funcall chk4x4 "Lx64_sub_bias" 2373976064)
                      (funcall chk4x4 "Lx64_span_f32" 4060086272)
+                     (funcall chk4x4 "Lx64_span_m1_f32" 4060086271)
                      (funcall chk4x4 "Lx64_flush_f32" 226492416)
                      (funcall chk4x4 "Lx64_exp_f32" 2139095040)
                      (funcall chk8x2 "Lx64_abs_f64" 4294967295 2147483647)
@@ -252,7 +284,7 @@
                      (funcall chk4 "Lx64_f32_m2p31" 3472883712)
                      (funcall chk8x2 "Lx64_f64_2p31" 0 1105199104)
                      (funcall chk8x2 "Lx64_f64_m2p31" 0 3252682752))))
-      (filter-nonempty es nil)))
+      (audit-rodata-lit-bits ro syms (filter-nonempty es nil))))
 
   ;; Keep non-empty error strings from `xs`.
   (def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
@@ -285,6 +317,20 @@
              (n3 (if (null r3) nil (car r3))))
         (build-win-map r1 cur (map-put acc (dec/decinsn-off cur) (cons prev (cons n1 (cons n2 n3))))))))
 
+  ;; Verify read-only VEX load binding for certified IR float literal symbols (`Lx64_c32_*` / `Lx64_c64_*`).
+  (def- check-lit-reloc-binding ((ins dec/DecInsn) (snm str) (is64 bool)) -> str
+    (let ((op (dec/decinsn-op ins))
+          (sub (dec/decinsn-subop ins))
+          (wd (dec/decinsn-width ins)))
+      (if (or (dec/decinsn-mem-write ins) (not (dec/decinsn-is-vex ins)))
+        (cat "x64_audit: float literal " snm " must bind only read-only VEX instructions")
+        (let ((ok-w (if is64 (or (fx= wd 8) (fx= wd 16)) (or (fx= wd 4) (fx= wd 16))))
+              (ok-op (or (fx= op (dec/OP-VMOV)) (fx= op (dec/OP-VFP)) (fx= op (dec/OP-VFMA))
+                         (fx= op (dec/OP-VCMP)) (fx= op (dec/OP-VUCOMI)) (fx= op (dec/OP-VBLEND))
+                         (and (fx= op (dec/OP-VSHUF)) (if is64 (fx= sub 18) (fx= sub 24))))))
+          (if (and ok-w ok-op) ""
+            (cat "x64_audit: float literal " snm " invalid VEX op/width binding"))))))
+
   ;; Verify exact per-relocation constant/table semantic binding (rejects EVERY same-class constant swap, H1!).
   (def- check-reloc-sym-binding ((ins dec/DecInsn) (snm str) (prev (? dec/DecInsn))
                                  (n1 (? dec/DecInsn)) (n2 (? dec/DecInsn)) (n3 (? dec/DecInsn))
@@ -303,13 +349,17 @@
          (if (and (fx= wd 16)
                   (or (and (fx= op (dec/OP-VMOV)) (fx= dst 14)
                            (not (null n1)) (fx= (dec/decinsn-op n1) (dec/OP-VMOV)) (fx= (dec/decinsn-dst n1) 15))
-                      (and (fx= op (dec/OP-VINT)) (fx= sub 219)
-                           (not (null n1)) (fx= (dec/decinsn-op n1) (dec/OP-VUCOMI)) (fx= (dec/decinsn-width n1) 4)))) ""
-           "x64_audit: Lx64_abs_f32 must bind only pinned vmovdqa xmm14 or f32 bank-check vpand"))
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 219))
+                      (and (fx= op (dec/OP-VFP)) (fx= sub 84) (fx= pp 0)))) ""
+           "x64_audit: Lx64_abs_f32 must bind only pinned vmovdqa xmm14, vpand, or vandps"))
         ((equal snm "Lx64_span_f32")
          (if (and (fx= op (dec/OP-VMOV)) (fx= wd 16) (fx= dst 15)
                   (not (null prev)) (fx= (dec/decinsn-op prev) (dec/OP-VMOV)) (fx= (dec/decinsn-dst prev) 14)) ""
            "x64_audit: Lx64_span_f32 must bind only pinned vmovdqa xmm15 immediately after xmm14"))
+        ((equal snm "Lx64_span_m1_f32")
+         (if (and (fx= op (dec/OP-VINT)) (fx= sub 102) (fx= wd 16)
+                  (not (null n1)) (fx= (dec/decinsn-op n1) (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 223)) ""
+           "x64_audit: Lx64_span_m1_f32 must bind only vpcmpgtd immediately before vpandn"))
         ((equal snm "Lx64_neg_f32")
          (if (and (fx= wd 16)
                   (or (and (fx= op (dec/OP-VFP)) (fx= sub 87) (fx= pp 0))
@@ -337,15 +387,27 @@
          (if (and (fx= op (dec/OP-VCMP)) (or (fx= pp 1) (fx= pp 3))) ""
            "x64_audit: Lx64_flush_f64 must bind only vcmppd/vcmpsd"))
         ((equal snm "Lx64_exp_f32")
-         (if (and (fx= op (dec/OP-VMOV)) (fx= wd 16)
-                  (not (null n2)) (fx= (dec/decinsn-op n2) (dec/OP-VINT)) (fx= (dec/decinsn-subop n2) 118)
-                  (not (null n3)) (fx= (dec/decinsn-op n3) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n3) 74)) ""
-           "x64_audit: Lx64_exp_f32 must bind vmovdqa for f32 XGuard (vpcmpeqd + vblendvps)"))
+         (if (and (fx= wd 16)
+                  (or (and (fx= op (dec/OP-VMOV))
+                           (not (null n2)) (fx= (dec/decinsn-op n2) (dec/OP-VINT)) (fx= (dec/decinsn-subop n2) 118)
+                           (not (null n3)) (fx= (dec/decinsn-op n3) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n3) 74))
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 219)
+                           (not (null n1)) (fx= (dec/decinsn-op n1) (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 118))
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 118) (not (null n1))
+                           (or (and (fx= (dec/decinsn-op n1) (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 223))
+                               (and (fx= (dec/decinsn-op n1) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n1) 74)))))) ""
+           "x64_audit: Lx64_exp_f32 must bind f32 XGuard sequence"))
         ((equal snm "Lx64_exp_f64")
-         (if (and (fx= op (dec/OP-VMOV)) (fx= wd 16)
-                  (not (null n2)) (fx= (dec/decinsn-op n2) (dec/OP-VINT)) (fx= (dec/decinsn-subop n2) 41)
-                  (not (null n3)) (fx= (dec/decinsn-op n3) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n3) 75)) ""
-           "x64_audit: Lx64_exp_f64 must bind vmovdqa for f64 XGuard (vpcmpeqq + vblendvpd)"))
+         (if (and (fx= wd 16)
+                  (or (and (fx= op (dec/OP-VMOV))
+                           (not (null n2)) (fx= (dec/decinsn-op n2) (dec/OP-VINT)) (fx= (dec/decinsn-subop n2) 41)
+                           (not (null n3)) (fx= (dec/decinsn-op n3) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n3) 75))
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 219)
+                           (not (null n1)) (fx= (dec/decinsn-op n1) (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 41))
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 41) (not (null n1))
+                           (or (and (fx= (dec/decinsn-op n1) (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 223))
+                               (and (fx= (dec/decinsn-op n1) (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n1) 75)))))) ""
+           "x64_audit: Lx64_exp_f64 must bind f64 XGuard sequence"))
         ((equal snm "Lx64_ones_i16")
          (if (and (fx= op (dec/OP-VINT)) (fx= sub 245) (fx= wd 16)) "" "x64_audit: Lx64_ones_i16 must bind only vpmaddwd (16B)"))
         ((or (equal snm "Lx64_f32_2p31") (equal snm "Lx64_f32_m2p31"))
@@ -358,6 +420,8 @@
            (if (and (fx= op (dec/OP-VUCOMI)) (fx= wd 8) (fx= pp 1) (not (null n1))
                     (fx= (dec/decinsn-op n1) (dec/OP-JCC)) (fx= (dec/decinsn-cc n1) want-cc)) ""
              (cat "x64_audit: " snm " must bind vucomisd + matching saturation jcc"))))
+        ((starts-with-p snm "Lx64_c32_") (check-lit-reloc-binding ins snm nil))
+        ((starts-with-p snm "Lx64_c64_") (check-lit-reloc-binding ins snm t))
         ((or (starts-with-p snm "Lconst_") (equal snm "Lparam_meta") (starts-with-p snm "Lbank_l2p_")
              (starts-with-p snm "Lreset_") (starts-with-p snm "Ltbl_def_") (starts-with-p snm "Lbk_def_"))
          (if (not (fx= op (dec/OP-LEA)))
@@ -672,12 +736,21 @@
              (op (dec/decinsn-op i))
              (in-ep-add (not (null (member (fx+ idx 2) ret-idxs))))
              (in-ep-pop (not (null (member (fx+ idx 1) ret-idxs))))
+             (in-ep-rbx (not (null (member (fx+ idx 7) ret-idxs))))
+             (is-rbx-init (and (fx<= idx 18) (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+                               (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-src1 i) 7) (fx= (dec/decinsn-width i) 8)))
+             (is-rbx-rest (and in-ep-rbx (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i) (not (dec/decinsn-mem-write i))
+                               (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-mem-base i) 4)
+                               (fx= (dec/decinsn-mem-disp i) 0)))
              (e (cond
                   ;; Mid-body push/pop forbidden outside prologue (`idx==0`) and epilogue (`ret_idx-1`)
                   ((and (fx= op (dec/OP-PUSH)) (not (fx= idx 0)))
                    (cat "x64_audit: forbidden mid-body push in " nm " at " (str (dec/decinsn-off i))))
                   ((and (fx= op (dec/OP-POP)) (not in-ep-pop))
                    (cat "x64_audit: forbidden mid-body pop in " nm " at " (str (dec/decinsn-off i))))
+                  ;; Direct modification of `rbx` (`dst == 3`, slab base) forbidden outside prologue `mov rbx, rdi` and epilogue restore
+                  ((and (writes-gpr-p i) (fx= (dec/decinsn-dst i) 3) (not is-rbx-init) (not is-rbx-rest))
+                   (cat "x64_audit: forbidden mid-body rbx modification in " nm " at " (str (dec/decinsn-off i))))
                   ;; Direct modification of `rsp` (`dst == 4`, including GPR-writing VEX!) forbidden outside prologue/epilogue
                   ((and (writes-gpr-p i) (fx= (dec/decinsn-dst i) 4)
                         (not (fx= idx 2)) (not in-ep-add))
@@ -1394,6 +1467,31 @@
                            (cons (cat "x64_audit: function " nm " does not end in terminator (ret/jmp)") errs))))
                  (decode-all-fns text pfx (cdr sfxs) syms mode (map-put fmap nm insns) (append all insns) e1)))))))))
 
+  ;; Reject forbidden direct `[rbx + disp]` stores in non-`_process`/non-`_init` entries:
+  ;; - All 4 reject out-of-slab stores and header `[0, 128)` (`magic`, `layout_hash`, `init_flag`).
+  ;; - `_ring_push_n` permits ONLY `prod @ 128` (4 B) in the header (rejects `[132, 264)` and `KParam`/`KTable`).
+  ;; - `_param_set`, `_table_set`, `_bank_set` reject the entire header `[0, 264)`.
+  (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn))
+                                   (slab-sz i64) (errs (list str))) -> (list str)
+    (if (null insns)
+      errs
+      (let* ((i (car insns))
+             (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
+             (is-rbx (and wr (fx= (dec/decinsn-mem-base i) 3)))
+             (d (dec/decinsn-mem-disp i))
+             (w (dec/decinsn-width i))
+             (is-prod (and (equal sfx "_ring_push_n") (fx= (dec/decinsn-mem-idx i) -1)
+                           (fx= d 128) (fx= w 4)))
+             (e
+               (cond
+                 ((not is-rbx) "")
+                 ((or (fx< d 0) (fx> (fx+ d w) slab-sz))
+                  (cat "x64_audit: out-of-slab [rbx] store in " nm " at " (str (dec/decinsn-off i))))
+                 ((and (fx= (dec/decinsn-mem-idx i) -1) (fx< d 264) (not is-prod))
+                  (cat "x64_audit: forbidden header store in " nm " at " (str (dec/decinsn-off i))))
+                 (t ""))))
+        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz (add-err errs e)))))
+
   ;; Audit all 9 non-getter functions (prologue, full stack safety, MXCSR/epilogue dominance, CFG/IDIV, mem/pub).
   (def- audit-direct-bodies ((p sc/Program) (pfx str) (sfxs (list str)) (fmap (map str (list dec/DecInsn)))
                              (rel-map (map i64 od/DecReloc)) (ro-spans (list (pair i64 i64)))
@@ -1418,7 +1516,11 @@
                  (e3 (audit-cfg-and-idiv nm insns (build-off-idx insns 0 (map)) 0 (len insns) max-be 0 nil))
                  (e4 (cond ((equal sfx "_position") (audit-position-stores insns 0 nil))
                            ((equal sfx "_prefault") (audit-prefault-ro insns))
-                           ((equal sfx "_ring_push_n") (audit-ring-push-order insns -1 -1 0))
+                           ((equal sfx "_ring_push_n")
+                            (append (audit-ring-push-order insns -1 -1 0)
+                                    (audit-nonproc-slab-writes nm sfx insns (lay/layout-slab-bytes (sc/program-layout p)) nil)))
+                           ((or (equal sfx "_param_set") (equal sfx "_table_set") (equal sfx "_bank_set"))
+                            (audit-nonproc-slab-writes nm sfx insns (lay/layout-slab-bytes (sc/program-layout p)) nil))
                            (t nil)))
                  (e5 (if is-proc
                        (append (audit-proc-mem-and-pub nm p insns rel-map ro-spans ret-idxs (equal sfx "_process_interleaved"))
