@@ -1186,6 +1186,29 @@
       (check "sparse streaming chunk round trip"
         (ok-is (z/deflate-decompress (cat (z/deflatechunk-bytes ch1) (z/deflatechunk-bytes ch2))) (cat head long-match))))))
 
+;; Verifies zero-copy slice-bounded zlib-decompress-range across valid slices, trailing-byte rejection,
+;; truncated trailer, bad bounds, and output-cap enforcement.
+(def- t-zlib-range ((tl Tally)) -> Tally
+  (let* ((msg (rep "Alien zlib-decompress-range slice check! " 32))
+         (zb (z/zlib-compress msg))
+         (framed (cat "HEAD" zb "TAIL"))
+         (s0 4)
+         (e0 (fx+ 4 (len zb))))
+    (->> tl
+      (check "zlib-range exact slice" (ok-is (z/zlib-decompress-range framed s0 e0 (len msg)) msg))
+      (check "zlib-range trailing inside slice"
+        (err-is (z/zlib-decompress-range framed s0 (fx+ e0 1) (len msg)) "zlib: trailing data after stream"))
+      (check "zlib-range truncated trailer"
+        (err-is (z/zlib-decompress-range framed s0 (fx- e0 1) (len msg)) "zlib: truncated adler-32 trailer"))
+      (check "zlib-range bad start"
+        (err-is (z/zlib-decompress-range framed -1 e0 (len msg)) "zlib: truncated header"))
+      (check "zlib-range bad end"
+        (err-is (z/zlib-decompress-range framed s0 (fx+ (len framed) 1) (len msg)) "zlib: truncated header"))
+      (check "zlib-range fixnum-min end"
+        (err-is (z/zlib-decompress-range framed 100 -1152921504606846976 1000) "zlib: truncated header"))
+      (check "zlib-range output cap"
+        (err-is (z/zlib-decompress-range framed s0 e0 (fx- (len msg) 1)) "deflate: output exceeds limit")))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1204,7 +1227,8 @@
               (t-w9b)
               (t-w4b-a)
               (t-zfilt-zrun)
-              (t-sparse-fast))))
+              (t-sparse-fast)
+              (t-zlib-range))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
