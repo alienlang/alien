@@ -115,27 +115,37 @@
                     (if (= left 0) block (self self (cat block block) (- left 1))))))
       (double double (bytes-u64 0) 7)))
 
-  ;; All TAR padding spans are within the two standard 512-byte end blocks.
-  (def- zeros ((k i64)) -> str
-    (if (fx= k 1024) (tar-zero-block) (sub (tar-zero-block) 0 k)))
+  ;; Build the constant 188-byte USTAR middle span (100 NULs, "ustar\000", 64 NULs, two "0000000\0" fields).
+  (defmacro tar-mid-block ()
+    (let* ((nul (bytes-byte 0))
+           (z7 (cat "0000000" nul))
+           (z16 (cat (bytes-u64 0) (bytes-u64 0)))
+           (z64 (cat (cat z16 z16) (cat z16 z16)))
+           (z100 (cat z64 (cat z16 (cat z16 (bytes-u32 0))))))
+      (cat z100 (cat "ustar" (cat nul (cat "00" (cat z64 (cat z7 z7))))))))
 
-  ;; Returns t when every byte in s[i .. end) is zero, checking 4-byte words when aligned.
+  ;; Build the constant 16-byte USTAR uid+gid zero fields ("0000000\0" repeated twice).
+  (defmacro tar-uid-gid ()
+    (let ((z7 (cat "0000000" (bytes-byte 0)))) (cat z7 z7)))
+
+  ;; Appends k NUL bytes (0 <= k <= 1024) directly onto sb without allocating a slice string.
+  (def- push-zeros! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (strbuf-push-slice! sb (tar-zero-block) 0 k)))
+
+  ;; Returns t when every byte in s[i .. end) is zero, checking 7-byte words when aligned.
   (def- all-zero-loop ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
-      ((fx<= (fx+ i 4) end)
-       (if (fx= (bytes-u32-at s i) 0)
-         (all-zero-loop s (fx+ i 4) end)
+      ((fx<= (fx+ i 7) end)
+       (if (fx= (bytes-u56-at s i) 0)
+         (all-zero-loop s (fx+ i 7) end)
          nil))
       ((fx= (byte s i) 0) (all-zero-loop s (fx+ i 1) end))
       (t nil)))
 
   ;; Finds the first byte equal to target in s[i .. end), returning its index or -1 if absent.
   (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= (byte s i) target) i)
-      (t (find-byte-in s (fx+ i 1) end target))))
+    (if (fx>= i end) -1 (bytes-find-byte-in s i end target)))
 
   ;; Tests the complete string for a high bit before setting ZIP's UTF-8 flag.
   (def- has-non-ascii? ((s str)) -> bool
@@ -154,20 +164,6 @@
                       (list (list 'res/Err err) (list 'res/Err err))
                       (list (list 'res/Ok var) (self self (cdr bs)))))))))
       (go go bnds)))
-
-  ;; Emit a sized buffer of typed little-endian fields, without per-field strings or list cells.
-  (defmacro pack-le (size &rest specs)
-    (let ((go (lambda (self xs acc)
-                (if (null xs)
-                  (list 'strbuf-to-str acc)
-                  (let* ((sp (car xs)) (tag (car sp)) (val (car (cdr sp)))
-                         (push (case tag
-                                 (u32 'strbuf-push-u32!)
-                                 (u16 'strbuf-push-u16!)
-                                 (u8 'strbuf-push-byte!)
-                                 (else 'strbuf-push-str!))))
-                    (self self (cdr xs) (list push acc val)))))))
-      (go go specs (list 'strbuf-new size))))
 
   ;; Bind fixed-offset little-endian u16/u32 header fields from raw at base pos around body.
   (defmacro with-le-fields (raw pos specs body)
@@ -234,10 +230,6 @@
   (def- max-deflate-input-bytes () -> i64
     67084288)
 
-  ;; Sums byte lengths of all strings in xs without allocating.
-  (def- parts-len ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (parts-len (cdr xs) (fx+ acc (len (car xs))))))
-
   ;; Returns t iff es contains strictly more than lim elements (bounds check without allocating).
   (def- list-exceeds? ((es (list ArchiveEntry)) (lim i64)) -> bool
     (cond
@@ -247,10 +239,13 @@
 
   ;; Scans s[i .. lim] for the 4-byte ZIP EOCD signature PK\x05\x06 (0x06054b50), NUL-safe.
   (def- contains-eocd-sig-loop ((s str) (i i64) (lim i64)) -> bool
-    (cond
-      ((fx> i lim) nil)
-      ((and (fx= (byte s i) 80) (fx= (bytes-u32-at s i) 101010256)) t)
-      (t (contains-eocd-sig-loop s (fx+ i 1) lim))))
+    (if (fx> i lim)
+      nil
+      (let ((p (bytes-find-byte-in s i (fx+ lim 1) 80)))
+        (cond
+          ((fx< p 0) nil)
+          ((fx= (bytes-u32-at s p) 101010256) t)
+          (t (contains-eocd-sig-loop s (fx+ p 1) lim))))))
 
   ;; Returns t when s contains the 4-byte PKZIP End of Central Directory signature 0x06054b50.
   (def- contains-eocd-sig? ((s str)) -> bool
@@ -271,13 +266,13 @@
       (or (and (fx= slen 1) (fx= (byte p seg-start) 46))
           (and (fx= slen 2) (fx= (byte p seg-start) 46) (fx= (byte p (fx+ seg-start 1)) 46)))))
 
-  ;; Scans every byte and '/'-separated component of p, rejecting controls, backslashes, empty segments, and ./..
-  (def- path-scan ((p str) (i i64) (n i64) (seg-start i64)) -> (res/Result str str)
+  ;; Scans every byte and '/'-separated component of p, skipping redundant UTF-8 checks on pure ASCII paths.
+  (def- path-scan ((p str) (i i64) (n i64) (seg-start i64) (has-hi bool)) -> (res/Result str str)
     (if (fx>= i n)
       (cond
         ((and (fx< seg-start n) (dot-segment? p seg-start n))
          (res/Err (cat "archive: unsafe path: traversal segment: " p)))
-        ((utf8-valid? p) (res/Ok p))
+        ((or (not has-hi) (utf8-valid? p)) (res/Ok p))
         (t (res/Err "archive: unsafe path: invalid UTF-8")))
       (let ((b (byte p i)))
         (cond
@@ -291,8 +286,8 @@
               (res/Err (cat "archive: unsafe path: empty path segment: " p)))
              ((dot-segment? p seg-start i)
               (res/Err (cat "archive: unsafe path: traversal segment: " p)))
-             (t (path-scan p (fx+ i 1) n (fx+ i 1)))))
-          (t (path-scan p (fx+ i 1) n seg-start))))))
+             (t (path-scan p (fx+ i 1) n (fx+ i 1) has-hi))))
+          (t (path-scan p (fx+ i 1) n seg-start (or has-hi (fx>= b 128))))))))
 
   ;; Validates an archive member path, returning (Ok path) or (Err "archive: unsafe path: ...").
   ;; Rejects empty/overlong paths, leading / or \, drive prefixes, backslashes, controls/NUL, //, ., .., and bad UTF-8.
@@ -305,7 +300,7 @@
          (res/Err (cat "archive: unsafe path: leading slash or backslash: " path)))
         ((and (fx>= n 2) (ascii-alpha? (byte path 0)) (fx= (byte path 1) 58))
          (res/Err (cat "archive: unsafe path: drive prefix: " path)))
-        (t (path-scan path 0 n 0)))))
+        (t (path-scan path 0 n 0 nil)))))
 
   ;; Returns t iff path passes all Zip-Slip and path-safety checks (allowed single trailing '/' for directories).
   (def archive-safe-path? ((path str)) -> bool
@@ -371,28 +366,31 @@
       (or (paxmeta-has-mtime over) (paxmeta-has-mtime base))
       (if (paxmeta-has-mtime over) (paxmeta-mtime over) (paxmeta-mtime base))))
 
-  ;; Builds an exact w-digit zero-padded ASCII octal string for non-negative v.
-  (def- octal-digits ((v i64) (w i64) (acc (list str))) -> str
-    (if (fx<= w 0)
-      (bytes-concat acc)
-      (octal-digits (fxshr v 3) (fx- w 1) (cons (bytes-byte (fx+ 48 (fxand v 7))) acc))))
+  ;; Sums the ASCII byte values of w zero-padded octal digits for non-negative v without allocating.
+  (def- sum-octal-digits ((v i64) (w i64) (acc i64)) -> i64
+    (if (fx<= w 0) acc (sum-octal-digits (fxshr v 3) (fx- w 1) (fx+ acc (fx+ 48 (fxand v 7))))))
 
-  ;; Pads string s (len <= w) on the right with NUL bytes to exact byte length w.
-  (def- pad-right-nul ((s str) (w i64)) -> str
+  ;; Appends zero-padded ASCII octal digits of v directly onto sb from bit position shift down to 0 by 3.
+  (def- push-octal! ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (push-octal! (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr v shift) 7))) v (fx- shift 3))))
+
+  ;; Appends s truncated to width w, then pads with NUL bytes to exact byte width w.
+  (def- push-padded-nul! ((sb !strbuf) (s str) (w i64)) -> !strbuf
     (let ((n (len s)))
-      (if (fx>= n w) (sub s 0 w) (cat s (zeros (fx- w n))))))
+      (if (fx>= n w)
+        (strbuf-push-slice! sb s 0 w)
+        (push-zeros! (if (fx= n 0) sb (strbuf-push-str! sb s)) (fx- w n)))))
 
-  ;; Sum seven unsigned bytes with pairs in 16-bit lanes, then fold the lanes into the low 16 bits.
-  (def- sum-word7 ((x i64)) -> i64
-    (let* ((mask 71777214294589695)
-           (p (fx+ (fxand x mask) (fxand (fxshr x 8) mask)))
-           (q (fx+ p (fxshr p 32))))
-      (fxand (fx+ q (fxshr q 16)) 65535)))
-
-  ;; Unsigned byte sum over s[i .. n) for TAR header checksum computation.
+  ;; Unsigned byte sum over s[i .. n) for TAR header checksum computation, seven bytes per step.
   (def- sum-u8-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((fx<= (fx+ i 7) n) (sum-u8-loop s (fx+ i 7) n (fx+ acc (sum-word7 (bytes-u56-at s i)))))
+      ((fx<= (fx+ i 7) n)
+       (let* ((x (bytes-u56-at s i))
+              (p (fx+ (fxand x 71777214294589695) (fxand (fxshr x 8) 71777214294589695)))
+              (q (fx+ p (fxshr p 32))))
+         (sum-u8-loop s (fx+ i 7) n (fx+ acc (fxand (fx+ q (fxshr q 16)) 65535)))))
       ((fx>= i n) acc)
       (else (sum-u8-loop s (fx+ i 1) n (fx+ acc (byte s i))))))
 
@@ -403,31 +401,23 @@
       (let ((b (byte s i)))
         (sum-i8-loop s (fx+ i 1) n (fx+ acc (if (fx>= b 128) (fx- b 256) b))))))
 
-  ;; Builds a 512-byte POSIX USTAR header block with computed octal checksum.
-  (def- tar-build-header ((name str) (prefix str) (mode i64) (size i64) (mtime i64) (typeflag i64)) -> str
-    (let* ((nul (bytes-byte 0))
-           (z7 (cat "0000000" nul))
-           (before (bytes-concat
-                     (list (pad-right-nul name 100)
-                           (cat (octal-digits (fxand mode 4095) 7 nil) nul)
-                           z7
-                           z7
-                           (cat (octal-digits size 11 nil) nul)
-                           (cat (octal-digits mtime 11 nil) nul))))
-           (after (bytes-concat
-                    (list (bytes-byte typeflag)
-                          (zeros 100)
-                          "ustar"
-                          nul
-                          "00"
-                          (zeros 64)
-                          z7
-                          z7
-                          (pad-right-nul prefix 155)
-                          (zeros 12))))
-           (chk (fx+ (fx+ (sum-u8-loop before 0 (len before) 0) 256) (sum-u8-loop after 0 (len after) 0)))
-           (chk-field (cat (octal-digits chk 6 nil) nul " ")))
-      (bytes-concat (list before chk-field after))))
+  ;; Appends a 512-byte POSIX USTAR header block with computed octal checksum directly onto sb.
+  ;; Fixed bytes sum to 2255: four "0000000\0" (1344) + eight checksum spaces (256) + "ustar\000" (655).
+  (def- tar-push-header! ((sb !strbuf) (name str) (prefix str) (mode i64) (size i64) (mtime i64) (typeflag i64))
+    -> !strbuf
+    (let* ((m (fxand mode 4095))
+           (chk (fx+ (fx+ 2255 typeflag)
+                     (fx+ (fx+ (sum-u8-loop name 0 (imin (len name) 100) 0)
+                               (sum-u8-loop prefix 0 (imin (len prefix) 155) 0))
+                          (fx+ (sum-octal-digits m 7 0)
+                               (fx+ (sum-octal-digits size 11 0) (sum-octal-digits mtime 11 0))))))
+           ((s1 !strbuf) (push-padded-nul! sb name 100))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (push-octal! s1 m 18) 0) (tar-uid-gid)))
+           ((s3 !strbuf) (strbuf-push-byte! (push-octal! s2 size 30) 0))
+           ((s4 !strbuf) (strbuf-push-byte! (push-octal! s3 mtime 30) 0))
+           ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (push-octal! s4 chk 15) 0) 32))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-byte! s5 typeflag) (tar-mid-block))))
+      (push-zeros! (push-padded-nul! s6 prefix 155) 12)))
 
   ;; Searches for a '/' split index k in wire-path so prefix = [0..k) (1..155 B) and name = [k+1..n) (1..100 B).
   (def- tar-find-split ((p str) (k i64) (lo i64)) -> i64
@@ -447,19 +437,19 @@
         (cons (sub wire-path 0 k) (sub wire-path (fx+ k 1) n)))))
 
   ;; Converts wire-path into a safe <= 100 B ASCII-only fallback string for the USTAR header under a PAX header.
-  (def- ascii-fallback-loop ((s str) (i i64) (lim i64) (acc (list str))) -> str
+  (def- ascii-fallback-loop ((s str) (i i64) (lim i64) (sb !strbuf)) -> str
     (if (fx>= i lim)
-      (bytes-concat (reverse acc))
+      (strbuf-to-str sb)
       (let ((b (byte s i)))
-        (ascii-fallback-loop s (fx+ i 1) lim (cons (bytes-byte (if (and (fx>= b 32) (fx< b 127)) b 95)) acc)))))
+        (ascii-fallback-loop s (fx+ i 1) lim (strbuf-push-byte! sb (if (and (fx>= b 32) (fx< b 127)) b 95))))))
 
   ;; Builds a <= 100 B ASCII fallback name preserving trailing '/' for directories and guaranteed path-safe.
   (def- tar-fallback-name ((wire-path str) (is-dir bool)) -> str
     (let* ((n (len wire-path))
            (cand
              (if is-dir
-               (cat (ascii-fallback-loop wire-path 0 (imin 99 (fx- n 1)) nil) "/")
-               (ascii-fallback-loop wire-path 0 (imin 100 n) nil))))
+               (cat (ascii-fallback-loop wire-path 0 (imin 99 (fx- n 1)) (strbuf-new 100)) "/")
+               (ascii-fallback-loop wire-path 0 (imin 100 n) (strbuf-new 100)))))
       (match (validate-entry-path cand (if is-dir 'dir 'file))
         ((res/Ok _) cand)
         ((res/Err _) (if is-dir "pax_entry/" "pax_entry")))))
@@ -481,12 +471,14 @@
     (let ((r (fxand sz 511)))
       (if (fx= r 0) 0 (fx- 512 r))))
 
-  ;; Encodes one validated ArchiveEntry into USTAR (or PAX + USTAR) header and padded payload chunks.
-  (def- tar-encode-one ((e ArchiveEntry) (canon-path str)) -> (list str)
+  ;; Appends one entry's USTAR header (and optional PAX header) directly onto sb, checking output cap first.
+  (def- tar-push-entry! ((sb !strbuf) (e ArchiveEntry) (canon-path str) (out-len i64) (chunks (list str))
+                         (rest (list ArchiveEntry))) -> (res/Result str str)
     (let* ((is-dir (eq (archiveentry-kind e) 'dir))
            (wire-path (if is-dir (cat canon-path "/") canon-path))
            (data (archiveentry-data e))
            (sz (len data))
+           (pad-len (tar-pad-len sz))
            (mode (fxand (archiveentry-mode e) 4095))
            (mtime (archiveentry-mtime e))
            (tf (if is-dir 53 48))
@@ -495,48 +487,72 @@
            (pax-mtime (or (< mtime 0) (> mtime (max-ustar-octal))))
            (ustar-mtime (if pax-mtime 0 mtime))
            (ustar-sz (if big-size 0 sz))
-           (pad (zeros (tar-pad-len sz))))
-      (cond
-        ((and (not non-ascii) (fx<= (len wire-path) 100) (not big-size) (not pax-mtime))
-         (list (tar-build-header wire-path "" mode ustar-sz ustar-mtime tf) data pad))
-        ((and (not non-ascii) (fx<= (len wire-path) 255) (not big-size) (not pax-mtime))
-         (let ((sp (tar-ustar-split wire-path)))
-           (if (not (null sp))
-             (list (tar-build-header (cdr sp) (car sp) mode ustar-sz ustar-mtime tf) data pad)
-             (tar-encode-with-pax wire-path is-dir mode sz mtime ustar-sz ustar-mtime tf data pad t big-size pax-mtime))))
-        (t (tar-encode-with-pax wire-path is-dir mode sz mtime ustar-sz ustar-mtime tf data pad
-                                (or non-ascii (fx> (len wire-path) 100)) big-size pax-mtime)))))
+           (sp (if (and (not non-ascii) (fx> (len wire-path) 100) (fx<= (len wire-path) 255)
+                        (not big-size) (not pax-mtime))
+                 (tar-ustar-split wire-path)
+                 nil))
+           (need-pax (or non-ascii big-size pax-mtime (and (fx> (len wire-path) 100) (null sp))))
+           (need-path (and need-pax (or non-ascii (fx> (len wire-path) 100))))
+           (pax-data (if need-pax
+                       (cat (if need-path (pax-record "path" wire-path) "")
+                            (if big-size (pax-record "size" (str sz)) "")
+                            (if pax-mtime (pax-record "mtime" (str mtime)) ""))
+                       ""))
+           (pax-sz (len pax-data))
+           (pax-pad (if need-pax (tar-pad-len pax-sz) 0))
+           (elen (fx+ (if need-pax (fx+ 512 (fx+ pax-sz pax-pad)) 0) (fx+ 512 (fx+ sz pad-len)))))
+      (if (> elen (fx- (max-output-bytes) out-len))
+        (res/Err "archive: output exceeds 64 MiB limit")
+        (let* (((s1 !strbuf)
+                 (cond
+                   (need-pax
+                    (let* (((p1 !strbuf) (tar-push-header! sb "PaxHeader/entry" "" 420 pax-sz 0 120))
+                           ((p2 !strbuf) (push-zeros! (strbuf-push-str! p1 pax-data) pax-pad))
+                           (fb-name (if need-path (tar-fallback-name wire-path is-dir) wire-path)))
+                      (tar-push-header! p2 fb-name "" mode ustar-sz ustar-mtime tf)))
+                   ((null sp)
+                    (tar-push-header! sb wire-path "" mode ustar-sz ustar-mtime tf))
+                   (t
+                    (tar-push-header! sb (cdr sp) (car sp) mode ustar-sz ustar-mtime tf)))))
+          (if (fx< sz 512)
+            (let (((s2 !strbuf) (push-zeros! (if (fx= sz 0) s1 (strbuf-push-str! s1 data)) pad-len)))
+              (if (fx>= (strbuf-len s2) 262144)
+                (tar-pack-loop rest (fx+ out-len elen) (strbuf-new 4096) (cons (strbuf-to-str s2) chunks))
+                (tar-pack-loop rest (fx+ out-len elen) s2 chunks)))
+            (tar-pack-loop rest (fx+ out-len elen) (push-zeros! (strbuf-new 1024) pad-len)
+                           (cons data (cons (strbuf-to-str s1) chunks))))))))
 
-  ;; Emits a PAX extended header ('x') block plus payload, followed by the USTAR entry header and padded data.
-  (def- tar-encode-with-pax ((wire-path str) (is-dir bool) (mode i64) (sz i64) (mtime i64) (ustar-sz i64)
-                             (ustar-mtime i64) (tf i64) (data str) (pad str)
-                             (need-path bool) (need-size bool) (need-mtime bool)) -> (list str)
-    (let* ((r-path (if need-path (pax-record "path" wire-path) ""))
-           (r-size (if need-size (pax-record "size" (str sz)) ""))
-           (r-mtime (if need-mtime (pax-record "mtime" (str mtime)) ""))
-           (pax-data (cat r-path r-size r-mtime))
-           (pax-hdr (tar-build-header "PaxHeader/entry" "" 420 (len pax-data) 0 120))
-           (pax-pad (zeros (tar-pad-len (len pax-data))))
-           (fb-name (if need-path (tar-fallback-name wire-path is-dir) wire-path))
-           (hdr (tar-build-header fb-name "" mode ustar-sz ustar-mtime tf)))
-      (list pax-hdr pax-data pax-pad hdr data pad)))
-
-  ;; Encodes entries in order, failing closed on unsafe paths, invalid entries, or output exceeding 64 MiB.
-  (def- tar-pack-loop ((es (list ArchiveEntry)) (out-len i64) (acc (list str))) -> (res/Result str str)
+  ;; Encodes entries in order using a bounded !strbuf for headers/tiny files (< 512 B) and borrowed fragments for >= 512 B blobs.
+  (def- tar-pack-loop ((es (list ArchiveEntry)) (out-len i64) (sb !strbuf) (chunks (list str)))
+    -> (res/Result str str)
     (if (null es)
-      (res/Ok (bytes-concat (reverse (cons (zeros 1024) acc))))
+      (let ((tail (strbuf-to-str (strbuf-push-str! sb (tar-zero-block)))))
+        (if (null chunks)
+          (res/Ok tail)
+          (res/Ok (bytes-concat (reverse (cons tail chunks))))))
       (let ((e (car es)))
         (bind-ok ((canon (validate-encode-entry e)))
-          (let* ((parts (tar-encode-one e canon))
-                 (elen (parts-len parts 0)))
-            (if (> elen (fx- (max-output-bytes) out-len))
-              (res/Err "archive: output exceeds 64 MiB limit")
-              (tar-pack-loop (cdr es) (fx+ out-len elen) (append (reverse parts) acc))))))))
+          (tar-push-entry! sb e canon out-len chunks (cdr es))))))
+
+  ;; Estimates initial !strbuf capacity for tar-pack up to the first >= 512 B borrowed blob (capped at 256 KiB).
+  (def- tar-init-cap ((es (list ArchiveEntry)) (acc i64)) -> i64
+    (cond
+      ((null es) (imin acc 262144))
+      ((fx>= acc 262144) 262144)
+      (t
+       (let* ((e (car es))
+              (sz (len (archiveentry-data e)))
+              (p (archiveentry-path e))
+              (mt (archiveentry-mtime e))
+              (pax-pad (if (or (fx> (len p) 99) (has-non-ascii? p) (< mt 0) (> mt (max-ustar-octal))) 1024 0)))
+         (if (fx>= sz 512)
+           (imin (fx+ acc (fx+ 512 pax-pad)) 262144)
+           (tar-init-cap (cdr es) (fx+ acc (fx+ (fx+ 512 pax-pad) (fx+ sz (tar-pad-len sz))))))))))
 
   ;; Packs a list of ArchiveEntry values into a POSIX USTAR/PAX .tar byte string with two-zero-block EOF.
   ;; Enforces archive-safe-path? on every entry and emits USTAR prefix or PAX 'x' headers when needed.
   (def tar-pack ((entries (list ArchiveEntry))) -> (res/Result str str)
-    (tar-pack-loop entries 1024 nil))
+    (tar-pack-loop entries 1024 (strbuf-new (tar-init-cap entries 1024)) nil))
 
   ;; Extracts a NUL-terminated ASCII/UTF-8 substring from s[start .. end).
   (def- read-cstr ((s str) (start i64) (end i64)) -> str
@@ -941,8 +957,8 @@
   ;; MS-DOS date/time and Info-ZIP UT (0x5455) timestamp helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Converts Unix timestamp (seconds since 1970-01-01 UTC) to (dos-time . dos-date) clamped to 1980..2107.
-  (def- unix-to-dos ((ts i64)) -> (pair i64 i64)
+  ;; Converts Unix timestamp (seconds since 1970-01-01 UTC) to packed (dos-date << 16) | dos-time, clamped to 1980..2107.
+  (def- unix-to-dos-packed ((ts i64)) -> i64
     (let* ((clamped (cond ((< ts 315532800) 315532800) ((> ts 4354819198) 4354819198) (t ts)))
            (days (fx/ clamped 86400))
            (rem (fxmod clamped 86400))
@@ -961,7 +977,7 @@
            (yr (fx+ y (if (fx<= mon 2) 1 0)))
            (dos-time (fxor (fxor (fxshl hr 11) (fxshl mn 5)) (fxshr sc 1)))
            (dos-date (fxor (fxor (fxshl (fx- yr 1980) 9) (fxshl mon 5)) day)))
-      (cons dos-time dos-date)))
+      (fxor (fxshl dos-date 16) dos-time)))
 
   ;; Returns the exact number of calendar days in month mon (1..12) of Gregorian year yr.
   (def- dos-days-in-month ((yr i64) (mon i64)) -> i64
@@ -991,12 +1007,39 @@
                (days (fx- (fx+ (fx* era 146097) doe) 719468)))
           (fx+ (fx+ (fx* days 86400) (fx* hr 3600)) (fx+ (fx* mn 60) sc))))))
 
-  ;; Builds a 9-byte Info-ZIP Extended Timestamp (0x5455) extra field for exact signed 32-bit mtime in [-2^31, 2^31 - 1], else "".
-  ;; Note: pre-1970 negative timestamps round-trip cleanly here per Info-ZIP signed time_t, though unsigned-UT readers (e.g. bsdtar) map them past 2038.
-  (def- zip-ut-extra ((mtime i64)) -> str
-    (if (and (>= mtime -2147483648) (<= mtime 2147483647))
-      (pack-le 9 (u16 21589) (u16 5) (u8 1) (u32 mtime))
-      ""))
+  ;; Appends a 9-byte Info-ZIP Extended Timestamp (0x5455) extra field onto sb when has-ut is true.
+  ;; Note: pre-1970 negative timestamps round-trip cleanly here per Info-ZIP signed time_t.
+  (def- zip-push-ut! ((sb !strbuf) (has-ut bool) (mtime i64)) -> !strbuf
+    (if has-ut
+      (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u16! sb 21589) 5) 1) mtime)
+      sb))
+
+  ;; Appends a PKZIP Local File Header (30 + nlen + elen bytes) directly onto sb without intermediate strings.
+  (def- zip-push-lfh! ((sb !strbuf) (flags i64) (method i64) (dos i64) (crc i64) (clen i64) (ulen i64)
+                       (wire-name str) (has-ut bool) (mtime i64)) -> !strbuf
+    (let* ((nlen (len wire-name))
+           (elen (if has-ut 9 0))
+           ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb 67324752) 20) flags) method))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 dos) crc) clen) ulen))
+           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-u16! (strbuf-push-u16! s2 nlen) elen) wire-name)))
+      (zip-push-ut! s3 has-ut mtime)))
+
+  ;; Appends a PKZIP Central Directory Header (46 + nlen + elen bytes) directly onto sb without intermediate strings.
+  (def- zip-push-cdh! ((sb !strbuf) (flags i64) (method i64) (dos i64) (crc i64) (clen i64) (ulen i64)
+                       (ext-attr i64) (off i64) (wire-name str) (has-ut bool) (mtime i64)) -> !strbuf
+    (let* ((nlen (len wire-name))
+           (elen (if has-ut 9 0))
+           ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb 33639248) 788) 20) flags))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! s1 method) dos) crc) clen))
+           ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s2 ulen) nlen) elen) 0))
+           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 0) ext-attr) off)))
+      (zip-push-ut! (strbuf-push-str! s4 wire-name) has-ut mtime)))
+
+  ;; Appends a PKZIP End of Central Directory record (22 + len(comment) bytes) directly onto sb.
+  (def- zip-push-eocd! ((sb !strbuf) (cnt i64) (cd-sz i64) (off i64) (comment str)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! sb 101010256) 0) cnt) cnt))
+           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! s1 cd-sz) off) (len comment))))
+      (if (fx= (len comment) 0) s2 (strbuf-push-str! s2 comment))))
 
   ;; Validates ZIP extra field TLV structure (tolerating 1-3 byte zipalign zero padding), rejecting OOB records, ZIP64 (0x0001),
   ;; and failing closed on malformed, stale-CRC, or non-matching 0x7075 Unicode Path fields to avoid cross-reader differentials.
@@ -1023,33 +1066,36 @@
               (t (validate-zip-extra raw dend end raw-name))))
            (t (validate-zip-extra raw dend end raw-name)))))))
 
-  ;; Scans a ZIP extra field range raw[i .. end) for Info-ZIP Extended Timestamp (0x5455) mtime, returning fallback if absent.
-  (def- zip-find-ut-mtime ((raw str) (i i64) (end i64) (fallback i64)) -> i64
+  ;; Scans raw[i .. end) for Info-ZIP Extended Timestamp (0x5455) mtime, computing dos-to-unix only when absent.
+  (def- zip-resolve-mtime ((raw str) (i i64) (end i64) (dtime i64) (ddate i64)) -> i64
     (if (fx> (fx+ i 4) end)
-      fallback
+      (dos-to-unix dtime ddate)
       (let* ((hid (bytes-u16-at raw i))
              (dsz (bytes-u16-at raw (fx+ i 2)))
              (dstart (fx+ i 4))
              (dend (fx+ dstart dsz)))
         (cond
-          ((fx> dend end) fallback)
+          ((fx> dend end) (dos-to-unix dtime ddate))
           ((and (fx= hid 21589) (fx>= dsz 5) (fx= (fxand (byte raw dstart) 1) 1))
            (let ((u (bytes-u32-at raw (fx+ dstart 1))))
              (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-          (t (zip-find-ut-mtime raw dend end fallback))))))
+          (t (zip-resolve-mtime raw dend end dtime ddate))))))
 
   ;; ---------------------------------------------------------------------------
   ;; PKZIP .zip encoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Encodes entries into local and central directory chunks, tracking exact offsets, counts, and 64 MiB output cap.
+  ;; Encodes entries into local and central !strbufs, borrowing >= 4 KiB payloads as fragments to avoid double copies.
   (def- zip-pack-loop ((es (list ArchiveEntry)) (method i64) (level i64) (comment str)
-                       (off i64) (cd-sz i64) (cnt i64) (loc-acc (list str)) (cd-acc (list str))) -> (res/Result str str)
+                       (off i64) (cd-sz i64) (cnt i64)
+                       (loc-sb !strbuf) (loc-chunks (list str)) (cd-sb !strbuf)) -> (res/Result str str)
     (cond
       ((null es)
-       (let ((eocd (pack-le (fx+ 22 (len comment)) (u32 101010256) (u16 0) (u16 0) (u16 cnt) (u16 cnt)
-                            (u32 cd-sz) (u32 off) (u16 (len comment)) (raw comment))))
-         (res/Ok (bytes-concat (append (reverse loc-acc) (append (reverse cd-acc) (list eocd)))))))
+       (let ((cd-all (strbuf-to-str (zip-push-eocd! cd-sb cnt cd-sz off comment))))
+         (if (null loc-chunks)
+           (res/Ok (strbuf-to-str (strbuf-push-str! loc-sb cd-all)))
+           (let ((tail (strbuf-to-str loc-sb)))
+             (res/Ok (bytes-concat (reverse (cons cd-all (if (fx> (len tail) 0) (cons tail loc-chunks) loc-chunks)))))))))
       ((fx>= cnt 65534) (res/Err "archive: zip entry count exceeds 65534"))
       (t
        (let ((e (car es)))
@@ -1070,30 +1116,57 @@
                        (crc (if is-dir 0 (crc/crc32 data)))
                        (flags (if (has-non-ascii? wire-name) 2048 0))
                        (mtime (archiveentry-mtime e))
-                       (dos (unix-to-dos mtime))
-                       (dtime (car dos))
-                       (ddate (cdr dos))
-                       (extra (zip-ut-extra mtime))
-                       (elen (len extra))
+                       (dos (unix-to-dos-packed mtime))
+                       (has-ut (and (>= mtime -2147483648) (<= mtime 2147483647)))
+                       (elen (if has-ut 9 0))
                        (pmode (fxand (archiveentry-mode e) 4095))
                        (ext-attr (if is-dir
                                    (fxor (fxshl (fxor 16384 pmode) 16) 16)
                                    (fxshl (fxor 32768 pmode) 16)))
-                       (lfh (pack-le (fx+ 30 (fx+ nlen elen)) (u32 67324752) (u16 20) (u16 flags) (u16 used-method)
-                                     (u16 dtime) (u16 ddate) (u32 crc) (u32 clen) (u32 ulen)
-                                     (u16 nlen) (u16 elen) (raw wire-name) (raw extra)))
-                       (cdh (pack-le (fx+ 46 (fx+ nlen elen)) (u32 33639248) (u16 788) (u16 20) (u16 flags) (u16 used-method)
-                                     (u16 dtime) (u16 ddate) (u32 crc) (u32 clen) (u32 ulen)
-                                     (u16 nlen) (u16 elen) (u16 0) (u16 0) (u16 0)
-                                     (u32 ext-attr) (u32 off) (raw wire-name) (raw extra)))
-                       (loc-len (fx+ (len lfh) clen))
-                       (cdh-len (len cdh))
+                       (loc-len (fx+ (fx+ 30 (fx+ nlen elen)) clen))
+                       (cdh-len (fx+ 46 (fx+ nlen elen)))
                        (cur-tot (fx+ (fx+ off cd-sz) (fx+ 22 (len comment)))))
                   (if (> (fx+ loc-len cdh-len) (fx- (max-output-bytes) cur-tot))
                     (res/Err "archive: output exceeds 64 MiB limit")
-                    (zip-pack-loop (cdr es) method level comment
-                                   (fx+ off loc-len) (fx+ cd-sz cdh-len) (fx+ cnt 1)
-                                   (cons comp (cons lfh loc-acc)) (cons cdh cd-acc))))))))))))
+                    (let* (((l1 !strbuf) (zip-push-lfh! loc-sb flags used-method dos crc clen ulen wire-name has-ut mtime))
+                           ((c1 !strbuf) (zip-push-cdh! cd-sb flags used-method dos crc clen ulen ext-attr off wire-name has-ut mtime)))
+                      (if (fx< clen 512)
+                        (let (((l2 !strbuf) (if (fx= clen 0) l1 (strbuf-push-str! l1 comp))))
+                          (if (fx>= (strbuf-len l2) 262144)
+                            (zip-pack-loop (cdr es) method level comment
+                                           (fx+ off loc-len) (fx+ cd-sz cdh-len) (fx+ cnt 1)
+                                           (strbuf-new 4096) (cons (strbuf-to-str l2) loc-chunks) c1)
+                            (zip-pack-loop (cdr es) method level comment
+                                           (fx+ off loc-len) (fx+ cd-sz cdh-len) (fx+ cnt 1)
+                                           l2 loc-chunks c1)))
+                        (zip-pack-loop (cdr es) method level comment
+                                       (fx+ off loc-len) (fx+ cd-sz cdh-len) (fx+ cnt 1)
+                                       (strbuf-new 128) (cons comp (cons (strbuf-to-str l1) loc-chunks)) c1)))))))))))))
+
+  ;; Computes exact central directory capacity and bounded local !strbuf capacity up to first >= 512 B blob (<= 256 KiB).
+  (def- zip-init-caps ((es (list ArchiveEntry)) (method i64) (loc i64) (cd i64) (open-loc bool)) -> (values i64 i64)
+    (cond
+      ((null es)
+       (let ((c-ok (if (> cd (max-output-bytes)) 65536 (imax cd 256))))
+         (if (and open-loc (fx<= (fx+ loc cd) 262144))
+           (values (imax (fx+ loc cd) 256) c-ok)
+           (values (imin (imax loc 128) 262144) c-ok))))
+      ((> cd (max-output-bytes)) (values 262144 65536))
+      (t
+       (let* ((e (car es))
+              (is-dir (eq (archiveentry-kind e) 'dir))
+              (p (archiveentry-path e))
+              (nlen (if is-dir (fx+ (len p) 1) (len p)))
+              (mt (archiveentry-mtime e))
+              (elen (if (and (>= mt -2147483648) (<= mt 2147483647)) 9 0))
+              (cd2 (fx+ cd (fx+ (fx+ 46 nlen) elen)))
+              (sz (len (archiveentry-data e))))
+         (cond
+           ((not open-loc) (zip-init-caps (cdr es) method loc cd2 nil))
+           ((fx= method 8)
+            (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) (fxshr sz 1))) 262144) cd2 t))
+           ((fx>= sz 512) (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ 30 (fx+ nlen elen))) 262144) cd2 nil))
+           (t (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) sz)) 262144) cd2 t)))))))
 
   ;; Packs ArchiveEntry list into a PKZIP .zip archive using explicit method, level, and comment options.
   (def zip-pack-opts ((entries (list ArchiveEntry)) (opts ZipPackOpts)) -> (res/Result str str)
@@ -1109,7 +1182,8 @@
          (res/Err "archive: zip comment contains EOCD signature"))
         ((list-exceeds? entries 65534)
          (res/Err "archive: zip entry count exceeds 65534"))
-        (t (zip-pack-loop entries m lv cmt 0 0 0 nil nil)))))
+        (t (bind (lcap ccap) (zip-init-caps entries m 0 (fx+ 22 (len cmt)) t)
+             (zip-pack-loop entries m lv cmt 0 0 0 (strbuf-new lcap) nil (strbuf-new ccap)))))))
 
   ;; Packs ArchiveEntry list into a PKZIP .zip archive using DEFLATE level 6 and an empty archive comment.
   (def zip-pack ((entries (list ArchiveEntry))) -> (res/Result str str)
@@ -1226,7 +1300,7 @@
                      (kind (if is-dir 'dir 'file)))
                 (if (and (fx= u-ftype 32768) (ends-with-slash? raw-name))
                   (res/Err (cat "archive: unsafe path: file path ends with /: " raw-name))
-                  (bind-ok ((_ex-ok (validate-zip-extra raw estart cstart raw-name))
+                  (bind-ok ((_ex-ok (if (fx= elen 0) (res/Ok t) (validate-zip-extra raw estart cstart raw-name)))
                             (canon (validate-entry-path raw-name kind)))
                     (cond
                       ((and is-dir (not (fx= uncomp 0)))
@@ -1240,7 +1314,9 @@
                                   ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
                                   (is-dir 493)
                                   (t 420)))
-                              (mtime (zip-find-ut-mtime raw estart cstart (dos-to-unix dtime ddate)))
+                              (mtime (if (fx= elen 0)
+                                       (dos-to-unix dtime ddate)
+                                       (zip-resolve-mtime raw estart cstart dtime ddate)))
                               (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
                               (seen2 (if rej-dup (put seen canon t) seen)))
                          (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
@@ -1262,11 +1338,22 @@
        12)
       (t -1)))
 
-  ;; Validates each Local File Header against its Central Directory record and collects byte spans.
-  (def- verify-zip-locals ((raw str) (cd-off i64) (cds (list ZipCdRec))
-                           (work-acc (list ZipWorkRec)) (span-acc (list ZipSpan))) -> (res/Result (pair (list ZipWorkRec) (list ZipSpan)) str)
+  ;; Converts verified work records into ZipSpan entries when local headers are not strictly contiguous.
+  (def- work-to-spans ((ws (list ZipWorkRec)) (acc (list ZipSpan))) -> (list ZipSpan)
+    (if (null ws)
+      acc
+      (let ((w (car ws)))
+        (work-to-spans (cdr ws) (cons (make-zipspan (zipcdrec-local-off (zipworkrec-cd w)) (zipworkrec-local-end w)) acc)))))
+
+  ;; Validates each Local File Header against its Central Directory record, skipping span sort when contiguous.
+  (def- verify-zip-locals ((raw str) (cd-off i64) (cnt i64) (cds (list ZipCdRec))
+                           (prev-end i64) (contig bool) (work-acc (list ZipWorkRec)))
+    -> (res/Result (list ZipWorkRec) str)
     (if (null cds)
-      (res/Ok (cons (reverse work-acc) (reverse span-acc)))
+      (if (and contig (fx= prev-end cd-off))
+        (res/Ok (reverse work-acc))
+        (bind-ok ((_ok (check-spans-loop (sort-spans (work-to-spans work-acc nil) cnt) 0 cd-off)))
+          (res/Ok (reverse work-acc))))
       (let* ((cd (car cds))
              (lo (zipcdrec-local-off cd)))
         (cond
@@ -1296,7 +1383,7 @@
                       (not (string-eq-at raw nstart (zipcdrec-raw-name cd))))
                   (res/Err "archive: zip local/central header filename mismatch"))
                  (t
-                  (bind-ok ((_ex-ok (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd))))
+                  (bind-ok ((_ex-ok (if (fx= lh-elen 0) (res/Ok t) (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd)))))
                     (cond
                       (has-dd
                        (let ((dd-sz (match-data-descriptor raw dend cd-off
@@ -1309,17 +1396,15 @@
                            ((fx< dd-sz 0)
                             (res/Err "archive: zip invalid or mismatched data descriptor"))
                            (t (let ((lend (fx+ dend dd-sz)))
-                                (verify-zip-locals raw cd-off (cdr cds)
-                                                   (cons (make-zipworkrec cd dstart dend lend) work-acc)
-                                                   (cons (make-zipspan lo lend) span-acc)))))))
+                                (verify-zip-locals raw cd-off cnt (cdr cds) lend (and contig (fx= lo prev-end))
+                                                   (cons (make-zipworkrec cd dstart dend lend) work-acc)))))))
                       ((or (not (fx= lh-crc (zipcdrec-crc cd)))
                            (not (fx= lh-comp (zipcdrec-comp cd)))
                            (not (fx= lh-uncomp (zipcdrec-uncomp cd))))
                        (res/Err "archive: zip local/central header size or crc mismatch"))
                       (t
-                       (verify-zip-locals raw cd-off (cdr cds)
-                                          (cons (make-zipworkrec cd dstart dend dend) work-acc)
-                                          (cons (make-zipspan lo dend) span-acc))))))))))))))
+                       (verify-zip-locals raw cd-off cnt (cdr cds) dend (and contig (fx= lo prev-end))
+                                          (cons (make-zipworkrec cd dstart dend dend) work-acc))))))))))))))
 
   ;; True when span a orders before span b by start offset (tie-breaking by end offset).
   (def- span-le? ((a ZipSpan) (b ZipSpan)) -> bool
@@ -1413,9 +1498,8 @@
                (res/Err "archive: zip unreferenced data or polyglot gap")))
             (t (let (((seen0 (map str bool)) (map)))
                  (bind-ok ((cds (parse-zip-cd raw cd-off (fx+ cd-off cd-sz) cnt max-eb max-tb rej-dup seen0 0 nil))
-                           (ws-sp (verify-zip-locals raw cd-off cds nil nil))
-                           (_ok (check-spans-loop (sort-spans (cdr ws-sp) cnt) 0 cd-off)))
-                   (extract-zip-entries raw (car ws-sp) max-eb max-tb 0 nil)))))))))
+                           (ws (verify-zip-locals raw cd-off cnt cds 0 t nil)))
+                   (extract-zip-entries raw ws max-eb max-tb 0 nil)))))))))
 
   ;; Unpacks a PKZIP .zip archive with default security and resource limits.
   (def zip-unpack ((raw str)) -> (res/Result (list ArchiveEntry) str)
