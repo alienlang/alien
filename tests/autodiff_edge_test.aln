@@ -62,7 +62,21 @@
         ((res/Err _) nil))
       (match (lm/nlsq-solve log-fit unused-rev (lane 1.0) 1 o)
         ((res/Ok x) (and (fx> (lm/nlsqresult-rejected x) 0) (f64< (lm/nlsqresult-cost x) 1.0e-20)))
-        ((res/Err _) nil)))))
+        ((res/Err _) nil))
+      (let ((pair-cb (lambda ((xs (vec ad/Dual))) -> (vec ad/Dual) (vec (at xs 0) (at xs 0))))
+            (nan (r/bad-f64))
+            (inf (bits->f64 9218868437227405312))
+            (x1 (lane 1.0))
+            (v2 (f64-vec-from-list (list 1.0 2.0))))
+        (and
+          (res/err-p (ad/ad-fwd-jacobian-col0 pair-cb x1 2 lim v2 (lane 1.0) t))
+          (res/err-p (ad/ad-fwd-jacobian-col0 pair-cb x1 2 lim (lane 1.0) v2 t))
+          (res/err-p (ad/ad-fwd-jacobian-col0 pair-cb x1 2 lim (f64-vec-from-list (list nan 1.0)) v2 t))
+          (res/err-p (ad/ad-fwd-jacobian-col0 pair-cb x1 2 lim v2 (f64-vec-from-list (list 1.0 inf)) t))
+          (match (ad/ad-fwd-jacobian-col0 pair-cb x1 2 lim v2 v2 t)
+            ((res/Ok j) (and (f64= (f64-vec-ref (ad/adjacobian-values j) 1) 2.0)
+                             (f64= (f64-vec-ref (ad/adjacobian-jacobian j) 1) 2.0)))
+            ((res/Err _) nil)))))))
 
 ;; Exercises one malformed class, with randomized values, IDs, or budgets for every trial.
 (def- invalid-case ((tag i64) (seed i64) (lim ad/AdLimits) (o lm/NlsqOptions)) -> bool

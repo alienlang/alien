@@ -567,9 +567,11 @@
   ;; librosa.power_to_db: power values to dB relative to ref, floored at amin, clipped to max - top-db (top-db < 0
   ;; disables the clip). ref and amin must be positive and finite.
   (def dsp-power-to-db ((s DspFrames) (ref f64) (amin f64) (top-db f64)) -> (res/Result DspFrames str)
-    (let* ((d (dspframes-data s)) (n (f64-vec-len d)))
+    (let* ((rows (dspframes-rows s)) (cols (dspframes-cols s))
+           (d (dspframes-data s)) (n (f64-vec-len d))
+           (want (dc/dsp-mul-cap rows cols (dc/dsp-max-lanes))))
       (cond
-        ((not (fx= n (fx* (dspframes-rows s) (dspframes-cols s)))) (err-f "dsp: frames shape mismatch"))
+        ((or (fx< rows 1) (fx< cols 1) (fx< want 0) (not (fx= n want))) (err-f "dsp: frames shape mismatch"))
         ((fx= n 0) (err-f "dsp: empty spectrogram"))
         ((not (dc/dsp-all-finite-p d)) (err-f "dsp: spectrogram contains NaN or Inf"))
         ((not (and (dc/dsp-finite-p ref) (f64> ref 0.0) (dc/dsp-finite-p amin) (f64> amin 0.0))) (err-f "dsp: ref and amin must be positive"))
@@ -577,7 +579,7 @@
         (t (let* ((rdb (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin ref))))
                   (mx (f64- (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin (vmax d 1 n (f64-vec-ref d 0))))) rdb))
                   ((v !f64-vec) (db-loop d (f64-vec-make n 0.0) 0 n amin rdb)))
-             (res/Ok (make-dspframes (dspframes-rows s) (dspframes-cols s)
+             (res/Ok (make-dspframes rows cols
                                      (if (f64< top-db 0.0) v (floor-loop v 0 n (f64- mx top-db))))))))))
 
   ;; cos(pi m / (2n)) for m in [m, 4n): one period of the DCT-II angles, so the basis needs 4n cosines instead of
@@ -617,14 +619,17 @@
 
   ;; Orthonormal DCT-II of every row, keeping the first n-out coefficients (scipy.fft.dct(type=2, norm='ortho')).
   (def dsp-dct2-ortho ((s DspFrames) (n-out i64)) -> (res/Result DspFrames str)
-    (let* ((rows (dspframes-rows s)) (n (dspframes-cols s)) (d (dspframes-data s)))
+    (let* ((rows (dspframes-rows s)) (n (dspframes-cols s)) (d (dspframes-data s))
+           (total (dc/dsp-mul-cap rows n (dc/dsp-max-lanes))))
       (cond
-        ((or (fx< rows 1) (fx< n 1) (not (fx= (f64-vec-len d) (fx* rows n)))) (err-f "dsp: frames shape mismatch"))
+        ((or (fx< rows 1) (fx< n 1) (fx< total 0) (not (fx= (f64-vec-len d) total))) (err-f "dsp: frames shape mismatch"))
         ((or (fx< n-out 1) (fx> n-out n)) (err-f "dsp: coefficient count must be in [1, cols]"))
         ((not (dc/dsp-all-finite-p d)) (err-f "dsp: frames contain NaN or Inf"))
-        ((fx> (fx* rows n-out) (dc/dsp-max-lanes)) (err-f "dsp: output exceeds limit"))
-        ((fx< (dc/dsp-mul-cap n-out n (dc/dsp-max-lanes)) 0) (err-f "dsp: dct basis exceeds limit"))
-        ((fx> (len (dc/dsp-check-work (fx* rows n) (fx* 2 n-out) (dc/dsp-default-limits))) 0) (err-f "dsp: work exceeds limit"))
+        ((fx< (dc/dsp-mul-cap rows n-out (dc/dsp-max-lanes)) 0) (err-f "dsp: output exceeds limit"))
+        ((or (fx< (dc/dsp-mul-cap n-out n (dc/dsp-max-lanes)) 0)
+             (fx< (dc/dsp-mul-cap 4 n (dc/dsp-max-lanes)) 0))
+         (err-f "dsp: dct basis exceeds limit"))
+        ((fx> (len (dc/dsp-check-work total (fx* 2 n-out) (dc/dsp-default-limits))) 0) (err-f "dsp: work exceeds limit"))
         (t (let* ((basis (dct-basis (f64-vec-make (fx* n-out n) 0.0)
                                     (dct-table (f64-vec-make (fx* 4 n) 0.0) 0 (fx* 4 n) (f64/ (dc/dsp-pi) (f64 (fx* 2 n))))
                                     0 0 n-out n (f64sqrt (f64/ 1.0 (f64 n))) (f64sqrt (f64/ 2.0 (f64 n)))))
