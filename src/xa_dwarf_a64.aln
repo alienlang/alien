@@ -308,6 +308,155 @@
     (t (xa-dwa-cs-mark (cdr evs) p (cons (car evs) acc)))))
 
 ;; ---------------------------------------------------------------------------
+;; C-ABI FFI wrapper CFI (AArch64 `export-c` & `ffi-callback`: x19..x28, x29, x30, d8..d15)
+;; ---------------------------------------------------------------------------
+
+;; Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
+;; followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
+(def xa-dwa-ffi-find-pro (s off fnlen p)
+  (if (fx> (fx+ p 44) fnlen)
+    nil
+    (let ((w (xa-dwa-word s (fx+ off p))))
+      (if (fx= (fxand w 4286579711) 3506439167)
+        (let ((fsz (xa-dwa-addsub-imm w)))
+          (if (and (fx>= fsz 416) (fx= (fxand fsz 15) 0))
+            (let ((sv (xa-dwa-ffi-scan-saves s off fnlen (fx+ p 4) fsz 0 0 nil)))
+              (if (not (null sv)) (vec p fsz sv) (xa-dwa-ffi-find-pro s off fnlen (fx+ p 4))))
+            (xa-dwa-ffi-find-pro s off fnlen (fx+ p 4))))
+        (xa-dwa-ffi-find-pro s off fnlen (fx+ p 4))))))
+
+;; True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`).
+(def xa-dwa-ffi-gpr-p (r) (and (fx>= r 19) (fx<= r 30)))
+
+;; True when `r` is a C callee-saved AArch64 FPR (`d8..d15`).
+(def xa-dwa-ffi-fpr-p (r) (and (fx>= r 8) (fx<= r 15)))
+
+;; Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
+;; Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
+(def xa-dwa-ffi-scan-saves (s off fnlen p fsz gmask fmask acc)
+  (cond
+    ((and (fx= gmask 4095) (fx= fmask 255)) (reverse acc))
+    ((fx>= (fx+ p 4) fnlen) nil)
+    (t
+     (let* ((w (xa-dwa-word s (fx+ off p)))
+            (hi (fxand w 4290773984))
+            (rt (fxand w 31))
+            (rt2 (fxand (fxshr w 10) 31))
+            (p1 (fx+ p 4)))
+       (cond
+         ((and (fx= hi 2835350496) (xa-dwa-ffi-gpr-p rt) (xa-dwa-ffi-gpr-p rt2))
+          (let* ((so (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7)))
+                 (s1 (fx- fsz so))
+                 (s2 (fx- fsz (fx+ so 8))))
+            (if (and (fx> s2 0) (fx= (fxand s1 7) 0))
+              (xa-dwa-ffi-scan-saves s off fnlen p1 fsz
+                (fxor gmask (fxor (fxshl 1 (fx- rt 19)) (fxshl 1 (fx- rt2 19)))) fmask
+                (cons (cons p1 (cons rt2 s2)) (cons (cons p1 (cons rt s1)) acc)))
+              nil)))
+         ((and (fx= hi 1828717536) (xa-dwa-ffi-fpr-p rt) (xa-dwa-ffi-fpr-p rt2))
+          (let* ((so (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7)))
+                 (s1 (fx- fsz so))
+                 (s2 (fx- fsz (fx+ so 8))))
+            (if (and (fx> s2 0) (fx= (fxand s1 7) 0))
+              (xa-dwa-ffi-scan-saves s off fnlen p1 fsz gmask
+                (fxor fmask (fxor (fxshl 1 (fx- rt 8)) (fxshl 1 (fx- rt2 8))))
+                (cons (cons p1 (cons (fx+ 64 rt2) s2)) (cons (cons p1 (cons (fx+ 64 rt) s1)) acc)))
+              nil)))
+         ((and (fx= hi 4177527776) (xa-dwa-ffi-gpr-p rt))
+          (let ((slot (fx- fsz (fx* 8 (fxand (fxshr w 10) 4095)))))
+            (if (and (fx> slot 0) (fx= (fxand slot 7) 0))
+              (xa-dwa-ffi-scan-saves s off fnlen p1 fsz (fxor gmask (fxshl 1 (fx- rt 19))) fmask
+                (cons (cons p1 (cons rt slot)) acc))
+              nil)))
+         ((and (fx= hi 4244636640) (xa-dwa-ffi-fpr-p rt))
+          (let ((slot (fx- fsz (fx* 8 (fxand (fxshr w 10) 4095)))))
+            (if (and (fx> slot 0) (fx= (fxand slot 7) 0))
+              (xa-dwa-ffi-scan-saves s off fnlen p1 fsz gmask (fxor fmask (fxshl 1 (fx- rt 8)))
+                (cons (cons p1 (cons (fx+ 64 rt) slot)) acc))
+              nil)))
+         (t nil))))))
+
+;; Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
+;; Returns ascending `(after-off . dwreg)` list or nil.
+(def xa-dwa-ffi-scan-loads (s off p acc)
+  (if (fx< p 0)
+    acc
+    (let* ((w (xa-dwa-word s (fx+ off p)))
+           (hi (fxand w 4290773984))
+           (rt (fxand w 31))
+           (rt2 (fxand (fxshr w 10) 31))
+           (p1 (fx+ p 4)))
+      (cond
+        ((and (fx= hi 2839544800) (xa-dwa-ffi-gpr-p rt) (xa-dwa-ffi-gpr-p rt2))
+         (xa-dwa-ffi-scan-loads s off (fx- p 4) (cons (cons p1 rt) (cons (cons p1 rt2) acc))))
+        ((and (fx= hi 1832911840) (xa-dwa-ffi-fpr-p rt) (xa-dwa-ffi-fpr-p rt2))
+         (xa-dwa-ffi-scan-loads s off (fx- p 4)
+           (cons (cons p1 (fx+ 64 rt)) (cons (cons p1 (fx+ 64 rt2)) acc))))
+        ((and (fx= hi 4181722080) (xa-dwa-ffi-gpr-p rt))
+         (xa-dwa-ffi-scan-loads s off (fx- p 4) (cons (cons p1 rt) acc)))
+        ((and (fx= hi 4248830944) (xa-dwa-ffi-fpr-p rt))
+         (xa-dwa-ffi-scan-loads s off (fx- p 4) (cons (cons p1 (fx+ 64 rt)) acc)))
+        (t acc)))))
+
+;; Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
+(def xa-dwa-ffi-emit-off (r slot ops)
+  (let ((f (fx/ slot 8)))
+    (if (fx< r 64)
+      (xa-dwc-uleb f (cons (fxor 128 r) ops))
+      (xa-dwc-uleb f (xa-dwc-uleb r (cons 5 ops))))))
+
+;; Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
+(def xa-dwa-ffi-emit-res (r ops)
+  (if (fx< r 64)
+    (cons (fxor 192 r) ops)
+    (xa-dwc-uleb r (cons 6 ops))))
+
+;; Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`.
+(def xa-dwa-ffi-emit-saves (saves loc ops)
+  (if (null saves)
+    (cons loc ops)
+    (let* ((sv (car saves))
+           (p (car sv))
+           (ops1 (xa-dwa-ffi-emit-off (car (cdr sv)) (cdr (cdr sv))
+                   (xa-dwc-emit-advance (fxshr (fx- p loc) 2) ops))))
+      (xa-dwa-ffi-emit-saves (cdr saves) p ops1))))
+
+;; Emit restore rows `(off . dwreg)` onto `(loc . ops)`.
+(def xa-dwa-ffi-emit-loads (loads loc ops)
+  (if (null loads)
+    (cons loc ops)
+    (let* ((ld (car loads))
+           (p (car ld))
+           (ops1 (xa-dwa-ffi-emit-res (cdr ld) (xa-dwc-emit-advance (fxshr (fx- p loc) 2) ops))))
+      (xa-dwa-ffi-emit-loads (cdr loads) p ops1))))
+
+;; Reversed CFI instructions for an AArch64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+(def xa-dwa-ffi-fn-ops (s off fnlen)
+  (if (or (fx< fnlen 96) (not (fx= (fxand fnlen 3) 0)))
+    nil
+    (let ((pro (xa-dwa-ffi-find-pro s off fnlen 0)))
+      (if (null pro)
+        nil
+        (let* ((p0 (at pro 0))
+               (fsz (at pro 1))
+               (saves (at pro 2))
+               (add-p (fx- fnlen 8))
+               (w-add (xa-dwa-word s (fx+ off add-p)))
+               (w-ret (xa-dwa-word s (fx+ off (fx- fnlen 4))))
+               (epi-ok (and (fx= w-ret 3596551104)
+                            (fx= (fxand w-add 4286579711) 2432697343)
+                            (fx= (xa-dwa-addsub-imm w-add) fsz)))
+               (loads (if epi-ok (xa-dwa-ffi-scan-loads s off (fx- add-p 4) nil) nil)))
+          (if (null loads)
+            nil
+            (let* ((p1 (fx+ p0 4))
+                   (o0 (xa-dwc-uleb fsz (cons 14 (xa-dwc-emit-advance (fxshr p1 2) nil))))
+                   (r1 (xa-dwa-ffi-emit-saves saves p1 o0))
+                   (r2 (xa-dwa-ffi-emit-loads loads (car r1) (cdr r1)))
+                   (p-end (fx+ add-p 4)))
+              (xa-dwc-uleb 0 (cons 14 (xa-dwc-emit-advance (fxshr (fx- p-end (car r2)) 2) (cdr r2)))))))))))
+
+;; ---------------------------------------------------------------------------
 ;; `-g` AArch64 static ELF: link hook and compiler entry point
 ;; ---------------------------------------------------------------------------
 

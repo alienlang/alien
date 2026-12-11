@@ -1343,7 +1343,8 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_write_ptr" ||
             nm == "rt_b_strbuf_push_backref" ||
             nm == "rt_b_secret_slot_hmac_into" ||
-            nm == "rt_b_secret_slot_hkdf_iv12") {
+            nm == "rt_b_secret_slot_hkdf_iv12" ||
+            nm == "rt_b_secret_slot_slice") {
             return 3
         } else if (nm == "rt_b_string_ref" ||
             nm == "rt_b_string_join" ||
@@ -1356,6 +1357,7 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_slice_eq" ||
             nm == "rt_b_secret_slot_aes128_ecb" ||
             nm == "rt_b_secret_slot_ct_eq" ||
+            nm == "rt_b_secret_slot_concat" ||
             xavStrStartsWithP(nm, "rt_b_strbuf_push_") != nil) {
             return 2
         } else if (nm == "rt_b_symbolp" ||
@@ -1386,6 +1388,7 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_secret_slot_from_bytes" ||
             nm == "rt_b_secret_slot_random" ||
             nm == "rt_b_secret_slot_len" ||
+            nm == "rt_b_secret_slot_live_p" ||
             nm == "rt_b_secret_slot_wipe" ||
             nm == "rt_b_strbuf_len" ||
             nm == "rt_b_strbuf_to_str" ||

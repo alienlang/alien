@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 172 fns, 0 structs | 7 effectful]
+// [Alien pure view (cpp) | 190 fns, 0 structs | 7 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -3927,6 +3928,530 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
+/// True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_pro_p(auto s, auto off, auto fnlen, auto p) {
+  return ((al_fx_add(p, int64_t{10}) <= fnlen) &&
+    (al_at(s, al_fx_add(off, p)) == int64_t{83}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{1}))) == int64_t{85}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{2}))) == int64_t{65}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{3}))) == int64_t{84}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{4}))) == int64_t{65}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{5}))) == int64_t{85}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{6}))) == int64_t{65}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{7}))) == int64_t{86}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{8}))) == int64_t{65}) &&
+    (al_at(s, al_fx_add(off, al_fx_add(p, int64_t{9}))) == int64_t{87}));
+}
+
+/// Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+[[nodiscard]] AlVal xa_dw_x64_ffi_find_pro(auto s, auto off, auto fnlen, auto evs) {
+  if (al_is_null(evs)) {
+    return int64_t{-1};
+  } else if (al_truthy([&]() -> AlVal {
+    const auto p = al_head(al_head(evs));
+    return al_and(
+      (xa_dwc_pk_kind(al_tail(al_head(evs))) == int64_t{1}),
+      [&]() -> AlVal {
+        return xa_dw_x64_ffi_pro_p(s, off, fnlen, p);
+      }
+    );
+  }())) {
+    return al_head(al_head(evs));
+  } else {
+    return xa_dw_x64_ffi_find_pro(s, off, fnlen, al_tail(evs));
+  }
+}
+
+/// Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+[[nodiscard]] AlVal xa_dw_x64_ffi_bit(auto r) {
+  if (r == int64_t{3}) {
+    return int64_t{1};
+  } else if (r == int64_t{12}) {
+    return int64_t{2};
+  } else if (r == int64_t{13}) {
+    return int64_t{4};
+  } else if (r == int64_t{14}) {
+    return int64_t{8};
+  } else if (r == int64_t{15}) {
+    return int64_t{16};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_merge(auto old, auto new_) {
+  if (al_is_null(old)) {
+    return new_;
+  } else if (al_is_null(new_)) {
+    return old;
+  } else {
+    const auto ow = xa_dwc_st_weak_p(al_head(old));
+    const auto nw = xa_dwc_st_weak_p(al_head(new_));
+    if (al_truthy(nw) && (!al_truthy(ow))) {
+      return old;
+    } else if (al_truthy(ow) && (!al_truthy(nw))) {
+      return new_;
+    } else {
+      return al_cons(xa_dwc_merge(al_head(old), al_head(new_)), (al_tail(old) & al_tail(new_)));
+    }
+  }
+}
+
+/// Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+[[nodiscard]] AlVal xa_dw_x64_ffi_body(auto in, auto body) {
+  const auto c = al_head(in);
+  if (xa_dwc_st_fp(c) < int64_t{0}) {
+    return body;
+  } else if ((!(al_tail(body) == int64_t{0})) && (al_tail(in) == int64_t{0})) {
+    return body;
+  } else if (!al_truthy(xa_dwc_st_weak_p(c))) {
+    return al_cons(xa_dwc_st_strip(c), al_tail(in));
+  } else if (xa_dwc_st_fp(al_head(body)) < int64_t{0}) {
+    return al_cons(xa_dwc_st_strip(c), al_tail(in));
+  } else {
+    return body;
+  }
+}
+
+/// Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_emit_cm(auto prev_cm, auto cur_cm, auto specs, auto ops) {
+  if (al_is_null(specs)) {
+    return ops;
+  } else {
+    const auto sp = al_head(specs);
+    const auto b = al_nth(int64_t{0}, sp);
+    const auto was = (!((prev_cm & b) == int64_t{0}));
+    const auto now = (!((cur_cm & b) == int64_t{0}));
+    const auto ops1 = [&]() -> AlVal {
+      if (al_eq(was, now)) {
+        return ops;
+      } else if (al_truthy(now)) {
+        return xa_dwc_uleb(
+          al_nth(int64_t{2}, sp),
+          al_cons((int64_t{128} | al_nth(int64_t{1}, sp)), ops)
+        );
+      } else {
+        return al_cons((int64_t{192} | al_nth(int64_t{1}, sp)), ops);
+      }
+    }();
+    return xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, al_tail(specs), ops1);
+  }
+}
+
+/// Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_emit_rule(auto prev_r, auto prev_cm, auto cur_r, auto cur_cm, auto ops) {
+  const auto specs = sexp(
+    sexp(int64_t{1}, int64_t{3}, int64_t{2}),
+    sexp(int64_t{2}, int64_t{12}, int64_t{4}),
+    sexp(int64_t{4}, int64_t{13}, int64_t{5}),
+    sexp(int64_t{8}, int64_t{14}, int64_t{6}),
+    sexp(int64_t{16}, int64_t{15}, int64_t{7})
+  );
+  const auto cm2 = al_if((cur_r == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return cur_cm; });
+  const auto o1 = al_if((prev_r == cur_r), [&]() { return ops; }, [&]() { return xa_dwc_emit_rule(prev_r, cur_r, ops, nullptr, nullptr); });
+  return xa_dw_x64_ffi_emit_cm(prev_cm, cm2, specs, o1);
+}
+
+/// Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_edge(auto pending, auto ev, auto fnlen, auto p, auto out) {
+  const auto tg = xa_dwc_ev_target(ev, fnlen, nullptr);
+  if (tg < int64_t{0}) {
+    return al_cons(pending, nullptr);
+  } else {
+    const auto ov = al_get(pending, tg);
+    const auto nv = xa_dw_x64_ffi_merge(ov, out);
+    if (al_equal(ov, nv)) {
+      return al_cons(pending, nullptr);
+    } else {
+      return al_cons(al_put(pending, tg, nv), (tg <= p));
+    }
+  }
+}
+
+/// One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+[[nodiscard]] AlVal xa_dw_x64_ffi_sweep(auto pts, auto evs, auto all, auto pending, auto fnlen, auto pro, auto cur, auto prev_r, auto prev_cm, auto loc, auto body, auto changed, auto ops) {
+  if (al_is_null(pts)) {
+    return std::vector<AlVal>{ops, pending, changed};
+  } else {
+    const auto p = al_head(pts);
+    const auto in0 = xa_dw_x64_ffi_merge(cur, al_get(pending, p));
+    const auto in = al_if(al_is_null(in0), [&]() { return al_cons(xa_dwc_st_weak(al_head(body)), al_tail(body)); }, [&]() { return in0; });
+    const auto rule = xa_dwc_rule(al_head(in));
+    const auto cm = al_if((rule == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_tail(in); });
+    const auto moved = ((!(rule == prev_r)) || (!(cm == prev_cm)));
+    const auto ops2 = [&]() -> AlVal {
+      if (al_truthy(moved)) {
+        return xa_dw_x64_ffi_emit_rule(
+          prev_r,
+          prev_cm,
+          rule,
+          cm,
+          xa_dwc_emit_advance(al_fx_sub(p, loc), ops)
+        );
+      } else {
+        return ops;
+      }
+    }();
+    const auto body2 = xa_dw_x64_ffi_body(in, body);
+    if (!(al_is_pair(evs) && (al_head(al_head(evs)) == p))) {
+      return xa_dw_x64_ffi_sweep(
+        al_tail(pts),
+        evs,
+        all,
+        pending,
+        fnlen,
+        pro,
+        in,
+        rule,
+        cm,
+        al_if(al_truthy(moved), [&]() { return p; }, [&]() { return loc; }),
+        body2,
+        changed,
+        ops2
+      );
+    } else {
+      const auto pk = al_tail(al_head(evs));
+      const auto kind = xa_dwc_pk_kind(pk);
+      const auto arg = xa_dwc_pk_arg(pk);
+      const auto cfa1 = xa_dwc_step_ev(al_head(in), pk, kind, al_tail(evs), all, fnlen, nullptr);
+      const auto bit = xa_dw_x64_ffi_bit(arg);
+      const auto cm1 = [&]() -> AlVal {
+        if ((kind == int64_t{1}) &&
+          (p >= pro) &&
+          (p < al_fx_add(pro, int64_t{10})) &&
+          (!(bit == int64_t{0}))) {
+          return (al_tail(in) | bit);
+        } else if ((kind == int64_t{2}) && (!(bit == int64_t{0}))) {
+          return (al_tail(in) & (bit ^ int64_t{31}));
+        } else {
+          return al_tail(in);
+        }
+      }();
+      const auto out = al_cons(cfa1, cm1);
+      const auto rec = xa_dw_x64_ffi_edge(pending, al_head(evs), fnlen, p, out);
+      const auto cur2 = [&]() -> AlVal {
+        if (al_truthy(xa_dwc_path_end_p(kind))) {
+          return nullptr;
+        } else if (kind == int64_t{18}) {
+          return al_cons(xa_dwc_st_weak(cfa1), cm1);
+        } else {
+          return out;
+        }
+      }();
+      return xa_dw_x64_ffi_sweep(
+        al_tail(pts),
+        al_tail(evs),
+        all,
+        al_head(rec),
+        fnlen,
+        pro,
+        cur2,
+        rule,
+        cm,
+        al_if(al_truthy(moved), [&]() { return p; }, [&]() { return loc; }),
+        body2,
+        al_or(changed, [&]() -> AlVal { return al_tail(rec); }),
+        ops2
+      );
+    }
+  }
+}
+
+/// Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+[[nodiscard]] AlVal xa_dw_x64_ffi_fix(auto pts, auto evs, auto pending, auto fnlen, auto pro, auto seed, auto left) {
+  const auto r = xa_dw_x64_ffi_sweep(
+    pts,
+    evs,
+    evs,
+    pending,
+    fnlen,
+    pro,
+    seed,
+    xa_dwc_rule_entry(nullptr),
+    int64_t{0},
+    int64_t{0},
+    seed,
+    nullptr,
+    nullptr
+  );
+  if (!al_truthy(al_at_c<2>(r))) {
+    if (al_is_null(al_at_c<0>(r))) {
+      return al_list(int64_t{0});
+    } else {
+      return al_at_c<0>(r);
+    }
+  } else if (left <= int64_t{0}) {
+    return nullptr;
+  } else {
+    return xa_dw_x64_ffi_fix(
+      pts,
+      evs,
+      al_at_c<1>(r),
+      fnlen,
+      pro,
+      seed,
+      al_fx_sub(left, int64_t{1})
+    );
+  }
+}
+
+/// Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+[[nodiscard]] AlVal xa_dw_x64_ffi_fn_ops(auto s, auto off, auto fnlen) {
+  const auto dec = xa_dwc_fn_decode(s, off, al_fx_add(off, fnlen), off, nullptr, nullptr);
+  const auto evs = al_if(al_truthy(al_head(dec)), [&]() { return al_reverse(al_tail(dec)); }, [&]() { return nullptr; });
+  const auto pro = al_if(al_is_null(evs), [&]() { return int64_t{-1}; }, [&]() { return xa_dw_x64_ffi_find_pro(s, off, fnlen, evs); });
+  if (pro < int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto tgts = xa_dwc_dedup(
+      xa_dwc_isort(xa_dwc_fn_targets(evs, fnlen, nullptr, nullptr)),
+      int64_t{-1},
+      nullptr
+    );
+    if (!(al_truthy(xa_dwc_fn_check_targets(s, off, al_fx_add(off, fnlen), off, tgts, nullptr)))) {
+      return nullptr;
+    } else {
+      const auto pts = xa_dwc_dedup(
+        xa_dwc_merge_asc(
+          al_cons(int64_t{0}, xa_dwc_ev_points(evs, fnlen, nullptr)),
+          tgts,
+          nullptr
+        ),
+        int64_t{-1},
+        nullptr
+      );
+      return xa_dw_x64_ffi_fix(
+        pts,
+        evs,
+        AlMap{},
+        fnlen,
+        pro,
+        al_cons(xa_dwc_st_entry(), int64_t{0}),
+        int64_t{8}
+      );
+    }
+  }
+}
+
+/// Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers.
+[[nodiscard]] AlVal xa_dw_fn_ops(auto s, auto off, auto fnlen, auto seed_kind, auto a64) {
+  if ((seed_kind == int64_t{0}) && (fnlen > int64_t{0})) {
+    const auto ffi = al_if(al_truthy(a64), [&]() { return xa_dwa_ffi_fn_ops(s, off, fnlen); }, [&]() { return xa_dw_x64_ffi_fn_ops(s, off, fnlen); });
+    if (!al_is_null(ffi)) {
+      return ffi;
+    } else {
+      return xa_dwc_fn_ops(s, off, fnlen, seed_kind, a64);
+    }
+  } else {
+    return xa_dwc_fn_ops(s, off, fnlen, seed_kind, a64);
+  }
+}
+
+/// Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`.
+[[nodiscard]] AlVal xa_dw_frames_loop(auto s, auto base, auto funcs, auto pos, auto acc, auto rel, auto nf, auto nbad, auto a64) {
+  if (al_is_null(funcs)) {
+    return std::vector<AlVal>{
+      al_if(al_is_null(acc), [&]() { return ""; }, [&]() { return al_bytes_concat(al_reverse(acc)); }),
+      nf,
+      nbad,
+      al_reverse(rel),
+    };
+  } else {
+    const auto f = al_head(funcs);
+    const auto off = al_nth(int64_t{0}, f);
+    const auto flen = al_nth(int64_t{1}, f);
+    const auto ops = al_if((flen <= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_dw_fn_ops(s, off, flen, al_nth(int64_t{2}, f), a64); });
+    if (al_is_null(ops)) {
+      return xa_dw_frames_loop(
+        s,
+        base,
+        al_tail(funcs),
+        pos,
+        acc,
+        rel,
+        nf,
+        al_if((flen <= int64_t{0}), [&]() { return nbad; }, [&]() { return al_fx_add(nbad, int64_t{1}); }),
+        a64
+      );
+    } else {
+      const auto fde = xa_dwc_fde(al_fx_add(base, off), flen, ops);
+      return xa_dw_frames_loop(
+        s,
+        base,
+        al_tail(funcs),
+        al_fx_add(pos, al_len(fde)),
+        al_cons(fde, acc),
+        al_cons(al_cons(al_fx_add(pos, int64_t{8}), off), rel),
+        al_fx_add(nf, int64_t{1}),
+        nbad,
+        a64
+      );
+    }
+  }
+}
+
+/// Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
+[[nodiscard]] AlVal xa_dw_debug_frame(auto s, auto base, auto funcs, auto a64) {
+  const auto cie = xa_dwc_cie(a64);
+  const auto r = xa_dw_frames_loop(
+    s,
+    base,
+    funcs,
+    al_len(cie),
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    a64
+  );
+  return std::vector<AlVal>{
+    al_bytes_concat(al_list(cie, al_at_c<0>(r))),
+    al_at_c<1>(r),
+    al_at_c<2>(r),
+    al_at_c<3>(r),
+  };
+}
+
+/// Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+[[nodiscard]] AlVal xa_dw_eh_cie(auto a64) {
+  const auto body = al_reverse([&]() -> AlVal {
+    if (al_truthy(a64)) {
+      return al_list(
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{1},
+        int64_t{122},
+        int64_t{82},
+        int64_t{0},
+        int64_t{4},
+        int64_t{120},
+        int64_t{30},
+        int64_t{1},
+        int64_t{27},
+        int64_t{12},
+        int64_t{31},
+        int64_t{0},
+        int64_t{8},
+        int64_t{30}
+      );
+    } else {
+      return al_list(
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{1},
+        int64_t{122},
+        int64_t{82},
+        int64_t{0},
+        int64_t{1},
+        int64_t{120},
+        int64_t{16},
+        int64_t{1},
+        int64_t{27},
+        int64_t{12},
+        int64_t{7},
+        int64_t{8},
+        int64_t{144},
+        int64_t{1}
+      );
+    }
+  }());
+  const auto n = al_fx_add(int64_t{4}, al_len(body));
+  const auto padded = xa_dwc_pad8(n, body);
+  const auto total = al_fx_add(n, al_fx_sub(al_len(padded), al_len(body)));
+  return xa_dwc_bytes(al_append(padded, xa_dwc_uint(al_fx_sub(total, int64_t{4}), int64_t{4}, nullptr)));
+}
+
+/// One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+[[nodiscard]] AlVal xa_dw_eh_fde(auto cie_ptr, auto flen, auto ops) {
+  const auto n = al_fx_add(int64_t{17}, al_len(ops));
+  const auto pad = (al_fx_sub(int64_t{8}, (n & int64_t{7})) & int64_t{7});
+  const auto hdr = xa_dwc_uint(
+    int64_t{0},
+    int64_t{1},
+    xa_dwc_uint(
+      flen,
+      int64_t{4},
+      xa_dwc_uint(
+        int64_t{0},
+        int64_t{4},
+        xa_dwc_uint(
+          cie_ptr,
+          int64_t{4},
+          xa_dwc_uint(al_fx_sub(al_fx_add(n, pad), int64_t{4}), int64_t{4}, nullptr)
+        )
+      )
+    )
+  );
+  return xa_dwc_bytes(xa_dwc_pad8(n, al_append(ops, hdr)));
+}
+
+/// Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`.
+[[nodiscard]] AlVal xa_dw_eh_frames_loop(auto s, auto funcs, auto pos, auto acc, auto rel, auto nf, auto nbad, auto a64) {
+  if (al_is_null(funcs)) {
+    return std::vector<AlVal>{
+      al_if(al_is_null(acc), [&]() { return ""; }, [&]() { return al_bytes_concat(al_reverse(acc)); }),
+      nf,
+      nbad,
+      al_reverse(rel),
+    };
+  } else {
+    const auto f = al_head(funcs);
+    const auto off = al_nth(int64_t{0}, f);
+    const auto flen = al_nth(int64_t{1}, f);
+    const auto ops = al_if((flen <= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_dw_fn_ops(s, off, flen, al_nth(int64_t{2}, f), a64); });
+    if (al_is_null(ops)) {
+      return xa_dw_eh_frames_loop(
+        s,
+        al_tail(funcs),
+        pos,
+        acc,
+        rel,
+        nf,
+        al_if((flen <= int64_t{0}), [&]() { return nbad; }, [&]() { return al_fx_add(nbad, int64_t{1}); }),
+        a64
+      );
+    } else {
+      const auto fde = xa_dw_eh_fde(al_fx_add(pos, int64_t{4}), flen, ops);
+      return xa_dw_eh_frames_loop(
+        s,
+        al_tail(funcs),
+        al_fx_add(pos, al_len(fde)),
+        al_cons(fde, acc),
+        al_cons(al_list(al_fx_add(pos, int64_t{8}), int64_t{2}, al_sym("text"), off), rel),
+        al_fx_add(nf, int64_t{1}),
+        nbad,
+        a64
+      );
+    }
+  }
+}
+
+/// Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
+[[nodiscard]] AlVal xa_dw_eh_frame(auto s, auto funcs, auto a64) {
+  const auto cie = xa_dw_eh_cie(a64);
+  const auto r = xa_dw_eh_frames_loop(
+    s,
+    funcs,
+    al_len(cie),
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    a64
+  );
+  return std::vector<AlVal>{
+    al_bytes_concat(al_list(cie, al_at_c<0>(r))),
+    al_at_c<1>(r),
+    al_at_c<2>(r),
+    al_at_c<3>(r),
+  };
+}
+
 /// Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 /// (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 /// `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
@@ -4176,7 +4701,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     xa_dw_fn_records(xa_dwc_isort(al_map_keys(lmap)), hi, ctx, nullptr),
     al_at_c<2>(sc)
   );
-  const auto frames = xa_dwc_debug_frame(
+  const auto frames = xa_dw_debug_frame(
     al_sub(img, codeoff, al_at_c<2>(parts)),
     lo,
     xa_dw_cfi_funcs(fs, lo, nullptr),
