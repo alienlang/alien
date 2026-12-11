@@ -257,7 +257,8 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
                        : hz;
     (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->freq_off), pitch, when);
     if (nm->vel_off != ADSP_PARAM_NONE) {
-      double vel = (ne->velocity < 0.0) ? 0.0 : (ne->velocity > 1.0 ? 1.0 : ne->velocity);
+      double vel = !(ne->velocity == ne->velocity) ? 0.0
+                   : ((ne->velocity < 0.0) ? 0.0 : (ne->velocity > 1.0 ? 1.0 : ne->velocity));
       (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
     }
     (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->gate_off), 1.0, when);
@@ -329,7 +330,7 @@ static bool adsp_clap_activate(const clap_plugin_t *plugin, double sample_rate,
   (void)max_frames_count;
   if (!plugin || !plugin->plugin_data) return false;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
-  if (!(sample_rate > 0.0 && sample_rate <= 384000.0)) return false;
+  if (!(sample_rate >= 1.0 && sample_rate <= 384000.0)) return false;
   uint32_t sr = (uint32_t)(sample_rate + 0.5);
 
   /* Cleanly retire any previous active context before allocating a fresh one. */
@@ -434,7 +435,9 @@ static void adsp_clap_reset(const clap_plugin_t *plugin) {
   (void)ad->vt.init(ctx->slab, ctx->sample_rate);
   __atomic_store_n(&ctx->active_voice_mask, 0ull, __ATOMIC_RELAXED);
   __atomic_store_n(&ctx->pending_note_off_mask, 0ull, __ATOMIC_RELAXED);
-  (void)atomic_exchange_explicit(&ad->param_dirty_mask, 0ull, memory_order_acquire);
+  ctx->age_counter = 0ull;
+  memset(ctx->voice_age, 0, sizeof(ctx->voice_age));
+  (void)atomic_exchange_explicit(&ad->param_dirty_mask, 0ull, memory_order_acq_rel);
   if (ad->desc->note_map) {
     const struct adsp_note_map *nm = ad->desc->note_map;
     uint32_t vc = nm->voice_count;
@@ -572,6 +575,9 @@ static clap_process_status adsp_clap_process(const clap_plugin_t *plugin, const 
       memcpy(ab_out->data32[c] + off, ctx->out_ptrs[c], (size_t)chunk * sizeof(float));
     }
     off += chunk;
+  }
+  if (ab_out) {
+    ab_out->constant_mask = 0ull;
   }
 
   /* 5. Bounded type-only suffix scan [256 .. min(in_count, 2048)) against post-prefix allocator state! */
@@ -712,7 +718,7 @@ static bool adsp_pm_text_to_value(const clap_plugin_t *plugin, clap_id param_id,
   if (!text || !out_value) return false;
   char *end = NULL;
   double v = strtod(text, &end);
-  if (end == text) return false;
+  if (end == text || !isfinite(v)) return false;
   *out_value = v;
   return true;
 }
@@ -813,17 +819,23 @@ static bool adsp_st_load(const clap_plugin_t *plugin, const clap_istream_t *stre
     return false;
   }
   uint32_t np = adsp_pm_count(plugin);
+  uint32_t staged_ids[ADSP_MAX_PARAMS];
+  uint64_t staged_bits[ADSP_MAX_PARAMS];
   for (uint32_t i = 0u; i < hdr[2]; ++i) {
-    uint32_t id = 0u;
-    uint64_t bits = 0u;
-    if (!adsp_stream_read_all(stream, &id, sizeof(id))) return false;
-    if (!adsp_stream_read_all(stream, &bits, sizeof(bits))) return false;
-    uint32_t slot = adsp_find_param_slot(ad->desc, id);
+    if (!adsp_stream_read_all(stream, &staged_ids[i], sizeof(staged_ids[i]))) return false;
+    if (!adsp_stream_read_all(stream, &staged_bits[i], sizeof(staged_bits[i]))) return false;
+  }
+  uint64_t dirty_add = 0ull;
+  for (uint32_t i = 0u; i < hdr[2]; ++i) {
+    uint32_t slot = adsp_find_param_slot(ad->desc, staged_ids[i]);
     if (slot < np) {
-      double clamped = adsp_clamp_param(&ad->desc->params[slot], adsp_bits_to_f64(bits));
+      double clamped = adsp_clamp_param(&ad->desc->params[slot], adsp_bits_to_f64(staged_bits[i]));
       atomic_store_explicit(&ad->param_bits[slot], adsp_f64_to_bits(clamped), memory_order_relaxed);
-      (void)atomic_fetch_or_explicit(&ad->param_dirty_mask, 1ull << slot, memory_order_release);
+      dirty_add |= (1ull << slot);
     }
+  }
+  if (dirty_add != 0ull) {
+    (void)atomic_fetch_or_explicit(&ad->param_dirty_mask, dirty_add, memory_order_release);
   }
   return true;
 }
