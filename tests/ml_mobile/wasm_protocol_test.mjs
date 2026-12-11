@@ -71,8 +71,24 @@ function parseReqs(rt, rp) {
 }
 
 async function testFeatureAndDefaults() {
+  // Wave M3 zero-import Wasm32 runtime gate: browser SIMD128 & Relaxed-SIMD modules must declare
+  // strictly 0 imports, and WASI module must declare ONLY wasi_snapshot_preview1.{fd_filestat_get,fd_pread}.
+  const simdImps = WebAssembly.Module.imports(new WebAssembly.Module(simdBytes));
+  assert(simdImps.length === 0, 'simd128 browser runtime must have 0 imports, got ' + simdImps.length);
   const tier = AmpkWasm.detectWasmTier();
   assert(tier === 'relaxed' || tier === 'simd128', 'detectWasmTier failed: ' + tier);
+  if (tier === 'relaxed') {
+    const relImps = WebAssembly.Module.imports(new WebAssembly.Module(relaxedBytes));
+    assert(relImps.length === 0, 'relaxed browser runtime must have 0 imports, got ' + relImps.length);
+  }
+  const wasiImps = WebAssembly.Module.imports(new WebAssembly.Module(wasiBytes))
+    .map((x) => `${x.module}.${x.name}:${x.kind}`).sort();
+  const wantWasi = [
+    'wasi_snapshot_preview1.fd_filestat_get:function',
+    'wasi_snapshot_preview1.fd_pread:function',
+  ];
+  assert(wasiImps.length === 2 && wasiImps[0] === wantWasi[0] && wasiImps[1] === wantWasi[1],
+    'unexpected WASI imports: ' + wasiImps.join(', '));
   const GIB = 1024 * 1024 * 1024;
   assert(AmpkWasm.defaultCeilingBytes({ deviceMemory: 4 }) === 2 * GIB, 'deviceMemory=4 -> 2 GiB');
   assert(AmpkWasm.defaultCeilingBytes({ deviceMemory: 16 }) === 4 * GIB, 'deviceMemory=16 -> 4 GiB cap');

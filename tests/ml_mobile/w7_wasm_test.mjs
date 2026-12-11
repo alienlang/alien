@@ -151,6 +151,7 @@ function auditWasmSimd(bytes) {
   const counts = Object.create(null);
   const funcNames = new Map();
   const perFunc = new Map();
+  const funcSizes = new Map();
   let codeSlice = null;
   let impFuncs = 0;
   let totalSimd = 0;
@@ -257,12 +258,13 @@ function auditWasmSimd(bytes) {
         }
       }
       if (pos !== bodyEnd) throw new Error(`wasm decode drift in fn ${f}: pos=${pos} end=${bodyEnd}`);
+      funcSizes.set(fnIdx, bodyLen);
       if (fnSimd > 0) perFunc.set(fnIdx, { simd: fnSimd, relaxed: fnRelaxed, counts: fnCounts });
       pos = bodyEnd;
     }
     pos = secEnd;
   }
-  return { totalSimd, relaxedCount, counts, funcNames, perFunc, codeSlice };
+  return { totalSimd, relaxedCount, counts, funcNames, perFunc, funcSizes, codeSlice };
 }
 
 // --- Deterministic PRNG & block builders (matches w7_harness.c) ---
@@ -392,7 +394,38 @@ if (gapsPath && gapsPath !== '-') {
   console.log(`[INFO] w7 wasm32 compiler-gap status: total_simd=${gapAudit.totalSimd} relaxed=${gapAudit.relaxedCount}`);
 }
 
-const alienInst = new WebAssembly.Instance(new WebAssembly.Module(alienBytes), {});
+const alienMod = new WebAssembly.Module(alienBytes);
+const alienImps = WebAssembly.Module.imports(alienMod);
+if (alienImps.length !== 0) {
+  console.error('[FAIL] alien_w7.wasm must have 0 imports, got:', alienImps);
+  process.exit(1);
+}
+
+// Wave M3 polymorphic runtime bloat audit over pre-strip named Wasm32 Code section.
+{
+  const bkt = { gc: 0, arena: 0, poly: 0, vecnum: 0, ipa: 0, user: 0, other: 0 };
+  let totalCode = 0;
+  for (const [idx, sz] of namedAudit.funcSizes.entries()) {
+    const nm = namedAudit.funcNames.get(idx) || `fn_${idx}`;
+    totalCode += sz;
+    if (nm.startsWith('ml_mobile.') || nm.startsWith('w7-') || nm.startsWith('ptr-') || nm.startsWith('bench-') ||
+        nm.startsWith('gemv-') || nm.startsWith('write-') || nm.startsWith('unpack-') || nm.startsWith('copy-rot') ||
+        nm.startsWith('alien_q8_')) bkt.user += sz;
+    else if (nm.startsWith('__ipa_')) bkt.ipa += sz;
+    else if (nm.includes('gc_') || nm.includes('remset') || nm.includes('alloc') || nm.includes('old_') || nm.includes('nursery')) bkt.gc += sz;
+    else if (nm.includes('arena')) bkt.arena += sz;
+    else if (nm.includes('str') || nm.includes('type_name') || nm.includes('err') || nm.includes('fatal') || nm.includes('b_')) bkt.poly += sz;
+    else if (nm.includes('vec') || nm.includes('f32') || nm.includes('f64') || nm.includes('f16') || nm.includes('i32') || nm.includes('u8')) bkt.vecnum += sz;
+    else bkt.other += sz;
+  }
+  if (alienBytes.length > 65536) {
+    console.error(`[FAIL] alien_w7.wasm stripped size regression: ${alienBytes.length} B > 65536 B`);
+    process.exit(1);
+  }
+  console.log(`[PASS] w7 wasm32 zero-import + polymorphic bloat audit: imports=0 stripped=${alienBytes.length}B code=${totalCode}B user=${bkt.user}B gc=${bkt.gc}B arena=${bkt.arena}B poly_err_str=${bkt.poly}B vec_num=${bkt.vecnum}B ipa=${bkt.ipa}B other=${bkt.other}B`);
+}
+
+const alienInst = new WebAssembly.Instance(alienMod, {});
 const ae = alienInst.exports;
 if (ae.alien_lib_init && ae.alien_lib_init() !== 0) {
   console.error('[FAIL] alien_lib_init failed in wasm32');
@@ -405,7 +438,12 @@ let c11Checks = 0;
 if (c11Path && c11Path !== '-') {
   const c11Bytes = fs.readFileSync(c11Path);
   const c11Audit = auditWasmSimd(c11Bytes);
-  const c11Inst = new WebAssembly.Instance(new WebAssembly.Module(c11Bytes), {});
+  const c11Mod = new WebAssembly.Module(c11Bytes);
+  if (WebAssembly.Module.imports(c11Mod).length !== 0) {
+    console.error('[FAIL] c11 wasm32 module must have 0 imports');
+    process.exit(1);
+  }
+  const c11Inst = new WebAssembly.Instance(c11Mod, {});
   c11e = c11Inst.exports;
   if (typeof c11e.ampk_dot_q8_0_a8_32_wasm !== 'function') {
     console.error('[FAIL] c11 wasm32 module missing ampk_dot_q8_0_a8_32_wasm export');

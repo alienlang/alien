@@ -315,7 +315,7 @@ static float dot_q6_k_strided_scalar(const uint8_t *hdr, size_t h_stride, const 
     return acc[0] + acc[1];
 }
 
-#if defined(__clang__)
+#if defined(__clang__) && (defined(__aarch64__) || defined(__wasm__))
 #define AMPK_SCALAR_MT_COLD __attribute__((minsize))
 #else
 #define AMPK_SCALAR_MT_COLD
@@ -328,7 +328,81 @@ void ampk_dot_q8_0_l1_mt_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, cons
         for (size_t i = 0; i < m * 4u; i++) out[i] = 0.0f;
         return;
     }
+#if !defined(__aarch64__) && !defined(__wasm__)
+    for (size_t t0 = 0u; t0 < m; t0 += 4u) {
+        size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
+        float acc[4][4][2];
+        for (size_t tk = 0u; tk < mt; tk++) {
+            for (size_t l = 0u; l < 4u; l++) { acc[tk][l][0] = 0.0f; acc[tk][l][1] = 0.0f; }
+        }
+        for (size_t b = 0u; b < nb; b++) {
+            size_t aoff = b * AMPK_A8_32_BYTES;
+            float da[4];
+            for (size_t tk = 0u; tk < mt; tk++) da[tk] = ampk_f16_to_f32(ampk_load_u16(a_ptrs[t0 + tk] + aoff));
+            for (size_t l = 0u; l < 4u; l++) {
+                const uint8_t *ql = wq + (b * 4u + l) * 32u;
+                float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+                for (size_t tk = 0u; tk < mt; tk++) {
+                    const uint8_t *ab = a_ptrs[t0 + tk] + aoff + 4u;
+                    int32_t isum = 0;
+                    for (int j = 0; j < 32; j++) isum += (int32_t)(int8_t)ql[j] * (int32_t)(int8_t)ab[j];
+                    acc[tk][l][b & 1u] += (float)isum * (dw * da[tk]);
+                }
+            }
+        }
+        for (size_t tk = 0u; tk < mt; tk++) {
+            for (size_t l = 0u; l < 4u; l++) out[(t0 + tk) * 4u + l] = acc[tk][l][0] + acc[tk][l][1];
+        }
+    }
+#else
     for (size_t t = 0; t < m; t++) ampk_dot_q8_0_l1_a8_32_scalar(wq, ws, a_ptrs[t], nb, out + t * 4u);
+#endif
+}
+
+AMPK_SCALAR_MT_COLD
+void ampk_dot_q4_0_l1_mt_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                      size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t i = 0; i < m * 4u; i++) out[i] = 0.0f;
+        return;
+    }
+#if !defined(__aarch64__) && !defined(__wasm__)
+    for (size_t t0 = 0u; t0 < m; t0 += 4u) {
+        size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
+        float acc[4][4][2];
+        for (size_t tk = 0u; tk < mt; tk++) {
+            for (size_t l = 0u; l < 4u; l++) { acc[tk][l][0] = 0.0f; acc[tk][l][1] = 0.0f; }
+        }
+        for (size_t b = 0u; b < nb; b++) {
+            size_t aoff = b * AMPK_A8_32_BYTES;
+            float da[4];
+            for (size_t tk = 0u; tk < mt; tk++) da[tk] = ampk_f16_to_f32(ampk_load_u16(a_ptrs[t0 + tk] + aoff));
+            for (size_t l = 0u; l < 4u; l++) {
+                const uint8_t *ql = wq + (b * 4u + l) * 16u;
+                int8_t wlo[16], whi[16];
+                for (int j = 0; j < 16; j++) {
+                    wlo[j] = (int8_t)(uint8_t)(ql[j] << 4);
+                    whi[j] = (int8_t)(uint8_t)(ql[j] & 0xF0u);
+                }
+                float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+                for (size_t tk = 0u; tk < mt; tk++) {
+                    const uint8_t *ab = a_ptrs[t0 + tk] + aoff + 4u;
+                    int32_t sum16 = 0;
+                    for (int j = 0; j < 16; j++) {
+                        sum16 += (int32_t)wlo[j] * (int32_t)(int8_t)ab[j] +
+                                 (int32_t)whi[j] * (int32_t)(int8_t)ab[16 + j];
+                    }
+                    acc[tk][l][b & 1u] += (float)(sum16 / 16) * (dw * da[tk]);
+                }
+            }
+        }
+        for (size_t tk = 0u; tk < mt; tk++) {
+            for (size_t l = 0u; l < 4u; l++) out[(t0 + tk) * 4u + l] = acc[tk][l][0] + acc[tk][l][1];
+        }
+    }
+#else
+    for (size_t t = 0; t < m; t++) ampk_dot_q4_0_l1_a8_32_scalar(wq, ws, a_ptrs[t], nb, out + t * 4u);
+#endif
 }
 
 AMPK_SCALAR_MT_COLD
@@ -379,6 +453,7 @@ const ampk_tier ampk_tier_scalar = {
     ampk_dot_q8_0_l1_a8_32_scalar,
     ampk_dot_q8_0_l1_mt_a8_32_scalar,
     ampk_dot_q4_0_l1_a8_32_scalar,
+    ampk_dot_q4_0_l1_mt_a8_32_scalar,
     ampk_dot_q8_0_l2_a8_32_scalar,
     ampk_dot_q4_0_l2_a8_32_scalar,
     ampk_dot_q4_k_a8_256_scalar,
