@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 23 structs | 75 effectful]
+# [Alien pure view (python) | 100 fns, 23 structs | 75 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -896,11 +896,23 @@ def acr_ws__ws_with_req_head(block, path, hdrs, body):
 def acr_ws__ws_with_resp_head(block, hdrs, body):
     return [sym("let*"), [[sym("blen"), [sym("len"), block]], [sym("first-crlf"), [sym("string-find"), block, "\r\n", 0]], [sym("sline"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("sub"), block, 0, sym("first-crlf")], block]], [sym("hdr-start"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("fx+"), sym("first-crlf"), 2], sym("blen")]], [hdrs, [sym("if"), [sym("and"), [sym("wire/head-framing-ok-p"), block], [sym("ws-status-101-p"), sym("sline")]], [sym("wire/parse-headers-loop"), block, sym("hdr-start"), sym("blen"), [sym("map")]], None]]], body]
 
-# Validate the Upgrade request in order: request line, version, then headers.
+# True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+# (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+# local
+def acr_ws__ws_req_body_framing_p(hdrs: dict[str, str]) -> bool:
+    return (
+        al_bool(("transfer-encoding" in hdrs)) or
+        (
+            al_bool(("content-length" in hdrs)) and
+            al_bool((not al_equal(hdrs.get("content-length"), "0")))
+        )
+    )
+
+# Validate the Upgrade request in order: request line, body framing, version, then headers.
 # Run the matching rejection and return nil, or run the success form.
 # macro
 def acr_ws__ws_upgrade_dispatch(path, hdrs, bad_req, bad_ver, bad_hdrs, ok):
-    return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs]], bad_req, None], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], bad_ver, None], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("wire/ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], bad_hdrs, None], [True, ok]]
+    return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs], [sym("ws-req-body-framing-p"), hdrs]], bad_req, None], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], bad_ver, None], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("wire/ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], bad_hdrs, None], [True, ok]]
 
 # The 101 Switching Protocols response wire text carrying the computed accept value.
 # macro
@@ -912,11 +924,12 @@ def acr_ws__ws_101_wire(accept):
 def acr_ws__ws_client_req_wire(req_path, host, port, ws_key):
     return [sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", host, ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]
 
-# t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-# an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+# t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+# (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+# (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
 # macro
 def acr_ws__ws_client_resp_ok_p(hdrs, expected_accept):
-    return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("wire/bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expected_accept]]
+    return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("not"), [sym("has"), hdrs, "transfer-encoding"]], [sym("not"), [sym("has"), hdrs, "content-length"]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("wire/bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expected_accept]]
 
 # Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 # local

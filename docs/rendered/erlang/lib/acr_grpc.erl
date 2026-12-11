@@ -66,7 +66,7 @@
 %% first), progress-at the last progress event, activity its count, rx-progress the body bytes since
 %% the last unit, and watchers every live handler watcher (cancelled ones included) with the stream it runs (0 once
 %% its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
--record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle}).
+-record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle, flood}).
 
 %% Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 -record(gsset, {err, st}).
@@ -622,7 +622,7 @@ gsdisp_with_routes(Rec, Val) -> Rec#gsdisp{routes = Val}.
 gsdisp_use_routes(#gsdisp{use_routes = Val}) -> Val.
 gsdisp_with_use_routes(Rec, Val) -> Rec#gsdisp{use_routes = Val}.
 
-make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, Wbytes, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, BufBytes, Watchers, Idle) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, wbytes = Wbytes, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, buf_bytes = BufBytes, watchers = Watchers, idle = Idle}.
+make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, Wbytes, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, BufBytes, Watchers, Idle, Flood) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, wbytes = Wbytes, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, buf_bytes = BufBytes, watchers = Watchers, idle = Idle, flood = Flood}.
 gsconn_p(X) -> is_record(X, gsconn).
 gsconn_tr(#gsconn{tr = Val}) -> Val.
 gsconn_with_tr(Rec, Val) -> Rec#gsconn{tr = Val}.
@@ -682,6 +682,8 @@ gsconn_watchers(#gsconn{watchers = Val}) -> Val.
 gsconn_with_watchers(Rec, Val) -> Rec#gsconn{watchers = Val}.
 gsconn_idle(#gsconn{idle = Val}) -> Val.
 gsconn_with_idle(Rec, Val) -> Rec#gsconn{idle = Val}.
+gsconn_flood(#gsconn{flood = Val}) -> Val.
+gsconn_with_flood(Rec, Val) -> Rec#gsconn{flood = Val}.
 
 make_gsset(Err, St) -> #gsset{err = Err, st = St}.
 gsset_p(X) -> is_record(X, gsset).
@@ -2234,7 +2236,7 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
                 true -> gs_fatal(St1, 1, "even stream id from client");
                 false -> case (Sid =< gsconn_last_sid(St1)) of
                     true -> gs_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 5));
-                    false -> St2 = gsconn_with_last_sid(St1, Sid),
+                    false -> St2 = gsconn_with_flood(gsconn_with_last_sid(St1, Sid), acr_grpc_codec:gs_flood_open(gsconn_flood(St1))),
                     case al_truthy(gsconn_goaway_in(St2)) of
                         true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
                         false -> case ((al_len(gsconn_streams(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2))) orelse
@@ -2656,31 +2658,49 @@ gs_on_frame(St, Frame, AtNs) ->
                     false -> case (Ftype =:= 3) of
                         true -> case ((not maps:is_key(Sid, gsconn_streams(St))) andalso al_truthy(gs_idle_sid_p(St, Sid))) of
                             true -> gs_fatal(St, 1, "RST_STREAM on idle stream");
-                            false -> gs_drop(St, Sid)
+                            false ->
+                                Fl = acr_grpc_codec:gs_flood_reset(gsconn_flood(St)),
+                                case (Fl =:= nil orelse Fl =:= []) of
+                                    true -> gs_fatal(St, 11, "rapid reset flood");
+                                    false -> gs_drop(gsconn_with_flood(St, Fl), Sid)
+                                end
                         end;
                         false -> case (Ftype =:= 4) of
                             true -> case (not ((Flags band 1) =:= 0)) of
                                 true -> St;
                                 false ->
-                                    R = gs_settings_loop(
-                                        case al_truthy(gsconn_got_settings(St)) of
-                                            true -> St;
-                                            false -> gs_bump(gsconn_with_got_settings(St, true))
-                                        end,
-                                        Payload,
-                                        0
-                                    ),
-                                    case (gsset_err(R) =:= 0) of
-                                        true -> gs_drain(gs_push(gsset_st(R), acr_h2:acr_h2_frame_settings_ack()));
-                                        false -> gs_fatal(St, gsset_err(R), "invalid SETTINGS")
+                                    Fl_1 = acr_grpc_codec:gs_flood_ctl(gsconn_flood(St)),
+                                    case (Fl_1 =:= nil orelse Fl_1 =:= []) of
+                                        true -> gs_fatal(St, 11, "control frame flood");
+                                        false ->
+                                            R = gs_settings_loop(
+                                                gsconn_with_flood(
+                                                    case al_truthy(gsconn_got_settings(St)) of
+                                                        true -> St;
+                                                        false -> gs_bump(gsconn_with_got_settings(St, true))
+                                                    end,
+                                                    Fl_1
+                                                ),
+                                                Payload,
+                                                0
+                                            ),
+                                            case (gsset_err(R) =:= 0) of
+                                                true -> gs_drain(gs_push(gsset_st(R), acr_h2:acr_h2_frame_settings_ack()));
+                                                false -> gs_fatal(St, gsset_err(R), "invalid SETTINGS")
+                                            end
                                     end
                             end;
                             false -> case (Ftype =:= 5) of
                                 true -> gs_fatal(St, 1, "PUSH_PROMISE from client");
                                 false -> case (Ftype =:= 6) of
-                                    true -> case ((Flags band 1) =:= 0) of
-                                        true -> gs_push(St, acr_h2:acr_h2_frame_ping(Payload, true));
-                                        false -> St
+                                    true -> case (not ((Flags band 1) =:= 0)) of
+                                        true -> St;
+                                        false ->
+                                            Fl_2 = acr_grpc_codec:gs_flood_ctl(gsconn_flood(St)),
+                                            case (Fl_2 =:= nil orelse Fl_2 =:= []) of
+                                                true -> gs_fatal(St, 11, "control frame flood");
+                                                false -> gs_push(gsconn_with_flood(St, Fl_2), acr_h2:acr_h2_frame_ping(Payload, true))
+                                            end
                                     end;
                                     false -> case (Ftype =:= 7) of
                                         true -> gsconn_with_goaway_in(St, true);
@@ -3099,7 +3119,8 @@ gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
         0,
         0,
         #{},
-        nil
+        nil,
+        acr_grpc_codec:gs_flood_new()
     ),
     erlang:monitor(process, Reader),
     gs_loop(St, Reader, 0, 0).

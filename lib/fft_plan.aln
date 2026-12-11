@@ -14,7 +14,7 @@
           FftPlan fftplan-p make-fftplan
           fftplan-n fftplan-kind fftplan-tw-re fftplan-tw-im fftplan-bitrev
           fftplan-aux-len fftplan-chirp-re fftplan-chirp-im fftplan-bfft-re fftplan-bfft-im
-          fftplan-real-cos fftplan-real-sin build-real-twiddles
+          fftplan-real-cos fftplan-real-sin build-real-twiddles build-half-twiddles build-real-twiddles-from
           f64-finite-p f64-vec-all-finite-p
           alloc-zeros-f64 alloc-filled-f64 copy-f64-range copy-f64-into
           checked-mul-max is-pow2-p next-pow2 log2-exact
@@ -126,86 +126,113 @@
   (def is-pow2-p ((n i64)) -> bool
     (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
 
-  ;; Helper doubling p until p >= target.
-  (def- next-pow2-loop ((target i64) (p i64)) -> i64
-    (if (fx>= p target)
-      p
-      (next-pow2-loop target (fxshl p 1))))
-
-  ;; Returns the smallest power of two >= n (returns 1 for n <= 1).
+  ;; Returns the smallest power of two >= n (returns 1 for n <= 1; requires n <= 2^59) using hardware i64-clz.
   (def next-pow2 ((n i64)) -> i64
-    (if (fx<= n 1) 1 (next-pow2-loop n 1)))
+    (if (fx<= n 1) 1 (fxshl 1 (fx- 64 (i64-clz (fx- n 1))))))
 
-  ;; Helper counting right shifts of a power of two.
-  (def- log2-loop ((n i64) (acc i64)) -> i64
-    (if (fx<= n 1)
-      acc
-      (log2-loop (fxshr n 1) (fx+ acc 1))))
-
-  ;; Returns exact floor(log2(n)) for positive n.
+  ;; Returns exact floor(log2(n)) for positive n (0 for n <= 1) using hardware i64-clz.
   (def log2-exact ((n i64)) -> i64
-    (log2-loop n 0))
+    (if (fx<= n 1) 0 (fx- 63 (i64-clz n))))
 
-  ;; Reverses the low bits bits of x.
-  (def- bit-reverse-one ((x i64) (bits i64) (acc i64)) -> i64
-    (if (fx<= bits 0)
-      acc
-      (bit-reverse-one (fxshr x 1) (fx- bits 1) (fxor (fxshl acc 1) (fxand x 1)))))
-
-  ;; Fills bit-reversal indices 0..n-1 into dst in place.
-  (def- bitrev-fill-loop ((dst !i64-vec) (i i64) (n i64) (bits i64)) -> i64-vec
+  ;; O(N) DP bit-reversal fill: br[i] = (br[i >> 1] >> 1) | ((i & 1) << (bits - 1)), matching bit-reverse bit-for-bit.
+  (def- bitrev-dp-loop ((dst !i64-vec) (i i64) (n i64) (hi-bit i64)) -> i64-vec
     (if (fx>= i n)
       dst
-      (bitrev-fill-loop (i64-vec-set dst i (bit-reverse-one i bits 0)) (fx+ i 1) n bits)))
+      (let* ((half (fxshr (i64-vec-ref dst (fxshr i 1)) 1))
+             (rev (if (fx= (fxand i 1) 0) half (fxor half hi-bit))))
+        (bitrev-dp-loop (i64-vec-set dst i rev) (fx+ i 1) n hi-bit))))
 
-  ;; Builds the bit-reversal permutation table of length n (n a positive power of two).
+  ;; Builds the bit-reversal permutation table of length n (n a positive power of two) in O(N) time.
   (def make-bitrev-table ((n i64)) -> i64-vec
-    (bitrev-fill-loop (i64-vec-make n 0) 0 n (log2-exact n)))
+    (if (fx<= n 1)
+      (i64-vec-make (if (fx< n 0) 0 n) 0)
+      (bitrev-dp-loop (i64-vec-make n 0) 1 n (fxshl 1 (fx- (log2-exact n) 1)))))
 
-  ;; Fills all eight octants of the length-n twiddle table using direct cos/sin on [0, pi/4] for <= 1 ulp accuracy.
-  ;; Stores cos(2*pi*idx/n) in tre and -sin(2*pi*idx/n) in tim so W_n^idx = exp(-i*2*pi*idx/n).
-  (def- twiddle-oct-loop ((tre !f64-vec) (tim !f64-vec) (k i64) (oct i64)
-                          (q i64) (q2 i64) (q3 i64) (n i64) (step f64)) -> (pair f64-vec f64-vec)
+  ;; Pass 1 of build-twiddles: computes direct cos/sin on first octant [0, oct] into tre/tim, then chains tw-oct1.
+  (def- tw-oct0 ((tre !f64-vec) (tim !f64-vec) (k i64) (oct i64) (q i64) (step f64) (half-only bool))
+    -> (pair f64-vec f64-vec)
     (if (fx> k oct)
-      (cons tre tim)
+      (tw-oct1 tre tim 1 oct q half-only)
       (let* ((ang (f64* (f64 k) step))
              (c (mp/cos ang))
-             (s (mp/sin ang))
-             (nc (f64- 0.0 c))
-             (ns (f64- 0.0 s))
-             (i1 (fx- q k))
-             (i2 (fx+ q k))
-             (i3 (fx- q2 k))
-             (i4 (fx+ q2 k))
-             (i5 (fx- q3 k))
-             (i6 (fx+ q3 k))
-             ((tre1 !f64-vec)
-              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                (f64-vec-set (f64-vec-set (f64-vec-set tre k c) i1 s) i2 ns) i3 nc)
-                i4 nc) i5 ns) i6 s))
-             ((tim1 !f64-vec)
-              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                (f64-vec-set (f64-vec-set (f64-vec-set tim k ns) i1 nc) i2 nc) i3 ns)
-                i4 s) i5 c) i6 c)))
-        (if (fx> k 0)
-          (let ((i7 (fx- n k)))
-            (twiddle-oct-loop (f64-vec-set tre1 i7 c) (f64-vec-set tim1 i7 s)
-              (fx+ k 1) oct q q2 q3 n step))
-          (twiddle-oct-loop tre1 tim1 (fx+ k 1) oct q q2 q3 n step)))))
+             (s (mp/sin ang)))
+        (tw-oct0 (f64-vec-set tre k c) (f64-vec-set tim k (f64- 0.0 s)) (fx+ k 1) oct q step half-only))))
+
+  ;; Pass 1 variant for half-twiddles W_(2n)[0..n): reuses strictly interior even lanes 0 < k < oct from tw(n)
+  ;; (exact pow2 exponent scaling, bit-identical) and computes k = 0, k = oct, and odd lanes directly so +/-0.0 and
+  ;; 45-degree octant mirroring match build-twiddles(2*n) bit-for-bit.
+  (def- tw-oct0-odd ((tre !f64-vec) (tim !f64-vec) (twr f64-vec) (twi f64-vec)
+                     (k i64) (oct i64) (q i64) (step f64)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx> k oct) (tw-oct1 tre tim 1 oct q t))
+      ((and (fx> k 0) (fx< k oct) (fx= (fxand k 1) 0))
+       (let ((j (fxshr k 1)))
+         (tw-oct0-odd (f64-vec-set tre k (f64-vec-ref twr j)) (f64-vec-set tim k (f64-vec-ref twi j))
+           twr twi (fx+ k 1) oct q step)))
+      (t
+       (let* ((ang (f64* (f64 k) step))
+              (c (mp/cos ang))
+              (s (mp/sin ang)))
+         (tw-oct0-odd (f64-vec-set tre k c) (f64-vec-set tim k (f64- 0.0 s))
+           twr twi (fx+ k 1) oct q step)))))
+
+  ;; Pass 2: mirrors first octant [1..oct] into second octant [q-oct..q-1], then chains tw-q1.
+  (def- tw-oct1 ((tre !f64-vec) (tim !f64-vec) (k i64) (oct i64) (q i64) (half-only bool))
+    -> (pair f64-vec f64-vec)
+    (if (fx> k oct)
+      (tw-q1 tre tim 0 q half-only)
+      (let ((idx (fx- q k))
+            (c (f64-vec-ref tre k))
+            (ns (f64-vec-ref tim k)))
+        (tw-oct1 (f64-vec-set tre idx (f64- 0.0 ns)) (f64-vec-set tim idx (f64- 0.0 c)) (fx+ k 1) oct q half-only))))
+
+  ;; Pass 3: rotates quadrant 0 [0..q) by +pi/2 into quadrant 1 [q..2q), then returns or chains tw-half.
+  (def- tw-q1 ((tre !f64-vec) (tim !f64-vec) (j i64) (q i64) (half-only bool))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= j q)
+      (if half-only (cons tre tim) (tw-half tre tim 0 (fxshl q 1)))
+      (let ((idx (fx+ q j))
+            (re (f64-vec-ref tre j))
+            (im (f64-vec-ref tim j)))
+        (tw-q1 (f64-vec-set tre idx im) (f64-vec-set tim idx (f64- 0.0 re)) (fx+ j 1) q half-only))))
+
+  ;; Pass 4: negates first half [0..half) into second half [half..2*half) (exact pi rotation).
+  (def- tw-half ((tre !f64-vec) (tim !f64-vec) (j i64) (half i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= j half)
+      (cons tre tim)
+      (let ((idx (fx+ half j))
+            (re (f64-vec-ref tre j))
+            (im (f64-vec-ref tim j)))
+        (tw-half (f64-vec-set tre idx (f64- 0.0 re)) (f64-vec-set tim idx (f64- 0.0 im)) (fx+ j 1) half))))
 
   ;; Builds length-n forward twiddle vectors (cos(2*pi*k/n), -sin(2*pi*k/n)) for power-of-two n >= 1.
+  ;; Chains 4 clean BCE-versioned canonical passes preserving linear !f64-vec ownership (bit-identical including +/-0.0).
   (def build-twiddles ((n i64)) -> (pair f64-vec f64-vec)
     (cond
       ((fx<= n 1) (cons (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 0.0))))
       ((fx= n 2) (cons (f64-vec-from-list (list 1.0 -1.0)) (f64-vec-from-list (list 0.0 0.0))))
       ((fx= n 4) (cons (f64-vec-from-list (list 1.0 0.0 -1.0 0.0)) (f64-vec-from-list (list 0.0 -1.0 0.0 1.0))))
       (t
-       (let* (((tre !f64-vec) (f64-vec-make n 0.0))
-              ((tim !f64-vec) (f64-vec-make n 0.0))
-              (q (fxshr n 2))
-              (oct (fxshr q 1))
-              (step (f64/ (fft-two-pi) (f64 n))))
-         (twiddle-oct-loop tre tim 0 oct q (fxshl q 1) (fx+ q (fxshl q 1)) n step)))))
+       (let ((q (fxshr n 2)))
+         (tw-oct0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 (fxshr q 1) q (f64/ (fft-two-pi) (f64 n)) nil)))))
+
+  ;; Builds only the first half [0..n) of W_(2n) for power-of-two n >= 2, reusing interior even lanes from tw(n).
+  ;; Validates that n is a power of two >= 2 and (twr, twi) match length n (falling back cleanly to build-twiddles).
+  (def build-half-twiddles ((n i64) (twr f64-vec) (twi f64-vec)) -> (pair f64-vec f64-vec)
+    (cond
+      ((or (fx< n 2) (not (is-pow2-p n)))
+       (let ((full (build-twiddles (if (fx< n 1) 1 (fxshl n 1)))))
+         (cons (copy-f64-range (car full) 0 (if (fx< n 1) 0 n))
+           (copy-f64-range (cdr full) 0 (if (fx< n 1) 0 n)))))
+      ((fx= n 2) (cons (f64-vec-from-list (list 1.0 0.0)) (f64-vec-from-list (list 0.0 -1.0))))
+      ((and (fx= (f64-vec-len twr) n) (fx= (f64-vec-len twi) n))
+       (let ((q (fxshr n 1)))
+         (tw-oct0-odd (f64-vec-make n 0.0) (f64-vec-make n 0.0) twr twi 0 (fxshr q 1) q
+           (f64/ (fft-two-pi) (f64 (fxshl n 1))))))
+      (t
+       (let ((q (fxshr n 1)))
+         (tw-oct0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 (fxshr q 1) q
+           (f64/ (fft-two-pi) (f64 (fxshl n 1))) t)))))
 
   ;; Caches the direct first-quadrant values used by scalar real transforms without changing rounding at pi/2.
   (def- real-twiddle-loop ((cosines !f64-vec) (sines !f64-vec) (k i64) (count i64) (step f64))
@@ -216,11 +243,30 @@
         (real-twiddle-loop (f64-vec-set cosines k (mp/cos angle)) (f64-vec-set sines k (mp/sin angle))
           (fx+ k 1) count step))))
 
+  ;; Copies [1..oct] of cached W_(2m) into (cosines, sines) bit-for-bit identically, then computes [oct+1..count).
+  (def- real-twiddle-copy ((cosines !f64-vec) (sines !f64-vec) (rwr f64-vec) (rwi f64-vec)
+                           (k i64) (oct i64) (count i64) (step f64)) -> (pair f64-vec f64-vec)
+    (if (fx> k oct)
+      (real-twiddle-loop cosines sines k count step)
+      (real-twiddle-copy (f64-vec-set cosines k (f64-vec-ref rwr k))
+        (f64-vec-set sines k (f64- 0.0 (f64-vec-ref rwi k)))
+        rwr rwi (fx+ k 1) oct count step)))
+
   ;; Builds only the angles for the bins a symmetric-pair loop visits, including the self-paired middle bin.
   (def build-real-twiddles ((m i64)) -> (pair f64-vec f64-vec)
     (let ((count (fx+ (fxshr m 1) 1)))
       (real-twiddle-loop (f64-vec-make count 0.0) (f64-vec-make count 0.0)
         1 count (f64/ (fft-two-pi) (f64 (fxshl m 1))))))
+
+  ;; Builds real twiddles reusing strictly interior first-octant [1..m/4-1] cos/sin from W_(2m)[0..m) when validated.
+  ;; Checks m is a power of two >= 8, table lengths equal m, and W_(2m)[m/2] == (0, -1) (rejecting full W_m tables).
+  (def build-real-twiddles-from ((m i64) (rwr f64-vec) (rwi f64-vec)) -> (pair f64-vec f64-vec)
+    (let ((count (fx+ (fxshr m 1) 1))
+          (step (f64/ (fft-two-pi) (f64 (fxshl m 1)))))
+      (if (and (fx>= m 8) (is-pow2-p m) (fx= (f64-vec-len rwr) m) (fx= (f64-vec-len rwi) m)
+               (f64= (f64-vec-ref rwr (fxshr m 1)) 0.0) (f64= (f64-vec-ref rwi (fxshr m 1)) -1.0))
+        (real-twiddle-copy (f64-vec-make count 0.0) (f64-vec-make count 0.0) rwr rwi 1 (fx- (fxshr m 2) 1) count step)
+        (real-twiddle-loop (f64-vec-make count 0.0) (f64-vec-make count 0.0) 1 count step))))
 
   ;; Fills Bluestein chirp table exp(-i * pi * (k^2 mod 2n) / n) for k = 0..n-1.
   (def- chirp-fill-loop ((cre !f64-vec) (cim !f64-vec) (k i64) (n i64) (two-n i64) (pi-over-n f64))
