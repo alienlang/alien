@@ -317,7 +317,8 @@
           (match (filter-model ys ms cap rows)
             ((r/Err e) (r/Err e))
             ((r/Ok z)
-             (let ((ll (f64- (likelihood (car z) (cdr z) 1.0) (f64* (f64 (cdr z)) (c/ctrl-fast-log sig)))))
+             (let* ((m (cdr z))
+                    (ll (f64- (likelihood (car z) m 1.0) (f64* (f64 (if (fixnump m) m 0)) (c/ctrl-fast-log sig)))))
                (if (c/ctrl-finite? ll) (r/Ok ll) (r/Err "tsa-arima: likelihood overflow")))))))))
 
   ;; Evaluate exact stationary likelihood on differences, conditional on the first d levels.

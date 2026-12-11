@@ -1,8 +1,6 @@
 ;;; Real Carlson symmetric integrals, Legendre integrals and Jacobi functions.
 (module specfn_elliptic
   (import result :as r)
-  (import stats_num :as n)
-  (import ml.num :as ieee)
   (import ml.math_pure :as m)
   (import geo_ellipsoid :as g)
   (export specfn-carlson-rf specfn-carlson-rd specfn-carlson-rj specfn-carlson-rc
@@ -418,9 +416,11 @@
           ((pi-dual? p h) (pi-dual 1.0 0.0 0.0 (f64- 1.0 p) p h))
           (t (f64+ (ellipk p) (f64* (f64/ h 3.0) (rj 0.0 (f64- 1.0 p) 1.0 (f64- 1.0 h)))))))
 
-  ;; Fast unboxed floor for non-negative finite inputs, avoiding cross-module f64 boxing.
+  ;; Fast unboxed IEEE-754 floor for non-negative finite inputs via +2^52 - 2^52 (zero rt_b_f64, emit_arms compatible).
   (def- floor-nonneg ((x f64)) -> f64
-    (if (or (not (f64< x 4503599627370496.0)) (f64< x 0.0)) x (f64 (f64->int x))))
+    (if (or (not (f64< x 4503599627370496.0)) (f64< x 0.0)) x
+      (let ((r (f64- (f64+ x 4503599627370496.0) 4503599627370496.0)))
+        (if (f64> r x) (f64- r 1.0) r))))
 
   ;; Restores half-period contributions after a principal-amplitude evaluation.
   ;; Uses cosine sign consistency to align turns with exact trig reduction at odd half-multiples of pi.
@@ -496,6 +496,34 @@
                          (f64+ phi (g/geo-atan2 (f64* (f64- b 1.0) (f64* s c)) (f64+ (f64* c c) (f64* b (f64* s s))))))
                  (values s c d phi))))))))
 
+  ;; Exact sign (+1.0 or -1.0) of sin(ph) when |sin(ph)| > 0.707 (at least pi/4 from every zero); pure XMM for |ph| < 1e8.
+  (def- phase-sin-sign ((ph f64)) -> f64
+    (cond
+      ((f64< (fabs ph) 1.0e8)
+       (let* ((q (f64* ph 0.3183098861837907))
+              (fq (floor-nonneg (fabs q)))
+              (even (f64= fq (f64* 2.0 (floor-nonneg (f64* 0.5 fq))))))
+         (cond
+           ((f64< q 0.0) (if even -1.0 1.0))
+           (even 1.0)
+           (t -1.0))))
+      ((f64< (m/sin ph) 0.0) -1.0)
+      (t 1.0)))
+
+  ;; Exact sign (+1.0 or -1.0) of cos(ph) when |cos(ph)| >= 0.707 (at least pi/4 from every zero); pure XMM for |ph| < 1e8.
+  (def- phase-cos-sign ((ph f64)) -> f64
+    (cond
+      ((f64< (fabs ph) 1.0e8)
+       (let* ((q (f64+ (f64* ph 0.3183098861837907) 0.5))
+              (fq (floor-nonneg (fabs q)))
+              (even (f64= fq (f64* 2.0 (floor-nonneg (f64* 0.5 fq))))))
+         (cond
+           ((f64< q 0.0) (if even -1.0 1.0))
+           (even 1.0)
+           (t -1.0))))
+      ((f64< (m/cos ph) 0.0) -1.0)
+      (t 1.0)))
+
   ;; Zero-boxing in-place Landen AGM unwind writing (sin(phi), cos(phi), phi) directly into out[0..2].
   (def- jacobi-phase-into ((u f64) (a f64) (b f64) (pow2 f64) (left i64) (out !f64-vec)) -> !f64-vec
     (let* ((aa (f64* 0.5 (f64+ a b))) (c (f64* 0.5 (f64- a b))))
@@ -510,9 +538,9 @@
                (cos2 (f64- (f64* co cv) (f64* ks s)))
                (sin2 (f64* s (if (f64< kc 0.0) (f64/ h (f64- cv kc)) (f64+ cv kc)))))
           (if (f64< cos2 0.0)
-            (let ((sv (f64* (if (f64< (m/sin ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64- 1.0 cos2))))))
+            (let ((sv (f64* (phase-sin-sign ph) (f64sqrt (f64* 0.5 (f64- 1.0 cos2))))))
               (f64-vec-set (f64-vec-set (f64-vec-set o1 0 sv) 1 (f64/ sin2 (f64* 2.0 sv))) 2 ph))
-            (let ((cv1 (f64* (if (f64< (m/cos ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64+ 1.0 cos2))))))
+            (let ((cv1 (f64* (phase-cos-sign ph) (f64sqrt (f64* 0.5 (f64+ 1.0 cos2))))))
               (f64-vec-set (f64-vec-set (f64-vec-set o1 0 (f64/ sin2 (f64* 2.0 cv1))) 1 cv1) 2 ph)))))))
 
   ;; Writes [sn, cn, dn, am] in place into a 4-lane buffer without boxing intermediate f64 values.

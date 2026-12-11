@@ -366,12 +366,23 @@
               (lsb (i16be data (fx+ (fx+ ho (fxshl nhm 2)) (fxshl (fx- g nhm) 1)))))
           (make-glyphmetrics aw lsb)))))
 
+  ;; Returns horizontal advance width in font units for glyph ID gid without allocating GlyphMetrics.
+  (def- glyph-advance-width ((font TtfFont) (gid i64)) -> i64
+    (let* ((data (ttffont-data font))
+           (ng (ttffont-num-glyphs font))
+           (nhm (ttffont-num-hmetrics font))
+           (ho (ttffont-hmtx-off font))
+           (g (if (or (fx< gid 0) (fx>= gid ng)) 0 gid)))
+      (if (fx< g nhm)
+        (bytes-u16be-at data (fx+ ho (fxshl g 2)))
+        (bytes-u16be-at data (fx+ ho (fxshl (fx- nhm 1) 2))))))
+
   ;; Binary searches Format 0 kern pairs for key = (left << 16) | right.
   (def- kern-bsearch ((data str) (base i64) (key i64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi)
       0
       (let* ((mid (fxshr (fx+ lo hi) 1))
-             (rec (fx+ base (fx* mid 6)))
+             (rec (fx+ base (fx+ (fxshl mid 2) (fxshl mid 1))))
              (k (bytes-u32be-at data rec)))
         (cond
           ((fx< key k) (kern-bsearch data base key lo mid))
@@ -406,11 +417,11 @@
           (values nil out 0)
           (read-end-pts data base (fx+ i 1) nc ep max-pts (i32-vec-set out i ep))))))
 
-  ;; Fills count copies of flag byte fl into affine flags[idx .. idx+count).
-  (def- fill-flag-rep ((flags !u8-vec) (idx i64) (cnt i64) (fl i64)) -> !u8-vec
-    (if (fx<= cnt 0)
+  ;; Fills count copies of flag byte fl into affine flags[idx .. end) (#505 BCE).
+  (def- fill-flag-rep ((flags !u8-vec) (idx i64) (end i64) (fl i64)) -> !u8-vec
+    (if (fx>= idx end)
       flags
-      (fill-flag-rep (u8-vec-set flags idx fl) (fx+ idx 1) (fx- cnt 1) fl)))
+      (fill-flag-rep (u8-vec-set flags idx fl) (fx+ idx 1) end fl)))
 
   ;; Decodes repeat-compressed simple-glyph flag bytes; returns (values ok? flags next-pos).
   (def- read-flags ((data str) (pos i64) (gend i64) (idx i64) (npts i64)
@@ -426,10 +437,10 @@
                  (if (fx> rep (fx- npts idx))
                    (values nil flags pos)
                    (read-flags data (fx+ pos 2) gend (fx+ idx rep) npts
-                               (fill-flag-rep flags idx rep fl)))))
+                               (fill-flag-rep flags idx (fx+ idx rep) fl)))))
              (read-flags data (fx+ pos 1) gend (fx+ idx 1) npts (u8-vec-set flags idx fl)))))))
 
-  ;; Decodes delta-encoded coordinate array (short-bit = 2 for X / 4 for Y, same-bit = 16 for X / 32 for Y).
+  ;; Decodes delta-encoded coordinate array (short-bit = 2 for X / 4 for Y, same-bit = 16 for X / 32 for Y) (#505 BCE).
   (def- read-coords ((data str) (pos i64) (gend i64) (flags u8-vec) (i i64) (npts i64)
                      (short-bit i64) (same-bit i64) (cur i64) (out !i32-vec)) -> (values bool i32-vec i64)
     (if (fx>= i npts)
@@ -454,26 +465,23 @@
                  (read-coords data (fx+ pos 2) gend flags (fx+ i 1) npts short-bit same-bit ncur
                               (i32-vec-set out i ncur)))))))))
 
-  ;; Walks contour points [i .. end] emitting quadratic Bezier and line commands with implied on-curve midpoints.
+  ;; Walks contour points [i .. end] with inline affine transform (zero cross-module mat-apply calls, #505 BCE).
   (def- emit-contour-pts ((xs i32-vec) (ys i32-vec) (flags u8-vec) (mt m/Matrix)
                           (i i64) (end i64) (sx f64) (sy f64)
                           (has-off bool) (ox f64) (oy f64) (p rp/Path)) -> rp/Path
     (if (fx> i end)
-      (let ((p1 (if has-off (rp/path-quad-to p ox oy sx sy) p)))
-        (rp/path-close p1))
+      (rp/path-close (if has-off (rp/path-quad-to p ox oy sx sy) p))
       (let* ((rx (f64 (i32-vec-ref xs i)))
              (ry (f64 (i32-vec-ref ys i)))
-             (px (m/mat-apply-x mt rx ry))
-             (py (m/mat-apply-y mt rx ry))
+             (px (f64+ (f64+ (f64* (m/matrix-a mt) rx) (f64* (m/matrix-c mt) ry)) (m/matrix-e mt)))
+             (py (f64+ (f64+ (f64* (m/matrix-b mt) rx) (f64* (m/matrix-d mt) ry)) (m/matrix-f mt)))
              (on (not (fx= (fxand (u8-vec-ref flags i) 1) 0))))
         (cond
           (on
            (let ((p1 (if has-off (rp/path-quad-to p ox oy px py) (rp/path-line-to p px py))))
              (emit-contour-pts xs ys flags mt (fx+ i 1) end sx sy nil 0.0 0.0 p1)))
           (has-off
-           (let* ((mx (f64* 0.5 (f64+ ox px)))
-                  (my (f64* 0.5 (f64+ oy py)))
-                  (p1 (rp/path-quad-to p ox oy mx my)))
+           (let ((p1 (rp/path-quad-to p ox oy (f64* 0.5 (f64+ ox px)) (f64* 0.5 (f64+ oy py)))))
              (emit-contour-pts xs ys flags mt (fx+ i 1) end sx sy t px py p1)))
           (t (emit-contour-pts xs ys flags mt (fx+ i 1) end sx sy t px py p))))))
 
@@ -483,12 +491,14 @@
     (if (fx< c1 c0)
       p
       (let* ((x0r (f64 (i32-vec-ref xs c0))) (y0r (f64 (i32-vec-ref ys c0)))
-             (x0 (m/mat-apply-x mt x0r y0r)) (y0 (m/mat-apply-y mt x0r y0r))
+             (x0 (f64+ (f64+ (f64* (m/matrix-a mt) x0r) (f64* (m/matrix-c mt) y0r)) (m/matrix-e mt)))
+             (y0 (f64+ (f64+ (f64* (m/matrix-b mt) x0r) (f64* (m/matrix-d mt) y0r)) (m/matrix-f mt)))
              (on0 (not (fx= (fxand (u8-vec-ref flags c0) 1) 0))))
         (if on0
           (emit-contour-pts xs ys flags mt (fx+ c0 1) c1 x0 y0 nil 0.0 0.0 (rp/path-move-to p x0 y0))
           (let* ((x1r (f64 (i32-vec-ref xs c1))) (y1r (f64 (i32-vec-ref ys c1)))
-                 (x1 (m/mat-apply-x mt x1r y1r)) (y1 (m/mat-apply-y mt x1r y1r))
+                 (x1 (f64+ (f64+ (f64* (m/matrix-a mt) x1r) (f64* (m/matrix-c mt) y1r)) (m/matrix-e mt)))
+                 (y1 (f64+ (f64+ (f64* (m/matrix-b mt) x1r) (f64* (m/matrix-d mt) y1r)) (m/matrix-f mt)))
                  (on1 (not (fx= (fxand (u8-vec-ref flags c1) 1) 0))))
             (if on1
               (emit-contour-pts xs ys flags mt c0 (fx- c1 1) x1 y1 nil 0.0 0.0 (rp/path-move-to p x1 y1))
@@ -675,14 +685,14 @@
              (values 65533 (fx+ pos 1)))))
         (t (values 65533 (fx+ pos 1))))))
 
-  ;; Accumulates horizontal advance width of UTF-8 text in pixels including Format 0 kerning.
+  ;; Accumulates horizontal advance width of UTF-8 text in pixels including Format 0 kerning (zero struct alloc).
   (def- measure-loop ((font TtfFont) (text str) (pos i64) (n i64) (sc f64) (prev-gid i64) (pen f64)) -> f64
     (if (fx>= pos n)
       pen
       (bind (cp npos) (utf8-next text pos n)
         (let* ((gid (ttf-glyph-id font cp))
                (kern (if (fx>= prev-gid 0) (f64* (f64 (ttf-kern-advance font prev-gid gid)) sc) 0.0))
-               (adv (f64* (f64 (glyphmetrics-advance-width (ttf-glyph-metrics font gid))) sc)))
+               (adv (f64* (f64 (glyph-advance-width font gid)) sc)))
           (measure-loop font text npos n sc gid (f64+ (f64+ pen kern) adv))))))
 
   ;; Measures horizontal advance width of UTF-8 text at px-size pixels (with kerning).
@@ -702,7 +712,7 @@
                   (gid (ttf-glyph-id font cp))
                   (kern (if (fx>= prev-gid 0) (f64* (f64 (ttf-kern-advance font prev-gid gid)) sc) 0.0))
                   (gx (f64+ pen kern))
-                  (adv (f64* (f64 (glyphmetrics-advance-width (ttf-glyph-metrics font gid))) sc))
+                  (adv (f64* (f64 (glyph-advance-width font gid)) sc))
                   (mt (m/make-matrix sc 0.0 0.0 (f64- 0.0 sc) gx y))
                   (per-cap (let ((mp (ttflimits-max-points lim)))
                              (if (fx< rem-pts mp) rem-pts mp))))
