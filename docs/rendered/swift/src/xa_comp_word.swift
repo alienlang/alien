@@ -78,6 +78,12 @@ func xaWordBuiltinInfo(_ name: Any?) -> Any? {
         return [1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     } else if name == "secret-slot-len" {
         return [1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"]
+    } else if name == "secret-slot-live-p" {
+        return [1, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p"]
+    } else if name == "secret-slot-slice" {
+        return [3, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice"]
+    } else if name == "secret-slot-concat" {
+        return [2, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat"]
     } else if name == "secret-slot-wipe!" {
         return [1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"]
     } else if name == "secret-slot-aead-seal" {
@@ -312,6 +318,10 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
     } else if (argc == 1 &&
         xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len") != nil) {
         return 1
+    } else if (argc == 2 && hn == "secret-slot-concat") {
+        return 1
+    } else if (argc == 3 && hn == "secret-slot-slice") {
+        return 1
     } else if (argc == 5 && hn == "secret-slot-aead-seal") {
         return "str"
     } else if (argc == 7 && hn == "secret-slot-aead-seal-into") {
@@ -391,7 +401,12 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         return "str"
     } else if (argc == 1 && hn == "secret-slot-from-bytes") {
         return "str"
-    } else if (argc == 1 && xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!") != nil) {
+    } else if (argc == 1 &&
+        xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!") != nil) {
+        return 1
+    } else if (argc == 2 && hn == "secret-slot-concat") {
+        return 1
+    } else if (argc == 3 && hn == "secret-slot-slice") {
         return 1
     } else if (argc == 5 && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open") != nil) {
         if idx < 2 {
@@ -584,6 +599,8 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
             "rt_b_secret_slot_from_bytes",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
+            "rt_b_secret_slot_slice",
+            "rt_b_secret_slot_concat",
             "rt_b_secret_slot_hmac_into",
             "rt_b_secret_slot_hkdf_expand"
         ) != nil) {
@@ -734,6 +751,7 @@ func xaWordRtArity2P(_ rtn: Any?) -> Any? {
             "rt_b_bytes_hmac_sha256_mac",
             "rt_b_secret_slot_aes128_ecb",
             "rt_b_secret_slot_ct_eq",
+            "rt_b_secret_slot_concat",
             "rt_ext_bytes_u8_at",
             "rt_ext_bytes_u16_at",
             "rt_ext_bytes_u32_at",
@@ -783,6 +801,7 @@ func xaWordRtArity1P(_ rtn: Any?) -> Any? {
             "rt_b_secret_slot_from_bytes",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
+            "rt_b_secret_slot_live_p",
             "rt_b_secret_slot_wipe"
         ) != nil)
 }
@@ -813,6 +832,7 @@ func xaWordRtArity3P(_ rtn: Any?) -> Any? {
         "rt_crc32_ieee_hw",
         "rt_b_secret_slot_hmac_into",
         "rt_b_secret_slot_hkdf_iv12",
+        "rt_b_secret_slot_slice",
         "rt_b_u8_vec_set_u16",
         "rt_fbip_u8_vec_set_u16",
         "rt_b_u8_vec_set_u32",

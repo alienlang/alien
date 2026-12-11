@@ -1,0 +1,3016 @@
+// [Alien pure view (go) | 117 fns, 8 structs | 0 effectful]
+package acr_tls_sansio_core
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
+
+// Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
+// panics past the int64 range, and an integer literal beyond it is a compile error.
+type AlInt = int64
+
+// module acr_tls_sansio_core
+
+// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+
+// import result as r
+
+// import acr_tls_crypto as tc
+
+// import acr_tls_pqc as pqc
+
+// import crypto as c
+
+// import crypto_mlkem as kem
+
+// import x509 as x509
+
+// import x509_ext as xext
+
+// import x509_verify as xver
+
+// import x509_crypto as xc
+
+// import x509_pqc as xpqc
+
+// IANA TLS 1.3 cipher suite identifiers.
+func sansioCsAes128Gcm() int64 {
+	return 4865
+}
+
+// IANA TLS_AES_256_GCM_SHA384 (0x1302).
+func sansioCsAes256Gcm() int64 {
+	return 4866
+}
+
+// IANA TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+func sansioCsChacha20() int64 {
+	return 4867
+}
+
+// OsNet cipher-suite-id constants (1 = AES-GCM, 2 = ChaCha20-Poly1305).
+func sansioSuiteGcm() int64 {
+	return 1
+}
+
+// OsNet cipher-suite-id for ChaCha20-Poly1305.
+func sansioSuiteChacha() int64 {
+	return 2
+}
+
+// Per-key AEAD sequence ceilings matching os_net_tls_access (2^23 GCM, 2^48 - 1 ChaCha20).
+func sansioLimitGcm() int64 {
+	return 8388608
+}
+
+// Per-key AEAD sequence ceiling for ChaCha20-Poly1305 (2^48 - 1).
+func sansioLimitChacha() int64 {
+	return 281474976710655
+}
+
+// Handshake progression stages encoded in hs-state.
+func sansioStageChSent() int64 {
+	return 1
+}
+
+// ServerHello verified; handshake secrets installed in SecretSlots.
+func sansioStageShDone() int64 {
+	return 2
+}
+
+// EncryptedExtensions verified.
+func sansioStageEeDone() int64 {
+	return 3
+}
+
+// Server Certificate message parsed.
+func sansioStageCertDone() int64 {
+	return 4
+}
+
+// Server CertificateVerify signature verified against leaf key.
+func sansioStageCvDone() int64 {
+	return 5
+}
+
+// Handshake complete; application SecretSlots installed.
+func sansioStageReady() int64 {
+	return 6
+}
+
+// Hard resource caps aligned with RFC 8446 and os_net_tls_native.
+// local
+func maxPlaintext() int64 {
+	return 16384
+}
+
+// local
+func maxCiphertext() int64 {
+	return 16640
+}
+
+// local
+func maxTranscript() int64 {
+	return 24576
+}
+
+// local
+func maxHsFrag() int64 {
+	return 16384
+}
+
+// local
+func maxCertChainBytes() int64 {
+	return 12288
+}
+
+// local
+func maxClassicalCerts() int64 {
+	return 4
+}
+
+// local
+func maxPqcCerts() int64 {
+	return 2
+}
+
+// TLS NamedGroup identifiers (RFC 8446 & draft-ietf-tls-ecdhe-mlkem).
+// local
+func grpX25519() int64 {
+	return 29
+}
+
+// local
+func grpX25519Mlkem768() int64 {
+	return 4588
+}
+
+// Client configuration projected from TlsSansIoConfig.
+type SansIoCfg struct {
+	TlsMode int64
+	KexPolicy int64
+	Sni string
+	Alpn string
+	CaDers []string
+	Pins []string
+	TxRecordLimit int64
+}
+
+func makeSansiocfg(tlsMode int64, kexPolicy int64, sni string, alpn string, caDers []string, pins []string, txRecordLimit int64) SansIoCfg {
+	return SansIoCfg{TlsMode: tlsMode, KexPolicy: kexPolicy, Sni: sni, Alpn: alpn, CaDers: caDers, Pins: pins, TxRecordLimit: txRecordLimit}
+}
+
+// Authenticated server certificate and session facts produced on HANDSHAKE_DONE.
+type SansIoPeerInfo struct {
+	LeafPubkey string
+	CertVerifyPubkey string
+	SanDns []string
+	SanIp []string
+	SanOk bool
+	ChainOk bool
+	PinOk bool
+	KexHybrid bool
+	Alpn string
+	NotBeforeMs int64
+	NotAfterMs int64
+	CertCount int64
+	CertChainBytes int64
+	CertBounds []struct{ Head int64; Tail int64 }
+	AeadLimit int64
+}
+
+func makeSansiopeerinfo(leafPubkey string, certVerifyPubkey string, sanDns []string, sanIp []string, sanOk bool, chainOk bool, pinOk bool, kexHybrid bool, alpn string, notBeforeMs int64, notAfterMs int64, certCount int64, certChainBytes int64, certBounds []struct{ Head int64; Tail int64 }, aeadLimit int64) SansIoPeerInfo {
+	return SansIoPeerInfo{LeafPubkey: leafPubkey, CertVerifyPubkey: certVerifyPubkey, SanDns: sanDns, SanIp: sanIp, SanOk: sanOk, ChainOk: chainOk, PinOk: pinOk, KexHybrid: kexHybrid, Alpn: alpn, NotBeforeMs: notBeforeMs, NotAfterMs: notAfterMs, CertCount: certCount, CertChainBytes: certChainBytes, CertBounds: certBounds, AeadLimit: aeadLimit}
+}
+
+// Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state.
+type SansIoCoreCtx struct {
+	CtxId int64
+	Epoch int64
+	TxSeq int64
+	RxSeq int64
+	AeadLimit int64
+	SuiteId int64
+	Wiped bool
+	SlotHandle int64
+	HsState string
+}
+
+func makeSansiocorectx(ctxId int64, epoch int64, txSeq int64, rxSeq int64, aeadLimit int64, suiteId int64, wiped bool, slotHandle int64, hsState string) SansIoCoreCtx {
+	return SansIoCoreCtx{CtxId: ctxId, Epoch: epoch, TxSeq: txSeq, RxSeq: rxSeq, AeadLimit: aeadLimit, SuiteId: suiteId, Wiped: wiped, SlotHandle: slotHandle, HsState: hsState}
+}
+
+// Decrypted post-handshake application/control event emitted ONLY post-AEAD.
+type SansIoAppEv interface {
+	isSansIoAppEv()
+}
+
+type SansEvNone struct{}
+
+func (SansEvNone) isSansIoAppEv() {}
+
+type SansEvPlaintext struct {
+	Data string
+}
+
+func (SansEvPlaintext) isSansIoAppEv() {}
+
+type SansEvCloseNotify struct{}
+
+func (SansEvCloseNotify) isSansIoAppEv() {}
+
+type SansEvKeyUpdate struct {
+	UpdateReq bool
+}
+
+func (SansEvKeyUpdate) isSansIoAppEv() {}
+
+type SansEvFatalAlert struct {
+	Desc int64
+}
+
+func (SansEvFatalAlert) isSansIoAppEv() {}
+
+// Disjoint affine outcome for every core operation.
+type SansIoStep interface {
+	isSansIoStep()
+}
+
+type SansStepOk struct {
+	Ctx SansIoCoreCtx
+	OutBytes string
+	Ev SansIoAppEv
+}
+
+func (SansStepOk) isSansIoStep() {}
+
+type SansStepDone struct {
+	Ctx SansIoCoreCtx
+	OutBytes string
+	Peer SansIoPeerInfo
+}
+
+func (SansStepDone) isSansIoStep() {}
+
+type SansStepRetry struct {
+	Ctx SansIoCoreCtx
+	Code string
+}
+
+func (SansStepRetry) isSansIoStep() {}
+
+type SansStepFatal struct {
+	CtxId int64
+	Code string
+}
+
+func (SansStepFatal) isSansIoStep() {}
+
+// Internal unpacked handshake progress blob (zero plaintext secret keys).
+type HsState struct {
+	Stage int64
+	KexHybrid bool
+	HsRxSeq int64
+	WrappedSec string
+	Transcript string
+	FragBuf string
+	Alpn string
+	CertDers []string
+	CvPubkey string
+}
+
+func makeHsstate(stage int64, kexHybrid bool, hsRxSeq int64, wrappedSec string, transcript string, fragBuf string, alpn string, certDers []string, cvPubkey string) HsState {
+	return HsState{Stage: stage, KexHybrid: kexHybrid, HsRxSeq: hsRxSeq, WrappedSec: wrappedSec, Transcript: transcript, FragBuf: fragBuf, Alpn: alpn, CertDers: certDers, CvPubkey: cvPubkey}
+}
+
+// Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
+type SlotBag struct {
+	Ctag int64
+	S0 int64
+	S1 int64
+	S2 int64
+	S3 int64
+}
+
+func makeSlotbag(ctag int64, s0 int64, s1 int64, s2 int64, s3 int64) SlotBag {
+	return SlotBag{Ctag: ctag, S0: s0, S1: s1, S2: s2, S3: s3}
+}
+
+// Append a 16-bit big-endian unsigned integer to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU16Be(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (alShr(v, 8) & 255)) // !unique
+	return strbufPushByteBang(s1, (v & 255))
+}
+
+// Append a 24-bit big-endian unsigned integer to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU24Be(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (alShr(v, 16) & 255)) // !unique
+	var s2 Strbuf = strbufPushByteBang(s1, (alShr(v, 8) & 255)) // !unique
+	return strbufPushByteBang(s2, (v & 255))
+}
+
+// Append a 32-bit big-endian unsigned integer to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU32Be(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (alShr(v, 24) & 255)) // !unique
+	var s2 Strbuf = strbufPushByteBang(s1, (alShr(v, 16) & 255)) // !unique
+	var s3 Strbuf = strbufPushByteBang(s2, (alShr(v, 8) & 255)) // !unique
+	return strbufPushByteBang(s3, (v & 255))
+}
+
+// Append a 16-bit little-endian unsigned integer to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU16Le(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (v & 255)) // !unique
+	return strbufPushByteBang(s1, (alShr(v, 8) & 255))
+}
+
+// Append a 64-bit little-endian unsigned integer to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU64Le(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (v & 255)) // !unique
+	var s2 Strbuf = strbufPushByteBang(s1, (alShr(v, 8) & 255)) // !unique
+	var s3 Strbuf = strbufPushByteBang(s2, (alShr(v, 16) & 255)) // !unique
+	var s4 Strbuf = strbufPushByteBang(s3, (alShr(v, 24) & 255)) // !unique
+	var s5 Strbuf = strbufPushByteBang(s4, (alShr(v, 32) & 255)) // !unique
+	var s6 Strbuf = strbufPushByteBang(s5, (alShr(v, 40) & 255)) // !unique
+	var s7 Strbuf = strbufPushByteBang(s6, (alShr(v, 48) & 255)) // !unique
+	return strbufPushByteBang(s7, (alShr(v, 56) & 255))
+}
+
+// Decode an unsigned 32-bit big-endian integer from s at offset i.
+// local
+func u32BeAt(s string, i int64) int64 {
+	return (alWrap(alShl(alAt(s, i), 24)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 2))), 8)) | alAt(s, alWrap((i + 3))))))
+}
+
+// Append a 32-bit length-prefixed byte string to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushLv32(sb Strbuf, s string) Strbuf {
+	var s1 Strbuf = pushU32Be(sb, alLen(s)) // !unique
+	return strbufPushStrBang(s1, s)
+}
+
+// Read one 32-bit length-prefixed byte string from blob at off, returning (value . next-off).
+// local
+func readLv32(blob string, off int64) *struct{ Head string; Tail int64 } {
+	n := alLen(blob)
+	if (alWrap((off + 4)) > n) {
+		return nil
+	} else {
+		l := u32BeAt(blob, off)
+		st := alWrap((off + 4))
+		en := alWrap((st + l))
+		if ((l < 0) || (en > n)) {
+			return nil
+		} else {
+			return alCons(alSub(blob, st, en), en)
+		}
+	}
+}
+
+// Append a 64-bit big-endian integer (56-bit SecretSlot handle) to an affine strbuf.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func pushU64Be(sb Strbuf, v int64) Strbuf {
+	var s1 Strbuf = strbufPushByteBang(sb, (alShr(v, 56) & 255)) // !unique
+	var s2 Strbuf = strbufPushByteBang(s1, (alShr(v, 48) & 255)) // !unique
+	var s3 Strbuf = strbufPushByteBang(s2, (alShr(v, 40) & 255)) // !unique
+	var s4 Strbuf = strbufPushByteBang(s3, (alShr(v, 32) & 255)) // !unique
+	var s5 Strbuf = strbufPushByteBang(s4, (alShr(v, 24) & 255)) // !unique
+	var s6 Strbuf = strbufPushByteBang(s5, (alShr(v, 16) & 255)) // !unique
+	var s7 Strbuf = strbufPushByteBang(s6, (alShr(v, 8) & 255)) // !unique
+	return strbufPushByteBang(s7, (v & 255))
+}
+
+// Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
+// local
+func u64BeAt(s string, i int64) int64 {
+	hi := u32BeAt(s, i)
+	lo := u32BeAt(s, alWrap((i + 4)))
+	return (alWrap(alShl(hi, 32)) | lo)
+}
+
+// Encode a 34-byte SlotBag header ('R' = READY or 'H' = handshake || ctag || 4 x u64_be handles).
+// local
+func encodeSlotBag(tagByte int64, b SlotBag) string {
+	var sb Strbuf = strbufNew(34) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, tagByte) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, (slotbagCtag(b) & 3)) // !unique
+	var sb_4 Strbuf = pushU64Be(sb_3, slotbagS0(b)) // !unique
+	var sb_5 Strbuf = pushU64Be(sb_4, slotbagS1(b)) // !unique
+	var sb_6 Strbuf = pushU64Be(sb_5, slotbagS2(b)) // !unique
+	var sb_7 Strbuf = pushU64Be(sb_6, slotbagS3(b)) // !unique
+	return strbufToStr(sb_7)
+}
+
+// Decode the 34-byte SlotBag prefix from hs-state when matching expected tag-byte (0 = accept 'R' or 'H').
+// local
+func decodeSlotBag(s string, wantTag int64) *SlotBag {
+	if (alLen(s) < 34) {
+		return nil
+	} else {
+		tb := alAt(s, 0)
+		ct := alAt(s, 1)
+		if ((ct > 3) ||
+			((wantTag == 0) && (!((tb == 82) || (tb == 72)))) ||
+			((wantTag > 0) && (!(tb == wantTag)))) {
+			return nil
+		} else {
+			return makeSlotbag(ct, u64BeAt(s, 2), u64BeAt(s, 10), u64BeAt(s, 18), u64BeAt(s, 26))
+		}
+	}
+}
+
+// Map 2-bit cipher tag (1..3) to IANA TLS 1.3 cipher suite ID (4865..4867), else 0.
+// local
+func ctagToCipher(ctag int64) int64 {
+	if (ctag == 1) {
+		return sansioCsAes128Gcm()
+	} else if (ctag == 2) {
+		return sansioCsAes256Gcm()
+	} else if (ctag == 3) {
+		return sansioCsChacha20()
+	} else {
+		return 0
+	}
+}
+
+// Map IANA TLS 1.3 cipher suite ID (4865..4867) to 2-bit cipher tag (1..3), else 0.
+// local
+func cipherToCtag(cipher int64) int64 {
+	if (cipher == sansioCsAes128Gcm()) {
+		return 1
+	} else if (cipher == sansioCsAes256Gcm()) {
+		return 2
+	} else if (cipher == sansioCsChacha20()) {
+		return 3
+	} else {
+		return 0
+	}
+}
+
+// Map IANA cipher suite ID to SecretSlot HKDF hash algorithm ID (1=SHA-256, 2=SHA-384).
+// local
+func cipherToHalg(cipher int64) int64 {
+	if (cipher == sansioCsAes256Gcm()) {
+		return 2
+	} else {
+		return 1
+	}
+}
+
+// Map IANA cipher suite ID to OsNet suite-id (1=GCM, 2=ChaCha20).
+// local
+func cipherToSuiteId(cipher int64) int64 {
+	if (cipher == sansioCsChacha20()) {
+		return sansioSuiteChacha()
+	} else {
+		return sansioSuiteGcm()
+	}
+}
+
+// Map IANA cipher suite ID to its per-key AEAD sequence ceiling.
+// local
+func cipherToAeadLimit(cipher int64) int64 {
+	if (cipher == sansioCsChacha20()) {
+		return sansioLimitChacha()
+	} else {
+		return sansioLimitGcm()
+	}
+}
+
+// Deterministically wipe all four SecretSlot handles in a SlotBag (idempotent on 0/already-wiped).
+// local
+func wipeSlotBagBang(b SlotBag) bool {
+	return pqc.tlsSlotWipeAllBang(slotbagS0(b), slotbagS1(b), slotbagS2(b), slotbagS3(b))
+}
+
+// Deterministically wipe every SecretSlot referenced by ctx (bag handles plus primary slot-handle).
+func sansioWipeCtxSlotsBang(ctx SansIoCoreCtx) bool {
+	sh := sansiocorectxSlotHandle(ctx)
+	bag := decodeSlotBag(sansiocorectxHsState(ctx), 0)
+	_w1 := func() any { if (!(bag == nil)) { return wipeSlotBagBang(bag) }; return true }()
+	_w2 := func() any { if (sh > 0) { return secretSlotWipeBang(sh) }; return nil }()
+	return true
+}
+
+// Resolve IANA TLS 1.3 cipher suite ID from (suite-id, pair-slot-len) in READY mode (0 if invalid).
+// local
+func readySlotCipher(suiteId int64, pairLen int64) int64 {
+	if ((suiteId == sansioSuiteGcm()) && (pairLen == 64)) {
+		return sansioCsAes128Gcm()
+	} else if ((suiteId == sansioSuiteGcm()) && (pairLen == 96)) {
+		return sansioCsAes256Gcm()
+	} else if ((suiteId == sansioSuiteChacha()) && (pairLen == 64)) {
+		return sansioCsChacha20()
+	} else {
+		return 0
+	}
+}
+
+// True iff ctx is live, post-Ready (epoch >= 1), hs-state == "", and its paired SecretSlot is live.
+func sansioCtxSlotsLiveP(ctx SansIoCoreCtx) bool {
+	sh := sansiocorectxSlotHandle(ctx)
+	return ((!alTruthy(sansiocorectxWiped(ctx))) &&
+		(sansiocorectxEpoch(ctx) >= 1) &&
+		alEqual(sansiocorectxHsState(ctx), "") &&
+		(sh > 0) &&
+		alTruthy(secretSlotLiveP(sh)) &&
+		(readySlotCipher(sansiocorectxSuiteId(ctx), secretSlotLen(sh)) > 0))
+}
+
+// Build a 5-byte RFC 8446 record header + payload (legacy_record_version = 0x0303 or 0x0301 for CH).
+func sansioBuildRecord(recType int64, verLo int64, payload string) string {
+	plen := alLen(payload)
+	var sb Strbuf = strbufNew(alWrap((5 + plen))) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, (recType & 255)) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, 3) // !unique
+	var sb_4 Strbuf = strbufPushByteBang(sb_3, (verLo & 255)) // !unique
+	var sb_5 Strbuf = pushU16Be(sb_4, plen) // !unique
+	var sb_6 Strbuf = strbufPushStrBang(sb_5, payload) // !unique
+	return strbufToStr(sb_6)
+}
+
+// Build an RFC 8446 Section 7.1 HkdfLabel wire info string for secret-slot-hkdf-expand / -iv12.
+func sansioHkdfLabel(outLen int64, label string, context string) string {
+	full := alCat("tls13 ", label)
+	var sb Strbuf = strbufNew(alWrap((4 + alWrap((alLen(full) + alLen(context)))))) // !unique
+	var sb_2 Strbuf = pushU16Be(sb, outLen) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, alLen(full)) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, full) // !unique
+	var sb_5 Strbuf = strbufPushByteBang(sb_4, alLen(context)) // !unique
+	var sb_6 Strbuf = strbufPushStrBang(sb_5, context) // !unique
+	return strbufToStr(sb_6)
+}
+
+// Compute the 12-byte RFC 8446 Section 5.3 per-record AEAD nonce = iv XOR (0^4 || u64_be(seq)).
+func sansioTlsNonce(iv string, seq int64) string {
+	var sb Strbuf = strbufNew(12) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, alAt(iv, 0)) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, alAt(iv, 1)) // !unique
+	var sb_4 Strbuf = strbufPushByteBang(sb_3, alAt(iv, 2)) // !unique
+	var sb_5 Strbuf = strbufPushByteBang(sb_4, alAt(iv, 3)) // !unique
+	var sb_6 Strbuf = strbufPushByteBang(sb_5, (alAt(iv, 4) ^ (alShr(seq, 56) & 255))) // !unique
+	var sb_7 Strbuf = strbufPushByteBang(sb_6, (alAt(iv, 5) ^ (alShr(seq, 48) & 255))) // !unique
+	var sb_8 Strbuf = strbufPushByteBang(sb_7, (alAt(iv, 6) ^ (alShr(seq, 40) & 255))) // !unique
+	var sb_9 Strbuf = strbufPushByteBang(sb_8, (alAt(iv, 7) ^ (alShr(seq, 32) & 255))) // !unique
+	var sb_10 Strbuf = strbufPushByteBang(sb_9, (alAt(iv, 8) ^ (alShr(seq, 24) & 255))) // !unique
+	var sb_11 Strbuf = strbufPushByteBang(sb_10, (alAt(iv, 9) ^ (alShr(seq, 16) & 255))) // !unique
+	var sb_12 Strbuf = strbufPushByteBang(sb_11, (alAt(iv, 10) ^ (alShr(seq, 8) & 255))) // !unique
+	var sb_13 Strbuf = strbufPushByteBang(sb_12, (alAt(iv, 11) ^ (seq & 255))) // !unique
+	return strbufToStr(sb_13)
+}
+
+// Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body).
+// local
+func stripInnerLoop(inner string, i int64) *struct{ Head int64; Tail string } {
+	if (i < 0) {
+		return nil
+	} else if (alAt(inner, i) == 0) {
+		return stripInnerLoop(inner, alWrap((i - 1)))
+	} else {
+		return alCons(alAt(inner, i), alSub(inner, 0, i))
+	}
+}
+
+// Parse decrypted TLSInnerPlaintext into (content-type . body) or nil if empty/all-zero.
+// local
+func stripInner(inner string) *struct{ Head int64; Tail string } {
+	if (alLen(inner) == 0) {
+		return nil
+	} else {
+		return stripInnerLoop(inner, alWrap((alLen(inner) - 1)))
+	}
+}
+
+// Derive a deterministic positive 52-bit session ctx-id from seed32 (zero secret exposure).
+// local
+func seedToCtxId(seed32 string) int64 {
+	d := sha256(alCat("AOS-TLS13-CTXID-V1", seed32))
+	lo := u32BeAt(d, 0)
+	hi := (u32BeAt(d, 4) & 1048575)
+	v := (alWrap(alShl(hi, 32)) | lo)
+	if (v <= 0) {
+		return 1
+	} else {
+		return v
+	}
+}
+
+// Serialize list of certificate DER blobs as u16_be(count) || lv32(der_0) || ...
+// local
+// !unique: sb: !strbuf
+func encodeDerListLoop(ders []string, sb Strbuf) string {
+	if (ders == nil) {
+		return strbufToStr(sb)
+	} else {
+		return encodeDerListLoop(alTail(ders), pushLv32(sb, alHead(ders)))
+	}
+}
+
+// Serialize list of certificate DER blobs into one length-prefixed binary blob.
+// local
+func encodeDerList(ders []string) string {
+	return encodeDerListLoop(ders, pushU16Be(strbufNew(64), alLen(ders)))
+}
+
+// Decode count length-prefixed DER blobs from blob starting at off.
+// local
+func decodeDerListLoop(blob string, off int64, rem int64, acc []string) r.Result[[]string, string] {
+	if (rem <= 0) {
+		if (off == alLen(blob)) {
+			return r.ok(reverse(acc))
+		} else {
+			return r.err("ERR_STATE")
+		}
+	} else {
+		pr := readLv32(blob, off)
+		if (pr == nil) {
+			return r.err("ERR_STATE")
+		} else {
+			return decodeDerListLoop(blob, alTail(pr), alWrap((rem - 1)), alCons(alHead(pr), acc))
+		}
+	}
+}
+
+// Decode an encoded DER certificate list blob.
+// local
+func decodeDerList(blob string) r.Result[[]string, string] {
+	if (alLen(blob) < 2) {
+		return r.err("ERR_STATE")
+	} else {
+		return decodeDerListLoop(blob, 2, tc.u16BeAt(blob, 0), nil)
+	}
+}
+
+// Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake.
+// local
+func encodeHsState(hs HsState) string {
+	cdBlob := encodeDerList(hsstateCertDers(hs))
+	var sb Strbuf = strbufNew(256) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, hsstateStage(hs)) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(
+		sb_2,
+		func() any { if alTruthy(hsstateKexHybrid(hs)) { return 1 }; return 0 }(),
+	) // !unique
+	var sb_4 Strbuf = pushU32Be(sb_3, hsstateHsRxSeq(hs)) // !unique
+	var sb_5 Strbuf = pushLv32(sb_4, hsstateWrappedSec(hs)) // !unique
+	var sb_6 Strbuf = pushLv32(sb_5, hsstateTranscript(hs)) // !unique
+	var sb_7 Strbuf = pushLv32(sb_6, hsstateFragBuf(hs)) // !unique
+	var sb_8 Strbuf = pushLv32(sb_7, hsstateAlpn(hs)) // !unique
+	var sb_9 Strbuf = pushLv32(sb_8, cdBlob) // !unique
+	var sb_10 Strbuf = pushLv32(sb_9, hsstateCvPubkey(hs)) // !unique
+	return strbufToStr(sb_10)
+}
+
+// Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string.
+// local
+func encodeHsBlob(bag SlotBag, hs HsState) string {
+	return alCat(encodeSlotBag(72, bag), encodeHsState(hs))
+}
+
+// Decode opaque binary HsState string; returns nil on any truncation or framing error.
+// local
+func decodeHsState(s string) *HsState {
+	if (alLen(s) < 6) {
+		return nil
+	} else {
+		stage := alAt(s, 0)
+		hyb := (alAt(s, 1) == 1)
+		rxSeq := u32BeAt(s, 2)
+		p1 := readLv32(s, 6)
+		if (p1 == nil) {
+			return nil
+		} else {
+			p2 := readLv32(s, alTail(p1))
+			if (p2 == nil) {
+				return nil
+			} else {
+				p3 := readLv32(s, alTail(p2))
+				if (p3 == nil) {
+					return nil
+				} else {
+					p4 := readLv32(s, alTail(p3))
+					if (p4 == nil) {
+						return nil
+					} else {
+						p5 := readLv32(s, alTail(p4))
+						if (p5 == nil) {
+							return nil
+						} else {
+							p6 := readLv32(s, alTail(p5))
+							if ((p6 == nil) || (!(alTail(p6) == alLen(s)))) {
+								return nil
+							} else {
+								_ = decodeDerList(alHead(p5))
+								if false {
+									return nil
+								}
+								if false {
+									return makeHsstate(stage, hyb, rxSeq, alHead(p1), alHead(p2), alHead(p3), alHead(p4), ders, alHead(p6))
+								}
+								panic("non-exhaustive")
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Decode 34-byte 'H' SlotBag + HsState from ctx.hs-state; returns nil on any error.
+// local
+func decodeHsBlob(s string) *struct{ Head SlotBag; Tail HsState } {
+	bag := decodeSlotBag(s, 72)
+	if (bag == nil) {
+		return nil
+	} else {
+		hs := decodeHsState(alSub(s, 34, alLen(s)))
+		if (hs == nil) {
+			return nil
+		} else {
+			return alCons(bag, hs)
+		}
+	}
+}
+
+// Wrap a 4-byte RFC 8446 Handshake header (msg_type || u24_be(len)) around body.
+// local
+func hsMsg(typ int64, body string) string {
+	var sb Strbuf = strbufNew(alWrap((4 + alLen(body)))) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, (typ & 255)) // !unique
+	var sb_3 Strbuf = pushU24Be(sb_2, alLen(body)) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, body) // !unique
+	return strbufToStr(sb_4)
+}
+
+// Encode one TLS extension (u16_be(ext_type) || u16_be(len(body)) || body).
+// local
+func tlsExt(typ int64, body string) string {
+	var sb Strbuf = strbufNew(alWrap((4 + alLen(body)))) // !unique
+	var sb_2 Strbuf = pushU16Be(sb, typ) // !unique
+	var sb_3 Strbuf = pushU16Be(sb_2, alLen(body)) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, body) // !unique
+	return strbufToStr(sb_4)
+}
+
+// True iff sni is non-empty and is a DNS hostname (not an IPv4/IPv6 literal, RFC 6066 §3).
+// local
+func sniIsDnsP(sni string) bool {
+	if (alLen(sni) == 0) {
+		return nil
+	} else {
+		_ = xext.x509ParseIpBytes(sni)
+		if false {
+			return nil
+		}
+		if false {
+			return true
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Build server_name (0x0000) extension for DNS hostname sni, or "" for empty/IP literal.
+// local
+func buildSniExt(sni string) string {
+	if (!alTruthy(sniIsDnsP(sni))) {
+		return ""
+	} else {
+		hl := alLen(sni)
+		var sb Strbuf = strbufNew(alWrap((5 + hl))) // !unique
+		var sb_2 Strbuf = pushU16Be(sb, alWrap((3 + hl))) // !unique
+		var sb_3 Strbuf = strbufPushByteBang(sb_2, 0) // !unique
+		var sb_4 Strbuf = pushU16Be(sb_3, hl) // !unique
+		var sb_5 Strbuf = strbufPushStrBang(sb_4, sni) // !unique
+		return tlsExt(0, strbufToStr(sb_5))
+	}
+}
+
+// Build ALPN (0x0010) extension offering one protocol name, or "" when alpn is empty.
+// local
+func buildAlpnExt(alpn string) string {
+	al := alLen(alpn)
+	if ((al <= 0) || (al > 255)) {
+		return ""
+	} else {
+		var sb Strbuf = strbufNew(alWrap((3 + al))) // !unique
+		var sb_2 Strbuf = pushU16Be(sb, alWrap((1 + al))) // !unique
+		var sb_3 Strbuf = strbufPushByteBang(sb_2, al) // !unique
+		var sb_4 Strbuf = strbufPushStrBang(sb_3, alpn) // !unique
+		return tlsExt(16, strbufToStr(sb_4))
+	}
+}
+
+// Build signature_algorithms (0x000d) extension covering Ed25519, ECDSA, RSA-PSS, and ML-DSA.
+// local
+func buildSigalgsExt() string {
+	var sb Strbuf = strbufNew(22) // !unique
+	var sb_2 Strbuf = pushU16Be(sb, 20) // !unique
+	var sb_3 Strbuf = pushU16Be(sb_2, 2055) // !unique
+	var sb_4 Strbuf = pushU16Be(sb_3, 1027) // !unique
+	var sb_5 Strbuf = pushU16Be(sb_4, 1283) // !unique
+	var sb_6 Strbuf = pushU16Be(sb_5, 1539) // !unique
+	var sb_7 Strbuf = pushU16Be(sb_6, 2052) // !unique
+	var sb_8 Strbuf = pushU16Be(sb_7, 2053) // !unique
+	var sb_9 Strbuf = pushU16Be(sb_8, 2054) // !unique
+	var sb_10 Strbuf = pushU16Be(sb_9, 2308) // !unique
+	var sb_11 Strbuf = pushU16Be(sb_10, 2309) // !unique
+	var sb_12 Strbuf = pushU16Be(sb_11, 2310) // !unique
+	return tlsExt(13, strbufToStr(sb_12))
+}
+
+// Encode one KeyShareEntry (u16_be(group) || u16_be(len) || key_exchange).
+// local
+func encodeKeyShareEntry(grp int64, share string) string {
+	var sb Strbuf = strbufNew(alWrap((4 + alLen(share)))) // !unique
+	var sb_2 Strbuf = pushU16Be(sb, grp) // !unique
+	var sb_3 Strbuf = pushU16Be(sb_2, alLen(share)) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, share) // !unique
+	return strbufToStr(sb_4)
+}
+
+// Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+// local
+func buildClientHello(chRand string, hybShare string, xShare string, kexPolicy int64, sni string, alpn string) string {
+	groupsBody := func() any {
+		if (kexPolicy == 1) {
+			var sb Strbuf = strbufNew(4) // !unique
+			var sb_2 Strbuf = pushU16Be(sb, 2) // !unique
+			var sb_3 Strbuf = pushU16Be(sb_2, grpX25519Mlkem768()) // !unique
+			return strbufToStr(sb_3)
+		} else {
+			var sb Strbuf = strbufNew(6) // !unique
+			var sb_2 Strbuf = pushU16Be(sb, 4) // !unique
+			var sb_3 Strbuf = pushU16Be(sb_2, grpX25519Mlkem768()) // !unique
+			var sb_4 Strbuf = pushU16Be(sb_3, grpX25519()) // !unique
+			return strbufToStr(sb_4)
+		}
+	}()
+	ksEntries := func() any { if (kexPolicy == 1) { return encodeKeyShareEntry(grpX25519Mlkem768(), hybShare) }; return alCat(encodeKeyShareEntry(grpX25519Mlkem768(), hybShare), encodeKeyShareEntry(grpX25519(), xShare)) }()
+	ksBody := func() any {
+		var sb Strbuf = strbufNew(alWrap((2 + alLen(ksEntries)))) // !unique
+		var sb_2 Strbuf = pushU16Be(sb, alLen(ksEntries)) // !unique
+		var sb_3 Strbuf = strbufPushStrBang(sb_2, ksEntries) // !unique
+		return strbufToStr(sb_3)
+	}()
+	svBody := func() any {
+		var sb Strbuf = strbufNew(3) // !unique
+		var sb_2 Strbuf = strbufPushByteBang(sb, 2) // !unique
+		var sb_3 Strbuf = strbufPushByteBang(sb_2, 3) // !unique
+		var sb_4 Strbuf = strbufPushByteBang(sb_3, 4) // !unique
+		return strbufToStr(sb_4)
+	}()
+	exts := alCat(buildSniExt(sni), alCat(tlsExt(43, svBody), alCat(tlsExt(10, groupsBody), alCat(tlsExt(51, ksBody), alCat(buildSigalgsExt(), buildAlpnExt(alpn))))))
+	var sb Strbuf = strbufNew(alWrap((64 + alLen(exts)))) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, 3) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, 3) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, chRand) // !unique
+	var sb_5 Strbuf = strbufPushByteBang(sb_4, 0) // !unique
+	var sb_6 Strbuf = pushU16Be(sb_5, 6) // !unique
+	var sb_7 Strbuf = pushU16Be(sb_6, sansioCsAes128Gcm()) // !unique
+	var sb_8 Strbuf = pushU16Be(sb_7, sansioCsAes256Gcm()) // !unique
+	var sb_9 Strbuf = pushU16Be(sb_8, sansioCsChacha20()) // !unique
+	var sb_10 Strbuf = strbufPushByteBang(sb_9, 1) // !unique
+	var sb_11 Strbuf = strbufPushByteBang(sb_10, 0) // !unique
+	var sb_12 Strbuf = pushU16Be(sb_11, alLen(exts)) // !unique
+	var sb_13 Strbuf = strbufPushStrBang(sb_12, exts) // !unique
+	return hsMsg(1, strbufToStr(sb_13))
+}
+
+// Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation).
+// local
+func parseExtsLoop(s string, pos int64, end int64, acc map[int64]string) *map[int64]string {
+	if (pos == end) {
+		return acc
+	} else if (alWrap((pos + 4)) > end) {
+		return nil
+	} else {
+		et := tc.u16BeAt(s, pos)
+		el := tc.u16BeAt(s, alWrap((pos + 2)))
+		vs := alWrap((pos + 4))
+		ve := alWrap((vs + el))
+		if ((ve > end) || alHas(acc, et)) {
+			return nil
+		} else {
+			return parseExtsLoop(s, ve, end, alPut(acc, et, alSub(s, vs, ve)))
+		}
+	}
+}
+
+// Parse u16_be(ext_len) || extensions filling exact remainder of s from off to len(s).
+// local
+func parseExtsExact(s string, off int64) *map[int64]string {
+	n := alLen(s)
+	if (alWrap((off + 2)) > n) {
+		return nil
+	} else {
+		el := tc.u16BeAt(s, off)
+		st := alWrap((off + 2))
+		en := alWrap((st + el))
+		if (!(en == n)) {
+			return nil
+		} else {
+			return parseExtsLoop(s, st, en, map[any]any{})
+		}
+	}
+}
+
+// RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes).
+// local
+func hrrMagicRandom() string {
+	var sb Strbuf = strbufNew(32) // !unique
+	var sb_2 Strbuf = pushU32Be(sb, 3475090804) // !unique
+	var sb_3 Strbuf = pushU32Be(sb_2, 3852067089) // !unique
+	var sb_4 Strbuf = pushU32Be(sb_3, 3189574658) // !unique
+	var sb_5 Strbuf = pushU32Be(sb_4, 510048401) // !unique
+	var sb_6 Strbuf = pushU32Be(sb_5, 3265368342) // !unique
+	var sb_7 Strbuf = pushU32Be(sb_6, 2060159582) // !unique
+	var sb_8 Strbuf = pushU32Be(sb_7, 127797730) // !unique
+	var sb_9 Strbuf = pushU32Be(sb_8, 3366466460) // !unique
+	return strbufToStr(sb_9)
+}
+
+// True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel.
+// local
+func serverRandomBadP(rnd string) bool {
+	return ((!(alLen(rnd) == 32)) ||
+		alEqual(rnd, hrrMagicRandom()) ||
+		(alEqual(alSub(rnd, 24, 31), "DOWNGRD") && ((alAt(rnd, 31) == 0) || (alAt(rnd, 31) == 1))))
+}
+
+// Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes).
+type ParsedSH struct {
+	Cipher int64
+	Group int64
+	Share string
+}
+
+func makeParsedsh(cipher int64, group int64, share string) ParsedSH {
+	return ParsedSH{Cipher: cipher, Group: group, Share: share}
+}
+
+// Parse and strictly validate an RFC 8446 ServerHello handshake message against kex-policy.
+// local
+func parseServerHello(msg string, kexPolicy int64) *ParsedSH {
+	n := alLen(msg)
+	if ((n < 42) ||
+		(!(alAt(msg, 0) == 2)) ||
+		(!(alWrap((4 + tc.u24BeAt(msg, 1))) == n)) ||
+		(!(alAt(msg, 4) == 3)) ||
+		(!(alAt(msg, 5) == 3))) {
+		return nil
+	} else {
+		rnd := alSub(msg, 6, 38)
+		sidLen := alAt(msg, 38)
+		csOff := alWrap((39 + sidLen))
+		if (alTruthy(serverRandomBadP(rnd)) || (!(sidLen == 0)) || (alWrap((csOff + 3)) > n)) {
+			return nil
+		} else {
+			cipher := tc.u16BeAt(msg, csOff)
+			comp := alAt(msg, alWrap((csOff + 2)))
+			exts := parseExtsExact(msg, alWrap((csOff + 3)))
+			if ((!(comp == 0)) ||
+				(cipherToCtag(cipher) == 0) ||
+				(exts == nil) ||
+				(!(alLen(exts) == 2)) ||
+				(!(alHas(exts, 43))) ||
+				(!(alHas(exts, 51)))) {
+				return nil
+			} else {
+				sv := alGet(exts, 43)
+				ks := alGet(exts, 51)
+				if ((!(alLen(sv) == 2)) || (!(alAt(sv, 0) == 3)) || (!(alAt(sv, 1) == 4)) || (alLen(ks) < 4)) {
+					return nil
+				} else {
+					grp := tc.u16BeAt(ks, 0)
+					klen := tc.u16BeAt(ks, 2)
+					share := func() any { if (alWrap((4 + klen)) == alLen(ks)) { return alSub(ks, 4, alLen(ks)) }; return "" }()
+					if ((grp == grpX25519Mlkem768()) && (klen == 1120) && (alLen(share) == 1120)) {
+						return makeParsedsh(cipher, grp, share)
+					} else if ((kexPolicy == 0) && (grp == grpX25519()) && (klen == 32) && (alLen(share) == 32)) {
+						return makeParsedsh(cipher, grp, share)
+					} else {
+						return nil
+					}
+				}
+			}
+		}
+	}
+}
+
+// Parse EncryptedExtensions (msg_type = 8), returning selected ALPN ("" when absent) or nil on violation.
+// local
+func parseEncryptedExts(msg string, offeredAlpn string) *string {
+	n := alLen(msg)
+	if ((n < 6) || (!(alAt(msg, 0) == 8)) || (!(alWrap((4 + tc.u24BeAt(msg, 1))) == n))) {
+		return nil
+	} else {
+		exts := parseExtsExact(msg, 4)
+		if (exts == nil) {
+			return nil
+		} else {
+			hasSni := alHas(exts, 0)
+			hasGrp := alHas(exts, 10)
+			hasAlpn := alHas(exts, 16)
+			expectedN := alWrap((func() any { if alTruthy(hasSni) { return 1 }; return 0 }() + alWrap((func() any { if alTruthy(hasGrp) { return 1 }; return 0 }() + func() any { if alTruthy(hasAlpn) { return 1 }; return 0 }()))))
+			sniOk := ((!alTruthy(hasSni)) || alEqual(alGet(exts, 0), ""))
+			grpOk := alOr(
+				(!alTruthy(hasGrp)),
+				func() any {
+					return func() any {
+						g := alGet(exts, 10)
+						gl := alLen(g)
+						return ((gl >= 4) && ((gl & 1) == 0) && (tc.u16BeAt(g, 0) == alWrap((gl - 2))))
+					}()
+				},
+			)
+			if ((!(alLen(exts) == expectedN)) || (!alTruthy(sniOk)) || (!alTruthy(grpOk))) {
+				return nil
+			} else if (!alTruthy(hasAlpn)) {
+				return ""
+			} else {
+				ab := alGet(exts, 16)
+				an := alLen(ab)
+				if ((an < 4) || (!(tc.u16BeAt(ab, 0) == alWrap((an - 2))))) {
+					return nil
+				} else {
+					nl := alAt(ab, 2)
+					if ((nl <= 0) || (!(alWrap((3 + nl)) == an))) {
+						return nil
+					} else {
+						sel := alSub(ab, 3, an)
+						if ((alLen(offeredAlpn) > 0) && alEqual(sel, offeredAlpn)) {
+							return sel
+						} else {
+							panic("non-exhaustive")
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Parse RFC 8446 Section 4.4.2 certificate_list entries, enforcing count, byte cap, and empty cert exts.
+// local
+func parseCertEntries(s string, pos int64, end int64, cnt int64, tot int64, acc []string) *[]string {
+	if (pos == end) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return reverse(acc)
+		}
+	} else if ((cnt >= maxClassicalCerts()) || (alWrap((pos + 3)) > end)) {
+		return nil
+	} else {
+		clen := tc.u24BeAt(s, pos)
+		cs := alWrap((pos + 3))
+		ce := alWrap((cs + clen))
+		if ((clen <= 0) || (alWrap((ce + 2)) > end) || (alWrap((tot + clen)) > maxCertChainBytes())) {
+			return nil
+		} else {
+			extLen := tc.u16BeAt(s, ce)
+			if (!(extLen == 0)) {
+				return nil
+			} else {
+				return parseCertEntries(
+					s,
+					alWrap((ce + 2)),
+					end,
+					alWrap((cnt + 1)),
+					alWrap((tot + clen)),
+					alCons(alSub(s, cs, ce), acc),
+				)
+			}
+		}
+	}
+}
+
+// Parse an RFC 8446 Certificate message (msg_type = 11), returning non-empty DER list or nil.
+// local
+func parseCertMsg(msg string) *[]string {
+	n := alLen(msg)
+	if ((n < 8) ||
+		(!(alAt(msg, 0) == 11)) ||
+		(!(alWrap((4 + tc.u24BeAt(msg, 1))) == n)) ||
+		(!(alAt(msg, 4) == 0))) {
+		return nil
+	} else {
+		listLen := tc.u24BeAt(msg, 5)
+		if ((listLen <= 0) || (!(alWrap((8 + listLen)) == n))) {
+			return nil
+		} else {
+			return parseCertEntries(msg, 8, n, 0, 0, nil)
+		}
+	}
+}
+
+// Parse an RFC 8446 CertificateVerify message (msg_type = 15), returning (scheme . sig) or nil.
+// local
+func parseCertVerifyMsg(msg string) *struct{ Head int64; Tail string } {
+	n := alLen(msg)
+	if ((n < 8) || (!(alAt(msg, 0) == 15)) || (!(alWrap((4 + tc.u24BeAt(msg, 1))) == n))) {
+		return nil
+	} else {
+		scheme := tc.u16BeAt(msg, 4)
+		slen := tc.u16BeAt(msg, 6)
+		if ((slen <= 0) || (!(alWrap((8 + slen)) == n))) {
+			return nil
+		} else {
+			return alCons(scheme, alSub(msg, 8, n))
+		}
+	}
+}
+
+// Convert a positive BigInt RSA modulus to canonical big-endian bytes of exact width ceil(bits/8).
+// local
+func rsaModulusBytes(n AlInt, bits int64) *string {
+	w := alShr(alWrap((bits + 7)), 3)
+	if (w <= 0) {
+		return nil
+	} else {
+		_ = xc.uintToBytesBe(n, w)
+		if false {
+			return b
+		}
+		if false {
+			return nil
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Extract canonical AOSN1-PK-V1 (kind-str, raw-key-bytes, exponent) from an X509PublicKey.
+// local
+func spkiPinTuple(pub xext.X509publickey) *[]any {
+	_ = pub
+	if false {
+		if (alLen(k) == 32) {
+			return []any{"ed25519", k, 0}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+	if false {
+		if (alEq(curve, alSym("p256")) && (alLen(pt) == 65)) {
+			return []any{"p256", pt, 0}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+	if false {
+		if ((e < 3) || (e > 4294967295)) {
+			return nil
+		} else {
+			ei := alInt(f64(e))
+			nb := rsaModulusBytes(n, bits)
+			if ((nb == nil) || ((ei & 1) == 0)) {
+				return nil
+			} else {
+				return []any{"rsa", nb, ei}
+			}
+		}
+	}
+	if false {
+		if ((e < 3) || (e > 4294967295)) {
+			return nil
+		} else {
+			ei := alInt(f64(e))
+			nb := rsaModulusBytes(n, bits)
+			if ((nb == nil) || ((ei & 1) == 0)) {
+				return nil
+			} else {
+				return []any{"rsa", nb, ei}
+			}
+		}
+	}
+	if false {
+		ks := func() any {
+			if (lvl == 44) {
+				return "mldsa44"
+			} else if (lvl == 65) {
+				return "mldsa65"
+			} else if (lvl == 87) {
+				return "mldsa87"
+			} else {
+				return ""
+			}
+		}()
+		if ((alLen(ks) > 0) && (alLen(k) == xpqc.mldsaPkLen(lvl))) {
+			return []any{ks, k, 0}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
+}
+
+// Compute exact AOSN1-PK-V1 32-byte key pin matching os_net_tls_host:
+// SHA-256("AOSN1-PK-V1" || u16_le(len(kind)) || kind || u16_le(len(key)) || key || u64_le(exp)).
+func sansioX509PubkeyPin(pub xext.X509publickey) r.Result[string, string] {
+	tup := spkiPinTuple(pub)
+	if (tup == nil) {
+		return r.err("ERR_ARG")
+	} else {
+		ks := alAt(tup, 0)
+		kb := alAt(tup, 1)
+		exp := alAt(tup, 2)
+		var sb Strbuf = strbufNew(alWrap((23 + alWrap((alLen(ks) + alLen(kb)))))) // !unique
+		var sb_2 Strbuf = strbufPushStrBang(sb, "AOSN1-PK-V1") // !unique
+		var sb_3 Strbuf = pushU16Le(sb_2, alLen(ks)) // !unique
+		var sb_4 Strbuf = strbufPushStrBang(sb_3, ks) // !unique
+		var sb_5 Strbuf = pushU16Le(sb_4, alLen(kb)) // !unique
+		var sb_6 Strbuf = strbufPushStrBang(sb_5, kb) // !unique
+		var sb_7 Strbuf = pushU64Le(sb_6, exp) // !unique
+		return r.ok(sha256(strbufToStr(sb_7)))
+	}
+}
+
+// Return non-empty canonical leaf public key bytes for K15 consistency checks.
+// local
+func spkiCanonicalBytes(pub xext.X509publickey) string {
+	_ = pub
+	if false {
+		return k
+	}
+	if false {
+		return pt
+	}
+	if false {
+		nb := rsaModulusBytes(n, bits)
+		if (nb == nil) {
+			return ""
+		} else {
+			return nb
+		}
+	}
+	if false {
+		nb := rsaModulusBytes(n, bits)
+		if (nb == nil) {
+			return ""
+		} else {
+			return nb
+		}
+	}
+	if false {
+		return k
+	}
+	if false {
+		return ""
+	}
+	panic("non-exhaustive")
+}
+
+// Check whether 32-byte pin matches any 32-byte entry in pins using constant-time equality.
+// local
+func pinMatchesAnyP(pin string, pins []string) bool {
+	if (pins == nil) {
+		return nil
+	} else if ((alLen(pin) == 32) && (alLen(alHead(pins)) == 32) && alTruthy(tc.bytesCtEq(pin, alHead(pins)))) {
+		return true
+	} else {
+		return pinMatchesAnyP(pin, alTail(pins))
+	}
+}
+
+// Verify RFC 8446 Section 4.4.3 server CertificateVerify signature with strict key-type & curve binding.
+// local
+func verifyServerCv(scheme int64, sig string, pub xext.X509publickey, thCert string) bool {
+	cvMsg := alCat("                                                                ", alCat("TLS 1.3, server CertificateVerify", alCat(bytesByte(0), thCert)))
+	salg := func() any {
+		if (scheme == 2055) {
+			return xext.makeSigalg("", alSym("ed25519"), nil)
+		} else if (scheme == 1027) {
+			return xext.makeSigalg("", alSym("ecdsa-sha256"), nil)
+		} else if (scheme == 1283) {
+			return xext.makeSigalg("", alSym("ecdsa-sha384"), nil)
+		} else if (scheme == 1539) {
+			return xext.makeSigalg("", alSym("ecdsa-sha512"), nil)
+		} else if (scheme == 2052) {
+			return xext.makeSigalg("", alSym("rsa-pss"), xext.makePssparams(alSym("sha256"), alSym("sha256"), 32))
+		} else if (scheme == 2053) {
+			return xext.makeSigalg("", alSym("rsa-pss"), xext.makePssparams(alSym("sha384"), alSym("sha384"), 48))
+		} else if (scheme == 2054) {
+			return xext.makeSigalg("", alSym("rsa-pss"), xext.makePssparams(alSym("sha512"), alSym("sha512"), 64))
+		} else if (scheme == 2308) {
+			return xext.makeSigalg("", alSym("mldsa44"), nil)
+		} else if (scheme == 2309) {
+			return xext.makeSigalg("", alSym("mldsa65"), nil)
+		} else if (scheme == 2310) {
+			return xext.makeSigalg("", alSym("mldsa87"), nil)
+		} else {
+			return nil
+		}
+	}()
+	curveOk := func() any {
+		_ = pub
+		if false {
+			if (scheme == 1027) {
+				return alEq(curve, alSym("p256"))
+			} else if (scheme == 1283) {
+				return alEq(curve, alSym("p384"))
+			} else if (scheme == 1539) {
+				return alEq(curve, alSym("p521"))
+			} else {
+				return nil
+			}
+		}
+		return true
+	}()
+	if ((salg == nil) || (!alTruthy(curveOk))) {
+		return nil
+	} else {
+		_ = xver.x509VerifySignature(cvMsg, salg, sig, pub, 2048, nil)
+		if false {
+			return ok
+		}
+		if false {
+			return nil
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Parse a list of raw DER certificates strictly via lib/x509.aln, capping Unix timestamps at RFC 5280 year 9999.
+// local
+func parseDerCertsLoop(ders []string, acc []xext.X509cert) P {
+	result := func() P {
+		if (ders == nil) {
+			return reverse(acc)
+		} else {
+			_ = x509.x509ParseDer(alHead(ders))
+			if false {
+				return nil
+			}
+			if false {
+				nb := xext.x509certNotBeforeUnix(cert)
+				na := xext.x509certNotAfterUnix(cert)
+				if ((nb < 0) || (na < 0) || (nb > na) || (nb > 253402300799) || (na > 253402300799)) {
+					return nil
+				} else {
+					return parseDerCertsLoop(alTail(ders), alCons(cert, acc))
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}()
+	alAssert(alTruthy([]any{xext.x509cert}), "ensures")
+	return result
+}
+
+// True iff any certificate in cs uses an ML-DSA public key (triggers 2-cert PQC chain cap).
+// local
+func anyMldsaCertP(cs []xext.X509cert) bool {
+	if (cs == nil) {
+		return nil
+	} else {
+		isPq := func() any {
+			_ = xext.x509certSpki(alHead(cs))
+			if false {
+				return true
+			}
+			return nil
+		}()
+		if alTruthy(isPq) {
+			return true
+		} else {
+			return anyMldsaCertP(alTail(cs))
+		}
+	}
+}
+
+// Sum raw DER byte lengths across a list of DER strings.
+// local
+func sumDerBytes(ders []string, acc int64) int64 {
+	if (ders == nil) {
+		return acc
+	} else {
+		return sumDerBytes(alTail(ders), alWrap((acc + alLen(alHead(ders)))))
+	}
+}
+
+// Project (not-before-ms . not-after-ms) bounds for every certificate in a list.
+// local
+func certsToBoundsMs(cs []xext.X509cert, acc []struct{ Head int64; Tail int64 }) []struct{ Head int64; Tail int64 } {
+	if (cs == nil) {
+		return reverse(acc)
+	} else {
+		c0 := alHead(cs)
+		nb := alWrap((xext.x509certNotBeforeUnix(c0) * 1000))
+		na := alWrap((xext.x509certNotAfterUnix(c0) * 1000))
+		return certsToBoundsMs(alTail(cs), alCons(alCons(nb, na), acc))
+	}
+}
+
+// Verify that whole interval [lo-ms, hi-ms] lies inside [nb-ms, na-ms] for every pair in bounds.
+// local
+func boundsCoverIntervalP(bounds []struct{ Head int64; Tail int64 }, loMs int64, hiMs int64) bool {
+	if (bounds == nil) {
+		return true
+	} else if ((loMs < alHead(alHead(bounds))) || (hiMs > alTail(alHead(bounds)))) {
+		return nil
+	} else {
+		return boundsCoverIntervalP(alTail(bounds), loMs, hiMs)
+	}
+}
+
+// Evaluate full peer certificate, SAN, PIN, and whole-interval [lo-ms, hi-ms] CA chain verification.
+// local
+func evaluatePeerInfo(cfg SansIoCfg, hs HsState, cipher int64, tq int64, loMs int64, hiMs int64) r.Result[SansIoPeerInfo, string] {
+	ders := hsstateCertDers(hs)
+	certs := parseDerCertsLoop(ders, nil)
+	if ((certs == nil) || (alTruthy(anyMldsaCertP(certs)) && (alLen(certs) > maxPqcCerts()))) {
+		return r.err("ERR_NET_PROTO")
+	} else {
+		leaf := alHead(certs)
+		inters := alTail(certs)
+		pub := xext.x509certSpki(leaf)
+		leafPk := spkiCanonicalBytes(pub)
+		cvPk := hsstateCvPubkey(hs)
+		san := xext.x509extensionsSan(xext.x509certExtensions(leaf))
+		sni := sansiocfgSni(cfg)
+		sanOk := func() any {
+			if (alLen(sni) > 0) {
+				_ = xext.x509VerifyHost(leaf, sni, true)
+				if false {
+					return b
+				}
+				if false {
+					return nil
+				}
+				return nil
+			} else {
+				return nil
+			}
+		}()
+		pinOk := func() any {
+			_ = sansioX509PubkeyPin(pub)
+			if false {
+				return pinMatchesAnyP(lpin, sansiocfgPins(cfg))
+			}
+			if false {
+				return nil
+			}
+			return nil
+		}()
+		mode := sansiocfgTlsMode(cfg)
+		totBytes := sumDerBytes(ders, 0)
+		aeadLim := cipherToAeadLimit(cipher)
+		if ((alLen(leafPk) == 0) || (!(alEqual(leafPk, cvPk)))) {
+			return r.err("ERR_NET_PROTO")
+		} else if (mode == 3) {
+			if (!alTruthy(pinOk)) {
+				return r.err("ERR_NET_PROTO")
+			} else {
+				cbounds := certsToBoundsMs(certs, nil)
+				return r.ok(
+					makeSansiopeerinfo(
+						leafPk,
+						cvPk,
+						xext.subjectaltnameDnsNames(san),
+						xext.subjectaltnameIpStrings(san),
+						sanOk,
+						nil,
+						true,
+						hsstateKexHybrid(hs),
+						hsstateAlpn(hs),
+						alWrap((xext.x509certNotBeforeUnix(leaf) * 1000)),
+						alWrap((xext.x509certNotAfterUnix(leaf) * 1000)),
+						alLen(certs),
+						totBytes,
+						cbounds,
+						aeadLim,
+					),
+				)
+			}
+		} else if ((mode == 1) || (mode == 2)) {
+			if ((!(tq == 3)) || (loMs < 0) || (loMs > hiMs)) {
+				return r.err("ERR_STATE")
+			} else {
+				roots := parseDerCertsLoop(sansiocfgCaDers(cfg), nil)
+				if (roots == nil) {
+					return r.err("ERR_ARG")
+				} else {
+					loS := alWrap(alDiv(loMs, 1000))
+					hiS := alWrap(alDiv(alWrap((hiMs + 999)), 1000))
+					hOpt := func() any { if (alLen(sni) > 0) { return sni }; return nil }()
+					optsLo := xver.verifyoptsWithMinRsaBits(
+						xver.verifyoptsWithStrictSan(
+							xver.verifyoptsWithEku(
+								xver.verifyoptsWithHostname(xver.x509VerifyOpts(loS), hOpt),
+								xext.oidEkuServerAuth(),
+							),
+							true,
+						),
+						2048,
+					)
+					optsHi := xver.verifyoptsWithMinRsaBits(
+						xver.verifyoptsWithStrictSan(
+							xver.verifyoptsWithEku(
+								xver.verifyoptsWithHostname(xver.x509VerifyOpts(hiS), hOpt),
+								xext.oidEkuServerAuth(),
+							),
+							true,
+						),
+						2048,
+					)
+					rLo := xver.x509VerifyChain(leaf, inters, roots, optsLo)
+					rHi := xver.x509VerifyChain(leaf, inters, roots, optsHi)
+					_ = rLo
+					if false {
+						return r.err("ERR_NET_PROTO")
+					}
+					if false {
+						_ = rHi
+						if false {
+							return r.err("ERR_NET_PROTO")
+						}
+						if false {
+							vchain := xver.verifyresultChain(vrLo)
+							vbounds := certsToBoundsMs(vchain, nil)
+							if (!(alTruthy(boundsCoverIntervalP(vbounds, loMs, hiMs)))) {
+								return r.err("ERR_STATE")
+							} else if ((mode == 2) && (!alTruthy(pinOk))) {
+								return r.err("ERR_NET_PROTO")
+							} else if (!alTruthy(sanOk)) {
+								return r.err("ERR_NET_PROTO")
+							} else {
+								return r.ok(
+									makeSansiopeerinfo(
+										leafPk,
+										cvPk,
+										xext.subjectaltnameDnsNames(san),
+										xext.subjectaltnameIpStrings(san),
+										true,
+										true,
+										pinOk,
+										hsstateKexHybrid(hs),
+										hsstateAlpn(hs),
+										alWrap((xext.x509certNotBeforeUnix(leaf) * 1000)),
+										alWrap((xext.x509certNotAfterUnix(leaf) * 1000)),
+										alLen(vchain),
+										totBytes,
+										vbounds,
+										aeadLim,
+									),
+								)
+							}
+						}
+						panic("non-exhaustive")
+					}
+					panic("non-exhaustive")
+				}
+			}
+		} else {
+			return r.err("ERR_ARG")
+		}
+	}
+}
+
+// Constant domain-separated 12-byte nonce for single-use ephemeral seed wrapping in SecretSlot.
+// local
+func ephWrapNonce() string {
+	return "AOS-EPH-N12!"
+}
+
+// Constant domain-separated AAD for single-use ephemeral seed wrapping in SecretSlot.
+// local
+func ephWrapAad() string {
+	return "AOS-TLS13-EPH-SEED-V1"
+}
+
+// Constant domain-separated 12-byte nonce for single-use c_hs_traffic wrapping in SecretSlot.
+// local
+func cfWrapNonce() string {
+	return "AOS-CFW-N12!"
+}
+
+// Constant domain-separated AAD for single-use c_hs_traffic wrapping in SecretSlot.
+// local
+func cfWrapAad() string {
+	return "AOS-TLS13-CF-WRAP-V1"
+}
+
+// Derive ephemeral X25519 scalar (32 B), ML-KEM-768 seed (64 B), and CH random (32 B) from seed32.
+// local
+func deriveEphMaterials(seed32 string) []any {
+	return []any{
+		tc.hkdfExpandLabelH(32, seed32, "alien x25519 sk", "", 32),
+		tc.hkdfExpandLabelH(32, seed32, "alien mlkem seed", "", 64),
+		tc.hkdfExpandLabelH(32, seed32, "alien ch random", "", 32),
+	}
+}
+
+// Initialize a new sans-I/O client context from cfg and 32 B seed32, returning (ctx . ch-wire-record).
+// Wraps seed32 under a fresh locked SecretSlot key so zero plaintext secrets reside in hs-state.
+func sansioInitCh(cfg SansIoCfg, seed32 string, outCap int64) r.Result[struct{ Head SansIoCoreCtx; Tail string }, string] {
+	if (!(alLen(seed32) == 32)) {
+		return r.err("ERR_ENTROPY")
+	} else {
+		mats := func() any {
+			// with-arena
+			return deriveEphMaterials(seed32)
+		}()
+		xSk := alAt(mats, 0)
+		mlSeed := alAt(mats, 1)
+		chRand := alAt(mats, 2)
+		kexPol := sansiocfgKexPolicy(cfg)
+		hybR := func() any {
+			// with-arena
+			return kem.x25519Mlkem768ClientShare(mlSeed, xSk)
+		}()
+		xR := func() any {
+			// with-arena
+			return c.x25519Base(xSk)
+		}()
+		_ = hybR
+		if false {
+			return r.err("ERR_STATE")
+		}
+		if false {
+			_ = xR
+			if false {
+				return r.err("ERR_STATE")
+			}
+			if false {
+				chMsg := buildClientHello(chRand, hybShare, xPub, kexPol, sansiocfgSni(cfg), sansiocfgAlpn(cfg))
+				chRec := sansioBuildRecord(22, 1, chMsg)
+				if (outCap < alLen(chRec)) {
+					return r.err("ERR_SIZE")
+				} else {
+					wrapKey := sha256(alCat("AOS-TLS13-SANSIO-EPH-WRAP-V1", seed32))
+					ephSlot := secretSlotFromBytes(wrapKey)
+					wrapped := func() any { if (ephSlot > 0) { return secretSlotAeadSeal(3, ephSlot, ephWrapNonce(), ephWrapAad(), seed32) }; return "" }()
+					if ((ephSlot <= 0) || (!(alLen(wrapped) == 48))) {
+						if (ephSlot > 0) {
+							secretSlotWipeBang(ephSlot)
+						}
+						return r.err("ERR_STATE")
+					} else {
+						cid := seedToCtxId(seed32)
+						bag0 := makeSlotbag(0, ephSlot, 0, 0, 0)
+						hs0 := makeHsstate(sansioStageChSent(), nil, 0, wrapped, chMsg, "", "", nil, "")
+						ctx0 := makeSansiocorectx(
+							cid,
+							0,
+							0,
+							0,
+							sansioLimitGcm(),
+							sansioSuiteGcm(),
+							nil,
+							ephSlot,
+							encodeHsBlob(bag0, hs0),
+						)
+						return r.ok(alCons(ctx0, chRec))
+					}
+				}
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Compute KEX shared secret (X25519MLKEM768 or X25519) from unwrapped seed32 and ServerHello share.
+// local
+func computeKexShared(seed32 string, grp int64, peerShare string) r.Result[string, string] {
+	// with-arena
+	mats := deriveEphMaterials(seed32)
+	xSk := alAt(mats, 0)
+	mlSeed := alAt(mats, 1)
+	if (grp == grpX25519Mlkem768()) {
+		return kem.x25519Mlkem768ClientDecaps(mlSeed, xSk, peerShare)
+	} else {
+		return c.x25519(xSk, peerShare)
+	}
+}
+
+// Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots.
+// local
+func stepServerHello(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, rec string) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	ephSlot := slotbagS0(bag0)
+	failBang := func(code string) SansIoStep {
+		wipeSlotBagBang(bag0)
+		return SansStepFatal{CtxId: cid, Code: code}
+	}
+	if ((alLen(rec) < 5) ||
+		(!(alAt(rec, 0) == 22)) ||
+		(!(alAt(rec, 1) == 3)) ||
+		(!(alAt(rec, 2) == 3)) ||
+		(!(alWrap((5 + tc.u16BeAt(rec, 3))) == alLen(rec))) ||
+		(ephSlot <= 0) ||
+		(!alTruthy(secretSlotLiveP(ephSlot))) ||
+		(!(alLen(hsstateWrappedSec(hs)) == 48))) {
+		return failBang("ERR_NET_PROTO")
+	} else {
+		shMsg := alSub(rec, 5, alLen(rec))
+		psh := parseServerHello(shMsg, sansiocfgKexPolicy(cfg))
+		if (psh == nil) {
+			return failBang("ERR_NET_PROTO")
+		} else {
+			seedOpt := secretSlotAeadOpen(3, ephSlot, ephWrapNonce(), ephWrapAad(), hsstateWrappedSec(hs))
+			secretSlotWipeBang(ephSlot)
+			if ((seedOpt == nil) || (!(alLen(seedOpt) == 32))) {
+				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+			} else {
+				_ = computeKexShared(seedOpt, parsedshGroup(psh), parsedshShare(psh))
+				if false {
+					return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+				}
+				if false {
+					cipher := parsedshCipher(psh)
+					ctag := cipherToCtag(cipher)
+					hl := tc.tlsCipherHashLen(cipher)
+					halg := cipherToHalg(cipher)
+					kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
+					tr1 := alCat(hsstateTranscript(hs), shMsg)
+					slotsAndWrap := func() any {
+						// with-arena
+						thSh := tc.tlsHash(hl, tr1)
+						emptyH := tc.tlsHash(hl, "")
+						z := tc.zeroBytes(hl)
+						early := tc.hkdfExtractH(hl, z, z)
+						dEarly := tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl)
+						hsSec := tc.hkdfExtractH(hl, dEarly, shared)
+						cHs := tc.hkdfExpandLabelH(hl, hsSec, "c hs traffic", thSh, hl)
+						sHs := tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl)
+						dHs := tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl)
+						master := tc.hkdfExtractH(hl, dHs, z)
+						cfWrapK := tc.hkdfExpandLabelH(hl, cHs, "alien cf wrap", "", 32)
+						sMaster := secretSlotFromBytes(master)
+						sCfw := secretSlotFromBytes(cfWrapK)
+						sShs := secretSlotFromBytes(sHs)
+						sShk := func() any { if (sShs > 0) { return secretSlotHkdfExpand(halg, sShs, sansioHkdfLabel(kl, "key", ""), kl) }; return 0 }()
+						wchs := func() any { if (sCfw > 0) { return secretSlotAeadSeal(3, sCfw, cfWrapNonce(), cfWrapAad(), cHs) }; return "" }()
+						return alCons(makeSlotbag(ctag, sMaster, sCfw, sShs, sShk), wchs)
+					}()
+					bag1 := alHead(slotsAndWrap)
+					wrappedChs := alTail(slotsAndWrap)
+					if ((slotbagS0(bag1) <= 0) ||
+						(slotbagS1(bag1) <= 0) ||
+						(slotbagS2(bag1) <= 0) ||
+						(slotbagS3(bag1) <= 0) ||
+						(!(alLen(wrappedChs) == alWrap((hl + 16))))) {
+						wipeSlotBagBang(bag1)
+						return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+					} else {
+						hs1 := makeHsstate(
+							sansioStageShDone(),
+							(parsedshGroup(psh) == grpX25519Mlkem768()),
+							0,
+							wrappedChs,
+							tr1,
+							"",
+							"",
+							nil,
+							"",
+						)
+						ctx1 := makeSansiocorectx(
+							cid,
+							0,
+							0,
+							0,
+							cipherToAeadLimit(cipher),
+							cipherToSuiteId(cipher),
+							nil,
+							slotbagS3(bag1),
+							encodeHsBlob(bag1, hs1),
+						)
+						return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+}
+
+// Verify server Finished verify_data in constant time directly inside SecretSlots.
+// local
+func verifyServerFinishedSlot(cipher int64, sShs int64, thCv string, verifyData string) bool {
+	hl := tc.tlsCipherHashLen(cipher)
+	halg := cipherToHalg(cipher)
+	if ((!(alLen(verifyData) == hl)) || (sShs <= 0) || (!alTruthy(secretSlotLiveP(sShs)))) {
+		return nil
+	} else {
+		fkSl := secretSlotHkdfExpand(halg, sShs, sansioHkdfLabel(hl, "finished", ""), hl)
+		macSl := func() any { if (fkSl > 0) { return secretSlotHmacInto(halg, fkSl, thCv) }; return 0 }()
+		gotSl := func() any { if (macSl > 0) { return secretSlotFromBytes(verifyData) }; return 0 }()
+		ok := func() any { if (gotSl > 0) { return secretSlotCtEq(macSl, gotSl) }; return nil }()
+		_w := pqc.tlsSlotWipeAllBang(fkSl, macSl, gotSl, 0)
+		return ok
+	}
+}
+
+// Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf.
+// local
+func buildClientFinishedRec(cipher int64, cHs string, thSf string) *string {
+	hl := tc.tlsCipherHashLen(cipher)
+	fk := tc.hkdfExpandLabelH(hl, cHs, "finished", "", hl)
+	vd := tc.tlsHmac(hl, fk, thSf)
+	finMsg := hsMsg(20, vd)
+	inner := alCat(finMsg, bytesByte(22))
+	ckeySl := pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, cHs))
+	civ := tc.tlsTrafficIv(cipher, cHs)
+	hdr := sansioBuildRecord(23, 3, tc.zeroBytes(0))
+	aad := alCat(alSub(hdr, 0, 3), tc.bytesU16Be(alWrap((alLen(inner) + 16))))
+	if ((ckeySl <= 0) || (!(alLen(civ) == 12))) {
+		if (ckeySl > 0) {
+			secretSlotWipeBang(ckeySl)
+		}
+		return nil
+	} else {
+		ct := pqc.tlsSlotSeal(cipher, ckeySl, sansioTlsNonce(civ, 0), aad, inner)
+		_w := secretSlotWipeBang(ckeySl)
+		if (!(alLen(ct) == alWrap((alLen(inner) + 16)))) {
+			return nil
+		} else {
+			return alCat(aad, ct)
+		}
+	}
+}
+
+// Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished.
+// local
+func finishHandshake(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, finMsg string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	sMaster := slotbagS0(bag0)
+	sCfw := slotbagS1(bag0)
+	sShs := slotbagS2(bag0)
+	ctag := slotbagCtag(bag0)
+	cipher := ctagToCipher(ctag)
+	hl := tc.tlsCipherHashLen(cipher)
+	halg := cipherToHalg(cipher)
+	kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
+	failBang := func(code string) SansIoStep {
+		wipeSlotBagBang(bag0)
+		return SansStepFatal{CtxId: cid, Code: code}
+	}
+	if ((!(alLen(finMsg) == alWrap((4 + hl)))) ||
+		(!(alAt(finMsg, 0) == 20)) ||
+		(!(tc.u24BeAt(finMsg, 1) == hl))) {
+		return failBang("ERR_NET_PROTO")
+	} else {
+		thCv := tc.tlsHash(hl, hsstateTranscript(hs))
+		vd := alSub(finMsg, 4, alWrap((4 + hl)))
+		if (!(alTruthy(verifyServerFinishedSlot(cipher, sShs, thCv, vd)))) {
+			return failBang("ERR_TLS_BAD_RECORD_MAC")
+		} else {
+			_ = evaluatePeerInfo(cfg, hs, cipher, tq, loMs, hiMs)
+			if false {
+				return failBang(e)
+			}
+			if false {
+				needOut := alWrap((26 + hl))
+				if (outCap < needOut) {
+					return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+				} else {
+					trSf := alCat(hsstateTranscript(hs), finMsg)
+					thSf := tc.tlsHash(hl, trSf)
+					chsOpt := secretSlotAeadOpen(3, sCfw, cfWrapNonce(), cfWrapAad(), hsstateWrappedSec(hs))
+					cfinRec := func() any {
+						if ((!(chsOpt == nil)) && (alLen(chsOpt) == hl)) {
+							// with-arena
+							return buildClientFinishedRec(cipher, chsOpt, thSf)
+						} else {
+							return nil
+						}
+					}()
+					if (cfinRec == nil) {
+						return failBang("ERR_STATE")
+					} else {
+						cApSec := secretSlotHkdfExpand(halg, sMaster, sansioHkdfLabel(hl, "c ap traffic", thSf), hl)
+						sApSec := func() any { if (cApSec > 0) { return secretSlotHkdfExpand(halg, sMaster, sansioHkdfLabel(hl, "s ap traffic", thSf), hl) }; return 0 }()
+						pairSl := func() any { if ((cApSec > 0) && (sApSec > 0)) { return secretSlotConcat(cApSec, sApSec) }; return 0 }()
+						_wt := pqc.tlsSlotWipeAllBang(cApSec, sApSec, 0, 0)
+						wipeSlotBagBang(bag0)
+						if (pairSl <= 0) {
+							return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+						} else {
+							ctxRdy := makeSansiocorectx(
+								cid,
+								1,
+								0,
+								0,
+								cipherToAeadLimit(cipher),
+								cipherToSuiteId(cipher),
+								nil,
+								pairSl,
+								"",
+							)
+							return SansStepDone{Ctx: ctxRdy, OutBytes: cfinRec, Peer: pinfo}
+						}
+					}
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order.
+// local
+func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, msg string, restFrag string, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head HsState; Tail r.Option[SansIoStep] }, string] {
+	stage := hsstateStage(hs)
+	typ := alAt(msg, 0)
+	tr0 := hsstateTranscript(hs)
+	tr1 := alCat(tr0, msg)
+	if (alLen(tr1) > maxTranscript()) {
+		return r.err("ERR_SIZE")
+	} else if ((stage == sansioStageShDone()) && (typ == 8)) {
+		alpn := parseEncryptedExts(msg, sansiocfgAlpn(cfg))
+		if (alpn == nil) {
+			return r.err("ERR_NET_PROTO")
+		} else {
+			return r.ok(
+				alCons(makeHsstate(
+					sansioStageEeDone(),
+					hsstateKexHybrid(hs),
+					hsstateHsRxSeq(hs),
+					hsstateWrappedSec(hs),
+					tr1,
+					restFrag,
+					alpn,
+					nil,
+					"",
+				), r.none()),
+			)
+		}
+	} else if ((stage == sansioStageEeDone()) && (typ == 11)) {
+		ders := parseCertMsg(msg)
+		if (ders == nil) {
+			return r.err("ERR_NET_PROTO")
+		} else {
+			return r.ok(
+				alCons(makeHsstate(
+					sansioStageCertDone(),
+					hsstateKexHybrid(hs),
+					hsstateHsRxSeq(hs),
+					hsstateWrappedSec(hs),
+					tr1,
+					restFrag,
+					hsstateAlpn(hs),
+					ders,
+					"",
+				), r.none()),
+			)
+		}
+	} else if ((stage == sansioStageCertDone()) && (typ == 15)) {
+		cv := parseCertVerifyMsg(msg)
+		ders := hsstateCertDers(hs)
+		hl := tc.tlsCipherHashLen(ctagToCipher(slotbagCtag(bag0)))
+		if ((cv == nil) || (ders == nil)) {
+			return r.err("ERR_NET_PROTO")
+		} else {
+			_ = x509.x509ParseDer(alHead(ders))
+			if false {
+				return r.err("ERR_NET_PROTO")
+			}
+			if false {
+				pub := xext.x509certSpki(leaf)
+				thCert := tc.tlsHash(hl, tr0)
+				if (!(alTruthy(verifyServerCv(alHead(cv), alTail(cv), pub, thCert)))) {
+					return r.err("ERR_NET_PROTO")
+				} else {
+					return r.ok(
+						alCons(makeHsstate(
+							sansioStageCvDone(),
+							hsstateKexHybrid(hs),
+							hsstateHsRxSeq(hs),
+							hsstateWrappedSec(hs),
+							tr1,
+							restFrag,
+							hsstateAlpn(hs),
+							ders,
+							spkiCanonicalBytes(pub),
+						), r.none()),
+					)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	} else if ((stage == sansioStageCvDone()) && (typ == 20)) {
+		if (alLen(restFrag) > 0) {
+			return r.err("ERR_NET_PROTO")
+		} else {
+			return r.ok(alCons(hs, r.some(finishHandshake(ctx, cfg, bag0, hs, msg, tq, loMs, hiMs, outCap))))
+		}
+	} else {
+		return r.err("ERR_NET_PROTO")
+	}
+}
+
+// Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
+// local
+func drainEncHsMsgs(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	fb := hsstateFragBuf(hs)
+	fl := alLen(fb)
+	cid := sansiocorectxCtxId(ctx)
+	sh := sansiocorectxSlotHandle(ctx)
+	if (fl < 4) {
+		ctx1 := makeSansiocorectx(
+			cid,
+			0,
+			0,
+			0,
+			sansiocorectxAeadLimit(ctx),
+			sansiocorectxSuiteId(ctx),
+			nil,
+			sh,
+			encodeHsBlob(bag0, hs),
+		)
+		return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+	} else {
+		mlen := alWrap((4 + tc.u24BeAt(fb, 1)))
+		if (mlen > maxHsFrag()) {
+			wipeSlotBagBang(bag0)
+			return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
+		} else if (fl < mlen) {
+			ctx1 := makeSansiocorectx(
+				cid,
+				0,
+				0,
+				0,
+				sansiocorectxAeadLimit(ctx),
+				sansiocorectxSuiteId(ctx),
+				nil,
+				sh,
+				encodeHsBlob(bag0, hs),
+			)
+			return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+		} else {
+			msg := alSub(fb, 0, mlen)
+			rest := alSub(fb, mlen, fl)
+			_ = applyEncHsMsg(ctx, cfg, bag0, hs, msg, rest, tq, loMs, hiMs, outCap)
+			if false {
+				wipeSlotBagBang(bag0)
+				return SansStepFatal{CtxId: cid, Code: e}
+			}
+			if false {
+				_ = alTail(pr)
+				if false {
+					return done
+				}
+				if false {
+					return drainEncHsMsgs(ctx, cfg, bag0, alHead(pr), tq, loMs, hiMs, outCap)
+				}
+				panic("non-exhaustive")
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
+// local
+func stepEncHsRecord(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, rec string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	ctag := slotbagCtag(bag0)
+	cipher := ctagToCipher(ctag)
+	halg := cipherToHalg(cipher)
+	sShs := slotbagS2(bag0)
+	sShk := slotbagS3(bag0)
+	failBang := func(code string) SansIoStep {
+		wipeSlotBagBang(bag0)
+		return SansStepFatal{CtxId: cid, Code: code}
+	}
+	if ((alLen(rec) < 22) ||
+		(!(alAt(rec, 0) == 23)) ||
+		(!(alAt(rec, 1) == 3)) ||
+		(!(alAt(rec, 2) == 3)) ||
+		(!(alWrap((5 + tc.u16BeAt(rec, 3))) == alLen(rec))) ||
+		(tc.u16BeAt(rec, 3) > maxCiphertext()) ||
+		(cipher <= 0) ||
+		(sShs <= 0) ||
+		(sShk <= 0) ||
+		(!alTruthy(secretSlotLiveP(sShs))) ||
+		(!alTruthy(secretSlotLiveP(sShk)))) {
+		return failBang("ERR_NET_PROTO")
+	} else if (hsstateHsRxSeq(hs) >= 64) {
+		return failBang("ERR_LIMIT")
+	} else {
+		hdr := alSub(rec, 0, 5)
+		ct := alSub(rec, 5, alLen(rec))
+		iv := secretSlotHkdfIv12(halg, sShs, sansioHkdfLabel(12, "iv", ""))
+		seq := hsstateHsRxSeq(hs)
+		inner := func() any { if (alLen(iv) == 12) { return pqc.tlsSlotOpen(cipher, sShk, sansioTlsNonce(iv, seq), hdr, ct) }; return nil }()
+		if (inner == nil) {
+			return failBang("ERR_TLS_BAD_RECORD_MAC")
+		} else {
+			sp := stripInner(inner)
+			if (sp == nil) {
+				return failBang("ERR_NET_PROTO")
+			} else if (!(alHead(sp) == 22)) {
+				return failBang("ERR_NET_PROTO")
+			} else if ((alLen(alTail(sp)) == 0) || (alLen(alTail(sp)) > maxPlaintext())) {
+				return failBang("ERR_NET_PROTO")
+			} else if (alWrap((alLen(hsstateFragBuf(hs)) + alLen(alTail(sp)))) > maxHsFrag()) {
+				return failBang("ERR_SIZE")
+			} else {
+				hs1 := makeHsstate(
+					hsstateStage(hs),
+					hsstateKexHybrid(hs),
+					alWrap((seq + 1)),
+					hsstateWrappedSec(hs),
+					hsstateTranscript(hs),
+					alCat(hsstateFragBuf(hs), alTail(sp)),
+					hsstateAlpn(hs),
+					hsstateCertDers(hs),
+					hsstateCvPubkey(hs),
+				)
+				return drainEncHsMsgs(ctx, cfg, bag0, hs1, tq, loMs, hiMs, outCap)
+			}
+		}
+	}
+}
+
+// Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
+// local
+func stepSingleHsRec(ctx SansIoCoreCtx, cfg SansIoCfg, rec string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	if (alTruthy(sansiocorectxWiped(ctx)) ||
+		(sansiocorectxEpoch(ctx) > 0) ||
+		(sansiocorectxSlotHandle(ctx) <= 0)) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+	} else if ((alLen(rec) == 6) &&
+		(alAt(rec, 0) == 20) &&
+		(alAt(rec, 1) == 3) &&
+		(alAt(rec, 2) == 3) &&
+		(alAt(rec, 3) == 0) &&
+		(alAt(rec, 4) == 1) &&
+		(alAt(rec, 5) == 1)) {
+		return SansStepOk{Ctx: ctx, OutBytes: "", Ev: SansEvNone{}}
+	} else {
+		dec := decodeHsBlob(sansiocorectxHsState(ctx))
+		if (dec == nil) {
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		} else {
+			bag0 := alHead(dec)
+			hs := alTail(dec)
+			if (hsstateStage(hs) == sansioStageChSent()) {
+				return stepServerHello(ctx, cfg, bag0, hs, rec)
+			} else {
+				return stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs, hiMs, outCap)
+			}
+		}
+	}
+}
+
+// Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
+// feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+// local
+func onHsRecordsLoop(ctx SansIoCoreCtx, cfg SansIoCfg, buf string, off int64, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	n := alLen(buf)
+	cid := sansiocorectxCtxId(ctx)
+	if (off == n) {
+		return SansStepOk{Ctx: ctx, OutBytes: "", Ev: SansEvNone{}}
+	} else if (alWrap((off + 5)) > n) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+	} else {
+		plen := tc.u16BeAt(buf, alWrap((off + 3)))
+		end := alWrap((alWrap((off + 5)) + plen))
+		if ((plen > maxCiphertext()) || (end > n)) {
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+		} else {
+			rec := alSub(buf, off, end)
+			__xar_m := stepSingleHsRec(ctx, cfg, rec, tq, loMs, hiMs, outCap)
+			if __xar_v, ok := __xar_m.(SansStepOk); ok {
+				ctx1 := __xar_v.Ctx
+				_ = ctx1
+				if (end == n) {
+					return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+				} else {
+					return onHsRecordsLoop(ctx1, cfg, buf, end, tq, loMs, hiMs, outCap)
+				}
+			}
+			if __xar_v, ok := __xar_m.(SansStepDone); ok {
+				ctxRdy := __xar_v.Ctx
+				_ = ctxRdy
+				cfin := __xar_v.OutBytes
+				_ = cfin
+				pinfo := __xar_v.Peer
+				_ = pinfo
+				if (end == n) {
+					return SansStepDone{Ctx: ctxRdy, OutBytes: cfin, Peer: pinfo}
+				} else {
+					sansioWipeCtxSlotsBang(ctxRdy)
+					return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SansStepRetry); ok {
+				ctxR := __xar_v.Ctx
+				_ = ctxR
+				code := __xar_v.Code
+				_ = code
+				return SansStepRetry{Ctx: ctxR, Code: code}
+			}
+			if __xar_v, ok := __xar_m.(SansStepFatal); ok {
+				fid := __xar_v.CtxId
+				_ = fid
+				code := __xar_v.Code
+				_ = code
+				return SansStepFatal{CtxId: fid, Code: code}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
+func sansioOnHsRecord(ctx SansIoCoreCtx, cfg SansIoCfg, recBytes string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+	if (alLen(recBytes) <= 0) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: sansiocorectxCtxId(ctx), Code: "ERR_NET_PROTO"}
+	} else {
+		multi := ((alLen(recBytes) >= 5) && (alWrap((5 + tc.u16BeAt(recBytes, 3))) < alLen(recBytes)))
+		if (alTruthy(multi) && (outCap < 80)) {
+			return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+		} else {
+			return onHsRecordsLoop(ctx, cfg, recBytes, 0, tq, loMs, hiMs, outCap)
+		}
+	}
+}
+
+// Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body.
+// local
+func validNstLoop(body string, off int64, n int64, cnt int64) bool {
+	if (off == n) {
+		return (cnt > 0)
+	} else if ((cnt >= 8) || (alWrap((off + 17)) > n) || (!(alAt(body, off) == 4))) {
+		return nil
+	} else {
+		mlen := alWrap((4 + tc.u24BeAt(body, alWrap((off + 1)))))
+		end := alWrap((off + mlen))
+		if ((mlen < 17) || (end > n)) {
+			return nil
+		} else {
+			msg := alSub(body, off, end)
+			tOff := alWrap((13 + alAt(msg, 12)))
+			if (alWrap((tOff + 2)) > mlen) {
+				return nil
+			} else {
+				tlen := tc.u16BeAt(msg, tOff)
+				if ((tlen <= 0) || (parseExtsExact(msg, alWrap((alWrap((tOff + 2)) + tlen))) == nil)) {
+					return nil
+				} else {
+					return validNstLoop(body, end, n, alWrap((cnt + 1)))
+				}
+			}
+		}
+	}
+}
+
+// True iff body consists of 1..8 valid RFC 8446 NewSessionTicket handshake messages (discarded cleanly).
+// local
+func validNstP(body string) bool {
+	return validNstLoop(body, 0, alLen(body), 0)
+}
+
+// Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
+// Advances rx-seq (or rotates RX half of pair-slot on authenticated KeyUpdate); wipes slot on fatal error/alert.
+func sansioOpenApp(ctx SansIoCoreCtx, recBytes string, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	pairSl := sansiocorectxSlotHandle(ctx)
+	failBang := func(code string) SansIoStep {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: code}
+	}
+	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
+		return failBang("ERR_STATE")
+	} else if ((sansiocorectxRxSeq(ctx) < 0) || (sansiocorectxRxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
+		return failBang("ERR_LIMIT")
+	} else if ((alLen(recBytes) < 22) ||
+		(!(alAt(recBytes, 0) == 23)) ||
+		(!(alAt(recBytes, 1) == 3)) ||
+		(!(alAt(recBytes, 2) == 3)) ||
+		(!(alWrap((5 + tc.u16BeAt(recBytes, 3))) == alLen(recBytes))) ||
+		(tc.u16BeAt(recBytes, 3) > maxCiphertext())) {
+		return failBang("ERR_NET_PROTO")
+	} else {
+		plen := secretSlotLen(pairSl)
+		cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
+		hl := tc.tlsCipherHashLen(cipher)
+		halg := cipherToHalg(cipher)
+		kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
+		rxSec := secretSlotSlice(pairSl, hl, hl)
+		rxKey := func() any { if (rxSec > 0) { return secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(kl, "key", ""), kl) }; return 0 }()
+		iv := func() any { if (rxSec > 0) { return secretSlotHkdfIv12(halg, rxSec, sansioHkdfLabel(12, "iv", "")) }; return "" }()
+		hdr := alSub(recBytes, 0, 5)
+		ct := alSub(recBytes, 5, alLen(recBytes))
+		if ((rxSec <= 0) || (rxKey <= 0) || (!(alLen(iv) == 12))) {
+			pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+			return failBang("ERR_STATE")
+		} else {
+			inner := pqc.tlsSlotOpen(cipher, rxKey, sansioTlsNonce(iv, sansiocorectxRxSeq(ctx)), hdr, ct)
+			if (inner == nil) {
+				pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+				return failBang("ERR_TLS_BAD_RECORD_MAC")
+			} else {
+				sp := stripInner(inner)
+				if (sp == nil) {
+					pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+					return failBang("ERR_NET_PROTO")
+				} else {
+					ict := alHead(sp)
+					body := alTail(sp)
+					ctxNext := makeSansiocorectx(
+						cid,
+						sansiocorectxEpoch(ctx),
+						sansiocorectxTxSeq(ctx),
+						alWrap((sansiocorectxRxSeq(ctx) + 1)),
+						sansiocorectxAeadLimit(ctx),
+						sansiocorectxSuiteId(ctx),
+						nil,
+						pairSl,
+						"",
+					)
+					if (ict == 23) {
+						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+						if (alLen(body) > maxPlaintext()) {
+							return failBang("ERR_NET_PROTO")
+						} else if (alLen(body) > outCap) {
+							return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+						} else {
+							return SansStepOk{Ctx: ctxNext, OutBytes: body, Ev: SansEvPlaintext{Data: body}}
+						}
+					} else if (ict == 21) {
+						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+						if (!(alLen(body) == 2)) {
+							return failBang("ERR_NET_PROTO")
+						} else {
+							lvl := alAt(body, 0)
+							desc := alAt(body, 1)
+							if (!((lvl == 1) || (lvl == 2))) {
+								return failBang("ERR_NET_PROTO")
+							} else if (desc == 0) {
+								return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvCloseNotify{}}
+							} else if ((lvl == 1) && (desc == 90)) {
+								return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvNone{}}
+							} else {
+								ctxW := sansioScrubCtxBang(ctxNext)
+								return SansStepOk{Ctx: ctxW, OutBytes: "", Ev: SansEvFatalAlert{Desc: desc}}
+							}
+						}
+					} else if (ict == 22) {
+						if ((alLen(body) == 5) &&
+							(alAt(body, 0) == 24) &&
+							(tc.u24BeAt(body, 1) == 1) &&
+							(alAt(body, 4) <= 1)) {
+							req := (alAt(body, 4) == 1)
+							txSec := secretSlotSlice(pairSl, 0, hl)
+							nrxSec := secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(hl, "traffic upd", ""), hl)
+							newPair := func() any { if ((txSec > 0) && (nrxSec > 0)) { return secretSlotConcat(txSec, nrxSec) }; return 0 }()
+							_w := pqc.tlsSlotWipeAllBang(rxSec, rxKey, txSec, nrxSec)
+							if (newPair <= 0) {
+								return failBang("ERR_STATE")
+							} else {
+								secretSlotWipeBang(pairSl)
+								ctxKu := makeSansiocorectx(
+									cid,
+									alWrap((sansiocorectxEpoch(ctx) + 1)),
+									sansiocorectxTxSeq(ctx),
+									0,
+									sansiocorectxAeadLimit(ctx),
+									sansiocorectxSuiteId(ctx),
+									nil,
+									newPair,
+									"",
+								)
+								return SansStepOk{Ctx: ctxKu, OutBytes: "", Ev: SansEvKeyUpdate{UpdateReq: req}}
+							}
+						} else if alTruthy(validNstP(body)) {
+							pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+							return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvNone{}}
+						} else {
+							pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+							return failBang("ERR_NET_PROTO")
+						}
+					} else {
+						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+						return failBang("ERR_NET_PROTO")
+					}
+				}
+			}
+		}
+	}
+}
+
+// Seal an inner plaintext with content type ict using TX half of pair-slot at tx-seq.
+// local
+func sealInnerRecord(ctx SansIoCoreCtx, ict int64, body string, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	pairSl := sansiocorectxSlotHandle(ctx)
+	need := alWrap((22 + alLen(body)))
+	if (alTruthy(sansiocorectxWiped(ctx)) || (pairSl <= 0)) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+	} else if (sansiocorectxEpoch(ctx) < 1) {
+		return SansStepRetry{Ctx: ctx, Code: "ERR_STATE"}
+	} else if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+	} else if ((sansiocorectxTxSeq(ctx) < 0) || (sansiocorectxTxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_LIMIT"}
+	} else if (alLen(body) > maxPlaintext()) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
+	} else if (outCap < need) {
+		return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+	} else {
+		plen := secretSlotLen(pairSl)
+		cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
+		hl := tc.tlsCipherHashLen(cipher)
+		halg := cipherToHalg(cipher)
+		kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
+		txSec := secretSlotSlice(pairSl, 0, hl)
+		txKey := func() any { if (txSec > 0) { return secretSlotHkdfExpand(halg, txSec, sansioHkdfLabel(kl, "key", ""), kl) }; return 0 }()
+		iv := func() any { if (txSec > 0) { return secretSlotHkdfIv12(halg, txSec, sansioHkdfLabel(12, "iv", "")) }; return "" }()
+		if ((txSec <= 0) || (txKey <= 0) || (!(alLen(iv) == 12))) {
+			pqc.tlsSlotWipeAllBang(txSec, txKey, 0, 0)
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		} else {
+			inner := alCat(body, bytesByte(ict))
+			aad := alCat(bytesByte(23), alCat(bytesByte(3), alCat(bytesByte(3), tc.bytesU16Be(alWrap((alLen(inner) + 16))))))
+			ct := pqc.tlsSlotSeal(cipher, txKey, sansioTlsNonce(iv, sansiocorectxTxSeq(ctx)), aad, inner)
+			_w := pqc.tlsSlotWipeAllBang(txSec, txKey, 0, 0)
+			if (!(alLen(ct) == alWrap((alLen(inner) + 16)))) {
+				sansioWipeCtxSlotsBang(ctx)
+				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+			} else {
+				wire := alCat(aad, ct)
+				ctx1 := makeSansiocorectx(
+					cid,
+					sansiocorectxEpoch(ctx),
+					alWrap((sansiocorectxTxSeq(ctx) + 1)),
+					sansiocorectxRxSeq(ctx),
+					sansiocorectxAeadLimit(ctx),
+					sansiocorectxSuiteId(ctx),
+					nil,
+					pairSl,
+					"",
+				)
+				return SansStepOk{Ctx: ctx1, OutBytes: wire, Ev: SansEvNone{}}
+			}
+		}
+	}
+}
+
+// Seal one application plaintext record (type 23) enforcing pre-Ready refusal, AEAD limits, and out-cap.
+func sansioSealApp(ctx SansIoCoreCtx, pt string, outCap int64) SansIoStep {
+	return sealInnerRecord(ctx, 23, pt, outCap)
+}
+
+// Seal a TLS 1.3 KeyUpdate record under the current TX key, then advance TX half of pair-slot strictly after sealing.
+func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIoStep {
+	cid := sansiocorectxCtxId(ctx)
+	pairSl := sansiocorectxSlotHandle(ctx)
+	kuBody := hsMsg(24, bytesByte(func() any { if alTruthy(updateReq) { return 1 }; return 0 }()))
+	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+	} else if (outCap < 27) {
+		return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+	} else {
+		__xar_m := sealInnerRecord(ctx, 22, kuBody, outCap)
+		if __xar_v, ok := __xar_m.(SansStepOk); ok {
+			wire := __xar_v.OutBytes
+			_ = wire
+			plen := secretSlotLen(pairSl)
+			cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
+			hl := tc.tlsCipherHashLen(cipher)
+			halg := cipherToHalg(cipher)
+			txSec := secretSlotSlice(pairSl, 0, hl)
+			rxSec := secretSlotSlice(pairSl, hl, hl)
+			ntxSec := func() any { if (txSec > 0) { return secretSlotHkdfExpand(halg, txSec, sansioHkdfLabel(hl, "traffic upd", ""), hl) }; return 0 }()
+			newPair := func() any { if ((ntxSec > 0) && (rxSec > 0)) { return secretSlotConcat(ntxSec, rxSec) }; return 0 }()
+			_w := pqc.tlsSlotWipeAllBang(txSec, rxSec, ntxSec, 0)
+			if (newPair <= 0) {
+				sansioWipeCtxSlotsBang(ctx)
+				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+			} else {
+				secretSlotWipeBang(pairSl)
+				ctx1 := makeSansiocorectx(
+					cid,
+					alWrap((sansiocorectxEpoch(ctx) + 1)),
+					0,
+					sansiocorectxRxSeq(ctx),
+					sansiocorectxAeadLimit(ctx),
+					sansiocorectxSuiteId(ctx),
+					nil,
+					newPair,
+					"",
+				)
+				return SansStepOk{Ctx: ctx1, OutBytes: wire, Ev: SansEvNone{}}
+			}
+		}
+		if __xar_v, ok := __xar_m.(SansStepRetry); ok {
+			ctxR := __xar_v.Ctx
+			_ = ctxR
+			code := __xar_v.Code
+			_ = code
+			return SansStepRetry{Ctx: ctxR, Code: code}
+		}
+		if __xar_v, ok := __xar_m.(SansStepFatal); ok {
+			fid := __xar_v.CtxId
+			_ = fid
+			code := __xar_v.Code
+			_ = code
+			return SansStepFatal{CtxId: fid, Code: code}
+		}
+		if _, ok := __xar_m.(SansStepDone); ok {
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Seal a TLS 1.3 authenticated close_notify alert (level=1 warning, desc=0) under the current TX key.
+func sansioSealCloseNotify(ctx SansIoCoreCtx, outCap int64) SansIoStep {
+	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
+		sansioWipeCtxSlotsBang(ctx)
+		return SansStepFatal{CtxId: sansiocorectxCtxId(ctx), Code: "ERR_STATE"}
+	} else {
+		return sealInnerRecord(ctx, 21, alCat(bytesByte(1), bytesByte(0)), outCap)
+	}
+}
+
+// Unconditionally wipe every SecretSlot referenced by ctx and return an idempotently scrubbed ctx.
+func sansioScrubCtxBang(ctx SansIoCoreCtx) SansIoCoreCtx {
+	_w := sansioWipeCtxSlotsBang(ctx)
+	return makeSansiocorectx(
+		sansiocorectxCtxId(ctx),
+		sansiocorectxEpoch(ctx),
+		sansiocorectxTxSeq(ctx),
+		sansiocorectxRxSeq(ctx),
+		sansiocorectxAeadLimit(ctx),
+		sansiocorectxSuiteId(ctx),
+		true,
+		0,
+		"",
+	)
+}
+
+// Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share).
+// local
+func buildServerHelloMsg(shRand string, cipher int64, grp int64, share string) string {
+	svExt := tlsExt(43, alCat(bytesByte(3), bytesByte(4)))
+	ksExt := tlsExt(51, encodeKeyShareEntry(grp, share))
+	exts := alCat(svExt, ksExt)
+	var sb Strbuf = strbufNew(alWrap((48 + alLen(exts)))) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, 3) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(sb_2, 3) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, shRand) // !unique
+	var sb_5 Strbuf = strbufPushByteBang(sb_4, 0) // !unique
+	var sb_6 Strbuf = pushU16Be(sb_5, cipher) // !unique
+	var sb_7 Strbuf = strbufPushByteBang(sb_6, 0) // !unique
+	var sb_8 Strbuf = pushU16Be(sb_7, alLen(exts)) // !unique
+	var sb_9 Strbuf = strbufPushStrBang(sb_8, exts) // !unique
+	return hsMsg(2, strbufToStr(sb_9))
+}
+
+// Build an RFC 8446 Certificate handshake message from DER cert list.
+// local
+// !unique: sb: !strbuf
+func buildCertEntriesLoop(ders []string, sb Strbuf) string {
+	if (ders == nil) {
+		return strbufToStr(sb)
+	} else {
+		d := alHead(ders)
+		var s1 Strbuf = pushU24Be(sb, alLen(d)) // !unique
+		var s2 Strbuf = strbufPushStrBang(s1, d) // !unique
+		var s3 Strbuf = pushU16Be(s2, 0) // !unique
+		return buildCertEntriesLoop(alTail(ders), s3)
+	}
+}
+
+// Encode an RFC 8446 Certificate handshake message with empty context.
+// local
+func buildCertMsg(ders []string) string {
+	entries := buildCertEntriesLoop(ders, strbufNew(256))
+	var sb Strbuf = strbufNew(alWrap((4 + alLen(entries)))) // !unique
+	var sb_2 Strbuf = strbufPushByteBang(sb, 0) // !unique
+	var sb_3 Strbuf = pushU24Be(sb_2, alLen(entries)) // !unique
+	var sb_4 Strbuf = strbufPushStrBang(sb_3, entries) // !unique
+	return hsMsg(11, strbufToStr(sb_4))
+}
+
+// Parse ClientHello record header & first key_share entry with full bounds checks.
+// local
+func extractChFirstKex(chRec string) r.Result[[]any, string] {
+	if ((alLen(chRec) < 50) ||
+		(!(alAt(chRec, 0) == 22)) ||
+		(!(alWrap((5 + tc.u16BeAt(chRec, 3))) == alLen(chRec)))) {
+		return r.err("ERR_NET_PROTO")
+	} else {
+		chMsg := alSub(chRec, 5, alLen(chRec))
+		clen := alLen(chMsg)
+		if ((clen < 42) || (!(alAt(chMsg, 0) == 1)) || (!(alWrap((4 + tc.u24BeAt(chMsg, 1))) == clen))) {
+			return r.err("ERR_NET_PROTO")
+		} else {
+			sidLen := alAt(chMsg, 38)
+			csOff := alWrap((39 + sidLen))
+			if (alWrap((csOff + 2)) > clen) {
+				return r.err("ERR_NET_PROTO")
+			} else {
+				csLen := tc.u16BeAt(chMsg, csOff)
+				compOff := alWrap((alWrap((csOff + 2)) + csLen))
+				if (alWrap((compOff + 1)) > clen) {
+					return r.err("ERR_NET_PROTO")
+				} else {
+					compLen := alAt(chMsg, compOff)
+					extOff := alWrap((alWrap((compOff + 1)) + compLen))
+					if (extOff > clen) {
+						return r.err("ERR_NET_PROTO")
+					} else {
+						exts := parseExtsExact(chMsg, extOff)
+						if ((exts == nil) || (!(alHas(exts, 51)))) {
+							return r.err("ERR_NET_PROTO")
+						} else {
+							ks := alGet(exts, 51)
+							if (alLen(ks) < 6) {
+								return r.err("ERR_NET_PROTO")
+							} else {
+								grp := tc.u16BeAt(ks, 2)
+								klen := tc.u16BeAt(ks, 4)
+								if ((klen <= 0) || (alWrap((6 + klen)) > alLen(ks))) {
+									return r.err("ERR_NET_PROTO")
+								} else {
+									return r.ok([]any{chMsg, grp, alSub(ks, 6, alWrap((6 + klen)))})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Build a complete RFC 8446 + X25519MLKEM768 server flight (ServerHello rec || Encrypted EE+Cert+CV+Fin rec)
+// answering a ClientHello record, returning (flight-wire . (s-ap-sec . c-ap-sec)) for self-tests and peer tests.
+func sansioBuildServerFlight(chRec string, cipher int64, alpn string, certDers []string, ed25519Seed32 string, srvSeed32 string) r.Result[struct{ Head string; Tail struct{ Head string; Tail string } }, string] {
+	if ((!(alLen(ed25519Seed32) == 32)) || (!(alLen(srvSeed32) == 32)) || (certDers == nil)) {
+		return r.err("ERR_ARG")
+	} else {
+		_ = extractChFirstKex(chRec)
+		if false {
+			return r.err(e)
+		}
+		if false {
+			chMsg := alAt(parsed, 0)
+			grp := alAt(parsed, 1)
+			cShare := alAt(parsed, 2)
+			shRand := tc.hkdfExpandLabelH(32, srvSeed32, "srv sh rand", "", 32)
+			sxSk := tc.hkdfExpandLabelH(32, srvSeed32, "srv x25519 sk", "", 32)
+			mlM := tc.hkdfExpandLabelH(32, srvSeed32, "srv mlkem m", "", 32)
+			kexR := func() any {
+				if (grp == grpX25519Mlkem768()) {
+					_ = kem.x25519Mlkem768ServerEncaps(cShare, mlM, sxSk)
+					if false {
+						return r.err(e)
+					}
+					if false {
+						return r.ok(alCons(kem.kemencCt(enc), kem.kemencSs(enc)))
+					}
+					return nil
+				} else {
+					_ = c.x25519Base(sxSk)
+					if false {
+						return r.err(e)
+					}
+					if false {
+						_ = c.x25519(sxSk, cShare)
+						if false {
+							return r.err(e)
+						}
+						if false {
+							return r.ok(alCons(spub, sh))
+						}
+						return nil
+					}
+					return nil
+				}
+			}()
+			_ = kexR
+			if false {
+				return r.err("ERR_STATE")
+			}
+			if false {
+				sShare := alHead(kpr)
+				shared := alTail(kpr)
+				shMsg := buildServerHelloMsg(shRand, cipher, grp, sShare)
+				hl := tc.tlsCipherHashLen(cipher)
+				z := tc.zeroBytes(hl)
+				emptyH := tc.tlsHash(hl, "")
+				early := tc.hkdfExtractH(hl, z, z)
+				dEarly := tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl)
+				hsSec := tc.hkdfExtractH(hl, dEarly, shared)
+				trSh := alCat(chMsg, shMsg)
+				thSh := tc.tlsHash(hl, trSh)
+				sHs := tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl)
+				dHs := tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl)
+				master := tc.hkdfExtractH(hl, dHs, z)
+				eeExts := buildAlpnExt(alpn)
+				eeMsg := hsMsg(8, alCat(tc.bytesU16Be(alLen(eeExts)), eeExts))
+				certMsg := buildCertMsg(certDers)
+				trCert := alCat(trSh, alCat(eeMsg, certMsg))
+				thCert := tc.tlsHash(hl, trCert)
+				cvInput := alCat("                                                                ", alCat("TLS 1.3, server CertificateVerify", alCat(bytesByte(0), thCert)))
+				_ = c.ed25519Sign(ed25519Seed32, cvInput)
+				if false {
+					return r.err("ERR_STATE")
+				}
+				if false {
+					cvMsg := hsMsg(15, alCat(tc.bytesU16Be(2055), alCat(tc.bytesU16Be(alLen(cvSig)), cvSig)))
+					trCv := alCat(trCert, cvMsg)
+					thCv := tc.tlsHash(hl, trCv)
+					sfk := tc.hkdfExpandLabelH(hl, sHs, "finished", "", hl)
+					sfinMsg := hsMsg(20, tc.tlsHmac(hl, sfk, thCv))
+					trSf := alCat(trCv, sfinMsg)
+					thSf := tc.tlsHash(hl, trSf)
+					sAp := tc.hkdfExpandLabelH(hl, master, "s ap traffic", thSf, hl)
+					cAp := tc.hkdfExpandLabelH(hl, master, "c ap traffic", thSf, hl)
+					inner := alCat(eeMsg, alCat(certMsg, alCat(cvMsg, alCat(sfinMsg, bytesByte(22)))))
+					skeySl := pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, sHs))
+					siv := tc.tlsTrafficIv(cipher, sHs)
+					aad := alCat(bytesByte(23), alCat(bytesByte(3), alCat(bytesByte(3), tc.bytesU16Be(alWrap((alLen(inner) + 16))))))
+					if ((skeySl <= 0) || (!(alLen(siv) == 12))) {
+						if (skeySl > 0) {
+							secretSlotWipeBang(skeySl)
+						}
+						return r.err("ERR_STATE")
+					} else {
+						ct := pqc.tlsSlotSeal(cipher, skeySl, sansioTlsNonce(siv, 0), aad, inner)
+						_w := secretSlotWipeBang(skeySl)
+						if (!(alLen(ct) == alWrap((alLen(inner) + 16)))) {
+							return r.err("ERR_STATE")
+						} else {
+							shRec := sansioBuildRecord(22, 3, shMsg)
+							flight := alCat(shRec, alCat(aad, ct))
+							return r.ok(alCons(flight, alCons(sAp, cAp)))
+						}
+					}
+				}
+				panic("non-exhaustive")
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Build the deterministic RFC 8446 + X25519MLKEM768 boot self-test fixture matching
+// os_net_tls_native/tls-sans-io-port-self-test-p (sni="selftest.lan", alpn="http/1.1", seed32).
+// Returns (self-test-pin32 . self-test-flight-wire).
+func sansioSelfTestFixture() struct{ Head string; Tail string } {
+	srvEdSeed := alCat("SelftestEd25519K", "eySeed0123456789")
+	srvKexSeed := alCat("SelftestKexSeed!", "9876543210fedcba")
+	cliSeed32 := alCat("0123456789abcdef", "fedcba9876543210")
+	edPub := func() any {
+		_ = c.ed25519PublicKey(srvEdSeed)
+		if false {
+			return p
+		}
+		if false {
+			return ""
+		}
+		return nil
+	}()
+	spec := x509.makeCertbuildspec(
+		1,
+		[]any{alCons("CN", "selftest.lan")},
+		[]any{alCons("CN", "selftest.lan")},
+		1700000000,
+		1700000500,
+		nil,
+		nil,
+		0,
+		xext.kuDigitalSignature(),
+		[]any{xext.oidEkuServerAuth()},
+		[]any{"selftest.lan"},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	certDer := func() any {
+		_ = x509.x509BuildSelfSigned(spec, x509.prived25519(srvEdSeed, edPub))
+		if false {
+			return d
+		}
+		if false {
+			return ""
+		}
+		return nil
+	}()
+	pin32 := func() any {
+		_ = sansioX509PubkeyPin(xext.pked25519(edPub))
+		if false {
+			return p
+		}
+		if false {
+			return ""
+		}
+		return nil
+	}()
+	cfg := makeSansiocfg(3, 1, "selftest.lan", "http/1.1", nil, []any{pin32}, 100)
+	_ = sansioInitCh(cfg, cliSeed32, 4096)
+	if false {
+		return struct{ Head string; Tail string }{Head: "", Tail: ""}
+	}
+	if false {
+		ctx0 := alHead(initPr)
+		chRec := alTail(initPr)
+		_w := sansioScrubCtxBang(ctx0)
+		_ = sansioBuildServerFlight(
+			chRec,
+			sansioCsAes128Gcm(),
+			"http/1.1",
+			[]any{certDer},
+			srvEdSeed,
+			srvKexSeed,
+		)
+		if false {
+			return struct{ Head string; Tail string }{Head: "", Tail: ""}
+		}
+		if false {
+			return struct{ Head string; Tail string }{Head: pin32, Tail: alHead(tup)}
+		}
+		panic("non-exhaustive")
+	}
+	panic("non-exhaustive")
+}
+
