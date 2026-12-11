@@ -1075,9 +1075,17 @@ async function readV2BodyBounded(response, maxRespBytes, rec, controller) {
         break;
       }
       const val = step.value;
-      const u8 = val instanceof Uint8Array
-        ? new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
-        : toByteSnapshot(val);
+      let u8;
+      if (val instanceof Uint8Array) {
+        u8 = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      } else if (val instanceof ArrayBuffer) {
+        u8 = new Uint8Array(val);
+      } else if (ArrayBuffer.isView(val)) {
+        u8 = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      } else {
+        try { await reader.cancel(); } catch (_e) { /* ignore */ }
+        return { ok: false, code: "read_failed" };
+      }
       if (u8.byteLength === 0) {
         continue;
       }
@@ -1158,7 +1166,7 @@ export function checkV2NoPreflight(method, headers = []) {
  * from non-redirect 3xx (e.g. 304) and enforcing exposed ACAO readability (v3 Section 6.1).
  */
 export function checkV2ResponseAcaoAnd3xx(status, responseType, tabOrigin, hostOrigin, acaoVal) {
-  if (responseType === "opaqueredirect" || V2_REDIRECT_STATUSES.has(status)) {
+  if (responseType === "opaqueredirect" || responseType === "opaque" || responseType === "error" || V2_REDIRECT_STATUSES.has(status)) {
     return { ok: false, code: "fetch_rejected" };
   }
   if (status >= 300 && status <= 399) {
@@ -1240,22 +1248,23 @@ export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {})
     nav = typeof navigator !== "undefined" ? navigator : null,
   ) {
     const dispatchId = Number(req && req.dispatchId);
-    if (!Number.isSafeInteger(dispatchId) || dispatchId < 1) {
+    if (!Number.isSafeInteger(dispatchId) || dispatchId < 1 || dispatchId > 4503599627370495) {
       return { ok: false, code: "ERR_ARG" };
     }
     if (!checkByobSupport()) {
       return { ok: false, code: "ERR_NOSYS" };
     }
+    const rawUrlStr = String((req && req.url) || "");
     let parsedUrl;
     try {
-      parsedUrl = new URL(String(req.url || ""));
+      parsedUrl = new URL(rawUrlStr);
     } catch (_err) {
       return { ok: false, code: "ERR_ARG" };
     }
-    if (parsedUrl.protocol !== "https:") {
+    if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || parsedUrl.hash) {
       return { ok: false, code: "ERR_RIGHTS" };
     }
-    const envCheck = checkBrowserEnvSync(parsedUrl.href, nav);
+    const envCheck = checkBrowserEnvSync(rawUrlStr, nav);
     if (!envCheck.ok) {
       return { ok: false, code: envCheck.code };
     }
@@ -1355,6 +1364,9 @@ export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {})
         acaoVal,
       );
       if (!respCheck.ok) {
+        if (response && response.body && typeof response.body.cancel === "function") {
+          try { await response.body.cancel(); } catch (_e) { /* ignore */ }
+        }
         return { ok: false, code: respCheck.code };
       }
       const bodyStep = method === "HEAD"

@@ -275,8 +275,27 @@
                ((res/Ok s) s) ((res/Err _) (error "exit 2"))))
          (t7 (nw/os-net-wasm-v2-teardown-gen t6 "tab-0" 2))
          (ok (chk (and (err-eq? (nw/os-net-wasm-v2-poll-ticket t7 "auth-0" 1 "tab-0" 2 101) "ERR_STALE")
-                       (err-eq? (nw/os-net-wasm-v2-poll-ticket t7 "auth-0" 1 "tab-0" 2 102) "ERR_STALE"))
-                  "V2 generation teardown reclaims all (tab_slot, tab_gen) receipts" ok)))
+                       (err-eq? (nw/os-net-wasm-v2-poll-ticket t7 "auth-0" 1 "tab-0" 2 102) "ERR_STALE")
+                       ;; Post-teardown admission MUST fail closed ERR_STALE & same-gen rebind MUST stay ERR_EXIST
+                       (err-eq? (nw/os-net-wasm-v2-admit t7 "auth-0" 1 "tab-0" 2 "120" "72057594037927935"
+                                                         "https://tab.example" "https://api.example/post-td" "GET" nil)
+                                "ERR_STALE")
+                       (err-eq? (nw/os-net-wasm-v2-register-tab t7 "auth-0" 1 "tab-0" 2 "https://tab.example" "888")
+                                "ERR_EXIST")
+                       ;; Same-host allow-host-origin MUST STILL reject unsafe methods & restricted headers
+                       (err-eq? (nw/os-net-wasm-v2-admit t-allow "auth-0" 1 "tab-0" 1 "12" "1"
+                                                         "https://tab.example" "https://host.example/del" "DELETE" nil)
+                                "ERR_ARG")
+                       (err-eq? (nw/os-net-wasm-v2-admit t-allow "auth-0" 1 "tab-0" 1 "13" "1"
+                                                         "https://tab.example" "https://host.example/hdr" "GET"
+                                                         (list (cons "Authorization" "Bearer x")))
+                                "ERR_RIGHTS")
+                       ;; Delimiter '#' injection in slot names & invalid did in record-no-handle-final rejected ERR_ARG
+                       (err-eq? (nw/os-net-wasm-v2-register-tab t-unreg "a#1" 1 "tab-0" 1 "https://tab.example" "1")
+                                "ERR_ARG")
+                       (err-eq? (nw/os-net-wasm-v2-record-no-handle-final t4 "auth-0" 1 "tab-0" 2 0 (nw/WASM-V2-EXIT-ADMISSION-FAIL))
+                                "ERR_ARG"))
+                  "V2 teardown tombstones tab binding, same-host enforces method/restricted headers & slot/did bounds" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
@@ -380,6 +399,14 @@
                       "const brSame = createV2TabFetchBridge({ authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 2, navTokenStr: '42', hostOrigin: 'https://h.test', tabOrigin: 'https://h.test', allowHostOrigin: true }, () => ({ ok: true }), { wasmAdmitFn: () => ({ ok: true }) });\n"
                       "const rRestr = await brSame.executeV2Ticket({ dispatchId: 5, url: 'https://h.test/a', method: 'GET', headers: [['Authorization', 'Bearer x']] }, mockFetch);\n"
                       "assert(!rRestr.ok && rRestr.code === 'ERR_RIGHTS', 'same-host restricted header rejected unconditionally (F8)');\n"
+                      "const rUser = await brSame.executeV2Ticket({ dispatchId: 6, url: 'https://u:p@h.test/a', method: 'GET', headers: [] }, mockFetch);\n"
+                      "assert(!rUser.ok && rUser.code === 'ERR_RIGHTS', 'userinfo URL rejected');\n"
+                      "const rDid = await brSame.executeV2Ticket({ dispatchId: 4503599627370496, url: 'https://h.test/a', method: 'GET', headers: [] }, mockFetch);\n"
+                      "assert(!rDid.ok && rDid.code === 'ERR_ARG', 'dispatchId > 2^52-1 rejected');\n"
+                      "assert(checkV2ResponseAcaoAnd3xx(200, 'opaque', 'https://t.test', 'https://h.test', '*').code === 'fetch_rejected', 'opaque response rejected');\n"
+                      "const abFetch = async () => ({ status: 200, type: 'cors', headers: new Map([['access-control-allow-origin', 'https://h.test']]), body: { getReader: () => { let done = false; return { read: async () => done ? { done: true } : (done = true, { done: false, value: new Uint8Array([1, 2]).buffer }), cancel: async () => {}, releaseLock: () => {} }; } } });\n"
+                      "const rAb = await brSame.executeV2Ticket({ dispatchId: 7, url: 'https://h.test/ab', method: 'GET', headers: [] }, abFetch);\n"
+                      "assert(rAb.ok && rAb.bodyBytes.length === 2 && rAb.bodyBytes[1] === 2, 'non-BYOB ArrayBuffer chunk handled without ReferenceError');\n"
                       "console.log('NODE_V2_BRIDGE_OK');\n"))
              (r-node (sh/exec-timeout 30 nil (list node-path "--input-type=module" "-e" js) "")))
         (chk (fx= (at r-node 0) 0)

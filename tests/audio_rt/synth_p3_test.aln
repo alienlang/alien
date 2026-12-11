@@ -767,8 +767,33 @@
          (ov-r (mu/mpe-note-on ov-st 0 1 64 1.0))
          (_11 (need (and (fx= (mu/mpealloc-rollovers (car ov-r)) 1)
                          (match (car (cdr ov-r)) ((mu/VoiceResetAll) t) (_ nil)))
-                    "2^50 rollover fail-closed reset guard failed")))
-    (print "  [OK] MPE allocator: (group,ch,note) keying, gen-steal stale-release rejection, 2^50 guard, CC121/CC123")
+                    "2^50 rollover fail-closed reset guard failed"))
+         ;; 7) Security/soundness regressions: NaN clamping, cross-group isolation, mpe-set-zones bounds, PerNoteMgmt reset
+         (nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (g-iso0 (mu/mpe-init 4))
+         (g-iso1 (car (mu/mpe-process-event g-iso0 (mu/MidiPitchBend 2 1 0.9 15000))))
+         (g-iso2 (car (mu/mpe-note-on g-iso1 0 1 60 nan)))
+         (sl-g0 (mu/mpe-slot-at g-iso2 (mu/mpe-find-voice g-iso2 0 1 60)))
+         (_12 (need (if-some (sl sl-g0)
+                      (and (f64= (mu/mpeslot-bend sl) 0.0) (f64= (mu/mpeslot-vel sl) 0.0))
+                      nil)
+                    "group-2 bend leaked into group-0 or NaN velocity not clamped"))
+         (g-iso3 (car (mu/mpe-process-event g-iso2 (mu/MidiPerNoteBend 0 1 60 0.5))))
+         (g-iso4 (car (mu/mpe-process-event g-iso3 (mu/MidiPerNoteMgmt 0 1 60 1))))
+         (sl-mgmt (mu/mpe-slot-at g-iso4 (mu/mpe-find-voice g-iso4 0 1 60)))
+         (_13 (need (if-some (sl sl-mgmt) (f64= (mu/mpeslot-bend sl) 0.0) nil)
+                    "MidiPerNoteMgmt reset flag failed to clear per-note bend"))
+         (z15 (mu/mpe-set-zones g-iso0 15 5))
+         (z0 (mu/mpe-set-zones g-iso0 0 15))
+         (_14 (need (and (fx= (mu/mpealloc-upper-members z15) 0)
+                         (fx= (mu/mpealloc-upper-members z0) 15)
+                         (fx= (mu/mpealloc-n-voices (mu/mpe-init 500)) 128))
+                    "mpe-set-zones negative upper-members or voice cap failed"))
+         (f-nan (mu/mpe-note-freq-hz 99999 nan inf))
+         (_15 (need (and (f64= (f64- f-nan f-nan) 0.0) (f64> f-nan 0.0))
+                    "mpe-note-freq-hz returned non-finite on NaN/Inf/OOB inputs")))
+    (print "  [OK] MPE allocator: (group,ch,note) keying, gen-steal stale-release, 2^50 guard, CC121/123 & NaN/group/zone hardening")
     0))
 
 ;; ---- 5. AudioWorklet Dual-Slot Modular Hot-Swap Test (`adsp_processor.mjs`) ----
@@ -886,6 +911,19 @@
     "assert(oL[0] === 1.0 && oL[63] === 0.0, 'exact endpoints w(0)=0, w(63)=1');\n"
     "for (let t = 64; t < 128; t++) assert(oL[t] === 0.0, `post-fade t=${t} != 0`);\n"
     "assert(pDc.swapCount === 1 && pDc._slotB === null && pDc.msgs.some((m) => m.type === 'swap_complete' && m.swapId === 7), 'DC swap complete');\n"
+    "// 6. Regressions: non-finite setupParams rejected, no duplicate grant & no double _lead decrement on swap completion!\n"
+    "const pNan = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: g0.manifest, wasmBytes: g0.wasmBytes, setupParams: [{ id: 0, value: Number.NaN }] } });\n"
+    "assert(pNan.msgs.some((m) => m.type === 'error' && m.code === 'SETUP_PARAM'), 'NaN setupParam must reject');\n"
+    "const pLead = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: g0.manifest, wasmBytes: g0.wasmBytes } });\n"
+    "const grantsBefore = pLead.msgs.filter((m) => m.type === 'grant').length;\n"
+    "pLead.port.onmessage({ data: { type: 'swap', swapId: 9, variant: 'unshared', manifest: g1.manifest, wasmBytes: g1.wasmBytes } });\n"
+    "pLead._slotB.lead = 200;\n"
+    "for (let q = 0; q < 4; q++) pLead.process([[in1, in1]], [[oL, oR]], {});\n"
+    "pLead._slotB.lead = 200;\n"
+    "pLead.process([[in1, in1]], [[oL, oR]], {});\n"
+    "assert(pLead._lead === 72, `expected single decrement lead=72, got ${pLead._lead}`);\n"
+    "const grantsAfter = pLead.msgs.filter((m) => m.type === 'grant').length;\n"
+    "assert(grantsAfter === grantsBefore, `duplicate grant emitted during swap_complete (${grantsBefore} -> ${grantsAfter})`);\n"
     "console.log('HOTSWAP_OK');\n"))
 
 ;; Run Node dual-slot modular hot-swap verification on `ext/audio_rt/web/adsp_processor.mjs`.
