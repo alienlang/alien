@@ -232,6 +232,24 @@ async function main() {
   for (const [k, f7, want] of mmCases) {
     assert.equal(livec.auditRawWasm(fanMod(fanLg0, fanLg0, f7)), want, `memarg align pin ${k}`);
   }
+  // R472 livec Wasm32 parser stack-overflow & auditor loop-credit DoS pins
+  const fc1 = [0x23, 0, 0x41, 1, 0x6b, 0x24, 0, 0x23, 0, 0x41, 0, 0x4c, 0x04, 0x40, 0x41, 0x76, 0x0f, 0x0b];
+  const lpHead = [0x41, 0x90, 0xa1, 0x0f, 0x24, 0, 0x03, 0x40, ...fc1];
+  const lpTail = [0x0c, 0, 0x0b, 0x41, 0];
+  assert.equal(livec.auditRawWasm(fanMod(fanLg0, fanCalls(0, 8), [...lpHead, ...fanCalls(1, 2), 0x1a, ...lpTail])), -2,
+    'R472: loop calling helper twice per w=1 fuel must be rejected');
+  assert.equal(livec.auditRawWasm(fanMod(fanLg0, fanCalls(0, 8),
+    [...lpHead, 0x41, 0, 0x04, 0x40, ...fc1, ...fc1, 0x0b, ...fanCalls(1, 2), 0x1a, ...lpTail])), -2,
+    'R472: dead-if fuel credit spoof inside loop must be rejected');
+  assert.equal(livec.auditRawWasm(fanMod(fanLg0, fanLg0, [...lpHead, ...fanNops(50), ...lpTail])), -2,
+    'R472: loop inline opcode flood per w=1 fuel must be rejected');
+  const let200 = await livec.compileSource('(let (' + '(a 1)'.repeat(200) + ') a)');
+  assert.equal(let200.ok, false, 'R472: 200 let bindings rejected');
+  assert.equal(let200.code, -2, 'R472: 200 let bindings must reject cleanly (-2) without Wasm trap (-1)');
+  const sin28 = await livec.compileSource('(sin '.repeat(28) + '(tel 0)' + ')'.repeat(28));
+  assert.equal(sin28.ok, true, 'R472: depth-28 nested sin must compile without Wasm32 shadow-stack trap');
+  const repSin24 = await livec.compileSource('(repeat 5 ' + '(sin '.repeat(24) + '(tel 0)' + ')'.repeat(24) + ')');
+  assert.equal(repSin24.ok, true, 'R472: deep nested repeat(sin^24) must compile & pass amortized audit');
   // sin/cos must be bit-identical to agmp_eval (game.core/ag-sin-core), not merely close
   assert.equal((await livec.compileSource('(mutate (set-param 0 (sin 4.0)) (set-param 1 (sin 123456.789)) (set-param 2 (cos -777.25)) (set-param 3 (sin 999999.5)))')).ok, true);
   pr = livec.runActive(new Float64Array(64), new Float64Array(64), 11);
