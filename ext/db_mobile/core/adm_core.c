@@ -459,22 +459,6 @@ static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_sta
     return true;
 }
 
-/* Parse an internal in-process R1 scratch ADMR header without redundant software CRC32C. */
-static bool parse_admr_header_r1_internal(const uint8_t *resp, size_t len, uint32_t *out_status, AdmMvCur *cur) {
-    if (resp == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMR_MAX_BYTES) {
-        return false;
-    }
-    if (memcmp(resp, "ADMR", 4u) != 0 || adm_get_le32(resp + 4) != ADM_ADMP_VERSION ||
-        adm_get_le32(resp + 8) != (uint32_t)len) {
-        return false;
-    }
-    *out_status = adm_get_le32(resp + 12);
-    cur->p = resp + 16;
-    cur->len = len - 20u;
-    cur->pos = 0u;
-    return true;
-}
-
 static bool mv_rd_list(AdmMvCur *c, uint32_t *cnt) {
     if (c->pos + 5u > c->len || c->p[c->pos] != 7u) {
         return false;
@@ -4194,16 +4178,40 @@ static void notify_persist_failed(AdmDbHandle *h) {
 static int32_t send_op_scratch(AdmDbHandle *h, uint32_t op, const AdmBuf *body,
                                uint8_t **out_resp, size_t *out_len, uint32_t *out_status,
                                AdmMvCur *out_cur) {
-    AdmBuf msg;
-    abuf_init(&msg, body->len + 32u);
-    if (!build_admq(&msg, op, body)) {
-        abuf_free(&msg);
+    if (body == NULL || body->oom || (body->len > 0u && body->data == NULL) ||
+        body->len > body->cap || body->len > ADM_ADMQ_MAX_BYTES - 20u) {
         return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    uint8_t stack_buf[256];
+    const uint8_t *send_p = NULL;
+    size_t send_n = 0u;
+    AdmBuf msg;
+    bool use_heap = false;
+    if (body->len <= sizeof(stack_buf) - 20u) {
+        size_t total = 16u + body->len + 4u;
+        memcpy(stack_buf, "ADMQ", 4u);
+        adm_put_le32(stack_buf + 4u, ADM_ADMP_VERSION);
+        adm_put_le32(stack_buf + 8u, (uint32_t)total);
+        adm_put_le32(stack_buf + 12u, op);
+        if (body->len > 0u) memcpy(stack_buf + 16u, body->data, body->len);
+        uint32_t crc = adm_crc32c(stack_buf, 16u + body->len);
+        adm_put_le32(stack_buf + 16u + body->len, crc);
+        send_p = stack_buf;
+        send_n = total;
+    } else {
+        use_heap = true;
+        abuf_init(&msg, body->len + 20u);
+        if (!build_admq(&msg, op, body)) {
+            abuf_free(&msg);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        send_p = msg.data;
+        send_n = msg.len;
     }
     uint8_t *resp = NULL;
     size_t rlen = 0u;
-    int32_t st = engine_exec_and_read_scratch(h, msg.data, msg.len, &resp, &rlen);
-    abuf_free(&msg);
+    int32_t st = engine_exec_and_read_scratch(h, send_p, send_n, &resp, &rlen);
+    if (use_heap) abuf_free(&msg);
     if (st != ADM_OK) {
         return st;
     }
@@ -4294,10 +4302,12 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         h->appended_lsn = (uint64_t)lsn;
     }
 
-    AdmBuf body;
-    abuf_init(&body, 32u);
-    mv_put_list(&body, 1u);
-    mv_put_int(&body, lsn);
+    uint8_t body_arr[16];
+    body_arr[0] = 7u;
+    adm_put_le32(body_arr + 1u, 1u);
+    body_arr[5] = 3u;
+    adm_put_le64(body_arr + 6u, (uint64_t)lsn);
+    AdmBuf body = { body_arr, 14u, sizeof(body_arr), false };
 
     uint8_t *pub_resp = NULL;
     size_t pub_len = 0u;
@@ -4305,11 +4315,9 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
     AdmMvCur cur;
     st = send_op_scratch(h, ADM_OP_PERSISTED, &body, &pub_resp, &pub_len, &admr_st, &cur);
     if (st != ADM_OK) {
-        abuf_free(&body);
         return st;
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
-        abuf_free(&body);
         if (out_pub_resp != NULL && out_pub_len != NULL) {
             *out_pub_resp = pub_resp;
             *out_pub_len = pub_len;
@@ -4325,7 +4333,6 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         uint64_t new_flushed = prev_flushed;
         st = (int32_t)adm_store_handle_flush_log(&h->store_h, h->active_log_seq, &new_flushed);
         if (st != ADM_OK) {
-            abuf_free(&body);
             notify_persist_failed(h);
             if (prev_flushed < h->appended_lsn) {
                 invoke_dur_lost_cb(h, prev_flushed + 1u, h->appended_lsn);
@@ -4339,11 +4346,9 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
 
         st = send_op_scratch(h, ADM_OP_FLUSHED, &body, &pub_resp, &pub_len, &admr_st, &cur);
         if (st != ADM_OK) {
-            abuf_free(&body);
             return st;
         }
         if (admr_st != ADM_ADMR_STATUS_OK) {
-            abuf_free(&body);
             if (out_pub_resp != NULL && out_pub_len != NULL) {
                 *out_pub_resp = pub_resp;
                 *out_pub_len = pub_len;
@@ -4357,7 +4362,6 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         }
     }
 
-    abuf_free(&body);
     if (out_pub_resp != NULL) *out_pub_resp = pub_resp;
     if (out_pub_len != NULL) *out_pub_len = pub_len;
     return ADM_OK;
@@ -4397,10 +4401,7 @@ int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t wr
     }
     uint32_t admr_st = 999u;
     AdmMvCur cur;
-    bool hdr_ok = h->shell->use_r1_direct
-        ? parse_admr_header_r1_internal(wresp, wlen, &admr_st, &cur)
-        : parse_admr_header(wresp, wlen, &admr_st, &cur);
-    if (!hdr_ok) {
+    if (!parse_admr_header(wresp, wlen, &admr_st, &cur)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BAD_RECORD;
     }
