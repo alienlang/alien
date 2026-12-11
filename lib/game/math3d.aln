@@ -96,7 +96,7 @@
 
   ;; Perspective projection: world (x, y, z > 0.35) -> screen (px, py) with horizon (cx, cy) and focal f.
   (def m3-proj-s ((z f64) (focal f64)) -> f64
-    (let ((zc (if (f64< z 0.4) 0.4 z)))
+    (let ((zc (if (f64> z 0.4) z 0.4)))
       (f64/ focal zc)))
 
   (def m3-proj-x ((wx f64) (wy f64) (z f64) (cx f64) (focal f64) (cr f64) (sr f64)) -> f64
@@ -123,7 +123,7 @@
                     (base-rgba i64) (rim-rgba i64) (fog-rgba i64) (fog-dist f64)) -> gdraw/AgDrawBuf
     (let ((zf (f64- bz hz))
           (zb (f64+ bz hz)))
-      (if (f64< zf 0.6)
+      (if (not (f64> zf 0.6))
         db
         (let* ((fog-t (m3-clamp01 (f64/ zf fog-dist)))
                (x0 (f64- bx hx))
@@ -197,7 +197,7 @@
                           (gx f64) (gy f64) (gz f64) (r f64) (ang f64)
                           (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
                           (c-ring i64) (c-glow i64)) -> gdraw/AgDrawBuf
-    (if (f64< gz 0.7)
+    (if (not (f64> gz 0.7))
       db
       (let* ((lw (f64+ 1.6 (f64* (m3-clamp01 (f64/ 8.0 gz)) 3.2)))
              (scx (m3-proj-x gx gy gz cx focal cr sr))
@@ -234,12 +234,13 @@
              (t0 (f64* (f64 k) 0.14)) (t1 (f64* (f64 (fx+ k 1)) 0.14))
              (drift0 (f64* (f64* bank -18.0) (f64* t0 t0)))
              (drift1 (f64* (f64* bank -18.0) (f64* t1 t1)))
-             (z0 (f64+ 18.0 (f64* (f64 k) (f64+ 9.5 (f64* boost 6.5)))))
-             (z1 (f64+ 18.0 (f64* (f64 (fx+ k 1)) (f64+ 9.5 (f64* boost 6.5)))))
+             (bc (m3-clamp01 boost))
+             (z0 (f64+ 18.0 (f64* (f64 k) (f64+ 9.5 (f64* bc 6.5)))))
+             (z1 (f64+ 18.0 (f64* (f64 (fx+ k 1)) (f64+ 9.5 (f64* bc 6.5)))))
              (fade (m3-clamp01 (f64- 1.0 (f64* (f64 k) 0.135))))
-             (w0 (f64* (f64+ 4.5 (f64* boost 3.0)) fade))
+             (w0 (f64* (f64+ 4.5 (f64* bc 3.0)) fade))
              (w1 (f64* w0 0.72))
-             (a (f64->int (f64* fade (f64+ 135.0 (f64* boost 80.0)))))
+             (a (ch-byte (f64* fade (f64/ (f64+ 135.0 (f64* bc 80.0)) 255.0))))
              (col (if (fx> mut-gen 0) (m3-pack-rgba 255 92 224 a) (m3-pack-rgba 48 242 255 a)))
              (el0x (f64+ sx (f64+ (m3-rot-x -7.5 z0 cb sb) drift0)))
              (el0y (f64+ sy (m3-rot-y -7.5 z0 cb sb)))

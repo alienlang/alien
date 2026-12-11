@@ -1291,9 +1291,8 @@
 ;; Format `% where Convert(A, B), Elem(C) = integer()` comments for Erlang generic functions.
 (def xar-t15-erl-where-comment (hdr env stbl) -> str
   (let ((cs (xar-t15-where hdr)))
-    (if (null cs) "" (cat "% where "
-        (string-join (xar-map-list cs (lambda (c) (xar-t15-erl-fmt-constraint c env stbl nil))) ", ")
-        "\n"))))
+    (if (null cs) "" (cat "% where " (xar-sanitize-comment
+        (string-join (xar-map-list cs (lambda (c) (xar-t15-erl-fmt-constraint c env stbl nil))) ", ") nil) "\n"))))
 ;; Format one `:where` constraint for an Erlang `% where` or `% requires` comment.
 (def- xar-t15-erl-fmt-constraint (c env stbl tpset) -> str
   (if (and (pairp c) (eq (car c) '=) (pairp (cdr c)) (pairp (cddr c)))
@@ -1358,12 +1357,11 @@
          (ivars (xar-t15-nat-impl-cons-vars f))
          (tpset (if (null ivars) nil (xar-tparam-strs-to-set ivars (map))))
          (icons (xar-t15-nat-impl-cons-where f))
-         (req-cmt (if (null icons) "" (cat "% requires: "
-                      (string-join (xar-map-list icons (lambda (c) (xar-t15-erl-fmt-constraint c env stbl tpset))) ", ")
-                      "\n")))
+         (req-cmt (if (null icons) "" (cat "% requires: " (xar-sanitize-comment
+                      (string-join (xar-map-list icons (lambda (c) (xar-t15-erl-fmt-constraint c env stbl tpset))) ", ") nil) "\n")))
          (acmt (bytes-concat (xar-map-list (xar-t15-assocs f) (lambda (a)
                      (cat "% type " (xar-erl-tvar-name (string-downcase (str (cadr a)))) " = "
-                       (xar-erl-render-type (nth 2 a) env stbl tpset) "\n"))))))
+                       (xar-sanitize-comment (xar-erl-render-type (nth 2 a) env stbl tpset) nil) "\n"))))))
     (cat doc ann "% Alien impl (" tname " "
       (xar-sanitize-comment (string-join (xar-map-list patterns xar-ty-expr-label) " ") nil)
       ") [" (string-downcase (xar-t15-witness-raw trait patterns)) "]\n"
@@ -2303,7 +2301,7 @@
            (let ((sup-lines (bytes-concat (xar-map-list sups (lambda (s)
                                 (let ((sn (xar-trait-pascal-in (str (car s)) env stbl-tp kw "js"))
                                       (sa (xar-t15-pjtr-render-super-app s env stbl-tp kw "js")))
-                                  (cat " * @see " sn " supertrait: every " tname " impl also implements " sa "\n")))))))
+                                  (cat " * @see " sn " supertrait: every " tname " impl also implements " (xar-sanitize-comment sa t) "\n")))))))
              (cat "/**\n * " note "\n"
                (if (null all-tvs) "" (cat " * @template " (string-join all-tvs ", ") "\n"))
                " * @typedef {Object} " tname "\n" sup-lines body " */\n\n")))
@@ -2374,17 +2372,17 @@
           ((equal lang "js")
            (let ((bodies (xar-render-impl-bodies renamed env stbl "js" nil))
                  (obj (cat "Object.freeze({" (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "})")))
-             (if (null tvars) (cat bodies "/** " note " @type {" tname "<" targs-s ">} */\n"
+             (if (null tvars) (cat bodies "/** " note " @type {" tname "<" (xar-sanitize-comment targs-s t) ">} */\n"
                  "const " label " = " obj ";\n\n")
-               (cat bodies "/** " note cnote " @template " (string-join tvars ", ")
-                 " @returns {" tname "<" targs-s ">} */\n"
+               (cat bodies "/** " note (xar-sanitize-comment cnote t) " @template " (string-join tvars ", ")
+                 " @returns {" tname "<" (xar-sanitize-comment targs-s t) ">} */\n"
                  "const " label " = () => " obj ";\n\n"))))
           ((equal lang "ts")
            (let ((bodies (xar-render-impl-bodies renamed env stbl "ts" nil))
                  (ents (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")))
                  (tann (if has-trait (cat ": " tname "<" targs-s ">") "")))
              (if (null tvars) (cat bodies "/** " note " */\nexport const " label tann " = {" ents "};\n\n")
-               (cat bodies "/** " note cnote " */\nexport const " label " = <"
+               (cat bodies "/** " note (xar-sanitize-comment cnote t) " */\nexport const " label " = <"
                  (string-join tvars ", ") ">()" tann " => ({" ents "});\n\n"))))
           (has-trait
            (let* ((st-d (xar-stbl-rust-dyn stbl-ip "rust"))
