@@ -279,6 +279,19 @@ async function testNodeWasmAndCspGate() {
   assert.ok(step('cap vtpm-lab bogus').out.includes('ERR_ARG:'));
   assert.ok(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0);
 
+  // 4d. SEALED-phase freeze recovery: ks-seal -> vtpm-lab replay (hw_frozen=1 while cow_phase=SEALED) -> ks-recover -> ks-commit!
+  const stPre4d = JSON.parse(JSON.stringify(st));
+  const genBeforeSealed = st.capstone.v21.fresh_gen;
+  assert.ok(step('cap ks-seal sealed-freeze.log').out.includes('AOSKBLK1 SEAL OK') && st.capstone.v21.cow_phase === 'SEALED');
+  assert.ok(step('cap vtpm-lab replay').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.hw_frozen === 1);
+  assert.ok(step('cap ks-commit sealed-freeze.log').out.includes('AOS_EAOSK_FROZEN'), 'commit blocked while SEALED+hw_frozen=1');
+  const recSealed = step('cap ks-recover').out;
+  assert.ok(recSealed.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0 && st.capstone.v21.cow_phase === 'SEALED', recSealed);
+  const comSealed = step('cap ks-commit sealed-freeze.log').out;
+  assert.ok(comSealed.includes('AOSKBLK1 COMMIT OK') && st.capstone.v21.cow_phase === 'IDLE' && st.capstone.v21.fresh_gen === genBeforeSealed + 1, comSealed);
+  assert.ok(step('cap aosw-audit').out.includes('AOSW1 AUDIT PASS'), 'aosw-audit passes after SEALED-phase recover+commit');
+  st = stPre4d;
+
   // 5. Browser-session reset preserves TPM NV & hostile V2/V2.1 snapshot mutations fail closed with ERR_STATE:
   const demo = await import(pathToFileURL(mjsPath).href);
   globalThis.window = { __ALIEN_OS_WASM_B64__: raw.toString('base64') };
