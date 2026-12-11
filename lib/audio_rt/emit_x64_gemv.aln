@@ -415,6 +415,10 @@
     (if (or (fx<= k 0) (null ss)) (cons (reverse acc) ss)
       (split-n-stmts (cdr ss) (fx- k 1) (cons (car ss) acc))))
 
+  ;; Collect accumulator register numbers from `gs` into `acc` (ensures low and high YMM halves use disjoint XMMs).
+  (def- collect-gemv-regs ((gs (list GemvStep)) (acc (list i64))) -> (list i64)
+    (if (null gs) acc (collect-gemv-regs (cdr gs) (cons (GemvStep-reg (car gs)) acc))))
+
   ;; Try emitting 256-bit YMM paired multi-region xcorr loop (`SLet x0 (8j+c); SLet x1 (8j+c+4); k lo FMAs; k hi FMAs`).
   (def- try-emit-xcorr4-ymm-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                                  (vn str) (n i64) (body (list ir/Stmt))
@@ -439,7 +443,8 @@
                     (let* ((half (fxshr (len rest) 1))
                            (sp (split-n-stmts rest half nil))
                            (lo (parse-xcorr-steps env vn x0 (car sp) nil -1 -1 -1 nil nil))
-                           (hi (parse-xcorr-steps env vn x1 (cdr sp) nil -1 -1 -1 nil nil)))
+                           (hi (if (null lo) nil
+                                 (parse-xcorr-steps env vn x1 (cdr sp) nil -1 -1 -1 (collect-gemv-regs lo nil) nil))))
                       (if (or (null lo) (null hi)) nil
                         (if-some (ps (pair-xcorr-ymm p lo hi nil))
                           (let* ((g0 (car lo)) (inv (GemvStep-inv g0)) (fused (GemvStep-fused g0))
