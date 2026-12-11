@@ -65,7 +65,8 @@
              '(routine "rt_w1s_ring_cap" () -> (i64) (attrs noguard) (ret 0))
              '(routine "rt_w1s_thp_hint" ((base i64) (sz i64) (skip i64)) -> () (attrs noguard) (ret))
              '(routine "rt_w1s_thp_hint_heap" ((base i64) (sz i64)) -> () (attrs noguard) (ret))
-             '(routine "rt_w1s_env_old_va_cap" () -> (i64) (attrs noguard) (ret -1)))))
+             '(routine "rt_w1s_env_old_va_cap" () -> (i64) (attrs noguard) (ret -1))
+             '(routine "rt_w1s_max_heap_cap" () -> (i64) (attrs noguard) (ret 0)))))
     (if (not (null (get rt-set "rt_w1s_gc_scan_major_loop")))
       (cons '(routine "rt_w1s_gc_scan_major_loop_sbin" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64)
                (attrs noguard)
@@ -504,37 +505,35 @@
       (ret))
    ))
 
+;; Build one subtype branch for `rt_err_i64_msg` when `caps` has `k`, else a no-op.
+(def- xa-be-wasm-i64-sub-arms (spec caps acc)
+  (if (null spec) (reverse (cons '(ret (data "rt_d_msg_i64ty_obj")) acc))
+    (let ((e (car spec)))
+      (xa-be-wasm-i64-sub-arms (cdr spec) caps
+        (if (get caps (nth 0 e)) (cons (list 'if (list '== 'sub (nth 1 e)) (list 'ret (list 'data (nth 2 e)))) acc) acc)))))
+
 ;; Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
 (def- xa-be-wasm-diet-err-i64-routine (caps)
-  (let* ((nop '(set! sub sub))
-         (a-big (if (get caps "has-big") '(if (== tg 6) (ret (data "rt_d_msg_i64ovf"))) '(set! tg tg)))
-         (a-sym (if (get caps "uses-syms") '(if (== tg 3) (ret (data "rt_d_msg_i64ty_sym"))) '(set! tg tg)))
-         (a-vec (if (get caps "has-vec") '(if (== sub 104) (ret (data "rt_d_msg_i64ty_vec"))) nop))
-         (a-f32v (if (get caps "has-f32v") '(if (== sub 88) (ret (data "rt_d_msg_i64ty_f32v"))) nop))
-         (a-i64v (if (get caps "has-i64v") '(if (== sub 136) (ret (data "rt_d_msg_i64ty_i64v"))) nop))
-         (a-map (if (get caps "has-map") '(if (== sub 168) (ret (data "rt_d_msg_i64ty_map"))) nop))
-         (a-i32v (if (get caps "has-i32v") '(if (== sub 184) (ret (data "rt_d_msg_i64ty_i32v"))) nop))
-         (a-slc (if (get caps "has-slice") '(if (== sub 200) (ret (data "rt_d_msg_i64ty_slice"))) nop))
-         (a-f64 (if (get caps "has-f64") '(if (== sub 216) (ret (data "rt_d_msg_i64ty_f64"))) nop))
-         (a-u8v (if (get caps "has-u8v") '(if (== sub 248) (ret (data "rt_d_msg_i64ty_u8v"))) nop))
-         (a-f64v (if (get caps "has-f64v") '(if (== sub 56) (ret (data "rt_d_msg_i64ty_f64v"))) nop))
-         (a-pid (if (get caps "has-pid") '(if (== sub 72) (ret (data "rt_d_msg_i64ty_pid"))) nop))
-         (a-st (if (or (get caps "has-f64s") (get caps "has-i64s"))
-                 '(if (or (== sub 120) (== sub 152)) (ret (data "rt_d_msg_i64ty_struct"))) nop)))
-    (list 'routine "rt_err_i64_msg" '((w i64)) '-> '(val)
-      '(attrs noguard)
+  (let* ((st-arm (if (or (get caps "has-f64s") (get caps "has-i64s"))
+                   '((if (or (== sub 120) (== sub 152)) (ret (data "rt_d_msg_i64ty_struct")))) nil))
+         (subs (xa-be-wasm-i64-sub-arms
+                 '(("has-vec" 104 "rt_d_msg_i64ty_vec") ("has-f32v" 88 "rt_d_msg_i64ty_f32v")
+                   ("has-i64v" 136 "rt_d_msg_i64ty_i64v") ("has-map" 168 "rt_d_msg_i64ty_map")
+                   ("has-i32v" 184 "rt_d_msg_i64ty_i32v") ("has-slice" 200 "rt_d_msg_i64ty_slice")
+                   ("has-f64" 216 "rt_d_msg_i64ty_f64") ("has-u8v" 248 "rt_d_msg_i64ty_u8v")
+                   ("has-f64v" 56 "rt_d_msg_i64ty_f64v") ("has-pid" 72 "rt_d_msg_i64ty_pid"))
+                 caps st-arm)))
+    (list 'routine "rt_err_i64_msg" '((w i64)) '-> '(val) '(attrs noguard)
       (list 'let '((tg i64 (and w 7)))
-        a-big
+        (if (get caps "has-big") '(if (== tg 6) (ret (data "rt_d_msg_i64ovf"))) '(set! tg tg))
         '(if (== tg 0) (ret (data "rt_d_msg_i64ty_int")))
         '(if (== tg 1) (ret (data "rt_d_msg_i64ty_pair")))
         '(if (== tg 2) (ret (data "rt_d_msg_i64ty_str")))
-        a-sym
+        (if (get caps "uses-syms") '(if (== tg 3) (ret (data "rt_d_msg_i64ty_sym"))) '(set! tg tg))
         '(if (== tg 4) (ret (data "rt_d_msg_i64ty_fn")))
         (list 'if '(== tg 5)
           (list 'if '(u< w 4096) '(ret (data "rt_d_msg_i64ty_obj"))
-            (list 'let '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248)))
-              a-vec a-f32v a-i64v a-map a-i32v a-slc a-f64 a-u8v a-f64v a-pid a-st
-              '(ret (data "rt_d_msg_i64ty_obj")))))
+            (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) subs))))
         '(ret (data "rt_d_msg_i64ty_nil"))))))
 
 ;; Compact Wasm32 `rt_w1d_has_nan` (returns 0 when no float subtypes exist; DAG/cycle-safe compact scan otherwise).
@@ -658,104 +657,75 @@
           (ret (if (== (call "rt_w1d_has_nan" w) 0) 1 0))))
      )))
 
+;; Prepend `form` to `acc` when `cond-p` holds and runtime routine `rnm` exists in `rt-set`.
+(def- xa-be-wasm-diet-arm (cond-p rt-set rnm form acc)
+  (if (and cond-p (not (null (get rt-set rnm)))) (cons form acc) acc))
+
+;; Build a subtype-guarded `rt_w1d_fmt_tag_len` arm when `cap-k` is set in `caps`, else a no-op.
+(def- xa-be-wasm-diet-fmt-tag-arm (caps cap-k sub-id pfx-lbl off)
+  (if (get caps cap-k)
+    (list 'if (list '== 'sub sub-id)
+      (list 'tailcall "rt_w1d_fmt_tag_len" (list 'data pfx-lbl) (list 'load 'i64 '(i64->ptr op_i) off)))
+    '(set! sub sub)))
+
 ;; Subtype-pruned `rt_b_put` omitting unreachable typed-vector / map arms proven unconstructible in `caps`.
 (def- xa-be-wasm-diet-put-routine (caps rt-set)
-  (let* ((a0 (if (and (get caps "has-u8v") (not (null (get rt-set "rt_b_u8_vec_set"))))
-               '((if (== sub 248) (tailcall "rt_b_u8_vec_set" col k v))) nil))
-         (a1 (if (and (get caps "has-i32v") (not (null (get rt-set "rt_b_i32_vec_set"))))
-               (cons '(if (== sub 184) (tailcall "rt_b_i32_vec_set" col k v)) a0) a0))
-         (a2 (if (and (get caps "has-f32v") (not (null (get rt-set "rt_b_f32_vec_set"))))
-               (cons '(if (== sub 88) (tailcall "rt_b_f32_vec_set" col k v)) a1) a1))
-         (a3 (if (and (get caps "has-f64v") (not (null (get rt-set "rt_b_f64_vec_set"))))
-               (cons '(if (== sub 56) (tailcall "rt_b_f64_vec_set" col k v)) a2) a2))
-         (a4 (if (and (get caps "has-i64v") (not (null (get rt-set "rt_b_i64_vec_set"))))
-               (cons '(if (== sub 136) (tailcall "rt_b_i64_vec_set" col k v)) a3) a3))
-         (a5 (if (and (or (get caps "has-vec") (get caps "has-f64s") (get caps "has-i64s"))
-                      (not (null (get rt-set "rt_b_vec_set"))))
-               (cons '(if (or (== sub 104) (== sub 120) (== sub 152)) (tailcall "rt_b_vec_set" col k v)) a4) a4))
-         (a6 (if (and (get caps "has-map") (not (null (get rt-set "rt_w1d_map_put_unchecked"))))
-               (cons '(if (== sub 168) (tailcall "rt_w1d_map_put_unchecked" col k v)) a5) a5)))
-    (list 'routine "rt_b_put" '((col val) (k val) (v val)) '-> '(val)
-      '(attrs noguard)
+  (let* ((a0 (xa-be-wasm-diet-arm (get caps "has-u8v") rt-set "rt_b_u8_vec_set" '(if (== sub 248) (tailcall "rt_b_u8_vec_set" col k v)) nil))
+         (a1 (xa-be-wasm-diet-arm (get caps "has-i32v") rt-set "rt_b_i32_vec_set" '(if (== sub 184) (tailcall "rt_b_i32_vec_set" col k v)) a0))
+         (a2 (xa-be-wasm-diet-arm (get caps "has-f32v") rt-set "rt_b_f32_vec_set" '(if (== sub 88) (tailcall "rt_b_f32_vec_set" col k v)) a1))
+         (a3 (xa-be-wasm-diet-arm (get caps "has-f64v") rt-set "rt_b_f64_vec_set" '(if (== sub 56) (tailcall "rt_b_f64_vec_set" col k v)) a2))
+         (a4 (xa-be-wasm-diet-arm (get caps "has-i64v") rt-set "rt_b_i64_vec_set" '(if (== sub 136) (tailcall "rt_b_i64_vec_set" col k v)) a3))
+         (a5 (xa-be-wasm-diet-arm (or (get caps "has-vec") (get caps "has-f64s") (get caps "has-i64s")) rt-set "rt_b_vec_set"
+               '(if (or (== sub 104) (== sub 120) (== sub 152)) (tailcall "rt_b_vec_set" col k v)) a4))
+         (a6 (xa-be-wasm-diet-arm (get caps "has-map") rt-set "rt_w1d_map_put_unchecked" '(if (== sub 168) (tailcall "rt_w1d_map_put_unchecked" col k v)) a5)))
+    (list 'routine "rt_b_put" '((col val) (k val) (v val)) '-> '(val) '(attrs noguard)
       (list 'let* '((w i64 (val->i64 col)) (tg i64 (and w 7)))
-        (if (null a6) '(set! tg tg)
-          (list 'if '(== tg 5)
-            (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a6))))
+        (if (null a6) '(set! tg tg) (list 'if '(== tg 5) (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a6))))
         '(tailcall "rt_w1d_err_expects_val" (data "rt_d_ef_put") w)))))
 
 ;; Subtype-pruned `rt_b_at` omitting unreachable typed-vector / slice / raw-struct arms proven unconstructible in `caps`.
 (def- xa-be-wasm-diet-at-routine (caps rt-set)
-  (let* ((a0 (if (and (get caps "has-u8v") (not (null (get rt-set "rt_b_u8_vec_ref"))))
-               '((if (== sub 248) (tailcall "rt_b_u8_vec_ref" col idx))) nil))
-         (a1 (if (and (get caps "has-i32v") (not (null (get rt-set "rt_b_i32_vec_ref"))))
-               (cons '(if (== sub 184) (tailcall "rt_b_i32_vec_ref" col idx)) a0) a0))
-         (a2 (if (and (get caps "has-f32v") (not (null (get rt-set "rt_b_f32_vec_ref"))))
-               (cons '(if (== sub 88) (tailcall "rt_b_f32_vec_ref" col idx)) a1) a1))
-         (a3 (if (and (get caps "has-f64v") (not (null (get rt-set "rt_b_f64_vec_ref"))))
-               (cons '(if (== sub 56) (tailcall "rt_b_f64_vec_ref" col idx)) a2) a2))
-         (a4 (if (and (get caps "has-i64v") (not (null (get rt-set "rt_b_i64_vec_ref"))))
-               (cons '(if (== sub 136) (tailcall "rt_b_i64_vec_ref" col idx)) a3) a3))
-         (a5 (if (and (get caps "has-slice") (not (null (get rt-set "rt_b_slice_ref"))))
-               (cons '(if (== sub 200) (tailcall "rt_b_slice_ref" col idx)) a4) a4))
-         (a6 (if (and (get caps "has-i64s") (not (null (get rt-set "rt_w1d_raws_at"))))
-               (cons '(if (== sub 152) (tailcall "rt_w1d_raws_at" col idx 1)) a5) a5))
-         (a7 (if (and (get caps "has-f64s") (not (null (get rt-set "rt_w1d_raws_at"))))
-               (cons '(if (== sub 120) (tailcall "rt_w1d_raws_at" col idx 0)) a6) a6))
-         (a8 (if (and (get caps "has-vec") (not (null (get rt-set "rt_b_vec_ref"))))
-               (cons '(if (== sub 104) (tailcall "rt_b_vec_ref" col idx)) a7) a7)))
-    (list 'routine "rt_b_at" '((col val) (idx val)) '-> '(val)
-      '(attrs noguard)
+  (let* ((a0 (xa-be-wasm-diet-arm (get caps "has-u8v") rt-set "rt_b_u8_vec_ref" '(if (== sub 248) (tailcall "rt_b_u8_vec_ref" col idx)) nil))
+         (a1 (xa-be-wasm-diet-arm (get caps "has-i32v") rt-set "rt_b_i32_vec_ref" '(if (== sub 184) (tailcall "rt_b_i32_vec_ref" col idx)) a0))
+         (a2 (xa-be-wasm-diet-arm (get caps "has-f32v") rt-set "rt_b_f32_vec_ref" '(if (== sub 88) (tailcall "rt_b_f32_vec_ref" col idx)) a1))
+         (a3 (xa-be-wasm-diet-arm (get caps "has-f64v") rt-set "rt_b_f64_vec_ref" '(if (== sub 56) (tailcall "rt_b_f64_vec_ref" col idx)) a2))
+         (a4 (xa-be-wasm-diet-arm (get caps "has-i64v") rt-set "rt_b_i64_vec_ref" '(if (== sub 136) (tailcall "rt_b_i64_vec_ref" col idx)) a3))
+         (a5 (xa-be-wasm-diet-arm (get caps "has-slice") rt-set "rt_b_slice_ref" '(if (== sub 200) (tailcall "rt_b_slice_ref" col idx)) a4))
+         (a6 (xa-be-wasm-diet-arm (get caps "has-i64s") rt-set "rt_w1d_raws_at" '(if (== sub 152) (tailcall "rt_w1d_raws_at" col idx 1)) a5))
+         (a7 (xa-be-wasm-diet-arm (get caps "has-f64s") rt-set "rt_w1d_raws_at" '(if (== sub 120) (tailcall "rt_w1d_raws_at" col idx 0)) a6))
+         (a8 (xa-be-wasm-diet-arm (get caps "has-vec") rt-set "rt_b_vec_ref" '(if (== sub 104) (tailcall "rt_b_vec_ref" col idx)) a7)))
+    (list 'routine "rt_b_at" '((col val) (idx val)) '-> '(val) '(attrs noguard)
       (list 'let* '((w i64 (val->i64 col)) (tg i64 (and w 7)))
         '(if (== tg 2) (tailcall "rt_b_char_code_at" col idx))
         '(if (or (== tg 1) (== w 7)) (tailcall "rt_b_nth" idx col))
-        (if (null a8) '(set! tg tg)
-          (list 'if '(== tg 5)
-            (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a8))))
+        (if (null a8) '(set! tg tg) (list 'if '(== tg 5) (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a8))))
         '(tailcall "rt_w1d_err_expects_val" (data "rt_d_ef_at") w)))))
 
 ;; Subtype-pruned `rt_b_str` omitting `rt_b_f64_to_str` and `rt_b_slice_to_string` when unconstructible.
 (def- xa-be-wasm-diet-str-routine (caps rt-set)
-  (let* ((a0 (if (and (get caps "has-f64") (not (null (get rt-set "rt_b_f64_to_str"))))
-               '((if (== sub 216) (tailcall "rt_b_f64_to_str" x))) nil))
-         (a1 (if (and (get caps "has-slice") (not (null (get rt-set "rt_b_slice_to_string"))))
-               (cons '(if (== sub 200) (tailcall "rt_b_slice_to_string" x)) a0) a0)))
-    (list 'routine "rt_b_str" '((x val)) '-> '(val)
-      '(attrs noguard)
+  (let* ((a0 (xa-be-wasm-diet-arm (get caps "has-f64") rt-set "rt_b_f64_to_str" '(if (== sub 216) (tailcall "rt_b_f64_to_str" x)) nil))
+         (a1 (xa-be-wasm-diet-arm (get caps "has-slice") rt-set "rt_b_slice_to_string" '(if (== sub 200) (tailcall "rt_b_slice_to_string" x)) a0)))
+    (list 'routine "rt_b_str" '((x val)) '-> '(val) '(attrs noguard)
       (list 'let* '((w i64 (val->i64 x)) (tg i64 (and w 7)))
         '(if (== tg 2) (ret x))
         '(if (or (== tg 0) (== tg 6)) (tailcall "rt_b_number_to_string" x))
         '(if (or (== tg 3) (== w 7)) (tailcall "rt_b_symbol_to_string" x))
-        (if (null a1) '(set! tg tg)
-          (list 'if '(== tg 5)
-            (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a1))))
+        (if (null a1) '(set! tg tg) (list 'if '(== tg 5) (cons 'let (cons '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) a1))))
         '(tailcall "rt_b_format_sexp" x)))))
 
 ;; Subtype-pruned `rt_w1d_fmt_inner` omitting unreachable float, symbol, slice, typed-vec, map, pid, and vec arms.
 (def- xa-be-wasm-diet-fmt-inner-routine (caps rt-set)
   (let* ((noop '(set! sub sub))
          (f64-arm (if (and (get caps "has-f64") (not (null (get rt-set "rt_b_f64_to_str"))))
-                    '(if (== sub 216) (ret (call-rt "rt_b_f64_to_str" x)))
-                    noop))
+                    '(if (== sub 216) (ret (call-rt "rt_b_f64_to_str" x))) noop))
          (sym-arm (if (get caps "uses-syms") '(if (== tg 3) (tailcall "rt_w1d_fmt_sym" x)) '(set! tg tg)))
          (slc-arm (if (get caps "has-slice") '(if (== sub 200) (tailcall "rt_w1d_quote_bytes" x 1)) noop))
-         (map-arm (if (get caps "has-map")
-                    '(if (== sub 168) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_map_pfx") (load i64 (i64->ptr op_i) 8)))
-                    noop))
-         (i64v-arm (if (get caps "has-i64v")
-                     '(if (== sub 136) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_i64v_pfx") (load i64 (i64->ptr op_i) 8)))
-                     noop))
-         (f64v-arm (if (get caps "has-f64v")
-                     '(if (== sub 56) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_f64v_pfx") (load i64 (i64->ptr op_i) 8)))
-                     noop))
-         (f32v-arm (if (get caps "has-f32v")
-                     '(if (== sub 88) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_f32v_pfx") (load i64 (i64->ptr op_i) 8)))
-                     noop))
-         (i32v-arm (if (get caps "has-i32v")
-                     '(if (== sub 184) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_i32v_pfx") (load i64 (i64->ptr op_i) 8)))
-                     noop))
-         (u8v-arm (if (get caps "has-u8v")
-                    '(if (== sub 248) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_u8v_pfx") (load i64 (i64->ptr op_i) 8)))
-                    noop))
+         (map-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-map" 168 "rt_d_fmt_map_pfx" 8))
+         (i64v-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-i64v" 136 "rt_d_fmt_i64v_pfx" 8))
+         (f64v-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-f64v" 56 "rt_d_fmt_f64v_pfx" 8))
+         (f32v-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-f32v" 88 "rt_d_fmt_f32v_pfx" 8))
+         (i32v-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-i32v" 184 "rt_d_fmt_i32v_pfx" 8))
+         (u8v-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-u8v" 248 "rt_d_fmt_u8v_pfx" 8))
          (pid-arm (if (get caps "has-pid")
                     '(if (== sub 72)
                        (let* ((pv i64 (load i64 (i64->ptr op_i) 8))
@@ -766,9 +736,7 @@
                               (s3 val (call "rt_str_append2" s2 ls)))
                          (tailcall "rt_str_append2" s3 (data "rt_d_fmt_gt"))))
                     noop))
-         (eb-arm (if (get caps "has-ext-bytes")
-                   '(if (== sub 64) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_eb_pfx") (load i64 (i64->ptr op_i) 24)))
-                   noop))
+         (eb-arm (xa-be-wasm-diet-fmt-tag-arm caps "has-ext-bytes" 64 "rt_d_fmt_eb_pfx" 24))
          (vec-arm (if (get caps "has-vec")
                     '(if (== sub 104)
                        (let ((n i64 (load i64 (i64->ptr op_i) 8))
@@ -840,35 +808,20 @@
 (def- xa-be-wasm-diet-hamt-routines (rt-set)
   (let* ((has-err (not (null (get rt-set "rt_w1d_err_not_map_val"))))
          (p0 (if (and has-err (not (null (get rt-set "rt_w1d_map_put_slow"))))
-               '(
-                 (routine "rt_w1d_map_put_unchecked" ((m val) (k val) (v val)) -> (val)
-                   (attrs noguard) (tailcall "rt_w1d_map_put_slow" m k v))
-                 (routine "rt_b_map_put" ((m val) (k val) (v val)) -> (val)
-                   (attrs noguard)
+               '((routine "rt_w1d_map_put_unchecked" ((m val) (k val) (v val)) -> (val) (attrs noguard) (tailcall "rt_w1d_map_put_slow" m k v))
+                 (routine "rt_b_map_put" ((m val) (k val) (v val)) -> (val) (attrs noguard)
                    (let ((w i64 (val->i64 m)))
-                     (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 168))
-                       (tailcall "rt_w1d_err_not_map_val"))
+                     (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 168)) (tailcall "rt_w1d_err_not_map_val"))
                      (tailcall "rt_w1d_map_put_slow" m k v)))
-                 (routine "rt_fbip_map_put" ((m val) (k val) (v val)) -> (val)
-                   (attrs noguard) (tailcall "rt_b_map_put" m k v)))
-               nil))
+                 (routine "rt_fbip_map_put" ((m val) (k val) (v val)) -> (val) (attrs noguard) (tailcall "rt_b_map_put" m k v))) nil))
          (g0 (if (and has-err (not (null (get rt-set "rt_w1d_map_find_slow"))))
-               '(
-                 (routine "rt_b_map_get_raw" ((m val) (k val)) -> (val)
-                   (attrs noguard)
-                   (let ((r val (load val (i64->ptr (val->i64 m)) 11)))
-                     (if (== (val->i64 r) 7) (ret (nil)))
-                     (tailcall "rt_w1d_map_find_slow" r k 1)))
-                 (routine "rt_b_map_has_raw" ((m val) (k val)) -> (val)
-                   (attrs noguard)
-                   (let ((r val (load val (i64->ptr (val->i64 m)) 11)))
-                     (if (== (val->i64 r) 7) (ret (nil)))
-                     (tailcall "rt_w1d_map_find_slow" r k 2)))
-                 (routine "rt_b_map_get" ((m val) (k val)) -> (val)
-                   (attrs noguard)
+               '((routine "rt_b_map_get_raw" ((m val) (k val)) -> (val) (attrs noguard)
+                   (let ((r val (load val (i64->ptr (val->i64 m)) 11))) (if (== (val->i64 r) 7) (ret (nil))) (tailcall "rt_w1d_map_find_slow" r k 1)))
+                 (routine "rt_b_map_has_raw" ((m val) (k val)) -> (val) (attrs noguard)
+                   (let ((r val (load val (i64->ptr (val->i64 m)) 11))) (if (== (val->i64 r) 7) (ret (nil))) (tailcall "rt_w1d_map_find_slow" r k 2)))
+                 (routine "rt_b_map_get" ((m val) (k val)) -> (val) (attrs noguard)
                    (let ((w i64 (val->i64 m)))
-                     (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr w) -5) 248) 168))
-                       (tailcall "rt_w1d_err_not_map_val"))
+                     (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr w) -5) 248) 168)) (tailcall "rt_w1d_err_not_map_val"))
                      (tailcall "rt_b_map_get_raw" m k)))
                  (routine "rt_b_map_has" ((m val) (k val)) -> (val)
                    (attrs noguard)
@@ -1361,8 +1314,27 @@
         (ret (trunc i32 0))))
    ))
 
+;; Zero-heap fixnum-only FFI scalar marshalers when `has-big` is nil and every `i64`/`u64`/`int` export param is guarded.
+(def- xa-be-wasm-diet-ffi-fix-routines ()
+  '((routine "rt_ffi_i64_to_val" ((x i64)) -> (val) (attrs noguard)
+      (let ((s i64 (shl x 3)))
+        (if (!= (sar s 3) x) (progn (call-void "rt_fatal_str" (data "rt_d_msg_i64ovf")) (ret (nil))))
+        (ret (i64->val s))))
+    (routine "rt_ffi_u64_to_val" ((x i64)) -> (val) (attrs noguard)
+      (if (u> x 1152921504606846975) (progn (call-void "rt_fatal_str" (data "rt_d_msg_i64ovf")) (ret (nil))))
+      (ret (i64->val (shl x 3))))
+    (routine "rt_ffi_val_to_i64" ((v val)) -> (i64) (attrs noguard)
+      (let ((w i64 (val->i64 v))) (if (== (and w 7) 0) (ret (sar w 3))) (call-void "rt_err_not_num") (ret 0)))
+    (routine "rt_ffi_val_to_u64" ((v val)) -> (i64) (attrs noguard)
+      (let ((w i64 (val->i64 v)))
+        (if (== (and w 7) 0)
+          (let ((n i64 (sar w 3)))
+            (if (< n 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret 0)))
+            (ret n)))
+        (call-void "rt_err_not_num") (ret 0)))))
+
 ;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
-(def- xa-be-wasm-rt-diet-overrides-for (caps rt-set compact-p)
+(def- xa-be-wasm-rt-diet-overrides-for (caps rt-set compact-p ffi-fix-p)
   (let* ((uses-syms (not (null (get caps "uses-syms"))))
          (uses-heap (not (null (get caps "uses-heap"))))
          (has-big (not (null (get caps "has-big"))))
@@ -1381,7 +1353,15 @@
                       (xa-append-fast (xa-be-wasm-diet-compact-vec-routines)
                         (xa-append-fast (xa-be-wasm-diet-compact-fbip-beam-routines) r0)))))
                 r0))
-         (r1a (if has-big r0b (xa-append-fast (xa-be-wasm-diet-nobig-flt-routines) r0b)))
+         (r0c (if (not (null (get caps "has-map"))) r0b
+                (xa-append-fast '((routine "rt_w1d_hnode_eq" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
+                                  (routine "rt_w1d_hnode_eq_sb" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
+                                  (routine "rt_w1d_hnode_no_nan" ((hn val)) -> (i64) (attrs noguard) (ret 1))) r0b)))
+         (r0d (if (or (not (null (get caps "has-f64s"))) (not (null (get caps "has-i64s")))) r0c
+                (xa-append-fast '((routine "rt_vec_ref_raw" ((col val) (idx val) (is_i64 i64)) -> (val) (attrs noguard) (call-void "rt_err_type") (ret (nil)))
+                                  (routine "rt_w1d_eq_cross_struct" ((rs val) (bv val) (is_i64 i64) (nrem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))) r0c)))
+         (r1a (if has-big r0d (xa-append-fast (xa-be-wasm-diet-nobig-flt-routines)
+                                (if ffi-fix-p (xa-append-fast (xa-be-wasm-diet-ffi-fix-routines) r0d) r0d))))
          (r1 (if has-flt r1a (xa-append-fast (xa-be-wasm-diet-no-f64-arith rt-set) r1a)))
          (r2 (cons '(routine "rt_f64_parse_fast_raw" ((s val) (slen i64)) -> (val)
                       (attrs noguard) (tailcall "rt_w1n_f64_parse_general" s slen))
@@ -1722,46 +1702,36 @@
     (let ((fr (car k)))
       (xa-be-wasm-strip-eb-list (nth 1 fr) (cons v (nth 0 fr)) (nth 2 fr) (cdr k)))))
 
-;; Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+;; Shared routine names stripped of ext-bytes arms when `has-ext-bytes` is nil.
+(def- xa-be-wasm-eb-names ()
+  '("rt_type_name" "rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj" "rt_w1s_gc_scan_major_loop"
+    "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val" "rt_w1s_evac_slots" "rt_w1s_remset_ptr_obj_p"
+    "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor"))
+
+;; Collect routine forms matching `xa-be-wasm-eb-names` into a name -> form map for zero-bloat Wasm32 pruning.
 (def- xa-be-wasm-eb-collect-forms (forms acc)
-  (if (null forms)
-    acc
+  (if (null forms) acc
     (let ((f (car forms)))
       (xa-be-wasm-eb-collect-forms (cdr forms)
         (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)) (stringp (nth 1 f))
-                 (xa-be-wasm-has-str-p
-                   '("rt_type_name" "rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj"
-                     "rt_w1s_gc_scan_major_loop" "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val"
-                     "rt_w1s_evac_slots" "rt_w1s_remset_ptr_obj_p" "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor")
-                   (nth 1 f)))
-          (put acc (nth 1 f) f)
-          acc)))))
+                 (xa-be-wasm-has-str-p (xa-be-wasm-eb-names) (nth 1 f)))
+          (put acc (nth 1 f) f) acc)))))
 
 ;; Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
 (def- xa-be-wasm-eb-zero-bloat-overrides (caps eb-fmap st-base)
-  (if (get caps "has-ext-bytes")
-    nil
-    (xa-be-wasm-eb-zb-loop
-      '("rt_type_name" "rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj"
-        "rt_w1s_gc_scan_major_loop" "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val"
-        "rt_w1s_evac_slots" "rt_w1s_remset_ptr_obj_p" "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor")
-      eb-fmap (nth 4 st-base) nil)))
+  (if (get caps "has-ext-bytes") nil (xa-be-wasm-eb-zb-loop (xa-be-wasm-eb-names) eb-fmap (nth 4 st-base) nil)))
 
 ;; Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
 (def- xa-be-wasm-eb-zb-loop (nms base-fmap ovrmap acc)
-  (if (null nms)
-    acc
-    (let* ((nm (car nms))
-           (f0 (get ovrmap nm))
-           (f (if (null f0) (get base-fmap nm) f0)))
-      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap
-        (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f) acc))))))
+  (if (null nms) acc
+    (let* ((nm (car nms)) (f0 (get ovrmap nm)) (f (if (null f0) (get base-fmap nm) f0)))
+      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f) acc))))))
 
 ;; Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
-(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap)
+(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p)
   (let* ((ovrs0 (xa-append-fast own-base
                   (xa-append-fast (xa-be-wasm-rt-override-routines)
-                    (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p))))
+                    (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p ffi-fix-p))))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
          (zb (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre))
          (st (if (null zb) st-pre (xa-be-wasm-overlay-forms zb st-pre t)))
@@ -1771,41 +1741,124 @@
     (cond
       ((and (not (null vis)) (xa-be-wasm-map-eq-p caps caps-next) (xa-be-wasm-map-eq-p vis vis-next))
        (list caps-next vis-next st))
-      ((fx<= rem 1)
-       (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
-      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap)))))
+      ((fx<= rem 1) (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
+      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p)))))
 
 ;; True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 (def- xa-be-wasm-has-str-p (xs s)
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-be-wasm-has-str-p (cdr xs) s))))
+
+;; Collect exact `rt_ffi_*` param marshalers for export-c parameter list `ps`.
+(def- xa-be-wasm-exp-proots (ps acc)
+  (if (null ps) acc
+    (xa-be-wasm-exp-proots (cdr ps)
+      (xa-be-wasm-str-case (str (cdr (car ps)))
+        (("i64" "int" "i32") (cons "rt_ffi_i64_to_val" acc)) (("u64" "u32" "c-ptr") (cons "rt_ffi_u64_to_val" acc))
+        ("bool" (cons "rt_ffi_bool_to_val" acc)) (("f64" "f32") (cons "rt_ffi_box_f64" acc))
+        ("c-str" (cons "rt_ffi_cstr_to_val" acc)) (else acc)))))
+
+;; Collect exact `rt_ffi_*` param and return marshalers required across all export-c descriptors `exps`.
+(def- xa-be-wasm-exp-roots (exps acc)
+  (if (null exps) acc
+    (let* ((d (car exps)) (a0 (xa-be-wasm-exp-proots (xa-ffi-exp-params d) acc)))
+      (xa-be-wasm-exp-roots (cdr exps)
+        (xa-be-wasm-str-case (str (xa-ffi-exp-ret d))
+          (("i64" "int") (cons "rt_ffi_val_to_i64" a0)) ("u64" (cons "rt_ffi_val_to_u64" a0))
+          ("i32" (cons "rt_ffi_val_to_i32" a0)) (("u32" "c-ptr") (cons "rt_ffi_val_to_u32" a0))
+          ("bool" (cons "rt_ffi_val_to_bool" a0)) ("f64" (cons "rt_ffi_val_to_f64" a0))
+          ("f32" (cons "rt_ffi_val_to_f32" a0)) (else a0))))))
+
+;; Scan instructions `i..n-1` of an entry guard block, recording `rt_wasm_chk_i64` vars until the first non-guard op.
+(def- xa-be-wasm-fn-fix-insts (insts i n ok)
+  (if (fx>= i n) (cons t ok)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+      (cond
+        ((and (equal op "call.rt") (equal (xa-air-v-callee-name args) "rt_wasm_chk_i64")
+              (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+         (xa-be-wasm-fn-fix-insts insts (fx+ i 1) n (put ok (xa-air-v-op-arg1 (nth 1 args)) t)))
+        ((or (equal op "l.val.bits") (equal op "l.and") (equal op "l.eq") (equal op "l.ne")
+             (equal op "h.const") (equal op "h.refine"))
+         (xa-be-wasm-fn-fix-insts insts (fx+ i 1) n ok))
+        (t (cons nil ok))))))
+
+;; Walk entry fixnum-guard blocks of `fn` (supporting both outlined `rt_wasm_chk_i64` and raw `br` -> `trap i64` diamonds).
+(def- xa-be-wasm-fn-fix-walk (blks bidx bi rem ok)
+  (if (or (null bi) (fx<= rem 0)) ok
+    (let* ((b (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts b)) (ni (xa-air-v-ninsts insts))
+           (sr (xa-be-wasm-fn-fix-insts insts 0 ni ok)) (ok1 (cdr sr)) (tm (xa-air-blk-term b)))
+      (if (or (null (car sr)) (null tm)) ok1
+        (let ((top (str (xa-air-term-op tm))) (ta (xa-air-term-args tm)))
+          (cond
+            ((and (equal top "jump") (pairp ta) (eq (car (car ta)) 'blk-ref) (null (nth 2 (car ta))))
+             (xa-be-wasm-fn-fix-walk blks bidx (get bidx (nth 1 (car ta))) (fx- rem 1) ok1))
+            ((and (equal top "br") (fx>= (xa-list-len ta) 3) (eq (xa-air-v-op-tag (car ta)) 'var)
+                  (eq (car (nth 1 ta)) 'blk-ref) (null (nth 2 (nth 1 ta)))
+                  (eq (car (nth 2 ta)) 'blk-ref) (null (nth 2 (nth 2 ta))))
+             (let ((gv (xa-be-wasm-blk-tag0-var insts 0 ni (xa-air-v-op-arg1 (car ta)) (map) (map) (map))))
+               (if (null gv) ok1
+                 (let* ((ok-bn (nth 1 (if (cdr gv) (nth 1 ta) (nth 2 ta))))
+                        (tr-bi (get bidx (nth 1 (if (cdr gv) (nth 2 ta) (nth 1 ta)))))
+                        (tb (if (null tr-bi) nil (xa-air-v-blk-at blks tr-bi)))
+                        (ttm (if (null tb) nil (xa-air-blk-term tb))) (tta (if (null ttm) nil (xa-air-term-args ttm))))
+                   (if (and (not (null tb)) (fx= (xa-air-v-ninsts (xa-air-blk-insts tb)) 0)
+                            (not (null ttm)) (equal (str (xa-air-term-op ttm)) "trap") (fx= (xa-list-len tta) 2)
+                            (equal (str (xa-air-v-op-arg1 (car tta))) "i64")
+                            (eq (xa-air-v-op-tag (nth 1 tta)) 'var) (equal (xa-air-v-op-arg1 (nth 1 tta)) (car gv)))
+                     (xa-be-wasm-fn-fix-walk blks bidx (get bidx ok-bn) (fx- rem 1) (put ok1 (car gv) t))
+                     ok1)))))
+            (t ok1)))))))
+
+;; Verify every export-c parameter in `eps` fits in fixnum/imm or is entry-guarded as `i64` in `ok`.
+(def- xa-be-wasm-exp-pfix-p (eps fps ok)
   (cond
-    ((null xs) nil)
-    ((equal (car xs) s) t)
-    (t (xa-be-wasm-has-str-p (cdr xs) s))))
+    ((null eps) t)
+    ((null fps) nil)
+    (t (let ((ty (str (cdr (car eps)))) (pn (xa-air-v-param-name (car fps))))
+         (cond
+           ((or (equal ty "i32") (equal ty "u32") (equal ty "c-ptr") (equal ty "bool"))
+            (xa-be-wasm-exp-pfix-p (cdr eps) (cdr fps) ok))
+           ((and (or (equal ty "i64") (equal ty "int") (equal ty "u64")) (not (null (get ok pn))))
+            (xa-be-wasm-exp-pfix-p (cdr eps) (cdr fps) ok))
+           (t nil))))))
+
+;; True when every export in `exps` has zero heap-allocating params and entry-guards all 64-bit integer params as `i64`.
+(def- xa-be-wasm-exps-fix-p (exps fns)
+  (if (null exps) t
+    (let* ((d (car exps)) (fn (xa-be-wasm-find-fn (str (xa-ffi-exp-alien-fn d)) fns)))
+      (if (or (null fn) (fx<= (xa-air-v-nblks (xa-air-fn-blocks fn)) 0)) nil
+        (let* ((blks (xa-air-fn-blocks fn)) (ep (xa-air-blk-params (xa-air-v-blk-at blks 0)))
+               (fps (if (null ep) (xa-air-fn-params fn) ep))
+               (ok (xa-be-wasm-fn-fix-walk blks (xa-air-fn-blkidx fn) 0 32 (map))))
+          (if (xa-be-wasm-exp-pfix-p (xa-ffi-exp-params d) fps ok)
+            (xa-be-wasm-exps-fix-p (cdr exps) fns) nil))))))
+
+;; Find AIR-L function named `nm` in list `fns`, or nil.
+(def- xa-be-wasm-find-fn (nm fns)
+  (cond ((null fns) nil) ((equal (str (xa-air-fn-name (car fns))) nm) (car fns)) (t (xa-be-wasm-find-fn nm (cdr fns)))))
 
 ;; Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
 ;; Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
 (def xa-be-wasm-build-rt (td lmod cmod dm bclo-flbls bclo-refs0 exps exts caps0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
-         (r0 (xa-be-wasm-root-fns (xa-air-mod-funcs lmod) dm
+         (ufns (xa-air-mod-funcs lmod))
+         (ffi-fix-p (and (pairp exps) (xa-be-wasm-exps-fix-p exps ufns)))
+         (caps-in (if ffi-fix-p (xa-be-wasm-analyze-caps lmod dm nil exts bclo-flbls) caps0))
+         (r0 (xa-be-wasm-root-fns ufns dm
                (xa-append-fast bclo-flbls '("rt_init_main_tc" "rt_wasm_ffi_alloc" "rt_wasm_ffi_free"))))
          (r1 (if (pairp bclo-flbls) (cons "rt_err_arity_clo" r0) r0))
-         (r2 (if (pairp exps)
-               (xa-append-fast '("rt_ffi_i64_to_val" "rt_ffi_u64_to_val" "rt_ffi_bool_to_val" "rt_ffi_box_f64"
-                                 "rt_ffi_cstr_to_val" "rt_ffi_val_to_i64" "rt_ffi_val_to_u64" "rt_ffi_val_to_i32"
-                                 "rt_ffi_val_to_u32" "rt_ffi_val_to_bool" "rt_ffi_val_to_f64" "rt_ffi_val_to_f32"
-                                 "rt_ffi_cleanup_unwind") r1) r1))
-         (r3a (if (or (pairp exts) (get caps0 "uses-ffi-cleanup")) (cons "rt_ffi_cleanup_unwind" r2) r2))
+         (r2 (if (pairp exps) (xa-be-wasm-exp-roots exps r1) r1))
+         (r3a (if (or (pairp exts) (get caps-in "uses-ffi-cleanup")) (cons "rt_ffi_cleanup_unwind" r2) r2))
          (r3 (if (or (xa-be-wasm-has-str-p r0 "rt_ffi_handle_take") (xa-be-wasm-has-str-p r0 "rt_ffi_handle_new"))
                (cons "rt_ffi_handle_poison_busy" r3a) r3a))
-         (r4 (if (get caps0 "uses-arena")
+         (r4 (if (get caps-in "uses-arena")
                (xa-append-fast '("rt_arena_unwind_to_depth" "rt_w2p_wasm_arena_unwind" "rt_arena_enter"
                                  "rt_arena_exit" "rt_arena_exit_mv") r3) r3))
-         (r5 (if (get caps0 "uses-syms") (cons "rt_init_syms_wasm" (cons "rt_intern_buf_ptr" r4)) r4))
-         (r6 (if (get caps0 "has-big") (cons "rt_init_bigs_wasm" (cons "rt_cstr_to_num" r5)) r5))
+         (r5 (if (get caps-in "uses-syms") (cons "rt_init_syms_wasm" (cons "rt_intern_buf_ptr" r4)) r4))
+         (r6 (if (get caps-in "has-big") (cons "rt_init_bigs_wasm" (cons "rt_cstr_to_num" r5)) r5))
          (own-base (xa-append-fast (xa-be-wasm-rt-sys-routines)
                      (xa-append-fast (xa-be-wasm-rt-helper-routines) (xa-be-wasm-rt-ffi-routines))))
-         (fast-try (and (null (get caps0 "uses-heap")) (null (get caps0 "uses-syms"))
-                        (null (get caps0 "uses-arena")) (null (get caps0 "uses-ffi-cleanup"))
+         (fast-try (and (null (get caps-in "uses-heap")) (null (get caps-in "uses-syms"))
+                        (null (get caps-in "uses-arena")) (null (get caps-in "uses-ffi-cleanup"))
                         (null exps) (null exts) (null bclo-flbls)))
          (fast-forms (if fast-try
                        (cons (xa-be-wasm-diet-init-tc-routine nil nil)
@@ -1821,11 +1874,11 @@
     (if (and fast-try (xa-be-wasm-all-fast-ok-p (map-keys fvis) (nth 1 fst)))
       (let* ((ofrms (xa-be-wasm-pick-own (map-keys (nth 5 fst)) fvis (nth 4 fst) (map) nil))
              (ofns (xa-air-rt-lower-routines ofrms td (nth 2 fst))))
-        (list nil ofns (map) (map) nil caps0 bclo-refs0))
-      (xa-be-wasm-build-rt-general td cmod r6 own-base bclo-refs0 bclo-tbl caps0))))
+        (list nil ofns (map) (map) nil caps-in bclo-refs0))
+      (xa-be-wasm-build-rt-general td cmod r6 own-base bclo-refs0 bclo-tbl caps-in ffi-fix-p))))
 
 ;; General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
-(def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0)
+(def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p)
   (let* ((wo (nth 8 td))
          (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
          (forms (xa-air-rt-full-merged-forms-for td))
@@ -1837,7 +1890,7 @@
                       "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh"))
          (base-roots (xa-append-fast sys-roots roots))
          (eb-fmap (xa-be-wasm-eb-collect-forms forms (map)))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p))
          (caps (nth 0 fp))
          (vis (nth 1 fp))
          (st (nth 2 fp))

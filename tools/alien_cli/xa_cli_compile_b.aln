@@ -35,7 +35,7 @@
 (def- xac-mc-hashed-opt-keys () -> xac-StrList
   (list "target" "o2" "o1-set" "shake" "no-shake" "caps" "pure" "strict-types" "no-typecheck"
         "strict-c-abi" "check-contracts" "lib" "lib-prefix" "minos" "sdk-version"
-        "android-api" "a64-lse" "a64-dotprod" "gc-size" "fp-contract" "acr" "runtime-set" "acr-coop"
+        "android-api" "a64-lse" "a64-dotprod" "gc-size" "gc-max-heap" "fp-contract" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
         "wasm-strip" "wasm-import-memory" "wasm-embedded" "wasm-min-pages" "wasm-max-pages" "wasm-stack-size"))
@@ -541,6 +541,10 @@
        (xac-err-opts opts "cli" "--sandbox and --safe-jit require --jit-aln <path>" 1 t0))
       ((not (null (xac-debug-info-err opts)))
        (xac-err-opts opts "cli" (xac-debug-info-err opts) 1 t0))
+      ((and (not (null (get opts "gc-max-heap"))) (xac-wasm-target-p opts))
+       (xac-err-opts opts "cli" "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)" 1 t0))
+      ((and (not (null (get opts "gc-max-heap"))) (or (xac-obj-mode-p opts) (not (xac-elf-exe-target-p opts))))
+       (xac-err-opts opts "cli" "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)" 1 t0))
       ((and (null file-p) (null man-p))
        (xac-err-opts opts "cli"
          "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>"

@@ -9,14 +9,25 @@
 
 (def- check-wasm ((src str) (wasm str)) -> i64 (!io !fs-ro !exec)
   (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
-                               "--wasm-embedded" "--file" src "--out-obj" wasm) "")))
+                               "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" wasm) "")))
     (if (not (fx= (at cr 0) 0))
       (progn (print-err (cat "[FAIL] wasm-embedded compile:\n" (at cr 1) (at cr 2))) 1)
-      (let ((raw (read-file wasm)))
-        (if (and (fx> (len raw) 16) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
-                 (fx= (byte raw 2) 115) (fx= (byte raw 3) 109))
-          (progn (print (cat "[PASS] wasm-embedded build: " (str (len raw)) " bytes")) 0)
-          (progn (print-err "[FAIL] wasm-embedded output missing WASM magic") 1))))))
+      (let* ((raw (read-file wasm))
+             (rlen (len raw))
+             (gz-r (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -c \"" wasm "\" | wc -c | tr -d ' '")) ""))
+             (gz-b (if (fx= (at gz-r 0) 0) (int (s/trim (at gz-r 1))) -1)))
+        (cond
+          ((not (and (fx> rlen 16) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+                     (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)))
+           (print-err "[FAIL] wasm-embedded output missing WASM magic") 1)
+          ((fx> rlen 6200)
+           (print-err (cat "[FAIL] dsp_signal.wasm raw=" (str rlen) " B exceeds 6200 B ceiling")) 1)
+          ((and (fx>= gz-b 0) (fx> gz-b 3379))
+           (print-err (cat "[FAIL] dsp_signal.wasm gz9=" (str gz-b) " B exceeds 3379 B (3.3 KiB) ceiling")) 1)
+          (t
+           (print (cat "[PASS] wasm-embedded build (--verify-ir): raw=" (str rlen) " B (<= 6200), gz9="
+                       (if (fx>= gz-b 0) (cat (str gz-b) " B (<= 3379)") "SKIP(no gzip)")))
+           0))))))
 
 (def- check-runtime ((wasm str) (js str)) -> i64 (!io !fs-ro !fs !exec)
   (let ((node (sh/which "node")))
@@ -47,6 +58,8 @@
                "const pages = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
                "if (pages > 8) { console.error('TOO MANY PAGES', pages); process.exit(3); }\n"
                "const rc = e.alien_lib_init();\n"
+               "const pagesAfter = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "if (pagesAfter !== pages) { console.error('UNEXPECTED NURSERY GROWTH', pages, pagesAfter); process.exit(7); }\n"
                "const ema = e.dsp_ema_step(100n, 200n);\n"
                "const clpLo = e.dsp_clamp(-5n, 0n, 1023n);\n"
                "const clpMid = e.dsp_clamp(42n, 0n, 1023n);\n"
@@ -57,14 +70,23 @@
                "  const smp = (i * 37n + 13n) & 1023n;\n"
                "  wantFld = (wantFld * 31n + smp) & 1073741823n;\n"
                "}\n"
+               "let ovfTrap = false;\n"
+               "try { e.dsp_ema_step(1n << 61n, 0n); } catch (_) { ovfTrap = true; }\n"
+               "const ep = e.alien_last_error();\n"
+               "const mem = new Uint8Array(e.memory.buffer);\n"
+               "let emsg = ''; if (ep) { for (let q = ep; mem[q]; ++q) emsg += String.fromCharCode(mem[q]); }\n"
+               "const rec = e.dsp_ema_step(100n, 200n);\n"
+               "if (!ovfTrap || !emsg.includes('61-bit i64 range') || rec !== 112n) {\n"
+               "  console.error('OVF_RECOVERY_FAIL', { ovfTrap, emsg, rec }); process.exit(8);\n"
+               "}\n"
                "if (rc !== 0 || ema !== 112n || clpLo !== 0n || clpMid !== 42n || clpHi !== 1023n || fld !== wantFld) {\n"
                "  console.error('MISMATCH', { rc, ema, clpLo, clpMid, clpHi, fld, wantFld }); process.exit(4);\n"
                "}\n"
-               "console.log(`pages=${pages} imports=0 stripped=1 eh_tag=0 init=${rc} ema=${ema} clamp=${clpLo}/${clpMid}/${clpHi} fold=${fld}`);\n"))
+               "console.log(`pages=${pages}->${pagesAfter} imports=0 stripped=1 eh_tag=0 init=${rc} ema=${ema} clamp=${clpLo}/${clpMid}/${clpHi} fold=${fld} ovf=ok`);\n"))
         (let* ((vr (sh/exec-cmd (list node js wasm) ""))
                (out (s/trim (at vr 1))))
           (if (and (fx= (at vr 0) 0) (s/contains out "imports=0") (s/contains out "stripped=1")
-                   (s/contains out "eh_tag=0") (s/contains out "ema=112")
+                   (s/contains out "eh_tag=0") (s/contains out "ema=112") (s/contains out "ovf=ok")
                    (s/contains out "clamp=0/42/1023") (s/contains out "fold=540374441"))
             (progn (print (cat "[PASS] wasm-embedded live audit: " out)) 0)
             (progn (print-err (cat "[FAIL] wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
