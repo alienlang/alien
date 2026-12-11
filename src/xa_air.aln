@@ -799,7 +799,7 @@
            (n (xa-list-len f)))
        (cond
          ((and (equal hd "kind") (equal n 2))
-          (and (stringp (nth 1 f)) (not (null (xa-air-kind-info (nth 1 f))))))
+          (and (stringp (nth 1 f)) (or (equal (nth 1 f) "list") (not (null (xa-air-kind-info (nth 1 f)))))))
          ((and (equal hd "tag") (equal n 2))
           (let ((tg (nth 1 f)))
             (and (numberp tg) (>= tg 0) (<= tg 7))))

@@ -20,11 +20,14 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   const demoScheme = 'ht' + 'tps://';
   let importFmt = 'csv';
   let importText = `label,username,url,password,totp_uri\nGitLab,alice,${demoScheme}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
+  const defaultImportText = importText;
   let backupPassVal = '';
 
   const resetFormSecrets = () => {
     addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
     backupPassVal = '';
+    importText = defaultImportText;
+    searchQuery = '';
     showAddForm = false;
     showRotateForm = false;
   };
@@ -106,7 +109,11 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
     for (const [id, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Web'], ['LEASES', 'Leases'], ['V2LAB', 'v2+PQ Lab']]) {
       const b = el('button', vault.activeTab === id ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
       b.type = 'button'; b.dataset.akTab = id;
-      trustedClick(b, () => { vault.clearReveals(); vault.activeTab = id; render(); });
+      trustedClick(b, () => {
+        vault.clearReveals();
+        addDraft.secret = ''; backupPassVal = '';
+        vault.activeTab = id; render();
+      });
       tabs.appendChild(b);
     }
     container.appendChild(tabs);
@@ -192,7 +199,8 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       trustedClick(bExp, async () => {
         if (importFmt !== 'csv') { vault.lastStatus = 'ERR_ARG: select CSV format to export .aosvltbk1'; render(); return; }
         if (!backupPassVal) { vault.lastStatus = 'ERR_ARG: enter a backup passphrase first'; render(); return; }
-        await vault.runV2Lab('backup_export', { backupPass: backupPassVal, importText });
+        const passVal = backupPassVal; backupPassVal = ''; bpInp.value = '';
+        await vault.runV2Lab('backup_export', { backupPass: passVal, importText });
       });
       const bWa = el('button', 'ak-btn ak-btn-ghost', 'Probe WebAuthn'); bWa.type = 'button'; bWa.id = 'ak-btn-v2-webauthn';
       trustedClick(bWa, () => vault.probeBrowserWebAuthn());
@@ -211,7 +219,8 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const rExp = vault.v2Results.backup_export;
       if (rExp) {
         const ce = el('div', 'ak-entry');
-        ce.appendChild(el('div', 'ak-entry-top', `Encrypted AOSVLTBK1 (${rExp.backup_bytes} B, restored=${rExp.restored_count}/${rExp.exported_count})`));
+        const modeLbl = rExp.seal_mode === 'passphrase_argon2id' ? 'Passphrase-sealed AOSVLTBK1' : 'Encrypted AOSVLTBK1';
+        ce.appendChild(el('div', 'ak-entry-top', `${modeLbl} (${rExp.backup_bytes} B, restored=${rExp.restored_count}/${rExp.exported_count})`));
         ce.appendChild(el('div', 'ak-secret', rExp.rk1_kit));
         if (rExp.backup_hex && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
           const bDl = el('button', 'ak-btn ak-btn-teal', 'Download .aosvltbk1'); bDl.type = 'button';
@@ -265,13 +274,19 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       sInp.addEventListener('input', () => { searchQuery = sInp.value; render(); });
       const bAddTog = el('button', 'ak-btn ak-btn-violet', showAddForm ? 'Cancel Add' : '+ Add Entry');
       bAddTog.type = 'button'; bAddTog.id = 'ak-btn-toggle-add';
-      trustedClick(bAddTog, () => { showAddForm = !showAddForm; showRotateForm = false; render(); });
+      trustedClick(bAddTog, () => {
+        if (showAddForm) addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
+        showAddForm = !showAddForm; showRotateForm = false; render();
+      });
       const bHlth = el('button', 'ak-btn ak-btn-teal', 'Health Audit');
       bHlth.type = 'button'; bHlth.id = 'ak-btn-health';
       trustedClick(bHlth, () => vault.runHealthAudit());
       const bRotTog = el('button', 'ak-btn ak-btn-ghost', 'Rotate Key');
       bRotTog.type = 'button'; bRotTog.id = 'ak-btn-toggle-rotate';
-      trustedClick(bRotTog, () => { showRotateForm = !showRotateForm; showAddForm = false; render(); });
+      trustedClick(bRotTog, () => {
+        addDraft.secret = '';
+        showRotateForm = !showRotateForm; showAddForm = false; render();
+      });
       container.appendChild(sInp);
       bar.appendChild(bAddTog); bar.appendChild(bHlth); bar.appendChild(bRotTog);
       container.appendChild(bar);
@@ -290,7 +305,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         iUsr.addEventListener('input', () => { addDraft.username = iUsr.value; });
         const iUrl = document.createElement('input'); iUrl.id = 'ak-add-url'; iUrl.className = 'ak-input'; iUrl.placeholder = demoScheme + 'example.com'; iUrl.value = addDraft.url;
         iUrl.addEventListener('input', () => { addDraft.url = iUrl.value; });
-        const iSec = document.createElement('input'); iSec.id = 'ak-add-secret'; iSec.type = 'password'; iSec.className = 'ak-input'; iSec.placeholder = 'Password / Secret'; iSec.value = addDraft.secret;
+        const iSec = document.createElement('input'); iSec.id = 'ak-add-secret'; iSec.type = 'password'; iSec.className = 'ak-input'; iSec.placeholder = 'Password / Secret'; iSec.value = addDraft.secret; iSec.autocomplete = 'new-password';
         iSec.addEventListener('input', () => { addDraft.secret = iSec.value; });
         const aRow = el('div', 'ak-btn-row');
         const bGen = el('button', 'ak-btn ak-btn-ghost', 'Generate 24-ch'); bGen.type = 'button'; bGen.id = 'ak-btn-gen-pw';
@@ -311,8 +326,8 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       if (showRotateForm) {
         const rc = el('div', 'ak-card');
         rc.appendChild(el('div', 'ak-card-title', 'Rotate Master Passphrase (Argon2id VMK Re-Wrap)'));
-        const iOld = document.createElement('input'); iOld.type = 'password'; iOld.id = 'ak-rot-old'; iOld.className = 'ak-input'; iOld.placeholder = 'Current passphrase';
-        const iNew = document.createElement('input'); iNew.type = 'password'; iNew.id = 'ak-rot-new'; iNew.className = 'ak-input'; iNew.placeholder = 'New passphrase (>= 8 chars)';
+        const iOld = document.createElement('input'); iOld.type = 'password'; iOld.id = 'ak-rot-old'; iOld.className = 'ak-input'; iOld.placeholder = 'Current passphrase'; iOld.autocomplete = 'off';
+        const iNew = document.createElement('input'); iNew.type = 'password'; iNew.id = 'ak-rot-new'; iNew.className = 'ak-input'; iNew.placeholder = 'New passphrase (>= 8 chars)'; iNew.autocomplete = 'new-password';
         const bDoRot = el('button', 'ak-btn ak-btn-violet', 'Rotate & Persist'); bDoRot.type = 'button'; bDoRot.id = 'ak-btn-do-rotate';
         trustedClick(bDoRot, async () => {
           const o = iOld.value, n = iNew.value; iOld.value = ''; iNew.value = '';
@@ -401,6 +416,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   render();
   return () => {
     if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+    resetFormSecrets();
     if (vault.onChange === render) vault.onChange = null;
   };
 }

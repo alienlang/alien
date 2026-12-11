@@ -2208,6 +2208,11 @@
     (lea-rip 8 "m4b_shani_shuf")
     (movdqu-xm 8 8 0)
     (lea-rip 8 "m4b_shani_k32")
+    (movdqu-xm 11 8 0)
+    (movdqu-xm 12 8 16)
+    (movdqu-xm 13 8 32)
+    (movdqu-xm 14 8 48)
+    (align16)
     (label ".Lm4b_shani_blk_lp")
     xa-rt-act-emit-shani-64rounds-onto
     (add-ri 6 64)
@@ -2223,6 +2228,7 @@
     (movdqu-mx 7 16 5)
     (pxor-xx 0 0) (pxor-xx 1 1) (pxor-xx 2 2) (pxor-xx 3 3) (pxor-xx 4 4) (pxor-xx 5 5)
     (pxor-xx 6 6) (pxor-xx 7 7) (pxor-xx 8 8) (pxor-xx 9 9) (pxor-xx 10 10)
+    (pxor-xx 11 11) (pxor-xx 12 12) (pxor-xx 13 13) (pxor-xx 14 14)
     (label ".Lm4b_shani_ret")
     (ret)))
 

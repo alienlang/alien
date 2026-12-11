@@ -2098,7 +2098,7 @@
                        (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
                        (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
                   (xa-air-opt-par-strip-idx (cdr m) nil)))))
-    (xa-air-ptw-post-fns (xa-air-ptw-mod-pass-safe pre mod-data) nil)))
+    (xa-air-ptw-post-fns-data (xa-air-ptw-mod-pass-safe pre mod-data) mod-data)))
 
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 ;; the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.

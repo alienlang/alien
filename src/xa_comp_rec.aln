@@ -1446,16 +1446,17 @@
                         (cons (nth 3 d) (cons (xa-cwh-wrap-plain (nth 4 d) (nth 9 d) hs) (xa-air-l-def-tail d 5))))))))
           acc)))))
 
-;; Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+;; Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses.
 (def xa-cwh-map-facts (ps hs acc)
   (if (not (pairp ps))
     (reverse acc)
     (let* ((p (car ps))
            (f0 (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
-           (mf (list "kind" "map"))
-           (rec-p (and (pairp hs) (xa-rec-cw-k-p (car hs)) (pairp p) (pairp (cdr p)) (not (xa-air-h2l-bce-mem-fact-p mf f0)))))
+           (h (if (pairp hs) (car hs) nil))
+           (nf (cond ((xa-rec-cw-k-p h) (list "kind" "map")) ((equal h "plist") (list "kind" "list")) (t nil)))
+           (add-p (and (not (null nf)) (pairp p) (pairp (cdr p)) (not (xa-air-h2l-bce-mem-fact-p nf f0)))))
       (xa-cwh-map-facts (cdr ps) (if (pairp hs) (cdr hs) nil)
-        (cons (if rec-p (list (nth 0 p) (nth 1 p) (cons mf f0)) p) acc)))))
+        (cons (if add-p (list (nth 0 p) (nth 1 p) (cons nf f0)) p) acc)))))
 
 ;; Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
 ;; the synthesized guard shape xa-air-l-s1-plan peels.
@@ -2515,6 +2516,12 @@
   (if (null fns) (reverse acc)
     (xa-air-opt-l-fns-pre-loop (cdr fns) (cons (xa-air-opt-l-fn-pre (car fns)) acc))))
 
+;; Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+(def xa-air-ptw-post-fns-data (fns mod-data)
+  (let* ((fns1 (xa-air-ipa-len-range-l-mod fns mod-data))
+         (fns2 (xa-air-ipa-svnm-promote-x64 fns1)))
+    (xa-air-ptw-post-fns fns2 nil)))
+
 (def xa-air-ptw-post-fns (fns acc)
   (if (null fns) (reverse acc)
     (xa-air-ptw-post-fns (cdr fns) (cons (xa-air-opt-l-fn-post (car fns)) acc))))
@@ -2740,7 +2747,7 @@
                    (eq (xa-air-v-op-tag (nth 1 ds)) 'var))
             (let* ((xnm (xa-air-v-op-arg1 (nth 1 ds)))
                    (ent (get valtbl xnm))
-                   (dty (if (and (pairp ent) (not (null (nth 0 ent)))) (str (nth 0 ent)) ""))
+                   (dty (if (and (pairp ent) (not (null (nth 1 ent)))) (str (nth 1 ent)) ""))
                    (dop (if (and (pairp ent) (not (null (nth 5 ent)))) (str (nth 5 ent)) ""))
                    (site (if (and (equal dty "i64") (or (equal dop "l.sext") (equal dop "l.zext")))
                            (xa-air-opt-licm-site xnm valtbl blocks) nil))

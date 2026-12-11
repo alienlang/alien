@@ -59,8 +59,14 @@ export async function compileWasmModule(source) {
 function validateWorkerHref(urlStr, expectedBaseUrl) {
   const base = new URL(String(expectedBaseUrl || ""));
   const u = new URL(String(urlStr || ""), base);
+  if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "file:") {
+    throw new Error(`Worker protocol rejected: ${u.protocol}`);
+  }
   if (u.protocol !== base.protocol || u.origin !== base.origin) {
     throw new Error(`Worker origin mismatch rejected: ${u.origin}`);
+  }
+  if (u.username !== "" || u.password !== "") {
+    throw new Error(`Worker URL credentials rejected: ${u.href}`);
   }
   if (u.search !== "" || u.hash !== "") {
     throw new Error(`Worker URL query/hash rejected: ${u.href}`);
@@ -108,7 +114,8 @@ export function createTrustedWorkerUrl(relPath, baseUrl) {
 
 /** Assign HTML into a strictly sandbox="" SSR preview iframe using the pinned Trusted Types policy. */
 export function assignTrustedSsrSrcdoc(frameEl, htmlStr) {
-  if (!frameEl || typeof frameEl.getAttribute !== "function" || frameEl.getAttribute("sandbox") !== "") {
+  if (!frameEl || typeof frameEl.getAttribute !== "function" || frameEl.getAttribute("sandbox") !== ""
+      || (frameEl.tagName && String(frameEl.tagName).toUpperCase() !== "IFRAME")) {
     throw new Error("Refused to assign SSR srcdoc into non-sandboxed frame");
   }
   const s = String(htmlStr || "");
@@ -173,6 +180,9 @@ export function createStatelessWasmCaller({
     hasErrSentinel = false,
     treatZeroAsError = false,
   } = {}) {
+    if (!Number.isInteger(initCap) || initCap <= 0 || initCap > maxResizeBytes) {
+      throw new Error(`${label}.${fnName}: invalid initCap=${initCap}`);
+    }
     const hasIn = inBytes !== null && inBytes !== undefined;
     const inLen = hasIn ? inBytes.length : 0;
     ensureReady(hasIn && inLen >= largePayloadBytes && exp && exp.memory.buffer.byteLength >= largePayloadThreshold);

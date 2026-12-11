@@ -612,7 +612,8 @@
                   (f0 (xa-air-opt-h-op-facts a0 fm))
                   (v (if (eq (xa-air-v-op-tag a0) 'var) (xa-air-v-op-arg1 a0) nil)))
              (cond
-               ((xa-air-opt-h-facts-satisfy-p f0 "pair")
+               ((or (xa-air-opt-h-facts-satisfy-p f0 "pair")
+                    (and (xa-air-opt-h-facts-satisfy-p f0 "list") (xa-air-opt-h-facts-non-nil-p f0)))
                 (cons (xa-air-opt-attrs-set attrs "k0" "pair") nil))
                ((xa-air-opt-h-facts-non-nil-p f0)
                 (cons (xa-air-opt-attrs-set attrs "non-nil" t) (if (null v) nil (cons v "pair"))))
@@ -2808,15 +2809,18 @@
 
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 ;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+;; Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-opt-h-mv-stamp-fns-dk
-    (xa-air-w13b-promote-mod
-      (xa-air-ipa-ret-sroa
-        (xa-air-opt-h-inline-leaf-loops-fns
-          (xa-air-ipa-spec-fixnum
-            (xa-air-opt-h-inline-local-fns
-              (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
-              data-kinds))
+  (xa-air-ipa-plist-mod
+    (xa-air-opt-h-mv-stamp-fns-dk
+      (xa-air-w13b-promote-mod
+        (xa-air-ipa-ret-sroa
+          (xa-air-opt-h-inline-leaf-loops-fns
+            (xa-air-ipa-spec-fixnum
+              (xa-air-opt-h-inline-local-fns
+                (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+                data-kinds))
+            data-kinds)
           data-kinds)
         data-kinds)
       data-kinds)
@@ -2830,12 +2834,14 @@
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-opt-h-mv-stamp-fns-dk
-                    (xa-air-w13b-promote-mod
-                      (xa-air-ipa-ret-sroa
-                        (xa-air-opt-h-inline-leaf-loops-fns
-                          (xa-air-opt-h-inline-local-fns
-                            (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+           (nfuns (xa-air-ipa-plist-mod
+                    (xa-air-opt-h-mv-stamp-fns-dk
+                      (xa-air-w13b-promote-mod
+                        (xa-air-ipa-ret-sroa
+                          (xa-air-opt-h-inline-leaf-loops-fns
+                            (xa-air-opt-h-inline-local-fns
+                              (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                              data-kinds)
                             data-kinds)
                           data-kinds)
                         data-kinds)
