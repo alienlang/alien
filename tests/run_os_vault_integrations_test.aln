@@ -376,12 +376,15 @@
                            "https://login.bank.example" "bank.example" "uid-v18" (abi/VLT-PK-ED25519) nil 2000 rng)))
          (cr0 (car (car pk))) (be0 (cdr (car pk))) (s0 (cdr pk))
          (cid (vs/vaultwebauthncreateresult-cred-id cr0))
-         ;; RP-ID effective-domain suffix checks!
+         ;; RP-ID effective-domain suffix checks (incl. IPv4 literal & multi-label PSL rejection!).
          (rp-ok (and (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://bank.example")
                      (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://login.bank.example")
                      (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "https://evilbank.example"))
                      (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "http://bank.example"))
-                     (not (bv18/vlt-v18-rp-id-matches-origin-p "com" "https://bank.com"))))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "com" "https://bank.com"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "0.1" "https://10.0.0.1"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "co.uk" "https://evil.co.uk"))
+                     (not (bv18/vlt-v18-rp-id-matches-origin-p "github.io" "https://attacker.github.io"))))
          ;; Enroll HW Ed25519 factor + mint real VaultUvRegistry per-RP UV evidence!
          (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "v18-hw-ed"))))
          (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
@@ -399,6 +402,8 @@
          (ch "0123456789abcdef0123456789abcdef")
          ;; 1) uv_required=t WITHOUT VaultUvEvidence -> truthful fail-closed ERR_NOSYS!
          (r-nouv (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 19 nil nil "bank.example" "https://login.bank.example" ch cid t t nil nil 1 1 15000 1 15100 rng))
+         ;; 1b) Untrusted agent calling uv_required=nil MUST be blocked (red-team #3)!
+         (r-ag-nouv (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 13 nil t "bank.example" "https://login.bank.example" ch cid t nil nil nil 1 1 15000 1 15100 rng))
          ;; 2) uv_required=nil -> v1 flags=0x01 at ceremony_id=1; replaying ceremony_id=1 fails ERR_REPLAY!
          (r-v1 (res/ok-val (bv18/vlt-v18-webauthn-get be0 s0 cst0 1 1 19 nil nil "bank.example" "https://login.bank.example" ch cid t nil nil nil 1 1 15000 1 15100 rng)))
          (r-rep (bv18/vlt-v18-webauthn-get (bv18/vaultv18passkeyout-backend r-v1) (bv18/vaultv18passkeyout-session r-v1)
@@ -412,9 +417,9 @@
                     (bv18/vaultv18passkeyout-ceremony-state r-uv1) 3 1 19 nil nil "bank.example" "https://login.bank.example" ch cid
                     t t (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15700 1 15800 rng))
          (_ws (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session r-uv1))))
-    (chk t0 (and rp-ok (res/err-p r-nouv) (fx= (bv18/vaultv18passkeyout-flags r-v1) 1)
+    (chk t0 (and rp-ok (res/err-p r-nouv) (res/err-p r-ag-nouv) (fx= (bv18/vaultv18passkeyout-flags r-v1) 1)
                  (res/err-p r-rep) (fx= (bv18/vaultv18passkeyout-flags r-uv1) 5) (res/err-p r-uvrep))
-         "Track E AlienBrowser V18 Seam: RP suffix, ceremony_id anti-replay, truthful UV ERR_NOSYS & COSE UV=1 flags=0x05 OK")))
+         "Track E AlienBrowser V18 Seam: RP suffix/IPv4/PSL, caller gate, ceremony_id, truthful UV ERR_NOSYS & flags=0x05 OK")))
 
 ;; Helper: peer-side TLS 1.3 record open & seal for live RFC 8446 + X25519MLKEM768 end-to-end verification.
 (def- t13-peer-open ((cipher i64) (sec str) (seq i64) (rec str)) -> (? str)
@@ -449,15 +454,15 @@
          (pin (res/ok-val (sans/acr-tls-sansio-pubkey-pin (xext/PkEd25519 pub))))
          (bad-pin (cr/sha256 "wrong-mitm-spki-pin"))
          (iv (nabi/make-nettimeinterval 3 1700000100000 1700000200000))
-         ;; 1) Live Hybrid PQ X25519MLKEM768 + CA+PIN handshake succeeds; wrong SPKI MITM pin fails closed!
+         ;; 1) Live Hybrid PQ X25519MLKEM768 + CA+PIN handshake succeeds; wrong SPKI MITM pin fails closed & scrubs slot!
          (ih-bad (res/ok-val (vt13/vlt-tls13-handshake-init 2 1 "api.example.com" "http/1.1" (list der) (list bad-pin) cli-seed)))
-         (fl-bad (res/ok-val (sans/acr-tls-sansio-build-server-flight (cdr ih-bad) cipher "http/1.1" (list der) ed-seed srv-seed)))
-         (ts-bad (vt13/vlt-tls13-handshake-finish (car ih-bad) 2 1 "api.example.com" "http/1.1" (list der) (list bad-pin) iv (car fl-bad)))
+         (fl-bad (res/ok-val (sans/acr-tls-sansio-build-server-flight (vt13/vaulttls13pending-client-hello ih-bad) cipher "http/1.1" (list der) ed-seed srv-seed)))
+         (ts-bad (vt13/vlt-tls13-handshake-finish ih-bad iv (car fl-bad)))
          (ih-ok (res/ok-val (vt13/vlt-tls13-handshake-init 2 1 "api.example.com" "http/1.1" (list der) (list pin) cli-seed)))
-         (fl-ok (res/ok-val (sans/acr-tls-sansio-build-server-flight (cdr ih-ok) cipher "http/1.1" (list der) ed-seed srv-seed)))
+         (fl-ok (res/ok-val (sans/acr-tls-sansio-build-server-flight (vt13/vaulttls13pending-client-hello ih-ok) cipher "http/1.1" (list der) ed-seed srv-seed)))
          (s-ap (car (cdr fl-ok)))
          (c-ap (cdr (cdr fl-ok)))
-         (ts0 (res/ok-val (vt13/vlt-tls13-handshake-finish (car ih-ok) 2 1 "api.example.com" "http/1.1" (list der) (list pin) iv (car fl-ok))))
+         (ts0 (res/ok-val (vt13/vlt-tls13-handshake-finish ih-ok iv (car fl-ok))))
          (t1 (chk t0 (and (res/err-p ts-bad) (vt13/vlt-tls13-session-slot-live-p ts0))
                   "Track 2 TLS 1.3: live X25519MLKEM768 CA+PIN handshake live SecretSlot & MITM wrong-pin blocked"))
          ;; 2) End-to-end Blind Agent HTTP Auth through LIVE pinned TLS 1.3!
