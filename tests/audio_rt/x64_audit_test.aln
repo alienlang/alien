@@ -1121,10 +1121,19 @@
                      ;; Mid-body `mov rbx, rax` (3B: 48 89 C3) at idx 19 (must trigger rbx mod rejection)
                      (m-mov-rbx (patch-span-nop bs obj ins-p 18 19 (list 72 137 195)))
                      ;; Forbidden header store `mov [rbx+0], eax` (2B: 89 03) inside `_ring_push_n`
-                     (m-rpn-hdr (patch-span-nop bs obj ins-r 14 15 (list 137 3))))
+                     (m-rpn-hdr (patch-span-nop bs obj ins-r 14 15 (list 137 3)))
+                     ;; R332 H5 bypass: SIB-indexed header store `mov [rbx + rcx*1 + 0], eax` (3B: 89 04 0B) in `_ring_push_n`
+                     (m-rpn-sib (patch-span-nop bs obj ins-r 14 15 (list 137 4 11)))
+                     ;; R332 H5 bypass: `lea r10, [rbx + 0]` (3B: 4C 8D 13) header-pointer leak in `_ring_push_n`
+                     (m-rpn-lea (patch-span-nop bs obj ins-r 14 15 (list 76 141 19)))
+                     ;; R332 H3 bypass: clobber `rdi` then reload `rbx` (`31 FF 48 89 FB`: `xor edi,edi; mov rbx,rdi`) at idx<=18
+                     (m-rbx-clob (patch-span-nop bs obj ins-p 14 16 (list 49 255 72 137 251))))
                 (and (must-reject p m-vmovd-esp)
                      (must-reject p m-mov-rbx)
-                     (must-reject p m-rpn-hdr)))))))))))
+                     (must-reject p m-rpn-hdr)
+                     (must-reject p m-rpn-sib)
+                     (must-reject p m-rpn-lea)
+                     (must-reject p m-rbx-clob)))))))))))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed suites.
 (def main () -> i64
