@@ -245,7 +245,10 @@
       }
     }
 
-    bootGame('plasma_rift').then(() => requestAnimationFrame(tickLoop));
+    const initGameParam = new URLSearchParams(location.search).get('game');
+    const startGame = ALLOWED_GAMES.has(initGameParam) ? initGameParam : 'plasma_rift';
+    gameSelect.value = startGame;
+    bootGame(startGame).then(() => requestAnimationFrame(tickLoop));
   </script>
 </body>
 </html>

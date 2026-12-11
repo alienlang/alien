@@ -1,6 +1,6 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-10T15:36:57.843Z",
+  "timestamp_utc": "2026-12-11T01:37:58.290Z",
   "comparators_skipped": {
     "c11_wasm32": "[SKIP] wasm-ld not installed on host",
     "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
@@ -17,49 +17,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 16.496,
-        "us_per_tick": 54.99,
-        "min_ms": 14.048,
-        "max_ms": 21.472,
+        "median_ms": 11.031,
+        "us_per_tick": 36.77,
+        "min_ms": 10.458,
+        "max_ms": 16.283,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 15.694,
-        "us_per_tick": 52.31,
-        "min_ms": 15.224,
-        "max_ms": 22.512,
+        "median_ms": 14.178,
+        "us_per_tick": 47.26,
+        "min_ms": 13.583,
+        "max_ms": 19.173,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 0.95
+      "speedup_alien_vs_js": 1.29
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 14.019,
-        "us_per_tick": 46.73,
-        "min_ms": 12.973,
-        "max_ms": 32.415,
+        "median_ms": 10.965,
+        "us_per_tick": 36.55,
+        "min_ms": 10.298,
+        "max_ms": 26.344,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 15.143,
-        "us_per_tick": 50.48,
-        "min_ms": 14.44,
-        "max_ms": 19.54,
+        "median_ms": 13.041,
+        "us_per_tick": 43.47,
+        "min_ms": 12.326,
+        "max_ms": 15.452,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.08
+      "speedup_alien_vs_js": 1.19
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 22.563,
-      "us_per_tick": 75.21,
+      "median_ms": 29.548,
+      "us_per_tick": 98.49,
       "checksum": 6801931.0691
     }
   },
@@ -69,49 +69,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 28.387,
-        "us_per_tick": 94.62,
-        "min_ms": 25.972,
-        "max_ms": 30.576,
+        "median_ms": 18.202,
+        "us_per_tick": 60.67,
+        "min_ms": 17.145,
+        "max_ms": 20.768,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 27.099,
-        "us_per_tick": 90.33,
-        "min_ms": 17.541,
-        "max_ms": 61.06,
+        "median_ms": 24.168,
+        "us_per_tick": 80.56,
+        "min_ms": 16.508,
+        "max_ms": 36.045,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.95
+      "speedup_alien_vs_js": 1.33
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 34.112,
-        "us_per_tick": 113.71,
-        "min_ms": 33.528,
-        "max_ms": 43.728,
+        "median_ms": 21.756,
+        "us_per_tick": 72.52,
+        "min_ms": 19.166,
+        "max_ms": 25.391,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 22.641,
-        "us_per_tick": 75.47,
-        "min_ms": 18.466,
-        "max_ms": 58.944,
+        "median_ms": 13.938,
+        "us_per_tick": 46.46,
+        "min_ms": 12.631,
+        "max_ms": 19.276,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.66
+      "speedup_alien_vs_js": 0.64
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 30.868,
-      "us_per_tick": 102.89,
+      "median_ms": 33.35,
+      "us_per_tick": 111.17,
       "checksum": 335502.0419
     },
     "compiler_ceiling_note": "In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget)."
@@ -150,8 +150,8 @@
       "gzip9_bytes": 12144
     },
     "webgl2_renderer_mjs": {
-      "raw_bytes": 35112,
-      "gzip9_bytes": 8951
+      "raw_bytes": 35232,
+      "gzip9_bytes": 8982
     },
     "lazy_audio_rt_synth64_wasm": {
       "raw_bytes": 12820,
@@ -162,33 +162,33 @@
       "gzip9_bytes": 43961
     },
     "alien_bench_kernels_wasm": {
-      "raw_bytes": 63979,
-      "gzip9_bytes": 26702
+      "raw_bytes": 61074,
+      "gzip9_bytes": 23208
     },
     "go_wasm_comparator": {
       "raw_bytes": 2024575,
       "gzip9_bytes": 597156
     },
-    "size_ratio_go_vs_alien_kernel_gz9": 22.36
+    "size_ratio_go_vs_alien_kernel_gz9": 25.73
   },
   "g4_compile_and_live_mutation": {
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 1122.39,
-      "min_ms": 1017.32,
-      "max_ms": 1520.72,
-      "raw_bytes": 153777,
-      "gzip9_bytes": 66052
+      "median_ms": 853.13,
+      "min_ms": 641.88,
+      "max_ms": 1027.64,
+      "raw_bytes": 159217,
+      "gzip9_bytes": 60510
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 1212.38,
-      "min_ms": 946.27,
-      "max_ms": 1275.29,
-      "raw_bytes": 179544,
-      "gzip9_bytes": 77142
+      "median_ms": 842.3,
+      "min_ms": 701.93,
+      "max_ms": 1015.54,
+      "raw_bytes": 180691,
+      "gzip9_bytes": 69398
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -199,11 +199,11 @@
       "applied_fraction_16_67ms_cutoff_cohort": 1,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 2.822,
-      "p95_ms": 4.299,
-      "p99_ms": 5.357,
-      "max_applied_ms": 8.192,
-      "livec_compile_p50_ms": 0.404,
+      "p50_ms": 2.343,
+      "p95_ms": 4.785,
+      "p99_ms": 6.02,
+      "max_applied_ms": 8.485,
+      "livec_compile_p50_ms": 0.32,
       "livec_wasm_bytes": 105699,
       "livec_wasm_gzip9_bytes": 43961
     }

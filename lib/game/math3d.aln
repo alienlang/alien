@@ -5,9 +5,10 @@
   (import game.core :as gcore)
   (import game.draw :as gdraw)
   (import game.math3d_guard :as m3g)
-  (export m3-clamp01 m3-lerp m3-pack-rgba m3-shade-rgba m3-fog-rgba
-          m3-rot-x m3-rot-y m3-proj-x m3-proj-y m3-proj-s
-          m3-emit-quad m3-emit-box m3-emit-octa-gate m3-emit-starfighter)
+  (export m3-clamp01 m3-lerp m3-pack-rgba m3-shade-rgba m3-shade-specular m3-fog-rgba
+          m3-rot-x m3-rot-y m3-quat-pitch-y m3-proj-x m3-proj-y m3-proj-s
+          m3-emit-quad m3-emit-box m3-emit-octa-gate m3-emit-floor-shadow
+          m3-emit-thruster-ribbons m3-emit-starfighter)
 
   (def m3-clamp01 ((x f64)) -> f64
     (if (f64< x 0.0) 0.0 (if (f64> x 1.0) 1.0 x)))
@@ -31,6 +32,30 @@
            (b (f64* (f64 (fxand (fxshr rgba 8) 255)) (f64* k 0.00392156862745098)))
            (a (fxand rgba 255)))
       (m3-pack-rgba (ch-byte r) (ch-byte g) (ch-byte b) a)))
+
+  ;; Metallic Blinn-Phong specular highlight + Fresnel rim blend over base color.
+  (def m3-shade-specular ((rgba i64) (diff f64) (spec f64) (rim-rgba i64)) -> i64
+    (let* ((s (m3-clamp01 spec))
+           (s2 (f64* s s))
+           (r0 (f64* (f64 (fxand (fxshr rgba 24) 255)) (f64* diff 0.00392156862745098)))
+           (g0 (f64* (f64 (fxand (fxshr rgba 16) 255)) (f64* diff 0.00392156862745098)))
+           (b0 (f64* (f64 (fxand (fxshr rgba 8) 255)) (f64* diff 0.00392156862745098)))
+           (rr (f64* (f64 (fxand (fxshr rim-rgba 24) 255)) 0.00392156862745098))
+           (rg (f64* (f64 (fxand (fxshr rim-rgba 16) 255)) 0.00392156862745098))
+           (rb (f64* (f64 (fxand (fxshr rim-rgba 8) 255)) 0.00392156862745098))
+           (a (fxand rgba 255)))
+      (m3-pack-rgba
+        (ch-byte (f64+ r0 (f64* (f64+ rr 0.35) s2)))
+        (ch-byte (f64+ g0 (f64* (f64+ rg 0.35) s2)))
+        (ch-byte (f64+ b0 (f64* (f64+ rb 0.4) s2)))
+        a)))
+
+  ;; Quaternion-derived pitch foreshortening for banking 3D starfighter attitude.
+  (def m3-quat-pitch-y ((ly f64) (pitch f64)) -> f64
+    (let* ((hp (f64* pitch 0.5))
+           (qw (gcore/ag-cos hp)) (qx (gcore/ag-sin hp))
+           (cos-p (f64- (f64* qw qw) (f64* qx qx))))
+      (f64* ly (f64+ 0.72 (f64* 0.28 cos-p)))))
 
   ;; Blend packed RGBA toward fog RGBA by t in [0, 1].
   (def m3-fog-rgba ((rgba i64) (fog i64) (t f64)) -> i64
@@ -99,8 +124,8 @@
                (brbx (m3-proj-x x1 y0 zb cx focal cr sr)) (brby (m3-proj-y x1 y0 zb cy focal cr sr))
                (brtx (m3-proj-x x1 y1 zb cx focal cr sr)) (brty (m3-proj-y x1 y1 zb cy focal cr sr))
                (bltx (m3-proj-x x0 y1 zb cx focal cr sr)) (blty (m3-proj-y x0 y1 zb cy focal cr sr))
-               (c-front (m3-fog-rgba (m3-shade-rgba base-rgba 1.05) fog-rgba fog-t))
-               (c-top   (m3-fog-rgba (m3-shade-rgba base-rgba 1.38) fog-rgba fog-t))
+               (c-front (m3-fog-rgba (m3-shade-specular base-rgba 1.02 (f64* (f64- 1.0 fog-t) 0.52) rim-rgba) fog-rgba fog-t))
+               (c-top   (m3-fog-rgba (m3-shade-specular base-rgba 1.32 (f64* (f64- 1.0 fog-t) 0.78) rim-rgba) fog-rgba fog-t))
                (c-side  (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t))
                (c-rim   (m3-fog-rgba rim-rgba fog-rgba (f64* fog-t 0.65)))
                ;; Draw inner side face facing camera (bx > 0 => left side visible; bx < 0 => right side visible)
@@ -155,11 +180,63 @@
              (d0 (gdraw/agdl-ring-glow db 1 scx scy (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0)))
         (emit-gate-loop d0 0 gx gy gz r ang cx cy focal cr sr c-ring c-glow lw))))
 
-  ;; Emit sleek 3D banking Alien delta starfighter with twin swept wings, glass canopy, and blazing thruster plumes.
+  ;; Project planar ground shadow of the starfighter onto the canyon floor (y = -1.65).
+  (def m3-emit-floor-shadow ((db gdraw/AgDrawBuf)
+                             (wx f64) (wy f64) (wz f64) (bank f64)
+                             (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
+    (let* ((alt (m3-clamp01 (f64* (f64+ wy 1.65) 0.35)))
+           (span (f64+ 0.42 (f64* alt 0.28)))
+           (len (f64+ 0.65 (f64* alt 0.2)))
+           (b-shift (f64* bank 0.14))
+           (fy -1.65)
+           (nx (m3-proj-x wx fy (f64+ wz len) cx focal cr sr))
+           (ny (m3-proj-y wx fy (f64+ wz len) cy focal cr sr))
+           (lx (m3-proj-x (f64- wx span) fy (f64- wz (f64+ 0.18 b-shift)) cx focal cr sr))
+           (ly (m3-proj-y (f64- wx span) fy (f64- wz (f64+ 0.18 b-shift)) cy focal cr sr))
+           (rx (m3-proj-x (f64+ wx span) fy (f64- wz (f64- 0.18 b-shift)) cx focal cr sr))
+           (ry (m3-proj-y (f64+ wx span) fy (f64- wz (f64- 0.18 b-shift)) cy focal cr sr))
+           (alpha (f64->int (f64- 140.0 (f64* alt 75.0))))
+           (col (m3-pack-rgba 5 10 24 alpha)))
+      (gdraw/agdl-tri db 0 nx ny lx ly rx ry col)))
+
+  ;; Volumetric twin plasma thruster & wingtip ribbon trails behind the banking starfighter.
+  (def- emit-ribbon-seg ((db gdraw/AgDrawBuf) (k i64)
+                         (sx f64) (sy f64) (bank f64) (boost f64) (pulse f64) (mut-gen i64)) -> gdraw/AgDrawBuf
+    (if (fx>= k 7)
+      db
+      (let* ((cb (gcore/ag-cos bank)) (sb (gcore/ag-sin bank))
+             (t0 (f64* (f64 k) 0.14)) (t1 (f64* (f64 (fx+ k 1)) 0.14))
+             (drift0 (f64* (f64* bank -18.0) (f64* t0 t0)))
+             (drift1 (f64* (f64* bank -18.0) (f64* t1 t1)))
+             (z0 (f64+ 18.0 (f64* (f64 k) (f64+ 9.5 (f64* boost 6.5)))))
+             (z1 (f64+ 18.0 (f64* (f64 (fx+ k 1)) (f64+ 9.5 (f64* boost 6.5)))))
+             (fade (m3-clamp01 (f64- 1.0 (f64* (f64 k) 0.135))))
+             (w0 (f64* (f64+ 4.5 (f64* boost 3.0)) fade))
+             (w1 (f64* w0 0.72))
+             (a (f64->int (f64* fade (f64+ 135.0 (f64* boost 80.0)))))
+             (col (if (fx> mut-gen 0) (m3-pack-rgba 255 92 224 a) (m3-pack-rgba 48 242 255 a)))
+             (el0x (f64+ sx (f64+ (m3-rot-x -7.5 z0 cb sb) drift0)))
+             (el0y (f64+ sy (m3-rot-y -7.5 z0 cb sb)))
+             (el1x (f64+ sx (f64+ (m3-rot-x -7.5 z1 cb sb) drift1)))
+             (el1y (f64+ sy (m3-rot-y -7.5 z1 cb sb)))
+             (er0x (f64+ sx (f64+ (m3-rot-x 7.5 z0 cb sb) drift0)))
+             (er0y (f64+ sy (m3-rot-y 7.5 z0 cb sb)))
+             (er1x (f64+ sx (f64+ (m3-rot-x 7.5 z1 cb sb) drift1)))
+             (er1y (f64+ sy (m3-rot-y 7.5 z1 cb sb)))
+             (d1 (m3-emit-quad db 1 (f64- el0x w0) el0y (f64+ el0x w0) el0y (f64+ el1x w1) el1y (f64- el1x w1) el1y col))
+             (d2 (m3-emit-quad d1 1 (f64- er0x w0) er0y (f64+ er0x w0) er0y (f64+ er1x w1) er1y (f64- er1x w1) er1y col)))
+        (emit-ribbon-seg d2 (fx+ k 1) sx sy bank boost pulse mut-gen))))
+
+  (def m3-emit-thruster-ribbons ((db gdraw/AgDrawBuf)
+                                 (sx f64) (sy f64) (bank f64) (boost f64) (pulse f64) (mut-gen i64)) -> gdraw/AgDrawBuf
+    (emit-ribbon-seg db 0 sx sy bank boost pulse mut-gen))
+
+  ;; Emit sleek 3D banking Alien delta starfighter with quaternion pitch, metallic specular spine, glass canopy & thrusters.
   (def m3-emit-starfighter ((db gdraw/AgDrawBuf)
                             (sx f64) (sy f64) (bank f64) (pulse f64) (boost f64)) -> gdraw/AgDrawBuf
     (let* ((cb (gcore/ag-cos bank)) (sb (gcore/ag-sin bank))
-           (nx (f64+ sx (m3-rot-x 0.0 -30.0 cb sb)))   (ny (f64+ sy (m3-rot-y 0.0 -30.0 cb sb)))
+           (py-nose (m3-quat-pitch-y -30.0 (f64* boost 0.35)))
+           (nx (f64+ sx (m3-rot-x 0.0 py-nose cb sb))) (ny (f64+ sy (m3-rot-y 0.0 py-nose cb sb)))
            (clx (f64+ sx (m3-rot-x -9.0 4.0 cb sb)))   (cly (f64+ sy (m3-rot-y -9.0 4.0 cb sb)))
            (crx (f64+ sx (m3-rot-x 9.0 4.0 cb sb)))    (cry (f64+ sy (m3-rot-y 9.0 4.0 cb sb)))
            (tlx (f64+ sx (m3-rot-x -11.0 16.0 cb sb))) (tly (f64+ sy (m3-rot-y -11.0 16.0 cb sb)))
@@ -178,23 +255,29 @@
            (plen (f64+ 14.0 (f64+ (f64* boost 22.0) (f64* pulse 5.0))))
            (el2x (f64+ sx (m3-rot-x -7.5 (f64+ 17.5 plen) cb sb))) (el2y (f64+ sy (m3-rot-y -7.5 (f64+ 17.5 plen) cb sb)))
            (er2x (f64+ sx (m3-rot-x 7.5 (f64+ 17.5 plen) cb sb)))  (er2y (f64+ sy (m3-rot-y 7.5 (f64+ 17.5 plen) cb sb)))
+           ;; Specular-lit metallic hull colors reacting dynamically to ship bank angle
+           (spec-l (m3-clamp01 (f64+ 0.45 (f64* bank -0.5))))
+           (spec-r (m3-clamp01 (f64+ 0.45 (f64* bank 0.5))))
+           (c-hull-l (m3-shade-specular 3419791871 1.05 spec-l 584314623))
+           (c-hull-r (m3-shade-specular 2493757695 0.92 spec-r 4101158655))
            ;; Twin additive plasma thruster plumes + glow orbs
            (d1 (gdraw/agdl-line db 1 elx ely el2x el2y 6.5 584314572))
            (d2 (gdraw/agdl-line d1 1 erx ery er2x er2y 6.5 584314572))
            (d3 (gdraw/agdl-circle d2 1 elx ely (f64+ 6.0 (f64* boost 4.0)) 951974058 0))
            (d4 (gdraw/agdl-circle d3 1 erx ery (f64+ 6.0 (f64* boost 4.0)) 951974058 0))
-           ;; Swept wings (left lit slightly brighter than right for 3D facet depth)
+           ;; Swept wings (metallic specular facets)
            (d5 (gdraw/agdl-tri d4 0 nx ny wlx wly tlx tly 506018815))
            (d6 (gdraw/agdl-tri d5 0 wlx wly flx fly tlx tly 253176575))
            (d7 (gdraw/agdl-tri d6 0 nx ny trx try wrx wry 859919871))
            (d8 (gdraw/agdl-tri d7 0 wrx wry trx try frx fry 506018815))
-           ;; Central fuselage facets
-           (d9 (gdraw/agdl-tri d8 0 nx ny clx cly tx ty 3419791871))
-           (d10 (gdraw/agdl-tri d9 0 nx ny tx ty crx cry 2493757695))
-           ;; Glowing emerald Alien canopy
+           ;; Central fuselage facets with dynamic bank specular reflection
+           (d9 (gdraw/agdl-tri d8 0 nx ny clx cly tx ty c-hull-l))
+           (d10 (gdraw/agdl-tri d9 0 nx ny tx ty crx cry c-hull-r))
+           ;; Glowing emerald Alien canopy + bright specular ridge
            (d11 (gdraw/agdl-tri d10 1 cpx cpy cplx cply cprx cpry 886282734))
+           (d11b (gdraw/agdl-line d11 1 nx ny tx ty 1.8 4294967250))
            ;; Wingtip neon trim lines
-           (d12 (gdraw/agdl-line d11 1 nx ny wlx wly 2.0 584314606))
+           (d12 (gdraw/agdl-line d11b 1 nx ny wlx wly 2.0 584314606))
            (d13 (gdraw/agdl-line d12 1 nx ny wrx wry 2.0 584314606))
            (d14 (gdraw/agdl-circle d13 1 wlx wly 3.5 4101158621 0)))
       (gdraw/agdl-circle d14 1 wrx wry 3.5 584314589 0)))
