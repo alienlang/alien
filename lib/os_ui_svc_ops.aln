@@ -123,7 +123,10 @@
                         (if (vec-ref resv 1) (s/ok-out st1 (vec-ref resv 2))
                           (let ((ec (y/os-err-code (vec-ref resv 2))))
                             (cons st1 (s/make-uioutcome (s/UI-OUT-ERR-CLEAN) ec ec (vec-ref resv 2))))))))))))
-            ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa)) (s/comm-err st "ERR_STATE: desktop fenced, locked or quarantined"))
+            ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa))
+             (s/comm-err st (if (and (equal op "ui_clip_read") (fx>= (vec-len args) 1) (fixnump (vec-ref args 0)) (fx= (vec-ref args 0) 1))
+                              "ERR_STALE"
+                              "ERR_STATE: desktop fenced, locked or quarantined")))
             ((equal op "ui_buf_reserve")
              (if (or (fx< (vec-len args) 4) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
                (s/comm-err st "ERR_ARG: ui_buf_reserve requires 4 integers")

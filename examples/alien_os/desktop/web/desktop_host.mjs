@@ -134,10 +134,21 @@ export class DesktopHostShim {
   }
   tickHost() {
     if (this.halted) return { ok: false, code: 'ERR_STATE' };
-    const now = this._nextHostNowMs();
-    if (!isSafeInt(this._wallDelta)) this._wallDelta = Date.now() - now;
-    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: Math.max(now, Date.now() - this._wallDelta) }));
-    if (r?.locked && !this.locked) { this.locked = true; this._presentFromKernel?.(r); }
+    const now = this._nextHostNowMs(), rawWall = Date.now(), pNow = typeof performance?.now === 'function' ? Math.floor(performance.now()) : 0;
+    if (!isSafeInt(this._wallDelta)) { this._wallDelta = rawWall - now; this._wallPerf = pNow; this._wallMono = now; }
+    const simDrift = (now - this._wallMono) - (pNow - this._wallPerf);
+    if (simDrift > 0) this._wallDelta -= simDrift;
+    this._wallPerf = pNow; this._wallMono = now;
+    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: Math.floor(rawWall - this._wallDelta) }));
+    if (r && (r.locked || r.watchdog_gap)) {
+      const need = !this.locked || r.watchdog_gap; this.locked = true;
+      if (need) {
+        this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this._stopMediaAndAudio(); this.v2Shell?.onLockFence();
+        if (!r.watchdog_gap) this.bumpUiFence('watchdog_gap');
+        this._presentKernelFrame(r);
+        if (!this._inFenceRepaint) { const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH }; this.recomposeViewport(d.cw, d.ch, { lockHandoff: true }); }
+      }
+    }
     if (r?.ok && this.fsMode === 'live' && !this.locked && !this.framedRo && !this.halted) this._afs('shim:inspector', 'afs_telemetry', {});
     return r;
   }
@@ -205,7 +216,7 @@ export class DesktopHostShim {
   teardownMediaAndWorkers() {
     this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
     this.savedWindowGeoms.clear(); this._stopMediaAndAudio(); this._pendingBoots.clear();
-    if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence();
+    if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence(); this.v2Shell?.onLockFence();
     for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
     this.workers.clear(); this.workerMeta.clear();
     if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
@@ -256,7 +267,7 @@ export class DesktopHostShim {
   maximizeWindow(sid) { return maximizeWindowForShim(this, sid); }
   restoreWindow(sid) { return restoreWindowForShim(this, sid); }
   toggleMaximizeWindow(sid) { return this.savedWindowGeoms.get(sid)?.mode === 'maximized' ? restoreWindowForShim(this, sid) : maximizeWindowForShim(this, sid); }
-  snapWindow(sid, side = 'left') { return snapWindowForShim(this, sid, side); }
+  snapWindow(sid, side = 'left', ev = null) { return snapWindowForShim(this, sid, side, ev); }
   navigateBrowser(rawUrl) { return navigateBrowserForShim(this, rawUrl); }
   browserBack() { return stepBrowserHistoryForShim(this, -1); }
   browserForward() { return stepBrowserHistoryForShim(this, 1); }
@@ -285,15 +296,13 @@ export class DesktopHostShim {
   // Every v9 fence synchronously drops cached live FS rows and retires BOTH rendered FS surfaces AND framebuffer pixels.
   _onKernelFence(reason, gen) {
     this._liveRows = null; this._liveSpaces = null; this._fsArm = null;
-    if (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak' || reason === 'quarantine') { this._hideDrawers(); if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence(); }
-    if (this.fsMode === 'live' && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak')) this.locked = true;
+    const lockFence = reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak' || reason === 'quarantine';
+    if (lockFence) { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); if (reason === 'watchdog_gap') this._stopMediaAndAudio(); }
+    if ((this.fsMode === 'live' || reason === 'watchdog_gap') && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak')) this.locked = true;
     if (this.onUiFenceClear) this.onUiFenceClear(reason, gen);
-    if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'kernel_lock' || reason === 'quarantine')) {
+    if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'kernel_lock' || reason === 'quarantine')) {
       this._inFenceRepaint = true;
-      try {
-        const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH };
-        this.recomposeViewport(d.cw, d.ch, { lockHandoff: reason === 'watchdog' || reason === 'kernel_lock' });
-      }
+      try { const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH }; this.recomposeViewport(d.cw, d.ch, { lockHandoff: reason !== 'quarantine' }); }
       finally { this._inFenceRepaint = false; }
     }
     this._retireFsSurfaces();
@@ -912,8 +921,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           });
         }
       }
-      shim.startTickTimer(250);
-      shim.input.measureView(getView());
+      shim.startTickTimer(250); shim.input.measureView(getView()); shim.v2Shell?.bindDom(document);
       if (isLoopbackHostname(window.location.hostname)) {
         const handle = {
           getBoot: () => boot, getFramedRo: () => shim.framedRo, getLocked: () => shim.locked,
@@ -944,13 +952,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
       let attackMounted = false, v16Mounted = false, vaultMounted = false, fsLabMounted = false;
-      const syncDockedLayout = (recompose = true) => {
-        const d = getDims();
-        if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
-          shim.recomposeViewport(d.cw, d.ch);
-        }
-        shim.input.measureView(getView());
-      };
+      const syncDockedLayout = (recompose = true) => { const d = getDims(); if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) shim.recomposeViewport(d.cw, d.ch); shim.input.measureView(getView()); };
       hideDrawersImpl = () => {
         const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden) || (vaultPanel && !vaultPanel.hidden) || (fsLabPanel && !fsLabPanel.hidden));
         if (attackPanel) attackPanel.hidden = true; if (v16Panel) v16Panel.hidden = true; if (vaultPanel) vaultPanel.hidden = true; if (fsLabPanel) fsLabPanel.hidden = true;
@@ -982,7 +984,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }));
       bindTrusted('btn-fs-lab', () => toggleDrawer(fsLabPanel, 'btn-fs-lab', 'alien-files', () => {
         if (!fsLabMounted) { fsLabCtrl = mountFsLabPanel(fsLabPanel, shim, shim.fsSync, { onClose: () => { syncPanelBtn('btn-fs-lab', false); syncDockedLayout(true); } }); fsLabMounted = true; }
-      shim.v2Shell?.bindDom(document);
       }));
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
@@ -1023,10 +1024,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (imeProxy) { imeProxy.addEventListener('compositionstart', () => { shim.input.composing = true; }); imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; }); }
       window.addEventListener('blur', () => { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; if (imeProxy) { imeProxy.value = ''; try { imeProxy.blur(); } catch (_) {} } shim.input.onBlur(getView()); });
       window.addEventListener('focus', () => shim.input.onFocusRegain(getView(), 0));
-      const viewportSync = createViewportSyncCoalescer(() => {
-        const d = getDims();
-        shim.syncViewportChange(d.cw, d.ch, getView());
-      });
+      const viewportSync = createViewportSyncCoalescer(() => { const d = getDims(); shim.syncViewportChange(d.cw, d.ch, getView()); });
       const scheduleViewportSync = () => viewportSync.schedule();
       shim._scheduleViewportSync = scheduleViewportSync;
       window.addEventListener('resize', scheduleViewportSync);
