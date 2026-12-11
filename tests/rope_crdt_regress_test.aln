@@ -233,9 +233,49 @@
   (let ((e (rga/rga-check-selftest)))
     (ckb (if (null e) "R9 rga-check forged-state selftest (F1..F6, G1..G2 + subtree)" (cat "R9 selftest: " e)) (null e) tl)))
 
+;; Builds k alternating conflict/context blocks for a refined merge3 regression input.
+(def- m3-side ((tag str) (k i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (cat tag (str i) "\n")))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "cA" (str i) "\ncB" (str i) "\ncC" (str i) "\ncD" (str i) "\n"))))
+      (m3-side tag k (fx+ i 1) s2))))
+
+;; True when every MergeConflict in hs shares the exact same base string handle as first (zero quadratic duplication).
+(def- all-base-shared? ((hs (list m3/MergeHunk)) (first str) (seen bool)) -> bool
+  (if (null hs)
+    seen
+    (match (car hs)
+      ((m3/MergeClean _s) (all-base-shared? (cdr hs) first seen))
+      ((m3/MergeConflict _o b _t _c)
+       (if seen (and (eq b first) (all-base-shared? (cdr hs) first t)) (all-base-shared? (cdr hs) b t))))))
+
+;; R10: refined merge3 sub-conflicts share one base string handle (no quadratic heap bomb) and honor max-output-bytes before allocation.
+(def- t-r10 ((tl Tally)) -> Tally
+  (let* ((base (rep "base_line_padding_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789\n" 3000))
+         (ours (m3-side "o" 200 0 (strbuf-new 16384)))
+         (theirs (m3-side "t" 200 0 (strbuf-new 16384)))
+         (lim64k (df/make-difflimits 1048576 1048576 65536 100000000))
+         (opts-merge (m3/mergeopts-with-limits (m3/merge3-default-opts) lim64k))
+         (opts-diff3 (m3/mergeopts-with-style opts-merge 'diff3))
+         (opts-union (m3/mergeopts-with-favor opts-merge 'union))
+         (r-merge (m3/merge3-with opts-merge base ours theirs))
+         (r-diff3 (m3/merge3-with opts-diff3 base ours theirs))
+         (r-clean (m3/merge3-with opts-merge "a\n" "a\n" base))
+         (r-union (m3/merge3-with opts-union "a\n" base (cat base "x\n"))))
+    (->> tl
+      (ckb "R10 refined merge3 produces 200 conflicts sharing one base handle"
+           (match r-merge
+             ((r/Ok mr) (and (fx= (m3/mergeresult-conflicts mr) 200)
+                             (all-base-shared? (m3/mergeresult-hunks mr) "" nil)))
+             ((r/Err _e) nil)))
+      (ckb "R10 diff3 over max-output-bytes fails cleanly before allocation" (r/err-p r-diff3))
+      (ckb "R10 one-sided clean merge over max-output-bytes fails cleanly" (r/err-p r-clean))
+      (ckb "R10 union merge over max-output-bytes fails cleanly" (r/err-p r-union)))))
+
 ;; Runs every regression group.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9))))
+  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (tally-fails tl)))))))
