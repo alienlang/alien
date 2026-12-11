@@ -619,14 +619,31 @@ fun xaDwoTargetSym(k: Any?): Any? {
     }
 }
 
-// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+// or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 fun xaDwoRela(rels: Any?, acc: Any?, a64: Any?): Any? {
     if (rels == null) {
         return xaDwJoin(reverse(acc))
     } else {
         val r = rels.first
-        val ty = if (a64 != null) if (nth(1L, r) == 1L) 257L else 258L else nth(1L, r)
+        val rt = nth(1L, r)
+        val ty = run {
+            if (a64 != null) {
+                when {
+                    rt == 1L -> {
+                        257L
+                    }
+                    rt == 2L -> {
+                        261L
+                    }
+                    else -> {
+                        258L
+                    }
+                }
+            } else {
+                rt
+            }
+        }
         return xaDwoRela(
             rels.second,
             Pair(xaDwJoin(
@@ -742,7 +759,7 @@ fun xaDwoKeep(h: Any?, nm: Any?, d: Any?): Any? {
 }
 
 // Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-fun xaDwoSections(b: Any?, hs: Any?, names: Any?, dw: Any?, frames: Any?, frel: Any?, symtab: Any?, a64: Any?): Any? {
+fun xaDwoSections(b: Any?, hs: Any?, names: Any?, dw: Any?, frames: Any?, frel: Any?, eh: Any?, ehrel: Any?, symtab: Any?, a64: Any?): Any? {
     val h = { i -> nth(i, hs) }
     val d = { i -> xaDwoSecData(b, nth(i, hs)) }
     return listOf(
@@ -779,7 +796,9 @@ fun xaDwoSections(b: Any?, hs: Any?, names: Any?, dw: Any?, frames: Any?, frel: 
         xaDwSec(".debug_frame", 1L, 0L, 0L, 0L, 0L, 0L, 0L, 8L, 0L, frames),
         xaDwSec(".rela.debug_frame", 4L, 64L, 0L, 0L, 0L, 6L, 18L, 8L, 24L, xaDwoRela(frel, null, a64)),
         xaDwSec(".debug_loc", 1L, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, dw[7]),
-        xaDwSec(".debug_str", 1L, 48L, 0L, 0L, 0L, 0L, 0L, 1L, 1L, dw[8])
+        xaDwSec(".debug_str", 1L, 48L, 0L, 0L, 0L, 0L, 0L, 1L, 1L, dw[8]),
+        xaDwSec(".eh_frame", if (a64 != null) 1L else 1879048193L, 2L, 0L, 0L, 0L, 0L, 0L, 8L, 0L, eh),
+        xaDwSec(".rela.eh_frame", 4L, 64L, 0L, 0L, 0L, 6L, 22L, 8L, 24L, xaDwoRela(ehrel, null, a64))
     )
 }
 
@@ -934,8 +953,10 @@ fun xaDwoAddChecked(b: Any?, hs: Any?, dbg: Any?, a64: Any?, extra: Any?): Any? 
         rsrcs.size + 1L
     )
     val fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), text.length, ctx, null), sc[2])
-    val fr = xaDwcDebugFrame(text, 0L, xaDwCfiFuncs(fs, 0L, null), a64)
+    val cf = xaDwCfiFuncs(fs, 0L, null)
+    val fr = xaDwDebugFrame(text, 0L, cf, a64)
     val frel = xaDwoFrameRel(fr[3], null)
+    val eh = xaDwEhFrame(text, cf, a64)
     val disp = xaDwDisplay(dbg)
     val ufs = xaDwFilterUser(fs, true, null)
     val ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null, xaDwScanStructs(usrcs))
@@ -958,6 +979,8 @@ fun xaDwoAddChecked(b: Any?, hs: Any?, dbg: Any?, a64: Any?, extra: Any?): Any? 
             dw,
             xaDwoZero(fr[0], frel),
             frel,
+            eh[0],
+            eh[3],
             xaDwoSymtab(
                 st,
                 strs,
@@ -1591,7 +1614,7 @@ fun xaDwarfObjMachoAddExt(b: Any?, dbg: Any?, symInfo: Any?, extra: Any?): Any? 
             rsrcs.size + 1L
         )
         val fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), textSz, ctx, null), sc[2])
-        val fr0 = xaDwcDebugFrame(text, 0L, xaDwCfiFuncs(fs, 0L, null), true)
+        val fr0 = xaDwDebugFrame(text, 0L, xaDwCfiFuncs(fs, 0L, null), true)
         val frels = xaDwoMFrameRels(fr0[3], rel1, null)
         val disp = xaDwDisplay(dbg)
         val ufs = xaDwFilterUser(fs, true, null)

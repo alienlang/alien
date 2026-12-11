@@ -1649,6 +1649,210 @@
     (let ((f (car fs)))
       (xa-dw-cfi-funcs (cdr fs) lo (cons (list (fx- (at f 0) lo) (fx- (at f 1) (at f 0)) (at f 6)) acc)))))
 
+;; ---------------------------------------------------------------------------
+;; C-ABI FFI wrapper CFI (x86-64 `export-c` & `ffi-callback`) + `.eh_frame`
+;; ---------------------------------------------------------------------------
+
+;; True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+(def xa-dw-x64-ffi-pro-p (s off fnlen p)
+  (and (fx<= (fx+ p 10) fnlen)
+       (fx= (char-code-at s (fx+ off p)) 83)
+       (fx= (char-code-at s (fx+ off (fx+ p 1))) 85)
+       (fx= (char-code-at s (fx+ off (fx+ p 2))) 65)
+       (fx= (char-code-at s (fx+ off (fx+ p 3))) 84)
+       (fx= (char-code-at s (fx+ off (fx+ p 4))) 65)
+       (fx= (char-code-at s (fx+ off (fx+ p 5))) 85)
+       (fx= (char-code-at s (fx+ off (fx+ p 6))) 65)
+       (fx= (char-code-at s (fx+ off (fx+ p 7))) 86)
+       (fx= (char-code-at s (fx+ off (fx+ p 8))) 65)
+       (fx= (char-code-at s (fx+ off (fx+ p 9))) 87)))
+
+;; Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+(def xa-dw-x64-ffi-find-pro (s off fnlen evs)
+  (cond
+    ((null evs) -1)
+    ((let ((p (car (car evs)))) (and (fx= (xa-dwc-pk-kind (cdr (car evs))) 1) (xa-dw-x64-ffi-pro-p s off fnlen p)))
+     (car (car evs)))
+    (t (xa-dw-x64-ffi-find-pro s off fnlen (cdr evs)))))
+
+;; Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+(def xa-dw-x64-ffi-bit (r)
+  (cond ((fx= r 3) 1) ((fx= r 12) 2) ((fx= r 13) 4) ((fx= r 14) 8) ((fx= r 15) 16) (t 0)))
+
+;; Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+(def xa-dw-x64-ffi-merge (old new)
+  (cond
+    ((null old) new)
+    ((null new) old)
+    (t
+     (let ((ow (xa-dwc-st-weak-p (car old)))
+           (nw (xa-dwc-st-weak-p (car new))))
+       (cond
+         ((and nw (not ow)) old)
+         ((and ow (not nw)) new)
+         (t (cons (xa-dwc-merge (car old) (car new)) (fxand (cdr old) (cdr new)))))))))
+
+;; Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+(def xa-dw-x64-ffi-body (in body)
+  (let ((c (car in)))
+    (cond
+      ((fx< (xa-dwc-st-fp c) 0) body)
+      ((and (not (fx= (cdr body) 0)) (fx= (cdr in) 0)) body)
+      ((not (xa-dwc-st-weak-p c)) (cons (xa-dwc-st-strip c) (cdr in)))
+      ((fx< (xa-dwc-st-fp (car body)) 0) (cons (xa-dwc-st-strip c) (cdr in)))
+      (t body))))
+
+;; Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+(def xa-dw-x64-ffi-emit-cm (prev-cm cur-cm specs ops)
+  (if (null specs)
+    ops
+    (let* ((sp (car specs))
+           (b (nth 0 sp))
+           (was (not (fx= (fxand prev-cm b) 0)))
+           (now (not (fx= (fxand cur-cm b) 0)))
+           (ops1 (cond
+                   ((eq was now) ops)
+                   (now (xa-dwc-uleb (nth 2 sp) (cons (fxor 128 (nth 1 sp)) ops)))
+                   (t (cons (fxor 192 (nth 1 sp)) ops)))))
+      (xa-dw-x64-ffi-emit-cm prev-cm cur-cm (cdr specs) ops1))))
+
+;; Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+(def xa-dw-x64-ffi-emit-rule (prev-r prev-cm cur-r cur-cm ops)
+  (let* ((specs '((1 3 2) (2 12 4) (4 13 5) (8 14 6) (16 15 7)))
+         (cm2 (if (fx= cur-r 0) 0 cur-cm))
+         (o1 (if (fx= prev-r cur-r) ops (xa-dwc-emit-rule prev-r cur-r ops nil nil))))
+    (xa-dw-x64-ffi-emit-cm prev-cm cm2 specs o1)))
+
+;; Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+(def xa-dw-x64-ffi-edge (pending ev fnlen p out)
+  (let ((tg (xa-dwc-ev-target ev fnlen nil)))
+    (if (fx< tg 0)
+      (cons pending nil)
+      (let* ((ov (get pending tg))
+             (nv (xa-dw-x64-ffi-merge ov out)))
+        (if (equal ov nv) (cons pending nil) (cons (put pending tg nv) (fx<= tg p)))))))
+
+;; One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+(def xa-dw-x64-ffi-sweep (pts evs all pending fnlen pro cur prev-r prev-cm loc body changed ops)
+  (if (null pts)
+    (vec ops pending changed)
+    (let* ((p (car pts))
+           (in0 (xa-dw-x64-ffi-merge cur (get pending p)))
+           (in (if (null in0) (cons (xa-dwc-st-weak (car body)) (cdr body)) in0))
+           (rule (xa-dwc-rule (car in)))
+           (cm (if (fx= rule 0) 0 (cdr in)))
+           (moved (or (not (fx= rule prev-r)) (not (fx= cm prev-cm))))
+           (ops2 (if moved
+                   (xa-dw-x64-ffi-emit-rule prev-r prev-cm rule cm (xa-dwc-emit-advance (fx- p loc) ops))
+                   ops))
+           (body2 (xa-dw-x64-ffi-body in body)))
+      (if (not (and (pairp evs) (fx= (car (car evs)) p)))
+        (xa-dw-x64-ffi-sweep (cdr pts) evs all pending fnlen pro in rule cm (if moved p loc) body2 changed ops2)
+        (let* ((pk (cdr (car evs)))
+               (kind (xa-dwc-pk-kind pk))
+               (arg (xa-dwc-pk-arg pk))
+               (cfa1 (xa-dwc-step-ev (car in) pk kind (cdr evs) all fnlen nil))
+               (bit (xa-dw-x64-ffi-bit arg))
+               (cm1 (cond
+                      ((and (fx= kind 1) (fx>= p pro) (fx< p (fx+ pro 10)) (not (fx= bit 0))) (fxor (cdr in) bit))
+                      ((and (fx= kind 2) (not (fx= bit 0))) (fxand (cdr in) (fxxor bit 31)))
+                      (t (cdr in))))
+               (out (cons cfa1 cm1))
+               (rec (xa-dw-x64-ffi-edge pending (car evs) fnlen p out))
+               (cur2 (cond
+                       ((xa-dwc-path-end-p kind) nil)
+                       ((fx= kind 18) (cons (xa-dwc-st-weak cfa1) cm1))
+                       (t out))))
+          (xa-dw-x64-ffi-sweep (cdr pts) (cdr evs) all (car rec) fnlen pro cur2 rule cm (if moved p loc) body2
+            (or changed (cdr rec)) ops2))))))
+
+;; Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+(def xa-dw-x64-ffi-fix (pts evs pending fnlen pro seed left)
+  (let ((r (xa-dw-x64-ffi-sweep pts evs evs pending fnlen pro seed (xa-dwc-rule-entry nil) 0 0 seed nil nil)))
+    (cond
+      ((not (at r 2)) (if (null (at r 0)) (list 0) (at r 0)))
+      ((fx<= left 0) nil)
+      (t (xa-dw-x64-ffi-fix pts evs (at r 1) fnlen pro seed (fx- left 1))))))
+
+;; Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+(def xa-dw-x64-ffi-fn-ops (s off fnlen)
+  (let* ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil nil))
+         (evs (if (car dec) (reverse (cdr dec)) nil))
+         (pro (if (null evs) -1 (xa-dw-x64-ffi-find-pro s off fnlen evs))))
+    (if (fx< pro 0)
+      nil
+      (let ((tgts (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs fnlen nil nil)) -1 nil)))
+        (if (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts nil))
+          nil
+          (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))
+            (xa-dw-x64-ffi-fix pts evs (map) fnlen pro (cons (xa-dwc-st-entry) 0) 8)))))))
+
+;; Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers.
+(def xa-dw-fn-ops (s off fnlen seed-kind a64)
+  (if (and (fx= seed-kind 0) (fx> fnlen 0))
+    (let ((ffi (if a64 (xa-dwa-ffi-fn-ops s off fnlen) (xa-dw-x64-ffi-fn-ops s off fnlen))))
+      (if (not (null ffi)) ffi (xa-dwc-fn-ops s off fnlen seed-kind a64)))
+    (xa-dwc-fn-ops s off fnlen seed-kind a64)))
+
+;; Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`.
+(def xa-dw-frames-loop (s base funcs pos acc rel nf nbad a64)
+  (if (null funcs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad (reverse rel))
+    (let* ((f (car funcs))
+           (off (nth 0 f))
+           (flen (nth 1 f))
+           (ops (if (fx<= flen 0) nil (xa-dw-fn-ops s off flen (nth 2 f) a64))))
+      (if (null ops)
+        (xa-dw-frames-loop s base (cdr funcs) pos acc rel nf (if (fx<= flen 0) nbad (fx+ nbad 1)) a64)
+        (let ((fde (xa-dwc-fde (fx+ base off) flen ops)))
+          (xa-dw-frames-loop s base (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
+            (cons (cons (fx+ pos 8) off) rel) (fx+ nf 1) nbad a64))))))
+
+;; Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
+(def xa-dw-debug-frame (s base funcs a64)
+  (let* ((cie (xa-dwc-cie a64))
+         (r (xa-dw-frames-loop s base funcs (string-length cie) nil nil 0 0 a64)))
+    (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))
+
+;; Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+(def xa-dw-eh-cie (a64)
+  (let* ((body (reverse (if a64
+                          (list 0 0 0 0 1 122 82 0 4 120 30 1 27 12 31 0 8 30)
+                          (list 0 0 0 0 1 122 82 0 1 120 16 1 27 12 7 8 144 1))))
+         (n (fx+ 4 (length body)))
+         (padded (xa-dwc-pad8 n body))
+         (total (fx+ n (fx- (length padded) (length body)))))
+    (xa-dwc-bytes (append padded (xa-dwc-uint (fx- total 4) 4 nil)))))
+
+;; One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+(def xa-dw-eh-fde (cie-ptr flen ops)
+  (let* ((n (fx+ 17 (length ops)))
+         (pad (fxand (fx- 8 (fxand n 7)) 7))
+         (hdr (xa-dwc-uint 0 1
+                (xa-dwc-uint flen 4
+                  (xa-dwc-uint 0 4 (xa-dwc-uint cie-ptr 4 (xa-dwc-uint (fx- (fx+ n pad) 4) 4 nil)))))))
+    (xa-dwc-bytes (xa-dwc-pad8 n (append ops hdr)))))
+
+;; Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`.
+(def xa-dw-eh-frames-loop (s funcs pos acc rel nf nbad a64)
+  (if (null funcs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad (reverse rel))
+    (let* ((f (car funcs))
+           (off (nth 0 f))
+           (flen (nth 1 f))
+           (ops (if (fx<= flen 0) nil (xa-dw-fn-ops s off flen (nth 2 f) a64))))
+      (if (null ops)
+        (xa-dw-eh-frames-loop s (cdr funcs) pos acc rel nf (if (fx<= flen 0) nbad (fx+ nbad 1)) a64)
+        (let ((fde (xa-dw-eh-fde (fx+ pos 4) flen ops)))
+          (xa-dw-eh-frames-loop s (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
+            (cons (list (fx+ pos 8) 2 'text off) rel) (fx+ nf 1) nbad a64))))))
+
+;; Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
+(def xa-dw-eh-frame (s funcs a64)
+  (let* ((cie (xa-dw-eh-cie a64))
+         (r (xa-dw-eh-frames-loop s funcs (string-length cie) nil nil 0 0 a64)))
+    (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))
+
 ;; Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 ;; (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 ;; `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
@@ -1696,7 +1900,7 @@
                    (xa-dw-lam-owners (map-keys tbl) (map)) (at sc 0) (at sc 1)
                    (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) hi ctx nil) (at sc 2)))
-         (frames (xa-dwc-debug-frame (substring img codeoff (at parts 2)) lo (xa-dw-cfi-funcs fs lo nil) a64))
+         (frames (xa-dw-debug-frame (substring img codeoff (at parts 2)) lo (xa-dw-cfi-funcs fs lo nil) a64))
          (disp (xa-dw-display dbg))
          (ufs (xa-dw-filter-user fs t nil))
          (dctx (if (fx> (vec-len cap) 4) (at cap 4) nil))

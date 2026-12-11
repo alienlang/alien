@@ -1861,7 +1861,8 @@ function xavAmirRtArityBHi(nm, c5) {
         al_equal(nm, "rt_b_sys_fd_write_ptr") ||
         al_equal(nm, "rt_b_strbuf_push_backref") ||
         al_equal(nm, "rt_b_secret_slot_hmac_into") ||
-        al_equal(nm, "rt_b_secret_slot_hkdf_iv12"))) {
+        al_equal(nm, "rt_b_secret_slot_hkdf_iv12") ||
+        al_equal(nm, "rt_b_secret_slot_slice"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_string_ref") ||
         al_equal(nm, "rt_b_string_join") ||
@@ -1874,6 +1875,7 @@ function xavAmirRtArityBHi(nm, c5) {
         al_equal(nm, "rt_b_slice_eq") ||
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
+        al_equal(nm, "rt_b_secret_slot_concat") ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_")))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_symbolp") ||
@@ -1904,6 +1906,7 @@ function xavAmirRtArityBHi(nm, c5) {
         al_equal(nm, "rt_b_secret_slot_from_bytes") ||
         al_equal(nm, "rt_b_secret_slot_random") ||
         al_equal(nm, "rt_b_secret_slot_len") ||
+        al_equal(nm, "rt_b_secret_slot_live_p") ||
         al_equal(nm, "rt_b_secret_slot_wipe") ||
         al_equal(nm, "rt_b_strbuf_len") ||
         al_equal(nm, "rt_b_strbuf_to_str") ||
