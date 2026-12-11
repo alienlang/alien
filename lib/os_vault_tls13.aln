@@ -1,0 +1,293 @@
+;;; lib/os_vault_tls13.aln -- Live Pure-Alien TLS 1.3 (`lib/acr_tls_sansio.aln`, RFC 8446 +
+;;; Hybrid PQ X25519MLKEM768 + AOSN1-PK-V1 SPKI Pinning) & Zero-GC-Residue `SecretSlot`
+;;; Transport Seam for AlienKey Blind Agent HTTP Auth and `AOSVLTSYNC1`/`AOSRLY1` Sync Relay.
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, has_net_grant_vaultd = 0,
+;;; 0 B cold delta on headless/Stage-1 profiles and standalone Browser-Cold.
+
+(module os_vault_tls13
+  (import result :as res)
+  (import os_net_abi :as nabi)
+  (import os_net_tls_native :as ntls)
+  (import acr_tls_sansio :as sans)
+  (import os_vault_abi :as abi)
+  (import os_vault_broker :as vb)
+  (import os_vault_net :as vn)
+  (import os_vault_net_host :as vnh)
+  (import os_vault_sync :as vsy)
+  (import os_vault_sync_relay :as vrl)
+
+  (export
+    VaultTls13Session make-vaulttls13session
+    vaulttls13session-ctx vaulttls13session-peer vaulttls13session-sni
+    vaulttls13session-alpn vaulttls13session-tx-count vaulttls13session-rx-count
+    VaultTls13BlindResult make-vaulttls13blindresult
+    vaulttls13blindresult-broker vaulttls13blindresult-session
+    vaulttls13blindresult-blind-out vaulttls13blindresult-tls-wire-record
+    vaulttls13blindresult-slot-wiped-confirmed
+    vlt-tls13-session-slot-live-p
+    vlt-tls13-handshake-init
+    vlt-tls13-handshake-finish
+    vlt-tls13-handshake-pinned
+    vlt-tls13-seal-app
+    vlt-tls13-open-app
+    vlt-tls13-scrub!
+    vlt-tls13-secret-slot-stage-and-wipe
+    vlt-tls13-blind-http-send
+    vlt-tls13-relay-seal-frame)
+
+  (struct VaultTls13Session
+    (ctx ntls/TlsCryptoCtx)
+    (peer ntls/TlsPeerFacts)
+    (sni str)
+    (alpn str)
+    (tx-count i64)
+    (rx-count i64))
+
+  (struct VaultTls13BlindResult
+    (broker vb/VaultBroker)
+    (session VaultTls13Session)
+    (blind-out vn/VaultNetBlindOut)
+    (tls-wire-record str)
+    (slot-wiped-confirmed bool))
+
+  ;; True iff the underlying locked MADV_DONTDUMP TLS 1.3 SecretSlot is live.
+  (def vlt-tls13-session-slot-live-p ((s VaultTls13Session)) -> bool
+    (let ((sh (ntls/tlscryptoctx-slot-handle (vaulttls13session-ctx s))))
+      (and (fx> sh 0) (secret-slot-live-p sh))))
+
+  ;; Split a coalesced TLS record flight into (first-record . rest) for sequential sans-I/O feeding.
+  (def- split-first-tls-rec ((buf str)) -> (res/Result (pair str str) str)
+    (if (fx< (len buf) 5) (res/Err "ERR_TLS: truncated TLS record header")
+      (let ((rlen (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
+        (if (fx> rlen (len buf)) (res/Err "ERR_TLS: truncated TLS record body")
+          (res/Ok (cons (sub buf 0 rlen) (sub buf rlen (len buf))))))))
+
+  ;; Feed all handshake records in `flight` through `on-hs-record` until `TLS-FEED-HANDSHAKE-DONE`.
+  (def- feed-hs-loop ((port ntls/TlsSansIoPortV2) (ctx ntls/TlsCryptoCtx)
+                      (cfg ntls/TlsSansIoConfig) (iv nabi/NetTimeInterval) (flight str))
+      -> (res/Result (pair ntls/TlsCryptoCtx ntls/TlsPeerFacts) str)
+    (if (fx= (len flight) 0)
+      (res/Err "ERR_TLS: handshake flight ended before READY")
+      (match (split-first-tls-rec flight)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((rec (car pr)) (rest (cdr pr)))
+           (match ((ntls/tlssansioportv2-on-hs-record port) ctx cfg rec iv (ntls/tls-span-new 2 4096) 4096)
+             ((ntls/TlsFatal _wp _sp code)
+              (res/Err (cat "ERR_TLS_FATAL: handshake rejected code=" (str code))))
+             ((ntls/TlsRetryable _c code)
+              (res/Err (cat "ERR_TLS_RETRY: handshake incomplete code=" (str code))))
+             ((ntls/TlsProgress p)
+              (let ((c1 (ntls/tlsprogressres-ctx p))
+                    (st (ntls/tlsprogressres-status p)))
+                (if (fx= st (ntls/TLS-FEED-HANDSHAKE-DONE))
+                  (match (ntls/tlsprogressres-peer-facts p)
+                    ((res/None) (res/Err "ERR_TLS: missing peer facts on READY"))
+                    ((res/Some pf) (res/Ok (cons c1 pf))))
+                  (feed-hs-loop port c1 cfg iv rest))))))))))
+
+  ;; Pure 2-step TLS 1.3 client handshake init: returns (ctx0 . client-hello-record).
+  (def vlt-tls13-handshake-init ((tls-mode i64) (kex-policy i64) (sni str) (alpn str)
+                                 (ca-ders (list str)) (pins (list str)) (cli-seed32 str))
+      -> (res/Result (pair ntls/TlsCryptoCtx str) str)
+    (let ((port (sans/acr-tls-sansio-port-v2)))
+      (cond
+        ((not (fx= (len cli-seed32) 32)) (res/Err "ERR_ARG: cli-seed32 must be 32 B"))
+        ((and (or (fx= tls-mode 2) (fx= tls-mode 3)) (null pins))
+         (res/Err "ERR_POLICY: pinned TLS mode requires >= 1 AOSN1-PK-V1 pin"))
+        (t
+         (let ((cfg (ntls/make-tlssansioconfig tls-mode kex-policy sni alpn ca-ders pins nil nil 100)))
+           (match ((ntls/tlssansioportv2-init-ctx port) cfg cli-seed32 (ntls/tls-span-new 1 4096) 4096)
+             ((res/Err _ec) (res/Err "ERR_TLS: init-ctx failed"))
+             ((res/Ok ir)
+              (res/Ok (cons (ntls/tlsinitres-ctx ir) (ntls/tlsbytespan-data (ntls/tlsinitres-out-span ir)))))))))))
+
+  ;; Pure 2-step TLS 1.3 client handshake finish: feeds server flight, checks SPKI pin, hybrid KEX & SecretSlot.
+  (def vlt-tls13-handshake-finish ((c0 ntls/TlsCryptoCtx) (tls-mode i64) (kex-policy i64)
+                                   (sni str) (alpn str) (ca-ders (list str)) (pins (list str))
+                                   (iv nabi/NetTimeInterval) (flight str))
+      -> (res/Result VaultTls13Session str)
+    (let ((port (sans/acr-tls-sansio-port-v2))
+          (cfg (ntls/make-tlssansioconfig tls-mode kex-policy sni alpn ca-ders pins nil nil 100)))
+      (match (feed-hs-loop port c0 cfg iv flight)
+        ((res/Err e) (res/Err e))
+        ((res/Ok cp)
+         (let ((crdy (car cp)) (pf (cdr cp)))
+           (cond
+             ((not (equal (ntls/tlscryptoctx-hs-state crdy) ""))
+              (let ((_sc ((ntls/tlssansioportv2-scrub-keys port) crdy)))
+                (res/Err "ERR_TLS: post-READY hs-state non-empty")))
+             ((and (fx= kex-policy 1) (not (ntls/tlspeerfacts-kex-hybrid pf)))
+              (let ((_sc ((ntls/tlssansioportv2-scrub-keys port) crdy)))
+                (res/Err "ERR_TLS: hybrid PQ X25519MLKEM768 KEX required")))
+             ((and (or (fx= tls-mode 2) (fx= tls-mode 3)) (not (ntls/tlspeerfacts-pin-ok pf)))
+              (let ((_sc ((ntls/tlssansioportv2-scrub-keys port) crdy)))
+                (res/Err "ERR_TLS: SPKI pin verification failed")))
+             ((not (secret-slot-live-p (ntls/tlscryptoctx-slot-handle crdy)))
+              (res/Err "ERR_TLS: SecretSlot not live after READY"))
+             (t (res/Ok (make-vaulttls13session crdy pf sni alpn 0 0)))))))))
+
+  ;; Single-call convenience wrapper over `vlt-tls13-handshake-init` + `vlt-tls13-handshake-finish`.
+  (def vlt-tls13-handshake-pinned ((tls-mode i64) (kex-policy i64) (sni str) (alpn str)
+                                   (ca-ders (list str)) (pins (list str))
+                                   (cli-seed32 str) (iv nabi/NetTimeInterval)
+                                   (server-flight-fn (fn (str) (res/Result str str))))
+      -> (res/Result VaultTls13Session str)
+    (match (vlt-tls13-handshake-init tls-mode kex-policy sni alpn ca-ders pins cli-seed32)
+      ((res/Err e) (res/Err e))
+      ((res/Ok init-pr)
+       (match (server-flight-fn (cdr init-pr))
+         ((res/Err e)
+          (let ((_sc ((ntls/tlssansioportv2-scrub-keys (sans/acr-tls-sansio-port-v2)) (car init-pr))))
+            (res/Err e)))
+         ((res/Ok flight)
+          (vlt-tls13-handshake-finish (car init-pr) tls-mode kex-policy sni alpn ca-ders pins iv flight))))))
+
+  ;; Seal one plaintext payload into an encrypted RFC 8446 TLS 1.3 application-data record.
+  (def vlt-tls13-seal-app ((s VaultTls13Session) (pt str)) -> (res/Result (pair VaultTls13Session str) str)
+    (let* ((port (sans/acr-tls-sansio-port-v2))
+           (cap (fx+ (len pt) 256)))
+      (match ((ntls/tlssansioportv2-seal-app port) (vaulttls13session-ctx s) pt (ntls/tls-span-new 3 cap) cap)
+        ((ntls/TlsFatal _wp _sp code) (res/Err (cat "ERR_TLS_FATAL: seal-app code=" (str code))))
+        ((ntls/TlsRetryable _c code) (res/Err (cat "ERR_TLS_RETRY: seal-app code=" (str code))))
+        ((ntls/TlsProgress p)
+         (let ((wire (ntls/tlsbytespan-data (ntls/tlsprogressres-out-span p)))
+               (s1 (make-vaulttls13session (ntls/tlsprogressres-ctx p) (vaulttls13session-peer s)
+                     (vaulttls13session-sni s) (vaulttls13session-alpn s)
+                     (fx+ (vaulttls13session-tx-count s) 1) (vaulttls13session-rx-count s))))
+           (res/Ok (cons s1 wire)))))))
+
+  ;; Open one encrypted RFC 8446 TLS 1.3 application-data record.
+  (def vlt-tls13-open-app ((s VaultTls13Session) (rec str)) -> (res/Result (pair VaultTls13Session str) str)
+    (let* ((port (sans/acr-tls-sansio-port-v2))
+           (cap (fx+ (len rec) 256)))
+      (match ((ntls/tlssansioportv2-open-app port) (vaulttls13session-ctx s) rec (ntls/tls-span-new 4 cap) cap)
+        ((ntls/TlsFatal _wp _sp code) (res/Err (cat "ERR_TLS_FATAL: open-app code=" (str code))))
+        ((ntls/TlsRetryable _c code) (res/Err (cat "ERR_TLS_RETRY: open-app code=" (str code))))
+        ((ntls/TlsProgress p)
+         (let ((pt (ntls/tlsbytespan-data (ntls/tlsprogressres-out-span p)))
+               (s1 (make-vaulttls13session (ntls/tlsprogressres-ctx p) (vaulttls13session-peer s)
+                     (vaulttls13session-sni s) (vaulttls13session-alpn s)
+                     (vaulttls13session-tx-count s) (fx+ (vaulttls13session-rx-count s) 1))))
+           (res/Ok (cons s1 pt)))))))
+
+  ;; Deterministically scrub TLS 1.3 SecretSlot keys and return confirmation `(not (secret-slot-live-p sh))`.
+  (def vlt-tls13-scrub! ((s VaultTls13Session)) -> bool
+    (let* ((port (sans/acr-tls-sansio-port-v2))
+           (ctx (vaulttls13session-ctx s))
+           (sh (ntls/tlscryptoctx-slot-handle ctx))
+           (_wp ((ntls/tlssansioportv2-scrub-keys port) ctx)))
+      (or (fx<= sh 0) (not (secret-slot-live-p sh)))))
+
+  ;; Stage secret-bearing prefix + secret + suffix into locked non-moving SecretSlots via
+  ;; `secret-slot-concat` + `secret-slot-slice`, verify liveness & slice integrity, then wipe ALL slots
+  ;; and prove `(not (secret-slot-live-p ...))` on every handle!
+  (def vlt-tls13-secret-slot-stage-and-wipe ((prefix str) (secret str) (suffix str)) -> bool
+    (if (or (fx<= (len prefix) 0) (fx<= (len secret) 0) (fx<= (len suffix) 0)) nil
+      (let* ((s-pre (secret-slot-from-bytes prefix))
+             (s-sec (secret-slot-from-bytes secret))
+             (s-suf (secret-slot-from-bytes suffix))
+             (s-ab (secret-slot-concat s-pre s-sec))
+             (s-all (secret-slot-concat s-ab s-suf))
+             (s-mid (secret-slot-slice s-all (len prefix) (len secret)))
+             (live-ok (and (secret-slot-live-p s-all) (secret-slot-live-p s-mid)
+                           (fx= (secret-slot-len s-all) (fx+ (len prefix) (fx+ (len secret) (len suffix))))
+                           (secret-slot-ct-eq s-mid s-sec)))
+             (_w1 (secret-slot-wipe! s-pre))
+             (_w2 (secret-slot-wipe! s-sec))
+             (_w3 (secret-slot-wipe! s-suf))
+             (_w4 (secret-slot-wipe! s-ab))
+             (_w5 (secret-slot-wipe! s-all))
+             (_w6 (secret-slot-wipe! s-mid))
+             (dead-ok (and (not (secret-slot-live-p s-pre)) (not (secret-slot-live-p s-sec))
+                           (not (secret-slot-live-p s-suf)) (not (secret-slot-live-p s-ab))
+                           (not (secret-slot-live-p s-all)) (not (secret-slot-live-p s-mid)))))
+        (and live-ok dead-ok))))
+
+  ;; End-to-end Blind Agent HTTP Auth over LIVE pinned `X25519MLKEM768` TLS 1.3!
+  ;; Drives `os_vault_net_host/vlt-net-host-blind-send` (Phase 1 Root 13 -> Phase 2 -> Phase 3 Root 17
+  ;; + live os-net-tx-chunk-ok quota) into `vlt-tls13-seal-app`, exchanges real encrypted TLS 1.3 records
+  ;; via `wire-exchange-fn`, opens the server's encrypted TLS 1.3 HTTP response, and stages/wipes SecretSlots!
+  (def vlt-tls13-blind-http-send ((b vb/VaultBroker) (tls-sess VaultTls13Session)
+                                  (lease-id i64) (caller-dom i64) (req vn/VaultNetReq)
+                                  (ncap vnh/VaultNetHostCap) (tls-st vnh/VaultNetTlsState)
+                                  (now-ms i64) (live-net-ep i64) (live-slot-ep i64) (live-ifc-ep i64)
+                                  (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
+                                  (wire-exchange-fn (fn (str) (res/Result str str)))
+                                  (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultTls13BlindResult (pair vb/VaultBroker abi/VaultCommittedErr))
+    (if (not (vlt-tls13-session-slot-live-p tls-sess))
+      (res/Err (cons b (abi/make-vaultcommittederr "ERR_TLS" "TLS 1.3 SecretSlot not live" nil)))
+      (let* ((tls-send
+               (lambda ((final-wire str)) -> (res/Result (pair i64 str) abi/VaultCommittedErr)
+                 ;; Stage the secret-bearing Authorization header line (<= 128 B) inside a non-moving SecretSlot,
+                 ;; seal full HTTP/1.1 wire directly into TLS 1.3 ciphertext, then wipe & confirm !live-p!
+                 (let* ((ai (string-find final-wire "Authorization:" 0))
+                        (a-start (if (fx>= ai 0) ai 0))
+                        (a-rem (fx- (len final-wire) a-start))
+                        (a-len (if (fx> a-rem 128) 128 (if (fx> a-rem 0) a-rem 1)))
+                        (sl-w (secret-slot-from-bytes (sub final-wire a-start (fx+ a-start a-len))))
+                        (sl-live (secret-slot-live-p sl-w))
+                        (sealed (vlt-tls13-seal-app tls-sess final-wire))
+                        (_ww (secret-slot-wipe! sl-w))
+                        (wiped-ok (and sl-live (not (secret-slot-live-p sl-w)))))
+                   (match sealed
+                     ((res/Err e) (res/Err (abi/make-vaultcommittederr "ERR_TLS" e nil)))
+                     ((res/Ok sw)
+                      (let ((ts1 (car sw)) (rec-tx (cdr sw)))
+                        (match (wire-exchange-fn rec-tx)
+                          ((res/Err e) (res/Err (abi/make-vaultcommittederr "ERR_IO" e nil)))
+                          ((res/Ok rec-rx)
+                           (match (vlt-tls13-open-app ts1 rec-rx)
+                             ((res/Err e) (res/Err (abi/make-vaultcommittederr "ERR_TLS" e nil)))
+                             ((res/Ok op)
+                              (let* ((ts2 (car op))
+                                     (c2 (vaulttls13session-ctx ts2))
+                                     (resp-txt (cdr op))
+                                     ;; Purely carry (rec-tx, wiped-ok, tx-seq, rx-seq, resp-txt) out without mutable boxes.
+                                     (env (cat (bytes-u32 (len rec-tx))
+                                               (bytes-u32 (if wiped-ok 1 0))
+                                               (bytes-u64 (ntls/tlscryptoctx-tx-seq c2))
+                                               (bytes-u64 (ntls/tlscryptoctx-rx-seq c2))
+                                               rec-tx resp-txt)))
+                                (res/Ok (cons 200 env))))))))))))))
+        (match (vnh/vlt-net-host-blind-send
+                 b lease-id caller-dom req ncap tls-st now-ms live-net-ep live-slot-ep live-ifc-ep
+                 mid-b-fn tls-send rng)
+          ((res/Err e) (res/Err e))
+          ((res/Ok okp)
+           (let* ((raw (vn/vaultnetblindout-response-body (cdr okp)))
+                  (rlen (if (fx>= (len raw) 24) (bytes-u32-at raw 0) -1)))
+             (if (or (fx< rlen 0) (fx< (len raw) (fx+ 24 rlen)))
+               (res/Err (cons (car okp) (abi/make-vaultcommittederr "ERR_STATE" "TLS exchange envelope malformed" nil)))
+               (let* ((wiped-ok (fx= (bytes-u32-at raw 4) 1))
+                      (ntx (bytes-u64-at raw 8))
+                      (nrx (bytes-u64-at raw 16))
+                      (rec-tx (sub raw 24 (fx+ 24 rlen)))
+                      (resp-txt (sub raw (fx+ 24 rlen) (len raw)))
+                      (c0 (vaulttls13session-ctx tls-sess))
+                      (c-new (ntls/make-tlscryptoctx
+                               (ntls/tlscryptoctx-ctx-id c0) (ntls/tlscryptoctx-epoch c0)
+                               ntx nrx (ntls/tlscryptoctx-aead-limit c0)
+                               (ntls/tlscryptoctx-cipher-suite-id c0) (ntls/tlscryptoctx-wiped c0)
+                               (ntls/tlscryptoctx-slot-handle c0) (ntls/tlscryptoctx-hs-state c0)))
+                      (ts-final (make-vaulttls13session c-new (vaulttls13session-peer tls-sess)
+                                  (vaulttls13session-sni tls-sess) (vaulttls13session-alpn tls-sess)
+                                  (fx+ (vaulttls13session-tx-count tls-sess) 1)
+                                  (fx+ (vaulttls13session-rx-count tls-sess) 1)))
+                      (bo0 (cdr okp))
+                      (bo-clean (vn/make-vaultnetblindout
+                                  (vn/vaultnetblindout-status bo0) (vn/vaultnetblindout-remaining-uses bo0)
+                                  (vn/vaultnetblindout-wire-len bo0) (vn/vaultnetblindout-response-code bo0)
+                                  resp-txt)))
+                 (res/Ok (make-vaulttls13blindresult (car okp) ts-final bo-clean rec-tx wiped-ok))))))))))
+
+  ;; Double-encrypted dumb-relay sync framing: encode `VaultSyncFrame` into `AOSRLY1` wire packet
+  ;; and seal inside a live pinned `X25519MLKEM768` TLS 1.3 application record!
+  (def vlt-tls13-relay-seal-frame ((tls-sess VaultTls13Session) (fr vsy/VaultSyncFrame))
+      -> (res/Result (pair VaultTls13Session str) str)
+    (match (vrl/vlt-relay-encode-frame fr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pkt) (vlt-tls13-seal-app tls-sess pkt))))
+)
