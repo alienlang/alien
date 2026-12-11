@@ -12,10 +12,13 @@ export function stripChromeBidi(s) {
 // V18 page-input dispatch barrier (Contract #90): blocks input while host blit, resize, nav, or modal is active.
 export function canDispatchPageInput(state) {
   if (!state) return false;
+  const fid = state.presentedFrameId;
   return Boolean(
     state.hasFrame &&
-    state.frameInteractive !== false &&
-    (state.presentedFrameId | 0) > 0 &&
+    state.frameInteractive === true &&
+    Number.isSafeInteger(fid) &&
+    fid > 0 &&
+    fid <= 2147483647 &&
     !state.blitInFlight &&
     !state.resizeInFlight &&
     !state.nav &&
@@ -24,8 +27,9 @@ export function canDispatchPageInput(state) {
   );
 }
 
-// Validate Wasm binary memory ceiling: requires valid Wasm v1 magic, ZERO imported memories,
-// EXACTLY 1 declared bounded 32-bit memory with 0 <= min <= max <= maxPages, and optional no-EH.
+// Validate Wasm binary memory ceiling: requires `\0asm` v1 magic, ZERO imported memories,
+// EXACTLY 1 declared bounded 32-bit memory (`fl === 1`, no memory64/shared) with 0 <= min <= max <= maxPages,
+// safe non-wrapping 5-byte LEB128 bounded by section end, and optional no-EH (`id === 13`).
 export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = true) {
   if (!buf || buf.byteLength < 8) return false;
   const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -64,7 +68,7 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
         const kind = b[p++];
         if (kind === 2) return false; // imported memory bypass forbidden
         if (kind === 0) { if (u(end) < 0) return false; }
-        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if (fl < 0 || u(end) < 0) return false; if (fl & 1) { if (u(end) < 0) return false; } }
+        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if (fl < 0 || (fl & 4) !== 0 || u(end) < 0) return false; if (fl & 1) { if (u(end) < 0) return false; } }
         else if (kind === 3) { if (p + 2 > end) return false; p += 2; }
         else if (kind === 4) { if (p >= end) return false; p++; if (u(end) < 0) return false; }
         else return false;
@@ -89,34 +93,35 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
 }
 
 // Two-phase atomic host+renderer PresentedFrame commit helper (Contract #90):
-// prepare_commit_frame(fid) -> host blitFn() -> finalize_commit_frame(fid); aborts & fails closed on any error.
+// Fail-closed: requires positive safe-integer fid and ALL 3 fence exports (prepare, finalize, abort).
 export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
-  const id = fid | 0;
+  if (!Number.isSafeInteger(fid) || fid <= 0 || fid > 2147483647) return false;
   const e = wasmInst && wasmInst.e;
-  const hasPrep = Boolean(e && typeof e.browser_web_prepare_commit_frame === "function");
-  const hasFin = Boolean(e && typeof e.browser_web_finalize_commit_frame === "function");
-  const hasAbort = Boolean(e && typeof e.browser_web_abort_frame === "function");
-  if (hasPrep && id > 0) {
-    let ok = 0;
-    try { ok = Number(e.browser_web_prepare_commit_frame(BigInt(id))); } catch { ok = 0; }
-    if (ok !== 1) {
-      if (hasAbort) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
-      return false;
-    }
+  if (!e ||
+      typeof e.browser_web_prepare_commit_frame !== "function" ||
+      typeof e.browser_web_finalize_commit_frame !== "function" ||
+      typeof e.browser_web_abort_frame !== "function" ||
+      typeof blitFn !== "function") {
+    return false;
+  }
+  const bid = BigInt(fid);
+  let ok = 0;
+  try { ok = Number(e.browser_web_prepare_commit_frame(bid)); } catch { ok = 0; }
+  if (ok !== 1) {
+    try { e.browser_web_abort_frame(bid); } catch {}
+    return false;
   }
   try {
     blitFn();
   } catch {
-    if (hasAbort && id > 0) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
+    try { e.browser_web_abort_frame(bid); } catch {}
     return false;
   }
-  if (hasFin && id > 0) {
-    let ok = 0;
-    try { ok = Number(e.browser_web_finalize_commit_frame(BigInt(id))); } catch { ok = 0; }
-    if (ok !== 1) {
-      if (hasAbort) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
-      return false;
-    }
+  ok = 0;
+  try { ok = Number(e.browser_web_finalize_commit_frame(bid)); } catch { ok = 0; }
+  if (ok !== 1) {
+    try { e.browser_web_abort_frame(bid); } catch {}
+    return false;
   }
   return true;
 }

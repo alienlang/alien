@@ -2021,11 +2021,7 @@ func xaAirRtCoreIoErrPart4() any {
 										alSym("call"),
 										"rt_str_append2",
 										alSym("m2"),
-										[]any{
-											alSym("call"),
-											"rt_b_number_to_string",
-											[]any{alSym("fix-word"), []any{alSym("shl"), alSym("ar"), 3}},
-										},
+										[]any{alSym("call"), "rt_w1n_fmt_u64", alSym("ar"), 0},
 									},
 								},
 								[]any{
@@ -2055,11 +2051,7 @@ func xaAirRtCoreIoErrPart4() any {
 										alSym("call"),
 										"rt_str_append2",
 										alSym("m6"),
-										[]any{
-											alSym("call"),
-											"rt_b_number_to_string",
-											[]any{alSym("fix-word"), []any{alSym("shl"), alSym("got"), 3}},
-										},
+										[]any{alSym("call"), "rt_w1n_fmt_u64", alSym("got"), 0},
 									},
 								},
 								[]any{
