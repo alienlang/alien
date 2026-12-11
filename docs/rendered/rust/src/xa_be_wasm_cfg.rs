@@ -3036,14 +3036,18 @@ fn xa_be_wasm_q_need_loop(stk: Val, mx: Val) -> Val {
         let rem = tail(stk);
         let mx1 = (if (al_wrap((d + 1)) > mx) { al_wrap((d + 1)) } else { mx });
         if (pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit"))) {
-            let n = xa_list_len(tail(qv));
-            if (n >= 32) {
-                let mx2 = (if (al_wrap((d + 2)) > mx1) { al_wrap((d + 2)) } else { mx1 });
-                xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(tail(qv), d, rem), mx2)
+            if (!al_truthy(&(xa_air_proper_list_p(tail(qv))))) {
+                panic!("{}", "Malformed vector literal: improper argument list");
             } else {
-                let need = al_wrap((al_wrap((d + n)) + 1));
-                let mx2 = (if (need > mx1) { need } else { mx1 });
-                xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(tail(qv), al_wrap((d + 1)), rem), mx2)
+                let n = xa_list_len(tail(qv));
+                if (n >= 32) {
+                    let mx2 = (if (al_wrap((d + 2)) > mx1) { al_wrap((d + 2)) } else { mx1 });
+                    xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(tail(qv), d, rem), mx2)
+                } else {
+                    let need = al_wrap((al_wrap((d + n)) + 1));
+                    let mx2 = (if (need > mx1) { need } else { mx1 });
+                    xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(tail(qv), al_wrap((d + 1)), rem), mx2)
+                }
             }
         } else if (pairp(qv) && al_eq(head(qv), sym("__xa_map_lit"))) {
             xa_be_wasm_q_need_loop(cons(cons(al_wrap((d + 1)), tail(qv)), rem), mx1)

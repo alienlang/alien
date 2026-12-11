@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,12 +26,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -749,9 +749,9 @@ def xa_mpat_type_test(rt, v, stbl, gid):
 def xa_mpat_wild_p(p):
     return (symbolp(p) and (al_bool((not (p is None))) and al_equal(str(p), "_")))
 
-# Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-def xa_mpat_fsdx(msdx, kstr, mode, pri):
-    return xa_mpat_mark(None, [sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri])
+# Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+def xa_mpat_fsdx(msdx, kstr, mode, pri, rsum):
+    return xa_mpat_mark(None, [sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri, rsum])
 
 # Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 # `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
@@ -1061,7 +1061,7 @@ def xa_mpat_field_hkind(f, closed, top, ctx):
             return sym("has")
 
 # Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-def xa_mpat_pc_fields(fs, m, msdx, top, closed, ctx, items, hks, nreq, gid):
+def xa_mpat_pc_fields(fs, m, msdx, top, closed, rsum, ctx, items, hks, nreq, gid):
     if (fs is None):
         return [reverse(items), hks, nreq, gid]
     else:
@@ -1086,16 +1086,17 @@ def xa_mpat_pc_fields(fs, m, msdx, top, closed, ctx, items, hks, nreq, gid):
             if (al_equal(mode, "req") or (al_truthy(closed) and al_eq(hkd, sym("always"))))
             else nreq
         )
-        return xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, ctx, cons([1, f, m, msdx, rk, h, top, cached, hkd, defer_p], items), hks1, nreq1, tail(g2))
+        return xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, rsum, ctx, cons([1, f, m, msdx, rk, h, top, cached, hkd, defer_p, rsum], items), hks1, nreq1, tail(g2))
 
 # Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 # per-field probe items and the closed count test.
 def xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx):
     pr = xa_mpat_parse_rec(p)
     closed = al_bool((not al_truthy(nth(1, pr))))
+    rsum = xa_mpat_summary(p, nth(2, ctx), nth(3, ctx))
     sm = (nth(6, ctx) if al_truthy(top) else None)
     steps1 = (steps if al_eq(sm, True) else (cons([True, sm], steps) if (symbolp(sm) and (not (sm is None))) else cons([True, [sym("__xa_b_mapp"), v]], steps)))
-    fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, ctx, None, None, 0, gid)
+    fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, rsum, ctx, None, None, 0, gid)
     tail_2 = (cons([2, v, nth(2, fr), reverse(nth(1, fr))], rem) if al_truthy(closed) else rem)
     return [xa_mpat_rev_items(reverse(nth(0, fr)), tail_2), steps1, nth(3, fr)]
 
@@ -1111,6 +1112,7 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
     cached = nth(7, it)
     hkd = nth(8, it)
     defer_p = nth(9, it)
+    rsum = nth(10, it)
     kstr = head(f)
     mode = nth(1, f)
     qk = [sym("quote"), string_to_symbol(kstr)]
@@ -1124,13 +1126,14 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
                     rk,
                     hk,
                     nth(3, f),
-                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri, rsum),
                     msdx,
                     kstr,
                     pri,
                     m,
                     qk,
-                    hkd
+                    hkd,
+                    rsum
                 ],
                 dflts
             ),
@@ -1150,13 +1153,18 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
         pres = (hk if al_eq(hkd, sym("has")) else (rk if al_eq(hkd, sym("rk")) else None))
         if al_equal(mode, "req"):
             return [
-                cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
+                cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri, rsum), None], rem),
                 (s2 if (pres is None) else cons([True, pres], s2)),
                 dflts,
                 gid
             ]
         elif al_equal(mode, "opt"):
-            return [cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem), s2, dflts, gid]
+            return [
+                cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri, rsum), None], rem),
+                s2,
+                dflts,
+                gid
+            ]
         else:
             return [
                 rem,
@@ -1167,13 +1175,14 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
                         rk,
                         pres,
                         nth(3, f),
-                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri, rsum),
                         msdx,
                         kstr,
                         pri,
                         None,
                         None,
-                        None
+                        None,
+                        rsum
                     ],
                     dflts
                 ),
@@ -1277,7 +1286,7 @@ def xa_mpat_pc_dflts(ds, binds, outs, gid, stbl):
         )
         ptest = (rk if ((not (dm is None)) and al_eq(dhkd, sym("rk"))) else pres0)
         rw = xa_mac_rw_eval(nth(3, d), None, stbl, gid)
-        wrapped = xa_mpat_mark(head(rw), [sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d)])
+        wrapped = xa_mpat_mark(head(rw), [sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d), nth(11, d)])
         gp = xa_mac_gensym(tail(rw))
         tmp = head(gp)
         return xa_mpat_pc_dflts(tail(ds), cons([tmp, [sym("if"), ptest, rk, wrapped]], b2), (outs if al_truthy(xa_mpat_wild_p(x)) else cons([x, tmp, nth(4, d)], outs)), tail(gp), stbl)

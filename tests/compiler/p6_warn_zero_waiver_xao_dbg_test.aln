@@ -266,10 +266,12 @@
           "xao -g: live gdb breaks & inspects locals in both main.aln and imported mod_math.aln"
           out)))))
 
-;; Verify Deliverable 2c: local defmacro suppression under -Werror and |...| multiline symbol line:col reporting.
+;; Verify Deliverable 2c: local defmacro suppression under -Werror, |...| multiline symbol line:col, bang-prefixed call, and match record defaults.
 (def- test-warnings-edge-cases ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((f-mac (cat tmp "/w_mac.aln"))
          (f-pipe (cat tmp "/w_pipe.aln"))
+         (f-bang (cat tmp "/w_bang.aln"))
+         (f-recd (cat tmp "/w_recd.aln"))
          (out (cat tmp "/w_edge_out")))
     (bytes-write-file
       (cat "(defmacro use-it () 'it)\n"
@@ -282,8 +284,25 @@
            "  (let ((|multi\nline| 99))\n"
            "    42))\n")
       f-pipe 384)
+    (bytes-write-file
+      (cat "(def !bang ((x i64)) -> i64 (fx+ x 1))\n"
+           "(def main () -> i64\n"
+           "  (let ((x 7))\n"
+           "    (let ((g (lambda () -> i64 (!bang x) 42)))\n"
+           "      (g))))\n")
+      f-bang 384)
+    (bytes-write-file
+      (cat "(def f-pat ((m any)) -> i64\n"
+           "  (let ((x 10))\n"
+           "    (match m\n"
+           "      ((record (:a a) (:b :opt b x)) (fx+ a b))\n"
+           "      (_ 0))))\n"
+           "(def main () -> i64 (f-pat (map ':a 3)))\n")
+      f-recd 384)
     (let* ((r-mac (run-alien f-mac out (list "--warn=unused" "-Werror")))
            (r-pipe (run-alien f-pipe out (list "--warn=unused" "--diag-format=plain")))
+           (r-bang (run-alien f-bang out (list "--warn=all" "-Werror")))
+           (r-recd (run-alien f-recd out (list "--warn=all" "-Werror")))
            (f0 (report (and (fx= (at r-mac 0) 0)
                             (not (has-sub (at r-mac 2) "warning[unused]")))
                  "warn: local defmacro call suppresses false-positive unused-var under -Werror"
@@ -292,8 +311,16 @@
                             (has-sub (at r-pipe 2) ":2:10: warning[unused]:")
                             (not (has-sub (at r-pipe 2) ":1:1: warning[unused]:")))
                  "warn: |...| symbol with newline reports real line:col (2:10, not 1:1)"
-                 (at r-pipe 2))))
-      (fx+ f0 f1))))
+                 (at r-pipe 2)))
+           (f2 (report (and (fx= (at r-bang 0) 0)
+                            (not (has-sub (at r-bang 2) "warning[")))
+                 "warn: bang-prefixed call (!bang x) in lambda body is not misparsed as effect list"
+                 (at r-bang 2)))
+           (f3 (report (and (fx= (at r-recd 0) 0)
+                            (not (has-sub (at r-recd 2) "warning[")))
+                 "warn: match record :opt default expression marks outer var used under -Werror"
+                 (at r-recd 2))))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
 
 ;; Verify Deliverable 3c: alien-link --help, Win64/Darwin -g parity + --acr rejection, truthful whole-program -g stats, and --bss-size.
 (def- test-alien-link-dbg-cli ((tmp str)) -> i64 (!io !fs !exec !try)
