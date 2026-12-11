@@ -967,10 +967,22 @@
 ;; AES-ECB, ChaCha20-Poly1305) plus real pure-Alien helpers from lib/argon2.aln and lib/crypto_safe.aln.
 (def- newb-fixture ((repo str)) -> str (!fs-ro)
   (let ((a2 (read-file (cat repo "/lib/argon2.aln")))
-        (cs (read-file (cat repo "/lib/crypto_safe.aln"))))
+        (cs (read-file (cat repo "/lib/crypto_safe.aln")))
+        (tls (read-file (cat repo "/lib/acr_tls_sansio_core.aln")))
+        (qc (read-file (cat repo "/lib/acr_quic_sansio_core.aln")))
+        (hp (read-file (cat repo "/lib/crypto_hpke.aln"))))
     (cat
       (extract-defs a2 (list "blake2b-512" "xor-pad128"))
       (extract-defs cs (list "rev-into" "padded" "rev-blocks" "mulx-ghash" "mulx-loop"))
+      (extract-defs tls (list "strip-inner-ct-loop" "sansio-strip-inner-ct"))
+      (extract-defs qc (list "pn-nonce"))
+      (extract-defs hp (list "xor-bytes-loop" "xor-bytes"))
+      "(def- noise-hkdf2-sha256 ((ck str) (ikm str)) -> (pair str str)\n"
+      "  (let* ((tk (bytes-hmac-sha256-mac (bytes-hmac-sha256-init ck) ikm))\n"
+      "         (st (bytes-hmac-sha256-init tk))\n"
+      "         (o1 (bytes-hmac-sha256-mac st \"\\x01\"))\n"
+      "         (o2 (bytes-hmac-sha256-mac st (cat o1 \"\\x02\"))))\n"
+      "    (cons o1 o2)))\n"
       "(def ct-aes128-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes128-gcm-seal-iv k iv aad pt))\n"
       "(def ct-aes128-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
       "  (let ((pt (bytes-aes128-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
@@ -988,6 +1000,10 @@
       "(def ct-b2b-512 ((m str)) -> str (blake2b-512 m))\n"
       "(def ct-mulx ((r str)) -> str (mulx-ghash r))\n"
       "(def ct-rev-blks ((s str)) -> str (rev-blocks s))\n"
+      "(def ct-tls13-unpad ((inner str)) -> (pair i64 i64) (sansio-strip-inner-ct inner))\n"
+      "(def ct-quic-nonce ((iv str) (pn i64)) -> str (pn-nonce iv pn))\n"
+      "(def ct-hpke-xor ((a str) (b str)) -> str (xor-bytes a b))\n"
+      "(def ct-noise-hkdf2 ((ck str) (ikm str)) -> (pair str str) (noise-hkdf2-sha256 ck ikm))\n"
       "(def neg-aes128-iv-seal-br ((k str) (iv str) (aad str) (pt str)) -> i64\n"
       "  (if (fx= (at (bytes-aes128-gcm-seal-iv k iv aad pt) 0) 0) 1 2))\n"
       "(def neg-aes256-iv-open-br ((k str) (iv str) (aad str) (ct str)) -> i64\n"
@@ -1000,6 +1016,10 @@
       "(def neg-sha1-br ((d str)) -> i64 (if (fx= (at (bytes-sha1 d) 0) 0) 1 2))\n"
       "(def neg-hmac-sha1-br ((k str) (m str)) -> i64 (if (fx= (at (bytes-hmac-sha1 k m) 0) 0) 1 2))\n"
       "(def neg-mulx-br ((r str)) -> i64 (if (fx= (at (mulx-ghash r) 0) 0) 1 2))\n"
+      "(def neg-tls13-unpad-br ((inner str)) -> i64 (if (fx= (car (sansio-strip-inner-ct inner)) 23) 1 2))\n"
+      "(def neg-quic-nonce-br ((iv str) (pn i64)) -> i64 (if (fx= (byte (pn-nonce iv pn) 11) 0) 1 2))\n"
+      "(def neg-hpke-xor-br ((a str) (b str)) -> i64 (if (fx= (byte (xor-bytes a b) 0) 0) 1 2))\n"
+      "(def neg-noise-hkdf2-br ((ck str) (ikm str)) -> i64 (if (fx= (byte (car (noise-hkdf2-sha256 ck ikm)) 0) 0) 1 2))\n"
       "(def xa-cli-main () !io\n"
       "  (let ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\") (iv \"0123456789ab\"))\n"
       "    (progn (print (len (ct-aes128-iv-seal k16 iv \"\" k16))) (print (ct-aes128-iv-open k16 iv \"\" k32))\n"
@@ -1012,7 +1032,11 @@
       "           (print (neg-aes128-iv-seal-br k16 iv \"\" k16)) (print (neg-aes256-iv-open-br k32 iv \"\" k32))\n"
       "           (print (neg-blake2b-br k16 k16)) (print (len (neg-blake2b-olen k16 32 k16)))\n"
       "           (print (neg-blake2b-p-br k16 k16 k16 k16)) (print (len (neg-blake2b-p-olen k16 32 k16 k16 k16)))\n"
-      "           (print (neg-sha1-br k16)) (print (neg-hmac-sha1-br k16 k16)) (print (neg-mulx-br k16)) 0)))\n")))
+      "           (print (neg-sha1-br k16)) (print (neg-hmac-sha1-br k16 k16)) (print (neg-mulx-br k16))\n"
+      "           (print (car (ct-tls13-unpad k16))) (print (len (ct-quic-nonce iv 7)))\n"
+      "           (print (len (ct-hpke-xor iv iv))) (print (len (car (ct-noise-hkdf2 k32 k32))))\n"
+      "           (print (neg-tls13-unpad-br k16)) (print (neg-quic-nonce-br iv 7))\n"
+      "           (print (neg-hpke-xor-br iv iv)) (print (neg-noise-hkdf2-br k32 k32)) 0)))\n")))
 
 ;; Positive CT specs for the newly landed builtins and pure-Alien library helpers (PASS on both targets).
 (def- newb-pass-specs () -> (list str)
@@ -1021,7 +1045,8 @@
         "ct-aes128-ecb:0s,1s" "ct-chacha-seal:0s,1s,3s" "ct-chacha-open:0s,1s,3s"
         "ct-blake2b:0s,1s" "ct-blake2b-p:0s,1s,2s,3s"
         "ct-sha1:0s" "ct-hmac-sha1:0s,1s"
-        "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"))
+        "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"
+        "ct-tls13-unpad:0s" "ct-quic-nonce:0s" "ct-hpke-xor:0s,1s" "ct-noise-hkdf2:0s,1s"))
 
 ;; Negative controls for the newly landed builtins and pure-Alien helpers (MUST FAIL on both targets).
 (def- newb-findings () -> (list (list str))
@@ -1033,7 +1058,11 @@
         (list "neg-blake2b-p-olen:1x" "secret output length passed to rt_b_bytes_blake2b_param")
         (list "neg-sha1-br:0s" "secret branch")
         (list "neg-hmac-sha1-br:0s" "secret branch")
-        (list "neg-mulx-br:0s" "secret branch")))
+        (list "neg-mulx-br:0s" "secret branch")
+        (list "neg-tls13-unpad-br:0s" "secret branch")
+        (list "neg-quic-nonce-br:0s" "secret branch")
+        (list "neg-hpke-xor-br:0s,1s" "secret branch")
+        (list "neg-noise-hkdf2-br:0s,1s" "secret branch")))
 
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)

@@ -96,10 +96,16 @@
 
   ;; Compute Noise rev 34 Section 4.3 HKDF(chaining_key, input_key_material, 2) -> (output1 . output2).
   (def- noise-hkdf2 ((alg sym) (ck str) (ikm str)) -> (pair str str)
-    (let* ((temp-key (noise-hmac alg ck ikm))
-           (out1 (noise-hmac alg temp-key (bytes-byte 1)))
-           (out2 (noise-hmac alg temp-key (cat out1 (bytes-byte 2)))))
-      (cons out1 out2)))
+    (if (eq alg 'blake2b)
+      (let* ((temp-key (a2/blake2b-hmac ck ikm))
+             (out1 (a2/blake2b-hmac temp-key "\x01"))
+             (out2 (a2/blake2b-hmac temp-key (cat out1 "\x02"))))
+        (cons out1 out2))
+      (let* ((temp-key (bytes-hmac-sha256-mac (bytes-hmac-sha256-init ck) ikm))
+             (st (bytes-hmac-sha256-init temp-key))
+             (out1 (bytes-hmac-sha256-mac st "\x01"))
+             (out2 (bytes-hmac-sha256-mac st (cat out1 "\x02"))))
+        (cons out1 out2))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. CipherState (Noise rev 34 Section 5.1)
