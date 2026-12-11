@@ -427,6 +427,23 @@
       ((res/Err _) nil))
     (match (g/gql-parse-opts (nest 200) (g/gqlopts-with-max-depth (g/gql-default-opts) 512))
       ((res/Ok d) (fx= (count-tag (g/gql-validate-opts d (g/gql-default-opts)) "MaxDepth" 0) 1))
+      ((res/Err _) nil))
+    ;; Variable-definition directives are counted in gql-analyze.
+    (equal (metrics "query Q($x: Int @d1 @d2 @d3) { f(a: $x) }") "1,1,0,3,1")
+    ;; Fragment-DAG directive amplification bomb (8,000 fields/cost, 1,600,000 expanded directives) trips MaxDirectives.
+    (let ((dbomb (cat "{ ...F0 } fragment F0 on T {" (rep " ...F1" 20) " } fragment F1 on T {" (rep " ...F2" 20)
+                      " } fragment F2 on T {" (rep " ...F3" 20) " } fragment F3 on T { a" (rep " @d" 200) " }")))
+      (match (g/gql-parse dbomb)
+        ((res/Ok d)
+         (let ((errs (g/gql-validate-opts d (g/gql-default-opts))))
+           (and (fx= (count-tag errs "MaxDirectives" 0) 1) (fx= (count-tag errs "MaxFields" 0) 0)
+                (fx= (count-tag errs "MaxComplexity" 0) 0))))
+        ((res/Err _) nil)))
+    ;; Order-independent NoFragmentCycles when an earlier duplicate fragment definition participates in a cycle.
+    (match (g/gql-parse "fragment B on Q { ...A } fragment A on Q { ...B } fragment A on Q { x } { ...B }")
+      ((res/Ok d)
+       (let ((errs (g/gql-validate d)))
+         (and (fx= (count-tag errs "UniqueFragmentNames" 0) 1) (fx= (count-tag errs "NoFragmentCycles" 0) 1))))
       ((res/Err _) nil))))
 
 ;; Every parse-time limit at its exact boundary, and error text clipping.
