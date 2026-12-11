@@ -1,0 +1,419 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_ptx_diet_test.aln -- Packed-PTX size diet for alien-ml-rt and libalien_ml_rt.so
+;;;
+;;; CPU sections (need a C compiler; the suite prints [SKIP-SUITE] without one):
+;;;   1. `make -j 2 ml-runtime` (when make is present), then both binaries must carry packed PTX blobs and fit
+;;;      10.5 MiB; prints the unpacked reference sizes, the packed sizes and the PTX compression ratio.
+;;;   2. tools/scripts/check-ml-rt-size.aln --check passes on the fresh build.
+;;;   3. pack-ptx.aln re-run into a temp overlay reproduces the build's MANIFEST.txt exactly (deterministic), and
+;;;      ext/ml/test_rt_ptx_codec.c (strict C11, -Wall -Wextra -Werror, gcc and clang at -O2 and -O3 -march=native)
+;;;      round-trips every packed image byte-for-byte and fails closed on truncated, oversized, bit-flipped and
+;;;      garbage blobs; plus ASan+UBSan, trapping UBSan and Valgrind runs where those tools work ([SKIP] otherwise).
+;;;   4. Mock-CUDA end to end: the packed daemon against ext/ml/mock_libcuda.c loads packed modules (the mock looks up
+;;;      kernel entry names in the decoded PTX text) and reports active_handles == 0.
+;;; Live section (a CUDA GPU; run with CUDA_VISIBLE_DEVICES limited to the GPUs you own): the packed daemon loads every
+;;; module behind the *_PREPARE verbs on the real device; with ALIEN_PTX_DIET_BASELINE=<unpacked alien-ml-rt> the
+;;; baseline must give identical per-verb results, and the daemon RSS of both is reported.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+
+;; Asserts ok or fails the suite with label.
+(def- check! ((lbl str) (ok bool)) -> bool !io
+  (if ok t (tk/fail! (cat "m15_ptx_diet_test: " lbl))))
+
+;; Unpacked reference sizes of the same sources (`ML_RT_PACK_PTX=0 make ml-runtime`, gcc -O2, x86-64).
+(def- ref-bin-bytes () -> i64 47967512)
+(def- ref-lib-bytes () -> i64 49184528)
+
+;; Ceiling for each packed binary (10.5 MiB).
+(def- max-packed-bytes () -> i64 11010048)
+
+;; Runtime compile flags (the Makefile's ML_RT_FLAGS with the default ML_RT_CFLAGS).
+(def- rt-flags () -> (list str)
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_WITH_VULKAN"))
+
+;; Absolute path of a host tool resolved through /bin/sh `command -v`, or "".
+(def- tool ((name str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null")) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Size in bytes of a regular file, or -1.
+(def- file-size ((p str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-stat p)))))
+    (if (and (eq (at r 0) 'ok) (not (null (at r 1)))) (car (at r 1)) -1)))
+
+;; MiB text with two decimals.
+(def- mib ((n i64)) -> str (s/fmt-f64-2 (f64/ (f64 n) 1048576.0)))
+
+;; Ratio text a/b with two decimals.
+(def- ratio ((a i64) (b i64)) -> str (if (fx<= b 0) "n/a" (s/fmt-f64-2 (f64/ (f64 a) (f64 b)))))
+
+;; Packed-PTX blob magic (RT_PTXZ_MAGIC in ext/ml/rt_ptx_codec.h).
+(def- magic () -> str (cat (bytes-byte 127) "APTXZ1" (bytes-byte 10)))
+
+;; ---------------------------------------------------------------------------
+;; 1-2. Build, sizes, manifest and the size ratchet
+;; ---------------------------------------------------------------------------
+
+;; Builds the packed runtime with make when available (otherwise the existing build must be present).
+(def- build! () -> bool (!io !exec)
+  (let ((mk (tool "make")))
+    (if (fx= (len mk) 0)
+      (tk/skip! "make ml-runtime" "make not found (checking the existing ext/ml/build artifacts)")
+      (let ((r (sh/exec-cmd (list mk "-o" "build/alien-run" "-j" "2" "ml-runtime") "")))
+        (if (fx= (at r 0) 0) t (tk/fail! (cat "make ml-runtime failed:\n" (at r 1) (at r 2))))))))
+
+;; Totals of the MANIFEST.txt "packed" lines: (count orig-bytes packed-bytes headers).
+(def- manifest-totals ((lines (list str)) (n i64) (o i64) (c i64) (hs any)) -> (list any)
+  (if (null lines) (list n o c (length (map-keys hs)))
+    (let ((ws (s/split-ws (car lines))))
+      (if (and (fx= (length ws) 6) (equal (car ws) "packed"))
+        (manifest-totals (cdr lines) (fx+ n 1) (fx+ o (s/parse-int-strict (nth 3 ws)))
+                         (fx+ c (s/parse-int-strict (nth 4 ws))) (put hs (nth 2 ws) t))
+        (manifest-totals (cdr lines) n o c hs)))))
+
+;; Checks both packed binaries and prints the before/after sizes and the compression ratio.
+(def- test-sizes! () -> bool (!io !fs-ro !try)
+  (let* ((bin "ext/ml/build/alien-ml-rt") (lib "ext/ml/build/libalien_ml_rt.so")
+         (bs (file-size bin)) (ls (file-size lib))
+         (mf (manifest-totals (s/split-lines (read-file "ext/ml/build/ptx_z/MANIFEST.txt")) 0 0 0 (map))))
+    (check! "alien-ml-rt built" (fx> bs 0))
+    (check! "libalien_ml_rt.so built" (fx> ls 0))
+    (check! "alien-ml-rt carries packed PTX blobs" (fx>= (string-find (read-file bin) (magic) 0) 0))
+    (check! "libalien_ml_rt.so carries packed PTX blobs" (fx>= (string-find (read-file lib) (magic) 0) 0))
+    (check! (cat "alien-ml-rt <= 10.5 MiB (" (str bs) " B)") (fx<= bs (max-packed-bytes)))
+    (check! (cat "libalien_ml_rt.so <= 10.5 MiB (" (str ls) " B)") (fx<= ls (max-packed-bytes)))
+    (check! "manifest packs at least 100 PTX images" (fx>= (nth 0 mf) 100))
+    (check! "manifest PTX compression ratio >= 7x" (fx>= (nth 1 mf) (fx* 7 (nth 2 mf))))
+    (print (cat "  [PASS] sizes: alien-ml-rt " (str (ref-bin-bytes)) " B (" (mib (ref-bin-bytes)) " MiB) -> " (str bs)
+                " B (" (mib bs) " MiB, " (ratio (ref-bin-bytes) bs) "x); libalien_ml_rt.so " (str (ref-lib-bytes)) " B ("
+                (mib (ref-lib-bytes)) " MiB) -> " (str ls) " B (" (mib ls) " MiB, " (ratio (ref-lib-bytes) ls) "x)"))
+    (print (cat "  [PASS] manifest: " (str (nth 0 mf)) " PTX images from " (str (nth 3 mf)) " headers, "
+                (str (nth 1 mf)) " B -> " (str (nth 2 mf)) " B (" (ratio (nth 1 mf) (nth 2 mf)) "x)"))
+    t))
+
+;; check-ml-rt-size.aln --check --require-packed must pass on the fresh build.
+(def- test-ratchet! () -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/check-ml-rt-size.aln" "--check" "--require-packed") "")))
+    (check! (cat "check-ml-rt-size --check passes:\n" (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] check-ml-rt-size")
+                 (s/contains (at r 1) "alien-ml-rt binary (packed PTX)") (s/contains (at r 1) "libalien_ml_rt.so (packed PTX)")))
+    (print "  [PASS] check-ml-rt-size.aln --check --require-packed (packed budgets for both binaries)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Deterministic re-pack, C codec round trip and fail-closed checks
+;; ---------------------------------------------------------------------------
+
+;; Preprocesses both runtime translation units into tmp and re-packs them into tmp/ov with a corpus in tmp/corpus.
+(def- repack! ((cc str) (tmp str)) -> bool (!io !fs-ro !exec)
+  (let* ((rt-i (sh/path-join tmp "rt.i")) (lib-i (sh/path-join tmp "lib.i"))
+         (r1 (sh/exec-cmd (append (cons cc (rt-flags)) (list "-E" "ext/ml/alien_ml_rt.c" "-o" rt-i)) ""))
+         (r2 (sh/exec-cmd (append (cons cc (rt-flags)) (list "-fPIC" "-fvisibility=hidden" "-E" "ext/ml/alien_ml_rt_lib.c" "-o" lib-i)) ""))
+         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/pack-ptx.aln" "--src" "ext/ml"
+                                "--out" (sh/path-join tmp "ov") "--pre" rt-i "--pre" lib-i
+                                "--emit-corpus" (sh/path-join tmp "corpus") "--quiet") "")))
+    (check! (cat "preprocess runtime TUs: " (at r1 2) (at r2 2)) (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
+    (check! (cat "pack-ptx re-run: " (at r3 1) (at r3 2)) (fx= (at r3 0) 0))
+    (check! "re-pack reproduces the build's MANIFEST.txt exactly"
+            (equal (read-file (sh/path-join tmp "ov/MANIFEST.txt")) (read-file "ext/ml/build/ptx_z/MANIFEST.txt")))
+    (print (cat "  [PASS] deterministic re-pack: " (s/trim (at r3 1))))
+    t))
+
+;; Compiles ext/ml/test_rt_ptx_codec.c with cc and flags into out; returns "" on success or the compiler output.
+(def- build-codec-test ((cc str) (flags (list str)) (out str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                                                       "-fno-fast-math" "-rdynamic" "-Iext/ml")
+                                                 flags))
+                                (list "ext/ml/test_rt_ptx_codec.c" "-o" out "-pthread" "-ldl"))
+                        "")))
+    (if (fx= (at r 0) 0) "" (cat (at r 1) (at r 2) " "))))
+
+;; Runs a built codec test binary on corpus (optionally under a wrapper argv prefix); checks the PASS line.
+(def- run-codec-test! ((lbl str) (pre (list str)) (bin str) (corpus str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd (append pre (list bin corpus)) "")))
+    (check! (cat lbl ": " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] test_rt_ptx_codec")))
+    (s/trim (at r 1))))
+
+;; Strict C11 builds of the codec test with every available compiler at -O2 and -O3 -march=native, all run on the
+;; full corpus.
+(def- test-codec-builds! ((ccs (list str)) (tmp str) (corpus str) (n i64)) -> i64 (!io !exec)
+  (if (null ccs) n
+    (let* ((cc (car ccs)) (b2 (sh/path-join tmp "codec_o2")) (b3 (sh/path-join tmp "codec_o3"))
+           (e2 (build-codec-test cc (list "-O2") b2)) (e3 (build-codec-test cc (list "-O3" "-march=native") b3)))
+      (check! (cat cc " -O2 strict C11 build: " e2) (fx= (len e2) 0))
+      (check! (cat cc " -O3 -march=native strict C11 build: " e3) (fx= (len e3) 0))
+      (let ((l2 (run-codec-test! (cat cc " -O2") nil b2 corpus)))
+        (run-codec-test! (cat cc " -O3") nil b3 corpus)
+        (print (cat "  [PASS] " cc " -O2 / -O3 -march=native: " l2))
+        (test-codec-builds! (cdr ccs) tmp corpus (fx+ n 1))))))
+
+;; Sanitizer runs: ASan+UBSan and trapping UBSan with the first compiler that links them, Valgrind on a small corpus.
+(def- test-sanitizers! ((ccs (list str)) (tmp str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((asan (first-build ccs (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                           (sh/path-join tmp "codec_asan")))
+        (trap (first-build ccs (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=all") (sh/path-join tmp "codec_ubtrap"))))
+    (if (fx= (len asan) 0)
+      (tk/skip! "codec ASan+UBSan" "no compiler links the sanitizer runtimes on this host")
+      (print (cat "  [PASS] ASan+UBSan: " (run-codec-test! "asan" nil asan corpus))))
+    (if (fx= (len trap) 0)
+      (tk/skip! "codec trapping UBSan" "no compiler supports -fsanitize-trap=all")
+      (print (cat "  [PASS] trapping UBSan: " (run-codec-test! "ubsan-trap" nil trap corpus))))
+    (test-valgrind! ccs tmp corpus)))
+
+;; Builds the codec test with the first compiler that accepts flags; returns the binary path or "".
+(def- first-build ((ccs (list str)) (flags (list str)) (out str)) -> str (!exec)
+  (cond ((null ccs) "")
+        ((fx= (len (build-codec-test (car ccs) flags out)) 0) out)
+        (t (first-build (cdr ccs) flags out))))
+
+;; Valgrind memcheck (errors and every leak kind fail) of a baseline -O2 build on the four smallest packed images.
+(def- test-valgrind! ((ccs (list str)) (tmp str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((vg (tool "valgrind")) (small (sh/path-join tmp "corpus_small")) (bin (sh/path-join tmp "codec_vg")))
+    (if (fx= (len vg) 0)
+      (tk/skip! "codec Valgrind" "valgrind not found")
+      (let* ((names (smallest (s/split-lines (read-file (sh/path-join corpus "list.txt"))) corpus 4))
+             (_m (sh/mkdir-p small)))
+        (copy-corpus corpus small names)
+        (check! "Valgrind codec build" (fx= (len (build-codec-test (car ccs) (list "-O2" "-g") bin)) 0))
+        (print (cat "  [PASS] Valgrind (0 errors, 0 leaks): "
+                    (run-codec-test! "valgrind" (list vg "--error-exitcode=9" "--leak-check=full" "--errors-for-leak-kinds=all" "-q")
+                                     bin small)))
+        t))))
+
+;; The k smallest corpus names by original PTX size above 4 KiB (the codec test mutates images above 4 KiB).
+(def- smallest ((names (list str)) (corpus str) (k i64)) -> (list str) (!fs-ro !try)
+  (take-k (sort-by-size names corpus nil) k nil))
+
+;; Insertion sort of names by NAME.ptx size, dropping images of at most 4 KiB.
+(def- sort-by-size ((names (list str)) (corpus str) (acc (list any))) -> (list str) (!fs-ro !try)
+  (if (null names) (map-names acc nil)
+    (let ((nm (car names)))
+      (if (or (fx= (len nm) 0) (fx<= (file-size (sh/path-join corpus (cat nm ".ptx"))) 4096))
+        (sort-by-size (cdr names) corpus acc)
+        (sort-by-size (cdr names) corpus (ins-size (cons (file-size (sh/path-join corpus (cat nm ".ptx"))) nm) acc))))))
+
+;; Inserts (size . name) into an ascending list.
+(def- ins-size ((e (pair i64 str)) (xs (list any))) -> (list any)
+  (cond ((null xs) (list e)) ((fx<= (car e) (car (car xs))) (cons e xs)) (t (cons (car xs) (ins-size e (cdr xs))))))
+
+;; Names of (size . name) pairs.
+(def- map-names ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-names (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; First k elements.
+(def- take-k ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Copies NAME.ptx / NAME.ptxz of names from src to dst and writes dst/list.txt.
+(def- copy-corpus ((src str) (dst str) (names (list str))) -> bool (!fs !fs-ro)
+  (write-file (sh/path-join dst "list.txt") (cat (string-join names "\n") "\n"))
+  (copy-each src dst names))
+
+;; Copies each corpus pair.
+(def- copy-each ((src str) (dst str) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names) t
+    (progn (write-file (sh/path-join dst (cat (car names) ".ptx")) (read-file (sh/path-join src (cat (car names) ".ptx"))))
+           (write-file (sh/path-join dst (cat (car names) ".ptxz")) (read-file (sh/path-join src (cat (car names) ".ptxz"))))
+           (copy-each src dst (cdr names)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Mock-CUDA end to end
+;; ---------------------------------------------------------------------------
+
+;; Verbs that load packed modules on the mock driver.
+(def- mock-verbs () -> (list str)
+  (list "L3_ARGMAX_PREPARE" "GRAMMAR_PREPARE" "PT_PREPARE" "SCALE8_PREPARE"))
+
+;; Builds an execv launcher that points rt-bin at the mock CUDA / cuBLAS libraries.
+(def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !exec)
+  (let* ((cu (sh/path-join tmp "mock_libcuda.so")) (bl (sh/path-join tmp "mock_libcublas.so"))
+         (log (sh/path-join tmp "mock_cuda.log")) (src (sh/path-join tmp "mock_launcher.c")) (bin (sh/path-join tmp "mock_launcher"))
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cu "ext/ml/mock_libcuda.c") ""))
+         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" bl "ext/ml/mock_libcublas.c") "")))
+    (check! "build mock CUDA / cuBLAS libraries" (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
+    (write-file src (cat "#define _GNU_SOURCE\n#include <stdlib.h>\n#include <unistd.h>\n"
+                         "int main(int argc, char **argv) {\n    (void)argc;\n"
+                         "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                         "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu "\", 1);\n"
+                         "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl "\", 1);\n"
+                         "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" log "\", 1);\n"
+                         "    argv[0] = \"" rt-bin "\";\n    execv(\"" rt-bin "\", argv);\n    return 127;\n}\n"))
+    (check! "build mock launcher" (fx= (at (sh/exec-cmd (list cc "-O2" src "-o" bin) "") 0) 0))
+    bin))
+
+;; Sends verbs over a session, returning the list of (verb . trimmed-reply).
+(def- send-verbs ((se rt/RtSession) (vs (list str)) (i i64) (acc (list any))) -> (list any) (!net !try)
+  (if (null vs) (reverse acc)
+    (let ((r (rt/rt-raw-rpc se (cat "V1 " (str i) " " (car vs)))))
+      (send-verbs se (cdr vs) (fx+ i 1) (cons (cons (car vs) (if (eq (car r) 'ok) (s/trim (str (cdr r))) "ERR rpc")) acc)))))
+
+;; True when the reply starts with "OK".
+(def- ok-reply-p ((r str)) -> bool (s/starts-with r "OK "))
+
+;; INFO active_handles value of a session, or -1.
+(def- active-handles ((se rt/RtSession)) -> i64 (!net !try)
+  (let* ((r (rt/rt-raw-rpc se "V1 99 INFO")) (txt (if (eq (car r) 'ok) (str (cdr r)) ""))
+         (k (string-find txt "active_handles=" 0)))
+    (if (fx< k 0) -1
+      (let* ((a (fx+ k 15)) (e (string-find txt " " a)) (v (s/parse-int-strict (sub txt a (if (fx< e 0) (len txt) e)))))
+        (if (null v) -1 v)))))
+
+;; Packed daemon on the mock driver: every mock verb succeeds (entry lookup needs the decoded PTX text).
+(def- test-mock! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (cat (str (sh/cwd)) "/ext/ml/build/alien-ml-rt")) (launcher (mock-launcher! cc tmp rt-bin))
+         (st (rt/rt-start-device launcher "cuda" 0)))
+    (check! (cat "packed daemon starts on the mock driver: " (str (cdr st))) (eq (car st) 'ok))
+    (let* ((se (cdr st)) (rs (send-verbs se (mock-verbs) 10 nil)) (ah (active-handles se)))
+      (rt/rt-stop se)
+      (check! (cat "mock verbs load packed modules: " (str rs)) (all-ok-p rs))
+      (check! "mock daemon active_handles == 0" (fx= ah 0))
+      (check! "mock driver saw cuModuleLoadDataEx" (s/contains (read-file (sh/path-join tmp "mock_cuda.log")) "cuModuleLoadDataEx"))
+      (print (cat "  [PASS] mock-CUDA end to end: " (str (length rs)) " packed-module verbs OK, active_handles == 0"))
+      t)))
+
+;; True when every (verb . reply) is OK.
+(def- all-ok-p ((rs (list any))) -> bool
+  (cond ((null rs) t) ((ok-reply-p (cdr (car rs))) (all-ok-p (cdr rs))) (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Live GPU section
+;; ---------------------------------------------------------------------------
+
+;; *_PREPARE verbs whose handlers load embedded PTX modules on a real device.
+(def- live-verbs () -> (list str)
+  (list "SV_PREPARE" "L3_PREPARE" "AWQ_PREPARE" "L3_ARGMAX_PREPARE" "Q3_PREPARE" "Q3_EP_PREPARE" "DSTC_PREPARE"
+        "ANN_PREPARE" "C1D_PREPARE" "DN_PREPARE" "DS_PREPARE" "EP8T_PREPARE" "ETBE_PREPARE" "GRAMMAR_PREPARE"
+        "HSTUP_PREPARE" "JAGGED_ATTN_PREPARE" "KIMI_PREPARE" "L4_PREPARE" "M2_PREPARE" "MLA_PREPARE" "MXFP4_PREPARE"
+        "NVFP4_PREPARE" "OMNI_PREPARE" "OT_PREPARE" "PT_PREPARE" "Q3VL_PREPARE" "QS_PREPARE" "RQ_PREPARE"
+        "SCALE8_PREPARE" "TTS_PREPARE" "VD_PREPARE" "VITF_PREPARE" "VIT_PREPARE" "VLM_PREPARE" "W8A8_PREPARE"
+        "WHISPER_PREPARE" "FLASH_ATTN_PREPARE" "FX_PREPARE"))
+
+;; Visible CUDA GPUs (nvidia-smi -L lines; 0 when absent or ALIEN_ML_SKIP_GPU=1).
+(def- gpu-count () -> i64 (!io !exec)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    0
+    (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") ""))
+           (v (s/parse-int-strict (s/trim (at r 1)))))
+      (if (null v) 0 v))))
+
+;; Pid of the newest process whose argv[0] is exactly bin, or -1.
+(def- pid-of ((bin str) (ds (list str)) (best i64)) -> i64 (!fs-ro !try)
+  (if (null ds) best
+    (let* ((d (car ds)) (p (s/parse-int-strict d))
+           (cmd (if (null p) "" (let ((r (xa-try (lambda () -> str (read-file (cat "/proc/" d "/cmdline")))))) (if (eq (at r 0) 'ok) (at r 1) ""))))
+           (z (bytes-find-byte cmd 0 0)) (a0 (if (fx< z 0) cmd (sub cmd 0 z))))
+      (pid-of bin (cdr ds) (if (and (not (null p)) (equal a0 bin) (fx> p best)) p best)))))
+
+;; "VmRSS / VmHWM" kB values of pid as (rss . hwm), (-1 . -1) when unreadable.
+(def- rss-of ((pid i64)) -> (pair i64 i64) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> str (read-file (cat "/proc/" (str pid) "/status")))))
+         (txt (if (eq (at r 0) 'ok) (at r 1) "")))
+    (cons (status-kb txt "VmRSS:") (status-kb txt "VmHWM:"))))
+
+;; kB value of a /proc status field, or -1.
+(def- status-kb ((txt str) (key str)) -> i64
+  (let ((k (string-find txt key 0)))
+    (if (fx< k 0) -1
+      (let* ((ws (s/split-ws (sub txt (fx+ k (len key)) (let ((e (string-find txt "\n" k))) (if (fx< e 0) (len txt) e)))))
+             (v (if (null ws) nil (s/parse-int-strict (car ws)))))
+        (if (null v) -1 v)))))
+
+;; Resident kB of the mappings of path in a /proc/<pid>/smaps text (the daemon's own ELF image: code plus the
+;; embedded PTX pages the driver touched while loading modules).
+(def- smaps-path-kb ((lines (list str)) (path str) (in bool) (acc i64)) -> i64
+  (if (null lines) acc
+    (let* ((ln (car lines)) (ws (s/split-ws ln)))
+      (cond
+        ((and (fx>= (length ws) 5) (fx>= (string-find (car ws) "-" 0) 0) (not (s/ends-with (car ws) ":")))
+         (smaps-path-kb (cdr lines) path (and (fx= (length ws) 6) (equal (nth 5 ws) path)) acc))
+        ((and in (fx>= (length ws) 2) (equal (car ws) "Rss:"))
+         (smaps-path-kb (cdr lines) path in (fx+ acc (let ((v (s/parse-int-strict (nth 1 ws)))) (if (null v) 0 v)))))
+        (t (smaps-path-kb (cdr lines) path in acc))))))
+
+;; Image-mapping resident kB of pid for bin, or -1.
+(def- image-rss ((pid i64) (bin str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (cat "/proc/" (str pid) "/smaps"))))))
+    (if (eq (at r 0) 'ok) (smaps-path-kb (s/split-lines (at r 1)) bin nil 0) -1)))
+
+;; Runs every live verb on a daemon started from bin on device 0: returns (replies rss-kb hwm-kb active-handles
+;; image-rss-kb).
+(def- live-run! ((bin str)) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (let ((st (rt/rt-start-device bin "cuda" 0)))
+    (check! (cat "daemon starts on CUDA device 0 (" bin "): " (str (cdr st))) (eq (car st) 'ok))
+    (let* ((se (cdr st)) (rs (send-verbs se (live-verbs) 100 nil))
+           (pid (pid-of bin (sys-readdir "/proc") -1)) (mem (if (fx> pid 0) (rss-of pid) (cons -1 -1)))
+           (img (if (fx> pid 0) (image-rss pid bin) -1))
+           (ah (active-handles se)))
+      (rt/rt-stop se)
+      (list rs (car mem) (cdr mem) ah img))))
+
+;; Number of OK replies.
+(def- count-ok ((rs (list any)) (n i64)) -> i64
+  (if (null rs) n (count-ok (cdr rs) (if (ok-reply-p (cdr (car rs))) (fx+ n 1) n))))
+
+;; Per-verb OK/ERR agreement of two reply lists.
+(def- same-status-p ((a (list any)) (b (list any))) -> bool
+  (cond ((and (null a) (null b)) t)
+        ((or (null a) (null b)) nil)
+        ((not (eq (ok-reply-p (cdr (car a))) (ok-reply-p (cdr (car b))))) nil)
+        (t (same-status-p (cdr a) (cdr b)))))
+
+;; Live GPU check of the packed daemon (and the unpacked baseline when ALIEN_PTX_DIET_BASELINE names one).
+(def- test-live! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (fx< (gpu-count) 1)
+    (tk/skip! "m15_ptx_diet live GPU" "no CUDA GPU")
+    (let* ((bin (cat (str (sh/cwd)) "/ext/ml/build/alien-ml-rt")) (p (live-run! bin)) (nok (count-ok (nth 0 p) 0))
+           (base (sh/getenv-or "ALIEN_PTX_DIET_BASELINE" "")))
+      (print (cat "    live packed replies: " (str (nth 0 p))))
+      (check! (cat "live packed daemon loads at least 20 packed-module verbs (" (str nok) ")") (fx>= nok 20))
+      (check! "live packed daemon active_handles == 0" (fx= (nth 3 p) 0))
+      (print (cat "  [PASS] live GPU packed daemon: " (str nok) "/" (str (length (live-verbs))) " verbs OK, VmRSS "
+                  (str (nth 1 p)) " kB, VmHWM " (str (nth 2 p)) " kB, image RSS " (str (nth 4 p)) " kB, active_handles == 0"))
+      (if (or (fx= (len base) 0) (not (sh/file-p base)))
+        (tk/skip! "m15_ptx_diet live baseline comparison" "set ALIEN_PTX_DIET_BASELINE to an unpacked alien-ml-rt")
+        (let* ((b (live-run! base)) (p2 (live-run! bin)) (b2 (live-run! base)))
+          (check! "live baseline and packed daemons agree on every verb" (same-status-p (nth 0 b) (nth 0 p)))
+          (check! "live repeat runs agree on every verb" (and (same-status-p (nth 0 b2) (nth 0 p2)) (same-status-p (nth 0 p2) (nth 0 p))))
+          (check! "packed image RSS is below the unpacked image RSS" (fx< (nth 4 p2) (nth 4 b2)))
+          (print (cat "  [PASS] live baseline agreement: " (str (count-ok (nth 0 b) 0)) " baseline verbs OK (2 alternating rounds)"))
+          (print (cat "  [PASS] live RSS (second round, warm JIT cache for both): image RSS " (str (nth 4 b2)) " -> " (str (nth 4 p2))
+                      " kB (" (str (fx- (nth 4 b2) (nth 4 p2))) " kB lower); VmRSS " (str (nth 1 b2)) " -> " (str (nth 1 p2))
+                      " kB (" (str (fx- (nth 1 b2) (nth 1 p2))) " kB lower); VmHWM " (str (nth 2 b2)) " -> " (str (nth 2 p2))
+                      " kB (" (str (fx- (nth 2 b2) (nth 2 p2))) " kB lower)"))
+          t)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Available C compilers (gcc, clang) as absolute paths.
+(def- compilers () -> (list str) (!exec)
+  (let ((g (tool "gcc")) (c (tool "clang")))
+    (append (if (fx> (len g) 0) (list g) nil) (if (fx> (len c) 0) (list c) nil))))
+
+;; Runs every section; returns the exit code.
+(def- run-all ((ccs (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((tmp (cat "" (sh/mktemp-dir "ptx_diet_test"))))
+    (build!)
+    (test-sizes!)
+    (test-ratchet!)
+    (repack! (car ccs) tmp)
+    (test-codec-builds! ccs tmp (sh/path-join tmp "corpus") 0)
+    (test-sanitizers! ccs tmp (sh/path-join tmp "corpus"))
+    (test-mock! (car ccs) tmp)
+    (test-live!)
+    (sh/rm-rf tmp)
+    (print "[PASS] m15_ptx_diet_test")
+    0))
+
+;; Entry point: needs a C compiler (prints [SKIP-SUITE] without one).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== m15_ptx_diet_test ===")
+  (let ((ccs (compilers)))
+    (if (null ccs)
+      (progn (tk/skip-suite! "m15_ptx_diet_test" "no C compiler (gcc or clang)") 0)
+      (run-all ccs))))

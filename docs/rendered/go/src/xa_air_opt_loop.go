@@ -4864,8 +4864,13 @@ func xaAirOptLoopPhases(fn any) any {
 	f1a := func() any { if (nth(2, p1) > 0) { return xaAirOptLFnCore(nth(0, p1)) }; return nth(0, p1) }()
 	f1b := func() any { if (nth(2, p1) > 0) { return xaWordLBceSarFn(f1a) }; return f1a }()
 	f1 := func() any { if alEq(f1b, f1a) { return f1a }; return xaAirOptLFnCore(f1b) }()
-	noVec := xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
-	pv := func() any { if alTruthy(noVec) { return []any{f1, nth(1, p1), nth(2, p1)} }; return xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4) }()
+	noVec := alOr(
+		xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec"),
+		func() any {
+			return xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size")
+		},
+	)
+	pv := func() any { if alTruthy(noVec) { return []any{f1, nth(1, p1), nth(2, p1)} }; return xaAirOptLoopVecPhaseAll(f1, nth(1, p1), nth(2, p1), 4) }()
 	vd := (nth(2, pv) > nth(2, p1))
 	f2 := func() any { if alTruthy(vd) { return xaAirOptLFnCore(nth(0, pv)) }; return nth(0, pv) }()
 	pm := func() any { if alTruthy(vd) { return []any{f2, nth(1, pv), nth(2, pv), nil} }; return xaAirOptLoopPhaseC(alSym("mbce"), f2, nth(1, pv), nth(2, pv), 6, nth(3, p1)) }()

@@ -2162,13 +2162,14 @@ func xaAirWproofFinalLoop(_ fns: Any?, _ dk: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+/// Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 func xaAirWproofFinalH(_ fns: Any?, _ dk: Any?) -> Any? {
     let n = xaListLen(fns)
     if n < 24 {
         return xaAirWproofFinalLoop(fns, dk, nil)
     } else {
-        let res = pmapVec(xaAirWproofFinalChunk, xaAirOptHlSplitLoop(fns, 0, 8, n / 8, n % 8, dk, nil))
+        let nw = (n >= 128 ? 16 : 8)
+        let res = pmapVec(xaAirWproofFinalChunk, xaAirOptHlSplitLoop(fns, 0, nw, n / nw, n % nw, dk, nil))
         return xaAirOptHlMergeLoop(res, 0, Int64(res.count), nil)
     }
 }
@@ -2204,8 +2205,7 @@ private func xaAirWproofCertifyCore(_ fns: Any?, _ dataKinds: Any?, _ keepFin: A
     if wcs == nil {
         return (fns, dataKinds)
     } else {
-        let finA = xaAirWproofFinalH(stg, dataKinds)
-        let finM0 = xaAirWproofFnMapU(finA, [:])
+        let finM0 = xaAirWproofFinalHMap(stg, dataKinds, [:])
         let nm = (sfs == nil ? [:] : xaAirWproofNeedsMap(xaAirWproofLookupFns(sfs, finM0, nil), [:]))
         let slW = xaAirWproofSiteLists(xaAirWproofLookupFns(wcs, finM0, nil), fm0, nm, nil)
         let em = xaAirWproofEntryFacts(slW, [:])
@@ -2214,13 +2214,13 @@ private func xaAirWproofCertifyCore(_ fns: Any?, _ dataKinds: Any?, _ keepFin: A
         } else {
             let eks = xaAirWproofFreeKeys(mapKeys(em), fm0, nil)
             let pc = xaAirWproofPickCands(eks, fm0, finM0, nil)
-            let finM1 = (pc == nil ? finM0 : xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0))
+            let finM1 = (pc == nil ? finM0 : xaAirWproofFinalHMap(pc, dataKinds, finM0))
             let tw0 = xaAirWproofPickTwins(eks, em, finM1, dataKinds, [:])
             if Int64(tw0.count) == 0 {
                 return ((keepFin != nil ? xaAirWproofMergeFinal(fns, finM1, nil) : fns), dataKinds)
             } else {
                 let rest = xaAirWproofUnfinalized(fns, finM1, nil)
-                let finM2 = (rest == nil ? finM1 : xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1))
+                let finM2 = (rest == nil ? finM1 : xaAirWproofFinalHMap(rest, dataKinds, finM1))
                 let fns1 = xaAirWproofMergeFinal(fns, finM2, nil)
                 let wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, [:]), finM2, dataKinds, tw0, 4, nm)
                 let tw = wr.0

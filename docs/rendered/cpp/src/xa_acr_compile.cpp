@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 76 fns, 0 structs | 14 effectful]
+// [Alien pure view (cpp) | 78 fns, 0 structs | 14 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6999,11 +6999,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
   const auto t2b = al_if((!(al_is_null(xa_air_rt_in_list_p("rt_crc32c_hw", refs)))), [&]() { return xa_rt_crc32c_hw_onto(t2); }, [&]() { return t2; });
   const auto t2c = al_if((!(al_is_null(xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs)))), [&]() { return xa_rt_x64_detect_avx2_onto(t2b); }, [&]() { return t2b; });
-  if (!(al_is_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)))) {
+  if ((!(al_is_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)))) ||
+    (!(al_is_null(xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs))))) {
     return xa_air_m4b_tramp_shani_only_ir(t2c);
   } else {
     return t2c;
   }
+}
+
+/// Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+// local
+[[nodiscard]] AlVal xa_acr_x64_append_hw_leaves(auto base, auto rt_mod) {
+  const auto rt_names = xa_air_rt_fn_names_map(xa_air_mod_funcs(rt_mod), AlMap{});
+  const auto b1 = al_if(al_truthy(xa_rt_aead_needed_p(rt_names)), [&]() { return xa_append_fast(base, xa_rt_aead_x64_ir()); }, [&]() { return base; });
+  const auto b2 = al_if(al_truthy(xa_rt_ecc_needed_p(rt_names)), [&]() { return xa_append_fast(b1, xa_rt_ecc_x64_ir()); }, [&]() { return b1; });
+  const auto b3 = al_if(al_truthy(xa_rt_modexp_needed_p(rt_names)), [&]() { return xa_append_fast(b2, xa_rt_modexp_x64_ir()); }, [&]() { return b2; });
+  if (al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names))) {
+    return xa_append_fast(b3, xa_rt_ffi_bmi2_x64_ir());
+  } else {
+    return b3;
+  }
+}
+
+/// Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+// local
+[[nodiscard]] AlVal xa_acr_x64_obj_td(auto td0, auto lib_p) {
+  const auto base = al_if((al_truthy(xa_tgt_linux_p(td0)) && al_truthy(xa_tgt_x64_p(td0))), [&]() { return xa_tgt_lookup("x86-64-linux-android"); }, [&]() { return td0; });
+  return xa_acr_lib_td(base, lib_p);
 }
 
 /// Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
@@ -7036,12 +7058,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return true;
     }
   }();
-  const auto td1 = xa_acr_lib_td(td0, lib_p);
+  const auto td1 = xa_acr_x64_obj_td(td0, lib_p);
   [[maybe_unused]] const auto _achk = [&]() -> AlVal {
     if (al_truthy(xa_tgt_x64_p(td1)) && al_truthy(xa_tgt_android_p(td1))) {
       return true;
     } else {
-      throw std::runtime_error(al_str(al_cat("acr-compile-x64-obj: not an x86-64 Android target: ", al_str(td))));
+      throw std::runtime_error(al_str(al_cat("acr-compile-x64-obj: not an x86-64 Linux or Android target: ", al_str(td))));
     }
   }();
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
@@ -7178,7 +7200,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
       const auto t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
       const auto t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs);
-      const auto tramp_ir = xa_rt_ffi_bmi2_maybe_append(
+      const auto tramp_ir = xa_acr_x64_append_hw_leaves(
         xa_append_fast(
           xa_acr_c_gc_run_gate_x64(al_reverse(t3), nullptr, nullptr),
           al_tail(pswap)
@@ -7300,7 +7322,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto file_path = al_get(opts, "file");
   const auto lib_p = (!(al_is_null(al_get(opts, "lib"))));
   const auto lib_pfx = al_get(opts, "lib-prefix");
-  const auto o2 = (!(al_is_null(al_get(opts, "o2"))));
+  const auto o2 = al_get(opts, "o2");
   [[maybe_unused]] const auto _chk1 = [&]() -> AlVal {
     if (al_is_str(out_obj) && (al_len(out_obj) > int64_t{0})) {
       return true;

@@ -2694,15 +2694,19 @@ xa_air_wproof_final_loop(Fns, Dk, Acc) ->
             )
     end.
 
-%% Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+%% Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 xa_air_wproof_final_h(Fns, Dk) ->
     N = xa_list_len(Fns),
     case (N < 24) of
         true -> xa_air_wproof_final_loop(Fns, Dk, nil);
         false ->
+            Nw = case (N >= 128) of
+                true -> 16;
+                false -> 8
+            end,
             Res = pmap_vec(
                 fun xa_air_wproof_final_chunk/1,
-                xa_air_opt_hl_split_loop(Fns, 0, 8, al_wrap(al_div(N, 8)), al_mod(N, 8), Dk, nil)
+                xa_air_opt_hl_split_loop(Fns, 0, Nw, al_wrap(al_div(N, Nw)), al_mod(N, Nw), Dk, nil)
             ),
             xa_air_opt_hl_merge_loop(Res, 0, al_len(Res), nil)
     end.
@@ -2741,8 +2745,7 @@ xa_air_wproof_certify_core(Fns, DataKinds, KeepFin) ->
     case (Wcs =:= nil orelse Wcs =:= []) of
         true -> al_cons(Fns, DataKinds);
         false ->
-            FinA = xa_air_wproof_final_h(Stg, DataKinds),
-            FinM0 = xa_air_wproof_fn_map_u(FinA, #{}),
+            FinM0 = xa_air_wproof_final_h_map(Stg, DataKinds, #{}),
             Nm = case (Sfs =:= nil orelse Sfs =:= []) of
                 true -> #{};
                 false -> xa_air_wproof_needs_map(xa_air_wproof_lookup_fns(Sfs, FinM0, nil), #{})
@@ -2760,7 +2763,7 @@ end, DataKinds);
                     Pc = xa_air_wproof_pick_cands(Eks, Fm0, FinM0, nil),
                     FinM1 = case (Pc =:= nil orelse Pc =:= []) of
                         true -> FinM0;
-                        false -> xa_air_wproof_fn_map_add(xa_air_wproof_final_h(Pc, DataKinds), FinM0)
+                        false -> xa_air_wproof_final_h_map(Pc, DataKinds, FinM0)
                     end,
                     Tw0 = xa_air_wproof_pick_twins(Eks, Em, FinM1, DataKinds, #{}),
                     case (al_len(Tw0) =:= 0) of
@@ -2773,7 +2776,7 @@ end, DataKinds);
                             Rest = xa_air_wproof_unfinalized(Fns, FinM1, nil),
                             FinM2 = case (Rest =:= nil orelse Rest =:= []) of
                                 true -> FinM1;
-                                false -> xa_air_wproof_fn_map_add(xa_air_wproof_final_h(Rest, DataKinds), FinM1)
+                                false -> xa_air_wproof_final_h_map(Rest, DataKinds, FinM1)
                             end,
                             Fns1 = xa_air_wproof_merge_final(Fns, FinM2, nil),
                             Wr = xa_air_wproof_w3_rounds_inc(SlW, xa_air_wproof_sl_keys(SlW, #{}), FinM2, DataKinds, Tw0, 4, Nm),

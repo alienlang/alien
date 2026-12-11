@@ -6,7 +6,8 @@
 import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder();
-const WH_RECYCLE_BYTES = 24 * 1024 * 1024;
+const WH_RECYCLE_BYTES = 64 * 1024 * 1024;
+const WH_LARGE_THRESHOLD = 48 * 1024 * 1024;
 
 let wasmCaller = null;
 let workerGen = 0;
@@ -71,6 +72,7 @@ async function handleMsg(msg) {
     wasmCaller = createStatelessWasmCaller({
       module: mod,
       maxLinearBytes: WH_RECYCLE_BYTES,
+      largePayloadThreshold: WH_LARGE_THRESHOLD,
       label: "warehouse",
     });
     return { id, type, workerGen, resetEpoch, catalogRev, ok: true, ms: performance.now() - t0 };

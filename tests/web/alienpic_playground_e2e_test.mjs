@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -941,11 +942,33 @@ const badLlm = packBytes.alienpic_agent_llm_q8.slice();
 badLlm[badLlm.length - 1] ^= 0xff;
 assert.equal(llmCall("llm_validate_pack", badLlm).ok, false, "Corrupted Mini-GPT ALNM1 must be rejected");
 
-const gateA = llmCall("llm_parity_check", TE2.encode(JSON.stringify({
-  pack_b64: llmB64, token_ids: [85, 58, 32, 115, 104, 111, 119, 32, 101, 117, 114, 111, 112, 97, 32, 112],
-})));
+const gateATids = [85, 58, 32, 115, 104, 111, 119, 32, 101, 117, 114, 111, 112, 97, 32, 112];
+const gateAEval = llmCall("llm_eval_logits", TE2.encode(JSON.stringify({
+  pack_b64: llmB64, token_ids: gateATids,
+})), 262144);
+assert.equal(gateAEval.ok, true, `llm_eval_logits failed: ${gateAEval.error}`);
+assert.equal(gateAEval.positions, gateATids.length);
+assert.equal(gateAEval.logits.length, gateATids.length * gateAEval.vocab_size);
+const gateAAlienRun = path.join(REPO_ROOT, "build", "alien-run");
+const gateAOracle = path.join(REPO_ROOT, "examples", "alienpic", "playground", "native_oracle.aln");
+assert(fs.existsSync(gateAAlienRun) && fs.existsSync(gateAOracle), "Gate A native oracle requires build/alien-run and native_oracle.aln");
+const gateATmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "alienpic-gatea-"));
+const gateAJsonPath = path.join(gateATmpDir, "wasm_logits.json");
+let gateA;
+try {
+  fs.writeFileSync(gateAJsonPath, JSON.stringify({ token_ids: gateATids, logits: gateAEval.logits }));
+  const llmPackPath = path.join(DIST, "packs", manifest.packs.alienpic_agent_llm_q8.file);
+  const gateARaw = execFileSync(
+    gateAAlienRun,
+    ["--lib-dir", path.join(REPO_ROOT, "lib"), gateAOracle, "--llm-parity", llmPackPath, gateAJsonPath],
+    { encoding: "utf8", timeout: 30000 }
+  ).trim();
+  gateA = JSON.parse(gateARaw);
+} finally {
+  fs.rmSync(gateATmpDir, { recursive: true, force: true });
+}
 assert.equal(gateA.ok, true);
-assert(gateA.max_abs_diff < 1e-4, `Gate A KV-cache parity failed: ${gateA.max_abs_diff}`);
+assert(gateA.max_abs_diff < 1e-4, `Gate A cross-target KV-cache parity failed: ${gateA.max_abs_diff}`);
 
 const oodFix = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests/web/alienpic_llm_ood_prompts.json"), "utf8"));
 let pHit = 0;
@@ -1912,6 +1935,68 @@ console.log("[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/re
   }
   assert(html.includes('id="pg-share-btn"'), "index.html must expose zero-server Share button");
   assert(html.includes('aria-live="polite"'), "index.html status bar must expose aria-live=polite");
+
+  // (f) Round R2 exact-key ffi-state cache invalidation & non-poisoning tests across WH, LLM & Backend!
+  const whCacheCaller = createStatelessWasmCaller({
+    module: new WebAssembly.Module(fs.readFileSync(path.join(DIST, "alienpic_warehouse.wasm"))),
+    maxLinearBytes: 64 * 1024 * 1024,
+    largePayloadThreshold: 48 * 1024 * 1024,
+    label: "wh_cache_test",
+  });
+  const whHit1 = whCacheCaller.callJson("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+    aql: "(query :from engagement_events :group (creator_world user_world) :having (> cnt 10) :select ((as (count *) cnt) (as (sum engaged) eng)) :order ((desc cnt)) :limit 10)",
+  })));
+  assert.equal(whHit1.ok, true);
+  assert(whHit1.rows.length > 0, "HashStr2 + :having query must return rows");
+  const whHit2 = whCacheCaller.callJson("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+    aql: "(query :from engagement_events :group (creator_world user_world) :having (> cnt 10) :select ((as (count *) cnt) (as (sum engaged) eng)) :order ((desc cnt)) :limit 10)",
+  })));
+  assert.deepEqual(whHit2.rows, whHit1.rows, "Warm exact-key cached WH query must be bit-identical to cold");
+  const badEng = packBytes.engagement_events_1500.slice();
+  badEng[badEng.length - 1] ^= 1;
+  const whBad = whCacheCaller.callJson("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: bytesToBase64(badEng),
+    aql: "(tables)",
+  })));
+  assert.equal(whBad.ok, false, "1-byte mutated ALNDW1 stripe must miss WH cache and fail closed");
+  const whStillOk = whCacheCaller.callJson("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+    aql: "(tables)",
+  })));
+  assert.equal(whStillOk.ok, true, "Rejected mutated stripe must not poison WH cache");
+
+  const llmCacheCaller = createStatelessWasmCaller({
+    module: new WebAssembly.Module(fs.readFileSync(path.join(DIST, "alienpic_llm.wasm"))),
+    maxLinearBytes: 64 * 1024 * 1024,
+    largePayloadThreshold: 48 * 1024 * 1024,
+    label: "llm_cache_test",
+  });
+  const llmGen1 = llmCacheCaller.callJson("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7, json_grammar: true,
+  })), { initCap: 131072 });
+  assert.equal(llmGen1.ok, true);
+  // Interleaved prompt B between A1 and A2 proves GrammarState/ModelWeights cache has zero mutable cross-prompt state leak!
+  const llmGenB = llmCacheCaller.callJson("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: "U: rank by virality\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7, json_grammar: true,
+  })), { initCap: 131072 });
+  assert.equal(llmGenB.ok, true);
+  assert.notEqual(llmGenB.text, llmGen1.text, "Distinct prompt B must produce distinct output from cached prompt A");
+  const llmGen2 = llmCacheCaller.callJson("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7, json_grammar: true,
+  })), { initCap: 131072 });
+  assert.equal(llmGen2.text, llmGen1.text, "Warm exact-key cached LLM JSON-PDA decode must match cold bit-for-bit after interleaved prompt");
+  const badLlm2 = packBytes.alienpic_agent_llm_q8.slice();
+  badLlm2[badLlm2.length - 1] ^= 1;
+  const llmBad2 = llmCacheCaller.callJson("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: bytesToBase64(badLlm2), prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7, json_grammar: true,
+  })), { initCap: 131072 });
+  assert.equal(llmBad2.ok, false, "1-byte mutated ALNM1 pack must miss LLM cache and fail closed");
+  const llmStillOk = llmCacheCaller.callJson("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7, json_grammar: true,
+  })), { initCap: 131072 });
+  assert.equal(llmStillOk.text, llmGen1.text, "Rejected mutated pack must not poison LLM cache");
 }
 console.log("[PASS] 17. 500-case deterministic PRNG fuzz, Native-vs-Wasm32 differential oracle & #pg1 shareable permalinks verified");
 

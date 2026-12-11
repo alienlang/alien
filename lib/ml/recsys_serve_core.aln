@@ -953,7 +953,7 @@
 
   ;; Decodes the first n little-endian binary32 values of raw into exact f64 values (raw must hold 4n bytes).
   (def unpack-f32-prefix ((raw str) (n i64)) -> (list f64)
-    (if (fx> (fx* n 4) (len raw))
+    (if (or (fx< n 0) (fx> n (fx/ (len raw) 4)))
       (error "unpack-f32-prefix: raw shorter than 4 * n bytes")
       (unpack-f32-loop raw (fx- n 1) nil)))
 
@@ -1243,46 +1243,48 @@
   ;; Parses manifest.json for any served model type, returning (ok . (ver model-type cfg shards schema)).
   ;; model_type comes from the manifest (top level or inside config) or the arch tag; DLRM stays the default.
   (def parse-model-manifest-meta ((manifest-str str)) -> (pair sym any)
-    (let ((jr (sjson/decode manifest-str)))
-      (if (eq (car jr) 'err)
-        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
-        (let ((manifest (cdr jr)))
-          (if (not (mapp manifest))
-            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
-            (let* ((cfg-raw (map-get-or manifest "config" nil))
-                   (mt-top (map-get-or manifest "model_type" nil))
-                   (mt-cfg (if (mapp cfg-raw) (map-get-or cfg-raw "model_type" nil) nil))
-                   (mtype (resolve-model-type (if (null mt-top) mt-cfg mt-top) (map-get-or manifest "arch" ""))))
-              (cond
-                ((and (not (null mt-top)) (not (null mt-cfg)) (not (equal mt-top mt-cfg)))
-                 (cons 'err "load-infer-bundle: manifest and config model_type disagree"))
-                ((null mtype)
-                 (cons 'err "load-infer-bundle: unsupported or inconsistent model_type / arch"))
-                ((eq mtype 'dlrm)
-                 (let ((rm (parse-bundle-manifest-meta
-                             (sjson/encode (put manifest "arch" "DLRM")))))
-                   (if (eq (car rm) 'err)
-                     rm
-                     (let ((meta (cdr rm)))
-                       (cons 'ok (list (nth 0 meta) 'dlrm (nth 1 meta) (nth 2 meta)
-                                       (dlrm-serve-schema (nth 1 meta))))))))
-                ((not (mapp cfg-raw)) (cons 'err "load-infer-bundle: manifest config must be an object"))
-                (t
-                 (let ((rc (cond
-                             ((eq mtype 'mmoe) (parse-mmoe-config-map cfg-raw))
-                             ((eq mtype 'dcnv2) (parse-dcn-config-map cfg-raw))
-                             (t (parse-hstu-config-map cfg-raw)))))
-                   (if (eq (car rc) 'err)
-                     rc
-                     ;; Reuse the DLRM manifest/shard parser with a placeholder config for the shared fields.
-                     (let ((rm (parse-bundle-manifest-meta
-                                 (sjson/encode (put (put manifest "arch" "DLRM") "config"
-                                                    (placeholder-dlrm-config-map))))))
-                       (if (eq (car rm) 'err)
-                         rm
-                         (let ((meta (cdr rm)))
-                           (cons 'ok (list (nth 0 meta) mtype (cdr rc) (nth 2 meta)
-                                           (model-serve-schema mtype (cdr rc)))))))))))))))))
+    (if (fx> (len manifest-str) 4194304)
+      (cons 'err "load-infer-bundle: manifest.json exceeds 4 MiB limit")
+      (let ((jr (sjson/decode manifest-str)))
+        (if (eq (car jr) 'err)
+          (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+          (let ((manifest (cdr jr)))
+            (if (not (mapp manifest))
+              (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+              (let* ((cfg-raw (map-get-or manifest "config" nil))
+                     (mt-top (map-get-or manifest "model_type" nil))
+                     (mt-cfg (if (mapp cfg-raw) (map-get-or cfg-raw "model_type" nil) nil))
+                     (mtype (resolve-model-type (if (null mt-top) mt-cfg mt-top) (map-get-or manifest "arch" ""))))
+                (cond
+                  ((and (not (null mt-top)) (not (null mt-cfg)) (not (equal mt-top mt-cfg)))
+                   (cons 'err "load-infer-bundle: manifest and config model_type disagree"))
+                  ((null mtype)
+                   (cons 'err "load-infer-bundle: unsupported or inconsistent model_type / arch"))
+                  ((eq mtype 'dlrm)
+                   (let ((rm (parse-bundle-manifest-meta
+                               (sjson/encode (put manifest "arch" "DLRM")))))
+                     (if (eq (car rm) 'err)
+                       rm
+                       (let ((meta (cdr rm)))
+                         (cons 'ok (list (nth 0 meta) 'dlrm (nth 1 meta) (nth 2 meta)
+                                         (dlrm-serve-schema (nth 1 meta))))))))
+                  ((not (mapp cfg-raw)) (cons 'err "load-infer-bundle: manifest config must be an object"))
+                  (t
+                   (let ((rc (cond
+                               ((eq mtype 'mmoe) (parse-mmoe-config-map cfg-raw))
+                               ((eq mtype 'dcnv2) (parse-dcn-config-map cfg-raw))
+                               (t (parse-hstu-config-map cfg-raw)))))
+                     (if (eq (car rc) 'err)
+                       rc
+                       ;; Reuse the DLRM manifest/shard parser with a placeholder config for the shared fields.
+                       (let ((rm (parse-bundle-manifest-meta
+                                   (sjson/encode (put (put manifest "arch" "DLRM") "config"
+                                                      (placeholder-dlrm-config-map))))))
+                         (if (eq (car rm) 'err)
+                           rm
+                           (let ((meta (cdr rm)))
+                             (cons 'ok (list (nth 0 meta) mtype (cdr rc) (nth 2 meta)
+                                             (model-serve-schema mtype (cdr rc))))))))))))))))))
 
   ;; Checks MMoE experts 0..n-1 against in-dim.
   (def- check-mmoe-experts ((shapes (map str (list i64))) (cfg MmoeServeCfg) (e i64) (in-dim i64)
@@ -1648,9 +1650,12 @@
   (def- hstu-hist-len ((items (list PredictItem)) (acc i64)) -> i64
     (if (null items) acc (hstu-hist-len (cdr items) (fx+ acc (len (car (predictitem-sparse (car items))))))))
 
-  ;; Returns the smallest power of two >= n (n >= 1).
+  ;; Returns the smallest power of two >= n (n >= 1) without overflowing 61-bit fixnums.
   (def- hstu-pow2 ((n i64) (cur i64)) -> i64
-    (if (fx>= cur n) cur (hstu-pow2 n (fx* cur 2))))
+    (cond
+      ((fx>= cur n) cur)
+      ((fx>= cur 576460752303423488) n)
+      (t (hstu-pow2 n (fx* cur 2)))))
 
   ;; Returns [lo, lo+1, ..., hi] as a list (inclusive).
   (def- iota-i64 ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
@@ -1799,47 +1804,57 @@
 
   ;; Parses one /v1/recommend body against the index dimension d and candidate cap k-max.
   (def parse-recommend-request ((json-str str) (d i64) (k-max i64)) -> (pair sym any)
-    (let ((jr (sjson/decode json-str)))
-      (cond
-        ((eq (car jr) 'err) (cons 'err (cat "invalid JSON: " (str (cdr jr)))))
-        ((not (mapp (cdr jr))) (cons 'err "request body must be a JSON object"))
-        (t
-         (let* ((m (cdr jr))
-                (unknown (find-unknown-key (map-keys m) (list "request_id" "query" "k" "top_n" "filter_ids" "nprobe"
-                                                              "ef" "features" "dense" "sparse")))
-                (rid (map-get-or m "request_id" ""))
-                (qv (map-get-or m "query" nil))
-                (k (map-get-or m "k" k-max))
-                (top (map-get-or m "top_n" (if (int-in-range-p k 1 k-max) k k-max)))
-                (np (map-get-or m "nprobe" 8))
-                (ef (map-get-or m "ef" 64))
-                (feats (map-get-or m "features" (make-map))))
-           (cond
-             ((not (null unknown)) (cons 'err (cat "unknown request field: " unknown)))
-             ((not (stringp rid)) (cons 'err "'request_id' must be a string"))
-             ((not (and (vecp qv) (fx= (len qv) d))) (cons 'err (cat "'query' must be an array of " (str d) " numbers")))
-             ((not (int-in-range-p k 1 k-max)) (cons 'err (cat "'k' must be in [1, " (str k-max) "]")))
-             ((not (int-in-range-p top 1 k)) (cons 'err "'top_n' must be in [1, k]"))
-             ((not (int-in-range-p np 1 65536)) (cons 'err "'nprobe' must be in [1, 65536]"))
-             ((not (int-in-range-p ef 1 65536)) (cons 'err "'ef' must be in [1, 65536]"))
-             ((not (mapp feats)) (cons 'err "'features' must be an object"))
-             (t
-              (let* ((rq (parse-dense-loop qv 0 (len qv) nil))
-                     (rf (if (has m "filter_ids") (parse-id-vec (get m "filter_ids") 1048576 "filter_ids") (cons 'ok nil)))
-                     (rdn (if (has m "dense")
-                            (if (vecp (get m "dense")) (parse-dense-loop (get m "dense") 0 (len (get m "dense")) nil)
-                              (cons 'err "'dense' must be an array"))
-                            (cons 'ok nil)))
-                     (rsp (if (has m "sparse")
-                            (if (vecp (get m "sparse")) (parse-bags-vec (get m "sparse") 0 nil) (cons 'err "'sparse' must be an array"))
-                            (cons 'ok nil))))
-                (cond
-                  ((eq (car rq) 'err) rq)
-                  ((eq (car rf) 'err) rf)
-                  ((eq (car rdn) 'err) rdn)
-                  ((eq (car rsp) 'err) rsp)
-                  (t (cons 'ok (make-recommendreq rid (cdr rq) k top (cdr rf) (has m "filter_ids") np ef feats
-                                                  (cdr rdn) (cdr rsp)))))))))))))
+    (cond
+      ((or (fx<= d 0) (fx<= k-max 0)) (cons 'err "invalid recommend dimension or k_max configuration"))
+      ((fx> (len json-str) 4194304) (cons 'err "request body exceeds maximum 4 MiB limit"))
+      (t
+       (let ((jr (sjson/decode json-str)))
+         (cond
+           ((eq (car jr) 'err) (cons 'err (cat "invalid JSON: " (str (cdr jr)))))
+           ((not (mapp (cdr jr))) (cons 'err "request body must be a JSON object"))
+           (t
+            (let* ((m (cdr jr))
+                   (unknown (find-unknown-key (map-keys m) (list "request_id" "query" "k" "top_n" "filter_ids" "nprobe"
+                                                                 "ef" "features" "dense" "sparse")))
+                   (rid (map-get-or m "request_id" ""))
+                   (qv (map-get-or m "query" nil))
+                   (k (map-get-or m "k" k-max))
+                   (top (map-get-or m "top_n" (if (int-in-range-p k 1 k-max) k k-max)))
+                   (np (map-get-or m "nprobe" 8))
+                   (ef (map-get-or m "ef" 64))
+                   (feats (map-get-or m "features" (make-map))))
+              (cond
+                ((not (null unknown)) (cons 'err (cat "unknown request field: " unknown)))
+                ((not (stringp rid)) (cons 'err "'request_id' must be a string"))
+                ((fx> (len rid) 1024) (cons 'err "'request_id' exceeds maximum length 1024"))
+                ((not (no-ctl-bytes-loop rid 0 (len rid))) (cons 'err "'request_id' contains invalid control characters"))
+                ((not (and (vecp qv) (fx= (len qv) d))) (cons 'err (cat "'query' must be an array of " (str d) " numbers")))
+                ((not (int-in-range-p k 1 k-max)) (cons 'err (cat "'k' must be in [1, " (str k-max) "]")))
+                ((not (int-in-range-p top 1 k)) (cons 'err "'top_n' must be in [1, k]"))
+                ((not (int-in-range-p np 1 65536)) (cons 'err "'nprobe' must be in [1, 65536]"))
+                ((not (int-in-range-p ef 1 65536)) (cons 'err "'ef' must be in [1, 65536]"))
+                ((not (mapp feats)) (cons 'err "'features' must be an object"))
+                (t
+                 (let* ((rq (parse-dense-loop qv 0 (len qv) nil))
+                        (rf (if (has m "filter_ids") (parse-id-vec (get m "filter_ids") 1048576 "filter_ids") (cons 'ok nil)))
+                        (rdn (if (has m "dense")
+                               (if (vecp (get m "dense")) (parse-dense-loop (get m "dense") 0 (len (get m "dense")) nil)
+                                 (cons 'err "'dense' must be an array"))
+                               (cons 'ok nil)))
+                        (rsp (if (has m "sparse")
+                               (let ((spv (get m "sparse")))
+                                 (cond
+                                   ((not (vecp spv)) (cons 'err "'sparse' must be an array"))
+                                   ((fx> (len spv) 256) (cons 'err "'sparse' exceeds maximum 256 tables"))
+                                   (t (parse-bags-vec spv 0 nil))))
+                               (cons 'ok nil))))
+                   (cond
+                     ((eq (car rq) 'err) rq)
+                     ((eq (car rf) 'err) rf)
+                     ((eq (car rdn) 'err) rdn)
+                     ((eq (car rsp) 'err) rsp)
+                     (t (cons 'ok (make-recommendreq rid (cdr rq) k top (cdr rf) (has m "filter_ids") np ef feats
+                                                     (cdr rdn) (cdr rsp)))))))))))))))
 
   ;; Builds ranker items for the retrieved candidate IDs: each item copies the context dense row and bags and
   ;; places its candidate ID alone in the candidate slot.

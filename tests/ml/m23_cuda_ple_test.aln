@@ -429,6 +429,26 @@
     (rt/rt-stop sess)
     t))
 
+(def- test-bf16-vec-neg-trap-719! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (ok "bf16-trap-start" (rt/rt-start launcher "cuda")))
+         ;; D_ple=8 (multiple of 8) exercises the 128-bit bf16 vector path; negative col_idx=-1 traps (719).
+         (c (cp/make-plecudacfg 'bf16 4 3 8 nil (cp/ple-default-eps-bits)))
+         (hx (upload-dt! sess (f32-vec-make 12 0.0) 'bf16))
+         (hci (ok "up-ci-neg" (rt/rt-upload-i32 sess (i32-vec-from-list '(0 1 2 0 1 2 0 -1)))))
+         (hlo (ok "up-lo" (rt/rt-upload-f32 sess (f32-vec-make 8 0.0))))
+         (hiw (ok "up-iw" (rt/rt-upload-f32 sess (f32-vec-make 8 1.0))))
+         (hfwd (ok "comp-bf16-trap"
+                   (cp/ple-fwd-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     c (param-refs (cp/ple-fwd-input-keys) 0 (map)) 4)))
+         (r1 (rt/rt-plan-run sess (cp/plehandle-pid hfwd) (list hx hci hlo hiw) nil))
+         (r2 (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+    (check "bf16 vec negative col_idx traps cleanly" (and (pairp r1) (eq (car r1) 'err)))
+    (check "session poisoned after bf16 vec 719 trap" (and (pairp r2) (eq (car r2) 'err)))
+    (rt/rt-stop sess)
+    t))
+
 (def- test-bwd-trap-719! ((launcher str)) -> bool (!io !fs !net !exec !try)
   (let* ((sess (ok "bwd-trap-start" (rt/rt-start launcher "cuda")))
          (c (cp/make-plecudacfg 'f32 4 3 4 nil (cp/ple-default-eps-bits)))
@@ -514,10 +534,15 @@
             (test-cell! sess "f16_odd_atoms" 'f16 19 13 57 t t)
             (test-cell! sess "f32_ads_tower_ple" 'f32 512 64 512 nil nil)
             (test-cell! sess "bf16_ads_tower_atoms" 'bf16 512 64 512 t nil)
+            (test-cell! sess "bf16_vec_512_ple" 'bf16 512 64 512 nil nil)
+            (test-cell! sess "f16_vec_512_ple" 'f16 512 64 512 nil nil)
+            (test-cell! sess "bf16_vec_odd_nan_ple" 'bf16 19 13 64 nil t)
+            (test-cell! sess "f16_vec_odd_nan_ple" 'f16 37 7 24 nil t)
             (rt/rt-stop sess)
             (test-trap-719! launcher)
+            (test-bf16-vec-neg-trap-719! launcher)
             (test-bwd-trap-719! launcher)
-            (print "[PASS] Gate 2 live CUDA: 8 cells (f32/bf16/f16 x PLE/Atoms x fwd+bwd + A/B/A bit-exact + 719 trap)")
+            (print "[PASS] Gate 2 live CUDA: 12 cells (f32/bf16/f16 x PLE/Atoms + 8-wide bf16/f16 vec + 719 traps)")
             (if (equal (sh/getenv-or "ALIEN_PLE_SANITIZE" "") "1")
               (progn
                 (run-sanitizer-tool! dir bin "memcheck" "ERROR SUMMARY: 0 errors")

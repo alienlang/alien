@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 197 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -629,7 +629,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
   return al_at_c<21>(al_tail(al_tail(al_tail(item))));
 }
 
-/// Reports whether `-O2` optimization mode is enabled, handling both bare boolean and tuple `xcmo2` forms.
+/// Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
 [[nodiscard]] AlVal xa_cmod_o2_p(auto mod) {
   const auto o2 = xa_cmod_xcmo2(mod);
   if (al_is_pair(o2)) {
@@ -637,6 +637,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
   } else {
     return (!al_is_null(o2));
   }
+}
+
+/// Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
+[[nodiscard]] AlVal xa_cmod_opt_size_p(auto mod) {
+  const auto o2 = xa_cmod_xcmo2(mod);
+  return al_eq(al_if(al_is_pair(o2), [&]() { return al_head(o2); }, [&]() { return o2; }), al_sym("size"));
 }
 
 /// Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.

@@ -138,7 +138,7 @@
   (def- lex ((s str)) -> (res/Result (vec Tok) str)
     (lex-loop s 0 (len s) nil 0))
 
-  ;; Lexes from i, accumulating tokens newest first along with their count k.
+  ;; Lexes from i, accumulating tokens newest first along with their count k (strictly self-tail-recursive).
   (def- lex-loop ((s str) (i i64) (n i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
     (if (fx>= i n)
       (res/Ok (tok-rvec (cons (tk 0 n) acc) (fx+ k 1)))
@@ -151,47 +151,53 @@
                   (e (digit-end s d0 n))
                   (v (clamp-digits s d0 e 0)))
              (lex-loop s e n (cons (make-tok 3 "" (jp/JNull) (if (fx= b 45) (fx- 0 v) v) i) acc) (fx+ k 1))))
-          ((fx= b 34) (lex-quoted s i n acc k))
-          ((fx= b 39) (lex-raw s i n acc k))
-          ((fx= b 96) (lex-literal s i n acc k))
-          (t (lex-op s i n b acc k))))))
+          (t
+           (bind ((nx i64) (tok Tok) (err (? str)))
+                 (cond
+                   ((fx= b 34) (lex-quoted s i n))
+                   ((fx= b 39) (lex-raw s i n))
+                   ((fx= b 96) (lex-literal s i n))
+                   (t (lex-op s i n b)))
+             (if (not (null err))
+               (res/Err err)
+               (lex-loop s nx n (cons tok acc) (fx+ k 1)))))))))
 
-  ;; Lexes a quoted identifier (a JSON string).
-  (def- lex-quoted ((s str) (i i64) (n i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
+  ;; Lexes a quoted identifier (a JSON string), returning (values next-pos tok err).
+  (def- lex-quoted ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
     (let ((e (close-at s (fx+ i 1) n 34)))
       (if (fx< e 0)
-        (res/Err (syn i "unterminated quoted identifier"))
+        (values i (tk 0 i) (syn i "unterminated quoted identifier"))
         (match (jp/jval-parse (sub s i (fx+ e 1)))
-          ((res/Ok (jp/JStr name)) (lex-loop s (fx+ e 1) n (cons (make-tok 2 name (jp/JNull) 0 i) acc) (fx+ k 1)))
-          (_ (res/Err (syn i "invalid quoted identifier")))))))
+          ((res/Ok (jp/JStr name)) (values (fx+ e 1) (make-tok 2 name (jp/JNull) 0 i) nil))
+          (_ (values i (tk 0 i) (syn i "invalid quoted identifier")))))))
 
-  ;; Lexes a raw string literal ('...' where \' is a quote).
-  (def- lex-raw ((s str) (i i64) (n i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
+  ;; Lexes a raw string literal ('...' where \' is a quote), returning (values next-pos tok err).
+  (def- lex-raw ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
     (let ((e (close-at s (fx+ i 1) n 39)))
       (if (fx< e 0)
-        (res/Err (syn i "unterminated raw string"))
-        (lex-loop s (fx+ e 1) n (cons (make-tok 5 "" (jp/JStr (unescape (sub s (fx+ i 1) e) 39)) 0 i) acc) (fx+ k 1)))))
+        (values i (tk 0 i) (syn i "unterminated raw string"))
+        (values (fx+ e 1) (make-tok 5 "" (jp/JStr (unescape (sub s (fx+ i 1) e) 39)) 0 i) nil))))
 
-  ;; Lexes a JSON literal (`...` where \` is a backtick); text that is not JSON is read (after leading blanks) as a
-  ;; JSON string body, as the reference implementation still allows.
-  (def- lex-literal ((s str) (i i64) (n i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
+  ;; Lexes a JSON literal (`...` where \` is a backtick), returning (values next-pos tok err); text that is not JSON
+  ;; is read (after leading blanks) as a JSON string body, as the reference implementation still allows.
+  (def- lex-literal ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
     (let ((e (close-at s (fx+ i 1) n 96)))
       (if (fx< e 0)
-        (res/Err (syn i "unterminated JSON literal"))
+        (values i (tk 0 i) (syn i "unterminated JSON literal"))
         (let ((body (unescape (sub s (fx+ i 1) e) 96)))
           (match (jp/jval-parse body)
-            ((res/Ok v) (lex-loop s (fx+ e 1) n (cons (make-tok 4 "" v 0 i) acc) (fx+ k 1)))
+            ((res/Ok v) (values (fx+ e 1) (make-tok 4 "" v 0 i) nil))
             ((res/Err _)
              (match (jp/jval-parse (cat "\"" (sub body (trim-l body 0 (len body)) (len body)) "\""))
-               ((res/Ok v) (lex-loop s (fx+ e 1) n (cons (make-tok 4 "" v 0 i) acc) (fx+ k 1)))
-               ((res/Err _) (res/Err (syn i "invalid JSON literal"))))))))))
+               ((res/Ok v) (values (fx+ e 1) (make-tok 4 "" v 0 i) nil))
+               ((res/Err _) (values i (tk 0 i) (syn i "invalid JSON literal"))))))))))
 
   ;; First non-blank index.
   (def- trim-l ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))) (trim-l s (fx+ i 1) n) i))
 
-  ;; Lexes an operator or punctuation token.
-  (def- lex-op ((s str) (i i64) (n i64) (b i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
+  ;; Lexes an operator or punctuation token, returning (values next-pos tok err).
+  (def- lex-op ((s str) (i i64) (n i64) (b i64)) -> (values i64 Tok (? str))
     (let* ((c (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
            (k2 (case b
                  ((91) (case c ((93) 10) ((63) 11) (else 0)))
@@ -207,10 +213,10 @@
                  ((124) 18) ((33) 21) ((64) 22) ((38) 23) ((60) 26) ((62) 28)
                  (else -1))))
       (cond
-        ((fx> k2 0) (lex-loop s (fx+ i 2) n (cons (tk k2 i) acc) (fx+ k 1)))
-        ((fx>= k1 0) (lex-loop s (fx+ i 1) n (cons (tk k1 i) acc) (fx+ k 1)))
-        ((fx= b 61) (res/Err (syn i "unexpected '=' (use ==)")))
-        (t (res/Err (syn i (cat "unexpected character " (str b))))))))
+        ((fx> k2 0) (values (fx+ i 2) (tk k2 i) nil))
+        ((fx>= k1 0) (values (fx+ i 1) (tk k1 i) nil))
+        ((fx= b 61) (values i (tk 0 i) (syn i "unexpected '=' (use ==)")))
+        (t (values i (tk 0 i) (syn i (cat "unexpected character " (str b))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Functions
@@ -394,7 +400,7 @@
         ((and (fx= k 8) (not (ps-compat ps)) (not (bracket-spec? ps (fx+ i 1))))
          (unexpected-pr ps (fx+ i 1) "a number, ':' or '*' in a bracket after a projection"))
         ((or (fx= k 8) (fx= k 11)) (expr ps i rbp (fx+ depth 1)))
-        ((fx= k 6) (dot-rhs ps (fx+ i 1) rbp depth))
+        ((fx= k 6) (dot-rhs ps (fx+ i 1) rbp (fx+ depth 1)))
         (t (unexpected-pr ps i "'.', '[' or the end of the projection")))))
 
   ;; True when the bracket whose contents start at j is an index, a slice or [*] rather than a multi-select list.
@@ -406,16 +412,18 @@
   ;; tighter than rbp then apply to a multi-select too, so inside a projection a[*].[b, c][0] indexes each element's
   ;; list (jmespath.py applies them to the projected result instead).
   (def- dot-rhs ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
-    (let ((k (kind-at ps i)))
-      (cond
-        ((or (fx= k 1) (fx= k 2) (fx= k 7)) (expr ps i rbp (fx+ depth 1)))
-        ((or (fx= k 8) (fx= k 12))
-         (bind ((m Jm) (j i64) (e (? str))) (if (fx= k 8) (mlist ps (fx+ i 1) depth) (mhash ps (fx+ i 1) depth))
-           (cond
-             ((not (null e)) (values m j e))
-             ((ps-compat ps) (values m j nil))
-             (t (led-loop ps m j rbp depth 0)))))
-        (t (unexpected-pr ps i "an identifier, '*', '[' or '{' after '.'")))))
+    (if (fx> depth (ps-max-depth ps))
+      (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
+      (let ((k (kind-at ps i)))
+        (cond
+          ((or (fx= k 1) (fx= k 2) (fx= k 7)) (expr ps i rbp (fx+ depth 1)))
+          ((or (fx= k 8) (fx= k 12))
+           (bind ((m Jm) (j i64) (e (? str))) (if (fx= k 8) (mlist ps (fx+ i 1) depth) (mhash ps (fx+ i 1) depth))
+             (cond
+               ((not (null e)) (values m j e))
+               ((ps-compat ps) (values m j nil))
+               (t (led-loop ps m j rbp (fx+ depth 1) 0)))))
+          (t (unexpected-pr ps i "an identifier, '*', '[' or '{' after '.'"))))))
 
   ;; Parses a filter whose condition starts at i, projecting the rest over left.
   (def- led-filter ((ps Ps) (left Jm) (i i64) (depth i64)) -> Pr

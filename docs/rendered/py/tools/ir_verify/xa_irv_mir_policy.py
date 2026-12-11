@@ -439,22 +439,25 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
                                 (
                                     al_equal(lbl, "rt_f64_unbox") or
                                     (
-                                        al_equal(lbl, "rt_fma_soft_f64") or
+                                        al_equal(lbl, "rt_f64_from_i64_u") or
                                         (
-                                            al_equal(lbl, "rt_fma_soft_f32") or
+                                            al_equal(lbl, "rt_fma_soft_f64") or
                                             (
-                                                al_equal(lbl, "rt_fmsub_soft_f64") or
+                                                al_equal(lbl, "rt_fma_soft_f32") or
                                                 (
-                                                    al_equal(lbl, "rt_fmsub_soft_f32") or
+                                                    al_equal(lbl, "rt_fmsub_soft_f64") or
                                                     (
-                                                        al_equal(lbl, "rt_fma_soft_v2f64") or
+                                                        al_equal(lbl, "rt_fmsub_soft_f32") or
                                                         (
-                                                            al_equal(lbl, "rt_fma_soft_v4f32") or
+                                                            al_equal(lbl, "rt_fma_soft_v2f64") or
                                                             (
-                                                                al_equal(lbl, "rt_f16_to_f32") or
+                                                                al_equal(lbl, "rt_fma_soft_v4f32") or
                                                                 (
-                                                                    al_equal(lbl, "rt_f32_to_f16") or
-                                                                    (al_equal(lbl, "rt_f16_widen_v") or al_equal(lbl, "rt_f16_narrow_v"))
+                                                                    al_equal(lbl, "rt_f16_to_f32") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_f32_to_f16") or
+                                                                        (al_equal(lbl, "rt_f16_widen_v") or al_equal(lbl, "rt_f16_narrow_v"))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -1268,6 +1271,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_f64_vecp") or
             al_equal(nm, "rt_b_f32_vecp") or
             al_equal(nm, "rt_b_f64") or
+            al_equal(nm, "rt_b_f64_i64") or
             al_equal(nm, "rt_b_f64_to_int") or
             al_equal(nm, "rt_b_f64_to_str") or
             al_equal(nm, "rt_b_f64_sqrt") or
@@ -2026,6 +2030,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_w1d_i64_to_val") or
         al_equal(tgt, "rt_w1d_val_to_low_u64") or
         al_equal(tgt, "rt_f64_unbox") or
+        al_equal(tgt, "rt_f64_from_i64_u") or
         al_equal(tgt, "rt_i64_to_val") or
         al_equal(tgt, "rt_u64_to_val") or
         al_equal(tgt, "rt_val_to_i64") or
@@ -2219,6 +2224,7 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
         al_equal(tgt, "rt_w1d_val_to_low_u64") or
         al_equal(tgt, "rt_neg") or
         al_equal(tgt, "rt_f64_unbox") or
+        al_equal(tgt, "rt_f64_from_i64_u") or
         al_equal(tgt, "rt_val_to_i64") or
         al_equal(tgt, "rt_val_to_raw_i64") or
         al_equal(tgt, "rt_fbip_reverse")):

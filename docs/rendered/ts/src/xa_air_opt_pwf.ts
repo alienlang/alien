@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 266 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -974,14 +974,88 @@ export function xaAirPwfAnyProbeP(blocks: unknown, b: unknown, nb: unknown): unk
 }
 
 /**
+ * True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+ * call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+ * arena depth, GC state, or any object header/address).
+ */
+export function xaAirPwfSafeInstRoP(ins: unknown, roFns: unknown): unknown {
+  const op = xaAirPwfOp(ins);
+  if ((al_equal(op, "call") && (!(roFns === null)))) {
+    const args = xaAirInstArgs(ins);
+    return (
+      pairp(args) &&
+      (
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+        al_bool(roFns.has(al_str(xaAirVOpArg1(head(args)))))
+      )
+    );
+  } else {
+    return xaAirPwfSafeInstP(ins);
+  }
+}
+
+/** Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs). */
+export function xaAirPwfRoInstsP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const op = xaAirPwfOp(xaAirVInstAt(insts, i));
+    if ((al_truthy(xaAirPwfSafeOpP(op)) &&
+      (!(al_equal(op, "l.store"))) &&
+      (!(al_equal(op, "l.storex"))))) {
+      return xaAirPwfRoInstsP(insts, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+export function xaAirPwfRoBlksP(blocks: unknown, b: unknown, nb: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    if (((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+      (al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable")) &&
+      al_truthy(xaAirPwfRoInstsP(xaAirBlkInsts(blk), 0n, xaAirVNinsts(xaAirBlkInsts(blk)))))) {
+      return xaAirPwfRoBlksP(blocks, al_wrap((b + 1n)), nb);
+    } else {
+      return null;
+    }
+  }
+}
+
+export function xaAirPwfRoFns(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = (vecp(blks) ? al_len(blks) : 0n);
+    return xaAirPwfRoFns(tail(fns), (
+      ((nb > 0n) && al_truthy(xaAirPwfRoBlksP(blks, 0n, nb)))
+        ? mapPut(acc, xaAirFnName(fn), true)
+        : acc
+    ));
+  }
+}
+
+/**
  * Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
  * ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
  */
-export function xaAirPwfXfer(insts: unknown, i: unknown, n: unknown, st: unknown): unknown {
+export function xaAirPwfXfer(insts: unknown, i: unknown, n: unknown, st: unknown, roFns: unknown): unknown {
   if ((i >= n)) {
     return st;
-  } else if (al_truthy(xaAirPwfSafeInstP(xaAirVInstAt(insts, i)))) {
-    return xaAirPwfXfer(insts, al_wrap((i + 1n)), n, xaAirPwfKill(st, xaAirPwfDst(xaAirVInstAt(insts, i))));
+  } else if (al_truthy(xaAirPwfSafeInstRoP(xaAirVInstAt(insts, i), roFns))) {
+    return xaAirPwfXfer(insts, al_wrap((i + 1n)), n, xaAirPwfKill(st, xaAirPwfDst(xaAirVInstAt(insts, i))), roFns);
   } else {
     return new Map();
   }
@@ -1536,7 +1610,7 @@ export function xaAirPwfEveryHdrs(rpo: unknown, blocks: unknown, preds: unknown,
  * exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
  * a seeded state).
  */
-export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown, ev: unknown): unknown {
+export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown, ev: unknown, roFns: unknown): unknown {
   if ((rpo === null)) {
     return [exits, fl, hdrs];
   } else {
@@ -1552,8 +1626,8 @@ export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr:
         : xaAirPwfJoin(b, xaAirBlkParams(blk), es, exits, wsite, fl, (al_truthy(cyc) ? pass2 : null))
     );
     const insts = xaAirBlkInsts(blk);
-    const st = xaAirPwfXfer(insts, 0n, xaAirVNinsts(insts), head(jr));
-    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs), ev);
+    const st = xaAirPwfXfer(insts, 0n, xaAirVNinsts(insts), head(jr), roFns);
+    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs), ev, roFns);
   }
 }
 
@@ -1859,20 +1933,20 @@ export function xaAirPwfAssemble(bv: unknown, i: unknown, nb: unknown, hmap: unk
  * paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
  * instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
  */
-export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown, sites: unknown): unknown {
+export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown, sites: unknown, roFns: unknown): unknown {
   const ev = xaAirPwfEveryHdrs(head(rr), blocks, preds, tail(rr), xaAirPwfSiteHs(sites, new Map()), xaAirPwfSuccMap(mapKeys(preds), preds, new Map()), new Map());
-  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev);
+  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev, roFns);
   if ((al_len(nth(2n, w1)) === 0n)) {
     return w1;
   } else {
     const dom = xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds);
     const fl1 = nth(1n, w1);
-    const w2 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], dom, new Map(), ev);
+    const w2 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], dom, new Map(), ev, roFns);
     const fl2 = nth(1n, w2);
     if ((nth(1n, fl2) === null)) {
       return w2;
     } else {
-      return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w2), [nth(0n, fl2), null, nth(2n, fl2), nth(3n, fl2), nth(4n, fl2)], dom, new Map(), ev);
+      return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w2), [nth(0n, fl2), null, nth(2n, fl2), nth(3n, fl2), nth(4n, fl2)], dom, new Map(), ev, roFns);
     }
   }
 }
@@ -1911,7 +1985,7 @@ export function xaAirPwfSanitizeArgs(args: unknown, names: unknown, acc: unknown
  * Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
  * the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
  */
-export function xaAirPwfRun(fn: unknown, blocks: unknown, nb: unknown): unknown {
+export function xaAirPwfRun(fn: unknown, blocks: unknown, nb: unknown, roFns: unknown): unknown {
   const blkidx = xaAirFnBlkidx(fn);
   const cfg = xaAirPwfCfg(blocks, 0n, nb, blkidx, new Map(), new Map());
   const preds = head(cfg);
@@ -1922,7 +1996,7 @@ export function xaAirPwfRun(fn: unknown, blocks: unknown, nb: unknown): unknown 
   const wr = (
     (sites === null)
       ? null
-      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()], sites)
+      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()], sites, roFns)
   );
   const decs = ((wr === null) ? null : xaAirPwfDecide(sites, nth(0n, wr), null));
   if ((decs === null)) {
@@ -1956,18 +2030,15 @@ export function xaAirPwfAnyElimP(decs: unknown): unknown {
 
 /**
  * Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
- * header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
- * heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
- * parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
- * the copy is kept only when the pass rewrote something.
+ * header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
  */
-export function xaAirOptPwfFn(fn: unknown): unknown {
+export function xaAirOptPwfFnRo(fn: unknown, roFns: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = (vecp(blocks) ? al_len(blocks) : 0n);
   if (((nb < 4n) || (!(al_truthy(xaAirPwfAnyProbeP(blocks, 0n, nb)))))) {
     return fn;
   } else if ((!(al_truthy(xaAirPwfEntryLoopP(blocks, 0n, nb, xaAirBlkName(al_vec_ref(blocks, 0n))))))) {
-    return xaAirPwfRun(fn, blocks, nb);
+    return xaAirPwfRun(fn, blocks, nb, roFns);
   } else {
     const fn1 = xaAirOptRebuildFn(
       fn,
@@ -1981,13 +2052,17 @@ export function xaAirOptPwfFn(fn: unknown): unknown {
       )
     );
     const b1 = xaAirFnBlocks(fn1);
-    const fn2 = xaAirPwfRun(fn1, b1, al_len(b1));
+    const fn2 = xaAirPwfRun(fn1, b1, al_len(b1), roFns);
     if (al_eq(fn2, fn1)) {
       return fn;
     } else {
       return fn2;
     }
   }
+}
+
+export function xaAirOptPwfFn(fn: unknown): unknown {
+  return xaAirOptPwfFnRo(fn, null);
 }
 
 /** True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry). */

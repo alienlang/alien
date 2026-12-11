@@ -519,7 +519,11 @@ fn xa_acr_reactor_tcp_read_core_routines() -> Val {
                             vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
                             vec![sym("ret"), 0]
                         ],
-                        vec![sym("call"), "rt_acr_madvise", sym("m"), 50200576, 15],
+                        vec![
+                            sym("impl"),
+                            vec![sym("linux-kernel"), vec![sym("call"), "rt_acr_madvise", sym("m"), 50200576, 15]],
+                            vec![sym("portable"), vec![sym("progn")]]
+                        ],
                         vec![
                             sym("let-mv"),
                             vec![vec![sym("seen"), sym("i64")], vec![sym("ok"), sym("b1")]],

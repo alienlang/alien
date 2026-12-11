@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 211 fns, 0 structs | 37 effectful]
+// [Alien pure view (ts) | 219 fns, 0 structs | 38 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -2600,30 +2602,34 @@ export function xaAirShakeAllLoop(work: unknown, funs: unknown, vis: unknown, re
   }
 }
 
-/** Use a saturated reachable set to retain the original function order without walking every public body. */
+/**
+ * Use a saturated reachable set to retain the original function order without walking every public body.
+ * Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
+ */
 export function xaAirShakeAllStd(mod: unknown): unknown {
-  const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
-  const pubs = xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), null), xaTrmImplRoots(names, null));
-  const stds = [
-    "xa-std-parse-lisp",
-    "xa-std-format-sexp",
-    "xa-std-format-program",
-    "xa-std-sort-keys",
-    "xa-std-f64-parse"
-  ];
-  const tfn = xaCmodTraceFn(mod);
-  const roots = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds) : stds);
-  const seeds = xaShakeSeedNames(roots, funs, new Map(), null);
-  const r1 = xaShakeSeedNames(pubs, funs, head(seeds), tail(seeds));
-  const r2 = xaRefScanLoop(xaCmodXcmtops(mod), funs, head(r1), tail(r1));
-  const vis = xaAirShakeAllLoop(tail(r2), funs, head(r2), al_len(funs));
-  if ((vis === null)) {
+  if ((funs === null)) {
     return mod;
   } else {
-    const kept = xaShakeFilterOrd(names, vis, null);
-    const v = tail(tail(tail(mod)));
-    return xaCmodWithV(mod, mapPut(v, 1n, kept));
+    const names = xaCmodXcmfunord(mod);
+    const pubs = xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), null), xaTrmImplRoots(names, null));
+    const stds = [
+      "xa-std-parse-lisp",
+      "xa-std-format-sexp",
+      "xa-std-format-program",
+      "xa-std-sort-keys",
+      "xa-std-f64-parse"
+    ];
+    const tfn = xaCmodTraceFn(mod);
+    const roots = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds) : stds);
+    const vis = xaAirShakeSeed2U(roots, pubs, xaCmodXcmtops(mod), funs, new Map(), null, al_len(funs));
+    if ((vis === null)) {
+      return mod;
+    } else {
+      const kept = xaShakeFilterOrd(names, vis, null);
+      const v = tail(tail(tail(mod)));
+      return xaCmodWithV(mod, mapPut(v, 1n, kept));
+    }
   }
 }
 
@@ -2667,21 +2673,15 @@ export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown,
     }
   } else {
     const exps = xaCmodXcmexports(mod1);
-    const funs = xaCmodXcmfuns(mod1);
-    const r0 = xaShakeSeedNames(stdRoots, funs, null, null);
     if (((exps === null) && (force_2 === null))) {
-      return xaShakeModFinish(
-        mod1,
-        xaAirCollectUserRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), null),
-        r0
-      );
+      return xaAirShakeFinishU(mod1, xaAirCollectUserRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), null), stdRoots);
     } else if ((exps === null)) {
       const tt = xaCmodTyptbl(mod1);
       const st = ((tt === null) ? null : head(tail(tt)));
       const pubs = xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, null);
-      return xaShakeModFinish(mod1, pubs, r0);
+      return xaAirShakeFinishU(mod1, pubs, stdRoots);
     } else {
-      return xaShakeModFinish(mod1, exps, r0);
+      return xaAirShakeFinishU(mod1, exps, stdRoots);
     }
   }
 }
@@ -2710,6 +2710,7 @@ export function xaAirDroppedUserFns(names: unknown, kept: unknown, locals: unkno
  * results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
  * its error slot `any`, which no effect-annotated function type admits.
  */
+/** @caps !try */
 export function xaAirCheckDroppedUserFns(mod1u: unknown, mod1s: unknown): unknown {
   const names = xaCmodXcmfunord(mod1u);
   const kept = xaCmodXcmfunord(mod1s);
@@ -2727,8 +2728,18 @@ export function xaAirCheckDroppedUserFns(mod1u: unknown, mod1s: unknown): unknow
       const seed = xaShakeSeedNames(dead, funs, null, null);
       const reach = xaShakeFilterOrd(names, xaShakeBfsLoop(tail(seed), funs, head(seed)), null);
       const v = tail(tail(tail(mod1u)));
-      const _ty = xaInferTypesModOpts(xaCmodWithV(mod1u, mapPut(mapPut(v, 1n, reach), 4n, null)), true, null);
-      return true;
+      const rmod = xaCmodWithV(mod1u, mapPut(mapPut(v, 1n, reach), 4n, null));
+      const r = xaTry(
+        (() => {
+          return xaInferTypesModChkSubset(rmod, dead);
+        })
+      );
+      if ((al_equal(al_at(r, 0n), sym("ok")) && (!(al_at(r, 1n) === null)))) {
+        return true;
+      } else {
+        const _ty = xaInferTypesModOpts(rmod, true, null);
+        return true;
+      }
     }
   }
 }
@@ -4284,6 +4295,179 @@ export function xaW13ScaffoldSelftest(): unknown {
     return true;
   } else {
     throw new Error(("W13-0 scaffold selftest failed: " + formatSexp(reverse(bad))));
+  }
+}
+
+/** Push every element of `xs` onto `stk` without reversing (order-independent reachability walk). */
+// local
+function xaAirShakePushAll(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirShakePushAll(tail(xs), cons(head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Push `case` clause bodies onto `stk`, skipping datum keys. */
+// local
+function xaAirShakePushCase(cls: unknown, stk: unknown): unknown {
+  if (pairp(cls)) {
+    const cl = head(cls);
+    return xaAirShakePushCase(tail(cls), (pairp(cl) ? xaAirShakePushAll(tail(cl), stk) : stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Push `cond` clause forms onto `stk`. */
+// local
+function xaAirShakePushCond(cls: unknown, stk: unknown): unknown {
+  if (pairp(cls)) {
+    const cl = head(cls);
+    return xaAirShakePushCond(tail(cls), (pairp(cl) ? xaAirShakePushAll(cl, stk) : stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`. */
+// local
+function xaAirShakePushLetRhss(bnds: unknown, stk: unknown): unknown {
+  if (pairp(bnds)) {
+    const b = head(bnds);
+    return xaAirShakePushLetRhss(tail(bnds), ((pairp(b) && pairp(tail(b))) ? cons(nth(1n, b), stk) : stk));
+  } else {
+    return stk;
+  }
+}
+
+/**
+ * Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+ * undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+ */
+// local
+/** @unique vis: !map, seen: !map */
+function xaAirShakeScanU(stk: unknown, work: unknown, funs: unknown, vis: ReadonlyMap<unknown, unknown>, seen: ReadonlyMap<unknown, unknown>, stopAt: bigint): unknown {
+  if ((stk === null)) {
+    return xaAirShakeBfsU(work, funs, vis, seen, stopAt);
+  } else {
+    const expr = head(stk);
+    const rem = tail(stk);
+    if (symbolp(expr)) {
+      if (((expr === null) || seen.has(expr))) {
+        return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt);
+      } else {
+        const nm = symbolToString(expr);
+        const ns: ReadonlyMap<unknown, unknown> = mapPut(seen, expr, true); // !unique
+        if ((al_truthy(xaSbHasP(nm, funs)) && (!vis.has(nm)))) {
+          return xaAirShakeScanU(rem, cons(nm, work), funs, mapPut(vis, nm, true), ns, stopAt);
+        } else {
+          return xaAirShakeScanU(rem, work, funs, vis, ns, stopAt);
+        }
+      }
+    } else if ((!pairp(expr))) {
+      return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((!symbolp(hd))) {
+        return xaAirShakeScanU(xaAirShakePushAll(expr, rem), work, funs, vis, seen, stopAt);
+      } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
+        return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt);
+      } else if ((al_eq(hd, sym("__xa_ffi_cb")) && pairp(args) && stringp(head(args)))) {
+        const nm = head(args);
+        if ((al_truthy(xaSbHasP(nm, funs)) && (!vis.has(nm)))) {
+          return xaAirShakeScanU(rem, cons(nm, work), funs, mapPut(vis, nm, true), seen, stopAt);
+        } else {
+          return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt);
+        }
+      } else if (al_eq(hd, sym("__xa_uniq"))) {
+        return xaAirShakeScanU((pairp(tail(args)) ? cons(nth(1n, args), rem) : rem), work, funs, vis, seen, stopAt);
+      } else if (al_eq(hd, sym("case"))) {
+        return xaAirShakeScanU(cons(head(args), xaAirShakePushCase(tail(args), rem)), work, funs, vis, seen, stopAt);
+      } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")))) {
+        return xaAirShakeScanU(xaAirShakePushAll(tail(args), xaAirShakePushLetRhss(head(args), rem)), work, funs, vis, seen, stopAt);
+      } else if (al_eq(hd, sym("mv-let"))) {
+        return xaAirShakeScanU(xaAirShakePushAll(tail(args), rem), work, funs, vis, seen, stopAt);
+      } else if (al_eq(hd, sym("lambda"))) {
+        return xaAirShakeScanU(xaAirShakePushAll(nth(4n, xaParseLambdaHdr(args)), rem), work, funs, vis, seen, stopAt);
+      } else if (al_eq(hd, sym("cond"))) {
+        return xaAirShakeScanU(xaAirShakePushCond(args, rem), work, funs, vis, seen, stopAt);
+      } else {
+        const s1 = xaAirShakePushAll(args, rem);
+        if (((hd === null) || seen.has(hd))) {
+          return xaAirShakeScanU(s1, work, funs, vis, seen, stopAt);
+        } else {
+          const nm = symbolToString(hd);
+          const ns: ReadonlyMap<unknown, unknown> = mapPut(seen, hd, true); // !unique
+          if ((al_truthy(xaSbHasP(nm, funs)) && (!vis.has(nm)))) {
+            return xaAirShakeScanU(s1, cons(nm, work), funs, mapPut(vis, nm, true), ns, stopAt);
+          } else {
+            return xaAirShakeScanU(s1, work, funs, vis, ns, stopAt);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`. */
+// local
+/** @unique vis: !map */
+function xaAirShakeSeed2U(names1: unknown, names2: unknown, tops: unknown, funs: unknown, vis: ReadonlyMap<unknown, unknown>, work: unknown, stopAt: bigint): unknown {
+  if (pairp(names1)) {
+    const nm = head(names1);
+    if ((al_truthy(xaSbHasP(nm, funs)) && (!vis.has(nm)))) {
+      return xaAirShakeSeed2U(tail(names1), names2, tops, funs, mapPut(vis, nm, true), cons(nm, work), stopAt);
+    } else {
+      return xaAirShakeSeed2U(tail(names1), names2, tops, funs, vis, work, stopAt);
+    }
+  } else if (pairp(names2)) {
+    const nm = head(names2);
+    if ((al_truthy(xaSbHasP(nm, funs)) && (!vis.has(nm)))) {
+      return xaAirShakeSeed2U(null, tail(names2), tops, funs, mapPut(vis, nm, true), cons(nm, work), stopAt);
+    } else {
+      return xaAirShakeSeed2U(null, tail(names2), tops, funs, vis, work, stopAt);
+    }
+  } else {
+    return xaAirShakeScanU(tops, work, funs, vis, new Map(), stopAt);
+  }
+}
+
+/** BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`). */
+// local
+/** @unique vis: !map, seen: !map */
+function xaAirShakeBfsU(work: unknown, funs: unknown, vis: ReadonlyMap<unknown, unknown>, seen: ReadonlyMap<unknown, unknown>, stopAt: bigint): unknown {
+  if (((stopAt > 0n) && (al_len(vis) === stopAt))) {
+    return null;
+  } else if ((work === null)) {
+    return vis;
+  } else {
+    const frec = xaSbGetVal(head(work), funs);
+    if ((frec === null)) {
+      return xaAirShakeBfsU(tail(work), funs, vis, seen, stopAt);
+    } else {
+      return xaAirShakeScanU(nth(3n, frec), tail(work), funs, vis, seen, stopAt);
+    }
+  }
+}
+
+/** Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner. */
+// local
+function xaAirShakeFinishU(mod: unknown, roots: unknown, stdRoots: unknown): unknown {
+  const funs = xaCmodXcmfuns(mod);
+  if ((funs === null)) {
+    return mod;
+  } else {
+    const names = xaCmodXcmfunord(mod);
+    const vis = xaAirShakeSeed2U(stdRoots, roots, xaCmodXcmtops(mod), funs, new Map(), null, al_len(funs));
+    if ((vis === null)) {
+      return mod;
+    } else {
+      const kept = xaShakeFilterOrd(names, vis, null);
+      const v = tail(tail(tail(mod)));
+      return xaCmodWithV(mod, mapPut(v, 1n, kept));
+    }
   }
 }
 

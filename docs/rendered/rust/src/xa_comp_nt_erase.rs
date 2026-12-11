@@ -787,10 +787,15 @@ pub fn xa_nte_stage(mod1c: Val, mres0: Val, o2: Val, pre_done: Val, defer_gtyp: 
     let st = (if tt.is_none() { None } else { head(tail(tt)) });
     if xa_nte_needed_p(st).is_none() {
         let mod1pre = (if al_truthy(&(o2)) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
-        let mod1t = if al_truthy(&(o2)) {
+        let mod1t0 = if al_truthy(&(o2)) {
             nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done))
         } else {
             mod1pre
+        };
+        let mod1t = if al_eq(o2, sym("size")) {
+            xa_cmod_set_o2(mod1t0, cons(sym("size"), tail(xa_cmod_xcmo2(mod1t0))))
+        } else {
+            mod1t0
         };
         xa_infer_types_mod_core(mod1t, (!al_truthy(&(pre_done))), true, defer_gtyp)
     } else {
@@ -807,10 +812,15 @@ pub fn xa_nte_stage(mod1c: Val, mres0: Val, o2: Val, pre_done: Val, defer_gtyp: 
             None
         };
         let mod1pre = (if al_truthy(&(o2)) { xa_o2_precheck_mod_with(mode, mres1) } else { mode });
-        let mod1t = if al_truthy(&(o2)) {
+        let mod1t0 = if al_truthy(&(o2)) {
             nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres1, true))
         } else {
             mod1pre
+        };
+        let mod1t = if al_eq(o2, sym("size")) {
+            xa_cmod_set_o2(mod1t0, cons(sym("size"), tail(xa_cmod_xcmo2(mod1t0))))
+        } else {
+            mod1t0
         };
         let tr = xa_infer_types_mod_core(mod1t, None, true, None);
         cons(xa_nte_assert_done(head(tr)), tail(tr))

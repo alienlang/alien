@@ -7,24 +7,24 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Teal: Alien-ML · Amber: PyTorch 2.17 CG</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Lower is better (median us)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">BFM BF16 Fwd</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">38.4</tspan> vs <tspan font-weight="600" fill="#fbbf24">39.2 us</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">27.2</tspan> vs <tspan font-weight="600" fill="#fbbf24">39.7 us</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="95.5" width="39.1" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="105.0" width="39.9" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="95.5" width="27.8" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="105.0" width="40.5" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="133.5" font-size="14.5" font-weight="700" fill="#f0f6fc">BFM BF16 Train</text>
-  <text x="370.0" y="133.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">137.4</tspan> vs <tspan font-weight="600" fill="#fbbf24">170.7 us</tspan></text>
+  <text x="370.0" y="133.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">95.0</tspan> vs <tspan font-weight="600" fill="#fbbf24">170.8 us</tspan></text>
   <rect x="16.0" y="140.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="149.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="140.0" width="140.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="149.5" width="173.9" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="140.0" width="96.9" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="149.5" width="174.2" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="178.0" font-size="14.5" font-weight="700" fill="#f0f6fc">BFM FP32 Train</text>
-  <text x="370.0" y="178.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">313.5</tspan> vs <tspan font-weight="600" fill="#fbbf24">347.4 us</tspan></text>
+  <text x="370.0" y="178.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">253.9</tspan> vs <tspan font-weight="600" fill="#fbbf24">347.1 us</tspan></text>
   <rect x="16.0" y="184.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="194.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="184.5" width="319.4" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="184.5" width="258.9" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="194.0" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <rect x="16.0" y="266.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="285.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1.02x-1.24x vs PT CG (2W / 1T / 0L)</text>
-  <text x="193.0" y="303.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1.67x-3.71x vs PT Eager (3W / 0L)</text>
+  <text x="193.0" y="285.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1.37x-1.80x vs PT CG (3W / 0L)</text>
+  <text x="193.0" y="303.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">2.08x-5.37x vs PT Eager (3W / 0L)</text>
 </svg>

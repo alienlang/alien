@@ -42,7 +42,7 @@
 ;; 1. Safe Base64 ALNDW1 Hydration (Base + Optional Live Delta Stripe)
 ;; ---------------------------------------------------------------------------
 
-;; Decode a base64 ALNDW1 stripe verifying it matches expected table name want-name.
+;; Decode a base64 ALNDW1 stripe verifying it matches expected table name want-name (strictly uncached).
 (def- decode-b64-stripe ((b64 str) (want-name str)) -> (res/Result dwc/DwStripe str)
   (match (crypto/base64-decode b64)
     ((res/Err e) (res/Err (cat "wh_load: base64 error for " want-name ": " e)))
@@ -54,17 +54,31 @@
           (res/Ok (cdr pr))
           (res/Err (cat "wh_load: expected schema " want-name ", got " (car pr)))))))))
 
+;; Decode a base64 ALNDW1 stripe using exact-byte-keyed GC-rooted ffi-state cache per slot.
+;; Any 1-byte difference misses the cache and runs full fail-closed TrustUntrusted decode without poisoning cache.
+(def- decode-b64-stripe-cached ((slot str) (b64 str) (want-name str)) -> (res/Result dwc/DwStripe str) !ffi
+  (let* ((st0 (ffi-state-get))
+         (cm (if (mapp st0) st0 (map))))
+    (if (and (has cm slot) (equal (car (get cm slot)) b64))
+      (res/Ok (cdr (get cm slot)))
+      (match (decode-b64-stripe b64 want-name)
+        ((res/Err e) (res/Err e))
+        ((res/Ok st)
+         (ffi-state-set (put cm slot (cons b64 st)))
+         (res/Ok st))))))
+
 ;; Build a DwTable from base stripe + optional live delta stripe, checking <= 66,536 total rows.
-(def- build-table-opt ((sc dws/DwSchema) (name str) (base-b64 str) (delta-b64 str))
-  -> (res/Result (? dwc/DwTable) str)
+(def- build-table-opt ((sc dws/DwSchema) (name str) (base-slot str) (base-b64 str)
+                       (delta-slot str) (delta-b64 str))
+  -> (res/Result (? dwc/DwTable) str) !ffi
   (if (fx= (len base-b64) 0)
     (res/Ok nil)
-    (match (decode-b64-stripe base-b64 name)
+    (match (decode-b64-stripe-cached base-slot base-b64 name)
       ((res/Err e) (res/Err e))
       ((res/Ok st0)
        (if (fx= (len delta-b64) 0)
          (res/Ok (dwc/dw-table-from-stripes sc (pvec-push (pvec-empty) st0)))
-         (match (decode-b64-stripe delta-b64 name)
+         (match (decode-b64-stripe-cached delta-slot delta-b64 name)
            ((res/Err e) (res/Err e))
            ((res/Ok std)
             (let ((tbl (dwc/dw-table-from-stripes sc (pvec-push (pvec-push (pvec-empty) st0) std))))
@@ -73,18 +87,19 @@
                 (res/Ok tbl))))))))))
 
 ;; Load all present Playground tables from request JSON envelope into a catalog map.
-(def- load-catalog ((obj (map str any))) -> (res/Result (map str dwc/DwTable) str)
-  (match (build-table-opt (whs/users-dim-schema) "users_dim" (json/json-get-str obj "users_dim_b64" "") "")
+(def- load-catalog ((obj (map str any))) -> (res/Result (map str dwc/DwTable) str) !ffi
+  (match (build-table-opt (whs/users-dim-schema) "users_dim"
+           "users_dim" (json/json-get-str obj "users_dim_b64" "") "" "")
     ((res/Err e) (res/Err e))
     ((res/Ok u-opt)
      (match (build-table-opt (whs/account-events-schema) "account_events"
-              (json/json-get-str obj "account_events_b64" "")
-              (json/json-get-str obj "account_delta_b64" ""))
+              "account_events" (json/json-get-str obj "account_events_b64" "")
+              "account_delta" (json/json-get-str obj "account_delta_b64" ""))
        ((res/Err e) (res/Err e))
        ((res/Ok a-opt)
         (match (build-table-opt (whs/engagement-events-schema) "engagement_events"
-                 (json/json-get-str obj "engagement_events_b64" "")
-                 (json/json-get-str obj "engagement_delta_b64" ""))
+                 "engagement_events" (json/json-get-str obj "engagement_events_b64" "")
+                 "engagement_delta" (json/json-get-str obj "engagement_delta_b64" ""))
           ((res/Err e) (res/Err e))
           ((res/Ok e-opt)
            (let* ((m0 (map))

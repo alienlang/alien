@@ -1825,6 +1825,9 @@
       (run-marker-check repo-dir "SET_DETERMINISTIC bitwise BF16 backward: embedding + FlashAttention dQ, 50-step training & resume (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_det_bwd_test.aln") nil
         "[PASS] m15_det_bwd_test")
+      (run-marker-check repo-dir "Packed-PTX size diet: make ml-runtime sizes, size ratchet, codec round trip & fail-closed, mock-CUDA, live GPU (CPU / GPU)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_ptx_diet_test.aln") nil
+        "[PASS] m15_ptx_diet_test")
       (run-marker-check repo-dir "A100 2,000-step BF16 training soak, checkpoint replay & 4-GPU lockstep (JSON audit; --live-full on GPUs)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_a100_long_horizon_train_test.aln") nil
         "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")

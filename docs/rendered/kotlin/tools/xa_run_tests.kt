@@ -3043,6 +3043,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "export-c-zerocopy-cstr",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 194 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -522,6 +522,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_lv_cn_sar(auto x, auto cx);
 [[nodiscard]] AlVal xa_air_opt_lv_vt_subint_bin(auto op, auto args, auto ety, auto is_u8, auto tag_p, auto wrap_p, auto cx, auto lds, int64_t d);
 [[nodiscard]] AlVal xa_air_opt_lv_vt_op(auto r, auto cx, auto ety, auto lds, int64_t d);
+[[nodiscard]] AlVal xa_air_opt_lv_slp_idx_key(auto op, auto pb, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_mem_op_p(auto a, auto xs);
 [[nodiscard]] AlVal xa_air_opt_lv_slp_part_out(auto rk, auto m, auto acc);
 [[nodiscard]] AlVal xa_air_opt_lv_sv_op(auto r, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, int64_t d);
@@ -2965,8 +2966,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (al_equal(al_nth(int64_t{1}, x), al_nth(int64_t{1}, y)) &&
         al_equal(al_nth(int64_t{2}, x), al_nth(int64_t{2}, y)) &&
         (al_fx_add(al_nth(int64_t{3}, x), al_fx_mul(eb, l)) == al_nth(int64_t{3}, y)) &&
-        al_equal(al_nth(int64_t{4}, x), al_nth(int64_t{4}, y)) &&
-        al_equal(al_nth(int64_t{5}, x), al_nth(int64_t{5}, y))) {
+        al_equal(al_nth(int64_t{4}, x), al_nth(int64_t{4}, y))) {
         return xa_air_opt_lv_vt_eq(al_tail(wl), l, eb);
       } else {
         return nullptr;
@@ -3074,8 +3074,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_equal(al_nth(int64_t{2}, e), al_nth(int64_t{2}, first)))) ||
       (!(al_equal(al_nth(int64_t{3}, e), al_nth(int64_t{3}, first)))) ||
       (!(al_equal(al_nth(int64_t{4}, e), al_nth(int64_t{4}, first)))) ||
-      (!(al_equal(al_nth(int64_t{6}, e), al_nth(int64_t{6}, first)))) ||
-      (!(al_equal(al_nth(int64_t{7}, e), al_nth(int64_t{7}, first))))) {
+      (!(al_equal(al_nth(int64_t{6}, e), al_nth(int64_t{6}, first))))) {
       return nullptr;
     } else {
       return xa_air_opt_lv_slp_lanes(al_tail(es), first, c0, g, eb, al_put(m, k, e));
@@ -3196,7 +3195,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_cons(poss, ps);
   } else {
     const auto x = al_head(ls);
-    const auto ok = (al_eq(mode, al_sym("u")) ? al_has(chk, al_str(al_nth(int64_t{7}, x))) : al_equal(xa_air_opt_lv_dv(al_nth(int64_t{2}, x), cx, c, int64_t{0}), eb));
+    const auto ok = (al_eq(mode, al_sym("u")) ? al_has(chk, xa_air_opt_lv_slp_idx_key(al_nth(int64_t{7}, x), al_at_c<3>(cx), al_at_c<1>(cx))) : al_equal(xa_air_opt_lv_dv(al_nth(int64_t{2}, x), cx, c, int64_t{0}), eb));
     const auto p2 = al_if(al_truthy(ok), [&]() { return xa_air_opt_lv_ms_x(x, gs, mode, u, eb, ps); }, [&]() { return al_sym("no"); });
     if (al_eq(p2, al_sym("no"))) {
       return nullptr;
@@ -3342,27 +3341,44 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-[[nodiscard]] AlVal xa_air_opt_lv_slp_chk(auto chks, auto pb, auto m) {
+/// Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+[[nodiscard]] AlVal xa_air_opt_lv_slp_idx_key(auto op, auto pb, auto fx) {
+  const auto da = al_if(al_equal(xa_air_opt_loop_def_op(op, fx), "l.val.bits"), [&]() { return xa_air_opt_loop_def_args(op, fx); }, [&]() { return nullptr; });
+  const auto v = al_if((al_is_pair(da) && al_is_null(al_tail(da))), [&]() { return xa_air_opt_lv_u_res(al_head(da), pb, int64_t{0}); }, [&]() { return nullptr; });
+  if (al_truthy(xa_air_opt_licm_var_p(v)) &&
+    al_truthy(xa_air_opt_bw_nonptr_p(al_nth(int64_t{1}, v), fx))) {
+    return al_cat("vb:", al_nth(int64_t{1}, v));
+  } else {
+    return al_str(op);
+  }
+}
+
+/// Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+[[nodiscard]] AlVal xa_air_opt_lv_slp_chk(auto chks, auto pb, auto fx, auto m) {
   if (al_is_null(chks)) {
     return m;
   } else if (al_eq(al_head(al_head(chks)), al_sym("b"))) {
     return xa_air_opt_lv_slp_chk(
       al_tail(chks),
       pb,
-      al_put(m, al_str(xa_air_opt_lv_u_res(al_nth(int64_t{1}, al_head(chks)), pb, int64_t{0})), true)
+      fx,
+      al_put(m, xa_air_opt_lv_slp_idx_key(
+        xa_air_opt_lv_u_res(al_nth(int64_t{1}, al_head(chks)), pb, int64_t{0}),
+        pb,
+        fx
+      ), true)
     );
   } else {
-    return xa_air_opt_lv_slp_chk(al_tail(chks), pb, m);
+    return xa_air_opt_lv_slp_chk(al_tail(chks), pb, fx, m);
   }
 }
 
 /// True when the index of every store entry of `es` is a checked index of `chk`.
-[[nodiscard]] AlVal xa_air_opt_lv_slp_st_chk_p(auto es, auto chk) {
+[[nodiscard]] AlVal xa_air_opt_lv_slp_st_chk_p(auto es, auto chk, auto pb, auto fx) {
   if (al_is_null(es)) {
     return true;
-  } else if (al_has(chk, al_str(al_nth(int64_t{9}, al_head(es))))) {
-    return xa_air_opt_lv_slp_st_chk_p(al_tail(es), chk);
+  } else if (al_has(chk, xa_air_opt_lv_slp_idx_key(al_nth(int64_t{9}, al_head(es)), pb, fx))) {
+    return xa_air_opt_lv_slp_st_chk_p(al_tail(es), chk, pb, fx);
   } else {
     return nullptr;
   }
@@ -3390,8 +3406,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{2}, e),
       al_nth(int64_t{3}, e),
       al_nth(int64_t{4}, e),
-      al_nth(int64_t{6}, e),
-      al_nth(int64_t{7}, e)
+      al_nth(int64_t{6}, e)
     ));
     return xa_air_opt_lv_slp_part(
       al_tail(es),
@@ -3479,9 +3494,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 [[nodiscard]] AlVal xa_air_opt_lv_slp_plan(auto ws, auto cx) {
   const auto es = xa_air_opt_lv_slp_ents(al_reverse(al_at_c<4>(ws)), cx, nullptr);
-  const auto chk = xa_air_opt_lv_slp_chk(al_at_c<5>(ws), al_at_c<1>(ws), AlMap{});
+  const auto chk = xa_air_opt_lv_slp_chk(al_at_c<5>(ws), al_at_c<1>(ws), al_at_c<1>(cx), AlMap{});
   const auto ety = al_if(al_is_pair(es), [&]() { return al_nth(int64_t{2}, al_head(es)); }, [&]() { return ""; });
-  const auto ps = al_if((al_is_pair(es) && al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk))), [&]() { return xa_air_opt_lv_slp_part(es, nullptr, AlMap{}); }, [&]() { return nullptr; });
+  const auto ps = [&]() -> AlVal {
+    if (al_is_pair(es) &&
+      al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk, al_at_c<1>(ws), al_at_c<1>(cx)))) {
+      return xa_air_opt_lv_slp_part(es, nullptr, AlMap{});
+    } else {
+      return nullptr;
+    }
+  }();
   const auto gs = al_if((al_is_pair(ps) && (xa_list_len(ps) <= int64_t{4})), [&]() { return xa_air_opt_lv_slp_gbuild(ps, cx, ety, al_at_c<3>(ws), nullptr); }, [&]() { return nullptr; });
   return xa_air_opt_lv_ms_plan(
     gs,

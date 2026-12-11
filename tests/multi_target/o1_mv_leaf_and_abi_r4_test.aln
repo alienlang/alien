@@ -102,6 +102,21 @@
     "  (let ((x (f64* a b))) (values x (vec 1 x))))\n"
     "(def- same-box ((a f64) (b f64)) -> (values f64 f64)\n"
     "  (let ((x (f64* a b))) (values x x)))\n"
+    "(def- v2-tier1 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64)) -> f64\n"
+    "  (bind (u v) (flux2 a0 a1 0)\n"
+    "    (f64+ u (f64+ v (f64+ (f64* a2 10.0) (f64+ (f64* a3 100.0) (f64+ (f64* a4 1000.0)\n"
+    "      (f64+ (f64* a5 10000.0) (f64+ (f64* a6 100000.0) (f64+ (f64* a7 1000000.0)\n"
+    "        (f64+ (f64* a8 10000000.0) (f64* a9 100000000.0))))))))))))\n"
+    "(def- v2-tier2 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)) -> f64\n"
+    "  (bind (u v) (flux2 a0 a1 0)\n"
+    "    (f64+ u (f64+ v (f64+ a2 (f64+ a3 (f64+ a4 (f64+ a5 (f64+ a6 (f64+ a7\n"
+    "      (f64+ a8 (f64+ a9 (f64+ a10 (f64+ a11 (f64+ a12 (f64+ a13 (f64+ a14 a15)))))))))))))))))\n"
+    "(def call-v2-cross-chunk () -> (list i64)\n"
+    "  (let* ((v0 1.0) (v1 2.0) (v2 3.0) (v3 4.0) (v4 5.0) (v5 6.0) (v6 7.0) (v7 8.0) (v8 9.0) (v9 10.0)\n"
+    "         (r1 (v2-tier1 v9 v8 v7 v6 v5 v4 v3 v2 v1 v0))\n"
+    "         (r2 (v2-tier2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))\n"
+    "    (list (f64->int (f64* r1 16.0)) (f64->int (f64* r2 16.0)))))\n"
     "(def- bt-leaf ((v (vec i64)) (i i64)) -> i64 (vec-ref v i))\n"
     "(def- bt-mid ((v (vec i64)) (i i64)) -> i64 (fx+ 1 (bt-leaf v i)))\n"
     "(def bt-entry () -> i64 (fx+ 2 (bt-mid (vec 10 20) 99)))\n"
@@ -118,8 +133,9 @@
     "         (e2 (eq-f64-id (f64+ 1.0 2.0)))\n"
     "         (eq-l (bind (p l) (with-list 3.0 4.0) (eq p (car l))))\n"
     "         (eq-v (bind (p v) (with-vec 3.0 4.0) (eq p (vec-ref v 1))))\n"
-    "         (eq-s (bind (p q) (same-box 3.0 4.0) (eq p q))))\n"
-    "    (print (list (f64->int (f64* m1 1000000.0)) (f64->int (f64* l1 1000000.0)) sn nz u1 u2 e1 e2 eq-l eq-v eq-s))\n"
+    "         (eq-s (bind (p q) (same-box 3.0 4.0) (eq p q)))\n"
+    "         (v2cc (call-v2-cross-chunk)))\n"
+    "    (print (list (f64->int (f64* m1 1000000.0)) (f64->int (f64* l1 1000000.0)) sn nz u1 u2 e1 e2 eq-l eq-v eq-s v2cc))\n"
     "    0))\n"
     "(main)\n"))
 
@@ -276,8 +292,8 @@
          (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" (at c1 2))))
          (want (line0 (at r1 1)))
          (f0 (ck (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
-                      (s/contains want "9218868437227405313 9223372036854775808 (1.5 2.5) (2.5) nil nil t t t"))
-               "o1-mv-leaf x86-64 -O1 parallel fused preserves sNaN, -0.0, g4, and eq identity" want))
+                      (s/contains want "9218868437227405313 9223372036854775808 (1.5 2.5) (2.5) nil nil t t t (1975308637 2149)"))
+               "o1-mv-leaf x86-64 -O1 parallel fused preserves sNaN, -0.0, g4, eq identity, and cross-chunk v2 ABI" want))
          (f0v (ck (fx= (at c1v 0) 0) "o1-mv-leaf x86-64 -O1 --verify-ir compile" (at c1v 2)))
          (f0p (run-parity "o1-mv-leaf x86-64 -O1 --verify-ir parity" (list "true") (list b1v) want))
          (f1 (run-parity "o1-mv-leaf x86-64 -O2 --verify-ir parity" (list "true") (list b2) want))

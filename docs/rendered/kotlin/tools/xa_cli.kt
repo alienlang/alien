@@ -985,6 +985,9 @@ fun xacDaemonDroppedFlag(opts: XacOpts, mode: String): Any? {
                 return "--profile"
             }
         }
+        opts["opt-size"] != null -> {
+            return "-Os"
+        }
         opts["o2"] != null -> {
             return "-O2"
         }

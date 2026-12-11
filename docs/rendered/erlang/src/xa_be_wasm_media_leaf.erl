@@ -4950,6 +4950,16 @@ xa_be_wasm_scfg_emit_guarded_loop(Blks, Bi, Le, Lend, Nlbl, Stgts, Inlif, Iskip,
         true -> al_put(FxFast0, "b32-map", Bm1);
         false -> FxFast0
     end,
+    SimdM = case (al_truthy(CanB32) andalso
+        (not al_truthy(xa_be_wasm_o(Mc, "no-simd"))) andalso
+        (not al_truthy(xa_be_wasm_o(Mc, "compact")))) of
+        true -> xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm1, FxFast);
+        false -> nil
+    end,
+    PreR = case (SimdM =:= nil orelse SimdM =:= []) of
+        true -> al_cons(al_nth(1, Hb), al_nth(2, Hb));
+        false -> xa_be_wasm_emit_f64x2_dist_preloop(SimdM, FxFast, al_nth(2, Hb), al_nth(1, Hb))
+    end,
     Rf = xa_be_wasm_scfg_emit_inner_loop(
         Blks,
         Bi,
@@ -4960,8 +4970,8 @@ xa_be_wasm_scfg_emit_guarded_loop(Blks, Bi, Le, Lend, Nlbl, Stgts, Inlif, Iskip,
         Iskip,
         LsIf,
         FxFast,
-        al_nth(2, Hb),
-        al_nth(1, Hb),
+        al_cdr(PreR),
+        al_car(PreR),
         IvSym
     ),
     Rs = xa_be_wasm_scfg_emit_inner_loop(
@@ -6734,19 +6744,49 @@ xa_be_wasm_vlh_guard_specs(Specs, IvOp, Fx, Mc, Acc) ->
     end.
 
 %% Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+%% Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+%% `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 xa_be_wasm_vmem_addr_unck(Base, Off, MaxMo, Fx, Mc, Acc) ->
-    case (xa_air_v_op_tag(Off) =:= 'imm-i') of
-        true ->
-            K = xa_air_v_op_arg1(Off),
-            R0 = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
-            case ((K >= 0) andalso (K =< MaxMo)) of
-                true -> [xa_obj_wasm_op(167, al_car(R0)), al_cdr(R0), K];
-                false -> [xa_obj_wasm_op(167, xa_obj_wasm_op(124, xa_obj_wasm_i64_const(K, al_car(R0)))), al_cdr(R0), 0]
-            end;
-        false ->
+    Bm = maps:get("b32-map", Fx, nil),
+    Bl = case ((not (Bm =:= nil orelse Bm =:= [])) andalso (xa_air_v_op_tag(Base) =:= var)) of
+        true -> maps:get(al_str(xa_air_v_op_arg1(Base)), Bm, nil);
+        false -> nil
+    end,
+    Sp = maps:get("mchk-span", Fx, nil),
+    Aff = case (Sp =:= nil orelse Sp =:= []) of
+        true -> nil;
+        false -> maps:get("aff", Sp, nil)
+    end,
+    Ap = case ((not (Aff =:= nil orelse Aff =:= [])) andalso (xa_air_v_op_tag(Off) =:= var)) of
+        true -> maps:get(al_str(xa_air_v_op_arg1(Off)), Aff, nil);
+        false -> nil
+    end,
+    Il = case ((not (Bm =:= nil orelse Bm =:= [])) andalso
+        (not (Ap =:= nil orelse Ap =:= [])) andalso
+        (al_cdr(Ap) >= 0) andalso
+        (al_cdr(Ap) =< MaxMo)) of
+        true -> maps:get(al_car(Ap), Bm, nil);
+        false -> nil
+    end,
+    case (not (Il =:= nil orelse Il =:= [])) of
+        true -> R0 = case (not (Bl =:= nil orelse Bl =:= [])) of
+            true -> al_cons(xa_obj_wasm_local_get(Bl, Acc), Mc);
+            false ->
+                Rb = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
+                al_cons(xa_obj_wasm_op(167, al_car(Rb)), al_cdr(Rb))
+        end,
+        [xa_obj_wasm_op(106, xa_obj_wasm_local_get(Il, al_car(R0))), al_cdr(R0), al_cdr(Ap)];
+        false -> case (xa_air_v_op_tag(Off) =:= 'imm-i') of
+            true -> K = xa_air_v_op_arg1(Off),
             R0_1 = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
-            R1 = xa_be_wasm_op(Off, 126, nil, Fx, al_cdr(R0_1), al_car(R0_1)),
+            case ((K >= 0) andalso (K =< MaxMo)) of
+                true -> [xa_obj_wasm_op(167, al_car(R0_1)), al_cdr(R0_1), K];
+                false -> [xa_obj_wasm_op(167, xa_obj_wasm_op(124, xa_obj_wasm_i64_const(K, al_car(R0_1)))), al_cdr(R0_1), 0]
+            end;
+            false -> R0_2 = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
+            R1 = xa_be_wasm_op(Off, 126, nil, Fx, al_cdr(R0_2), al_car(R0_2)),
             [xa_obj_wasm_op(167, xa_obj_wasm_op(124, al_car(R1))), al_cdr(R1), 0]
+        end
     end.
 
 %% Merge extra skip keys `ks` from `extra` into `base-skip` map.
@@ -6771,7 +6811,11 @@ xa_be_wasm_emit_vmem(Ins, Bi, Ii, StoreP, Fx, Mc, Acc) ->
         (not al_null(maps:get(al_wrap((al_wrap((Bi * 4294967296)) + Ii)), Skip, nil)))),
     R0 = case al_truthy(Unck) of
         true -> xa_be_wasm_vmem_addr_unck(al_nth(1, Args), al_nth(2, Args), 4096, Fx, Mc, Acc);
-        false -> xa_be_wasm_vmem_addr(al_nth(1, Args), al_nth(2, Args), Fx, Mc, Acc)
+        false -> case al_truthy(xa_be_wasm_inline_mem_p(Bi, Fx, Mc)) of
+            true -> Ri = xa_be_wasm_addr_inline(al_nth(1, Args), al_nth(2, Args), 16, Fx, Mc, Acc),
+            [al_car(Ri), al_cdr(Ri), xa_be_wasm_moff(al_nth(2, Args))];
+            false -> xa_be_wasm_vmem_addr(al_nth(1, Args), al_nth(2, Args), Fx, Mc, Acc)
+        end
     end,
     case al_truthy(StoreP) of
         true ->

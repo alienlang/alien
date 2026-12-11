@@ -1043,6 +1043,9 @@ def xa_be_wasm_may_grow_p(ins, ng):
     op = str(xa_air_inst_op(ins))
     if al_truthy(xa_be_wasm_safepoint_p(ins, ng)):
         return True
+    elif ((al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) and
+        (not (ng.get(xa_air_v_callee_name(xa_air_inst_args(ins))) is None))):
+        return None
     elif (al_equal(op, "call.ext.raw") or
         al_equal(op, "l.sys") or
         al_equal(op, "l.store.wb") or
@@ -1867,7 +1870,8 @@ def xa_be_wasm_lh_collect_insts(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv
             if (not (vc is None)):
                 return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 2)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, vc)
             else:
-                return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
+                vc1 = xa_be_wasm_lh_match_v128(ins, ii, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+                return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, (cands if (vc1 is None) else vc1))
         elif (not (al_equal(op, "l.loadx") or al_equal(op, "l.storex"))):
             return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
         else:

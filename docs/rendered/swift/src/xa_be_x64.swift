@@ -472,6 +472,7 @@ func xaBeX64RtNogcP(_ rtName: String) -> Bool {
             return (rtName == "rt_equal_bool" || rtName == "rt_el_core")
         case 102:
             return (rtName == "rt_f64_unbox" ||
+                rtName == "rt_f64_from_i64_u" ||
                 rtName == "rt_f64_both" ||
                 rtName == "rt_fatal_str" ||
                 xaBeX64FfiNogcP(rtName) != nil)
@@ -589,6 +590,7 @@ func xaBeX64RtFixedArityBLo(_ rtName: Any?, _ c5: Any?) -> Any? {
             rtName == "rt_b_f64_vecp" ||
             rtName == "rt_b_f32_vecp" ||
             rtName == "rt_b_f64" ||
+            rtName == "rt_b_f64_i64" ||
             rtName == "rt_b_f64_to_int" ||
             rtName == "rt_b_f64_to_str" ||
             rtName == "rt_b_f64_sqrt" ||
@@ -935,6 +937,7 @@ func xaBeX64RtFixedArity2(_ rtName: Any?) -> Any? {
         if rtName == "rt_ffi_state_get" {
             return 0
         } else if (rtName == "rt_f64_unbox" ||
+            rtName == "rt_f64_from_i64_u" ||
             rtName == "rt_f64_box" ||
             rtName == "rt_f64_box_slow" ||
             rtName == "rt_f64_to_str_raw" ||
@@ -952,6 +955,7 @@ func xaBeX64RtFixedArity2(_ rtName: Any?) -> Any? {
             return 1
         } else if (rtName == "rt_ffi_free_buf" ||
             rtName == "rt_ffi_zeroize" ||
+            rtName == "rt_ffi_cbytes_to_val" ||
             rtName == "rt_ffi_handle_set" ||
             rtName == "rt_ffi_handle_put") {
             return 2

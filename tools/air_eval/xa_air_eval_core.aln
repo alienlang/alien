@@ -1870,6 +1870,7 @@
     ((equal name "cell")           (list 40  5))
     ((equal name "bigint")         (list 48  6))
     ((equal name "f64-vec")        (list 56  5))
+    ((equal name "ext-bytes")      (list 64  5))
     ((equal name "pid")            (list 72  5))
     ((equal name "f32-vec")        (list 88  5))
     ((equal name "vec")            (list 104 5))
@@ -2069,6 +2070,8 @@
             (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "cell")))
            ((equal kname "hnode")
             (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "hnode")))
+           ((equal kname "ext-bytes")
+            (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "ext-bytes")))
            (t nil)))))))
 
 ;; Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification.
@@ -2184,6 +2187,14 @@
                      (values t nil))
                     (t
                      (values nil (list 'fact-fail (cat ctx ": expected (len-of " (cat tname (cat ")=" (cat (str tlen) (cat ", got " (xaire-format-val v))))))))))))))
+           ((equal hd "len-is")
+            (let ((k (nth 1 fact)))
+              (bind (ok l) (xaire-val-len v dead-gens mem)
+                (cond
+                  ((null ok) (values nil l))
+                  ((and (numberp l) (= l k)) (values t nil))
+                  (t (values nil (list 'fact-fail (cat ctx ": expected (len-is " (cat (str k) (cat "), got " (str l)))))))))))
+           ((equal hd "len-class") (values t nil))
            ((equal hd "len-lin") (xaire-check-len-lin v fact env dead-gens mem ctx))
            ((equal hd "shape") (xaire-check-shape dv (str (nth 1 fact)) ctx))
            (t (values t nil)))))

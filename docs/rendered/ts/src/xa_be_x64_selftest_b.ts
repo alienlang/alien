@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -376,11 +376,11 @@ export function xaBeX64EmitEbLifecycleWrappers(pfx: unknown): unknown {
   ];
 }
 
-/** Emit the 5 C-ABI library lifecycle wrappers plus R2 ext-bytes wrappers, rt_lib_enter, and rt_lib_run_init_on_tc. */
-export function xaBeX64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
+/** Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`. */
+export function xaBeX64EmitLibLifecycleWrappersOpt(libPfx: unknown, ebP: unknown): unknown {
   const pfx = (stringp(libPfx) ? libPfx : "");
   return xaAppendFast(
-    xaBeX64EmitEbLifecycleWrappers(pfx),
+    (al_truthy(ebP) ? xaBeX64EmitEbLifecycleWrappers(pfx) : null),
     [
       [0n, (pfx + "alien_abi_version")],
       [4n, 0n, 1n],
@@ -526,6 +526,11 @@ export function xaBeX64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
       [21n]
     ]
   );
+}
+
+/** Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes). */
+export function xaBeX64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
+  return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, true);
 }
 
 /** Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`. */
@@ -1029,6 +1034,17 @@ export function xaBeX64TrampMarshalArgsSysv(params: unknown, idx: unknown, gi: u
       const __th_3 = cons([9n, "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
       return xaBeX64TrampMarshalArgsSysv(tail(params), al_wrap((idx + 1n)), ngi, nfi, nso, outerOff, cSym, __th_4);
+    } else if (al_equal(fty, "c-bytes")) {
+      const lenInStk = al_bool((ngi >= 6n));
+      const lenOff = (al_truthy(lenInStk) ? al_wrap((208n + nso)) : al_wrap((ngi * 8n)));
+      const ngi2 = (al_truthy(lenInStk) ? ngi : al_wrap((ngi + 1n)));
+      const nso2 = (al_truthy(lenInStk) ? al_wrap((nso + 8n)) : nso);
+      const __th_1 = a0;
+      const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
+      const __th_3 = cons([2n, 6n, 10n, lenOff], __th_2);
+      const __th_4 = cons([9n, "rt_ffi_cbytes_to_val"], __th_3);
+      const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
+      return xaBeX64TrampMarshalArgsSysv(tail(params), al_wrap((idx + 1n)), ngi2, nfi, nso2, outerOff, cSym, __th_5);
     } else {
       throw new Error(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty));
     }
@@ -1382,11 +1398,70 @@ export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, pa
   return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, 0n);
 }
 
-/**
- * Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
- * else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
- */
-export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, tcR15P: unknown, acc: unknown): unknown {
+/** Save 15 TC offsets into `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_save` helper. */
+// local
+function xaBeX64TrampSaveTcPtr(offs: unknown, idx: unknown, acc: unknown): unknown {
+  if ((offs === null)) {
+    return cons([21n], acc);
+  } else {
+    const __th_1 = acc;
+    const __th_2 = cons([70n, 11n, head(offs)], __th_1);
+    const __th_3 = cons([3n, 7n, al_wrap((0n - al_wrap((idx * 8n)))), 11n], __th_2);
+    return xaBeX64TrampSaveTcPtr(tail(offs), al_wrap((idx + 1n)), __th_3);
+  }
+}
+
+/** Restore 15 TC offsets from `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_rest` helper. */
+// local
+function xaBeX64TrampRestTcPtr(offs: unknown, idx: unknown, acc: unknown): unknown {
+  if ((offs === null)) {
+    return cons([21n], acc);
+  } else {
+    const __th_1 = acc;
+    const __th_2 = cons([2n, 11n, 7n, al_wrap((0n - al_wrap((idx * 8n))))], __th_1);
+    const __th_3 = cons([71n, head(offs), 11n], __th_2);
+    return xaBeX64TrampRestTcPtr(tail(offs), al_wrap((idx + 1n)), __th_3);
+  }
+}
+
+/** Emit once-per-object shared SysV export-c TC save/restore (and `gs:` restore) leaf helpers. */
+export function xaBeX64TrampSharedHelpers(tcR15P: unknown): unknown {
+  const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
+  const a1 = xaBeX64TrampSaveTcPtr(tcOffs, 0n, [[0n, "__xa_x64_tramp_tc_save"]]);
+  const a2 = xaBeX64TrampRestTcPtr(tcOffs, 0n, cons([0n, "__xa_x64_tramp_tc_rest"], a1));
+  const a3 = (
+    al_truthy(tcR15P)
+      ? a2
+      : cons(
+        [21n],
+        xaBeX64TrampEmitGsRestore(".Ltramp_sh_gsp", ".Ltramp_sh_gsd", cons([0n, "__xa_x64_tramp_gs_rest"], a2))
+      )
+  );
+  return reverse(a3);
+}
+
+/** Emit inline or outlined 15-slot TC save onto reversed IR accumulator `acc`. */
+// local
+function xaBeX64TrampSaveTcOpt(tcOffs: unknown, baseOff: unknown, outP: unknown, acc: unknown): unknown {
+  if (al_truthy(outP)) {
+    return cons([9n, "__xa_x64_tramp_tc_save"], cons([14n, 7n, 5n, baseOff], acc));
+  } else {
+    return xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, acc);
+  }
+}
+
+/** Emit inline or outlined 15-slot TC restore onto reversed IR accumulator `acc`. */
+// local
+function xaBeX64TrampRestTcOpt(tcOffs: unknown, baseOff: unknown, outP: unknown, acc: unknown): unknown {
+  if (al_truthy(outP)) {
+    return cons([9n, "__xa_x64_tramp_tc_rest"], cons([14n, 7n, 5n, baseOff], acc));
+  } else {
+    return xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, acc);
+  }
+}
+
+/** Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). */
+export function xaBeX64TrampSysvEntryOntoOpt(cSym: unknown, tcOffs: unknown, baseOff: unknown, tcR15P: unknown, outP: unknown, acc: unknown): unknown {
   const lCatchR = (".Ltramp_catr_" + cSym);
   if (al_truthy(tcR15P)) {
     const __th_1 = (() => {
@@ -1395,7 +1470,7 @@ export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOf
       const __th_3 = cons([11n, 11n, 1n], __th_2);
       return cons([71n, 70040n, 11n], __th_3);
     })();
-    const __th_2 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_2 = xaBeX64TrampSaveTcOpt(tcOffs, baseOff, outP, __th_1);
     const __th_3 = cons([150n, 63392n, 0n], __th_2);
     const __th_4 = cons([150n, 320n, 3n], __th_3);
     const __th_5 = cons([150n, 200n, 0n], __th_4);
@@ -1450,7 +1525,7 @@ export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOf
       const __th_26 = cons([11n, 11n, 1n], __th_25);
       return cons([71n, 70040n, 11n], __th_26);
     })();
-    const aR1 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, aR0);
+    const aR1 = xaBeX64TrampSaveTcOpt(tcOffs, baseOff, outP, aR0);
     const aR2 = (() => {
       const __th_1 = aR1;
       const __th_2 = cons([150n, 63392n, 0n], __th_1);
@@ -1469,11 +1544,13 @@ export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOf
   }
 }
 
-/**
- * Emit SysV FFI v2 normal-return TC restoration with inline TC[70064] cleanup-unwind guards and
- * rt_lib_err_active accounting, leaving outer_c_rsp loaded in r10.
- */
-export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, nparams: unknown, tcR15P: unknown, acc: unknown): unknown {
+/** Self-contained wrapper for `xa-be-x64-tramp-sysv-entry-onto-opt`. */
+export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, tcR15P: unknown, acc: unknown): unknown {
+  return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, null, acc);
+}
+
+/** Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). */
+export function xaBeX64TrampSysvExitOntoOpt(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, nparams: unknown, tcR15P: unknown, outP: unknown, acc: unknown): unknown {
   const lClnR = (".Ltramp_clnr_" + cSym);
   if (al_truthy(tcR15P)) {
     const __th_1 = (() => {
@@ -1485,7 +1562,7 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
       const __th_6 = cons([9n, "rt_ffi_cleanup_unwind"], __th_5);
       return cons([0n, lClnR], __th_6);
     })();
-    const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1);
     const __th_3 = cons([150n, 70048n, 0n], __th_2);
     const __th_4 = cons([71n, 70016n, 12n], __th_3);
     const __th_5 = cons([71n, 70024n, 13n], __th_4);
@@ -1537,7 +1614,7 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
       const __th_20 = cons([9n, "rt_ffi_cleanup_unwind"], __th_19);
       return cons([0n, lClnR], __th_20);
     })();
-    const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1);
     const __th_3 = xaBeX64TrampClearErrOnto((".Ltramp_cexr_" + cSym), __th_2);
     const __th_4 = cons([71n, 70016n, 12n], __th_3);
     const __th_5 = cons([71n, 70024n, 13n], __th_4);
@@ -1549,11 +1626,13 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
   }
 }
 
-/**
- * Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
- * leaving outer_c_rsp loaded in r10 at l-epi-er.
- */
-export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, tcR15P: unknown, acc: unknown): unknown {
+/** Self-contained wrapper for `xa-be-x64-tramp-sysv-exit-onto-opt`. */
+export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, nparams: unknown, tcR15P: unknown, acc: unknown): unknown {
+  return xaBeX64TrampSysvExitOntoOpt(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, null, acc);
+}
+
+/** Emit SysV FFI v2 nogc catch handler(s) with optional outlined TC-restore helper (`out-p`). */
+export function xaBeX64TrampSysvCatchOntoOpt(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, tcR15P: unknown, outP: unknown, acc: unknown): unknown {
   const lCatchF = (".Ltramp_catf_" + cSym);
   const lCatchR = (".Ltramp_catr_" + cSym);
   const lEpiEr = (".Ltramp_eper_" + cSym);
@@ -1609,7 +1688,7 @@ export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOf
     const __th_7 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_6);
     return cons([9n, "rt_ffi_cleanup_unwind"], __th_7);
   })();
-  const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+  const __th_2 = xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1);
   const __th_3 = cons([150n, 70048n, 1n], __th_2);
   const __th_4 = cons([71n, 70016n, 12n], __th_3);
   const __th_5 = cons([71n, 70024n, 13n], __th_4);
@@ -1620,12 +1699,13 @@ export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOf
   return cons([0n, lEpiEr], __th_9);
 }
 
-/**
- * Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
- * and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
- * non-reentrant fast path on gs:.
- */
-export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown, onErr: unknown): unknown {
+/** Self-contained wrapper for `xa-be-x64-tramp-sysv-catch-onto-opt`. */
+export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, tcR15P: unknown, acc: unknown): unknown {
+  return xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, null, acc);
+}
+
+/** Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`). */
+export function xaBeX64EmitExportCTrampSysvV2Opt(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown, onErr: unknown, outP: unknown): unknown {
   const nparams = xaListLen(params);
   const argCnts = xaBeX64CountParamTys(params, 0n, 0n);
   const ngpr = head(argCnts);
@@ -1697,7 +1777,7 @@ export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown
     return cons([3n, 5n, outerOff, 10n], __th_6);
   })();
   const a2 = xaBeX64TrampNilSlots(0n, mSlots, a1);
-  const a4 = xaBeX64TrampSysvEntryOnto(cSym, tcOffs, baseOff, tcR15P, a2);
+  const a4 = xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, outP, a2);
   const a5 = xaBeX64TrampMarshalArgsSysv(params, 0n, 0n, 0n, 0n, outerOff, cSym, a4);
   const a6 = xaBeX64TrampLoadAlienArgs(0n, nparams, a5);
   const a7 = (() => {
@@ -1706,8 +1786,8 @@ export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown
     return cons([3n, 5n, -16n, 0n], __th_2);
   })();
   const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7);
-  const a11 = xaBeX64TrampSysvExitOnto(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, a8);
-  const a12 = (al_truthy(tcR15P) ? a11 : xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11));
+  const a11 = xaBeX64TrampSysvExitOntoOpt(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, outP, a8);
+  const a12 = (al_truthy(tcR15P) ? a11 : (al_truthy(outP) ? cons([9n, "__xa_x64_tramp_gs_rest"], a11) : xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11)));
   const a13 = (al_equal(retTy, "void") ? a12 : (al_equal(retTy, "f64") ? cons([95n, 0n, 10n, 0n], a12) : (al_equal(retTy, "f32") ? cons([114n, 0n, 10n, 0n], a12) : cons([2n, 0n, 10n, 0n], a12))));
   const a14 = (() => {
     const __th_1 = a13;
@@ -1721,8 +1801,8 @@ export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown
     const __th_9 = cons([19n, 3n], __th_8);
     return cons([21n], __th_9);
   })();
-  const a17 = xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, a14);
-  const a18 = (al_truthy(tcR15P) ? a17 : xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17));
+  const a17 = xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, outP, a14);
+  const a18 = (al_truthy(tcR15P) ? a17 : (al_truthy(outP) ? cons([9n, "__xa_x64_tramp_gs_rest"], a17) : xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17)));
   const a19 = xaBeX64TrampErrRetOnto(retTy, onErr, a18);
   const a20 = (() => {
     const __th_1 = a19;
@@ -1751,12 +1831,17 @@ export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown
   return reverse(a23);
 }
 
+/** Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel. */
+export function xaBeX64EmitExportCTrampSysvV2Err(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown, onErr: unknown): unknown {
+  return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, tcR15P, onErr, null);
+}
+
 /** Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel. */
 export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, tcR15P: unknown): unknown {
   return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, 0n);
 }
 
-/** Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf). */
+/** Count GPR and FP parameters in an export-c parameter list (`c-bytes` consumes 2 GPR slots), returning (cons ng nf). */
 export function xaBeX64CountParamTys(params: unknown, ng: unknown, nf: unknown): unknown {
   if ((params === null)) {
     return cons(ng, nf);
@@ -1764,14 +1849,16 @@ export function xaBeX64CountParamTys(params: unknown, ng: unknown, nf: unknown):
     const fty = xaBeX64ParamFty(head(params));
     if ((al_equal(fty, "f64") || al_equal(fty, "f32"))) {
       return xaBeX64CountParamTys(tail(params), ng, al_wrap((nf + 1n)));
+    } else if (al_equal(fty, "c-bytes")) {
+      return xaBeX64CountParamTys(tail(params), al_wrap((ng + 2n)), nf);
     } else {
       return xaBeX64CountParamTys(tail(params), al_wrap((ng + 1n)), nf);
     }
   }
 }
 
-/** Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64). */
-export function xaBeX64EmitExportCTrampLblTd(exportDecl: unknown, libPfx: unknown, flbl: unknown, td: unknown): unknown {
+/** Emit x86-64 export-c trampoline IR with optional shared-helper outlining (`out-p`). */
+export function xaBeX64EmitExportCTrampLblTdOpt(exportDecl: unknown, libPfx: unknown, flbl: unknown, td: unknown, outP: unknown): unknown {
   const cSym = xaFfiExpCSym(exportDecl);
   const alienFn = (stringp(flbl) ? flbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
@@ -1782,10 +1869,15 @@ export function xaBeX64EmitExportCTrampLblTd(exportDecl: unknown, libPfx: unknow
   if (al_truthy(win64P)) {
     return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr);
   } else if (al_truthy(tcR15P)) {
-    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr);
+    return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, true, onErr, outP);
   } else {
-    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, null, onErr);
+    return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, null, onErr, outP);
   }
+}
+
+/** Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64). */
+export function xaBeX64EmitExportCTrampLblTd(exportDecl: unknown, libPfx: unknown, flbl: unknown, td: unknown): unknown {
+  return xaBeX64EmitExportCTrampLblTdOpt(exportDecl, libPfx, flbl, td, null);
 }
 
 /**
@@ -2443,16 +2535,49 @@ function xaBeX64StDssNhrKept(hdr: unknown): unknown {
 /**
  * Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
  * makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
- * them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+ * them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+ * another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
  */
 export function xaBeX64DssNhrSelftest(): unknown {
+  const emgIr = [
+    [0n, "f_emg"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 2n],
+    [12n, 4n, 48n],
+    [3n, 5n, -48n, 1n],
+    [1n, 1n, 7n],
+    [3n, 5n, -40n, 1n],
+    [2n, 1n, 5n, -48n],
+    [3n, 5n, -48n, 1n],
+    [1n, 1n, 6n],
+    [3n, 5n, -32n, 1n],
+    [2n, 1n, 5n, -48n],
+    [14n, 6n, 5n, -24n],
+    [4n, 7n, 1n],
+    [9n, "rt_b_string_append"],
+    [0n, 9n],
+    [96n, 5n, -48n, 0n],
+    [95n, 0n, 5n, -48n],
+    [2n, 0n, 5n, -40n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const emgOut = xaBeX64LivenessOptR3(emgIr, null, null, null, -1000000000n, null);
+  const dssGcLea = xaBeX64DssScanEx([[14n, 6n, 5n, -24n], [3n, 5n, -48n, 1n], [21n]], -24n, -1000000000n, new Map());
+  const dssRawLea = xaBeX64DssScanEx([[14n, 6n, 5n, -48n], [3n, 5n, -48n, 1n], [21n]], -24n, -1000000000n, new Map());
   if ((al_equal(xaBeX64StDssNhrKept(1515870806n), [true, true, null]) &&
     al_equal(xaBeX64StDssNhrKept(1515870800n), [true, null, null]) &&
     al_equal(xaBeX64StDssNhrKept(1515870726n), [null, true, null]) &&
-    al_equal(xaBeX64StDssNhrKept(0n), [null, null, null]))) {
+    al_equal(xaBeX64StDssNhrKept(0n), [null, null, null]) &&
+    (!(al_truthy(xaBeX64IrHasExactOpP(emgOut, [3n, 5n, -48n, 1n])))) &&
+    (!(al_truthy(xaBeX64IrHasExactOpP(emgOut, [2n, 1n, 5n, -48n])))) &&
+    (!(al_eq(dssGcLea, sym("bail")))) &&
+    al_eq(dssRawLea, sym("bail")))) {
     return true;
   } else {
-    throw new Error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
+    throw new Error("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed");
   }
 }
 

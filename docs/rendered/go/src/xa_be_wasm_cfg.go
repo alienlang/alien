@@ -1646,6 +1646,9 @@ func xaBeWasmMayGrowP(ins any, ng any) any {
 	op := alStr(xaAirInstOp(ins))
 	if alTruthy(xaBeWasmSafepointP(ins, ng)) {
 		return true
+	} else if ((alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) &&
+		(!(alGet(ng, xaAirVCalleeName(xaAirInstArgs(ins))) == nil))) {
+		return nil
 	} else if (alEqual(op, "call.ext.raw") ||
 		alEqual(op, "l.sys") ||
 		alEqual(op, "l.store.wb") ||
@@ -2743,6 +2746,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					vc,
 				)
 			} else {
+				vc1 := xaBeWasmLhMatchV128(ins, ii, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands)
 				return xaBeWasmLhCollectInsts(
 					insts,
 					alWrap((ii + 1)),
@@ -2757,7 +2761,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					aff,
 					sar3,
 					vpPos,
-					cands,
+					func() any { if (vc1 == nil) { return cands }; return vc1 }(),
 				)
 			}
 		} else if (!(alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(acr_ets_wheel).
 -export([wheel_new/2, wheel_cur/1, wheel_live/1, wheel_ret0/1, wheel_ret1/1, wheel_exp_cnt/1, wheel_exp_head/1, wheel_can_alloc_p/1, wheel_node_exp/2, wheel_node_ht/2, wheel_set_ht/3, wheel_schedule/4, wheel_cancel/2, wheel_advance/2, wheel_pop_expired/1]).
 
@@ -231,22 +231,28 @@ wheel_set_ht(W, Nid, NewHt) ->
             i64_vec_set(W, Off, pack_meta(Bkt, NewHt))
     end.
 
-%% Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow.
+%% Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
 % local
 % -spec bucket_for(integer(), integer()) -> integer().
 bucket_for(Cur, Exp) ->
-    D = al_wrap((Exp - Cur)),
-    case (D < 32) of
-        true -> (Exp band 31);
-        false -> case (D < 1024) of
-            true -> al_wrap((32 + ((Exp bsr 5) band 31)));
-            false -> case (D < 32768) of
-                true -> al_wrap((64 + ((Exp bsr 10) band 31)));
-                false -> case (D < 1048576) of
-                    true -> al_wrap((96 + ((Exp bsr 15) band 31)));
-                    false -> case (D < 33554432) of
-                        true -> al_wrap((128 + ((Exp bsr 20) band 31)));
-                        false -> w_bkt_ovf()
+    case (Exp =< Cur) of
+        true -> (al_wrap((Cur + 1)) band 31);
+        false -> case ((Cur < 0) andalso (Exp > al_wrap((1152921504606846975 + Cur)))) of
+            true -> w_bkt_ovf();
+            false -> D = al_wrap((Exp - Cur)),
+            case (D < 32) of
+                true -> (Exp band 31);
+                false -> case (D < 1024) of
+                    true -> al_wrap((32 + ((Exp bsr 5) band 31)));
+                    false -> case (D < 32768) of
+                        true -> al_wrap((64 + ((Exp bsr 10) band 31)));
+                        false -> case (D < 1048576) of
+                            true -> al_wrap((96 + ((Exp bsr 15) band 31)));
+                            false -> case (D < 33554432) of
+                                true -> al_wrap((128 + ((Exp bsr 20) band 31)));
+                                false -> w_bkt_ovf()
+                            end
+                        end
                     end
                 end
             end
@@ -378,43 +384,89 @@ wheel_free_node(W, Nid) ->
         Nid
     ).
 
-%% Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0.
+%% Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
+% local
+% !unique: W: !i64-vec, -> !i64-vec
+% -spec wheel_unlink_exp(list(integer()), integer()) -> list(integer()).
+wheel_unlink_exp(W, Nid) ->
+    Nb = node_base(Nid),
+    Prev = al_at(W, al_wrap((Nb + 1))),
+    Nxt = al_at(W, al_wrap((Nb + 2))),
+    Meta = al_at(W, al_wrap((Nb + 3))),
+    Ec = al_at(W, w_off_exp_cnt()),
+    W1 = case (Prev >= 0) of
+        true -> i64_vec_set(W, al_wrap((node_base(Prev) + 2)), Nxt);
+        false -> i64_vec_set(W, w_off_exp_head(), Nxt)
+    end,
+    W2 = case (Nxt >= 0) of
+        true -> i64_vec_set(W1, al_wrap((node_base(Nxt) + 1)), Prev);
+        false -> W1
+    end,
+    i64_vec_set(
+        i64_vec_set(
+            W2,
+            w_off_exp_cnt(),
+            case (Ec > 0) of
+                true -> al_wrap((Ec - 1));
+                false -> 0
+            end
+        ),
+        al_wrap((Nb + 3)),
+        pack_meta(w_bkt_none(), meta_ht(Meta))
+    ).
+
+%% Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
 % !unique: W: !i64-vec, -> !i64-vec
 % -spec wheel_schedule(list(integer()), integer(), integer(), integer()) -> list(integer()).
 wheel_schedule(W, OldNid, Ht, Exp) ->
     Cur = al_at(W, w_off_cur()),
     Bkt = bucket_for(Cur, Exp),
-    case (OldNid >= 0) of
-        true ->
-            W1 = wheel_unlink(W, OldNid),
-            W2 = wheel_link(W1, OldNid, Bkt, Ht, Exp),
-            i64_vec_set(W2, w_off_ret0(), OldNid);
-        false ->
-            W1_1 = wheel_alloc_node(W),
-            Nid = al_at(W1_1, w_off_ret0()),
-            W2_1 = wheel_link(W1_1, Nid, Bkt, Ht, Exp),
+    Obkt = case (OldNid >= 0) of
+        true -> meta_bkt(al_at(W, al_wrap((node_base(OldNid) + 3))));
+        false -> w_bkt_none()
+    end,
+    case (Obkt < 161) of
+        true -> W1 = wheel_unlink(W, OldNid),
+        W2 = wheel_link(W1, OldNid, Bkt, Ht, Exp),
+        i64_vec_set(W2, w_off_ret0(), OldNid);
+        false -> case (Obkt =:= w_bkt_exp()) of
+            true -> W1_1 = wheel_unlink_exp(W, OldNid),
+            W2_1 = wheel_link(W1_1, OldNid, Bkt, Ht, Exp),
             Live = al_at(W2_1, w_off_live()),
-            i64_vec_set(i64_vec_set(W2_1, w_off_live(), al_wrap((Live + 1))), w_off_ret0(), Nid)
+            i64_vec_set(i64_vec_set(W2_1, w_off_live(), al_wrap((Live + 1))), w_off_ret0(), OldNid);
+            false -> W1_2 = wheel_alloc_node(W),
+            Nid = al_at(W1_2, w_off_ret0()),
+            W2_2 = wheel_link(W1_2, Nid, Bkt, Ht, Exp),
+            Live_1 = al_at(W2_2, w_off_live()),
+            i64_vec_set(i64_vec_set(W2_2, w_off_live(), al_wrap((Live_1 + 1))), w_off_ret0(), Nid)
+        end
     end.
 
-%% Cancel an active TTL node in O(1) and return it to the freelist.
+%% Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
 % !unique: W: !i64-vec, -> !i64-vec
 % -spec wheel_cancel(list(integer()), integer()) -> list(integer()).
 wheel_cancel(W, Nid) ->
     case (Nid < 0) of
         true -> W;
         false ->
-            W1 = wheel_unlink(W, Nid),
-            W2 = wheel_free_node(W1, Nid),
-            Live = al_at(W2, w_off_live()),
-            i64_vec_set(
-                W2,
-                w_off_live(),
-                case (Live > 0) of
-                    true -> al_wrap((Live - 1));
-                    false -> 0
+            Bkt = meta_bkt(al_at(W, al_wrap((node_base(Nid) + 3)))),
+            case (Bkt =:= w_bkt_none()) of
+                true -> W;
+                false -> case (Bkt =:= w_bkt_exp()) of
+                    true -> wheel_free_node(wheel_unlink_exp(W, Nid), Nid);
+                    false -> W1 = wheel_unlink(W, Nid),
+                    W2 = wheel_free_node(W1, Nid),
+                    Live = al_at(W2, w_off_live()),
+                    i64_vec_set(
+                        W2,
+                        w_off_live(),
+                        case (Live > 0) of
+                            true -> al_wrap((Live - 1));
+                            false -> 0
+                        end
+                    )
                 end
-            )
+            end
     end.
 
 %% Build a 32-bit cyclic inclusive mask over buckets [lo..hi] modulo 32.
@@ -429,7 +481,7 @@ range_mask32(Lo, Hi) ->
             (HiMask bor LoMask)
     end.
 
-%% Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now.
+%% Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
 % local
 % !unique: W: !i64-vec, -> !i64-vec
 % -spec drain_chain(list(integer()), integer(), integer()) -> list(integer()).
@@ -451,8 +503,12 @@ drain_chain(W, Nid, Now) ->
                         al_wrap((Nb + 3)),
                         pack_meta(w_bkt_exp(), Ht)
                     ),
+                    W1b = case (Eh >= 0) of
+                        true -> i64_vec_set(W1, al_wrap((node_base(Eh) + 1)), Nid);
+                        false -> W1
+                    end,
                     W2 = i64_vec_set(
-                        i64_vec_set(i64_vec_set(W1, w_off_exp_head(), Nid), w_off_exp_cnt(), al_wrap((Ec + 1))),
+                        i64_vec_set(i64_vec_set(W1b, w_off_exp_head(), Nid), w_off_exp_cnt(), al_wrap((Ec + 1))),
                         w_off_live(),
                         case (Live > 0) of
                             true -> al_wrap((Live - 1));
@@ -494,15 +550,15 @@ sweep_level(W, Lvl, Cur, Now) ->
     Shift = al_wrap((Lvl * 5)),
     CLo = (Cur bsr (Shift band 63)),
     CHi = (Now bsr (Shift band 63)),
-    Step = al_wrap((CHi - CLo)),
-    case (Step =< 0) of
+    case (CHi =< CLo) of
         true -> W;
         false ->
             Bm = al_at(W, al_wrap((w_off_bm0() + Lvl))),
             case (Bm =:= 0) of
                 true -> W;
                 false ->
-                    Todo = case (Step >= 32) of
+                    Ovf = ((CLo < 0) andalso (CHi > al_wrap((1152921504606846975 + CLo)))),
+                    Todo = case (al_truthy(Ovf) orelse (al_wrap((CHi - CLo)) >= 32)) of
                         true -> Bm;
                         false -> (Bm band range_mask32((al_wrap((CLo + 1)) band 31), (CHi band 31)))
                     end,
@@ -557,8 +613,12 @@ wheel_pop_expired(W) ->
             Nxt = al_at(W, al_wrap((Nb + 2))),
             Ht = meta_ht(al_at(W, al_wrap((Nb + 3)))),
             Ec = al_at(W, w_off_exp_cnt()),
+            W0 = case (Nxt >= 0) of
+                true -> i64_vec_set(W, al_wrap((node_base(Nxt) + 1)), -1);
+                false -> W
+            end,
             W1 = i64_vec_set(
-                i64_vec_set(W, w_off_exp_head(), Nxt),
+                i64_vec_set(W0, w_off_exp_head(), Nxt),
                 w_off_exp_cnt(),
                 case (Ec > 0) of
                     true -> al_wrap((Ec - 1));
@@ -570,6 +630,10 @@ wheel_pop_expired(W) ->
     end.
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

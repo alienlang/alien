@@ -1210,8 +1210,8 @@ AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnv
     AmStagedScroll *ss = &app->staged_scroll[0];
     if (o->list_id != ss->list_id || o->req_jump_seq > o->jump_seq) return false;
     int64_t clamped = am_clamp_i64(ss->scroll_y, 0, o->max_scroll);
-    int64_t nv = ss->velocity < 0 ? -ss->velocity : ss->velocity;
-    int64_t ov = o->velocity < 0 ? -o->velocity : o->velocity;
+    int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;
+    int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;
     if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return false;
     if (o->total_items > 0U && o->h > 0) {
         if (o->item_h <= 0) return false;

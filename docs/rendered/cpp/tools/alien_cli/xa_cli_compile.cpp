@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 144 fns, 0 structs | 60 effectful]
+// [Alien pure view (cpp) | 146 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 
 #include <any>
@@ -1544,12 +1544,36 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Return the effective optimization flag (`-O1`, `-O2`, or `-Os`) from CLI options `opts`.
+// local
+[[nodiscard]] std::string xac_opt_flag(XacOpts opts) {
+  if (al_truthy(al_get(opts, "opt-size"))) {
+    return "-Os";
+  } else if (al_truthy(al_get(opts, "o2"))) {
+    return "-O2";
+  } else {
+    return "-O1";
+  }
+}
+
+/// Return the S-expression encoding of the optimization level (`size`, `t`, or `nil`) for compiler `--args`.
+// local
+[[nodiscard]] std::string xac_o2_sexp(XacOpts opts) {
+  if (al_truthy(al_get(opts, "opt-size"))) {
+    return "size";
+  } else if (al_truthy(al_get(opts, "o2"))) {
+    return "t";
+  } else {
+    return "nil";
+  }
+}
+
 /// Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 /// `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 [[nodiscard]] std::string xac_air_full_prof_args(XacOpts opts) {
   const auto trace_raw = al_get(opts, "trace");
   const auto trace_enc = al_if(al_is_null(trace_raw), [&]() { return "nil"; }, [&]() { return xac_lisp_str(trace_raw); });
-  return al_cat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (al_truthy(al_get(opts, "no-shake")) ? "nil " : "t "), (al_truthy(al_get(opts, "profile")) ? "t " : "nil "), "t ", (al_truthy(al_get(opts, "o2")) ? "t " : "nil "), (al_truthy(al_get(opts, "check-contracts")) ? "t " : "nil "), trace_enc, ")");
+  return al_cat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (al_truthy(al_get(opts, "no-shake")) ? "nil " : "t "), (al_truthy(al_get(opts, "profile")) ? "t " : "nil "), "t ", xac_o2_sexp(opts), " ", (al_truthy(al_get(opts, "check-contracts")) ? "t " : "nil "), trace_enc, ")");
 }
 
 /// Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
@@ -1923,14 +1947,15 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto caps = al_get(opts, "caps");
   return (((!al_is_null(caps)) && (!(al_equal(caps, "all")))) ||
     (!(al_is_null(al_get(opts, "check-contracts")))) ||
-    (!(al_is_null(al_get(opts, "debug-spec")))));
+    (!(al_is_null(al_get(opts, "debug-spec")))) ||
+    (!(al_is_null(al_get(opts, "opt-size")))));
 }
 
 /// Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
 /// `xac-debug-spec` source description or nil.
 [[nodiscard]] std::string xac_acr_opts_args(XacOpts opts) {
   const auto spec = al_get(opts, "debug-spec");
-  return al_cat("(", (al_truthy(al_get(opts, "o2")) ? "t " : "nil "), (al_truthy(al_get(opts, "acr-coop")) ? "nil " : "t "), (al_truthy(al_get(opts, "acr-rt-qos")) ? "t " : "nil "), xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (al_truthy(al_get(opts, "check-contracts")) ? "t " : "nil "), al_if(al_is_null(spec), [&]() { return "nil"; }, [&]() { return spec; }), ")");
+  return al_cat("(", xac_o2_sexp(opts), " ", (al_truthy(al_get(opts, "acr-coop")) ? "nil " : "t "), (al_truthy(al_get(opts, "acr-rt-qos")) ? "t " : "nil "), xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (al_truthy(al_get(opts, "check-contracts")) ? "t " : "nil "), al_if(al_is_null(spec), [&]() { return "nil"; }, [&]() { return spec; }), ")");
 }
 
 /// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
@@ -1960,7 +1985,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 return al_or(
                   (!(al_is_null(al_get(opts, "trace")))),
                   [&]() -> AlVal {
-                    return al_get(opts, "no-shake");
+                    return al_or(
+                      (!(al_is_null(al_get(opts, "opt-size")))),
+                      [&]() -> AlVal {
+                        return al_get(opts, "no-shake");
+                      }
+                    );
                   }
                 );
               }
@@ -2789,7 +2819,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r2d = al_if((!al_is_null(dp_f)), [&]() { return al_cons(dp_f, r2d0); }, [&]() { return r2d0; });
   const auto fpc = al_get(opts, "fp-contract");
   const auto r2e = al_if(al_is_null(fpc), [&]() { return r2d; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r2d); });
-  const auto r3 = al_cons((al_truthy(al_get(opts, "o2")) ? "-O2" : "-O1"), r2e);
+  const auto r3 = al_cons(xac_opt_flag(opts), r2e);
   const auto r4 = xac_push_opt_kv(r3, "--file", al_get(opts, "file"));
   return al_reverse(r4);
 }
@@ -2822,7 +2852,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r4 = xac_push_opt_kv(r3, "--minos", al_get(opts, "minos"));
   const auto r5 = xac_push_opt_kv(r4, "--sdk-version", al_get(opts, "sdk-version"));
   const auto r5a = xac_push_opt_kv(r5, "--gc-size", al_get(opts, "gc-size"));
-  const auto r6 = al_cons((al_truthy(al_get(opts, "o2")) ? "-O2" : "-O1"), r5a);
+  const auto r6 = al_cons(xac_opt_flag(opts), r5a);
   const auto r7 = xac_push_opt_kv(r6, "--caps", al_get(opts, "caps"));
   const auto r8 = [&]() -> AlVal {
     if (al_truthy(al_get(opts, "no-typecheck"))) {

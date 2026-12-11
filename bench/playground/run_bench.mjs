@@ -132,22 +132,35 @@ const beSsrBench = await medianMs(async () => {
 }, 7);
 
 const whMod = await compileWasmModule(fs.readFileSync(path.join(distDir, "alienpic_warehouse.wasm")));
-const whCaller = createStatelessWasmCaller({ module: whMod, label: "bench_wh" });
+const whCaller = createStatelessWasmCaller({
+  module: whMod,
+  maxLinearBytes: 64 * 1024 * 1024,
+  largePayloadThreshold: 48 * 1024 * 1024,
+  label: "bench_wh",
+});
 const uB64 = readPackB64("users_dim_200");
 const a10kB64 = readPackB64("account_events_10k");
 const e40kB64 = readPackB64("engagement_events_40k");
 const e1500B64 = readPackB64("engagement_events_1500");
 
-const runWh = (aql) => {
-  const r = whCaller.callJson("wh_query_aql", TE.encode(JSON.stringify({
+const runWh = (aql, caller = whCaller) => {
+  const r = caller.callJson("wh_query_aql", TE.encode(JSON.stringify({
     users_dim_b64: uB64, account_events_b64: a10kB64, engagement_events_b64: e40kB64, aql,
   })));
   if (!r.ok || !r.rows?.length) throw new Error(`wh_query_aql failed: ${r.error}`);
   return r.rows.length;
 };
-const whFunnelBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.funnel), 3);
-const whJoinBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.top_users), 3);
-const whCteBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.cte_window), 3);
+const coldOnceMs = (fn) => {
+  const t0 = performance.now();
+  fn();
+  return Number((performance.now() - t0).toFixed(2));
+};
+const whFunnelColdMs = coldOnceMs(() => runWh(WAREHOUSE_PRESETS.funnel, createStatelessWasmCaller({ module: whMod, maxLinearBytes: 64 * 1024 * 1024, largePayloadThreshold: 48 * 1024 * 1024, label: "wh_cold_f" })));
+const whJoinColdMs = coldOnceMs(() => runWh(WAREHOUSE_PRESETS.top_users, createStatelessWasmCaller({ module: whMod, maxLinearBytes: 64 * 1024 * 1024, largePayloadThreshold: 48 * 1024 * 1024, label: "wh_cold_j" })));
+const whCteColdMs = coldOnceMs(() => runWh(WAREHOUSE_PRESETS.cte_window, createStatelessWasmCaller({ module: whMod, maxLinearBytes: 64 * 1024 * 1024, largePayloadThreshold: 48 * 1024 * 1024, label: "wh_cold_c" })));
+const whFunnelBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.funnel), 5);
+const whJoinBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.top_users), 5);
+const whCteBench = await medianMs(() => runWh(WAREHOUSE_PRESETS.cte_window), 5);
 
 const mlSplit = whCaller.callJson("wh_extract_ml_split", TE.encode(JSON.stringify({
   engagement_events_b64: e1500B64, max_train: 200, max_val: 120,
@@ -163,18 +176,30 @@ const mlStepBench = await medianMs(() => {
   })));
   if (!r.ok || !Number.isFinite(r.eng_loss)) throw new Error(`ml_train_step failed: ${r.error}`);
   return Number(r.eng_loss.toFixed(4));
-}, 3);
+}, 5);
 
 const llmMod = await compileWasmModule(fs.readFileSync(path.join(distDir, "alienpic_llm.wasm")));
-const llmCaller = createStatelessWasmCaller({ module: llmMod, label: "bench_llm" });
+const llmCaller = createStatelessWasmCaller({
+  module: llmMod,
+  maxLinearBytes: 64 * 1024 * 1024,
+  largePayloadThreshold: 48 * 1024 * 1024,
+  label: "bench_llm",
+});
 const llmB64 = readPackB64("alienpic_agent_llm_q8");
+const llmColdMs = coldOnceMs(() => {
+  const c = createStatelessWasmCaller({ module: llmMod, maxLinearBytes: 64 * 1024 * 1024, largePayloadThreshold: 48 * 1024 * 1024, label: "llm_cold" });
+  const r = c.callJson("llm_generate", TE.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7,
+  })), { initCap: 131072 });
+  if (!r.ok || !r.text) throw new Error(`llm_generate cold failed: ${r.error}`);
+});
 const llmBench = await medianMs(() => {
   const r = llmCaller.callJson("llm_generate", TE.encode(JSON.stringify({
     pack_b64: llmB64, prompt: "U: show europa photos\nA: ", max_new_tokens: 32, temperature: 0.0, seed: 7,
   })), { initCap: 131072 });
   if (!r.ok || !r.text) throw new Error(`llm_generate failed: ${r.error}`);
   return r.gen_tokens || 1;
-}, 3);
+}, 5);
 
 const osHost = await createAlienOsHost({
   osWasmBytes: fs.readFileSync(path.join(distDir, "alien_os.wasm")),
@@ -202,8 +227,12 @@ const runMetrics = {
   warehouse_40k_funnel_ms: whFunnelBench.ms,
   warehouse_40k_join_ms: whJoinBench.ms,
   warehouse_40k_cte_window_ms: whCteBench.ms,
+  warehouse_40k_funnel_cold_ms: whFunnelColdMs,
+  warehouse_40k_join_cold_ms: whJoinColdMs,
+  warehouse_40k_cte_window_cold_ms: whCteColdMs,
   ml_dcnv2_step48_ms: mlStepBench.ms,
   llm_minigpt_gen_ms: llmBench.ms,
+  llm_minigpt_gen_cold_ms: llmColdMs,
   llm_minigpt_tokens: llmBench.sample,
   llm_minigpt_tok_per_sec: Number(((llmBench.sample * 1000) / Math.max(0.1, llmBench.ms)).toFixed(1)),
   os_snapshot_10dom_ms: osSnapBench.ms,

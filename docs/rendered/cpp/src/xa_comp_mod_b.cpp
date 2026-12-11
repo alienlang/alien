@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 0 structs | 11 effectful]
+// [Alien pure view (cpp) | 124 fns, 0 structs | 11 effectful]
 
 #include <any>
 #include <cstddef>
@@ -516,6 +516,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
+template <typename C> inline std::string al_bytes_concat(const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; for (const auto& s : xs) out += al_str(s); return out;
+  } else { (void)xs; return {}; }
+}
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
+inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 
 [[nodiscard]] AlVal xa_par_pack_cacc(auto cacc, auto rev_idx, auto pk_fwd, auto rels_fwd);
@@ -528,6 +535,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_jit_aln_canon(auto full, auto uforms, auto symalist, auto jitvbase, auto entry);
 [[nodiscard]] AlVal xa_jit_aln_diag(auto full, auto symalist);
 [[nodiscard]] AlVal xa_jit_aln_overlap(auto uforms, auto embed, auto symalist, auto jitvbase, auto entry, auto pm);
+[[nodiscard]] AlVal xa_fev_clo_p(auto v);
+[[nodiscard]] AlVal xa_fev_apply_bi(auto hn, auto args, auto fuel, auto mem);
+[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto in_q, auto stk);
 [[nodiscard]] AlVal xa_umac_syms_in_next(auto forms, auto cmap, auto dups, AlMap csym, auto out);
 
 /// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
@@ -2609,7 +2619,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+/// Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 // local
 [[nodiscard]] AlVal xa_fev_safe_cat(auto args, auto tot, auto rev_acc, auto fuel, auto mem) {
   if (al_is_null(args)) {
@@ -2624,7 +2634,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     return nullptr;
   } else {
     const auto nt = al_fx_add(tot, al_len(al_head(args)));
-    if (nt > int64_t{65536}) {
+    if (nt > int64_t{262144}) {
       return nullptr;
     } else {
       return xa_fev_safe_cat(al_tail(args), nt, al_cons(al_head(args), rev_acc), fuel, mem);
@@ -2643,7 +2653,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     const auto b = al_tail(al_head(stk));
     const auto rem = al_tail(stk);
     const auto f1 = al_fx_sub(fuel, int64_t{1});
-    if (al_eq(a, b)) {
+    if (al_truthy(xa_fev_clo_p(a)) || al_truthy(xa_fev_clo_p(b))) {
+      return nullptr;
+    } else if (al_eq(a, b)) {
       return xa_fev_safe_equal(rem, f1);
     } else if (al_is_pair(a) && al_is_pair(b)) {
       return xa_fev_safe_equal(
@@ -2749,14 +2761,55 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   );
 }
 
+/// Variadic fixnum sum loop for `+` with 2+ arguments; returns `(list t sum fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+[[nodiscard]] AlVal xa_fev_sum_loop(auto xs, auto acc, auto fuel, auto mem) {
+  if (al_is_null(xs)) {
+    return al_list(true, acc, fuel, mem);
+  } else if (!al_truthy(xa_fev_fixp(al_head(xs)))) {
+    return nullptr;
+  } else {
+    const auto r = (acc + al_head(xs));
+    if (al_truthy(xa_fixnum_fits(r))) {
+      return xa_fev_sum_loop(al_tail(xs), r, fuel, mem);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Variadic fixnum product loop for `*` with 2+ arguments; returns `(list t prod fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+[[nodiscard]] AlVal xa_fev_mul_loop(auto xs, auto acc, auto fuel, auto mem) {
+  if (al_is_null(xs)) {
+    return al_list(true, acc, fuel, mem);
+  } else if (!al_truthy(xa_fev_fixp(al_head(xs)))) {
+    return nullptr;
+  } else {
+    const auto b = al_head(xs);
+    if ((acc >= int64_t{-100000000}) &&
+      (acc <= int64_t{100000000}) &&
+      (b >= int64_t{-100000000}) &&
+      (b <= int64_t{100000000})) {
+      return xa_fev_mul_loop(al_tail(xs), al_fx_mul(acc, b), fuel, mem);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
 // local
 [[nodiscard]] AlVal xa_fev_bi_num(auto hn, auto args, auto fuel, auto mem) {
-  if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
+  if (al_equal(hn, "+") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+    return xa_fev_sum_loop(args, int64_t{0}, fuel, mem);
+  } else if (al_equal(hn, "*") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+    return xa_fev_mul_loop(args, int64_t{1}, fuel, mem);
+  } else if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
     const auto a = al_head(args);
     const auto b = al_nth(int64_t{1}, args);
     if (al_truthy(xa_fev_fixp(a)) && al_truthy(xa_fev_fixp(b))) {
-      if (al_equal(hn, "fx+") || al_equal(hn, "+")) {
+      if (al_equal(hn, "fx+")) {
         const auto r = (a + b);
         if (al_truthy(xa_fixnum_fits(r))) {
           return al_list(true, r, fuel, mem);
@@ -2770,7 +2823,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         } else {
           return nullptr;
         }
-      } else if (al_equal(hn, "fx*") || al_equal(hn, "*")) {
+      } else if (al_equal(hn, "fx*")) {
         if ((a >= int64_t{-100000000}) &&
           (a <= int64_t{100000000}) &&
           (b >= int64_t{-100000000}) &&
@@ -2823,6 +2876,47 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// True when `v` is an internal direct-host evaluator closure object (must never leak as a vector or AST datum).
+[[nodiscard]] AlVal xa_fev_clo_p(auto v) {
+  return (al_is_vec(v) && (al_len(v) == int64_t{4}) && al_eq(al_at_c<0>(v), al_sym("__fev_clo")));
+}
+
+/// True when any node in bounded worklist `stk` is an internal direct-host closure object.
+[[nodiscard]] AlVal xa_fev_has_clo_p(auto stk) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_truthy(xa_fev_clo_p(x))) {
+      return true;
+    } else if (al_is_pair(x)) {
+      return xa_fev_has_clo_p(al_cons(al_head(x), al_cons(al_tail(x), rem)));
+    } else {
+      return xa_fev_has_clo_p(rem);
+    }
+  }
+}
+
+/// Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
+// local
+[[nodiscard]] AlVal xa_fev_safe_bcat_scan(auto xs, auto tot, auto fuel, auto mem) {
+  if ((fuel <= int64_t{0}) || (mem <= int64_t{0})) {
+    return nullptr;
+  } else if (al_is_null(xs)) {
+    return al_cons(tot, fuel);
+  } else if (al_is_pair(xs) && al_is_str(al_head(xs))) {
+    const auto nt = al_fx_add(tot, al_len(al_head(xs)));
+    if (al_fx_sub(mem, al_fx_add(nt, int64_t{32})) <= int64_t{0}) {
+      return nullptr;
+    } else {
+      return xa_fev_safe_bcat_scan(al_tail(xs), nt, al_fx_sub(fuel, int64_t{1}), mem);
+    }
+  } else {
+    return nullptr;
+  }
+}
+
 /// Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
 // local
 [[nodiscard]] AlVal xa_fev_bi_str(auto hn, auto args, auto n, auto fuel, auto mem) {
@@ -2838,6 +2932,54 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         return nullptr;
       } else {
         return al_list(true, s, fuel, m1);
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "symbol-to-string")) {
+    if ((n == int64_t{1}) && al_is_sym(al_head(args))) {
+      const auto s = al_str(al_head(args));
+      const auto m1 = al_fx_sub(mem, al_fx_add(al_len(s), int64_t{32}));
+      if (m1 <= int64_t{0}) {
+        return nullptr;
+      } else {
+        return al_list(true, s, fuel, m1);
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "bytes-byte")) {
+    if ((n == int64_t{1}) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      (al_head(args) >= int64_t{0}) &&
+      (al_head(args) <= int64_t{255}) &&
+      (mem > int64_t{32})) {
+      return al_list(true, al_bytes_byte(al_head(args)), fuel, al_fx_sub(mem, int64_t{32}));
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "bytes-u32")) {
+    if ((n == int64_t{1}) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      (al_head(args) >= int64_t{0}) &&
+      (al_head(args) <= int64_t{4294967295LL}) &&
+      (mem > int64_t{32})) {
+      return al_list(true, al_bytes_u32(al_head(args)), fuel, al_fx_sub(mem, int64_t{32}));
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "bytes-concat")) {
+    if (n == int64_t{1}) {
+      const auto sc = xa_fev_safe_bcat_scan(al_head(args), int64_t{0}, fuel, mem);
+      if (al_is_null(sc)) {
+        return nullptr;
+      } else {
+        const auto m1 = al_fx_sub(mem, al_fx_add(al_head(sc), int64_t{32}));
+        if (m1 <= int64_t{0}) {
+          return nullptr;
+        } else {
+          return al_list(true, al_bytes_concat(al_head(args)), al_tail(sc), m1);
+        }
       }
     } else {
       return nullptr;
@@ -2878,7 +3020,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       const auto a = al_head(args);
       if (al_is_str(a)) {
         return al_list(true, al_len(a), fuel, mem);
-      } else if ((!(al_equal(hn, "string-length"))) && al_is_vec(a)) {
+      } else if ((!(al_equal(hn, "string-length"))) && al_is_vec(a) && (!al_truthy(xa_fev_clo_p(a)))) {
         return al_list(true, al_len(a), fuel, mem);
       } else if ((!(al_equal(hn, "string-length"))) && (al_is_null(a) || al_is_pair(a))) {
         const auto pl = xa_fev_plen_lim(a, int64_t{0}, fuel);
@@ -2950,7 +3092,11 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       const auto i = al_nth(int64_t{1}, args);
       if (al_is_str(a) && (i >= int64_t{0}) && (i < al_len(a))) {
         return al_list(true, al_at(a, i), fuel, mem);
-      } else if (al_equal(hn, "at") && al_is_vec(a) && (i >= int64_t{0}) && (i < al_len(a))) {
+      } else if (al_equal(hn, "at") &&
+        al_is_vec(a) &&
+        (!al_truthy(xa_fev_clo_p(a))) &&
+        (i >= int64_t{0}) &&
+        (i < al_len(a))) {
         return al_list(true, al_vec_ref(a, i), fuel, mem);
       } else if (al_equal(hn, "at") && al_is_pair(a)) {
         return xa_fev_safe_nth(i, a, fuel, mem);
@@ -2980,6 +3126,169 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     }
   } else {
     return xa_fev_bi_num(hn, args, fuel, mem);
+  }
+}
+
+/// Fast symbol-keyed dispatch for hot pure builtins in `xa-fev-apply-call`, falling back to string-keyed `xa-fev-apply-bi`.
+[[nodiscard]] AlVal xa_fev_apply_bi_sym(auto hd, auto args, auto fuel, auto mem) {
+  if ((fuel <= int64_t{1}) || (mem <= int64_t{0})) {
+    return nullptr;
+  } else if (al_eq(hd, al_sym("cons"))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      (mem > int64_t{32})) {
+      return al_list(
+        true,
+        al_cons(al_head(args), al_head(al_tail(args))),
+        al_fx_sub(fuel, int64_t{3}),
+        al_fx_sub(mem, int64_t{32})
+      );
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("car"))) {
+    if (al_is_pair(args) && al_is_null(al_tail(args)) && al_is_pair(al_head(args))) {
+      return al_list(true, al_head(al_head(args)), al_fx_sub(fuel, int64_t{2}), mem);
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("cdr"))) {
+    if (al_is_pair(args) && al_is_null(al_tail(args)) && al_is_pair(al_head(args))) {
+      return al_list(true, al_tail(al_head(args)), al_fx_sub(fuel, int64_t{2}), mem);
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("null")) || al_eq(hd, al_sym("not"))) {
+    if (al_is_pair(args) && al_is_null(al_tail(args))) {
+      return al_list(true, al_is_null(al_head(args)), al_fx_sub(fuel, int64_t{2}), mem);
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("byte"))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_is_str(al_head(args)) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      const auto s = al_head(args);
+      const auto i = al_head(al_tail(args));
+      if ((i >= int64_t{0}) && (i < al_len(s))) {
+        return al_list(true, al_at(s, i), al_fx_sub(fuel, int64_t{3}), mem);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("=")) || al_eq(hd, al_sym("fx="))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      return al_list(
+        true,
+        (al_head(args) == al_head(al_tail(args))),
+        al_fx_sub(fuel, int64_t{3}),
+        mem
+      );
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("<")) || al_eq(hd, al_sym("fx<"))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      return al_list(
+        true,
+        (al_head(args) < al_head(al_tail(args))),
+        al_fx_sub(fuel, int64_t{3}),
+        mem
+      );
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym(">=")) || al_eq(hd, al_sym("fx>="))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      return al_list(
+        true,
+        (al_head(args) >= al_head(al_tail(args))),
+        al_fx_sub(fuel, int64_t{3}),
+        mem
+      );
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("<=")) || al_eq(hd, al_sym("fx<="))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      return al_list(
+        true,
+        (al_head(args) <= al_head(al_tail(args))),
+        al_fx_sub(fuel, int64_t{3}),
+        mem
+      );
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("+")) || al_eq(hd, al_sym("fx+"))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      const auto r = (al_head(args) + al_head(al_tail(args)));
+      if (al_truthy(xa_fixnum_fits(r))) {
+        return al_list(true, r, al_fx_sub(fuel, int64_t{3}), mem);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_fev_apply_bi(al_str(hd), args, fuel, mem);
+    }
+  } else if (al_eq(hd, al_sym("-")) || al_eq(hd, al_sym("fx-"))) {
+    if (al_is_pair(args) &&
+      al_is_pair(al_tail(args)) &&
+      al_is_null(al_tail(al_tail(args))) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      al_truthy(xa_fev_fixp(al_head(al_tail(args))))) {
+      const auto r = (al_head(args) - al_head(al_tail(args)));
+      if (al_truthy(xa_fixnum_fits(r))) {
+        return al_list(true, r, al_fx_sub(fuel, int64_t{3}), mem);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_eq(hd, al_sym("bytes-byte"))) {
+    if (al_is_pair(args) &&
+      al_is_null(al_tail(args)) &&
+      al_truthy(xa_fev_fixp(al_head(args))) &&
+      (al_head(args) >= int64_t{0}) &&
+      (al_head(args) <= int64_t{255}) &&
+      (mem > int64_t{32})) {
+      return al_list(
+        true,
+        al_bytes_byte(al_head(args)),
+        al_fx_sub(fuel, int64_t{2}),
+        al_fx_sub(mem, int64_t{32})
+      );
+    } else {
+      return nullptr;
+    }
+  } else {
+    return xa_fev_apply_bi(al_str(hd), args, fuel, mem);
   }
 }
 
@@ -3108,7 +3417,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         return nullptr;
       }
     } else if (al_equal(hn, "vecp")) {
-      if (n == int64_t{1}) {
+      if ((n == int64_t{1}) && (!al_truthy(xa_fev_clo_p(al_head(args))))) {
         return al_list(true, al_is_vec(al_head(args)), f1, mem);
       } else {
         return nullptr;
@@ -3117,7 +3426,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       if (n == int64_t{2}) {
         const auto a = al_head(args);
         const auto b = al_nth(int64_t{1}, args);
-        if (al_eq(a, b)) {
+        if (al_truthy(xa_fev_clo_p(a)) || al_truthy(xa_fev_clo_p(b))) {
+          return nullptr;
+        } else if (al_eq(a, b)) {
           return al_list(true, true, f1, mem);
         } else if ((al_is_str(a) && al_is_str(b)) ||
           (al_is_f64(a) && al_is_f64(b)) ||
@@ -3133,7 +3444,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         return nullptr;
       }
     } else if (al_equal(hn, "equal")) {
-      if (n == int64_t{2}) {
+      if ((n == int64_t{2}) &&
+        (!al_truthy(xa_fev_clo_p(al_head(args)))) &&
+        (!(al_truthy(xa_fev_clo_p(al_nth(int64_t{1}, args)))))) {
         const auto r = xa_fev_safe_equal(al_list(al_cons(al_head(args), al_nth(int64_t{1}, args))), f1);
         if (al_is_null(r)) {
           return nullptr;
@@ -3485,6 +3798,308 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     } else {
       return nullptr;
     }
+  }
+}
+
+/// True when symbol string `s` (length `n`) spells `module`, `import`, `newtype`, or `<alias>/newtype` (case-insensitive).
+// local
+[[nodiscard]] bool xa_umac_decl_cand_p(auto s, int64_t n) {
+  if (n == int64_t{6}) {
+    const auto c0 = al_at_c<0>(s);
+    const auto c1 = al_at_c<1>(s);
+    if (((c0 == int64_t{109}) || (c0 == int64_t{77})) &&
+      ((c1 == int64_t{111}) || (c1 == int64_t{79}))) {
+      return al_equal(al_string_downcase(s), "module");
+    } else if (((c0 == int64_t{105}) || (c0 == int64_t{73})) &&
+      ((c1 == int64_t{109}) || (c1 == int64_t{77}))) {
+      return al_equal(al_string_downcase(s), "import");
+    } else {
+      return false;
+    }
+  } else if (n == int64_t{7}) {
+    const auto c0 = al_at_c<0>(s);
+    const auto c1 = al_at_c<1>(s);
+    return (((c0 == int64_t{110}) || (c0 == int64_t{78})) &&
+      ((c1 == int64_t{101}) || (c1 == int64_t{69})) &&
+      al_equal(al_string_downcase(s), "newtype"));
+  } else if ((n > int64_t{8}) && (al_at(s, al_fx_sub(n, int64_t{8})) == int64_t{47})) {
+    const auto c1 = al_at(s, al_fx_sub(n, int64_t{7}));
+    const auto c2 = al_at(s, al_fx_sub(n, int64_t{6}));
+    return (((c1 == int64_t{110}) || (c1 == int64_t{78})) &&
+      ((c2 == int64_t{101}) || (c2 == int64_t{69})) &&
+      al_string_eq_at(al_string_downcase(s), al_fx_sub(n, int64_t{8}), "/newtype"));
+  } else {
+    return false;
+  }
+}
+
+/// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+// local
+[[nodiscard]] int64_t xa_umac_ps_sym(auto x, auto in_q, int64_t fl) {
+  const auto s = al_str(x);
+  const auto n = al_len(s);
+  if ((n >= int64_t{2}) && (al_at_c<0>(s) == int64_t{95}) && (al_at_c<1>(s) == int64_t{95})) {
+    const auto fl1 = al_if(al_truthy(in_q), [&]() { return fl; }, [&]() { return (fl | int64_t{2}); });
+    if ((n >= int64_t{7}) &&
+      (al_at_c<4>(s) == int64_t{95}) &&
+      al_truthy([&]() -> AlVal {
+        const auto c2 = al_at_c<2>(s);
+        const auto c3 = al_at_c<3>(s);
+        return (((c2 == int64_t{109}) || (c2 == int64_t{77})) &&
+          ((c3 == int64_t{103}) || (c3 == int64_t{71})));
+      }())) {
+      return (fl1 | int64_t{32});
+    } else {
+      return fl1;
+    }
+  } else {
+    return fl;
+  }
+}
+
+/// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
+/// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+/// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+/// atoms from masking subsequent elements.
+// local
+[[nodiscard]] int64_t xa_umac_ps_walk(auto x, auto in_q, auto is_hd, auto stk, int64_t fl) {
+  if (al_is_pair(x)) {
+    const auto hd = al_head(x);
+    const auto tl = al_tail(x);
+    if (al_truthy(is_hd) && (!al_truthy(in_q)) && al_eq(hd, al_sym("quote"))) {
+      return xa_umac_ps_walk(tl, true, nullptr, stk, fl);
+    } else if (al_is_pair(hd)) {
+      const auto hd0 = al_head(hd);
+      const auto is_q = ((!al_truthy(in_q)) && al_eq(hd0, al_sym("quote")));
+      const auto fl1 = [&]() -> AlVal {
+        if ((!al_truthy(in_q)) && (!al_truthy(is_q)) && al_is_sym(hd0) && (!al_is_null(hd0))) {
+          const auto s = al_str(hd0);
+          const auto n = al_len(s);
+          const auto fl0 = xa_umac_ps_sym(hd0, nullptr, fl);
+          if (xa_umac_decl_cand_p(s, n)) {
+            return (fl0 | int64_t{4});
+          } else {
+            return fl0;
+          }
+        } else {
+          return fl;
+        }
+      }();
+      if (al_truthy(is_q)) {
+        return xa_umac_ps_walk(
+          al_tail(hd),
+          true,
+          nullptr,
+          al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(al_list(tl, nullptr, nullptr), stk); }),
+          fl1
+        );
+      } else {
+        return xa_umac_ps_walk(
+          al_if(((!al_truthy(in_q)) && al_is_sym(hd0)), [&]() { return al_tail(hd); }, [&]() { return hd; }),
+          in_q,
+          (!((!al_truthy(in_q)) && al_is_sym(hd0))),
+          al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(al_list(tl, in_q, nullptr), stk); }),
+          fl1
+        );
+      }
+    } else if (al_is_sym(hd) && (!al_is_null(hd))) {
+      const auto fl0 = xa_umac_ps_sym(hd, in_q, fl);
+      const auto fl1 = [&]() -> AlVal {
+        if (al_truthy(is_hd) &&
+          (!al_truthy(in_q)) &&
+          xa_umac_decl_cand_p(al_str(hd), al_len(al_str(hd)))) {
+          return (fl0 | int64_t{4});
+        } else {
+          return fl0;
+        }
+      }();
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, fl1);
+    } else if (al_is_vec(hd)) {
+      return xa_umac_ps_walk(
+        tl,
+        in_q,
+        nullptr,
+        xa_umac_push_vec_q(hd, int64_t{0}, al_len(hd), in_q, stk),
+        (fl | int64_t{1})
+      );
+    } else if (al_is_f64(hd)) {
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, (fl | int64_t{1}));
+    } else {
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, fl);
+    }
+  } else if (al_is_sym(x) && (!al_is_null(x))) {
+    const auto fl1 = xa_umac_ps_sym(x, in_q, fl);
+    if (al_is_null(stk)) {
+      return fl1;
+    } else {
+      const auto it = al_head(stk);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(stk),
+        fl1
+      );
+    }
+  } else if (al_is_vec(x)) {
+    const auto s1 = xa_umac_push_vec_q(x, int64_t{0}, al_len(x), in_q, stk);
+    const auto fl1 = (fl | int64_t{1});
+    if (al_is_null(s1)) {
+      return fl1;
+    } else {
+      const auto it = al_head(s1);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(s1),
+        fl1
+      );
+    }
+  } else if (al_is_f64(x)) {
+    const auto fl1 = (fl | int64_t{1});
+    if (al_is_null(stk)) {
+      return fl1;
+    } else {
+      const auto it = al_head(stk);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(stk),
+        fl1
+      );
+    }
+  } else if (al_is_null(stk)) {
+    return fl;
+  } else {
+    const auto it = al_head(stk);
+    return xa_umac_ps_walk(
+      al_nth(int64_t{0}, it),
+      al_nth(int64_t{1}, it),
+      al_nth(int64_t{2}, it),
+      al_tail(stk),
+      fl
+    );
+  }
+}
+
+/// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+// local
+[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto in_q, auto stk) {
+  if (i >= n) {
+    return stk;
+  } else {
+    return xa_umac_push_vec_q(
+      v,
+      al_fx_add(i, int64_t{1}),
+      n,
+      in_q,
+      al_cons(al_list(al_at(v, i), in_q, true), stk)
+    );
+  }
+}
+
+/// Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
+// local
+[[nodiscard]] int64_t xa_umac_prescan_top_stk(auto forms, auto in_mod, auto stk, int64_t fl) {
+  if (!al_is_pair(forms)) {
+    const auto fl1 = al_if(al_is_null(forms), [&]() { return fl; }, [&]() { return xa_umac_ps_walk(forms, nullptr, true, nullptr, fl); });
+    if (al_is_null(stk)) {
+      return fl1;
+    } else {
+      return xa_umac_prescan_top_stk(al_head(al_head(stk)), al_tail(al_head(stk)), al_tail(stk), fl1);
+    }
+  } else {
+    const auto f = al_head(forms);
+    const auto rem = al_tail(forms);
+    if (al_is_pair(f) && al_is_sym(al_head(f)) && (!al_is_null(al_head(f)))) {
+      const auto hd = al_head(f);
+      const auto s = al_str(hd);
+      const auto n = al_len(s);
+      const auto fl0 = xa_umac_ps_sym(hd, nullptr, fl);
+      if (al_eq(hd, al_sym("quote"))) {
+        return xa_umac_prescan_top_stk(
+          rem,
+          in_mod,
+          stk,
+          xa_umac_ps_walk(al_tail(f), true, nullptr, nullptr, fl0)
+        );
+      } else if ((n == int64_t{6}) &&
+        al_truthy([&]() -> AlVal {
+          const auto c0 = al_at_c<0>(s);
+          return ((c0 == int64_t{109}) || (c0 == int64_t{77}));
+        }()) &&
+        al_equal(al_string_downcase(s), "module")) {
+        const auto fl1 = al_if(al_truthy(in_mod), [&]() { return (fl0 | int64_t{12}); }, [&]() { return (fl0 | int64_t{8}); });
+        if ((!al_truthy(in_mod)) && al_is_pair(al_tail(f))) {
+          return xa_umac_prescan_top_stk(
+            al_tail(al_tail(f)),
+            true,
+            al_cons(al_cons(rem, nullptr), stk),
+            xa_umac_ps_walk(al_head(al_tail(f)), nullptr, true, nullptr, fl1)
+          );
+        } else {
+          return xa_umac_prescan_top_stk(
+            rem,
+            in_mod,
+            stk,
+            xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl1)
+          );
+        }
+      } else if ((n == int64_t{6}) &&
+        al_truthy([&]() -> AlVal {
+          const auto c0 = al_at_c<0>(s);
+          return ((c0 == int64_t{105}) || (c0 == int64_t{73}));
+        }()) &&
+        al_equal(al_string_downcase(s), "import")) {
+        return xa_umac_prescan_top_stk(
+          rem,
+          in_mod,
+          stk,
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, (fl0 | int64_t{8}))
+        );
+      } else if (xa_umac_decl_cand_p(s, n)) {
+        const auto low = al_string_downcase(s);
+        const auto fl1 = al_if(al_truthy(xa_nt_head_any_p(low)), [&]() { return (fl0 | int64_t{16}); }, [&]() { return fl0; });
+        return xa_umac_prescan_top_stk(
+          rem,
+          in_mod,
+          stk,
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl1)
+        );
+      } else {
+        return xa_umac_prescan_top_stk(
+          rem,
+          in_mod,
+          stk,
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl0)
+        );
+      }
+    } else {
+      return xa_umac_prescan_top_stk(
+        rem,
+        in_mod,
+        stk,
+        xa_umac_ps_walk(f, nullptr, true, nullptr, fl)
+      );
+    }
+  }
+}
+
+/// Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
+/// bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.
+[[nodiscard]] int64_t xa_umac_prescan_top(auto forms, auto in_mod, int64_t fl) {
+  return xa_umac_prescan_top_stk(forms, in_mod, nullptr, fl);
+}
+
+/// Fast post-expansion `xa-nt-desugar-forms` skipping `xa-nt-chk-nested` when no `newtype` candidate appears anywhere.
+[[nodiscard]] AlVal xa_umac_nt_desugar_fast(auto forms) {
+  const auto pf = xa_umac_prescan_top(forms, nullptr, int64_t{0});
+  if ((pf & int64_t{20}) == int64_t{0}) {
+    return forms;
+  } else {
+    return xa_nt_desugar_forms(forms);
   }
 }
 

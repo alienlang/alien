@@ -2394,7 +2394,14 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   sexp(al_sym("ret"), sexp(nullptr))
                 )
               ),
-              sexp(al_sym("call"), "rt_acr_madvise", al_sym("tbl"), int64_t{67108864}, int64_t{15}),
+              sexp(
+                al_sym("impl"),
+                sexp(
+                  al_sym("linux-kernel"),
+                  sexp(al_sym("call"), "rt_acr_madvise", al_sym("tbl"), int64_t{67108864}, int64_t{15})
+                ),
+                sexp(al_sym("portable"), sexp(al_sym("progn")))
+              ),
               sexp(
                 al_sym("impl"),
                 sexp(al_sym("apple"), sexp(al_sym("progn"))),

@@ -174,19 +174,23 @@
                   (fx> (at p-acc 1) 0) (fx> (at p-t0 1) 0) (fx> (at p-t1 1) 0)
                   (fx> (at p-s1 1) 0) (fx> (at p-t2n 1) 0)))
          (b0 (at p-bare 0))
-         (m (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                   "bare_shaken_elf_text_bytes" b0)
-                                                              "os_boot_access_bpk_exec_st_size_sum_bytes" (at p-acc 1))
-                                                         "os_boot_access_elf_text_delta_bytes" (fx- (at p-acc 0) b0))
-                                                    "t0_bpk_exec_st_size_sum_bytes" (at p-t0 1))
-                                               "t0_elf_text_delta_bytes" (fx- (at p-t0 0) b0))
-                                          "t1_bpk_exec_st_size_sum_bytes" (at p-t1 1))
-                                     "t1_elf_text_delta_bytes" (fx- (at p-t1 0) b0))
-                                "stage1_bpk_exec_st_size_sum_bytes" (at p-s1 1))
-                           "stage1_elf_text_delta_bytes" (fx- (at p-s1 0) b0))
-                      "t2_notpm_bpk_exec_st_size_sum_bytes" (at p-t2n 1))
-                 "t2_notpm_elf_text_delta_bytes" (fx- (at p-t2n 0) b0))))
-    (cons ok m)))
+         (ap-st (sys-stat (sh/path-join root "build/alien-pkg"))))
+    (->> (if (null ap-st) 0 (at ap-st 0))
+      (put
+        (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                               "bare_shaken_elf_text_bytes" b0)
+                                                          "os_boot_access_bpk_exec_st_size_sum_bytes" (at p-acc 1))
+                                                     "os_boot_access_elf_text_delta_bytes" (fx- (at p-acc 0) b0))
+                                                "t0_bpk_exec_st_size_sum_bytes" (at p-t0 1))
+                                           "t0_elf_text_delta_bytes" (fx- (at p-t0 0) b0))
+                                      "t1_bpk_exec_st_size_sum_bytes" (at p-t1 1))
+                                 "t1_elf_text_delta_bytes" (fx- (at p-t1 0) b0))
+                            "stage1_bpk_exec_st_size_sum_bytes" (at p-s1 1))
+                       "stage1_elf_text_delta_bytes" (fx- (at p-s1 0) b0))
+                  "t2_notpm_bpk_exec_st_size_sum_bytes" (at p-t2n 1))
+             "t2_notpm_elf_text_delta_bytes" (fx- (at p-t2n 0) b0))
+        "alien_pkg_elf_bytes")
+      (cons ok))))
 
 ;; Preflight gcc + OpenSSL 3.5 ML-DSA-65 support; returns (vec 'ok map) | (vec 'skip reason) | (vec 'err reason).
 (def- run-c-ref ((root str) (td str)) -> (vec any) (!fs !fs-ro !exec)
@@ -372,49 +376,52 @@
     (t (let ((ov (wasm-leb b (fx+ off 4) 0 0)))
          (if (or (fx< (at ov 0) 0) (fx> (at ov 1) end)) -1 (skip-thunk-loads b (at ov 1) end (fx- k 1)))))))
 
-;; Verify Wasm body [off..end) matches exact xa_be_wasm closure trampoline targeting ONLY named indices < nc.
-(def- wasm-thunk-body-ok-p ((b str) (off i64) (end i64) (nc i64)) -> bool
+;; Verify Wasm body [off..end) matches exact xa_be_wasm closure trampoline targeting ONLY named functions in nmap.
+(def- wasm-thunk-body-ok-p ((b str) (off i64) (end i64) (nmap (map i64 str))) -> bool
   (if (not (match-bytes-p b off end (list 0 32 2 65))) nil
     (let* ((ar (wasm-leb b (fx+ off 4) 0 0)) (p1 (at ar 1)))
       (if (or (fx< (at ar 0) 0) (not (match-bytes-p b p1 end (list 71 4 64 32 0 32 2 173 16)))) nil
         (let* ((rt (wasm-leb b (fx+ p1 9) 0 0)) (p2 (at rt 1)))
-          (if (or (fx< (at rt 0) 0) (fx>= (at rt 0) nc) (not (match-bytes-p b p2 end (list 0 11 32 0 36 4)))) nil
+          (if (or (fx< (at rt 0) 0) (not (has nmap (at rt 0))) (not (match-bytes-p b p2 end (list 0 11 32 0 36 4)))) nil
             (let ((p3 (skip-thunk-loads b (fx+ p2 6) end (at ar 0))))
               (if (or (fx< p3 0) (fx>= p3 end) (not (fx= (byte b p3) 18))) nil
                 (let* ((tg (wasm-leb b (fx+ p3 1) 0 0)) (p4 (at tg 1)))
-                  (and (fx>= (at tg 0) 0) (fx< (at tg 0) nc)
+                  (and (fx>= (at tg 0) 0) (has nmap (at tg 0))
                        (fx= (fx+ p4 1) end) (fx= (byte b p4) 11)))))))))))
 
-;; Check elem-idxs equals [i..to), verify every unnamed body matches closure-trampoline grammar, & sum bytes: (pair ok sum).
-(def- wasm-tail-thunks ((b str) (spans (map i64 (pair i64 i64))) (elems (list i64)) (i i64) (to i64) (nc i64) (acc i64))
-  -> (pair bool i64)
-  (cond
-    ((fx>= i to) (cons (null elems) acc))
-    ((or (null elems) (not (fx= (car elems) i)) (not (has spans i))) (cons nil -1))
-    (t (let ((sp (get spans i)))
-         (if (not (wasm-thunk-body-ok-p b (car sp) (fx+ (car sp) (cdr sp)) nc)) (cons nil -1)
-           (wasm-tail-thunks b spans (cdr elems) (fx+ i 1) to nc (fx+ acc (cdr sp))))))))
+;; Check elems is an exact distinct bijection with unnamed complement [0..fn-cnt) \ dom(nmap), verify every
+;; unnamed body matches closure-trampoline grammar targeting nmap, & sum bytes: (pair ok sum).
+(def- wasm-tail-thunks ((b str) (spans (map i64 (pair i64 i64))) (elems (list i64))
+                        (fn-cnt i64) (nmap (map i64 str)) (seen (map i64 bool)) (acc i64)) -> (pair bool i64)
+  (if (null elems) (cons t acc)
+    (let ((e (car elems)))
+      (if (or (fx< e 0) (fx>= e fn-cnt) (has nmap e) (has seen e) (not (has spans e))) (cons nil -1)
+        (let ((sp (get spans e)))
+          (if (not (wasm-thunk-body-ok-p b (car sp) (fx+ (car sp) (cdr sp)) nmap)) (cons nil -1)
+            (wasm-tail-thunks b spans (cdr elems) fn-cnt nmap (put seen e t) (fx+ acc (cdr sp)))))))))
 
-;; Parse contiguous non-empty Wasm name subsection 1 into list of (idx . name) pairs: (vec ok count pairs).
-(def- wasm-name-list-loop ((b str) (off i64) (exp-idx i64) (n i64) (end i64) (acc (list (pair i64 str)))) -> (vec any)
+;; Parse strictly-ascending non-empty Wasm name subsection 1: (vec ok count pairs idx->name-map max-idx).
+(def- wasm-name-list-loop ((b str) (off i64) (prev-idx i64) (cnt i64) (n i64) (end i64)
+                           (acc (list (pair i64 str))) (nm (map i64 str))) -> (vec any)
   (cond
-    ((fx<= n 0) (vec (and (fx= off end) (fx> exp-idx 0)) exp-idx (reverse acc)))
-    ((fx>= off end) (vec nil 0 nil))
-    (t (let* ((ix (wasm-leb b off 0 0)) (nl (wasm-leb b (at ix 1) 0 0))
+    ((fx<= n 0) (vec (and (fx= off end) (fx> cnt 0)) cnt (reverse acc) nm prev-idx))
+    ((fx>= off end) (vec nil 0 nil nm -1))
+    (t (let* ((ix (wasm-leb b off 0 0)) (idx (at ix 0)) (nl (wasm-leb b (at ix 1) 0 0))
               (st (at nl 1)) (ln (at nl 0)) (p (fx+ st ln)))
-         (if (or (not (fx= (at ix 0) exp-idx)) (fx<= ln 0) (fx< st 0) (fx> p end))
-             (vec nil 0 nil)
-           (wasm-name-list-loop b p (fx+ exp-idx 1) (fx- n 1) end (cons (cons exp-idx (sub b st p)) acc)))))))
+         (if (or (fx<= idx prev-idx) (fx< idx 0) (fx<= ln 0) (fx< st 0) (fx> p end))
+             (vec nil 0 nil nm -1)
+           (let ((s (sub b st p)))
+             (wasm-name-list-loop b p idx (fx+ cnt 1) (fx- n 1) end (cons (cons idx s) acc) (put nm idx s))))))))
 
 ;; Walk Wasm name custom section subsections looking for function name map (id=1).
 (def- wasm-name-list ((b str) (off i64) (end i64)) -> (vec any)
-  (if (fx>= off end) (vec nil 0 nil)
+  (if (fx>= off end) (vec nil 0 nil (map) -1)
     (let* ((l (wasm-leb b (fx+ off 1) 0 0)) (st (at l 1)) (nx (fx+ st (at l 0))))
       (cond
-        ((or (fx< (at l 0) 0) (fx> nx end)) (vec nil 0 nil))
+        ((or (fx< (at l 0) 0) (fx> nx end)) (vec nil 0 nil (map) -1))
         ((fx= (byte b off) 1)
          (let ((c (wasm-leb b st 0 0)))
-           (if (fx<= (at c 0) 0) (vec nil 0 nil) (wasm-name-list-loop b (at c 1) 0 (at c 0) nx nil))))
+           (if (fx<= (at c 0) 0) (vec nil 0 nil (map) -1) (wasm-name-list-loop b (at c 1) -1 0 (at c 0) nx nil (map)))))
         (t (wasm-name-list b nx end))))))
 
 ;; Sum crypto body bytes & verify two positive boot anchors a1-str, a2-str plus at least one non-empty defined crypto-owned Code span.
@@ -431,18 +438,20 @@
       (sum-wasm-crypto (cdr pairs) spans a1-str a2-str (fx+ acc add) f1 f2 fc))))
 
 ;; Scan all Wasm sections (order-independent Code/name), enforcing 0 imports, fn-cnt==code-cnt, Table bounds, positive anchors,
-;; slot-1 Element-section bijection & byte-exact closure-trampoline grammar: (vec ok total-code crypto-code unnamed-cnt unnamed-bytes).
+;; slot-1 Element-section complement bijection & byte-exact closure-trampoline grammar: (vec ok total-code crypto-code unnamed-cnt unnamed-bytes).
 (def- wasm-crypto-scan ((b str) (off i64) (a1-str str) (a2-str str) (imp-ok bool) (fn-cnt i64) (tbl-min i64)
                         (code-cnt i64) (tot i64) (spans (map i64 (pair i64 i64))) (elem-ok bool) (elems (list i64))
                         (nl (vec any))) -> (vec any)
   (if (fx>= off (len b))
-    (let* ((nc (at nl 1)) (ne (length elems))
+    (let* ((nc (at nl 1)) (nmap (at nl 3)) (max-idx (at nl 4)) (ne (length elems))
            (sm (if (at nl 0) (sum-wasm-crypto (at nl 2) spans a1-str a2-str 0 nil nil nil) (vec nil -1)))
            (tl
-             (if (and imp-ok (fx> tot 0) (fx> fn-cnt 0) (fx= fn-cnt code-cnt) (at nl 0) (at sm 0) (fx<= nc fn-cnt))
+             (if (and imp-ok (fx> tot 0) (fx> fn-cnt 0) (fx= fn-cnt code-cnt) (at nl 0) (at sm 0)
+                      (fx<= nc fn-cnt) (fx< max-idx fn-cnt))
                (cond
                  ((and (fx= nc fn-cnt) (null elems)) (cons t 0))
-                 ((and elem-ok (fx>= tbl-min (fx+ 1 ne))) (wasm-tail-thunks b spans elems nc fn-cnt nc 0))
+                 ((and elem-ok (fx>= tbl-min (fx+ 1 ne)) (fx= ne (fx- fn-cnt nc)))
+                  (wasm-tail-thunks b spans elems fn-cnt nmap (map) 0))
                  (t (cons nil -1)))
                (cons nil -1))))
       (vec (car tl) tot (at sm 1) (fx- fn-cnt nc) (cdr tl)))
@@ -523,7 +532,7 @@
 ;; Measure exact total, crypto, and byte-verified closure-thunk Code body bytes in unstripped Wasm binary b.
 (def- wasm-crypto-bytes ((b str) (a1-str str) (a2-str str)) -> (vec any)
   (if (not (wasm-v1-header-p b)) (vec nil -1 -1 -1 -1)
-    (wasm-crypto-scan b 8 a1-str a2-str t 0 -1 -1 -1 (map) nil nil (vec nil 0 nil))))
+    (wasm-crypto-scan b 8 a1-str a2-str t 0 -1 -1 -1 (map) nil nil (vec nil 0 nil (map) -1))))
 
 ;; ---------------------------------------------------------------------------
 ;; Formatting, XML escaping & mobile-compliant SVG renderer
@@ -792,7 +801,7 @@
                        "footprint_targets_status" (if (and (not kvm-skip) kvm-mem-ok)
                                                       "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; bare-metal /dev/kvm Stage-1 fixture peak working memory <= 448 KiB (full rotating/C3 board qualification & freestanding XIP targets await target hardware)"
                                                     "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; KVM Stage-1 fixture memory leg skipped or failed"))
-                  "note" "ELF64 LE ET_REL .o probes (unshaken) and ET_EXEC --shake probes (tree-shaken) verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime"))
+                  "note" "Anchor-reachable ELF64 LE ET_REL .o probes (tree-shaken via --out-obj DCE with every listed profile module anchored, backed by full-module AST closure gate in run_os_bpk_modularity_test.aln) and ET_EXEC --shake probes verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime"))
          (hw (put (put (put (map)
                             "tpm2_hw_commands" "not run in bench-alienboot: live TCG libtpms v0.9+ simulator L1..L11 runs in make verify-alienboot (tests/run_os_keystore_tpm_sim_test.aln); physical discrete TPM hardware pending")
                        "nor_flash_readback" "not run: no physical SPI-NOR benchmark adapter")
@@ -858,15 +867,15 @@
   (let* ((_cp-s1 (write-file (sh/path-join td "stage1.aln")
                              (read-file (sh/path-join root "examples/alien_os/boot_stage1/stage1.aln"))))
          (p-bare (probe-obj root td "bare" "(def xa-cli-main () -> i64 0)\n" ""))
-         (p-acc (probe-obj root td "acc" "(import os_boot_access :as ba)\n(def xa-cli-main () -> i64 (if (ba/os-ba-slot-bootable 2 3 1) 0 1))\n" "os_boot_access/os-ba-slot-bootable"))
-         (p-t0 (probe-obj root td "t0" "(import os_sys :as s)\n(import os_access :as a)\n(import os_boot_access :as ba)\n(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as c)\n(import os_init :as i)\n(def xa-cli-main () -> i64 0)\n" "os_init/init-sup-new"))
-         (p-t1 (probe-obj root td "t1" "(import os_sys :as s)\n(import os_access :as a)\n(import os_boot_access :as ba)\n(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as c)\n(import os_init :as i)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 0)\n" "os_init_pkg/pkg-hydrate-and-publish-meas"))
-         (p-t1u (probe-obj root td "t1u" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_core_t1 :as n1)\n(import os_net_l2l3 :as l2)\n(import os_boot_access :as ba)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 0)\n" "os_net_core_t1/"))
-         (p-t2h (probe-obj root td "t2h" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_host_loop :as n)\n(import os_fs_core :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 0)\n" "os_net_host_loop/"))
-         (p-t2n (probe-obj root td "t2n" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_core :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 0)\n" "os_net_native_loop/"))
-         (p-t2t (probe-obj root td "t2t" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_crypto :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(import os_keystore :as k)\n(import os_keystore_tpm :as kt)\n(def xa-cli-main () -> i64 0)\n" "os_keystore_tpm/"))
-         (p-t3h (probe-obj root td "t3h" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_crypto :as f)\n(import os_ui_svc :as u)\n(import os_ui_hw :as uh)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(import os_keystore :as k)\n(import os_keystore_tpm :as kt)\n(def xa-cli-main () -> i64 0)\n" "os_ui_svc/"))
-         (p-s1 (probe-obj root td "s1" "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as t)\n(def xa-cli-main () -> i64 (if (fx= (s1/S1-EXIT-HANDOFF) 0) 0 1))\n" "stage1/stage1-boot"))
+         (p-acc (probe-obj root td "acc" "(import os_boot_access :as ba)\n(def xa-cli-main () -> i64 (len (list ba/os-ba-slot-bootable)))\n" "os_boot_access/os-ba-slot-bootable"))
+         (p-t0 (probe-obj root td "t0" "(import os_sys :as s)\n(import os_access :as a)\n(import os_boot_access :as ba)\n(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as c)\n(import os_init :as i)\n(def xa-cli-main () -> i64 (len (list ba/os-ba-slot-bootable bc/bpk-aosa1-decode bb/bpk-blob-check c/bpk-aosc-decode i/init-sup-new)))\n" "os_init/init-sup-new"))
+         (p-t1 (probe-obj root td "t1" "(import os_sys :as s)\n(import os_access :as a)\n(import os_boot_access :as ba)\n(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as c)\n(import os_init :as i)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 (len (list ba/os-ba-slot-bootable bc/bpk-aosa1-decode bb/bpk-blob-check c/bpk-aosc-decode i/init-sup-new p/pkg-hydrate-and-publish-meas)))\n" "os_init_pkg/pkg-hydrate-and-publish-meas"))
+         (p-t1u (probe-obj root td "t1u" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_core_t1 :as n1)\n(import os_net_l2l3 :as l2)\n(import os_boot_access :as ba)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 (len (list n1/net-t1-state-new ba/os-ba-slot-bootable p/pkg-hydrate-and-publish-meas)))\n" "os_net_core_t1/"))
+         (p-t2h (probe-obj root td "t2h" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_host_loop :as n)\n(import os_fs_core :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 (len (list n/make-hostrxstream f/os-fs-create-space g/bpk-sig-count-doc p/pkg-hydrate-and-publish-meas)))\n" "os_net_host_loop/"))
+         (p-t2n (probe-obj root td "t2n" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_core :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(def xa-cli-main () -> i64 (len (list n/os-net-native-loop-boot f/os-fs-create-space g/bpk-sig-count-doc p/pkg-hydrate-and-publish-meas)))\n" "os_net_native_loop/"))
+         (p-t2t (probe-obj root td "t2t" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_crypto :as f)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(import os_keystore :as k)\n(import os_keystore_tpm :as kt)\n(def xa-cli-main () -> i64 (len (list n/os-net-native-loop-boot f/os-fs-crypto-log-append f/os-fs-crypto-wipe-dek g/bpk-sig-count-doc p/pkg-hydrate-and-publish-meas k/ks-anchor-prepare k/ks-fresh-commitment kt/tpm-rt-init)))\n" "os_keystore_tpm/"))
+         (p-t3h (probe-obj root td "t3h" "(import os_sys :as s)\n(import os_access :as a)\n(import os_net_native_loop :as n)\n(import os_fs_crypto :as f)\n(import os_ui_svc :as u)\n(import os_ui_hw :as uh)\n(import os_boot_sig :as g)\n(import os_init_pkg :as p)\n(import os_keystore :as k)\n(import os_keystore_tpm :as kt)\n(def xa-cli-main () -> i64 (len (list n/os-net-native-loop-boot f/os-fs-crypto-log-append f/os-fs-crypto-wipe-dek u/make-uioutcome uh/os-ui-hw-ks-barrier-ack g/bpk-sig-count-doc p/pkg-hydrate-and-publish-meas k/ks-anchor-prepare k/ks-fresh-commitment kt/tpm-rt-init)))\n" "os_ui_svc/"))
+         (p-s1 (probe-obj root td "s1" "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as t)\n(def xa-cli-main () -> i64 (len (list s1/stage1-boot t/tpm-s1-provision)))\n" "stage1/stage1-boot"))
          (ok (and (fx> (at p-bare 0) 0) (fx> (at p-acc 0) 0) (fx> (at p-t0 0) 0) (fx> (at p-t1 0) 0) (fx> (at p-t1u 0) 0)
                   (fx> (at p-t2h 0) 0) (fx> (at p-t2n 0) 0) (fx> (at p-t2t 0) 0) (fx> (at p-t3h 0) 0) (fx> (at p-s1 0) 0)
                   (fx>= (at p-acc 1) 0) (fx>= (at p-t0 1) 0) (fx>= (at p-t1 1) 0) (fx>= (at p-t1u 1) 0)

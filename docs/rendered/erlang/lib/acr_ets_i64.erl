@@ -635,7 +635,12 @@ i64_ttl_dispatch(Tab, Tn, W, Cmd, NowNs, NowMs, Evicted) ->
                     false -> al_wrap(al_div(sys_time_ns(), 1000000))
                 end,
                 W1 = acr_ets_wheel:wheel_advance(W, Nms),
-                i64_ttl_put(Tab, Tn, W1, Key_1, Val_1, true, i64_calc_exp(Nms, TtlMs), From_1, Ref_1)
+                Wcur = acr_ets_wheel:wheel_cur(W1),
+                EffMs = case (Nms < Wcur) of
+                    true -> Wcur;
+                    false -> Nms
+                end,
+                i64_ttl_put(Tab, Tn, W1, Key_1, Val_1, true, i64_calc_exp(EffMs, TtlMs), From_1, Ref_1)
             end
         end;
         {etsi64cmdget, Key_2, From_2, Ref_2, Dl_2} -> case al_truthy(i64_expired_with_p(Dl_2, NowNs)) of

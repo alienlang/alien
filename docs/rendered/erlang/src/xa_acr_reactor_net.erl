@@ -869,7 +869,7 @@ xa_acr_reactor_tcp_table_routines() ->
                                 ['or', ['<=', tbl, 0], ['u>', tbl, -4096]],
                                 [progn, ['call-void', "rt_spin_unlock", init_lk], ['sys-void', close, fd], [ret, [nil]]]
                             ],
-                            [call, "rt_acr_madvise", tbl, 67108864, 15],
+                            [impl, ['linux-kernel', [call, "rt_acr_madvise", tbl, 67108864, 15]], [portable, [progn]]],
                             [
                                 impl,
                                 [apple, [progn]],

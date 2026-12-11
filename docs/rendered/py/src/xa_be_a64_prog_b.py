@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2278,6 +2278,14 @@ def xa_be_a64_tramp_init_gc_slots(i, m, acc):
         off = al_wrap((-16 - al_wrap((i * 8))))
         return xa_be_a64_tramp_init_gc_slots(al_wrap((i + 1)), m, xa_be_a64_emit_store_off_onto(sym("x"), 16, 29, off, 17, acc))
 
+# Compute stack-relative source offset for one AArch64 classified sub-slot `(cls . slot)`.
+# local
+def xa_be_a64_tramp_sub_src_off(pair, base, frame_sz):
+    if al_equal(head(pair), "gpr"):
+        return al_wrap((base + al_wrap((160 + al_wrap((tail(pair) * 8))))))
+    else:
+        return al_wrap((frame_sz + tail(pair)))
+
 # Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
 def xa_be_a64_tramp_marshal_args_cls(params, cls_list, base, frame_sz, acc):
     if ((params is None) or (cls_list is None)):
@@ -2290,7 +2298,7 @@ def xa_be_a64_tramp_marshal_args_cls(params, cls_list, base, frame_sz, acc):
         cls = nth(1, e)
         slot = nth(2, e)
         slot_off = al_wrap((-16 - al_wrap((idx * 8))))
-        src_off = (al_wrap((base + al_wrap((160 + al_wrap((slot * 8)))))) if al_equal(cls, "gpr") else (al_wrap((base + al_wrap((224 + al_wrap((slot * 8)))))) if al_equal(cls, "fpr") else al_wrap((frame_sz + slot))))
+        src_off = (0 if al_equal(cls, "cbytes") else (al_wrap((base + al_wrap((160 + al_wrap((slot * 8)))))) if al_equal(cls, "gpr") else (al_wrap((base + al_wrap((224 + al_wrap((slot * 8)))))) if al_equal(cls, "fpr") else al_wrap((frame_sz + slot)))))
         if al_equal(fty, "i64"):
             __th_1 = acc
             __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, src_off, 17, __th_1)
@@ -2343,6 +2351,15 @@ def xa_be_a64_tramp_marshal_args_cls(params, cls_list, base, frame_sz, acc):
             __th_3 = cons([sym("bl"), "rt_ffi_cstr_to_val"], __th_2)
             __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3)
             return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, __th_4)
+        elif al_equal(fty, "c-bytes"):
+            p_off = xa_be_a64_tramp_sub_src_off(nth(2, e), base, frame_sz)
+            l_off = xa_be_a64_tramp_sub_src_off(nth(3, e), base, frame_sz)
+            __th_1 = acc
+            __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, p_off, 17, __th_1)
+            __th_3 = xa_be_a64_emit_load_off_onto(sym("x"), 1, 31, l_off, 17, __th_2)
+            __th_4 = cons([sym("bl"), "rt_ffi_cbytes_to_val"], __th_3)
+            __th_5 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_4)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, __th_5)
         else:
             raise RuntimeError(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " + str(fty)))
 
@@ -2496,8 +2513,8 @@ def xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, done, retry, acc):
             return cons([sym("lbl"), done], __th_6)
 
 # Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-# with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
-def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err):
+# with explicit `lse-p`, `:on-error` sentinel `on-err`, and optional outlined TC helpers (`out-p`).
+def xa_be_a64_emit_c_tramp_core_lse_err_opt(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err, out_p):
     m = xa_list_len(params)
     cls_list = xa_be_a64_classify_args(params, tgt_desc, 0)
     gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16)
@@ -2557,7 +2574,7 @@ def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, 
                                     )(cons([sym("add-i"), 16, 16, 1], __th_4))
                             )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_3))
                     )(xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, (".Ltramp_clre_" + c_sym), (".Ltramp_retre_" + c_sym), __th_2))
-            )(xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_1))
+            )(xa_be_a64_tramp_save_tc_opt(tc_specs, base, out_p, __th_1))
     )(a6)
     a8 = (
         lambda __th_1:
@@ -2721,7 +2738,7 @@ def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, 
                                                     )(xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_6))
                                             )(xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_5))
                                     )(xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, (".Ltramp_clrx_" + c_sym), (".Ltramp_retrx_" + c_sym), __th_4))
-                            )(xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_3))
+                            )(xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, __th_3))
                     )(cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2))
             )(xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_1))
     )(a10)
@@ -2784,7 +2801,7 @@ def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, 
                                                                                                                                                     )(xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_18))
                                                                                                                                             )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70048, 17, __th_17))
                                                                                                                                     )(cons([sym("movz"), 16, 1, 0], __th_16))
-                                                                                                                            )(xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_15))
+                                                                                                                            )(xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, __th_15))
                                                                                                                     )(cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_14))
                                                                                                             )(xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_13))
                                                                                                     )(cons([sym("bl"), "rt_arena_unwind_to_depth"], __th_12))
@@ -2823,6 +2840,10 @@ def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, 
             )(cons([sym("lbl"), fail_lbl], __th_1))
     )(a14)
     return reverse(a15)
+
+# Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
+def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err):
+    return xa_be_a64_emit_c_tramp_core_lse_err_opt(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err, None)
 
 # Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
 def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p):
@@ -3669,14 +3690,18 @@ def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc
     )
     return xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p)
 
-# Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
-def xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p, lse_p):
+# Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+def xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p, lse_p, out_p):
     c_sym = xa_ffi_exp_c_sym(export_decl)
     alien_fn = (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl)))
     params = xa_ffi_exp_params(export_decl)
     ret_ty = xa_ffi_exp_ret(export_decl)
     on_err = xa_ffi_exp_on_error(export_decl)
-    return xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err)
+    return xa_be_a64_emit_c_tramp_core_lse_err_opt(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err, out_p)
+
+# Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+def xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p, lse_p):
+    return xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p, lse_p, None)
 
 # Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 def xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p):
@@ -3722,8 +3747,8 @@ def xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map):
 def xa_be_a64_emit_export_c_tramp(export_decl, lib_pfx, tgt_desc):
     return xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, str(xa_ffi_exp_alien_fn(export_decl)))
 
-# Emit the 5 C-ABI library lifecycle wrapper symbols plus rt_lib_run_init_on_tc (x18 preserved, zero svc).
-def xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx):
+# Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+def xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p):
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     saved_regs = xa_append_fast([cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None))
     frame_sz = 128
@@ -3867,36 +3892,48 @@ def xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx):
             [sym("lbl"), (pfx + "alien_lib_shutdown")],
             [sym("b"), "rt_lib_shutdown"],
             [sym("lbl"), (pfx + "alien_last_error")],
-            [sym("b"), "rt_lib_last_error"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_registry_init")],
-            [sym("b"), "rt_lib_ext_bytes_registry_init"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_bind_registry")],
-            [sym("b"), "rt_lib_ext_bytes_bind_registry"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_disable_host_reg")],
-            [sym("b"), "rt_lib_ext_bytes_disable_host_reg"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_set_va_cap")],
-            [sym("b"), "rt_lib_ext_bytes_set_va_cap"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_va_reserve")],
-            [sym("b"), "rt_lib_ext_bytes_va_reserve"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_va_release")],
-            [sym("b"), "rt_lib_ext_bytes_va_release"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_va_quarantine_raw")],
-            [sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_register")],
-            [sym("b"), "rt_lib_ext_bytes_register"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_pin")],
-            [sym("b"), "rt_lib_ext_bytes_pin"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_unpin")],
-            [sym("b"), "rt_lib_ext_bytes_unpin"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_revoke")],
-            [sym("b"), "rt_lib_ext_bytes_revoke"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_tag")],
-            [sym("b"), "rt_lib_ext_bytes_force_revoke_tag"],
-            [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_thread")],
-            [sym("b"), "rt_lib_ext_bytes_force_revoke_thread"]
+            [sym("b"), "rt_lib_last_error"]
         ],
-        reverse(a1)
+        xa_append_fast(
+            (
+                [
+                    [sym("lbl"), (pfx + "alien_ext_bytes_registry_init")],
+                    [sym("b"), "rt_lib_ext_bytes_registry_init"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_bind_registry")],
+                    [sym("b"), "rt_lib_ext_bytes_bind_registry"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_disable_host_reg")],
+                    [sym("b"), "rt_lib_ext_bytes_disable_host_reg"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_set_va_cap")],
+                    [sym("b"), "rt_lib_ext_bytes_set_va_cap"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_va_reserve")],
+                    [sym("b"), "rt_lib_ext_bytes_va_reserve"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_va_release")],
+                    [sym("b"), "rt_lib_ext_bytes_va_release"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_va_quarantine_raw")],
+                    [sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_register")],
+                    [sym("b"), "rt_lib_ext_bytes_register"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_pin")],
+                    [sym("b"), "rt_lib_ext_bytes_pin"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_unpin")],
+                    [sym("b"), "rt_lib_ext_bytes_unpin"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_revoke")],
+                    [sym("b"), "rt_lib_ext_bytes_revoke"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_tag")],
+                    [sym("b"), "rt_lib_ext_bytes_force_revoke_tag"],
+                    [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_thread")],
+                    [sym("b"), "rt_lib_ext_bytes_force_revoke_thread"]
+                ]
+                if al_truthy(eb_p)
+                else None
+            ),
+            reverse(a1)
+        )
     )
+
+# Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+def xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx):
+    return xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, True)
 
 # Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
 # pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs

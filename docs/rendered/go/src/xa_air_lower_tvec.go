@@ -3041,15 +3041,16 @@ func xaAirWproofFinalLoop(fns any, dk any, acc any) any {
 	}
 }
 
-// Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+// Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 func xaAirWproofFinalH(fns any, dk any) any {
 	n := xaListLen(fns)
 	if (n < 24) {
 		return xaAirWproofFinalLoop(fns, dk, nil)
 	} else {
+		nw := func() any { if (n >= 128) { return 16 }; return 8 }()
 		res := pmapVec(
 			xaAirWproofFinalChunk,
-			xaAirOptHlSplitLoop(fns, 0, 8, alWrap(alDiv(n, 8)), alMod(n, 8), dk, nil),
+			xaAirOptHlSplitLoop(fns, 0, nw, alWrap(alDiv(n, nw)), alMod(n, nw), dk, nil),
 		)
 		return xaAirOptHlMergeLoop(res, 0, alLen(res), nil)
 	}
@@ -3088,8 +3089,7 @@ func xaAirWproofCertifyCore(fns any, dataKinds any, keepFin any) any {
 	if (wcs == nil) {
 		return alCons(fns, dataKinds)
 	} else {
-		finA := xaAirWproofFinalH(stg, dataKinds)
-		finM0 := xaAirWproofFnMapU(finA, map[any]any{})
+		finM0 := xaAirWproofFinalHMap(stg, dataKinds, map[any]any{})
 		nm := func() any { if (sfs == nil) { return map[any]any{} }; return xaAirWproofNeedsMap(xaAirWproofLookupFns(sfs, finM0, nil), map[any]any{}) }()
 		slW := xaAirWproofSiteLists(xaAirWproofLookupFns(wcs, finM0, nil), fm0, nm, nil)
 		em := xaAirWproofEntryFacts(slW, map[any]any{})
@@ -3098,13 +3098,13 @@ func xaAirWproofCertifyCore(fns any, dataKinds any, keepFin any) any {
 		} else {
 			eks := xaAirWproofFreeKeys(mapKeys(em), fm0, nil)
 			pc := xaAirWproofPickCands(eks, fm0, finM0, nil)
-			finM1 := func() any { if (pc == nil) { return finM0 }; return xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0) }()
+			finM1 := func() any { if (pc == nil) { return finM0 }; return xaAirWproofFinalHMap(pc, dataKinds, finM0) }()
 			tw0 := xaAirWproofPickTwins(eks, em, finM1, dataKinds, map[any]any{})
 			if (alLen(tw0) == 0) {
 				return alCons(func() any { if alTruthy(keepFin) { return xaAirWproofMergeFinal(fns, finM1, nil) }; return fns }(), dataKinds)
 			} else {
 				rest := xaAirWproofUnfinalized(fns, finM1, nil)
-				finM2 := func() any { if (rest == nil) { return finM1 }; return xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1) }()
+				finM2 := func() any { if (rest == nil) { return finM1 }; return xaAirWproofFinalHMap(rest, dataKinds, finM1) }()
 				fns1 := xaAirWproofMergeFinal(fns, finM2, nil)
 				wr := xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, map[any]any{}), finM2, dataKinds, tw0, 4, nm)
 				tw := alHead(wr)

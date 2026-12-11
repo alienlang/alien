@@ -2100,6 +2100,66 @@
          (tops (xa-cmod-xcmtops mod)))
     (if (null tops) t (xa-strict-check-body-loop tops st0 "<top-level>"))))
 
+;; Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+;; closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+(def xa-infer-types-mod-chk-subset (mod chk-names)
+  (let* ((_cf (xa-check-strict-notc-conflict mod))
+         (strict-p (xa-cmod-strict-types-p mod))
+         (tt0 (xa-cmod-typtbl mod))
+         (hasexp (or strict-p (not (xa-typ-table-empty-p tt0))))
+         (st0pre (if (null tt0) nil (car (cdr tt0))))
+         (untyped_ho
+           (and (null hasexp)
+             (not (null st0pre))
+             (xa-sb-has-p " ?has_ho_strong" st0pre)
+             (null (xa-cmod-sandbox-p mod))
+             (null (xa-sb-has-p " ?o2_transformed" st0pre)))))
+    (if (and (null hasexp) (null untyped_ho) (null (xa-cmod-o2-p mod)) (null (xa-nte-needed-p st0pre)))
+      t
+      (let* ((ft0 (if (null tt0) nil (car tt0)))
+             (st0 (if (null tt0) nil (car (cdr tt0))))
+             (names (xa-cmod-xcmfunord mod))
+             (funs (xa-cmod-xcmfuns mod))
+             (synced (xa-typ-sync-fix-loop names funs ft0 (xa-cmod-xcmfixparams mod)))
+             (ft0s (car synced))
+             (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+             (_sck (if (and strict-p (null notc) (or (null st0) (null (xa-sb-has-p " ?o2_transformed" st0))))
+                     (xa-strict-check-mod mod)
+                     t))
+             (run-gtyp (and (null notc)
+                         (or untyped_ho (and hasexp
+                           (or strict-p (xa-sb-has-p " ?has_gen" st0) (xa-sb-has-p " ?has_ho" st0) (xa-sb-has-p " ?has_ho_strong" st0))
+                           (or (null st0) (null (xa-sb-has-p " ?o2_transformed" st0)))))))
+             (ut0 (xa-cmod-utbl mod))
+             (msets (cond
+                      (notc (map))
+                      ((and (not (null ut0)) (xa-sb-has-p " ?saw_setq_scan" ut0))
+                       (let ((sfns (xa-sb-get-val " ?setq_fns" ut0)))
+                         (if (null sfns) (map) (xa-typ-build-msets sfns funs (map)))))
+                      (t (xa-typ-build-msets names funs (map)))))
+             (ft1 (if notc ft0s (xa-typ-infer-round names funs ft0s st0 msets)))
+             (ft2 (if (or notc (eq ft1 ft0s)) ft1 (xa-typ-infer-round names funs ft1 st0 msets)))
+             (ftc0
+               (if (or notc (eq ft0s ft0))
+                 ft2
+                 (let ((fc1 (xa-typ-infer-round names funs ft0 st0 msets)))
+                   (if (eq fc1 ft0) fc1 (xa-typ-infer-round names funs fc1 st0 msets)))))
+             (ftc (if notc ft2 (xa-xif-merge-extft ftc0 st0)))
+             (stg0 (if run-gtyp
+                     (let ((s1 (xa-sb-put " ?xfglobs" (xa-cmod-xcmglobs mod) st0)))
+                       (if strict-p (xa-sb-put " ?strict_tc" t s1) s1))
+                     st0)))
+        (cond
+          ((and hasexp (null notc))
+           (if (xa-typ-chk-defuns-par chk-names funs ftc st0 msets (xa-cmod-sandbox-p mod))
+             (if run-gtyp
+               (xa-gtyp-check-mod-lim-sub names chk-names funs nil ftc stg0 msets (xa-gtyp-work-lim mod))
+               t)
+             nil))
+          (run-gtyp
+           (xa-gtyp-check-mod-lim-sub names chk-names funs nil ftc stg0 msets (xa-gtyp-work-lim mod)))
+          (t t))))))
+
 ;; Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 ;; enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 (def xa-infer-types-mod-opts (mod do-chk do-f64abi)
@@ -2221,3 +2281,44 @@
 (def xa-xif-merge-extft (ft st)
   (let ((h (xa-sb-get " ?extft" st)))
     (if (null h) ft (xa-xif-merge-extft-loop (cdr h) ft))))
+
+;; Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+(def xa-gtyp-check-mod-lim-sub (names chk-names funs tops ft2 st0 msets wlim)
+  (let* ((has-gen (xa-sb-has-p " ?has_gen" st0))
+         (st1 (if (null st0) (map) st0))
+         (keys (map-keys st1))
+         (ix (xa-gtyp-index-all keys st1 (map) (map) (map) nil nil))
+         (gidx0 (nth 0 ix))
+         (tpidx0 (nth 1 ix))
+         (efidx0 (nth 2 ix))
+         (has-ustd (nth 3 ix))
+         (has-sd (nth 4 ix))
+         (gidx (if (and has-gen (fx> (map-len gidx0) 0)) gidx0 nil))
+         (tpidx (if (and has-gen (fx> (map-len tpidx0) 0)) tpidx0 nil))
+         (efidx (if (and has-gen (fx> (map-len efidx0) 0)) efidx0 nil))
+         (alltp (if (null gidx) nil (xa-sb-get-val " ?all_tparams" st1)))
+         (midx (if (null gidx) nil (xa-gtyp-build-mono (map-keys gidx) gidx tpidx efidx alltp st1 (map))))
+         (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
+         (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
+                               " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
+         (st0b (if has-gen
+                 (xa-gtyp-with-fn-noms keys
+                   (xa-gtyp-with-pid-noms keys
+                     (xa-gtyp-with-claim-noms keys
+                       (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                 st0a))
+         (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
+         (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
+         (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
+         (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
+         (f1 (if (null c1) (cons nil 1) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
+         (r3 (if (null eligible) f1 (xa-gtyp-infer-mod names eligible funs ft2 st0 has-gen msets wlim f1)))
+         (gr3 (car r3))
+         (w3 (xa-gtyp-chk-defuns chk-names funs ft2 st0 has-gen msets gr3 wlim (cdr r3))))
+    (if (null tops)
+      t
+      (let* ((tmset (xa-typ-scan-mset-loop tops nil))
+             (tstate (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim))
+             (tdyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) tstate (xa-gtyp-with-fn "<top>" (xa-gtyp-init-dyn st0 wlim w3))))
+             (_dr (xa-gtyp-eff-tp-drain tstate tdyn)))
+        t))))

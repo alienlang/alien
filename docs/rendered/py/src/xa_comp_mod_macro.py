@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 21 effectful]
 # effects: xa-jit-call=2
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2611,41 +2612,36 @@ def xa_umac_mask_add_byte(c, m0, m1, m2, hi):
     else:
         return [m0, m1, m2, True]
 
-# Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+# Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 # local
 def xa_umac_build_rmeta(ready, rset, m0, m1, m2, hi):
-    if (ready is None):
-        return [rset, m0, m1, m2, hi]
-    else:
-        mn = string_downcase(str(nth(1, head(ready))))
-        c = (al_at(mn, 0) if (al_len(mn) > 0) else 0)
-        v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi)
-        v2 = (
-            xa_umac_mask_add_byte(al_wrap((c - 32)), al_at(v1, 0), al_at(v1, 1), al_at(v1, 2), al_at(v1, 3))
-            if ((c >= 97) and (c <= 122))
-            else v1
-        )
-        return xa_umac_build_rmeta(tail(ready), rset, al_at(v2, 0), al_at(v2, 1), al_at(v2, 2), al_at(v2, 3))
+    return xa_umac_build_rmeta_ex(ready, rset, m0, m1, m2, hi, 0, 0, 0, 0, None)
 
-# Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-# without allocating `string-downcase` or hashing into `rset`.
+# Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 # local
 def xa_umac_sym_in_rmeta_p(s, rmeta):
     raw = str(s)
     n = al_len(raw)
     if al_num_eq(n, 0):
         return xa_sb_has_p("", al_at(rmeta, 0))
+    elif al_num_eq((al_at(rmeta, 5) & al_wrap((1 << ((n if (n < 60) else 60) & 63)))), 0):
+        return None
     else:
         c = al_at(raw, 0)
-        cand = (al_bool((not al_num_eq((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))), 0))) if (c < 60) else (al_bool((not al_num_eq((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))), 0))) if (c < 120) else (al_bool((not al_num_eq((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))), 0))) if (c < 128) else al_at(rmeta, 4))))
-        if al_truthy(cand):
-            rset = al_at(rmeta, 0)
-            return al_or(
-                xa_sb_has_p(raw, rset),
-                lambda: (xa_sb_has_p(string_downcase(raw), rset) if al_truthy(xa_str_has_upper_p(raw, 0, n)) else None)
-            )
-        else:
+        cand1 = (al_bool((not al_num_eq((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))), 0))) if (c < 60) else (al_bool((not al_num_eq((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))), 0))) if (c < 120) else (al_bool((not al_num_eq((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))), 0))) if (c < 128) else al_at(rmeta, 4))))
+        if (not al_truthy(cand1)):
             return None
+        else:
+            lc = al_at(raw, al_wrap((n - 1)))
+            cand2 = (al_bool((not al_num_eq((al_at(rmeta, 6) & al_wrap((1 << (lc & 63)))), 0))) if (lc < 60) else (al_bool((not al_num_eq((al_at(rmeta, 7) & al_wrap((1 << (al_wrap((lc - 60)) & 63)))), 0))) if (lc < 120) else (al_bool((not al_num_eq((al_at(rmeta, 8) & al_wrap((1 << (al_wrap((lc - 120)) & 63)))), 0))) if (lc < 128) else al_at(rmeta, 9))))
+            if al_truthy(cand2):
+                rset = al_at(rmeta, 0)
+                return al_or(
+                    xa_sb_has_p(raw, rset),
+                    lambda: (xa_sb_has_p(string_downcase(raw), rset) if al_truthy(xa_str_has_upper_p(raw, 0, n)) else None)
+                )
+            else:
+                return None
 
 # Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`.
 # local
@@ -3011,25 +3007,38 @@ def xa_umac_chk_progn_defmacro_loop(stk):
         else:
             return xa_umac_chk_progn_defmacro_loop(rem)
 
-# Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-# check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-# builds; returns `(hasm mforms start-id imp-unqual)`.
-def xa_umac_prep_opts(forms0, allow_stash, ifm):
-    forms = xa_norm_vec_lits(forms0)
-    _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash)
+# Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+# local
+def xa_umac_prep_opts_pf(forms0, allow_stash, ifm, pf: int):
+    forms = (forms0 if ((pf >= 0) and al_num_eq((pf & 1), 0)) else xa_norm_vec_lits(forms0))
+    _chk = (
+        True
+        if ((pf >= 0) and al_num_eq((pf & 2), 0))
+        else xa_check_no_internal_syms_only_opts(forms, allow_stash)
+    )
     _chkx = xa_umac_chk_no_xam_defs(forms)
-    _nchk = xa_mod_chk_nested_modimp(forms)
-    hasm = xa_mod_has_forms_p(forms)
+    _nchk = (True if ((pf >= 0) and al_num_eq((pf & 4), 0)) else xa_mod_chk_nested_modimp(forms))
+    hasm = (None if ((pf >= 0) and al_num_eq((pf & 8), 0)) else xa_mod_has_forms_p(forms))
     mres = (xa_expand_modules_if_ext(forms, ifm) if al_truthy(hasm) else cons(forms, None))
     mforms = head(mres)
     imp_unqual = tail(mres)
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
     _tmc = xa_tr_chk_macro_collide(mforms, ifm)
-    max_mg = xa_umac_max_mg_loop([mforms], -1)
+    max_mg = (
+        -1
+        if ((not al_truthy(hasm)) and (pf >= 0) and al_num_eq((pf & 32), 0))
+        else xa_umac_max_mg_loop([mforms], -1)
+    )
     start_id = (1 if (max_mg < 0) else (max_mg + 1))
     scope = (xa_mod_scope_bind_map(forms, ifm) if al_truthy(hasm) else None)
     return [hasm, mforms, start_id, imp_unqual, scope, al_bool((max_mg < 0))]
+
+# Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+# check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+# builds; returns `(hasm mforms start-id imp-unqual)`.
+def xa_umac_prep_opts(forms0, allow_stash, ifm):
+    return xa_umac_prep_opts_pf(forms0, allow_stash, ifm, -1)
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 def xa_umac_prep(forms0):
@@ -3314,7 +3323,7 @@ def xa_umac_fw_invoke(hn, args, lex, ctx, st):
         (not al_truthy(xa_umac_fw_arg_ok_p([cons(args, 0)], 16384, 256)))):
         return None
     else:
-        cmem = (wmem if (wmem < 4194304) else 4194304)
+        cmem = (wmem if (wmem < 16777216) else 16777216)
         ev = xa_fev_call_macro(hn, args, mid, al_at(ctx, 0), fuel, cmem)
         if (ev is None):
             return None
@@ -3953,7 +3962,7 @@ def xa_umac_fast_exec_wave(ready, helpers, work, forms, start_id, privmap, mmod_
                 if (not (prev_gm is None))
                 else xa_umac_fw_ids_put(xa_umac_mg_uniq_loop([forms], None, None), xa_umac_fw_mgc(work, None, {}))
             )
-            st0 = [start_id, 0, gm0, wcap, 16777216]
+            st0 = [start_id, 0, gm0, wcap, 33554432]
             res = xa_umac_fw_work_loop(work, None, ctx, st0)
             if (res is None):
                 return None
@@ -4252,11 +4261,11 @@ def xa_umac_out_privmap(hasm, forms):
 def xa_mod_localize_gen_privs(forms, pm):
     return xa_mod_localize_priv_defs(forms, pm, None)
 
-# Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+# Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
 # local
 # !caps: !jit
-def xa_expand_user_macros_safe_body(forms0, allow_stash, ifm):
-    pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
+def xa_expand_user_macros_safe_body_pf(forms0, allow_stash, ifm, pf: int):
+    pr = xa_umac_prep_opts_pf(forms0, allow_stash, ifm, pf)
     hasm = nth(0, pr)
     mforms = nth(1, pr)
     start_id = nth(2, pr)
@@ -4274,6 +4283,12 @@ def xa_expand_user_macros_safe_body(forms0, allow_stash, ifm):
         _msc = xa_umac_chk_scope_traits(out1, scope)
         out = xa_umac_prune_dead_helpers(out1, hset)
         return cons(True, cons(out, xa_umac_out_privmap(hasm, out0)))
+
+# Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+# local
+# !caps: !jit
+def xa_expand_user_macros_safe_body(forms0, allow_stash, ifm):
+    return xa_expand_user_macros_safe_body_pf(forms0, allow_stash, ifm, -1)
 
 # Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 # dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
@@ -4362,14 +4377,17 @@ def xa_expand_user_macros_opts(forms0, allow_stash):
 # returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 # !caps: !jit
 def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
-    forms1 = xa_nt_desugar_forms(forms0)
+    pf0 = xa_umac_prescan_top(forms0, None, 0)
+    nt_clean = al_bool(al_num_eq((pf0 & 20), 0))
+    forms1 = (forms0 if al_truthy(nt_clean) else xa_nt_desugar_forms(forms0))
+    pf = (pf0 if al_eq(forms1, forms0) else -1)
     spm = None
     if (xa_umac_scan_mf_top(forms1, None, None) is None):
         return cons(forms1, spm)
     else:
-        r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm)
+        r = xa_expand_user_macros_safe_body_pf(forms1, allow_stash, ifm, pf)
         if al_truthy(head(r)):
-            return cons(xa_nt_desugar_forms(head(tail(r))), (spm if (tail(tail(r)) is None) else tail(tail(r))))
+            return cons(xa_umac_nt_desugar_fast(head(tail(r))), (spm if (tail(tail(r)) is None) else tail(tail(r))))
         else:
             raise RuntimeError(("Macro expansion error: " + tail(r)))
 
@@ -4610,4 +4628,29 @@ def xa_fmt_src_prog_loop(forms, acc, lp, rp):
             return xa_fmt_src_prog_loop(nxt, cons(fstr, acc), lp, rp)
         else:
             return xa_fmt_src_prog_loop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp)
+
+# Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+# local
+def xa_umac_build_rmeta_ex(ready, rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi):
+    if (ready is None):
+        return [rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi]
+    else:
+        mn = string_downcase(str(nth(1, head(ready))))
+        n = al_len(mn)
+        c = (al_at(mn, 0) if (n > 0) else 0)
+        lc = (al_at(mn, al_wrap((n - 1))) if (n > 0) else 0)
+        nlm = (lmask | al_wrap((1 << ((n if (n < 60) else 60) & 63))))
+        v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi)
+        v2 = (
+            xa_umac_mask_add_byte(al_wrap((c - 32)), al_at(v1, 0), al_at(v1, 1), al_at(v1, 2), al_at(v1, 3))
+            if ((c >= 97) and (c <= 122))
+            else v1
+        )
+        lv1 = xa_umac_mask_add_byte(lc, lm0, lm1, lm2, lhi)
+        lv2 = (
+            xa_umac_mask_add_byte(al_wrap((lc - 32)), al_at(lv1, 0), al_at(lv1, 1), al_at(lv1, 2), al_at(lv1, 3))
+            if ((lc >= 97) and (lc <= 122))
+            else lv1
+        )
+        return xa_umac_build_rmeta_ex(tail(ready), rset, al_at(v2, 0), al_at(v2, 1), al_at(v2, 2), al_at(v2, 3), nlm, al_at(lv2, 0), al_at(lv2, 1), al_at(lv2, 2), al_at(lv2, 3))
 
