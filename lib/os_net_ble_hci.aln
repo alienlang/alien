@@ -67,7 +67,7 @@
     ble-hci-uart-latch-evt-byte0 ble-hci-parse-enc-change-v2 ble-hci-promote-enc-v2
     ble-hci-arm-att-request ble-hci-uart-latch-acl-byte0 ble-hci-expected-att-rsp-opcode
     ble-hci-intake-acl-frag ble-hci-tx-lane-admit ble-hci-tx-complete
-    ble-hci-rpa-check-and-op)
+    ble-hci-rpa-check-and-op BLE-REASM-BUF-BYTES ble-hci-reasm-buf!)
 
   (import os_net_wl_abi :as abi)
   (import os_net_wl_access :as wla)
@@ -1041,4 +1041,82 @@
                                (blehcistate-pending-pre-enc-urbs st)
                                (blehcistate-needs-hci-reset st))))
                 (res/Ok (cons new-st op))))))))))
-)
+
+  ;; --- 8. Zero-Alloc Affine Packet-Buffer HCI L2CAP Reassembler ---
+
+  ;; Required byte size of reusable !u8-vec reassembly buffer (0..519 SDU payload, 520..522 completed len).
+  (def BLE-REASM-BUF-BYTES () -> i64 528)
+
+  ;; Inline small byte copy (1..28 bytes) into reasm using u32/u16/u8 stores.
+  (def- copy-reasm-small ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (rem i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 4)
+       (copy-reasm-small (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff))
+                         (fx+ doff 4) src (fx+ soff 4) (fx- rem 4)))
+      ((fx>= rem 2)
+       (copy-reasm-small (u8-vec-set-u16 dst doff (u8-vec-u16-at src soff))
+                         (fx+ doff 2) src (fx+ soff 2) (fx- rem 2)))
+      ((fx= rem 1) (u8-vec-set dst doff (u8-vec-ref src soff)))
+      (t dst)))
+
+  ;; Reassemble continuation fragments 1..nfrags-1 from fbuf into reasm; rejects 0x01/0x12 DB Out Of Sync.
+  (def- reasm-buf-cont-loop ((idx i64) (nfrags i64) (fbuf &u8-vec) (exp-len i64) (cur-len i64)
+                             (reasm !u8-vec)) -> !u8-vec
+    (if (fx>= idx nfrags)
+      (u8-vec-set-u16 reasm 520 0)
+      (let* ((fl (u8-vec-u16-at fbuf (fx+ 512 (fxshl idx 1))))
+             (foff (fxshl idx 5))
+             (next-len (fx+ cur-len fl)))
+        (if (or (fx<= fl 0) (fx> fl 32) (fx> next-len exp-len))
+          (u8-vec-set-u16 reasm 520 0)
+          (let (((reasm !u8-vec) (if (fx= fl 27)
+                                   (let* (((reasm !u8-vec) (u8-vec-set-u32 reasm cur-len (u8-vec-u32-at fbuf foff)))
+                                          ((reasm !u8-vec) (u8-vec-set-u32 reasm (fx+ cur-len 4) (u8-vec-u32-at fbuf (fx+ foff 4))))
+                                          ((reasm !u8-vec) (u8-vec-set-u32 reasm (fx+ cur-len 8) (u8-vec-u32-at fbuf (fx+ foff 8))))
+                                          ((reasm !u8-vec) (u8-vec-set-u32 reasm (fx+ cur-len 12) (u8-vec-u32-at fbuf (fx+ foff 12))))
+                                          ((reasm !u8-vec) (u8-vec-set-u32 reasm (fx+ cur-len 16) (u8-vec-u32-at fbuf (fx+ foff 16))))
+                                          ((reasm !u8-vec) (u8-vec-set-u32 reasm (fx+ cur-len 20) (u8-vec-u32-at fbuf (fx+ foff 20))))
+                                          ((reasm !u8-vec) (u8-vec-set-u16 reasm (fx+ cur-len 24) (u8-vec-u16-at fbuf (fx+ foff 24)))))
+                                     (u8-vec-set reasm (fx+ cur-len 26) (u8-vec-ref fbuf (fx+ foff 26))))
+                                   (copy-reasm-small reasm cur-len fbuf foff fl))))
+            (if (fx= next-len exp-len)
+              (if (not (fx= (fx+ idx 1) nfrags))
+                (u8-vec-set-u16 reasm 520 0)
+                (u8-vec-set-u16 reasm 520 next-len))
+              (reasm-buf-cont-loop (fx+ idx 1) nfrags fbuf exp-len next-len reasm)))))))
+
+  ;; Reassemble L2CAP ATT success-response fragments from fbuf into reusable !u8-vec reasm (zero heap allocation).
+  ;; Returns reasm untouched if len < 528. Rejects ATT Error Responses (0x01, incl. 0x12 DB Out Of Sync) and trailing fragments.
+  (def ble-hci-reasm-buf! ((fbuf &u8-vec) (exp-att-op i64) (reasm !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (u8-vec-len reasm) 528) reasm)
+      ((or (fx< (u8-vec-len fbuf) 560) (fx= exp-att-op (ATT-OP-ERROR-RSP)))
+       (u8-vec-set-u16 reasm 520 0))
+      (t
+       (let ((nfrags (u8-vec-u16-at fbuf 544)))
+         (if (or (fx<= nfrags 0) (fx> nfrags 16))
+           (u8-vec-set-u16 reasm 520 0)
+           (let* ((fl0 (u8-vec-u16-at fbuf 512))
+                  (l2-len (u8-vec-u16-at fbuf 0))
+                  (rcid (u8-vec-u16-at fbuf 2))
+                  (att-op (u8-vec-ref fbuf 4))
+                  (pl0 (fx- fl0 4)))
+             (if (or (fx< fl0 5) (fx> fl0 32) (not (fx= rcid (BLE-CID-ATT)))
+                     (fx<= l2-len 0) (fx> l2-len (BLE-MAX-SDU-BYTES))
+                     (fx= att-op (ATT-OP-ERROR-RSP))
+                     (not (fx= att-op exp-att-op)) (fx> pl0 l2-len))
+               (u8-vec-set-u16 reasm 520 0)
+               (let (((reasm !u8-vec) (if (fx= pl0 23)
+                                        (let* (((reasm !u8-vec) (u8-vec-set-u32 reasm 0 (u8-vec-u32-at fbuf 4)))
+                                               ((reasm !u8-vec) (u8-vec-set-u32 reasm 4 (u8-vec-u32-at fbuf 8)))
+                                               ((reasm !u8-vec) (u8-vec-set-u32 reasm 8 (u8-vec-u32-at fbuf 12)))
+                                               ((reasm !u8-vec) (u8-vec-set-u32 reasm 12 (u8-vec-u32-at fbuf 16)))
+                                               ((reasm !u8-vec) (u8-vec-set-u32 reasm 16 (u8-vec-u32-at fbuf 20)))
+                                               ((reasm !u8-vec) (u8-vec-set-u16 reasm 20 (u8-vec-u16-at fbuf 24))))
+                                          (u8-vec-set reasm 22 (u8-vec-ref fbuf 26)))
+                                        (copy-reasm-small reasm 0 fbuf 4 pl0))))
+                 (if (fx= pl0 l2-len)
+                   (if (fx= nfrags 1)
+                     (u8-vec-set-u16 reasm 520 pl0)
+                     (u8-vec-set-u16 reasm 520 0))
+                   (reasm-buf-cont-loop 1 nfrags fbuf l2-len pl0 reasm)))))))))))

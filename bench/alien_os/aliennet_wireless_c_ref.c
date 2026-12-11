@@ -284,11 +284,10 @@ typedef struct {
 static int wpan_iphc_decompress_frag1(const uint8_t *w, size_t wlen, uint16_t dgram_size,
                                       uint8_t *out, size_t *out_len) {
   if (wlen < 41 || dgram_size < 48 || dgram_size > 1280) return 0;
-  uint8_t b0 = w[0], b1 = w[1];
-  if ((b0 & 0xE0) != 0x60 || (b1 & 0xC4) != 0) return 0;
-  if (w[34] != 0xF0) return 0;
+  if (w[0] != 0x7E || w[1] != 0x00 || w[34] != 0xF0) return 0;
   size_t upay_len = wlen - 41;
-  if (48 + upay_len > dgram_size) return 0;
+  size_t plen = 48 + upay_len;
+  if (plen > dgram_size || (plen < dgram_size && (plen & 7) != 0)) return 0;
   uint16_t ip_plen = (uint16_t)(dgram_size - 40);
   out[0] = 0x60; out[1] = 0; out[2] = 0; out[3] = 0;
   out[4] = (uint8_t)(ip_plen >> 8); out[5] = (uint8_t)(ip_plen & 0xFF);
@@ -367,13 +366,12 @@ static int wpan_ingest_frag(SixLoTable *tbl, const uint8_t *peer_ext, const uint
 }
 
 __attribute__((noinline))
-static int wpan_run_12frags(const SixLoTable *base_tbl, const uint8_t *peer_ext,
+static int wpan_run_12frags(SixLoTable *tbl, const uint8_t *peer_ext,
                             const uint8_t *peer_ip6, const uint8_t *dst_ext,
                             const uint8_t frags[12][128], const size_t flens[12]) {
-  SixLoTable tbl = *base_tbl;
   uint8_t out[1280];
   for (int i = 0; i < 12; i++) {
-    int r = wpan_ingest_frag(&tbl, peer_ext, peer_ip6, dst_ext, frags[i], flens[i], 1000, out);
+    int r = wpan_ingest_frag(tbl, peer_ext, peer_ip6, dst_ext, frags[i], flens[i], 1000, out);
     if (r < 0) return 0;
     if (r > 0) { bb_mem(out); return r; }
   }
@@ -568,8 +566,8 @@ int main(void) {
 
   BENCH_CODEC("wpa3_eapol_m3_parse_and_classify", wpa3_parse_and_classify(bb_ptr(m3), 123), 1);
   BENCH_CODEC("ble_gatt_256b_fragment_and_reasm", ble_256b_frag_and_reasm(bb_ptr(pdu256), 256, 4, 27), 1);
-  BENCH_CODEC("wpan_iphc_1280b_decompress_and_12frag_reasm_1slot", wpan_run_12frags((const SixLoTable *)bb_ptr((const uint8_t *)&tbl1), peer_ext, src16, dst_ext, wfrags, wflens), 1);
-  BENCH_CODEC("wpan_iphc_1280b_decompress_and_12frag_reasm_4slots", wpan_run_12frags((const SixLoTable *)bb_ptr((const uint8_t *)&tbl4), peer_ext, src16, dst_ext, wfrags, wflens), 1);
+  BENCH_CODEC("wpan_iphc_1280b_decompress_and_12frag_reasm_1slot", wpan_run_12frags(&tbl1, peer_ext, src16, dst_ext, wfrags, wflens), 1);
+  BENCH_CODEC("wpan_iphc_1280b_decompress_and_12frag_reasm_4slots", wpan_run_12frags(&tbl4, peer_ext, src16, dst_ext, wfrags, wflens), 1);
   BENCH_CODEC("wwan_ntb16_1500b_4dgram_deframe", wwan_ntb_deframe(bb_ptr(ntb16), 6040, 0, 0), 1);
   BENCH_CODEC("wwan_ntb32_1500b_4dgram_deframe", wwan_ntb_deframe(bb_ptr(ntb32), 6072, 1, 0), 0);
   printf("  ]\n}\n");

@@ -39,7 +39,7 @@
     gatt-rc-step6-verify-final-hash gatt-build-mtu-req gatt-on-mtu-rsp gatt-build-read-req
     gatt-build-read-blob-req gatt-build-write-req gatt-fragment-l2cap gatt-on-att-response
     gatt-on-timeout gatt-on-service-changed-ind gatt-lane-c-on-peer-att gatt-lane-c-on-l2cap-sig
-    gatt-att-access-ok)
+    gatt-att-access-ok BLE-FRAG-BUF-BYTES gatt-fragment-l2cap-buf!)
 
   (import os_net_wl_abi :as wabi)
   (import os_net_wl_access :as wacc)
@@ -631,9 +631,9 @@
                 (first-max (fx- acl-mps 4))
                 (first-pay (if (fx< first-max plen) first-max plen))
                 ((sb !strbuf) (strbuf-new (fx+ 4 first-pay)))
-                ((sb !strbuf) (push-u16-le sb plen))
-                ((sb !strbuf) (push-u16-le sb cid))
-                ((sb !strbuf) (strbuf-push-str! sb (if (fx= first-pay plen) pdu (sub pdu 0 first-pay))))
+                ((sb !strbuf) (strbuf-push-u16! sb plen))
+                ((sb !strbuf) (strbuf-push-u16! sb cid))
+                ((sb !strbuf) (strbuf-push-slice! sb pdu 0 first-pay))
                 (frag0 (make-gattaclfrag 0 total-frags 0 (strbuf-to-str sb))))
            (res/Ok (split-l2cap-cont-loop pdu plen acl-mps first-pay 1 total-frags (list frag0))))))))
 
@@ -794,4 +794,73 @@
            slot-ep-eq req-match now-ms lease-exp enc-link enc-key-size link-sec cap-min-sec
            op-bit cap-ops svc-match (gattclientstate-mtu st) cap-max-mtu
            (gattclientstate-bytes-used st) req-len (gattclientstate-byte-quota st)
-           dom-hwm dom-fhwm dom-sinks rfkill quarantined))))
+           dom-hwm dom-fhwm dom-sinks rfkill quarantined)))
+
+  ;; --- 9. Zero-Alloc Affine Packet-Buffer L2CAP Fragmenter ---
+
+  ;; Required byte size of the reusable !u8-vec fragment buffer for gatt-fragment-l2cap-buf!.
+  ;; Layout: 16 x 32 B fragment slots [0..512), 16 x u16 lengths [512..544), u16 nfrags [544..546).
+  (def BLE-FRAG-BUF-BYTES () -> i64 560)
+
+  ;; Inline small byte copy (1..28 bytes) into fbuf using u32/u16/u8 stores (no runtime call).
+  (def- copy-frag-small ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (rem i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 4)
+       (copy-frag-small (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff))
+                        (fx+ doff 4) src (fx+ soff 4) (fx- rem 4)))
+      ((fx>= rem 2)
+       (copy-frag-small (u8-vec-set-u16 dst doff (u8-vec-u16-at src soff))
+                        (fx+ doff 2) src (fx+ soff 2) (fx- rem 2)))
+      ((fx= rem 1) (u8-vec-set dst doff (u8-vec-ref src soff)))
+      (t dst)))
+
+  ;; Fill continuation fragments 1..nfrags-1 at stride 32 B for standard MPS=27 fast path or general MPS.
+  (def- frag-buf-cont-loop ((pdu &u8-vec) (plen i64) (mps i64) (off i64) (idx i64) (fbuf !u8-vec)) -> !u8-vec
+    (if (fx>= off plen)
+      fbuf
+      (let* ((rem (fx- plen off))
+             (chunk (if (fx< rem mps) rem mps))
+             (doff (fxshl idx 5))
+             ((fbuf !u8-vec) (if (fx= chunk 27)
+                               (let* (((fbuf !u8-vec) (u8-vec-set-u32 fbuf doff (u8-vec-u32-at pdu off)))
+                                      ((fbuf !u8-vec) (u8-vec-set-u32 fbuf (fx+ doff 4) (u8-vec-u32-at pdu (fx+ off 4))))
+                                      ((fbuf !u8-vec) (u8-vec-set-u32 fbuf (fx+ doff 8) (u8-vec-u32-at pdu (fx+ off 8))))
+                                      ((fbuf !u8-vec) (u8-vec-set-u32 fbuf (fx+ doff 12) (u8-vec-u32-at pdu (fx+ off 12))))
+                                      ((fbuf !u8-vec) (u8-vec-set-u32 fbuf (fx+ doff 16) (u8-vec-u32-at pdu (fx+ off 16))))
+                                      ((fbuf !u8-vec) (u8-vec-set-u32 fbuf (fx+ doff 20) (u8-vec-u32-at pdu (fx+ off 20))))
+                                      ((fbuf !u8-vec) (u8-vec-set-u16 fbuf (fx+ doff 24) (u8-vec-u16-at pdu (fx+ off 24)))))
+                                 (u8-vec-set fbuf (fx+ doff 26) (u8-vec-ref pdu (fx+ off 26))))
+                               (copy-frag-small fbuf doff pdu off chunk)))
+             ((fbuf !u8-vec) (u8-vec-set-u16 fbuf (fx+ 512 (fxshl idx 1)) chunk)))
+        (frag-buf-cont-loop pdu plen mps (fx+ off chunk) (fx+ idx 1) fbuf))))
+
+  ;; Frame a fixed-CID L2CAP PDU into reusable !u8-vec fbuf (zero heap allocation); writes nfrags (0 on error) at 544.
+  ;; Returns fbuf untouched if (u8-vec-len fbuf) < 560.
+  (def gatt-fragment-l2cap-buf! ((cid i64) (pdu &u8-vec) (plen i64) (acl-mps i64) (fbuf !u8-vec)) -> !u8-vec
+    (if (fx< (u8-vec-len fbuf) 560)
+      fbuf
+      (let ((max-sdu (max-sdu-for-cid cid)))
+        (if (or (fx= max-sdu 0) (fx< plen 1) (fx> plen max-sdu) (fx> plen (u8-vec-len pdu))
+                (fx< acl-mps 5) (fx> acl-mps 28))
+          (u8-vec-set-u16 fbuf 544 0)
+          (let* ((total-len (fx+ 4 plen))
+                 (nfrags (fx/ (fx+ total-len (fx- acl-mps 1)) acl-mps)))
+            (if (fx> nfrags 16)
+              (u8-vec-set-u16 fbuf 544 0)
+              (let* ((first-max (fx- acl-mps 4))
+                     (first-pay (if (fx< first-max plen) first-max plen))
+                     ((fbuf !u8-vec) (u8-vec-set-u16 fbuf 0 plen))
+                     ((fbuf !u8-vec) (u8-vec-set-u16 fbuf 2 cid))
+                     ((fbuf !u8-vec) (if (fx= first-pay 23)
+                                       (let* (((fbuf !u8-vec) (u8-vec-set-u32 fbuf 4 (u8-vec-u32-at pdu 0)))
+                                              ((fbuf !u8-vec) (u8-vec-set-u32 fbuf 8 (u8-vec-u32-at pdu 4)))
+                                              ((fbuf !u8-vec) (u8-vec-set-u32 fbuf 12 (u8-vec-u32-at pdu 8)))
+                                              ((fbuf !u8-vec) (u8-vec-set-u32 fbuf 16 (u8-vec-u32-at pdu 12)))
+                                              ((fbuf !u8-vec) (u8-vec-set-u32 fbuf 20 (u8-vec-u32-at pdu 16)))
+                                              ((fbuf !u8-vec) (u8-vec-set-u16 fbuf 24 (u8-vec-u16-at pdu 20))))
+                                         (u8-vec-set fbuf 26 (u8-vec-ref pdu 22)))
+                                       (copy-frag-small fbuf 4 pdu 0 first-pay)))
+                     ((fbuf !u8-vec) (u8-vec-set-u16 fbuf 512 (fx+ 4 first-pay)))
+                     ((fbuf !u8-vec) (frag-buf-cont-loop pdu plen acl-mps first-pay 1 fbuf)))
+                (u8-vec-set-u16 fbuf 544 nfrags))))))))
+)
