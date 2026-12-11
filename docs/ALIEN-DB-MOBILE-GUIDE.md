@@ -5,7 +5,7 @@
 Every engine component is written in pure, statically typed Alien (`--caps none --strict-types`), executes against an abstract storage contract with zero ambient I/O, and compiles cleanly to native AArch64/x86-64 libraries and zero-import WebAssembly (`wasm32`). Platform shells (`ext/db_mobile/{core,ios,android,web}/`) supply the thread-confined FFI runner, POSIX and OPFS S1-S10 storage adapters, and memory/trap safety fences.
 
 - Design specifications: [AlienDB Mobile Design](ALIEN-DB-MOBILE-DESIGN.md), [Storage Adapters Design](ALIEN-DB-MOBILE-STORAGE-DESIGN.md), and [R2 External Byte Views Design](ALIEN-EXT-BYTES-R2-DESIGN.md)
-- Formal proofs: 33 public / 140 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
+- Formal proofs: 40 public / 201 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
 
 ---
 
@@ -289,7 +289,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - **Android (`aarch64-linux-android26`)**: ELF64 AArch64 cross-compile verified across all 5 profiles (`local`/`core`/`search`/`full`/`seal`); Bionic-linked 16 KiB-aligned (`Align = 0x4000`) `libaliendb_mobile.so` verified with Android NDK r27b.
   - **Web Runtimes**: `33/33` live Wasm32 + OPFS SDK test suites PASS on both Node.js `v24.19.0` and Bun `1.3.11`, plus live Mobile Safari WebKit on iOS 26.2 Simulator.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on `lib/db_mobile/seal.aln` and `2/2` on `lib/db_mobile/seal_key_wasm.aln` across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
-- **Formal Proofs (`make verify-db-mobile`)**: 33 public / 140 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
+- **Formal Proofs (`make verify-db-mobile`)**: 40 public / 201 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
 - **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash
