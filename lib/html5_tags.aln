@@ -116,12 +116,13 @@
   (def- lc ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
-  ;; Compares s[a..a+len(w)) with lowercase w ignoring ASCII case.
-  (def- ci-eq? ((s str) (a i64) (w str) (k i64)) -> bool
-    (or (fx>= k (len w))
-        (and (fx= (lc (byte s (fx+ a k))) (byte w k)) (ci-eq? s a w (fx+ k 1)))))
+  ;; Compares s[a+k..a+e) with lowercase w[k..e) ignoring ASCII case.
+  (def- ci-eq? ((s str) (a i64) (w str) (k i64) (e i64)) -> bool
+    (or (fx>= k e)
+        (and (fx= (lc (byte s (fx+ a k))) (byte w k)) (ci-eq? s a w (fx+ k 1) e))))
 
-  ;; Expands to a case on (length, first, last byte) whose arms verify candidate names, yielding an id or 0.
+  ;; Expands to a case on (length, first, last byte) whose arms verify only unchecked middle bytes:
+  ;; len 1-2 need zero extra checks, len 3-4 inline 1-2 byte tests (exact letter |32 check), len >= 5 check [1..len-1).
   (defmacro make-lookup (s a b)
     (let* ((key (lambda (nm) (+ (* (len nm) 65536) (+ (* (byte nm 0) 256) (byte nm (- (len nm) 1))))))
            (ins (lambda (self arms k nm id)
@@ -132,9 +133,23 @@
                     (if (null xs) arms
                       (let ((nm (symbol-to-string (car xs))))
                         (self self (cdr xs) (+ i 1) (ins ins arms (key nm) nm i))))))
+           (chk-byte (lambda (idx ch)
+                       (let ((atx (list 'byte s (list 'fx+ a idx))))
+                         (if (and (>= ch 97) (<= ch 122))
+                           (list 'fx= (list 'fxor atx 32) ch)
+                           (list 'fx= atx ch)))))
+           (chk (lambda (nm)
+                  (let ((ln (len nm)))
+                    (cond
+                      ((<= ln 2) t)
+                      ((= ln 3) (chk-byte 1 (byte nm 1)))
+                      ((= ln 4) (list 'and (chk-byte 1 (byte nm 1)) (chk-byte 2 (byte nm 2))))
+                      (t (list 'ci-eq? s a nm 1 (- ln 1)))))))
            (test (lambda (self cands)
                    (if (null cands) 0
-                     (list 'if (list 'ci-eq? s a (car (car cands)) 0) (cdr (car cands)) (self self (cdr cands))))))
+                     (let ((c (chk (car (car cands)))))
+                       (if (eq c t) (cdr (car cands))
+                         (list 'if c (cdr (car cands)) (self self (cdr cands))))))))
            (arm (lambda (self arms acc)
                   (if (null arms) (reverse acc)
                     (self self (cdr arms) (cons (list (list (car (car arms))) (test test (car (cdr (car arms))))) acc)))))

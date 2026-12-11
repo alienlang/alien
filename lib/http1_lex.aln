@@ -2,9 +2,10 @@
 (module http1_lex
   (import result :as res)
   (export digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop all-vchar-loop
-    all-field-bytes-loop skip-printable-ascii ascii-ieq? span-ieq-lower? skip-ows rskip-ows scan-tchars sub-ascii-lower
-    find-byte-in valid-host-value? parse-uint-bounded-loop parse-cl-item parse-te-field-loop
-    scan-connection-loop valid-http-version? parse-status-code)
+    all-field-bytes-loop skip-printable-ascii ascii-ieq? span-ieq-lower? special-hdr-kind forbidden-trailer-name?
+    skip-ows rskip-ows scan-tchars sub-ascii-lower find-byte-in valid-host-value? parse-uint-bounded-loop
+    parse-cl-item parse-cl-field-loop parse-te-field-loop scan-connection-loop valid-http-version?
+    parse-status-code scan-line intern-method match-http-version hex-len dec-len)
 
   ;; Returns t when b is an ASCII decimal digit '0'..'9'.
   (def- digit? ((b i64)) -> bool
@@ -66,15 +67,33 @@
       ((tchar-byte? (byte s i)) (all-tchar-loop s (fx+ i 1) end))
       (t nil)))
 
-  ;; Skip seven printable ASCII lanes per step. If a lane might be special, leave the whole word to the caller.
+  ;; Skip seven printable ASCII lanes (0x20..0x7E) per step with a single combined high-bit test.
   (def- skip-printable-ascii ((s str) (i i64) (end i64)) -> i64
     (if (fx> (fx+ i 7) end) i
       (let* ((x (bytes-u56-at s i))
-             (hi 36170086419038336) ;; 0x80808080808080
              (low (fx- x 9042521604759584)) ;; 0x20202020202020
              (del (fx+ x 282578800148737))) ;; 0x01010101010101
-        (if (and (fx= (fxand x hi) 0) (fx= (fxand low hi) 0) (fx= (fxand del hi) 0))
+        (if (fx= (fxand (fxor (fxor x low) del) 36170086419038336) 0)
           (skip-printable-ascii s (fx+ i 7) end) i))))
+
+  ;; Skip seven non-CTL, non-DEL lanes (0x20..0x7E and 0x80..0xFF obs-text/UTF-8) per step; lands directly
+  ;; on the first byte in {0x00..0x1F, 0x7F} via i64-ctz with zero byte-by-byte rescan.
+  (def- skip-field-words ((s str) (i i64) (end i64)) -> i64
+    (if (fx> (fx+ i 7) end) i
+      (let* ((x (bytes-u56-at s i))
+             (l7 282578800148737)
+             (m7 36170086419038336)
+             (a (fxand x 63297651233317088))
+             (d (fxxor x 35887507618889599))
+             (hit (fxand (fxor (fxand (fx- a l7) (fxxor -1 a))
+                               (fxand (fx- d l7) (fxxor -1 d))) m7)))
+        (if (fx= hit 0)
+          (skip-field-words s (fx+ i 7) end)
+          (fx+ i (fxshr (i64-ctz hit) 3))))))
+
+  ;; Skips contiguous HTAB (0x09) bytes so runs of tabs never bounce back into 7-byte word scans.
+  (def- skip-htabs ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 9)) (skip-htabs s (fx+ i 1) end) i))
 
   ;; Returns t when every byte in s[i .. end) is VCHAR (0x21..0x7E).
   (def- all-vchar-loop ((s str) (i i64) (end i64)) -> bool
@@ -83,13 +102,20 @@
       ((vchar? (byte s i)) (all-vchar-loop s (fx+ i 1) end))
       (t nil)))
 
+  ;; Checks remaining bytes s[i .. end) after skip-field-words stops (trailing <= 6 bytes or HTAB/invalid CTL).
+  (def- field-bytes-tail ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)) (field-bytes-tail s (fx+ i 1) end))
+          ((fx= b 9) (all-field-bytes-loop s (skip-htabs s (fx+ i 1) end) end))
+          (t nil)))))
+
   ;; Returns t when every byte in s[i .. end) satisfies field-byte? (zero CTL/CR/LF/NUL/DEL).
   (def- all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
-    (let ((p (skip-printable-ascii s i end)))
-      (cond
-        ((fx>= p end) t)
-        ((field-byte? (byte s p)) (all-field-bytes-loop s (fx+ p 1) end))
-        (t nil))))
+    (let ((p (if (fx>= (fx- end i) 7) (skip-field-words s i end) i)))
+      (if (fx>= p end) t (field-bytes-tail s p end))))
 
   ;; Returns t when slices a[0..n) and b[0..n) match under ASCII case-insensitive comparison.
   (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -117,6 +143,26 @@
     (let ((n (len lit)))
       (and (fx= (fx- end start) n) (span-ieq-lower-loop s start lit 0 n))))
 
+  ;; Classifies RFC 9110 framing/routing header names in O(1) using length dispatch + exact letter-masked SWAR:
+  ;; 1=host, 2=content-length, 3=transfer-encoding, 4=connection, 0=other. Non-letter '-' lanes use mask 0x00.
+  (def- special-hdr-kind ((name str)) -> i64
+    (case (len name)
+      ((4) (if (fx= (fxor (bytes-u32-at name 0) 538976288) 1953722216) 1 0))
+      ((10)
+       (if (and (fx= (fxor (bytes-u56-at name 0) 9042521604759584) 32760384594014051)
+                (fx= (fxor (bytes-u32-at name 6) 538976288) 1852795252))
+         4 0))
+      ((14)
+       (if (and (fx= (fxor (bytes-u56-at name 0) 9042521604759584) 32772479322582883)
+                (fx= (fxor (bytes-u56-at name 7) 9042521604759552) 29401385160502317))
+         2 0))
+      ((17)
+       (if (and (fx= (fxor (bytes-u56-at name 0) 9042521604759584) 28541618606928500)
+                (fx= (fxor (bytes-u56-at name 7) 9042521604751392) 28269970515635570)
+                (fx= (fxor (bytes-u32-at name 13) 538976288) 1735289188))
+         3 0))
+      (else 0)))
+
   ;; Advances index i past leading OWS bytes within [i .. end).
   (def- skip-ows ((s str) (i i64) (end i64)) -> i64
     (if (and (fx< i end) (ows? (byte s i)))
@@ -135,33 +181,13 @@
       (scan-tchars s (fx+ i 1) end)
       i))
 
-  ;; Returns an ASCII lowercase copy of s[start .. end).
+  ;; Returns an ASCII lowercase copy of s[start .. end) using word-at-a-time downcasing.
   (def- sub-ascii-lower ((s str) (start i64) (end i64)) -> str
-    (string-downcase (sub s start end)))
+    (bytes-ascii-downcase (sub s start end)))
 
-  ;; Check the last few bytes or the first word with a candidate lane.
-  (def- find-byte-tail ((s str) (i i64) (end i64) (target i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= (byte s i) target) i)
-      (else (find-byte-tail s (fx+ i 1) end target))))
-
-  ;; Find a byte using zero-lane detection on bounded words. No probe crosses a line or field boundary.
-  (def- find-byte-words ((s str) (i i64) (end i64) (target i64) (lanes i64)) -> i64
-    (if (fx> (fx+ i 7) end) (find-byte-tail s i end target)
-      (let* ((x (fxxor (bytes-u56-at s i) lanes))
-             (z (fxand (fx- x 282578800148737) (fxxor x -1))))
-        (if (fx= (fxand z 36170086419038336) 0)
-          (find-byte-words s (fx+ i 7) end target lanes)
-          (find-byte-tail s i (fx+ i 7) target)))))
-
-  ;; Use the runtime's vector scan only when the requested range reaches the end of the string.
+  ;; Locates target byte inside s[i .. end) using the SIMD bounded scanner, or -1 if absent.
   (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= end (len s)) (bytes-find-byte s i target))
-      ((fx< (fx- end i) 14) (find-byte-tail s i end target))
-      (else (find-byte-words s i end target (fx* target 282578800148737)))))
+    (if (fx>= i end) -1 (bytes-find-byte-in s i end target)))
 
   ;; Validates port digits s[i .. end) as a non-empty decimal integer in 0..65535.
   (def- valid-port-loop ((s str) (i i64) (end i64) (acc i64)) -> bool
@@ -264,13 +290,25 @@
                                "http1: Content-Length integer overflow"
                                "http1: invalid Content-Length digit")))
 
-  ;; Returns t when slice s[a .. b) is a recognized RFC 9112 transfer-coding token (case-insensitive).
-  (def- known-transfer-coding? ((s str) (a i64) (b i64)) -> bool
-    (or (span-ieq-lower? s a b "chunked")
-        (span-ieq-lower? s a b "gzip")
-        (span-ieq-lower? s a b "deflate")
-        (span-ieq-lower? s a b "compress")
-        (span-ieq-lower? s a b "x-gzip")))
+  ;; Classifies an RFC 9112 transfer-coding token in s[a .. b): 1=chunked, 2=other known coding, 0=unknown.
+  (def- te-coding-kind ((s str) (a i64) (b i64)) -> i64
+    (case (fx- b a)
+      ((4) (if (fx= (fxor (bytes-u32-at s a) 538976288) 1885960807) 2 0))
+      ((6)
+       (if (and (fx= (fxor (bytes-u32-at s a) 538968096) 2053582200)
+                (fx= (fxor (bytes-u16-at s (fx+ a 4)) 8224) 28777))
+         2 0))
+      ((7)
+       (let ((w (fxor (bytes-u56-at s a) 9042521604759584)))
+         (cond
+           ((fx= w 28259009760159843) 1)
+           ((fx= w 28556934427075940) 2)
+           (t 0))))
+      ((8)
+       (if (and (fx= (fxor (bytes-u56-at s a) 9042521604759584) 32481164508622691)
+                (fx= (fxor (byte s (fx+ a 7)) 32) 115))
+         2 0))
+      (else 0)))
 
   ;; Validates comma-separated transfer-coding items in one Transfer-Encoding header, tracking chunked count and finality.
   ;; State pair is (chunked-count . last-was-chunked?).
@@ -280,21 +318,36 @@
            (seg-end (if (fx< comma 0) n comma))
            (a (skip-ows s i seg-end))
            (b (rskip-ows s a seg-end)))
-      (cond
-        ((fx>= a b) (res/Err "http1: empty Transfer-Encoding element"))
-        ((not (all-tchar-loop s a b))
-         (res/Err "http1: invalid Transfer-Encoding token"))
-        ((not (known-transfer-coding? s a b))
-         (res/Err "http1: unknown Transfer-Encoding coding"))
-        (t
-         (let* ((is-ch (span-ieq-lower? s a b "chunked"))
-                (cnt2 (if is-ch (fx+ chunked-cnt 1) chunked-cnt)))
-           (cond
-             ((fx> cnt2 1) (res/Err "http1: duplicate chunked in Transfer-Encoding"))
-             ((and (fx= chunked-cnt 1) (not is-ch))
-              (res/Err "http1: chunked must be final Transfer-Encoding"))
-             ((fx< comma 0) (res/Ok (cons cnt2 is-ch)))
-             (t (parse-te-field-loop s (fx+ comma 1) n cnt2 is-ch))))))))
+      (if (fx>= a b)
+        (res/Err "http1: empty Transfer-Encoding element")
+        (let ((tk (te-coding-kind s a b)))
+          (cond
+            ((fx= tk 0)
+             (if (not (all-tchar-loop s a b))
+               (res/Err "http1: invalid Transfer-Encoding token")
+               (res/Err "http1: unknown Transfer-Encoding coding")))
+            (t
+             (let* ((is-ch (fx= tk 1))
+                    (cnt2 (if is-ch (fx+ chunked-cnt 1) chunked-cnt)))
+               (cond
+                 ((fx> cnt2 1) (res/Err "http1: duplicate chunked in Transfer-Encoding"))
+                 ((and (fx= chunked-cnt 1) (not is-ch))
+                  (res/Err "http1: chunked must be final Transfer-Encoding"))
+                 ((fx< comma 0) (res/Ok (cons cnt2 is-ch)))
+                 (t (parse-te-field-loop s (fx+ comma 1) n cnt2 is-ch))))))))))
+
+  ;; Classifies a Connection token in s[a .. b): 1=close, 2=keep-alive, 0=other.
+  (def- conn-token-kind ((s str) (a i64) (b i64)) -> i64
+    (case (fx- b a)
+      ((5)
+       (if (and (fx= (fxor (bytes-u32-at s a) 538976288) 1936682083)
+                (fx= (fxor (byte s (fx+ a 4)) 32) 101))
+         1 0))
+      ((10)
+       (if (and (fx= (fxor (bytes-u56-at s a) 9042384165806112) 30506145271866731)
+                (fx= (fxor (bytes-u32-at s (fx+ a 6)) 538976288) 1702259052))
+         2 0))
+      (else 0)))
 
   ;; Scans a Connection header value for ASCII case-insensitive 'close' or 'keep-alive' tokens.
   ;; Returns updated (has-close? . has-keep-alive?) pair, rejecting non-tchar garbage tokens.
@@ -304,19 +357,18 @@
            (seg-end (if (fx< comma 0) n comma))
            (a (skip-ows s i seg-end))
            (b (rskip-ows s a seg-end)))
-      (cond
-        ((fx>= a b)
-         (if (fx< comma 0)
-           (res/Ok (cons has-close has-ka))
-           (scan-connection-loop s (fx+ comma 1) n has-close has-ka)))
-        ((not (all-tchar-loop s a b))
-         (res/Err "http1: invalid token in Connection header"))
-        (t
-         (let ((c2 (or has-close (span-ieq-lower? s a b "close")))
-               (k2 (or has-ka (span-ieq-lower? s a b "keep-alive"))))
-           (if (fx< comma 0)
-             (res/Ok (cons c2 k2))
-             (scan-connection-loop s (fx+ comma 1) n c2 k2)))))))
+      (if (fx>= a b)
+        (if (fx< comma 0)
+          (res/Ok (cons has-close has-ka))
+          (scan-connection-loop s (fx+ comma 1) n has-close has-ka))
+        (let ((ck (conn-token-kind s a b)))
+          (if (and (fx= ck 0) (not (all-tchar-loop s a b)))
+            (res/Err "http1: invalid token in Connection header")
+            (let ((c2 (or has-close (fx= ck 1)))
+                  (k2 (or has-ka (fx= ck 2))))
+              (if (fx< comma 0)
+                (res/Ok (cons c2 k2))
+                (scan-connection-loop s (fx+ comma 1) n c2 k2))))))))
 
   ;; Returns t when version string is strictly "HTTP/1.1" or "HTTP/1.0".
   (def- valid-http-version? ((v str)) -> bool
@@ -332,4 +384,107 @@
           (if (and (fx>= code 100) (fx<= code 599))
             (res/Ok code)
             (res/Err "http1: HTTP status code out of 100..599 range")))
-        (res/Err "http1: non-digit HTTP status code")))))
+        (res/Err "http1: non-digit HTTP status code"))))
+
+  ;; Returns t when trailer header name is forbidden by RFC 9110 section 6.5.1 (framing or routing fields).
+  (def- forbidden-trailer-name? ((name str)) -> bool
+    (let ((k (special-hdr-kind name)))
+      (and (fx>= k 1) (fx<= k 3))))
+
+  ;; Parses a comma-separated Content-Length field value without Option allocation.
+  (def- parse-cl-field-loop ((s str) (i i64) (n i64) (has-cur bool) (cur-val i64)) -> (res/Result i64 str)
+    (let* ((comma (find-byte-in s i n 44))
+           (seg-end (if (fx< comma 0) n comma))
+           (a (skip-ows s i seg-end))
+           (b (rskip-ows s a seg-end)))
+      (match (parse-cl-item s a b)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v)
+         (cond
+           ((and has-cur (not (fx= cur-val v)))
+            (res/Err "http1: conflicting duplicate Content-Length values"))
+           ((fx< comma 0) (res/Ok v))
+           (t (parse-cl-field-loop s (fx+ comma 1) n t v)))))))
+
+  ;; Tail byte scan after skip-printable-ascii stops: avoids re-running 7-byte word loads on the final <= 6 bytes.
+  (def- scan-line-tail ((raw str) (p i64) (scan-hi i64) (n i64) (i i64)
+                        (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> (values i64 i64 i64 str)
+    (if (fx>= p scan-hi)
+      (cond
+        ((fx< scan-hi n)
+         (let ((nb (byte raw scan-hi)))
+           (cond
+             ((fx= nb 10) (values 2 0 0 "http1: bare LF not allowed"))
+             ((and (not (fx= nb 13)) (not (field-byte? nb)))
+              (values 2 0 0 "http1: invalid control character"))
+             (t (values 2 0 0 (if line-le-hdr
+                                "http1: line exceeds max-line-bytes"
+                                "http1: headers exceed max-header-bytes"))))))
+        ((fx> (fx- n i) max-line) (values 2 0 0 "http1: line exceeds max-line-bytes"))
+        ((fx> (fx+ n 2) hdr-limit) (values 2 0 0 "http1: headers exceed max-header-bytes"))
+        (t (values 1 0 0 "")))
+      (let ((b (byte raw p)))
+        (cond
+          ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+           (scan-line-tail raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr))
+          ((fx= b 13)
+           (cond
+             ((fx>= (fx+ p 1) n) (values 1 0 0 ""))
+             ((fx= (byte raw (fx+ p 1)) 10) (values 0 p (fx+ p 2) ""))
+             (t (values 2 0 0 "http1: bare CR not allowed"))))
+          ((fx= b 10) (values 2 0 0 "http1: bare LF not allowed"))
+          ((fx= b 9)
+           (scan-line-loop raw (skip-htabs raw (fx+ p 1) scan-hi) scan-hi n i max-line hdr-limit line-le-hdr))
+          (t (values 2 0 0 "http1: invalid control character"))))))
+
+  ;; Single-pass strict CRLF scanner over raw[start .. scan-hi), skipping 7-byte ASCII and obs-text/UTF-8 runs.
+  (def- scan-line-loop ((raw str) (start i64) (scan-hi i64) (n i64) (i i64)
+                        (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> (values i64 i64 i64 str)
+    (let ((p (if (fx>= (fx- scan-hi start) 7) (skip-field-words raw start scan-hi) start)))
+      (scan-line-tail raw p scan-hi n i max-line hdr-limit line-le-hdr)))
+
+  ;; Scans one strict CRLF-terminated line starting at i within [i .. n), returning (values tag le next msg).
+  (def- scan-line ((raw str) (i i64) (n i64) (max-line i64) (hdr-limit i64)) -> (values i64 i64 i64 str)
+    (let* ((hdr-max-cr (fx- hdr-limit 2))
+           (line-max-cr (fx+ i max-line))
+           (max-cr (if (fx< line-max-cr hdr-max-cr) line-max-cr hdr-max-cr)))
+      (if (fx< max-cr i)
+        (values 2 0 0 (if (fx< hdr-max-cr i)
+                        "http1: headers exceed max-header-bytes"
+                        "http1: line exceeds max-line-bytes"))
+        (let* ((cand-hi (fx+ max-cr 1))
+               (scan-hi (if (fx< cand-hi n) cand-hi n)))
+          (scan-line-loop raw i scan-hi n i max-line hdr-limit (fx<= line-max-cr hdr-max-cr))))))
+
+  ;; Interns common HTTP method slices without allocating a fresh substring.
+  (def- intern-method ((raw str) (n i64)) -> str
+    (case n
+      ((3)
+        (cond
+          ((string-eq-at raw 0 "GET") "GET")
+          ((string-eq-at raw 0 "PUT") "PUT")
+          (t (sub raw 0 3))))
+      ((4)
+        (cond
+          ((string-eq-at raw 0 "POST") "POST")
+          ((string-eq-at raw 0 "HEAD") "HEAD")
+          (t (sub raw 0 4))))
+      ((6) (if (string-eq-at raw 0 "DELETE") "DELETE" (sub raw 0 6)))
+      (else (sub raw 0 n))))
+
+  ;; Matches raw[off .. end) against "HTTP/1.1" or "HTTP/1.0", returning the constant literal or "".
+  (def- match-http-version ((raw str) (off i64) (end i64)) -> str
+    (if (fx= (fx- end off) 8)
+      (cond
+        ((string-eq-at raw off "HTTP/1.1") "HTTP/1.1")
+        ((string-eq-at raw off "HTTP/1.0") "HTTP/1.0")
+        (t ""))
+      ""))
+
+  ;; Returns exact lowercase hex digit count (1..15) for non-negative fixnum v.
+  (def- hex-len ((v i64)) -> i64
+    (if (fx< v 16) 1 (fx+ 1 (hex-len (fxshr v 4)))))
+
+  ;; Exact decimal digit count for a non-negative fixnum body length.
+  (def- dec-len ((v i64)) -> i64
+    (if (fx< v 10) 1 (fx+ 1 (dec-len (fx/ v 10))))))
