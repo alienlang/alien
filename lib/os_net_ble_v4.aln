@@ -491,34 +491,48 @@
                                    (blev4slot-reasm sl))))
            (res/Ok (with-slots p (set-slot-loop (blev4pool-slots p) slot-idx ns nil))))))))
 
-  ;; Feed one L2CAP ACL fragment (PB=2 start or PB=1 continuation) into slot reassembly buffer.
-  (def- feed-slot-reasm ((rb hci/BleReasmBuf) (pb i64) (frag str))
-      -> (res/Result (pair hci/BleReasmBuf (? (pair i64 str))) str)
+  ;; Join reversed list of chunks into a single string of total length tot.
+  (def- join-chunks-rev ((cs (list str)) (sb !strbuf)) -> str
+    (if (null cs) (strbuf-to-str sb)
+      (join-chunks-rev (cdr cs) (strbuf-push-str! sb (car cs)))))
+
+  ;; Feed one L2CAP ACL fragment (PB=2 start or PB=1 continuation) into slot reassembly buffer (O(n) chunk join).
+  (def- feed-slot-reasm ((rb hci/BleReasmBuf) (pb i64) (frag str)) -> (res/Result (pair hci/BleReasmBuf (? (pair i64 str))) str)
     (let ((fl (len frag)))
       (cond
         ((fx= pb 2)
-         (if (fx< fl 4)
-           (res/Err "ERR_NET_PROTO: L2CAP start fragment < 4 bytes")
-           (let* ((elen (fxor (byte frag 0) (fxshl (byte frag 1) 8)))
-                  (cid (fxor (byte frag 2) (fxshl (byte frag 3) 8)))
-                  (body (sub frag 4 fl)))
-             (cond
-               ((or (fx< elen 1) (fx> elen 517)) (res/Err "ERR_SIZE: L2CAP SDU length out of 1..517"))
-               ((not (or (fx= cid 4) (fx= cid 5) (fx= cid 6)))
-                (res/Err "ERR_NET_PROTO: L2CAP CID must be 4 (ATT), 5 (SIG), or 6 (SMP)"))
-               ((fx> (len body) elen) (res/Err "ERR_NET_PROTO: L2CAP start exceeds declared SDU"))
-               ((fx= (len body) elen) (res/Ok (cons (mk-empty-reasm) (cons cid body))))
-               (t (res/Ok (cons (hci/make-blereasmbuf t cid elen body 0 0 0 0 nil (len body)) nil)))))))
+         (cond
+           ((hci/blereasmbuf-active rb)
+            (res/Err "ERR_NET_PROTO: truncated_sdu_fenced (new PB=2 while SDU active)"))
+           ((fx< fl 4)
+            (res/Err "ERR_NET_PROTO: L2CAP start fragment < 4 bytes"))
+           (t
+            (let* ((elen (fxor (byte frag 0) (fxshl (byte frag 1) 8)))
+                   (cid (fxor (byte frag 2) (fxshl (byte frag 3) 8)))
+                   (blen (fx- fl 4)))
+              (cond
+                ((or (fx< elen 1) (fx> elen 517)) (res/Err "ERR_SIZE: L2CAP SDU length out of 1..517"))
+                ((not (or (fx= cid 4) (fx= cid 5) (fx= cid 6)))
+                 (res/Err "ERR_NET_PROTO: L2CAP CID must be 4 (ATT), 5 (SIG), or 6 (SMP)"))
+                ((fx> blen elen) (res/Err "ERR_NET_PROTO: L2CAP start exceeds declared SDU"))
+                ((fx= blen elen) (res/Ok (cons (mk-empty-reasm) (cons cid (sub frag 4 fl)))))
+                (t (res/Ok (cons (hci/make-blereasmbuf t cid elen "" 0 0 0 0 (list (sub frag 4 fl)) blen) nil))))))))
         ((fx= pb 1)
-         (if (not (hci/blereasmbuf-active rb))
-           (res/Err "ERR_NET_PROTO: L2CAP continuation without active start fragment")
-           (let* ((acc (cat (hci/blereasmbuf-buf rb) frag))
-                  (elen (hci/blereasmbuf-expected-len rb))
-                  (cid (hci/blereasmbuf-cid rb)))
-             (cond
-               ((fx> (len acc) elen) (res/Err "ERR_NET_PROTO: L2CAP continuation overflows SDU"))
-               ((fx= (len acc) elen) (res/Ok (cons (mk-empty-reasm) (cons cid acc))))
-               (t (res/Ok (cons (hci/make-blereasmbuf t cid elen acc 0 0 0 0 nil (len acc)) nil)))))))
+         (cond
+           ((not (hci/blereasmbuf-active rb))
+            (res/Err "ERR_NET_PROTO: L2CAP continuation without active start fragment"))
+           ((fx<= fl 0)
+            (res/Err "ERR_NET_PROTO: empty_continuation_fenced (0-byte PB=1 forbidden)"))
+           (t
+            (let* ((nlen (fx+ (hci/blereasmbuf-cur-len rb) fl))
+                   (elen (hci/blereasmbuf-expected-len rb))
+                   (cid (hci/blereasmbuf-cid rb))
+                   (cs (cons frag (hci/blereasmbuf-chunks rb))))
+              (cond
+                ((fx> nlen elen) (res/Err "ERR_NET_PROTO: L2CAP continuation overflows SDU"))
+                ((fx= nlen elen)
+                 (res/Ok (cons (mk-empty-reasm) (cons cid (join-chunks-rev (reverse cs) (strbuf-new elen))))))
+                (t (res/Ok (cons (hci/make-blereasmbuf t cid elen "" 0 0 0 0 cs nlen) nil))))))))
         (t (res/Err "ERR_NET_PROTO: invalid BLE ACL PB flag")))))
 
   ;; Demultiplex an inbound WlRxCompletionV4 ACL fragment into slot s's independent BleReasmBuf.

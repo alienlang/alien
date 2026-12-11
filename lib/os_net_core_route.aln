@@ -46,7 +46,8 @@
     os-net-effective-zone-v6 os-net-effective-zone-v6-v3 os-net-route-eff-mtu
     os-net-effective-zone-addr os-net-effective-zone-addr-v3
     os-net-check-all-addrs-ok-p os-net-check-all-addrs-ok-v3 os-net-route-valid-p
-    os-net-select-native-route-v4 os-net-select-native-route-v4-gw
+    os-net-select-native-route-v4 os-net-select-native-route-v4-gw os-net-select-native-route-v4-active
+    os-net-effective-zone-v4-v7
     os-net-select-native-route-v6 os-net-select-native-route-v6-v3
     os-net-select-p2p-wwan-route-v4 os-net-select-p2p-wwan-route-v6
     route-s3-speculative-v3
@@ -979,6 +980,51 @@
   ;; ---------------------------------------------------------------------------
   ;; 6. Unauthenticated-Link (OWE / WWAN) Scalar Route Guards (Root 21 Parity)
   ;; ---------------------------------------------------------------------------
+
+  ;; AOSN1-only v7 2-ifc effective IPv4 zone classifier (zero os_net_wl* imports):
+  ;; keeps ALL configured local IPs (UP or DOWN) own-address denied, skips a non-UP interface's
+  ;; on-link subnet prefix strictly when (policy_version == 7 && interface_count == 2), and
+  ;; delegates identically to os-net-effective-zone-v4 for wired v3..v6 profiles.
+  (def os-net-effective-zone-v4-v7 ((ifcs (map i64 cs/NetInterfaceState)) (policy-ver i64)
+                                    (addr str)) -> i64
+    (let ((ks (map-keys ifcs)))
+      (cond
+        ((not (and (fx= policy-ver 7) (fx= (len ks) 2)))
+         (os-net-effective-zone-addr addr t ks ifcs))
+        ((not (fx= (len addr) 4)) 0)
+        (t
+         (let ((raw-z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
+           (if (or (fx= raw-z 0) (fx= raw-z 1))
+             raw-z
+             (v7-eff-zone-loop ks ifcs addr raw-z)))))))
+
+  ;; Scan 2-ifc map for v7: own IP denies regardless of state; only UP non-WWAN prefixes classify LAN.
+  (def- v7-eff-zone-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                          (addr str) (z i64)) -> i64
+    (if (null ks)
+      z
+      (let ((ifc-st (get-or imap (car ks) nil)))
+        (if (null ifc-st)
+          (v7-eff-zone-loop (cdr ks) imap addr z)
+          (let* ((own (cs/netinterfacestate-addr ifc-st))
+                 (pl (cs/netinterfacestate-prefix-len ifc-st))
+                 (up (cs/netinterfacestate-ifc-up ifc-st)))
+            (cond
+              ((and (fx= (len own) 4) (equal addr own)) 0)
+              ((and up (fx= (len own) 4) (fx>= pl 8) (fx<= pl 30)
+                    (ifc/net-ipv4-on-link-p addr own pl))
+               (v7-eff-zone-loop (cdr ks) imap addr 2))
+              (t (v7-eff-zone-loop (cdr ks) imap addr z))))))))
+
+  ;; Route native IPv4 strictly against active-ifc-id for AOSN1 v7 2-ifc failover (zero os_net_wl* import).
+  (def os-net-select-native-route-v4-active ((imap (map i64 cs/NetInterfaceState)) (addr str)
+                                             (active-ifc-id i64) (allow-gw bool)) -> (? RouteChoice)
+    (if (fx<= active-ifc-id 0)
+      nil
+      (let ((ifc-st (get-or imap active-ifc-id nil)))
+        (if (or (null ifc-st) (not (cs/netinterfacestate-ifc-up ifc-st)))
+          nil
+          (os-net-select-native-route-v4-gw (list active-ifc-id) imap addr allow-gw)))))
 
   ;; Enforce exact Root 21 os-wl-route-ifc-ok parity across all in-range and out-of-range inputs:
   ;; unauthenticated links (is-unauth-link == 1) admit only outbound ZONE-PUBLIC (3) with tls >= 1.

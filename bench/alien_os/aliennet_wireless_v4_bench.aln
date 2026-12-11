@@ -1,0 +1,145 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/aliennet_wireless_v4_bench.aln -- AlienOS Wireless v4 Section 7 -O2 benchmark harness.
+;;; Measures:
+;;;   1. 4-slot interleaved BLE ACL frag+reasm (4 x 256 B ATT_READ_RSP at MPS=27 B = 40 fragments).
+;;;   2. Scalar root os-wl-v4-failover-route-ok (100,000 ops accept & reject).
+;;;   3. Canonical AOSWL1 v2 encode + decode + WV1..WV16 validate on canonical failover fixture.
+;;; Writes bench/alien_os/aliennet_wireless_v4_results.json.
+
+(import result :as res)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wl_v4_access :as wla4)
+(import os_net_ble_v4 :as bv4)
+(import os_net_wl_profiles :as wlp1)
+(import os_net_wl_profiles_v2 :as wlp2)
+(import os_net_profiles :as nprof)
+(import os_net_profiles_v6 :as v6)
+(import os_net_profiles_v7 :as v7)
+
+;; Build repeating n-byte string of byte b.
+(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build 4-byte L2CAP header + 256 B ATT_READ_RSP payload (260 B total -> 10 frags at MPS=27).
+(def- mk-l2cap-256 ((fill i64)) -> str
+  (let* ((pay (cat (bytes-byte 11) (rep-bytes 255 fill (strbuf-new 255))))
+         ((sb !strbuf) (strbuf-new 260))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 1))
+         ((sb !strbuf) (strbuf-push-byte! sb 4))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-str! sb pay)))
+    (strbuf-to-str sb)))
+
+;; Slice 260 B frame into 10 fragments of 27 B (last fragment 17 B).
+(def- frag-at ((frame str) (idx i64)) -> str
+  (let* ((off (fx* idx 27))
+         (end0 (fx+ off 27))
+         (end (if (fx> end0 (len frame)) (len frame) end0)))
+    (sub frame off end)))
+
+;; Compute byte-level checksum over an optional completed L2CAP SDU (first + last byte).
+(def- sdu-byte-chk ((opt (? (pair i64 str)))) -> i64
+  (if (null opt)
+    0
+    (let ((s (cdr opt)))
+      (if (fx< (len s) 256) 0 (fx+ (byte s 0) (byte s 255))))))
+
+;; Feed fragment idx across all 4 BLE slots in interleaved order (0..3).
+(def- feed-4slot-round ((p bv4/BleV4Pool) (f0 str) (f1 str) (f2 str) (f3 str)
+                        (e0 i64) (e1 i64) (e2 i64) (e3 i64) (idx i64) (acc i64)) -> i64
+  (if (fx>= idx 10)
+    acc
+    (let* ((pb (if (fx= idx 0) 2 1))
+           (r0 (res/ok-val (bv4/ble-v4-acl-rx-slot p (v4abi/make-wlrxcompletionv4 0 100 e0 0 0 (frag-at f0 idx)) pb)))
+           (r1 (res/ok-val (bv4/ble-v4-acl-rx-slot (car r0) (v4abi/make-wlrxcompletionv4 1 101 e1 0 0 (frag-at f1 idx)) pb)))
+           (r2 (res/ok-val (bv4/ble-v4-acl-rx-slot (car r1) (v4abi/make-wlrxcompletionv4 2 102 e2 0 0 (frag-at f2 idx)) pb)))
+           (r3 (res/ok-val (bv4/ble-v4-acl-rx-slot (car r2) (v4abi/make-wlrxcompletionv4 3 103 e3 0 0 (frag-at f3 idx)) pb)))
+           (b0 (sdu-byte-chk (cdr r0)))
+           (b1 (sdu-byte-chk (cdr r1)))
+           (b2 (sdu-byte-chk (cdr r2)))
+           (b3 (sdu-byte-chk (cdr r3))))
+      (feed-4slot-round (car r3) f0 f1 f2 f3 e0 e1 e2 e3 (fx+ idx 1) (fx+ acc (fx+ b0 (fx+ b1 (fx+ b2 b3))))))))
+
+;; Run n iterations of 4-slot 40-fragment interleaved BLE reassembly.
+(def- bench-4slot-ble-loop ((p bv4/BleV4Pool) (f0 str) (f1 str) (f2 str) (f3 str)
+                           (e0 i64) (e1 i64) (e2 i64) (e3 i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (bench-4slot-ble-loop p f0 f1 f2 f3 e0 e1 e2 e3 (fx- n 1)
+                          (feed-4slot-round p f0 f1 f2 f3 e0 e1 e2 e3 0 acc))))
+
+;; Run n iterations of WL4-R5 scalar failover route decision root with varying non-hoistable inputs.
+(def- bench-wl4-r5-loop ((unauth-zone i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((tm (fx+ 1 (fxand n 1)))
+           (ok (wla4/os-wl-v4-failover-route-ok 1 1 1 unauth-zone tm 1 0 0 1 1 1 0 0)))
+      (bench-wl4-r5-loop unauth-zone (fx- n 1) (if ok (fx+ acc 1) acc)))))
+
+;; Run n iterations of AOSWL1 v2 encode + decode + WV1..WV16 validate.
+(def- bench-v2-codec-loop ((p wlp2/WlPolicyV2) (aosh1 wlp1/Aosh1Summary) (vp0 v4abi/Aosvp1Summary)
+                           (ns v4abi/WlV4NetSummary) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((w (res/ok-val (wlp2/os-wl-policy-v2-encode p)))
+           (d (res/ok-val (wlp2/os-wl-policy-v2-decode-and-validate w (wlp1/WL-PROF-T3-HW) aosh1 nil vp0 ns))))
+      (bench-v2-codec-loop p aosh1 vp0 ns (fx- n 1) (fx+ acc (len w))))))
+
+;; Read handle-epoch of slot idx.
+(def- slot-ep ((p bv4/BleV4Pool) (idx i64)) -> i64
+  (let ((sl (bv4/ble-v4-get-slot p idx))) (if (null sl) -1 (bv4/blev4slot-handle-epoch sl))))
+
+;; Entrypoint executing Section 7 v4 benchmarks and printing JSON summary.
+(def xa-cli-main () -> i64 !io
+  (let* ((p0 (res/ok-val (bv4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (p1 (res/ok-val (bv4/ble-v4-slot-open p0 0 100)))
+         (p2 (res/ok-val (bv4/ble-v4-slot-open p1 1 101)))
+         (p3 (res/ok-val (bv4/ble-v4-slot-open p2 2 102)))
+         (p4 (res/ok-val (bv4/ble-v4-slot-open p3 3 103)))
+         (e0 (slot-ep p4 0)) (e1 (slot-ep p4 1)) (e2 (slot-ep p4 2)) (e3 (slot-ep p4 3))
+         (f0 (mk-l2cap-256 65)) (f1 (mk-l2cap-256 66)) (f2 (mk-l2cap-256 67)) (f3 (mk-l2cap-256 68))
+         ;; Warmup
+         (_w1 (bench-4slot-ble-loop p4 f0 f1 f2 f3 e0 e1 e2 e3 1000 0))
+         (t0 (sys-time-ns))
+         (c-ble (bench-4slot-ble-loop p4 f0 f1 f2 f3 e0 e1 e2 e3 10000 0))
+         (t1 (sys-time-ns))
+         (ble-ns (fx/ (fx- t1 t0) 10000))
+         ;; WL4-R5 scalar root (100,000 ops accept & reject)
+         (_w2 (bench-wl4-r5-loop 3 1000 0))
+         (t2 (sys-time-ns))
+         (c-r5a (bench-wl4-r5-loop 3 100000 0))
+         (t3 (sys-time-ns))
+         (r5a-ns (fx/ (fx- t3 t2) 100000))
+         (t4 (sys-time-ns))
+         (c-r5r (bench-wl4-r5-loop 2 100000 0))
+         (t5 (sys-time-ns))
+         (r5r-ns (fx/ (fx- t5 t4) 100000))
+         ;; AOSWL1 v2 encode + decode + full WV1..WV16 validate (5,000 ops)
+         (pfo (wlp2/os-wl-demo-policy-v2-failover))
+         (afo (wlp1/make-aosh1summary
+                (list (wlp1/make-aosh1devsummary 101 21 1001 42)
+                      (wlp1/make-aosh1devsummary 104 24 1004 47))
+                (list (wlp1/make-aosh1gpiosummary 201 1 7 1001 t)
+                      (wlp1/make-aosh1gpiosummary 204 1 10 1004 t))
+                (list (wlp1/make-aosh1ledsummary 1001 1001 t)
+                      (wlp1/make-aosh1ledsummary 1004 1004 t))
+                (list 42 47) t))
+         (vp0 (v4abi/make-aosvp1summary nil nil))
+         (ns (v4abi/make-wlv4netsummary 7 t 0
+               (list (v4abi/make-wlv4netifcsummary 1 1 t t nil nil nil nil t 1500)
+                     (v4abi/make-wlv4netifcsummary 2 2 t nil nil t nil nil nil 1400))))
+         (_w3 (bench-v2-codec-loop pfo afo vp0 ns 500 0))
+         (t6 (sys-time-ns))
+         (c-v2 (bench-v2-codec-loop pfo afo vp0 ns 5000 0))
+         (t7 (sys-time-ns))
+         (v2-ns (fx/ (fx- t7 t6) 5000)))
+    (print (cat "{\"ble_4slot_40frag_ns\":" (str ble-ns)
+                ",\"ble_checksum\":" (str c-ble)
+                ",\"wl4_r5_accept_ns\":" (str r5a-ns)
+                ",\"wl4_r5_accept_chk\":" (str c-r5a)
+                ",\"wl4_r5_reject_ns\":" (str r5r-ns)
+                ",\"wl4_r5_reject_chk\":" (str c-r5r)
+                ",\"aoswl1_v2_codec_validate_ns\":" (str v2-ns)
+                ",\"aoswl1_v2_checksum\":" (str c-v2) "}"))
+    0))
+
+;; Native ELF --bin entrypoint delegating to xa-cli-main.
+(def main () -> i64 !io (xa-cli-main))

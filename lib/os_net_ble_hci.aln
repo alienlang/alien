@@ -42,7 +42,7 @@
     BleReasmBuf make-blereasmbuf blereasmbuf-p
     blereasmbuf-active blereasmbuf-cid blereasmbuf-expected-len blereasmbuf-buf
     blereasmbuf-att-req-gen blereasmbuf-sec-gen blereasmbuf-conn-gen
-    blereasmbuf-partial-frame-req-gen
+    blereasmbuf-partial-frame-req-gen blereasmbuf-chunks blereasmbuf-cur-len
     BleHciState make-blehcistate blehcistate-p
     blehcistate-hw blehcistate-tx-gate blehcistate-ctrl blehcistate-reasm
     blehcistate-rpa-last-rot-ms blehcistate-rpa-rot-interval-ms blehcistate-rpa-addr
