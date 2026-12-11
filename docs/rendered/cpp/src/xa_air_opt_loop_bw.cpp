@@ -1054,8 +1054,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 /// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 [[nodiscard]] AlVal xa_air_opt_bw_bound(auto n, int64_t b, auto cx) {
+  const auto op = xa_air_opt_loop_def_op(n, cx);
   const auto as = xa_air_opt_loop_def_args(n, cx);
-  if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.shl") &&
+  if (al_equal(op, "l.shl") &&
     (xa_list_len(as) == int64_t{2}) &&
     al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, as)), int64_t{3})) {
     const auto v = xa_air_opt_bw_count(al_nth(int64_t{0}, as), b, cx);
@@ -1068,6 +1069,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         return al_cons(sv, al_sym("ts"));
       }
+    }
+  } else if (al_equal(op, "l.sub") &&
+    (xa_list_len(as) == int64_t{2}) &&
+    al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{0}, as)))) {
+    const auto k = xa_air_opt_loop_imm(al_nth(int64_t{1}, as));
+    const auto v = xa_air_opt_bw_count(al_nth(int64_t{0}, as), b, cx);
+    if (al_is_int(k) &&
+      (k >= int64_t{1}) &&
+      (k <= int64_t{15}) &&
+      (!al_is_null(v)) &&
+      al_truthy(xa_air_opt_bw_ule_dom_p(v, k, b, cx, int64_t{16}))) {
+      return al_cons(v, k);
+    } else {
+      return nullptr;
     }
   } else {
     const auto v = xa_air_opt_bw_count(n, b, cx);
@@ -1401,13 +1416,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     ),
     [&]() -> AlVal {
-      return al_or(
-        xa_air_opt_bw_avail_p(al_nth(int64_t{9}, s), h, cx),
+      return al_and(
+        al_or(
+          (!(al_is_int(al_nth(int64_t{5}, s)))),
+          [&]() -> AlVal {
+            return xa_air_opt_bw_ule_dom_p(
+              al_nth(int64_t{4}, s),
+              al_nth(int64_t{5}, s),
+              h,
+              cx,
+              int64_t{16}
+            );
+          }
+        ),
         [&]() -> AlVal {
-          return al_and(
-            xa_air_opt_bw_avail_p(al_nth(int64_t{4}, s), h, cx),
+          return al_or(
+            xa_air_opt_bw_avail_p(al_nth(int64_t{9}, s), h, cx),
             [&]() -> AlVal {
-              return al_if((al_eq(al_nth(int64_t{5}, s), al_sym("rs")) || al_eq(al_nth(int64_t{5}, s), al_sym("ts"))), [&]() { return xa_air_opt_bw_str_p(al_nth(int64_t{4}, s), cx); }, [&]() { return xa_air_opt_bw_vec_p(al_nth(int64_t{4}, s), h, cx); });
+              return al_and(
+                xa_air_opt_bw_avail_p(al_nth(int64_t{4}, s), h, cx),
+                [&]() -> AlVal {
+                  return al_if((al_eq(al_nth(int64_t{5}, s), al_sym("rs")) || al_eq(al_nth(int64_t{5}, s), al_sym("ts"))), [&]() { return xa_air_opt_bw_str_p(al_nth(int64_t{4}, s), cx); }, [&]() { return xa_air_opt_bw_vec_p(al_nth(int64_t{4}, s), h, cx); });
+                }
+              );
             }
           );
         }
@@ -2764,17 +2795,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr,
       nullptr
     );
-    if (al_eq(lk, true) || al_eq(lk, al_sym("ts"))) {
+    const auto op2 = [&]() -> AlVal {
+      if (al_eq(lk, true) || al_eq(lk, al_sym("ts"))) {
+        return "l.shl";
+      } else if (al_is_int(lk)) {
+        return "l.sub";
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(op2)) {
+      return al_cons(al_cons(ld, acc), al_list(al_sym("var"), gname));
+    } else {
       return al_cons(al_cons(xa_air_mk_inst(
         al_list(al_list(al_cat(gname, "s"), "i64")),
-        "l.shl",
-        al_list(al_list(al_sym("var"), gname), al_list(al_sym("imm-i"), int64_t{3})),
+        op2,
+        al_list(
+          al_list(al_sym("var"), gname),
+          al_list(
+            al_sym("imm-i"),
+            al_if(al_is_int(lk), [&]() { return lk; }, [&]() { return int64_t{3}; })
+          )
+        ),
         nullptr,
         nullptr,
         nullptr
       ), al_cons(ld, acc)), al_list(al_sym("var"), al_cat(gname, "s")));
-    } else {
-      return al_cons(al_cons(ld, acc), al_list(al_sym("var"), gname));
     }
   }
 }

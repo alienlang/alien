@@ -4372,20 +4372,39 @@ xa_air_rt_w1d_u8_2d_a() ->
             [
                 'if',
                 ['==', dst, 0],
-                [progn, [memcpy, ['i64->ptr', dp], ['i64->ptr', ['+', sp, ['*', ['-', rows, 1], sst]]], w], [ret]]
+                [
+                    'let',
+                    [[s1, i64, ['+', sp, ['*', ['-', rows, 1], sst]]]],
+                    [
+                        'if',
+                        ['and', ['u>=', w, 32], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
+                        [tailcall, "rt_w1f_u8_copy_avx", dp, s1, w]
+                    ],
+                    [memcpy, ['i64->ptr', dp], ['i64->ptr', s1], w],
+                    [ret]
+                ]
             ],
             [
                 'let',
-                [[k, i64, ['if', ['u<', dst, w], dst, w]], [r, i64, rows], [d, i64, dp], [s, i64, sp]],
+                [[k, i64, ['if', ['u<', dst, w], dst, w]]],
                 [
-                    while,
-                    ['>', r, 1],
-                    [memcpy, ['i64->ptr', d], ['i64->ptr', s], k],
-                    ['set!', d, ['+', d, dst]],
-                    ['set!', s, ['+', s, sst]],
-                    ['set!', r, ['-', r, 1]]
+                    'if',
+                    ['and', ['u>=', k, 32], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
+                    [tailcall, "rt_w1f_blit2d_rows_avx", dp, dst, sp, sst, w, rows]
                 ],
-                [memcpy, ['i64->ptr', d], ['i64->ptr', s], w]
+                [
+                    'let',
+                    [[r, i64, rows], [d, i64, dp], [s, i64, sp]],
+                    [
+                        while,
+                        ['>', r, 1],
+                        [memcpy, ['i64->ptr', d], ['i64->ptr', s], k],
+                        ['set!', d, ['+', d, dst]],
+                        ['set!', s, ['+', s, sst]],
+                        ['set!', r, ['-', r, 1]]
+                    ],
+                    [memcpy, ['i64->ptr', d], ['i64->ptr', s], w]
+                ]
             ],
             [ret]
         ],

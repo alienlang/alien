@@ -11258,18 +11258,40 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         al_sym("if"),
         sexp(al_sym("=="), al_sym("dst"), int64_t{0}),
         sexp(
-          al_sym("progn"),
+          al_sym("let"),
           sexp(
-            al_sym("memcpy"),
-            sexp(al_sym("i64->ptr"), al_sym("dp")),
             sexp(
-              al_sym("i64->ptr"),
+              al_sym("s1"),
+              al_sym("i64"),
               sexp(
                 al_sym("+"),
                 al_sym("sp"),
                 sexp(al_sym("*"), sexp(al_sym("-"), al_sym("rows"), int64_t{1}), al_sym("sst"))
               )
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("u>="), al_sym("w"), int64_t{32}),
+              sexp(
+                al_sym("!="),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                  int64_t{0}
+                ),
+                int64_t{0}
+              )
             ),
+            sexp(al_sym("tailcall"), "rt_w1f_u8_copy_avx", al_sym("dp"), al_sym("s1"), al_sym("w"))
+          ),
+          sexp(
+            al_sym("memcpy"),
+            sexp(al_sym("i64->ptr"), al_sym("dp")),
+            sexp(al_sym("i64->ptr"), al_sym("s1")),
             al_sym("w")
           ),
           sexp(al_sym("ret"))
@@ -11287,29 +11309,61 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               al_sym("dst"),
               al_sym("w")
             )
-          ),
-          sexp(al_sym("r"), al_sym("i64"), al_sym("rows")),
-          sexp(al_sym("d"), al_sym("i64"), al_sym("dp")),
-          sexp(al_sym("s"), al_sym("i64"), al_sym("sp"))
+          )
         ),
         sexp(
-          al_sym("while"),
-          sexp(al_sym(">"), al_sym("r"), int64_t{1}),
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("u>="), al_sym("k"), int64_t{32}),
+            sexp(
+              al_sym("!="),
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                int64_t{0}
+              ),
+              int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("tailcall"),
+            "rt_w1f_blit2d_rows_avx",
+            al_sym("dp"),
+            al_sym("dst"),
+            al_sym("sp"),
+            al_sym("sst"),
+            al_sym("w"),
+            al_sym("rows")
+          )
+        ),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(al_sym("r"), al_sym("i64"), al_sym("rows")),
+            sexp(al_sym("d"), al_sym("i64"), al_sym("dp")),
+            sexp(al_sym("s"), al_sym("i64"), al_sym("sp"))
+          ),
+          sexp(
+            al_sym("while"),
+            sexp(al_sym(">"), al_sym("r"), int64_t{1}),
+            sexp(
+              al_sym("memcpy"),
+              sexp(al_sym("i64->ptr"), al_sym("d")),
+              sexp(al_sym("i64->ptr"), al_sym("s")),
+              al_sym("k")
+            ),
+            sexp(al_sym("set!"), al_sym("d"), sexp(al_sym("+"), al_sym("d"), al_sym("dst"))),
+            sexp(al_sym("set!"), al_sym("s"), sexp(al_sym("+"), al_sym("s"), al_sym("sst"))),
+            sexp(al_sym("set!"), al_sym("r"), sexp(al_sym("-"), al_sym("r"), int64_t{1}))
+          ),
           sexp(
             al_sym("memcpy"),
             sexp(al_sym("i64->ptr"), al_sym("d")),
             sexp(al_sym("i64->ptr"), al_sym("s")),
-            al_sym("k")
-          ),
-          sexp(al_sym("set!"), al_sym("d"), sexp(al_sym("+"), al_sym("d"), al_sym("dst"))),
-          sexp(al_sym("set!"), al_sym("s"), sexp(al_sym("+"), al_sym("s"), al_sym("sst"))),
-          sexp(al_sym("set!"), al_sym("r"), sexp(al_sym("-"), al_sym("r"), int64_t{1}))
-        ),
-        sexp(
-          al_sym("memcpy"),
-          sexp(al_sym("i64->ptr"), al_sym("d")),
-          sexp(al_sym("i64->ptr"), al_sym("s")),
-          al_sym("w")
+            al_sym("w")
+          )
         )
       ),
       sexp(al_sym("ret"))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1370,90 +1370,6 @@ def xa_be_wasm_diet_fmt_num_routines(has_big, compact_p):
                 ]
             ]
         ]
-
-# Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
-# local
-def xa_be_wasm_diet_strbuf_i64_routines():
-    return [
-        [
-            sym("routine"),
-            "rt_w1d_strbuf_push_i64",
-            [[sym("sb"), sym("val")], [sym("value"), sym("val")], [sym("unique"), sym("i64")]],
-            sym("->"),
-            [sym("val")],
-            [
-                sym("let*"),
-                [
-                    [sym("x"), sym("i64"), [sym("call"), "rt_w1d_val_to_i64", sym("value")]],
-                    [sym("neg"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0], 1, 0]],
-                    [sym("u"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0], [sym("-"), 0, sym("x")], sym("x")]],
-                    [sym("buf"), sym("ptr"), [sym("alloca"), 24]],
-                    [sym("idx"), sym("i64"), 24]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("u"), 0],
-                    [
-                        sym("progn"),
-                        [sym("set!"), sym("idx"), 23],
-                        [sym("store"), sym("i8"), sym("buf"), 23, [sym("trunc"), sym("i8"), 48]]
-                    ],
-                    [
-                        sym("while"),
-                        [sym("!="), sym("u"), 0],
-                        [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1]],
-                        [
-                            sym("store"),
-                            sym("i8"),
-                            sym("buf"),
-                            sym("idx"),
-                            [sym("trunc"), sym("i8"), [sym("+"), [sym("urem"), sym("u"), 10], 48]]
-                        ],
-                        [sym("set!"), sym("u"), [sym("udiv"), sym("u"), 10]]
-                    ]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("neg"), 0],
-                    [
-                        sym("progn"),
-                        [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1]],
-                        [sym("store"), sym("i8"), sym("buf"), sym("idx"), [sym("trunc"), sym("i8"), 45]]
-                    ]
-                ],
-                [
-                    sym("let"),
-                    [[sym("cnt"), sym("i64"), [sym("-"), 24, sym("idx")]]],
-                    [
-                        sym("let-mv"),
-                        [[sym("out"), sym("val")], [sym("n"), sym("i64")]],
-                        [sym("call"), "rt_w1d_strbuf_reserve", sym("sb"), sym("cnt"), sym("unique")],
-                        [
-                            sym("let"),
-                            [[sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), sym("out")]]]],
-                            [
-                                sym("memcpy"),
-                                [sym("ptr+"), sym("p"), [sym("+"), sym("n"), 19]],
-                                [sym("ptr+"), sym("buf"), sym("idx")],
-                                sym("cnt")
-                            ],
-                            [sym("store"), sym("i64"), sym("p"), 3, [sym("+"), sym("n"), sym("cnt")]],
-                            [sym("ret"), sym("out")]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_fbip_strbuf_push_i64",
-            [[sym("sb"), sym("val")], [sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_w1d_strbuf_push_i64", sym("sb"), sym("x"), 1]
-        ]
-    ]
 
 # Compact Wasm32 `rt_crc32c_sw` building its 4x256 slice-by-4 Castagnoli table lazily in BSS (0 B in `.data`, full speed).
 # local
@@ -7394,7 +7310,10 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p):
                 xa_be_wasm_diet_crc32c_routines(),
                 xa_append_fast(
                     xa_be_wasm_diet_error_routines(),
-                    xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+                    xa_append_fast(
+                        xa_be_wasm_diet_sget_routines(),
+                        xa_append_fast(xa_be_wasm_diet_has_nan_routines(has_flt), r2)
+                    )
                 )
             )
         )

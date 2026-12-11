@@ -3188,7 +3188,28 @@ async function testWave3ModularAppsUxAndPages() {
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 47);
+    assert.equal(Object.keys(pagesJson.files).length, 49);
+    // Verify every relative `./*.mjs` static, side-effect, and dynamic import in the published bundle resolves to a pinned asset!
+    const findRelMjsImports = (src) => {
+      const out = [];
+      for (const m of src.matchAll(/\b(?:import|export)\s[^'"]*?\bfrom\s+['"](\.\/[^'"]+\.mjs)['"]|\bimport\s*(?:\(\s*)?['"](\.\/[^'"]+\.mjs)['"]/g)) {
+        out.push((m[1] || m[2]).slice(2));
+      }
+      return out;
+    };
+    let dynamicHits = 0;
+    for (const fname of Object.keys(pagesJson.files)) {
+      if (!fname.endsWith('.mjs')) continue;
+      const src = fs.readFileSync(path.join(tmpPages, fname), 'utf8');
+      for (const target of findRelMjsImports(src)) {
+        if (target === 'desktop_wireless_bridge.mjs') dynamicHits++;
+        assert.ok(Object.prototype.hasOwnProperty.call(pagesJson.files, target),
+          `published ${fname} imports ./${target} which is missing from pages_sha256.json`);
+      }
+    }
+    assert.ok(dynamicHits > 0, 'import checker must cover dynamic import("./desktop_wireless_bridge.mjs")');
+    assert.deepEqual(findRelMjsImports("const x = await import('./missing_lazy.mjs'); import './missing_side.mjs';"),
+      ['missing_lazy.mjs', 'missing_side.mjs'], 'negative control: unpinned dynamic/side-effect imports must be detected');
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
@@ -4185,7 +4206,7 @@ async function testWaveV23BFinal() {
   const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
   assert.equal(manifest.aosd1_digest, EXPECTED_AOSD1);
   assert.equal(manifest.kernel.exports.length, 18);
-  assert.ok(manifest.kernel.gzip_bytes <= 521420, `kernel gz ${manifest.kernel.gzip_bytes} > 521420`);
+  assert.ok(manifest.kernel.gzip_bytes <= 385000, `kernel gz ${manifest.kernel.gzip_bytes} > 385000`);
   assert.ok(manifest.workers.alien_term.gzip_bytes <= 46080, `alien_term.wasm gz ${manifest.workers.alien_term.gzip_bytes} > 46080`);
   assert.equal(manifest.workers.alien_term.max_pages, 64);
   assert.ok(manifest.audio_dsp.gzip_bytes <= 40960, `alien_audio_dsp.unshared.wasm gz ${manifest.audio_dsp.gzip_bytes} > 40960`);
@@ -4358,6 +4379,172 @@ async function testWaveV23BFinal() {
   console.log('[PASS] Group 14: Wave V2-3B-Final (8-row AOSD1, AlienTerm dom=4 + ui_self_info WO11 + 3/60s budget, real kernel CapturePermit + Root 15 + lazy ADSP tamper fallback, Audio Monitor, dom=6 MIC consent & host <1050 LOC) OK');
 }
 
+// Group 15: Deterministic seeded hostile host-IPC fuzz sequences (replayed req_id, spoofed host_token,
+// out-of-order pointerId/ptr_fence_gen, truncated/tampered AOSPKG2 wires, malformed JSON & __proto__/constructor keys).
+async function testSeededHostileHostIpcFuzz() {
+  const { splitAospkg2Wire } = await import('../../examples/alien_os/desktop/web/desktop_v2_shell.mjs');
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  const pkgBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'alien_calc.aospkg2')));
+  const verWasmBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'alien_pkg_verify.wasm')));
+  const ancJson = fs.readFileSync(path.join(DIST_DIR, 'store_anchor.json'), 'utf8');
+  const k = await loadKernel();
+  const shim = new DesktopHostShim(k, {
+    manifest,
+    loadVerifierWasmBytes: async () => verWasmBytes,
+    measureViewFn: () => ({ qualified: true, w: 640, h: 400 }),
+  });
+  try {
+    assert.equal(shim.bootDesktop(640, 400, 1000).ok, true);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    assert.equal(shim.launchApp('alien-term').ok, true);
+
+    // Positive control: clean AOSPKG2 fixture must pass wire split, verification & staging and reach consent!
+    const cleanSplit = splitAospkg2Wire(pkgBytes);
+    assert.equal(cleanSplit.ok, true, 'positive control: clean AOSPKG2 wire must split cleanly');
+    let cleanReachedConsent = false;
+    const cleanRes = await shim.v2Shell.installPackageBytes(pkgBytes, ancJson, {
+      confirmFn: async () => { cleanReachedConsent = true; return false; },
+    });
+    assert.equal(cleanReachedConsent, true, 'positive control: clean AOSPKG2 must pass wire/verify/stage and reach consent');
+    assert.equal(cleanRes.ok, false, 'declining consent must cleanly abort install');
+    assert.equal((shim.v2Shell.listStoreApps().apps || []).length, 0, 'declined install must leave store empty');
+
+    // Seed a known req_id=9001 for replay fuzzing.
+    const baseInp = k.execHostOp('ui_host_input', ['PTR-DOWN', 20, 60, 0, 1, ''], 1120, 9001);
+    assert.equal(baseInp.status, 'OK');
+    const baseInputCount = k.execHostCtrl({ op: 'host_status' }).input_count;
+
+    let seed = 0x51f2a31;
+    const nextRand = () => { seed = Number((BigInt(seed) * 1103515245n + 12345n) & 0x7fffffffn); return seed; };
+    const rawExecCode = (rawStr) => {
+      const bytes = new TextEncoder().encode(rawStr);
+      const ptr = k._allocBytes(bytes);
+      try { return Number(k.e.os_k_exec(ptr, BigInt(bytes.length))); } finally { k.e.alien_wasm_free(ptr); }
+    };
+
+    const hits = [0, 0, 0, 0, 0, 0];
+    const jsonHits = [0, 0, 0, 0];
+    let truncHits = 0;
+    let tamperHits = 0;
+    let sameReplayHits = 0;
+    let mutReplayHits = 0;
+    let fuzzSteps = 0;
+    for (let i = 0; i < 120; i++) {
+      const r = nextRand();
+      const rh = r >>> 8;
+      const kind = i % 6;
+      const iterInKind = Math.floor(i / 6);
+      hits[kind]++;
+      const nowMs = 1130 + i * 2;
+      if (kind === 0) {
+        // 1. Replayed req_id=9001: identical body deduplicates; mutated body MUST fail ERR_STATE!
+        if ((iterInKind & 1) === 0) {
+          const same = k.execHostOp('ui_host_input', ['PTR-DOWN', 20, 60, 0, 1, ''], nowMs, 9001);
+          assert.equal(same.status, 'OK', `step ${i}: identical-body replay must deduplicate OK`);
+          assert.equal(k.execHostCtrl({ op: 'host_status' }).input_count, baseInputCount);
+          sameReplayHits++;
+        } else {
+          const mismatch = k.execHostOp('ui_host_input', ['PTR-UP', 30 + (rh % 50), 70, 0, 1, ''], nowMs, 9001);
+          assert.equal(mismatch.status, 'ERR_STATE', `step ${i}: replayed req_id with mutated body must fail ERR_STATE`);
+          assert.equal(k.execHostCtrl({ op: 'host_status' }).input_count, baseInputCount);
+          mutReplayHits++;
+        }
+      } else if (kind === 1) {
+        // 2. Spoofed host_token on host_ctrl and ui_host_* MUST fail ERR_PERM!
+        const badTok = `spoof_${r.toString(16)}`;
+        const f1 = k.execJson({ ep: 'host', host_token: badTok, host_ctrl: { op: 'host_unlock', passphrase: 'alien-demo-unlock' } });
+        assert.equal(f1.code, 'ERR_PERM', `step ${i}: spoofed host_token on host_ctrl must fail ERR_PERM`);
+        const f2 = k.execJson({ ep: 'host', inc: 1, dom: 'host', gen: 1, req_id: 20000 + i, host_token: badTok, body: JSON.stringify({ op: 'ui_host_sak', args: [1, 1] }) });
+        assert.equal(f2.code, 'ERR_PERM', `step ${i}: spoofed host_token on ui_host_sak must fail ERR_PERM`);
+      } else if (kind === 2) {
+        // 3. Out-of-order / invalid pointerId & stale q_seq MUST fail closed!
+        const badPid = -(rh % 32);
+        const badIng = k.execHostCtrl({ op: 'ui_ptr_ingress', args: [1, badPid, 0, 0, 40, 80, 1000 + i] });
+        assert.equal(badIng.ok, false, `step ${i}: non-positive pointerId=${badPid} must fail closed`);
+        const staleQ = k.execHostCtrl({ op: 'ui_ptr_dispatch', args: [99999 + (rh % 100), 1, 1] });
+        assert.equal(staleQ.ok, false, `step ${i}: stale q_seq must fail closed`);
+      } else if (kind === 3) {
+        // 4. Truncated (across full length) and bit-flipped AOSPKG2 wires MUST fail at wire/verify stage before consent!
+        let confirmCalled = false;
+        if ((iterInKind & 1) === 0) {
+          const prefixLen = 17 + cleanSplit.manifestBytes.byteLength + cleanSplit.wasmBytes.byteLength;
+          const truncLen = iterInKind === 0 ? 0 : (1 + (rh % (pkgBytes.length - 1)));
+          const truncBytes = pkgBytes.subarray(0, truncLen);
+          if (truncLen < prefixLen) {
+            assert.equal(splitAospkg2Wire(truncBytes).ok, false, `step ${i}: prefix-truncated AOSPKG2 (${truncLen} B < ${prefixLen} B) must fail wire split`);
+          }
+          const res = await shim.v2Shell.installPackageBytes(truncBytes, ancJson, { confirmFn: async () => { confirmCalled = true; return true; } });
+          assert.equal(res.ok, false, `step ${i}: truncated AOSPKG2 (${truncLen} B) must fail closed`);
+          assert.ok(res.stage === 'wire' || res.stage === 'verify', `step ${i}: expected wire/verify rejection, got stage=${res.stage}`);
+          assert.equal(confirmCalled, false, `step ${i}: consent must never fire on truncated package`);
+          truncHits++;
+        } else {
+          const tampered = new Uint8Array(pkgBytes);
+          const pos = rh % tampered.length;
+          tampered[pos] ^= 0x5a;
+          const res = await shim.v2Shell.installPackageBytes(tampered, ancJson, { confirmFn: async () => { confirmCalled = true; return true; } });
+          assert.equal(res.ok, false, `step ${i}: tampered AOSPKG2 byte@${pos} must fail closed`);
+          assert.ok(res.stage === 'wire' || res.stage === 'verify', `step ${i}: tampered package must fail at wire/verify, got stage=${res.stage}`);
+          assert.ok(String(res.code || '').startsWith('ERR_'), `step ${i}: expected ERR_* code, got ${res.code}`);
+          assert.equal(confirmCalled, false, `step ${i}: consent must never fire on tampered package`);
+          assert.equal((shim.v2Shell.listStoreApps().apps || []).length, 0, `step ${i}: tampered package must not stage/install`);
+          tamperHits++;
+        }
+      } else if (kind === 4) {
+        // 5. All 4 malformed JSON fixtures (truncated, duplicate keys, deep nesting, non-JSON) MUST fail closed!
+        const payloads = [
+          '{"ep":"host","host_ctrl":',
+          '{"ep":"alien-term","ep":"host","inc":1,"dom":"alien-term","gen":1,"req_id":1,"body":"{}"}',
+          '{"ep":"alien-term","inc":1,"dom":"alien-term","gen":1,"req_id":1,"body":"{}","x":' + '{"a":'.repeat(28) + '1' + '}'.repeat(28) + '}',
+          'not-json-at-all-\x00\x07',
+        ];
+        const fi = iterInKind % payloads.length;
+        jsonHits[fi]++;
+        const rc = rawExecCode(payloads[fi]);
+        assert.ok(rc < 0, `step ${i} fixture ${fi}: malformed raw JSON must fail closed with rc < 0, got ${rc}`);
+      } else {
+        // 6. __proto__ / constructor pollution keys MUST fail closed with BOTH bad and valid host_token!
+        const protoBad = `{"__proto__":{"polluted":true},"constructor":{"prototype":{"pwn":1}},"ep":"host","host_token":"bad","host_ctrl":{"op":"host_status","__proto__":{"x":1}}}`;
+        const rcBad = rawExecCode(protoBad);
+        assert.ok(rcBad < 0 || k.readHandleJson(rcBad).code === 'ERR_PERM', `step ${i}: bad-token __proto__ envelope must be rejected`);
+        const authProto = k.execHostCtrl({ op: '__proto__', constructor: { prototype: { pwn: 1 } } });
+        assert.equal(Boolean(authProto.ok), false, `step ${i}: authenticated __proto__ host_ctrl op must fail closed`);
+        assert.ok(String(authProto.code || '').startsWith('ERR_'), `step ${i}: authenticated __proto__ must return ERR_*, got ${authProto.code}`);
+        const appProto = k.execJson({
+          ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1, req_id: 30000 + i,
+          body: '{"op":"__proto__","args":[],"constructor":{"prototype":{"pwn":1}}}',
+        });
+        assert.notEqual(appProto.status, 'OK', `step ${i}: __proto__ app op must fail closed`);
+        assert.equal(({}).polluted, undefined, 'Object.prototype must remain unpolluted');
+        assert.equal(({}).pwn, undefined, 'Object.prototype must remain unpolluted');
+      }
+      // Keep watchdog petted and assert kernel stays unlocked and intact!
+      if ((i % 20) === 19) {
+        const tk = k.execHostCtrl({ op: 'host_tick', now_ms: nowMs + 1, wall_ms: nowMs + 1 });
+        assert.equal(tk.ok, true);
+      }
+      fuzzSteps++;
+    }
+
+    assert.ok(hits.every((c) => c === 20), `all 6 fuzz families must execute 20 times each: ${JSON.stringify(hits)}`);
+    assert.ok(jsonHits.every((c) => c === 5), `all 4 malformed JSON fixtures must execute 5 times each: ${JSON.stringify(jsonHits)}`);
+    assert.ok(truncHits === 10 && tamperHits === 10, `trunc (${truncHits}) & tamper (${tamperHits}) must both run 10 times`);
+    assert.ok(sameReplayHits === 10 && mutReplayHits === 10, `same (${sameReplayHits}) & mutated (${mutReplayHits}) replays must both run 10 times`);
+
+    // Verify kernel state is completely intact after all 120 hostile fuzz steps!
+    const stEnd = k.execHostCtrl({ op: 'host_status' });
+    assert.equal(stEnd.ok, true);
+    assert.equal(stEnd.lock_state, 1, 'kernel must remain cleanly SESSION-UNLOCKED after hostile IPC fuzz');
+    assert.equal(shim.halted, false, 'host shim must remain unhalted after hostile IPC fuzz');
+    const siEnd = shim.v2Shell.selfInfo('alien-term');
+    assert.equal(siEnd.ok, true, 'legitimate AlienTerm ui_self_info must still succeed after hostile IPC fuzz');
+    assert.equal(siEnd.self_label, 'alien-term (dom=4)');
+    console.log(`[PASS] Group 15: Seeded hostile host-IPC fuzz (${fuzzSteps} steps: all 6 families + 4 JSON fixtures + trunc/tamper + replay dedup/mismatch + auth __proto__ verified) OK`);
+  } finally {
+    shim.destroy();
+  }
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -4373,10 +4560,11 @@ async function main() {
   await testWave4AttackLabAndLazyBrowserV16();
   await testWaveV21BShellWmClipStore();
   await testWaveV23BFinal();
+  await testSeededHostileHostIpcFuzz();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 14 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3, Wave 4, Wave V2-1B-Shell & Wave V2-3B-Final) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 14 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 15 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3, Wave 4, Wave V2-1B-Shell, Wave V2-3B-Final & Seeded Hostile IPC Fuzz) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 15 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {

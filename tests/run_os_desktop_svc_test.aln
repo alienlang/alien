@@ -2075,6 +2075,25 @@
               (fx<= sinks-after-mic 3) (fx= (fxand sinks-after-mic 16) 0))
          "V2-TERM-MIC: dom=6 cam-sinks=27 keeps SINK-SHARE=16, TCB-meter-only keeps SINK-SHARE=16, MIC PCM attenuates <= 3" t)))
 
+;; Regression: verify SAK lock barrier closes live CAMERA & MIC media sessions so indicators extinguish.
+(def- sak-closes-cam-mic-ok? ((st-unl svc/UiKernelState)) -> bool
+  (let* ((bt (svwm/boot-desktop-state nil 91 0 (map "host_nonce" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "w" 640 "h" 400 "now_ms" 1000)))
+         (g0 (car bt))
+         (sv0 (get g0 "svc"))
+         (st-cam (car (res/ok-val (v2/os-ui-v2-mint-sensor-permit st-unl 6 (med/SENSOR-CAMERA)))))
+         (st-both (car (res/ok-val (v2/os-ui-v2-mint-sensor-permit st-cam 6 (med/SENSOR-MIC)))))
+         (cam-before (med/os-media-indicator-on-p (svc/uikernelstate-media st-both) (med/SENSOR-CAMERA) (svc/uikernelstate-now-ms st-both) (med/INDICATOR-LINGER-MS)))
+         (mic-before (med/os-media-indicator-on-p (svc/uikernelstate-media st-both) (med/SENSOR-MIC) (svc/uikernelstate-now-ms st-both) (med/INDICATOR-LINGER-MS)))
+         (sv-both (uisvc/os-ui-service-update-kst sv0 st-both))
+         (g-both (put (put (put g0 "svc" sv-both) "cam_live" t) "mic_live" t))
+         (g1 (svwm/run-sak-lock-barrier g-both sv-both 1))
+         (k1 (uisvc/uiservicestate-kst (get g1 "svc"))))
+    (if (null k1)
+      nil
+      (and cam-before mic-before (null (get g1 "cam_live")) (null (get g1 "mic_live"))
+           (not (med/os-media-indicator-on-p (svc/uikernelstate-media k1) (med/SENSOR-CAMERA) (svc/uikernelstate-now-ms k1) (med/INDICATOR-LINGER-MS)))
+           (not (med/os-media-indicator-on-p (svc/uikernelstate-media k1) (med/SENSOR-MIC) (svc/uikernelstate-now-ms k1) (med/INDICATOR-LINGER-MS)))))))
+
 ;; Group 16 (WM v2 drag-deadlock & media-permit-snapshot hardening): rejects invalid pid/ptr-type on ui_ptr_ingress,
 ;; releases drags cleanly when surface geom_ep shifts externally (no permanent drag lockup), and fails closed in
 ;; os-ui-v2-media-permit-snapshot on stale display_epoch / power_epoch / fence_gen / revoked ancestor cap.
@@ -2155,10 +2174,281 @@
               (null (wm/uiwm-drag (svc/uikernelstate-wm (car pd-up))))
               (fx= (get snap-ok "permit_valid") 1)
               (fx= (get snap-dep "permit_valid") 0) (not (eq (get snap-dep "cap_granted") t))
-              (fx= (get snap-pe "permit_valid") 0))
-         "V2-WM-MEDIA-HARDENING: invalid pid/ptr-type rejected, stale-geom UP releases drag, stale epochs fail closed" t)))
+              (fx= (get snap-pe "permit_valid") 0)
+              (sak-closes-cam-mic-ok? st0))
+         "V2-WM-MEDIA-HARDENING: invalid pid/ptr-type rejected, stale-geom UP releases drag, stale epochs fail closed, SAK closes live cam/mic" t)))
 
-;; Entry point: runs all 18 osh-3 + V2 verification groups.
+;; Deterministic 31-bit LCG step for seeded property/fuzz tests.
+(def- fuzz-lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Assert WM 2.0 invariants on all listed surfaces: y >= 40, min size 320x120, within framebuffer, valid focus.
+(def- fuzz-wm-inv-ok ((st svc/UiKernelState) (sids (list i64))) -> bool
+  (let* ((disp0 (svc/uikernelstate-display st))
+         (fb-w (disp/uidisplay-screen-w disp0))
+         (fb-h (disp/uidisplay-screen-h disp0))
+         (surfs (disp/uidisplay-surfaces disp0))
+         (foc (svc/uikernelstate-focus st))
+         (fdom (svc/kernelfocusrecord-dom foc))
+         (foc-ok (or (fx= fdom -1) (fx= fdom 0) (fx= fdom 1) (fx= fdom 3)
+                     (fx= fdom 4) (fx= fdom 5) (fx= fdom 6) (fx= fdom 11) (fx= fdom 14))))
+    (and foc-ok (fuzz-wm-surfs-ok surfs sids fb-w fb-h))))
+
+;; Helper: check geometry invariants on each surface ID in sids (missing surface fails closed).
+(def- fuzz-wm-surfs-ok ((surfs (map i64 disp/Surface)) (sids (list i64)) (fb-w i64) (fb-h i64)) -> bool
+  (if (null sids)
+    t
+    (let* ((sid (car sids))
+           (sf (get surfs sid)))
+      (if (null sf)
+        nil
+        (let ((x (disp/surface-x sf)) (y (disp/surface-y sf))
+              (w (disp/surface-w sf)) (h (disp/surface-h sf)))
+          (and (fx>= y 40) (fx>= w 320) (fx>= h 120)
+               (fx>= x 0) (fx<= (fx+ x w) fb-w) (fx<= (fx+ y h) fb-h)
+               (fuzz-wm-surfs-ok surfs (cdr sids) fb-w fb-h)))))))
+
+;; Run 220 deterministic seeded PRNG steps over WM 2.0 snap, move/drag, work-area & sub-min viewport (tracks hit bitmask & live snap count).
+(def- fuzz-wm-loop ((st svc/UiKernelState) (sid3 i64) (sid6 i64) (seed i64) (step i64) (limit i64)
+                    (seen i64) (snap-ok i64) (ok bool)) -> bool
+  (if (or (not ok) (fx>= step limit))
+    (and ok (fx= seen 31) (fx>= snap-ok 10))
+    (let* ((s1 (fuzz-lcg seed))
+           (op (fxmod step 5))
+           (s2 (fuzz-lcg s1))
+           (sid (if (fx= (fxand (fxshr s2 16) 1) 0) sid3 sid6))
+           (s3 (fuzz-lcg s2))
+           (r3 (fxshr s3 8))
+           (sf (get (disp/uidisplay-surfaces (svc/uikernelstate-display st)) sid))
+           (hx (if (null sf) 20 (fx+ (disp/surface-x sf) 8)))
+           (hy (if (null sf) 60 (fx- (disp/surface-y sf) 12)))
+           (ts (fx+ 1000000 (fx* step 5000)))
+           (seen1 (fxor seen (fxshl 1 op))))
+      (cond
+        ((fx= op 0)
+         (let* ((mode (fxmod r3 4))
+                (r (v2/os-ui-v2-dispatch st 14 1 "ui_wm_snap" (vec sid mode hx hy ts)))
+                (st1 (car r))
+                (is-ok (fx= (svc/uioutcome-kind (cdr r)) (svc/UI-OUT-OK))))
+           (fuzz-wm-loop st1 sid3 sid6 s3 (fx+ step 1) limit seen1 (if is-ok (fx+ snap-ok 1) snap-ok)
+                         (and ok (fuzz-wm-inv-ok st1 (list sid3 sid6))))))
+        ((fx= op 1)
+         (let* ((dx (fx- (fxmod r3 240) 80)) (dy (fx- (fxmod (fxshr (fuzz-lcg s3) 8) 180) 60))
+                (p1 (v2/os-ui-v2-dispatch st 14 1 "ui_ptr_ingress" (vec 1 1 0 0 hx hy ts)))
+                (evs1 (get (svc/uioutcome-payload (cdr p1)) "events"))
+                (st1 (if (and (fx= (svc/uioutcome-kind (cdr p1)) (svc/UI-OUT-OK)) (fx> (vec-len evs1) 0))
+                       (car (v2/os-ui-v2-dispatch (car p1) 14 1 "ui_ptr_dispatch" (vec (get (vec-ref evs1 0) "q_seq") sid 1)))
+                       (car p1)))
+                (p2 (v2/os-ui-v2-dispatch st1 14 1 "ui_ptr_ingress" (vec 2 1 0 -1 (fx+ hx dx) (fx+ hy dy) (fx+ ts 1000))))
+                (evs2 (get (svc/uioutcome-payload (cdr p2)) "events"))
+                (st2 (if (and (fx= (svc/uioutcome-kind (cdr p2)) (svc/UI-OUT-OK)) (fx> (vec-len evs2) 0))
+                       (car (v2/os-ui-v2-dispatch (car p2) 14 1 "ui_ptr_dispatch" (vec (get (vec-ref evs2 0) "q_seq") sid 1)))
+                       (car p2)))
+                (p3 (v2/os-ui-v2-dispatch st2 14 1 "ui_ptr_ingress" (vec 3 1 0 0 (fx+ hx dx) (fx+ hy dy) (fx+ ts 2000))))
+                (evs3 (get (svc/uioutcome-payload (cdr p3)) "events"))
+                (st3 (if (and (fx= (svc/uioutcome-kind (cdr p3)) (svc/UI-OUT-OK)) (fx> (vec-len evs3) 0))
+                       (car (v2/os-ui-v2-dispatch (car p3) 14 1 "ui_ptr_dispatch" (vec (get (vec-ref evs3 0) "q_seq") sid 1)))
+                       (car p3)))
+                (st4 (car (v2/os-ui-v2-dispatch st3 14 1 "ui_ptr_drain" (vec)))))
+           (fuzz-wm-loop st4 sid3 sid6 s3 (fx+ step 1) limit seen1 snap-ok (and ok (fuzz-wm-inv-ok st4 (list sid3 sid6))))))
+        ((fx= op 2)
+         (let* ((vw
+                  (cond
+                    ((fx= (fxmod r3 3) 0) 600)
+                    ((fx= (fxmod r3 3) 1) 1024)
+                    (t 1280)))
+                (vh
+                  (cond
+                    ((fx= (fxmod r3 3) 0) 400)
+                    ((fx= (fxmod r3 3) 1) 700)
+                    (t 800)))
+                (r (v2/os-ui-v2-dispatch st 14 1 "ui_wm_work_area" (vec vw vh 48)))
+                (st1 (car r)))
+           (fuzz-wm-loop st1 sid3 sid6 s3 (fx+ step 1) limit seen1 snap-ok
+                         (and ok (fx= (svc/uioutcome-kind (cdr r)) (svc/UI-OUT-OK))
+                              (fuzz-wm-inv-ok st1 (list sid3 sid6))))))
+        ((fx= op 3)
+         ;; Sub-minimum viewport suspends cleanly and restoring to 1280x800 preserves all WM invariants.
+         (let* ((r-sub (v2/os-ui-v2-dispatch st 14 1 "ui_wm_work_area" (vec 240 120 0)))
+                (susp (get (svc/uioutcome-payload (cdr r-sub)) "viewport_suspended"))
+                (r-rst (v2/os-ui-v2-dispatch (car r-sub) 14 1 "ui_wm_work_area" (vec 1280 800 48)))
+                (st1 (car r-rst)))
+           (fuzz-wm-loop st1 sid3 sid6 s3 (fx+ step 1) limit seen1 snap-ok
+                         (and ok (fx= (svc/uioutcome-kind (cdr r-rst)) (svc/UI-OUT-OK))
+                              (eq susp t) (fuzz-wm-inv-ok st1 (list sid3 sid6))))))
+        (t
+         ;; Hostile out-of-range snap mode or missing coords fails closed without breaking invariants.
+         (let* ((bad-mode (fx+ 4 (fxmod r3 5)))
+                (r (v2/os-ui-v2-dispatch st 14 1 "ui_wm_snap" (vec sid bad-mode hx hy ts)))
+                (st1 (car r)))
+           (fuzz-wm-loop st1 sid3 sid6 s3 (fx+ step 1) limit seen1 snap-ok
+                         (and ok (not (fx= (svc/uioutcome-kind (cdr r)) (svc/UI-OUT-OK)))
+                              (fuzz-wm-inv-ok st1 (list sid3 sid6))))))))))
+
+;; Run 120 deterministic seeded PRNG steps over CLIP-CAP copy/paste, burn/replay, TTL expiry, and wipe (all 4 branches verified).
+(def- fuzz-clip-loop ((st svc/UiKernelState) (sid3 i64) (sh3 i64) (sid6 i64)
+                      (seed i64) (step i64) (limit i64) (seen i64) (ok bool)) -> bool
+  (if (or (not ok) (fx>= step limit))
+    (and ok (fx= seen 15))
+    (let* ((s1 (fuzz-lcg seed)) (branch (fxmod step 4))
+           (seen1 (fxor seen (fxshl 1 branch)))
+           (now0 (svc/uikernelstate-now-ms st))
+           (f3 (svc/make-kernelfocusrecord 1 (fx+ 10 (fx* step 2)) 3 1 sid3 1 (fx+ 10 (fx* step 2)) 1 0))
+           (gm3 (inp/os-input-gesture-mint (svc/uikernelstate-gestures st) 7 3 1 sid3 (fx+ 10 (fx* step 2)) 1 now0 1))
+           (st-f3 (svcs/st-upd st (svc/uikernelstate-domains st) (svc/uikernelstate-caps st)
+                               (svc/uikernelstate-display st) (svc/uikernelstate-ledger st)
+                               (svc/uikernelstate-media st) f3 (svc/uikernelstate-queues st)
+                               (inp/uitokenminted-gestures gm3) (svc/uikernelstate-next-id st)))
+           (msg (cat "fuzz-clip-" (str step) "-" (str (fxmod (fxshr s1 8) 997))))
+           (wr (v2/os-ui-v2-dispatch st-f3 3 1 "ui_clip_write" (vec msg (inp/uitokenminted-handle gm3) sh3)))
+           (st-w (car wr))
+           (loc-ok (v2/os-ui-v2-dispatch st-w 3 1 "ui_clip_read" (vec 0)))
+           (f6 (svc/make-kernelfocusrecord 1 (fx+ 11 (fx* step 2)) 6 1 sid6 1 (fx+ 11 (fx* step 2)) 1 0))
+           (st-f6 (svcs/st-upd st-w (svc/uikernelstate-domains st-w) (svc/uikernelstate-caps st-w)
+                               (svc/uikernelstate-display st-w) (svc/uikernelstate-ledger st-w)
+                               (svc/uikernelstate-media st-w) f6 (svc/uikernelstate-queues st-w)
+                               (svc/uikernelstate-gestures st-w) (svc/uikernelstate-next-id st-w)))
+           (loc-for (v2/os-ui-v2-dispatch st-f6 6 1 "ui_clip_read" (vec 0)))
+           (pr (v2/os-ui-v2-dispatch st-f6 14 1 "ui_clip_paste_prompt" (vec 6 1)))
+           (prp (car (v2/os-ui-v2-dispatch (car pr) 14 1 "ui_clip_paste_present" (vec)))))
+      (cond
+        ((fx= branch 0)
+         ;; Valid mint -> single-use read succeeds -> replay fails closed -> dom=6 SINK-SHARE attenuated.
+         (let* ((mn (v2/os-ui-v2-dispatch (adv-ms prp 450) 14 1 "ui_clip_grant_mint" (vec t)))
+                (rd1 (v2/os-ui-v2-dispatch (car mn) 6 1 "ui_clip_read" (vec 1)))
+                (rd2 (v2/os-ui-v2-dispatch (car rd1) 6 1 "ui_clip_read" (vec 1)))
+                (sinks6 (acc/domainstate-sinks-ceil (get (svc/uikernelstate-domains (car rd1)) 6)))
+                (step-ok (and (fx= (svc/uioutcome-kind (cdr wr)) (svc/UI-OUT-OK))
+                              (equal (get (svc/uioutcome-payload (cdr loc-ok)) "payload") msg)
+                              (not (fx= (svc/uioutcome-kind (cdr loc-for)) (svc/UI-OUT-OK)))
+                              (fx= (svc/uioutcome-kind (cdr mn)) (svc/UI-OUT-OK))
+                              (fx= (svc/uioutcome-kind (cdr rd1)) (svc/UI-OUT-OK))
+                              (equal (get (svc/uioutcome-payload (cdr rd1)) "payload") msg)
+                              (equal (svc/uioutcome-code (cdr rd2)) "ERR_STALE")
+                              (fx= (fxand sinks6 16) 0))))
+           (fuzz-clip-loop (car rd2) sid3 sh3 sid6 s1 (fx+ step 1) limit seen1 (and ok step-ok))))
+        ((fx= branch 1)
+         ;; Assert live grant minted first, then expired TTL (+20000 ms > 15000 ms) fails closed ERR_STALE.
+         (let* ((mn (v2/os-ui-v2-dispatch (adv-ms prp 450) 14 1 "ui_clip_grant_mint" (vec t)))
+                (rd-exp (v2/os-ui-v2-dispatch (adv-ms (car mn) 20000) 6 1 "ui_clip_read" (vec 1)))
+                (step-ok (and (fx= (svc/uioutcome-kind (cdr mn)) (svc/UI-OUT-OK))
+                              (equal (svc/uioutcome-code (cdr rd-exp)) "ERR_STALE"))))
+           (fuzz-clip-loop (car rd-exp) sid3 sh3 sid6 s1 (fx+ step 1) limit seen1 (and ok step-ok))))
+        ((fx= branch 2)
+         ;; Assert live grant minted first, then SAK/lock wipe removes it so read fails closed ERR_STALE.
+         (let* ((mn (v2/os-ui-v2-dispatch (adv-ms prp 450) 14 1 "ui_clip_grant_mint" (vec t)))
+                (st-wp (v2/os-ui-v2-clip-wipe (car mn)))
+                (rd-wp (v2/os-ui-v2-dispatch st-wp 6 1 "ui_clip_read" (vec 1)))
+                (step-ok (and (fx= (svc/uioutcome-kind (cdr mn)) (svc/UI-OUT-OK))
+                              (equal (svc/uioutcome-code (cdr rd-wp)) "ERR_STALE"))))
+           (fuzz-clip-loop (car rd-wp) sid3 sh3 sid6 s1 (fx+ step 1) limit seen1 (and ok step-ok))))
+        (t
+         ;; Premature mint (< 400 ms) fails ERR_TOO_EARLY; cancel closes prompt with ERR_STALE and leaves no live grant.
+         (let* ((mn-early (v2/os-ui-v2-dispatch (adv-ms prp 150) 14 1 "ui_clip_grant_mint" (vec t)))
+                (mn-no (v2/os-ui-v2-dispatch (adv-ms (car mn-early) 300) 14 1 "ui_clip_grant_mint" (vec nil)))
+                (rd-no (v2/os-ui-v2-dispatch (car mn-no) 6 1 "ui_clip_read" (vec 1)))
+                (step-ok (and (equal (svc/uioutcome-code (cdr mn-early)) "ERR_TOO_EARLY")
+                              (equal (svc/uioutcome-code (cdr mn-no)) "ERR_STALE")
+                              (equal (svc/uioutcome-code (cdr rd-no)) "ERR_STALE"))))
+           (fuzz-clip-loop (car rd-no) sid3 sh3 sid6 s1 (fx+ step 1) limit seen1 (and ok step-ok))))))))
+
+;; Run 180 stateful deterministic steps over AlienTerm WO11 & all 6 hostile ui_*/host_ctrl families (carrying state forward).
+(def- fuzz-hostile-loop ((drv any) (st svc/UiKernelState) (sids (list i64)) (p4 y/Principal)
+                         (seed i64) (step i64) (limit i64) (seen i64) (ok bool)) -> bool
+  (if (or (not ok) (fx>= step limit))
+    (and ok (fx= seen 63))
+    (let* ((s1 (fuzz-lcg seed)) (kind (fxmod step 6))
+           (s2 (fuzz-lcg s1)) (r2 (fxshr s2 8))
+           (seen1 (fxor seen (fxshl 1 kind))))
+      (cond
+        ((fx= kind 0)
+         ;; AlienTerm dom=4 ui_self_info WO11 isolation + stale gen ERR_PRINCIPAL.
+         (let* ((si (y/os-trap drv st p4 "ui_self_info" (vec)))
+                (pl (vec-ref si 2))
+                (res-bad (v2/os-ui-v2-dispatch st 4 (fx+ 2 (fxmod r2 99)) "ui_self_info" (vec)))
+                (st1 (car res-bad))
+                (step-ok (and (vec-ref si 1) (equal (get pl "self_label") "alien-term (dom=4)")
+                              (not (has pl "boot_id")) (not (has pl "fence_gen"))
+                              (not (has pl "display_epoch"))
+                              (equal (svc/uioutcome-code (cdr res-bad)) "ERR_PRINCIPAL")
+                              (fuzz-wm-inv-ok st1 sids))))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1 (and ok step-ok))))
+        ((fx= kind 1)
+         ;; Non-TCB caller (dom in {3,4,5,6,16}) attempting TCB-only ops fails closed ERR_PERM.
+         (let* ((doms (vec 3 4 5 6 16))
+                (bad-dom (vec-ref doms (fxmod r2 5)))
+                (ops (vec "ui_wm_snap" "ui_wm_work_area" "ui_ptr_ingress" "ui_clip_paste_prompt" "ui_store_stage"))
+                (bad-op (vec-ref ops (fxmod (fxshr (fuzz-lcg s2) 8) 5)))
+                (res (v2/os-ui-v2-dispatch st bad-dom 1 bad-op (vec 1 2 3)))
+                (st1 (car res)))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1
+                              (and ok (equal (svc/uioutcome-code (cdr res)) "ERR_PERM")
+                                   (fuzz-wm-inv-ok st1 sids)))))
+        ((fx= kind 2)
+         ;; host_ctrl impersonating app-only clipboard ops or unknown ops fails closed ERR_*.
+         (let* ((ops (vec "ui_clip_write" "ui_clip_read" "ui_bogus_op" "host_exec_shell"))
+                (op (vec-ref ops (fxmod r2 4)))
+                (res (v2/os-ui-v2-host-ctrl st op (map "dom" 3 "args" (vec "x" 1 0))))
+                (st1 (car res))
+                (rm (cdr res))
+                (rc (if (stringp (get rm "code")) (get rm "code") "")))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1
+                              (and ok (not (eq (get rm "ok") t)) (s/starts-with rc "ERR_")
+                                   (fuzz-wm-inv-ok st1 sids)))))
+        ((fx= kind 3)
+         ;; Malformed ui_ptr_ingress (bad pid <= 0, bad ptr_type >= 3) fails closed ERR_ARG.
+         (let* ((bad-pid (fx- 0 (fxmod r2 17)))
+                (bad-pt (fx+ 3 (fxmod (fxshr (fuzz-lcg s2) 8) 5)))
+                (res1 (v2/os-ui-v2-dispatch st 14 1 "ui_ptr_ingress" (vec 1 bad-pid 0 0 10 50 1000)))
+                (res2 (v2/os-ui-v2-dispatch (car res1) 14 1 "ui_ptr_ingress" (vec 1 1 bad-pt 0 10 50 1000)))
+                (st1 (car res2)))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1
+                              (and ok (equal (svc/uioutcome-code (cdr res1)) "ERR_ARG")
+                                   (equal (svc/uioutcome-code (cdr res2)) "ERR_ARG")
+                                   (fuzz-wm-inv-ok st1 sids)))))
+        ((fx= kind 4)
+         ;; Malformed ui_clip_read invalid mode (both 2..10 and -1 via high bit) fails closed.
+         (let* ((bad-m (if (fx= (fxand r2 1) 0) (fx+ 2 (fxmod (fxshr r2 1) 9)) -1))
+                (res (v2/os-ui-v2-dispatch st 3 1 "ui_clip_read" (vec bad-m)))
+                (st1 (car res))
+                (r (cdr res)))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1
+                              (and ok (not (fx= (svc/uioutcome-kind r) (svc/UI-OUT-OK)))
+                                   (s/starts-with (svc/uioutcome-code r) "ERR_")
+                                   (fuzz-wm-inv-ok st1 sids)))))
+        (t
+         ;; Truncated / tampered AOSA1 wire staged via ui_store_stage fails closed ERR_*.
+         (let* ((junk (cat "AOSA" (str (fxmod r2 9999))))
+                (res (v2/os-ui-v2-dispatch st 14 1 "ui_store_stage" (vec junk "badwasm" (map))))
+                (st1 (car res))
+                (r (cdr res)))
+           (fuzz-hostile-loop drv st1 sids p4 s2 (fx+ step 1) limit seen1
+                              (and ok (not (fx= (svc/uioutcome-kind r) (svc/UI-OUT-OK)))
+                                   (s/starts-with (svc/uioutcome-code r) "ERR_")
+                                   (fuzz-wm-inv-ok st1 sids)))))))))
+
+;; Group 19 (V2-SEEDED-FUZZ): 520 deterministic seeded PRNG steps across WM 2.0 (220), CLIP-CAP (120),
+;; AlienTerm WO11 & hostile ui_*/host_ctrl payloads (180), asserting invariants, state persistence & full branch coverage.
+(def- test-v2-seeded-property-fuzz () -> bool !io
+  (let* ((drv (svc/os-ui-driver)) (st0 (unlocked-kst-bid 7 nil 1000))
+         (p3 (y/make-principal 7 "alien-files" 1)) (p4 (y/make-principal 7 "alien-term" 1))
+         (p6 (y/make-principal 7 "alien-pic" 1))
+         (c3 (uis/svc-ui-surface-create drv st0 p3 1 (ui/KIND-WINDOW) 400 260 0)) (st1 (vec-ref c3 0))
+         (sh3 (get (vec-ref c3 2) "surface_handle"))
+         (sid3 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st1) 3 1 sh3))))
+         (c4 (uis/svc-ui-surface-create drv st1 p4 1 (ui/KIND-WINDOW) 480 320 0)) (st2 (vec-ref c4 0))
+         (c6 (uis/svc-ui-surface-create drv st2 p6 1 (ui/KIND-WINDOW) 400 260 0)) (st3 (vec-ref c6 0))
+         (sh6 (get (vec-ref c6 2) "surface_handle"))
+         (sid6 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st3) 6 1 sh6))))
+         (st4 (vec-ref (uis/svc-ui-commit drv (vec-ref (uis/svc-ui-configure-ack drv st3 p3 sh3 1) 0) p3 sh3 1 1 "f3") 0))
+         (st5 (vec-ref (uis/svc-ui-commit drv (vec-ref (uis/svc-ui-configure-ack drv st4 p6 sh6 1) 0) p6 sh6 1 1 "f6") 0))
+         (ok-wm (chk (fuzz-wm-loop st5 sid3 sid6 1337001 0 220 0 0 t) "V2-SEEDED-FUZZ: WM 2.0 220 steps" t))
+         (ok-clip (chk (fuzz-clip-loop st5 sid3 sh3 sid6 1337002 0 120 0 t) "V2-SEEDED-FUZZ: CLIP-CAP 120 steps" t))
+         (ok-hos (chk (fuzz-hostile-loop drv st5 (list sid3 sid6) p4 1337003 0 180 0 t) "V2-SEEDED-FUZZ: AlienTerm/hostile 180 steps" t)))
+    (chk (and ok-wm ok-clip ok-hos)
+         "V2-SEEDED-FUZZ: 520 deterministic PRNG steps (220 WM 2.0 + 120 CLIP-CAP + 180 AlienTerm/hostile IPC, all branches covered) OK" t)))
+
+;; Entry point: runs all 19 osh-3 + V2 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((ok t)
          (ok (and (test-keystore-fixture) ok))
@@ -2178,8 +2468,9 @@
          (ok (and (test-v2-host-tick-watchdog) ok))
          (ok (and (test-v2-term-wo11) ok))
          (ok (and (test-v2-term-mic) ok))
-         (ok (and (test-v2-wm-media-hardening) ok)))
+         (ok (and (test-v2-wm-media-hardening) ok))
+         (ok (and (test-v2-seeded-property-fuzz) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 18 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC and V2-WM-MEDIA-HARDENING groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 19 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC, V2-WM-MEDIA-HARDENING and V2-SEEDED-FUZZ groups OK")
              0)
       1)))

@@ -1521,7 +1521,10 @@ export function xaAirFactValidP(f: unknown): unknown {
         al_equal(f, "nonzero") ||
         (
           al_equal(f, "immutable") ||
-          (al_equal(f, "unique") || (al_equal(f, "young") || al_equal(f, "noescape")))
+          (
+            al_equal(f, "unique") ||
+            (al_equal(f, "young") || (al_equal(f, "noescape") || al_equal(f, "nogc-imm")))
+          )
         )
       )
     );

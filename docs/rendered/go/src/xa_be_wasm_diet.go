@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1885,116 +1885,6 @@ func xaBeWasmDietFmtNumRoutines(hasBig any, compactP any) any {
 				},
 			},
 		}
-	}
-}
-
-// Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
-// local
-func xaBeWasmDietStrbufI64Routines() any {
-	return []any{
-		[]any{
-			alSym("routine"),
-			"rt_w1d_strbuf_push_i64",
-			[]any{
-				[]any{alSym("sb"), alSym("val")},
-				[]any{alSym("value"), alSym("val")},
-				[]any{alSym("unique"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("val")},
-			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("x"), alSym("i64"), []any{alSym("call"), "rt_w1d_val_to_i64", alSym("value")}},
-					[]any{alSym("neg"), alSym("i64"), []any{alSym("if"), []any{alSym("<"), alSym("x"), 0}, 1, 0}},
-					[]any{
-						alSym("u"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{alSym("<"), alSym("x"), 0},
-							[]any{alSym("-"), 0, alSym("x")},
-							alSym("x"),
-						},
-					},
-					[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 24}},
-					[]any{alSym("idx"), alSym("i64"), 24},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("u"), 0},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("set!"), alSym("idx"), 23},
-						[]any{alSym("store"), alSym("i8"), alSym("buf"), 23, []any{alSym("trunc"), alSym("i8"), 48}},
-					},
-					[]any{
-						alSym("while"),
-						[]any{alSym("!="), alSym("u"), 0},
-						[]any{alSym("set!"), alSym("idx"), []any{alSym("-"), alSym("idx"), 1}},
-						[]any{
-							alSym("store"),
-							alSym("i8"),
-							alSym("buf"),
-							alSym("idx"),
-							[]any{alSym("trunc"), alSym("i8"), []any{alSym("+"), []any{alSym("urem"), alSym("u"), 10}, 48}},
-						},
-						[]any{alSym("set!"), alSym("u"), []any{alSym("udiv"), alSym("u"), 10}},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("!="), alSym("neg"), 0},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("set!"), alSym("idx"), []any{alSym("-"), alSym("idx"), 1}},
-						[]any{
-							alSym("store"),
-							alSym("i8"),
-							alSym("buf"),
-							alSym("idx"),
-							[]any{alSym("trunc"), alSym("i8"), 45},
-						},
-					},
-				},
-				[]any{
-					alSym("let"),
-					[]any{[]any{alSym("cnt"), alSym("i64"), []any{alSym("-"), 24, alSym("idx")}}},
-					[]any{
-						alSym("let-mv"),
-						[]any{[]any{alSym("out"), alSym("val")}, []any{alSym("n"), alSym("i64")}},
-						[]any{alSym("call"), "rt_w1d_strbuf_reserve", alSym("sb"), alSym("cnt"), alSym("unique")},
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("p"),
-									alSym("ptr"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), alSym("out")}},
-								},
-							},
-							[]any{
-								alSym("memcpy"),
-								[]any{alSym("ptr+"), alSym("p"), []any{alSym("+"), alSym("n"), 19}},
-								[]any{alSym("ptr+"), alSym("buf"), alSym("idx")},
-								alSym("cnt"),
-							},
-							[]any{alSym("store"), alSym("i64"), alSym("p"), 3, []any{alSym("+"), alSym("n"), alSym("cnt")}},
-							[]any{alSym("ret"), alSym("out")},
-						},
-					},
-				},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_fbip_strbuf_push_i64",
-			[]any{[]any{alSym("sb"), alSym("val")}, []any{alSym("x"), alSym("val")}},
-			alSym("->"),
-			[]any{alSym("val")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("tailcall"), "rt_w1d_strbuf_push_i64", alSym("sb"), alSym("x"), 1},
-		},
 	}
 }
 
@@ -9831,7 +9721,10 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any) 
 			xaBeWasmDietStrbufI64Routines(),
 			xaAppendFast(
 				xaBeWasmDietCrc32cRoutines(),
-				xaAppendFast(xaBeWasmDietErrorRoutines(), xaAppendFast(xaBeWasmDietHasNanRoutines(hasFlt), r2)),
+				xaAppendFast(
+					xaBeWasmDietErrorRoutines(),
+					xaAppendFast(xaBeWasmDietSgetRoutines(), xaAppendFast(xaBeWasmDietHasNanRoutines(hasFlt), r2)),
+				),
 			),
 		),
 	)

@@ -793,84 +793,70 @@
                 (draw-row-ow-tail! r1 x s (fx+ i 1) n sh le-fg le-bg le-sbg eff-cx1 cx1))))))))
 
   ;; Write one unclipped delta-skipping 5-col glyph row at byte offset `off` from pre-looked-up 40-bit `packed`
-  ;; using single-instruction branchless-color `u8-vec-set-u32` stores (1 store + 1 bounds check per changed pixel).
+  ;; using 5 unconditional `u8-vec-set-u32` stores with cmov color select when any pixel changed.
   (def- write-glyph-ow-1! ((row !u8-vec) (off i64) (packed i64) (sc i64)) -> !u8-vec
     (let* ((sh (fxshr sc 48))
-           (b5 (fxand (fxshr packed sh) 31))
-           (diff (fxxor b5 (fxand (fxshr packed (fx+ sh 5)) 31))))
+           (p0 (fxshr packed sh))
+           (b5 (fxand p0 31))
+           (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
       (if (fx= diff 0)
         row
-        (let* ((bg24 (fxand sc 16777215))
-               (d24 (fxxor bg24 (fxand (fxshr sc 24) 16777215)))
-               (le-bg (fxor bg24 4278190080))
-               ((r1 !u8-vec) (if (fx= (fxand diff 16) 0) row
-                               (u8-vec-set-u32 row (fx+ off 4) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 4) 1)))))))
-               ((r2 !u8-vec) (if (fx= (fxand diff 8) 0) r1
-                               (u8-vec-set-u32 r1 (fx+ off 8) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 3) 1)))))))
-               ((r3 !u8-vec) (if (fx= (fxand diff 4) 0) r2
-                               (u8-vec-set-u32 r2 (fx+ off 12) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 2) 1)))))))
-               ((r4 !u8-vec) (if (fx= (fxand diff 2) 0) r3
-                               (u8-vec-set-u32 r3 (fx+ off 16) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 1) 1))))))))
-          (if (fx= (fxand diff 1) 0)
-            r4
-            (u8-vec-set-u32 r4 (fx+ off 20) (fxxor le-bg (fxand d24 (fx- 0 (fxand b5 1))))))))))
+        (let* ((le-bg (fxor (fxand sc 16777215) 4278190080))
+               (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
+               ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+               ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+               ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+               ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg))))
+          (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))))
 
   ;; Delta-skipping `u8-vec-set-u32` overwriter for n-full unclipped chars: fits in 6 register args (zero TLS spills
-  ;; on x86-64), uses 256-entry static glyph LUT (zero bounds/tag checks) and branchless color selection (100% leaf `__pwf`).
-  (def- draw-row-ow-full! ((row !u8-vec) (off i64) (s str) (i i64) (n-full i64) (sc i64)) -> !u8-vec
+  ;; on x86-64), keeps `base` loop-invariant so Loop BCE hoists all 5 `row` bounds checks out of the loop.
+  (def- draw-row-ow-full! ((row !u8-vec) (base i64) (s str) (i i64) (n-full i64) (sc i64)) -> !u8-vec
     (if (fx>= i n-full)
       row
       (let ((ch (byte s i)))
         (if (fx= ch 32)
-          (draw-row-ow-full! row (fx+ off 32) s (fx+ i 1) n-full sc)
+          (draw-row-ow-full! row base s (fx+ i 1) n-full sc)
           (let* ((sh (fxshr sc 48))
                  (packed (vec-ref (glyph-bits-tbl) ch))
-                 (b5 (fxand (fxshr packed sh) 31))
-                 (diff (fxxor b5 (fxand (fxshr packed (fx+ sh 5)) 31))))
+                 (p0 (fxshr packed sh))
+                 (b5 (fxand p0 31))
+                 (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
             (if (fx= diff 0)
-              (draw-row-ow-full! row (fx+ off 32) s (fx+ i 1) n-full sc)
-              (let* ((bg24 (fxand sc 16777215))
-                     (d24 (fxxor bg24 (fxand (fxshr sc 24) 16777215)))
-                     (le-bg (fxor bg24 4278190080))
-                     ((r1 !u8-vec) (if (fx= (fxand diff 16) 0) row
-                                     (u8-vec-set-u32 row (fx+ off 4) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 4) 1)))))))
-                     ((r2 !u8-vec) (if (fx= (fxand diff 8) 0) r1
-                                     (u8-vec-set-u32 r1 (fx+ off 8) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 3) 1)))))))
-                     ((r3 !u8-vec) (if (fx= (fxand diff 4) 0) r2
-                                     (u8-vec-set-u32 r2 (fx+ off 12) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 2) 1)))))))
-                     ((r4 !u8-vec) (if (fx= (fxand diff 2) 0) r3
-                                     (u8-vec-set-u32 r3 (fx+ off 16) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 1) 1)))))))
-                     ((r5 !u8-vec) (if (fx= (fxand diff 1) 0) r4
-                                     (u8-vec-set-u32 r4 (fx+ off 20) (fxxor le-bg (fxand d24 (fx- 0 (fxand b5 1))))))))
-                (draw-row-ow-full! r5 (fx+ off 32) s (fx+ i 1) n-full sc))))))))
+              (draw-row-ow-full! row base s (fx+ i 1) n-full sc)
+              (let* ((off (fx+ base (fxshl i 5)))
+                     (le-bg (fxor (fxand sc 16777215) 4278190080))
+                     (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
+                     ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+                     ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+                     ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+                     ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg)))
+                     ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))
+                (draw-row-ow-full! r5 base s (fx+ i 1) n-full sc))))))))
 
   ;; 5-arg unclipped variant of `draw-row-ow-full!` using `(len s)` directly as the loop bound (frees 1 GPR on x86-64).
-  (def- draw-row-ow-str! ((row !u8-vec) (off i64) (s str) (i i64) (sc i64)) -> !u8-vec
+  (def- draw-row-ow-str! ((row !u8-vec) (base i64) (s str) (i i64) (sc i64)) -> !u8-vec
     (if (or (fx< i 0) (fx>= i (len s)))
       row
       (let ((ch (byte s i)))
         (if (fx= ch 32)
-          (draw-row-ow-str! row (fx+ off 32) s (fx+ i 1) sc)
+          (draw-row-ow-str! row base s (fx+ i 1) sc)
           (let* ((sh (fxshr sc 48))
                  (packed (vec-ref (glyph-bits-tbl) ch))
-                 (b5 (fxand (fxshr packed sh) 31))
-                 (diff (fxxor b5 (fxand (fxshr packed (fx+ sh 5)) 31))))
+                 (p0 (fxshr packed sh))
+                 (b5 (fxand p0 31))
+                 (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
             (if (fx= diff 0)
-              (draw-row-ow-str! row (fx+ off 32) s (fx+ i 1) sc)
-              (let* ((bg24 (fxand sc 16777215))
-                     (d24 (fxxor bg24 (fxand (fxshr sc 24) 16777215)))
-                     (le-bg (fxor bg24 4278190080))
-                     ((r1 !u8-vec) (if (fx= (fxand diff 16) 0) row
-                                     (u8-vec-set-u32 row (fx+ off 4) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 4) 1)))))))
-                     ((r2 !u8-vec) (if (fx= (fxand diff 8) 0) r1
-                                     (u8-vec-set-u32 r1 (fx+ off 8) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 3) 1)))))))
-                     ((r3 !u8-vec) (if (fx= (fxand diff 4) 0) r2
-                                     (u8-vec-set-u32 r2 (fx+ off 12) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 2) 1)))))))
-                     ((r4 !u8-vec) (if (fx= (fxand diff 2) 0) r3
-                                     (u8-vec-set-u32 r3 (fx+ off 16) (fxxor le-bg (fxand d24 (fx- 0 (fxand (fxshr b5 1) 1)))))))
-                     ((r5 !u8-vec) (if (fx= (fxand diff 1) 0) r4
-                                     (u8-vec-set-u32 r4 (fx+ off 20) (fxxor le-bg (fxand d24 (fx- 0 (fxand b5 1))))))))
-                (draw-row-ow-str! r5 (fx+ off 32) s (fx+ i 1) sc))))))))
+              (draw-row-ow-str! row base s (fx+ i 1) sc)
+              (let* ((off (fx+ base (fxshl i 5)))
+                     (le-bg (fxor (fxand sc 16777215) 4278190080))
+                     (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
+                     ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+                     ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+                     ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+                     ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg)))
+                     ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))
+                (draw-row-ow-str! r5 base s (fx+ i 1) sc))))))))
 
   ;; Overwrite scanline shift sh of string s starting at x into 1-row buffer work (uniform bg24 in [x, eff-cx1)).
   (def- draw-text-ow! ((row !u8-vec) (x i64) (s str) (n i64) (sc i64) (sbg24 i64)
@@ -921,8 +907,17 @@
            (let (((r1 !u8-vec) (fill-span-rgb24! row off nbytes 3023888)))
              (fill-strip-body-slots! r1 bw (fx+ sx sw) sw (cdr ks) (fx+ k 1) off)))))))
 
-  ;; Hoisted per-verify strip layout and pre-packed 24-bit color pairs, with flat typed Slot-0 fields (zero vec-ref
-  ;; tag checks or ActiveSlot allocation in the common 0/1 active-slot case; optional `rest` holds slots 1..2).
+  ;; Typed descriptor for optional 2nd/3rd active indicator slots (zero `rt_b_vec_ref`, keeps `__pwf` chain unbroken).
+  (struct StripVSlot
+    (sx i64) (eff1 i64) (sx1 i64) (sbg24 i64) (c1 i64) (c2 i64)
+    (gbits i64) (tag str) (tlen i64) (own str) (olen i64))
+
+  ;; Constant empty slot descriptor for inactive s1/s2 fields.
+  (def- empty-vslot () -> StripVSlot
+    (make-stripvslot 0 0 0 0 0 0 0 "" 0 "" 0))
+
+  ;; Hoisted per-verify strip layout and pre-packed 24-bit color pairs, with flat typed Slot-0 fields plus
+  ;; statically typed optional Slot-1 and Slot-2 descriptors (zero `rt_b_vec_ref`, keeps `__pwf` chain unbroken).
   (struct StripVPlan
     (bw i64) (lx i64) (lx1 i64) (cx i64) (bg24 i64) (r1-c i64) (r2-c i64) (btn-c i64) (clk-c i64)
     (r1-s str) (r1-len i64) (r1-off i64) (r1-bytes i64)
@@ -930,7 +925,7 @@
     (clk-s str) (clk-len i64) (clk-off i64) (clk-bytes i64)
     (s0-act bool) (s0-sx i64) (s0-eff1 i64) (s0-sx1 i64) (s0-sbg24 i64)
     (s0-c1 i64) (s0-c2 i64) (s0-gbits i64) (s0-tag str) (s0-tlen i64) (s0-own str) (s0-olen i64)
-    (rest (vec any)) (nrest i64))
+    (s1-act bool) (s1 StripVSlot) (s2-act bool) (s2 StripVSlot))
 
   ;; Clear one active slot's row1 text span back to clean slot-bg (and 2-px strip-bg border if clipped).
   (def- clear-one-slot! ((work !u8-vec) (sx i64) (eff1 i64) (sx1 i64) (sbg24 i64) (tlen i64) (bg24 i64)) -> !u8-vec
@@ -943,15 +938,10 @@
         (clear-u32-span! w1 (fxshl eff1 2) (fxshl sx1 2) (fxor bg24 4278190080))
         w1)))
 
-  ;; Clear active slots 1..2 from `rest` back to clean slot-bg at row 19.
-  (def- clear-rest-slots! ((work !u8-vec) (as (vec any)) (k i64) (n i64) (bg24 i64)) -> !u8-vec
-    (if (fx>= k n)
-      work
-      (let* (((sl (vec any)) (vec-ref as k))
-             ((sx i64) (vec-ref sl 0)) ((eff1 i64) (vec-ref sl 1)) ((sx1 i64) (vec-ref sl 2))
-             ((sbg24 i64) (vec-ref sl 3)) ((tlen i64) (vec-ref sl 8))
-             ((w1 !u8-vec) (clear-one-slot! work sx eff1 sx1 sbg24 tlen bg24)))
-        (clear-rest-slots! w1 as (fx+ k 1) n bg24))))
+  ;; Clear one optional active slot descriptor back to clean slot-bg at row 19 (`__pwf`-safe).
+  (def- clear-vslot! ((work !u8-vec) (sl StripVSlot) (bg24 i64)) -> !u8-vec
+    (clear-one-slot! work (stripvslot-sx sl) (stripvslot-eff1 sl) (stripvslot-sx1 sl)
+                     (stripvslot-sbg24 sl) (stripvslot-tlen sl) bg24))
 
   ;; Overwrite scanline shift sh of string s starting at x into 1-row buffer work (fast-paths unclipped full span).
   (def- draw-span-ow! ((row !u8-vec) (x i64) (s str) (n i64) (sc i64) (cx1 i64)) -> !u8-vec
@@ -964,7 +954,7 @@
   ;; Overwrite scanline shift `sh48` of one active slot's row1 (`row1?=t`) or row2 (`row1?=nil`) into `row`.
   (def- draw-one-slot-r1! ((row !u8-vec) (sx i64) (eff1 i64) (sx1 i64) (sc i64)
                            (gbits i64) (tg str) (tn i64) (bg24 i64)) -> !u8-vec
-    (let* (((r1 !u8-vec) (write-glyph-ow-1! row (fxshl (fx+ sx 4) 2) gbits sc))
+    (let* (((r1 !u8-vec) (if (fx<= (fx+ sx 9) eff1) (write-glyph-ow-1! row (fxshl (fx+ sx 4) 2) gbits sc) row))
            (tx (fx+ sx 20)))
       (if (fx<= (fx+ tx (fxshl tn 3)) eff1)
         (draw-row-ow-str! r1 (fxshl tx 2) tg 0 sc)
@@ -978,38 +968,25 @@
         (draw-row-ow-str! row (fxshl ox 2) ow 0 sc)
         (draw-text-ow! row ox ow on sc bg24 eff1 sx1))))
 
-  ;; Overwrite scanline shift `sh48` of remaining active slots 1..2 (`rest`) into `row`.
-  (def- draw-rest-slots-row! ((row !u8-vec) (as (vec any)) (k i64) (n i64) (sh48 i64) (bg24 i64) (row1? bool)) -> !u8-vec
-    (if (fx>= k n)
-      row
-      (let* (((sl (vec any)) (vec-ref as k))
-             ((sx i64) (vec-ref sl 0)) ((eff1 i64) (vec-ref sl 1)) ((sx1 i64) (vec-ref sl 2))
-             ((c12 i64) (if row1? (vec-ref sl 4) (vec-ref sl 5)))
-             (sc (fxor c12 sh48))
-             ((r1 !u8-vec)
-              (if row1?
-                (draw-one-slot-r1! row sx eff1 sx1 sc (vec-ref sl 6) (vec-ref sl 7) (vec-ref sl 8) bg24)
-                (draw-one-slot-r2! row sx eff1 sx1 sc (vec-ref sl 9) (vec-ref sl 10) bg24))))
-        (draw-rest-slots-row! r1 as (fx+ k 1) n sh48 bg24 row1?))))
+  ;; Overwrite scanline shift `sh48` of one optional active slot descriptor into `row` (`__pwf`-safe).
+  (def- draw-vslot-row! ((row !u8-vec) (sl StripVSlot) (sh48 i64) (bg24 i64) (row1? bool)) -> !u8-vec
+    (let* ((sx (stripvslot-sx sl)) (eff1 (stripvslot-eff1 sl)) (sx1 (stripvslot-sx1 sl))
+           (sc (fxor (if row1? (stripvslot-c1 sl) (stripvslot-c2 sl)) sh48)))
+      (if row1?
+        (draw-one-slot-r1! row sx eff1 sx1 sc (stripvslot-gbits sl) (stripvslot-tag sl) (stripvslot-tlen sl) bg24)
+        (draw-one-slot-r2! row sx eff1 sx1 sc (stripvslot-own sl) (stripvslot-olen sl) bg24))))
 
-  ;; Collect active slots 0..2 into flat Slot-0 fields plus optional `rest` vec for 2nd/3rd active slots.
-  (def- collect-rest-slots ((bw i64) (sx i64) (sw i64) (ks (list disp/UiStripSlot)) (k i64)
-                            (acc (vec any))) -> (vec any)
-    (if (or (null ks) (fx>= k 3))
-      acc
-      (let ((sl (car ks)))
-        (if (disp/uistripslot-active sl)
-          (let* ((eff1 (min-i bw (fx+ sx (fx- sw 2))))
-                 (sx1 (min-i bw (fx+ sx sw)))
-                 (sbg24 (slot-active-rgb24 k))
-                 (tg (disp/uistripslot-kind-tag sl))
-                 (ow (disp/uistripslot-owner sl)))
-            (collect-rest-slots bw (fx+ sx sw) sw (cdr ks) (fx+ k 1)
-                                (vec-push acc (vec sx eff1 sx1 sbg24
-                                                   (fxor sbg24 (fxshl 16777215 24))
-                                                   (fxor sbg24 (fxshl 16186088 24))
-                                                   (slot-glyph-packed k) tg (len tg) ow (len ow)))))
-          (collect-rest-slots bw (fx+ sx sw) sw (cdr ks) (fx+ k 1) acc)))))
+  ;; Build a typed StripVSlot descriptor for an active slot at index `k`.
+  (def- make-active-vslot ((bw i64) (sx i64) (sw i64) (sl disp/UiStripSlot) (k i64)) -> StripVSlot
+    (let* ((eff1 (min-i bw (fx+ sx (fx- sw 2))))
+           (sx1 (min-i bw (fx+ sx sw)))
+           (sbg24 (slot-active-rgb24 k))
+           (tg (disp/uistripslot-kind-tag sl))
+           (ow (disp/uistripslot-owner sl)))
+      (make-stripvslot sx eff1 sx1 sbg24
+                       (fxor sbg24 (fxshl 16777215 24))
+                       (fxor sbg24 (fxshl 16186088 24))
+                       (slot-glyph-packed k) tg (len tg) ow (len ow))))
 
   ;; Clear `[off, end)` in 16-byte unrolled + 4-byte tail steps to opaque LE pixel `le` (stays `__pwf`-eligible).
   (def- clear-u32-span! ((work !u8-vec) (off i64) (end i64) (le i64)) -> !u8-vec
@@ -1046,8 +1023,8 @@
               (clear-one-slot! w1 (stripvplan-s0-sx vp) (stripvplan-s0-eff1 vp) (stripvplan-s0-sx1 vp)
                                (stripvplan-s0-sbg24 vp) (stripvplan-s0-tlen vp) bg24)
               w1))
-           (nr (stripvplan-nrest vp)))
-      (if (fx> nr 0) (clear-rest-slots! w2 (stripvplan-rest vp) 0 nr bg24) w2)))
+           ((w3 !u8-vec) (if (stripvplan-s1-act vp) (clear-vslot! w2 (stripvplan-s1 vp) bg24) w2)))
+      (if (stripvplan-s2-act vp) (clear-vslot! w3 (stripvplan-s2 vp) bg24) w3)))
 
   ;; Update middle zone (row1 when row1?=t, row2 when row1?=nil) on work with flat Slot-0 fast path.
   (def- update-mid! ((work !u8-vec) (vp StripVPlan) (y i64) (row1? bool)) -> !u8-vec
@@ -1068,8 +1045,8 @@
                 (draw-one-slot-r2! w1 (stripvplan-s0-sx vp) (stripvplan-s0-eff1 vp) (stripvplan-s0-sx1 vp)
                                    (fxor (stripvplan-s0-c2 vp) sh48)
                                    (stripvplan-s0-own vp) (stripvplan-s0-olen vp) bg24))))
-           (nr (stripvplan-nrest vp)))
-      (if (fx> nr 0) (draw-rest-slots-row! w2 (stripvplan-rest vp) 0 nr sh48 bg24 row1?) w2)))
+           ((w3 !u8-vec) (if (stripvplan-s1-act vp) (draw-vslot-row! w2 (stripvplan-s1 vp) sh48 bg24 row1?) w2)))
+      (if (stripvplan-s2-act vp) (draw-vslot-row! w3 (stripvplan-s2 vp) sh48 bg24 row1?) w3)))
 
   ;; Update button "A" and clock zone on work for row y in {12,14,16,18,20,22,24,26}.
   (def- update-ends! ((work !u8-vec) (vp StripVPlan) (y i64)) -> !u8-vec
@@ -1136,7 +1113,7 @@
                           (fxor bg24 (fxshl 16449008 24)) (fxor bg24 (fxshl r2-24 24))
                           (fxor btn24 (fxshl 16777215 24)) (fxor bg24 (fxshl 15005337 24))
                           r1-s r1-n (fxshl r1-x0 2) r1-b r2-s r2-n clock-str ck-n (fxshl ck-x0 2) ck-b
-                          nil 0 0 0 0 0 0 0 "" 0 "" 0 (vec) 0))
+                          nil 0 0 0 0 0 0 0 "" 0 "" 0 nil (empty-vslot) nil (empty-vslot)))
         ((disp/uistripslot-active (car ks))
          (let* ((sl (car ks))
                 (eff1 (min-i w (fx+ sx (fx- sw 2))))
@@ -1144,14 +1121,20 @@
                 (sbg24 (slot-active-rgb24 k))
                 (tg (disp/uistripslot-kind-tag sl))
                 (ow (disp/uistripslot-owner sl))
-                (rest (collect-rest-slots w (fx+ sx sw) sw (cdr ks) (fx+ k 1) (vec))))
+                (ks1 (cdr ks)) (k1 (fx+ k 1)) (sx1-n (fx+ sx sw))
+                (s1-has (and (not (null ks1)) (fx< k1 3) (disp/uistripslot-active (car ks1))))
+                (s1-v (if s1-has (make-active-vslot w sx1-n sw (car ks1) k1) (empty-vslot)))
+                (ks2 (if (null ks1) nil (cdr ks1))) (k2 (fx+ k 2)) (sx2-n (fx+ sx1-n sw))
+                (s2-has (and (not (null ks2)) (fx< k2 3) (disp/uistripslot-active (car ks2))))
+                (s2-v (if s2-has (make-active-vslot w sx2-n sw (car ks2) k2) (empty-vslot))))
            (make-stripvplan w lx lx1 cx bg24
                             (fxor bg24 (fxshl 16449008 24)) (fxor bg24 (fxshl r2-24 24))
                             (fxor btn24 (fxshl 16777215 24)) (fxor bg24 (fxshl 15005337 24))
                             r1-s r1-n (fxshl r1-x0 2) r1-b r2-s r2-n clock-str ck-n (fxshl ck-x0 2) ck-b
                             t sx eff1 sx1 sbg24
                             (fxor sbg24 (fxshl 16777215 24)) (fxor sbg24 (fxshl 16186088 24))
-                            (slot-glyph-packed k) tg (len tg) ow (len ow) rest (vec-len rest))))
+                            (slot-glyph-packed k) tg (len tg) ow (len ow)
+                            s1-has s1-v s2-has s2-v)))
         (t (build-vplan-slots w st clock-str lx lx1 cx bg24 btn24 (fx+ sx sw) sw (cdr ks) (fx+ k 1))))))
 
   ;; Mandatory Section 5.2 strip self-check: validates certified framebuffer & strip dimensions (ensuring every

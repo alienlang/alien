@@ -6990,33 +6990,67 @@ def xa_air_rt_w1d_u8_2d_a():
                 sym("if"),
                 [sym("=="), sym("dst"), 0],
                 [
-                    sym("progn"),
+                    sym("let"),
+                    [[sym("s1"), sym("i64"), [sym("+"), sym("sp"), [sym("*"), [sym("-"), sym("rows"), 1], sym("sst")]]]],
                     [
-                        sym("memcpy"),
-                        [sym("i64->ptr"), sym("dp")],
-                        [sym("i64->ptr"), [sym("+"), sym("sp"), [sym("*"), [sym("-"), sym("rows"), 1], sym("sst")]]],
-                        sym("w")
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("u>="), sym("w"), 32],
+                            [
+                                sym("!="),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                0
+                            ]
+                        ],
+                        [sym("tailcall"), "rt_w1f_u8_copy_avx", sym("dp"), sym("s1"), sym("w")]
                     ],
+                    [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("s1")], sym("w")],
                     [sym("ret")]
                 ]
             ],
             [
                 sym("let"),
+                [[sym("k"), sym("i64"), [sym("if"), [sym("u<"), sym("dst"), sym("w")], sym("dst"), sym("w")]]],
                 [
-                    [sym("k"), sym("i64"), [sym("if"), [sym("u<"), sym("dst"), sym("w")], sym("dst"), sym("w")]],
-                    [sym("r"), sym("i64"), sym("rows")],
-                    [sym("d"), sym("i64"), sym("dp")],
-                    [sym("s"), sym("i64"), sym("sp")]
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("u>="), sym("k"), 32],
+                        [
+                            sym("!="),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                            0
+                        ]
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_w1f_blit2d_rows_avx",
+                        sym("dp"),
+                        sym("dst"),
+                        sym("sp"),
+                        sym("sst"),
+                        sym("w"),
+                        sym("rows")
+                    ]
                 ],
                 [
-                    sym("while"),
-                    [sym(">"), sym("r"), 1],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("k")],
-                    [sym("set!"), sym("d"), [sym("+"), sym("d"), sym("dst")]],
-                    [sym("set!"), sym("s"), [sym("+"), sym("s"), sym("sst")]],
-                    [sym("set!"), sym("r"), [sym("-"), sym("r"), 1]]
-                ],
-                [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("w")]
+                    sym("let"),
+                    [
+                        [sym("r"), sym("i64"), sym("rows")],
+                        [sym("d"), sym("i64"), sym("dp")],
+                        [sym("s"), sym("i64"), sym("sp")]
+                    ],
+                    [
+                        sym("while"),
+                        [sym(">"), sym("r"), 1],
+                        [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("k")],
+                        [sym("set!"), sym("d"), [sym("+"), sym("d"), sym("dst")]],
+                        [sym("set!"), sym("s"), [sym("+"), sym("s"), sym("sst")]],
+                        [sym("set!"), sym("r"), [sym("-"), sym("r"), 1]]
+                    ],
+                    [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("w")]
+                ]
             ],
             [sym("ret")]
         ],
