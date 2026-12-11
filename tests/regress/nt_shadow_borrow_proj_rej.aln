@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Shadowing a newtype field accessor locally must not let a borrowed newtype parameter escape.
+(newtype Buf (!vec i64))
+
+;; Attempts to return a borrowed buffer newtype by shadowing its accessor name in a read-only call.
+(def- steal-bor ((b &Buf)) -> Buf
+  (let ((buf-val (lambda (x) (vec x))))
+    (vec-ref (buf-val b) 0)))
+
+;; Calls steal-bor on a fresh buffer newtype.
+(def main () -> i64
+  (let* (((b Buf) (make-buf (vec 10 20)))
+         (_s (steal-bor b)))
+    (vec-ref (buf-val b) 0)))

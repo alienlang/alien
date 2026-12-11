@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Newtype erasure must respect nested let/let* RHS shadowing, case datum key lists, and cond clauses.
+(newtype Box i64)
+
+;; Calls a locally shadowed newtype accessor inside a nested let initializer.
+(def- shadow-in-let-rhs () -> i64
+  (let ((x (let ((box-val (lambda ((y i64)) -> i64 (+ y 100))))
+             (box-val 5))))
+    x))
+
+;; Calls an unshadowed accessor before shadowing it sequentially in let*.
+(def- shadow-in-letstar ((b Box)) -> i64
+  (let* ((a (box-val b))
+         (box-val (lambda ((y i64)) -> i64 (+ y 200)))
+         (c (box-val 7)))
+    (+ a c)))
+
+;; Uses a newtype accessor name inside a case datum key list.
+(def- case-key-list ((s sym)) -> i64
+  (case s
+    ((box-val other) 42)
+    (t 0)))
+
+;; Tests a newtype accessor symbol as a truthy cond clause test.
+(def- cond-clause-test () -> i64
+  (cond
+    (box-val 99)
+    (t 0)))
+
+;; Verifies all four erasure edge cases against evaluator parity.
+(def main () -> (list i64)
+  (list (shadow-in-let-rhs)
+    (shadow-in-letstar (make-box 3))
+    (case-key-list 'box-val)
+    (case-key-list 'other)
+    (case-key-list 'nope)
+    (cond-clause-test)))
