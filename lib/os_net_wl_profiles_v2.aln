@@ -1,0 +1,732 @@
+;;; lib/os_net_wl_profiles_v2.aln -- Additive AOSWL1 v2 canonical wire codec and WV13..WV16 validator.
+;;; Pure (--caps none --strict-types), zero os_sys import. Reuses v1 codecs and WV1..WV12 from os_net_wl_profiles.
+;;; Exact Section 1.1 wire layout: "AOSWL1\0" || u8(2) || <v1 body> || u8(v4_flags) || ... (zero length prefix).
+;;; Specification: docs/ALIEN-OS-WIRELESS-V4-DESIGN.md Section 1.1.
+
+(module os_net_wl_profiles_v2
+  (export
+    WlRadioExt make-wlradioext wlradioext-p wlradioext-radio-idx wlradioext-v4-qual-flags
+    BleGrantExt make-blegrantext blegrantext-p blegrantext-grant-idx
+    blegrantext-allow-bond blegrantext-vault-bond-id
+    WlanProfExt make-wlanprofext wlanprofext-p wlanprofext-prof-idx
+    wlanprofext-v4-auth-mode wlanprofext-owe-ipv4 wlanprofext-ft-mdid
+    WlPolicyV2 make-wlpolicyv2 wlpolicyv2-p wlpolicyv2-base
+    wlpolicyv2-v4-flags wlpolicyv2-max-ble-conns
+    wlpolicyv2-primary-ifc-id wlpolicyv2-backup-ifc-id
+    wlpolicyv2-primary-priority wlpolicyv2-backup-priority
+    wlpolicyv2-radio-exts wlpolicyv2-ble-exts wlpolicyv2-wlan-exts
+    os-wl-policy-v2-from-v1 os-wl-policy-v2-canonical-ver
+    os-wl-policy-v2-encode os-wl-policy-v2-decode
+    os-wl-policy-v2-validate os-wl-policy-v2-decode-and-validate
+    os-wl-v4-net-summary-from-v7 os-wl-v4-joint-boot-validate
+    os-wl-demo-policy-v2-failover)
+
+  (import os_net_wl_abi_v4 :as v4abi)
+  (import os_net_wl_v4_access :as v4acc)
+  (import os_net_wl_profiles :as wlp)
+  (import os_net_profiles :as nprof)
+  (import os_net_profiles_v6 :as v6)
+  (import os_net_profiles_v7 :as v7)
+  (import result :as res)
+
+  ;; Per-radio v4 hardware qualification extension (6 B wire row).
+  (struct WlRadioExt (radio-idx i64) (v4-qual-flags i64))
+
+  ;; Per-BLE-grant persistent Vault bonding extension (10 B wire row).
+  (struct BleGrantExt (grant-idx i64) (allow-bond i64) (vault-bond-id i64))
+
+  ;; Per-WLAN-profile v4 auth mode, IPv4 OWE, and FT MDID extension (8 B wire row).
+  (struct WlanProfExt (prof-idx i64) (v4-auth-mode i64) (owe-ipv4 i64) (ft-mdid i64))
+
+  ;; Canonical AOSWL1 v2 policy container extending WlPolicy v1 with dense v4 extensions.
+  (struct WlPolicyV2
+    (base wlp/WlPolicy) (v4-flags i64) (max-ble-conns i64)
+    (primary-ifc-id i64) (backup-ifc-id i64)
+    (primary-priority i64) (backup-priority i64)
+    (radio-exts (list WlRadioExt)) (ble-exts (list BleGrantExt))
+    (wlan-exts (list WlanProfExt)))
+
+  ;; Push big-endian unsigned 16-bit integer.
+  (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+      sb))
+
+  ;; Push big-endian unsigned 32-bit integer.
+  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+      sb))
+
+  ;; Read big-endian unsigned 16-bit integer at offset off.
+  (def- read-u16-be ((w str) (off i64)) -> i64
+    (fxor (fxshl (byte w off) 8) (byte w (fx+ off 1))))
+
+  ;; Read big-endian unsigned 32-bit integer at offset off.
+  (def- read-u32-be ((w str) (off i64)) -> i64
+    (fxor (fxshl (byte w off) 24)
+          (fxor (fxshl (byte w (fx+ off 1)) 16)
+                (fxor (fxshl (byte w (fx+ off 2)) 8) (byte w (fx+ off 3))))))
+
+  ;; Construct default dense WlRadioExt list 0..n-1.
+  (def- mk-def-radio-exts ((i i64) (n i64) (acc (list WlRadioExt))) -> (list WlRadioExt)
+    (if (fx>= i n) (reverse acc)
+      (mk-def-radio-exts (fx+ i 1) n (cons (make-wlradioext i 0) acc))))
+
+  ;; Construct default dense BleGrantExt list 0..n-1.
+  (def- mk-def-ble-exts ((i i64) (n i64) (acc (list BleGrantExt))) -> (list BleGrantExt)
+    (if (fx>= i n) (reverse acc)
+      (mk-def-ble-exts (fx+ i 1) n (cons (make-blegrantext i 0 0) acc))))
+
+  ;; Construct default dense WlanProfExt list 0..n-1.
+  (def- mk-def-wlan-exts ((i i64) (n i64) (acc (list WlanProfExt))) -> (list WlanProfExt)
+    (if (fx>= i n) (reverse acc)
+      (mk-def-wlan-exts (fx+ i 1) n (cons (make-wlanprofext i 0 0 0) acc))))
+
+  ;; Lift a decoded v1 WlPolicy into WlPolicyV2 with canonical v4 defaults.
+  (def os-wl-policy-v2-from-v1 ((p wlp/WlPolicy)) -> WlPolicyV2
+    (make-wlpolicyv2 p 0 1 0 0 0 0
+                     (mk-def-radio-exts 0 (len (wlp/wlpolicy-radios p)) nil)
+                     (mk-def-ble-exts 0 (len (wlp/wlpolicy-bles p)) nil)
+                     (mk-def-wlan-exts 0 (len (wlp/wlpolicy-wlans p)) nil)))
+
+  ;; True iff every WlRadioExt carries default v4_qual_flags == 0.
+  (def- radio-exts-default-p ((xs (list WlRadioExt))) -> bool
+    (if (null xs) t (and (fx= (wlradioext-v4-qual-flags (car xs)) 0) (radio-exts-default-p (cdr xs)))))
+
+  ;; True iff every BleGrantExt carries default allow_bond == 0 and vault_bond_id == 0.
+  (def- ble-exts-default-p ((xs (list BleGrantExt))) -> bool
+    (if (null xs) t
+      (let ((e (car xs)))
+        (and (fx= (blegrantext-allow-bond e) 0)
+             (fx= (blegrantext-vault-bond-id e) 0)
+             (ble-exts-default-p (cdr xs))))))
+
+  ;; True iff every WlanProfExt carries default auth_mode == 0, owe_ipv4 == 0, ft_mdid == 0.
+  (def- wlan-exts-default-p ((xs (list WlanProfExt))) -> bool
+    (if (null xs) t
+      (let ((e (car xs)))
+        (and (fx= (wlanprofext-v4-auth-mode e) 0)
+             (fx= (wlanprofext-owe-ipv4 e) 0)
+             (fx= (wlanprofext-ft-mdid e) 0)
+             (wlan-exts-default-p (cdr xs))))))
+
+  ;; Determine canonical wire version (1 if all v4 header and extension fields are defaults, else 2).
+  (def os-wl-policy-v2-canonical-ver ((p WlPolicyV2)) -> i64
+    (if (and (fx= (wlpolicyv2-v4-flags p) 0)
+             (fx= (wlpolicyv2-max-ble-conns p) 1)
+             (fx= (wlpolicyv2-primary-ifc-id p) 0)
+             (fx= (wlpolicyv2-backup-ifc-id p) 0)
+             (fx= (wlpolicyv2-primary-priority p) 0)
+             (fx= (wlpolicyv2-backup-priority p) 0)
+             (radio-exts-default-p (wlpolicyv2-radio-exts p))
+             (ble-exts-default-p (wlpolicyv2-ble-exts p))
+             (wlan-exts-default-p (wlpolicyv2-wlan-exts p)))
+      1
+      2))
+
+  ;; Precheck wire widths of WlRadioExt rows before encoding (zero silent truncation).
+  (def- precheck-radio-exts ((xs (list WlRadioExt)) (idx i64) (want i64)) -> (res/Result bool str)
+    (if (null xs)
+      (if (fx= idx want) (res/Ok t) (res/Err "ERR_ARG: WV16 non-dense WlRadioExt count"))
+      (let* ((e (car xs)) (ri (wlradioext-radio-idx e)) (qf (wlradioext-v4-qual-flags e)))
+        (cond
+          ((not (fx= ri idx)) (res/Err "ERR_ARG: WV16 non-dense WlRadioExt index"))
+          ((or (fx< qf 0) (fx> qf (v4abi/WL-QUAL-V4-VALID-MASK)))
+           (res/Err "ERR_ARG: WV16 WlRadioExt v4_qual_flags out of range"))
+          (t (precheck-radio-exts (cdr xs) (fx+ idx 1) want))))))
+
+  ;; Precheck wire widths of BleGrantExt rows before encoding (zero silent truncation).
+  (def- precheck-ble-exts ((xs (list BleGrantExt)) (idx i64) (want i64)) -> (res/Result bool str)
+    (if (null xs)
+      (if (fx= idx want) (res/Ok t) (res/Err "ERR_ARG: WV16 non-dense BleGrantExt count"))
+      (let* ((e (car xs)) (gi (blegrantext-grant-idx e))
+             (ab (blegrantext-allow-bond e)) (bid (blegrantext-vault-bond-id e)))
+        (cond
+          ((not (fx= gi idx)) (res/Err "ERR_ARG: WV16 non-dense BleGrantExt index"))
+          ((and (not (fx= ab 0)) (not (fx= ab 1)))
+           (res/Err "ERR_ARG: WV16 BleGrantExt allow_bond out of 0..1"))
+          ((or (fx< bid 0) (fx> bid (wlp/WL-U32-MAX)))
+           (res/Err "ERR_ARG: WV16 BleGrantExt vault_bond_id out of u32"))
+          (t (precheck-ble-exts (cdr xs) (fx+ idx 1) want))))))
+
+  ;; Precheck wire widths of WlanProfExt rows before encoding (zero silent truncation).
+  (def- precheck-wlan-exts ((xs (list WlanProfExt)) (idx i64) (want i64)) -> (res/Result bool str)
+    (if (null xs)
+      (if (fx= idx want) (res/Ok t) (res/Err "ERR_ARG: WV16 non-dense WlanProfExt count"))
+      (let* ((e (car xs)) (pi (wlanprofext-prof-idx e)) (am (wlanprofext-v4-auth-mode e))
+             (o4 (wlanprofext-owe-ipv4 e)) (md (wlanprofext-ft-mdid e)))
+        (cond
+          ((not (fx= pi idx)) (res/Err "ERR_ARG: WV16 non-dense WlanProfExt index"))
+          ((or (fx< am 0) (fx> am 255)) (res/Err "ERR_ARG: WV16 WlanProfExt v4_auth_mode out of u8"))
+          ((and (not (fx= o4 0)) (not (fx= o4 1))) (res/Err "ERR_ARG: WV16 WlanProfExt owe_ipv4 out of 0..1"))
+          ((or (fx< md 0) (fx> md 65535)) (res/Err "ERR_ARG: WV16 WlanProfExt ft_mdid out of u16"))
+          (t (precheck-wlan-exts (cdr xs) (fx+ idx 1) want))))))
+
+  ;; Precheck all v2 header and extension wire widths before serialization.
+  (def- precheck-v2-wire ((p WlPolicyV2)) -> (res/Result bool str)
+    (let* ((base (wlpolicyv2-base p))
+           (vf (wlpolicyv2-v4-flags p))
+           (mbc (wlpolicyv2-max-ble-conns p))
+           (pid (wlpolicyv2-primary-ifc-id p))
+           (bid (wlpolicyv2-backup-ifc-id p))
+           (pp (wlpolicyv2-primary-priority p))
+           (bp (wlpolicyv2-backup-priority p)))
+      (cond
+        ((or (fx< vf 0) (fx> vf (v4abi/WL-V4-FLAG-VALID-MASK)))
+         (res/Err "ERR_ARG: WV16 v4_flags out of range"))
+        ((or (fx< mbc 1) (fx> mbc (v4abi/MAX-BLE-CONNS-V4)))
+         (res/Err "ERR_ARG: WV16 max_ble_conns out of 1..4"))
+        ((or (fx< pid 0) (fx> pid 65535) (fx< bid 0) (fx> bid 65535))
+         (res/Err "ERR_ARG: WV16 failover ifc_id out of u16"))
+        ((or (fx< pp 0) (fx> pp 255) (fx< bp 0) (fx> bp 255))
+         (res/Err "ERR_ARG: WV16 failover priority out of u8"))
+        (t
+         (let ((rr (precheck-radio-exts (wlpolicyv2-radio-exts p) 0 (len (wlp/wlpolicy-radios base)))))
+           (if (res/err-p rr) rr
+             (let ((br (precheck-ble-exts (wlpolicyv2-ble-exts p) 0 (len (wlp/wlpolicy-bles base)))))
+               (if (res/err-p br) br
+                 (precheck-wlan-exts (wlpolicyv2-wlan-exts p) 0 (len (wlp/wlpolicy-wlans base)))))))))))
+
+  ;; Encode dense WlRadioExt rows (6 B each).
+  (def- enc-radio-exts ((sb !strbuf) (xs (list WlRadioExt))) -> !strbuf
+    (if (null xs) sb
+      (let* ((e (car xs))
+             ((sb !strbuf) (push-u16-be sb (wlradioext-radio-idx e)))
+             ((sb !strbuf) (push-u16-be sb (wlradioext-v4-qual-flags e)))
+             ((sb !strbuf) (push-u16-be sb 0)))
+        (enc-radio-exts sb (cdr xs)))))
+
+  ;; Encode dense BleGrantExt rows (10 B each).
+  (def- enc-ble-exts ((sb !strbuf) (xs (list BleGrantExt))) -> !strbuf
+    (if (null xs) sb
+      (let* ((e (car xs))
+             ((sb !strbuf) (push-u16-be sb (blegrantext-grant-idx e)))
+             ((sb !strbuf) (strbuf-push-byte! sb (blegrantext-allow-bond e)))
+             ((sb !strbuf) (strbuf-push-byte! sb 0))
+             ((sb !strbuf) (push-u32-be sb (blegrantext-vault-bond-id e)))
+             ((sb !strbuf) (push-u16-be sb 0)))
+        (enc-ble-exts sb (cdr xs)))))
+
+  ;; Encode dense WlanProfExt rows (8 B each).
+  (def- enc-wlan-exts ((sb !strbuf) (xs (list WlanProfExt))) -> !strbuf
+    (if (null xs) sb
+      (let* ((e (car xs))
+             ((sb !strbuf) (push-u16-be sb (wlanprofext-prof-idx e)))
+             ((sb !strbuf) (strbuf-push-byte! sb (wlanprofext-v4-auth-mode e)))
+             ((sb !strbuf) (strbuf-push-byte! sb (wlanprofext-owe-ipv4 e)))
+             ((sb !strbuf) (push-u16-be sb (wlanprofext-ft-mdid e)))
+             ((sb !strbuf) (push-u16-be sb 0)))
+        (enc-wlan-exts sb (cdr xs)))))
+
+  ;; Encode canonical AOSWL1 v1 (when all v4 fields are defaults) or spec-exact v2 wire binary.
+  (def os-wl-policy-v2-encode ((p WlPolicyV2)) -> (res/Result str str)
+    (let ((pw (precheck-v2-wire p)))
+      (if (res/err-p pw)
+        (res/Err (res/err-err pw))
+        (let* ((base (wlpolicyv2-base p))
+               (v1r (wlp/os-wl-policy-encode base)))
+          (if (res/err-p v1r)
+            v1r
+            (let ((v1w (res/ok-val v1r))
+                  (ver (os-wl-policy-v2-canonical-ver p)))
+              (if (fx= ver 1)
+                (res/Ok v1w)
+                (let* ((nr (len (wlp/wlpolicy-radios base)))
+                       (nb (len (wlp/wlpolicy-bles base)))
+                       (nw (len (wlp/wlpolicy-wlans base)))
+                       (ext-len (fx+ 14 (fx+ (fx* 6 nr) (fx+ (fx* 10 nb) (fx* 8 nw)))))
+                       (tot (fx+ (len v1w) ext-len)))
+                  (if (fx> tot (wlp/AOSWL1-MAX-WIRE-BYTES))
+                    (res/Err "ERR_RANGE: WV16 AOSWL1 v2 wire size exceeds 65536 B")
+                    (let* (((sb !strbuf) (strbuf-new tot))
+                           ((sb !strbuf) (strbuf-push-str! sb (wlp/AOSWL1-MAGIC)))
+                           ((sb !strbuf) (strbuf-push-byte! sb (v4abi/AOSWL1-VERSION-V2)))
+                           ((sb !strbuf) (strbuf-push-str! sb (sub v1w 8 (len v1w))))
+                           ((sb !strbuf) (strbuf-push-byte! sb (wlpolicyv2-v4-flags p)))
+                           ((sb !strbuf) (strbuf-push-byte! sb (wlpolicyv2-max-ble-conns p)))
+                           ((sb !strbuf) (push-u16-be sb (wlpolicyv2-primary-ifc-id p)))
+                           ((sb !strbuf) (push-u16-be sb (wlpolicyv2-backup-ifc-id p)))
+                           ((sb !strbuf) (strbuf-push-byte! sb (wlpolicyv2-primary-priority p)))
+                           ((sb !strbuf) (strbuf-push-byte! sb (wlpolicyv2-backup-priority p)))
+                           ((sb !strbuf) (push-u16-be sb nr))
+                           ((sb !strbuf) (enc-radio-exts sb (wlpolicyv2-radio-exts p)))
+                           ((sb !strbuf) (push-u16-be sb nb))
+                           ((sb !strbuf) (enc-ble-exts sb (wlpolicyv2-ble-exts p)))
+                           ((sb !strbuf) (push-u16-be sb nw))
+                           ((sb !strbuf) (enc-wlan-exts sb (wlpolicyv2-wlan-exts p))))
+                      (res/Ok (strbuf-to-str sb))))))))))))
+
+  ;; Decode dense WlRadioExt rows checking exact indices and zero reserved bytes.
+  (def- dec-radio-exts ((w str) (off i64) (n i64) (idx i64) (cnt i64)
+                        (acc (list WlRadioExt))) -> (res/Result (pair (list WlRadioExt) i64) str)
+    (cond
+      ((fx>= idx cnt) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 6) n) (res/Err "ERR_CORRUPT: WV16 truncated WlRadioExt"))
+      (t
+       (let ((ridx (read-u16-be w off))
+             (qf (read-u16-be w (fx+ off 2)))
+             (rsv (read-u16-be w (fx+ off 4))))
+         (cond
+           ((not (fx= ridx idx)) (res/Err "ERR_CORRUPT: WV16 non-dense WlRadioExt index"))
+           ((not (fx= rsv 0)) (res/Err "ERR_CORRUPT: WV16 WlRadioExt reserved nonzero"))
+           ((not (fx= (fxand qf 65520) 0))
+            (res/Err "ERR_CORRUPT: WV16 WlRadioExt reserved qual bits nonzero"))
+           (t (dec-radio-exts w (fx+ off 6) n (fx+ idx 1) cnt (cons (make-wlradioext ridx qf) acc))))))))
+
+  ;; Decode dense BleGrantExt rows checking exact indices and zero reserved bytes.
+  (def- dec-ble-exts ((w str) (off i64) (n i64) (idx i64) (cnt i64)
+                      (acc (list BleGrantExt))) -> (res/Result (pair (list BleGrantExt) i64) str)
+    (cond
+      ((fx>= idx cnt) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 10) n) (res/Err "ERR_CORRUPT: WV16 truncated BleGrantExt"))
+      (t
+       (let ((gidx (read-u16-be w off))
+             (ab (byte w (fx+ off 2)))
+             (r1 (byte w (fx+ off 3)))
+             (bid (read-u32-be w (fx+ off 4)))
+             (r2 (read-u16-be w (fx+ off 8))))
+         (cond
+           ((not (fx= gidx idx)) (res/Err "ERR_CORRUPT: WV16 non-dense BleGrantExt index"))
+           ((or (not (fx= r1 0)) (not (fx= r2 0))) (res/Err "ERR_CORRUPT: WV16 BleGrantExt reserved nonzero"))
+           (t (dec-ble-exts w (fx+ off 10) n (fx+ idx 1) cnt (cons (make-blegrantext gidx ab bid) acc))))))))
+
+  ;; Decode dense WlanProfExt rows checking exact indices and zero reserved bytes.
+  (def- dec-wlan-exts ((w str) (off i64) (n i64) (idx i64) (cnt i64)
+                       (acc (list WlanProfExt))) -> (res/Result (pair (list WlanProfExt) i64) str)
+    (cond
+      ((fx>= idx cnt) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 8) n) (res/Err "ERR_CORRUPT: WV16 truncated WlanProfExt"))
+      (t
+       (let ((pidx (read-u16-be w off))
+             (am (byte w (fx+ off 2)))
+             (o4 (byte w (fx+ off 3)))
+             (md (read-u16-be w (fx+ off 4)))
+             (rsv (read-u16-be w (fx+ off 6))))
+         (cond
+           ((not (fx= pidx idx)) (res/Err "ERR_CORRUPT: WV16 non-dense WlanProfExt index"))
+           ((not (fx= rsv 0)) (res/Err "ERR_CORRUPT: WV16 WlanProfExt reserved nonzero"))
+           (t (dec-wlan-exts w (fx+ off 8) n (fx+ idx 1) cnt (cons (make-wlanprofext pidx am o4 md) acc))))))))
+
+  ;; Decode v2 trailing extension block starting at off immediately after the v1 body.
+  (def- dec-v2-tail ((w str) (off i64) (n i64) (base wlp/WlPolicy)) -> (res/Result WlPolicyV2 str)
+    (if (fx> (fx+ off 10) n)
+      (res/Err "ERR_CORRUPT: WV16 truncated AOSWL1 v2 header")
+      (let* ((vf (byte w off))
+             (mbc (byte w (fx+ off 1)))
+             (pid (read-u16-be w (fx+ off 2)))
+             (bid (read-u16-be w (fx+ off 4)))
+             (pp (byte w (fx+ off 6)))
+             (bp (byte w (fx+ off 7)))
+             (nr (read-u16-be w (fx+ off 8))))
+        (cond
+          ((not (fx= (fxand vf 240) 0))
+           (res/Err "ERR_CORRUPT: WV16 reserved v4_flags bits nonzero"))
+          ((not (fx= nr (len (wlp/wlpolicy-radios base))))
+           (res/Err "ERR_CORRUPT: WV16 n_radio_ext mismatch"))
+          (t
+           (let ((rr (dec-radio-exts w (fx+ off 10) n 0 nr nil)))
+             (if (res/err-p rr)
+               (res/Err (res/err-err rr))
+               (let* ((rpr (res/ok-val rr)) (rx (car rpr)) (off1 (cdr rpr)))
+                 (if (fx> (fx+ off1 2) n)
+                   (res/Err "ERR_CORRUPT: WV16 truncated n_ble_ext")
+                   (let ((nb (read-u16-be w off1)))
+                     (if (not (fx= nb (len (wlp/wlpolicy-bles base))))
+                       (res/Err "ERR_CORRUPT: WV16 n_ble_ext mismatch")
+                       (let ((br (dec-ble-exts w (fx+ off1 2) n 0 nb nil)))
+                         (if (res/err-p br)
+                           (res/Err (res/err-err br))
+                           (let* ((bpr (res/ok-val br)) (bx (car bpr)) (off2 (cdr bpr)))
+                             (if (fx> (fx+ off2 2) n)
+                               (res/Err "ERR_CORRUPT: WV16 truncated n_wlan_ext")
+                               (let ((nw (read-u16-be w off2)))
+                                 (if (not (fx= nw (len (wlp/wlpolicy-wlans base))))
+                                   (res/Err "ERR_CORRUPT: WV16 n_wlan_ext mismatch")
+                                   (let ((wr (dec-wlan-exts w (fx+ off2 2) n 0 nw nil)))
+                                     (if (res/err-p wr)
+                                       (res/Err (res/err-err wr))
+                                       (let* ((wpr (res/ok-val wr)) (wx (car wpr)) (end-off (cdr wpr))
+                                              (pol (make-wlpolicyv2 base vf mbc pid bid pp bp rx bx wx)))
+                                         (cond
+                                           ((not (fx= end-off n))
+                                            (res/Err "ERR_CORRUPT: WV16 trailing bytes"))
+                                           ((fx= (os-wl-policy-v2-canonical-ver pol) 1)
+                                            (res/Err "ERR_CORRUPT: non_canonical_v2"))
+                                           (t (res/Ok pol)))))))))))))))))))))))
+
+  ;; Decode canonical AOSWL1 v1 or spec-exact v2 wire binary.
+  (def os-wl-policy-v2-decode ((w str)) -> (res/Result WlPolicyV2 str)
+    (let ((n (len w)))
+      (cond
+        ((fx< n 8) (res/Err "ERR_CORRUPT: WV16 truncated AOSWL1 header"))
+        ((fx> n (wlp/AOSWL1-MAX-WIRE-BYTES)) (res/Err "ERR_CORRUPT: WV16 wire exceeds 65536 B"))
+        ((not (equal (sub w 0 7) (wlp/AOSWL1-MAGIC))) (res/Err "ERR_CORRUPT: WV16 bad magic"))
+        (t
+         (let ((ver (byte w 7)))
+           (cond
+             ((fx= ver 1)
+              (let ((r1 (wlp/os-wl-policy-decode w)))
+                (if (res/err-p r1)
+                  (res/Err (res/err-err r1))
+                  (res/Ok (os-wl-policy-v2-from-v1 (res/ok-val r1))))))
+             ((fx= ver 2)
+              (let ((rb (wlp/os-wl-policy-decode-body-at w 8)))
+                (if (res/err-p rb)
+                  (res/Err (res/err-err rb))
+                  (let ((pr (res/ok-val rb)))
+                    (dec-v2-tail w (cdr pr) n (car pr))))))
+             (t (res/Err "ERR_CORRUPT: WV16 unsupported AOSWL1 version"))))))))
+
+  ;; Check membership of id in list of i64.
+  (def- i64-mem-p ((x i64) (xs (list i64))) -> bool
+    (if (null xs) nil (or (fx= x (car xs)) (i64-mem-p x (cdr xs)))))
+
+  ;; Find radio extension qual flags by radio_id.
+  (def- radio-v4-qual-by-id ((radios (list wlp/WlRadioRow)) (exts (list WlRadioExt)) (rid i64)) -> i64
+    (cond
+      ((or (null radios) (null exts)) 0)
+      ((fx= (wlp/wlradiorow-radio-id (car radios)) rid)
+       (wlradioext-v4-qual-flags (car exts)))
+      (t (radio-v4-qual-by-id (cdr radios) (cdr exts) rid))))
+
+  ;; Check whether every BLE radio (dev_class=22) carries WL-QUAL-V4-HCI-NO-EARLY-REALLOC.
+  (def- ble-radios-have-no-early-realloc-p ((radios (list wlp/WlRadioRow))
+                                            (exts (list WlRadioExt)) (saw-ble bool)) -> bool
+    (if (or (null radios) (null exts))
+      saw-ble
+      (let ((r (car radios)) (e (car exts)))
+        (if (fx= (wlp/wlradiorow-dev-class r) 22)
+          (and (not (fx= (fxand (wlradioext-v4-qual-flags e) (v4abi/WL-QUAL-V4-HCI-NO-EARLY-REALLOC)) 0))
+               (ble-radios-have-no-early-realloc-p (cdr radios) (cdr exts) t))
+          (ble-radios-have-no-early-realloc-p (cdr radios) (cdr exts) saw-ble)))))
+
+  ;; Validate WV13 BleGrantExt rows and unique vault_bond_id against AOSVP1 v2 summary.
+  (def- validate-wv13-bles ((rows (list wlp/BleGrantRow)) (exts (list BleGrantExt))
+                            (bond-en bool) (vp1 v4abi/Aosvp1Summary)
+                            (seen (list i64))) -> (res/Result bool str)
+    (cond
+      ((null rows) (res/Ok t))
+      ((null exts) (res/Err "ERR_ARG: WV13 ble_ext count mismatch"))
+      (t
+       (let* ((r (car rows)) (e (car exts))
+              (ab (blegrantext-allow-bond e)) (bid (blegrantext-vault-bond-id e)))
+         (cond
+           ((and (not (fx= ab 0)) (not (fx= ab 1)))
+            (res/Err "ERR_ARG: WV13 allow_bond must be 0 or 1"))
+           ((and (fx= ab 0) (not (fx= bid 0)))
+            (res/Err "ERR_ARG: WV13 allow_bond=0 requires vault_bond_id=0"))
+           ((fx= ab 1)
+            (cond
+              ((not bond-en) (res/Err "ERR_ARG: WV13 allow_bond=1 requires ble_bonding_enabled"))
+              ((or (fx< bid 1) (fx> bid (wlp/WL-U32-MAX)))
+               (res/Err "ERR_ARG: WV13 vault_bond_id out of range"))
+              ((i64-mem-p bid seen) (res/Err "ERR_ARG: WV13 duplicate vault_bond_id"))
+              ((fx= (wlp/blegrantrow-peer-bind-kind r) 2)
+               (res/Err "ERR_ARG: WV13 bonded row forbids cleartext IRK peer_bind_kind=2"))
+              ((not (v4abi/aosvp1summary-vault-present vp1))
+               (res/Err "ERR_POLICY: WV13 bonded row requires vault_present in AOSVP1 v2"))
+              ((not (i64-mem-p bid (v4abi/aosvp1summary-bond-slots-declared vp1)))
+               (res/Err "ERR_POLICY: WV13 vault_bond_id undeclared in signed AOSVP1 v2"))
+              (t (validate-wv13-bles (cdr rows) (cdr exts) bond-en vp1 (cons bid seen)))))
+           (t (validate-wv13-bles (cdr rows) (cdr exts) bond-en vp1 seen)))))))
+
+  ;; Find joined WlV4NetIfcSummary by ifc_id.
+  (def- find-net-ifc ((xs (list v4abi/WlV4NetIfcSummary)) (iid i64)) -> (? v4abi/WlV4NetIfcSummary)
+    (cond
+      ((null xs) nil)
+      ((fx= (v4abi/wlv4netifcsummary-ifc-id (car xs)) iid) (car xs))
+      (t (find-net-ifc (cdr xs) iid))))
+
+  ;; True iff some WlanProfRow+WlanProfExt pair owns ifc_id with owe_ipv4==1 and base.auth_mode==2.
+  (def- wlan-owns-owe-v4-ifc-p ((rows (list wlp/WlanProfRow)) (exts (list WlanProfExt)) (iid i64)) -> bool
+    (if (or (null rows) (null exts))
+      nil
+      (let ((r (car rows)) (e (car exts)))
+        (or (and (fx= (wlp/wlanprofrow-ifc-id r) iid)
+                 (fx= (wlp/wlanprofrow-auth-mode r) 2)
+                 (fx= (wlanprofext-v4-auth-mode e) 0)
+                 (fx= (wlanprofext-owe-ipv4 e) 1))
+            (wlan-owns-owe-v4-ifc-p (cdr rows) (cdr exts) iid)))))
+
+  ;; Reverse WV14 check: every AOSN1 v7 interface with owe_unauth_ap && has_v4 MUST be owned by an owe_ipv4=1 WLAN row.
+  (def- check-reverse-owe-v4-join ((ifcs (list v4abi/WlV4NetIfcSummary))
+                                   (rows (list wlp/WlanProfRow))
+                                   (exts (list WlanProfExt))) -> (res/Result bool str)
+    (if (null ifcs)
+      (res/Ok t)
+      (let ((ni (car ifcs)))
+        (if (and (v4abi/wlv4netifcsummary-owe-unauth-ap ni)
+                 (v4abi/wlv4netifcsummary-has-v4 ni)
+                 (not (wlan-owns-owe-v4-ifc-p rows exts (v4abi/wlv4netifcsummary-ifc-id ni))))
+          (res/Err "ERR_POLICY: WV14 AOSN1 v7 IPv4 OWE interface lacks matching owe_ipv4=1 WlanProfExt")
+          (check-reverse-owe-v4-join (cdr ifcs) rows exts)))))
+
+  ;; Validate WV14 WlanProfExt rows (AKM 24, FT-SAE, bidirectional IPv4 OWE).
+  (def- validate-wv14-wlans ((rows (list wlp/WlanProfRow)) (exts (list WlanProfExt))
+                             (radios (list wlp/WlRadioRow)) (rexts (list WlRadioExt))
+                             (nsum v4abi/WlV4NetSummary) (tier i64)) -> (res/Result bool str)
+    (cond
+      ((null rows) (res/Ok t))
+      ((null exts) (res/Err "ERR_ARG: WV14 wlan_ext count mismatch"))
+      (t
+       (let* ((r (car rows)) (e (car exts))
+              (am (wlanprofext-v4-auth-mode e)) (o4 (wlanprofext-owe-ipv4 e))
+              (md (wlanprofext-ft-mdid e)) (bam (wlp/wlanprofrow-auth-mode r))
+              (qf (radio-v4-qual-by-id radios rexts (wlp/wlanprofrow-radio-id r)))
+              (ni (find-net-ifc (v4abi/wlv4netsummary-ifcs nsum) (wlp/wlanprofrow-ifc-id r))))
+         (cond
+           ((and (not (fx= am 0)) (not (fx= am 3)) (not (fx= am 4)))
+            (res/Err "ERR_ARG: WV14 invalid v4_auth_mode"))
+           ((and (not (fx= o4 0)) (not (fx= o4 1)))
+            (res/Err "ERR_ARG: WV14 owe_ipv4 must be 0 or 1"))
+           ((and (not (fx= am 4)) (not (fx= md 0)))
+            (res/Err "ERR_ARG: WV14 ft_mdid must be 0 unless FT-SAE"))
+           ((and (or (fx= am 3) (fx= am 4)) (not (fx= bam 1)))
+            (res/Err "ERR_ARG: WV14 v4_auth_mode 3/4 requires base auth_mode=1 sentinel"))
+           ((and (fx= am 4)
+                 (or (fx< md 1) (fx> md 65535)
+                     (fx= (fxand qf (v4abi/WL-QUAL-V4-NO-FW-ROAM)) 0)
+                     (fx= (fxand qf (v4abi/WL-QUAL-V4-FT-TX-FLUSH)) 0)))
+            (res/Err "ERR_NOSYS: WV14 FT-SAE requires mdid 1..65535 and NO-FW-ROAM + FT-TX-FLUSH"))
+           ((and (fx= tier (wlp/WL-PROF-T1-WLAN)) (or (fx= am 4) (fx= bam 2) (fx= o4 1)))
+            (res/Err "ERR_POLICY: WV14 T1-WLAN forbids OWE and FT-SAE"))
+           ((and (fx= o4 1)
+                 (or (not (fx= am 0)) (not (fx= bam 2)) (null ni)
+                     (not (v4abi/wlv4netifcsummary-has-v4 ni))
+                     (v4abi/wlv4netifcsummary-has-v6 ni)
+                     (not (v4abi/wlv4netifcsummary-owe-unauth-ap ni))
+                     (not (v4abi/wlv4netifcsummary-gw-mac-pinned ni))
+                     (not (v4abi/wlv4netifcsummary-gw-on-link ni))
+                     (not (fx= (v4abi/wlv4netsummary-resolver-count nsum) 0))))
+            (res/Err "ERR_POLICY: WV14 owe_ipv4=1 requires matching AOSN1 v7 IPv4 OWE interface"))
+           ((and (fx= o4 0) (not (null ni))
+                 (v4abi/wlv4netifcsummary-owe-unauth-ap ni)
+                 (v4abi/wlv4netifcsummary-has-v4 ni))
+            (res/Err "ERR_POLICY: WV14 AOSN1 v7 IPv4 OWE interface requires owe_ipv4=1"))
+           (t (validate-wv14-wlans (cdr rows) (cdr exts) radios rexts nsum tier)))))))
+
+  ;; Check whether any WLAN extension uses a specific v4_auth_mode.
+  (def- any-wlan-auth-p ((xs (list WlanProfExt)) (mode i64)) -> bool
+    (if (null xs) nil (or (fx= (wlanprofext-v4-auth-mode (car xs)) mode) (any-wlan-auth-p (cdr xs) mode))))
+
+  ;; Check whether any WLAN extension enables IPv4 OWE.
+  (def- any-wlan-owe4-p ((xs (list WlanProfExt))) -> bool
+    (if (null xs) nil (or (fx= (wlanprofext-owe-ipv4 (car xs)) 1) (any-wlan-owe4-p (cdr xs)))))
+
+  ;; Check whether any BLE extension enables persistent bonding.
+  (def- any-ble-bond-p ((xs (list BleGrantExt))) -> bool
+    (if (null xs) nil (or (fx= (blegrantext-allow-bond (car xs)) 1) (any-ble-bond-p (cdr xs)))))
+
+  ;; Find owning radio_id for an interface across WLAN and WWAN tables.
+  (def- owner-radio-for-ifc ((wlans (list wlp/WlanProfRow)) (wwans (list wlp/WwanApnRow)) (iid i64)) -> i64
+    (cond
+      ((not (null wlans))
+       (if (fx= (wlp/wlanprofrow-ifc-id (car wlans)) iid)
+         (wlp/wlanprofrow-radio-id (car wlans))
+         (owner-radio-for-ifc (cdr wlans) wwans iid)))
+      ((not (null wwans))
+       (if (fx= (wlp/wwanapnrow-ifc-id (car wwans)) iid)
+         (wlp/wwanapnrow-radio-id (car wwans))
+         (owner-radio-for-ifc wlans (cdr wwans) iid)))
+      (t 0)))
+
+  ;; Validate WV15 multi-interface wireless failover bidirectionally against AOSN1 v7 summary.
+  (def- validate-wv15-failover ((p WlPolicyV2) (nsum v4abi/WlV4NetSummary)) -> (res/Result bool str)
+    (let* ((vf (wlpolicyv2-v4-flags p))
+           (fo (not (fx= (fxand vf (v4abi/WL-V4-FLAG-FAILOVER)) 0)))
+           (fo-u (not (fx= (fxand vf (v4abi/WL-V4-FLAG-FAILOVER-UNAUTH)) 0)))
+           (pid (wlpolicyv2-primary-ifc-id p))
+           (bid (wlpolicyv2-backup-ifc-id p))
+           (pp (wlpolicyv2-primary-priority p))
+           (bp (wlpolicyv2-backup-priority p))
+           (ifcs (v4abi/wlv4netsummary-ifcs nsum)))
+      (if (not fo)
+        (cond
+          ((or (not (fx= pid 0)) (not (fx= bid 0)) (not (fx= pp 0)) (not (fx= bp 0)) fo-u)
+           (res/Err "ERR_ARG: WV15 failover_enabled=0 requires zero failover IDs, priorities, and unauth flag"))
+          ((fx= (len ifcs) 2)
+           (res/Err "ERR_POLICY: WV15 two-interface AOSN1 v7 requires failover_enabled=1"))
+          (t (res/Ok t)))
+        (let* ((pi (find-net-ifc ifcs pid))
+               (bi (find-net-ifc ifcs bid))
+               (base (wlpolicyv2-base p))
+               (pr (owner-radio-for-ifc (wlp/wlpolicy-wlans base) (wlp/wlpolicy-wwans base) pid))
+               (br (owner-radio-for-ifc (wlp/wlpolicy-wlans base) (wlp/wlpolicy-wwans base) bid)))
+          (cond
+            ((not (fx= (v4abi/wlv4netsummary-policy-version nsum) 7))
+             (res/Err "ERR_POLICY: WV15 failover requires signed AOSN1 v7"))
+            ((not (fx= (len ifcs) 2))
+             (res/Err "ERR_POLICY: WV15 failover requires AOSN1 v7 interface_count=2"))
+            ((not (fx= (v4abi/wlv4netsummary-resolver-count nsum) 0))
+             (res/Err "ERR_POLICY: WV15 failover requires resolver_count=0"))
+            ((or (fx= pid 0) (fx= bid 0) (fx= pid bid) (null pi) (null bi))
+             (res/Err "ERR_ARG: WV15 invalid primary/backup ifc_id"))
+            ((or (fx= pr 0) (fx= br 0) (fx= pr br))
+             (res/Err "ERR_POLICY: WV15 primary and backup interfaces must map to distinct wireless radios"))
+            ((not (and (fx= (v4abi/wlv4netifcsummary-link-kind pi) 1)
+                       (not (v4abi/wlv4netifcsummary-owe-unauth-ap pi))))
+             (res/Err "ERR_POLICY: WV15 primary interface must be authenticated Wi-Fi"))
+            ((not (or (fx= (v4abi/wlv4netifcsummary-link-kind bi) 2)
+                      (and (fx= (v4abi/wlv4netifcsummary-link-kind bi) 1)
+                           (v4abi/wlv4netifcsummary-owe-unauth-ap bi))))
+             (res/Err "ERR_POLICY: WV15 backup interface must be WWAN or OWE Wi-Fi"))
+            ((or (fx< pp 1) (fx>= pp bp) (fx> bp 255))
+             (res/Err "ERR_ARG: WV15 requires 1 <= primary_priority < backup_priority <= 255"))
+            (t (res/Ok t)))))))
+
+  ;; Convert WlV4NetIfcSummary list to v1 WlNetIfcSummary list for base WV1..WV12 checks.
+  (def- v4-ifcs-to-v1 ((xs (list v4abi/WlV4NetIfcSummary))
+                       (acc (list wlp/WlNetIfcSummary))) -> (list wlp/WlNetIfcSummary)
+    (if (null xs) (reverse acc)
+      (let ((s (car xs)))
+        (v4-ifcs-to-v1 (cdr xs)
+          (cons (wlp/make-wlnetifcsummary
+                  (v4abi/wlv4netifcsummary-ifc-id s) (v4abi/wlv4netifcsummary-link-kind s)
+                  (v4abi/wlv4netifcsummary-is-wireless s) (v4abi/wlv4netifcsummary-has-v4 s)
+                  (v4abi/wlv4netifcsummary-has-v6 s) (v4abi/wlv4netifcsummary-dynamic-wwan-ip s)
+                  (v4abi/wlv4netifcsummary-owe-unauth-ap s) (v4abi/wlv4netifcsummary-mtu s))
+                acc)))))
+
+  ;; Project WlV4NetSummary into v1 WlNetSummary for inherited WV1..WV12 validation.
+  (def- v4-net-summary-to-v1 ((nsum v4abi/WlV4NetSummary)) -> wlp/WlNetSummary
+    (wlp/make-wlnetsummary
+      (v4abi/wlv4netsummary-allow-ipv6 nsum)
+      (v4abi/wlv4netsummary-resolver-count nsum)
+      (v4-ifcs-to-v1 (v4abi/wlv4netsummary-ifcs nsum) nil)))
+
+  ;; Validate full WV1..WV16 and WL4-R10 on WlPolicyV2 against AOSH1, AOSVP1 v2, and AOSN1 v7.
+  (def os-wl-policy-v2-validate ((p WlPolicyV2) (tier i64)
+                                 (aosh1 wlp/Aosh1Summary) (has-dom14 bool)
+                                 (vp1 v4abi/Aosvp1Summary)
+                                 (nsum v4abi/WlV4NetSummary)) -> (res/Result bool str)
+    (let ((pw (precheck-v2-wire p)))
+      (if (res/err-p pw)
+        pw
+        (let* ((base (wlpolicyv2-base p))
+               (ver (os-wl-policy-v2-canonical-ver p))
+               (vf (wlpolicyv2-v4-flags p))
+               (mbc (wlpolicyv2-max-ble-conns p))
+               (bond-en (not (fx= (fxand vf (v4abi/WL-V4-FLAG-BLE-BONDING)) 0)))
+               (usb-sf (not (fx= (fxand vf (v4abi/WL-V4-FLAG-USB-SIBLING-FENCE)) 0)))
+               (fo (not (fx= (fxand vf (v4abi/WL-V4-FLAG-FAILOVER)) 0)))
+               (has-a24 (if (any-wlan-auth-p (wlpolicyv2-wlan-exts p) 3) 1 0))
+               (has-mb (if (fx> mbc 1) 1 0))
+               (has-bb (if (or bond-en (any-ble-bond-p (wlpolicyv2-ble-exts p))) 1 0))
+               (has-ft (if (any-wlan-auth-p (wlpolicyv2-wlan-exts p) 4) 1 0))
+               (has-o4 (if (any-wlan-owe4-p (wlpolicyv2-wlan-exts p)) 1 0))
+               (has-fo (if fo 1 0))
+               (ns1 (v4-net-summary-to-v1 nsum))
+               (rb (wlp/os-wl-policy-validate-v2-base base ns1 aosh1 tier has-dom14
+                                                      (and (fx= ver 2) (fx= has-o4 1)))))
+          (cond
+            ((res/err-p rb) rb)
+            ((and (fx> mbc 1)
+                  (not (ble-radios-have-no-early-realloc-p (wlp/wlpolicy-radios base)
+                                                           (wlpolicyv2-radio-exts p) nil)))
+             (res/Err "ERR_NOSYS: WV13 max_ble_conns > 1 requires WL-QUAL-HCI-NO-EARLY-REALLOC on BLE radio"))
+            ((and usb-sf (fx< mbc 2))
+             (res/Err "ERR_ARG: WV13 allow_usb_sibling_fence requires max_ble_conns in 2..4"))
+            ((not (v4acc/os-wl-v4-policy-v2-ok tier ver has-a24 has-mb has-bb has-ft has-o4 has-fo))
+             (res/Err "ERR_POLICY: WL4-R10 v4 feature forbidden on profile tier"))
+            (t
+             (let ((r13 (validate-wv13-bles (wlp/wlpolicy-bles base) (wlpolicyv2-ble-exts p) bond-en vp1 nil)))
+               (if (res/err-p r13) r13
+                 (let ((r14 (validate-wv14-wlans (wlp/wlpolicy-wlans base) (wlpolicyv2-wlan-exts p)
+                                                 (wlp/wlpolicy-radios base) (wlpolicyv2-radio-exts p) nsum tier)))
+                   (if (res/err-p r14) r14
+                     (let ((r14r (check-reverse-owe-v4-join (v4abi/wlv4netsummary-ifcs nsum)
+                                                            (wlp/wlpolicy-wlans base)
+                                                            (wlpolicyv2-wlan-exts p))))
+                       (if (res/err-p r14r) r14r (validate-wv15-failover p nsum)))))))))))))
+
+  ;; Decode and validate canonical AOSWL1 v1 or v2 binary (full WV1..WV16) in one call.
+  (def os-wl-policy-v2-decode-and-validate ((w str) (tier i64)
+                                            (aosh1 wlp/Aosh1Summary) (has-dom14 bool)
+                                            (vp1 v4abi/Aosvp1Summary)
+                                            (nsum v4abi/WlV4NetSummary)) -> (res/Result WlPolicyV2 str)
+    (let ((dr (os-wl-policy-v2-decode w)))
+      (if (res/err-p dr)
+        dr
+        (let* ((p (res/ok-val dr))
+               (vr (os-wl-policy-v2-validate p tier aosh1 has-dom14 vp1 nsum)))
+          (if (res/err-p vr) (res/Err (res/err-err vr)) (res/Ok p))))))
+
+  ;; Convert NetInterfaceSpecV7 list into WlV4NetIfcSummary entries.
+  (def- v7-ifcs-to-summaries ((xs (list v7/NetInterfaceSpecV7))
+                              (acc (list v4abi/WlV4NetIfcSummary))) -> (list v4abi/WlV4NetIfcSummary)
+    (if (null xs)
+      (reverse acc)
+      (let* ((r (car xs)) (b (v7/netinterfacespecv7-base r))
+             (wf (v6/netinterfacespecv5-wl-ifc-flags b))
+             (hv4 (not (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V4)) 0)))
+             (gw-ok (if hv4
+                      (v7/os-net-v4-gw-usable-p (v6/netinterfacespecv5-gateway-v4 b)
+                                                (v6/netinterfacespecv5-addr-v4 b)
+                                                (v6/netinterfacespecv5-prefix-len-v4 b))
+                      nil))
+             (s (v4abi/make-wlv4netifcsummary
+                  (v6/netinterfacespecv5-ifc-id b)
+                  (v6/netinterfacespecv5-link-kind b)
+                  (not (fx= (fxand wf (v6/V5-IFC-FLAG-IS-WIRELESS)) 0))
+                  hv4
+                  (not (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V6)) 0))
+                  (not (fx= (fxand wf (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP)) 0))
+                  (not (fx= (fxand wf (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)) 0))
+                  (fx= (v7/netinterfacespecv7-gw-mac-pinned r) 1)
+                  gw-ok
+                  (v6/netinterfacespecv5-mtu b))))
+        (v7-ifcs-to-summaries (cdr xs) (cons s acc)))))
+
+  ;; Project a NetPolicyV7 into WlV4NetSummary for joint AOSWL1 v2 validation.
+  (def os-wl-v4-net-summary-from-v7 ((p v7/NetPolicyV7)) -> v4abi/WlV4NetSummary
+    (let* ((base (v7/netpolicyv7-base p))
+           (gf (nprof/netpolicy-global-flags base)))
+      (v4abi/make-wlv4netsummary
+        (v7/AOSN1-VERSION-V7)
+        (not (fx= (fxand gf (nprof/GFLAG-ALLOW-IPV6)) 0))
+        (len (nprof/netpolicy-resolvers base))
+        (v7-ifcs-to-summaries (v7/netpolicyv7-ifcs p) nil))))
+
+  ;; Authoritative joint boot gate bound directly to both AOSWL1 v2 and AOSN1 v7 policies.
+  (def os-wl-v4-joint-boot-validate ((wl WlPolicyV2) (net v7/NetPolicyV7) (tier i64)
+                                     (aosh1 wlp/Aosh1Summary) (has-dom14 bool)
+                                     (vp1 v4abi/Aosvp1Summary)) -> (res/Result bool str)
+    (let ((vn (v7/os-net-policy-v7-validate net)))
+      (if (res/err-p vn)
+        vn
+        (os-wl-policy-v2-validate wl tier aosh1 has-dom14 vp1 (os-wl-v4-net-summary-from-v7 net)))))
+
+  ;; Build a canonical T3-HW multi-radio v2 fixture (Wi-Fi FT-SAE + WWAN failover).
+  (def os-wl-demo-policy-v2-failover () -> WlPolicyV2
+    (let* ((wpol (wlp/os-wl-demo-policy-t3-wlan))
+           (wwpol (wlp/os-wl-demo-policy-t3-wwan))
+           (r1 (car (wlp/wlpolicy-radios wpol)))
+           (r2 (car (wlp/wlpolicy-radios wwpol)))
+           (r2b (wlp/make-wlradiorow 2 (wlp/wlradiorow-dev-class r2) 104 204
+                                    (wlp/wlradiorow-driver-dom-id r2)
+                                    (wlp/wlradiorow-broker-dom-id r2)
+                                    (wlp/wlradiorow-qual-flags r2)
+                                    (wlp/wlradiorow-led-class r2)
+                                    (wlp/wlradiorow-max-scan-entries r2)))
+           (ww1 (car (wlp/wlpolicy-wwans wwpol)))
+           (ww1b (wlp/make-wwanapnrow (wlp/wwanapnrow-apn-id ww1) 2 2
+                                      (wlp/wwanapnrow-ip-family ww1)
+                                      (wlp/wwanapnrow-flags ww1)
+                                      (wlp/wwanapnrow-mcc ww1)
+                                      (wlp/wwanapnrow-mnc ww1)
+                                      (wlp/wwanapnrow-mnc-digits ww1)
+                                      (wlp/wwanapnrow-apn ww1)
+                                      (wlp/wwanapnrow-metered-byte-quota ww1)))
+           (base (wlp/make-wlpolicy 9 1 (list r1 r2b) (wlp/wlpolicy-fws wpol)
+                                    (wlp/wlpolicy-wlans wpol) nil nil (list ww1b))))
+      (make-wlpolicyv2
+        base
+        (fxor (v4abi/WL-V4-FLAG-FAILOVER) (v4abi/WL-V4-FLAG-FAILOVER-UNAUTH))
+        1 1 2 10 20
+        (list (make-wlradioext 0 (fxor (v4abi/WL-QUAL-V4-NO-FW-ROAM) (v4abi/WL-QUAL-V4-FT-TX-FLUSH)))
+              (make-wlradioext 1 0))
+        nil
+        (list (make-wlanprofext 0 (v4abi/WL-V4-AUTH-FT-SAE) 0 4660))))))
