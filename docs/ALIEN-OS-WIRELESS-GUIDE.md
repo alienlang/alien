@@ -12,6 +12,12 @@
 
 Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in every wired and Wasm closure fixture), and every security decision is backed by **102 public (139 total)** Init-only Lean 4.36.0 theorems (`0 sorry`, `0 axiom`).
 
+<p align="center">
+  <img src="assets/alien-os-wireless-showcase.gif" alt="AlienOS Wireless v3 interactive Wasm32 lab showcase" width="640">
+</p>
+
+*Reproducible 10-frame capture (`640x400`, `83.0 KiB`, rendered by [`render_showcase_gif.aln`](../examples/alien_os/wireless_lab/render_showcase_gif.aln)) executing the live pure `--caps none` AlienOS Wireless v3 stack: WPA3-SAE-H2E/OWE downgrade & LAN rejection, BLE 5.x LESC odd->even `0x59` promotion + ATT `0x12` instant fence, 802.15.4 6LoWPAN 1,280 B reassembly + CCM* replay rejection, WWAN MBIM NTB32 deframing, and one-way terminal `RadioGateWord` RFKILL latch. Compiles to a **59.2 KiB** gzipped (**151.8 KiB** raw) **zero-import Wasm32** lab ([`examples/alien_os/wireless_lab/`](../examples/alien_os/wireless_lab/wireless_lab_wasm.aln)).*
+
 ---
 
 ## Core Security Architecture
@@ -101,6 +107,7 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 ./build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln
 ./build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln
 ./build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln
+./build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln
 
 # Verify 0 B wireless closure across wired/Wasm profiles and CRYPTO_HITS = 0
 ./build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln
