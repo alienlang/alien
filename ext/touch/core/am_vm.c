@@ -657,7 +657,7 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
                                AmVal arg_style, AmVal arg_extra,
                                AmPropEntry *props, AmBindEntry *binds,
                                AmLayoutStyle *style_dst, VnParsedMeta *m) {
-    uint16_t max_i32_pid = (profile == AM_PROFILE_UI_V1) ? (uint16_t)AM_PROP_SHEET_DETENT
+    uint16_t max_i32_pid = (profile == AM_PROFILE_UI_V1) ? (uint16_t)AM_PROP_FOCUSED
                          : (profile == AM_PROFILE_WAVE3_V1) ? (uint16_t)AM_PROP_A11Y_TRAITS
                          : (uint16_t)AM_PROP_SCROLL_CONTENT_H;
     uint16_t max_str_pid = (profile == AM_PROFILE_UI_V1) ? (uint16_t)AM_PROP_NATIVE_CONFIG
