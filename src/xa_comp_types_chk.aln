@@ -2128,7 +2128,8 @@
                      t))
              (run-gtyp (and (null notc)
                          (or untyped_ho (and hasexp
-                           (or strict-p (xa-sb-has-p " ?has_gen" st0) (xa-sb-has-p " ?has_ho" st0) (xa-sb-has-p " ?has_ho_strong" st0))
+                           (or strict-p (xa-sb-has-p " ?has_gen" st0) (xa-sb-has-p " ?has_ho" st0) (xa-sb-has-p " ?has_ho_strong" st0)
+                               (and (xa-nte-needed-p st0) (null (xa-sb-has-p " ?nt_erased" st0))))
                            (or (null st0) (null (xa-sb-has-p " ?o2_transformed" st0)))))))
              (ut0 (xa-cmod-utbl mod))
              (msets (cond
