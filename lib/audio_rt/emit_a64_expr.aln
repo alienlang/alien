@@ -1463,9 +1463,10 @@
                          (b6 (buf/buf-def-lbl (car re) l-end)))
                     (cons b6 (cons lp-e (cons env (cons (cdr (cdr (cdr rt))) pf))))))
                  ((ir/SFor vn n body)
-                  (if-some (bg (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) env vn n body
-                                 (lambda ((bx buf/A64Buf) (ix ir/IExpr) (d i64)) -> buf/A64Buf
-                                   (eval-iexpr-to bx ctx env ix d 0))))
+                  (if-some (bg (if (not (null (map-keys (StepCtxRec-reg-remap ctx)))) nil
+                                 (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) env vn n body
+                                   (lambda ((bx buf/A64Buf) (ix ir/IExpr) (d i64)) -> buf/A64Buf
+                                     (eval-iexpr-to bx ctx env ix d 0)))))
                     (cons bg (cons lp (cons env (cons wrote pf))))
                     (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
                          (pvc (if (fx>= n 2)

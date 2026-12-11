@@ -173,9 +173,9 @@ function checkBankUnit(manifest, events, pos, avail, head, relative) {
   return gr;
 }
 
-// Validate one event unit starting at `events[pos]`; returns unit record count or -1.
-export function classifyEventUnit(manifest, events, pos, relative = false) {
-  const avail = events.length - pos;
+// Validate one event unit starting at `events[pos]` (bounded by `end`); returns unit record count or -1.
+export function classifyEventUnit(manifest, events, pos, relative = false, end = events.length) {
+  const avail = end - pos;
   if (avail <= 0) return -1;
   const ev = events[pos];
   if (!ev || typeof ev !== "object" || !checkTime(ev, relative)) return -1;
