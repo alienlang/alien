@@ -1,0 +1,649 @@
+;;; lib/browser/web_wasm_bridge.aln -- Pure zero-FFI helpers for `examples/alien_browser/browser_wasm_web.aln`:
+;;; flat JS-state/canvas JSON parser, form-restore merger, hover/text-selection serializers, and form submission.
+;;; Extracted from `browser_wasm_web.aln` (Diet Wave 9) to keep the Wasm32 entry < 1,450 LOC.
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero `lib/json` import.
+
+(module browser.web_wasm_bridge
+  (export CanvasDesc make-canvasdesc canvasdesc-p canvasdesc-uid canvasdesc-gen canvasdesc-cturn canvasdesc-w canvasdesc-h
+          JsStateEnv make-jsstateenv jsstateenv-p jsstateenv-ok jsstateenv-st jsstateenv-logs jsstateenv-ckeys
+          jsstateenv-dp jsstateenv-ran jsstateenv-has-v16 jsstateenv-nav-seq jsstateenv-inc jsstateenv-st-turn jsstateenv-canvases
+          wb-qstr wb-parse-i31-pos wb-parse-i31-nn wb-parse-dec wb-parse-pipe-i64
+          wb-json-depth-ok? wb-parse-js-state-env wb-merge-safe-form-vals
+          wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key
+          wb-purge-nul-bmp wb-purge-nul-str wb-reconcile-canv-go wb-join-raw-list
+          wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-checked?
+          wb-url-scheme-code wb-submit-json wb-hash-str wb-mask-stars
+          wb-page-hover-info-json wb-page-select-text-json
+          wb-build-pboxes wb-build-pscrolls wb-click-fvs-prepare
+          wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan
+          wb-logs-json wb-count-hit-boxes wb-click-kind wb-meta-page-json)
+
+  (import browser.verify_sec :as vs)
+  (import browser.bitmap_types :as pt)
+  (import browser.web_engine_core :as we)
+  (import browser.web_media_cold :as wm)
+  (import browser.web_style :as ws)
+  (import browser.web_paint_v11 :as wp)
+  (import browser.web_v12 :as w12)
+  (import browser.web_v16_fx :as w16fx)
+  (import browser.web_v17 :as w17)
+  (import browser.web_live_v17 :as wl17)
+  (import browser.web_v18_paint :as p18)
+
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  (def wb-qstr ((s str)) -> str (cat "\"" (wm/web-json-escape s) "\""))
+
+  (def- parse-i31-pos-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx>= acc 1) (fx<= acc 2147483647)) acc 0)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57)) 0
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 214748364) (and (fx= acc 214748364) (fx> d 7))) 0
+              (parse-i31-pos-go s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  (def wb-parse-i31-pos ((s str)) -> i64
+    (if (or (fx= (len s) 0) (fx> (len s) 10)) 0 (parse-i31-pos-go s 0 (len s) 0)))
+
+  (def wb-parse-i31-nn ((s str)) -> i64
+    (if (equal s "0") 0 (let ((v (wb-parse-i31-pos s))) (if (fx> v 0) v -1))))
+
+  (def wb-parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (if (fx> acc 1000000) -1 (wb-parse-dec s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48))))
+          -1))))
+
+  (def wb-parse-pipe-i64 ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((p (let ((f (string-find s "|" i))) (if (fx< f 0) n f))))
+        (if (fx= idx want) (wb-parse-dec s i p 0) (wb-parse-pipe-i64 s (fx+ idx 1) want (fx+ p 1) n)))))
+
+  (def wb-json-depth-ok? ((s str) (i i64) (n i64) (depth i64) (max-d i64) (in-str? bool) (esc? bool)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (cond
+          (in-str?
+           (cond (esc? (wb-json-depth-ok? s (fx+ i 1) n depth max-d t nil))
+                 ((fx= b 92) (wb-json-depth-ok? s (fx+ i 1) n depth max-d t t))
+                 ((fx= b 34) (wb-json-depth-ok? s (fx+ i 1) n depth max-d nil nil))
+                 (t (wb-json-depth-ok? s (fx+ i 1) n depth max-d t nil))))
+          ((fx= b 34) (wb-json-depth-ok? s (fx+ i 1) n depth max-d t nil))
+          ((or (fx= b 123) (fx= b 91))
+           (let ((d1 (fx+ depth 1)))
+             (if (fx> d1 max-d) nil (wb-json-depth-ok? s (fx+ i 1) n d1 max-d nil nil))))
+          ((or (fx= b 125) (fx= b 93))
+           (wb-json-depth-ok? s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) max-d nil nil))
+          (t (wb-json-depth-ok? s (fx+ i 1) n depth max-d nil nil))))))
+
+  (def- jskip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (jskip-ws s (fx+ i 1) n) i))
+
+  (def- jhex-dig ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  (def- jpush-u8 ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6))) (fx+ 128 (fxand cp 63))))
+      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12)))
+           (fx+ 128 (fxand (fxshr cp 6) 63))) (fx+ 128 (fxand cp 63))))))
+
+  (def- jesc-byte ((e i64)) -> i64
+    (cond ((or (fx= e 34) (fx= e 92) (fx= e 47)) e)
+          ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) ((fx= e 98) 8) ((fx= e 102) 12) (t -1)))
+
+  (def- jread-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+    (if (fx>= i n) (cons "" -1)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n) (cons "" -1)
+             (let* ((e (byte s (fx+ i 1))) (ec (jesc-byte e)))
+               (cond
+                 ((fx>= ec 0) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb ec)))
+                 ((and (fx= e 117) (fx<= (fx+ i 6) n))
+                  (let ((h0 (jhex-dig (byte s (fx+ i 2)))) (h1 (jhex-dig (byte s (fx+ i 3))))
+                        (h2 (jhex-dig (byte s (fx+ i 4)))) (h3 (jhex-dig (byte s (fx+ i 5)))))
+                    (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0)) (cons "" -1)
+                      (jread-str-go s (fx+ i 6) n (jpush-u8 sb (fx+ (fxshl h0 12) (fx+ (fxshl h1 8) (fx+ (fxshl h2 4) h3))))))))
+                 (t (cons "" -1))))))
+          (t (jread-str-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def- jread-str ((s str) (i i64) (n i64)) -> (pair str i64)
+    (if (or (fx>= i n) (not (fx= (byte s i) 34))) (cons "" -1) (jread-str-go s (fx+ i 1) n (strbuf-new 32))))
+
+  (def- jskip-prim ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 125) (fx= b 93) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) i
+          (jskip-prim s (fx+ i 1) n)))))
+
+  (def- jskip-bal ((s str) (i i64) (n i64) (close i64) (dep i64) (ins bool) (esc bool)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      (ins (let ((b (byte s i)))
+             (cond (esc (jskip-bal s (fx+ i 1) n close dep t nil))
+                   ((fx= b 92) (jskip-bal s (fx+ i 1) n close dep t t))
+                   ((fx= b 34) (jskip-bal s (fx+ i 1) n close dep nil nil))
+                   (t (jskip-bal s (fx+ i 1) n close dep t nil)))))
+      (t (let ((b (byte s i)))
+           (cond
+             ((fx= b 34) (jskip-bal s (fx+ i 1) n close dep t nil))
+             ((or (fx= b 123) (fx= b 91)) (jskip-bal s (fx+ i 1) n close (fx+ dep 1) nil nil))
+             ((or (fx= b 125) (fx= b 93))
+              (if (fx= dep 1) (if (fx= b close) (fx+ i 1) -1) (jskip-bal s (fx+ i 1) n close (fx- dep 1) nil nil)))
+             (t (jskip-bal s (fx+ i 1) n close dep nil nil)))))))
+
+  (def- jskip-val ((s str) (i0 i64) (n i64) (d i64)) -> i64
+    (let ((i (jskip-ws s i0 n)))
+      (if (or (fx>= i n) (fx> d 16)) -1
+        (let ((b (byte s i)))
+          (cond
+            ((fx= b 34) (cdr (jread-str s i n)))
+            ((or (fx= b 123) (fx= b 91)) (jskip-bal s (fx+ i 1) n (if (fx= b 123) 125 93) 1 nil nil))
+            (t (jskip-prim s i n)))))))
+
+  (def- put-norm-kv ((acc (map str str)) (k str) (v str)) -> (map str str)
+    (let* ((kl (len k)) (a1 (put acc k v)))
+      (cond
+        ((and (fx> kl 4) (equal (sub k 0 4) "d:t:")) (put a1 (cat "d:" (sub k 4 kl)) v))
+        ((and (fx> kl 5) (equal (sub k 0 4) "d:a:"))
+         (let* ((c1 (string-find k ":" 4))
+                (idlen (if (fx> c1 4) (wb-parse-dec k 4 c1 0) -1))
+                (id-end (fx+ (fx+ c1 1) idlen)))
+           (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx>= (fx+ id-end 1) kl)) a1
+             (put a1 (cat "a:" (sub k (fx+ c1 1) id-end) (bytes-byte 1) (sub k (fx+ id-end 1) kl)) v))))
+        (t a1))))
+
+  (def- jparse-str-map-go ((s str) (i0 i64) (n i64) (acc (map str str))) -> (pair (map str str) i64)
+    (let ((i (jskip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (cons acc -1))
+        ((fx= (byte s i) 125) (cons acc (fx+ i 1)))
+        (t
+         (let* ((kp (jread-str s i n)) (c0 (if (fx< (cdr kp) 0) -1 (jskip-ws s (cdr kp) n))))
+           (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons acc -1)
+             (let* ((v0 (jskip-ws s (fx+ c0 1) n))
+                    (is-s (and (fx< v0 n) (fx= (byte s v0) 34)))
+                    (vp (if is-s (jread-str s v0 n) (cons "" (jskip-val s v0 n 0))))
+                    (vn (cdr vp)))
+               (if (fx< vn 0) (cons acc -1)
+                 (let* ((acc1 (if is-s (put-norm-kv acc (car kp) (car vp)) acc))
+                        (nx (jskip-ws s vn n)))
+                   (cond
+                     ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-str-map-go s (fx+ nx 1) n acc1))
+                     ((and (fx< nx n) (fx= (byte s nx) 125)) (cons acc1 (fx+ nx 1)))
+                     (t (cons acc1 -1))))))))))))
+
+  (def- jparse-str-list-go ((s str) (i0 i64) (n i64) (acc (list str))) -> (pair (list str) i64)
+    (let ((i (jskip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (cons (reverse acc) -1))
+        ((fx= (byte s i) 93) (cons (reverse acc) (fx+ i 1)))
+        (t
+         (let* ((is-s (fx= (byte s i) 34))
+                (vp (if is-s (jread-str s i n) (cons "" (jskip-val s i n 0))))
+                (vn (cdr vp)))
+           (if (fx< vn 0) (cons (reverse acc) -1)
+             (let* ((acc1 (if is-s (cons (car vp) acc) acc))
+                    (nx (jskip-ws s vn n)))
+               (cond
+                 ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-str-list-go s (fx+ nx 1) n acc1))
+                 ((and (fx< nx n) (fx= (byte s nx) 93)) (cons (reverse acc1) (fx+ nx 1)))
+                 (t (cons (reverse acc1) -1))))))))))
+
+  (struct CanvasDesc (uid i64) (gen i64) (cturn i64) (w i64) (h i64))
+
+  (def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (uid i64) (gen i64) (ct i64) (w i64) (h i64)) -> (pair CanvasDesc i64)
+    (let ((i (jskip-ws s i0 n)) (bad (make-canvasdesc -1 0 0 0 0)))
+      (cond
+        ((fx>= i n) (cons bad -1))
+        ((fx= (byte s i) 125)
+         (if (and (fx>= uid 0) (fx> gen 0) (fx>= ct 0) (fx>= w 1) (fx<= w 1024) (fx>= h 1) (fx<= h 1024) (fx<= (fx* w h) 262144))
+           (cons (make-canvasdesc uid gen ct w h) (fx+ i 1))
+           (cons bad -1)))
+        (t
+         (let* ((kp (jread-str s i n)) (k (car kp)) (c0 (if (fx< (cdr kp) 0) -1 (jskip-ws s (cdr kp) n))))
+           (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons bad -1)
+             (let* ((v0 (jskip-ws s (fx+ c0 1) n)) (ve (jskip-prim s v0 n)) (sv (sub s v0 ve))
+                    (nx (jskip-ws s ve n)) (iv (wb-parse-i31-nn sv))
+                    (uid1 (if (equal k "uid") iv uid)) (gen1 (if (equal k "gen") iv gen))
+                    (ct1 (if (equal k "content_turn_id") iv ct)) (w1 (if (equal k "w") iv w)) (h1 (if (equal k "h") iv h)))
+               (cond
+                 ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-cdesc-obj s (fx+ nx 1) n uid1 gen1 ct1 w1 h1))
+                 ((and (fx< nx n) (fx= (byte s nx) 125)) (jparse-cdesc-obj s nx n uid1 gen1 ct1 w1 h1))
+                 (t (cons bad -1))))))))))
+
+  (def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list CanvasDesc))) -> (pair (list CanvasDesc) i64)
+    (let ((i (jskip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (cons nil -1))
+        ((fx= (byte s i) 93) (cons (reverse acc) (fx+ i 1)))
+        ((not (fx= (byte s i) 123)) (cons nil -1))
+        (t
+         (let* ((op (jparse-cdesc-obj s (fx+ i 1) n -1 0 0 0 0)) (vn (cdr op)))
+           (if (fx< vn 0) (cons nil -1)
+             (let ((acc1 (if (and (fx>= (canvasdesc-uid (car op)) 0) (fx< (len acc) 8)) (cons (car op) acc) acc))
+                   (nx (jskip-ws s vn n)))
+               (cond
+                 ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-canv-list-go s (fx+ nx 1) n acc1))
+                 ((and (fx< nx n) (fx= (byte s nx) 93)) (cons (reverse acc1) (fx+ nx 1)))
+                 (t (cons nil -1))))))))))
+
+  (struct JsStateEnv
+    (ok bool) (st (map str str)) (logs (list str)) (ckeys (list str)) (dp bool) (ran i64)
+    (has-v16 bool) (nav-seq i64) (inc i64) (st-turn i64) (canvases (list CanvasDesc)))
+
+  (def- env-err () -> JsStateEnv (make-jsstateenv nil (map) nil nil nil 0 nil 0 0 0 nil))
+
+  (def- env-with ((e JsStateEnv) (st (map str str)) (lg (list str)) (ck (list str)) (dp bool) (rn i64)
+                  (v16 bool) (ns i64) (inc i64) (tn i64) (cv (list CanvasDesc))) -> JsStateEnv
+    (make-jsstateenv t st lg ck dp rn v16 ns inc tn cv))
+
+  (def- env-set-int ((e JsStateEnv) (field i64) (v i64)) -> JsStateEnv
+    (make-jsstateenv t (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e)
+      (if (fx= field 0) v (jsstateenv-ran e))
+      (if (fx> field 0) t (jsstateenv-has-v16 e))
+      (if (fx= field 1) v (jsstateenv-nav-seq e))
+      (if (fx= field 2) v (jsstateenv-inc e))
+      (if (fx= field 3) v (jsstateenv-st-turn e))
+      (jsstateenv-canvases e)))
+
+  (def- jparse-env-kv ((s str) (k str) (v0 i64) (n i64) (e JsStateEnv)) -> (pair JsStateEnv i64)
+    (let ((b0 (if (fx< v0 n) (byte s v0) 0)))
+      (cond
+        ((and (equal k "state") (fx= b0 123))
+         (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map))))
+           (cons (env-with e (car mp) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e) (jsstateenv-ran e)
+                   (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) (cdr mp))))
+        ((and (or (equal k "logs") (equal k "click_keys")) (fx= b0 91))
+         (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil)))
+           (cons (env-with e (jsstateenv-st e) (if (equal k "logs") (car lp) (jsstateenv-logs e))
+                   (if (equal k "click_keys") (car lp) (jsstateenv-ckeys e)) (jsstateenv-dp e) (jsstateenv-ran e)
+                   (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) (cdr lp))))
+        ((equal k "default_prevented")
+         (let ((ve (jskip-prim s v0 n)))
+           (cons (env-with e (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (equal (sub s v0 ve) "true") (jsstateenv-ran e)
+                   (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) ve)))
+        ((or (equal k "scripts_ran") (equal k "nav_seq") (equal k "realm_incarnation") (equal k "state_turn_id"))
+         (let* ((ve (jskip-prim s v0 n)) (sv (sub s v0 ve))
+                (fi (cond ((equal k "scripts_ran") 0) ((equal k "nav_seq") 1) ((equal k "realm_incarnation") 2) (t 3)))
+                (iv (cond ((fx= fi 0) (clampi (wb-parse-i31-nn sv) 0 100000)) ((fx= fi 1) (wb-parse-i31-nn sv)) (t (wb-parse-i31-pos sv)))))
+           (cons (env-set-int e fi iv) ve)))
+        ((and (equal k "canvases") (fx= b0 91))
+         (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil)))
+           (cons (env-with e (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e) (jsstateenv-ran e)
+                   t (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (car cp)) (cdr cp))))
+        (t (cons e (jskip-val s v0 n 0))))))
+
+  (def- jparse-env-go ((s str) (i0 i64) (n i64) (env JsStateEnv)) -> JsStateEnv
+    (let ((i (jskip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (env-err))
+        ((fx= (byte s i) 125) (if (fx= (jskip-ws s (fx+ i 1) n) n) env (env-err)))
+        (t
+         (let* ((kp (jread-str s i n)) (c0 (if (fx< (cdr kp) 0) -1 (jskip-ws s (cdr kp) n))))
+           (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (byte s c0) 58))) (env-err)
+             (let ((res (jparse-env-kv s (car kp) (jskip-ws s (fx+ c0 1) n) n env)))
+               (if (fx< (cdr res) 0) (env-err)
+                 (let ((nx (jskip-ws s (cdr res) n)))
+                   (cond
+                     ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-env-go s (fx+ nx 1) n (car res)))
+                     ((and (fx< nx n) (fx= (byte s nx) 125)) (if (fx= (jskip-ws s (fx+ nx 1) n) n) (car res) (env-err)))
+                     (t (env-err))))))))))))
+
+  (def wb-parse-js-state-env ((raw str)) -> JsStateEnv
+    (let* ((n (len raw)) (i0 (jskip-ws raw 0 n)))
+      (if (or (fx>= i0 n) (not (fx= (byte raw i0) 123)))
+        (env-err)
+        (jparse-env-go raw (fx+ i0 1) n (make-jsstateenv t (map) nil nil nil 0 nil 0 0 0 nil)))))
+
+  (def wb-merge-safe-form-vals ((ks (list str)) (src (map str str)) (dst (map str str)) (tot i64) (admitted i64))
+      -> (pair (map str str) i64)
+    (if (null ks)
+      (cons dst admitted)
+      (let* ((k (car ks)) (v (get src k)) (had (has dst k)))
+        (cond
+          ((or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 8192)
+               (and (fx>= (len k) 2) (equal (sub k 0 2) "p:"))
+               (fx= (byte k 0) 0))
+           (wb-merge-safe-form-vals (cdr ks) src dst tot admitted))
+          ((and (not had) (fx>= tot 128))
+           (wb-merge-safe-form-vals (cdr ks) src dst tot admitted))
+          (t
+           (wb-merge-safe-form-vals (cdr ks) src (put dst k v) (if had tot (fx+ tot 1)) (fx+ admitted 1)))))))
+
+  (def wb-v16-canvas-meta-key ((uid i64)) -> str (cat (bytes-byte 0) "cmeta:" (str uid)))
+  (def wb-v16-canvas-bmp-key ((uid i64)) -> str (cat (bytes-byte 0) "cbmp:" (str uid)))
+  (def wb-v16-reg-hdr-key () -> str (cat (bytes-byte 0) "v16hdr"))
+
+  (def- (purge-nul-go v) ((ks (list str)) (m (map str v)) (out (map str v))) -> (map str v)
+    (if (null ks) out
+      (let ((k (car ks)))
+        (purge-nul-go (cdr ks) m (if (and (fx> (len k) 0) (fx= (byte k 0) 0)) out (put out k (get m k)))))))
+  (def wb-purge-nul-bmp ((ks (list str)) (m (map str pt/BitmapAsset)) (out (map str pt/BitmapAsset))) -> (map str pt/BitmapAsset)
+    (purge-nul-go ks m out))
+  (def wb-purge-nul-str ((ks (list str)) (m (map str str)) (out (map str str))) -> (map str str)
+    (purge-nul-go ks m out))
+
+  (def wb-reconcile-canv-go ((cs (list CanvasDesc)) (inc i64) (old-fv (map str str)) (old-im (map str pt/BitmapAsset))
+                             (new-fv (map str str)) (new-im (map str pt/BitmapAsset)) (miss (list str)))
+      -> (pair (pair (map str str) (map str pt/BitmapAsset)) (list str))
+    (if (null cs)
+      (cons (cons new-fv new-im) (reverse miss))
+      (let* ((c (car cs)) (uid (canvasdesc-uid c)) (gen (canvasdesc-gen c)) (ct (canvasdesc-cturn c))
+             (w (canvasdesc-w c)) (h (canvasdesc-h c))
+             (mk (wb-v16-canvas-meta-key uid)) (bk (wb-v16-canvas-bmp-key uid))
+             (mval (cat (str inc) "|" (str ct) "|" (str gen) "|" (str w) "|" (str h)))
+             (same (and (equal (get-or old-fv mk "") mval) (has old-im bk)))
+             (fv1 (put new-fv mk mval))
+             (im1 (if same (put new-im bk (get old-im bk)) new-im))
+             (miss1 (if same miss
+                      (cons (cat "{\"uid\":" (str uid) ",\"gen\":" (str gen)
+                                 ",\"content_turn_id\":" (str ct) ",\"w\":" (str w) ",\"h\":" (str h) "}") miss))))
+        (wb-reconcile-canv-go (cdr cs) inc old-fv old-im fv1 im1 miss1))))
+
+  (def wb-join-raw-list ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* (((b1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((b2 !strbuf) (strbuf-push-str! b1 (car xs))))
+        (wb-join-raw-list (cdr xs) nil b2))))
+
+  (def wb-hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((let ((c (at cs i)))
+         (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
+              (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c)))))
+       i)
+      (t (wb-hit-ctl-rev cs (fx- i 1) x y))))
+
+  (def wb-ctl-is-password? ((cs (vec we/WebControl)) (i i64) (n i64) (fid str)) -> bool
+    (cond ((fx>= i n) nil)
+          ((equal (we/webcontrol-id (at cs i)) fid) (equal (we/webcontrol-kind (at cs i)) "password"))
+          (t (wb-ctl-is-password? cs (fx+ i 1) n fid))))
+
+  (def wb-ctl-key ((c we/WebControl)) -> str
+    (let ((cid (we/webcontrol-id c)))
+      (if (equal (we/webcontrol-kind c) "password")
+        (if (and (fx>= (len cid) 2) (equal (sub cid 0 2) "n:")) (cat "p:" (sub cid 2 (len cid))) (cat "p:" cid))
+        cid)))
+
+  (def- find-ctl-go ((cs (vec we/WebControl)) (i i64) (n i64) (id str)) -> (? we/WebControl)
+    (cond ((fx>= i n) nil) ((equal (we/webcontrol-id (at cs i)) id) (at cs i)) (t (find-ctl-go cs (fx+ i 1) n id))))
+
+  (def wb-find-ctl ((pg we/WebPage) (id str)) -> (? we/WebControl)
+    (let* ((gs (str (we/webpage-parse-gen pg)))
+           (pfx (cat "n:" gs ":")) (dpfx (cat "__details:n:" gs ":")))
+      (if (or (and (fx> (len id) (len pfx)) (equal (sub id 0 (len pfx)) pfx))
+              (and (fx> (len id) (len dpfx)) (equal (sub id 0 (len dpfx)) dpfx)))
+        (let ((cs (we/webpage-controls pg))) (find-ctl-go cs 0 (len cs) id))
+        nil)))
+
+  (def wb-checked? ((v str)) -> bool (or (equal v "1") (equal v "on") (equal v "true")))
+
+  (def- form-collect ((cs (vec we/WebControl)) (i i64) (n i64) (fid i64) (act str) (fvs (map str str)) (acc (map str str)))
+      -> (map str str)
+    (if (or (fx>= i n) (fx< fid 0)) acc
+      (let* ((c (at cs i)) (kind (we/webcontrol-kind c)) (nm (we/webcontrol-name c))
+             (v (get-or fvs (wb-ctl-key c) (we/webcontrol-value c)))
+             (take (and (fx> (len nm) 0) (fx= (we/webcontrol-form-id c) fid) (equal (we/webcontrol-form-action c) act)
+                        (or (equal kind "input") (equal kind "textarea") (equal kind "select")
+                            (and (equal kind "checkbox") (wb-checked? v))))))
+        (form-collect cs (fx+ i 1) n fid act fvs (if take (put acc nm (if (equal kind "checkbox") "on" v)) acc)))))
+
+  (def wb-url-scheme-code ((u0 str)) -> i64
+    (cond ((and (fx>= (len u0) 8) (equal (sub u0 0 8) "https://")) (vs/SCHEME-HTTPS))
+          ((and (fx>= (len u0) 7) (equal (sub u0 0 7) "http://")) (vs/SCHEME-HTTP))
+          (t (vs/SCHEME-UNKNOWN))))
+
+  (def wb-submit-json ((pg we/WebPage) (c we/WebControl) (fvs (map str str))) -> str
+    (let* ((act (we/webcontrol-form-action c)) (fid (we/webcontrol-form-id c))
+           (cs (we/webpage-controls pg))
+           (btn? (or (equal (we/webcontrol-kind c) "submit") (equal (we/webcontrol-kind c) "button")))
+           (vals (form-collect cs 0 (len cs) fid act fvs (map)))
+           (url (if (or (fx= (len act) 0) (fx< fid 0)) ""
+                  (wm/web-encode-form-get-url (we/webpage-url pg) act vals (if btn? (we/webcontrol-name c) "")
+                    (if btn? (we/webcontrol-value c) "")))))
+      (if (fx= (vs/sec-form-url-ok (wb-url-scheme-code url) (clampi (len url) 0 1000000000)) 1)
+        (cat "{\"ok\":true,\"action\":\"navigate\",\"url\":" (wb-qstr url) "}")
+        "{\"ok\":false,\"action\":\"blocked\",\"error\":\"form action blocked by URL policy\"}")))
+
+  (def wb-hash-str ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n) h (wb-hash-str s (fx+ i 1) n (fxand (fx+ (fx* h 131) (byte s i)) 2147483647))))
+
+  (def wb-mask-stars ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (wb-mask-stars (fx- n 1) (strbuf-push-byte! sb 42))))
+
+  (def- hit-box-rev ((bs (vec we/WebBox)) (i i64) (x i64) (y i64)) -> i64
+    (if (fx< i 0) -1
+      (let ((b (at bs i)))
+        (if (and (fx>= x (we/webbox-x b)) (fx< x (fx+ (we/webbox-x b) (we/webbox-w b)))
+                 (fx>= y (we/webbox-y b)) (fx< y (fx+ (we/webbox-y b) (we/webbox-h b))))
+          i (hit-box-rev bs (fx- i 1) x y)))))
+
+  (def- hover-info-fmt ((cursor str) (href str) (title str) (ctl str) (kind str)) -> str
+    (cat "{\"cursor\":" (wb-qstr cursor) ",\"href\":" (wb-qstr href)
+         ",\"title\":" (wb-qstr title) ",\"ctl\":" (wb-qstr ctl) ",\"kind\":" (wb-qstr kind) "}"))
+
+  (def wb-page-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str
+    (let* ((cs (we/webpage-controls pg)) (ci (wb-hit-ctl-rev cs (fx- (len cs) 1) x-px y-px)))
+      (if (fx>= ci 0)
+        (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
+               (cur (if (or (equal kd "input") (equal kd "textarea") (equal kd "password")) "text" "pointer")))
+          (hover-info-fmt cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd))
+        (let* ((bs (we/webpage-boxes pg)) (bi (hit-box-rev bs (fx- (len bs) 1) x-px y-px)))
+          (if (fx< bi 0)
+            (hover-info-fmt "default" "" "" "" "none")
+            (let* ((b (at bs bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b))
+                   (has-href (fx> (len href) 0))
+                   (is-js (and (not has-href) (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did))))
+                   (cur (cond ((or has-href is-js (fx= k 3)) "pointer") ((or (fx= k 4) (fx= k 1) (fx= k 2)) "text") (t "default")))
+                   (kd (cond (has-href "link") (is-js "js") ((fx= k 3) "button") ((fx= k 4) "input")
+                             ((or (fx= k 1) (fx= k 2)) "text") ((fx= k 7) "image") (t "box"))))
+              (hover-info-fmt cur (if has-href href "") (if (or has-href is-js (fx= k 3)) (we/webbox-text b) "")
+                              (if (or is-js (fx= k 3) (fx= k 4)) did "") kd)))))))
+
+  (def- overlaps-pwd? ((cs (vec we/WebControl)) (i i64) (n i64) (bx i64) (by i64) (bw i64) (bh i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (at cs i)))
+        (if (and (equal (we/webcontrol-kind c) "password")
+                 (fx< bx (fx+ (we/webcontrol-x c) (we/webcontrol-w c))) (fx> (fx+ bx bw) (we/webcontrol-x c))
+                 (fx< by (fx+ (we/webcontrol-y c) (we/webcontrol-h c))) (fx> (fx+ by bh) (we/webcontrol-y c)))
+          t (overlaps-pwd? cs (fx+ i 1) n bx by bw bh)))))
+
+  (struct SelAcc (texts (list str)) (rects (list str)) (cnt i64) (tbytes i64) (prev-y i64) (prev-h i64))
+
+  (def- select-scan ((bs (vec we/WebBox)) (cs (vec we/WebControl)) (i i64) (n i64) (nc i64)
+                     (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (acc SelAcc)) -> SelAcc
+    (if (or (fx>= i n) (fx>= (selacc-cnt acc) 512) (fx>= (selacc-tbytes acc) 65536))
+      acc
+      (let* ((b (at bs i)) (k (we/webbox-kind b)) (txt (we/webbox-text b))
+             (bx (we/webbox-x b)) (by (we/webbox-y b)) (bw (we/webbox-w b)) (bh (we/webbox-h b)))
+        (if (or (not (or (fx= k 1) (fx= k 2) (fx= k 3) (fx= k 4))) (fx= (len txt) 0)
+                (fx<= (fx+ bx bw) rx0) (fx>= bx rx1) (fx<= (fx+ by bh) ry0) (fx>= by ry1)
+                (overlaps-pwd? cs 0 nc bx by bw bh))
+          (select-scan bs cs (fx+ i 1) n nc rx0 ry0 rx1 ry1 acc)
+          (let* ((sep (cond ((fx= (selacc-cnt acc) 0) "")
+                            ((fx> by (fx+ (selacc-prev-y acc) (fxshr (selacc-prev-h acc) 1))) "\n") (t " ")))
+                 (rc (cat "{\"x\":" (str bx) ",\"y\":" (str by) ",\"w\":" (str bw) ",\"h\":" (str bh) "}"))
+                 (a1 (make-selacc (cons (cat sep txt) (selacc-texts acc)) (cons rc (selacc-rects acc))
+                                  (fx+ (selacc-cnt acc) 1) (fx+ (selacc-tbytes acc) (fx+ (len sep) (len txt))) by bh)))
+            (select-scan bs cs (fx+ i 1) n nc rx0 ry0 rx1 ry1 a1))))))
+
+  (def- join-str-list ((xs (list str)) (comma bool) (first bool) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if (and comma (not first)) (strbuf-push-byte! sb 44) sb))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-str-list (cdr xs) comma nil s2))))
+
+  (def wb-page-select-text-json ((pg we/WebPage) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> str
+    (let ((rx0 (ws/imin x0 x1)) (rx1 (ws/imax x0 x1)) (ry0 (ws/imin y0 y1)) (ry1 (ws/imax y0 y1)))
+      (if (or (fx= rx0 rx1) (fx= ry0 ry1))
+        "{\"text\":\"\",\"rects\":[]}"
+        (let* ((bs (we/webpage-boxes pg)) (cs (we/webpage-controls pg))
+               (res (select-scan bs cs 0 (len bs) (len cs) rx0 ry0 rx1 ry1 (make-selacc nil nil 0 0 0 0)))
+               (txt (join-str-list (reverse (selacc-texts res)) nil t (strbuf-new 256)))
+               (rcs (join-str-list (reverse (selacc-rects res)) t t (strbuf-new 256))))
+          (cat "{\"text\":" (wb-qstr txt) ",\"rects\":[" rcs "]}")))))
+
+  (def- box-clip-info ((cs (vec w12/PaintClip)) (ci i64) (cn i64) (bi i64) (sy i64)
+                       (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (suid i64)) -> (tuple i64 i64 i64 i64 i64)
+    (if (fx>= ci cn)
+      (vec cx0 cy0 cx1 cy1 suid)
+      (let ((c (at cs ci)))
+        (if (and (fx>= bi (w12/paintclip-b0 c)) (fx< bi (w12/paintclip-b1 c)))
+          (let* ((nx0 (let ((x (w12/paintclip-x c))) (if (fx> x cx0) x cx0)))
+                 (ny0 (let ((y (fx- (w12/paintclip-y c) sy))) (if (fx> y cy0) y cy0)))
+                 (nx1 (let ((x (fx+ (w12/paintclip-x c) (w12/paintclip-w c)))) (if (fx< x cx1) x cx1)))
+                 (ny1 (let ((y (fx- (fx+ (w12/paintclip-y c) (w12/paintclip-h c)) sy))) (if (fx< y cy1) y cy1)))
+                 (nsu (if (fx>= (w12/paintclip-overflow c) 2) (fx+ ci 1) suid)))
+            (box-clip-info cs (fx+ ci 1) cn bi sy nx0 ny0 nx1 ny1 nsu))
+          (box-clip-info cs (fx+ ci 1) cn bi sy cx0 cy0 cx1 cy1 suid)))))
+
+  (def- fixed-box-vy ((fxs (vec wp/PaintFixed)) (fi i64) (fn i64) (bi i64) (orig-y i64) (sy i64)) -> i64
+    (if (fx>= fi fn)
+      (fx- orig-y sy)
+      (let ((fx (at fxs fi)))
+        (if (and (fx>= bi (wp/paintfixed-b0 fx)) (fx< bi (wp/paintfixed-b1 fx)))
+          (fx+ (wp/paintfixed-top-px fx) (fx- orig-y (wp/paintfixed-orig-y fx)))
+          (fixed-box-vy fxs (fx+ fi 1) fn bi orig-y sy)))))
+
+  (def- build-pboxes-go ((bs (vec we/WebBox)) (cs (vec w12/PaintClip)) (fxs (vec wp/PaintFixed))
+                         (i i64) (n i64) (sy i64) (vw i64) (vh i64)
+                         (acc (list wl17/PresentedBoxV17)) (cnt i64)) -> (vec wl17/PresentedBoxV17)
+    (if (or (fx>= i n) (fx>= cnt 4096))
+      (apply vec (reverse acc))
+      (let* ((b (at bs i))
+             (bx (we/webbox-x b)) (by (fixed-box-vy fxs 0 (len fxs) i (we/webbox-y b) sy)) (bw (we/webbox-w b)) (bh (we/webbox-h b))
+             (ci (box-clip-info cs 0 (len cs) i sy 0 0 vw vh 0))
+             (cx0 (at ci 0)) (cy0 (at ci 1)) (cx1 (at ci 2)) (cy1 (at ci 3)) (suid (at ci 4))
+             (vis (and (fx> bw 0) (fx> bh 0) (fx< cx0 cx1) (fx< cy0 cy1)
+                       (fx< bx cx1) (fx> (fx+ bx bw) cx0) (fx< by cy1) (fx> (fx+ by bh) cy0))))
+        (if (not vis)
+          (build-pboxes-go bs cs fxs (fx+ i 1) n sy vw vh acc cnt)
+          (let* ((k (we/webbox-kind b)) (href (we/webbox-href b)) (did (we/webbox-dom-id b))
+                 (inter (or (fx> (len href) 0) (fx> (len did) 0) (fx= k 3) (fx= k 4)))
+                 (m (w16fx/make-mat2d 65536 0 0 65536 (fx* bx 65536) (fx* by 65536)))
+                 (pb (wl17/make-presentedboxv17 (we/webbox-id b) (we/webbox-id b) bx by bw bh href did did suid m
+                                                cx0 cy0 cx1 cy1 nil inter)))
+            (build-pboxes-go bs cs fxs (fx+ i 1) n sy vw vh (cons pb acc) (fx+ cnt 1)))))))
+
+  (def wb-build-pboxes ((bs (vec we/WebBox)) (cs (vec w12/PaintClip)) (fxs (vec wp/PaintFixed))
+                        (sy i64) (vw i64) (vh i64)) -> (vec wl17/PresentedBoxV17)
+    (build-pboxes-go bs cs fxs 0 (len bs) sy vw vh nil 0))
+
+  (def- build-pscrolls-go ((cs (vec w12/PaintClip)) (i i64) (n i64) (sy i64)
+                           (offs (map i64 (pair i64 i64))) (acc (list wl17/PresentedScrollV17)) (cnt i64))
+      -> (vec wl17/PresentedScrollV17)
+    (if (or (fx>= i n) (fx>= cnt 64))
+      (apply vec (reverse acc))
+      (let* ((c (at cs i)) (ov (w12/paintclip-overflow c))
+             (ch (w12/paintclip-h c)) (cth (w12/paintclip-content-h c)))
+        (if (or (fx< ov 2) (fx<= cth ch))
+          (build-pscrolls-go cs (fx+ i 1) n sy offs acc cnt)
+          (let* ((uid (fx+ i 1)) (cur (get-or offs uid (cons 0 0)))
+                 (ps (wl17/make-presentedscrollv17 uid (w12/paintclip-x c) (fx- (w12/paintclip-y c) sy)
+                                                   (w12/paintclip-w c) ch (w12/paintclip-w c) cth (car cur) (cdr cur))))
+            (build-pscrolls-go cs (fx+ i 1) n sy offs (cons ps acc) (fx+ cnt 1)))))))
+
+  (def wb-build-pscrolls ((cs (vec w12/PaintClip)) (sy i64) (offs (map i64 (pair i64 i64)))) -> (vec wl17/PresentedScrollV17)
+    (build-pscrolls-go cs 0 (len cs) sy offs nil 0))
+
+  (def- click-info-ctl-id ((info str)) -> str
+    (let ((k (string-find info "\"ctl\":\"" 0)))
+      (if (fx< k 0) ""
+        (let* ((s0 (fx+ k 7)) (e0 (bytes-find-byte info s0 34)))
+          (if (fx< e0 0) "" (sub info s0 e0))))))
+
+  (def wb-click-fvs-prepare ((pg we/WebPage) (x i64) (y i64) (scroll i64) (fvs (map str str))) -> (map str str)
+    (let* ((info (we/web-click-info-json-vp pg x y scroll))
+           (cid (click-info-ctl-id info)))
+      (if (fx= (len cid) 0) fvs
+        (let ((ci (wb-find-ctl pg cid)))
+          (cond
+            ((fx>= (string-find info "\"details_toggle\"" 0) 0) (del fvs cid))
+            ((fx>= (string-find info "\"select_cycle\"" 0) 0)
+             (if (not (null ci))
+               (del (del (del fvs (cat "__select:" cid)) cid) (wb-ctl-key ci))
+               (del (del fvs (cat "__select:" cid)) cid)))
+            (t fvs))))))
+
+  (def wb-row-unit ((dq i64)) -> i64
+    (cond ((fx= (fxand dq 15) 0) (fxshr dq 4)) ((fx= (fxand dq 7) 0) (fxshr dq 3)) ((fx= (fxand dq 3) 0) (fxshr dq 2))
+          ((fx= (fxand dq 1) 0) (fxshr dq 1)) (t dq)))
+
+  (def wb-strip-rows ((pw i64) (u i64)) -> i64
+    (let ((r (fx/ 262144 (if (fx< pw 1) 1 pw))))
+      (if (fx< r u) u (fx* (fx/ r u) u))))
+
+  (def wb-boxes-have-shadow? ((bs (vec we/WebBox)) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((or (fx= (we/webbox-kind (at bs i)) 10) (we/webbox-shadow (at bs i))) t)
+          (t (wb-boxes-have-shadow? bs (fx+ i 1) n))))
+
+  (def wb-blit-plan ((same bool) (old-sy i64) (pw i64) (ph i64) (dq i64) (sy i64) (u i64) (has-ov bool) (reach i64)) -> (vec i64)
+    (if (and same (not has-ov) (fx= sy old-sy))
+      (vec ph ph 0 0 ph)
+      (let ((pl (p18/v18-scroll-shift-plan same has-ov nil reach old-sy sy dq ph)))
+        (if (not (p18/scrollplanv18-reuse pl))
+          (vec 0 ph 0 0 0)
+          (let* ((src-r (p18/scrollplanv18-src-y0 pl)) (dst-r (p18/scrollplanv18-dst-y0 pl))
+                 (ch (p18/scrollplanv18-copy-h pl)) (d0 (p18/scrollplanv18-dirty-y0 pl))
+                 (d1 (p18/scrollplanv18-dirty-y1 pl)) (dr (fx- ph ch)))
+            (if (fx> src-r dst-r)
+              (let ((r0 (vs/sec-hidpi-strip-r0 ph dr u)))
+                (if (and (fx>= r0 0) (fx<= r0 ch) (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr ch dr) 1))
+                  (vec r0 ph src-r dst-r ch) (vec 0 ph 0 0 0)))
+              (if (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr 0 dr) 1)
+                (vec d0 d1 src-r dst-r ch) (vec 0 ph 0 0 0))))))))
+
+  (def wb-logs-json ((xs (list str)) (first bool) (acc str)) -> str
+    (if (null xs) (cat acc "]")
+      (wb-logs-json (cdr xs) nil (cat acc (if first "" ",") (wb-qstr (car xs))))))
+
+  (def wb-count-hit-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (at bs i)))
+        (wb-count-hit-boxes bs (fx+ i 1) n
+          (if (or (fx> (len (we/webbox-href b)) 0) (fx> (len (we/webbox-dom-id b)) 0)
+                  (fx= (we/webbox-kind b) 3) (fx= (we/webbox-kind b) 4)) (fx+ acc 1) acc)))))
+
+  (def wb-click-kind ((pg we/WebPage) (x i64) (y i64) (nav str) (changed bool)) -> str
+    (let* ((cs (we/webpage-controls pg)) (ci (wb-hit-ctl-rev cs (fx- (len cs) 1) x y)))
+      (cond ((fx>= ci 0) (we/webcontrol-kind (at cs ci))) ((fx> (len nav) 0) "link") (changed "js") (t "none"))))
+
+  (def wb-meta-page-json ((pg we/WebPage) (pf wl17/PresentedFrame) (nf str) (loads i64) (gen i64)
+                          (crev i64) (cssc i64) (imgc i64)) -> str
+    (let* ((vp (wl17/presentedframe-vp pf)) (pfid (wl17/presentedframe-frame-id pf)) (bs (we/webpage-boxes pg)))
+      (cat "{\"ok\":true,\"title\":" (wb-qstr (we/webpage-title pg))
+           ",\"url\":" (wb-qstr (we/webpage-url pg))
+           ",\"content_h\":" (str (we/webpage-content-h pg))
+           ",\"boxes\":" (str (len bs))
+           ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
+           ",\"scripts_skipped\":" (str (we/webpage-scripts-skipped pg))
+           ",\"ignored_tags\":" (str (we/webpage-ignored-tags pg))
+           ",\"console_logs\":" (wb-logs-json (we/webpage-console-logs pg) t "[")
+           ",\"fonts_loaded\":" nf ",\"loads\":" (str loads)
+           ",\"frame_id\":" (str (if (fx> pfid 0) pfid gen))
+           ",\"frame_complete\":" (if (wl17/presentedframe-complete pf) "true" "false")
+           ",\"content_rev\":" (str crev)
+           ",\"backing_w\":" (str (w17/viewportdesc-backing-w vp))
+           ",\"backing_h\":" (str (w17/viewportdesc-backing-h vp))
+           ",\"eff_dpr_q4\":" (str (w17/viewportdesc-eff-dpr-q4 vp))
+           ",\"parse_gen\":" (str (we/webpage-parse-gen pg))
+           ",\"imgCount\":" (str (we/web-page-img-count pg))
+           ",\"controlCount\":" (str (we/web-page-control-count pg))
+           ",\"cssCount\":" (str cssc) ",\"imgsLoaded\":" (str imgc)
+           ",\"devtools\":{\"security\":{\"tier\":\"lean-web\",\"sandboxed\":true,\"wasm_imports\":0},\"hit_targets\":"
+           (str (wb-count-hit-boxes bs 0 (len bs) 0))
+           ",\"source_bytes\":" (str (len (we/webpage-raw-html pg))) "}}"))))

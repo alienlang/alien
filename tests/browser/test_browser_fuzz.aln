@@ -46,6 +46,8 @@
 (import browser.web_v18 :as w18)
 (import browser.web_v18_bidi :as bd18)
 (import browser.js_es6_desugar :as es6)
+(import browser.net_ws_sse :as ws18)
+(import browser.webauthn_v18 :as wa18)
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
 (import browser.aml_ast :as ast)
@@ -2154,6 +2156,77 @@
                   (if (and (fx> d 8) (fx= co 0)) (fx= r 0) (or (fx= r 0) (fx= r 1))))))))
       (if ok (fuzz-v18-loop (fx+ i 1) n s3) (cons (fx+ 15000000 i) s3)))))
 
+;; 5,000,000 hostile trials over V18 native `net_ws_sse` wire/SSE/chunked/HTTP-101 parsers,
+;; `webauthn_v18` exact-host non-IP/PSL/chrome-Bidi guards, live `v18-bidi-visual-text`, and LUT-DDA/hollow shadows.
+(def- fuzz-v19-net-wa-loop ((i i64) (n i64) (s i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 s)
+    (let* ((s1 (lcg-next s)) (s2 (lcg-next s1)) (s3 (lcg-next s2))
+           (kind (fxand s1 7))
+           (ok
+             (cond
+               ((fx= kind 0)
+                ;; Hostile RFC 6455 server frame decoding (truncated, 64-bit length, reserved bits, oversized, bad opcode)
+                (let* ((raw (cat (bytes-byte (fxand s2 255)) (bytes-byte (fxand (fxshr s2 8) 255))
+                                 (bytes-byte (fxand (fxshr s2 16) 255)) (bytes-byte (fxand s3 255)) "fuzz"))
+                       (r (ws18/v18-ws-decode-server-frame-ex raw)))
+                  (match r
+                    ((res/Err _) t)
+                    ((res/Ok pr) (fx<= (len (ws18/wsframev18-payload (car pr))) (ws18/V18-WS-MAX-FRAME-BYTES))))))
+               ((fx= kind 1)
+                ;; Hostile RFC 9112 chunked transfer decoding + SSE chunk parsing (bounded <= 128 KiB)
+                (let* ((raw (if (fx= (fxand s2 1) 0)
+                              (cat (str (fxand s3 15)) "\r\ndata: hi\n\n\r\n0\r\n\r\n")
+                              (cat "deadbeef\r\n" (mutate-str "data: x\nretry: 999999999\n\n" s3))))
+                       (_dc (ws18/v18-http-dechunk raw))
+                       (evs (ws18/v18-sse-parse-chunk raw)))
+                  (fx<= (len evs) (ws18/V18-SSE-MAX-EVENTS))))
+               ((fx= kind 2)
+                ;; Hostile HTTP 101 WS upgrade & HTTP 200 SSE CORS/MIME validation
+                (let* ((r1 (ws18/v18-ws-validate-upgrade-resp
+                             (if (fx= (fxand s2 1) 0) "HTTP/1.1 1010 Bad\r\n\r\n" "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\n\r\n")
+                             "dGhlIHNhbXBsZSBub25jZQ=="))
+                       (r2 (ws18/v18-sse-validate-http-resp
+                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: https://a.test\r\nAccess-Control-Allow-Origin: https://b.test\r\n\r\n"
+                             "https://api.test" "https://a.test")))
+                  (and (res/err-p r1) (res/err-p r2))))
+               ((fx= kind 3)
+                ;; Hostile WebAuthn RP-ID exact-host non-IP / multi-tenant PSL / HTTP / iframe guards
+                (let* ((ip? (wa18/v18-webauthn-rp-id-ok? "127.0.0.1" "https://127.0.0.1" t))
+                       (psl? (wa18/v18-webauthn-rp-id-ok? "github.io" "https://alice.github.io" t))
+                       (sub? (wa18/v18-webauthn-rp-id-ok? "bank.example" "https://login.bank.example" t))
+                       (ok1? (wa18/v18-webauthn-rp-id-ok? "login.bank.example" "https://login.bank.example" t))
+                       (lbl (wa18/v18-webauthn-chrome-label (cat "a" (bytes-byte 226) (bytes-byte 128) (bytes-byte 174) "b"))))
+                  (and (not ip?) (not psl?) (not sub?) ok1? (equal lbl "ab"))))
+               ((fx= kind 4)
+                ;; WS & SSE URL validation (rejects ws:// plaintext, private IPs, > 4 active conns)
+                (let* ((b1 (ws18/v18-ws-validate-url "ws://evil.example/s" "https://app.example" 0))
+                       (b2 (ws18/v18-ws-validate-url "wss://app.example/s" "https://app.example" 9))
+                       (b3 (ws18/v18-sse-validate-url "http://evil.example/e" "https://app.example" 0)))
+                  (and (res/err-p b1) (res/err-p b2) (res/err-p b3))))
+               ((fx= kind 5)
+                ;; Live `v18-bidi-visual-text` ASCII fast-path + Hebrew/Arabic reordering without control leakage
+                (let* ((a (bd18/v18-bidi-visual-text "AlienBrowser 18" nil))
+                       (heb (cat (bytes-byte 215) (bytes-byte 169) (bytes-byte 215) (bytes-byte 156) " 2026"))
+                       (v (bd18/v18-bidi-visual-text heb t)))
+                  (and (equal a "AlienBrowser 18") (fx> (len v) 0))))
+               ((fx= kind 6)
+                ;; Live multi-shadow + hollow-core paint + LUT-DDA gradient bounds
+                (let* ((shs (w15/v15-parse-box-shadows "0 4px 12px #00000044, inset 0 1px 0 #ffffff33"))
+                       (g (w15/v15-parse-gradient "linear-gradient(135deg, #0ea5e9, #6366f1)"))
+                       ((b0 !u8-vec) (u8-vec-make 1024 0))
+                       ((b1 !u8-vec) (if (null shs) b0 (w15/v15-paint-shadows-hollow! b0 16 16 2 2 12 12 shs 255 0 0 16 16 4 4 12 12)))
+                       ((b2 !u8-vec) (if (null g) b1 (w15/v15-paint-gradient-clip! b1 16 16 2 2 12 12 g 255 t 0 0 16 16))))
+                  (fx= (u8-vec-len b2) 1024)))
+               (t
+                ;; WS client frame encode -> valid text + valid close code 1000 + rejects bad close code & bad opcode
+                (let* ((e1 (ws18/v18-ws-encode-client-frame 1 "ping" 1 2 3 4))
+                       (e2 (ws18/v18-ws-encode-client-frame 8 (cat (bytes-byte 3) (bytes-byte 232)) 1 2 3 4))
+                       (e3 (ws18/v18-ws-encode-client-frame 7 "badop" 1 2 3 4))
+                       (e4 (ws18/v18-ws-encode-client-frame 8 "close" 1 2 3 4)))
+                  (and (res/ok-p e1) (res/ok-p e2) (res/err-p e3) (res/err-p e4)))))))
+      (if ok (fuzz-v19-net-wa-loop (fx+ i 1) n s3) (cons (fx+ i 1) s3)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -2233,11 +2306,12 @@
          (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19))
          (p21 (if (= (car p20) 0) (fuzz-v16-loop 0 2000000 (cdr p20)) p20))
          (p22 (if (= (car p21) 0) (fuzz-v17-loop 0 3000000 (cdr p21)) p21))
-         (p23 (if (= (car p22) 0) (fuzz-v18-loop 0 5000000 (cdr p22)) p22)))
-    (if (= (car p23) 0)
+         (p23 (if (= (car p22) 0) (fuzz-v18-loop 0 5000000 (cdr p22)) p22))
+         (p24 (if (= (car p23) 0) (fuzz-v19-net-wa-loop 0 5000000 (cdr p23)) p23)))
+    (if (= (car p24) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 20000000/20000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16 + 3000k v17 + 5000k v18, seed="
+        (print (cat "[PASS] test_browser_fuzz: 25000000/25000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16 + 3000k v17 + 5000k v18 + 5000k v19-net-wa, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p23)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p24)) " (seed=" (str seed) ")")))))

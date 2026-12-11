@@ -612,14 +612,71 @@
   (def- blank-glyph ((gid i64) (px i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
     (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0)))
 
-  ;; Fill flattened outline `ed` directly into a 1-channel `gw x gh` alpha buffer and crop it (zero raster_scan).
-  (def- fill-crop-glyph ((ed rp/Edges) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
-    (let* ((rx0 (clamp-i (fx- (f64->int (rp/edges-min-x ed)) 1) 0 gw))
-           (ry0 (clamp-i (fx- (f64->int (rp/edges-min-y ed)) 1) 0 gh))
-           (rx1 (clamp-i (fx+ (f64->int (rp/edges-max-x ed)) 2) rx0 gw))
-           (ry1 (clamp-i (fx+ (f64->int (rp/edges-max-y ed)) 2) ry0 gh))
-           (end (fx+ 5 (fxshl (rp/edges-count ed) 2)))
-           (cell (ga-raster-rows! (u8-vec-make (fx* gw gh) 0) (rp/edges-data ed) end gw ry0 ry1))
+  ;; Pure TrueType outline flattener over `PMove`/`PLine`/`PQuad`/`PClose` (tree-shakes 36 KiB SVG `raster_path` flattener!).
+  (def- ga-quad-segs ((x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)) -> i64
+    (let* ((dx (f64- (f64+ x0 x1) (f64* 2.0 cx)))
+           (dy (f64- (f64+ y0 y1) (f64* 2.0 cy)))
+           (adx (if (f64< dx 0.0) (f64- 0.0 dx) dx))
+           (ady (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+           (d (if (f64> adx ady) adx ady)))
+      (cond ((f64< d 0.6) 1) ((f64< d 2.4) 2) ((f64< d 9.6) 4) ((f64< d 38.4) 8) (t 16))))
+
+  (def- ga-push-edge! ((ed !f64-vec) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (lim i64)) -> !f64-vec
+    (let ((pos (f64->int (f64-vec-ref ed 0))))
+      (if (fx>= pos lim)
+        ed
+        (let* ((lo-x (if (f64< x0 x1) x0 x1)) (hi-x (if (f64> x0 x1) x0 x1))
+               (lo-y (if (f64< y0 y1) y0 y1)) (hi-y (if (f64> y0 y1) y0 y1))
+               ((e0 !f64-vec) (f64-vec-set ed 0 (f64 (fx+ pos 4))))
+               ((e1 !f64-vec) (f64-vec-set e0 1 (let ((m (f64-vec-ref e0 1))) (if (f64< lo-x m) lo-x m))))
+               ((e2 !f64-vec) (f64-vec-set e1 2 (let ((m (f64-vec-ref e1 2))) (if (f64< lo-y m) lo-y m))))
+               ((e3 !f64-vec) (f64-vec-set e2 3 (let ((m (f64-vec-ref e2 3))) (if (f64> hi-x m) hi-x m))))
+               ((e4 !f64-vec) (f64-vec-set e3 4 (let ((m (f64-vec-ref e3 4))) (if (f64> hi-y m) hi-y m))))
+               ((e5 !f64-vec) (f64-vec-set e4 pos x0))
+               ((e6 !f64-vec) (f64-vec-set e5 (fx+ pos 1) y0))
+               ((e7 !f64-vec) (f64-vec-set e6 (fx+ pos 2) x1)))
+          (f64-vec-set e7 (fx+ pos 3) y1)))))
+
+  (def- ga-emit-quad! ((ed !f64-vec) (x0 f64) (y0 f64) (qx f64) (qy f64) (x1 f64) (y1 f64)
+                       (px f64) (py f64) (k i64) (n i64) (lim i64)) -> !f64-vec
+    (if (fx> k n)
+      ed
+      (let* ((t1 (f64/ (f64 k) (f64 n))) (u (f64- 1.0 t1))
+             (nx (if (fx= k n) x1 (f64+ (f64* (f64* u u) x0) (f64+ (f64* (f64* 2.0 (f64* u t1)) qx) (f64* (f64* t1 t1) x1)))))
+             (ny (if (fx= k n) y1 (f64+ (f64* (f64* u u) y0) (f64+ (f64* (f64* 2.0 (f64* u t1)) qy) (f64* (f64* t1 t1) y1)))))
+             ((e1 !f64-vec) (ga-push-edge! ed px py nx ny lim)))
+        (ga-emit-quad! e1 x0 y0 qx qy x1 y1 nx ny (fx+ k 1) n lim))))
+
+  (def- ga-fill-cmds! ((cs (list rp/PathCmd)) (sx f64) (sy f64) (cx f64) (cy f64) (open bool)
+                       (ed !f64-vec) (lim i64)) -> f64-vec
+    (if (null cs)
+      (if (and open (or (not (f64= cx sx)) (not (f64= cy sy))))
+        (ga-push-edge! ed cx cy sx sy lim)
+        ed)
+      (match (car cs)
+        ((rp/PMove x y)
+         (let (((e1 !f64-vec) (if (and open (or (not (f64= cx sx)) (not (f64= cy sy))))
+                                (ga-push-edge! ed cx cy sx sy lim) ed)))
+           (ga-fill-cmds! (cdr cs) x y x y t e1 lim)))
+        ((rp/PLine x y)
+         (ga-fill-cmds! (cdr cs) sx sy x y t (ga-push-edge! ed cx cy x y lim) lim))
+        ((rp/PQuad qx qy x y)
+         (let* ((n (ga-quad-segs cx cy qx qy x y))
+                ((e1 !f64-vec) (ga-emit-quad! ed cx cy qx qy x y cx cy 1 n lim)))
+           (ga-fill-cmds! (cdr cs) sx sy x y t e1 lim)))
+        ((rp/PClose)
+         (let (((e1 !f64-vec) (if (and open (or (not (f64= cx sx)) (not (f64= cy sy))))
+                                (ga-push-edge! ed cx cy sx sy lim) ed)))
+           (ga-fill-cmds! (cdr cs) sx sy sx sy nil e1 lim)))
+        (_ (ga-fill-cmds! (cdr cs) sx sy cx cy open ed lim)))))
+
+  ;; Fill flattened outline `edata` `[end, minx, miny, maxx, maxy, edges...]` directly into a 1-channel `gw x gh` alpha buffer.
+  (def- fill-crop-glyph ((edata f64-vec) (end i64) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (let* ((rx0 (clamp-i (fx- (f64->int (f64-vec-ref edata 1)) 1) 0 gw))
+           (ry0 (clamp-i (fx- (f64->int (f64-vec-ref edata 2)) 1) 0 gh))
+           (rx1 (clamp-i (fx+ (f64->int (f64-vec-ref edata 3)) 2) rx0 gw))
+           (ry1 (clamp-i (fx+ (f64->int (f64-vec-ref edata 4)) 2) ry0 gh))
+           (cell (ga-raster-rows! (u8-vec-make (fx* gw gh) 0) edata end gw ry0 ry1))
            (bb (ga-alpha-bounds cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)))
       (if (fx< bb 0)
         (blank-glyph gid px asc adv-q4)
@@ -631,17 +688,24 @@
             (ga-crop-alpha! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n))))))
 
   ;; Rasterize glyph `gid` with its pen at x = 2 and its baseline at y = `asc` of a `gw x gh` cell into a compact
-  ;; cropped AtlasGlyph. Outline errors and empty outlines (space) give a blank glyph.
+  ;; cropped AtlasGlyph. Single-pass flattener eliminates `ga-count-cmds` duplicate `PathCmd` match!
   (def- raster-compact-glyph ((font ttf/TtfFont) (gid i64) (gw i64) (gh i64) (asc i64) (px i64) (adv-q4 i64)) -> AtlasGlyph
     (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
       ((res/Err _) (blank-glyph gid px asc adv-q4))
       ((res/Ok p)
-       (match (rp/path-flatten-edges p 0.15 (rp/raster-default-limits))
-         ((res/Err _) (blank-glyph gid px asc adv-q4))
-         ((res/Ok ed)
-          (if (fx<= (rp/edges-count ed) 0)
-            (blank-glyph gid px asc adv-q4)
-            (fill-crop-glyph ed gid px gw gh asc adv-q4)))))))
+       (let* ((cs (rp/path-cmds p))
+              (nc (len cs)))
+         (if (fx<= nc 0)
+           (blank-glyph gid px asc adv-q4)
+           (let* ((cap-edges (let ((e (fx* nc 16))) (if (fx> e 16384) 16384 e)))
+                  (lim (fx+ 5 (fxshl cap-edges 2)))
+                  ((v0 !f64-vec) (f64-vec-make lim 0.0))
+                  ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v0 0 5.0) 1 1e9) 2 1e9) 3 -1e9) 4 -1e9))
+                  (edata (ga-fill-cmds! cs 0.0 0.0 0.0 0.0 nil v1 lim))
+                  (end (f64->int (f64-vec-ref edata 0))))
+             (if (fx<= end 5)
+               (blank-glyph gid px asc adv-q4)
+               (fill-crop-glyph edata end gid px gw gh asc adv-q4))))))))
 
   ;; Decode one UTF-8 codepoint at byte offset `i` in `s` (`n = (len s)`). Returns `(cons codepoint next-i)`.
   ;; Malformed, overlong, or surrogate sequences return U+FFFD (65533) and advance by 1 byte (fail-safe).

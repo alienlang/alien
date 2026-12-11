@@ -221,35 +221,45 @@ async function streamingFieldResetAndUnknownControl() {
 
 function resolveSplitWasms() {
   let webPath = process.env.ALIEN_WEB_WASM || "examples/alien_browser/web/alien_browser_web.wasm";
+  let imgdecPath = process.env.ALIEN_IMGDEC_WASM || "examples/alien_browser/web/alien_browser_imgdec.wasm";
   let mediaPath = process.env.ALIEN_MEDIA_WASM || "examples/alien_browser/web/alien_browser_media.wasm";
   let fullPath = process.env.ALIEN_FULL_WASM || "examples/alien_browser/web/alien_browser.wasm";
   let tmpDir = null;
-  if (!fs.existsSync(webPath) || !fs.existsSync(mediaPath) || !fs.existsSync(fullPath)) {
+  if (!fs.existsSync(webPath) || !fs.existsSync(imgdecPath) || !fs.existsSync(mediaPath) || !fs.existsSync(fullPath)) {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-race-wasm-"));
     if (!fs.existsSync(webPath)) {
       webPath = path.join(tmpDir, "ab_web.wasm");
       execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
         "--file", "examples/alien_browser/browser_wasm_web.aln", "--out-obj", webPath,
+      ], { stdio: "inherit" });
+    }
+    if (!fs.existsSync(imgdecPath)) {
+      imgdecPath = path.join(tmpDir, "ab_imgdec.wasm");
+      execFileSync("./build/alien", [
+        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call",
+        "--wasm-max-pages", "1024", "--lib-dir", "lib",
+        "--file", "examples/alien_browser/browser_wasm_imgdec.aln", "--out-obj", imgdecPath,
       ], { stdio: "inherit" });
     }
     if (!fs.existsSync(mediaPath)) {
       mediaPath = path.join(tmpDir, "ab_media.wasm");
       execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
         "--file", "examples/alien_browser/browser_wasm_media.aln", "--out-obj", mediaPath,
       ], { stdio: "inherit" });
     }
     if (!fs.existsSync(fullPath)) {
       fullPath = path.join(tmpDir, "ab_full.wasm");
       execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O2", "--wasm-strip", "--lib-dir", "lib",
+        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
         "--file", "examples/alien_browser/browser_wasm.aln", "--out-obj", fullPath,
       ], { stdio: "inherit" });
     }
   }
   return {
     webPath,
+    imgdecPath,
     mediaPath,
     fullPath,
     cleanup: () => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); },
@@ -273,26 +283,32 @@ async function bootValidationFallback() {
 }
 
 async function splitMediaDecodeAndPaintE2e() {
-  const { webPath, mediaPath, fullPath, cleanup } = resolveSplitWasms();
+  const { webPath, imgdecPath, mediaPath, fullPath, cleanup } = resolveSplitWasms();
   try {
     const webCand = await tryCompileAndValidateWebWasm(fs.readFileSync(webPath), REQUIRED_WEB_EXPORTS);
     assert.ok(webCand, "alien_browser_web.wasm must pass production ABI validation + instantiation");
     const fullCand = await tryCompileAndValidateWebWasm(fs.readFileSync(fullPath), REQUIRED_WEB_EXPORTS);
     assert.ok(fullCand, "alien_browser.wasm must pass production ABI validation + instantiation");
 
+    const imgBytes = fs.readFileSync(imgdecPath);
+    assert.equal(validateWasmMemoryCeiling(imgBytes, 1024, true), true, "imgdec must enforce 64 MiB ceiling + no-EH");
+    const im = new WebAssembly.Module(imgBytes);
+    assert.equal(WebAssembly.Module.imports(im).length, 0);
     const mm = new WebAssembly.Module(fs.readFileSync(mediaPath));
     assert.equal(WebAssembly.Module.imports(mm).length, 0);
     const W = new AlienWasm(webCand.inst.exports);
+    const I = new AlienWasm((await WebAssembly.instantiate(im, {})).exports);
     const M = new AlienWasm((await WebAssembly.instantiate(mm, {})).exports);
 
-    // 1. Decode a real PNG via production decodeImageViaMediaWasm
+    // 1. Decode a real PNG strictly via dedicated 64 MiB imgdec sandbox; media.wasm must fail closed (Diet Wave 9)
     const pngBytes = fs.readFileSync("tests/data/image/png_adam7_rgb8.png");
-    const decPng = decodeImageViaMediaWasm(M, pngBytes, false);
+    assert.equal(decodeImageViaMediaWasm(M, pngBytes, false), null, "media.wasm must reject raw image decoding (sandboxed to imgdec)");
+    const decPng = decodeImageViaImgdecWasm(I, pngBytes, false);
     assert.ok(decPng && decPng.w > 0 && decPng.h > 0 && decPng.rgba.length === decPng.w * decPng.h * 4);
 
-    // 2. Decode an inline SVG and a data:image/svg+xml URI via production decodeImageViaMediaWasm
+    // 2. Decode an inline SVG and a data:image/svg+xml URI via 64 MiB imgdec sandbox
     const redSvg = '<svg width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>';
-    const decSvg = decodeImageViaMediaWasm(M, TE.encode(redSvg), false);
+    const decSvg = decodeImageViaImgdecWasm(I, TE.encode(redSvg), false);
     assert.ok(decSvg && decSvg.w === 24 && decSvg.h === 24);
     assert.equal(decSvg.rgba[0], 255);
     assert.equal(decSvg.rgba[1], 0);
@@ -300,7 +316,7 @@ async function splitMediaDecodeAndPaintE2e() {
 
     const greenSvg = '<svg width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>';
     const dataUri = "data:image/svg+xml;base64," + Buffer.from(greenSvg, "utf8").toString("base64");
-    const decData = decodeImageViaMediaWasm(M, TE.encode(dataUri), true);
+    const decData = decodeImageViaImgdecWasm(I, TE.encode(dataUri), true);
     assert.ok(decData && decData.w === 16 && decData.h === 16);
     assert.equal(decData.rgba[0], 0);
     assert.equal(decData.rgba[1], 255);
@@ -317,9 +333,7 @@ async function splitMediaDecodeAndPaintE2e() {
     assert.ok(render0 && render0.length === fbCap);
 
     assert.equal(Number(W.e.browser_web_has_inline_media()), 1, "cold V18 detector must flag inline data URI + SVG");
-    const inlineItems = M.e.browser_media_inline_media_json
-      ? M.withStrings([html], (h) => M.callJson("browser_media_inline_media_json", [...h, 24n]))
-      : W.callJson("browser_web_inline_media_json", []);
+    const inlineItems = extractInlineMediaViaImgdecWasm(I, html, 24);
     assert.ok(Array.isArray(inlineItems) && inlineItems.length >= 2, "expected inline data URI + SVG items");
 
     // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
@@ -333,7 +347,7 @@ async function splitMediaDecodeAndPaintE2e() {
     assert.equal(putImageRgbaOnWasm(W, "https://v12.example.com/p.png", decPng.w, decPng.h, decPng.rgba), 0);
     for (const item of inlineItems) {
       const isData = isInlineMediaDataUri(item);
-      const dec = decodeImageViaMediaWasm(M, TE.encode(item.payload), isData);
+      const dec = decodeImageViaImgdecWasm(I, TE.encode(item.payload), isData);
       assert.ok(dec, `failed to decode inline item ${item.key}`);
       assert.equal(putImageRgbaOnWasm(W, item.key, dec.w, dec.h, dec.rgba), 0, `putImageRgba failed for ${item.key}`);
     }
@@ -563,7 +577,7 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(jsCand, "alien_browser_js.wasm must pass REQUIRED_JS_EXPORTS validation");
   const J = new AlienWasm(jsCand.inst.exports);
 
-  assert.equal(Number(J.e.browser_js_version()), 17, "browser_js_version() must return 17");
+  assert.equal(Number(J.e.browser_js_version()), 18, "browser_js_version() must return 18");
 
   const pageHtml = `<!doctype html><html><body>` +
     `<div id="card" class="box" data-user-id="42">Init</div>` +
@@ -879,7 +893,7 @@ async function v17ShellGuards() {
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
   const h = mod.homeHtml();
   assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V18 home must remain 100% script/SVG-free");
-  assert.ok(h.includes("419 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
+  assert.ok(h.includes("396 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
   // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
   const webPath = process.env.ALIEN_WEB_WASM || "";
   if (webPath && fs.existsSync(webPath)) {
