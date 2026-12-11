@@ -323,18 +323,37 @@ func xarSkSanitizeBlkLoop(s string, i int64, n int64, seg int64, acc any) string
 				alWrap((i + 1)),
 				alCons(" ", xarCgeFlush(s, seg, alWrap((i + 1)), acc)),
 			)
+		} else if alTruthy(xarCoreMLsPsP(s, i, n, cc)) {
+			return xarSkSanitizeBlkLoop(
+				s,
+				alWrap((i + 3)),
+				n,
+				alWrap((i + 3)),
+				alCons(" ", xarCgeFlush(s, seg, i, acc)),
+			)
 		} else if (cc >= 128) {
-			k := xarUtf8SeqLen(s, i, n)
-			if (k > 0) {
-				return xarSkSanitizeBlkLoop(s, alWrap((i + k)), n, seg, acc)
-			} else {
+			bk := xarCppBidiLen(s, i, n)
+			if (bk > 0) {
 				return xarSkSanitizeBlkLoop(
 					s,
-					alWrap((i + 1)),
+					alWrap((i + bk)),
 					n,
-					alWrap((i + 1)),
+					alWrap((i + bk)),
 					alCons("?", xarCgeFlush(s, seg, i, acc)),
 				)
+			} else {
+				k := xarUtf8SeqLen(s, i, n)
+				if (k > 0) {
+					return xarSkSanitizeBlkLoop(s, alWrap((i + k)), n, seg, acc)
+				} else {
+					return xarSkSanitizeBlkLoop(
+						s,
+						alWrap((i + 1)),
+						n,
+						alWrap((i + 1)),
+						alCons("?", xarCgeFlush(s, seg, i, acc)),
+					)
+				}
 			}
 		} else {
 			return xarSkSanitizeBlkLoop(s, alWrap((i + 1)), n, seg, acc)

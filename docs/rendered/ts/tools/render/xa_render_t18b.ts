@@ -332,13 +332,13 @@ export function xarT18bTraitEffs(f: unknown): unknown {
   }
 }
 
-/** Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased. */
+/** Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased. */
 export function xarT18bTraitEffComment(f: unknown, pfx: string): string {
   const es = xarT18bTraitEffs(f);
   if ((es === null)) {
     return "";
   } else {
-    return (pfx + "Effects: " + stringJoin(
+    const raw = stringJoin(
       xarMapList(
         es,
         ((e) => {
@@ -346,7 +346,9 @@ export function xarT18bTraitEffComment(f: unknown, pfx: string): string {
         })
       ),
       " "
-    ) + "\n");
+    );
+    const isBlk = al_equal(pfx, " * ");
+    return (pfx + "Effects: " + xarCppSanitizeComment(raw, isBlk) + "\n");
   }
 }
 

@@ -210,7 +210,7 @@ function xarPjtrMTraitMethods(ms, tyvar, env, stblTp, lang, kw, acc) {
   } else {
     const d = head(ms);
     const [nm, ps, rt] = xarTraitMethodSig(d, env, stblTp, lang, kw);
-    const line = ((al_truthy(xarStrEq2(lang, "py", "rust")) && al_truthy(xarTraitDfltOf(d, stblTp))) ? xarTraitDefaultMethodCode(d, xarTraitDfltOf(d, stblTp), nm, ps, rt, env, stblTp, lang, kw) : (al_equal(lang, "py") ? ("    def " + nm + "(self" + ((al_len(ps) === 0n) ? "" : (", " + ps)) + ")" + ((rt === null) ? "" : (" -> " + rt)) + ": ...\n") : (al_equal(lang, "js") ? (" * @property {(" + ps + ") => " + ((rt === null) ? "any" : rt) + "} " + nm + "\n") : (al_equal(lang, "ts") ? ("  " + nm + "(" + ps + "): " + ((rt === null) ? "unknown" : rt) + ";\n") : (() => {
+    const line = ((al_truthy(xarStrEq2(lang, "py", "rust")) && al_truthy(xarTraitDfltOf(d, stblTp))) ? xarTraitDefaultMethodCode(d, xarTraitDfltOf(d, stblTp), nm, ps, rt, env, stblTp, lang, kw) : (al_equal(lang, "py") ? ("    def " + nm + "(self" + ((al_len(ps) === 0n) ? "" : (", " + ps)) + ")" + ((rt === null) ? "" : (" -> " + rt)) + ": ...\n") : (al_equal(lang, "js") ? (" * @property {(" + xarSanitizeComment(ps, true) + ") => " + xarSanitizeComment(((rt === null) ? "any" : rt), true) + "} " + nm + "\n") : (al_equal(lang, "ts") ? ("  " + nm + "(" + ps + "): " + ((rt === null) ? "unknown" : rt) + ";\n") : (() => {
       const sized = (al_truthy(xarTraitMethodNeedsSizedP(d, tyvar)) ? " where Self: Sized" : "");
       return ("    fn " + nm + "(" + ps + ") -> " + ((rt === null) ? "Val" : rt) + sized + ";\n");
     })()))));

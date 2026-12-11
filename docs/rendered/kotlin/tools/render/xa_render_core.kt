@@ -1012,12 +1012,18 @@ fun xarCompactStrLoop(s: Any?, i: Any?, n: Any?, seg: Any?, acc: Any?, lastWs: A
                 return xarCompactStrLoop(s, i + 1L, n, i + 1L, if (lastWs != null) acc2 else Pair(" ", acc2), true)
             }
             cc >= 128L -> {
-                val k = xarUtf8SeqLen(s, i, n)
-                if (k > 0L) {
-                    return xarCompactStrLoop(s, i + k, n, seg, acc, null)
-                } else {
+                val bk = xarCppBidiLen(s, i, n)
+                if (bk > 0L) {
                     val acc2 = xarCoreMFlush(s, seg, i, acc)
-                    return xarCompactStrLoop(s, i + 1L, n, i + 1L, Pair("?", acc2), null)
+                    return xarCompactStrLoop(s, i + bk, n, i + bk, Pair("?", acc2), null)
+                } else {
+                    val k = xarUtf8SeqLen(s, i, n)
+                    if (k > 0L) {
+                        return xarCompactStrLoop(s, i + k, n, seg, acc, null)
+                    } else {
+                        val acc2 = xarCoreMFlush(s, seg, i, acc)
+                        return xarCompactStrLoop(s, i + 1L, n, i + 1L, Pair("?", acc2), null)
+                    }
                 }
             }
             else -> {
@@ -1027,7 +1033,7 @@ fun xarCompactStrLoop(s: Any?, i: Any?, n: Any?, seg: Any?, acc: Any?, lastWs: A
     }
 }
 
-// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+// Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 // and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 fun xarSanitizeCommentLoop(s: Any?, i: Any?, n: Any?, seg: Any?, isBlock: Any?, acc: Any?): Any? {
     if (i >= n) {
@@ -1061,12 +1067,18 @@ fun xarSanitizeCommentLoop(s: Any?, i: Any?, n: Any?, seg: Any?, isBlock: Any?, 
                 return xarSanitizeCommentLoop(s, i + 1L, n, i + 1L, isBlock, Pair(" ", acc2))
             }
             cc >= 128L -> {
-                val k = xarUtf8SeqLen(s, i, n)
-                if (k > 0L) {
-                    return xarSanitizeCommentLoop(s, i + k, n, seg, isBlock, acc)
-                } else {
+                val bk = xarCppBidiLen(s, i, n)
+                if (bk > 0L) {
                     val acc2 = xarCoreMFlush(s, seg, i, acc)
-                    return xarSanitizeCommentLoop(s, i + 1L, n, i + 1L, isBlock, Pair("?", acc2))
+                    return xarSanitizeCommentLoop(s, i + bk, n, i + bk, isBlock, Pair("?", acc2))
+                } else {
+                    val k = xarUtf8SeqLen(s, i, n)
+                    if (k > 0L) {
+                        return xarSanitizeCommentLoop(s, i + k, n, seg, isBlock, acc)
+                    } else {
+                        val acc2 = xarCoreMFlush(s, seg, i, acc)
+                        return xarSanitizeCommentLoop(s, i + 1L, n, i + 1L, isBlock, Pair("?", acc2))
+                    }
                 }
             }
             else -> {

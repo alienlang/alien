@@ -77,12 +77,19 @@ private func xarSkSanitizeBlkLoop(_ s: String, _ i: Int64, _ n: Int64, _ seg: In
                 return ((cc == 42 && d == 47) || (cc == 47 && d == 42))
             }())) {
             return xarSkSanitizeBlkLoop(s, i + 1, n, i + 1, (" ", xarCgeFlush(s, seg, i + 1, acc)))
+        } else if xarCoreMLsPsP(s, i, n, cc) != nil {
+            return xarSkSanitizeBlkLoop(s, i + 3, n, i + 3, (" ", xarCgeFlush(s, seg, i, acc)))
         } else if cc >= 128 {
-            let k = xarUtf8SeqLen(s, i, n)
-            if k > 0 {
-                return xarSkSanitizeBlkLoop(s, i + k, n, seg, acc)
+            let bk = xarCppBidiLen(s, i, n)
+            if bk > 0 {
+                return xarSkSanitizeBlkLoop(s, i + bk, n, i + bk, ("?", xarCgeFlush(s, seg, i, acc)))
             } else {
-                return xarSkSanitizeBlkLoop(s, i + 1, n, i + 1, ("?", xarCgeFlush(s, seg, i, acc)))
+                let k = xarUtf8SeqLen(s, i, n)
+                if k > 0 {
+                    return xarSkSanitizeBlkLoop(s, i + k, n, seg, acc)
+                } else {
+                    return xarSkSanitizeBlkLoop(s, i + 1, n, i + 1, ("?", xarCgeFlush(s, seg, i, acc)))
+                }
             }
         } else {
             return xarSkSanitizeBlkLoop(s, i + 1, n, seg, acc)

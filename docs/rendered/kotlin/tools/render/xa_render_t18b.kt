@@ -241,13 +241,15 @@ fun xarT18bTraitEffs(f: Any?): Any? {
     }
 }
 
-// Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+// Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 fun xarT18bTraitEffComment(f: Any?, pfx: String): String {
     val es = xarT18bTraitEffs(f)
     if (es == null) {
         return ""
     } else {
-        return pfx + "Effects: " + stringJoin(xarMapList(es, { e -> e.toString() }), " ") + "\n"
+        val raw = stringJoin(xarMapList(es, { e -> e.toString() }), " ")
+        val isBlk = pfx == " * "
+        return pfx + "Effects: " + xarCppSanitizeComment(raw, isBlk) + "\n"
     }
 }
 

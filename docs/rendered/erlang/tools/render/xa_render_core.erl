@@ -877,12 +877,19 @@ xar_compact_str_loop(S, I, N, Seg, Acc, LastWs) ->
                             true
                         );
                         false -> case (Cc >= 128) of
-                            true -> K = xar_utf8_seq_len(S, I, N),
-                            case (K > 0) of
-                                true -> xar_compact_str_loop(S, al_wrap((I + K)), N, Seg, Acc, nil);
-                                false ->
+                            true -> Bk = xar_cpp_bidi_len(S, I, N),
+                            case (Bk > 0) of
+                                true ->
                                     Acc2_4 = xar_core_m_flush(S, Seg, I, Acc),
-                                    xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons("?", Acc2_4), nil)
+                                    xar_compact_str_loop(S, al_wrap((I + Bk)), N, al_wrap((I + Bk)), al_cons("?", Acc2_4), nil);
+                                false ->
+                                    K = xar_utf8_seq_len(S, I, N),
+                                    case (K > 0) of
+                                        true -> xar_compact_str_loop(S, al_wrap((I + K)), N, Seg, Acc, nil);
+                                        false ->
+                                            Acc2_5 = xar_core_m_flush(S, Seg, I, Acc),
+                                            xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons("?", Acc2_5), nil)
+                                    end
                             end;
                             false -> xar_compact_str_loop(S, al_wrap((I + 1)), N, Seg, Acc, nil)
                         end
@@ -891,7 +898,7 @@ xar_compact_str_loop(S, I, N, Seg, Acc, LastWs) ->
             end
     end.
 
-%% Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+%% Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 %% and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 xar_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
     case (I >= N) of
@@ -920,12 +927,19 @@ xar_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
                             true -> Acc2_3 = xar_core_m_flush(S, Seg, al_wrap((I + 1)), Acc),
                             xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons(" ", Acc2_3));
                             false -> case (Cc >= 128) of
-                                true -> K = xar_utf8_seq_len(S, I, N),
-                                case (K > 0) of
-                                    true -> xar_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
-                                    false ->
+                                true -> Bk = xar_cpp_bidi_len(S, I, N),
+                                case (Bk > 0) of
+                                    true ->
                                         Acc2_4 = xar_core_m_flush(S, Seg, I, Acc),
-                                        xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons("?", Acc2_4))
+                                        xar_sanitize_comment_loop(S, al_wrap((I + Bk)), N, al_wrap((I + Bk)), IsBlock, al_cons("?", Acc2_4));
+                                    false ->
+                                        K = xar_utf8_seq_len(S, I, N),
+                                        case (K > 0) of
+                                            true -> xar_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
+                                            false ->
+                                                Acc2_5 = xar_core_m_flush(S, Seg, I, Acc),
+                                                xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons("?", Acc2_5))
+                                        end
                                 end;
                                 false -> xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, Seg, IsBlock, Acc)
                             end

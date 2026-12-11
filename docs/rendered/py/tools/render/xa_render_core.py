@@ -758,16 +758,21 @@ def xar_compact_str_loop(s, i, n, seg, acc, last_ws):
             acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (acc2 if al_truthy(last_ws) else cons(" ", acc2)), True)
         elif (cc >= 128):
-            k = xar_utf8_seq_len(s, i, n)
-            if (k > 0):
-                return xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
-            else:
+            bk = xar_cpp_bidi_len(s, i, n)
+            if (bk > 0):
                 acc2 = xar_core_m_flush(s, seg, i, acc)
-                return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
+                return xar_compact_str_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", acc2), None)
+            else:
+                k = xar_utf8_seq_len(s, i, n)
+                if (k > 0):
+                    return xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
+                else:
+                    acc2 = xar_core_m_flush(s, seg, i, acc)
+                    return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
         else:
             return xar_compact_str_loop(s, al_wrap((i + 1)), n, seg, acc, None)
 
-# Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+# Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 # and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 def xar_sanitize_comment_loop(s, i, n, seg, is_block, acc):
     if (i >= n):
@@ -798,12 +803,17 @@ def xar_sanitize_comment_loop(s, i, n, seg, is_block, acc):
             acc2 = xar_core_m_flush(s, seg, al_wrap((i + 1)), acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
         elif (cc >= 128):
-            k = xar_utf8_seq_len(s, i, n)
-            if (k > 0):
-                return xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
-            else:
+            bk = xar_cpp_bidi_len(s, i, n)
+            if (bk > 0):
                 acc2 = xar_core_m_flush(s, seg, i, acc)
-                return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
+                return xar_sanitize_comment_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), is_block, cons("?", acc2))
+            else:
+                k = xar_utf8_seq_len(s, i, n)
+                if (k > 0):
+                    return xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
+                else:
+                    acc2 = xar_core_m_flush(s, seg, i, acc)
+                    return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
         else:
             return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, seg, is_block, acc)
 

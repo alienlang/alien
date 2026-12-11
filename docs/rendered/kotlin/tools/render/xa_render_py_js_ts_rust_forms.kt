@@ -95,7 +95,7 @@ private fun xarPjtrMTraitMethods(ms: Any?, tyvar: String, env: Any?, stblTp: Any
                     "    def " + nm + "(self" + (if (ps.size == 0L) "" else ", " + ps) + ")" + (if (rt == null) "" else " -> " + rt) + ": ...\n"
                 }
                 lang == "js" -> {
-                    " * @property {(" + ps + ") => " + (if (rt == null) "any" else rt) + "} " + nm + "\n"
+                    " * @property {(" + xarSanitizeComment(ps, true) + ") => " + xarSanitizeComment(if (rt == null) "any" else rt, true) + "} " + nm + "\n"
                 }
                 lang == "ts" -> {
                     "  " + nm + "(" + ps + "): " + (if (rt == null) "unknown" else rt) + ";\n"

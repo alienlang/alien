@@ -160,7 +160,7 @@ def xar_pjtr_m_trait_methods(ms, tyvar: str, env, stbl_tp, lang: str, kw, acc: X
     else:
         d = head(ms)
         nm, ps, rt = xar_trait_method_sig(d, env, stbl_tp, lang, kw)
-        line = (xar_trait_default_method_code(d, xar_trait_dflt_of(d, stbl_tp), nm, ps, rt, env, stbl_tp, lang, kw) if (al_truthy(xar_str_eq2(lang, "py", "rust")) and al_truthy(xar_trait_dflt_of(d, stbl_tp))) else (("    def " + nm + "(self" + ("" if al_num_eq(al_len(ps), 0) else (", " + ps)) + ")" + ("" if (rt is None) else (" -> " + rt)) + ": ...\n") if al_equal(lang, "py") else ((" * @property {(" + ps + ") => " + ("any" if (rt is None) else rt) + "} " + nm + "\n") if al_equal(lang, "js") else (("  " + nm + "(" + ps + "): " + ("unknown" if (rt is None) else rt) + ";\n") if al_equal(lang, "ts") else (
+        line = (xar_trait_default_method_code(d, xar_trait_dflt_of(d, stbl_tp), nm, ps, rt, env, stbl_tp, lang, kw) if (al_truthy(xar_str_eq2(lang, "py", "rust")) and al_truthy(xar_trait_dflt_of(d, stbl_tp))) else (("    def " + nm + "(self" + ("" if al_num_eq(al_len(ps), 0) else (", " + ps)) + ")" + ("" if (rt is None) else (" -> " + rt)) + ": ...\n") if al_equal(lang, "py") else ((" * @property {(" + xar_sanitize_comment(ps, True) + ") => " + xar_sanitize_comment(("any" if (rt is None) else rt), True) + "} " + nm + "\n") if al_equal(lang, "js") else (("  " + nm + "(" + ps + "): " + ("unknown" if (rt is None) else rt) + ";\n") if al_equal(lang, "ts") else (
             lambda sized:
                 ("    fn " + nm + "(" + ps + ") -> " + ("Val" if (rt is None) else rt) + sized + ";\n")
         )((" where Self: Sized" if al_truthy(xar_trait_method_needs_sized_p(d, tyvar)) else ""))))))

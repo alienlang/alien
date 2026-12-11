@@ -2546,7 +2546,10 @@ def xar_t15_erl_where_comment(hdr, env, stbl) -> str:
     if (cs is None):
         return ""
     else:
-        return ("% where " + string_join(xar_map_list(cs, (lambda c: xar_t15_erl_fmt_constraint(c, env, stbl, None))), ", ") + "\n")
+        return ("% where " + xar_sanitize_comment(
+            string_join(xar_map_list(cs, (lambda c: xar_t15_erl_fmt_constraint(c, env, stbl, None))), ", "),
+            None
+        ) + "\n")
 
 # Format one `:where` constraint for an Erlang `% where` or `% requires` comment.
 # local
@@ -2645,12 +2648,15 @@ def xar_t15_erl_render_impl(f, env, stbl, doc, annotate) -> str:
     req_cmt = (
         ""
         if (icons is None)
-        else ("% requires: " + string_join(xar_map_list(icons, (lambda c: xar_t15_erl_fmt_constraint(c, env, stbl, tpset))), ", ") + "\n")
+        else ("% requires: " + xar_sanitize_comment(
+            string_join(xar_map_list(icons, (lambda c: xar_t15_erl_fmt_constraint(c, env, stbl, tpset))), ", "),
+            None
+        ) + "\n")
     )
     acmt = bytes_concat(
         xar_map_list(
             xar_t15_assocs(f),
-            (lambda a: ("% type " + xar_erl_tvar_name(string_downcase(str(head(tail(a))))) + " = " + xar_erl_render_type(nth(2, a), env, stbl, tpset) + "\n"))
+            (lambda a: ("% type " + xar_erl_tvar_name(string_downcase(str(head(tail(a))))) + " = " + xar_sanitize_comment(xar_erl_render_type(nth(2, a), env, stbl, tpset), None) + "\n"))
         )
     )
     return (doc + ann + "% Alien impl (" + tname + " " + xar_sanitize_comment(string_join(xar_map_list(patterns, xar_ty_expr_label), " "), None) + ") [" + string_downcase(xar_t15_witness_raw(trait, patterns)) + "]\n" + req_cmt + acmt + xar_erl_render_impl_defs(mems, env, stbl, annotate, None))
@@ -4228,7 +4234,7 @@ def xar_t15_pjtr_trait(f, env, stbl, lang: str) -> str:
                 sups,
                 (lambda s: (
                     lambda sn, sa:
-                        (" * @see " + sn + " supertrait: every " + tname + " impl also implements " + sa + "\n")
+                        (" * @see " + sn + " supertrait: every " + tname + " impl also implements " + xar_sanitize_comment(sa, True) + "\n")
                 )(xar_trait_pascal_in(str(head(s)), env, stbl_tp, kw, "js"), xar_t15_pjtr_render_super_app(s, env, stbl_tp, kw, "js")))
             )
         )
@@ -4337,9 +4343,9 @@ def xar_t15_pjtr_impl(f, env, stbl, lang: str) -> str:
         bodies = xar_render_impl_bodies(renamed, env, stbl, "js", None)
         obj = ("Object.freeze({" + ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " ")) + "})")
         if (tvars is None):
-            return (bodies + "/** " + note + " @type {" + tname + "<" + targs_s + ">} */\n" + "const " + label + " = " + obj + ";\n\n")
+            return (bodies + "/** " + note + " @type {" + tname + "<" + xar_sanitize_comment(targs_s, True) + ">} */\n" + "const " + label + " = " + obj + ";\n\n")
         else:
-            return (bodies + "/** " + note + cnote + " @template " + string_join(tvars, ", ") + " @returns {" + tname + "<" + targs_s + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n")
+            return (bodies + "/** " + note + xar_sanitize_comment(cnote, True) + " @template " + string_join(tvars, ", ") + " @returns {" + tname + "<" + xar_sanitize_comment(targs_s, True) + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n")
     elif al_equal(lang, "ts"):
         bodies = xar_render_impl_bodies(renamed, env, stbl, "ts", None)
         ents = ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " "))
@@ -4347,7 +4353,7 @@ def xar_t15_pjtr_impl(f, env, stbl, lang: str) -> str:
         if (tvars is None):
             return (bodies + "/** " + note + " */\nexport const " + label + tann + " = {" + ents + "};\n\n")
         else:
-            return (bodies + "/** " + note + cnote + " */\nexport const " + label + " = <" + string_join(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n")
+            return (bodies + "/** " + note + xar_sanitize_comment(cnote, True) + " */\nexport const " + label + " = <" + string_join(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n")
     elif al_truthy(has_trait):
         st_d = xar_stbl_rust_dyn(stbl_ip, "rust")
         self_ty = xar_render_type_in(head(patterns), "rust", kw, env, st_d)

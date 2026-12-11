@@ -3379,14 +3379,17 @@ func xarT15ErlWhereComment(hdr any, env any, stbl any) string {
 	if (cs == nil) {
 		return ""
 	} else {
-		return alCat("% where ", stringJoin(
-			xarMapList(
-				cs,
-				func(c any) any {
-					return xarT15ErlFmtConstraint(c, env, stbl, nil)
-				},
+		return alCat("% where ", xarSanitizeComment(
+			stringJoin(
+				xarMapList(
+					cs,
+					func(c any) any {
+						return xarT15ErlFmtConstraint(c, env, stbl, nil)
+					},
+				),
+				", ",
 			),
-			", ",
+			nil,
 		), "\n")
 	}
 }
@@ -3522,14 +3525,17 @@ func xarT15ErlRenderImpl(f any, env any, stbl any, doc any, annotate any) string
 		if (icons == nil) {
 			return ""
 		} else {
-			return alCat("% requires: ", stringJoin(
-				xarMapList(
-					icons,
-					func(c any) any {
-						return xarT15ErlFmtConstraint(c, env, stbl, tpset)
-					},
+			return alCat("% requires: ", xarSanitizeComment(
+				stringJoin(
+					xarMapList(
+						icons,
+						func(c any) any {
+							return xarT15ErlFmtConstraint(c, env, stbl, tpset)
+						},
+					),
+					", ",
 				),
-				", ",
+				nil,
 			), "\n")
 		}
 	}()
@@ -3537,7 +3543,7 @@ func xarT15ErlRenderImpl(f any, env any, stbl any, doc any, annotate any) string
 		xarMapList(
 			xarT15Assocs(f),
 			func(a any) any {
-				return alCat("% type ", xarErlTvarName(stringDowncase(alStr(alHead(alTail(a))))), " = ", xarErlRenderType(nth(2, a), env, stbl, tpset), "\n")
+				return alCat("% type ", xarErlTvarName(stringDowncase(alStr(alHead(alTail(a))))), " = ", xarSanitizeComment(xarErlRenderType(nth(2, a), env, stbl, tpset), nil), "\n")
 			},
 		),
 	)
@@ -5720,7 +5726,7 @@ func xarT15PjtrTrait(f any, env any, stbl any, lang string) string {
 				func(s any) any {
 					sn := xarTraitPascalIn(alStr(alHead(s)), env, stblTp, kw, "js")
 					sa := xarT15PjtrRenderSuperApp(s, env, stblTp, kw, "js")
-					return alCat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", sa, "\n")
+					return alCat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", xarSanitizeComment(sa, true), "\n")
 				},
 			),
 		)
@@ -5862,9 +5868,9 @@ func xarT15PjtrImpl(f any, env any, stbl any, lang string) string {
 		bodies := xarRenderImplBodies(renamed, env, stbl, "js", nil)
 		obj := alCat("Object.freeze({", func() any { if (tbl == nil) { return "" }; return alCat(" ", xarImplObjEntries(tbl, nil), " ") }(), "})")
 		if (tvars == nil) {
-			return alCat(bodies, "/** ", note, " @type {", tname, "<", targsS, ">} */\n", "const ", label, " = ", obj, ";\n\n")
+			return alCat(bodies, "/** ", note, " @type {", tname, "<", xarSanitizeComment(targsS, true), ">} */\n", "const ", label, " = ", obj, ";\n\n")
 		} else {
-			return alCat(bodies, "/** ", note, cnote, " @template ", stringJoin(tvars, ", "), " @returns {", tname, "<", targsS, ">} */\n", "const ", label, " = () => ", obj, ";\n\n")
+			return alCat(bodies, "/** ", note, xarSanitizeComment(cnote, true), " @template ", stringJoin(tvars, ", "), " @returns {", tname, "<", xarSanitizeComment(targsS, true), ">} */\n", "const ", label, " = () => ", obj, ";\n\n")
 		}
 	} else if alEqual(lang, "ts") {
 		bodies := xarRenderImplBodies(renamed, env, stbl, "ts", nil)
@@ -5873,7 +5879,7 @@ func xarT15PjtrImpl(f any, env any, stbl any, lang string) string {
 		if (tvars == nil) {
 			return alCat(bodies, "/** ", note, " */\nexport const ", label, tann, " = {", ents, "};\n\n")
 		} else {
-			return alCat(bodies, "/** ", note, cnote, " */\nexport const ", label, " = <", stringJoin(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n")
+			return alCat(bodies, "/** ", note, xarSanitizeComment(cnote, true), " */\nexport const ", label, " = <", stringJoin(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n")
 		}
 	} else if alTruthy(hasTrait) {
 		stD := xarStblRustDyn(stblIp, "rust")

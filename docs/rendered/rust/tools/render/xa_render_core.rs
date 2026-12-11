@@ -876,12 +876,18 @@ pub fn xar_compact_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val, last_ws:
             let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (if al_truthy(&(last_ws)) { acc2 } else { cons(" ", acc2) }), true)
         } else if (cc >= 128) {
-            let k = xar_utf8_seq_len(s, i, n);
-            if (k > 0) {
-                xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
-            } else {
+            let bk = xar_cpp_bidi_len(s, i, n);
+            if (bk > 0) {
                 let acc2 = xar_core_m_flush(s, seg, i, acc);
-                xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
+                xar_compact_str_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", acc2), None)
+            } else {
+                let k = xar_utf8_seq_len(s, i, n);
+                if (k > 0) {
+                    xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
+                } else {
+                    let acc2 = xar_core_m_flush(s, seg, i, acc);
+                    xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
+                }
             }
         } else {
             xar_compact_str_loop(s, al_wrap((i + 1)), n, seg, acc, None)
@@ -889,7 +895,7 @@ pub fn xar_compact_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val, last_ws:
     }
 }
 
-/// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+/// Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 /// and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 pub fn xar_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block: Val, acc: Val) -> Val {
     if (i >= n) {
@@ -918,12 +924,18 @@ pub fn xar_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block: Val
             let acc2 = xar_core_m_flush(s, seg, al_wrap((i + 1)), acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
         } else if (cc >= 128) {
-            let k = xar_utf8_seq_len(s, i, n);
-            if (k > 0) {
-                xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
-            } else {
+            let bk = xar_cpp_bidi_len(s, i, n);
+            if (bk > 0) {
                 let acc2 = xar_core_m_flush(s, seg, i, acc);
-                xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
+                xar_sanitize_comment_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), is_block, cons("?", acc2))
+            } else {
+                let k = xar_utf8_seq_len(s, i, n);
+                if (k > 0) {
+                    xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
+                } else {
+                    let acc2 = xar_core_m_flush(s, seg, i, acc);
+                    xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
+                }
             }
         } else {
             xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, seg, is_block, acc)

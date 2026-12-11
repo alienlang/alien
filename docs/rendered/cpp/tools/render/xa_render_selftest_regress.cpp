@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 63 fns, 0 structs | 25 effectful]
-// effects: sys-exec=8
+// [Alien pure view (cpp) | 64 fns, 0 structs | 26 effectful]
+// effects: sys-exec=10
 
 #include <any>
 #include <cstddef>
@@ -4024,6 +4024,107 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
           al_if(al_truthy(ok), [&]() { return al_cat("py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok", xar_live_skip_note(py_det, js_det)); }, [&]() { return al_cat("py=", py_det, " js=", js_det, " go_txt=", xar_st_m_tf(go_txt), " go=", go_det); })
         );
       }()
+    );
+  }
+}
+
+/// Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
+/// neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
+// effects: (!io !fs !exec !try)
+[[nodiscard]] AlVal xar_st_render_esc_inject(auto td) {
+  const auto rlo = al_cat(al_bytes_byte(int64_t{226}), al_bytes_byte(int64_t{128}), al_bytes_byte(int64_t{174}));
+  const auto src = al_cat(";; doc ", rlo, " */\n", "(def my-fn () -> i64 42)\n", "(export-c \"foo() { evil(); } fn bar\" my-fn () -> i64)\n", "(extern-c ext-fn \"ext\\\"fn\" ((x |i64\nEVIL_PARAM|)) -> |void\nEVIL_RET\\\\|)\n", "(def bidi-fn ((x '|a*/b?\?=c", rlo, "d|)) -> '|ok?\?=1| '|ok?\?=1|)\n", "(trait (Store s |!*/ EVIL_EFF /*\nEVIL_EFF2|)\n", "  (def get-v ((x s) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| |!*/ EVIL_EFF /*\nEVIL_EFF2|))\n", "(impl (Store '|*/ EVIL_IMPL /*|)\n", "  (def get-v ((x '|*/ EVIL_IMPL /*|) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| '|*/ EVIL_RET2 /*|))\n", "(trait (Conv a b) (:type Elem) (def cvt ((x a)) -> b))\n", "(impl (Conv '|*/ EVIL_T15 /*| i64) (:type Elem '|*/ EVIL_ASSOC /*|)\n", "  (def cvt ((x '|*/ EVIL_T15 /*|)) -> i64 1))\n");
+  const auto pres = xar_parse_lisp(src);
+  if (al_is_null(al_head(pres))) {
+    return xar_st_report("render-esc-inject", nullptr, al_cat("parse error: ", al_tail(pres)));
+  } else {
+    const auto fs = al_tail(pres);
+    const auto rs = xar_st_m_rs(src, fs, "rust", nullptr);
+    const auto py = xar_st_m_rs(src, fs, "py", nullptr);
+    const auto js = xar_st_m_rs(src, fs, "js", nullptr);
+    const auto cpp = xar_st_m_rs(src, fs, "cpp", nullptr);
+    const auto go = xar_st_m_rgo(src, fs, nullptr);
+    const auto erl = xar_st_m_rs(src, fs, "erl", nullptr);
+    const auto sw = xar_st_m_rs(src, fs, "swift", nullptr);
+    const auto kt = xar_st_m_rs(src, fs, "kotlin", nullptr);
+    const auto rs_ok = xar_st_m_chk(
+      rs,
+      _has("#[export_name = \"foo() { evil(); } fn bar\"]"),
+      _no("fn foo() {", "\nevil_param", "\nevil_eff2", rlo)
+    );
+    const auto py_ok = xar_st_m_chk(
+      py,
+      _no("\nevil_param", "\nevil_ret", "\nevil_eff2", al_cat("# doc ", rlo))
+    );
+    const auto js_ok = xar_st_m_chk(
+      js,
+      _no(
+        "\nevil_param",
+        "\nevil_eff2",
+        "*/ evil_eff",
+        "*/ evil_sym",
+        "*/ evil_impl",
+        "*/ evil_t15",
+        rlo
+      )
+    );
+    const auto cpp_ok = xar_st_m_chk(cpp, _has("\\ //"), _no("\nevil_param", "\nevil_eff2", "?\?=", rlo));
+    const auto other_ok = al_and(
+      xar_st_m_chk(go, _no("\nevil_param", "\nevil_eff2", rlo)),
+      [&]() -> AlVal {
+        return al_and(
+          xar_st_m_chk(erl, _no("\nevil_param", "\nevil_eff2", rlo)),
+          [&]() -> AlVal {
+            return al_and(
+              xar_st_m_chk(sw, _no("\nevil_param", "\nevil_eff2", rlo)),
+              [&]() -> AlVal {
+                return xar_st_m_chk(kt, _no("\nevil_param", "\nevil_eff2", rlo));
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto pyb = xar_which_cached("python3", td);
+    const auto nodeb = xar_which_cached("node", td);
+    const auto pyf = xar_path_join(td, "esc_inj.py");
+    const auto jsf = xar_path_join(td, "esc_inj.js");
+    [[maybe_unused]] const auto _wp = al_write_file(pyf, py);
+    [[maybe_unused]] const auto _wj = al_write_file(jsf, js);
+    const auto py_syn = ((al_is_null(pyb) || (al_len(pyb) == int64_t{0})) ? true : (al_head(al_sys_exec(al_list(pyb, "-m", "py_compile", pyf), "")) == int64_t{0}));
+    const auto js_syn = ((al_is_null(nodeb) || (al_len(nodeb) == int64_t{0})) ? true : (al_head(al_sys_exec(al_list(nodeb, "--check", jsf), "")) == int64_t{0}));
+    const auto ok = al_and(
+      rs_ok,
+      [&]() -> AlVal {
+        return al_and(
+          py_ok,
+          [&]() -> AlVal {
+            return al_and(
+              js_ok,
+              [&]() -> AlVal {
+                return al_and(
+                  cpp_ok,
+                  [&]() -> AlVal {
+                    return al_and(
+                      other_ok,
+                      [&]() -> AlVal {
+                        return al_and(py_syn, [&]() -> AlVal { return js_syn; });
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    (void)(xar_safe_unlink(pyf));
+    (void)(xar_safe_unlink(jsf));
+    return xar_st_report(
+      "render-esc-inject",
+      ok,
+      al_if(al_truthy(ok), [&]() { return "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"; }, [&]() { return al_cat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn)); })
     );
   }
 }

@@ -3343,7 +3343,11 @@ xar_t15_erl_where_comment(Hdr, Env, Stbl) ->
     Cs = xar_t15_where(Hdr),
     case (Cs =:= nil orelse Cs =:= []) of
         true -> "";
-        false -> ("% where " ++ string_join(xar_map_list(Cs, fun(C) -> xar_t15_erl_fmt_constraint(C, Env, Stbl, nil) end), ", ") ++ "\n")
+        false ->
+            ("% where " ++ xar_sanitize_comment(
+    string_join(xar_map_list(Cs, fun(C) -> xar_t15_erl_fmt_constraint(C, Env, Stbl, nil) end), ", "),
+    nil
+) ++ "\n")
     end.
 
 %% Format one `:where` constraint for an Erlang `% where` or `% requires` comment.
@@ -3473,15 +3477,18 @@ xar_t15_erl_render_impl(F, Env, Stbl, Doc, Annotate) ->
     ReqCmt = case (Icons =:= nil orelse Icons =:= []) of
         true -> "";
         false ->
-            ("% requires: " ++ string_join(
-    xar_map_list(Icons, fun(C) -> xar_t15_erl_fmt_constraint(C, Env, Stbl, Tpset) end),
-    ", "
+            ("% requires: " ++ xar_sanitize_comment(
+    string_join(
+        xar_map_list(Icons, fun(C) -> xar_t15_erl_fmt_constraint(C, Env, Stbl, Tpset) end),
+        ", "
+    ),
+    nil
 ) ++ "\n")
     end,
     Acmt = bytes_concat(
         xar_map_list(
             xar_t15_assocs(F),
-            fun(A) -> ("% type " ++ xar_erl_tvar_name(string:lowercase(al_str(al_car(al_cdr(A))))) ++ " = " ++ xar_erl_render_type(al_nth(2, A), Env, Stbl, Tpset) ++ "\n") end
+            fun(A) -> ("% type " ++ xar_erl_tvar_name(string:lowercase(al_str(al_car(al_cdr(A))))) ++ " = " ++ xar_sanitize_comment(xar_erl_render_type(al_nth(2, A), Env, Stbl, Tpset), nil) ++ "\n") end
         )
     ),
     (Doc ++ Ann ++ "% Alien impl (" ++ Tname ++ " " ++ xar_sanitize_comment(string_join(xar_map_list(Patterns, 'xar-ty-expr-label'), " "), nil) ++ ") [" ++ string:lowercase(xar_t15_witness_raw(Trait, Patterns)) ++ "]\n" ++ ReqCmt ++ Acmt ++ xar_erl_render_impl_defs(Mems, Env, Stbl, Annotate, nil)).
@@ -5695,7 +5702,7 @@ end ++ "\n");
                     Sups,
                     fun(S_1) -> Sn = xar_trait_pascal_in(al_str(al_car(S_1)), Env, StblTp, Kw, "js"),
                         Sa = xar_t15_pjtr_render_super_app(S_1, Env, StblTp, Kw, "js"),
-                        (" * @see " ++ Sn ++ " supertrait: every " ++ Tname ++ " impl also implements " ++ Sa ++ "\n") end
+                        (" * @see " ++ Sn ++ " supertrait: every " ++ Tname ++ " impl also implements " ++ xar_sanitize_comment(Sa, true) ++ "\n") end
                 )
             ),
             ("/**\n * " ++ Note ++ "\n" ++ case (AllTvs =:= nil orelse AllTvs =:= []) of
@@ -5838,8 +5845,8 @@ end ++ "\n");
     false -> (" " ++ xar_impl_obj_entries(Tbl, nil) ++ " ")
 end ++ "})"),
             case (Tvars =:= nil orelse Tvars =:= []) of
-                true -> (Bodies_1 ++ "/** " ++ Note ++ " @type {" ++ Tname ++ "<" ++ TargsS ++ ">} */\n" ++ "const " ++ Label ++ " = " ++ Obj ++ ";\n\n");
-                false -> (Bodies_1 ++ "/** " ++ Note ++ Cnote ++ " @template " ++ string_join(Tvars, ", ") ++ " @returns {" ++ Tname ++ "<" ++ TargsS ++ ">} */\n" ++ "const " ++ Label ++ " = () => " ++ Obj ++ ";\n\n")
+                true -> (Bodies_1 ++ "/** " ++ Note ++ " @type {" ++ Tname ++ "<" ++ xar_sanitize_comment(TargsS, true) ++ ">} */\n" ++ "const " ++ Label ++ " = " ++ Obj ++ ";\n\n");
+                false -> (Bodies_1 ++ "/** " ++ Note ++ xar_sanitize_comment(Cnote, true) ++ " @template " ++ string_join(Tvars, ", ") ++ " @returns {" ++ Tname ++ "<" ++ xar_sanitize_comment(TargsS, true) ++ ">} */\n" ++ "const " ++ Label ++ " = () => " ++ Obj ++ ";\n\n")
             end;
             false -> case (Lang =:= "ts") of
                 true -> Bodies_2 = xar_render_impl_bodies(Renamed, Env, Stbl, "ts", nil),
@@ -5853,7 +5860,7 @@ end ++ "})"),
                 end,
                 case (Tvars =:= nil orelse Tvars =:= []) of
                     true -> (Bodies_2 ++ "/** " ++ Note ++ " */\nexport const " ++ Label ++ Tann ++ " = {" ++ Ents ++ "};\n\n");
-                    false -> (Bodies_2 ++ "/** " ++ Note ++ Cnote ++ " */\nexport const " ++ Label ++ " = <" ++ string_join(Tvars, ", ") ++ ">()" ++ Tann ++ " => ({" ++ Ents ++ "});\n\n")
+                    false -> (Bodies_2 ++ "/** " ++ Note ++ xar_sanitize_comment(Cnote, true) ++ " */\nexport const " ++ Label ++ " = <" ++ string_join(Tvars, ", ") ++ ">()" ++ Tann ++ " => ({" ++ Ents ++ "});\n\n")
                 end;
                 false -> case al_truthy(HasTrait) of
                     true -> StD = xar_stbl_rust_dyn(StblIp, "rust"),

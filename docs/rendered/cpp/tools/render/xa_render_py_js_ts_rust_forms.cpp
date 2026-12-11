@@ -662,7 +662,10 @@ inline int64_t al_f16_narrow(double x) {
       } else if (al_equal(lang, "py")) {
         return al_cat("    def ", nm, "(self", al_if((al_len(ps) == int64_t{0}), [&]() { return ""; }, [&]() { return al_cat(", ", ps); }), ")", al_if(al_is_null(rt), [&]() { return ""; }, [&]() { return al_cat(" -> ", rt); }), ": ...\n");
       } else if (al_equal(lang, "js")) {
-        return al_cat(" * @property {(", ps, ") => ", al_if(al_is_null(rt), [&]() { return "any"; }, [&]() { return rt; }), "} ", nm, "\n");
+        return al_cat(" * @property {(", xar_sanitize_comment(ps, true), ") => ", xar_sanitize_comment(
+          al_if(al_is_null(rt), [&]() { return "any"; }, [&]() { return rt; }),
+          true
+        ), "} ", nm, "\n");
       } else if (al_equal(lang, "ts")) {
         return al_cat("  ", nm, "(", ps, "): ", al_if(al_is_null(rt), [&]() { return "unknown"; }, [&]() { return rt; }), ";\n");
       } else {

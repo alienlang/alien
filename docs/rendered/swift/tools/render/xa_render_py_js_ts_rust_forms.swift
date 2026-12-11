@@ -80,7 +80,7 @@ private func xarPjtrMTraitMethods(_ ms: Any?, _ tyvar: String, _ env: Any?, _ st
             } else if lang == "py" {
                 return "    def " + nm + "(self" + (Int64(ps.count) == 0 ? "" : ", " + ps) + ")" + (rt == nil ? "" : " -> " + rt) + ": ...\n"
             } else if lang == "js" {
-                return " * @property {(" + ps + ") => " + (rt == nil ? "any" : rt) + "} " + nm + "\n"
+                return " * @property {(" + xarSanitizeComment(ps, true) + ") => " + xarSanitizeComment((rt == nil ? "any" : rt), true) + "} " + nm + "\n"
             } else if lang == "ts" {
                 return "  " + nm + "(" + ps + "): " + (rt == nil ? "unknown" : rt) + ";\n"
             } else {

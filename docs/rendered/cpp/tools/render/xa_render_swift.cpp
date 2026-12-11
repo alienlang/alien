@@ -649,18 +649,37 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
         al_fx_add(i, int64_t{1}),
         al_cons(" ", xar_cge_flush(s, seg, al_fx_add(i, int64_t{1}), acc))
       );
+    } else if (al_truthy(xar_core_m_ls_ps_p(s, i, n, cc))) {
+      return xar_sk_sanitize_blk_loop(
+        s,
+        al_fx_add(i, int64_t{3}),
+        n,
+        al_fx_add(i, int64_t{3}),
+        al_cons(" ", xar_cge_flush(s, seg, i, acc))
+      );
     } else if (cc >= int64_t{128}) {
-      const auto k = xar_utf8_seq_len(s, i, n);
-      if (k > int64_t{0}) {
-        return xar_sk_sanitize_blk_loop(s, al_fx_add(i, k), n, seg, acc);
-      } else {
+      const auto bk = xar_cpp_bidi_len(s, i, n);
+      if (bk > int64_t{0}) {
         return xar_sk_sanitize_blk_loop(
           s,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           n,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           al_cons("?", xar_cge_flush(s, seg, i, acc))
         );
+      } else {
+        const auto k = xar_utf8_seq_len(s, i, n);
+        if (k > int64_t{0}) {
+          return xar_sk_sanitize_blk_loop(s, al_fx_add(i, k), n, seg, acc);
+        } else {
+          return xar_sk_sanitize_blk_loop(
+            s,
+            al_fx_add(i, int64_t{1}),
+            n,
+            al_fx_add(i, int64_t{1}),
+            al_cons("?", xar_cge_flush(s, seg, i, acc))
+          );
+        }
       }
     } else {
       return xar_sk_sanitize_blk_loop(s, al_fx_add(i, int64_t{1}), n, seg, acc);

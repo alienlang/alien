@@ -3091,7 +3091,8 @@ def xar_st_run_one(idx, td):
     elif al_equal(__xar_case_k, 26):
         a = xar_st_rev_parity(td)
         b = xar_st_audit_len_nan(td)
-        return (b if al_truthy(a) else None)
+        c = xar_st_render_esc_inject(td)
+        return ((c if al_truthy(b) else None) if al_truthy(a) else None)
     elif al_equal(__xar_case_k, 27):
         return xar_st_sol_5_compact()
     elif al_equal(__xar_case_k, 28):
