@@ -89,46 +89,57 @@
                       (orx (list f64)) (ory (list f64)) (orz (list f64)) (ort (list i64))) -> RingStepRes
     (if (null rx)
       (make-ringstepres rng sc rc cb boost sfx bx by bz bage orx ory orz ort)
-      (let* ((x (car rx)) (y (car ry)) (z0 (car rz)) (tp (car rt))
+      (let* ((x (car rx))
+             (y (car ry))
+             (z0 (car rz))
+             (tp (car rt))
              (z1 (f64- z0 dz))
              (crossed (and (f64> z0 1.65) (not (f64> z1 1.65)))))
-        (if crossed
-          (let* ((dx (f64- x px)) (dy (f64- y py))
-                 (d2 (f64+ (f64* dx dx) (f64* dy dy)))
-                 (hit (f64< d2 (f64* rad rad)))
-                 (r1 (gcore/ag-rng-next rng))
-                 (r2 (gcore/ag-rng-next r1))
-                 (r3 (gcore/ag-rng-next r2))
-                 (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 4.8))
-                 (ny (f64+ -0.2 (f64* (f64- (gcore/ag-rng-f64 r2) 0.5) 1.8)))
-                 (nz (f64+ z1 46.4))
-                 (ntp (fxmod (if (fx< r3 0) (fx- 0 r3) r3) 3))
-                 (ncb (if hit (if (fx< cb 12) (fx+ cb 1) 12) 1))
-                 (pts (if hit (fx* (fx+ 100 (fx* tp 50)) ncb) 0))
-                 (nsc (fx+ sc pts))
-                 (nrc (if hit (fx+ rc 1) rc))
-                 (nboost (if hit (m3/m3-clamp01 (f64+ boost (f64* 0.34 pb))) boost))
-                 (nsfx (if hit (if (fx= tp 1) 5 4) sfx))
-                 (nbx (if hit x bx)) (nby (if hit y by)) (nbz (if hit 2.4 bz)) (nbage (if hit 0.0 bage)))
-            (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
-                          px py dz rad r3 nsc nrc ncb nboost pb nsfx nbx nby nbz nbage
-                          (cons nx orx) (cons ny ory) (cons nz orz) (cons ntp ort)))
-          (if (f64< z1 0.5)
-            (let* ((r1 (gcore/ag-rng-next rng)) (r2 (gcore/ag-rng-next r1)) (r3 (gcore/ag-rng-next r2))
-                   (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 4.8))
-                   (ny (f64+ -0.2 (f64* (f64- (gcore/ag-rng-f64 r2) 0.5) 1.8)))
-                   (ntp (fxmod (if (fx< r3 0) (fx- 0 r3) r3) 3)))
-              (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
-                            px py dz rad r3 sc rc cb boost pb sfx bx by bz bage
-                            (cons nx orx) (cons ny ory) (cons (f64+ z1 46.4) orz) (cons ntp ort)))
-            (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
-                          px py dz rad rng sc rc cb boost pb sfx bx by bz bage
-                          (cons x orx) (cons y ory) (cons z1 orz) (cons tp ort)))))))
+        (cond
+          (crossed
+           (let* ((dx (f64- x px)) (dy (f64- y py))
+                  (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+                  (hit (f64< d2 (f64* rad rad)))
+                  (r1 (gcore/ag-rng-next rng))
+                  (r2 (gcore/ag-rng-next r1))
+                  (r3 (gcore/ag-rng-next r2))
+                  (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 4.8))
+                  (ny (f64+ -0.2 (f64* (f64- (gcore/ag-rng-f64 r2) 0.5) 1.8)))
+                  (nz (f64+ z1 46.4))
+                  (ntp (fxmod (if (fx< r3 0) (fx- 0 r3) r3) 3))
+                  (ncb (if hit (if (fx< cb 12) (fx+ cb 1) 12) 1))
+                  (pts (if hit (fx* (fx+ 100 (fx* tp 50)) ncb) 0))
+                  (nsc (fx+ sc pts))
+                  (nrc (if hit (fx+ rc 1) rc))
+                  (nboost (if hit (m3/m3-clamp01 (f64+ boost (f64* 0.34 pb))) boost))
+                  (nsfx (if hit (if (fx= tp 1) 5 4) sfx))
+                  (nbx (if hit x bx)) (nby (if hit y by)) (nbz (if hit 2.4 bz)) (nbage (if hit 0.0 bage)))
+             (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
+                           px py dz rad r3 nsc nrc ncb nboost pb nsfx nbx nby nbz nbage
+                           (cons nx orx) (cons ny ory) (cons nz orz) (cons ntp ort))))
+          ((f64< z1 0.5)
+           (let* ((r1 (gcore/ag-rng-next rng)) (r2 (gcore/ag-rng-next r1)) (r3 (gcore/ag-rng-next r2))
+                  (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 4.8))
+                  (ny (f64+ -0.2 (f64* (f64- (gcore/ag-rng-f64 r2) 0.5) 1.8)))
+                  (ntp (fxmod (if (fx< r3 0) (fx- 0 r3) r3) 3)))
+             (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
+                           px py dz rad r3 sc rc cb boost pb sfx bx by bz bage
+                           (cons nx orx) (cons ny ory) (cons (f64+ z1 46.4) orz) (cons ntp ort))))
+          (t
+           (update-rings (cdr rx) (cdr ry) (cdr rz) (cdr rt)
+                         px py dz rad rng sc rc cb boost pb sfx bx by bz bage
+                         (cons x orx) (cons y ory) (cons z1 orz) (cons tp ort)))))))
 
   (def- step-one ((st AetherDriftState) (inp gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (dt-us i64)) -> AetherDriftState
-    (let* ((params (match ov-opt ((r/None) (aetherdriftstate-params st)) ((r/Some ov) (gcore/agoverride-params ov))))
-           (mut-gen (match ov-opt ((r/None) (aetherdriftstate-mut-gen st)) ((r/Some ov) (gcore/agoverride-gen ov))))
-           (has-agov (match ov-opt ((r/None) (aetherdriftstate-has-agov st)) ((r/Some _) 1)))
+    (let* ((params (match ov-opt
+                     ((r/None) (aetherdriftstate-params st))
+                     ((r/Some ov) (if (gcore/agoverride-has-params ov) (gcore/agoverride-params ov) (aetherdriftstate-params st)))))
+           (mut-gen (match ov-opt
+                      ((r/None) (aetherdriftstate-mut-gen st))
+                      ((r/Some ov) (if (gcore/agoverride-has-params ov) (gcore/agoverride-gen ov) (aetherdriftstate-mut-gen st)))))
+           (has-agov (match ov-opt
+                       ((r/None) (aetherdriftstate-has-agov st))
+                       ((r/Some ov) (if (gcore/agoverride-has-params ov) 1 (aetherdriftstate-has-agov st)))))
            (p-speed (m3/m3-clamp (f64-vec-ref params 0) 0.6 2.2))
            (p-grip  (m3/m3-clamp (f64-vec-ref params 1) 0.5 2.0))
            (p-ring  (m3/m3-clamp (f64-vec-ref params 2) 0.75 1.8))
@@ -136,7 +147,8 @@
            (vw (if (fx< (gcore/aginput-vw inp) 160) (aetherdriftstate-vw st) (gcore/aginput-vw inp)))
            (vh (if (fx< (gcore/aginput-vh inp) 160) (aetherdriftstate-vh st) (gcore/aginput-vh inp)))
            (dt (f64* (f64 (if (fx<= dt-us 0) 16667 (if (fx> dt-us 50000) 50000 dt-us))) 0.000001))
-           (kd (gcore/aginput-keys-down inp)) (kp (gcore/aginput-keys-pressed inp))
+           (kd (gcore/aginput-keys-down inp))
+           (kp (gcore/aginput-keys-pressed inp))
            (pflags (gcore/aginput-ptr-flags inp))
            (ax0 (f64+ (if (not (fx= (fxand kd 1) 0)) -1.0 0.0) (if (not (fx= (fxand kd 2) 0)) 1.0 0.0)))
            (ay0 (f64+ (if (not (fx= (fxand kd 4) 0)) 1.0 0.0) (if (not (fx= (fxand kd 8) 0)) -1.0 0.0)))
@@ -146,10 +158,20 @@
            (has-key (or (not (fx= (fxand kd 15) 0)) ptr-on))
            (auto-x (f64* (gcore/ag-sin (f64* (f64 (aetherdriftstate-tick st)) 0.032)) 1.65))
            (auto-y (f64+ -0.2 (f64* (gcore/ag-cos (f64* (f64 (aetherdriftstate-tick st)) 0.045)) 0.52)))
-           (ax (if ptr-on (m3/m3-clamp (f64* (f64- ptx (aetherdriftstate-px st)) 2.4) -1.5 1.5)
-                 (if has-key ax0 (m3/m3-clamp (f64* (f64- auto-x (aetherdriftstate-px st)) 1.4) -1.0 1.0))))
-           (ay (if ptr-on (m3/m3-clamp (f64* (f64- pty (aetherdriftstate-py st)) 2.4) -1.5 1.5)
-                 (if has-key ay0 (m3/m3-clamp (f64* (f64- auto-y (aetherdriftstate-py st)) 1.4) -1.0 1.0))))
+           (ax
+             (cond
+               (ptr-on
+                (m3/m3-clamp (f64* (f64- ptx (aetherdriftstate-px st)) 2.4) -1.5 1.5))
+               (has-key ax0)
+               (t
+                (m3/m3-clamp (f64* (f64- auto-x (aetherdriftstate-px st)) 1.4) -1.0 1.0))))
+           (ay
+             (cond
+               (ptr-on
+                (m3/m3-clamp (f64* (f64- pty (aetherdriftstate-py st)) 2.4) -1.5 1.5))
+               (has-key ay0)
+               (t
+                (m3/m3-clamp (f64* (f64- auto-y (aetherdriftstate-py st)) 1.4) -1.0 1.0))))
            (want-boost (or (not (fx= (fxand kd 16) 0)) (not (fx= (fxand kp 16) 0))))
            (b0 (aetherdriftstate-boost st))
            (boosting (and want-boost (f64> b0 0.04)))
@@ -197,7 +219,7 @@
                          ((r/Some ov) (r/Ok (r/Some ov)))))))
          (match ov-res
            ((r/Err rc) (cons rc st))
-           ((r/Ok ov-opt) (cons 0 (step-one st inp ov-opt dt-us))))))))
+           ((r/Ok ov-opt) (cons 1 (step-one st inp ov-opt dt-us))))))))
 
   (def- emit-canyon ((db gdraw/AgDrawBuf) (k i64) (zsc f64) (camx f64) (camy f64)
                      (cx f64) (cy f64) (focal f64) (cr f64) (sr f64) (mut-gen i64)) -> gdraw/AgDrawBuf
@@ -289,12 +311,15 @@
                   d15)))
       (gdraw/agdl-finish d16)))
 
+  ;; Appends canonicalized f64 elements of xs onto sb.
   (def- push-f64-list ((sb !strbuf) (xs (list f64))) -> !strbuf
-    (if (null xs) sb (push-f64-list (strbuf-push-f64! sb (car xs)) (cdr xs))))
+    (if (null xs) sb (push-f64-list (strbuf-push-f64! sb (gcore/ag-norm0 (car xs))) (cdr xs))))
 
+  ;; Appends u32 elements of xs onto sb.
   (def- push-u32-list ((sb !strbuf) (xs (list i64))) -> !strbuf
     (if (null xs) sb (push-u32-list (strbuf-push-u32! sb (car xs)) (cdr xs))))
 
+  ;; Encodes an AGST v1 snapshot of st with canonical f64 body fields and valid header invariants.
   (def ad-snapshot ((st AetherDriftState)) -> str
     (let* (((sb !strbuf) (strbuf-new 360))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
@@ -305,14 +330,14 @@
                            (aetherdriftstate-score st)) (aetherdriftstate-rings-cleared st)))
            ((sb !strbuf) (strbuf-push-u32! sb (aetherdriftstate-combo st)))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (aetherdriftstate-px st)) (aetherdriftstate-py st))
-                           (aetherdriftstate-vx st)) (aetherdriftstate-vy st)))
+                           (gcore/ag-norm0 (aetherdriftstate-px st))) (gcore/ag-norm0 (aetherdriftstate-py st)))
+                           (gcore/ag-norm0 (aetherdriftstate-vx st))) (gcore/ag-norm0 (aetherdriftstate-vy st))))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (aetherdriftstate-bank st)) (aetherdriftstate-cam-x st))
-                           (aetherdriftstate-cam-y st)) (aetherdriftstate-cam-roll st)))
+                           (gcore/ag-norm0 (aetherdriftstate-bank st))) (gcore/ag-norm0 (aetherdriftstate-cam-x st)))
+                           (gcore/ag-norm0 (aetherdriftstate-cam-y st))) (gcore/ag-norm0 (aetherdriftstate-cam-roll st))))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (aetherdriftstate-speed st)) (aetherdriftstate-boost st))
-                           (aetherdriftstate-z-scroll st)))
+                           (gcore/ag-norm0 (aetherdriftstate-speed st))) (gcore/ag-norm0 (aetherdriftstate-boost st)))
+                           (gcore/ag-norm0 (aetherdriftstate-z-scroll st))))
            ((sb !strbuf) (push-f64-list sb (aetherdriftstate-rx st)))
            ((sb !strbuf) (push-f64-list sb (aetherdriftstate-ry st)))
            ((sb !strbuf) (push-f64-list sb (aetherdriftstate-rz st)))
@@ -321,18 +346,41 @@
            (agov (if (not (fx= (aetherdriftstate-has-agov st) 0))
                    (gcore/ag-encode-agov-params-only (aetherdriftstate-mut-gen st) (aetherdriftstate-params st))
                    "")))
-      (gcore/ag-encode-agst (ad-schema-hash) (aetherdriftstate-tick st) 0 0 0
-                            (aetherdriftstate-score st) (aetherdriftstate-rings-cleared st)
+      (gcore/ag-encode-agst (ad-schema-hash) (aetherdriftstate-tick st)
+                            (aetherdriftstate-score st) 0 0 0 0
                             (ad-fixed-dt-us) (aetherdriftstate-commit-seq st) agov body)))
 
-  (def- read-f64-list ((s str) (off i64) (n i64)) -> (list f64)
-    (if (fx<= n 0) nil
-      (cons (bytes-f64-at s off) (read-f64-list s (fx+ off 8) (fx- n 1)))))
+  ;; Reads n canonical f64 values from s starting at off, returning None on any NaN/Inf/-0.0.
+  (def- read-f64-list ((s str) (off i64) (n i64)) -> (r/Option (list f64))
+    (if (fx<= n 0)
+      (r/Some nil)
+      (let ((x (bytes-f64-at s off)))
+        (if (not (gcore/ag-f64-canonical? x))
+          (r/None)
+          (match (read-f64-list s (fx+ off 8) (fx- n 1))
+            ((r/None) (r/None))
+            ((r/Some rest) (r/Some (cons x rest))))))))
 
-  (def- read-u32-list ((s str) (off i64) (n i64)) -> (list i64)
-    (if (fx<= n 0) nil
-      (cons (bytes-u32-at s off) (read-u32-list s (fx+ off 4) (fx- n 1)))))
+  ;; Reads n ring type tags from s starting at off, rejecting tags outside [0, 2].
+  (def- read-rtype-list ((s str) (off i64) (n i64)) -> (r/Option (list i64))
+    (if (fx<= n 0)
+      (r/Some nil)
+      (let ((tp (bytes-u32-at s off)))
+        (if (or (fx< tp 0) (fx> tp 2))
+          (r/None)
+          (match (read-rtype-list s (fx+ off 4) (fx- n 1))
+            ((r/None) (r/None))
+            ((r/Some rest) (r/Some (cons tp rest))))))))
 
+  ;; Verifies that all n consecutive f64 scalars at b[off..] are canonical (finite, non--0.0).
+  (def- body-f64s-canonical? ((b str) (off i64) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((gcore/ag-f64-canonical? (bytes-f64-at b off))
+       (body-f64s-canonical? b (fx+ off 8) (fx- n 1)))
+      (t nil)))
+
+  ;; Decodes and validates an AGST v1 snapshot body into an AetherDriftState.
   (def ad-restore ((raw str)) -> (r/Result AetherDriftState i64)
     (let* ((contract (ad-param-contract))
            (vrc (gcore/ag-verify-agst-envelope raw (ad-schema-hash) (ad-fixed-dt-us) contract)))
@@ -347,30 +395,46 @@
                       (ov-opt (if (fx= has-agov 1) (gcore/ag-parse-agov (gcore/ag-agst-extract-params-agov raw) contract t) (r/None)))
                       (params (match ov-opt ((r/Some ov) (gcore/agoverride-params ov)) ((r/None) (gcore/ag-param-contract-defaults contract))))
                       (mgen (match ov-opt ((r/Some ov) (gcore/agoverride-gen ov)) ((r/None) 0)))
-                      (vw (bytes-u32-at b 8)) (vh (bytes-u32-at b 12)))
-                 (if (or (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192))
+                      (vw (bytes-u32-at b 8)) (vh (bytes-u32-at b 12))
+                      (combo (bytes-u32-at b 32))
+                      (boost (bytes-f64-at b 108)))
+                 (if (or (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
+                         (fx< combo 1) (fx> combo 12)
+                         (not (body-f64s-canonical? b 36 11))
+                         (f64< boost 0.0) (f64> boost 1.0))
                    (r/Err (gcore/ag-err-bad-input))
-                   (r/Ok (make-aetherdriftstate
-                           (bytes-u32-at b 0) (bytes-u32-at b 4) vw vh
-                           (bytes-u32-at b 16) (bytes-u32-at b 20)
-                           (bytes-u32-at b 24) (bytes-u32-at b 28) (bytes-u32-at b 32) mgen has-agov
-                           (bytes-f64-at b 36) (bytes-f64-at b 44) (bytes-f64-at b 52) (bytes-f64-at b 60)
-                           (bytes-f64-at b 68) (bytes-f64-at b 76) (bytes-f64-at b 84) (bytes-f64-at b 92)
-                           (bytes-f64-at b 100) (bytes-f64-at b 108) (bytes-f64-at b 116)
-                           0.0 0.0 0.0 99.0
-                           (read-f64-list b 124 8) (read-f64-list b 188 8)
-                           (read-f64-list b 252 8) (read-u32-list b 316 8)
-                           0 params)))))))))))
+                   (match (read-f64-list b 124 8)
+                     ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                     ((r/Some rx)
+                      (match (read-f64-list b 188 8)
+                        ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                        ((r/Some ry)
+                         (match (read-f64-list b 252 8)
+                           ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                           ((r/Some rz)
+                            (match (read-rtype-list b 316 8)
+                              ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                              ((r/Some rtype)
+                               (r/Ok (make-aetherdriftstate
+                                       (bytes-u32-at b 0) (bytes-u32-at b 4) vw vh
+                                       (bytes-u32-at b 16) (bytes-u32-at b 20)
+                                       (bytes-u32-at b 24) (bytes-u32-at b 28) combo mgen has-agov
+                                       (bytes-f64-at b 36) (bytes-f64-at b 44) (bytes-f64-at b 52) (bytes-f64-at b 60)
+                                       (bytes-f64-at b 68) (bytes-f64-at b 76) (bytes-f64-at b 84) (bytes-f64-at b 92)
+                                       (bytes-f64-at b 100) boost (bytes-f64-at b 116)
+                                       0.0 0.0 0.0 99.0
+                                       rx ry rz rtype
+                                       0 params)))))))))))))))))))
 
+  ;; Emits the canonical 512-byte packed f64[64] telemetry buffer for AGMP v2 live mutators.
   (def ad-telemetry ((st AetherDriftState)) -> str
     (let* (((sb !strbuf) (strbuf-new 512))
-           ((sb !strbuf) (strbuf-push-f64! sb (f64 (aetherdriftstate-tick st))))
-           ((sb !strbuf) (strbuf-push-f64! sb (f64 (aetherdriftstate-score st))))
-           ((sb !strbuf) (strbuf-push-f64! sb (f64 (aetherdriftstate-combo st))))
-           ((sb !strbuf) (strbuf-push-f64! sb (f64 (aetherdriftstate-rings-cleared st))))
-           ((sb !strbuf) (strbuf-push-f64! sb (aetherdriftstate-px st)))
-           ((sb !strbuf) (strbuf-push-f64! sb (aetherdriftstate-py st)))
-           ((sb !strbuf) (strbuf-push-f64! sb (f64 (aetherdriftstate-mut-gen st))))
-           ((sb !strbuf) (push-f64-zeros sb 57)))
-      (strbuf-to-str sb)))
-)
+           ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+                           (f64 (aetherdriftstate-tick st))) (f64 (aetherdriftstate-score st)))
+                           (f64 (aetherdriftstate-combo st))) (f64 (aetherdriftstate-rings-cleared st))))
+           ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+                           (gcore/ag-norm0 (aetherdriftstate-px st))) (gcore/ag-norm0 (aetherdriftstate-py st)))
+                           (f64 (aetherdriftstate-mut-gen st))) (gcore/ag-norm0 (aetherdriftstate-speed st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-norm0 (aetherdriftstate-boost st))))
+           ((sb !strbuf) (push-f64-zeros sb 55)))
+      (strbuf-to-str sb))))
