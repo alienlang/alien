@@ -104,6 +104,13 @@ typedef struct MemSnap {
 
 static MemSnap sample_proc_status(void) {
     MemSnap m = {0u, 0u, 0u};
+#if defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        m.vm_hwm_kib = (uint64_t)ru.ru_maxrss / 1024u;
+    }
+    return m;
+#else
     FILE *fp = fopen("/proc/self/status", "r");
     if (fp == NULL) return m;
     char line[256];
@@ -118,6 +125,7 @@ static MemSnap sample_proc_status(void) {
     }
     fclose(fp);
     return m;
+#endif
 }
 
 static uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
@@ -186,11 +194,18 @@ static int64_t evict_one_file(const char *path) {
         close(fd);
         return 0;
     }
+#if defined(__APPLE__)
+    /* Darwin lacks posix_fadvise(POSIX_FADV_DONTNEED); F_NOCACHE + msync(MS_INVALIDATE)
+     * is best-effort and actual residual residency is reported honestly via mincore(). */
+    (void)fsync(fd);
+    (void)fcntl(fd, F_NOCACHE, 1);
+#else
     (void)fdatasync(fd);
     if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {
         close(fd);
         return -1;
     }
+#endif
     long pgsz = sysconf(_SC_PAGESIZE);
     size_t pg = (pgsz > 0) ? (size_t)pgsz : 4096u;
     size_t sz = (size_t)st.st_size;
@@ -200,7 +215,12 @@ static int64_t evict_one_file(const char *path) {
         return -1;
     }
     size_t npg = (sz + pg - 1u) / pg;
+#if defined(__APPLE__)
+    (void)msync(m, sz, MS_INVALIDATE);
+    char *vec = (char *)calloc(npg, 1u);
+#else
     unsigned char *vec = (unsigned char *)calloc(npg, 1u);
+#endif
     if (vec == NULL) {
         munmap(m, sz);
         close(fd);
@@ -214,7 +234,7 @@ static int64_t evict_one_file(const char *path) {
         return -1;
     }
     for (size_t i = 0u; i < npg; i++) {
-        if (vec[i] & 1u) resident++;
+        if (((unsigned char)vec[i]) & 1u) resident++;
     }
     free(vec);
     munmap(m, sz);

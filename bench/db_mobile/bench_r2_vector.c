@@ -257,7 +257,13 @@ static int64_t evict_and_mincore(const char *path) {
         close(efd);
         return -1;
     }
+#if defined(__APPLE__)
+    /* Darwin lacks posix_fadvise(POSIX_FADV_DONTNEED); F_NOCACHE + msync(MS_INVALIDATE)
+     * is best-effort and actual residual residency is reported honestly via mincore(). */
+    (void)fcntl(efd, F_NOCACHE, 1);
+#else
     (void)posix_fadvise(efd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     size_t sz = (size_t)st.st_size;
     long pgsz = sysconf(_SC_PAGESIZE);
     size_t pg = (pgsz >= 4096) ? (size_t)pgsz : 4096u;
@@ -265,7 +271,12 @@ static int64_t evict_and_mincore(const char *path) {
     void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, efd, 0);
     close(efd);
     if (p == MAP_FAILED) return -1;
+#if defined(__APPLE__)
+    (void)msync(p, sz, MS_INVALIDATE);
+    char *vec = (char *)calloc(npg, 1u);
+#else
     unsigned char *vec = (unsigned char *)calloc(npg, 1u);
+#endif
     if (vec == NULL) {
         munmap(p, sz);
         return -1;
@@ -273,7 +284,7 @@ static int64_t evict_and_mincore(const char *path) {
     int64_t res = 0;
     if (mincore(p, sz, vec) == 0) {
         for (size_t i = 0u; i < npg; i++) {
-            if ((vec[i] & 1u) != 0u) res++;
+            if ((((unsigned char)vec[i]) & 1u) != 0u) res++;
         }
     } else {
         res = -1;
