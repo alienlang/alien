@@ -437,7 +437,8 @@
 (def xa-air-opt-kb-hconst (args)
   (let ((a0 (car args)))
     (cond
-      ((and (eq (xa-air-v-op-tag a0) 'imm-i) (numberp (xa-air-v-op-arg1 a0)) (not (f64p (xa-air-v-op-arg1 a0))))
+      ((and (eq (xa-air-v-op-tag a0) 'imm-i) (numberp (xa-air-v-op-arg1 a0)) (not (f64p (xa-air-v-op-arg1 a0)))
+            (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a0)))
        (xa-air-opt-kb-k (xa-air-opt-kb-wrap (* 8 (xa-air-v-op-arg1 a0)))))
       ((eq (xa-air-v-op-tag a0) 'imm-nil) (xa-air-opt-kb-k 7))
       (t nil))))
