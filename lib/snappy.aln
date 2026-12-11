@@ -258,5 +258,5 @@
     (let ((n (len s)))
       (if (fx> n (w/string-limit)) (r/Err (w/string-limit-error))
         (let* (((b !strbuf) (strbuf-push-str! (strbuf-new (fx+ 16 (fx+ n (fxshr n 5)))) (w/uvar n)))
-               (out (strbuf-to-str (scan s 0 0 n (i32-vec-make 8192 -65536) b))))
-          (if (fx> (len out) (w/string-limit)) (r/Err (w/string-limit-error)) (r/Ok out)))))))
+               ((sb !strbuf) (scan s 0 0 n (i32-vec-make 8192 -65536) b)))
+          (if (fx> (strbuf-len sb) (w/string-limit)) (r/Err (w/string-limit-error)) (r/Ok (strbuf-to-str sb))))))))
