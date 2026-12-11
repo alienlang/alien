@@ -946,6 +946,8 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const hoistBclo = (pairp(wt2) ? head(wt2) : null);
   const hoistTgt = ((pairp(wt2) && pairp(tail(wt2))) ? head(tail(wt2)) : null);
   const kdCtx = ((pairp(wt2) && pairp(tail(wt2)) && pairp(tail(tail(wt2)))) ? head(tail(tail(wt2))) : null);
+  const wt5 = ((pairp(wt2) && pairp(tail(wt2)) && pairp(tail(tail(wt2)))) ? tail(tail(tail(wt2))) : null);
+  const ptwFacts = (pairp(wt5) ? head(wt5) : null);
   const m0 = xaCmodUpd(
     cmodw,
     _code,
@@ -972,7 +974,7 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
   const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
   const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
-  const res = xaAirM4bParFusedChunkLoop(
+  const res = xaAirM4bParFusedChunkLoopEx(
     chunkHfuncs,
     dataKinds,
     fnLblMap,
@@ -988,7 +990,8 @@ function xaAirM4bParFusedHfuncChunk(task) {
     new Map(),
     null,
     pctx,
-    kdCtx
+    kdCtx,
+    ptwFacts
   );
   const mf = nth(0n, res);
   const csst = nth(1n, res);
@@ -1442,7 +1445,12 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
   const target = xaAirRaTargetX64();
-  const wopts = [preJitP, prof, bcloTbl, target, kdCtx];
+  const ptwFacts = (
+    (head(lSp) === null)
+      ? null
+      : cons(xaBeX64ComputeNogcFns(head(lSp)), xaBeX64ComputeNhrFns(head(lSp)))
+  );
+  const wopts = [preJitP, prof, bcloTbl, target, kdCtx, ptwFacts];
   if (al_truthy(preJitP)) {
     const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, sym("hfn"), null);
     const topTask = (

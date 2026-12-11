@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3781,6 +3781,589 @@ export function xaAirIpaLrNarrowInter(ks: unknown, mOld: unknown, mNew: unknown,
     } else {
       return null;
     }
+  }
+}
+
+/**
+ * Box-forwarding fixtures, part 1: unboxes of a raw parameter's box in two blocks (forwarded, box deleted), a
+ * value-only re-box of a proven `f64` join parameter (replaced), the same re-box returned, consed or `eq`-compared
+ * (kept), and a re-box of a parameter not proven `f64` (kept with its unbox). Each re-boxed value is a parameter of a
+ * block the entry jumps to, so only the identity and proof rules can keep its box.
+ */
+export function xaAirSroaStBxSrcA(): unknown {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const rb = "      (= (u f64) (h.f64.unbox v))\n      (= (b val) (h.f64.box u) (facts (kind f64)))\n";
+  const e1 = ("    (block entry ((v0 val ((kind f64))))\n      (jump k v0))\n    (block k ((v val ((kind f64))))\n" + rb);
+  const e2 = "      (jump k v0))\n    (block k ((v val";
+  return ("  (func bx_fwd ((x f64) (c b1)) -> (f64)\n" + hd + "    (block entry ((x f64) (c b1))\n" + "      (= (b val) (h.f64.box x) (facts (kind f64)))\n      (br c l r))\n" + "    (block l ()\n      (= (u f64) (h.f64.unbox b))\n      (ret u))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2)))\n" + "  (func bx_rebox ((v0 val ((kind f64))) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (w val ((kind f64))))\n" + e2 + " ((kind f64))))\n" + rb + "      (= (r val) (call.rt (sym rt_b_f64_add) b w))\n      (ret r)))\n" + "  (func bx_ret ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (ret b)))\n" + "  (func bx_cons ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (= (p val) (h.cons b v))\n      (ret p)))\n" + "  (func bx_eq ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (= (e b1) (h.eq b v))\n      (br e y n))\n" + "    (block y ()\n      (= (t1 val) (h.const t))\n      (ret t1))\n" + "    (block n ()\n      (= (n1 val) (h.const nil))\n      (ret n1)))\n" + "  (func bx_unproven ((v0 val) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val) (w val ((kind f64))))\n" + e2 + "))\n" + rb + "      (= (r val) (call.rt (sym rt_b_f64_add) b w))\n      (ret r)))\n");
+}
+
+/**
+ * Box-forwarding fixtures, part 2: re-boxes merged at a join whose parameter only feeds an `f64` multiply (replaced)
+ * or is returned (kept), an unbox through an `h.check` alias (forwarded), a two-level box chain (forwarded to the raw
+ * value), an unbox of a re-box re-targeted to the boxed source in its own block, the re-box of a checked field read
+ * (not raw-available: kept, its unbox not re-targeted), and the same chain without `loop-opt` (untouched).
+ */
+export function xaAirSroaStBxSrcB(): unknown {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const arms = ("    (block entry ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1))\n      (jump k v0 w0))\n" + "    (block k ((v val ((kind f64))) (w val ((kind f64))))\n      (br c l r))\n" + "    (block l ()\n      (= (u1 f64) (h.f64.unbox v))\n      (= (b1 val) (h.f64.box u1))\n      (jump j b1))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox w))\n      (= (b2 val) (h.f64.box u2))\n      (jump j b2))\n");
+  const chain = ("    (block entry ((x f64))\n      (= (b1 val) (h.f64.box x))\n      (= (u1 f64) (h.f64.unbox b1))\n" + "      (= (b2 val) (h.f64.box u1))\n      (jump j))\n" + "    (block j ()\n      (= (u2 f64) (h.f64.unbox b2))\n      (ret u2)))\n");
+  return ("  (func bx_join ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + arms + "    (block j ((p val))\n      (= (s val) (call.rt (sym rt_b_f64_mul) p p))\n      (= (o f64) (h.f64.unbox s))\n" + "      (ret o)))\n" + "  (func bx_join_ret ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1)) -> (val)\n" + hd + arms + "    (block j ((p val))\n      (ret p)))\n" + "  (func bx_alias ((x f64)) -> (f64)\n" + hd + "    (block entry ((x f64))\n" + "      (= (b val) (h.f64.box x) (facts (kind f64)))\n      (= (c val) (h.check (kind f64) b))\n" + "      (= (u f64) (h.f64.unbox c))\n      (ret u)))\n" + "  (func bx_chain ((x f64)) -> (f64)\n" + hd + chain + "  (func bx_retarget ((v0 val) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val) (c b1))\n      (jump k v0))\n" + "    (block k ((v val))\n      (= (u f64) (h.f64.unbox v))\n      (= (b val) (h.f64.box u))\n      (br c l r))\n" + "    (block l ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2))\n    (block r ()\n      (ret u)))\n" + "  (func bx_loaded ((p val) (w val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((p val) (w val ((kind f64))) (c b1))\n" + "      (= (f val) (l.load (type val) p (i 19)))\n      (= (g val) (h.check (kind f64) f))\n" + "      (= (u f64) (h.f64.unbox g))\n      (= (b val) (h.f64.box u) (facts (kind f64)))\n      (br c l r))\n" + "    (block l ()\n      (= (s val) (call.rt (sym rt_b_f64_add) b w))\n      (= (o f64) (h.f64.unbox s))\n      (ret o))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2)))\n" + "  (func bx_noattr ((x f64)) -> (f64)\n    (attrs (effects read write alloc move hp trap div))\n" + chain);
+}
+
+/** Text of the chained value-only re-boxes `u_i = unbox b_(i-1)`, `b_i = box u_i` for `i` from `i` to `n`. */
+export function xaAirSroaStBxChain(i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i > n)) {
+    return acc;
+  } else {
+    return xaAirSroaStBxChain(al_wrap((i + 1n)), n, (acc + "      (= (u" + al_str(i) + " f64) (h.f64.unbox b" + al_str(al_wrap((i - 1n))) + "))\n      (= (b" + al_str(i) + " val) (h.f64.box u" + al_str(i) + ") (facts (kind f64)))\n"));
+  }
+}
+
+/**
+ * Box-forwarding fixtures, part 3: a chain of 65 value-only re-boxes (every use resolves to the chain's root, not to a
+ * deleted link), and `unique` re-boxes merged into a `unique` join parameter (kept: the parameter's edges must stay
+ * unique).
+ */
+export function xaAirSroaStBxSrcC(): unknown {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  return ("  (func bx_deep ((v0 val ((kind f64))) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (w val ((kind f64))))\n      (jump k v0))\n    (block k ((b0 val ((kind f64))))\n" + xaAirSroaStBxChain(1n, 65n, "") + "      (= (r val) (call.rt (sym rt_b_f64_add) b65 w))\n      (ret r)))\n" + "  (func bx_unique ((v0 val ((kind f64))) (c b1)) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (jump k v0))\n    (block k ((v val ((kind f64))))\n      (br c l r))\n" + "    (block l ()\n      (= (u1 f64) (h.f64.unbox v))\n      (= (b1 val) (h.f64.box u1) (facts (kind f64) unique))\n      (jump j b1))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox v))\n      (= (b2 val) (h.f64.box u2) (facts (kind f64) unique))\n      (jump j b2))\n" + "    (block j ((p val ((kind f64) unique)))\n      (= (s val) (call.rt (sym rt_b_f64_add) p p))\n      (ret s)))\n");
+}
+
+/** Instruction `op` of function `fname` reads variable `vn` in some operand. */
+export function xaAirSroaStReadsP(m: unknown, fname: unknown, op: unknown, vn: unknown): unknown {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  return (
+    (!(fn === null))
+      ? xaAirSroaStReadsBlks(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), op, vn)
+      : null
+  );
+}
+
+/** Block walk of `xa-air-sroa-st-reads-p`. */
+export function xaAirSroaStReadsBlks(blocks: unknown, b: unknown, nb: unknown, op: unknown, vn: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy(xaAirSroaStReadsInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, op, vn))) {
+    return true;
+  } else {
+    return xaAirSroaStReadsBlks(blocks, al_wrap((b + 1n)), nb, op, vn);
+  }
+}
+
+/** Instruction walk of `xa-air-sroa-st-reads-p`. */
+export function xaAirSroaStReadsInsts(insts: unknown, i: unknown, op: unknown, vn: unknown): unknown {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if ((al_equal(al_str(xaAirInstOp(al_vec_ref(insts, i))), op) &&
+    al_truthy(xaAirVInListP([sym("var"), vn], xaAirInstArgs(al_vec_ref(insts, i)))))) {
+    return true;
+  } else {
+    return xaAirSroaStReadsInsts(insts, al_wrap((i + 1n)), op, vn);
+  }
+}
+
+/**
+ * Box-forwarding fixtures, part 4: unreachable block and unreachable cycle with non-f64 facts (excluded from
+ * xa-air-opt-edge-fed-params), reachable contradicting h.refine and block-param facts (kept for l.load offset window),
+ * and a reachable all-f64 loop feeding rt_b_f64_vec_set (forwarded).
+ */
+// local
+function xaAirSroaStBxSrcD(): unknown {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  return ("  (func bx_dead_efp ((v0 val ((kind f64)))) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox v0))\n      (ret u0))\n" + "    (block dead ((p val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld)))\n" + "  (func bx_dead_cyc_efp ((v0 val ((kind f64)))) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox v0))\n      (ret u0))\n" + "    (block dead1 ((p1 val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p1))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (jump dead2 p1))\n" + "    (block dead2 ((p2 val ((kind pair) (tag 0))))\n      (jump dead1 p2)))\n" + "  (func bx_refine_win ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val))\n      (= (p1 val) (h.refine p (fact (kind pair))))\n" + "      (= (pr val) (h.refine p1 (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n" + "    (block exit ((z val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox z))\n      (ret u0)))\n" + "  (func bx_param_win ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n" + "    (block exit ((z val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox z))\n      (ret u0)))\n" + "  (func bx_efp_fset ((v0 val ((kind f64))) (fv val) (ix val) (c b1)) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (fv val) (ix val) (c b1))\n      (jump lp v0 fv))\n" + "    (block lp ((p val) (cur val))\n      (= (u1 f64) (h.f64.unbox p))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n" + "      (= (nv val) (call.rt (sym rt_b_f64_vec_set) cur ix b1))\n      (br c (lp p nv) (done nv)))\n" + "    (block done ((r val))\n      (ret r)))\n");
+}
+
+/**
+ * Box-forwarding fixtures, part 5: payload loads through `h.refine` alias chains of forwarded boxes (F1 alias kind over
+ * tag-0 parent, F2 pair parent under tag-5 alias, F3 fact-free box under tag-2 alias, F4 transitive two-box chain where
+ * only the outer box can forward), plus a load-free `h.refine` alias feeding `rt_b_f64_vec_set` (forwarded).
+ */
+// local
+function xaAirSroaStBxSrcE(): unknown {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const ex = "    (block exit ((z val ((kind f64))))\n      (= (u9 f64) (h.f64.unbox z))\n      (ret u9)))\n";
+  return ("  (func bx_f1_alias_kind ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n" + "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (kind f64))))\n" + "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n" + ex + "  (func bx_f2_pair_tag5 ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val))\n      (= (pk val) (h.refine p (fact (kind pair))))\n      (= (u1 f64) (h.f64.unbox pk))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n" + "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (tag 5))))\n" + "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n" + ex + "  (func bx_f3_nofacts_tag2 ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val ((kind f64))))\n      (= (u1 f64) (h.f64.unbox p))\n" + "      (= (b1 val) (h.f64.box u1))\n      (jump m))\n" + "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (tag 2))))\n" + "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n" + ex + "  (func bx_f4_trans ((v0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n" + "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u0 f64) (h.f64.unbox pr))\n" + "      (= (b0 val) (h.f64.box u0) (facts (kind f64)))\n      (jump m))\n" + "    (block m ()\n      (= (w val) (h.refine b0 (fact (kind f64))))\n      (= (u1 f64) (h.f64.unbox w))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n" + ex + "  (func bx_f6_lane_alias ((v0 val ((kind f64))) (fv val) (ix val) (c b1)) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (fv val) (ix val) (c b1))\n      (br c (k v0) (exit fv)))\n" + "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n" + "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n" + "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (kind f64))))\n" + "      (= (nv val) (call.rt (sym rt_b_f64_vec_set) fv ix b2))\n      (ret nv))\n" + "    (block exit ((z val))\n      (ret z)))\n");
+}
+
+/** Runs the box-forwarding self-test over the five fixture parts. Returns the failing check names. */
+export function xaAirSroaBxSelftest(): unknown {
+  const pr = xaAirParseStr(("(air-module st_bx\n" + xaAirSroaStBxSrcA() + xaAirSroaStBxSrcB() + xaAirSroaStBxSrcC() + xaAirSroaStBxSrcD() + xaAirSroaStBxSrcE() + ")\n"));
+  if (al_truthy(xaAirErrP(pr))) {
+    return [("bx-parse: " + al_str(tail(pr)))];
+  } else {
+    const m0 = tail(pr);
+    const m = xaAirMkMod(
+      xaAirModName(m0),
+      xaAirModData(m0),
+      xaAirSroaStMap(xaAirModFuncs(m0), null),
+      xaAirModAttrs(m0)
+    );
+    const v0 = xaAirVerifyMod(m0);
+    const v1 = xaAirVerifyMod(m);
+    return xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(al_bool((!(head(v0) === null))), "bx-fixture-verify"),
+        xaAirOptLicmStCheck(al_bool((!(head(v1) === null))), "bx-out-verify"),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_fwd", "h.f64.box") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "bx_fwd", "h.f64.unbox") === 0n))
+          ),
+          "bx-unbox-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_rebox", "h.f64.box") === 0n)
+              ? (
+                (xaAirSroaStN(m, "bx_rebox", "h.f64.unbox") === 0n)
+                  ? xaAirSroaStReadsP(m, "bx_rebox", "call.rt", "v")
+                  : null
+              )
+              : null
+          ),
+          "bx-rebox-replaced"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_ret", "h.f64.box") === 1n)), "bx-returned-kept"),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_cons", "h.f64.box") === 1n)), "bx-consed-kept"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_eq", "h.f64.box") === 1n)
+              ? xaAirSroaStReadsP(m, "bx_eq", "h.eq", "b")
+              : null
+          ),
+          "bx-identity-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_unproven", "h.f64.box") === 1n)) &&
+            al_bool((xaAirSroaStN(m, "bx_unproven", "h.f64.unbox") === 1n))
+          ),
+          "bx-unproven-kept"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_join", "h.f64.box") === 0n)), "bx-join-replaced"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_join_ret", "h.f64.box") === 2n)),
+          "bx-join-escape-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_alias", "h.f64.unbox") === 0n)),
+          "bx-alias-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_chain", "h.f64.box") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "bx_chain", "h.f64.unbox") === 0n))
+          ),
+          "bx-chain-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_retarget", "h.f64.box") === 0n)) &&
+            (
+              al_bool((xaAirSroaStN(m, "bx_retarget", "h.f64.unbox") === 2n)) &&
+              al_bool((!(al_truthy(xaAirSroaStReadsP(m, "bx_retarget", "h.f64.unbox", "b")))))
+            )
+          ),
+          "bx-unbox-retargeted"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_loaded", "h.f64.box") === 1n)
+              ? (
+                al_truthy(xaAirSroaStReadsP(m, "bx_loaded", "h.f64.unbox", "b"))
+                  ? xaAirSroaStReadsP(m, "bx_loaded", "call.rt", "b")
+                  : null
+              )
+              : null
+          ),
+          "bx-loaded-rebox-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_deep", "h.f64.box") === 0n)
+              ? xaAirSroaStReadsP(m, "bx_deep", "call.rt", "b0")
+              : null
+          ),
+          "bx-deep-chain-resolved"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_unique", "h.f64.box") === 2n)),
+          "bx-unique-param-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_eq(xaAirOptLicmStFindFn(m, "bx_noattr"), xaAirOptLicmStFindFn(m0, "bx_noattr")),
+          "bx-no-attr-untouched"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_dead_efp", "h.f64.box") === 1n)),
+          "bx-dead-efp-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_dead_cyc_efp", "h.f64.box") === 1n)),
+          "bx-dead-cyc-efp-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_refine_win", "h.f64.box") === 1n)),
+          "bx-refine-win-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_param_win", "h.f64.box") === 1n)),
+          "bx-param-win-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_efp_fset", "h.f64.box") === 0n)
+              ? xaAirSroaStReadsP(m, "bx_efp_fset", "call.rt", "p")
+              : null
+          ),
+          "bx-efp-fset-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_f1_alias_kind", "h.f64.box") === 1n)),
+          "bx-f1-alias-kind-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_f2_pair_tag5", "h.f64.box") === 1n)),
+          "bx-f2-pair-tag5-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_f3_nofacts_tag2", "h.f64.box") === 1n)),
+          "bx-f3-nofacts-tag2-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_f4_trans", "h.f64.box") === 1n)
+              ? xaAirSroaStReadsP(m, "bx_f4_trans", "l.load", "w")
+              : null
+          ),
+          "bx-f4-trans-inner-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_f6_lane_alias", "h.f64.box") === 0n)),
+          "bx-f6-lane-alias-forwarded"
+        )
+      ],
+      null
+    );
+  }
+}
+
+/** Fixtures for l.i64.to.ptr CSE, GVN l.le threading, loop-IV Tarski interval prover, and 4x scan-loop unrolling. */
+// local
+function xaAirOptStScanIvSrc(): unknown {
+  return ("(air-module st_scan_iv (attrs privileged)\n" + "  (func si_i2p_cse ((b i64)) -> (i64) (attrs (effects read write) noguard no-tc)\n" + "    (block entry ((b i64)) (= (p1 ptr) (l.i64.to.ptr b)) (l.store (type i64) p1 (i 0) (i 7))\n" + "      (= (p2 ptr) (l.i64.to.ptr b)) (= (v i64) (l.load (type i64) p2 (i 8))) (ret v)))\n" + "  (func si_i2p_sp ((b i64) (x val)) -> (i64) (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((b i64) (x val)) (= (p1 ptr) (l.i64.to.ptr b)) (= (v1 i64) (l.load (type i64) p1 (i 0)))\n" + "      (= (r val) (call.rt (sym rt_b_cons) x x)) (= (p2 ptr) (l.i64.to.ptr b))\n" + "      (= (v2 i64) (l.load (type i64) p2 (i 8))) (= (s i64) (l.add v1 v2)) (ret s)))\n" + "  (func si_iv_bce ((b i64) (n i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" + "    (block entry ((b i64) (n i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n" + "      (br bad er ok))\n" + "    (block er () (ret (i -1)))\n" + "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp (i 0) (i 0))))\n" + "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n" + "    (block trp () (attrs cold) (trap (sym bounds)))\n" + "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n" + "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n" + "    (block dn ((res i64)) (ret res)))\n" + "  (func si_iv_neg_keep ((b i64) (n i64) (i0 i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" + "    (block entry ((b i64) (n i64) (i0 i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n" + "      (br bad er ok))\n" + "    (block er () (ret (i -1)))\n" + "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp i0 (i 0))))\n" + "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n" + "    (block trp () (attrs cold) (trap (sym bounds)))\n" + "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n" + "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n" + "    (block dn ((res i64)) (ret res)))\n" + "  (func si_ctz_nn ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" + "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (lp (i 0))))\n" + "    (block lp ((off i64)) (attrs loop-header) (= (w i64) (l.load (type i64) p off))\n" + "      (= (ne b1) (l.ne w (i -1))) (br ne hit nxt))\n" + "    (block hit () (= (sh i64) (l.shl off (i 3))) (= (nw i64) (l.xor w (i -1)))\n" + "      (= (tz i64) (l.ctz nw)) (= (r i64) (l.add sh tz)) (jump (chk r)))\n" + "    (block nxt () (= (o2 i64) (l.add off (i 8))) (= (go b1) (l.le o2 (i 1016))) (br go (lp o2) miss))\n" + "    (block miss () (ret (i -3)))\n" + "    (block chk ((v i64)) (= (neg b1) (l.lt v (i 0))) (br neg miss (ok v)))\n" + "    (block ok ((v2 i64)) (ret v2)))\n" + "  (func si_gvn_le_jt ((x i64) (y i64)) -> (i64) (attrs (effects) noguard no-tc)\n" + "    (block entry ((x i64) (y i64)) (= (c0 b1) (l.le x (i 4064))) (br c0 b1 jn))\n" + "    (block b1 () (= (c1 b1) (l.eq y (i 0))) (br c1 ret0 jn))\n" + "    (block ret0 () (ret (i 0)))\n" + "    (block jn () (= (c2 b1) (l.le x (i 4064))) (br c2 t2 f2))\n" + "    (block t2 () (ret (i 1)))\n" + "    (block f2 () (ret (i 2))))\n" + "  (func si_scan_u4 ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" + "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n" + "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n" + "    (block body () (= (w0 i64) (l.load (type i64) p g)) (= (g1 i64) (l.add g (i 8)))\n" + "      (= (w1 i64) (l.load (type i64) p g1)) (= (o0 i64) (l.or w0 w1))\n" + "      (= (z b1) (l.eq o0 (i 0))) (br z lat hit))\n" + "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n" + "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n" + "    (block dn ((r i64)) (ret r)))\n" + "  (func si_scan_vol_keep ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" + "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n" + "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n" + "    (block body () (= (w0 i64) (l.load (type i64) p g) (attr volatile t))\n" + "      (= (z b1) (l.eq w0 (i 0))) (br z lat hit))\n" + "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n" + "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n" + "    (block dn ((r i64)) (ret r)))\n" + "  (func si_irred_keep ((b i64) (n i64) (f i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" + "    (block entry ((b i64) (n i64) (f i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 100)))\n" + "      (br bad er ok))\n" + "    (block er () (ret (i -1)))\n" + "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp disp))\n" + "    (block trp () (attrs cold) (trap (sym bounds)))\n" + "    (block disp () (= (cf b1) (l.eq f (i 0))) (br cf (ba i) (bb (i 200))))\n" + "    (block ba ((x i64)) (= (lt10 b1) (l.lt x (i 10))) (br lt10 (bb (i 500)) (hdr x)))\n" + "    (block bb ((y i64)) (= (gt300 b1) (l.gt y (i 300))) (br gt300 (ba y) (dn y)))\n" + "    (block dn ((r i64)) (ret r)))\n" + "  (func si_same_tgt_keep ((c i64)) -> (i64) (attrs (effects) noguard no-tc)\n" + "    (block entry ((c i64)) (= (b b1) (l.eq c (i 0))) (br b (jn (i 0)) (jn (i 100))))\n" + "    (block jn ((x i64)) (= (lt b1) (l.lt x (i 10))) (br lt t1 f1))\n" + "    (block t1 () (ret (i 1)))\n" + "    (block f1 () (ret (i 2))))\n" + "  (func si_gvn_attr_keep ((x i64)) -> (i64) (attrs (effects) noguard no-tc)\n" + "    (block entry ((x i64)) (= (c1 b1) (l.le x (i 10)) (attr ct secret))\n" + "      (= (c2 b1) (l.le x (i 10)) (attr ct secret)) (br c1 b1 b2))\n" + "    (block b1 () (br c2 t1 f1))\n" + "    (block b2 () (ret (i 0)))\n" + "    (block t1 () (ret (i 1)))\n" + "    (block f1 () (ret (i 2)))))\n");
+}
+
+/** Unit checks for signed 64-bit interval arithmetic overflow guards at +-2^62 and INT64_MIN/MAX. */
+// local
+function xaAirOptStSrngBinopChecks(): unknown {
+  const p62 = 4611686018427387904n;
+  const n62 = -4611686018427387904n;
+  const imax = 9223372036854775807n;
+  const imin = -9223372036854775808n;
+  return [
+    xaAirOptLicmStCheck(
+      al_equal(xaAirOptLDpSrngBinop(null, cons(0n, p62), cons(0n, (p62 - 1n))), cons(0n, imax)),
+      "srng-add-2p62-ok"
+    ),
+    xaAirOptLicmStCheck(
+      al_bool((xaAirOptLDpSrngBinop(null, cons(0n, p62), cons(0n, p62)) === null)),
+      "srng-add-2p62-ovf"
+    ),
+    xaAirOptLicmStCheck(
+      al_equal(xaAirOptLDpSrngBinop(null, cons(n62, 0n), cons(n62, 0n)), cons(imin, 0n)),
+      "srng-add-n2p62-ok"
+    ),
+    xaAirOptLicmStCheck(
+      al_bool((xaAirOptLDpSrngBinop(null, cons(imin, 0n), cons(-1n, 0n)) === null)),
+      "srng-add-imin-ovf"
+    ),
+    xaAirOptLicmStCheck(
+      al_equal(xaAirOptLDpSrngBinop(true, cons(-1n, -1n), cons(imin, imin)), cons(imax, imax)),
+      "srng-sub-imin-ok"
+    ),
+    xaAirOptLicmStCheck(
+      al_bool((xaAirOptLDpSrngBinop(true, cons(0n, 0n), cons(imin, imin)) === null)),
+      "srng-sub-imin-ovf"
+    ),
+    xaAirOptLicmStCheck(
+      al_bool((xaAirOptLDpSrngBinop(true, cons(-2n, 0n), cons(0n, imax)) === null)),
+      "srng-sub-imax-ovf"
+    ),
+    xaAirOptLicmStCheck(
+      al_bool((xaAirOptLDpSrngBinop(null, cons(10n, 5n), cons(0n, 1n)) === null)),
+      "srng-inv-lo-hi-reject"
+    )
+  ];
+}
+
+/** Regression checks for l.i64.to.ptr CSE, GVN l.le threading, loop-IV BCE/ctz proofs, and 4x scan unrolling. */
+export function xaAirOptStScanIvSelftest(): unknown {
+  const pr = xaAirParseStr(xaAirOptStScanIvSrc());
+  if (al_truthy(xaAirErrP(pr))) {
+    return [("scan-iv-parse: " + al_str(tail(pr)))];
+  } else {
+    const m0 = tail(pr);
+    const v0 = xaAirVerifyModOpts(m0, true);
+    const lo = xaAirOptLMod(m0);
+    const m = (al_truthy(xaAirErrP(lo)) ? null : tail(lo));
+    const v1 = ((m === null) ? [null, null] : xaAirVerifyModOpts(m, true));
+    const fCse = ((m === null) ? null : xaAirOptStFindFn(m, "si_i2p_cse"));
+    const fSp = ((m === null) ? null : xaAirOptStFindFn(m, "si_i2p_sp"));
+    const fBce = ((m === null) ? null : xaAirOptStFindFn(m, "si_iv_bce"));
+    const fNeg = ((m === null) ? null : xaAirOptStFindFn(m, "si_iv_neg_keep"));
+    const fCtz = ((m === null) ? null : xaAirOptStFindFn(m, "si_ctz_nn"));
+    const fGjt = ((m === null) ? null : xaAirOptStFindFn(m, "si_gvn_le_jt"));
+    const fU4 = ((m === null) ? null : xaAirOptStFindFn(m, "si_scan_u4"));
+    const fVol = ((m === null) ? null : xaAirOptStFindFn(m, "si_scan_vol_keep"));
+    const fIrr = ((m === null) ? null : xaAirOptStFindFn(m, "si_irred_keep"));
+    const fSame = ((m === null) ? null : xaAirOptStFindFn(m, "si_same_tgt_keep"));
+    const fAttr = ((m === null) ? null : xaAirOptStFindFn(m, "si_gvn_attr_keep"));
+    return xaAirOptLicmStFails(
+      append(
+        [
+          xaAirOptLicmStCheck(al_bool((!(head(v0) === null))), "scan-iv-in-verify"),
+          xaAirOptLicmStCheck(al_bool((!(head(v1) === null))), "scan-iv-out-verify"),
+          xaAirOptLicmStCheck(
+            (al_truthy(fCse) ? al_bool((xaAirOptStCountOp(fCse, "l.i64.to.ptr") === 1n)) : null),
+            "scan-iv-i2p-cse"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fSp) ? al_bool((xaAirOptStCountOp(fSp, "l.i64.to.ptr") === 2n)) : null),
+            "scan-iv-i2p-sp-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fBce) ? al_bool((xaAirOptStCountOp(fBce, "l.ugt") === 0n)) : null),
+            "scan-iv-bce-folded"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fNeg) ? al_bool((xaAirOptStCountOp(fNeg, "l.ugt") === 1n)) : null),
+            "scan-iv-neg-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fCtz) ? al_bool((xaAirOptStCountOp(fCtz, "l.lt") === 0n)) : null),
+            "scan-iv-ctz-nn-folded"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fGjt) ? al_bool((xaAirOptStCountOp(fGjt, "l.le") === 1n)) : null),
+            "scan-iv-gvn-le-jt"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fU4) ? al_bool((xaAirOptStCountOp(fU4, "l.load") === 10n)) : null),
+            "scan-iv-unroll4"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fVol) ? al_bool((xaAirOptStCountOp(fVol, "l.load") === 1n)) : null),
+            "scan-iv-vol-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fIrr) ? al_bool((xaAirOptStCountOp(fIrr, "l.ugt") === 1n)) : null),
+            "scan-iv-irred-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fSame) ? al_bool((xaAirOptStCountOp(fSame, "l.lt") === 1n)) : null),
+            "scan-iv-same-tgt-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (al_truthy(fAttr) ? al_bool((xaAirOptStCountOp(fAttr, "l.le") === 2n)) : null),
+            "scan-iv-gvn-attr-kept"
+          ),
+          xaAirOptLicmStCheck(
+            al_equal(xaBeX64DropDeadBlks(
+              [
+                [0n, "fn"],
+                [5n, "e", 10n],
+                [4n, 0n, 1n],
+                [21n],
+                [4n, 0n, 99n],
+                [21n],
+                [0n, 10n],
+                [4n, 0n, 2n],
+                [21n]
+              ],
+              null
+            ), [[0n, "fn"], [5n, "e", 10n], [4n, 0n, 1n], [21n], [0n, 10n], [4n, 0n, 2n], [21n]]),
+            "x64-ddb-unlabeled-bs"
+          ),
+          xaAirOptLicmStCheck(
+            al_equal(xaBeX64DropDeadBlks(
+              [
+                [0n, "fn"],
+                [5n, "e", 100000n],
+                [0n, 1n],
+                [4n, 0n, 1n],
+                [21n],
+                [4n, 0n, 99n],
+                [21n],
+                [0n, 100000n],
+                [4n, 0n, 2n],
+                [21n]
+              ],
+              null
+            ), [[0n, "fn"], [5n, "e", 100000n], [0n, 1n], [4n, 0n, 1n], [21n], [0n, 100000n], [4n, 0n, 2n], [21n]]),
+            "x64-ddb-unlabeled-map"
+          ),
+          xaAirOptLicmStCheck(
+            al_equal(xaBeX64DropDeadBlks(
+              [[0n, "fn"], [4n, 0n, 1n], [21n], [0n, 70000n], [4n, 0n, 7n], [21n]],
+              mapPut(new Map(), 70000n, true)
+            ), [[0n, "fn"], [4n, 0n, 1n], [21n], [0n, 70000n], [4n, 0n, 7n], [21n]]),
+            "x64-ddb-ref0-kept"
+          ),
+          xaAirOptLicmStCheck(
+            (() => {
+              const p = xaAirParseStr(("(air-module o2fold " + "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) " + "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) " + "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) " + "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) " + "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) " + "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (z2 val) (h.refine z (fact fix))) (= (r val) (call (sym m) k2 z2)) (ret r))))"));
+              const hm = ((head(p) === null) ? null : tail(p));
+              const fs = ((hm === null) ? null : xaAirOptHInlineLocalFns(xaAirModFuncs(hm), new Map()));
+              const fc = ((fs === null) ? null : xaAirOptStFindFnLoop(fs, "c"));
+              const vr = ((fs === null) ? null : xaAirVerifyMod(xaAirMkMod("o2fold", null, fs, null)));
+              return (
+                (!(fc === null))
+                  ? (
+                    (!(vr === null))
+                      ? (
+                        al_truthy(head(vr))
+                          ? (
+                            al_bool((xaAirOptStCountCallee(fc, "m") === 0n)) &&
+                            al_bool((xaAirOptStCountCallee(fc, "l") === 0n))
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              );
+            })(),
+            "o2-interpass-fold-3hop-verified"
+          )
+        ],
+        xaAirOptStSrngBinopChecks()
+      ),
+      append(xaAirOptSuSelftest(), xaAirOptKdSelftest())
+    );
+  }
+}
+
+/**
+ * W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+ * its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+ * substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+ * address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+ * peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+ */
+export function xaAirWproofSelftest(): unknown {
+  const site = "      (tailcall (sym __air_u_f) a b d))";
+  const w1 = [[0n, "w12", cons(1n, [cons(1n, 1n)])]];
+  const w2 = [[0n, "w12", cons(2n, [cons(1n, 1n)])]];
+  const tw = [cons(0n, cons(1n, [cons(1n, 1n)]))];
+  const fOk = xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", site));
+  const f3 = xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site));
+  const w3 = [[0n, "w3", cons(1n, [cons(1n, 1n)])]];
+  const cs = [
+    cons("pos", xaAirWproofStCaseP(fOk, w1, null, true, null)),
+    cons(
+      "other-value",
+      xaAirWproofStCaseP(xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site)), w1, null, null, "f")
+    ),
+    cons(
+      "polarity",
+      xaAirWproofStCaseP(xaAirWproofStFn(xaAirWproofStSrc("s", "bad ok", "", site)), w1, null, null, "f")
+    ),
+    cons("constant", xaAirWproofStCaseP(fOk, w2, null, null, "f")),
+    cons(
+      "substitution",
+      xaAirWproofStCaseP(
+        xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+        w1,
+        null,
+        null,
+        "f"
+      )
+    ),
+    cons(
+      "kill",
+      xaAirWproofStCaseP(
+        xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "      (= (k val) (call (sym g) a))\n", site)),
+        w1,
+        null,
+        null,
+        "f"
+      )
+    ),
+    cons(
+      "no-clause",
+      xaAirWproofStCaseP(xaAirWproofStStrip(xaAirWproofStAttach(fOk, w1)), null, true, null, "f")
+    ),
+    cons(
+      "user-name",
+      (() => {
+        const l = xaAirWproofLCheck(fOk);
+        return (
+          al_equal(xaAirWproofStCallee(l, "ok"), "__air_u_f") &&
+          al_bool((xaAirWproofVerifyMod([fOk], null) === null))
+        );
+      })()
+    ),
+    cons("w3-twin", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w3, null, true, null)),
+    cons("w3-checked", xaAirWproofStCaseP(f3, w3, null, null, "f")),
+    cons("w3-constant", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w2, null, null, "f")),
+    cons(
+      "w3-peer",
+      xaAirWproofStCaseP(xaAirWproofStTwin(f3, [cons(0n, cons(1n, [cons(2n, 1n)]))]), w3, null, null, "f")
+    ),
+    cons(
+      "partners",
+      (
+        al_equal(xaAirWproofPartner("__air_u_f"), "f") &&
+        al_equal(xaAirWproofPartner("__air_lamu_f_f64"), "__air_lam_f_f64")
+      )
+    ),
+    cons(
+      "u2",
+      pairp(
+        xaAirWproofVerifyMod(
+          [
+            xaAirWproofStFn(
+              xaAirWproofStSrc(
+                "s",
+                "ok bad",
+                "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                "      (ret k))"
+              )
+            ),
+            xaAirWproofStCalleeTwin()
+          ],
+          null
+        )
+      )
+    ),
+    cons(
+      "cert-parse",
+      al_bool((head(xaAirParseStr(
+        xaAirWproofStSrc(
+          "s",
+          "ok bad",
+          "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+          "      (ret k))"
+        )
+      )) === null))
+    ),
+    cons("bounds", xaAirWproofStBoundsP()),
+    cons("peer-drop", xaAirWproofStPeerDropP()),
+    cons("ipa-partner", xaAirWproofIpaStP())
+  ];
+  return xaAirWproofStFails(cs, null);
+}
+
+/** Labels of the failing `(label . ok)` cases of `cs`. */
+export function xaAirWproofStFails(cs: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(tail(head(cs)))) {
+    return xaAirWproofStFails(tail(cs), acc);
+  } else {
+    return xaAirWproofStFails(tail(cs), cons(head(head(cs)), acc));
   }
 }
 

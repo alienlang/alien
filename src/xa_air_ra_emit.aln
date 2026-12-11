@@ -438,27 +438,30 @@
             (cdr ivs) loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets1 raw-sizes1 errs6))))))
 
 ;; Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-;; slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-;; `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-(def xa-air-ra-chk-bucket-sorted (sorted-ivs prev-iv loc adj-m errs)
+;; slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+(def xa-air-ra-chk-bucket-sorted (sorted-ivs prev-iv loc adj-m ccm errs)
   (if (null sorted-ivs)
     errs
     (let ((cur (car sorted-ivs)))
       (if (and (not (null prev-iv))
                (fx<= (vec-ref cur 2) (vec-ref prev-iv 3))
                (not (and (fx= (vec-ref cur 2) (vec-ref prev-iv 3))
-                         (has adj-m (cons (vec-ref cur 0) (vec-ref prev-iv 0))))))
+                         (has adj-m (cons (vec-ref cur 0) (vec-ref prev-iv 0)))))
+               (not (and (not (null ccm))
+                         (fx= (xa-air-ra-chk-cls (vec-ref cur 0) ccm)
+                              (xa-air-ra-chk-cls (vec-ref prev-iv 0) ccm)))))
         (xa-air-ra-chk-bucket-sorted
           (cdr sorted-ivs)
           (if (fx>= (vec-ref cur 3) (vec-ref prev-iv 3)) cur prev-iv)
           loc
           adj-m
+          ccm
           (cons (cat "overlap at loc " (cat (format-sexp loc)
                   (cat " between vregs " (cat (str (vec-ref prev-iv 0)) (cat " and " (str (vec-ref cur 0)))))))
                 errs))
         (xa-air-ra-chk-bucket-sorted (cdr sorted-ivs)
           (if (or (null prev-iv) (fx>= (vec-ref cur 3) (vec-ref prev-iv 3))) cur prev-iv)
-          loc adj-m errs)))))
+          loc adj-m ccm errs)))))
 
 ;; Collects `(param . source)` pairs of every block's edge copies (self-copies skipped).
 (def xa-air-ra-chk-adj-pairs (pairs m)
@@ -478,14 +481,14 @@
   (if (null ecs) m (xa-air-ra-chk-adj-ecs (cdr ecs) (xa-air-ra-chk-adj-pairs (nth 1 (car ecs)) m))))
 
 ;; Runs non-overlap verification across every physical register and stack slot bucket.
-(def xa-air-ra-chk-all-buckets (keys buckets adj-m errs)
+(def xa-air-ra-chk-all-buckets (keys buckets adj-m ccm errs)
   (if (null keys)
     errs
     (let* ((loc (car keys))
            (ivs (get buckets loc))
            (sorted (xa-air-ra-sort ivs 'iv-start))
-           (errs1 (xa-air-ra-chk-bucket-sorted sorted nil loc adj-m errs)))
-      (xa-air-ra-chk-all-buckets (cdr keys) buckets adj-m errs1))))
+           (errs1 (xa-air-ra-chk-bucket-sorted sorted nil loc adj-m ccm errs)))
+      (xa-air-ra-chk-all-buckets (cdr keys) buckets adj-m ccm errs1))))
 
 ;; Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
 (def xa-air-ra-chk-saved-root-slots-order (saved-roots idx errs)
@@ -1061,12 +1064,14 @@
            (uses (vec-ref mi 1))
            (dset (xa-air-ra-chk-live-gen defs (map)))
            (special-p (or (not (null clobs)) sp-p call-p csp-p (not (fx= (fxand fl 32) 0))))
-           (errs1 (if (not special-p)
-                    errs
-                    (->> errs
-                      (xa-air-ra-chk-precise-vids (map-keys live) dset
-                        sp-p call-p csp-p clobs (if csp-p (get plan-m ipos) nil) loc-map vrep-m target counted-p ipos)
-                      (xa-air-ra-chk-coloc (map-keys live) (xa-air-ra-chk-live-kill defs live) occ loc-map ipos))))
+           (coloc-p (or sp-p call-p csp-p (not (fx= (fxand fl 32) 0))))
+           (errs1a (if (not special-p)
+                     errs
+                     (xa-air-ra-chk-precise-vids (map-keys live) dset
+                       sp-p call-p csp-p clobs (if csp-p (get plan-m ipos) nil) loc-map vrep-m target counted-p ipos errs)))
+           (errs1 (if (not coloc-p)
+                    errs1a
+                    (xa-air-ra-chk-coloc (map-keys live) (xa-air-ra-chk-live-kill defs live) occ loc-map ipos errs1a)))
            (errs2 (->> errs1
                     (xa-air-ra-chk-def-interf defs dset live occ loc-map ccm (map) ipos)
                     (xa-air-ra-chk-early-interf defs uses loc-map ipos)))
@@ -1314,7 +1319,8 @@
                    (cons "A64 counted GC area not 16-byte aligned" errs9)
                    errs9))
          (errs11 (xa-air-ra-chk-all-buckets (map-keys buckets) buckets
-                   (xa-air-ra-chk-adj-blks (vec-ref mfn 3) 0 (vec-len (vec-ref mfn 3)) (map)) errs10))
+                   (xa-air-ra-chk-adj-blks (vec-ref mfn 3) 0 (vec-len (vec-ref mfn 3)) (map))
+                   (xa-air-ra-chk-cc-roots mfn order) errs10))
          (errs12 (xa-air-ra-chk-moves-flags
                    (xa-air-ra-res-moves res)
                    (xa-air-ra-ivinfo-flag-ranges ivinfo)
