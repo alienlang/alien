@@ -1,4 +1,4 @@
-import { packVel, capUtf8, cl } from "./am_web_codec.mjs";
+import { packVel, capUtf8, cl, nf } from "./am_web_codec.mjs";
 const TAP = 2, LONG = 3, TEXT = 4, TOGGLE = 5, PINCH = 15, PAN = 16, DTAP = 17;
 export const touchActionFor = (pinch, pan) => (pan ? "none" : "pan-y");
 export class ActivationPermit { #l = 1; tryConsume() { return !!(this.#l && !(this.#l = 0)); } revoke() { this.#l = 0; } }
@@ -24,10 +24,10 @@ clear() { this.q = []; }
 }
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
-const pt = (e) => ({ x: e.clientX || 0, y: e.clientY || 0 });
+const pt = (e) => ({ x: nf(e.clientX), y: nf(e.clientY) });
 const isNat = (x, s) => { for (; x && x !== s; x = x.parentNode) { if (/^(INPUT|TEXTAREA|SELECT)$/.test(x.tagName) || (!x.amG && /^(BUTTON|A)$/.test(x.tagName))) return 1; if (x.amG) return 0; } return 1; };
 export class GestureController {
-constructor(host, { now = () => performance.now(), timers = globalThis } = {}) {
+constructor(host, { now = () => performance.now(), timers } = {}) {
 Object.assign(this, { h: host, now, t: timers || globalThis, taps: new Map(), sess: new Map(), els: new Set() });
 this.gc = (e) => { if (this.sw(e)) { e.stopPropagation?.(); e.preventDefault?.(); } };
 this.gp = (e) => { if (e.pointerType !== "touch" || isNat(e.target, host.mount)) this.g = 0; };
