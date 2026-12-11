@@ -359,6 +359,7 @@
        "#include <sys/syscall.h>\n"
        "#include <asm/prctl.h>\n"
        "extern uint64_t rt_media_hw_flags;\n"
+       "extern uint64_t rt_media_hw_probe(char **envp);\n"
        "extern uint64_t rt_crc32_ieee_raw(uint64_t seed, uint64_t base, uint64_t len);\n"
        "static uint32_t ref_crc(uint32_t seed, const uint8_t *p, size_t n) {\n"
        "  uint32_t c = ~seed;\n"
@@ -403,6 +404,12 @@
        "  if (mprotect(m, (size_t)pg, PROT_NONE) || mprotect(m + pg * 3, (size_t)pg, PROT_NONE)) return 5;\n"
        "  uint8_t *rw = m + pg;\n"
        "  size_t rw_sz = (size_t)(pg * 2);\n"
+       "  const char *empty_env = \"ALIEN_NO_HW_MEDIA=\";\n"
+       "  size_t empty_len = strlen(empty_env) + 1;\n"
+       "  char *ep = (char *)(rw + rw_sz - empty_len);\n"
+       "  memcpy(ep, empty_env, empty_len);\n"
+       "  char *envp_empty[2] = {ep, NULL};\n"
+       "  if (rt_media_hw_probe(envp_empty) != native) return 17;\n"
        "  uint64_t tiers[] = {1, 3, 11, 15, 19, 27, 31};\n"
        "  for (size_t ti = 0; ti < sizeof(tiers)/sizeof(tiers[0]); ti++) {\n"
        "    if ((tiers[ti] & native) != tiers[ti]) continue;\n"
@@ -449,6 +456,7 @@
             (c-bin (sh/path-join td "lib_guard_tiers")))
         (run-ok (list objcopy
                       "--globalize-symbol=rt_media_hw_flags"
+                      "--globalize-symbol=rt_media_hw_probe"
                       "--globalize-symbol=rt_crc32_ieee_raw"
                       "--globalize-symbol=rt_w1f_media_hw_flags"
                       obj-lib glob-o) "objcopy globalize --lib symbols")
