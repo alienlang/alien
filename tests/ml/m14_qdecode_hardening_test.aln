@@ -126,7 +126,12 @@
                      (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9) (bytes-u32 10) (u64-of 1 33554432))))
   (expect-gguf-error "general.alignment 2^30"
                      (bytes-concat (list (head 0 1) (bytes-u64 17) "general.alignment" (bytes-u32 4) (bytes-u32 1073741824))))
-  (print "[PASS] hostile GGUF headers (61-bit wraparound lengths / offsets, u64 >= 2^60, array bytes, alignment) fail with gguf: errors")
+  (let* ((empty-img (gg/gguf-encode nil nil))
+         (rn (xa-try (lambda () (gg/gguf-parse "hostile.gguf" empty-img -1))))
+         (rs (xa-try (lambda () (gg/gguf-parse "hostile.gguf" empty-img 10)))))
+    (check "negative file size fails with gguf: error" (and (eq (at rn 0) 'err) (strx/contains (str (at rn 1)) "gguf:")))
+    (check "file size < prefix len fails with gguf: error" (and (eq (at rs 0) 'err) (strx/contains (str (at rs 1)) "gguf:"))))
+  (print "[PASS] hostile GGUF headers (61-bit wraparound lengths / offsets, u64 >= 2^60, array bytes, alignment, bad size) fail with gguf: errors")
   t)
 
 ;; A valid small GGUF: three keys and F32 / F16 / Q8_0 tensors.

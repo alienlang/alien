@@ -234,6 +234,7 @@ static inline bool rs_config(int argc, char **argv, RsConfig *cfg)
         case 10: c.out_json = value; break;
         }
     }
+    if (c.warmup > UINT32_MAX - c.steps) return false;
     *cfg = c;
     return true;
 }
@@ -243,10 +244,12 @@ static inline bool rs_config_test(void)
     RsConfig c;
     char *args[] = {"recsys", "--mode=serve", "--gpus", "2,0", "--batch=16", "--cuda-graph=1", "--dtype=bf16"};
     char *bad[] = {"recsys", "--gpus=0,0"};
+    char *ovf[] = {"recsys", "--warmup=4294967295", "--steps=1"};
     return rs_config(0, NULL, &c) && c.dense == 63 && c.batch == 8 &&
            rs_config(7, args, &c) && !c.train && c.graph && !c.fp8 && c.batch == 16 &&
            c.gpu_count == 2 && c.gpus[0] == 2 && c.gpus[1] == 0 &&
            !rs_config(2, bad, &c) &&
+           !rs_config(3, ovf, &c) &&
            rs_cfg_json("{\"dense\":64,\"dense_mean\":-1.25e-1}", &c) &&
            c.dense == 64 && c.dense_mean == -0.125f &&
            !rs_cfg_json("{\"dense\":64,\"dense\":65}", &c) &&

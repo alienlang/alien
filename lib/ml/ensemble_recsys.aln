@@ -479,8 +479,8 @@
                                (l2-reg f64) (max-iters i64)) -> BlendFit
     (let ((nm (vec-len models)))
       (cond
-        ((fx<= nm 0)
-         (error "fit-nonneg-logit-blend: models must be non-empty"))
+        ((or (fx<= nm 0) (fx> nm 5791))
+         (error "fit-nonneg-logit-blend: models count must be in [1, 5791]"))
         ((or (not (f64= (f64- l2-reg l2-reg) 0.0)) (f64< l2-reg 0.0))
          (error "fit-nonneg-logit-blend: l2-reg must be finite and non-negative"))
         (t
@@ -675,8 +675,8 @@
                                     (groups i64-vec) (n-groups i64)
                                     (shrink-l2 f64) (max-iters i64)) -> GroupPlatt
     (cond
-      ((fx<= n-groups 0)
-       (error "fit-group-platt-calibration: n-groups must be >= 1"))
+      ((or (fx<= n-groups 0) (fx> n-groups 33554432))
+       (error "fit-group-platt-calibration: n-groups must be in [1, 33554432]"))
       ((or (not (f64= (f64- shrink-l2 shrink-l2) 0.0)) (f64< shrink-l2 0.0))
        (error "fit-group-platt-calibration: shrink-l2 must be finite and non-negative"))
       (t

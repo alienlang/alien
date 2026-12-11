@@ -110,11 +110,16 @@
       (let ((c (byte txt i)))
         (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)) (jskip txt (fx+ i 1) n) i))))
 
-  ;; Parses an unsigned decimal integer starting at i: (val next-i).
-  (def- jint ((txt str) (i i64) (n i64) (acc i64)) -> (list i64)
-    (if (and (fx< i n) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
-      (jint txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte txt i) 48)))
-      (list acc i)))
+  ;; Parses an unsigned decimal integer <= max-v starting at i: (ok val next-i), rejecting empty, negative, or overflow.
+  (def- jint-checked ((txt str) (i i64) (n i64) (max-v i64) (acc i64) (digits i64)) -> (list any)
+    (cond
+      ((and (fx< i n) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
+       (let ((d (fx- (byte txt i) 48)))
+         (if (fx> acc (fx/ (fx- max-v d) 10))
+           (list nil 0 i)
+           (jint-checked txt (fx+ i 1) n max-v (fx+ (fx* acc 10) d) (fx+ digits 1)))))
+      ((fx> digits 0) (list t acc i))
+      (t (list nil 0 i))))
 
   ;; Advances past plain unescaped bytes inside a JSON string.
   (def- scan-jstr-plain ((txt str) (i i64) (n i64)) -> i64
@@ -124,6 +129,7 @@
         (if (or (fx= c 34) (fx= c 92)) i (scan-jstr-plain txt (fx+ i 1) n)))))
 
   ;; Decodes one JSON string literal starting after opening '"' at index i: (decoded-str next-i).
+  ;; Unpaired UTF-16 surrogates decode to U+FFFD so decoded tokens never contain invalid CESU-8 surrogates.
   (def- scan-jstr ((txt str) (i i64) (n i64) (acc (list str))) -> (list any)
     (if (fx>= i n)
       (list (bytes-concat (reverse acc)) i)
@@ -145,7 +151,9 @@
                          (if (and (fx>= lo 56320) (fx<= lo 57343))
                            (let ((full (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
                              (scan-jstr txt (fx+ i 12) n (cons (utf8-cp full) acc)))
-                           (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc)))))
+                           (scan-jstr txt (fx+ i 6) n (cons (utf8-cp 65533) acc)))))
+                      ((and (fx>= cp 55296) (fx<= cp 57343))
+                       (scan-jstr txt (fx+ i 6) n (cons (utf8-cp 65533) acc)))
                       (t (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc))))))
                  ((fx= nx 98) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 8) acc)))
                  ((fx= nx 102) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 12) acc)))
@@ -157,45 +165,56 @@
            (let ((j (scan-jstr-plain txt (fx+ i 1) n)))
              (scan-jstr txt j n (cons (sub txt i j) acc))))))))
 
-  ;; Scans "vocab": { ... } into (id->raw-map bpe->id-map max-id end-pos).
+  ;; Scans "vocab": { ... } into (ok id->raw-map bpe->id-map max-id end-pos) or (err msg).
   (def- scan-vocab ((txt str) (i i64) (n i64) (u2b any) (rmap any) (bmap any) (mx i64)) -> (list any)
     (let ((p (jskip txt i n)))
       (cond
-        ((or (fx>= p n) (fx= (byte txt p) 125)) (list rmap bmap mx (fx+ p 1)))
+        ((fx>= p n) (list 'err "l3tok-load-hf: unterminated \"vocab\" object in tokenizer.json"))
+        ((fx= (byte txt p) 125) (list 'ok rmap bmap mx (fx+ p 1)))
         ((fx= (byte txt p) 44) (scan-vocab txt (fx+ p 1) n u2b rmap bmap mx))
-        ((not (fx= (byte txt p) 34)) (list rmap bmap mx p))
+        ((not (fx= (byte txt p) 34)) (list 'err "l3tok-load-hf: expected string key in \"vocab\""))
         (t
          (let* ((sr (scan-jstr txt (fx+ p 1) n nil))
                 (bpe-s (nth 0 sr))
                 (raw (bpe->raw bpe-s u2b))
-                (p1 (jskip txt (nth 1 sr) n))
-                (p2 (jskip txt (fx+ p1 1) n))
-                (ir (jint txt p2 n 0))
-                (id (nth 0 ir)))
-           (scan-vocab txt (nth 1 ir) n u2b (put rmap id raw) (put bmap bpe-s id) (imax mx id)))))))
+                (p1 (jskip txt (nth 1 sr) n)))
+           (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58)))
+             (list 'err "l3tok-load-hf: expected ':' after vocab key")
+             (let* ((p2 (jskip txt (fx+ p1 1) n))
+                    (ir (jint-checked txt p2 n 262143 0 0)))
+               (if (not (nth 0 ir))
+                 (list 'err "l3tok-load-hf: invalid, negative, or out-of-range vocab token ID (must be in [0, 262143])")
+                 (let* ((id (nth 1 ir))
+                        (p3 (jskip txt (nth 2 ir) n)))
+                   (if (and (fx< p3 n) (or (fx= (byte txt p3) 44) (fx= (byte txt p3) 125)))
+                     (scan-vocab txt p3 n u2b (put rmap id raw) (put bmap bpe-s id) (imax mx id))
+                     (list 'err "l3tok-load-hf: expected ',' or '}' after vocab token ID")))))))))))
 
-  ;; Scans "added_tokens": [ ... ] into (max-id special-str->id special-id->str eos-ids).
+  ;; Scans "added_tokens": [ ... ] into (ok max-id special-str->id special-id->str eos-ids) or (err msg).
   (def- scan-added ((txt str) (i i64) (mx i64) (s2i any) (i2s any) (eos (list i64))) -> (list any)
     (let ((p (string-find txt "\"id\":" i)))
       (if (fx< p 0)
-        (list mx s2i i2s (reverse eos))
+        (list 'ok mx s2i i2s (reverse eos))
         (let* ((n (len txt))
                (p0 (jskip txt (fx+ p 5) n))
-               (ir (jint txt p0 n 0))
-               (id (nth 0 ir))
-               (cp (string-find txt "\"content\":" (nth 1 ir)))
-               (cs (if (and (fx>= cp 0) (fx< cp (fx+ (nth 1 ir) 96)))
-                     (let ((c0 (jskip txt (fx+ cp 10) n)))
-                       (if (and (fx< c0 n) (fx= (byte txt c0) 34))
-                         (nth 0 (scan-jstr txt (fx+ c0 1) n nil))
+               (ir (jint-checked txt p0 n 262143 0 0)))
+          (if (not (nth 0 ir))
+            (list 'err "l3tok-load-hf: invalid, negative, or out-of-range added_tokens ID (must be in [0, 262143])")
+            (let* ((id (nth 1 ir))
+                   (next-i (nth 2 ir))
+                   (cp (string-find txt "\"content\":" next-i))
+                   (cs (if (and (fx>= cp 0) (fx< cp (fx+ next-i 96)))
+                         (let ((c0 (jskip txt (fx+ cp 10) n)))
+                           (if (and (fx< c0 n) (fx= (byte txt c0) 34))
+                             (nth 0 (scan-jstr txt (fx+ c0 1) n nil))
+                             ""))
                          ""))
-                     ""))
-               (is-eos (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")
-                           (equal cs "<|im_end|>") (equal cs "<|endoftext|>"))))
-          (scan-added txt (nth 1 ir) (imax mx id)
-                      (if (fx> (len cs) 0) (put s2i cs id) s2i)
-                      (if (fx> (len cs) 0) (put i2s id cs) i2s)
-                      (if is-eos (cons id eos) eos))))))
+                   (is-eos (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")
+                               (equal cs "<|im_end|>") (equal cs "<|endoftext|>"))))
+              (scan-added txt next-i (imax mx id)
+                          (if (fx> (len cs) 0) (put s2i cs id) s2i)
+                          (if (fx> (len cs) 0) (put i2s id cs) i2s)
+                          (if is-eos (cons id eos) eos))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Open-addressed i64-vec hash table for O(1) BPE merge lookup
@@ -206,15 +225,22 @@
   (def- mtab-slot ((ia i64) (ib i64)) -> i64
     (fxand (fx+ (fx* ia 2654435761) (fx* ib 40503)) 1048575))
 
-  ;; Inserts (key -> val) into affine open-addressed merge table mt starting at slot (bounded probes).
-  (def- mtab-put-go ((mt !i64-vec) (slot i64) (key i64) (val i64) (rem i64)) -> !i64-vec
+  ;; Linear-probing insert into mt: keeps first/lowest rank on duplicates and enforces 75% load cap (786432).
+  (def- mtab-put-and-next ((txt str) (next-p i64) (n i64) (bmap any) (rank i64) (cnt i64)
+                           (mt !i64-vec) (slot i64) (key i64) (val i64) (rem i64)) -> (pair sym any)
     (if (fx<= rem 0)
-      mt
+      (cons 'err "l3tok-load-hf: merge hash table full")
       (let* ((idx (fxshl slot 1))
              (cur (i64-vec-ref mt idx)))
-        (if (or (fx< cur 0) (fx= cur key))
-          (put (put mt idx key) (fx+ idx 1) val)
-          (mtab-put-go mt (fxand (fx+ slot 1) 1048575) key val (fx- rem 1))))))
+        (cond
+          ((fx= cur key) (scan-merges txt next-p n bmap (fx+ rank 1) cnt mt))
+          ((fx< cur 0)
+           (if (fx>= cnt 786432)
+             (cons 'err "l3tok-load-hf: too many distinct BPE merges (exceeds 786432 load cap)")
+             (scan-merges txt next-p n bmap (fx+ rank 1) (fx+ cnt 1)
+                          (put (put mt idx key) (fx+ idx 1) val))))
+          (t (mtab-put-and-next txt next-p n bmap rank cnt mt
+                                (fxand (fx+ slot 1) 1048575) key val (fx- rem 1)))))))
 
   ;; Looks up (ia, ib) in read-only merge table: returns packed (rank << 18) | id_ab, or -1 if absent.
   (def- mtab-get ((mt i64-vec) (ia i64) (ib i64)) -> i64
@@ -233,43 +259,48 @@
               ((fx< cur 0) -1)
               (t (mtab-get-go mt (fxand (fx+ slot 1) 1048575) key (fx- rem 1)))))))
 
-  ;; Scans "merges": [ ... ] populating open-addressed merge hash table mt.
-  (def- scan-merges ((txt str) (i i64) (n i64) (bmap any) (rank i64) (mt !i64-vec)) -> !i64-vec
+  ;; Inserts one merge pair (sa, sb) at rank into mt, keeping first/lowest rank on duplicates and capping at 75% load.
+  (def- merge-insert-step ((txt str) (next-p i64) (n i64) (bmap any) (rank i64) (cnt i64)
+                           (mt !i64-vec) (sa str) (sb str)) -> (pair sym any)
+    (let* ((ia (map-get-or bmap sa -1))
+           (ib (map-get-or bmap sb -1))
+           (iab (map-get-or bmap (cat sa sb) -1)))
+      (if (and (fx>= ia 0) (fx< ia 262144) (fx>= ib 0) (fx< ib 262144) (fx>= iab 0) (fx< iab 262144))
+        (mtab-put-and-next txt next-p n bmap rank cnt mt (mtab-slot ia ib)
+                           (fxor (fxshl ia 18) ib) (fxor (fxshl rank 18) iab) 1048576)
+        (scan-merges txt next-p n bmap (fx+ rank 1) cnt mt))))
+
+  ;; Scans "merges": [ ... ] populating open-addressed merge hash table mt, returning (ok . mt) or (err . msg).
+  (def- scan-merges ((txt str) (i i64) (n i64) (bmap any) (rank i64) (cnt i64) (mt !i64-vec)) -> (pair sym any)
     (let ((p (jskip txt i n)))
       (cond
-        ((or (fx>= p n) (fx= (byte txt p) 93)) mt)
-        ((fx= (byte txt p) 44) (scan-merges txt (fx+ p 1) n bmap rank mt))
+        ((fx>= p n) (cons 'err "l3tok-load-hf: unterminated \"merges\" array in tokenizer.json"))
+        ((fx= (byte txt p) 93) (cons 'ok mt))
+        ((fx= (byte txt p) 44) (scan-merges txt (fx+ p 1) n bmap rank cnt mt))
         ((fx= (byte txt p) 34)
          (let* ((sr (scan-jstr txt (fx+ p 1) n nil))
                 (ms (nth 0 sr))
                 (sp (string-find ms " " 0)))
            (if (fx< sp 0)
-             (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) mt)
-             (let* ((sa (sub ms 0 sp))
-                    (sb (sub ms (fx+ sp 1) (len ms)))
-                    (ia (map-get-or bmap sa -1))
-                    (ib (map-get-or bmap sb -1))
-                    (iab (map-get-or bmap (cat sa sb) -1)))
-               (if (and (fx>= ia 0) (fx< ia 262144) (fx>= ib 0) (fx< ib 262144) (fx>= iab 0) (fx< iab 262144))
-                 (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1)
-                              (mtab-put-go mt (mtab-slot ia ib) (fxor (fxshl ia 18) ib) (fxor (fxshl rank 18) iab) 1048576))
-                 (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) mt))))))
+             (scan-merges txt (nth 1 sr) n bmap (fx+ rank 1) cnt mt)
+             (merge-insert-step txt (nth 1 sr) n bmap rank cnt mt (sub ms 0 sp) (sub ms (fx+ sp 1) (len ms))))))
         ((fx= (byte txt p) 91)
-         (let* ((p1 (jskip txt (fx+ p 1) n))
-                (sr1 (scan-jstr txt (fx+ p1 1) n nil))
-                (p2 (jskip txt (nth 1 sr1) n))
-                (p3 (jskip txt (if (and (fx< p2 n) (fx= (byte txt p2) 44)) (fx+ p2 1) p2) n))
-                (sr2 (scan-jstr txt (fx+ p3 1) n nil))
-                (p4 (jskip txt (nth 1 sr2) n))
-                (p5 (if (and (fx< p4 n) (fx= (byte txt p4) 93)) (fx+ p4 1) p4))
-                (sa (nth 0 sr1)) (sb (nth 0 sr2))
-                (ia (map-get-or bmap sa -1)) (ib (map-get-or bmap sb -1))
-                (iab (map-get-or bmap (cat sa sb) -1)))
-           (if (and (fx>= ia 0) (fx< ia 262144) (fx>= ib 0) (fx< ib 262144) (fx>= iab 0) (fx< iab 262144))
-             (scan-merges txt p5 n bmap (fx+ rank 1)
-                          (mtab-put-go mt (mtab-slot ia ib) (fxor (fxshl ia 18) ib) (fxor (fxshl rank 18) iab) 1048576))
-             (scan-merges txt p5 n bmap (fx+ rank 1) mt))))
-        (t mt))))
+         (let ((p1 (jskip txt (fx+ p 1) n)))
+           (if (or (fx>= p1 n) (not (fx= (byte txt p1) 34)))
+             (cons 'err "l3tok-load-hf: malformed array merge entry (expected first string)")
+             (let* ((sr1 (scan-jstr txt (fx+ p1 1) n nil))
+                    (p2 (jskip txt (nth 1 sr1) n)))
+               (if (or (fx>= p2 n) (not (fx= (byte txt p2) 44)))
+                 (cons 'err "l3tok-load-hf: malformed array merge entry (expected ',' between pair strings)")
+                 (let ((p3 (jskip txt (fx+ p2 1) n)))
+                   (if (or (fx>= p3 n) (not (fx= (byte txt p3) 34)))
+                     (cons 'err "l3tok-load-hf: malformed array merge entry (expected second string)")
+                     (let* ((sr2 (scan-jstr txt (fx+ p3 1) n nil))
+                            (p4 (jskip txt (nth 1 sr2) n)))
+                       (if (or (fx>= p4 n) (not (fx= (byte txt p4) 93)))
+                         (cons 'err "l3tok-load-hf: malformed array merge entry (expected closing ']')")
+                         (merge-insert-step txt (fx+ p4 1) n bmap rank cnt mt (nth 0 sr1) (nth 0 sr2)))))))))))
+        (t (cons 'err "l3tok-load-hf: unexpected token in \"merges\" array")))))
 
   ;; Builds pvec of raw byte strings for token ids 0..v-1.
   (def- build-tok-pvec ((i i64) (v i64) (rmap any) (tpv any)) -> any
@@ -314,6 +345,18 @@
             ""
             (sub txt lb (find-json-arr-end txt (fx+ lb 1) n 1 nil nil)))))))
 
+  ;; Locates the "merges": [ ... ] opening '[' index (after vocab end, or before vocab start when merges precedes vocab).
+  (def- find-merges-arr ((txt str) (vp i64) (vend i64) (n i64)) -> i64
+    (let* ((mp1 (string-find txt "\"merges\":" vend))
+           (mp (if (fx>= mp1 0)
+                 mp1
+                 (let ((mp0 (string-find txt "\"merges\":" 0)))
+                   (if (and (fx>= mp0 0) (fx< mp0 vp)) mp0 -1)))))
+      (if (fx< mp 0)
+        -1
+        (let ((lb (jskip txt (fx+ mp 9) n)))
+          (if (and (fx< lb n) (fx= (byte txt lb) 91)) lb -1)))))
+
   ;; Loads a HuggingFace Llama-3.1 tokenizer.json into an indexed BPE tokenizer in pure Alien.
   (def l3tok-load-hf ((path str)) -> (pair sym any) !fs-ro
     (let* ((txt (read-file path))
@@ -325,37 +368,40 @@
           (if (or (fx>= vbr n) (not (fx= (byte txt vbr) 123)))
             (cons 'err "l3tok-load-hf: malformed \"vocab\" object in tokenizer.json")
             (let* ((u2b (build-u2b))
-                   (vr (scan-vocab txt (fx+ vbr 1) n u2b (map) (map) 0))
-                   (rmap (nth 0 vr)) (bmap (nth 1 vr)) (mx0 (nth 2 vr)) (vend (nth 3 vr))
-                   (aslice (extract-added-slice txt n))
-                   (ar (if (fx> (len aslice) 0)
-                         (scan-added aslice 0 mx0 (map) (map) nil)
-                         (list mx0 (map) (map) nil)))
-               (v (fx+ (imax mx0 (nth 0 ar)) 1))
-               (s2i (nth 1 ar)) (i2s (nth 2 ar))
-               (eos (if (null (nth 3 ar)) (list 128009 128001) (nth 3 ar)))
-               (tpv (build-tok-pvec 0 v rmap (pvec-empty)))
-               ((b2i0 !i64-vec) (i64-vec-make 256 -1))
-               (b2i (build-byte-to-id 0 v rmap b2i0))
-               (mp (string-find txt "\"merges\":" vend))
-               ((mt0 !i64-vec) (i64-vec-make 2097152 -1))
-               (mt (if (fx>= mp 0)
-                     (let ((mbr (string-find txt "[" mp)))
-                       (if (fx>= mbr 0) (scan-merges txt (fx+ mbr 1) n bmap 0 mt0) mt0))
-                     mt0))
-               (sdig (and (fx< (string-find txt "p{N}{1,3}" 0) 0)
-                          (fx>= (string-find txt "p{N}" 0) 0)))
-               (qchat (and (has s2i "<|im_start|>") (has s2i "<|im_end|>")))
-               (abos (has s2i "<|begin_of_text|>")))
-          (cons 'ok (map 'v v 'toks tpv 'byte-to-id b2i 'mtab mt
-                         'special-to-id s2i 'id-to-special i2s 'eos eos
-                         'single-digit sdig 'add-bos abos 'qwen-chat qchat
-                         'im-start (map-get-or s2i "<|im_start|>" 151644)
-                         'im-end (map-get-or s2i "<|im_end|>" 151645)
-                         'bos (map-get-or s2i "<|begin_of_text|>" 128000)
-                         'start-hdr (map-get-or s2i "<|start_header_id|>" 128006)
-                         'end-hdr (map-get-or s2i "<|end_header_id|>" 128007)
-                         'eot (map-get-or s2i "<|eot_id|>" 128009)))))))))
+                   (vr (scan-vocab txt (fx+ vbr 1) n u2b (map) (map) 0)))
+              (if (eq (car vr) 'err)
+                (cons 'err (nth 1 vr))
+                (let* ((rmap (nth 1 vr)) (bmap (nth 2 vr)) (mx0 (nth 3 vr)) (vend (nth 4 vr))
+                       (aslice (extract-added-slice txt n))
+                       (ar (if (fx> (len aslice) 0)
+                             (scan-added aslice 0 mx0 (map) (map) nil)
+                             (list 'ok mx0 (map) (map) nil))))
+                  (if (eq (car ar) 'err)
+                    (cons 'err (nth 1 ar))
+                    (let* ((v (fx+ (imax mx0 (nth 1 ar)) 1))
+                           (s2i (nth 2 ar)) (i2s (nth 3 ar))
+                           (eos (if (null (nth 4 ar)) (list 128009 128001) (nth 4 ar)))
+                           (tpv (build-tok-pvec 0 v rmap (pvec-empty)))
+                           ((b2i0 !i64-vec) (i64-vec-make 256 -1))
+                           (b2i (build-byte-to-id 0 v rmap b2i0))
+                           (mbr (find-merges-arr txt vp vend n))
+                           ((mt0 !i64-vec) (i64-vec-make 2097152 -1))
+                           (mr (if (fx>= mbr 0) (scan-merges txt (fx+ mbr 1) n bmap 0 0 mt0) (cons 'ok mt0))))
+                      (if (eq (car mr) 'err)
+                        mr
+                        (let ((sdig (and (fx< (string-find txt "p{N}{1,3}" 0) 0)
+                                         (fx>= (string-find txt "p{N}" 0) 0)))
+                              (qchat (and (has s2i "<|im_start|>") (has s2i "<|im_end|>")))
+                              (abos (has s2i "<|begin_of_text|>")))
+                          (cons 'ok (map 'v v 'toks tpv 'byte-to-id b2i 'mtab (cdr mr)
+                                         'special-to-id s2i 'id-to-special i2s 'eos eos
+                                         'single-digit sdig 'add-bos abos 'qwen-chat qchat
+                                         'im-start (map-get-or s2i "<|im_start|>" 151644)
+                                         'im-end (map-get-or s2i "<|im_end|>" 151645)
+                                         'bos (map-get-or s2i "<|begin_of_text|>" 128000)
+                                         'start-hdr (map-get-or s2i "<|start_header_id|>" 128006)
+                                         'end-hdr (map-get-or s2i "<|end_header_id|>" 128007)
+                                         'eot (map-get-or s2i "<|eot_id|>" 128009)))))))))))))))
 
   ;; Builds a fast synthetic byte-level tokenizer of vocab size v >= 264 for unit tests without external files.
   (def l3tok-make-synthetic ((v i64)) -> any
