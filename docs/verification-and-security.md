@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **194** Lean 4 proof files prove **9,957 public / 12,517 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **196** Lean 4 proof files prove **10,007 public / 12,630 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -635,6 +635,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 87
   - **Total Theorems:** 166
   - **Make Target / Notes:** `make verify-os-whole-access` checks `W5-V3` bridges and `W10..W12` over Roots `34..44`, covering IPv6/TCP server policy, Vault V2, Desktop V2, and composed epoch coherence. See [Whole-OS Composed Proven Access V3](ALIEN-OS-WHOLE-ACCESS-V3-DESIGN.md).
+- **AlienOS Whole-OS Composed Proven Access V4 (`AOSW4`):**
+  - **Directory / Files:** [`bench/verify/whole_v4/`](../bench/verify/whole_v4/) (`OsWholeSystemV4Extracted`, `OsWholeSystemSafetyV4`)
+  - **Files:** 2
+  - **Public Theorems:** 50
+  - **Total Theorems:** 113
+  - **Make Target / Notes:** `make verify-os-whole-access` and `make test-os-capstone-aosw4` check 0-drift extraction of Roots `45..56` from [`lib/os_whole_v4_access.aln`](../lib/os_whole_v4_access.aln), 28 `W5-V4` `rfl` peer bridges across 11 frozen peer extracts, 40-bit pairwise bit disjointness & 7-role mutual exclusion `W13a`, Display Lock Fence & Media Capture non-leakage `W13`, native TCP/TLS/QUIC/H3 & Wireless v4 IFC `W14`, Wave M5 super-root / PQ quorum / physical flash `SiliconQualAuth` command admission `W15`, and low-28 preservation / eligibility / sticky `framed_ro` / constructive witnesses `W16`. See [Whole-OS Composed Proven Access V4](ALIEN-OS-WHOLE-ACCESS-V4-DESIGN.md).
 - **AlienOS Extracted Code & SMP:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
   - **Files:** 3
@@ -692,9 +698,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **194**
-  - **Public Theorems:** **9,957**
-  - **Total Theorems:** **12,517**
+  - **Files:** **196**
+  - **Public Theorems:** **10,007**
+  - **Total Theorems:** **12,630**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
