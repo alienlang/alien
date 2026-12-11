@@ -7,6 +7,11 @@
 
   (type Factors (list (pair int int)))
 
+  ;; Fixnum extended Euclid for m <= 2^30 - 1 (all intermediate products strictly within 61-bit fixnums).
+  (def- inverse-fx ((a i64) (b i64) (u i64) (v i64) (m i64)) -> i64
+    (if (fx= b 0) (if (fx= a 1) (let ((r (fxmod u m))) (if (fx< r 0) (fx+ r m) r)) 0)
+      (inverse-fx b (fxmod a b) v (fx- u (fx* (fx/ a b) v)) m)))
+
   ;; Reduce coefficients only at the end; every division has a nonzero divisor.
   (def- inverse-loop ((a int) (b int) (u int) (v int) (m int)) -> int
     (if (= b 0) (if (= a 1) (p/floor-mod u m) 0)
@@ -14,7 +19,12 @@
 
   ;; Return a canonical inverse, or zero for a missing inverse or modulus <= 1.
   (def inverse-or-zero ((a int) (m int)) -> int
-    (if (<= m 1) 0 (inverse-loop m (p/floor-mod a m) 0 1 m)))
+    (cond
+      ((<= m 1) 0)
+      ((and (fixnump m) (fx<= m 1073741823))
+       (let ((r (p/floor-mod a m)))
+         (if (fixnump r) (inverse-fx m r 0 1 m) (inverse-loop m r 0 1 m))))
+      (t (inverse-loop m (p/floor-mod a m) 0 1 m))))
 
   ;; A split reports both a divisor (or zero) and the remaining search budget.
   (struct Split (d int) (fuel int))
@@ -85,24 +95,29 @@
   ;; -n^-1 modulo 2^60 for odd n; 61-bit wrapping arithmetic is exact modulo 2^60.
   (def- neg-inv60 ((n i64)) -> i64 (fxand (fx- 0 (inv-loop n n 5)) 1152921504606846975))
 
-  ;; Euclid's remainder loop on fixnums.
-  (def- gcd-fx-loop ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-fx-loop b (fxmod a b))))
+  ;; Euclid remainder loop on fixnums (a, b >= 0).
+  (def- gcd-euclid-fx ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-euclid-fx b (fxmod a b))))
 
-  ;; gcd(|a|, b) for b > 0, equal to p/int-gcd on the fixnum path (zero gives b).
-  (def- gcd-fx ((a i64) (b i64)) -> i64 (gcd-fx-loop b (if (fx< a 0) (fx- 0 a) a)))
+  ;; gcd(|a|, b) for b > 0 using i64-ctz when both operands are even, else direct Euclid.
+  (def- gcd-fx ((a i64) (b i64)) -> i64
+    (let ((u (if (fx< a 0) (fx- 0 a) a)))
+      (cond
+        ((fx= u 0) b)
+        ((fx= (fxand (fxor u b) 1) 0)
+         (let* ((tu (i64-ctz u)) (tb (i64-ctz b)) (tz (if (fx< tu tb) tu tb)))
+           (fxshl (gcd-euclid-fx (fxshr u tu) (fxshr b tb)) tz)))
+        (t (gcd-euclid-fx b u)))))
 
   ;; Fixnum Brent state: Montgomery constants for n, with cn = c - n and one = R mod n.
   (struct Fast (cn i64) (n i64) (inv i64) (one i64))
-  ;; End point and difference product of a fixnum batch.
-  (struct Walk (y i64) (q i64))
 
   ;; Advance a Montgomery-form walk by `left` steps.
   (def- fast-walk ((y i64) (left i64) (cn i64) (n i64) (inv i64)) -> i64
     (if (fx<= left 0) y (fast-walk (rho-sq-walk y cn n inv) (fx- left 1) cn n inv)))
 
-  ;; Multiply the signed differences x - z into q. R and -1 are units modulo n, so every gcd matches the exact path.
-  (def- fast-product ((y i64) (x i64) (q i64) (left i64) (cn i64) (n i64) (inv i64)) -> Walk
-    (if (fx<= left 0) (make-walk y q)
+  ;; Multiply signed differences x - z into q, returning (values y q) with zero struct allocation.
+  (def- fast-product ((y i64) (x i64) (q i64) (left i64) (cn i64) (n i64) (inv i64)) -> (values i64 i64)
+    (if (fx<= left 0) (values y q)
       (let ((z (rho-sq y cn n inv)))
         (fast-product z x (mont60 q (fx- x z) n inv) (fx- left 1) cn n inv))))
 
@@ -127,10 +142,10 @@
     (if (or (fx= j 4) (fx<= fuel 0) (fx= left 0))
       (let ((g (gcd-fx q (fast-n f))) (fuel0 (i64-vec-ref st 12)))
         (if (fx= g 1) (fast-batches x y span left fuel f st) (resolve-group x st 0 j fuel0 g f)))
-      (let* ((m (if (fx< left 64) left 64)) (k (if (fx< fuel m) fuel m)) (b (fx* 3 j))
-             (w (fast-product y x q k (fast-cn f) (fast-n f) (fast-inv f))) (p (walk-q w)))
-        (fast-group x (walk-y w) p span (fx- left k) (fx- fuel k) (fx+ j 1)
-          (i64-vec-set (i64-vec-set (i64-vec-set st b y) (fx+ b 1) p) (fx+ b 2) k) f))))
+      (let* ((m (if (fx< left 64) left 64)) (k (if (fx< fuel m) fuel m)) (b (fx* 3 j)))
+        (bind ((wy i64) (p i64)) (fast-product y x q k (fast-cn f) (fast-n f) (fast-inv f))
+          (fast-group x wy p span (fx- left k) (fx- fuel k) (fx+ j 1)
+            (i64-vec-set (i64-vec-set (i64-vec-set st b y) (fx+ b 1) p) (fx+ b 2) k) f)))))
 
   ;; Finds the first batch whose product shares a factor with n. Earlier products are units modulo n, so its gcd
   ;; equals that of its own batch product (the last batch's is g), and the batch-by-batch decision is reproduced.
