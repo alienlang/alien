@@ -6294,7 +6294,10 @@ private func xaBeWasmRtFixpoint(_ rem: Any?, _ caps: Any?, _ vis: Any?, _ st0: A
         ownBase,
         xaAppendFast(
             xaBeWasmRtOverrideRoutines(),
-            xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+            xaAppendFast(
+                xaBeWasmBulkRtOverrides(),
+                xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+            )
         )
     )
     let stPre = xaBeWasmOverlayForms(ovrs0, st0, true)

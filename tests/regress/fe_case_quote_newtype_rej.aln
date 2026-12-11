@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Prescan must not treat `quote` as quoted data when it heads a `case` clause containing a nested `newtype` form.
+(def f (x newtype) (case x (quote (newtype 1 2))))
+
+;; Entry point.
+(def main () (f 'a (lambda (a b) (+ a b))))

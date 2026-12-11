@@ -560,10 +560,10 @@
   (def flash-dev-power-cut ((d FlashDevice)) -> (res/Result FlashDevice str)
     (res/result-map (ej/ej-exec-power-cut (flashdevice-exec d)) flash-dev-attach))
 
-  ;; Mutation gate: latched is ERR_FLASH_RO, no authority is ERR_PERM; the executor rechecks every block at issue.
+  ;; Mutation gate: latched or quiesce-fenced is ERR_FLASH_RO, no authority is ERR_PERM; executor rechecks every block at issue.
   (def- (gate a) ((d FlashDevice) (k (fn (FlashDevice) (pair FlashDevice (res/Result a FlashFailure)))))
       -> (pair FlashDevice (res/Result a FlashFailure))
-    (cond ((flash-dev-halted d) (ro-refuse d))
+    (cond ((or (flash-dev-halted d) (ej/ej-quiesce-fenced-p (flashdevice-quiesce-fence d) (flash-dev-replay d))) (ro-refuse d))
           ((or (not (flashdevice-rw-promoted d)) (not (null (flashdevice-plan d)))) (refuse d "ERR_PERM"))
           (t (funcall k d))))
 
@@ -572,8 +572,12 @@
     (let ((r (lift d (ej/ej-exec-read (flashdevice-exec d) off n))))
       (cons (car r) (res/result-map (cdr r) ej/ejreadout-bytes))))
 
+  ;; Latch device-scoped QuiesceFence AND underlying EjExec halt so neither commands nor flash-dev-attach can bypass until reset.
   (def- latch-qf ((d FlashDevice)) -> FlashDevice
-    (let ((r (flash-dev-replay d))) (flashdevice-with-quiesce-fence d (res/Some (ej/ej-quiesce-fence-latch (ej/ejreplay-journal r) (ej/ejepoch-attachment (ej/ejreplay-epoch r)))))))
+    (let* ((r (flash-dev-replay d))
+           (d1 (flashdevice-with-exec d (ej/ej-exec-latch (flashdevice-exec d)))))
+      (flashdevice-with-quiesce-fence d1 (res/Some (ej/ej-quiesce-fence-latch (ej/ejreplay-journal r) (ej/ejepoch-attachment (ej/ejreplay-epoch r)))))))
+  ;; Write store bytes; consumes single-use key-block permit on successful write (clean pre-issue refusals retain permit).
   (def flash-cmd-write ((d FlashDevice) (off i64) (data str)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (gate d (lambda ((d0 FlashDevice)) -> (pair FlashDevice (res/Result bool FlashFailure))
               (let ((pre (ej/ej-exec-key-write-preflight (flashdevice-exec d0) off (len data) nil (flashdevice-key-permits d0))))
@@ -853,7 +857,7 @@
   ;; Shared phase-1 precondition token, or "" when the exact read-only pin is held without authority.
   (def- pre-token ((d FlashDevice) (tok i64) (ep ej/EjEpoch)) -> str
     (let ((e (flashdevice-exec d)) (r (flash-dev-replay d)))
-      (cond ((or (ej/ejexec-halted e) (ej/ej-exec-ro-veto-p e -1)) "ERR_FLASH_RO")
+      (cond ((or (ej/ejexec-halted e) (ej/ej-exec-ro-veto-p e -1) (ej/ej-quiesce-fenced-p (flashdevice-quiesce-fence d) r)) "ERR_FLASH_RO")
             ((handle-p d) "ERR_STATE")
             ((or (not (flashdevice-ro-open d)) (flashdevice-rw-promoted d) (not (null (flashdevice-plan d)))
                  (not (fx= tok (ej/ejreplay-token r))) (not (equal ep (ej/ejreplay-epoch r)))) "ERR_STALE")

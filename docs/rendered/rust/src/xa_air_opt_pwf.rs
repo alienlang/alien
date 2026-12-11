@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 268 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -973,7 +973,7 @@ pub fn xa_air_pwf_ro_fns(fns: Val, acc: Val) -> Val {
         let blks = xa_air_fn_blocks(fn_);
         let nb = (if vecp(blks) { blks.len() } else { 0 });
         xa_air_pwf_ro_fns(tail(fns), if ((nb > 0) && al_truthy(&(xa_air_pwf_ro_blks_p(blks, 0, nb)))) {
-            map_put(acc, xa_air_fn_name(fn_), true)
+            map_put(acc, xa_air_fn_name(fn_).to_string(), true)
         } else {
             acc
         })
@@ -1747,10 +1747,39 @@ pub fn xa_air_pwf_sb_tail(insts: Val, c: Val, uses: Val) -> Val {
     }
 }
 
+/// Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+/// AIR-L `"cold"` queries in `loop_slp` untouched).
+pub fn xa_air_pwf_mark_cold(blk: Val) -> Val {
+    let at = xa_air_blk_attrs(blk);
+    if al_truthy(&(xa_air_v_has_attr_p(at, "pwf-cold"))) {
+        blk
+    } else {
+        xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_blk_insts(blk),
+            xa_air_blk_term(blk),
+            cons("pwf-cold", at)
+        )
+    }
+}
+
+/// Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+pub fn xa_air_pwf_cold_ids(bs: Val, bv: Val, hmap: Val) -> Val {
+    if bs.is_none() {
+        hmap
+    } else {
+        let id = head(bs);
+        let cur = hmap.get(id);
+        xa_air_pwf_cold_ids(tail(bs), bv, map_put(hmap, id, xa_air_pwf_mark_cold((if cur.is_none() { al_vec_ref(bv, id) } else { cur }))))
+    }
+}
+
 /// Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 /// `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-/// index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-/// `(fl new-h h2-or-nil)`.
+/// index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+/// check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 pub fn xa_air_pwf_rw_site(dec: Val, bv: Val, uses: Val, fl: Val, nid: Val) -> Val {
     let s = head(dec);
     let h = nth(0, s);
@@ -1805,20 +1834,28 @@ pub fn xa_air_pwf_rw_site(dec: Val, bv: Val, uses: Val, fl: Val, nid: Val) -> Va
                 None,
                 xa_air_pwf_take(insts, al_wrap((n - k)), n, None, None),
                 term,
-                None
+                vec!["pwf-cold"]
             )
         ]
     }
 }
 
-/// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-/// the new H2 blocks (reverse order, indices from `nid`).
+/// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+/// probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 pub fn xa_air_pwf_rw_sites(decs: Val, bv: Val, uses: Val, fl: Val, hmap: Val, extra: Val, nid: Val) -> Val {
     if decs.is_none() {
         vec![fl, hmap, extra]
     } else {
-        let r = xa_air_pwf_rw_site(head(decs), bv, uses, fl, nid);
-        xa_air_pwf_rw_sites(tail(decs), bv, uses, nth(0, r), map_put(hmap, nth(0, head(head(decs))), nth(1, r)), (if (nth(2, r)).is_none() { extra } else { cons(nth(2, r), extra) }), (if (nth(2, r)).is_none() { nid } else { al_wrap((nid + 1)) }))
+        let dec = head(decs);
+        let s = head(dec);
+        let r = xa_air_pwf_rw_site(dec, bv, uses, fl, nid);
+        let hm1 = map_put(hmap, nth(0, s), nth(1, r));
+        let hm2 = if (nth(2, r)).is_none() {
+            hm1
+        } else {
+            xa_air_pwf_cold_ids(cons(nth(1, s), nth(6, s)), bv, hm1)
+        };
+        xa_air_pwf_rw_sites(tail(decs), bv, uses, nth(0, r), hm2, (if (nth(2, r)).is_none() { extra } else { cons(nth(2, r), extra) }), (if (nth(2, r)).is_none() { nid } else { al_wrap((nid + 1)) }))
     }
 }
 
@@ -1882,32 +1919,59 @@ pub fn xa_air_pwf_sanitize_args(args: Val, names: Val, acc: Val) -> Val {
     }
 }
 
-/// Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-/// the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+/// Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+/// run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val, ro_fns: Val) -> Val {
-    let blkidx = xa_air_fn_blkidx(fn_);
-    let cfg = xa_air_pwf_cfg(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
+    let blkidx0 = xa_air_fn_blkidx(fn_);
+    let cfg0 = xa_air_pwf_cfg(blocks, 0, nb, blkidx0, HashMap::new(), HashMap::new());
+    let preds0 = head(cfg0);
+    let defs0 = xa_air_pwf_defs(blocks, 0, nb, None, 0, HashMap::new());
+    let uses0 = xa_air_pwf_uses(blocks, 0, nb, HashMap::new());
+    let sites0 = xa_air_pwf_sites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, None);
+    let fn_c = if (xa_list_len(sites0) >= 3) {
+        xa_air_pwf_fuse_chains(fn_, blocks, nb, blkidx0, preds0, uses0, sites0)
+    } else {
+        fn_
+    };
+    let fused = (!(al_eq(fn_c, fn_)));
+    let fn__2 = fn_c;
+    let blocks_2 = (if al_truthy(&(fused)) { xa_air_fn_blocks(fn__2) } else { blocks });
+    let nb_2 = (if al_truthy(&(fused)) { blocks_2.len() } else { nb });
+    let blkidx = (if al_truthy(&(fused)) { xa_air_fn_blkidx(fn__2) } else { blkidx0 });
+    let cfg = if al_truthy(&(fused)) {
+        xa_air_pwf_cfg(blocks_2, 0, nb_2, blkidx, HashMap::new(), HashMap::new())
+    } else {
+        cfg0
+    };
     let preds = head(cfg);
-    let defs = xa_air_pwf_defs(blocks, 0, nb, None, 0, HashMap::new());
-    let uses = xa_air_pwf_uses(blocks, 0, nb, HashMap::new());
-    let sites = xa_air_pwf_sites(blocks, 0, nb, preds, defs, uses, blkidx, None);
-    let rr = (if sites.is_none() { None } else { xa_air_opt_blks_rpo(blocks, blkidx) });
+    let defs = if al_truthy(&(fused)) {
+        xa_air_pwf_defs(blocks_2, 0, nb_2, None, 0, HashMap::new())
+    } else {
+        defs0
+    };
+    let uses = (if al_truthy(&(fused)) { xa_air_pwf_uses(blocks_2, 0, nb_2, HashMap::new()) } else { uses0 });
+    let sites = if al_truthy(&(fused)) {
+        xa_air_pwf_sites(blocks_2, 0, nb_2, preds, defs, uses, blkidx, None)
+    } else {
+        sites0
+    };
+    let rr = (if sites.is_none() { None } else { xa_air_opt_blks_rpo(blocks_2, blkidx) });
     let wr = if sites.is_none() {
         None
     } else {
-        xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()], sites, ro_fns)
+        xa_air_pwf_walks(rr, blocks_2, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn__2), blkidx, HashMap::new()], sites, ro_fns)
     };
     let decs = (if wr.is_none() { None } else { xa_air_pwf_decide(sites, nth(0, wr), None) });
     if decs.is_none() {
-        fn_
+        fn__2
     } else {
         let fl = nth(1, wr);
         let fm = xa_air_pwf_flag_map(nth(1, fl), HashMap::new());
         let recs = xa_air_pwf_sanitize(nth(1, fl), fm, None);
         let need = xa_air_pwf_need(xa_air_pwf_dec_flags(decs, None), xa_air_pwf_flag_map(recs, HashMap::new()), HashMap::new());
-        let bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(blocks, 0, nb, blkidx, xa_air_pwf_bflags(recs, need, HashMap::new()), nth(2, wr), None));
-        let sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, HashMap::new(), None, nb);
-        let fn1 = xa_air_opt_rebuild_fn(fn_, xa_air_pwf_assemble(bv, 0, nb, nth(1, sr), nth(2, sr), None));
+        let bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(blocks_2, 0, nb_2, blkidx, xa_air_pwf_bflags(recs, need, HashMap::new()), nth(2, wr), None));
+        let sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, HashMap::new(), None, nb_2);
+        let fn1 = xa_air_opt_rebuild_fn(fn__2, xa_air_pwf_assemble(bv, 0, nb_2, nth(1, sr), nth(2, sr), None));
         if al_truthy(&(xa_air_pwf_any_elim_p(decs))) {
             xa_air_opt_l_cfg_dce(fn1)
         } else {

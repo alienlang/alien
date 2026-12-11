@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2730,12 +2730,60 @@ func xaNtRwList(xs any, stbl any, acc any) any {
 	}
 }
 
+// Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+// fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+func xaNtRwTopList(forms any, stbl any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else if (pairp(forms) == nil) {
+		return xaRevPrepend(acc, forms)
+	} else {
+		e := alHead(forms)
+		hn := xaNtHeadName(e)
+		ne := func() any {
+			if (alTruthy(xaStrIn(hn, "struct", "defstruct")) &&
+				pairp(alTail(e)) &&
+				alTruthy(xaProperListP(e)) &&
+				(xaNtCarrierP(e) == nil)) {
+				tpset := xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Struct error")), nil)
+				fs := xaMacRewriteFieldsTypePromote(xaMacStructFieldsInWith(e, stbl, tpset), stbl, tpset, nil)
+				return alCons(alHead(e), alCons(nth(1, e), xaNtRwParams(fs, stbl, nil)))
+			} else if (alTruthy(xaStrIn(hn, "data", "defdata")) && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {
+				tpset := xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Data error")), nil)
+				return alCons(alHead(e), alCons(nth(1, e), xaNtRwTopVariants(alTail(alTail(e)), stbl, tpset, nil)))
+			} else {
+				return xaNtRwExpr(e, stbl)
+			}
+		}()
+		return xaNtRwTopList(alTail(forms), stbl, alCons(ne, acc))
+	}
+}
+
+// Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
+func xaNtRwTopVariants(vs any, stbl any, tpset any, acc any) any {
+	if (vs == nil) {
+		return reverse(acc)
+	} else if (pairp(vs) == nil) {
+		return xaRevPrepend(acc, vs)
+	} else if (pairp(alHead(vs)) && alTruthy(xaProperListP(alHead(vs)))) {
+		fs := xaMacRewriteFieldsTypePromote(alTail(alHead(vs)), stbl, tpset, nil)
+		return xaNtRwTopVariants(
+			alTail(vs),
+			stbl,
+			tpset,
+			alCons(alCons(alHead(alHead(vs)), xaNtRwVfields(fs, stbl, nil)), acc),
+		)
+	} else {
+		return xaNtRwTopVariants(alTail(vs), stbl, tpset, alCons(alHead(vs), acc))
+	}
+}
+
 // Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 func xaNtRwForms(forms any, stbl any) any {
 	if (xaSbHasP(" ?nt", stbl) == nil) {
 		return forms
 	} else {
-		return xaNtRwList(forms, stbl, nil)
+		return xaNtRwTopList(forms, stbl, nil)
 	}
 }
 

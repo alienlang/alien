@@ -3017,6 +3017,7 @@ func xaAirRaOpHintKind(_ op: Any?, _ x64P: Any?, _ oneUseP: Any?) -> Any? {
         if (oneUseP != nil &&
             n >= 10 &&
             ((c == 118 && (op == "l.val.bits" || op == "l.val.from.i64")) ||
+                (c == 102 && op == "l.fix.word.t0") ||
                 (c == 105 && op == "l.i64.to.ptr") ||
                 (c == 112 && op == "l.ptr.to.i64"))) {
             return 4
@@ -3070,7 +3071,11 @@ func xaAirRaOpHintKind(_ op: Any?, _ x64P: Any?, _ oneUseP: Any?) -> Any? {
 func xaAirRaCopyOpP(_ op: Any?) -> Any? {
     return (Int64(op.count) >= 10 &&
         charCodeAt(op, 0) == 108 &&
-        (op == "l.i64.to.ptr" || op == "l.ptr.to.i64" || op == "l.val.bits" || op == "l.val.from.i64"))
+        (op == "l.i64.to.ptr" ||
+            op == "l.ptr.to.i64" ||
+            op == "l.val.bits" ||
+            op == "l.val.from.i64" ||
+            op == "l.fix.word.t0"))
 }
 
 /// Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's

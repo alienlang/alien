@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1009,6 +1009,24 @@ pub fn xae_b_string_append(args: Val, genv: Val) -> Val {
         xae_check_str_list(args, "string-append");
     }
     bytes_concat(args)
+}
+
+/// Builtin handler for zero-copy bytes-sha256-slice(hdr, data, off, len) matching compiled runtime checks.
+pub fn xae_b_bytes_sha256_slice(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        panic!("{}", "bytes-sha256-slice expects 4 arguments");
+    }
+    let hdr = nth(0, args);
+    let data = nth(1, args);
+    let off = nth(2, args);
+    let slen = nth(3, args);
+    if (!(stringp(hdr) && stringp(data))) {
+        panic!("{}", "Runtime type error: bytes-sha256-slice expects str");
+    }
+    if (!(al_truthy(&(fixnump(off))) && al_truthy(&(fixnump(slen))))) {
+        panic!("{}", "Runtime type error: bytes-sha256-slice expects i64");
+    }
+    bytes_sha256_slice(hdr, data, off, slen)
 }
 
 /// Builtin handler for symbol-to-string mapping nil to "nil" and rejecting non-symbols with Runtime type error.

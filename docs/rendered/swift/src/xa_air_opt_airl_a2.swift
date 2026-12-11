@@ -2739,8 +2739,9 @@ func xaAirOptKbAlignHi(_ hi: Any?, _ step: Any?) -> Any? {
 }
 
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-/// and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ facts: Any?, _ attrs: Any?, _ valtbl: Any?, _ addM0: Any?) -> Any? {
+/// CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+/// regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ facts: Any?, _ attrs: Any?, _ valtbl: Any?, _ ptrM: Any?, _ addM0: Any?) -> Any? {
     if !(one != nil && dty == "i64" && facts == nil && attrs == nil) {
         return nil
     } else if (op == "l.load" &&
@@ -2752,12 +2753,32 @@ func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ fac
         xaAirVOpTag(nth(1, args)) == "var" &&
         xaAirVOpTag(nth(2, args)) == "imm-i" &&
         xaAirVOpArg1(nth(2, args)) == 3) {
-        let fs = xaAirVValFacts(xaAirVOpArg1(nth(1, args)), valtbl)
-        let k = (xaAirDpVecKindP(fs) != nil ? xaAirDpLenIsFact(fs) : nil)
-        if k == nil {
-            return nil
-        } else {
+        let vn = xaAirVOpArg1(nth(1, args))
+        let rv = ({
+            let r = (Int64(ptrM.count) > 0 ? ptrM["ref:" + vn] : nil)
+            if r == nil {
+                return vn
+            } else {
+                return r
+            }
+        }())
+        let fs = xaAirVValFacts(vn, valtbl)
+        let vk = xaAirDpVecKindP(fs)
+        let k = (vk != nil ? xaAirDpLenIsFact(fs) : nil)
+        if k != nil {
             return ("imm", k)
+        } else if (vk != nil ||
+            (Int64(ptrM.count) > 0 &&
+                ((ptrM.index(forKey: "s104:" + vn) != nil) || (ptrM.index(forKey: "s104:" + rv) != nil)))) {
+            let ck = "vl:" + rv
+            let hit = addM0[ck]
+            if hit == nil {
+                return ("rec", ck)
+            } else {
+                return ("hit", hit)
+            }
+        } else {
+            return nil
         }
     } else if (op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.0) == "var") {
         let vn = xaAirVOpArg1(args.0)
@@ -5454,6 +5475,7 @@ func xaAirIpa2SoundnessStP() -> Any? {
         [["imm-type", "i64"], ["var", "v"], ["imm-i", 3]],
         [["len-of", "v"]],
         nil,
+        [:],
         [:],
         [:]
     )) == nil

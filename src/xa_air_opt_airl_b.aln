@@ -2895,7 +2895,7 @@
     (cond
       ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
        (let ((nfn (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
-         (if (and o2-p (or (nth 2 gv) (nth 2 pc)))
+         (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
            (let ((dfn (xa-air-opt-l-dom-prop-fn nfn)))
              (if (eq dfn nfn) nfn (xa-air-opt-l-cfg-dce dfn)))
            nfn)))

@@ -2546,9 +2546,9 @@ def xa_air_ptw_prop_kinds(cands, rounds):
         else:
             return head(pr)
 
-# Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
+# Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
 # local
-def xa_air_ptw_callees_in_p(cs, cands, ro_fns):
+def xa_air_ptw_callees_in_p(cs, cands, ro_fns, ext_tc):
     if (cs is None):
         return True
     else:
@@ -2556,23 +2556,23 @@ def xa_air_ptw_callees_in_p(cs, cands, ro_fns):
         tag = head(c)
         cn = head(tail(c))
         if al_eq(tag, sym("tc")):
-            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
-        elif ((cn in cands) or (cn in ro_fns)):
-            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
+            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
+        elif (((cn in cands) and (not (cn in ext_tc))) or (cn in ro_fns)):
+            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
         else:
             return None
 
 # local
-def xa_air_ptw_prune_callees(ks, cands, ro_fns, chg):
+def xa_air_ptw_prune_callees(ks, cands, ro_fns, ext_tc, chg):
     if (ks is None):
         return cons(cands, chg)
     else:
         nm = head(ks)
         r = cands.get(nm)
-        if ((not (r[3] is None)) and al_truthy(xa_air_ptw_callees_in_p(r[5], cands, ro_fns))):
-            return xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, chg)
+        if ((not (r[3] is None)) and al_truthy(xa_air_ptw_callees_in_p(r[5], cands, ro_fns, ext_tc))):
+            return xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, ext_tc, chg)
         else:
-            return xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, True)
+            return xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, ext_tc, True)
 
 # True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
 # local
@@ -2809,7 +2809,8 @@ def xa_air_ptw_gfp_pair(cands, ro_fns, retp, rounds):
     elif (rounds <= 0):
         return cons({}, {})
     else:
-        p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, None)
+        ext_tc = xa_air_ptw_ext_tc_set(cands, ro_fns, {}, 16)
+        p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, ext_tc, None)
         c1 = head(p0)
         st = xa_air_ptw_gfp_step(map_keys(c1), c1, ro_fns, retp, c1, retp, tail(p0))
         if al_truthy(nth(2, st)):

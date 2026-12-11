@@ -5711,7 +5711,7 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
             dr.second != null ||
             nth(2L, pc) != null) -> {
             val nfn = xaAirOptRebuildFnBi(fn, cr.first, nth(1L, pc))
-            if (o2P != null && (nth(2L, gv) != null || nth(2L, pc) != null)) {
+            if (o2P != null && (srChg != null || nth(2L, gv) != null || nth(2L, pc) != null)) {
                 val dfn = xaAirOptLDomPropFn(nfn)
                 if (dfn == nfn) {
                     return nfn

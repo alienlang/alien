@@ -2045,7 +2045,18 @@ fun xaAirRaBridgeInst(ins: Any?, vmap: Any?, vrepM: Any?, target: Any?): Any? {
     val defs = xaAirRaBridgeBuildDefs(
         defVids, 0L, vrepM, opstr, target, callP, null, tied0Ok, x64P, 0L, 0L, null
     )
-    return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags)
+    val mop = run {
+        if (opstr == "l.fix.word" &&
+            run {
+                val ta = xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")
+                (ta != null && ta.second != null)
+            }) {
+            "l.fix.word.t0"
+        } else {
+            opstr
+        }
+    }
+    return xaAirRaMkMinst(mop, uses, defs, clobbers, flags)
 }
 
 // Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -2326,7 +2337,7 @@ fun xaAirRaBridgeBlocksLoop(blocks: Any?, i: Any?, n: Any?, bmap: Any?, bpvids: 
         val blk = xaAirVBlkAt(blocks, i)
         val bname = xaAirBlkName(blk)
         val battrs = xaAirBlkAttrs(blk)
-        val coldP = xaAirVHasAttrP(battrs, "cold")
+        val coldP = (xaAirVHasAttrP(battrs, "cold") != null || xaAirVHasAttrP(battrs, "pwf-cold") != null)
         val handlerP = xaAirVHasAttrP(battrs, "handler")
         val params = bpvids[i.toInt()]
         val insts = xaAirBlkInsts(blk)

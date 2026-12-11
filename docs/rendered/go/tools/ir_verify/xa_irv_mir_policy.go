@@ -1339,7 +1339,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
 			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
-			alEqual(nm, "rt_b_bytes_keccak_xof4x")) {
+			alEqual(nm, "rt_b_bytes_keccak_xof4x") ||
+			alEqual(nm, "rt_b_bytes_sha256_slice")) {
 			return 4
 		} else if (alEqual(nm, "rt_b_bytes_blake2b_param") || alEqual(nm, "rt_b_bytes_sha256_from_midstate")) {
 			return 5

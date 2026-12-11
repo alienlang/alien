@@ -1422,7 +1422,7 @@ func xaRefForeignTnames(ifm any, acc any) any {
 		m := alHead(ifm)
 		hd := func() any { if (pairp(m) && symbolp(alHead(m)) && pairp(alTail(m)) && stringp(nth(1, m))) { return xaRefLow(alHead(m)) }; return "" }()
 		ar := func() any {
-			if alEqual(hd, "__xa_type_meta") {
+			if alTruthy(xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta")) {
 				return xaNthSafe(2, m)
 			} else if alTruthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) {
 				if numberp(xaNthSafe(4, m)) {

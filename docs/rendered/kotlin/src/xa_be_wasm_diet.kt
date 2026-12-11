@@ -7625,7 +7625,10 @@ private fun xaBeWasmRtFixpoint(rem: Any?, caps: Any?, vis: Any?, st0: Any?, rtFu
         ownBase,
         xaAppendFast(
             xaBeWasmRtOverrideRoutines(),
-            xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+            xaAppendFast(
+                xaBeWasmBulkRtOverrides(),
+                xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+            )
         )
     )
     val stPre = xaBeWasmOverlayForms(ovrs0, st0, true)

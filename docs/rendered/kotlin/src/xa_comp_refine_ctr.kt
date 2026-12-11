@@ -1342,7 +1342,7 @@ fun xaRefForeignTnames(ifm: Any?, acc: Any?): Any? {
         val hd = if (pairp(m) && symbolp(m.first) && pairp(m.second) && stringp(nth(1L, m))) xaRefLow(m.first) else ""
         val ar = run {
             when {
-                hd == "__xa_type_meta" -> {
+                xaStrIn(hd, "__xa_type_meta", "__xa_newtype_meta") != null -> {
                     xaNthSafe(2L, m)
                 }
                 xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta") != null -> {
