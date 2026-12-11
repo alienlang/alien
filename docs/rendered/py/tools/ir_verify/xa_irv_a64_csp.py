@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
     if type(x) is int: return x
     if type(x) is float:
@@ -45,8 +45,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -954,9 +954,12 @@ def xav_a64_csp_rt_nogc_names() -> list[Any]:
         "rt_b_recv_stash_put",
         "rt_b_shm_ring_close",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_map_get_str_range",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_bytes_find_byte",
         "rt_b_recv_stash_take",
         "rt_b_shm_ring_attach",
@@ -974,6 +977,14 @@ def xav_a64_csp_rt_nogc_names() -> list[Any]:
         "rt_b_i64_bit_raw",
         "rt_w1d_strbuf_writable",
         "rt_aead_hw_probe",
+        "rt_w1d_val_to_low_u64",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
@@ -1044,6 +1055,7 @@ def xav_a64_csp_rt_nhr_excl_p(c: str) -> bool:
                 "rt_fatal_str",
                 "rt_w1d_in_nursery",
                 "rt_w1d_vec_writable",
+                "rt_w1d_hash_seed",
                 "rt_w1d_strbuf_writable",
                 "rt_b_fx_add",
                 "rt_b_fx_sub",
@@ -2456,16 +2468,35 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
     elif al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsl")):
         a = xav_a64_csp_gtok(st, xav_i2(ins), None)
         b = xav_a64_csp_gtok(st, xav_i3(ins), None)
+        sh = xav_i4(ins)
         if ((not al_truthy(xav_a64_csp_frame_tok_p(a))) and
             (not al_truthy(xav_a64_csp_frame_tok_p(b))) and
             (not al_truthy(xav_a64_csp_tc_tok_p(a))) and
             (not al_truthy(xav_a64_csp_tc_tok_p(b))) and
             (not al_truthy(xav_a64_csp_ptr_src_p(a, al_at(cx, 2), al_at(cx, 6)))) and
             (not al_truthy(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))) and
-            (al_eq(op, sym("and-r-lsl")) or al_truthy(xav_a64_csp_tag0_p(a, al_at(cx, 6)))) and
-            al_truthy(fixnump(xav_i4(ins))) and
-            (xav_i4(ins) >= 3)):
-            return xav_a64_csp_gset(st, d, sym("tag0"))
+            al_truthy(fixnump(sh)) and
+            (sh >= 0) and
+            (sh < 64)):
+            if ((al_eq(op, sym("add-r-lsl")) or al_eq(op, sym("sub-r-lsl"))) and
+                pairp(a) and
+                al_eq(head(a), sym("k")) and
+                pairp(b) and
+                al_eq(head(b), sym("k")) and
+                (sh < 60)):
+                return xav_a64_csp_gset(st, d, cons(
+                    sym("k"),
+                    (
+                        al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63)))))
+                        if al_eq(op, sym("add-r-lsl"))
+                        else al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63)))))
+                    )
+                ))
+            elif (((sh >= 3) or al_truthy(xav_a64_csp_tag0_p(b, al_at(cx, 6)))) and
+                (al_eq(op, sym("and-r-lsl")) or al_truthy(xav_a64_csp_tag0_p(a, al_at(cx, 6))))):
+                return xav_a64_csp_gset(st, d, sym("tag0"))
+            else:
+                return xav_a64_csp_step_mem(st, ins, j, cx)
         else:
             return xav_a64_csp_step_mem(st, ins, j, cx)
     elif al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("eor-bm")):

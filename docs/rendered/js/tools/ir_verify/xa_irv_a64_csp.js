@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1381,9 +1380,12 @@ function xavA64CspRtNogcNames() {
     "rt_b_recv_stash_put",
     "rt_b_shm_ring_close",
     "rt_w1d_vec_writable",
+    "rt_w1d_hash_seed",
     "rt_map_get_str_range",
     "rt_b_map_get_sym_raw",
     "rt_b_map_has_sym_raw",
+    "rt_b_map_get_id_sub",
+    "rt_b_map_get_str_sub",
     "rt_b_bytes_find_byte",
     "rt_b_recv_stash_take",
     "rt_b_shm_ring_attach",
@@ -1401,6 +1403,14 @@ function xavA64CspRtNogcNames() {
     "rt_b_i64_bit_raw",
     "rt_w1d_strbuf_writable",
     "rt_aead_hw_probe",
+    "rt_w1d_val_to_low_u64",
+    "rt_b_u64_add_carry",
+    "rt_b_u64_sub_borrow",
+    "rt_b_u64_eq",
+    "rt_b_u64_lt",
+    "rt_b_u64_le",
+    "rt_b_u64_gt",
+    "rt_b_u64_ge",
     "rt_aead_aes128_ecb_hw",
     "rt_aead_aes128_gcm_hw",
     "rt_aead_aes256_gcm_hw",
@@ -1475,6 +1485,7 @@ function xavA64CspRtNhrExclP(c) {
         "rt_fatal_str",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_w1d_strbuf_writable",
         "rt_b_fx_add",
         "rt_b_fx_sub",
@@ -3423,16 +3434,36 @@ function xavA64CspStepRaw(st, ins, j, cx) {
     {
       const a = xavA64CspGtok(st, xavI2(ins), null);
       const b = xavA64CspGtok(st, xavI3(ins), null);
+      const sh = xavI4(ins);
       if (((!al_truthy(xavA64CspFrameTokP(a))) &&
         (!al_truthy(xavA64CspFrameTokP(b))) &&
         (!al_truthy(xavA64CspTcTokP(a))) &&
         (!al_truthy(xavA64CspTcTokP(b))) &&
         (!(al_truthy(xavA64CspPtrSrcP(a, al_at(cx, 2n), al_at(cx, 6n))))) &&
         (!(al_truthy(xavA64CspPtrSrcP(b, al_at(cx, 2n), al_at(cx, 6n))))) &&
-        (al_eq(op, sym("and-r-lsl")) || al_truthy(xavA64CspTag0P(a, al_at(cx, 6n)))) &&
-        al_truthy(fixnump(xavI4(ins))) &&
-        (xavI4(ins) >= 3n))) {
-        return xavA64CspGset(st, d, sym("tag0"));
+        al_truthy(fixnump(sh)) &&
+        (sh >= 0n) &&
+        (sh < 64n))) {
+        if (((al_eq(op, sym("add-r-lsl")) || al_eq(op, sym("sub-r-lsl"))) &&
+          pairp(a) &&
+          al_eq(head(a), sym("k")) &&
+          pairp(b) &&
+          al_eq(head(b), sym("k")) &&
+          (sh < 60n))) {
+          return xavA64CspGset(st, d, cons(
+            sym("k"),
+            (
+              al_eq(op, sym("add-r-lsl"))
+                ? al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63n)))))
+                : al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63n)))))
+            )
+          ));
+        } else if ((((sh >= 3n) || al_truthy(xavA64CspTag0P(b, al_at(cx, 6n)))) &&
+          (al_eq(op, sym("and-r-lsl")) || al_truthy(xavA64CspTag0P(a, al_at(cx, 6n)))))) {
+          return xavA64CspGset(st, d, sym("tag0"));
+        } else {
+          return xavA64CspStepMem(st, ins, j, cx);
+        }
       } else {
         return xavA64CspStepMem(st, ins, j, cx);
       }

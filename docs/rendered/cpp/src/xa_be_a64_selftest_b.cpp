@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 61 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -459,6 +459,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_be_a64_mmio_selftest();
 [[nodiscard]] AlVal xa_be_a64_w13a_op_flags_insts(auto ms, auto j, auto op);
 [[nodiscard]] AlVal xa_be_a64_w256_selftest();
+[[nodiscard]] AlVal xa_be_a64_scalar_dens_selftest();
 
 /// Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 /// instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -654,9 +655,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       al_list(al_sym("tst-bm"), int64_t{10}, int64_t{0}, int64_t{0})
     )))) {
       return al_sym("gt-fold");
-    } else if (!(al_truthy(xa_be_a64_ir_has_exact_op_p(
-      r_cs_ne,
-      al_list(al_sym("tst-bm"), int64_t{10}, int64_t{0}, int64_t{0})
+    } else if (!(al_equal(r_cs_ne, al_list(
+      al_list(al_sym("lbl"), "cmp0_fn"),
+      al_list(al_sym("and-bm"), int64_t{0}, int64_t{10}, int64_t{0}, int64_t{0}),
+      al_list(al_sym("ret"))
     )))) {
       return al_sym("cset-ne-fold");
     } else {
@@ -2500,6 +2502,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (al_truthy(xa_be_a64_far_unconditional_selftest()) &&
     al_truthy(xa_be_a64_neon_selftest()) &&
     al_truthy(xa_be_a64_w256_selftest()) &&
+    al_truthy(xa_be_a64_scalar_dens_selftest()) &&
     al_truthy(xa_be_a64_p4_codegen_selftest()) &&
     al_truthy(xa_be_a64_r2_codegen_selftest()) &&
     al_truthy(xa_be_a64_r3_codegen_selftest()) &&
@@ -6185,6 +6188,438 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   al_if(al_truthy(ir), [&]() { return xa_be_a64_ir_has_op_p(ir, al_sym("stp-q-off")); }, [&]() { return nullptr; }),
   al_sym("fadd"),
   al_if(al_truthy(ir), [&]() { return xa_be_a64_ir_has_op_p(ir, al_sym("v-fadd")); }, [&]() { return nullptr; })
+)))));
+  }
+}
+
+/// Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
+/// dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.
+[[nodiscard]] AlVal xa_be_a64_scalar_dens_selftest() {
+  const auto cset_orr = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f1"),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("cset"), int64_t{23}, "eq"),
+      sexp(al_sym("adds-r"), int64_t{2}, int64_t{0}, int64_t{1}),
+      sexp(al_sym("cset"), int64_t{9}, "vs"),
+      sexp(al_sym("orr-r"), int64_t{23}, int64_t{23}, int64_t{9}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{23}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cset_and_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f2"),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("cset"), int64_t{9}, "eq"),
+      sexp(al_sym("and-r"), int64_t{1}, int64_t{1}, int64_t{9}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cset_tst = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f3"),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("cset"), int64_t{4}, "eq"),
+      sexp(al_sym("cmp-i"), int64_t{2}, int64_t{3}),
+      sexp(al_sym("cset"), int64_t{9}, "lt"),
+      sexp(al_sym("tst-r"), int64_t{4}, int64_t{9}),
+      sexp(al_sym("bcond"), "eq", int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cset_sink = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f4"),
+      sexp(al_sym("cmp-r"), int64_t{2}, int64_t{3}),
+      sexp(al_sym("cset"), int64_t{9}, "cc"),
+      sexp(al_sym("ubfm"), int64_t{2}, int64_t{2}, int64_t{61}, int64_t{60}),
+      sexp(al_sym("cbnz"), int64_t{9}, int64_t{10}),
+      sexp(al_sym("bl"), "rt_prim_oob"),
+      sexp(al_sym("brk"), int64_t{0}),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{2}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cmp1b = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f5"),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{65}),
+      sexp(al_sym("bcond"), "eq", int64_t{10}),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{97}),
+      sexp(al_sym("bcond"), "eq", int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cmp1b_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f6"),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{65}),
+      sexp(al_sym("bcond"), "eq", int64_t{10}),
+      sexp(al_sym("cmp-i"), int64_t{0}, int64_t{68}),
+      sexp(al_sym("bcond"), "eq", int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto td = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f7"),
+      sexp(al_sym("cbz"), int64_t{0}, int64_t{10}),
+      sexp(al_sym("mov-rr"), int64_t{1}, int64_t{2}),
+      sexp(al_sym("b"), int64_t{11}),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("neg-r"), int64_t{2}, int64_t{2}),
+      sexp(al_sym("mov-rr"), int64_t{1}, int64_t{2}),
+      sexp(al_sym("lbl"), int64_t{11}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{1}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto epi_mix = xa_be_a64_peep_pair_ldst(
+    sexp(
+      sexp(al_sym("lbl"), "xfn_em"),
+      sexp(al_sym("cbz"), int64_t{0}, int64_t{10}),
+      sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+      sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+      sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+      sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr
+  );
+  const auto st2_ok = xa_be_a64_peep_pair_ldst(
+    sexp(
+      sexp(al_sym("lbl"), "f8"),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("stur-x"), int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("stur-x"), int64_t{16}, int64_t{0}, int64_t{8}),
+      sexp(al_sym("movz"), int64_t{17}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr
+  );
+  const auto st2_tc_neg = xa_be_a64_peep_pair_ldst(
+    sexp(
+      sexp(al_sym("lbl"), "f9"),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{216}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{224}),
+      sexp(al_sym("movz"), int64_t{17}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr
+  );
+  const auto idx11 = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f10"),
+      sexp(al_sym("add-i"), int64_t{16}, int64_t{20}, int64_t{11}),
+      sexp(al_sym("ldr-rd"), int64_t{0}, int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("add-i"), int64_t{16}, int64_t{21}, int64_t{11}),
+      sexp(al_sym("ldr-rd"), int64_t{1}, int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("fadd-d"), int64_t{0}, int64_t{0}, int64_t{1}),
+      sexp(al_sym("add-i"), int64_t{16}, int64_t{22}, int64_t{11}),
+      sexp(al_sym("str-rd"), int64_t{0}, int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto unsc_bm = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f11"),
+      sexp(al_sym("ldr-rb"), int64_t{9}, int64_t{2}, int64_t{3}, int64_t{0}),
+      sexp(al_sym("ubfm"), int64_t{9}, int64_t{9}, int64_t{61}, int64_t{60}),
+      sexp(al_sym("and-bm"), int64_t{9}, int64_t{9}, int64_t{55}, int64_t{1}),
+      sexp(al_sym("cmp-i"), int64_t{9}, int64_t{1024}),
+      sexp(al_sym("bcond"), "ne", int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto unsc_b63_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f11b"),
+      sexp(al_sym("ldrsw-x"), int64_t{9}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("ubfm"), int64_t{9}, int64_t{9}, int64_t{61}, int64_t{60}),
+      sexp(al_sym("tst-bm"), int64_t{9}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("bcond"), "mi", int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto mul3 = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f12"),
+      sexp(al_sym("ubfm"), int64_t{9}, int64_t{0}, int64_t{62}, int64_t{61}),
+      sexp(al_sym("sub-r"), int64_t{9}, int64_t{9}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{9}),
+      sexp(al_sym("movz"), int64_t{9}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto cs_id = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f13"),
+      sexp(al_sym("csel"), int64_t{0}, int64_t{2}, int64_t{2}, "eq"),
+      sexp(al_sym("orr-r"), int64_t{0}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto movk_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f14"),
+      sexp(al_sym("movz"), int64_t{13}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("movk"), int64_t{13}, int64_t{1}, int64_t{1}),
+      sexp(al_sym("cmp-i"), int64_t{1}, int64_t{2}),
+      sexp(al_sym("cset"), int64_t{14}, "lt"),
+      sexp(al_sym("and-r"), int64_t{9}, int64_t{13}, int64_t{14}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{9}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto unk_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f15"),
+      sexp(al_sym("movz"), int64_t{13}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("crc32cx"), int64_t{13}, int64_t{13}, int64_t{1}),
+      sexp(al_sym("cmp-i"), int64_t{1}, int64_t{2}),
+      sexp(al_sym("cset"), int64_t{14}, "lt"),
+      sexp(al_sym("and-r"), int64_t{9}, int64_t{13}, int64_t{14}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{9}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto msr_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f16"),
+      sexp(al_sym("cmp-r"), int64_t{2}, int64_t{3}),
+      sexp(al_sym("cset"), int64_t{9}, "cc"),
+      sexp(al_sym("msr-sysreg"), int64_t{2}, int64_t{0}),
+      sexp(al_sym("cbnz"), int64_t{9}, int64_t{10}),
+      sexp(al_sym("bl"), "rt_prim_oob"),
+      sexp(al_sym("brk"), int64_t{0}),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("mov-rr"), int64_t{0}, int64_t{2}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto ok = al_and(
+    xa_be_a64_ir_has_exact_op_p(
+      cset_orr,
+      sexp(al_sym("csinc"), int64_t{23}, int64_t{23}, int64_t{31}, "vc")
+    ),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_truthy(xa_be_a64_ir_has_op_p(cset_and_neg, al_sym("csel"))))),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_a64_ir_has_exact_op_p(
+              cset_tst,
+              sexp(al_sym("ccmp-i"), int64_t{4}, int64_t{0}, int64_t{4}, "lt")
+            ),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_truthy(xa_be_a64_ir_has_op_p(cset_sink, al_sym("cset"))))),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_be_a64_ir_has_exact_op_p(cset_sink, sexp(al_sym("bcond"), "cc", int64_t{10})),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_be_a64_ir_has_exact_op_p(
+                          cmp1b,
+                          sexp(al_sym("orr-bm"), int64_t{16}, int64_t{0}, int64_t{59}, int64_t{0})
+                        ),
+                        [&]() -> AlVal {
+                          return al_and(
+                            xa_be_a64_ir_has_exact_op_p(cmp1b, sexp(al_sym("cmp-i"), int64_t{16}, int64_t{97})),
+                            [&]() -> AlVal {
+                              return al_and(
+                                (!(al_truthy(xa_be_a64_ir_has_op_p(cmp1b_neg, al_sym("orr-bm"))))),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    xa_be_a64_ir_has_exact_op_p(td, sexp(al_sym("cbnz"), int64_t{0}, int64_t{10})),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        (!(al_truthy(xa_be_a64_ir_has_op_p(td, al_sym("b"))))),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            xa_be_a64_ir_has_exact_op_p(epi_mix, sexp(al_sym("lbl"), ".Ltm_xfn_em_0")),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                xa_be_a64_ir_has_exact_op_p(epi_mix, sexp(al_sym("b"), ".Ltm_xfn_em_0")),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    xa_be_a64_ir_has_exact_op_p(
+                                                      st2_ok,
+                                                      sexp(al_sym("stp-off"), int64_t{17}, int64_t{16}, int64_t{0}, int64_t{0})
+                                                    ),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        (!(al_truthy(xa_be_a64_ir_has_op_p(st2_tc_neg, al_sym("stp-off"))))),
+                                                        [&]() -> AlVal {
+                                                          return al_and(
+                                                            xa_be_a64_ir_has_exact_op_p(
+                                                              idx11,
+                                                              sexp(al_sym("add-i"), int64_t{16}, int64_t{0}, int64_t{11})
+                                                            ),
+                                                            [&]() -> AlVal {
+                                                              return al_and(
+                                                                xa_be_a64_ir_has_exact_op_p(
+                                                                  idx11,
+                                                                  sexp(al_sym("ldr-rd"), int64_t{1}, int64_t{21}, int64_t{16}, int64_t{0})
+                                                                ),
+                                                                [&]() -> AlVal {
+                                                                  return al_and(
+                                                                    xa_be_a64_ir_has_exact_op_p(
+                                                                      idx11,
+                                                                      sexp(al_sym("str-rd"), int64_t{0}, int64_t{22}, int64_t{16}, int64_t{0})
+                                                                    ),
+                                                                    [&]() -> AlVal {
+                                                                      return al_and(
+                                                                        (!(al_truthy(xa_be_a64_ir_has_op_p(unsc_bm, al_sym("ubfm"))))),
+                                                                        [&]() -> AlVal {
+                                                                          return al_and(
+                                                                            xa_be_a64_ir_has_exact_op_p(
+                                                                              unsc_bm,
+                                                                              sexp(al_sym("and-bm"), int64_t{9}, int64_t{9}, int64_t{58}, int64_t{1})
+                                                                            ),
+                                                                            [&]() -> AlVal {
+                                                                              return al_and(
+                                                                                xa_be_a64_ir_has_exact_op_p(unsc_bm, sexp(al_sym("cmp-i"), int64_t{9}, int64_t{128})),
+                                                                                [&]() -> AlVal {
+                                                                                  return al_and(
+                                                                                    xa_be_a64_ir_has_exact_op_p(
+                                                                                      unsc_b63_neg,
+                                                                                      sexp(al_sym("tst-bm"), int64_t{9}, int64_t{1}, int64_t{0})
+                                                                                    ),
+                                                                                    [&]() -> AlVal {
+                                                                                      return al_and(
+                                                                                        xa_be_a64_ir_has_exact_op_p(
+                                                                                          mul3,
+                                                                                          sexp(al_sym("add-r-lsl"), int64_t{0}, int64_t{0}, int64_t{0}, int64_t{1})
+                                                                                        ),
+                                                                                        [&]() -> AlVal {
+                                                                                          return al_and(
+                                                                                            al_equal(cs_id, sexp(
+                                                                                              sexp(al_sym("lbl"), "f13"),
+                                                                                              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{2}),
+                                                                                              sexp(al_sym("ret"))
+                                                                                            )),
+                                                                                            [&]() -> AlVal {
+                                                                                              return al_and(
+                                                                                                (!(al_truthy(xa_be_a64_ir_has_op_p(movk_neg, al_sym("csel"))))),
+                                                                                                [&]() -> AlVal {
+                                                                                                  return al_and(
+                                                                                                    (!(al_truthy(xa_be_a64_ir_has_op_p(unk_neg, al_sym("csel"))))),
+                                                                                                    [&]() -> AlVal {
+                                                                                                      return xa_be_a64_ir_has_op_p(msr_neg, al_sym("cset"));
+                                                                                                    }
+                                                                                                  );
+                                                                                                }
+                                                                                              );
+                                                                                            }
+                                                                                          );
+                                                                                        }
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
+                                                                              );
+                                                                            }
+                                                                          );
+                                                                        }
+                                                                      );
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str(al_cat("a64 scalar-dens selftest failed: ", al_format_sexp(al_list(
+  al_sym("orr"),
+  cset_orr,
+  al_sym("and-neg"),
+  cset_and_neg,
+  al_sym("tst"),
+  cset_tst,
+  al_sym("sink"),
+  cset_sink,
+  al_sym("c1b"),
+  cmp1b,
+  al_sym("c1b-neg"),
+  cmp1b_neg,
+  al_sym("td"),
+  td,
+  al_sym("epi"),
+  epi_mix,
+  al_sym("st2"),
+  st2_ok,
+  al_sym("st2-neg"),
+  st2_tc_neg,
+  al_sym("idx11"),
+  idx11,
+  al_sym("unsc"),
+  unsc_bm,
+  al_sym("mul3"),
+  mul3,
+  al_sym("cs-id"),
+  cs_id
 )))));
   }
 }

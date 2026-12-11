@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 98 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2477,7 +2477,37 @@ pub fn xa_be_a64_cmp_op_cc(opstr: Val) -> Val {
     }
 }
 
-/// Emit branchless conditional select (`cset`, `csinc`, `csinv`, or `csel`) into GPR `dg` after NZCV flags are set.
+/// Emit 2-insn `movz/movn` + `csinc`/`csneg`/`csinv` for related 1-insn constant select arms (`c` vs `c+1`, `-c`, `~c`), or nil.
+// local
+fn xa_be_a64_try_select_imm_pair(dg: Val, cc: Val, t_imm: Val, f_imm: Val, st: Val) -> Val {
+    if (t_imm.is_none() || f_imm.is_none() || (dg >= 29) || (xa_be_a64_cc_code(cc) >= 14)) {
+        None
+    } else {
+        let t_ok = ((t_imm >= -65536) && (t_imm <= 65535));
+        let f_ok = ((f_imm >= -65536) && (f_imm <= 65535));
+        if (al_truthy(&(t_ok)) && (f_imm == (t_imm + 1))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1);
+            xa_be_a64_emit(vec![sym("csinc"), dg, dg, dg, cc], __th_2)
+        } else if (al_truthy(&(f_ok)) && (t_imm == (f_imm + 1))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_a64_emit_imm64(dg, f_imm, __th_1);
+            xa_be_a64_emit(vec![sym("csinc"), dg, dg, dg, xa_be_a64_invert_cc(cc)], __th_2)
+        } else if (al_truthy(&(t_ok)) && (f_imm == (0 - t_imm))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1);
+            xa_be_a64_emit(vec![sym("csneg"), dg, dg, dg, cc], __th_2)
+        } else if (al_truthy(&(t_ok)) && (f_imm == (-1 - t_imm))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1);
+            xa_be_a64_emit(vec![sym("csinv"), dg, dg, dg, cc], __th_2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set.
 pub fn xa_be_a64_emit_select_csel(dg: Val, cc: Val, kt: Val, kf: Val, op_t: Val, op_f: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let t_imm = if (al_eq(xa_air_v_op_tag(op_t), sym("imm-i")) &&
             numberp(xa_air_v_op_arg1(op_t)) &&
@@ -2493,7 +2523,9 @@ pub fn xa_be_a64_emit_select_csel(dg: Val, cc: Val, kt: Val, kf: Val, op_t: Val,
     } else {
         None
     };
-    if ((t_imm == 1) && (f_imm == 0)) {
+    if (op_t == op_f) {
+        xa_be_a64_load_op_gpr(op_t, dg, loc_map, vmap, fr, None, data_map, st)
+    } else if ((t_imm == 1) && (f_imm == 0)) {
         xa_be_a64_emit(vec![sym("cset"), dg, cc], st)
     } else if ((t_imm == 0) && (f_imm == 1)) {
         xa_be_a64_emit(vec![sym("cset"), dg, xa_be_a64_invert_cc(cc)], st)
@@ -2510,56 +2542,83 @@ pub fn xa_be_a64_emit_select_csel(dg: Val, cc: Val, kt: Val, kf: Val, op_t: Val,
     } else if ((f_imm == -1) && al_eq(head(kt), sym("gpr"))) {
         xa_be_a64_emit(vec![sym("csinv"), dg, tail(kt), 31, cc], st)
     } else {
-        let rt = (if al_eq(head(kt), sym("gpr")) { tail(kt) } else { (if al_eq(head(kt), sym("zero")) { 31 } else { 16 }) });
-        let rf = (if al_eq(head(kf), sym("gpr")) { tail(kf) } else { (if al_eq(head(kf), sym("zero")) { 31 } else { 17 }) });
-        let st2 = if al_eq(head(kf), sym("mem")) {
-            {
-                let s_f = xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, st);
-                if (rt == 16) {
-                    xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, s_f)
-                } else {
-                    s_f
-                }
-            }
+        let ip = xa_be_a64_try_select_imm_pair(dg, cc, t_imm, f_imm, st);
+        if (!ip.is_none()) {
+            ip
         } else {
-            {
-                let s_t = if (rt == 16) {
-                    xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, st)
-                } else {
-                    st
-                };
-                if (rf == 17) {
-                    xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, s_t)
-                } else {
-                    s_t
+            let rt = (if al_eq(head(kt), sym("gpr")) { tail(kt) } else { (if al_eq(head(kt), sym("zero")) { 31 } else { 16 }) });
+            let rf = (if al_eq(head(kf), sym("gpr")) { tail(kf) } else { (if al_eq(head(kf), sym("zero")) { 31 } else { 17 }) });
+            let st2 = if al_eq(head(kf), sym("mem")) {
+                {
+                    let s_f = xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, st);
+                    if (rt == 16) {
+                        xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, s_f)
+                    } else {
+                        s_f
+                    }
                 }
+            } else {
+                {
+                    let s_t = if (rt == 16) {
+                        xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, st)
+                    } else {
+                        st
+                    };
+                    if (rf == 17) {
+                        xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, s_t)
+                    } else {
+                        s_t
+                    }
+                }
+            };
+            if (rt == rf) {
+                if (rt == 31) {
+                    xa_be_a64_emit(vec![sym("movz"), dg, 0, 0], st2)
+                } else if (dg == rt) {
+                    st2
+                } else {
+                    xa_be_a64_emit(vec![sym("mov-rr"), dg, rt], st2)
+                }
+            } else {
+                xa_be_a64_emit(vec![sym("csel"), dg, rt, rf, cc], st2)
             }
-        };
-        xa_be_a64_emit(vec![sym("csel"), dg, rt, rf, cc], st2)
+        }
     }
 }
 
 /// Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
 pub fn xa_be_a64_emit_select_fcsel(dx: Val, cc: Val, op_t: Val, op_f: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
-    let tx = if al_eq(xa_air_v_op_tag(op_t), sym("var")) {
-        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr))
+    if (op_t == op_f) {
+        xa_be_a64_load_op_fpr(op_t, dx, loc_map, vmap, fr, data_map, st)
     } else {
-        -1
-    };
-    let fx = if al_eq(xa_air_v_op_tag(op_f), sym("var")) {
-        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr))
-    } else {
-        -1
-    };
-    let rt = (if (tx >= 0) { tx } else { 30 });
-    let rf = (if (fx >= 0) { fx } else { 31 });
-    let st1 = (if (tx >= 0) { st } else { xa_be_a64_load_op_fpr(op_t, 30, loc_map, vmap, fr, data_map, st) });
-    let st2 = if (fx >= 0) {
-        st1
-    } else {
-        xa_be_a64_load_op_fpr(op_f, 31, loc_map, vmap, fr, data_map, st1)
-    };
-    xa_be_a64_emit(vec![sym("fcsel-d"), dx, rt, rf, cc], st2)
+        let tx = if al_eq(xa_air_v_op_tag(op_t), sym("var")) {
+            xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr))
+        } else {
+            -1
+        };
+        let fx = if al_eq(xa_air_v_op_tag(op_f), sym("var")) {
+            xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr))
+        } else {
+            -1
+        };
+        let rt = (if (tx >= 0) { tx } else { 30 });
+        let rf = (if (fx >= 0) { fx } else { 31 });
+        let st1 = (if (tx >= 0) { st } else { xa_be_a64_load_op_fpr(op_t, 30, loc_map, vmap, fr, data_map, st) });
+        let st2 = if (fx >= 0) {
+            st1
+        } else {
+            xa_be_a64_load_op_fpr(op_f, 31, loc_map, vmap, fr, data_map, st1)
+        };
+        if (rt == rf) {
+            if (dx == rt) {
+                st2
+            } else {
+                xa_be_a64_emit(vec![sym("fmov-dd"), dx, rt], st2)
+            }
+        } else {
+            xa_be_a64_emit(vec![sym("fcsel-d"), dx, rt, rf, cc], st2)
+        }
+    }
 }
 
 /// Main per-instruction lowering dispatcher
@@ -3004,7 +3063,9 @@ fn xa_be_a64_lower_inst_op_low(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Va
                 let dx = xa_be_a64_op_fpr_id(d0_xloc);
                 let kt = (if (dg >= 0) { xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) } else { None });
                 let kf = (if (dg >= 0) { xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) } else { None });
-                if ((dg >= 0) &&
+                if (op_t == op_f) {
+                    xa_be_a64_move_op_to_xloc(d0_xloc, op_t, loc_map, vmap, fr, None, data_map, st)
+                } else if ((dg >= 0) &&
                     (!al_truthy(&(xa_air_v_float_type_p(d0_ty)))) &&
                     (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem"))))) {
                     let cg = if al_eq(xa_air_v_op_tag(op_c), sym("var")) {
