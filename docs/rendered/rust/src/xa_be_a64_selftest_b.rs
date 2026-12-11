@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1607,6 +1607,186 @@ fn xa_be_a64_r16_branch_selftest() -> Val {
     }
 }
 
+/// Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+/// when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+pub fn xa_be_a64_ccsw_ec_clobber_selftest() -> Val {
+    let fr2 = vec![
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        vec![cons("x19", -16), cons("x20", -24)],
+        None,
+        None,
+        None,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        24,
+        None,
+        0,
+        None
+    ];
+    let fr3 = vec![
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        vec![cons("x19", -16), cons("x20", -24), cons("x21", -32)],
+        None,
+        None,
+        None,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        32,
+        None,
+        0,
+        None
+    ];
+    let body = vec![
+        vec![sym("add-i"), 8, 1, 1],
+        vec![sym("add-i"), 9, 2, 1],
+        vec![sym("add-i"), 10, 3, 1],
+        vec![sym("add-i"), 11, 4, 1],
+        vec![sym("add-i"), 12, 4, 2],
+        vec![sym("add-r"), 13, 8, 9],
+        vec![sym("add-r"), 14, 10, 11],
+        vec![sym("add-r"), 15, 12, 13],
+        vec![sym("add-r"), 0, 14, 15],
+        vec![sym("cbnz"), 1, 99]
+    ];
+    let ir2 = xa_append_fast(
+        vec![
+            vec![sym("lbl"), "ccsw_ec2"],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 32],
+            vec![sym("stur-x"), 31, 29, -8],
+            vec![sym("stur-x"), 19, 29, -16],
+            vec![sym("stur-x"), 20, 29, -24],
+            vec![sym("mov-rr"), 19, 0],
+            vec![sym("mov-rr"), 20, 7]
+        ],
+        xa_append_fast(
+            body,
+            vec![
+                vec![sym("add-r"), 0, 19, 20],
+                vec![sym("str-x"), 31, 28, 224],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("ldur-x"), 20, 29, -24],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")],
+                vec![sym("lbl"), 99],
+                vec![sym("mov-rr"), 0, 19],
+                vec![sym("mov-rr"), 1, 20],
+                vec![sym("bl"), "rt_add2"],
+                vec![sym("add-r"), 0, 0, 19],
+                vec![sym("add-r"), 0, 0, 20],
+                vec![sym("str-x"), 31, 28, 224],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("ldur-x"), 20, 29, -24],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]
+        )
+    );
+    let out2 = xa_be_a64_cold_call_sw(ir2, fr2, None, None, None, xa_cmod_new());
+    let ok2 = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(out2, vec![sym("mov-rr"), 6, 0]))) {
+        if (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(out2, vec![sym("mov-rr"), 7, 0]))))) {
+            if (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(out2, vec![sym("mov-rr"), 6, 7]))))) {
+                xa_be_a64_ir_has_exact_op_p(out2, vec![sym("add-r"), 0, 6, 7])
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ir3 = xa_append_fast(
+        vec![
+            vec![sym("lbl"), "ccsw_ec3"],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 32],
+            vec![sym("stur-x"), 31, 29, -8],
+            vec![sym("stur-x"), 19, 29, -16],
+            vec![sym("stur-x"), 20, 29, -24],
+            vec![sym("stur-x"), 21, 29, -32],
+            vec![sym("mov-rr"), 19, 0],
+            vec![sym("mov-rr"), 20, 7],
+            vec![sym("mov-rr"), 21, 7]
+        ],
+        xa_append_fast(
+            body,
+            vec![
+                vec![sym("add-r"), 0, 19, 20],
+                vec![sym("add-r"), 0, 0, 21],
+                vec![sym("str-x"), 31, 28, 224],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("ldur-x"), 20, 29, -24],
+                vec![sym("ldur-x"), 21, 29, -32],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")],
+                vec![sym("lbl"), 99],
+                vec![sym("mov-rr"), 0, 19],
+                vec![sym("mov-rr"), 1, 20],
+                vec![sym("bl"), "rt_add2"],
+                vec![sym("add-r"), 0, 0, 21],
+                vec![sym("str-x"), 31, 28, 224],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("ldur-x"), 20, 29, -24],
+                vec![sym("ldur-x"), 21, 29, -32],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]
+        )
+    );
+    let out3 = xa_be_a64_cold_call_sw(ir3, fr3, None, None, None, xa_cmod_new());
+    let ok3 = if (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(out3, vec![sym("mov-rr"), 7, 0]))))) {
+        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(out3, vec![sym("mov-rr"), 6, 0]))) {
+            xa_be_a64_ir_has_exact_op_p(out3, vec![sym("mov-rr"), 5, 7])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (if al_truthy(&(ok2)) { ok3 } else { None })
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
@@ -1694,6 +1874,7 @@ pub fn xa_be_a64_selftest() -> Val {
         al_truthy(&(xa_be_a64_cmp0_tst_selftest())) &&
         al_truthy(&(xa_be_a64_shcmp_reuse_selftest())) &&
         al_truthy(&(xa_be_a64_r12_selftest())) &&
+        al_truthy(&(xa_be_a64_ccsw_ec_clobber_selftest())) &&
         stringp(xa_be_a64_leaf_selftest()) &&
         head(bad_chk).is_none() &&
         head(bad_big).is_none() &&

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 62 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1540,6 +1540,185 @@ def xa_be_a64_r16_branch_selftest():
         else None
     )
 
+# Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+# when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+def xa_be_a64_ccsw_ec_clobber_selftest():
+    fr2 = [
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        [cons("x19", -16), cons("x20", -24)],
+        None,
+        None,
+        None,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        24,
+        None,
+        0,
+        None
+    ]
+    fr3 = [
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        [cons("x19", -16), cons("x20", -24), cons("x21", -32)],
+        None,
+        None,
+        None,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        32,
+        None,
+        0,
+        None
+    ]
+    body = [
+        [sym("add-i"), 8, 1, 1],
+        [sym("add-i"), 9, 2, 1],
+        [sym("add-i"), 10, 3, 1],
+        [sym("add-i"), 11, 4, 1],
+        [sym("add-i"), 12, 4, 2],
+        [sym("add-r"), 13, 8, 9],
+        [sym("add-r"), 14, 10, 11],
+        [sym("add-r"), 15, 12, 13],
+        [sym("add-r"), 0, 14, 15],
+        [sym("cbnz"), 1, 99]
+    ]
+    ir2 = xa_append_fast(
+        [
+            [sym("lbl"), "ccsw_ec2"],
+            [sym("stp-pre"), 29, 30, 31, -2],
+            [sym("mov-rr"), 29, 31],
+            [sym("sub-i"), 31, 31, 32],
+            [sym("stur-x"), 31, 29, -8],
+            [sym("stur-x"), 19, 29, -16],
+            [sym("stur-x"), 20, 29, -24],
+            [sym("mov-rr"), 19, 0],
+            [sym("mov-rr"), 20, 7]
+        ],
+        xa_append_fast(
+            body,
+            [
+                [sym("add-r"), 0, 19, 20],
+                [sym("str-x"), 31, 28, 224],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("ldur-x"), 20, 29, -24],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")],
+                [sym("lbl"), 99],
+                [sym("mov-rr"), 0, 19],
+                [sym("mov-rr"), 1, 20],
+                [sym("bl"), "rt_add2"],
+                [sym("add-r"), 0, 0, 19],
+                [sym("add-r"), 0, 0, 20],
+                [sym("str-x"), 31, 28, 224],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("ldur-x"), 20, 29, -24],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]
+        )
+    )
+    out2 = xa_be_a64_cold_call_sw(ir2, fr2, None, None, None, xa_cmod_new())
+    ok2 = (
+        (
+            (
+                xa_be_a64_ir_has_exact_op_p(out2, [sym("add-r"), 0, 6, 7])
+                if (not al_truthy(xa_be_a64_ir_has_exact_op_p(out2, [sym("mov-rr"), 6, 7])))
+                else None
+            )
+            if (not al_truthy(xa_be_a64_ir_has_exact_op_p(out2, [sym("mov-rr"), 7, 0])))
+            else None
+        )
+        if al_truthy(xa_be_a64_ir_has_exact_op_p(out2, [sym("mov-rr"), 6, 0]))
+        else None
+    )
+    ir3 = xa_append_fast(
+        [
+            [sym("lbl"), "ccsw_ec3"],
+            [sym("stp-pre"), 29, 30, 31, -2],
+            [sym("mov-rr"), 29, 31],
+            [sym("sub-i"), 31, 31, 32],
+            [sym("stur-x"), 31, 29, -8],
+            [sym("stur-x"), 19, 29, -16],
+            [sym("stur-x"), 20, 29, -24],
+            [sym("stur-x"), 21, 29, -32],
+            [sym("mov-rr"), 19, 0],
+            [sym("mov-rr"), 20, 7],
+            [sym("mov-rr"), 21, 7]
+        ],
+        xa_append_fast(
+            body,
+            [
+                [sym("add-r"), 0, 19, 20],
+                [sym("add-r"), 0, 0, 21],
+                [sym("str-x"), 31, 28, 224],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("ldur-x"), 20, 29, -24],
+                [sym("ldur-x"), 21, 29, -32],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")],
+                [sym("lbl"), 99],
+                [sym("mov-rr"), 0, 19],
+                [sym("mov-rr"), 1, 20],
+                [sym("bl"), "rt_add2"],
+                [sym("add-r"), 0, 0, 21],
+                [sym("str-x"), 31, 28, 224],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("ldur-x"), 20, 29, -24],
+                [sym("ldur-x"), 21, 29, -32],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]
+        )
+    )
+    out3 = xa_be_a64_cold_call_sw(ir3, fr3, None, None, None, xa_cmod_new())
+    ok3 = (
+        (
+            xa_be_a64_ir_has_exact_op_p(out3, [sym("mov-rr"), 5, 7])
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(out3, [sym("mov-rr"), 6, 0]))
+            else None
+        )
+        if (not al_truthy(xa_be_a64_ir_has_exact_op_p(out3, [sym("mov-rr"), 7, 0])))
+        else None
+    )
+    return (ok3 if al_truthy(ok2) else None)
+
 # Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 # full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 def xa_be_a64_selftest():
@@ -1627,6 +1806,7 @@ def xa_be_a64_selftest():
         al_truthy(xa_be_a64_cmp0_tst_selftest()) and
         al_truthy(xa_be_a64_shcmp_reuse_selftest()) and
         al_truthy(xa_be_a64_r12_selftest()) and
+        al_truthy(xa_be_a64_ccsw_ec_clobber_selftest()) and
         stringp(xa_be_a64_leaf_selftest()) and
         (head(bad_chk) is None) and
         (head(bad_big) is None) and
