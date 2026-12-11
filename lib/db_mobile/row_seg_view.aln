@@ -126,9 +126,11 @@
          (ext-bytes-eq-str-at raw 0 "ADRS")
          (fx= (ext-bytes-u32-at raw 4) (ADRS-V2-VERSION))))
 
-  ;; True iff raw starts with the ADRS v2 header magic and version=2 (delegates to ext-bytes sniff).
+  ;; True iff raw starts with the ADRS v2 header magic and version=2 (delegates to ext-bytes sniff; guards 1 GiB limit).
   (def adrs-v2-payload-p ((raw str)) -> bool
-    (adrs-v2-payload-ext-p (ext-bytes-from-str raw)))
+    (if (fx> (len raw) 1073741824)
+      nil
+      (adrs-v2-payload-ext-p (ext-bytes-from-str raw))))
 
   ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B descriptor + parsed metadata for
   ;; host-mapped views, or full payload byte length for heap-backed views).
