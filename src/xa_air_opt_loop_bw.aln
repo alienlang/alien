@@ -2826,10 +2826,11 @@
     ((let ((iv (get bm (car bids)))) (not (xa-air-opt-lh-blk-safe-p iv 0 (vec-len iv)))) nil)
     (t (xa-air-opt-lh-loop-safe-p (cdr bids) bm))))
 
-;; Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-;; on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+;; Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+;; 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 (def- xa-air-opt-lh-op-ok-p (op)
-  (or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")))
+  (or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")
+      (equal op "l.add") (equal op "l.sub") (equal op "l.xor")))
 
 (def- xa-air-opt-lh-count-insts ((insts vec) (i i64) (n i64) cnt-m ks)
   (if (fx>= i n)
@@ -2845,7 +2846,7 @@
                (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
         (let ((c (xa-air-v-op-arg1 (nth 1 args))))
           (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c)))
-            (let* ((w (if (or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")) 6 1))
+            (let* ((w (if (or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")) 6 2))
                    (prev (if (has cnt-m c) (get cnt-m c) 0))
                    (nks (if (fx= prev 0) (cons c ks) ks)))
               (xa-air-opt-lh-count-insts insts (fx+ i 1) n (put cnt-m c (fx+ prev w)) nks))
@@ -2969,7 +2970,7 @@
       (if (or (null pre) (not (xa-air-opt-lh-loop-safe-p bids bm)))
         (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm entry-ins id chg)
         (let* ((cr (xa-air-opt-lh-count-blks bids bm (map) nil))
-               (pr (xa-air-opt-lh-pick-n (cdr cr) (car cr) valtbl 2 id (map) nil))
+               (pr (xa-air-opt-lh-pick-n (cdr cr) (car cr) valtbl 4 id (map) nil))
                (km (nth 0 pr))
                (pins (nth 1 pr)))
           (if (null pins)

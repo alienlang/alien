@@ -1,0 +1,405 @@
+{
+  "env": {
+    "cpu_model": "AMD EPYC-Genoa Processor",
+    "cpu_count": 166,
+    "pinned_core": 0,
+    "scaling_governor": "unknown",
+    "kernel": "6.16.1",
+    "arch": "x86_64",
+    "loadavg_start": [
+      66.66,
+      73.51,
+      90.46
+    ],
+    "gcc": "g++ (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
+    "clang": "clang version 22.1.3 (CentOS 22.1.3-1.el9)",
+    "cpp_flags": "-std=c++20 -O3",
+    "alien_flags": "-O2 --verify-ir",
+    "trials": 7,
+    "before_trials": 3,
+    "order": "ABBA interleaved after 1 warmup"
+  },
+  "benchmarks": {
+    "sm64": {
+      "label": "SplitMix64 (100M iters)",
+      "checksum": "10968872745848912399",
+      "alien_after": {
+        "samples_ms": [
+          150.558,
+          140.41,
+          142.719,
+          150.118,
+          156.684,
+          156.762,
+          160.669
+        ],
+        "median_ms": 150.558,
+        "iqr_ms": 14.043,
+        "min_ms": 140.41,
+        "max_ms": 160.669
+      },
+      "gcc": {
+        "samples_ms": [
+          144.889,
+          151.223,
+          145.721,
+          138.225,
+          143.837,
+          148.993,
+          151.027
+        ],
+        "median_ms": 145.721,
+        "iqr_ms": 7.19,
+        "min_ms": 138.225,
+        "max_ms": 151.223
+      },
+      "clang": {
+        "samples_ms": [
+          147.598,
+          149.651,
+          147.473,
+          146.296,
+          140.097,
+          138.182,
+          145.218
+        ],
+        "median_ms": 146.296,
+        "iqr_ms": 7.501,
+        "min_ms": 138.182,
+        "max_ms": 149.651
+      },
+      "alien_before": {
+        "samples_ms": [
+          2907.173,
+          2789.005,
+          2712.262
+        ],
+        "median_ms": 2789.005,
+        "iqr_ms": 194.911,
+        "min_ms": 2712.262,
+        "max_ms": 2907.173
+      },
+      "speedup_vs_before": 18.52,
+      "ratio_vs_gcc": 1.033,
+      "ratio_vs_clang": 1.029
+    },
+    "twang": {
+      "label": "TwangMix64 (100M iters)",
+      "checksum": "7448234730170948636",
+      "alien_after": {
+        "samples_ms": [
+          569.637,
+          517.834,
+          513.118,
+          516.444,
+          509.026,
+          506.79,
+          520.263
+        ],
+        "median_ms": 516.444,
+        "iqr_ms": 11.237,
+        "min_ms": 506.79,
+        "max_ms": 569.637
+      },
+      "gcc": {
+        "samples_ms": [
+          582.402,
+          552.637,
+          558.527,
+          549.679,
+          543.762,
+          551.882,
+          559.171
+        ],
+        "median_ms": 552.637,
+        "iqr_ms": 9.492,
+        "min_ms": 543.762,
+        "max_ms": 582.402
+      },
+      "clang": {
+        "samples_ms": [
+          612.586,
+          619.056,
+          592.175,
+          607.446,
+          581.077,
+          589.842,
+          604.051
+        ],
+        "median_ms": 604.051,
+        "iqr_ms": 22.744,
+        "min_ms": 581.077,
+        "max_ms": 619.056
+      },
+      "alien_before": {
+        "samples_ms": [
+          1807.941,
+          1896.728,
+          1971.976
+        ],
+        "median_ms": 1896.728,
+        "iqr_ms": 164.035,
+        "min_ms": 1807.941,
+        "max_ms": 1971.976
+      },
+      "speedup_vs_before": 3.67,
+      "ratio_vs_gcc": 0.935,
+      "ratio_vs_clang": 0.855
+    },
+    "murmur": {
+      "label": "MurmurHash64A (64 MiB)",
+      "checksum": "15994865092042818308",
+      "alien_after": {
+        "samples_ms": [
+          17.845,
+          17.184,
+          13.935,
+          13.59,
+          15.901,
+          13.235,
+          13.835
+        ],
+        "median_ms": 13.935,
+        "iqr_ms": 3.594,
+        "min_ms": 13.235,
+        "max_ms": 17.845
+      },
+      "gcc": {
+        "samples_ms": [
+          16.453,
+          14.759,
+          14.149,
+          12.886,
+          14.812,
+          12.51,
+          12.605
+        ],
+        "median_ms": 14.149,
+        "iqr_ms": 2.208,
+        "min_ms": 12.51,
+        "max_ms": 16.453
+      },
+      "clang": {
+        "samples_ms": [
+          14.834,
+          13.092,
+          17.544,
+          12.464,
+          12.592,
+          12.948,
+          12.424
+        ],
+        "median_ms": 12.948,
+        "iqr_ms": 2.37,
+        "min_ms": 12.424,
+        "max_ms": 17.544
+      },
+      "alien_before": {
+        "samples_ms": [
+          267.297,
+          307.849,
+          327.245
+        ],
+        "median_ms": 307.849,
+        "iqr_ms": 59.948,
+        "min_ms": 267.297,
+        "max_ms": 327.245
+      },
+      "speedup_vs_before": 22.09,
+      "ratio_vs_gcc": 0.985,
+      "ratio_vs_clang": 1.076
+    },
+    "xxh64": {
+      "label": "xxHash64 (64 MiB)",
+      "checksum": "6828803363734479548",
+      "alien_after": {
+        "samples_ms": [
+          7.861,
+          11.457,
+          7.994,
+          7.988,
+          7.642,
+          8.163,
+          7.405
+        ],
+        "median_ms": 7.988,
+        "iqr_ms": 0.521,
+        "min_ms": 7.405,
+        "max_ms": 11.457
+      },
+      "gcc": {
+        "samples_ms": [
+          7.693,
+          6.571,
+          8.163,
+          6.503,
+          6.674,
+          6.624,
+          6.882
+        ],
+        "median_ms": 6.674,
+        "iqr_ms": 1.122,
+        "min_ms": 6.503,
+        "max_ms": 8.163
+      },
+      "clang": {
+        "samples_ms": [
+          8.767,
+          7.91,
+          6.615,
+          7.295,
+          6.611,
+          7.316,
+          10.14
+        ],
+        "median_ms": 7.316,
+        "iqr_ms": 2.152,
+        "min_ms": 6.611,
+        "max_ms": 10.14
+      },
+      "alien_builtin": {
+        "samples_ms": [
+          8.273,
+          6.315,
+          7.159,
+          6.473,
+          6.503,
+          8.201,
+          7.648
+        ],
+        "median_ms": 7.159,
+        "iqr_ms": 1.728,
+        "min_ms": 6.315,
+        "max_ms": 8.273
+      },
+      "alien_before": {
+        "samples_ms": [
+          339.034,
+          315.46,
+          310.085
+        ],
+        "median_ms": 315.46,
+        "iqr_ms": 28.949,
+        "min_ms": 310.085,
+        "max_ms": 339.034
+      },
+      "speedup_vs_before": 39.49,
+      "ratio_vs_gcc": 1.197,
+      "ratio_vs_clang": 1.092
+    },
+    "mul128": {
+      "label": "128-bit mul-accumulate (100M iters)",
+      "checksum": "7139556045671833767",
+      "alien_after": {
+        "samples_ms": [
+          144.423,
+          183.138,
+          154.23,
+          182.349,
+          146.04,
+          150.76,
+          156.208
+        ],
+        "median_ms": 154.23,
+        "iqr_ms": 36.309,
+        "min_ms": 144.423,
+        "max_ms": 183.138
+      },
+      "gcc": {
+        "samples_ms": [
+          89.515,
+          89.276,
+          94.574,
+          99.209,
+          92.45,
+          92.54,
+          94.784
+        ],
+        "median_ms": 92.54,
+        "iqr_ms": 5.269,
+        "min_ms": 89.276,
+        "max_ms": 99.209
+      },
+      "clang": {
+        "samples_ms": [
+          66.543,
+          65.659,
+          64.954,
+          70.066,
+          71.028,
+          65.967,
+          76.789
+        ],
+        "median_ms": 66.543,
+        "iqr_ms": 5.369,
+        "min_ms": 64.954,
+        "max_ms": 76.789
+      },
+      "alien_before": {
+        "samples_ms": [
+          2102.7,
+          2108.109,
+          1726.681
+        ],
+        "median_ms": 2102.7,
+        "iqr_ms": 381.428,
+        "min_ms": 1726.681,
+        "max_ms": 2108.109
+      },
+      "speedup_vs_before": 13.63,
+      "ratio_vs_gcc": 1.667,
+      "ratio_vs_clang": 2.318
+    },
+    "pair": {
+      "label": "Two-accumulator (list lo hi) loop (20M iters)",
+      "checksum": "2478732545139392986",
+      "alien_after": {
+        "samples_ms": [
+          8.153,
+          8.132,
+          8.038,
+          7.922,
+          7.591,
+          7.773,
+          8.353
+        ],
+        "median_ms": 8.038,
+        "iqr_ms": 0.38,
+        "min_ms": 7.591,
+        "max_ms": 8.353
+      },
+      "gcc": {
+        "samples_ms": [
+          7.462,
+          7.535,
+          7.632,
+          7.559,
+          7.723,
+          7.957,
+          7.927
+        ],
+        "median_ms": 7.632,
+        "iqr_ms": 0.392,
+        "min_ms": 7.462,
+        "max_ms": 7.957
+      },
+      "clang": {
+        "samples_ms": [
+          6.309,
+          6.495,
+          6.663,
+          6.788,
+          6.967,
+          8.04,
+          6.674
+        ],
+        "median_ms": 6.674,
+        "iqr_ms": 0.472,
+        "min_ms": 6.309,
+        "max_ms": 8.04
+      },
+      "ratio_vs_gcc": 1.053,
+      "ratio_vs_clang": 1.204
+    }
+  }
+}

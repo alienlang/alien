@@ -1605,6 +1605,8 @@
     (cons "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-u64-unbox-raw-root" "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-u64-raw-to-val-arg" "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
     (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..244: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
