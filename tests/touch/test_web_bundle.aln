@@ -45,15 +45,15 @@
   (let* ((proto (cat "export const A = 7;\nexport const B = -3;\n"
                      "export function aliveFn(x) { return x === 1 ? A : [B, A][x]; }\n"
                      "export function deadFn(x) { return x + 99; }\n"))
-         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\n"
-                     "export const deadAlias = AM.deadFn;\n"
-                     "export function useAlive(v) { return AM.aliveFn(v); }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                     "export const deadAlias=AM.deadFn,liveAlias=AM.aliveFn;\n"
+                     "export function useAlive(v) { return liveAlias(v); }\n"))
          (meas "export class TextMeasurer {}\n")
          (nat (cat "export class AlienWebNativeRegistry {}\n"
                    "export function installStandardServices() {}\n"
                    "export function scanFlatJson() {}\n"))
-         (gest (cat "const FOO = 11, BAR = -5;\n"
-                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2]; return 0; }\n"))
+         (gest (cat "const FOO=11,BAR=-5,addFoo=(x)=>x+FOO;\n"
+                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2, addFoo(x)]; return 0; }\n"))
          (gest-sh (cat "const FOO = 11;\n"
                        "export function gestShadow(x) { const [FOO] = x; return FOO; }\n"))
          (gest-tdz (cat "console.log(LATE);\nconst LATE = 11;\n"
@@ -75,9 +75,9 @@
                    "export function recWork(v) { return useAlive(v) + gestHelper(v) + keepProp({ keepProp: 1 }) + mObj[\"keepMeth\"]() + keepMeth + keepGet + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr() + `${inTmpl}`; }\n"))
          (host (cat "import { recWork, keepShort, keepUserDestr } from \"./am_web_reconciler.mjs\";\n"
                     "export class AlienWebHost { run(v) { return recWork(v) + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr(); } }\n"
-                    "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
-                    "export async function boot() { return new AlienWebHost(); }\n"
-                    "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n"))
+                    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot(){ return new AlienWebHost(); }\n"
+                    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
          (slim (wb/bundle-core-js-slim proto codec meas nat gest rec host))
          (sh-out (wb/bundle-core-js-sources proto codec meas nat gest-sh
                    "export function R() {}\n"
@@ -94,8 +94,9 @@
     (need (and (not (s/contains slim "deadAlias")) (not (s/contains slim "deadFn")))
           "dead export const alias to AM.deadFn must prune both alias and target proto function")
     (need (and (not (s/contains slim "FOO")) (not (s/contains slim "BAR"))
-               (s/contains slim "if(x===11)return[11,-5,(-5)**2];"))
-          (cat "intra-module ALL_CAPS consts must fold across if-cond & arrays while parenthesizing (-5)**2: got " slim))
+               (s/contains slim "=(x)=>x+11;")
+               (s/contains slim "if(x===11)return[11,-5,(-5)**2,"))
+          (cat "intra-module ALL_CAPS consts must fold across mixed consts, if-cond & arrays while parenthesizing (-5)**2: got " slim))
     (need (and (s/contains sh-out "const FOO=11;") (s/contains sh-out "const[FOO]=x;"))
           "destructured const [FOO] must disable intra-module bare constant folding")
     (need (and (s/contains tdz-out "console.log(LATE);const LATE=11;"))

@@ -60,9 +60,9 @@
           (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc ab1 ac1 hb1 hc1))))))
 
 ;; Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
-;; Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
-;; calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
-(def xa-be-wasm-nf-scan-term (tm cold-p no-tc-p known ab ac hb hc tc)
+;; Any tailcall lowered to `call` + `return` (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, or
+;; variadic callee) grows the native stack and goes into `all-cs`/`hot-cs`; true `return_call` edges go into `tail-cs`.
+(def xa-be-wasm-nf-scan-term (tm fn-res no-tc-p mc known ab ac hb hc tc)
   (if (null tm)
     (list ab ac hb hc tc)
     (let ((op (str (xa-air-term-op tm))))
@@ -71,8 +71,13 @@
          (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
                 (rt-leaf (and (equal op "tailcall.rt") (stringp nm) (xa-be-wasm-rt-nogc-p nm)))
                 (known-p (and (stringp nm) (not (null (get known nm)))))
-                (bad (and (not rt-leaf) (not known-p))))
-           (if no-tc-p
+                (bad (and (not rt-leaf) (not known-p)))
+                (info (if (stringp nm) (xa-be-wasm-fn-info nm mc) nil))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
+                (real-tc (and (not no-tc-p) (not (null info)) (null tg)
+                              (equal fn-res (xa-be-wasm-info-rvts info))
+                              (not (xa-be-wasm-variadic-p nm mc)))))
+           (if (not real-tc)
              (let ((ac1 (if (and known-p (not rt-leaf)) (cons nm ac) ac))
                    (hc1 (if (and known-p (not rt-leaf)) (cons nm hc) hc)))
                (list (or ab bad) ac1 (or hb bad) hc1 tc))
@@ -82,26 +87,29 @@
         (t (list ab ac hb hc tc))))))
 
 ;; Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
-(def xa-be-wasm-nf-scan-blks (blks i n no-tc-p known nogc ab ac hb hc tc)
+(def xa-be-wasm-nf-scan-blks (blks i n fn-res no-tc-p mc known nogc ab ac hb hc tc)
   (if (fx>= i n)
     (list ab ac hb hc tc)
     (let* ((b (xa-air-v-blk-at blks i))
            (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold"))
            (insts (xa-air-blk-insts b))
            (r1 (xa-be-wasm-nf-scan-insts insts 0 (xa-air-v-ninsts insts) cold-p known nogc ab ac hb hc))
-           (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) cold-p no-tc-p known
+           (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) fn-res no-tc-p mc known
                  (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) tc)))
-      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n no-tc-p known nogc
+      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n fn-res no-tc-p mc known nogc
         (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 4 r2)))))
 
 ;; Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
-(def xa-be-wasm-nf-summaries (fns known nogc no-tc-p acc)
+(def xa-be-wasm-nf-summaries (fns known nogc no-tc-p mc acc)
   (if (null fns)
     acc
     (let* ((f (car fns))
+           (fnm (xa-air-fn-name f))
+           (info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info fnm mc)))
+           (fn-res (if (null info) (xa-be-wasm-res-vts (xa-air-fn-rets f)) (xa-be-wasm-info-rvts info)))
            (blks (xa-air-fn-blocks f))
-           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) no-tc-p known nogc nil nil nil nil nil)))
-      (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p (cons (cons (xa-air-fn-name f) r) acc)))))
+           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) fn-res no-tc-p mc known nogc nil nil nil nil nil)))
+      (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p mc (cons (cons fnm r) acc)))))
 
 ;; True when every callee name in `cs` is present in set `prev`.
 (def xa-be-wasm-nf-all-in-p (cs prev)
@@ -156,9 +164,10 @@
 ;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
 ;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
 ;; `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
-(def xa-be-wasm-noframe-nat-set (fns nogc no-tc-p)
+(def xa-be-wasm-noframe-nat-set (fns nogc mc)
   (let* ((known (xa-be-wasm-fn-name-set fns (map)))
-         (sums (xa-be-wasm-nf-summaries fns known nogc no-tc-p nil))
+         (no-tc-p (xa-be-wasm-o mc "no-tail-call"))
+         (sums (xa-be-wasm-nf-summaries fns known nogc no-tc-p mc nil))
          (trev (xa-be-wasm-nf-tail-rev sums (map)))
          (d0 (xa-be-wasm-nf-step sums (map) nil trev))
          (d1 (xa-be-wasm-nf-step sums d0 nil trev))
@@ -782,16 +791,42 @@
         ((and (equal op "trap") (equal (str (xa-air-v-op-arg1 (car args))) "user")) (fx- (xa-list-len args) 1))
         (t 0)))))
 
+;; True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's
+;; engine frame live on the native stack (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, variadic
+;; callee, or `tailcall.clo` with >1024 args / non-i64 return).
+(def xa-be-wasm-term-calls-p (tm fn-res mc)
+  (if (null tm)
+    nil
+    (let ((op (str (xa-air-term-op tm))))
+      (cond
+        ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+         (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
+                (info (if (stringp nm) (xa-be-wasm-fn-info nm mc) nil))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm))))
+           (not (and (not (xa-be-wasm-o mc "no-tail-call"))
+                     (not (null info)) (null tg)
+                     (equal fn-res (xa-be-wasm-info-rvts info))
+                     (not (xa-be-wasm-variadic-p nm mc))))))
+        ((equal op "tailcall.clo")
+         (let* ((args (xa-air-term-args tm))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
+                (argc (fx- (xa-list-len args) 1)))
+           (or (xa-be-wasm-o mc "no-tail-call") (not (null tg)) (fx> argc 1024)
+               (not (equal fn-res (list 126))))))
+        (t nil)))))
+
 ;; Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
 ;; (S R alloca-map fp-p calls-p).
-(def xa-be-wasm-scan-fn (blks i n mc s r am fpp cp)
+(def xa-be-wasm-scan-fn (blks i n fn-res mc s r am fpp cp)
   (if (fx>= i n)
     (list s r am fpp cp)
     (let* ((b (xa-air-v-blk-at blks i))
            (insts (xa-air-blk-insts b))
+           (tm (xa-air-blk-term b))
            (res (xa-be-wasm-scan-insts insts 0 (xa-air-v-ninsts insts) mc s r am fpp cp))
-           (s2 (let ((ts (xa-be-wasm-term-stage (xa-air-blk-term b) mc))) (if (fx> ts (nth 0 res)) ts (nth 0 res)))))
-      (xa-be-wasm-scan-fn blks (fx+ i 1) n mc s2 (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res)))))
+           (s2 (let ((ts (xa-be-wasm-term-stage tm mc))) (if (fx> ts (nth 0 res)) ts (nth 0 res))))
+           (cp2 (or (nth 4 res) (xa-be-wasm-term-calls-p tm fn-res mc))))
+      (xa-be-wasm-scan-fn blks (fx+ i 1) n fn-res mc s2 (nth 1 res) (nth 2 res) (nth 3 res) cp2))))
 
 ;; True for the AIR ops lowered to a wasm call that keeps the caller's engine frame live while the callee runs
 ;; (direct, runtime, closure and host import calls; tail calls are terminators and reuse the frame).
@@ -1018,7 +1053,11 @@
          (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (get mc "nogc") valtbl (car vpair)))
          (use-tlim8 (and (not (xa-be-wasm-o mc "compact")) (not rt-p) (not (null ilb)) (fx> (map-len ilb) 0)))
          (k (cdr sl))
-         (scan (xa-be-wasm-scan-fn blks 0 nb mc 0 0 (map) nil nil))
+         (fn-nm (xa-air-fn-name fn))
+         (rets (xa-air-fn-rets fn))
+         (fn-res (let ((info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info fn-nm mc))))
+                   (if (null info) (xa-be-wasm-res-vts rets) (xa-be-wasm-info-rvts info))))
+         (scan (xa-be-wasm-scan-fn blks 0 nb fn-res mc 0 0 (map) nil nil))
          (s (nth 0 scan))
          (r (nth 1 scan))
          (has-v128 (or (xa-be-wasm-has-v128-local-p (nth 3 al))
@@ -1032,7 +1071,6 @@
          (np-pad (if (fx> np 4) (fx* 2 (fx- np 4)) 0))
          (nat0 (if (nth 4 scan) (xa-be-wasm-native-reserve (fx+ np (fx+ np-pad (fx+ (xa-list-len temps) est-loc)))) 0))
          (nf-sets (get mc "noframe-nat"))
-         (fn-nm (xa-air-fn-name fn))
          (no-nat-pure (and (fx= (fx+ k s) 0) (fx= r 0) (not (nth 3 scan))
                            (fx<= nat0 2048) (pairp nf-sets) (not (null (get (nth 2 nf-sets) fn-nm)))))
          (cw-nf-ok (and (pairp nf-sets)
@@ -1056,8 +1094,7 @@
                       (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ssp384_ng" "__wasm_pro_ssp384") mc)))
                       (not (null (xa-be-wasm-fn-info "__wasm_epi_ssp384" mc)))))
          (mo-set (get mc "mvn-obs"))
-         (mvn-obs (if (null mo-set) t (not (null (get mo-set fn-nm)))))
-         (rets (xa-air-fn-rets fn)))
+         (mvn-obs (if (null mo-set) t (not (null (get mo-set fn-nm))))))
     (->> (map)
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
@@ -1087,8 +1124,7 @@
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)
       (xa-be-wasm-mput "nlabels" (map-len (car layout)))
-      (xa-be-wasm-mput "res" (let ((info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info (xa-air-fn-name fn) mc))))
-                             (if (null info) (xa-be-wasm-res-vts rets) (xa-be-wasm-info-rvts info))))
+      (xa-be-wasm-mput "res" fn-res)
       (xa-be-wasm-mput "rets" rets) (xa-be-wasm-mput "dm" dm) (xa-be-wasm-mput "flm" flm) (xa-be-wasm-mput "rt-p" rt-p)
       (xa-be-wasm-mput "rslot-m" (let ((ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard")))
                                    (if (and framed (not has-hnd) (xa-be-wasm-o mc "compact")
