@@ -291,68 +291,10 @@
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1b: ffd_splitk_gqa4_d128_bf16 (grid=(S, Hkv, B), block=(128, 1, 1))
   ;; Specialized #1 GQA-4 D=128 BF16 Flash-Decode:
-  ;;   * 4x HBM KV-load sharing across all 4 Q-heads in registers!
-  ;;   * 64-bit ld.global.v2.u32 (4 bf16/lane = 256B coalesced warp line in 1 load)!
-  ;;   * 4 independent warps, ZERO bar.sync in the KV loop, 1 final SMEM merge!
+  ;;   * 1 warp per GQA Q-head (4 warps = 4 Q-heads) -> <= 32 regs/thread, MAX occupancy!
+  ;;   * 128-bit cp.async.cg.shared.global streams 8 KV tokens (2 KB K + 2 KB V)
+  ;;     into SMEM ONCE per tile, shared across all 4 Q-heads (4x HBM savings)!
   ;; ---------------------------------------------------------------------------
-
-  (def- emit-gqa4-head ((g i64) (q0 str) (q1 str) (q2 str) (q3 str)
-                        (o0 str) (o1 str) (o2 str) (o3 str) (mg str) (lg str)) -> (list str)
-    (let ((w (cat "%f" (str (fx+ 52 g)))))
-      (list
-        (cat "  mul.f32 %f4, " q0 ", %f8; fma.rn.f32 %f4, " q1 ", %f9, %f4;")
-        (cat "  fma.rn.f32 %f4, " q2 ", %f10, %f4; fma.rn.f32 %f4, " q3 ", %f11, %f4;")
-        "  shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;"
-        "  shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
-        "  shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
-        "  shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
-        "  shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
-        "  mul.f32 %f4, %f4, %f0;"
-        (cat "  max.f32 %f5, " mg ", %f4;")
-        (cat "  sub.f32 %f6, " mg ", %f5; mul.f32 %f6, %f6, 0f3fb8aa3b; ex2.approx.f32 %f6, %f6;")
-        (cat "  sub.f32 " w ", %f4, %f5; mul.f32 " w ", " w ", 0f3fb8aa3b; ex2.approx.f32 " w ", " w ";")
-        (cat "  fma.rn.f32 " lg ", " lg ", %f6, " w "; mov.f32 " mg ", %f5;")
-        (cat "  mul.f32 " o0 ", " o0 ", %f6; mul.f32 " o1 ", " o1 ", %f6;")
-        (cat "  mul.f32 " o2 ", " o2 ", %f6; mul.f32 " o3 ", " o3 ", %f6;"))))
-
-  (def- emit-gqa4-v ((g i64) (o0 str) (o1 str) (o2 str) (o3 str)) -> (list str)
-    (let ((w (cat "%f" (str (fx+ 52 g)))))
-      (list
-        (cat "  fma.rn.f32 " o0 ", " w ", %f8, " o0 "; fma.rn.f32 " o1 ", " w ", %f9, " o1 ";")
-        (cat "  fma.rn.f32 " o2 ", " w ", %f10, " o2 "; fma.rn.f32 " o3 ", " w ", %f11, " o3 ";"))))
-
-  (def- emit-gqa4-merge ((g i64) (o0 str) (o1 str) (o2 str) (o3 str) (mg str) (lg str)) -> (list str)
-    (list
-      (cat "  bar.sync 0;")
-      (cat "  shl.b32 %r35, %r22, 9; mov.u32 %r15, sm_o; add.u32 %r15, %r15, %r35; shl.b32 %r16, %r23, 4; add.u32 %r15, %r15, %r16;")
-      (cat "  st.shared.f32 [%r15], " o0 "; st.shared.f32 [%r15+4], " o1 "; st.shared.f32 [%r15+8], " o2 "; st.shared.f32 [%r15+12], " o3 ";")
-      (cat "  setp.ne.u32 %p0, %r23, 0; @%p0 bra L_GM_B" (str g) ";")
-      (cat "  mov.u32 %r15, sm_m; shl.b32 %r16, %r22, 2; add.u32 %r15, %r15, %r16; st.shared.f32 [%r15], " mg ";")
-      (cat "  mov.u32 %r15, sm_l; add.u32 %r15, %r15, %r16; st.shared.f32 [%r15], " lg ";")
-      (cat "L_GM_B" (str g) ":")
-      "  bar.sync 0;"
-      "  mov.u32 %r15, sm_m; ld.shared.f32 %f2, [%r15]; ld.shared.f32 %f3, [%r15+4]; ld.shared.f32 %f4, [%r15+8]; ld.shared.f32 %f5, [%r15+12];"
-      "  max.f32 %f6, %f2, %f3; max.f32 %f7, %f4, %f5; max.f32 %f6, %f6, %f7;"
-      "  sub.f32 %f2, %f2, %f6; mul.f32 %f2, %f2, 0f3fb8aa3b; ex2.approx.f32 %f2, %f2;"
-      "  sub.f32 %f3, %f3, %f6; mul.f32 %f3, %f3, 0f3fb8aa3b; ex2.approx.f32 %f3, %f3;"
-      "  sub.f32 %f4, %f4, %f6; mul.f32 %f4, %f4, 0f3fb8aa3b; ex2.approx.f32 %f4, %f4;"
-      "  sub.f32 %f5, %f5, %f6; mul.f32 %f5, %f5, 0f3fb8aa3b; ex2.approx.f32 %f5, %f5;"
-      "  mov.u32 %r15, sm_l; ld.shared.f32 %f8, [%r15]; ld.shared.f32 %f9, [%r15+4]; ld.shared.f32 %f10, [%r15+8]; ld.shared.f32 %f11, [%r15+12];"
-      "  mul.f32 %f12, %f8, %f2; fma.rn.f32 %f12, %f9, %f3, %f12; fma.rn.f32 %f12, %f10, %f4, %f12; fma.rn.f32 %f12, %f11, %f5, %f12;"
-      (cat "  add.u32 %r36, %r10, " (str g) "; mad.lo.u32 %r13, %r11, %r2, %r36; mad.lo.u32 %r31, %r13, %r6, %r9;")
-      "  setp.gt.f32 %p3, %f12, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f14, 0fff800000;"
-      (cat "  @!%p3 bra L_GM_W" (str g) ";")
-      "  div.rn.f32 %f13, 0f3f800000, %f12; lg2.approx.f32 %f14, %f12; fma.rn.f32 %f14, %f14, 0f3f317218, %f6;"
-      (cat "L_GM_W" (str g) ":")
-      "  mov.u32 %r15, sm_o; shl.b32 %r16, %r12, 2; add.u32 %r15, %r15, %r16;"
-      "  ld.shared.f32 %f8, [%r15]; ld.shared.f32 %f9, [%r15+512]; ld.shared.f32 %f10, [%r15+1024]; ld.shared.f32 %f11, [%r15+1536];"
-      "  mul.f32 %f8, %f8, %f2; fma.rn.f32 %f8, %f9, %f3, %f8; fma.rn.f32 %f8, %f10, %f4, %f8; fma.rn.f32 %f8, %f11, %f5, %f8;"
-      "  mul.f32 %f8, %f8, %f13;"
-      "  mul.wide.u32 %rd26, %r31, 128; cvt.u64.u32 %rd27, %r12; add.u64 %rd26, %rd26, %rd27; shl.b64 %rd26, %rd26, 2; add.u64 %rd26, %rd8, %rd26;"
-      "  st.global.f32 [%rd26], %f8;"
-      (cat "  setp.ne.u32 %p0, %r12, 0; @%p0 bra L_GM_E" (str g) ";")
-      "  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f14;"
-      (cat "L_GM_E" (str g) ":")))
 
   (def- unpack-v2-bf16 ((r0 str) (r1 str) (f0 str) (f1 str) (f2 str) (f3 str)) -> (list str)
     (list
@@ -373,10 +315,9 @@
           "  .reg .pred %p<4>;"
           "  .reg .u32 %r<48>;"
           "  .reg .u64 %rd<32>;"
-          "  .reg .f32 %f<60>;"
-          "  .shared .align 4 .f32 sm_o[512];"
-          "  .shared .align 4 .f32 sm_m[4];"
-          "  .shared .align 4 .f32 sm_l[4];"
+          "  .reg .f32 %f<24>;"
+          "  .shared .align 16 .u8 sm_k[2048];"
+          "  .shared .align 16 .u8 sm_v[2048];"
           "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;"
           "  ld.param.u32 %r1, [sB]; ld.param.u32 %r2, [sHq]; ld.param.u32 %r3, [sHkv];"
           "  ld.param.u32 %r5, [sTkv]; ld.param.u32 %r6, [sS]; ld.param.f32 %f0, [sScale];"
@@ -386,63 +327,83 @@
         (list
           "  mul.wide.u32 %rd12, %r1, %r2; cvt.u64.u32 %rd29, %r6;"
           "  shl.b64 %rd14, %rd12, 7; mul.lo.u64 %rd15, %rd12, %rd29; shl.b64 %rd16, %rd15, 7;")
-        (chk-buf "%rd0" "%rd1" "%rd14" 7) (chk-buf "%rd8" "%rd9" "%rd16" 3) (chk-buf "%rd10" "%rd11" "%rd15" 3)
+        (chk-buf "%rd0" "%rd1" "%rd14" 15) (chk-buf "%rd8" "%rd9" "%rd16" 3) (chk-buf "%rd10" "%rd11" "%rd15" 3)
         (list
           "  mov.u32 %r9, %ctaid.x; mov.u32 %r18, %ctaid.y; mov.u32 %r11, %ctaid.z; mov.u32 %r12, %tid.x;"
           "  setp.ge.u32 %p0, %r9, %r6; @%p0 bra L_G4_RET;"
           "  setp.ge.u32 %p0, %r18, %r3; @%p0 bra L_G4_RET;"
           "  setp.ge.u32 %p0, %r11, %r1; @%p0 bra L_G4_RET;"
           "  shr.u32 %r22, %r12, 5; and.b32 %r23, %r12, 31;"
-          "  shl.b32 %r10, %r18, 2;"
-          ;; Load 4 Q-heads for this lane (4 bf16 each via v2.u32 -> %f16..%f31)!
+          ;; Warp w handles Q-head hq = hkv*4 + w! Load 4 bf16 of Q into %f16..%f19.
+          "  shl.b32 %r10, %r18, 2; add.u32 %r10, %r10, %r22;"
           "  mad.lo.u32 %r13, %r11, %r2, %r10; mul.wide.u32 %rd17, %r13, 256; add.u64 %rd17, %rd0, %rd17;"
           "  mul.wide.u32 %rd18, %r23, 8; add.u64 %rd17, %rd17, %rd18;"
           "  ld.global.v2.u32 {%r36, %r37}, [%rd17];")
         (unpack-v2-bf16 "%r36" "%r37" "%f16" "%f17" "%f18" "%f19")
-        (list "  ld.global.v2.u32 {%r36, %r37}, [%rd17+256];")
-        (unpack-v2-bf16 "%r36" "%r37" "%f20" "%f21" "%f22" "%f23")
-        (list "  ld.global.v2.u32 {%r36, %r37}, [%rd17+512];")
-        (unpack-v2-bf16 "%r36" "%r37" "%f24" "%f25" "%f26" "%f27")
-        (list "  ld.global.v2.u32 {%r36, %r37}, [%rd17+768];")
-        (unpack-v2-bf16 "%r36" "%r37" "%f28" "%f29" "%f30" "%f31")
         (list
-          ;; Init 4 O-accumulators (%f32..%f47) & 4 (m, l) pairs (%f48..%f51, %f56..%f59)
-          "  mov.f32 %f32, 0f00000000; mov.f32 %f33, 0f00000000; mov.f32 %f34, 0f00000000; mov.f32 %f35, 0f00000000;"
-          "  mov.f32 %f36, 0f00000000; mov.f32 %f37, 0f00000000; mov.f32 %f38, 0f00000000; mov.f32 %f39, 0f00000000;"
-          "  mov.f32 %f40, 0f00000000; mov.f32 %f41, 0f00000000; mov.f32 %f42, 0f00000000; mov.f32 %f43, 0f00000000;"
-          "  mov.f32 %f44, 0f00000000; mov.f32 %f45, 0f00000000; mov.f32 %f46, 0f00000000; mov.f32 %f47, 0f00000000;"
-          "  mov.f32 %f48, 0fff800000; mov.f32 %f49, 0fff800000; mov.f32 %f50, 0fff800000; mov.f32 %f51, 0fff800000;"
-          "  mov.f32 %f56, 0f00000000; mov.f32 %f57, 0f00000000; mov.f32 %f58, 0f00000000; mov.f32 %f59, 0f00000000;"
-          ;; Split range [t0+w, t1) stride 4
+          "  mov.f32 %f20, 0f00000000; mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000;"
+          "  mov.f32 %f14, 0fff800000; mov.f32 %f15, 0f00000000;"
+          ;; Split range [t0, t1), cp.async 16B/thread x 128 threads = 2048B = 8 KV tokens per tile!
           "  mul.wide.u32 %rd19, %r9, %r5; div.u64 %rd19, %rd19, %rd29; cvt.u32.u64 %r19, %rd19;"
           "  add.u32 %r20, %r9, 1; mul.wide.u32 %rd20, %r20, %r5; div.u64 %rd20, %rd20, %rd29; cvt.u32.u64 %r20, %rd20;"
-          "  add.u32 %r19, %r19, %r22;"
-          "  mad.lo.u32 %r24, %r11, %r3, %r18; mad.lo.u32 %r25, %r24, %r5, %r19;"
-          "  mul.wide.u32 %rd21, %r25, 256; add.u64 %rd21, %rd21, %rd18;"
+          "  mad.lo.u32 %r24, %r11, %r3, %r18;"
+          "  shr.u32 %r26, %r12, 4; and.b32 %r27, %r12, 15; shl.b32 %r27, %r27, 4;"
+          "  shl.b32 %r28, %r12, 4;"
+          "  mov.u32 %r29, sm_k; add.u32 %r29, %r29, %r28;"
+          "  mov.u32 %r30, sm_v; add.u32 %r30, %r30, %r28;"
+          "  shl.b32 %r31, %r23, 3;"
+          "L_G4_TILE:"
+          "  setp.ge.u32 %p0, %r19, %r20; @%p0 bra L_G4_ST;"
+          "  add.u32 %r32, %r19, %r26; setp.lt.u32 %p1, %r32, %r20;"
+          "  @!%p1 bra L_G4_CWAIT;"
+          "  mad.lo.u32 %r25, %r24, %r5, %r32; mul.wide.u32 %rd21, %r25, 256; cvt.u64.u32 %rd22, %r27; add.u64 %rd21, %rd21, %rd22;"
           "  add.u64 %rd23, %rd2, %rd21; add.u64 %rd24, %rd4, %rd21;"
-          "L_G4_T:"
-          "  setp.ge.u32 %p0, %r19, %r20; @%p0 bra L_G4_M;"
-          ;; ONE v2.u32 load for K_t shared across ALL 4 Q-heads!
-          "  ld.global.v2.u32 {%r36, %r37}, [%rd23];")
+          "  cp.async.cg.shared.global [%r29], [%rd23], 16;"
+          "  cp.async.cg.shared.global [%r30], [%rd24], 16;"
+          "L_G4_CWAIT:"
+          "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;"
+          ;; Inner loop over j = 0..min(8, t1-t)-1 tokens in SMEM!
+          "  sub.u32 %r33, %r20, %r19; min.u32 %r33, %r33, 8; mov.u32 %r34, 0;"
+          "L_G4_J:"
+          "  setp.ge.u32 %p0, %r34, %r33; @%p0 bra L_G4_TNX;"
+          "  shl.b32 %r35, %r34, 8; add.u32 %r35, %r35, %r31;"
+          "  mov.u32 %r44, sm_k; add.u32 %r44, %r44, %r35; ld.shared.v2.u32 {%r36, %r37}, [%r44];")
         (unpack-v2-bf16 "%r36" "%r37" "%f8" "%f9" "%f10" "%f11")
-        (emit-gqa4-head 0 "%f16" "%f17" "%f18" "%f19" "%f32" "%f33" "%f34" "%f35" "%f48" "%f56")
-        (emit-gqa4-head 1 "%f20" "%f21" "%f22" "%f23" "%f36" "%f37" "%f38" "%f39" "%f49" "%f57")
-        (emit-gqa4-head 2 "%f24" "%f25" "%f26" "%f27" "%f40" "%f41" "%f42" "%f43" "%f50" "%f58")
-        (emit-gqa4-head 3 "%f28" "%f29" "%f30" "%f31" "%f44" "%f45" "%f46" "%f47" "%f51" "%f59")
-        (list "  ld.global.v2.u32 {%r36, %r37}, [%rd24];")
-        (unpack-v2-bf16 "%r36" "%r37" "%f8" "%f9" "%f10" "%f11")
-        (emit-gqa4-v 0 "%f32" "%f33" "%f34" "%f35")
-        (emit-gqa4-v 1 "%f36" "%f37" "%f38" "%f39")
-        (emit-gqa4-v 2 "%f40" "%f41" "%f42" "%f43")
-        (emit-gqa4-v 3 "%f44" "%f45" "%f46" "%f47")
         (list
-          "  add.u64 %rd23, %rd23, 1024; add.u64 %rd24, %rd24, 1024; add.u32 %r19, %r19, 4; bra L_G4_T;"
-          "L_G4_M:")
-        (emit-gqa4-merge 0 "%f32" "%f33" "%f34" "%f35" "%f48" "%f56")
-        (emit-gqa4-merge 1 "%f36" "%f37" "%f38" "%f39" "%f49" "%f57")
-        (emit-gqa4-merge 2 "%f40" "%f41" "%f42" "%f43" "%f50" "%f58")
-        (emit-gqa4-merge 3 "%f44" "%f45" "%f46" "%f47" "%f51" "%f59")
-        (list "L_G4_RET:" "  ret; }"))))
+          "  mul.f32 %f4, %f16, %f8; fma.rn.f32 %f4, %f17, %f9, %f4; fma.rn.f32 %f4, %f18, %f10, %f4; fma.rn.f32 %f4, %f19, %f11, %f4;"
+          "  shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;"
+          "  shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
+          "  shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
+          "  shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
+          "  shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;"
+          "  mul.f32 %f4, %f4, %f0;"
+          "  max.f32 %f5, %f14, %f4;"
+          "  sub.f32 %f6, %f14, %f5; mul.f32 %f6, %f6, 0f3fb8aa3b; ex2.approx.f32 %f6, %f6;"
+          "  sub.f32 %f7, %f4, %f5; mul.f32 %f7, %f7, 0f3fb8aa3b; ex2.approx.f32 %f7, %f7;"
+          "  fma.rn.f32 %f15, %f15, %f6, %f7; mov.f32 %f14, %f5;"
+          "  mul.f32 %f20, %f20, %f6; mul.f32 %f21, %f21, %f6; mul.f32 %f22, %f22, %f6; mul.f32 %f23, %f23, %f6;"
+          "  mov.u32 %r44, sm_v; add.u32 %r44, %r44, %r35; ld.shared.v2.u32 {%r36, %r37}, [%r44];")
+        (unpack-v2-bf16 "%r36" "%r37" "%f8" "%f9" "%f10" "%f11")
+        (list
+          "  fma.rn.f32 %f20, %f7, %f8, %f20; fma.rn.f32 %f21, %f7, %f9, %f21;"
+          "  fma.rn.f32 %f22, %f7, %f10, %f22; fma.rn.f32 %f23, %f7, %f11, %f23;"
+          "  add.u32 %r34, %r34, 1; bra L_G4_J;"
+          "L_G4_TNX:"
+          "  bar.sync 0; add.u32 %r19, %r19, 8; bra L_G4_TILE;"
+          ;; Store warp's Q-head partial O & LSE directly to global (NO 4-warp merge needed!)
+          "L_G4_ST:"
+          "  mad.lo.u32 %r31, %r13, %r6, %r9;"
+          "  setp.gt.f32 %p3, %f15, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f8, 0fff800000;"
+          "  @!%p3 bra L_G4_WR;"
+          "  div.rn.f32 %f9, 0f3f800000, %f15; lg2.approx.f32 %f8, %f15; fma.rn.f32 %f8, %f8, 0f3f317218, %f14;"
+          "L_G4_WR:"
+          "  mul.f32 %f20, %f20, %f9; mul.f32 %f21, %f21, %f9; mul.f32 %f22, %f22, %f9; mul.f32 %f23, %f23, %f9;"
+          "  mul.wide.u32 %rd26, %r31, 512; mul.wide.u32 %rd27, %r23, 16; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;"
+          "  st.global.v4.f32 [%rd26], {%f20, %f21, %f22, %f23};"
+          "  setp.ne.u32 %p0, %r23, 0; @%p0 bra L_G4_RET;"
+          "  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f8;"
+          "L_G4_RET:"
+          "  ret; }"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 2: ffd_splitk_reduce_{dt} (grid=(Hq, B, 1), block=(128, 1, 1))
