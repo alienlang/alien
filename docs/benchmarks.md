@@ -1483,12 +1483,12 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ## 9. Additional A/B Harnesses
 
-- **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 11.5 / Clang 22.1 `-O3`, 7 interleaved trials on AMD EPYC Genoa, exact checksum & Wasm32 parity; [`results.json`](../bench/u64/results.json), [Design](ALIEN-U64-DESIGN.md)):**
-  - `TwangMix64` (100M iters): **516.44 ms** (**3.67x** vs pre-`u64`, **1.07x** faster than GCC `-O3` `552.64 ms`, **1.17x** faster than Clang `-O3` `604.05 ms`).
-  - `MurmurHash64A` (64 MiB): **13.94 ms** (**22.09x** vs pre-`u64`, **1.02x** GCC `-O3` `14.15 ms`; Clang `12.95 ms`).
-  - `SplitMix64` (100M iters): **150.56 ms** (**18.52x** vs pre-`u64`; GCC `145.72 ms`, Clang `146.30 ms`).
-  - `xxHash64` (64 MiB): **7.99 ms** (**39.49x** vs pre-`u64`, builtin **7.16 ms**; GCC `6.67 ms`, Clang `7.32 ms`).
-  - `128-bit mul-accumulate` (100M iters): **154.23 ms** (**13.63x** vs pre-`u64`; GCC `92.54 ms`, Clang `66.54 ms`) and 2-accumulator pair loop **8.04 ms** (GCC `7.63 ms`, Clang `6.67 ms`).
+- **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 14.4 / Clang 21.1 `-O3`, 7 interleaved quiet-host trials on AMD EPYC Genoa, exact checksum & Wasm32 parity; [`results.json`](../bench/u64/results.json), [Design](ALIEN-U64-DESIGN.md)):**
+  - `128-bit mul-accumulate` (100M iters): **#1** at **43.51 ms** (**24.21x** vs pre-`u64`, **1.39x** faster than GCC `-O3` `60.63 ms` and faster than Clang `-O3` `43.86 ms`).
+  - `xxHash64` (64 MiB): **#1** / DRAM parity at **4.08 ms** builtin / **4.09 ms** pure (**42.92x** vs pre-`u64`; GCC `4.09 ms`, Clang `4.11 ms`).
+  - `MurmurHash64A` (64 MiB): **#1** at **11.43 ms** (**13.27x** vs pre-`u64`, beating Clang `11.48 ms` and GCC `11.68 ms`).
+  - `TwangMix64` (100M iters): **#1** at **474.55 ms** (**3.22x** vs pre-`u64`, **1.07x** faster than GCC `508.14 ms` and **1.14x** faster than Clang `542.96 ms`).
+  - `SplitMix64` (100M iters): **89.04 ms** (**17.29x** vs pre-`u64`, **1.51x** faster than Clang `134.52 ms`; GCC `68.48 ms` via 4-lane AVX2 `vpmuludq`) and 2-accumulator pair loop **6.79 ms** (GCC `4.15 ms`, Clang `6.04 ms`).
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
