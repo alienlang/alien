@@ -2187,18 +2187,14 @@ export namespace acr_quic {
         if ((st === 0n)) {
           return openFailed(cEx, ku2);
         } else if (al_truthy(reservedSet(null, qtx.kuopenresB0(res)))) {
-          if ((st === 2n)) {
-            return fail(cEx, 10n, "reserved header bits set");
-          } else {
-            return cEx;
-          }
+          return fail(cEx, 10n, "reserved header bits set");
         } else if (al_truthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qtx.kuopenresPn(res)))) {
           return cEx;
         } else {
           const up = makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res));
           const fs = quicDecodeFrames(qpacketPayload(up));
           if ((fs === null)) {
-            return cEx;
+            return fail(cEx, 7n, "frame encoding error");
           } else {
             const c0 = commit1rttKu(cEx, sp2, rx, res, st, ku2, now);
             const sp2b = qconnSp2(c0);

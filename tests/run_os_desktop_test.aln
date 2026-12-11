@@ -1274,9 +1274,27 @@
   (or (fx>= x0 x1)
       (and (fx= (fxand (paint/os-paint-pixel-rgba fb x0 y) 255) 255) (row-opaque-p fb (fx+ x0 1) x1 y))))
 
+;; Build a 3-slot list matching 3-bit active mask `m` (`bit0`=cam, `bit1`=mic, `bit2`=spk) with long clipped owners.
+(def- mask-slots ((m i64)) -> (list disp/UiStripSlot)
+  (list (if (fx= (fxand m 1) 0) (disp/os-display-strip-idle-slot 0) (disp/os-display-strip-slot 0 "VeryLongCameraOwnerName"))
+        (if (fx= (fxand m 2) 0) (disp/os-display-strip-idle-slot 1) (disp/os-display-strip-slot 1 "VeryLongMicOwnerName"))
+        (if (fx= (fxand m 4) 0) (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-slot 2 "VeryLongSpkOwnerName"))))
+
+;; Verify `os-paint-strip-scratch` == `os-paint-strip-verify` across all 8 slot masks, both secure states, and clipped strings.
+(def- strip-matrix-mask-ok-p ((w i64) (sh i64) (sec bool) (m i64) (r1 str) (r2 str) (clk str)) -> bool
+  (if (fx>= m 8)
+    t
+    (let* ((st (disp/make-uistrip sec r1 r2 (mask-slots m) 1 0 (vec 0 0 0 1)))
+           (px (paint/os-paint-strip-scratch w sh st clk))
+           (fb (paint/make-uiframebuffer w sh px))
+           (bad (paint/make-uiframebuffer w sh (u8-vec-set px (fx- (u8-vec-len px) 1) (fxxor (u8-vec-ref px (fx- (u8-vec-len px) 1)) 1)))))
+      (and (paint/os-paint-strip-verify fb sh st clk)
+           (not (paint/os-paint-strip-verify bad sh st clk))
+           (strip-matrix-mask-ok-p w sh sec (fx+ m 1) r1 r2 clk)))))
+
 ;; Exhaustive row-by-row parity check comparing os-paint-strip-scratch and os-paint-strip-verify (glyph-bits-tbl,
 ;; all 95 printable ASCII bytes 32..126, non-ASCII/control replacement bytes 0, 10, 31, 127, 128, 255, the 'A'
-;; badge bitmap, and clipped tail glyphs) directly against lib/os_ui_font.aln (font/os-ui-font-row).
+;; badge bitmap, clipped tail glyphs, and cross-product widths/heights/secure/8-slot-masks) against os_ui_font.
 (def- test-disp-paint-font-parity () -> bool !io
   (let* ((ascii (byte-range-str 32 126 (strbuf-new 95)))
          (repl-bs (list 0 10 31 127 128 255)) (repl-s (byte-list-str repl-bs (strbuf-new 6)))
@@ -1308,6 +1326,11 @@
                          (list 0 5121 10340 61508 97480 143428 189640 194560 204799))
                        (tamper-stride-caught-p ref-b st-b 0 101 204800))
                   "paint font parity: strip verify catches dense prime-stride tamper & matches FNV-1a 1105983313066077" ok))
+         (ok (chk (let ((all256 (byte-range-str 0 255 (strbuf-new 256))))
+                    (and (strip-matrix-mask-ok-p 640 40 nil 0 all256 all256 "12:00")
+                         (strip-matrix-mask-ok-p 641 41 t 0 all256 "LongClippedOwnerRow2Text!!" "23:59:59")
+                         (strip-matrix-mask-ok-p 1280 41 nil 0 "Keys: AlienPic" "app" "12:00")))
+                  "paint strip matrix: scratch==verify across widths 640/641/1280, heights 40/41, secure nil/t, all 8 slot masks & 0..255 bytes" ok))
          (ok (chk (let* ((zfb (paint/make-uiframebuffer 200 200 (u8-vec-make 160000 0)))
                          (tfb (paint/os-paint-render-launcher-tile zfb 10 10 "App" "" nil t))
                          (tfb3 (paint/os-paint-render-launcher-tile zfb 197 10 "A" "" nil nil))

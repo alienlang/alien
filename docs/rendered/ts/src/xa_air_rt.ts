@@ -3045,8 +3045,9 @@ function xaAirRtStepExprSimd(hd: unknown, form: unknown, kstk: unknown, st: unkn
     al_equal(hd, "vmul") ||
     al_equal(hd, "veq") ||
     al_equal(hd, "vgt") ||
-    al_equal(hd, "vor"))) {
-    return xaAirRtEvalArgs(sym("vbin"), (al_equal(hd, "vadd") ? "v.add" : (al_equal(hd, "vmul") ? "v.mul" : (al_equal(hd, "vor") ? "v.or" : (al_equal(hd, "vgt") ? "v.cmpgt" : "v.cmpeq")))), [nth(1n, form), nth(2n, form)], null, kstk, st);
+    al_equal(hd, "vor") ||
+    al_equal(hd, "vxor"))) {
+    return xaAirRtEvalArgs(sym("vbin"), (al_equal(hd, "vadd") ? "v.add" : (al_equal(hd, "vmul") ? "v.mul" : (al_equal(hd, "vor") ? "v.or" : (al_equal(hd, "vxor") ? "v.xor" : (al_equal(hd, "vgt") ? "v.cmpgt" : "v.cmpeq"))))), [nth(1n, form), nth(2n, form)], null, kstk, st);
   } else if (al_equal(hd, "vfma")) {
     return xaAirRtEvalArgs(sym("vfma"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else if (al_equal(hd, "vbcast")) {

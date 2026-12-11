@@ -2041,6 +2041,8 @@ pub fn xa_air_h2l_vs_len_kt(cn: Val) -> Val {
         "i32v"
     } else if (cn == "rt_b_u8_vec_len") {
         "u8v"
+    } else if (cn == "rt_b_string_length") {
+        "str"
     } else {
         None
     }
@@ -2065,15 +2067,17 @@ pub fn xa_air_h2l_vs_tag_kt(tag: Val) -> Val {
         "i32v"
     } else if (tag == "Nu8v") {
         "u8v"
+    } else if (tag == "Nstr") {
+        "str"
     } else {
         None
     }
 }
 
 /// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-/// each one was established by a routine that proved its vector kind before returning the element count.
+/// each one was established by a routine that proved its container kind before returning the element/byte count.
 pub fn xa_air_h2l_vs_kind_tags() -> Val {
-    vec!["vec", "f64v", "i64v", "f32v", "i32v", "u8v"]
+    vec!["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"]
 }
 
 /// True for the runtime element-read routines of a typed vector: a completed read proves the stored count
@@ -2113,7 +2117,7 @@ pub fn xa_air_h2l_vs_neg_idx(io: Val, valtbl: Val, blocks: Val) -> Val {
 /// typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 /// (root = its result, k = its length).
 pub fn xa_air_h2l_vs_desc(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Val) -> Val {
-    if (!((op == "call.rt") || al_truthy(&(string_eq_at(op, 0, "h.vec."))))) {
+    if (!((op == "call.rt") || (op == "h.str.len") || al_truthy(&(string_eq_at(op, 0, "h.vec."))))) {
         None
     } else {
         let args = xa_air_inst_args(ins);
@@ -2126,6 +2130,13 @@ pub fn xa_air_h2l_vs_desc(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Va
                 None
             } else {
                 vec!["L", r, None]
+            }
+        } else if (op == "h.str.len") {
+            let r = (if pairp(args) { xa_air_h2l_vs_root(head(args), subst) } else { None });
+            if r.is_none() {
+                None
+            } else {
+                vec!["Nstr", r, None]
             }
         } else if (op == "h.vec.ref") {
             if (pairp(args) && pairp(tail(args))) {
@@ -3146,7 +3157,7 @@ pub fn xa_air_h2l_bce_var_read(op: Val, ins: Val, subst: Val, valtbl: Val, block
     let dsts = xa_air_inst_dsts(ins);
     if (!(pairp(dsts) && tail(dsts).is_none())) {
         None
-    } else if ((op == "h.vec.ref") && (xa_list_len(args) == 2)) {
+    } else if (((op == "h.vec.ref") || (op == "h.str.byte")) && (xa_list_len(args) == 2)) {
         xa_air_h2l_bce_var_read_ops(nth(0, args), nth(1, args), subst, valtbl, blocks)
     } else if ((op == "call.rt") &&
         (xa_list_len(args) == 3) &&

@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 255 fns, 0 structs | 41 effectful]
-// effects: sys-exec=9, spawn=1
+// [Alien pure view (cpp) | 256 fns, 0 structs | 42 effectful]
+// effects: sys-exec=10, spawn=1
 
 #include <any>
 #include <cstddef>
@@ -2935,7 +2935,7 @@ template <typename V = AlVal>
   return al_bytes_concat(al_cons((al_truthy(is8) ? "XAO8" : "XAO7"), al_cons(al_bytes_u32(flags), xal_rev_append(xal_u32_lens_rev(secs8, {}), al_cons(al_bytes_u32(ute_u32), secs8)))));
 }
 
-/// Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+/// Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 [[nodiscard]] int64_t xal_btbl_field_end(std::string bin, int64_t pos, int64_t n, int64_t clen, int64_t need) {
   const auto p1 = al_fx_add(pos, int64_t{4});
   if (p1 > n) {
@@ -2947,11 +2947,11 @@ template <typename V = AlVal>
       if (p2 > n) {
         return int64_t{-1};
       } else {
-        const auto end = al_fx_add(p2, al_bytes_u32_at(bin, p1));
-        if (end <= n) {
-          return end;
-        } else {
+        const auto slen = al_bytes_u32_at(bin, p1);
+        if ((slen > int64_t{268435456}) || (slen > al_fx_sub(n, p2))) {
           return int64_t{-1};
+        } else {
+          return al_fx_add(p2, slen);
         }
       }
     } else if (al_fx_add(off, need) <= clen) {
@@ -3075,20 +3075,94 @@ template <typename V = AlVal>
   }
 }
 
-/// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+/// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed.
 // local
-[[nodiscard]] bool xal_validate_syms_bin(std::string bin, int64_t pos, int64_t end) {
+[[nodiscard]] int64_t xal_count_syms_bin(std::string bin, int64_t pos, int64_t end, int64_t cnt) {
+  if (pos >= end) {
+    if (pos == end) {
+      return cnt;
+    } else {
+      return int64_t{-1};
+    }
+  } else if (al_fx_add(pos, int64_t{4}) > end) {
+    return int64_t{-1};
+  } else {
+    const auto slen = al_bytes_u32_at(bin, pos);
+    if ((slen > int64_t{268435456}) || (slen > al_fx_sub(end, al_fx_add(pos, int64_t{4})))) {
+      return int64_t{-1};
+    } else {
+      return xal_count_syms_bin(
+        bin,
+        al_fx_add(al_fx_add(pos, int64_t{4}), slen),
+        end,
+        al_fx_add(cnt, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds.
+// local
+[[nodiscard]] bool xal_validate_exports_bin(std::string bin, int64_t pos, int64_t end, int64_t clen) {
   if (pos >= end) {
     return (pos == end);
   } else if (al_fx_add(pos, int64_t{4}) > end) {
     return false;
   } else {
-    const auto slen = al_bytes_u32_at(bin, pos);
-    if ((slen > int64_t{268435456}) || (slen > al_fx_sub(end, al_fx_add(pos, int64_t{4})))) {
+    const auto fnlen = al_bytes_u32_at(bin, pos);
+    if ((fnlen > int64_t{268435456}) || (fnlen > al_fx_sub(end, al_fx_add(pos, int64_t{4})))) {
       return false;
     } else {
-      return xal_validate_syms_bin(bin, al_fx_add(al_fx_add(pos, int64_t{4}), slen), end);
+      const auto p1 = al_fx_add(al_fx_add(pos, int64_t{4}), fnlen);
+      const auto p2 = xal_btbl_field_end(bin, p1, end, clen, int64_t{16});
+      if (p2 < int64_t{0}) {
+        return false;
+      } else {
+        const auto p3 = xal_btbl_field_end(bin, p2, end, clen, int64_t{8});
+        return ((p3 >= int64_t{0}) &&
+          (al_fx_add(p3, int64_t{4}) <= end) &&
+          xal_validate_exports_bin(bin, al_fx_add(p3, int64_t{4}), end, clen));
+      }
     }
+  }
+}
+
+/// Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index.
+// local
+[[nodiscard]] bool xal_validate_rels_bin(std::string bin, int64_t pos, int64_t end, std::vector<int64_t> sec_lens, int64_t nsyms, bool is_text, bool is_a64) {
+  if (pos >= end) {
+    return (pos == end);
+  } else if (al_fx_add(pos, int64_t{8}) > end) {
+    return false;
+  } else {
+    const auto raw_off = al_bytes_u32_at(bin, pos);
+    const auto tc = al_bytes_u32_at(bin, al_fx_add(pos, int64_t{4}));
+    const auto site_ok = [&]() -> AlVal {
+      if (is_text && is_a64) {
+        const auto kind = al_shr(raw_off, int64_t{29});
+        const auto off = (raw_off & int64_t{536870911});
+        const auto sz = ((kind >= int64_t{2}) ? int64_t{8} : int64_t{4});
+        return ((kind <= int64_t{3}) &&
+          ((kind == int64_t{3}) || ((off & int64_t{3}) == int64_t{0})) &&
+          (al_fx_add(off, sz) <= al_at_c<0>(sec_lens)));
+      } else if (is_text) {
+        return (al_fx_add(raw_off, int64_t{4}) <= al_at_c<0>(sec_lens));
+      } else {
+        return (al_fx_add(raw_off, int64_t{8}) <= al_at_c<3>(sec_lens));
+      }
+    }();
+    const auto tgt_ok = ((tc >= int64_t{2147483648LL}) ? ((tc & int64_t{536870911}) <= al_at(sec_lens, (al_shr(tc, int64_t{29}) & int64_t{3}))) : (tc < nsyms));
+    return (al_truthy(site_ok) &&
+      al_truthy(tgt_ok) &&
+      xal_validate_rels_bin(
+        bin,
+        al_fx_add(pos, int64_t{8}),
+        end,
+        sec_lens,
+        nsyms,
+        is_text,
+        is_a64
+      ));
   }
 }
 
@@ -3139,6 +3213,8 @@ template <typename V = AlVal>
     const auto l_cr = al_fx_sub(al_at_c<12>(pv), al_at_c<11>(pv));
     const auto ute_raw = al_bytes_u32_at(raw, al_fx_sub(hdr, int64_t{4}));
     const auto ute = al_if((ute_raw == int64_t{4294967295LL}), [&]() { return nullptr; }, [&]() { return ute_raw; });
+    const auto nsyms = xal_count_syms_bin(raw, al_at_c<12>(pv), al_at_c<13>(pv), int64_t{0});
+    const auto sec_lens = std::vector<AlVal>{l_tb, l_gb, l_mb, l_cb};
     if (!((flags & int64_t{-32}) == int64_t{0})) {
       throw std::runtime_error(al_str("Malformed XAO7 flags"));
     } else if (l_id == int64_t{0}) {
@@ -3154,11 +3230,30 @@ template <typename V = AlVal>
         (ute > l_tb) ||
         (al_truthy(is_a64) && (!((ute & int64_t{3}) == int64_t{0}))))) {
       throw std::runtime_error(al_str("Malformed XAO7 user_text_end"));
-    } else if (!(xal_validate_defs_bin(raw, al_at_c<6>(pv), al_at_c<7>(pv), l_tb) &&
+    } else if (!((nsyms >= int64_t{0}) &&
+      xal_validate_defs_bin(raw, al_at_c<6>(pv), al_at_c<7>(pv), l_tb) &&
       xal_validate_defs_bin(raw, al_at_c<7>(pv), al_at_c<8>(pv), l_gb) &&
       xal_validate_defs_bin(raw, al_at_c<8>(pv), al_at_c<9>(pv), l_mb) &&
       xal_validate_defs_bin(raw, al_at_c<9>(pv), al_at_c<10>(pv), l_cb) &&
-      xal_validate_syms_bin(raw, al_at_c<12>(pv), al_at_c<13>(pv)) &&
+      xal_validate_rels_bin(
+        raw,
+        al_at_c<10>(pv),
+        al_at_c<11>(pv),
+        sec_lens,
+        nsyms,
+        true,
+        al_truthy(is_a64)
+      ) &&
+      xal_validate_rels_bin(
+        raw,
+        al_at_c<11>(pv),
+        al_at_c<12>(pv),
+        sec_lens,
+        nsyms,
+        false,
+        al_truthy(is_a64)
+      ) &&
+      xal_validate_exports_bin(raw, al_at_c<13>(pv), al_at_c<14>(pv), l_cb) &&
       xal_validate_defs_bin(raw, al_at_c<14>(pv), al_at_c<15>(pv), int64_t{-1}) &&
       xal_validate_u64_tbl_bin(raw, al_at_c<15>(pv), al_at_c<16>(pv)) &&
       xal_validate_u64_tbl_bin(raw, al_at_c<16>(pv), al_at_c<17>(pv)) &&
@@ -4312,7 +4407,7 @@ template <typename V = AlVal>
 
 /// Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
 // local
-[[nodiscard]] XalStrList xal_macho_collect_ext_syms(std::string bs, int64_t symoff, int64_t i, int64_t nsyms, int64_t stroff, int64_t strsize, int64_t n, XalStrList acc) {
+[[nodiscard]] XalStrList xal_macho_collect_ext_syms(std::string bs, int64_t symoff, int64_t i, int64_t nsyms, int64_t stroff, int64_t strlim, int64_t n, XalStrList acc) {
   if (i >= nsyms) {
     return acc;
   } else {
@@ -4322,14 +4417,10 @@ template <typename V = AlVal>
     } else {
       const auto strx = xal_u32_le(bs, eoff);
       const auto ntype = al_at(bs, al_fx_add(eoff, int64_t{4}));
-      if ((ntype == int64_t{15}) &&
-        (strx > int64_t{0}) &&
-        (strx < strsize) &&
-        (al_fx_add(stroff, strx) < n)) {
+      if ((ntype == int64_t{15}) && (strx > int64_t{0}) && (al_fx_add(stroff, strx) < strlim)) {
         const auto s0 = al_fx_add(stroff, strx);
-        const auto lim = al_if((al_fx_add(stroff, strsize) < n), [&]() { return al_fx_add(stroff, strsize); }, [&]() { return n; });
-        const auto nul = al_bytes_find_byte(bs, s0, int64_t{0});
-        const auto s1 = al_if(((nul >= s0) && (nul <= lim)), [&]() { return nul; }, [&]() { return lim; });
+        const auto nul = bytes_find_byte_in(bs, s0, strlim, int64_t{0});
+        const auto s1 = al_if((nul >= s0), [&]() { return nul; }, [&]() { return strlim; });
         const auto nm = al_sub(bs, s0, s1);
         return xal_macho_collect_ext_syms(
           bs,
@@ -4337,7 +4428,7 @@ template <typename V = AlVal>
           al_fx_add(i, int64_t{1}),
           nsyms,
           stroff,
-          strsize,
+          strlim,
           n,
           al_if((al_len(nm) > int64_t{0}), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
         );
@@ -4348,7 +4439,7 @@ template <typename V = AlVal>
           al_fx_add(i, int64_t{1}),
           nsyms,
           stroff,
-          strsize,
+          strlim,
           n,
           acc
         );
@@ -4357,49 +4448,22 @@ template <typename V = AlVal>
   }
 }
 
-/// Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+/// Tail-recursively deduplicate adjacent repeats from an already-sorted string list.
 // local
-[[nodiscard]] bool xal_str_lt_loop(std::string a, std::string b, int64_t i, int64_t na, int64_t nb) {
-  if ((i >= na) && (i >= nb)) {
-    return false;
-  } else if (i >= na) {
-    return true;
-  } else if (i >= nb) {
-    return false;
-  } else if (al_at(a, i) < al_at(b, i)) {
-    return true;
-  } else if (al_at(a, i) > al_at(b, i)) {
-    return false;
-  } else {
-    return xal_str_lt_loop(a, b, al_fx_add(i, int64_t{1}), na, nb);
-  }
-}
-
-/// Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
-// local
-[[nodiscard]] XalStrList xal_str_insert_sorted(std::string x, XalStrList xs) {
+[[nodiscard]] XalStrList xal_dedup_sorted_strs(XalStrList xs, AlVal prev, XalStrList acc) {
   if (al_list_empty(xs)) {
-    return XalStrList{x};
-  } else if (al_equal(x, al_head(xs))) {
-    return xs;
-  } else if (xal_str_lt_loop(x, al_head(xs), int64_t{0}, al_len(x), al_len(al_head(xs)))) {
-    return al_cons(x, xs);
+    return al_reverse(acc);
   } else {
-    return al_cons(al_head(xs), xal_str_insert_sorted(x, al_tail(xs)));
+    const auto x = al_head(xs);
+    if (al_is_str(prev) && al_equal(x, prev)) {
+      return xal_dedup_sorted_strs(al_tail(xs), prev, acc);
+    } else {
+      return xal_dedup_sorted_strs(al_tail(xs), x, al_cons(x, acc));
+    }
   }
 }
 
-/// Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
-// local
-[[nodiscard]] XalStrList xal_str_sort_loop(XalStrList xs, XalStrList acc) {
-  if (al_list_empty(xs)) {
-    return acc;
-  } else {
-    return xal_str_sort_loop(al_tail(xs), xal_str_insert_sorted(al_head(xs), acc));
-  }
-}
-
-/// Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+/// Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N).
 // local
 [[nodiscard]] XalStrList xal_macho_ext_syms(std::string bs) {
   const auto n = al_len(bs);
@@ -4408,17 +4472,34 @@ template <typename V = AlVal>
   if (al_is_null(st)) {
     return {};
   } else {
-    return xal_str_sort_loop(
-      xal_macho_collect_ext_syms(
-        bs,
-        al_at_c<0>(st),
-        int64_t{0},
-        al_at_c<1>(st),
-        al_at_c<2>(st),
-        al_at_c<3>(st),
-        n,
-        {}
+    const auto stroff = al_at_c<2>(st);
+    const auto strsize = al_at_c<3>(st);
+    const auto strlim = [&]() -> AlVal {
+      if ((stroff < int64_t{0}) || (stroff > n)) {
+        return n;
+      } else {
+        const auto e = al_fx_add(stroff, strsize);
+        if (e < n) {
+          return e;
+        } else {
+          return n;
+        }
+      }
+    }();
+    return xal_dedup_sorted_strs(
+      xal_sort_str_list(
+        xal_macho_collect_ext_syms(
+          bs,
+          al_at_c<0>(st),
+          int64_t{0},
+          al_at_c<1>(st),
+          stroff,
+          strlim,
+          n,
+          {}
+        )
       ),
+      nullptr,
       {}
     );
   }
@@ -5106,13 +5187,19 @@ template <typename V = AlVal>
             } else {
               const auto dig = xal_sha256_hex(al_cat("MACHO-OBJ-V2\n", okey, "\n", bs));
               const auto tmp_sha = al_cat(sha_path, ".tmp.", tmp_tag);
+              const auto ch_ok = (al_head(al_sys_exec(al_list("/bin/chmod", "0600", tmp_obj), "")) == int64_t{0});
               const auto pub_ok = al_and(
-                bytes_write_file(dig, tmp_sha, int64_t{384}),
+                ch_ok,
                 [&]() -> AlVal {
                   return al_and(
-                    sys_rename(tmp_obj, obj_path),
+                    bytes_write_file(dig, tmp_sha, int64_t{384}),
                     [&]() -> AlVal {
-                      return sys_rename(tmp_sha, sha_path);
+                      return al_and(
+                        sys_rename(tmp_obj, obj_path),
+                        [&]() -> AlVal {
+                          return sys_rename(tmp_sha, sha_path);
+                        }
+                      );
                     }
                   );
                 }
@@ -5420,6 +5507,62 @@ template <typename V = AlVal>
   }
 }
 
+/// Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`.
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] AlVal xal_darwin_link_plain(std::string out_path, std::string obj_path, AlVal stage_info) {
+  const auto base = xal_path_basename(out_path);
+  if (al_equal(base, "") || al_equal(base, ".") || al_equal(base, "..")) {
+    return al_cat("Invalid Darwin output path: ", out_path);
+  } else if (al_truthy(xal_lstat_symlink_p(out_path))) {
+    return al_cat("Refusing symlinked Darwin output: ", out_path);
+  } else {
+    const auto have_stage = al_and(
+      stage_info,
+      [&]() -> AlVal {
+        return al_eq(al_at_c<0>(stage_info), al_sym("stage"));
+      }
+    );
+    const auto st_res = [&]() -> AlVal {
+      if (al_truthy(have_stage)) {
+        return al_cons(al_at_c<1>(stage_info), nullptr);
+      } else {
+        const auto [d, e] = xal_output_staging(out_path);
+        return al_cons(d, e);
+      }
+    }();
+    const auto staging = al_head(st_res);
+    const auto serr = al_tail(st_res);
+    if (al_truthy(serr)) {
+      return serr;
+    } else {
+      const auto odir = xal_path_dirname(staging);
+      const auto staged_exe = xal_path_join(staging, base);
+      const auto out_dst = xal_path_join(odir, base);
+      const auto lx = al_sys_exec(al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", staged_exe), "");
+      const auto err = [&]() -> AlVal {
+        if (!(al_head(lx) == int64_t{0})) {
+          return al_cat("clang arm64 link failed: ", al_nth(int64_t{2}, lx));
+        } else if (al_truthy(xal_lstat_symlink_p(out_dst))) {
+          return al_cat("Refusing symlinked Darwin output: ", out_dst);
+        } else if (!(al_truthy(sys_rename(staged_exe, out_dst)))) {
+          return al_cat("Cannot publish Darwin executable: ", out_dst);
+        } else {
+          return nullptr;
+        }
+      }();
+      if (al_truthy(err)) {
+        (void)(xal_rm_temp_dir(staging));
+      } else if (al_truthy(have_stage)) {
+        (void)(nullptr);
+      } else {
+        (void)(xal_rm_empty_stage(staging));
+      }
+      return err;
+    }
+  }
+}
+
 /// Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 /// Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 /// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -5506,12 +5649,7 @@ template <typename V = AlVal>
               if (al_truthy(use_darwin_ld) && al_truthy(dbg_p)) {
                 return xal_darwin_link_dbg(out_path, obj_bytes, stage_info);
               } else if (al_truthy(use_darwin_ld)) {
-                const auto lx = al_sys_exec(al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path), "");
-                if (al_head(lx) == int64_t{0}) {
-                  return nullptr;
-                } else {
-                  return al_cat("clang arm64 link failed: ", al_nth(int64_t{2}, lx));
-                }
+                return xal_darwin_link_plain(out_path, obj_path, stage_info);
               } else {
                 const auto ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
                 const auto plan_json = xal_macho_link_plan_json(

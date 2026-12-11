@@ -205,6 +205,7 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -1736,8 +1737,9 @@ template <typename F = AlVal>
 }
 
 /// Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-/// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-/// without Retry, neither side sends 0x10.
+/// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+/// 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+/// and without Retry neither side sends 0x10.
 [[nodiscard]] std::optional<QFlow> peer_tp_flow(std::unordered_map<int64_t, std::string> m, QFlow fl, bool client, std::string dcid, std::string odcid) {
   const auto idle = tp_get(m, int64_t{1}, int64_t{0});
   const auto udp = tp_get(m, int64_t{3}, int64_t{65527});
@@ -1751,6 +1753,24 @@ template <typename F = AlVal>
   const auto mad = tp_get(m, int64_t{11}, int64_t{25});
   const auto acl = tp_get(m, int64_t{14}, int64_t{2});
   const auto mig_bad = (al_has(m, int64_t{12}) && (!(al_len(al_get(m, int64_t{12})) == int64_t{0})));
+  const auto srt_bad = (al_has(m, int64_t{2}) && (!(al_len(al_get(m, int64_t{2})) == int64_t{16})));
+  const auto pa_bad = al_and(
+    al_has(m, int64_t{13}),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto pa = al_get(m, int64_t{13});
+        return al_or(
+          (al_len(pa) < int64_t{41}),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto cl = al_at_c<24>(pa);
+              return ((cl > int64_t{20}) || (!(al_len(pa) == al_fx_add(int64_t{41}, cl))));
+            }();
+          }
+        );
+      }();
+    }
+  );
   const auto cid_ok = (al_has(m, int64_t{15}) && al_equal(al_get(m, int64_t{15}), dcid));
   const auto odcid_ok = ((!client) || (al_has(m, int64_t{0}) && al_equal(al_get(m, int64_t{0}), odcid)));
   const auto role_ok = [&]() -> AlVal {
@@ -1766,19 +1786,29 @@ template <typename F = AlVal>
   const auto bad = al_or(
     mig_bad,
     [&]() -> AlVal {
-      return ((idle < int64_t{0}) ||
-        (udp < int64_t{1200}) ||
-        (md < int64_t{0}) ||
-        (bl < int64_t{0}) ||
-        (br < int64_t{0}) ||
-        (uni < int64_t{0}) ||
-        (mb < int64_t{0}) ||
-        (mu < int64_t{0}) ||
-        (ade < int64_t{0}) ||
-        (ade > int64_t{20}) ||
-        (mad < int64_t{0}) ||
-        (mad >= int64_t{16384}) ||
-        (acl < int64_t{2}));
+      return al_or(
+        srt_bad,
+        [&]() -> AlVal {
+          return al_or(
+            pa_bad,
+            [&]() -> AlVal {
+              return ((idle < int64_t{0}) ||
+                (udp < int64_t{1200}) ||
+                (md < int64_t{0}) ||
+                (bl < int64_t{0}) ||
+                (br < int64_t{0}) ||
+                (uni < int64_t{0}) ||
+                (mb < int64_t{0}) ||
+                (mu < int64_t{0}) ||
+                (ade < int64_t{0}) ||
+                (ade > int64_t{20}) ||
+                (mad < int64_t{0}) ||
+                (mad >= int64_t{16384}) ||
+                (acl < int64_t{2}));
+            }
+          );
+        }
+      );
     }
   );
   if (al_truthy(bad) || (!al_truthy(cid_ok)) || (!al_truthy(odcid_ok)) || (!al_truthy(role_ok))) {

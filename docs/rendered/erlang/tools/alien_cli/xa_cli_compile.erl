@@ -2913,14 +2913,17 @@ xac_apple_symlink_p(Path) ->
     Lst = xac_try_lstat(Path),
     ((not (Lst =:= nil orelse Lst =:= [])) andalso ((al_nth(2, Lst) band 61440) =:= 40960)).
 
-%% Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-%% `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+%% Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 % local
 % !caps: (!io !fs !exec !try)
 % -spec xac_finish_apple_dsym(xac_opts(), string(), string(), string(), string(), boolean(), boolean(), boolean(), string(), string(), integer()) -> integer().
 xac_finish_apple_dsym(Opts, Dsymutil, Dest, StagedObj, TmpDir, EmitOk, WillRun, TmpLink, Bname, Lerr, T0) ->
     DsymOut = (Dest ++ ".dSYM"),
-    StagedDsym = (DsymOut ++ ".tmp." ++ al_str(sys_time_ns())),
+    StagedDsym = xac_path_join(TmpDir, "out.dSYM"),
+    DestArg = case ((al_len(Dest) > 0) andalso (al_at(Dest, 0) =:= 45)) of
+        true -> ("./" ++ Dest);
+        false -> Dest
+    end,
     case al_truthy(xac_apple_symlink_p(DsymOut)) of
         true ->
             xac_safe_unlink(StagedObj),
@@ -2928,31 +2931,31 @@ xac_finish_apple_dsym(Opts, Dsymutil, Dest, StagedObj, TmpDir, EmitOk, WillRun, 
             xac_safe_unlink(Dest),
             xac_err_opts(Opts, "compile", ("refusing symlinked dSYM output: " ++ DsymOut), 1, T0);
         false ->
-            Dex = sys_exec([Dsymutil, Dest, "-o", StagedDsym], ""),
+            Dex = sys_exec([Dsymutil, DestArg, "-o", StagedDsym], ""),
             Drc = al_nth(0, Dex),
             Dout = al_nth(1, Dex),
             Derr = al_nth(2, Dex),
             xac_safe_unlink(StagedObj),
-            xac_rm_temp_dir(TmpDir),
             case (not (Drc =:= 0)) of
-                true -> xac_rm_temp_dir(StagedDsym),
+                true -> xac_rm_temp_dir(TmpDir),
                 xac_safe_unlink(Dest),
                 xac_emit_build_fail(Opts, Dout, Derr, Drc, "dsymutil failed", T0);
                 false -> case al_null(xac_try_stat(StagedDsym)) of
-                    true -> xac_rm_temp_dir(StagedDsym),
+                    true -> xac_rm_temp_dir(TmpDir),
                     xac_safe_unlink(Dest),
                     xac_err_opts(Opts, "compile", ("dsymutil did not produce expected bundle: " ++ DsymOut), 1, T0);
                     false -> case al_truthy(xac_apple_symlink_p(DsymOut)) of
-                        true -> xac_rm_temp_dir(StagedDsym),
+                        true -> xac_rm_temp_dir(TmpDir),
                         xac_safe_unlink(Dest),
                         xac_err_opts(Opts, "compile", ("refusing symlinked dSYM output: " ++ DsymOut), 1, T0);
                         false -> case (not al_null(xac_try_lstat(DsymOut))) of
                             true -> xac_rm_temp_dir(DsymOut);
                             false -> nil
                         end,
-                        case (not al_truthy(sys_rename(StagedDsym, DsymOut))) of
+                        PubOk = sys_rename(StagedDsym, DsymOut),
+                        xac_rm_temp_dir(TmpDir),
+                        case (not al_truthy(PubOk)) of
                             true ->
-                                xac_rm_temp_dir(StagedDsym),
                                 xac_safe_unlink(Dest),
                                 xac_err_opts(Opts, "compile", ("could not publish dSYM bundle: " ++ DsymOut), 1, T0);
                             false ->

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 36 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 37 effectful]
 // effects: sys-exec=21
 package alien
 
@@ -2914,6 +2914,142 @@ func xalStBtblFraming() any {
 	}
 }
 
+// Build a synthetic Mach-O 64-bit object with `n` external symbols in reverse name order plus one trailing duplicate.
+// local
+func xalStMakeMachoSyms(k int64, n int64, stOff int64, nlistAcc XalStrlist, strAcc XalStrlist) []any {
+	if (k >= n) {
+		dup := bytesConcat([]any{bytesU32(1), bytesByte(15), bytesByte(1), xalBytesOf([]any{0, 0}), xalZeros(8)})
+		nlists := bytesConcat(reverse(alCons(dup, nlistAcc)))
+		strtab := bytesConcat(alCons(bytesByte(0), reverse(strAcc)))
+		return []any{nlists, strtab}
+	} else {
+		nm := alCat("_s", alStr(alWrap((n - k))))
+		rec := bytesConcat([]any{bytesU32(stOff), bytesByte(15), bytesByte(1), xalBytesOf([]any{0, 0}), xalZeros(8)})
+		return xalStMakeMachoSyms(
+			alWrap((k + 1)),
+			n,
+			alWrap((stOff + alWrap((alLen(nm) + 1)))),
+			alCons(rec, nlistAcc),
+			alCons(alCat(nm, bytesByte(0)), strAcc),
+		)
+	}
+}
+
+// Verify XAO7 decode rejects hostile exports/relocs, Mach-O symtab sorts O(N log N) within strsize, and COFF rejects offset < 4.
+// !caps: !try
+func xalStXao7HostileDecode() any {
+	base := xalBuildObjFull(
+		"o_h_",
+		nil,
+		nil,
+		xalBytesOf([]any{195, 195, 195, 195}),
+		nil,
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		xalZeros(16),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	badExpTrunc := xalEncodeXao2(alPut(base, 14, "abc"))
+	badExpClo := xalEncodeXao2(alPut(base, 14, bytesConcat([]any{bytesU32(1), "f", bytesU32(8), bytesU32(0), bytesU32(0)})))
+	badExpCstr := xalEncodeXao2(alPut(base, 14, bytesConcat([]any{bytesU32(1), "f", bytesU32(0), bytesU32(12), bytesU32(0)})))
+	badRelLoc := xalEncodeXao2(alPut(base, 11, alCat(bytesU32(0), bytesU32(2684354559))))
+	badRelExt := xalEncodeXao2(alPut(base, 11, alCat(bytesU32(0), bytesU32(9))))
+	badCrelOff := xalEncodeXao2(alPut(base, 12, alCat(bytesU32(12), bytesU32(2147483648))))
+	ms := xalStMakeMachoSyms(0, 512, 1, nil, nil)
+	nlists := alAt(ms, 0)
+	strtab := alAt(ms, 1)
+	symoff := 56
+	stroff := alWrap((symoff + alLen(nlists)))
+	lc := bytesConcat(
+		[]any{
+			bytesU32(2),
+			bytesU32(24),
+			bytesU32(symoff),
+			bytesU32(513),
+			bytesU32(stroff),
+			bytesU32(alLen(strtab)),
+		},
+	)
+	mh := bytesConcat(
+		[]any{
+			bytesU32(4277009103),
+			bytesU32(16777228),
+			bytesU32(0),
+			bytesU32(1),
+			bytesU32(1),
+			bytesU32(24),
+			bytesU32(0),
+			bytesU32(0),
+		},
+	)
+	mobj := bytesConcat([]any{mh, lc, nlists, strtab, "TRAILING_GARBAGE"})
+	msyms := xalMachoExtSyms(mobj)
+	cstr := alCat(bytesU32(16), "_ok_long_sym")
+	csymBad := bytesConcat([]any{bytesU32(0), bytesU32(2), bytesU32(0), xalBytesOf([]any{1, 0, 0, 0, 2, 0})})
+	csymOk := bytesConcat([]any{bytesU32(0), bytesU32(4), bytesU32(0), xalBytesOf([]any{1, 0, 0, 0, 2, 0})})
+	cobj := bytesConcat(
+		[]any{
+			xalBytesOf([]any{100, 134, 1, 0}),
+			xalZeros(4),
+			bytesU32(20),
+			bytesU32(2),
+			xalZeros(4),
+			csymBad,
+			csymOk,
+			cstr,
+			"JUNK",
+		},
+	)
+	csyms := xalCoffExtSymsLoop(cobj, 20, 2, 56, 72, 0, nil)
+	if (func() any {
+		_, e := xalDecodeXao2Safe(badExpTrunc)
+		return e
+	}() == nil) {
+		return "Hostile truncated XAO7 exports accepted"
+	} else if (func() any {
+		_, e := xalDecodeXao2Safe(badExpClo)
+		return e
+	}() == nil) {
+		return "Hostile OOB XAO7 export closure accepted"
+	} else if (func() any {
+		_, e := xalDecodeXao2Safe(badExpCstr)
+		return e
+	}() == nil) {
+		return "Hostile OOB XAO7 export cstring accepted"
+	} else if (func() any {
+		_, e := xalDecodeXao2Safe(badRelLoc)
+		return e
+	}() == nil) {
+		return "Hostile OOB XAO7 local reloc target accepted"
+	} else if (func() any {
+		_, e := xalDecodeXao2Safe(badRelExt)
+		return e
+	}() == nil) {
+		return "Hostile OOB XAO7 ext reloc index accepted"
+	} else if (func() any {
+		_, e := xalDecodeXao2Safe(badCrelOff)
+		return e
+	}() == nil) {
+		return "Hostile OOB XAO7 crel patch site accepted"
+	} else if (!(xalListLen(msyms) == 512)) {
+		return "Mach-O ext sym sort/dedup count mismatch"
+	} else if (!(alEqual(alHead(msyms), "_s1"))) {
+		return "Mach-O ext sym sort order mismatch"
+	} else if (!(alEqual(csyms, []any{"_ok_long_sym"}))) {
+		return "COFF ext-syms failed strtab boundary/header-offset check"
+	} else {
+		return nil
+	}
+}
+
 // Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 func xalStA64Tests() any {
@@ -2924,18 +3060,23 @@ func xalStA64Tests() any {
 				xalStBtblFraming(),
 				func() any {
 					return alOr(
-						xalStInitFreezeTopOrder(),
+						xalStXao7HostileDecode(),
 						func() any {
 							return alOr(
-								xalStA64Xao6AndParse(),
+								xalStInitFreezeTopOrder(),
 								func() any {
 									return alOr(
-										xalStA64LinkAndRelocs(),
+										xalStA64Xao6AndParse(),
 										func() any {
 											return alOr(
-												xalStA64VeneerAndGuards(),
+												xalStA64LinkAndRelocs(),
 												func() any {
-													return alOr(xalStA64FwdVeneerAndGuards(), func() any { return xalStBtblAndXao7() })
+													return alOr(
+														xalStA64VeneerAndGuards(),
+														func() any {
+															return alOr(xalStA64FwdVeneerAndGuards(), func() any { return xalStBtblAndXao7() })
+														},
+													)
 												},
 											)
 										},

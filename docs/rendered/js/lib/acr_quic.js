@@ -2456,18 +2456,14 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
       if ((st === 0n)) {
         return acr_quic__openFailed(cEx, ku2);
       } else if (al_truthy(reservedSet(null, qtx.kuopenresB0(res)))) {
-        if ((st === 2n)) {
-          return acr_quic__fail(cEx, 10n, "reserved header bits set");
-        } else {
-          return cEx;
-        }
+        return acr_quic__fail(cEx, 10n, "reserved header bits set");
       } else if (al_truthy(acr_quic__quicPnWindowDup(acr_quic__qspaceRxRanges(sp2), acr_quic__qspaceRxFloor(sp2), qtx.kuopenresPn(res)))) {
         return cEx;
       } else {
         const up = acr_quic__makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res));
         const fs = acr_quic__quicDecodeFrames(acr_quic__qpacketPayload(up));
         if ((fs === null)) {
-          return cEx;
+          return acr_quic__fail(cEx, 7n, "frame encoding error");
         } else {
           const c0 = acr_quic__commit1rttKu(cEx, sp2, rx, res, st, ku2, now);
           const sp2b = acr_quic__qconnSp2(c0);

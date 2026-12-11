@@ -1205,8 +1205,9 @@ pub mod acr_quic_wire {
     }
 
     /// Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-    /// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-    /// without Retry, neither side sends 0x10.
+    /// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+    /// 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+    /// and without Retry neither side sends 0x10.
     pub fn peer_tp_flow(m: HashMap<i64, String>, fl: QFlow, client: bool, dcid: String, odcid: String) -> Option<QFlow> {
         let idle = tp_get(m, 1, 0);
         let udp = tp_get(m, 3, 65527);
@@ -1220,6 +1221,22 @@ pub mod acr_quic_wire {
         let mad = tp_get(m, 11, 25);
         let acl = tp_get(m, 14, 2);
         let mig_bad = (m.contains_key(12) && (!(m.get(12).len() == 0)));
+        let srt_bad = (m.contains_key(2) && (!(m.get(2).len() == 16)));
+        let pa_bad = if m.contains_key(13) {
+            {
+                let pa = m.get(13);
+                if (pa.len() < 41) {
+                    true
+                } else {
+                    {
+                        let cl = al_at(pa, 24);
+                        ((cl > 20) || (!(pa.len() == al_wrap((41 + cl)))))
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let cid_ok = (m.contains_key(15) && (m.get(15) == dcid));
         let odcid_ok = ((!al_truthy(&(client))) || (m.contains_key(0) && (m.get(0) == odcid)));
         let role_ok = if al_truthy(&(client)) {
@@ -1230,28 +1247,36 @@ pub mod acr_quic_wire {
         let bad = if al_truthy(&(mig_bad)) {
             mig_bad
         } else {
-            (
-                (idle < 0) ||
-                (
-                    (udp < 1200) ||
+            if al_truthy(&(srt_bad)) {
+                srt_bad
+            } else {
+                if al_truthy(&(pa_bad)) {
+                    pa_bad
+                } else {
                     (
-                        (md < 0) ||
+                        (idle < 0) ||
                         (
-                            (bl < 0) ||
+                            (udp < 1200) ||
                             (
-                                (br < 0) ||
+                                (md < 0) ||
                                 (
-                                    (uni < 0) ||
+                                    (bl < 0) ||
                                     (
-                                        (mb < 0) ||
-                                        ((mu < 0) || ((ade < 0) || ((ade > 20) || ((mad < 0) || ((mad >= 16384) || (acl < 2))))))
+                                        (br < 0) ||
+                                        (
+                                            (uni < 0) ||
+                                            (
+                                                (mb < 0) ||
+                                                ((mu < 0) || ((ade < 0) || ((ade > 20) || ((mad < 0) || ((mad >= 16384) || (acl < 2))))))
+                                            )
+                                        )
                                     )
                                 )
                             )
                         )
                     )
-                )
-            )
+                }
+            }
         };
         if (al_truthy(&(bad)) ||
             (!al_truthy(&(cid_ok))) ||

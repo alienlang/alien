@@ -722,20 +722,73 @@
                   (list (list 'var (car selr))) (list (list "tag0" t)) (cdr selr))))
       (cons (list 'var (car fwr)) (cdr fwr)))))
 
-;; Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
-;; with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
-;; checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
-;; `rt_b_vec_ref` when unreachable).
-(def xa-air-h2l-emit-vec-ref (v-op idx-op is-i64-idx known-fix-idx known-vec-new known-vec const-k dst st)
-  (let ((inb (and (or (not (null const-k)) (not is-i64-idx)) (xa-air-h2l-vs-inb-p dst st))))
-    (if (and known-vec-new inb (not (null const-k)))
-      (xa-air-h2l-emit-dst dst "val" "l.load"
-        (list (list 'imm-type "val") v-op (list 'imm-i (+ 11 (* 8 const-k)))) nil st)
-      (let* ((src (xa-air-h2l-st-src st))
-             (has-const-k (not (null const-k)))
-             (idx-known (or is-i64-idx known-fix-idx has-const-k))
-             (no-sblk (or (and known-vec-new has-const-k)
-                          (and known-vec has-const-k (fx= const-k 0))))
+;; True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+;; so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
+(def- xa-air-h2l-facts-nonneg-p (fs)
+  (cond
+    ((null fs) nil)
+    ((and (pairp (car fs)) (equal (str (car (car fs))) "range") (pairp (cdr (car fs)))
+          (numberp (nth 1 (car fs))) (not (f64p (nth 1 (car fs)))) (>= (nth 1 (car fs)) 0))
+     t)
+    (t (xa-air-h2l-facts-nonneg-p (cdr fs)))))
+
+;; If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+;; returns `(cons vlen all-fix-p)`, else nil.
+(def- xa-air-h2l-const-vec-info (v-op valtbl blocks st)
+  (if (not (eq (xa-air-v-op-tag v-op) 'var))
+    nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 v-op) valtbl)))
+      (if (or (null ve) (not (equal (str (nth 5 ve)) "h.const")))
+        nil
+        (let* ((ins (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks (nth 3 ve))) (nth 4 ve)))
+               (args (xa-air-inst-args ins)))
+          (if (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-data)))
+            nil
+            (let* ((dn (str (xa-air-v-op-arg1 (car args))))
+                   (dm (xa-air-h2l-st-dkmap st))
+                   (vl (xa-sb-get-val (cat "$vl:" dn) dm)))
+              (if (null vl)
+                nil
+                (cons vl (not (null (xa-sb-get-val (cat "$vf:" dn) dm))))))))))))
+
+;; True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`).
+(def- xa-air-h2l-str-byte-idx-p (idx-op valtbl)
+  (and (eq (xa-air-v-op-tag idx-op) 'var)
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 idx-op) valtbl)))
+         (and (not (null ve)) (equal (str (nth 5 ve)) "h.str.byte")))))
+
+;; True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
+(def- xa-air-h2l-idx-nonneg-p (idx-op const-k valtbl)
+  (or (not (null const-k))
+      (xa-air-h2l-str-byte-idx-p idx-op valtbl)
+      (and (eq (xa-air-v-op-tag idx-op) 'var)
+           (xa-air-h2l-facts-nonneg-p (xa-air-v-val-facts (xa-air-v-op-arg1 idx-op) valtbl)))))
+
+;; Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+;; with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+;; `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+(def xa-air-h2l-emit-vec-ref (v-op idx-op is-i64-idx known-fix-idx nonneg-idx known-vec-new known-vec const-k cvi-inb cvi-fix dst st)
+  (let* ((inb (or cvi-inb (and (or (not (null const-k)) (not is-i64-idx)) (xa-air-h2l-vs-inb-p dst st))))
+         (efacts (if cvi-fix (list "fix") nil)))
+    (cond
+      ((and known-vec-new inb (not (null const-k)))
+       (xa-air-h2l-emit-facts (list (list dst "val")) "l.load"
+         (list (list 'imm-type "val") v-op (list 'imm-i (+ 11 (* 8 const-k)))) efacts nil st))
+      ((and known-vec-new inb (or is-i64-idx known-fix-idx))
+       (let* ((uir (if is-i64-idx
+                     (cons idx-op st)
+                     (let ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx-op) st)))
+                       (cons (list 'var (car wir)) (cdr wir))))))
+         (xa-air-h2l-emit-facts (list (list dst "val")) "l.loadx"
+           (list (list 'imm-type "val") v-op (car uir) (list 'imm-i (if is-i64-idx 8 1)) (list 'imm-i 11))
+           efacts nil (cdr uir))))
+      (t
+       (let* ((src (xa-air-h2l-st-src st))
+              (has-const-k (not (null const-k)))
+              (idx-known (or is-i64-idx known-fix-idx has-const-k))
+              (nn-trap (and nonneg-idx idx-known))
+              (no-sblk (or (and known-vec-new nn-trap)
+                           (and known-vec has-const-k (fx= const-k 0))))
              (brf (xa-air-h2l-fresh-blk st))
              (fblk (car brf))
              (brs (if no-sblk (cons nil (cdr brf)) (xa-air-h2l-fresh-blk (cdr brf))))
@@ -838,8 +891,8 @@
                     (let* ((lr0 (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i 3)) (cdr uir)))
                            (lr (if bits-p (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car lr0)) (list 'imm-i 3)) (cdr lr0)) lr0))
                            (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
-                           (st5 (if has-const-k
-                                  ;; Non-negative constant index on subtag 104: OOB is always a fatal bounds trap (nogc!)
+                           (st5 (if nn-trap
+                                  ;; Proven non-negative index on subtag 104: OOB is always a fatal bounds trap (nogc!)
                                   (let* ((brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr bndr)))
                                          (tblk (car brt)))
                                     (->> (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) fblk nil tblk nil src) (cdr brt))
@@ -860,7 +913,7 @@
                                    (cons idx-op st8)))
                            (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_vec_ref") v-op (car boxr)) (cdr boxr))))
                       (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))))
-        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st9)))))
+        (xa-air-h2l-open-blk jblk (list (list dst "val" efacts)) nil st9))))))
 
 ;; Lower `h.str.len` into a direct offset-6 length load shifted to fixnum when known-string, or tag-2
 ;; check with cold `rt_b_string_length` fallback.
@@ -2104,7 +2157,9 @@
   (let* ((is-i64 (equal (xa-air-v-op-type (nth 1 args) valtbl) "i64"))
          (b-const (if is-i64 nil (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks)))
          (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)))
-         (kvn (or (xa-air-h2l-known-vec-new-p (nth 0 args) valtbl)
+         (cvi (xa-air-h2l-const-vec-info (nth 0 args) valtbl blocks st0))
+         (kvn (or (not (null cvi))
+                  (xa-air-h2l-known-vec-new-p (nth 0 args) valtbl)
                   (xa-air-h2l-vs-plain-p dst st0)))
          (kv (or kvn (equal ak0 "vec")
                  (and (pairp orig-args) (xa-air-h2l-op-is-kind-p (nth 0 orig-args) kmap "vec"))
@@ -2113,8 +2168,13 @@
          (ck0 (xa-air-h2l-const-nonneg-idx (nth 1 args) is-i64 b-const 268435454))
          ;; A negative constant index the shape pass normalized against a proven exact length reads that
          ;; slot directly (`v[-1]` of a length-4 vector is `v[3]`).
-         (ck (if (null ck0) (xa-air-h2l-vs-negk dst st0) ck0)))
-    (xa-air-h2l-emit-vec-ref (nth 0 args) (nth 1 args) is-i64 kfix1 kvn kv ck dst st0)))
+         (ck (if (null ck0) (xa-air-h2l-vs-negk dst st0) ck0))
+         (nn (xa-air-h2l-idx-nonneg-p (nth 1 args) ck valtbl))
+         (cvi-inb (and (not (null cvi))
+                       (or (and (not (null ck)) (fx< ck (car cvi)))
+                           (and (xa-air-h2l-str-byte-idx-p (nth 1 args) valtbl) (fx>= (car cvi) 256)))))
+         (cvi-fix (and (not (null cvi)) (cdr cvi))))
+    (xa-air-h2l-emit-vec-ref (nth 0 args) (nth 1 args) is-i64 kfix1 nn kvn kv ck cvi-inb cvi-fix dst st0)))
 
 ;; Use a known string kind to omit the redundant length guard.
 (def- xa-air-h2l-lower-str-len-op (orig-args args st0 kmap dst has-a0 ak0)
@@ -2254,7 +2314,14 @@
          (ck (xa-air-h2l-const-nonneg-idx a1 nil c2 268435454)))
     (cond
       (ks (xa-air-h2l-emit-str-byte a0 a1 nil t kf2 ck dst st0))
-      (kv (xa-air-h2l-emit-vec-ref a0 a1 nil kf2 kvn t ck dst st0))
+      (kv
+       (let* ((cvi (xa-air-h2l-const-vec-info a0 valtbl blocks st0))
+              (kvn1 (or kvn (not (null cvi))))
+              (cvi-inb (and (not (null cvi))
+                            (or (and (not (null ck)) (fx< ck (car cvi)))
+                                (and (xa-air-h2l-str-byte-idx-p a1 valtbl) (fx>= (car cvi) 256)))))
+              (cvi-fix (and (not (null cvi)) (cdr cvi))))
+         (xa-air-h2l-emit-vec-ref a0 a1 nil kf2 (xa-air-h2l-idx-nonneg-p a1 ck valtbl) kvn1 t ck cvi-inb cvi-fix dst st0)))
       ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var) (not (null dst))
             (xa-air-h2l-op-may-be-kind-p a0 kmap valtbl blocks "vec"))
        (xa-air-h2l-emit-at-fast a0 a1 ck kf2 dst st0))

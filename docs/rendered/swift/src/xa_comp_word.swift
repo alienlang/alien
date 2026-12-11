@@ -1635,54 +1635,77 @@ func xaAirH2lWordFixCheck(_ ty: Any?, _ raw: Any?, _ sh: Any?, _ sblk: Any?, _ s
 /// reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 /// 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 func xaAirH2lEmitStrWord(_ sOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownStr: Any?, _ knownFixIdx: Any?, _ constK: Any?, _ ty: Any?, _ rtn: Any?, _ dst: Any?, _ st: Any?) -> Any? {
-    let src = xaAirH2lStSrc(st)
     let hasConstK = constK != nil
     let span = xaAirH2lWordSpan(ty)
     let mem = xaAirH2lWordMem(ty)
     let idxKnown = (isI64Idx != nil || knownFixIdx != nil || hasConstK != nil)
-    let brg = xaAirH2lFreshBlk(st)
-    let brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, brg.1)
-    let st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, brg.0, src, brt.1)
-    let uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
-    let lr = xaAirH2lEmitFresh("i64", "l.load", [["imm-type", "i64"], sOp, ["imm-i", 6]], uir.1)
-    let cr = xaAirH2lWordBoundsTr(uir.0, lr.0, span, (span == 1 && !(hasConstK != nil)), brt.0, src, lr.1)
-    let st5 = ({
-        let __th_1 = cr.1.1
-        let __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", brt.0, src, __th_1)
-        return xaAirH2lWordGuardTrap(
-            (knownStr != nil && idxKnown != nil),
-            brg.0,
-            sOp,
-            idxOp,
-            isI64Idx,
-            rtn,
-            src,
-            __th_2
-        )
-    }())
-    let st6 = xaAirH2lOpenBlk(cr.0, ((nth(1, cr)) == nil ? nil : [[nth(1, cr), "i64", nil]]), nil, st5)
-    let uiOp = ((nth(1, cr)) == nil ? uir.0 : ["var", nth(1, cr)])
-    let b8r = ({
-        if hasConstK != nil {
-            return xaAirH2lEmitFresh(mem.0, "l.load", [["imm-type", mem.0], sOp, ["imm-i", mem.1 + constK]], st6)
-        } else {
-            return xaAirH2lEmitFresh(
-                mem.0,
-                "l.loadx",
-                [["imm-type", mem.0], sOp, uiOp, ["imm-i", 1], ["imm-i", mem.1]],
-                st6
-            )
-        }
-    }())
-    let zr = xaAirH2lWordValue(ty, mem.0, b8r.0, b8r.1)
-    if (xaStrIn(ty, "i64s", "u64") != nil && xaSbHasP(dst, xaAirH2lStElideu64(zr.1)) != nil) {
-        return xaWordU64PutMap(dst, zr.0, ty == "i64s", zr.1)
-    } else {
+    if (span == 1 &&
+        knownStr != nil &&
+        idxKnown != nil &&
+        !(isI64Idx != nil) &&
+        xaAirH2lVsInbP(dst, st) != nil) {
+        let uir = xaAirH2lWordRawIdx(idxOp, nil, constK, st)
+        let b8r = ({
+            if hasConstK != nil {
+                return xaAirH2lEmitFresh(mem.0, "l.load", [["imm-type", mem.0], sOp, ["imm-i", mem.1 + constK]], uir.1)
+            } else {
+                return xaAirH2lEmitFresh(
+                    mem.0,
+                    "l.loadx",
+                    [["imm-type", mem.0], sOp, uir.0, ["imm-i", 1], ["imm-i", mem.1]],
+                    uir.1
+                )
+            }
+        }())
+        let zr = xaAirH2lWordValue(ty, mem.0, b8r.0, b8r.1)
         let shr = xaAirH2lEmitFresh("i64", "l.shl", [["var", zr.0], ["imm-i", 3]], zr.1)
-        if xaStrIn(ty, "i64s", "u64") != nil {
-            return xaAirH2lWordEmitWide(ty, zr.0, shr.0, sOp, idxOp, isI64Idx, rtn, dst, src, shr.1)
+        return xaAirH2lEmitDst(dst, "val", "l.fix.word", [["var", shr.0]], [["tag0", true]], shr.1)
+    } else {
+        let src = xaAirH2lStSrc(st)
+        let brg = xaAirH2lFreshBlk(st)
+        let brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, brg.1)
+        let st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, brg.0, src, brt.1)
+        let uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
+        let lr = xaAirH2lEmitFresh("i64", "l.load", [["imm-type", "i64"], sOp, ["imm-i", 6]], uir.1)
+        let cr = xaAirH2lWordBoundsTr(uir.0, lr.0, span, (span == 1 && !(hasConstK != nil)), brt.0, src, lr.1)
+        let st5 = ({
+            let __th_1 = cr.1.1
+            let __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", brt.0, src, __th_1)
+            return xaAirH2lWordGuardTrap(
+                (knownStr != nil && idxKnown != nil),
+                brg.0,
+                sOp,
+                idxOp,
+                isI64Idx,
+                rtn,
+                src,
+                __th_2
+            )
+        }())
+        let st6 = xaAirH2lOpenBlk(cr.0, ((nth(1, cr)) == nil ? nil : [[nth(1, cr), "i64", nil]]), nil, st5)
+        let uiOp = ((nth(1, cr)) == nil ? uir.0 : ["var", nth(1, cr)])
+        let b8r = ({
+            if hasConstK != nil {
+                return xaAirH2lEmitFresh(mem.0, "l.load", [["imm-type", mem.0], sOp, ["imm-i", mem.1 + constK]], st6)
+            } else {
+                return xaAirH2lEmitFresh(
+                    mem.0,
+                    "l.loadx",
+                    [["imm-type", mem.0], sOp, uiOp, ["imm-i", 1], ["imm-i", mem.1]],
+                    st6
+                )
+            }
+        }())
+        let zr = xaAirH2lWordValue(ty, mem.0, b8r.0, b8r.1)
+        if (xaStrIn(ty, "i64s", "u64") != nil && xaSbHasP(dst, xaAirH2lStElideu64(zr.1)) != nil) {
+            return xaWordU64PutMap(dst, zr.0, ty == "i64s", zr.1)
         } else {
-            return xaAirH2lEmitDst(dst, "val", "l.fix.word", [["var", shr.0]], [["tag0", true]], shr.1)
+            let shr = xaAirH2lEmitFresh("i64", "l.shl", [["var", zr.0], ["imm-i", 3]], zr.1)
+            if xaStrIn(ty, "i64s", "u64") != nil {
+                return xaAirH2lWordEmitWide(ty, zr.0, shr.0, sOp, idxOp, isI64Idx, rtn, dst, src, shr.1)
+            } else {
+                return xaAirH2lEmitDst(dst, "val", "l.fix.word", [["var", shr.0]], [["tag0", true]], shr.1)
+            }
         }
     }
 }
@@ -2297,9 +2320,9 @@ func xaAirH2lWordEmitU8set(_ width: Any?, _ args: Any?, _ knownV: Any?, _ knownI
         } else {
             let iw = xaAirH2lEmitFresh("i64", "l.val.bits", [idx], lenr.1)
             let ui = xaAirH2lEmitFresh("i64", "l.sar", [["var", iw.0], ["imm-i", 3]], iw.1)
-            let sb1 = xaAirH2lWordGuard("l.ult", [["var", ui.0], ["var", lenr.0]], fail, src, ui.1)
-            let lst = xaAirH2lEmitFresh("i64", "l.add", [["var", ui.0], ["imm-i", width - 1]], sb1)
-            return (["var", ui.0], xaAirH2lWordGuard("l.ult", [["var", lst.0], ["var", lenr.0]], fail, src, lst.1))
+            let sb1 = xaAirH2lWordGuard("l.ule", [["imm-i", width - 1], ["var", lenr.0]], fail, src, ui.1)
+            let lim = xaAirH2lEmitFresh("i64", "l.sub", [["var", lenr.0], ["imm-i", width - 1]], sb1)
+            return (["var", ui.0], xaAirH2lWordGuard("l.ult", [["var", ui.0], ["var", lim.0]], fail, src, lim.1))
         }
     }())
     let s6 = (knownX != nil ? br.1 : xaAirH2lEmitFixGuard(x, fail, src, br.1))
@@ -4812,7 +4835,7 @@ func xaWordLSrUmulhStep(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, 
 
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
-func xaWordLScResolveParam(_ pname: Any?, _ pty: Any?, _ pfacts: Any?, _ vfacts: Any?, _ edges: Any?, _ j: Any?, _ bpSet: Any?, _ bRpo: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ origBlocks: Any?, _ subst: Any?) -> Any? {
+func xaWordLScResolveParam(_ pname: Any?, _ pty: Any?, _ pfacts: Any?, _ vfacts: Any?, _ edges: Any?, _ j: Any?, _ bpSet: Any?, _ bRpo: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ origBlocks: Any?, _ mutM: Any?, _ subst: Any?) -> Any? {
     if (xaAirOptLScProtectedFactP(pfacts) != nil || xaAirOptLScProtectedFactP(vfacts) != nil) {
         return nil
     } else {
@@ -4830,7 +4853,7 @@ func xaWordLScResolveParam(_ pname: Any?, _ pty: Any?, _ pfacts: Any?, _ vfacts:
                 xaAirOptLScFactsCompatP(vfacts, nth(2, ve)) != nil &&
                 !(xaAirOptTagsHasP(nth(2, ve), "unique") != nil) &&
                 !(xaAirOptTagsHasP(nth(2, ve), "young") != nil) &&
-                !(xaAirVValImmutableP(rootNm, valtbl, origBlocks) != nil)) {
+                xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM) != nil) {
                 return rootOp
             } else if (pairp(rootOp) && rootOp.0 == "imm-i" && String(pty) == "i64" && pfacts == nil && vfacts == nil) {
                 return rootOp

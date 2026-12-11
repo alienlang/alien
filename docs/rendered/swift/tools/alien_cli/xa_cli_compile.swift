@@ -2244,42 +2244,42 @@ private func xacAppleSymlinkP(_ path: String) -> Bool {
     return (lst != nil && (nth(2, lst) & 61440) == 40960)
 }
 
-/// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-/// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+/// Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 // !caps: (!io !fs !exec !try)
 private func xacFinishAppleDsym(_ opts: XacOpts, _ dsymutil: String, _ dest: String, _ stagedObj: String, _ tmpDir: String, _ emitOk: Bool, _ willRun: Bool, _ tmpLink: Bool, _ bname: String, _ lerr: String, _ t0: Int64) -> Int64 {
     let dsymOut = dest + ".dSYM"
-    let stagedDsym = dsymOut + ".tmp." + String(sysTimeNs())
+    let stagedDsym = xacPathJoin(tmpDir, "out.dSYM")
+    let destArg = ((Int64(dest.count) > 0 && dest[0] == 45) ? "./" + dest : dest)
     if xacAppleSymlinkP(dsymOut) {
         xacSafeUnlink(stagedObj)
         xacRmTempDir(tmpDir)
         xacSafeUnlink(dest)
         return xacErrOpts(opts, "compile", "refusing symlinked dSYM output: " + dsymOut, 1, t0)
     } else {
-        let dex = sysExec([dsymutil, dest, "-o", stagedDsym], "")
+        let dex = sysExec([dsymutil, destArg, "-o", stagedDsym], "")
         let drc = nth(0, dex)
         let dout = nth(1, dex)
         let derr = nth(2, dex)
         xacSafeUnlink(stagedObj)
-        xacRmTempDir(tmpDir)
         if !(drc == 0) {
-            xacRmTempDir(stagedDsym)
+            xacRmTempDir(tmpDir)
             xacSafeUnlink(dest)
             return xacEmitBuildFail(opts, dout, derr, drc, "dsymutil failed", t0)
         } else if xacTryStat(stagedDsym) == nil {
-            xacRmTempDir(stagedDsym)
+            xacRmTempDir(tmpDir)
             xacSafeUnlink(dest)
             return xacErrOpts(opts, "compile", "dsymutil did not produce expected bundle: " + dsymOut, 1, t0)
         } else if xacAppleSymlinkP(dsymOut) {
-            xacRmTempDir(stagedDsym)
+            xacRmTempDir(tmpDir)
             xacSafeUnlink(dest)
             return xacErrOpts(opts, "compile", "refusing symlinked dSYM output: " + dsymOut, 1, t0)
         } else {
             if xacTryLstat(dsymOut) != nil {
                 xacRmTempDir(dsymOut)
             }
-            if !(sysRename(stagedDsym, dsymOut) != nil) {
-                xacRmTempDir(stagedDsym)
+            let pubOk = sysRename(stagedDsym, dsymOut)
+            xacRmTempDir(tmpDir)
+            if !(pubOk != nil) {
                 xacSafeUnlink(dest)
                 return xacErrOpts(opts, "compile", "could not publish dSYM bundle: " + dsymOut, 1, t0)
             } else {

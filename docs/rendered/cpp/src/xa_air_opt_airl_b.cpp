@@ -4633,8 +4633,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-/// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
-[[nodiscard]] AlVal xa_air_opt_l_sc_params_loop(auto bparams, auto j, auto edges, auto bp_set, auto b_rpo, auto rpo_num, auto valtbl, auto orig_blocks, auto kept_acc, auto mask_acc, auto subst, auto any_drop) {
+/// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+[[nodiscard]] AlVal xa_air_opt_l_sc_params_loop(auto bparams, auto j, auto edges, auto bp_set, auto b_rpo, auto rpo_num, auto valtbl, auto orig_blocks, auto mut_m, auto kept_acc, auto mask_acc, auto subst, auto any_drop) {
   if (al_is_null(bparams)) {
     return al_list(al_reverse(kept_acc), al_reverse(mask_acc), subst, any_drop);
   } else {
@@ -4655,6 +4655,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       rpo_num,
       valtbl,
       orig_blocks,
+      mut_m,
       subst
     );
     if (!al_is_null(root_op)) {
@@ -4667,6 +4668,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         rpo_num,
         valtbl,
         orig_blocks,
+        mut_m,
         kept_acc,
         al_cons(nullptr, mask_acc),
         al_put(subst, pname, root_op),
@@ -4682,6 +4684,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         rpo_num,
         valtbl,
         orig_blocks,
+        mut_m,
         al_cons(p, kept_acc),
         al_cons(true, mask_acc),
         subst,
@@ -4692,7 +4695,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-[[nodiscard]] AlVal xa_air_opt_l_sc_find_elim(auto rpo, auto blocks, auto orig_blocks, auto in_edges_m, auto abnormal_m, auto rpo_num, auto valtbl, auto drop_m, auto new_bp_m, auto subst) {
+[[nodiscard]] AlVal xa_air_opt_l_sc_find_elim(auto rpo, auto blocks, auto orig_blocks, auto in_edges_m, auto abnormal_m, auto rpo_num, auto valtbl, auto mut_m, auto drop_m, auto new_bp_m, auto subst) {
   if (al_is_null(rpo)) {
     return al_list(drop_m, new_bp_m, subst);
   } else {
@@ -4711,6 +4714,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         abnormal_m,
         rpo_num,
         valtbl,
+        mut_m,
         drop_m,
         new_bp_m,
         subst
@@ -4726,6 +4730,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           abnormal_m,
           rpo_num,
           valtbl,
+          mut_m,
           drop_m,
           new_bp_m,
           subst
@@ -4741,6 +4746,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           rpo_num,
           valtbl,
           orig_blocks,
+          mut_m,
           nullptr,
           nullptr,
           subst,
@@ -4755,6 +4761,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             abnormal_m,
             rpo_num,
             valtbl,
+            mut_m,
             drop_m,
             new_bp_m,
             subst
@@ -4768,6 +4775,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             abnormal_m,
             rpo_num,
             valtbl,
+            mut_m,
             al_put(drop_m, xa_air_blk_name(blk), al_nth(int64_t{1}, pr)),
             al_put(new_bp_m, b, al_nth(int64_t{0}, pr)),
             al_nth(int64_t{2}, pr)
@@ -5165,6 +5173,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto rr1 = al_if(al_is_null(rw), [&]() { return rr; }, [&]() { return xa_air_opt_blks_rpo_opt(bs, blkidx, nullptr); });
     const auto rpo1 = al_head(rr1);
     const auto rn1 = al_tail(rr1);
+    const auto mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
     const auto el = xa_air_opt_l_sc_find_elim(
       rpo1,
       bs,
@@ -5173,6 +5182,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       abnormal_m,
       rn1,
       valtbl,
+      mut_m,
       AlMap{},
       AlMap{},
       AlMap{}
