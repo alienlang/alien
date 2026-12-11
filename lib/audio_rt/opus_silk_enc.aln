@@ -825,13 +825,14 @@
            (off-q14 (if (fx= sig 2) 512 1600))
            (ltp-sc (i64-vec-ref (st/silk-ltp-scales-q14) 0))
            (g-raw (compute-subfr-gains in a-q12 ord slen 0 nb gain-scale 65536 (i64-vec-make nb 0)))
-           (seed (fxand (silkchanenc-frame-cnt c) 3)))
+           (seed (fxand (silkchanenc-frame-cnt c) 3))
+           (plen (fx* (fx/ (fx+ flen 15) 16) 16)))
       (bind (g-ind g-q16 new-lgi) (st/silk-gains-quant g-raw (silkchanenc-last-gain-idx c) cond-p nb)
         (bind (pulses xq new-slpc new-err new-pg)
           (nsq-all-subfrs 0 nb slen ord ltp-m sig lag ltp-q14 ltp-sc in (silkchanenc-out-buf c)
                           a-q12 a-sh g-q16 off-q14 (silkchanenc-prev-gain-q16 c) seed ltp-m
                           (i64-vec-make (fx+ ltp-m flen) 0) (silkchanenc-slpc-q14 c)
-                          (silkchanenc-err-q14 c) (i64-vec-make flen 0) (i64-vec-make flen 0))
+                          (silkchanenc-err-q14 c) (i64-vec-make plen 0) (i64-vec-make flen 0))
           (let* ((e1 (silk-encode-indices enc fs wb-p nb cond-p sig g-ind nlsf-i lag-idx ltp-i seed))
                  (e2 (silk-encode-pulses e1 pulses sig 0 flen))
                  (mv-len (fx- ltp-m flen))
@@ -852,13 +853,18 @@
     (if (fx>= step 8)
       (if has-best
         (values best-c best-e)
-        (bind (_u nc ne) (try-encode-chan c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
-                                          nb slen flen cond-p enc hi)
-          (values nc ne)))
+        (bind (u-hi nc ne) (try-encode-chan c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                                            nb slen flen cond-p enc hi)
+          (if (and (not (rc/ecenc-error ne)) (fx<= u-hi budget-bits))
+            (values nc ne)
+            ;; Extreme low-bitrate overflow guard: encode a zero-pulse fallback frame cleanly within budget.
+            (bind (_u0 nc0 ne0) (try-encode-chan c (i64-vec-make flen 0) a-q12 a-sh nlsf-i nlsf-q15
+                                                 1 0 ltp-i ltp-q14 nb slen flen cond-p enc 100.0)
+              (values nc0 ne0)))))
       (let ((mid (f64sqrt (f64* lo hi))))
         (bind (used nc ne) (try-encode-chan c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
                                             nb slen flen cond-p enc mid)
-          (if (fx<= used budget-bits)
+          (if (and (not (rc/ecenc-error ne)) (fx<= used budget-bits))
             (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
                                  nb slen flen cond-p enc budget-bits lo mid (fx+ step 1) t nc ne)
             (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
@@ -992,10 +998,14 @@
                   (bind (c1-n e4) (encode-silk-chan c1-h side nb nil e3 silk-budget-bits)
                     (values (make-silkencstate 2 c0-n c1-n) e4))))))))))
 
-  ;; Encode one standalone 10 ms or 20 ms SILK frame (`nb-bytes` payload), returning `(values bytes new-state)`.
+  ;; Encode one standalone 10 ms or 20 ms SILK frame (`nb-bytes` max payload), shrinking to exact
+  ;; range-coder byte length so trailing zero padding never triggers RFC 6716 §4.5.1 CELT redundancy.
   (def silk-encode-frame ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (nb-bytes i64))
     -> (values str SilkEncState)
     (let ((enc0 (rc/ec-enc-init nb-bytes)))
       (bind (st1 enc1) (silk-encode-with-ec st pcm dur-half-ms (fx- (fxshl nb-bytes 3) 8) enc0)
-        (bind (bytes _ef) (rc/ec-enc-done enc1)
-          (values bytes st1))))))
+        (let* ((used-b (fxshr (fx+ (rc/ec-enc-tell enc1) 7) 3))
+               (trim-b (cond ((fx< used-b 1) 1) ((fx> used-b nb-bytes) nb-bytes) (t used-b)))
+               (enc2 (rc/ec-enc-shrink enc1 trim-b)))
+          (bind (bytes _ef) (rc/ec-enc-done enc2)
+            (values bytes st1)))))))
