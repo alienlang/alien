@@ -1062,6 +1062,23 @@ build/alien-run --self-test
   - History rows are `kind class schema_epoch release_seq aosu1 spaces`; `--history` requires an earlier matching row, while `--first-release` starts a new kind/class lineage.
 - **Tests**: `make verify-alienboot` runs [`tests/run_os_bpk_codec_test.aln`](../tests/run_os_bpk_codec_test.aln) and [`tests/run_os_init_test.aln`](../tests/run_os_init_test.aln), which exercise the tool end to end including companion policy files and `--strict-runtime`.
 
+### Alien-ML Serving Launcher (`tools/scripts/alien-ml-serve.aln`)
+
+[`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln) is a one-command OpenAI serving launcher built on [`lib/ml/model_detect.aln`](../lib/ml/model_detect.aln). It detects the architecture, quantization, shard set, weight size, TP degree and engine of a model directory, prints a startup plan with the exact launch line, and serves the 4-GPU TP4 engines (`tp4-awq`, `tp4-qwen3`) through [`lib/ml/tp4_oai_server.aln`](../lib/ml/tp4_oai_server.aln):
+
+```bash
+./tools/scripts/alien-ml-serve.aln --model /path/to/llama3_3_70b_awq_int4 --vram-gb 24 --plan-only
+./tools/scripts/alien-ml-serve.aln --model /path/to/qwen3_235b_a22b_gptq_int4 --plan-only --json
+./tools/scripts/alien-ml-serve.aln --model /path/to/llama3_3_70b_awq_int4 --vram-gb 24 --port 8080
+```
+
+- **Flags:** `--model <dir>` (required), `--vram-gb N` (per-GPU VRAM for the TP recommendation, default `80`), `--port P` (`1..65535`, default `8080`), `--plan-only`, `--json`, `--help`, and the serving knobs `--max-seqs`, `--max-ctx`, `--nblocks`, `--tmax` (a supported token bucket), `--rt-bin`, `--ready-file`, `--stop-file` and `--alien-bin` (default `build/alien`).
+- **Plan:** `--plan-only` never touches a GPU or daemon. The launch line is POSIX-shell quoted and, for `tp4-*` engines, carries `ALIEN_ML_SHM=0 CUDA_VISIBLE_DEVICES=0,1,2,3`. The `235B` MoE engine defaults to `fcfs` prefill with a `192` mix budget, and AWQ to `aged-srpf` with `128`.
+- **Live launch:** runs only for `tp4-*` engines and only from the repo root (`lib/`, the `alien` compiler and the script must resolve). Because the HTTP server needs the ACR runtime, the launcher compiles an ACR build of itself (`build/alien --acr -O2`) into a temp directory and re-runs it with `ALIEN_ML_SHM=0` and `CUDA_VISIBLE_DEVICES=0,1,2,3` (unless already set), streaming its output.
+- **Relationship to `build/alien-serve`:** `make alien-serve` builds the separate single-GPU Llama server from [`tools/ml/alien_serve.aln`](../tools/ml/alien_serve.aln). Plans for the `llama3-serve` engine print a `make alien-serve && build/alien-serve --call main -- --ckpt-dir ...` launch line; other engines are plan only.
+- **Exit status:** `0` for a printed plan, `--help`, or a server that shut down cleanly; `1` for invalid or flag-shaped arguments, any `model_detect` error, an engine without a launcher, a launch outside the repo root, or a failed ACR build.
+- **Tests:** [`tests/ml/m15_tp4_serve_ux_preempt_test.aln`](../tests/ml/m15_tp4_serve_ux_preempt_test.aln) (run by `tests/ml/run_ml_tests.aln`) checks plans over mock model directories, every fail-closed path, and a live 70B launch on 4 GPUs.
+
 ### Parallel Subsystem Test Targets & Fast/Full Tiers
 
 All major subsystem and formal-verification runners support parallel execution and fast/full optimization tiers:
