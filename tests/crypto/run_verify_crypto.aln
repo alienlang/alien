@@ -333,6 +333,8 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((equal name "mldsa65_leaf_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
+      ((equal name "x509_crl_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS x509_crl_test"))
       ((equal name "acr_tls_sansio_test.aln")
        (let ((base (list "--lib-dir" "lib" "--file" f "--run" "main")))
          (->> g
