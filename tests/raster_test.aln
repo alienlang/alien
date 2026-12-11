@@ -494,6 +494,24 @@
     (assert! (fx= (r/color-a (r/canvas-pixel-at zbb-cv 16 8)) 0) "objectBoundingBox ignored on zero-height bbox")
     (assert! (and (fx> (r/color-r hp-top) 200) (fx> (r/color-b hp-bot) 200)) "href inherits gradient coordinates")))
 
+;; Verifies short-LUT safety in grad-lut-scale-alpha and O(1)-stack wide semi-transparent spans over transparent canvases.
+(def- test-scan-safety () -> bool
+  (let* ((short-lut (i64-vec-make 4 0))
+         (scaled-short (sc/grad-lut-scale-alpha short-lut 0.5))
+         (c0 (ok-cv (r/canvas-new 2500 2) "wide-cv"))
+         (p (r/path-rect (r/path-empty) 0.0 0.0 2500.0 2.0))
+         (c1 (ok-cv (r/canvas-fill-path c0 p 'nonzero (r/paint-solid (r/rgba 255 0 0 128))) "wide-semi"))
+         (gl (r/paint-linear 0.0 0.0 2500.0 0.0
+               (list (r/grad-stop 0.0 (r/rgba 255 0 0 128)) (r/grad-stop 1.0 (r/rgba 0 0 255 128))) 'pad))
+         (c2 (ok-cv (r/canvas-fill-path c0 p 'nonzero gl) "wide-lin"))
+         (gr (r/paint-radial 1250.0 1.0 1250.0 1250.0 1.0
+               (list (r/grad-stop 0.0 (r/rgba 255 0 0 128)) (r/grad-stop 1.0 (r/rgba 0 0 255 128))) 'pad))
+         (c3 (ok-cv (r/canvas-fill-path c0 p 'nonzero gr) "wide-rad")))
+    (assert! (fx= (i64-vec-len scaled-short) 4) "grad-lut-scale-alpha returns short LUT safely without OOB")
+    (assert! (fx= (r/color-a (r/canvas-pixel-at c1 2499 0)) 128) "wide semi-transparent solid span paints tail")
+    (assert! (fx> (r/color-b (r/canvas-pixel-at c2 2499 0)) 200) "wide semi-transparent linear span paints tail")
+    (assert! (fx> (r/color-b (r/canvas-pixel-at c3 2499 0)) 200) "wide semi-transparent radial span paints tail")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -502,7 +520,8 @@
          (_4 (test-strokes-arcs-rrect))
          (_5 (test-ttf-synthetic))
          (sha (test-svg-and-png-roundtrip))
-         (_6 (test-review-correctness)))
+         (_6 (test-review-correctness))
+         (_7 (test-scan-safety)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
