@@ -22,6 +22,10 @@
 
 (import result :as res)
 (import os_sys :as y)
+(import os_access :as oacc)
+(import os_ref :as oref)
+(import os_ref_ipc :as ripc)
+(import os_ref_life :as rlife)
 (import os_net_abi :as abi)
 (import os_net_client :as cli)
 (import os_net_core_state :as cs)
@@ -32,6 +36,7 @@
 (import browser.sec_url :as u)
 (import browser.cors :as cors)
 (import browser.os_browser :as ob)
+(import browser.net_tab_access :as tacc)
 (import browser.net_tab :as nt)
 (import browser.net_svc :as svc)
 
@@ -305,7 +310,8 @@
          (loc-rule-ok (and (fx= (length f-non-redir) 1) (equal (car (car f-non-redir)) "Location")
                            (null f-redir)))
          ;; 4. Navigation Leg 1 (net -> validator ch-net-val) -> chrome control metadata -> Leg 2 (ch-<dest-slot>-in)
-         (st-nav0 (svc/net-svc-with-dom-prov st1 "net" (svc/make-domprovstate 2 1 31)))
+         ;; Use class 1 (internal) for Leg 1 so validator remains eligible for Leg 2 SINK-IPC-LOCAL=4 egress.
+         (st-nav0 (svc/net-svc-with-dom-prov st1 "net" (svc/make-domprovstate 1 0 31)))
          (nav-b (match (svc/net-svc-fetch-begin st-nav0 "tab-0" tok1 (nt/RES-DOC-NAV)
                          "https://dest.example.org/doc.aml" "GET" nil ""
                          (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1)
@@ -320,11 +326,11 @@
                     ((res/Ok s) s) ((res/Err e) (error e))))
          ;; Verify validator merged Leg 1 ProvLabel floor BEFORE reading raw bytes
          (val-dp1 (svc/net-svc-dom-prov-of st-val1 "validator"))
-         (val-merged-ok (and (fx= (svc/domprovstate-hwm-cls val-dp1) 2)
-                             (fx= (svc/domprovstate-foreign-hwm val-dp1) 1)
+         (val-merged-ok (and (fx= (svc/domprovstate-hwm-cls val-dp1) 1)
+                             (fx= (svc/domprovstate-foreign-hwm val-dp1) 0)
                              (fx= (svc/domprovstate-sinks-ceil val-dp1) 31)))
-         ;; Negative test: removing SINK-IPC-LOCAL from validator before CapRequest blocks chrome admission!
-         (st-val-nosink (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 2 1 0)))
+         ;; Negative test: removing SINK-IPC-LOCAL (bit 4) from validator before CapRequest blocks chrome admission!
+         (st-val-nosink (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 1 0 3)))
          (cap-req (ob/make-caprequest 77 (sha256 raw-html) (sha256 canon-amlb) 0 0 0 nil nil nil))
          (nosink-blocks-chrome (err-eq? (svc/net-svc-admit-and-deliver-nav
                                           st-val-nosink 77 "tab-0" cap-req canon-amlb 9000) "ERR_RIGHTS"))
@@ -337,14 +343,16 @@
          (st-val-canc2 (car (svc/net-svc-reconcile st-val-canc 9000)))
          (canc-aborts-nav (err-eq? (svc/net-svc-admit-and-deliver-nav
                                      st-val-canc2 77 "tab-0" cap-req canon-amlb 9000) "ERR_STALE"))
-         ;; Positive test: tighten validator sink ceiling (31 -> 7, keeping SINK-IPC-LOCAL=1) between Leg 1 & Leg 2!
-         (st-val-tight (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 3 1 7)))
+         ;; Positive test: tighten validator sink ceiling (31 -> 7, keeping SINK-IPC-LOCAL=4) with class 2 between Leg 1 & Leg 2!
+         (st-val-tight (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 2 1 7)))
          (nav-done (match (svc/net-svc-admit-and-deliver-nav
                             st-val-tight 77 "tab-0" cap-req canon-amlb 9000)
                      ((res/Ok r) r) ((res/Err e) (error e))))
          (st-final (svc/navadmitresult-svc nav-done))
          (dest-dp (svc/net-svc-dom-prov-of st-final "tab-0"))
-         (tight-ceil-ok (and (fx= (svc/domprovstate-hwm-cls dest-dp) 3)
+         ;; Real cross-domain os-acc-hwm-recv raises dest-tab fHWM to 2 when sender has hwm=2!
+         (tight-ceil-ok (and (fx= (svc/domprovstate-hwm-cls dest-dp) 2)
+                             (fx= (svc/domprovstate-foreign-hwm dest-dp) 2)
                              (fx= (svc/domprovstate-sinks-ceil dest-dp) 7)))
          (ddt-retired (fx= (svc/destdeliveryticket-remaining-credits
                              (get (svc/browsernetsvcstate-dest-tickets st-final) 77)) 0))
@@ -402,10 +410,13 @@
          (poll-pre (cdr (svc/net-svc-poll-ticket st-denied caller0 tid-pre)))
          (poll-peer-denied (cdr (svc/net-svc-poll-ticket st-denied caller0 tid-peer)))
          ;; Permitted poll merges provenance into tab-0 BEFORE returning peer-derived status!
-         (st-perm (svc/net-svc-with-dom-prov st4 "net" (svc/make-domprovstate 4 1 63)))
+         ;; (hwm=2, fhwm=1, sinks=63 passes real os-acc-check-egress SINK-IPC-LOCAL=4 and raises tab-0 fHWM to 2)
+         (st-perm (svc/net-svc-with-dom-prov st4 "net" (svc/make-domprovstate 2 1 63)))
          (poll-peer-ok-pair (svc/net-svc-poll-ticket st-perm caller0 tid-peer))
          (poll-peer-ok (cdr poll-peer-ok-pair))
-         (tab0-merged (fx= (svc/domprovstate-hwm-cls (svc/net-svc-dom-prov-of (car poll-peer-ok-pair) "tab-0")) 4))
+         (tab0-dp (svc/net-svc-dom-prov-of (car poll-peer-ok-pair) "tab-0"))
+         (tab0-merged (and (fx= (svc/domprovstate-hwm-cls tab0-dp) 2)
+                           (fx= (svc/domprovstate-foreign-hwm tab0-dp) 2)))
          ;; Cross-slot AuthTabCaller poll & ack denied with ERR_RIGHTS at 0 available frames!
          (xslot-poll (cdr (svc/net-svc-poll-ticket st-perm caller1 tid-peer)))
          (xslot-ack-deny (err-eq? (svc/net-svc-ack-ticket st-perm caller1 tid-peer) "ERR_RIGHTS"))
@@ -926,6 +937,166 @@
             (and mr-h1-term-denied mr-h1-rh-ok))))))
 
 ;; ---------------------------------------------------------------------------
+;; ---------------------------------------------------------------------------
+;; 8b. Section 9: Wave anet-v3-4 Part 4B-1 Real Kernel IPC Prov, BT1..BT8 & Live NetSvc
+;; ---------------------------------------------------------------------------
+
+;; Helper verifying H6 ticket_events queue/payload bounds & recv/crash reclamation.
+(def- check-h6-ticket-event-bounds ((drv y/OsDriver) (st2 (map str any))
+                                    (p-nic y/Principal) (nic-slot str)) -> bool
+  (let* ((tr-ev-ok (y/sys-ipc-send-ticket-event-prov drv st2 p-nic nic-slot "ramfs" 1 "ack"))
+         (st-ev1 (at tr-ev-ok 0))
+         (tr-ev-nonstr (ripc/ipc-send-ticket-event-prov st2 p-nic (vec nic-slot "ramfs" 1 12345)))
+         (s10 "AAAAAAAAAA")
+         (s100 (cat s10 s10 s10 s10 s10 s10 s10 s10 s10 s10))
+         (s1k (cat s100 s100 s100 s100 s100 s100 s100 s100 s100 s100))
+         (big-pay (cat s1k s1k s1k s1k s1k))
+         (tr-ev-big (y/sys-ipc-send-ticket-event-prov drv st2 p-nic nic-slot "ramfs" 1 big-pay))
+         (st-ev-q1 (put st-ev1 "limits" (put (get st-ev1 "limits") "queue" 1)))
+         (tr-ev-full (y/sys-ipc-send-ticket-event-prov drv st-ev-q1 p-nic nic-slot "ramfs" 1 "ack2"))
+         (p-ramfs (y/make-principal 1 "ramfs" 1))
+         (ramfs-rslot (map-fold (lambda ((best str) (cid str) (c (map str any))) -> str
+                                  (if (and (equal best "") (equal (get c "owner") "ramfs")
+                                           (not (fx= (fxand (get c "rights") 16) 0)))
+                                    cid best))
+                                "" (get st-ev1 "caps")))
+         (tr-ev-rx (ripc/ipc-recv-ticket-event st-ev1 p-ramfs (vec ramfs-rslot)))
+         (st-ev-crash (ripc/ipc-crash-cleanup st-ev1 "ramfs")))
+    (and (null (at tr-ev-nonstr 1)) (equal (y/os-err-code (at tr-ev-nonstr 2)) "ERR_ARG")
+         (null (at tr-ev-big 1)) (equal (y/os-err-code (at tr-ev-big 2)) "ERR_SIZE")
+         (null (at tr-ev-full 1)) (equal (y/os-err-code (at tr-ev-full 2)) "ERR_LIMIT")
+         (eq (at tr-ev-rx 1) t) (fx= (len (get (at tr-ev-rx 0) "ticket_events")) 0)
+         (fx= (len (get st-ev-crash "ticket_events")) 0))))
+
+;; Verify real os_ref_ipc generation-checked move+prov, frame-free ticket-event gate,
+;; browser.net_tab_access BT1..BT8 scalar roots, and live BrowserNetSvc unified table + receipts.
+(def- test-v3-ipc-prov-and-tab-access () -> (vec i64) !io
+  (let* ((drv (rlife/os-ref-driver))
+         (man (oref/ref-default-manifest))
+         (st0 (at (oref/ref-boot 1 0 man) 1))
+         (p-nic (oref/ref-principal-of st0 "nic"))
+         (nic-slot "c3")
+         (ar (y/sys-mem-alloc-pages drv st0 p-nic 1 "pkt" "hello"))
+         (st1 (at ar 0))
+         (fh (at (at ar 2) 0))
+         ;; 1. Missing egress cap -> ipc-send-move-gen-prov DENIED, frame unmoved!
+         (tr-nocap (y/sys-ipc-send-move-gen-prov drv st1 p-nic nic-slot fh "ramfs" 1))
+         (nocap-denied (and (null (at tr-nocap 1)) (equal (y/os-err-code (at tr-nocap 2)) "ERR_PERM")))
+         ;; Provision nic's unscoped egress cap (slot_ep = 1)
+         (nic-did (oref/ref-dom-id st1 "nic"))
+         (nic-cap (oacc/make-caprecord 1 0 0 0 0 1 1 0 1 1 "" nic-did 1 1 1 63 4095 63 0 0 3 "" 0 t))
+         (st2 (rlife/ref-egress-provision st1 "nic" nic-cap 1))
+         ;; 2. Stale egress slot_ep -> DENIED!
+         (st2-stale (rlife/ref-egress-bump-slot-ep st2 "nic"))
+         (tr-stsep (y/sys-ipc-send-move-gen-prov drv st2-stale p-nic nic-slot fh "ramfs" 1))
+         (stsep-denied (and (null (at tr-stsep 1)) (equal (y/os-err-code (at tr-stsep 2)) "ERR_RIGHTS")))
+         ;; 3. Self-send & wrong dst_gen -> DENIED!
+         (tr-self (y/sys-ipc-send-move-gen-prov drv st2 p-nic nic-slot fh "nic" 1))
+         (self-denied (and (null (at tr-self 1)) (equal (y/os-err-code (at tr-self 2)) "ERR_ARG")))
+         (tr-badgen (y/sys-ipc-send-move-gen-prov drv st2 p-nic nic-slot fh "ramfs" 99))
+         (badgen-denied (and (null (at tr-badgen 1)) (equal (y/os-err-code (at tr-badgen 2)) "ERR_STALE")))
+         ;; 4. Frame ProvFloor stricter than live sender (hwm=3) -> DENIED under SINK-IPC-LOCAL=4!
+         (st2-flr (ripc/ipc-set-frame-prov-floor st2 "f1" 3 0 63))
+         (tr-flr (y/sys-ipc-send-move-gen-prov drv st2-flr p-nic nic-slot fh "ramfs" 1))
+         (flr-denied (and (null (at tr-flr 1)) (equal (y/os-err-code (at tr-flr 2)) "ERR_RIGHTS")))
+         ;; 5. Frame ProvFloor hwm=2 passes SINK-IPC-LOCAL=4 and raises ramfs fHWM to 2!
+         (st2-flr2 (ripc/ipc-set-frame-prov-floor st2 "f1" 2 0 63))
+         (tr-ok (y/sys-ipc-send-move-gen-prov drv st2-flr2 p-nic nic-slot fh "ramfs" 1))
+         (st3 (at tr-ok 0))
+         (ramfs-ds (ripc/ipc-dom-state-of st3 "ramfs"))
+         (move-ok (and (eq (at tr-ok 1) t)
+                       (fx= (oacc/domainstate-hwm-cls ramfs-ds) 2)
+                       (fx= (oacc/domainstate-foreign-hwm ramfs-ds) 2)))
+         ;; 6. Frame-free ticket-event gate: durable unscoped slot succeeds; one-shot slot rejected & unconsumed!
+         ;;    Also verify H6: payload type/size bounds, ticket_events counted in queue limit, and recv/crash reclaim.
+         (tr-ev-ok (y/sys-ipc-send-ticket-event-prov drv st2 p-nic nic-slot "ramfs" 1 "ack"))
+         (ev-ok (and (eq (at tr-ev-ok 1) t) (fx= (len (get (at tr-ev-ok 0) "ticket_events")) 1)))
+         (ev-h6-ok (check-h6-ticket-event-bounds drv st2 p-nic nic-slot))
+         (dr1 (y/sys-cap-derive drv st2 p-nic nic-slot "nic" 8 1 fh ""))
+         (st2-os (at dr1 0))
+         (os-slot (at dr1 2))
+         (tr-ev-os (y/sys-ipc-send-ticket-event-prov drv st2-os p-nic os-slot "ramfs" 1 "ack"))
+         (os-still-active (eq (get (get (get (at tr-ev-os 0) "caps") os-slot) "active") t))
+         (ev-os-denied (and (null (at tr-ev-os 1))
+                            (equal (y/os-err-code (at tr-ev-os 2)) "ERR_ONESHOT")
+                            os-still-active))
+         ;; 7. One-shot send right unconsumed on egress failure!
+         (st2-os-noeg (rlife/ref-egress-revoke st2-os "nic"))
+         (tr-os-fail (y/sys-ipc-send-move-gen-prov drv st2-os-noeg p-nic os-slot fh "ramfs" 1))
+         (os-unconsumed (and (null (at tr-os-fail 1))
+                             (eq (get (get (get (at tr-os-fail 0) "caps") os-slot) "active") t)))
+         ;; 8. browser.net_tab_access BT1..BT8 & net_tab helpers
+         (sink4-ok (and (fx= (svc/SINK-IPC-LOCAL) 4)
+                        (tacc/tab-acc-prov-ipc-ok 4 1 0)
+                        (not (tacc/tab-acc-prov-ipc-ok 1 1 0))
+                        (not (tacc/tab-acc-prov-ipc-ok 4 1 -1))
+                        (not (tacc/tab-acc-prov-ipc-ok 4 1 16384))))
+         (limbs-max (nt/parse-nav-token-limbs "72057594037927935"))
+         (limbs-ovf (nt/parse-nav-token-limbs "72057594037927936"))
+         (limbs-ok (and (tacc/browser-tab-nav-token-limbs-ok (car limbs-max) (cdr limbs-max) 268435455 268435455)
+                        (not (tacc/browser-tab-nav-token-limbs-ok (car limbs-ovf) (cdr limbs-ovf) 0 0))))
+         (np-get-ok (res/ok-p (nt/tab-check-wasm-nopreflight nil "GET" (list (cons "Accept" "text/plain")))))
+         (np-put-no (err-eq? (nt/tab-check-wasm-nopreflight nil "PUT" nil) "ERR_PERM"))
+         (np-1025-no (not (tacc/browser-tab-nopreflight-ok 0 1 1 128 1025)))
+         (st302-no (err-eq? (nt/tab-check-response-status-and-acao 302 nil t "*" "https://a.test" 0 nil) "ERR_NET_PROTO"))
+         (st304-no (err-eq? (nt/tab-check-response-status-and-acao 304 nil t "*" "https://a.test" 0 nil) "ERR_PERM"))
+         (acao-hide-no (err-eq? (nt/tab-check-response-status-and-acao 200 nil nil "" "https://a.test" 0 nil) "ERR_PERM"))
+         (acao-exp-ok (res/ok-p (nt/tab-check-response-status-and-acao 200 nil t "https://a.test" "https://a.test" 0 nil)))
+         ;; 9. Live BrowserNetSvc unified owner-qualified receipt custody + CloseTimedOut non-consuming + wasm-deliver-gen-prov
+         (sv0 (match (svc/net-svc-boot 1 "v3-4b1-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN) (lim/CAP-NET-ALLOWLIST)))
+         (ad0 (admit-tab sv0 "tab-0" "https://app.example.org/p.aml" cm (list "https://api.example.org") nil nil))
+         (sv1 (car ad0)) (tp0 (cdr ad0)) (tok0 (tp-tok-str tp0))
+         (cal0 (svc/make-authtabcaller "tab-0" (ob/tabpolicy-gen tp0)))
+         (sv-r1 (match (svc/net-svc-receipt-reserve sv1 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Exit 1/2/4 MUST NOT transition to TIMED_OUT (1); only Exit 3 (CLOSE) allows -> TIMED_OUT (1)
+         (exit4-to-no (err-eq? (svc/net-svc-receipt-transition sv-r1 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42 4 1) "ERR_STATE"))
+         (sv-r2 (match (svc/net-svc-receipt-transition sv-r1 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42 3 1)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (to-no-consume (err-eq? (svc/net-svc-receipt-transition sv-r2 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42 3 3) "ERR_STATE"))
+         (sv-r3 (match (svc/net-svc-receipt-transition sv-r2 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42 4 2)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (sv-r4 (match (svc/net-svc-receipt-transition sv-r3 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42 4 3)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (rcpt-gone (null (svc/net-svc-receipt-get sv-r4 cal0 "tab-0" (ob/tabpolicy-gen tp0) 42)))
+         (fb0 (match (svc/net-svc-fetch-begin sv1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                       "https://api.example.org/data" "GET" nil ""
+                       (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                ((res/Ok r) r) ((res/Err e) (error e))))
+         (sv-n2 (svc/net-svc-with-dom-prov (car fb0) "net" (svc/make-domprovstate 2 0 63)))
+         (used-before (svc/net-svc-budget-used-net (svc/browsernetsvcstate-budget sv-n2)))
+         (sv-del (match (svc/net-svc-wasm-deliver-gen-prov sv-n2 cal0 (car (cdr fb0)) 200 nil t
+                          "https://app.example.org" nil "BODY")
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         (used-after (svc/net-svc-budget-used-net (svc/browsernetsvcstate-budget sv-del)))
+         (redeliv-denied (err-eq? (svc/net-svc-wasm-deliver-gen-prov sv-del cal0 (car (cdr fb0)) 200 nil t
+                                    "https://app.example.org" nil "BODY2") "ERR_STALE"))
+         (tab0-unified-ds (svc/net-svc-dom-state-of sv-del "tab-0"))
+         (wasm-del-ok (and (fx= (oacc/domainstate-hwm-cls tab0-unified-ds) 2)
+                           (fx= (oacc/domainstate-foreign-hwm tab0-unified-ds) 2)
+                           (fx= used-after (fx+ used-before 1))
+                           redeliv-denied)))
+    (section "9. Wave anet-v3-4 Part 4B-1 real kernel IPC prov, BT1..BT8 & unified BrowserNetSvc"
+      (list
+        (ck "ipc-send-move-gen-prov denies missing egress cap ERR_PERM" nocap-denied)
+        (ck "ipc-send-move-gen-prov denies stale egress slot_ep ERR_RIGHTS" stsep-denied)
+        (ck "ipc-send-move-gen-prov denies self-send ERR_ARG & dst_gen mismatch ERR_STALE" (and self-denied badgen-denied))
+        (ck "ipc-send-move-gen-prov denies frame ProvFloor hwm=3 under SINK-IPC-LOCAL=4" flr-denied)
+        (ck "ipc-send-move-gen-prov commits os-acc-hwm-recv into ramfs before enqueue" move-ok)
+        (ck "ipc-send-ticket-event-prov passes durable unscoped cap without frame handle" ev-ok)
+        (ck "ipc-send-ticket-event-prov bounds queue, payload type/size & reclaims on recv/crash (H6)" ev-h6-ok)
+        (ck "ipc-ticket-event-gate rejects one-shot slot fail-closed without consuming" ev-os-denied)
+        (ck "one-shot send right stays unconsumed when egress check fails" os-unconsumed)
+        (ck "SINK-IPC-LOCAL == 4 and BT7 rejects legacy 1, -1 & >= 16384" sink4-ok)
+        (ck "parse-nav-token-limbs 56-bit max and overflow boundary (BT5)" limbs-ok)
+        (ck "actual-host_origin no-preflight guard GET/PUT/1025B (BT4)" (and np-get-ok np-put-no np-1025-no))
+        (ck "response 302 vs 304 and fail-closed unexposed ACAO (BT2)" (and st302-no st304-no acao-hide-no acao-exp-ok))
+        (ck "owner-qualified receipt custody ties Exit 3 to TIMED_OUT and forbids consume (BT6)"
+            (and exit4-to-no to-no-consume rcpt-gone))
+        (ck "wasm-deliver-gen-prov commits unified DomainState, charges budget & forbids re-delivery (BT8)" wasm-del-ok)))))
+
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -938,7 +1109,8 @@
                    (test-k13-and-retire-receipts)
                    (test-browser-live-and-races)
                    (test-review-regressions-high)
-                   (test-review-regressions-med-low)))
+                   (test-review-regressions-med-low)
+                   (test-v3-ipc-prov-and-tab-access)))
          (tot (sum-at rs 0 0))
          (fail (sum-at rs 1 0)))
     (print (cat "OS_NET_BROWSER_TAB_CHECKS=" (str tot) " FAILURES=" (str fail)))

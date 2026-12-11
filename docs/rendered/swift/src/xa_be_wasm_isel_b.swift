@@ -133,11 +133,9 @@ func xaBeWasmFwdDepth(_ bi: Any?, _ j: Any?, _ d: Any?, _ fx: Any?) -> Any? {
     }
 }
 
-/// Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+/// Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 func xaBeWasmEdgeCopy(_ bref: Any?, _ j: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    let params = fx["bparams"][j]
-    let r = xaBeWasmEdgePush(xaAirVOpArg2(bref), params, fx, mc, acc)
-    return (xaBeWasmEdgePop(reverse(params), fx, r.0), r.1)
+    return xaBeWasmEdgeCopyOpt(xaAirVOpArg2(bref), fx["bparams"][j], fx, mc, acc)
 }
 
 /// Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
@@ -505,7 +503,7 @@ func xaBeWasmEmitSwitch(_ args: Any?, _ bi: Any?, _ d: Any?, _ fx: Any?, _ mc: A
     return xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc)
 }
 
-/// Emit each switch arm test, then the default edge.
+/// Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 func xaBeWasmSwitchArms(_ scrut: Any?, _ valp: Any?, _ arms: Any?, _ dflt: Any?, _ bi: Any?, _ d: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     if arms == nil {
         return xaBeWasmEdge(dflt, bi, d, fx, mc, acc)
@@ -523,8 +521,22 @@ func xaBeWasmSwitchArms(_ scrut: Any?, _ valp: Any?, _ arms: Any?, _ dflt: Any?,
                 return (xaObjWasmI64Const(key, r0.0), r0.1)
             }
         }())
-        let r2 = xaBeWasmEdge(bref, bi, d + 1, fx, r1.1, xaObjWasmIf(64, (81, r1.0)))
-        return xaBeWasmSwitchArms(scrut, valp, arms.1, dflt, bi, d, fx, r2.1, xaObjWasmEnd(r2.0))
+        if xaBeWasmBrifP(bref, bi, fx) != nil {
+            return xaBeWasmSwitchArms(
+                scrut,
+                valp,
+                arms.1,
+                dflt,
+                bi,
+                d,
+                fx,
+                r1.1,
+                xaBeWasmBrif(bref, bi, d, fx, (81, r1.0))
+            )
+        } else {
+            let r2 = xaBeWasmEdge(bref, bi, d + 1, fx, r1.1, xaObjWasmIf(64, (81, r1.0)))
+            return xaBeWasmSwitchArms(scrut, valp, arms.1, dflt, bi, d, fx, r2.1, xaObjWasmEnd(r2.0))
+        }
     }
 }
 
@@ -1171,7 +1183,7 @@ func xaBeWasmEmitInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bi: Any?, _ fx: An
         if (dn != nil && ((xaBeWasmTreeOf(dn, fx)) != nil || fx["dead-add16"][dn] != nil)) {
             return xaBeWasmEmitInsts(insts, i + 1, n, bi, fx, mc, acc)
         } else if (fx["vpair-pos"][(bi * 4294967296) + i]) != nil {
-            let r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, i + 1), fx, mc, acc)
+            let r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, i + 1), bi, i, fx, mc, acc)
             return xaBeWasmEmitInsts(insts, i + 2, n, bi, fx, r.1, r.0)
         } else {
             let src = xaAirInstSrc(ins)

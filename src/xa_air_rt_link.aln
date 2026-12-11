@@ -857,16 +857,18 @@
              ((and (symbolp hd) (equal (str hd) "__xa_map_lit"))
               (xa-air-rt-scan-qval-loop (cons (cons slot (cdr x)) rem) (fxor flags 4)))
              ((and (symbolp hd) (equal (str hd) "__xa_vec_lit"))
-              (let* ((elems (cdr x))
-                     (n (xa-list-len elems))
-                     (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
-                     (slot1
-                       (cond
-                         ((fx= n 0) slot)
-                         (staged (fx+ slot n))
-                         (t (fx+ slot 1))))
-                     (f1 (fxor flags (if staged 64 72))))
-                (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))
+              (let ((elems (cdr x)))
+                (if (not (xa-air-proper-list-p elems))
+                  (error "Malformed vector literal: improper argument list")
+                  (let* ((n (xa-list-len elems))
+                         (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
+                         (slot1
+                           (cond
+                             ((fx= n 0) slot)
+                             (staged (fx+ slot n))
+                             (t (fx+ slot 1))))
+                         (f1 (fxor flags (if staged 64 72))))
+                    (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))))
              (t
               (let ((s1 (fx+ slot 1)))
                 (xa-air-rt-scan-qval-loop

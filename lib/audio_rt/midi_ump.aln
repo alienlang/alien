@@ -1,0 +1,538 @@
+;;; audio_rt.midi_ump -- Pure MIDI 1.0 byte-stream parser, MIDI 2.0 UMP (MT 0x2 & 0x4) packet parser,
+;;; and MPE/UMP generation-tracked voice allocator (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 6.2).
+;;; Pure (--caps none --strict-types), zero allocations on audio thread, leaves `voice_alloc.aln` untouched.
+;;; Implements:
+;;; - Exact MIDI 1.0 byte-stream framing (2-byte 0xCn/0xDn, 3-byte 0x8n/9n/An/Bn/En, running status
+;;;   preserved across inline System Real-Time 0xF8..0xFF and cancelled by SysEx 0xF0/0xF7 & System
+;;;   Common 0xF1..0xF6, and Note On vel=0 -> Note Off).
+;;; - MIDI 2.0 UMP MT 0x2 (32-bit) & MT 0x4 (64-bit, vel16=0 remains a valid Note On, exact piecewise
+;;;   32-bit pitch-bend normalization in [-1, 1], 16-bit velocity, per-note controllers/pressure/bend).
+;;; - Composite (group, channel, note) MPE allocator with 61-bit monotonic per-slot generation counter
+;;;   (fail-closed reset-all rollover guard at 2^50), translation-time VoiceRelease(slot, stamped_gen)
+;;;   stale-release rejection, CC123 All Notes Off, and CC121 Reset All Controllers.
+(module audio_rt.midi_ump
+  (export
+    MPE-GEN-LIMIT
+    MidiEvent MidiNoteOn MidiNoteOff MidiPolyPress MidiCC MidiProg MidiChanPress MidiPitchBend
+    MidiPerNoteBend MidiPerNoteCtrl MidiPerNoteMgmt MidiRealtime
+    midi2-vel16-norm midi2-u32-norm midi2-pb32-norm midi1-pb14-norm
+    Midi1State make-midi1state midi1-init midi1-feed-byte midi1-parse-bytes
+    ump-packet-words ump-parse-words
+    MpeSlot make-mpeslot mpeslot-active mpeslot-group mpeslot-channel mpeslot-note mpeslot-vel
+    mpeslot-gen mpeslot-age mpeslot-bend mpeslot-timbre mpeslot-pressure
+    MpeAlloc make-mpealloc mpealloc-slots mpealloc-n-voices mpealloc-clock mpealloc-lower-members
+    mpealloc-upper-members mpealloc-rollovers
+    VoiceCmd VoiceTrigger VoiceRelease VoiceMod VoiceResetAll
+    mpe-init mpe-set-zones mpe-is-member-channel mpe-find-voice mpe-slot-at
+    mpe-note-on mpe-translate-note-off mpe-apply-release mpe-process-event mpe-note-freq-hz)
+
+  (import ml.math_pure :as mp)
+
+  ;; Rollover guard threshold `2^50` for 61-bit monotonic per-slot generation counters.
+  (def MPE-GEN-LIMIT () -> i64 1125899906842624)
+
+  ;; Unified parsed MIDI 1.0 / MIDI 2.0 UMP event ADT.
+  (data MidiEvent
+    (MidiNoteOn (group i64) (ch i64) (note i64) (vel f64) (raw-vel i64))
+    (MidiNoteOff (group i64) (ch i64) (note i64) (vel f64) (raw-vel i64))
+    (MidiPolyPress (group i64) (ch i64) (note i64) (pressure f64))
+    (MidiCC (group i64) (ch i64) (cc i64) (val f64) (raw i64))
+    (MidiProg (group i64) (ch i64) (prog i64))
+    (MidiChanPress (group i64) (ch i64) (pressure f64))
+    (MidiPitchBend (group i64) (ch i64) (bend f64) (raw i64))
+    (MidiPerNoteBend (group i64) (ch i64) (note i64) (bend f64))
+    (MidiPerNoteCtrl (group i64) (ch i64) (note i64) (registered bool) (ctrl i64) (val f64))
+    (MidiPerNoteMgmt (group i64) (ch i64) (note i64) (flags i64))
+    (MidiRealtime (byte i64)))
+
+  ;; ---- Exact Normalizers (Section 6.2 & Theorem 19) ----
+
+  ;; Normalize 16-bit unsigned MIDI 2.0 velocity into `[0.0, 1.0]`.
+  (def midi2-vel16-norm ((v i64)) -> f64
+    (f64/ (f64 (fxand v 65535)) 65535.0))
+
+  ;; Normalize 32-bit unsigned MIDI 2.0 controller/pressure word into `[0.0, 1.0]`.
+  (def midi2-u32-norm ((u i64)) -> f64
+    (f64/ (f64 (fxand u 4294967295)) 4294967295.0))
+
+  ;; Exact piecewise 32-bit MIDI 2.0 pitch-bend normalization around `0x80000000` (`2^31`) into `[-1.0, 1.0]`:
+  ;; `u = 0 -> -1.0`, `u = 2^31 -> 0.0`, `u = 2^32 - 1 -> +1.0`.
+  (def midi2-pb32-norm ((w i64)) -> f64
+    (let ((u (fxand w 4294967295)))
+      (if (fx< u 2147483648)
+        (f64/ (f64 (fx- u 2147483648)) 2147483648.0)
+        (f64/ (f64 (fx- u 2147483648)) 2147483647.0))))
+
+  ;; Exact piecewise 14-bit MIDI 1.0 pitch-bend normalization around `8192` into `[-1.0, 1.0]`.
+  (def midi1-pb14-norm ((w i64)) -> f64
+    (let ((u (fxand w 16383)))
+      (if (fx< u 8192)
+        (f64/ (f64 (fx- u 8192)) 8192.0)
+        (f64/ (f64 (fx- u 8192)) 8191.0))))
+
+  ;; Normalize 7-bit unsigned MIDI 1.0 data byte into `[0.0, 1.0]`.
+  (def- midi1-u7-norm ((v i64)) -> f64
+    (f64/ (f64 (fxand v 127)) 127.0))
+
+  ;; ---- 1. MIDI 1.0 Byte-Stream Parser ----
+
+  ;; Pure incremental MIDI 1.0 byte-stream parser state.
+  (struct Midi1State
+    (running-status i64)
+    (data-count i64)
+    (data0 i64)
+    (in-sysex bool)
+    (sys-common-rem i64))
+
+  ;; Initial idle MIDI 1.0 parser state.
+  (def midi1-init () -> Midi1State (make-midi1state 0 0 0 nil 0))
+
+  ;; Build a MIDI 1.0 2-byte channel voice event (`0xCn` Program Change, `0xDn` Channel Pressure).
+  (def- midi1-make-2byte ((status i64) (d0 i64)) -> MidiEvent
+    (let ((hi (fxand status 240)) (ch (fxand status 15)) (v (fxand d0 127)))
+      (if (fx= hi 192)
+        (MidiProg 0 ch v)
+        (MidiChanPress 0 ch (midi1-u7-norm v)))))
+
+  ;; Build a MIDI 1.0 3-byte channel voice event (`Note On vel == 0` maps strictly to `MidiNoteOff`).
+  (def- midi1-make-3byte ((status i64) (d0 i64) (d1 i64)) -> MidiEvent
+    (let ((hi (fxand status 240)) (ch (fxand status 15)) (a (fxand d0 127)) (b (fxand d1 127)))
+      (case hi
+        (128 (MidiNoteOff 0 ch a (midi1-u7-norm b) b))
+        (144 (if (fx= b 0) (MidiNoteOff 0 ch a 0.0 0) (MidiNoteOn 0 ch a (midi1-u7-norm b) b)))
+        (160 (MidiPolyPress 0 ch a (midi1-u7-norm b)))
+        (176 (MidiCC 0 ch a (midi1-u7-norm b) b))
+        (else
+          (let ((raw (fxor (fxshl b 7) a)))
+            (MidiPitchBend 0 ch (midi1-pb14-norm raw) raw))))))
+
+  ;; Expected data byte count for a System Common status byte (`0xF1..0xF6`).
+  (def- sys-common-len ((b i64)) -> i64
+    (case b (241 1) (242 2) (243 1) (else 0)))
+
+  ;; Feed one byte into the MIDI 1.0 stream parser, returning `(next-state . maybe-event)`.
+  ;; Preserves running status across inline System Real-Time (`0xF8..0xFF`); SysEx (`0xF0`/`0xF7`) and
+  ;; System Common (`0xF1..0xF6`) cancel running status per the MIDI 1.0 specification.
+  (def midi1-feed-byte ((st Midi1State) (raw-b i64)) -> (pair Midi1State (? MidiEvent))
+    (let ((b (fxand raw-b 255)))
+      (cond
+        ;; System Real-Time `0xF8..0xFF`: inline, zero disturbance to running status or pending data.
+        ((fx>= b 248) (cons st (MidiRealtime b)))
+        ;; SysEx Start `0xF0`: cancel running status and enter SysEx.
+        ((fx= b 240) (cons (make-midi1state 0 0 0 t 0) nil))
+        ;; SysEx End `0xF7`: cancel running status and exit SysEx.
+        ((fx= b 247) (cons (make-midi1state 0 0 0 nil 0) nil))
+        ;; System Common `0xF1..0xF6`: cancel running status, exit SysEx, skip payload bytes.
+        ((fx>= b 241) (cons (make-midi1state 0 0 0 nil (sys-common-len b)) nil))
+        ;; Channel Voice Status `0x80..0xEF`: set new running status, reset pending data.
+        ((fx>= b 128) (cons (make-midi1state b 0 0 nil 0) nil))
+        ;; Data byte `0x00..0x7F` inside SysEx: skip.
+        ((midi1state-in-sysex st) (cons st nil))
+        ;; Data byte inside System Common payload: decrement and skip.
+        ((fx> (midi1state-sys-common-rem st) 0)
+         (cons (make-midi1state 0 0 0 nil (fx- (midi1state-sys-common-rem st) 1)) nil))
+        ;; Data byte with no running status: ignore orphan byte.
+        ((fx= (midi1state-running-status st) 0) (cons st nil))
+        ;; Data byte for active Channel Voice running status.
+        (t
+         (let* ((rs (midi1state-running-status st))
+                (hi (fxand rs 240)))
+           (cond
+             ((or (fx= hi 192) (fx= hi 208))
+              ;; 2-byte messages `0xCn` / `0xDn` complete immediately, retaining running status.
+              (cons (make-midi1state rs 0 0 nil 0) (midi1-make-2byte rs b)))
+             ;; 3-byte messages `0x8n/9n/An/Bn/En`.
+             ((fx= (midi1state-data-count st) 0)
+              (cons (make-midi1state rs 1 b nil 0) nil))
+             (t
+              (cons (make-midi1state rs 0 0 nil 0)
+                    (midi1-make-3byte rs (midi1state-data0 st) b)))))))))
+
+  ;; Parse a list of MIDI 1.0 bytes starting from `st`, returning `(final-state . events)`.
+  (def midi1-parse-bytes ((st Midi1State) (bs (list i64))) -> (pair Midi1State (list MidiEvent))
+    (midi1-parse-loop st bs nil))
+
+  ;; Tail-recursive MIDI 1.0 byte-list parser accumulator.
+  (def- midi1-parse-loop ((st Midi1State) (bs (list i64)) (acc (list MidiEvent)))
+      -> (pair Midi1State (list MidiEvent))
+    (if (null bs)
+      (cons st (reverse acc))
+      (let ((r (midi1-feed-byte st (car bs))))
+        (if-some (ev (cdr r))
+          (midi1-parse-loop (car r) (cdr bs) (cons ev acc))
+          (midi1-parse-loop (car r) (cdr bs) acc)))))
+
+  ;; ---- 2. MIDI 2.0 UMP Packet Parser (MT 0x2 & MT 0x4) ----
+
+  ;; Exact 32-bit word count of a UMP packet from its leading 32-bit word `w0`.
+  (def ump-packet-words ((w0 i64)) -> i64
+    (case (fxand (fxshr w0 28) 15)
+      (0 1) (1 1) (2 1) (6 1) (7 1)
+      (3 2) (4 2) (8 2) (9 2) (10 2)
+      (11 3) (12 3)
+      (else 4)))
+
+  ;; Decode one 32-bit UMP MT `0x2` (MIDI 1.0 Channel Voice in UMP) packet.
+  (def- decode-ump-mt2 ((w0 i64)) -> (? MidiEvent)
+    (let* ((grp (fxand (fxshr w0 24) 15))
+           (op (fxand (fxshr w0 20) 15))
+           (ch (fxand (fxshr w0 16) 15))
+           (d1 (fxand (fxshr w0 8) 127))
+           (d2 (fxand w0 127)))
+      (case op
+        (8 (MidiNoteOff grp ch d1 (midi1-u7-norm d2) d2))
+        (9 (if (fx= d2 0) (MidiNoteOff grp ch d1 0.0 0) (MidiNoteOn grp ch d1 (midi1-u7-norm d2) d2)))
+        (10 (MidiPolyPress grp ch d1 (midi1-u7-norm d2)))
+        (11 (MidiCC grp ch d1 (midi1-u7-norm d2) d2))
+        (12 (MidiProg grp ch d1))
+        (13 (MidiChanPress grp ch (midi1-u7-norm d1)))
+        (14 (let ((raw (fxor (fxshl d2 7) d1))) (MidiPitchBend grp ch (midi1-pb14-norm raw) raw)))
+        (else nil))))
+
+  ;; Decode one 64-bit UMP MT `0x4` (MIDI 2.0 Channel Voice) packet (`vel16 == 0` stays a valid `MidiNoteOn`).
+  (def- decode-ump-mt4 ((w0 i64) (w1 i64)) -> (? MidiEvent)
+    (let* ((grp (fxand (fxshr w0 24) 15))
+           (op (fxand (fxshr w0 20) 15))
+           (ch (fxand (fxshr w0 16) 15))
+           (idx (fxand (fxshr w0 8) 127))
+           (attr (fxand w0 255))
+           (w1u (fxand w1 4294967295))
+           (v16 (fxand (fxshr w1u 16) 65535)))
+      (case op
+        (0 (MidiPerNoteCtrl grp ch idx t attr (midi2-u32-norm w1u)))
+        (1 (MidiPerNoteCtrl grp ch idx nil attr (midi2-u32-norm w1u)))
+        (6 (MidiPerNoteBend grp ch idx (midi2-pb32-norm w1u)))
+        (8 (MidiNoteOff grp ch idx (midi2-vel16-norm v16) v16))
+        ;; MIDI 2.0 spec: Note On with 16-bit velocity 0 remains a valid Note On!
+        (9 (MidiNoteOn grp ch idx (midi2-vel16-norm v16) v16))
+        (10 (MidiPolyPress grp ch idx (midi2-u32-norm w1u)))
+        (11 (MidiCC grp ch idx (midi2-u32-norm w1u) w1u))
+        (12 (MidiProg grp ch (fxand (fxshr w1u 24) 127)))
+        (13 (MidiChanPress grp ch (midi2-u32-norm w1u)))
+        (14 (MidiPitchBend grp ch (midi2-pb32-norm w1u) w1u))
+        (15 (MidiPerNoteMgmt grp ch idx (fxand w0 3)))
+        (else nil))))
+
+  ;; Drop `n` elements from a list safely.
+  (def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Parse a list of 32-bit unsigned UMP words into `MidiEvent`s (handles MT `0x2` and `0x4`, skips unknown/truncated).
+  (def ump-parse-words ((ws (list i64))) -> (list MidiEvent)
+    (ump-parse-loop ws nil))
+
+  ;; Tail-recursive UMP word stream parser.
+  (def- ump-parse-loop ((ws (list i64)) (acc (list MidiEvent))) -> (list MidiEvent)
+    (if (null ws)
+      (reverse acc)
+      (let* ((w0 (fxand (car ws) 4294967295))
+             (mt (fxand (fxshr w0 28) 15))
+             (nw (ump-packet-words w0)))
+        (cond
+          ((fx= mt 2)
+           (let ((acc1 (if-some (ev (decode-ump-mt2 w0)) (cons ev acc) acc)))
+             (ump-parse-loop (cdr ws) acc1)))
+          ((fx= mt 4)
+           (if (null (cdr ws))
+             (reverse acc)
+             (let* ((w1 (fxand (car (cdr ws)) 4294967295))
+                    (acc1
+                      (if-some (ev (decode-ump-mt4 w0 w1)) (cons ev acc) acc)))
+               (ump-parse-loop (cdr (cdr ws)) acc1))))
+          ;; System Real-Time in MT 0x1 (`0xF8..0xFF`).
+          ((fx= mt 1)
+           (let* ((sb (fxand (fxshr w0 16) 255))
+                  (acc1 (if (fx>= sb 248) (cons (MidiRealtime sb) acc) acc)))
+             (ump-parse-loop (cdr ws) acc1)))
+          (t (ump-parse-loop (drop-n ws nw) acc))))))
+
+  ;; ---- 3. MPE/UMP Generation-Tracked Voice Allocator ----
+
+  ;; Per-voice slot keyed by composite `(group, channel, note)` with monotonic 61-bit `gen` and MPE state.
+  (struct MpeSlot
+    (active bool)
+    (group i64)
+    (channel i64)
+    (note i64)
+    (vel f64)
+    (gen i64)
+    (age i64)
+    (bend f64)
+    (timbre f64)
+    (pressure f64))
+
+  ;; MPE/UMP allocator state (polyphonic slots, Lower/Upper MPE zone widths, per-channel expression defaults).
+  (struct MpeAlloc
+    (slots (list MpeSlot))
+    (n-voices i64)
+    (clock i64)
+    (lower-members i64)
+    (upper-members i64)
+    (chan-bend (list f64))
+    (chan-timbre (list f64))
+    (chan-pressure (list f64))
+    (rollovers i64))
+
+  ;; Internal voice pipeline commands stamped with slot generation at translation time.
+  (data VoiceCmd
+    (VoiceTrigger (slot i64) (gen i64) (note i64) (vel f64) (bend f64) (timbre f64) (pressure f64))
+    (VoiceRelease (slot i64) (stamped-gen i64))
+    (VoiceMod (slot i64) (gen i64) (bend f64) (timbre f64) (pressure f64))
+    (VoiceResetAll))
+
+  ;; Build `n` inactive zeroed `MpeSlot`s.
+  (def- make-empty-slots ((n i64) (acc (list MpeSlot))) -> (list MpeSlot)
+    (if (fx<= n 0) acc
+      (make-empty-slots (fx- n 1) (cons (make-mpeslot nil 0 0 -1 0.0 0 0 0.0 0.0 0.0) acc))))
+
+  ;; Build a list of `n` identical `f64` values.
+  (def- make-f64-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (make-f64-list (fx- n 1) v (cons v acc))))
+
+  ;; Initialize an `n-voices` MPE/UMP voice allocator (default Lower Zone = 15 member channels `1..15`).
+  (def mpe-init ((n-voices i64)) -> MpeAlloc
+    (let ((nv (if (fx< n-voices 1) 1 n-voices)))
+      (make-mpealloc (make-empty-slots nv nil) nv 0 15 0
+                     (make-f64-list 16 0.0 nil) (make-f64-list 16 0.0 nil) (make-f64-list 16 0.0 nil) 0)))
+
+  ;; Configure MPE Lower Zone (`1..lower`) and Upper Zone (`15-upper..14`) member channel counts.
+  (def mpe-set-zones ((st MpeAlloc) (lower i64) (upper i64)) -> MpeAlloc
+    (let* ((lo
+             (cond
+               ((fx< lower 0) 0)
+               ((fx> lower 15) 15)
+               (t lower)))
+           (max-hi (fx- 14 lo))
+           (hi
+             (cond
+               ((fx< upper 0) 0)
+               ((fx> upper max-hi) max-hi)
+               (t upper))))
+      (make-mpealloc (mpealloc-slots st) (mpealloc-n-voices st) (mpealloc-clock st) lo hi
+                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st) (mpealloc-chan-pressure st)
+                     (mpealloc-rollovers st))))
+
+  ;; True when channel `ch` (`0..15`) is an MPE Lower or Upper Zone member channel.
+  (def mpe-is-member-channel ((st MpeAlloc) (ch i64)) -> bool
+    (let ((lo (mpealloc-lower-members st)) (hi (mpealloc-upper-members st)))
+      (or (and (fx> lo 0) (fx>= ch 1) (fx<= ch lo))
+          (and (fx> hi 0) (fx>= ch (fx- 15 hi)) (fx<= ch 14)))))
+
+  ;; Read `i`-th element of an `f64` list (0.0 if out of range).
+  (def- list-f64-at ((xs (list f64)) (i i64)) -> f64
+    (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (list-f64-at (cdr xs) (fx- i 1)))))
+
+  ;; Replace `i`-th element of an `f64` list with `v`.
+  (def- list-f64-set ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+    (cond ((null xs) nil)
+          ((fx= i 0) (cons v (cdr xs)))
+          (t (cons (car xs) (list-f64-set (cdr xs) (fx- i 1) v)))))
+
+  ;; Read slot `idx` from `st`, or `nil` if out of range.
+  (def mpe-slot-at ((st MpeAlloc) (idx i64)) -> (? MpeSlot)
+    (slot-at-loop (mpealloc-slots st) idx))
+
+  ;; Tail-recursive list index lookup for `MpeSlot`.
+  (def- slot-at-loop ((ss (list MpeSlot)) (i i64)) -> (? MpeSlot)
+    (cond ((null ss) nil) ((fx< i 0) nil) ((fx= i 0) (car ss)) (t (slot-at-loop (cdr ss) (fx- i 1)))))
+
+  ;; Replace slot `idx` in `ss` with `ns`.
+  (def- slot-set-at ((ss (list MpeSlot)) (idx i64) (ns MpeSlot)) -> (list MpeSlot)
+    (cond ((null ss) nil)
+          ((fx= idx 0) (cons ns (cdr ss)))
+          (t (cons (car ss) (slot-set-at (cdr ss) (fx- idx 1) ns)))))
+
+  ;; Find active slot index matching composite key `(group, channel, note)`, or `-1` if absent.
+  (def mpe-find-voice ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> i64
+    (find-key-loop (mpealloc-slots st) group ch note 0))
+
+  ;; Scan slots for active composite `(group, channel, note)`.
+  (def- find-key-loop ((ss (list MpeSlot)) (g i64) (ch i64) (note i64) (i i64)) -> i64
+    (if (null ss) -1
+      (let ((s (car ss)))
+        (if (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) ch) (fx= (mpeslot-note s) note))
+          i
+          (find-key-loop (cdr ss) g ch note (fx+ i 1))))))
+
+  ;; Find first inactive slot index, or `-1`.
+  (def- find-free-loop ((ss (list MpeSlot)) (i i64)) -> i64
+    (cond
+      ((null ss) -1)
+      ((not (mpeslot-active (car ss))) i)
+      (t (find-free-loop (cdr ss) (fx+ i 1)))))
+
+  ;; Find oldest active slot index (minimum `age`) for voice stealing.
+  (def- find-oldest-loop ((ss (list MpeSlot)) (i i64) (best-i i64) (best-age i64)) -> i64
+    (if (null ss) best-i
+      (let ((a (mpeslot-age (car ss))))
+        (if (fx< a best-age)
+          (find-oldest-loop (cdr ss) (fx+ i 1) i a)
+          (find-oldest-loop (cdr ss) (fx+ i 1) best-i best-age)))))
+
+  ;; Select slot for `(group, ch, note)`: existing matching voice -> first free slot -> oldest active steal.
+  (def- pick-mpe-slot ((st MpeAlloc) (g i64) (ch i64) (note i64)) -> i64
+    (let ((ex (mpe-find-voice st g ch note)))
+      (if (fx>= ex 0) ex
+        (let ((fr (find-free-loop (mpealloc-slots st) 0)))
+          (if (fx>= fr 0) fr
+            (let ((ss (mpealloc-slots st)))
+              (if (null ss) 0 (find-oldest-loop (cdr ss) 1 0 (mpeslot-age (car ss))))))))))
+
+  ;; Fail-closed reset of all slots (triggered if any slot generation reaches `2^50`).
+  (def- reset-all-slots ((st MpeAlloc)) -> MpeAlloc
+    (make-mpealloc (make-empty-slots (mpealloc-n-voices st) nil) (mpealloc-n-voices st) 0
+                   (mpealloc-lower-members st) (mpealloc-upper-members st)
+                   (make-f64-list 16 0.0 nil) (make-f64-list 16 0.0 nil) (make-f64-list 16 0.0 nil)
+                   (fx+ (mpealloc-rollovers st) 1)))
+
+  ;; Allocate or steal a slot for `(group, ch, note, vel)` with monotonic generation increment and `2^50` rollover guard.
+  (def mpe-note-on ((st MpeAlloc) (group i64) (ch i64) (note i64) (vel f64)) -> (pair MpeAlloc (list VoiceCmd))
+    (let* ((g (fxand group 15)) (c (fxand ch 15)) (n (fxand note 127))
+           (slot-i (pick-mpe-slot st g c n))
+           (old (mpe-slot-at st slot-i)))
+      (if-some (os old)
+        (if (fx>= (mpeslot-gen os) (MPE-GEN-LIMIT))
+          ;; Fail-closed rollover guard at `2^50`: reset all voices before allocating cleanly on slot 0.
+          (let* ((rst (reset-all-slots st))
+                 (b (list-f64-at (mpealloc-chan-bend rst) c))
+                 (tm (list-f64-at (mpealloc-chan-timbre rst) c))
+                 (pr (list-f64-at (mpealloc-chan-pressure rst) c))
+                 (ns (make-mpeslot t g c n vel 1 1 b tm pr))
+                 (st2 (make-mpealloc (slot-set-at (mpealloc-slots rst) 0 ns) (mpealloc-n-voices rst) 1
+                                     (mpealloc-lower-members rst) (mpealloc-upper-members rst)
+                                     (mpealloc-chan-bend rst) (mpealloc-chan-timbre rst)
+                                     (mpealloc-chan-pressure rst) (mpealloc-rollovers rst))))
+            (cons st2 (list (VoiceResetAll) (VoiceTrigger 0 1 n vel b tm pr))))
+          (let* ((ng (fx+ (mpeslot-gen os) 1))
+                 (nc (fx+ (mpealloc-clock st) 1))
+                 (b (list-f64-at (mpealloc-chan-bend st) c))
+                 (tm (list-f64-at (mpealloc-chan-timbre st) c))
+                 (pr (list-f64-at (mpealloc-chan-pressure st) c))
+                 (ns (make-mpeslot t g c n vel ng nc b tm pr))
+                 (st2 (make-mpealloc (slot-set-at (mpealloc-slots st) slot-i ns) (mpealloc-n-voices st) nc
+                                     (mpealloc-lower-members st) (mpealloc-upper-members st)
+                                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
+                                     (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
+            (cons st2 (list (VoiceTrigger slot-i ng n vel b tm pr)))))
+        (cons st nil))))
+
+  ;; Translate an incoming Note Off for `(group, ch, note)` into a generation-stamped `VoiceRelease(slot, slot.gen)`
+  ;; command BEFORE enqueueing to the audio pipeline (returns `nil` when no matching voice is active).
+  (def mpe-translate-note-off ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> (? VoiceCmd)
+    (let ((idx (mpe-find-voice st (fxand group 15) (fxand ch 15) (fxand note 127))))
+      (if (fx< idx 0) nil
+        (if-some (s (mpe-slot-at st idx))
+          (VoiceRelease idx (mpeslot-gen s))
+          nil))))
+
+  ;; Apply a stamped `VoiceRelease(slot, stamped_gen)`: releases ONLY when `slot.active && slot.gen == stamped_gen`.
+  ;; Returns `(next-state . applied-p)`; drops stale releases if a subsequent steal incremented `slot.gen`!
+  (def mpe-apply-release ((st MpeAlloc) (cmd VoiceCmd)) -> (pair MpeAlloc bool)
+    (match cmd
+      ((VoiceRelease idx sgen)
+       (if-some (s (mpe-slot-at st idx))
+         (if (and (mpeslot-active s) (fx= (mpeslot-gen s) sgen))
+           (let* ((ns (make-mpeslot nil (mpeslot-group s) (mpeslot-channel s) -1 0.0
+                                    (mpeslot-gen s) (mpeslot-age s) 0.0 0.0 0.0))
+                  (st2 (make-mpealloc (slot-set-at (mpealloc-slots st) idx ns) (mpealloc-n-voices st)
+                                      (mpealloc-clock st) (mpealloc-lower-members st) (mpealloc-upper-members st)
+                                      (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
+                                      (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
+             (cons st2 t))
+           (cons st nil))
+         (cons st nil)))
+      (_ (cons st nil))))
+
+  ;; Release all active voices on `(group, ch)` (`CC123` All Notes Off), returning stamped releases.
+  (def- release-chan-loop ((ss (list MpeSlot)) (g i64) (c i64) (i i64) (acc-s (list MpeSlot)) (acc-c (list VoiceCmd)))
+      -> (pair (list MpeSlot) (list VoiceCmd))
+    (if (null ss)
+      (cons (reverse acc-s) (reverse acc-c))
+      (let ((s (car ss)))
+        (if (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) c))
+          (let ((ns (make-mpeslot nil g c -1 0.0 (mpeslot-gen s) (mpeslot-age s) 0.0 0.0 0.0)))
+            (release-chan-loop (cdr ss) g c (fx+ i 1) (cons ns acc-s) (cons (VoiceRelease i (mpeslot-gen s)) acc-c)))
+          (release-chan-loop (cdr ss) g c (fx+ i 1) (cons s acc-s) acc-c)))))
+
+  ;; Update expression (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset-all-controllers) on matching active slots.
+  (def- mod-slots-loop ((ss (list MpeSlot)) (g i64) (c i64) (note i64) (kind i64) (v f64) (i i64)
+                        (acc-s (list MpeSlot)) (acc-c (list VoiceCmd))) -> (pair (list MpeSlot) (list VoiceCmd))
+    (if (null ss)
+      (cons (reverse acc-s) (reverse acc-c))
+      (let* ((s (car ss))
+             (hit (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) c)
+                       (or (fx< note 0) (fx= (mpeslot-note s) note)))))
+        (if (not hit)
+          (mod-slots-loop (cdr ss) g c note kind v (fx+ i 1) (cons s acc-s) acc-c)
+          (let* ((nb
+                   (cond
+                     ((fx= kind 0) v)
+                     ((fx= kind 3) 0.0)
+                     (t (mpeslot-bend s))))
+                 (nt
+                   (cond
+                     ((fx= kind 1) v)
+                     ((fx= kind 3) 0.0)
+                     (t (mpeslot-timbre s))))
+                 (np
+                   (cond
+                     ((fx= kind 2) v)
+                     ((fx= kind 3) 0.0)
+                     (t (mpeslot-pressure s))))
+                 (ns (make-mpeslot t (mpeslot-group s) (mpeslot-channel s) (mpeslot-note s) (mpeslot-vel s)
+                                   (mpeslot-gen s) (mpeslot-age s) nb nt np)))
+            (mod-slots-loop (cdr ss) g c note kind v (fx+ i 1)
+                            (cons ns acc-s) (cons (VoiceMod i (mpeslot-gen s) nb nt np) acc-c)))))))
+
+  ;; Apply channel or per-note expression update (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset) to allocator state.
+  ;; Per-note events (`note >= 0`) modify only the matching voice slot; channel-wide events (`note < 0`) also update defaults.
+  (def- apply-chan-mod ((st MpeAlloc) (g i64) (ch i64) (note i64) (kind i64) (v f64))
+      -> (pair MpeAlloc (list VoiceCmd))
+    (let* ((c (fxand ch 15))
+           (ch-wide (or (fx< note 0) (fx= kind 3)))
+           (cb (if (and ch-wide (or (fx= kind 0) (fx= kind 3))) (list-f64-set (mpealloc-chan-bend st) c (if (fx= kind 3) 0.0 v)) (mpealloc-chan-bend st)))
+           (ct (if (and ch-wide (or (fx= kind 1) (fx= kind 3))) (list-f64-set (mpealloc-chan-timbre st) c (if (fx= kind 3) 0.0 v)) (mpealloc-chan-timbre st)))
+           (cp (if (and ch-wide (or (fx= kind 2) (fx= kind 3))) (list-f64-set (mpealloc-chan-pressure st) c (if (fx= kind 3) 0.0 v)) (mpealloc-chan-pressure st)))
+           (upd (mod-slots-loop (mpealloc-slots st) (fxand g 15) c note kind v 0 nil nil))
+           (st2 (make-mpealloc (car upd) (mpealloc-n-voices st) (mpealloc-clock st)
+                               (mpealloc-lower-members st) (mpealloc-upper-members st)
+                               cb ct cp (mpealloc-rollovers st))))
+      (cons st2 (cdr upd))))
+
+  ;; Process one parsed `MidiEvent` through the MPE/UMP allocator, handling Note On/Off, MPE pitch/timbre/pressure,
+  ;; MIDI 2.0 per-note bend/pressure/CC74, `CC123` All Notes Off, and `CC121` Reset All Controllers.
+  (def mpe-process-event ((st MpeAlloc) (ev MidiEvent)) -> (pair MpeAlloc (list VoiceCmd))
+    (match ev
+      ((MidiNoteOn g ch note vel _) (mpe-note-on st g ch note vel))
+      ((MidiNoteOff g ch note _ _)
+       (if-some (rel (mpe-translate-note-off st g ch note))
+         (let ((ar (mpe-apply-release st rel)))
+           (cons (car ar) (if (cdr ar) (list rel) nil)))
+         (cons st nil)))
+      ((MidiPitchBend g ch bend _) (apply-chan-mod st g ch -1 0 bend))
+      ((MidiPerNoteBend g ch note bend) (apply-chan-mod st g ch note 0 bend))
+      ((MidiChanPress g ch pr) (apply-chan-mod st g ch -1 2 pr))
+      ((MidiPolyPress g ch note pr) (apply-chan-mod st g ch note 2 pr))
+      ((MidiPerNoteCtrl g ch note _ ctrl val)
+       (if (fx= ctrl 74) (apply-chan-mod st g ch note 1 val) (cons st nil)))
+      ((MidiCC g ch cc val _)
+       (cond
+         ;; CC74: MPE Y-axis Slide / Timbre.
+         ((fx= cc 74) (apply-chan-mod st g ch -1 1 val))
+         ;; CC123: All Notes Off on `(group, ch)`.
+         ((fx= cc 123)
+          (let* ((res (release-chan-loop (mpealloc-slots st) (fxand g 15) (fxand ch 15) 0 nil nil))
+                 (st2 (make-mpealloc (car res) (mpealloc-n-voices st) (mpealloc-clock st)
+                                     (mpealloc-lower-members st) (mpealloc-upper-members st)
+                                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
+                                     (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
+            (cons st2 (cdr res))))
+         ;; CC121: Reset All Controllers on `(group, ch)`.
+         ((fx= cc 121) (apply-chan-mod st g ch -1 3 0.0))
+         (t (cons st nil))))
+      (_ (cons st nil))))
+
+  ;; Convert MIDI note (`0..127`) plus normalized pitch bend `bend in [-1, 1]` and semitone `bend-range` to Hz.
+  (def mpe-note-freq-hz ((note i64) (bend f64) (bend-range f64)) -> f64
+    (let ((semi (f64+ (f64- (f64 note) 69.0) (f64* bend bend-range))))
+      (f64* 440.0 (mp/exp2 (f64/ semi 12.0))))))

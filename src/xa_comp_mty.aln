@@ -1433,10 +1433,19 @@
         (let ((ft (xa-mty-member-field (nth i ms) k mode cx)))
           (xa-mty-field-cands (cdr atoms) ms k mode cx (cons i seen) (if (eq ft 'none) acc (cons ft acc))))))))
 
-;; Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-(def xa-mty-field-type (st k mode pri cx)
-  (let ((rs (xa-mty-residual st pri cx)))
-    (xa-mty-join-all (xa-mty-field-cands (car rs) (cdr rs) (str k) (string-downcase (str mode)) cx nil nil) nil (nth 3 cx))))
+;; Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+(def xa-mty-filter-rec (atoms ms rsum cx acc)
+  (if (null atoms)
+    (reverse acc)
+    (let ((a (car atoms)))
+      (xa-mty-filter-rec (cdr atoms) ms rsum cx
+        (if (xa-mty-sum-may-p rsum (nth (car a) ms) (cdr a) cx) (cons a acc) acc)))))
+
+;; Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+(def xa-mty-field-type (st k mode pri rsum cx)
+  (let* ((rs (xa-mty-residual st pri cx))
+         (atoms (if (null rsum) (car rs) (xa-mty-filter-rec (car rs) (cdr rs) rsum cx nil))))
+    (xa-mty-join-all (xa-mty-field-cands atoms (cdr rs) (str k) (string-downcase (str mode)) cx nil nil) nil (nth 3 cx))))
 
 ;; Non-`nil` part of a type (for `__xa_nn`).
 (def xa-mty-nonnil (t0 subst)
@@ -1458,7 +1467,7 @@
 ;; default never binds as a refined newtype); returns `(type . dyn)`.
 (def xa-mty-eval-dflt (spec e env state dyn)
   (let* ((mr (xa-mty-sync (nth 1 spec) env state dyn))
-         (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-mty-cx state (cdr mr))))
+         (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-nth-safe 4 spec) (xa-mty-cx state (cdr mr))))
          (exp (car fr))
          (dr (xa-mty-sync e env state (cdr fr)))
          (_nt (if (null exp) t (xa-nt-gchk-refined (car dr) exp state (cdr dr)))))
@@ -1492,7 +1501,7 @@
        (let ((r (xa-mty-msrc (cdr spec) env state dyn nil))) (xa-gtyp-cont (car r) env kstk state (cdr r))))
       ((equal hd "__xa_mfld")
        (let* ((r (xa-mty-sync (nth 1 spec) env state dyn))
-              (ft (xa-mty-field-type (car r) (nth 2 spec) (nth 3 spec) (nth 4 spec) (xa-mty-cx state (cdr r)))))
+              (ft (xa-mty-field-type (car r) (nth 2 spec) (nth 3 spec) (nth 4 spec) (xa-nth-safe 5 spec) (xa-mty-cx state (cdr r)))))
          (xa-gtyp-cont (car ft) env kstk state (cdr ft))))
       ((equal hd "__xa_mdflt")
        (let ((r (xa-mty-eval-dflt spec e env state dyn))) (xa-gtyp-cont (car r) env kstk state (cdr r))))

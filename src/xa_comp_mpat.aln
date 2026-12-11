@@ -548,9 +548,9 @@
 (def xa-mpat-wild-p (p)
   (and (symbolp p) (not (null p)) (equal (str p) "_")))
 
-;; Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-(def xa-mpat-fsdx (msdx kstr mode pri)
-  (xa-mpat-mark nil (list '__xa_mfld msdx (string-to-symbol kstr) mode pri)))
+;; Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+(def xa-mpat-fsdx (msdx kstr mode pri rsum)
+  (xa-mpat-mark nil (list '__xa_mfld msdx (string-to-symbol kstr) mode pri rsum)))
 
 ;; Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 ;; `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
@@ -737,7 +737,7 @@
       (t (if fnn 'rk 'has)))))
 
 ;; Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-(def xa-mpat-pc-fields (fs m msdx top closed ctx items hks nreq gid)
+(def xa-mpat-pc-fields (fs m msdx top closed rsum ctx items hks nreq gid)
   (if (null fs)
     (list (reverse items) hks nreq gid)
     (let* ((f (car fs))
@@ -755,8 +755,8 @@
                    (cond ((eq hkd 'has) (cons h hks)) ((eq hkd 'rk) (cons rk hks)) (t hks))
                    hks))
            (nreq1 (if (or (equal mode "req") (and closed (eq hkd 'always))) (+ nreq 1) nreq)))
-      (xa-mpat-pc-fields (cdr fs) m msdx top closed ctx
-        (cons (list 1 f m msdx rk h top cached hkd defer-p) items)
+      (xa-mpat-pc-fields (cdr fs) m msdx top closed rsum ctx
+        (cons (list 1 f m msdx rk h top cached hkd defer-p rsum) items)
         hks1 nreq1 (cdr g2)))))
 
 ;; Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
@@ -764,12 +764,13 @@
 (def xa-mpat-pc-record (p v sdx top rem steps gid ctx)
   (let* ((pr (xa-mpat-parse-rec p))
          (closed (not (nth 1 pr)))
+         (rsum (xa-mpat-summary p (nth 2 ctx) (nth 3 ctx)))
          (sm (if top (nth 6 ctx) nil))
          (steps1 (cond
                    ((eq sm t) steps)
                    ((and (symbolp sm) (not (null sm))) (cons (list 't sm) steps))
                    (t (cons (list 't (list '__xa_b_mapp v)) steps))))
-         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed ctx nil nil 0 gid))
+         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed rsum ctx nil nil 0 gid))
          (tail (if closed (cons (list 2 v (nth 2 fr) (reverse (nth 1 fr))) rem) rem)))
     (list (xa-mpat-rev-items (reverse (nth 0 fr)) tail) steps1 (nth 3 fr))))
 
@@ -785,25 +786,26 @@
          (cached (nth 7 it))
          (hkd (nth 8 it))
          (defer-p (nth 9 it))
+         (rsum (nth 10 it))
          (kstr (car f))
          (mode (nth 1 f))
          (qk (list 'quote (string-to-symbol kstr))))
     (if defer-p
       (list rem steps
-        (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri m qk hkd) dflts)
+        (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri m qk hkd rsum) dflts)
         gid)
       (let* ((s1 (if (not (null cached)) steps (cons (list 'b rk (xa-mpat-many (list '__xa_b_map-get m qk))) steps)))
              (s2 (if (eq hkd 'has) (cons (list 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk)))) s1) s1))
              (pres (cond ((eq hkd 'has) hk) ((eq hkd 'rk) rk) (t nil))))
         (cond
           ((equal mode "req")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri) nil) rem)
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri rsum) nil) rem)
              (if (null pres) s2 (cons (list 't pres) s2)) dflts gid))
           ((equal mode "opt")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri) nil) rem) s2 dflts gid))
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri rsum) nil) rem) s2 dflts gid))
           (t
            (list rem s2
-             (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri nil nil nil) dflts)
+             (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri nil nil nil rsum) dflts)
              gid)))))))
 
 ;; Compiles one pattern item; returns `(stk steps outs gid)`.
@@ -887,7 +889,7 @@
                  b1))
            (ptest (if (and (not (null dm)) (eq dhkd 'rk)) rk pres0))
            (rw (xa-mac-rw-eval (nth 3 d) nil stbl gid))
-           (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d))))
+           (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d) (nth 11 d))))
            (gp (xa-mac-gensym (cdr rw)))
            (tmp (car gp)))
       (xa-mpat-pc-dflts (cdr ds) (cons (list tmp (list 'if ptest rk wrapped)) b2)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -327,8 +341,17 @@ func xaAirPwfSafeInstP(ins any) any {
 	op := xaAirPwfOp(ins)
 	if alEqual(op, "call.rt") {
 		rtn := xaAirVCalleeName(xaAirInstArgs(ins))
-		return ((xaListLen(xaAirInstArgs(ins)) == 2) &&
-			(alEqual(rtn, "rt_w1d_vec_writable") || alEqual(rtn, "rt_w1d_in_nursery")))
+		na := xaListLen(xaAirInstArgs(ins))
+		return (((na == 1) && alEqual(rtn, "rt_w1d_hash_seed")) ||
+			((na == 2) &&
+				(alEqual(rtn, "rt_w1d_vec_writable") ||
+					alEqual(rtn, "rt_w1d_in_nursery") ||
+					alEqual(rtn, "rt_b_i64_vec_len") ||
+					alEqual(rtn, "rt_b_i32_vec_len") ||
+					alEqual(rtn, "rt_b_f64_vec_len") ||
+					alEqual(rtn, "rt_b_f32_vec_len") ||
+					alEqual(rtn, "rt_b_u8_vec_len"))) ||
+			((na == 3) && (alEqual(rtn, "rt_b_i32_vec_ref") || alEqual(rtn, "rt_b_u8_vec_ref"))))
 	} else {
 		return xaAirPwfSafeOpP(op)
 	}
@@ -1390,13 +1413,57 @@ func xaAirPwfBarrierP(b any, blk any, es any, irr any, rn any) any {
 	)
 }
 
-// True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
-// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
-// in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
-// every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
-// sandbox, subtag and ownership checks each time, which outweighs that spill.
-func xaAirPwfCarryOkP(blk any, b any, ev any) any {
-	return ((xaListLen(xaAirBlkParams(blk)) <= 6) || alHas(ev, b))
+// Count of GPR-class header parameters in `ps` (excluding FP/SIMD parameters `f64`/`f32`/`(vec ...)`).
+// local
+func xaAirPwfGpCnt(ps any, n int64) int64 {
+	if (ps == nil) {
+		return n
+	} else {
+		ty := xaAirVParamType(alHead(ps))
+		return xaAirPwfGpCnt(
+			alTail(ps),
+			func() any { if (pairp(ty) || alEqual(alStr(ty), "f64") || alEqual(alStr(ty), "f32")) { return n }; return alWrap((n + 1)) }(),
+		)
+	}
+}
+
+// True when parameter list `ps` carries at least one packed-vector container (`u8/i32/i64/f64/f32-vec`).
+// local
+func xaAirPwfHasPvecP(ps any) any {
+	if (ps == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		p := alHead(ps)
+		return alAnd(pairp(alTail(alTail(p))), func() any { return xaAirOptLicmPvecKindP(nth(2, p)) })
+	}()) {
+		return true
+	} else {
+		return xaAirPwfHasPvecP(alTail(ps))
+	}
+}
+
+// True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
+// outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
+// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
+// while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+func xaAirPwfCarryOkP(blk any, b any, es any, blocks any, ev any) any {
+	ps := xaAirBlkParams(blk)
+	np := xaListLen(ps)
+	if (np <= 6) {
+		return true
+	} else if alHas(ev, b) {
+		return true
+	} else if alTruthy(xaAirPwfVersionedP(blk, es, blocks)) {
+		return nil
+	} else {
+		ngp := xaAirPwfGpCnt(ps, 0)
+		return alOr(
+			(ngp <= 9),
+			func() any {
+				return alAnd((ngp <= 12), func() any { return xaAirPwfHasPvecP(ps) })
+			},
+		)
+	}
 }
 
 // Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
@@ -1553,7 +1620,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 		es := alGet(preds, b)
 		hard := xaAirPwfBarrierP(b, blk, es, irr, rn)
 		cyc := alAnd((!alTruthy(hard)), func() any { return xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) })
-		carry := alAnd(cyc, func() any { return xaAirPwfCarryOkP(blk, b, ev) })
+		carry := alAnd(cyc, func() any { return xaAirPwfCarryOkP(blk, b, es, blocks, ev) })
 		jr := func() any {
 			if (alTruthy(hard) || (alTruthy(cyc) && (!(alTruthy(pass2) && alTruthy(carry))))) {
 				return alCons(map[any]any{}, fl)
@@ -1912,10 +1979,10 @@ func xaAirPwfAssemble(bv any, i any, nb any, hmap any, extra any, acc any) any {
 	}
 }
 
-// Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
-// the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-// dominance data its header joins need. The cycle headers with more than six parameters that may carry
-// (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+// Three-walk proof pass: walk 1 treats cycle headers as barriers (discovering proofs established inside loops);
+// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
+// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
+// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any) any {
 	ev := xaAirPwfEveryHdrs(
 		alHead(rr),
@@ -1942,8 +2009,9 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 	if (alLen(nth(2, w1)) == 0) {
 		return w1
 	} else {
+		dom := xaAirPwfDomInfo(rr, blocks, alLen(blocks), preds)
 		fl1 := nth(1, w1)
-		return xaAirPwfWalk(
+		w2 := xaAirPwfWalk(
 			alHead(rr),
 			blocks,
 			preds,
@@ -1952,10 +2020,28 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 			wsite,
 			nth(0, w1),
 			[]any{nth(0, fl1), nil, nth(2, fl1), nth(3, fl1), nth(4, fl1)},
-			xaAirPwfDomInfo(rr, blocks, alLen(blocks), preds),
+			dom,
 			map[any]any{},
 			ev,
 		)
+		fl2 := nth(1, w2)
+		if (nth(1, fl2) == nil) {
+			return w2
+		} else {
+			return xaAirPwfWalk(
+				alHead(rr),
+				blocks,
+				preds,
+				irr,
+				alTail(rr),
+				wsite,
+				nth(0, w2),
+				[]any{nth(0, fl2), nil, nth(2, fl2), nth(3, fl2), nth(4, fl2)},
+				dom,
+				map[any]any{},
+				ev,
+			)
+		}
 	}
 }
 
@@ -2101,13 +2187,21 @@ func xaAirPwfEntryLoopP(blocks any, b any, nb any, ename any) any {
 	}
 }
 
-// True when some `blk-ref` operand of `ops` names the block `bname`.
+// True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`.
 func xaAirPwfNamesBlkP(ops any, bname any) any {
 	if (ops == nil) {
 		return nil
 	} else if (pairp(alHead(ops)) &&
 		alEq(xaAirVOpTag(alHead(ops)), alSym("blk-ref")) &&
 		alEqual(xaAirVOpArg1(alHead(ops)), bname)) {
+		return true
+	} else if (pairp(alHead(ops)) &&
+		alEq(xaAirVOpTag(alHead(ops)), alSym("sw-arm")) &&
+		pairp(alTail(alHead(ops))) &&
+		pairp(alTail(alTail(alHead(ops)))) &&
+		pairp(nth(2, alHead(ops))) &&
+		alEq(xaAirVOpTag(nth(2, alHead(ops))), alSym("blk-ref")) &&
+		alEqual(xaAirVOpArg1(nth(2, alHead(ops))), bname)) {
 		return true
 	} else {
 		return xaAirPwfNamesBlkP(alTail(ops), bname)

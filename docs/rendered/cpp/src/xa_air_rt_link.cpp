@@ -251,8 +251,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -383,7 +382,12 @@ template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1385,7 +1389,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     _x_th_2
   );
-  return xa_air_rt_bclo_add_specs(
+  [[maybe_unused]] const auto _x_th_4 = xa_air_rt_bclo_add_specs(
     sexp(
       sexp("bytes_u16_at", int64_t{2}),
       sexp("bytes_u56_at", int64_t{2}),
@@ -1456,6 +1460,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     _x_th_3
   );
+  return xa_air_rt_bclo_add_specs(xa_word_u64_bclo_specs(), _x_th_4);
 }
 
 /// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
@@ -2224,19 +2229,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_rt_scan_qval_loop(al_cons(al_cons(slot, al_tail(x)), rem), (flags | int64_t{4}));
       } else if (al_is_sym(hd) && al_equal(al_str(hd), "__xa_vec_lit")) {
         const auto elems = al_tail(x);
-        const auto n = xa_list_len(elems);
-        const auto staged = al_or((n == int64_t{0}), [&]() -> AlVal { return xa_init_qvec_staged_p(slot, n); });
-        const auto slot1 = [&]() -> AlVal {
-          if (n == int64_t{0}) {
-            return slot;
-          } else if (al_truthy(staged)) {
-            return al_fx_add(slot, n);
-          } else {
-            return al_fx_add(slot, int64_t{1});
-          }
-        }();
-        const auto f1 = (flags | (al_truthy(staged) ? int64_t{64} : int64_t{72}));
-        return xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(elems, slot1, rem), f1);
+        if (!al_truthy(xa_air_proper_list_p(elems))) {
+          throw std::runtime_error(al_str("Malformed vector literal: improper argument list"));
+        } else {
+          const auto n = xa_list_len(elems);
+          const auto staged = al_or((n == int64_t{0}), [&]() -> AlVal { return xa_init_qvec_staged_p(slot, n); });
+          const auto slot1 = [&]() -> AlVal {
+            if (n == int64_t{0}) {
+              return slot;
+            } else if (al_truthy(staged)) {
+              return al_fx_add(slot, n);
+            } else {
+              return al_fx_add(slot, int64_t{1});
+            }
+          }();
+          const auto f1 = (flags | (al_truthy(staged) ? int64_t{64} : int64_t{72}));
+          return xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(elems, slot1, rem), f1);
+        }
       } else {
         const auto s1 = al_fx_add(slot, int64_t{1});
         return xa_air_rt_scan_qval_loop(

@@ -908,9 +908,9 @@ fun xaMpatWildP(p: Any?): Any? {
     return (symbolp(p) && p != null && p.toString() == "_")
 }
 
-// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-fun xaMpatFsdx(msdx: Any?, kstr: Any?, mode: Any?, pri: Any?): Any? {
-    return xaMpatMark(null, listOf("__xa_mfld", msdx, stringToSymbol(kstr), mode, pri))
+// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+fun xaMpatFsdx(msdx: Any?, kstr: Any?, mode: Any?, pri: Any?, rsum: Any?): Any? {
+    return xaMpatMark(null, listOf("__xa_mfld", msdx, stringToSymbol(kstr), mode, pri, rsum))
 }
 
 // Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
@@ -1296,7 +1296,7 @@ fun xaMpatFieldHkind(f: Any?, closed: Any?, top: Any?, ctx: Any?): Any? {
 }
 
 // Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-fun xaMpatPcFields(fs: Any?, m: Any?, msdx: Any?, top: Any?, closed: Any?, ctx: Any?, items: Any?, hks: Any?, nreq: Any?, gid: Any?): Any? {
+fun xaMpatPcFields(fs: Any?, m: Any?, msdx: Any?, top: Any?, closed: Any?, rsum: Any?, ctx: Any?, items: Any?, hks: Any?, nreq: Any?, gid: Any?): Any? {
     if (fs == null) {
         return listOf(reverse(items), hks, nreq, gid)
     } else {
@@ -1335,8 +1335,9 @@ fun xaMpatPcFields(fs: Any?, m: Any?, msdx: Any?, top: Any?, closed: Any?, ctx: 
             msdx,
             top,
             closed,
+            rsum,
             ctx,
-            Pair(listOf(1L, f, m, msdx, rk, h, top, cached, hkd, deferP), items),
+            Pair(listOf(1L, f, m, msdx, rk, h, top, cached, hkd, deferP, rsum), items),
             hks1,
             nreq1,
             g2.second
@@ -1349,6 +1350,7 @@ fun xaMpatPcFields(fs: Any?, m: Any?, msdx: Any?, top: Any?, closed: Any?, ctx: 
 fun xaMpatPcRecord(p: Any?, v: Any?, sdx: Any?, top: Any?, rem: Any?, steps: Any?, gid: Any?, ctx: Any?): Any? {
     val pr = xaMpatParseRec(p)
     val closed = !(nth(1L, pr) != null)
+    val rsum = xaMpatSummary(p, nth(2L, ctx), nth(3L, ctx))
     val sm = if (top != null) nth(6L, ctx) else null
     val steps1 = run {
         when {
@@ -1363,7 +1365,7 @@ fun xaMpatPcRecord(p: Any?, v: Any?, sdx: Any?, top: Any?, rem: Any?, steps: Any
             }
         }
     }
-    val fr = xaMpatPcFields(nth(0L, pr), v, sdx, top, closed, ctx, null, null, 0L, gid)
+    val fr = xaMpatPcFields(nth(0L, pr), v, sdx, top, closed, rsum, ctx, null, null, 0L, gid)
     val tail = if (closed != null) Pair(listOf(2L, v, nth(2L, fr), reverse(nth(1L, fr))), rem) else rem
     return listOf(xaMpatRevItems(reverse(nth(0L, fr)), tail), steps1, nth(3L, fr))
 }
@@ -1380,6 +1382,7 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
     val cached = nth(7L, it)
     val hkd = nth(8L, it)
     val deferP = nth(9L, it)
+    val rsum = nth(10L, it)
     val kstr = f.first
     val mode = nth(1L, f)
     val qk = listOf("quote", stringToSymbol(kstr))
@@ -1392,13 +1395,14 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
                 rk,
                 hk,
                 nth(3L, f),
-                xaMpatFsdx(msdx, kstr, "dflt", pri),
+                xaMpatFsdx(msdx, kstr, "dflt", pri, rsum),
                 msdx,
                 kstr,
                 pri,
                 m,
                 qk,
-                hkd
+                hkd,
+                rsum
             ), dflts),
             gid
         )
@@ -1421,7 +1425,7 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
         when {
             mode == "req" -> {
                 return listOf(
-                    Pair(listOf(0L, nth(2L, f), rk, xaMpatFsdx(msdx, kstr, "req", pri), null), rem),
+                    Pair(listOf(0L, nth(2L, f), rk, xaMpatFsdx(msdx, kstr, "req", pri, rsum), null), rem),
                     if (pres == null) s2 else Pair(listOf(true, pres), s2),
                     dflts,
                     gid
@@ -1429,7 +1433,7 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
             }
             mode == "opt" -> {
                 return listOf(
-                    Pair(listOf(0L, nth(2L, f), rk, xaMpatFsdx(msdx, kstr, "opt", pri), null), rem),
+                    Pair(listOf(0L, nth(2L, f), rk, xaMpatFsdx(msdx, kstr, "opt", pri, rsum), null), rem),
                     s2,
                     dflts,
                     gid
@@ -1444,13 +1448,14 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
                         rk,
                         pres,
                         nth(3L, f),
-                        xaMpatFsdx(msdx, kstr, "dflt", pri),
+                        xaMpatFsdx(msdx, kstr, "dflt", pri, rsum),
                         msdx,
                         kstr,
                         pri,
                         null,
                         null,
-                        null
+                        null,
+                        rsum
                     ), dflts),
                     gid
                 )
@@ -1598,7 +1603,10 @@ fun xaMpatPcDflts(ds: Any?, binds: Any?, outs: Any?, gid: Any?, stbl: Any?): Any
         val b2 = if (dm != null && dhkd == "has") Pair(listOf(pres0, listOf("if", rk, true, xaMpatMany(listOf("__xa_b_map-has", dm, dqk)))), b1) else b1
         val ptest = if (dm != null && dhkd == "rk") rk else pres0
         val rw = xaMacRwEval(nth(3L, d), null, stbl, gid)
-        val wrapped = xaMpatMark(rw.first, listOf("__xa_mdflt", nth(5L, d), stringToSymbol(nth(6L, d)), nth(7L, d)))
+        val wrapped = xaMpatMark(
+            rw.first,
+            listOf("__xa_mdflt", nth(5L, d), stringToSymbol(nth(6L, d)), nth(7L, d), nth(11L, d))
+        )
         val gp = xaMacGensym(rw.second)
         val tmp = gp.first
         return xaMpatPcDflts(

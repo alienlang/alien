@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -927,10 +941,7 @@ func xaAirOptGvnFilterKeys(keys any, src any, acc any) any {
 	}
 }
 
-// Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
-// (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
-// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
-// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+// Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe).
 func xaAirOptGvnFilterPure(pm any) any {
 	if (alLen(alVecRef(pm, 0)) == 0) {
 		return pm
@@ -1134,6 +1145,8 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					return av
 				} else if alEqual(op, "h.arena.exit") {
 					return xaAirOptGvnAvEmpty()
+				} else if ((!alTruthy(hi)) && (attrs == nil) && (alEqual(op, "l.store") || alEqual(op, "l.storex"))) {
+					return xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
 				} else if alTruthy(xaAirOptGvnBarrierP(op, attrs)) {
 					return xaAirOptGvnFilterPure(av)
 				} else {
@@ -5572,9 +5585,9 @@ func xaAirOptLKindGuardFold(fn any) any {
 // straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 // FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-func xaAirOptLFn(fn0 any) any {
-	f0 := xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))
-	f1 := xaAirOptLicmFn(f0)
+func xaAirOptLFnPre(fn0 any) any {
+	f0 := xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))
+	f1 := xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
 	caps1 := xaAirFnCaps(f1)
 	f2 := func() any {
 		if ((!(alEq(f1, f0))) &&
@@ -5586,7 +5599,11 @@ func xaAirOptLFn(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirWproofLCheck(xaAirOptLvIdTrampFn(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))))
+	return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))
+}
+
+func xaAirOptLFn(fn0 any) any {
+	return xaAirOptLFnPost(xaAirOptLFnPre(fn0))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
@@ -5747,7 +5764,7 @@ func xaAirOptLMod(lmod any) any {
 		return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
 	} else {
 		fns0 := xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-		fns1 := xaAirOptParLFns(fns0)
+		fns1 := xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)), nil)
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))

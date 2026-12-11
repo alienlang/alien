@@ -1,0 +1,289 @@
+;;; lib/browser/net_tab_access.aln -- Zero-import AlienBrowser TabPolicy & IPC scalar decision kernel.
+;;;
+;;; Pure (--caps none --strict-types), ZERO imports, fx* scalar arithmetic only, so build/alien-lean
+;;; extracts every function cleanly into bench/verify/os/OsNetBrowserTabExtracted.lean for Lean 4
+;;; proofs BT1..BT8.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 6.1, 7.1 (BT1..BT8).
+
+(module browser.net_tab_access
+  (export
+    ;; Normative scalar constants
+    TAB-ACC-LIMB28-MAX TAB-ACC-MAX-ID TAB-ACC-SINK-IPC-LOCAL
+    TAB-ACC-HDR-SINGLE-MAX TAB-ACC-HDR-AGG-MAX TAB-ACC-IPC-FRAME-MAX
+    TAB-ACC-RES-DOC-NAV TAB-ACC-RES-FETCH-XHR TAB-ACC-RES-IMG TAB-ACC-RES-EMBED
+    TAB-ACC-MODE-SAME-ORIGIN TAB-ACC-MODE-NO-CORS TAB-ACC-MODE-CORS TAB-ACC-MODE-NAVIGATE
+    TAB-ACC-CAP-EMBED TAB-ACC-CAP-EXTERNAL-NAV TAB-ACC-CAP-ALL-VALID
+    TAB-ACC-CAUSE-PRE-LOCAL TAB-ACC-CAUSE-POST-PEER
+    TAB-ACC-METHOD-GET TAB-ACC-METHOD-HEAD TAB-ACC-METHOD-POST TAB-ACC-METHOD-OTHER
+    TAB-ACC-EXIT-ADMISSION-FAIL TAB-ACC-EXIT-PRE-BIND-CANCEL TAB-ACC-EXIT-CLOSE TAB-ACC-EXIT-CLOSE-RETIRE
+    TAB-ACC-RECEIPT-ACTIVE TAB-ACC-RECEIPT-TIMED-OUT TAB-ACC-RECEIPT-RETIRED TAB-ACC-RECEIPT-CONSUMED
+    TAB-ACC-STATUS-NON-3XX TAB-ACC-STATUS-REDIRECT-3XX TAB-ACC-STATUS-OTHER-3XX
+    ;; Scalar validators
+    tab-acc-flag-p tab-acc-limb28-p tab-acc-id-p
+    ;; Section 7.1 atomic scalar roots
+    tab-acc-token-ok tab-acc-kind-cap-ok tab-acc-hdr-allowed-ok tab-acc-redirect-taint
+    tab-acc-cors-expose-ok tab-acc-prov-ipc-ok tab-acc-wasm-preflight-ok tab-acc-ipc-budget-ok
+    ;; BT1..BT8 composite scalar roots
+    browser-tab-admit-ok browser-tab-status-3xx-class browser-tab-cors-read-ok
+    browser-tab-redirect-taint-ok browser-tab-nopreflight-ok browser-tab-nav-token-limbs-ok
+    browser-tab-ticket-custody-ok browser-tab-ipc-prov-ok browser-tab-publish-cut-ok)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Normative Scalar Constants (Design Sections 6.1, 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum unsigned 28-bit limb of a 56-bit nav_token (2^28 - 1).
+  (def TAB-ACC-LIMB28-MAX () -> i64 268435455)
+  ;; Shared 52-bit positive ID ceiling (2^52 - 1).
+  (def TAB-ACC-MAX-ID () -> i64 4503599627370495)
+  ;; Real os_access SINK-IPC-LOCAL bit (4, never legacy 1).
+  (def TAB-ACC-SINK-IPC-LOCAL () -> i64 4)
+  ;; WHATWG Fetch single safelisted header value byte cap.
+  (def TAB-ACC-HDR-SINGLE-MAX () -> i64 128)
+  ;; WHATWG Fetch aggregate safelisted request-header value byte cap.
+  (def TAB-ACC-HDR-AGG-MAX () -> i64 1024)
+  ;; Maximum IPC frames charged to net domain quota.
+  (def TAB-ACC-IPC-FRAME-MAX () -> i64 128)
+
+  ;; Resource kinds (matching browser.net_tab).
+  (def TAB-ACC-RES-DOC-NAV () -> i64 0)
+  (def TAB-ACC-RES-FETCH-XHR () -> i64 1)
+  (def TAB-ACC-RES-IMG () -> i64 2)
+  (def TAB-ACC-RES-EMBED () -> i64 3)
+
+  ;; Fetch modes (matching browser.net_tab / browser.cors).
+  (def TAB-ACC-MODE-SAME-ORIGIN () -> i64 0)
+  (def TAB-ACC-MODE-NO-CORS () -> i64 1)
+  (def TAB-ACC-MODE-CORS () -> i64 2)
+  (def TAB-ACC-MODE-NAVIGATE () -> i64 3)
+
+  ;; Capability mask bits (matching browser.limits).
+  (def TAB-ACC-CAP-EMBED () -> i64 16)
+  (def TAB-ACC-CAP-EXTERNAL-NAV () -> i64 256)
+  (def TAB-ACC-CAP-ALL-VALID () -> i64 511)
+
+  ;; Cause-origin classification tags.
+  (def TAB-ACC-CAUSE-PRE-LOCAL () -> i64 0)
+  (def TAB-ACC-CAUSE-POST-PEER () -> i64 1)
+
+  ;; Method classification codes for actual-host_origin no-preflight guard.
+  (def TAB-ACC-METHOD-GET () -> i64 1)
+  (def TAB-ACC-METHOD-HEAD () -> i64 2)
+  (def TAB-ACC-METHOD-POST () -> i64 3)
+  (def TAB-ACC-METHOD-OTHER () -> i64 4)
+
+  ;; Four live reservation exits (Section 6.1).
+  (def TAB-ACC-EXIT-ADMISSION-FAIL () -> i64 1)
+  (def TAB-ACC-EXIT-PRE-BIND-CANCEL () -> i64 2)
+  (def TAB-ACC-EXIT-CLOSE () -> i64 3)
+  (def TAB-ACC-EXIT-CLOSE-RETIRE () -> i64 4)
+
+  ;; Owner-qualified receipt custody states (CloseTimedOut is non-consuming interim).
+  (def TAB-ACC-RECEIPT-ACTIVE () -> i64 0)
+  (def TAB-ACC-RECEIPT-TIMED-OUT () -> i64 1)
+  (def TAB-ACC-RECEIPT-RETIRED () -> i64 2)
+  (def TAB-ACC-RECEIPT-CONSUMED () -> i64 3)
+
+  ;; HTTP 3xx status classification distinguishing redirects (301/302/303/307/308) from 304/other 3xx.
+  (def TAB-ACC-STATUS-NON-3XX () -> i64 0)
+  (def TAB-ACC-STATUS-REDIRECT-3XX () -> i64 1)
+  (def TAB-ACC-STATUS-OTHER-3XX () -> i64 2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Scalar Domain Validators
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a closed 0/1 boolean flag.
+  (def tab-acc-flag-p ((x i64)) -> bool
+    (or (fx= x 0) (fx= x 1)))
+
+  ;; True iff x lies in the unsigned 28-bit limb range [0, 2^28 - 1].
+  (def tab-acc-limb28-p ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x 268435455)))
+
+  ;; True iff x lies in the positive 52-bit ID domain [1, 2^52 - 1].
+  (def tab-acc-id-p ((x i64)) -> bool
+    (and (fx>= x 1) (fx<= x 4503599627370495)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Section 7.1 Atomic Scalar Roots & BT1..BT8 Decision Roots
+  ;; ---------------------------------------------------------------------------
+
+  ;; BT5 / Section 7.1 BT1: split-limb (hi28, lo28) 56-bit nav_token bounds, non-zero, and equality.
+  ;; Rejects negative sentinels (-1, -1), limbs >= 2^28, and the all-zero token (0, 0).
+  (def tab-acc-token-ok ((hi28 i64) (lo28 i64) (exp-hi28 i64) (exp-lo28 i64)) -> bool
+    (and (tab-acc-limb28-p hi28)
+         (tab-acc-limb28-p lo28)
+         (tab-acc-limb28-p exp-hi28)
+         (tab-acc-limb28-p exp-lo28)
+         (or (fx> hi28 0) (fx> lo28 0))
+         (or (fx> exp-hi28 0) (fx> exp-lo28 0))
+         (fx= hi28 exp-hi28)
+         (fx= lo28 exp-lo28)))
+
+  ;; BT5 alias: split-limb (hi28, lo28) 56-bit nav_token bounds & equality.
+  (def browser-tab-nav-token-limbs-ok ((hi28 i64) (lo28 i64) (exp-hi28 i64) (exp-lo28 i64)) -> bool
+    (tab-acc-token-ok hi28 lo28 exp-hi28 exp-lo28))
+
+  ;; Resource-kind capability confinement against TabPolicy cap_mask (0..511) and tab_initiated flag.
+  ;; RES-EMBED requires CAP-EMBED (16); tab-initiated RES-DOC-NAV requires CAP-EXTERNAL-NAV (256).
+  (def tab-acc-kind-cap-ok ((kind i64) (cap-mask i64) (tab-initiated i64)) -> bool
+    (and (fx>= cap-mask 0)
+         (fx<= cap-mask 511)
+         (tab-acc-flag-p tab-initiated)
+         (cond
+           ((fx= kind 0) (or (fx= tab-initiated 0) (fx= (fxand cap-mask 256) 256)))
+           ((fx= kind 1) t)
+           ((fx= kind 2) t)
+           ((fx= kind 3) (fx= (fxand cap-mask 16) 16))
+           (t nil))))
+
+  ;; Universal restricted-header refusal: hdr_class == 0 (non-restricted) allowed; 1 (restricted) or
+  ;; any out-of-range class denied fail-closed.
+  (def tab-acc-hdr-allowed-ok ((hdr-class i64)) -> bool
+    (fx= hdr-class 0))
+
+  ;; BT1: tab admission, HTTPS scheme, host_origin default-deny, fetch mode, capability mask & headers.
+  (def browser-tab-admit-ok ((live i64) (scheme-https i64) (target-eq-host i64) (host-granted i64)
+                             (mode i64) (kind i64) (cap-mask i64) (tab-initiated i64)
+                             (hdr-class i64)) -> bool
+    (and (fx= live 1)
+         (fx= scheme-https 1)
+         (tab-acc-flag-p target-eq-host)
+         (tab-acc-flag-p host-granted)
+         (or (fx= target-eq-host 0) (fx= host-granted 1))
+         (fx>= mode 0)
+         (fx<= mode 3)
+         (tab-acc-kind-cap-ok kind cap-mask tab-initiated)
+         (tab-acc-hdr-allowed-ok hdr-class)))
+
+  ;; Classify HTTP status: 1 for followable redirect (301/302/303/307/308), 2 for non-redirect 3xx
+  ;; (e.g. 304 Not Modified), 0 for non-3xx.
+  (def browser-tab-status-3xx-class ((status i64)) -> i64
+    (cond
+      ((or (fx= status 301) (fx= status 302) (fx= status 303) (fx= status 307) (fx= status 308)) 1)
+      ((and (fx>= status 300) (fx<= status 399)) 2)
+      (t 0)))
+
+  ;; Section 7.1 BT5: CORS ACAO response readability gate.
+  ;; CRED-INCLUDE forbids ACAO '*'; when tab_origin != host_origin, ACAO MUST be exposed to JS and match.
+  (def tab-acc-cors-expose-ok ((tab-eq-host i64) (acao-exposed i64) (acao-matches i64)
+                               (cred-include i64) (is-star i64)) -> bool
+    (and (tab-acc-flag-p tab-eq-host)
+         (tab-acc-flag-p acao-exposed)
+         (tab-acc-flag-p acao-matches)
+         (tab-acc-flag-p cred-include)
+         (tab-acc-flag-p is-star)
+         (not (and (fx= cred-include 1) (fx= is-star 1)))
+         (or (fx= tab-eq-host 1)
+             (and (fx= acao-exposed 1) (fx= acao-matches 1)))))
+
+  ;; BT2: origin/cookie/CORS ACAO fail-closed readability & 302 redirect vs 304 non-redirect distinction.
+  ;; Rejects all 3xx statuses (both redirect 301/302/303/307/308 and non-redirect 304) fail-closed and
+  ;; requires Set-Cookie stripping plus tab-acc-cors-expose-ok.
+  (def browser-tab-cors-read-ok ((status i64) (is-redirect i64) (tab-eq-host i64)
+                                 (acao-exposed i64) (acao-matches i64) (cred-include i64)
+                                 (is-star i64) (set-cookie-stripped i64)) -> bool
+    (and (fx>= status 100)
+         (fx<= status 599)
+         (fx= (browser-tab-status-3xx-class status) 0)
+         (fx= is-redirect 0)
+         (fx= set-cookie-stripped 1)
+         (tab-acc-cors-expose-ok tab-eq-host acao-exposed acao-matches cred-include is-star)))
+
+  ;; Sticky cross-origin redirect taint transition: returns 1 once tainted or cross-origin, else 0.
+  (def tab-acc-redirect-taint ((tainted i64) (cross-origin i64)) -> i64
+    (if (and (fx= tainted 0) (fx= cross-origin 0)) 0 1))
+
+  ;; BT3: redirect taint monotonicity (prev_tainted == 1 or cross_origin == 1 forces next_tainted == 1).
+  (def browser-tab-redirect-taint-ok ((prev-tainted i64) (cross-origin i64) (next-tainted i64)) -> bool
+    (and (tab-acc-flag-p prev-tainted)
+         (tab-acc-flag-p cross-origin)
+         (tab-acc-flag-p next-tainted)
+         (fx= next-tainted (tab-acc-redirect-taint prev-tainted cross-origin))))
+
+  ;; Section 7.1 BT7: actual-host_origin Wasm no-preflight scalar gate.
+  ;; When target != host_origin, requires safelisted method, safelisted headers, and <= 1,024 B aggregate.
+  (def tab-acc-wasm-preflight-ok ((target-eq-host i64) (method-safe i64) (hdr-safelist-ok i64)
+                                  (agg-hdr-bytes i64)) -> bool
+    (and (tab-acc-flag-p target-eq-host)
+         (tab-acc-flag-p method-safe)
+         (tab-acc-flag-p hdr-safelist-ok)
+         (fx>= agg-hdr-bytes 0)
+         (or (fx= target-eq-host 1)
+             (and (fx= method-safe 1)
+                  (fx= hdr-safelist-ok 1)
+                  (fx<= agg-hdr-bytes 1024)))))
+
+  ;; BT4: actual-host_origin no-preflight guard enforcing {GET, HEAD, POST} (rejecting PUT/DELETE),
+  ;; exact browser/cors.aln 4-header safelist, <= 128 B single-header cap, and <= 1,024 B aggregate cap.
+  (def browser-tab-nopreflight-ok ((target-eq-host i64) (method-code i64) (hdr-safelist-ok i64)
+                                   (max-single-hdr-bytes i64) (agg-hdr-bytes i64)) -> bool
+    (let ((method-safe (if (or (fx= method-code 1) (fx= method-code 2) (fx= method-code 3)) 1 0))
+          (hdrs-ok (if (and (fx= hdr-safelist-ok 1)
+                            (fx>= max-single-hdr-bytes 0)
+                            (fx<= max-single-hdr-bytes 128))
+                     1 0)))
+      (and (fx>= max-single-hdr-bytes 0)
+           (tab-acc-wasm-preflight-ok target-eq-host method-safe hdrs-ok agg-hdr-bytes))))
+
+  ;; BT6: owner-qualified (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id) receipt custody across
+  ;; all 4 live exits + generation teardown + non-consuming CloseTimedOut:
+  ;; Exit 1 (ADMISSION-FAIL), Exit 2 (PRE-BIND-CANCEL), Exit 4 (CLOSE-RETIRE) allow ONLY -> RETIRED (2);
+  ;; Exit 3 (CLOSE / CloseTimedOut) allows -> TIMED_OUT (1) or -> RETIRED (2);
+  ;; RETIRED (2) -> CONSUMED (3) is one-use consume; TIMED_OUT (1) -> CONSUMED (3) is forbidden.
+  (def browser-tab-ticket-custody-ok ((auth-slot-eq i64) (auth-gen-eq i64) (tab-slot-eq i64)
+                                      (tab-gen-eq i64) (dispatch-id i64) (exit-kind i64)
+                                      (receipt-state i64) (next-receipt-state i64)) -> bool
+    (and (fx= auth-slot-eq 1)
+         (fx= auth-gen-eq 1)
+         (fx= tab-slot-eq 1)
+         (fx= tab-gen-eq 1)
+         (tab-acc-id-p dispatch-id)
+         (fx>= exit-kind 1)
+         (fx<= exit-kind 4)
+         (fx>= receipt-state 0)
+         (fx<= receipt-state 3)
+         (fx>= next-receipt-state 0)
+         (fx<= next-receipt-state 3)
+         (cond
+           ((or (fx= receipt-state 0) (fx= receipt-state 1))
+            (if (fx= exit-kind 3)
+              (or (fx= next-receipt-state 1) (fx= next-receipt-state 2))
+              (fx= next-receipt-state 2)))
+           ((fx= receipt-state 2) (fx= next-receipt-state 3))
+           (t nil))))
+
+  ;; Section 7.1 BT6: IPC provenance gate requiring real SINK-IPC-LOCAL == 4 (rejecting 1),
+  ;; live os-acc-check-egress verdict == 1, and bounded packed os-acc-hwm-recv result in [0, 16384).
+  (def tab-acc-prov-ipc-ok ((sink-bit i64) (egress-cap-ok i64) (hwm-recv-res i64)) -> bool
+    (and (fx= sink-bit 4)
+         (fx= egress-cap-ok 1)
+         (fx>= hwm-recv-res 0)
+         (fx< hwm-recv-res 16384)))
+
+  ;; BT7: cause-origin provenance gating (PRE-DISPATCH-LOCAL = 0 needs no peer egress;
+  ;; POST-DISPATCH-PEER = 1 requires real SINK-IPC-LOCAL = 4, egress cap ok, and hwm_recv >= 0).
+  (def browser-tab-ipc-prov-ok ((cause-origin i64) (sink-bit i64) (egress-cap-ok i64)
+                                (hwm-recv-res i64)) -> bool
+    (cond
+      ((fx= cause-origin 0) t)
+      ((fx= cause-origin 1) (tab-acc-prov-ipc-ok sink-bit egress-cap-ok hwm-recv-res))
+      (t nil)))
+
+  ;; Section 7.1 BT8: 128-frame IPC budget non-overflow gate.
+  (def tab-acc-ipc-budget-ok ((frames-used i64) (max-frames i64)) -> bool
+    (and (fx>= frames-used 0)
+         (fx>= max-frames 1)
+         (fx<= max-frames 128)
+         (fx<= frames-used max-frames)))
+
+  ;; BT8: publication cut requiring live generation, matching owner ticket, active ticket state,
+  ;; committed provenance, and bounded IPC frame budget.
+  (def browser-tab-publish-cut-ok ((live-gen-eq i64) (owner-match i64) (ticket-active i64)
+                                   (prov-committed i64) (frames-used i64) (max-frames i64)) -> bool
+    (and (fx= live-gen-eq 1)
+         (fx= owner-match 1)
+         (fx= ticket-active 1)
+         (fx= prov-committed 1)
+         (tab-acc-ipc-budget-ok frames-used max-frames))))

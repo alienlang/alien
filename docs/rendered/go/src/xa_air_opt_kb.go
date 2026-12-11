@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -881,8 +881,8 @@ func xaAirOptKbExt(zextP any, args any, valtbl any) any {
 }
 
 // `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
-// length slen-m records.
-func xaAirOptKbLoad(args any, slenM any) any {
+// length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
+func xaAirOptKbLoad(args any, slenM any, valtbl any) any {
 	ty := alHead(args)
 	base := nth(1, args)
 	off := nth(2, args)
@@ -896,6 +896,12 @@ func xaAirOptKbLoad(args any, slenM any) any {
 		} else {
 			return xaAirOptKbK(n)
 		}
+	} else if (alEq(xaAirVOpTag(ty), alSym("imm-type")) &&
+		alEqual(alStr(xaAirVOpArg1(ty)), "i64") &&
+		alEq(xaAirVOpTag(base), alSym("var")) &&
+		alEqual(off, []any{alSym("imm-i"), 3}) &&
+		alTruthy(xaAirOptLicmPvecKindP(xaAirVValFacts(xaAirVOpArg1(base), valtbl)))) {
+		return xaAirOptKbMk(nil, 0, 2251799813685247, 0, 1125899906842624)
 	} else {
 		return nil
 	}
@@ -939,7 +945,7 @@ func xaAirOptKbXfer(opstr any, args any, avM any, foldM any, slenM any, valtbl a
 	} else if alEqual(opstr, "l.sext") {
 		return xaAirOptKbExt(nil, args, valtbl)
 	} else if alEqual(opstr, "l.load") {
-		return xaAirOptKbLoad(args, slenM)
+		return xaAirOptKbLoad(args, slenM, valtbl)
 	} else if (alEqual(opstr, "call.rt") && pairp(args)) {
 		rtn := xaAirVCalleeName(args)
 		if alEqual(rtn, "rt_b_i32_vec_ref") {
@@ -1300,6 +1306,8 @@ func xaAirOptKbInsts(insts []any, i int64, n int64, blkidx any, valtbl any, avM 
 				return xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand)
 			} else if (c0 == 104) {
 				return xaAirOptKbStepH(ins, opstr, blkidx, valtbl, avM, foldM, slenM, specM, cand)
+			} else if ((c0 == 99) && alEqual(opstr, "call.rt")) {
+				return xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand)
 			} else {
 				return nil
 			}
@@ -1440,20 +1448,54 @@ func xaAirOptKbTails(edges any, acc any) any {
 	}
 }
 
+// Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil.
+func xaAirOptKbParamRng(fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if (pairp(alHead(fs)) &&
+		alEqual(alStr(alHead(alHead(fs))), "range") &&
+		pairp(alTail(alHead(fs))) &&
+		pairp(alTail(alTail(alHead(fs)))) &&
+		numberp(nth(1, alHead(fs))) &&
+		(!(f64p(nth(1, alHead(fs))))) &&
+		numberp(nth(2, alHead(fs))) &&
+		(!(f64p(nth(2, alHead(fs))))) &&
+		(nth(1, alHead(fs)) <= nth(2, alHead(fs)))) {
+		return alCons(nth(1, alHead(fs)), nth(2, alHead(fs)))
+	} else {
+		return xaAirOptKbParamRng(alTail(fs))
+	}
+}
+
 // Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
-// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
 func xaAirOptKbParams(params any, edges any, avM any) any {
 	if (params == nil) {
 		return avM
 	} else {
 		p := alHead(params)
 		j := func() any { if (edges == nil) { return nil }; return xaAirOptKbJoinHeads(alTail(edges), alHead(alHead(edges))) }()
+		fs := xaAirVParamFacts(p)
 		av := func() any {
 			if (!(j == nil)) {
 				return j
-			} else if (alEqual(alStr(xaAirVParamType(p)), "val") &&
-				alTruthy(xaAirVHasFactP(xaAirVParamFacts(p), "fix"))) {
-				return []any{nil, 0, -8, nil, nil}
+			} else if (alEqual(alStr(xaAirVParamType(p)), "val") && alTruthy(xaAirVHasFactP(fs, "fix"))) {
+				rg := xaAirOptKbParamRng(fs)
+				if ((!(rg == nil)) &&
+					((alHead(rg) * 8) >= -9223372036854775808) &&
+					((alTail(rg) * 8) <= 9223372036854775807)) {
+					lo8 := (alHead(rg) * 8)
+					hi8 := (alTail(rg) * 8)
+					return xaAirOptKbMk(
+						nil,
+						0,
+						func() any { if (lo8 >= 0) { return 9223372036854775800 }; return -8 }(),
+						lo8,
+						hi8,
+					)
+				} else {
+					return []any{nil, 0, -8, nil, nil}
+				}
 			} else {
 				return nil
 			}
@@ -2070,6 +2112,8 @@ func xaAirOptKbNearAv(insts []any, i int64, v any, valtbl any, depth int64) any 
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 	if (!(alEq(xaAirVOpTag(v), alSym("var")))) {
 		return xaAirOptKbOpnd(v, map[any]any{})
+	} else if alEqual(op, "call.rt") {
+		return xaAirOptKbXfer(op, xaAirInstArgs(d), map[any]any{}, map[any]any{}, map[any]any{}, valtbl)
 	} else if ((d == nil) ||
 		(!(alTruthy(xaAirOptKbRangeOpP(op)) || alEqual(op, "l.fix.word") || alEqual(op, "l.val.bits")))) {
 		return nil
@@ -2133,7 +2177,8 @@ func xaAirOptKbDefAv(v any, valtbl any, blocks any) any {
 			alEqual(op, "l.shr") ||
 			alEqual(op, "l.sar") ||
 			alEqual(op, "l.zext") ||
-			alEqual(op, "l.sext")) {
+			alEqual(op, "l.sext") ||
+			alEqual(op, "call.rt")) {
 			return xaAirOptKbXfer(op, args, map[any]any{}, map[any]any{}, map[any]any{}, valtbl)
 		} else {
 			return nil

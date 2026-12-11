@@ -6,6 +6,7 @@ browser.limits
 browser.net_cache
 browser.net_svc
 browser.net_tab
+browser.net_tab_access
 browser.os_browser
 browser.sec_url
 browser.sec_validate
@@ -17,6 +18,7 @@ db_mobile.log
 deflate
 json
 json_scan
+os_access
 os_net_abi
 os_net_access
 os_net_client

@@ -853,9 +853,9 @@ pub fn xa_mpat_wild_p(p: Val) -> Val {
     (symbolp(p) && ((!p.is_none()) && (p.to_string() == "_")))
 }
 
-/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-pub fn xa_mpat_fsdx(msdx: Val, kstr: Val, mode: Val, pri: Val) -> Val {
-    xa_mpat_mark(None, vec![sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri])
+/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+pub fn xa_mpat_fsdx(msdx: Val, kstr: Val, mode: Val, pri: Val, rsum: Val) -> Val {
+    xa_mpat_mark(None, vec![sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri, rsum])
 }
 
 /// Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
@@ -1213,7 +1213,7 @@ pub fn xa_mpat_field_hkind(f: Val, closed: Val, top: Val, ctx: Val) -> Val {
 }
 
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, ctx: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
+pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, rsum: Val, ctx: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
     if fs.is_none() {
         vec![reverse(items), hks, nreq, gid]
     } else {
@@ -1238,7 +1238,7 @@ pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, ctx:
         } else {
             nreq
         };
-        xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, ctx, cons(vec![1, f, m, msdx, rk, h, top, cached, hkd, defer_p], items), hks1, nreq1, tail(g2))
+        xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, rsum, ctx, cons(vec![1, f, m, msdx, rk, h, top, cached, hkd, defer_p, rsum], items), hks1, nreq1, tail(g2))
     }
 }
 
@@ -1247,9 +1247,10 @@ pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, ctx:
 pub fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
     let pr = xa_mpat_parse_rec(p);
     let closed = (!(al_truthy(&(nth(1, pr)))));
+    let rsum = xa_mpat_summary(p, nth(2, ctx), nth(3, ctx));
     let sm = (if al_truthy(&(top)) { nth(6, ctx) } else { None });
     let steps1 = (if al_eq(sm, true) { steps } else { (if (symbolp(sm) && (!sm.is_none())) { cons(vec![true, sm], steps) } else { cons(vec![true, vec![sym("__xa_b_mapp"), v]], steps) }) });
-    let fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, ctx, None, None, 0, gid);
+    let fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, rsum, ctx, None, None, 0, gid);
     let tail_2 = if al_truthy(&(closed)) {
         cons(vec![2, v, nth(2, fr), reverse(nth(1, fr))], rem)
     } else {
@@ -1270,6 +1271,7 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
     let cached = nth(7, it);
     let hkd = nth(8, it);
     let defer_p = nth(9, it);
+    let rsum = nth(10, it);
     let kstr = head(f);
     let mode = nth(1, f);
     let qk = vec![sym("quote"), string_to_symbol(kstr)];
@@ -1283,13 +1285,14 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
                     rk,
                     hk,
                     nth(3, f),
-                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri, rsum),
                     msdx,
                     kstr,
                     pri,
                     m,
                     qk,
-                    hkd
+                    hkd,
+                    rsum
                 ],
                 dflts
             ),
@@ -1312,14 +1315,14 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
         let pres = (if al_eq(hkd, sym("has")) { hk } else { (if al_eq(hkd, sym("rk")) { rk } else { None }) });
         if (mode == "req") {
             vec![
-                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
+                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri, rsum), None], rem),
                 (if pres.is_none() { s2 } else { cons(vec![true, pres], s2) }),
                 dflts,
                 gid
             ]
         } else if (mode == "opt") {
             vec![
-                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem),
+                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri, rsum), None], rem),
                 s2,
                 dflts,
                 gid
@@ -1334,13 +1337,14 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
                         rk,
                         pres,
                         nth(3, f),
-                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri, rsum),
                         msdx,
                         kstr,
                         pri,
                         None,
                         None,
-                        None
+                        None,
+                        rsum
                     ],
                     dflts
                 ),
@@ -1466,7 +1470,7 @@ pub fn xa_mpat_pc_dflts(ds: Val, binds: Val, outs: Val, gid: Val, stbl: Val) -> 
         };
         let ptest = (if ((!dm.is_none()) && al_eq(dhkd, sym("rk"))) { rk } else { pres0 });
         let rw = xa_mac_rw_eval(nth(3, d), None, stbl, gid);
-        let wrapped = xa_mpat_mark(head(rw), vec![sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d)]);
+        let wrapped = xa_mpat_mark(head(rw), vec![sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d), nth(11, d)]);
         let gp = xa_mac_gensym(tail(rw));
         let tmp = head(gp);
         xa_mpat_pc_dflts(tail(ds), cons(vec![tmp, vec![sym("if"), ptest, rk, wrapped]], b2), (if al_truthy(&(xa_mpat_wild_p(x))) { outs } else { cons(vec![x, tmp, nth(4, d)], outs) }), tail(gp), stbl)

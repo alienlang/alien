@@ -494,16 +494,51 @@
            ""
            "png-up-resync pixel mismatch"))))))
 
+;; Deterministic extreme-byte RGBA filler covering 0, 1, 127, 128, 254, 255 in all 4 channels.
+(def- fill-webp-edge-px ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (m (fxand i 7))
+           (b (cond ((fx= m 0) 0) ((fx= m 1) 255) ((fx= m 2) 128) ((fx= m 3) 127)
+                    ((fx= m 4) 1) ((fx= m 5) 254) (t (fxand (fxshr ns 8) 255)))))
+      (fill-webp-edge-px (u8-vec-set v i b) (fx+ i 1) n ns))))
+
+;; Verifies VP8L straight-RGBA rgba-u8! L1-chunked zero-alloc swizzle across edge widths and >4096px boundary.
+(def- check-webp-rgba-edges ((dims (list (pair i64 i64)))) -> str
+  (if (null dims)
+    ""
+    (let* ((w (car (car dims)))
+           (h (cdr (car dims)))
+           (nb (fx* (fx* w h) 4))
+           (px (fill-webp-edge-px (u8-vec-make nb 0) 0 nb (fx+ 81001 w))))
+      (match (img/image-make w h 4 8 px)
+        ((res/Err e) (cat "webp-rgba-edge img err: " e))
+        ((res/Ok im)
+         (match (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 0 0) (c/codec-default-limits))
+           ((res/Err e) (cat "webp-rgba-edge enc err: " e))
+           ((res/Ok raw)
+            (match (webp/webp-lossless-decode raw)
+              ((res/Err e) (cat "webp-rgba-edge dec err: " e))
+              ((res/Ok dec)
+               (if (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h) (equal (img/image-bytes dec) px))
+                 (check-webp-rgba-edges (cdr dims))
+                 (cat "webp-rgba-edge mismatch at " (str w) "x" (str h))))))))))))
+
 ;; Checks every golden vector against its manifest row.
 (def main () -> str (!io !fs-ro)
   (let* ((gs (parse-rows (split-on (read-file (cat (golden-dir) "golden.manifest")) 10 0 nil) nil))
          (cov (check-coverage gs))
          (bad (check-all gs))
-         (up-err (check-png-up-resync)))
+         (up-err (check-png-up-resync))
+         (wp-err (check-webp-rgba-edges (list (cons 1 1) (cons 7 3) (cons 8 2) (cons 9 3)
+                                              (cons 15 3) (cons 16 2) (cons 17 3) (cons 31 3)
+                                              (cons 32 2) (cons 33 3) (cons 65 65)))))
     (cond
       ((fx< (length gs) 60) (cat "FAIL: golden manifest has only " (str (length gs)) " rows"))
       ((fx> (len (repeated gs)) 0) (cat "FAIL: golden manifest lists " (repeated gs) " twice"))
       ((fx> (len cov) 0) (cat "FAIL: " cov))
       ((fx> (len bad) 0) (cat "FAIL: " bad))
       ((fx> (len up-err) 0) (cat "FAIL: " up-err))
+      ((fx> (len wp-err) 0) (cat "FAIL: " wp-err))
       (t (cat "MEDIA_GOLDEN_OK png=" (str (count-kind gs "png" 0)) " webp=" (str (count-kind gs "webp" 0)))))))

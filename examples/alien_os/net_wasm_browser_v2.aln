@@ -1,0 +1,218 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net_wasm_browser_v2.aln -- T3-Wasm-browser-v2 root (v3 Section 6.1).
+;;;
+;;; Clean T3-Wasm-browser-v2 profile root composing os_net_wasm + os_net_wasm_port +
+;;; os_net_core_v2 + browser/net_tab + browser/net_svc with ZERO os_net_host_* imports
+;;; (and ZERO os_net_l2l3, os_net_ipv6*, os_net_tcp*, os_net_quic*, os_net_h2, os_net_h3*,
+;;; os_net_dns*, os_net_virtio, os_net_hal_link, os_net_tls_host, acr_*, os_fs_store, os_fs_log).
+;;; Wires guest-exported wasm-ipc-deliver-gen-prov directly to BrowserNetSvc
+;;; (net-svc-wasm-deliver-gen-prov) as the single commit owner for BOTH frame-based deliveries
+;;; and frame-free poll/ack events sharing one unified authoritative egress-cap + slot_ep +
+;;; DomainState + AccCtx table.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.3, 6.1, 9.1.
+
+(import result :as res)
+(import os_access :as oacc)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_core_v2 :as cv2)
+(import os_net_wasm_port :as wp)
+(import os_net_wasm :as nw)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.os_browser :as ob)
+(import browser.net_tab_access :as tacc)
+(import browser.net_tab :as nt)
+(import browser.net_svc :as nsvc)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_wasm_browser_v2: " msg)) nil)))
+
+;; Admit one HTTPS tab into BrowserNetSvc for the T3-Wasm V2 root self-check.
+(def- admit-v2-tab ((svc nsvc/BrowserNetSvcState) (slot str) (raw-url str)
+                    (allow-origins (list str))) -> (res/Result (pair nsvc/BrowserNetSvcState ob/TabPolicy) str)
+  (let* ((bs0 (nsvc/browsernetsvcstate-bs svc))
+         (nid (ob/browserosstate-next-nav-id bs0))
+         (raw-doc "(aml 1 (head (title \"V2\")) (view (page (h1 \"V2\"))))")
+         (canon-doc "CANON-AMLB-V2")
+         (rsha (sha256 raw-doc))
+         (csha (sha256 canon-doc))
+         (orig (match (u/sec-url-parse raw-url (u/url-default-policy))
+                 ((res/Ok su) (u/safeurl-origin su))
+                 ((res/Err _) (u/origin-opaque-new))))
+         (nav (ob/make-navresult nid raw-url orig "text/aml" rsha))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN) (lim/CAP-NET-ALLOWLIST)))
+         (req (ob/make-caprequest nid rsha csha 0 cm 0 allow-origins nil nil)))
+    (match (ob/os-browser-admit-nav bs0 slot nav req (u/url-default-policy))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cons (nsvc/net-svc-with-bs svc (car pr)) (cdr pr)))))))
+
+;; Guest-exported single-commit-owner callback bridging WasmV2Table -> BrowserNetSvc.
+;; Enforces V2 ticket ownership, ACAO/3xx response gate, real 5-arg os-acc-check-egress
+;; (SINK-IPC-LOCAL = 4) + os-acc-hwm-recv, and BT8 publish cut atomically.
+(def wasm-ipc-deliver-gen-prov ((tbl nw/WasmV2Table) (svc nsvc/BrowserNetSvcState)
+                                (caller nsvc/AuthTabCaller) (tab-slot str) (tab-gen i64)
+                                (dispatch-id i64) (svc-ticket-id i64) (status i64)
+                                (acao-exposed bool) (acao-val str)
+                                (resp-hdrs (list (pair str str))) (body str))
+    -> (res/Result nsvc/BrowserNetSvcState str)
+  (let* ((as (nsvc/authtabcaller-auth-slot caller))
+         (ag (nsvc/authtabcaller-auth-gen caller))
+         (horig (nw/wasmv2table-host-origin tbl)))
+    (match (nw/os-net-wasm-v2-poll-ticket tbl as ag tab-slot tab-gen dispatch-id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tkt)
+       (if (not (fx= (nw/wasmv2ticket-state tkt) (nw/WASM-V2-RCPT-ACTIVE)))
+         (res/Err "ERR_STALE")
+         (let ((torig (nw/wasmv2ticket-tab-origin tkt)))
+           (match (nw/os-net-wasm-v2-check-response status torig horig acao-exposed acao-val)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (nsvc/net-svc-wasm-deliver-gen-prov
+                svc caller svc-ticket-id status (equal torig horig)
+                acao-exposed acao-val resp-hdrs body)))))))))
+
+;; True iff Result is Err matching want.
+(def- err-eq? ((r (res/Result any str)) (want str)) -> bool
+  (match r
+    ((res/Err e) (equal e want))
+    ((res/Ok _) nil)))
+
+;; Verify isolated V2 TabFetchTable, host_origin default-deny, no-preflight, 4-exit custody,
+;; and single-commit-owner BrowserNetSvc delivery end-to-end.
+(def- run-t3-wasm-browser-v2-root () -> bool !io
+  (let* ((pol (prof/os-net-demo-policy-t3w))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate pol)) "T3-Wasm policy valid" t))
+         (br (match (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))
+               ((res/Ok b) b) ((res/Err e) (error e))))
+         (fs0 (wp/os-net-wasm-fs-register-domain (wp/os-net-wasm-fs-new) 5 "alien-browser" nil))
+         (port (match (wp/os-net-wasm-port-new br fs0 t)
+                 ((res/Ok p) p) ((res/Err e) (error e))))
+         (live0 (nw/os-net-wasm-live-new port t))
+         ;; 1. BACKEND-BROWSER-LIVE stays gated fail-closed ERR_NOSYS until real IPC+prov verified.
+         (tbl-gated (nw/os-net-wasm-v2-table-new "https://demo.alien.dev" nil nil))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit
+                             tbl-gated "tab-0" 1 "tab-0" 1 "1" "12345"
+                             "https://app.example.org" "https://api.example.org/v1" "GET" nil)
+                           "ERR_NOSYS")
+                  "BACKEND-BROWSER-LIVE gated ERR_NOSYS before IPC+prov verification" ok))
+         ;; 2. Boot live BrowserNetSvc: BACKEND-BROWSER-LIVE fetch-begin stays gated ERR_NOSYS;
+         ;;    verified mock/local single-commit-owner path exercises real unified IPC + provenance.
+         (svc-live (match (nsvc/net-svc-boot 1 "t3-wasm-v2-seed-live" (nt/BACKEND-BROWSER-LIVE))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
+         (ok (chk (err-eq? (nsvc/net-svc-fetch-begin
+                             svc-live "tab-0" "1" (nt/RES-FETCH-XHR)
+                             "https://api.example.org/v1" "GET" nil ""
+                             (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                           "ERR_NOSYS")
+                  "BrowserNetSvc BACKEND-BROWSER-LIVE fetch-begin gated ERR_NOSYS" ok))
+         (svc0 (match (nsvc/net-svc-boot 1 "t3-wasm-v2-seed-32bytes-00000000" (nt/BACKEND-MOCK))
+                 ((res/Ok s) s) ((res/Err e) (error e))))
+         (ad0 (match (admit-v2-tab svc0 "tab-0" "https://app.example.org/index.aml"
+                                   (list "https://api.example.org"))
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (svc1 (car ad0))
+         (tp0 (cdr ad0))
+         (tgen (ob/tabpolicy-gen tp0))
+         (tok-str (match (nt/nav-token-to-str (ob/tabpolicy-nav-token tp0))
+                    ((res/Ok s) s) ((res/Err _) "1")))
+         (cal0 (nsvc/make-authtabcaller "tab-0" tgen))
+         ;; 3. Enable V2 table after IPC+prov verification; enforce fail-closed tab binding,
+         ;;    default-deny host_origin & no-preflight.
+         (tbl-unreg (nw/os-net-wasm-v2-with-ipc-prov tbl-gated t))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit
+                             tbl-unreg "tab-0" tgen "tab-0" tgen "1" tok-str
+                             "https://app.example.org" "https://api.example.org/v1" "GET" nil)
+                           "ERR_RIGHTS")
+                  "admit without prior register-tab rejected fail-closed ERR_RIGHTS" ok))
+         (tbl0 (match (nw/os-net-wasm-v2-register-tab
+                        tbl-unreg "tab-0" tgen "tab-0" tgen "https://app.example.org" tok-str)
+                 ((res/Ok s) s) ((res/Err e) (error e))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit
+                             tbl0 "tab-0" tgen "tab-0" tgen "1" tok-str
+                             "https://app.example.org" "https://demo.alien.dev/secret" "GET" nil)
+                           "ERR_PERM")
+                  "default-deny host_origin refused ERR_PERM" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit
+                             tbl0 "tab-0" tgen "tab-0" tgen "1" tok-str
+                             "https://app.example.org" "https://api.example.org/x" "PUT" nil)
+                           "ERR_ARG")
+                  "non-safelisted PUT refused ERR_ARG on cross-host_origin" ok))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-admit
+                             tbl0 "tab-0" tgen "tab-0" tgen "1" tok-str
+                             "https://app.example.org" "https://api.example.org/x" "DELETE" nil)
+                           "ERR_ARG")
+                  "non-safelisted DELETE refused ERR_ARG on cross-host_origin" ok))
+         (safe-hdrs (list (cons "Accept" "application/json")
+                          (cons "Accept-Language" "en-US,en;q=0.9")
+                          (cons "Content-Type" "text/plain; charset=utf-8")))
+         (adm-r (nw/os-net-wasm-v2-admit
+                  tbl0 "tab-0" tgen "tab-0" tgen "42" tok-str
+                  "https://app.example.org" "https://api.example.org/v1" "POST" safe-hdrs))
+         (ok (chk (res/ok-p adm-r) "valid V2 ticket admitted with safelisted headers" ok))
+         (tbl1 (match adm-r ((res/Ok p) (car p)) ((res/Err _) tbl0)))
+         (v2tkt (match adm-r ((res/Ok p) (cdr p)) ((res/Err _) (error "admit"))))
+         ;; 4. V2 bridge ID is isolated from legacy WasmLiveState.bridges & legacy handle lookups.
+         (v2-bid (nw/wasmv2ticket-bridge-id v2tkt))
+         (ok (chk (and (wp/os-net-wasm-v2-handle-p v2-bid)
+                       (not (has (nw/wasmlivestate-bridges live0) v2-bid))
+                       (err-eq? (wp/os-net-wasm-port-lookup-handle
+                                  port (cs/make-netcaller 1 5 1) v2-bid 1)
+                                "ERR_PERM"))
+                  "V2 TabFetchTable isolated from legacy raw handles/bridges" ok))
+         ;; 5. Single-commit-owner delivery via wasm-ipc-deliver-gen-prov -> BrowserNetSvc unified state.
+         (fb0 (match (nsvc/net-svc-fetch-begin
+                       svc1 "tab-0" tok-str (nt/RES-FETCH-XHR)
+                       "https://api.example.org/v1" "GET" nil ""
+                       (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                ((res/Ok r) r) ((res/Err e) (error e))))
+         (svc2 (nsvc/net-svc-with-dom-prov (car fb0) "net" (nsvc/make-domprovstate 2 0 63)))
+         (svc-tid (car (cdr fb0)))
+         ;; Fail-closed 302 vs 304 and unexposed ACAO checks.
+         (ok (chk (err-eq? (wasm-ipc-deliver-gen-prov
+                             tbl1 svc2 cal0 "tab-0" tgen 42 svc-tid 302 t "*" nil "X")
+                           "fetch_rejected")
+                  "redirect 302 rejected fetch_rejected" ok))
+         (ok (chk (err-eq? (wasm-ipc-deliver-gen-prov
+                             tbl1 svc2 cal0 "tab-0" tgen 42 svc-tid 304 t "*" nil "X")
+                           "ERR_PROTO")
+                  "non-redirect 304 rejected ERR_PROTO" ok))
+         (ok (chk (err-eq? (wasm-ipc-deliver-gen-prov
+                             tbl1 svc2 cal0 "tab-0" tgen 42 svc-tid 200 nil "" nil "X")
+                           "ERR_PERM")
+                  "unexposed ACAO rejected ERR_PERM" ok))
+         (del-r (wasm-ipc-deliver-gen-prov
+                  tbl1 svc2 cal0 "tab-0" tgen 42 svc-tid 200 t "https://app.example.org" nil "OK-BODY"))
+         (ok (chk (res/ok-p del-r) "single-commit-owner wasm-ipc-deliver-gen-prov succeeded" ok))
+         (svc3 (match del-r ((res/Ok s) s) ((res/Err _) svc2)))
+         (tab0-ds (nsvc/net-svc-dom-state-of svc3 "tab-0"))
+         (ok (chk (and (fx= (oacc/domainstate-hwm-cls tab0-ds) 2)
+                       (fx= (oacc/domainstate-foreign-hwm tab0-ds) 2)
+                       (fx= (cv2/net-v2-dom-receipt-total br 5 1) 0)
+                       (fx= (tacc/TAB-ACC-SINK-IPC-LOCAL) 4))
+                  "unified BrowserNetSvc DomainState updated by os-acc-hwm-recv (SINK-IPC-LOCAL=4)" ok))
+         ;; 6. 4-exit owner-qualified custody + non-consuming CloseTimedOut -> late settle -> ack.
+         (tbl2 (match (nw/os-net-wasm-v2-close-retire
+                        tbl1 "tab-0" tgen "tab-0" tgen 42 (nw/WASM-V2-EXIT-CLOSE-RETIRE) t)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (ok (chk (err-eq? (nw/os-net-wasm-v2-ack-ticket tbl2 "tab-0" tgen "tab-0" tgen 42) "ERR_STATE")
+                  "CloseTimedOut is non-consuming interim (ack refused ERR_STATE)" ok))
+         (tbl3 (match (nw/os-net-wasm-v2-close-retire
+                        tbl2 "tab-0" tgen "tab-0" tgen 42 (nw/WASM-V2-EXIT-CLOSE-RETIRE) nil)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (tbl4 (match (nw/os-net-wasm-v2-ack-ticket tbl3 "tab-0" tgen "tab-0" tgen 42)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (ok (chk (and (err-eq? (nw/os-net-wasm-v2-poll-ticket tbl4 "tab-0" tgen "tab-0" tgen 42) "ERR_STALE")
+                       (fx= (nw/wasmv2table-inflight tbl4) 0))
+                  "one-use ack consumes RETIRED receipt cleanly" ok)))
+    (if ok
+      (progn (print "[PASS] net_wasm_browser_v2: T3-Wasm V2 TabFetchTicket broker + BrowserNetSvc single-commit-owner OK") t)
+      nil)))
+
+;; CLI entry point for T3-Wasm-browser-v2 profile root.
+(def xa-cli-main () -> i64 !io
+  (if (run-t3-wasm-browser-v2-root) 0 1))

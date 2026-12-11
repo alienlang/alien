@@ -236,8 +236,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -357,7 +356,12 @@ template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { re
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -408,6 +412,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_mpat_mv_wrap(auto code, auto sdxl, auto vnames, auto nv, auto hasg, auto guard, auto body, auto next, auto gid);
 [[nodiscard]] AlVal xa_mpat_mv_arm(auto alts, auto vnames, auto nv, auto hasg, auto guard, auto body, auto next, auto ctx, auto gid);
 [[nodiscard]] AlVal xa_mpat_sum_cont(auto val, auto allow_adt, auto stbl, auto kstk);
+[[nodiscard]] AlVal xa_mpat_summary(auto p, auto allow_adt, auto stbl);
 [[nodiscard]] AlVal xa_mpat_sum_data_loop(auto stk, auto d);
 [[nodiscard]] AlVal xa_mpat_scan_alts(auto scls, auto stbl, auto rich, auto top, auto nilp, auto datas, auto alts);
 [[nodiscard]] AlVal xa_mpat_flush_run(auto r_scls, auto r_sums, auto r_pris, auto acc);
@@ -1405,9 +1410,9 @@ inline std::string al_string_downcase(std::string s) {
   return (al_is_sym(p) && (!al_is_null(p)) && al_equal(al_str(p), "_"));
 }
 
-/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-[[nodiscard]] AlVal xa_mpat_fsdx(auto msdx, auto kstr, auto mode, auto pri) {
-  return xa_mpat_mark(nullptr, al_list(al_sym("__xa_mfld"), msdx, al_sym(kstr), mode, pri));
+/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+[[nodiscard]] AlVal xa_mpat_fsdx(auto msdx, auto kstr, auto mode, auto pri, auto rsum) {
+  return xa_mpat_mark(nullptr, al_list(al_sym("__xa_mfld"), msdx, al_sym(kstr), mode, pri, rsum));
 }
 
 /// Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
@@ -1855,7 +1860,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-[[nodiscard]] AlVal xa_mpat_pc_fields(auto fs, auto m, auto msdx, auto top, auto closed, auto ctx, auto items, auto hks, auto nreq, auto gid) {
+[[nodiscard]] AlVal xa_mpat_pc_fields(auto fs, auto m, auto msdx, auto top, auto closed, auto rsum, auto ctx, auto items, auto hks, auto nreq, auto gid) {
   if (al_is_null(fs)) {
     return al_list(al_reverse(items), hks, nreq, gid);
   } else {
@@ -1890,8 +1895,9 @@ inline std::string al_string_downcase(std::string s) {
       msdx,
       top,
       closed,
+      rsum,
       ctx,
-      al_cons(al_list(int64_t{1}, f, m, msdx, rk, h, top, cached, hkd, defer_p), items),
+      al_cons(al_list(int64_t{1}, f, m, msdx, rk, h, top, cached, hkd, defer_p, rsum), items),
       hks1,
       nreq1,
       al_tail(g2)
@@ -1904,6 +1910,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_mpat_pc_record(auto p, auto v, auto sdx, auto top, auto rem, auto steps, auto gid, auto ctx) {
   const auto pr = xa_mpat_parse_rec(p);
   const auto closed = (!(al_truthy(al_nth(int64_t{1}, pr))));
+  const auto rsum = xa_mpat_summary(p, al_nth(int64_t{2}, ctx), al_nth(int64_t{3}, ctx));
   const auto sm = al_if(al_truthy(top), [&]() { return al_nth(int64_t{6}, ctx); }, [&]() { return nullptr; });
   const auto steps1 = [&]() -> AlVal {
     if (al_eq(sm, true)) {
@@ -1920,6 +1927,7 @@ inline std::string al_string_downcase(std::string s) {
     sdx,
     top,
     closed,
+    rsum,
     ctx,
     nullptr,
     nullptr,
@@ -1946,6 +1954,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto cached = al_nth(int64_t{7}, it);
   const auto hkd = al_nth(int64_t{8}, it);
   const auto defer_p = al_nth(int64_t{9}, it);
+  const auto rsum = al_nth(int64_t{10}, it);
   const auto kstr = al_head(f);
   const auto mode = al_nth(int64_t{1}, f);
   const auto qk = al_list(al_sym("quote"), al_sym(kstr));
@@ -1958,13 +1967,14 @@ inline std::string al_string_downcase(std::string s) {
         rk,
         hk,
         al_nth(int64_t{3}, f),
-        xa_mpat_fsdx(msdx, kstr, al_sym("dflt"), pri),
+        xa_mpat_fsdx(msdx, kstr, al_sym("dflt"), pri, rsum),
         msdx,
         kstr,
         pri,
         m,
         qk,
-        hkd
+        hkd,
+        rsum
       ), dflts),
       gid
     );
@@ -1996,7 +2006,7 @@ inline std::string al_string_downcase(std::string s) {
           int64_t{0},
           al_nth(int64_t{2}, f),
           rk,
-          xa_mpat_fsdx(msdx, kstr, al_sym("req"), pri),
+          xa_mpat_fsdx(msdx, kstr, al_sym("req"), pri, rsum),
           nullptr
         ), rem),
         al_if(al_is_null(pres), [&]() { return s2; }, [&]() { return al_cons(al_list(true, pres), s2); }),
@@ -2009,7 +2019,7 @@ inline std::string al_string_downcase(std::string s) {
           int64_t{0},
           al_nth(int64_t{2}, f),
           rk,
-          xa_mpat_fsdx(msdx, kstr, al_sym("opt"), pri),
+          xa_mpat_fsdx(msdx, kstr, al_sym("opt"), pri, rsum),
           nullptr
         ), rem),
         s2,
@@ -2025,13 +2035,14 @@ inline std::string al_string_downcase(std::string s) {
           rk,
           pres,
           al_nth(int64_t{3}, f),
-          xa_mpat_fsdx(msdx, kstr, al_sym("dflt"), pri),
+          xa_mpat_fsdx(msdx, kstr, al_sym("dflt"), pri, rsum),
           msdx,
           kstr,
           pri,
           nullptr,
           nullptr,
-          nullptr
+          nullptr,
+          rsum
         ), dflts),
         gid
       );
@@ -2221,7 +2232,8 @@ inline std::string al_string_downcase(std::string s) {
         al_sym("__xa_mdflt"),
         al_nth(int64_t{5}, d),
         al_sym(al_nth(int64_t{6}, d)),
-        al_nth(int64_t{7}, d)
+        al_nth(int64_t{7}, d),
+        al_nth(int64_t{11}, d)
       )
     );
     const auto gp = xa_mac_gensym(al_tail(rw));

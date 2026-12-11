@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -876,9 +875,9 @@ export function xaMpatWildP(p: unknown): unknown {
   return (symbolp(p) && (al_bool((!(p === null))) && al_equal(al_str(p), "_")));
 }
 
-/** Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`. */
-export function xaMpatFsdx(msdx: unknown, kstr: unknown, mode: unknown, pri: unknown): unknown {
-  return xaMpatMark(null, [sym("__xa_mfld"), msdx, stringToSymbol(kstr), mode, pri]);
+/** Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`. */
+export function xaMpatFsdx(msdx: unknown, kstr: unknown, mode: unknown, pri: unknown, rsum: unknown): unknown {
+  return xaMpatMark(null, [sym("__xa_mfld"), msdx, stringToSymbol(kstr), mode, pri, rsum]);
 }
 
 /**
@@ -1235,7 +1234,7 @@ export function xaMpatFieldHkind(f: unknown, closed: unknown, top: unknown, ctx:
 }
 
 /** Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order. */
-export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, ctx: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
+export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, rsum: unknown, ctx: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
   if ((fs === null)) {
     return [reverse(items), hks, nreq, gid];
   } else {
@@ -1260,7 +1259,7 @@ export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unkn
         ? (nreq + 1n)
         : nreq
     );
-    return xaMpatPcFields(tail(fs), m, msdx, top, closed, ctx, cons([1n, f, m, msdx, rk, h, top, cached, hkd, deferP], items), hks1, nreq1, tail(g2));
+    return xaMpatPcFields(tail(fs), m, msdx, top, closed, rsum, ctx, cons([1n, f, m, msdx, rk, h, top, cached, hkd, deferP, rsum], items), hks1, nreq1, tail(g2));
   }
 }
 
@@ -1271,9 +1270,10 @@ export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unkn
 export function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
   const pr = xaMpatParseRec(p);
   const closed = al_bool((!(al_truthy(nth(1n, pr)))));
+  const rsum = xaMpatSummary(p, nth(2n, ctx), nth(3n, ctx));
   const sm = (al_truthy(top) ? nth(6n, ctx) : null);
   const steps1 = (al_eq(sm, true) ? steps : ((symbolp(sm) && (!(sm === null))) ? cons([true, sm], steps) : cons([true, [sym("__xa_b_mapp"), v]], steps)));
-  const fr = xaMpatPcFields(nth(0n, pr), v, sdx, top, closed, ctx, null, null, 0n, gid);
+  const fr = xaMpatPcFields(nth(0n, pr), v, sdx, top, closed, rsum, ctx, null, null, 0n, gid);
   const tail_2 = (al_truthy(closed) ? cons([2n, v, nth(2n, fr), reverse(nth(1n, fr))], rem) : rem);
   return [xaMpatRevItems(reverse(nth(0n, fr)), tail_2), steps1, nth(3n, fr)];
 }
@@ -1292,6 +1292,7 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
   const cached = nth(7n, it);
   const hkd = nth(8n, it);
   const deferP = nth(9n, it);
+  const rsum = nth(10n, it);
   const kstr = head(f);
   const mode = nth(1n, f);
   const qk = [sym("quote"), stringToSymbol(kstr)];
@@ -1305,13 +1306,14 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
           rk,
           hk,
           nth(3n, f),
-          xaMpatFsdx(msdx, kstr, sym("dflt"), pri),
+          xaMpatFsdx(msdx, kstr, sym("dflt"), pri, rsum),
           msdx,
           kstr,
           pri,
           m,
           qk,
-          hkd
+          hkd,
+          rsum
         ],
         dflts
       ),
@@ -1331,13 +1333,18 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
     const pres = (al_eq(hkd, sym("has")) ? hk : (al_eq(hkd, sym("rk")) ? rk : null));
     if (al_equal(mode, "req")) {
       return [
-        cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("req"), pri), null], rem),
+        cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("req"), pri, rsum), null], rem),
         ((pres === null) ? s2 : cons([true, pres], s2)),
         dflts,
         gid
       ];
     } else if (al_equal(mode, "opt")) {
-      return [cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("opt"), pri), null], rem), s2, dflts, gid];
+      return [
+        cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("opt"), pri, rsum), null], rem),
+        s2,
+        dflts,
+        gid
+      ];
     } else {
       return [
         rem,
@@ -1348,13 +1355,14 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
             rk,
             pres,
             nth(3n, f),
-            xaMpatFsdx(msdx, kstr, sym("dflt"), pri),
+            xaMpatFsdx(msdx, kstr, sym("dflt"), pri, rsum),
             msdx,
             kstr,
             pri,
             null,
             null,
-            null
+            null,
+            rsum
           ],
           dflts
         ),
@@ -1469,7 +1477,7 @@ export function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: u
     );
     const ptest = (((!(dm === null)) && al_eq(dhkd, sym("rk"))) ? rk : pres0);
     const rw = xaMacRwEval(nth(3n, d), null, stbl, gid);
-    const wrapped = xaMpatMark(head(rw), [sym("__xa_mdflt"), nth(5n, d), stringToSymbol(nth(6n, d)), nth(7n, d)]);
+    const wrapped = xaMpatMark(head(rw), [sym("__xa_mdflt"), nth(5n, d), stringToSymbol(nth(6n, d)), nth(7n, d), nth(11n, d)]);
     const gp = xaMacGensym(tail(rw));
     const tmp = head(gp);
     return xaMpatPcDflts(tail(ds), cons([tmp, [sym("if"), ptest, rk, wrapped]], b2), (al_truthy(xaMpatWildP(x)) ? outs : cons([x, tmp, nth(4n, d)], outs)), tail(gp), stbl);

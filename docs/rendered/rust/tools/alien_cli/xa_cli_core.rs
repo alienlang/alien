@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 53 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3025,6 +3025,43 @@ fn xac_warn_bind_params(ps: Val, env: XacStrSet) -> XacStrSet {
     }
 }
 
+/// True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+// local
+fn xac_warn_eff_list_loop(xs: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else {
+        let s = xac_warn_sym_str(head(xs));
+        if ((s.len() > 1) && (al_at(s, 0) == 33)) {
+            xac_warn_eff_list_loop(tail(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+// local
+fn xac_warn_eff_list_p(xs: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else {
+        xac_warn_eff_list_loop(xs)
+    }
+}
+
+/// Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+// local
+fn xac_warn_skip_ret(body: Val) -> Val {
+    if (pairp(body) && (xac_warn_sym_str(head(body)) == "->") && pairp(tail(body))) {
+        tail(tail(body))
+    } else {
+        body
+    }
+}
+
 /// Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 // local
 fn xac_warn_skip_ret_eff(body: Val) -> Val {
@@ -3035,8 +3072,7 @@ fn xac_warn_skip_ret_eff(body: Val) -> Val {
     };
     let h = (if pairp(b1) { head(b1) } else { None });
     let hs = xac_warn_sym_str(h);
-    let hcs = (if pairp(h) { xac_warn_sym_str(head(h)) } else { "" });
-    let is_eff = (((hs.len() > 1) && (al_at(hs, 0) == 33)) || ((hcs.len() > 1) && (al_at(hcs, 0) == 33)));
+    let is_eff = (if ((hs.len() > 1) && (al_at(hs, 0) == 33)) { true } else { xac_warn_eff_list_p(h) });
     if (al_truthy(&(is_eff)) && pairp(tail(b1))) {
         tail(b1)
     } else {
@@ -3279,6 +3315,81 @@ fn xac_warn_pat_var_p(p: Val, ctors: XacStrSet) -> bool {
     }
 }
 
+/// Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+// local
+fn xac_warn_bind_rec_fields(fs: Val, stk: Vec<Val>, env: XacStrSet) -> (Vec<Val>, XacStrSet) {
+    if (!pairp(fs)) {
+        cons(stk, env)
+    } else {
+        let f = head(fs);
+        if (!pairp(f)) {
+            xac_warn_bind_rec_fields(tail(fs), stk, env)
+        } else {
+            let ks = xac_warn_sym_str(head(f));
+            let r = tail(f);
+            if r.is_none() {
+                let e1 = if ((ks.len() > 1) && (al_at(ks, 0) == 58)) {
+                    map_put(env, (&ks[1..ks.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
+                } else {
+                    env
+                };
+                xac_warn_bind_rec_fields(tail(fs), stk, e1)
+            } else if ((xac_warn_sym_str(head(r)) == ":opt") && pairp(tail(r))) {
+                xac_warn_bind_rec_fields(tail(fs), cons(nth(1, r), stk), env)
+            } else {
+                xac_warn_bind_rec_fields(tail(fs), cons(head(r), stk), env)
+            }
+        }
+    }
+}
+
+/// Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+// local
+fn xac_warn_rec_dflts(fs: Val, stk: Vec<Val>, acc: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+    if (!pairp(fs)) {
+        cons(stk, acc)
+    } else {
+        let f = head(fs);
+        if (pairp(f) && pairp(tail(f))) {
+            let r = tail(f);
+            if ((xac_warn_sym_str(head(r)) == ":opt") && pairp(tail(r))) {
+                let acc1 = (if pairp(tail(tail(r))) { cons(nth(2, r), acc) } else { acc });
+                xac_warn_rec_dflts(tail(fs), cons(nth(1, r), stk), acc1)
+            } else {
+                xac_warn_rec_dflts(tail(fs), cons(head(r), stk), acc)
+            }
+        } else {
+            xac_warn_rec_dflts(tail(fs), stk, acc)
+        }
+    }
+}
+
+/// Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+// local
+fn xac_warn_collect_pat_dflts(stk: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if stk.is_none() {
+        acc
+    } else {
+        let p = head(stk);
+        let rest = tail(stk);
+        if (!pairp(p)) {
+            xac_warn_collect_pat_dflts(rest, acc)
+        } else {
+            let h = xac_warn_sym_str(head(p));
+            if ((h == "quote") || (h == "quasiquote")) {
+                xac_warn_collect_pat_dflts(rest, acc)
+            } else if (h == ":") {
+                xac_warn_collect_pat_dflts((if pairp(tail(p)) { cons(nth(1, p), rest) } else { rest }), acc)
+            } else if (h == "record") {
+                let r = xac_warn_rec_dflts(tail(p), rest, acc);
+                xac_warn_collect_pat_dflts(head(r), tail(r))
+            } else {
+                xac_warn_collect_pat_dflts(xac_warn_push_list(tail(p), rest), acc)
+            }
+        }
+    }
+}
+
 /// Bind pattern variables from a `match` pattern into `env`.
 // local
 fn xac_warn_bind_pat_stk(stk: Vec<Val>, ctors: XacStrSet, env: XacStrSet) -> XacStrSet {
@@ -3293,6 +3404,11 @@ fn xac_warn_bind_pat_stk(stk: Vec<Val>, ctors: XacStrSet, env: XacStrSet) -> Xac
             let h = xac_warn_sym_str(head(p));
             if ((h == "quote") || (h == "quasiquote")) {
                 xac_warn_bind_pat_stk(rest, ctors, env)
+            } else if (h == ":") {
+                xac_warn_bind_pat_stk((if pairp(tail(p)) { cons(nth(1, p), rest) } else { rest }), ctors, env)
+            } else if (h == "record") {
+                let r = xac_warn_bind_rec_fields(tail(p), rest, env);
+                xac_warn_bind_pat_stk(head(r), ctors, tail(r))
             } else {
                 xac_warn_bind_pat_stk(xac_warn_push_list(tail(p), rest), ctors, env)
             }
@@ -3365,16 +3481,22 @@ fn xac_warn_push_case_free(cls: Val, stk: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+/// Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 // local
 fn xac_warn_push_match_free(cls: Val, target: String, ctors: XacStrSet, stk: Vec<Val>) -> Vec<Val> {
     if (!pairp(cls)) {
         stk
     } else {
         let cl = head(cls);
-        if (pairp(cl) &&
-            (!(xac_warn_bind_pat_stk(vec![head(cl)], ctors, HashMap::new())).contains_key(target))) {
-            xac_warn_push_match_free(tail(cls), target, ctors, xac_warn_push_qlist(tail(cl), 0, stk))
+        if pairp(cl) {
+            let dflts = xac_warn_collect_pat_dflts(vec![head(cl)], None);
+            let s1 = xac_warn_push_qlist(dflts, 0, stk);
+            let s2 = if (!(xac_warn_bind_pat_stk(vec![head(cl)], ctors, HashMap::new())).contains_key(target)) {
+                xac_warn_push_qlist(tail(cl), 0, s1)
+            } else {
+                s1
+            };
+            xac_warn_push_match_free(tail(cls), target, ctors, s2)
         } else {
             xac_warn_push_match_free(tail(cls), target, ctors, stk)
         }
@@ -3451,7 +3573,7 @@ fn xac_warn_free_stk(target: String, ctx: (XacStrSet, XacStrSet), stk: Vec<Val>)
                 if (xac_warn_bind_params(head(args), HashMap::new())).contains_key(target) {
                     xac_warn_free_stk(target, ctx, rest)
                 } else {
-                    xac_warn_free_stk(target, ctx, xac_warn_push_qlist(xac_warn_skip_ret_eff(tail(args)), 0, rest))
+                    xac_warn_free_stk(target, ctx, xac_warn_push_qlist(xac_warn_skip_ret(tail(args)), 0, rest))
                 }
             } else if (((h == "bind") || (h == "mv-let")) && pairp(args) && pairp(tail(args))) {
                 let s1 = cons(cons(nth(1, args), 0), rest);
@@ -3563,7 +3685,7 @@ fn xac_warn_push_case_frames(cls: Val, env: XacStrSet, lenv: XacStrSet, stk: Vec
     }
 }
 
-/// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+/// Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 // local
 fn xac_warn_push_match_frames(cls: Val, env: XacStrSet, lenv: XacStrSet, ctors: XacStrSet, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if (!pairp(cls)) {
@@ -3571,9 +3693,11 @@ fn xac_warn_push_match_frames(cls: Val, env: XacStrSet, lenv: XacStrSet, ctors: 
     } else {
         let cl = head(cls);
         if pairp(cl) {
+            let dflts = xac_warn_collect_pat_dflts(vec![head(cl)], None);
+            let s1 = xac_warn_push_frames(dflts, env, 0, lenv, stk);
             let env2 = xac_warn_bind_pat_stk(vec![head(cl)], ctors, env);
             let lenv2 = xac_warn_bind_pat_stk(vec![head(cl)], ctors, lenv);
-            xac_warn_push_match_frames(tail(cls), env, lenv, ctors, xac_warn_push_frames(tail(cl), env2, 0, lenv2, stk))
+            xac_warn_push_match_frames(tail(cls), env, lenv, ctors, xac_warn_push_frames(tail(cl), env2, 0, lenv2, s1))
         } else {
             xac_warn_push_match_frames(tail(cls), env, lenv, ctors, stk)
         }
@@ -3624,7 +3748,7 @@ fn xac_warn_walk_fn(stk: Vec<Vec<Val>>, mask: i64, ctx: (XacStrSet, XacStrSet), 
             } else if ((h == "lambda") && pairp(args)) {
                 let env2 = xac_warn_bind_params(head(args), env);
                 let lenv2 = xac_warn_bind_params(head(args), lenv);
-                xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret_eff(tail(args)), env2, 0, lenv2, rest), mask, ctx, fn_, warns)
+                xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret(tail(args)), env2, 0, lenv2, rest), mask, ctx, fn_, warns)
             } else if (((h == "bind") || (h == "mv-let")) && pairp(args) && pairp(tail(args))) {
                 let env2 = xac_warn_bind_params(head(args), env);
                 let lenv2 = xac_warn_bind_params(head(args), lenv);

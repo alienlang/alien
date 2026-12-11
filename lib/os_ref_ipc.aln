@@ -7,12 +7,25 @@
 
 (module os_ref_ipc
   (export ipc-alloc-pages ipc-dma-alloc ipc-unmap ipc-frame-read ipc-send-move ipc-recv ipc-wait ipc-reserve-move
-          ipc-commit-detach ipc-abort-move ipc-crash-cleanup ipc-handle-check)
+          ipc-commit-detach ipc-abort-move ipc-crash-cleanup ipc-handle-check
+          IpcSendPermit make-ipcsendpermit ipcsendpermit-p
+          ipcsendpermit-send-slot ipcsendpermit-chan ipcsendpermit-dst-dom ipcsendpermit-dst-gen
+          ipc-chan-send-auth ipc-frame-move-check ipc-ticket-event-gate
+          ipc-send-move-gen-prov ipc-send-ticket-event-prov ipc-recv-ticket-event
+          ipc-dom-state-of ipc-set-frame-prov-floor)
 
   (import os_sys :as y)
   (import os_ref :as r)
   (import os_ref_index :as ci)
+  (import os_access :as acc)
   (import str :as s)
+
+  ;; Authorized channel-send permit returned by ipc-chan-send-auth and consumed by ipc-frame-move-check.
+  (struct IpcSendPermit
+    (send-slot (map str any))
+    (chan (map str any))
+    (dst-dom str)
+    (dst-gen i64))
 
   ;; Numeric part of a canonical `f<n>` frame id, or -1.
   (def- frame-num ((fid str)) -> i64
@@ -150,9 +163,18 @@
                  (ipc-handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "frame_read handle")))))
       (if (not (at chk 0)) (vec st nil (at chk 1)) (y/os-ok st (get (at chk 1) "data")))))
 
-  ;; Count queue entries plus reservations on channel `oid`; with no reservations at all the index is not consulted.
+  ;; Count frame-free ticket_events currently queued on channel `oid`.
+  (def- count-ticket-events-chan ((evs (vec any)) (oid str) (i i64) (n i64)) -> i64
+    (if (fx>= i (len evs)) n
+      (count-ticket-events-chan evs oid (fx+ i 1)
+        (if (equal (get (at evs i) "chan") oid) (fx+ n 1) n))))
+
+  ;; Count queue entries, ticket_events, and reservations on channel `oid`; with no reservations the index is not consulted.
   (def- chan-load ((st (map str any)) (oid str)) -> i64
-    (let ((xs (get st "xfers")) (n (len (get-or (get st "queues") oid (vec)))))
+    (let* ((xs (get st "xfers"))
+           (evs (get-or st "ticket_events" (vec)))
+           (en (if (fx= (len evs) 0) 0 (count-ticket-events-chan evs oid 0 0)))
+           (n (fx+ (len (get-or (get st "queues") oid (vec))) en)))
       (if (fx= (map-len xs) 0) n
         (let ((idx (ci/live st))) (fx+ n (if (null idx) (xfer-count xs oid) (ci/chan-count idx oid)))))))
 
@@ -209,6 +231,245 @@
     (let* ((seq (get st "next_ipc")) (q (get-or (get st "queues") oid (vec))))
       (vec (put (put st "queues" (put (get st "queues") oid (y/os-vec-push q (map "seq" seq "fid" fid "dst" dst)))) "next_ipc" (fx+ seq 1))
            seq)))
+
+  ;; Channel-send authorization (frame-free): verifies sender principal, channel slot ownership/active/rights/epoch,
+  ;; no self-send, allowed_dst ACL, live dst_gen == expected_dst_gen, valid receiver receive slot,
+  ;; queued + staged < max_queue, and reservation-aware sequence headroom. Returns #(ok IpcSendPermit-or-error).
+  (def ipc-chan-send-auth ((st (map str any)) (sender y/Principal) (chan-slot str)
+                           (dst-dom str) (expected-dst-gen i64)) -> (vec any)
+    (let ((pe (r/ref-principal-err st sender)))
+      (if (not (equal pe ""))
+        (vec nil pe)
+        (let ((chk (r/ref-slot-check st sender chan-slot 8)))
+          (if (not (at chk 0))
+            chk
+            (let* ((c (at chk 1))
+                   (o (r/ref-obj st (get c "obj")))
+                   (allowed (if (mapp o) (get o "allowed_dst") nil))
+                   (d (r/ref-dom st dst-dom)))
+              (cond
+                ((or (null o) (not (equal (get o "kind") "ipc-chan")))
+                 (vec nil (y/os-err "ERR_KIND" "slot is not a channel slot")))
+                ((equal dst-dom (y/principal-dom sender))
+                 (vec nil (y/os-err "ERR_ARG" "self-send")))
+                ((and (not (null allowed)) (null (member dst-dom allowed)))
+                 (vec nil (y/os-err "ERR_DST" (cat dst-dom " not in allowed_dst"))))
+                ((or (null d) (not (equal (get d "state") "RUNNING")))
+                 (vec nil (y/os-err "ERR_PERM" (cat dst-dom " holds no valid receive slot or is not RUNNING"))))
+                ((or (fx< expected-dst-gen 1) (not (fx= (get d "gen") expected-dst-gen)))
+                 (vec nil (y/os-err "ERR_STALE" (cat "dst " dst-dom " generation mismatch"))))
+                ((not (dst-recv-p st dst-dom (get o "id")))
+                 (vec nil (y/os-err "ERR_PERM" (cat dst-dom " holds no valid receive slot or is not RUNNING"))))
+                ((fx>= (chan-load st (get o "id")) (r/ref-limit st "queue"))
+                 (vec nil (y/os-err "ERR_LIMIT" "channel queue full")))
+                ((not (send-seq-room-p st))
+                 (vec nil (y/os-err "ERR_LIMIT" "ipc sequence exhausted")))
+                (t (vec t (make-ipcsendpermit c o dst-dom (get d "gen")))))))))))
+
+  ;; Frame-move verification taking an authorized IpcSendPermit: verifies frame handle validity,
+  ;; frame.size <= chan.max_bytes, +2 move-count headroom, and frame scope against permit.send_slot
+  ;; WITHOUT consuming one-shot send rights (consumption happens strictly at successful commit).
+  (def ipc-frame-move-check ((st (map str any)) (permit IpcSendPermit) (frame-handle str)) -> (vec any)
+    (let* ((c (ipcsendpermit-send-slot permit))
+           (o (ipcsendpermit-chan permit))
+           (sender (y/make-principal (get st "boot_id") (get c "owner") (get c "owner_gen")))
+           (fc (ipc-handle-check st sender frame-handle)))
+      (if (not (at fc 0))
+        fc
+        (let ((fr (at fc 1)))
+          (cond
+            ((fx> (len (get fr "data")) (get o "max_bytes"))
+             (vec nil (y/os-err "ERR_SIZE" "payload exceeds channel max_bytes")))
+            ((fx> (fx+ (get fr "moves") 2) (y/os-ctr-max))
+             (vec nil (y/os-err "ERR_LIMIT" "frame move counter exhausted")))
+            (t (let ((se (r/ref-scope-err st c frame-handle t)))
+                 (if (equal se "") (vec t fr) (vec nil se)))))))))
+
+  ;; Frame-free ticket-event gate: calls ipc-chan-send-auth and explicitly requires a durable,
+  ;; unscoped, writable channel-send capability (flags==0, arg=="", prefix=="", readonly==0) with
+  ;; slot-epoch headroom. Rejects frame-scoped or one-shot slots fail-closed without consuming them.
+  (def ipc-ticket-event-gate ((st (map str any)) (sender y/Principal) (chan-slot str)
+                              (dst-dom str) (expected-dst-gen i64)) -> (vec any)
+    (let ((auth (ipc-chan-send-auth st sender chan-slot dst-dom expected-dst-gen)))
+      (if (not (at auth 0))
+        auth
+        (let* ((permit (at auth 1))
+               (c (ipcsendpermit-send-slot permit)))
+          (cond
+            ((not (fx= (get c "flags") 0))
+             (vec nil (y/os-err "ERR_ONESHOT" "ticket event requires durable unscoped channel-send cap")))
+            ((or (not (equal (get-or c "arg" "") "")) (not (equal (get-or c "prefix" "") "")))
+             (vec nil (y/os-err "ERR_PERM" "ticket event rejects scoped channel-send cap")))
+            ((or (not (fx= (get-or c "readonly" 0) 0)) (eq (get st "ro") t))
+             (vec nil (y/os-err "ERR_RO" "ticket event requires writable channel-send cap")))
+            ((fx< (y/os-ctr-next (get c "slot_epoch")) 0)
+             (vec nil (y/os-err "ERR_LIMIT" "slot epoch exhausted")))
+            (t auth))))))
+
+  ;; Read authoritative DomainState for `dom` from kernel state, syncing live gen from dom table.
+  (def ipc-dom-state-of ((st (map str any)) (dom str)) -> acc/DomainState
+    (let* ((d (r/ref-dom st dom))
+           (live-gen (if (mapp d) (get d "gen") 0))
+           (untrusted (and (mapp d) (equal (get d "role") "untrusted")))
+           (did (r/ref-dom-id st dom))
+           (ds-map (get-or st "dom_states" nil))
+           (existing (if (mapp ds-map) (get-or ds-map dom nil) nil)))
+      (if (and (not (null existing)) (acc/domainstate-p existing))
+        (acc/make-domainstate
+          (if (fx> did 0) did (acc/domainstate-dom-id existing))
+          dom live-gen (acc/domainstate-untrusted existing)
+          (acc/domainstate-hwm-cls existing) (acc/domainstate-foreign-hwm existing)
+          (acc/domainstate-sinks-ceil existing) (acc/domainstate-slot-count existing))
+        (acc/make-domainstate did dom live-gen untrusted 0 0 63 0))))
+
+  ;; Attach a kernel-owned ProvFloor #(hwm fhwm sinks) to an existing frame record (for kernel/tests).
+  (def ipc-set-frame-prov-floor ((st (map str any)) (fid str) (hwm i64) (fhwm i64) (sinks i64)) -> (map str any)
+    (let ((fr (get-or (get st "frames") fid nil)))
+      (if (null fr)
+        st
+        (put-frame st (put fr "prov_floor" (vec hwm fhwm sinks))))))
+
+  ;; Build effective sender DomainState by monotonically joining live sender state with optional frame ProvFloor.
+  (def- eff-sender-dom-state ((snd acc/DomainState) (floor any)) -> acc/DomainState
+    (if (not (and (vecp floor) (fx= (len floor) 3)))
+      snd
+      (let* ((f-hwm (at floor 0))
+             (f-fhwm (at floor 1))
+             (f-sinks (at floor 2))
+             (eh (if (fx> f-hwm (acc/domainstate-hwm-cls snd)) f-hwm (acc/domainstate-hwm-cls snd)))
+             (ef (if (fx> f-fhwm (acc/domainstate-foreign-hwm snd)) f-fhwm (acc/domainstate-foreign-hwm snd)))
+             (es (fxand (acc/domainstate-sinks-ceil snd) f-sinks)))
+        (acc/make-domainstate
+          (acc/domainstate-dom-id snd) (acc/domainstate-name snd) (acc/domainstate-gen snd)
+          (acc/domainstate-untrusted snd) eh ef es (acc/domainstate-slot-count snd)))))
+
+  ;; Build live AccCtx from kernel state's acc_ctx table.
+  (def- live-acc-ctx ((st (map str any))) -> acc/AccCtx
+    (let ((cm (get-or st "acc_ctx" nil)))
+      (if (mapp cm)
+        (acc/make-accctx (get-or cm "live_boot" (get st "boot_id"))
+                         (get-or cm "now_ms" 1)
+                         (get-or cm "live_obj_ep" 1)
+                         (get-or cm "anc_alive" 1))
+        (acc/make-accctx (get st "boot_id") 1 1 1))))
+
+  ;; Execute real 5-argument os-acc-check-egress(SINK-IPC-LOCAL = 4) + os-acc-hwm-recv and commit
+  ;; unpacked provenance into live dst_dom's DomainState: #(ok st'-or-error).
+  (def- check-egress-and-commit-prov ((st (map str any)) (snd-dom str) (dst-dom str)
+                                      (frame-floor any)) -> (vec any)
+    (let* ((ecaps (get-or st "egress_caps" nil))
+           (seps (get-or st "egress_slot_eps" nil))
+           (cap (if (mapp ecaps) (get-or ecaps snd-dom nil) nil))
+           (live-sep (if (mapp seps) (get-or seps snd-dom -1) -1)))
+      (if (or (null cap) (not (acc/caprecord-p cap)) (fx< live-sep 1))
+        (vec nil (y/os-err "ERR_PERM" (cat "missing or revoked egress cap for " snd-dom)))
+        (let* ((snd-ds (ipc-dom-state-of st snd-dom))
+               (eff-snd (eff-sender-dom-state snd-ds frame-floor))
+               (dst-ds (ipc-dom-state-of st dst-dom))
+               (ctx (live-acc-ctx st)))
+          (if (not (acc/os-acc-check-egress cap live-sep eff-snd ctx (acc/SINK-IPC-LOCAL)))
+            (vec nil (y/os-err "ERR_RIGHTS" (cat "egress denied for " snd-dom " -> " dst-dom)))
+            (let ((packed (acc/os-acc-hwm-recv
+                            (acc/domainstate-hwm-cls dst-ds) (acc/domainstate-foreign-hwm dst-ds)
+                            (acc/domainstate-sinks-ceil dst-ds)
+                            (acc/domainstate-hwm-cls eff-snd) (acc/domainstate-foreign-hwm eff-snd)
+                            (acc/domainstate-sinks-ceil eff-snd)
+                            (acc/domainstate-dom-id eff-snd) (acc/domainstate-dom-id dst-ds))))
+              (if (fx< packed 0)
+                (vec nil (y/os-err "ERR_PERM" "provenance merge out of domain"))
+                (let* ((nh (fxmod packed 16))
+                       (nf (fxmod (fx/ packed 16) 16))
+                       (ns (fx/ packed 256))
+                       (dst-ds1 (acc/make-domainstate
+                                  (acc/domainstate-dom-id dst-ds) (acc/domainstate-name dst-ds)
+                                  (acc/domainstate-gen dst-ds) (acc/domainstate-untrusted dst-ds)
+                                  nh nf ns (acc/domainstate-slot-count dst-ds)))
+                       (ds-map (get-or st "dom_states" (map)))
+                       (st1 (put st "dom_states" (put ds-map dst-dom dst-ds1))))
+                  (vec t st1)))))))))
+
+  ;; ipc_send_move_gen_prov slot handle dst expected_dst_gen:
+  ;; Runs ipc-chan-send-auth + ipc-frame-move-check + os-acc-check-egress(SINK-IPC-LOCAL=4) + os-acc-hwm-recv,
+  ;; committing dst provenance BEFORE enqueueing the moved frame and consuming one-shot rights ONLY at commit.
+  (def ipc-send-move-gen-prov ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (if (not (and (r/ref-arity-p args 4) (stringp (at args 0)) (stringp (at args 1))
+                  (stringp (at args 2)) (fixnump (at args 3))))
+      (y/os-fail st "ERR_ARG" "ipc_send_move_gen_prov slot handle dst expected_dst_gen")
+      (let ((auth (ipc-chan-send-auth st p (at args 0) (at args 2) (at args 3))))
+        (if (not (at auth 0))
+          (vec st nil (at auth 1))
+          (let* ((permit (at auth 1))
+                 (fchk (ipc-frame-move-check st permit (at args 1))))
+            (if (not (at fchk 0))
+              (vec st nil (at fchk 1))
+              (let* ((fr (at fchk 1))
+                     (c (ipcsendpermit-send-slot permit))
+                     (o (ipcsendpermit-chan permit))
+                     (dst (ipcsendpermit-dst-dom permit))
+                     (floor (get-or fr "prov_floor" nil))
+                     (prov (check-egress-and-commit-prov st (y/principal-dom p) dst floor)))
+                (if (not (at prov 0))
+                  (vec st nil (at prov 1))
+                  (let* ((st-prov (at prov 1))
+                         (st1 (put-frame (r/ref-consume st-prov c)
+                                         (put (put (put (tomb-owner fr (y/principal-gen p) dst) "owner" dst)
+                                                   "state" "queued")
+                                              "moves" (fx+ (get fr "moves") 1))))
+                         (q (enqueue st1 (get o "id") (get fr "id") dst)))
+                    (vec (r/ref-audit (at q 0) (cat "IPC MOVE-GEN-PROV " (get fr "id") " " (y/principal-dom p) " -> " dst))
+                         t (at q 1)))))))))))
+
+  ;; ipc_send_ticket_event_prov slot dst expected_dst_gen payload:
+  ;; Runs ipc-ticket-event-gate + payload string/size check + os-acc-check-egress(SINK-IPC-LOCAL=4) + os-acc-hwm-recv,
+  ;; committing dst provenance BEFORE publishing the frame-free ticket event (never consumes send slot).
+  (def ipc-send-ticket-event-prov ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (if (not (and (r/ref-arity-p args 4) (stringp (at args 0)) (stringp (at args 1))
+                  (fixnump (at args 2)) (stringp (at args 3))))
+      (y/os-fail st "ERR_ARG" "ipc_send_ticket_event_prov slot dst expected_dst_gen payload")
+      (let ((gate (ipc-ticket-event-gate st p (at args 0) (at args 1) (at args 2))))
+        (if (not (at gate 0))
+          (vec st nil (at gate 1))
+          (let* ((permit (at gate 1))
+                 (o (ipcsendpermit-chan permit))
+                 (dst (ipcsendpermit-dst-dom permit))
+                 (payload (at args 3)))
+            (if (fx> (len payload) (get o "max_bytes"))
+              (y/os-fail st "ERR_SIZE" "ticket event payload exceeds channel max_bytes")
+              (let ((prov (check-egress-and-commit-prov st (y/principal-dom p) dst nil)))
+                (if (not (at prov 0))
+                  (vec st nil (at prov 1))
+                  (let* ((st-prov (at prov 1))
+                         (seq (get st-prov "next_ipc"))
+                         (ev (map "seq" seq "chan" (get o "id") "src" (y/principal-dom p)
+                                  "dst" dst "dst_gen" (at args 2) "payload" payload))
+                         (evs (get-or st-prov "ticket_events" (vec)))
+                         (st1 (put (put st-prov "ticket_events" (y/os-vec-push evs ev)) "next_ipc" (fx+ seq 1))))
+                    (vec (r/ref-audit st1 (cat "IPC TICKET-EVENT-PROV " (y/principal-dom p) " -> " dst)) t seq))))))))))
+
+  ;; Locate the oldest ticket_event matching channel `oid` and receiver `dst` (at `dst-gen`), or -1.
+  (def- first-ticket-ev ((evs (vec any)) (oid str) (dst str) (dst-gen i64) (i i64)) -> i64
+    (cond ((fx>= i (len evs)) -1)
+          ((let ((ev (at evs i)))
+             (and (equal (get ev "chan") oid)
+                  (equal (get ev "dst") dst)
+                  (fx= (get ev "dst_gen") dst-gen))) i)
+          (t (first-ticket-ev evs oid dst dst-gen (fx+ i 1)))))
+
+  ;; ipc_recv_ticket_event slot: pop and reclaim the caller's oldest frame-free ticket_event on `slot` (or nil).
+  (def ipc-recv-ticket-event ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+               (r/ref-kind-gate st p (at args 0) 16 "ipc-chan")
+               (vec nil (y/os-err "ERR_ARG" "ipc_recv_ticket_event slot")))))
+      (if (not (at g 0))
+        (vec st nil (at g 1))
+        (let* ((oid (get (at g 1) "obj"))
+               (evs (get-or st "ticket_events" (vec)))
+               (idx (first-ticket-ev evs oid (y/principal-dom p) (y/principal-gen p) 0)))
+          (if (fx< idx 0)
+            (y/os-ok st nil)
+            (let* ((ev (at evs idx))
+                   (rest (copy-except evs idx 0 (vec-make (fx- (len evs) 1) nil))))
+              (y/os-ok (put st "ticket_events" rest) ev)))))))
 
   ;; ipc_send_move slot handle dst: direct move, queued for the receiver.
   (def ipc-send-move ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
@@ -395,14 +656,20 @@
           (let (((next (!vec any)) (put out j entry)))
             (drop-dst q dom (fx+ i 1) (fx+ j 1) next))))))
 
-  ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
+  ;; Section 6.4 crash handling for frames, reservations, queues, and ticket_events (IRQ registrations die by generation check).
   (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
     (let* ((xfers (get st "xfers"))
            (next (if (fx= (map-len xfers) 0) st (crash-xfers (map-keys xfers) st dom)))
            (fr (crash-frames next dom))
-           (qs (get (at fr 0) "queues"))
-           (queues (if (fx= (map-len qs) 0) qs (crash-queues (map-keys qs) qs dom))))
-      (evq-add-all (if (eq queues qs) (at fr 0) (put (at fr 0) "queues" queues)) (at fr 1))))
+           (st0 (at fr 0))
+           (qs (get st0 "queues"))
+           (queues (if (fx= (map-len qs) 0) qs (crash-queues (map-keys qs) qs dom)))
+           (st1 (if (eq queues qs) st0 (put st0 "queues" queues)))
+           (evs (get-or st1 "ticket_events" (vec)))
+           (en (if (fx= (len evs) 0) 0 (count-dst evs dom 0 0)))
+           (st2 (if (fx= en 0) st1
+                  (put st1 "ticket_events" (drop-dst evs dom 0 0 (vec-make (fx- (len evs) en) nil))))))
+      (evq-add-all st2 (at fr 1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Frame tombstones, per-domain frame quota and per-sender reservation cap (sections 6.3 and 9.3)

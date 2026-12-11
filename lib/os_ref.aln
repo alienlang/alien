@@ -7,7 +7,7 @@
 ;;; Specification: docs/ALIEN-OS-API.md sections 3, 5, 7, 9 and 10.4.
 
 (module os_ref
-  (export ref-boot ref-default-manifest ref-truthy-p ref-name-p ref-principal-err ref-slot-check ref-slot-valid-p
+  (export ref-boot ref-state-init ref-dom-id ref-default-manifest ref-truthy-p ref-name-p ref-principal-err ref-slot-check ref-slot-valid-p
           ref-scope-err ref-consume ref-push-effect ref-effect-room-p ref-audit ref-dom ref-obj ref-operator-p
           ref-new-slot ref-mint-slot ref-cap-derive ref-cap-revoke ref-cap-inspect ref-fs-read ref-fs-stat
           ref-fs-write ref-fs-list ref-dom-info ref-clock-ns ref-yield ref-irq-register ref-irq-ack
@@ -241,6 +241,35 @@
   (def- manifest-bool-p ((x any)) -> bool
     (or (eq x t) (null x) (json/json-bool-p x)))
 
+  ;; Assign deterministic positive numeric domain IDs (1..N) for every domain in `ks`.
+  (def- assign-dom-ids ((ks (list str)) (next-id i64) (acc (map str i64))) -> (pair (map str i64) i64)
+    (if (null ks)
+      (cons acc next-id)
+      (assign-dom-ids (cdr ks) (fx+ next-id 1) (put acc (car ks) next-id))))
+
+  ;; Initialize the kernel egress-cap, live slot_ep, DomainState, AccCtx, and ticket-event tables
+  ;; inside a booted RefState map (backwards-compatible with all existing RefState callers).
+  (def ref-state-init ((st0 (map str any))) -> (map str any)
+    (let* ((boot-id (get-or st0 "boot_id" 1))
+           (doms (get-or st0 "doms" (map)))
+           (id-pair (if (has st0 "dom_ids")
+                      (cons (get st0 "dom_ids") (get-or st0 "next_dom_id" 1))
+                      (assign-dom-ids (map-keys doms) 1 (map))))
+           (st1 (if (has st0 "egress_caps") st0 (put st0 "egress_caps" (map))))
+           (st2 (if (has st1 "egress_slot_eps") st1 (put st1 "egress_slot_eps" (map))))
+           (st3 (if (has st2 "dom_states") st2 (put st2 "dom_states" (map))))
+           (st4 (if (has st3 "acc_ctx")
+                  st3
+                  (put st3 "acc_ctx" (map "live_boot" boot-id "now_ms" 1 "live_obj_ep" 1 "anc_alive" 1))))
+           (st5 (if (has st4 "ticket_events") st4 (put st4 "ticket_events" (vec))))
+           (st6 (put (put st5 "dom_ids" (car id-pair)) "next_dom_id" (cdr id-pair))))
+      st6))
+
+  ;; Return the positive numeric domain ID (1..2^52-1) for `dom`, or 0 when absent.
+  (def ref-dom-id ((st (map str any)) (dom str)) -> i64
+    (let ((ids (get-or st "dom_ids" nil)))
+      (if (mapp ids) (get-or ids dom 0) 0)))
+
   ;; Second boot stage: VFS, quotas and default caps.
   (def- boot-vfs ((boot-id i64) (flags i64) (man (map str any)) (doms (map str any)) (objs (map str any)) (crows (list any))) -> (vec any)
     (let* ((qf (man-int man "quota_file" 65536 65536)) (qt (man-int man "quota_total" 1048576 4194304))
@@ -252,11 +281,12 @@
       (cond ((not (manifest-bool-p framed-ro)) (vec nil (y/os-err "ERR_ARG" "manifest framed_ro must be boolean")))
             ((or (null fs) (fx< rb 0)) (vec nil (y/os-err "ERR_ARG" "invalid manifest VFS or quotas")))
             (t (let* ((ro (or (not (fx= (fxand flags 1) 0)) (ref-truthy-p framed-ro)))
-               (st0 (map "boot_id" boot-id "tick" 1 "ro" ro "next_cap" 1 "next_frame" 1 "next_ipc" 1 "next_eff" 1 "evq" (list 0)
-                         "doms" doms "objs" objs "caps" (map) "frames" (map) "queues" (map) "xfers" (map) "irqs" (map)
-                         "vfs" fs "effects" (vec) "audit" (vec) "dcaps" crows "op_revoked_slots" (map)
-                         "restart_budget" rb
-                         "limits" (map "caps" 512 "frames" 256 "queue" 64)))
+               (st0 (ref-state-init
+                      (map "boot_id" boot-id "tick" 1 "ro" ro "next_cap" 1 "next_frame" 1 "next_ipc" 1 "next_eff" 1 "evq" (list 0)
+                           "doms" doms "objs" objs "caps" (map) "frames" (map) "queues" (map) "xfers" (map) "irqs" (map)
+                           "vfs" fs "effects" (vec) "audit" (vec) "dcaps" crows "op_revoked_slots" (map)
+                           "restart_budget" rb
+                           "limits" (map "caps" 512 "frames" 256 "queue" 64))))
                (st1 (ref-mint-defaults (ci/start st0) crows 0 "")))
           (if (null st1) (vec nil (y/os-err "ERR_LIMIT" "default caps exceed the slot table"))
             (vec t (ref-audit st1 (cat "BOOT: boot_id=" (str boot-id) (if ro " framed_ro" ""))))))))))

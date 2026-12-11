@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 59 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 59 effectful]
 # effects: sys-exec=18, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1577,10 +1577,23 @@ def xat_p19_builtin_defs(names, caps, i, acc):
         form = (("(def pb" + str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap (lambda (x) x) nil) 1))") if al_equal(nm, "pmap") else (("(def pb" + str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap-vec (lambda (x) x) (vec)) 1))") if al_equal(nm, "pmap-vec") else (("(def pb" + str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pfold (lambda (x) x) (lambda (a b) a) 0 nil) 1))") if al_equal(nm, "pfold") else ("(def pb" + str(i) + " () " + caps + " (let ((f " + nm + ")) 1))"))))
         return xat_p19_builtin_defs(tail(names), caps, al_wrap((i + 1)), cons(form, acc))
 
+# Group probe call strings `xs` into balanced `(+ ...)` chunks of up to 32 items so `pb-all` stays within the sandbox quadratic `+` budget.
+def xat_p19_chunk_sum(xs, cur, cnt: int, groups):
+    if (xs is None):
+        gs = (groups if (cur is None) else cons(("(+ " + string_join(reverse(cur), " ") + ")"), groups))
+        if (pairp(gs) and (tail(gs) is None)):
+            return head(gs)
+        else:
+            return ("(+ " + string_join(reverse(gs), " ") + ")")
+    elif (cnt >= 32):
+        return xat_p19_chunk_sum(xs, None, 0, cons(("(+ " + string_join(reverse(cur), " ") + ")"), groups))
+    else:
+        return xat_p19_chunk_sum(tail(xs), cons(head(xs), cur), al_wrap((cnt + 1)), groups)
+
 # Generate `pb-all` summing all generated builtin-reference probes so every entry is compiled and reachable.
 def xat_p19_builtin_sum(n, caps, i, acc):
     if (i >= n):
-        return ("(def pb-all () " + caps + " (+ " + string_join(reverse(acc), " ") + "))")
+        return ("(def pb-all () " + caps + " " + xat_p19_chunk_sum(reverse(acc), None, 0, None) + ")")
     else:
         return xat_p19_builtin_sum(n, caps, al_wrap((i + 1)), cons(("(pb" + str(i) + ")"), acc))
 

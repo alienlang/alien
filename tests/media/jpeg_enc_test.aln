@@ -970,6 +970,59 @@
            (r16-pad (ref-render-strip py16 pcb16 pcr16 sy-pad sc16 cw16 2 71 w16 2)))
       (chk (equal d16-pad r16-pad) "16383x2 padded-stride mode-7 scalar 4:2:2 fallback mismatch"))))
 
+;; Regression tests for distinct ybases[1]!=ybases[2] scalar/SIMD parity, 2*cw<w / 2*ch<ye guards, and fdct w=0/tight-EOF.
+(def- test-r4-edge-guards () -> i64
+  (let* ((tabs (jc/make-ycc-tabs))
+         ;; 1. Distinct Cr row base (ybases = [2, 0, 1, 0]): scalar (w=30) and R4 SIMD (w=32) must match mode-3 general.
+         (yb (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 2) 1 0) 2 1))
+         (py (fill-rand-i32 (i32-vec-make 64 0) 0 64 71001))
+         (pcb (fill-rand-i32 (i32-vec-make 32 0) 0 32 71002))
+         (pcr (fill-rand-i32 (i32-vec-make 32 0) 0 32 71003))
+         (g420-32 (make-color-geom 8 32 8 4 16 4 2 2))
+         (g420-30 (make-color-geom 8 30 8 4 15 4 2 2))
+         (g422-30 (make-color-geom 8 30 8 4 15 8 2 1))
+         (g422-32 (make-color-geom 8 32 8 4 16 8 2 1))
+         (g420-n (make-color-geom 8 4 8 4 2 4 2 2))
+         ;; 2. Crafted narrow chroma 2*cw < w (modes 2 & 7) and short chroma 2*ch < ye (mode 2) must not OOB-crash.
+         (g-narrow-420 (make-color-geom 8 32 2 4 10 1 2 2))
+         (g-narrow-422 (make-color-geom 8 32 2 4 10 2 2 1))
+         (g-short-420 (make-color-geom 8 32 3 4 16 1 2 2))
+         (o-n420 (jc/render-color-strip-u8 (vec py pcb pcr) g-narrow-420 (i64-vec-make 4 0) tabs 2 32 96 0 2))
+         (o-n422 (jc/render-color-strip-u8 (vec py pcb pcr) g-narrow-422 (i64-vec-make 4 0) tabs 7 32 96 0 2))
+         (o-s420 (jc/render-color-strip-u8 (vec py pcb pcr) g-short-420 (i64-vec-make 4 0) tabs 2 32 96 0 3))
+         ;; 3. fdct w=0 empty scanline and non-zero soff tight-EOF (0 slack bytes) at w=33.
+         (z0 (u8-vec-make 0 0))
+         (f0-444 (fdct/rgb-row-to-ycc! z0 0 0 0 (u8-vec-make 0 0) 0 0 0))
+         (f0-420 (fdct/rgb-pair-to-y420! z0 0 z0 0 0 0 (u8-vec-make 0 0) 0 0 0 0))
+         (s33a (fill-rand-u8 (u8-vec-make 106 0) 0 106 72001))
+         (s33b (fill-rand-u8 (u8-vec-make 110 0) 0 110 72002))
+         (g33-444 (fdct/rgb-row-to-ycc! s33a 7 33 48 (u8-vec-make 144 0) 0 48 96))
+         (w33-444 (fdct/rgb-row-to-ycc! (u8-vec-copy (u8-vec-make 99 0) 0 s33a 7 99) 0 33 48 (u8-vec-make 144 0) 0 48 96))
+         (g33-420 (fdct/rgb-pair-to-y420! s33a 7 s33b 11 33 48 (u8-vec-make 144 0) 0 48 96 120))
+         (w33-420 (fdct/rgb-pair-to-y420! (u8-vec-copy (u8-vec-make 99 0) 0 s33a 7 99) 0
+                                          (u8-vec-copy (u8-vec-make 99 0) 0 s33b 11 99) 0
+                                          33 48 (u8-vec-make 144 0) 0 48 96 120)))
+    (chk (equal (jc/render-color-strip-u8 (vec py pcb pcr) g420-32 yb tabs 2 32 96 4 8)
+                (jc/render-color-strip-u8 (vec py pcb pcr) g420-32 yb tabs 3 32 96 4 8))
+         "distinct ybases[2] 4:2:0 R4 SIMD vs mode-3 mismatch")
+    (chk (equal (jc/render-color-strip-u8 (vec py pcb pcr) g420-30 yb tabs 2 30 90 4 8)
+                (jc/render-color-strip-u8 (vec py pcb pcr) g420-30 yb tabs 3 30 90 4 8))
+         "distinct ybases[2] 4:2:0 scalar vs mode-3 mismatch")
+    (chk (equal (jc/render-color-strip-u8 (vec py pcb pcr) g422-30 yb tabs 7 30 90 4 8)
+                (jc/render-color-strip-u8 (vec py pcb pcr) g422-30 yb tabs 3 30 90 4 8))
+         "distinct ybases[2] 4:2:2 scalar vs mode-3 mismatch")
+    (chk (equal (jc/render-color-strip-u8 (vec py pcb pcr) g422-32 yb tabs 7 32 96 4 8)
+                (jc/render-color-strip-u8 (vec py pcb pcr) g422-32 yb tabs 3 32 96 4 8))
+         "distinct ybases[2] 4:2:2 R4 SIMD vs mode-3 mismatch")
+    (chk (equal (jc/render-color-strip-u8 (vec py pcb pcr) g420-n yb tabs 2 4 12 4 8)
+                (jc/render-color-strip-u8 (vec py pcb pcr) g420-n yb tabs 3 4 12 4 8))
+         "distinct ybases[2] narrow 4:2:0 box vs mode-3 mismatch")
+    (chk (and (fx= (u8-vec-len o-n420) 192) (fx= (u8-vec-len o-n422) 192) (fx= (u8-vec-len o-s420) 288))
+         "crafted 2*cw<w or 2*ch<ye guard length mismatch")
+    (chk (and (fx= (u8-vec-len f0-444) 0) (fx= (u8-vec-len f0-420) 0)) "fdct w=0 empty row failed")
+    (chk (equal g33-444 w33-444) "fdct rgb-row-to-ycc! non-zero soff tight-EOF mismatch")
+    (chk (equal g33-420 w33-420) "fdct rgb-pair-to-y420! non-zero soff tight-EOF mismatch")))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -982,6 +1035,7 @@
   (test-parallel-band-caps)
   (test-r4-simd-widths (list 1 2 3 4 5 7 8 15 16 17 31 32 33 47 48 49 63 64 65 1920))
   (test-r4-sol-regressions)
+  (test-r4-edge-guards)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")

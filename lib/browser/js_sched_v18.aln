@@ -1,0 +1,324 @@
+;;; lib/browser/js_sched_v18.aln -- Fuel-Bounded Deterministic V18 JS Event Loop Scheduler
+;;; 100% pure (--caps none --strict-types), zero !dyn, acyclic above `js_vm`, `js_es6_desugar`, and `js_dom_v18`.
+;;; Enforces Contract #84 (`sec-event-loop-v18-ok`) with real cumulative navigation fuel (`<= 20,000,000`),
+;;; permanent `StepFatal` termination latch (`terminated`), HTML5 4 ms nested-timer clamp (`nesting > 5`),
+;;; bounded `delay-ms <= 86,400,000`, and strict queue caps (`128` microtasks, `64` timers, `16` rAF, `16` observers).
+
+(module browser.js_sched_v18
+  (export V18-NAV-FUEL-BUDGET V18-TURN-FUEL-COST V18-MAX-DELAY-MS
+          V18-MAX-MICROTASKS V18-MAX-TIMERS V18-MAX-RAF V18-MAX-DRAIN-STEPS
+          TimerTaskV18 make-timertaskv18 timertaskv18-p timertaskv18-id timertaskv18-due-ms
+          timertaskv18-interval-ms timertaskv18-src timertaskv18-canceled timertaskv18-nesting
+          EventLoopV18 make-eventloopv18 eventloopv18-p
+          eventloopv18-now-ms eventloopv18-next-id eventloopv18-steps-used
+          eventloopv18-nav-fuel-used eventloopv18-terminated eventloopv18-nesting-depth
+          eventloopv18-micros eventloopv18-timers eventloopv18-rafs
+          eventloopv18-observers eventloopv18-storage eventloopv18-logs
+          v18-sched-new
+          v18-sched-enqueue-micro
+          v18-sched-set-timeout
+          v18-sched-clear-timer
+          v18-sched-enqueue-raf
+          v18-sched-add-observer
+          v18-sched-notify-mutation
+          v18-sched-advance-ms
+          v18-sched-eval
+          v18-sched-drain)
+
+  (import result :as res)
+  (import browser.limits :as lim)
+  (import browser.js_vm :as vm)
+  (import browser.js_es6_desugar :as es6)
+  (import browser.js_dom_v18 :as d18)
+  (import browser.verify_sec_v18 :as vs18)
+
+  (def V18-NAV-FUEL-BUDGET () -> i64 20000000)
+  (def V18-TURN-FUEL-COST () -> i64 50000)
+  (def V18-MAX-DELAY-MS () -> i64 86400000)
+  (def V18-MAX-MICROTASKS () -> i64 128)
+  (def V18-MAX-TIMERS () -> i64 64)
+  (def V18-MAX-RAF () -> i64 16)
+  (def V18-MAX-DRAIN-STEPS () -> i64 128)
+
+  (struct TimerTaskV18 (id i64) (due-ms i64) (interval-ms i64) (src str) (canceled bool) (nesting i64))
+
+  (struct EventLoopV18
+    (now-ms i64) (next-id i64) (steps-used i64)
+    (nav-fuel-used i64) (terminated bool) (nesting-depth i64)
+    (micros (list str)) (timers (list TimerTaskV18)) (rafs (list str))
+    (observers (list d18/MutObsV18)) (storage d18/StorageIsoV18) (logs (list str)))
+
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  (def v18-sched-new ((top-site str) (origin str) (priv bool) (sess bool)) -> EventLoopV18
+    (make-eventloopv18 0 1 0 0 nil 0 nil nil nil nil (d18/v18-storage-new top-site origin priv sess) nil))
+
+  ;; Check live scheduler queues, cumulative navigation fuel, termination latch, and HTML5 timer clamp against #84.
+  (def- sched-gate-ok? ((ev EventLoopV18) (mt i64) (tm i64) (rf i64) (obs i64) (delay-ms i64) (steps i64)) -> bool
+    (let* ((bud (V18-NAV-FUEL-BUDGET))
+           (bef (eventloopv18-nav-fuel-used ev))
+           (rem-nav (fx- bud bef))
+           (eff (if (fx< rem-nav (V18-TURN-FUEL-COST)) rem-nav (V18-TURN-FUEL-COST)))
+           (inh (clampi (eventloopv18-nesting-depth ev) 0 1000))
+           (dms (clampi delay-ms 0 (V18-MAX-DELAY-MS))))
+      (and (not (eventloopv18-terminated ev))
+           (fx> eff 0)
+           (fx<= mt (V18-MAX-MICROTASKS)) (fx<= tm (V18-MAX-TIMERS))
+           (fx<= rf (V18-MAX-RAF)) (fx<= obs (d18/V18-MAX-MUT-OBSERVERS))
+           (fx<= steps (V18-MAX-DRAIN-STEPS))
+           (fx= (vs18/sec-event-loop-v18-ok
+                  bud bef (V18-TURN-FUEL-COST) eff
+                  eff eff eff 0 eff (fx+ bef eff)
+                  0 1 1
+                  tm rf mt obs 0 0
+                  inh dms 0
+                  0 1 1 1 0 0
+                  0 0 0 0 0
+                  0 0 0 1 0) 1))))
+
+  (def- ev-upd ((ev EventLoopV18) (now i64) (nid i64) (steps i64) (fuel i64) (term bool) (nest i64)
+                (ms (list str)) (ts (list TimerTaskV18)) (rs (list str)) (obs (list d18/MutObsV18))) -> EventLoopV18
+    (make-eventloopv18 now nid steps fuel term nest ms ts rs obs (eventloopv18-storage ev) (eventloopv18-logs ev)))
+
+  (def v18-sched-enqueue-micro ((ev EventLoopV18) (src str)) -> (res/Result EventLoopV18 str)
+    (let ((ms (eventloopv18-micros ev)))
+      (if (not (sched-gate-ok? ev (fx+ (len ms) 1) (len (eventloopv18-timers ev))
+                 (len (eventloopv18-rafs ev)) (len (eventloopv18-observers ev)) 4 (eventloopv18-steps-used ev)))
+        (res/Err "ERR_QUOTA: microtask queue cap (128) or fuel budget exceeded")
+        (res/Ok (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                  (append ms (list src)) (eventloopv18-timers ev) (eventloopv18-rafs ev) (eventloopv18-observers ev))))))
+
+  ;; Schedule timer with clamped delay `[0, 86,400,000]` and HTML5 4 ms floor on BOTH delay & repeating interval when `nesting > 5`.
+  (def v18-sched-set-timeout ((ev EventLoopV18) (src str) (delay-ms i64) (interval-ms i64))
+      -> (res/Result (pair i64 EventLoopV18) str)
+    (let* ((ts (eventloopv18-timers ev))
+           (nest (fx+ (eventloopv18-nesting-depth ev) 1))
+           (raw-d (clampi delay-ms 0 (V18-MAX-DELAY-MS)))
+           (d (if (and (fx> nest 5) (fx< raw-d 4)) 4 raw-d))
+           (raw-iv (clampi interval-ms 0 (V18-MAX-DELAY-MS)))
+           (iv (if (and (fx> raw-iv 0) (fx> nest 5) (fx< raw-iv 4)) 4 raw-iv)))
+      (if (not (sched-gate-ok? ev (len (eventloopv18-micros ev)) (fx+ (len ts) 1)
+                 (len (eventloopv18-rafs ev)) (len (eventloopv18-observers ev)) d (eventloopv18-steps-used ev)))
+        (res/Err "ERR_QUOTA: timer queue cap (64) or fuel budget exceeded")
+        (let* ((tid (eventloopv18-next-id ev))
+               (task (make-timertaskv18 tid (fx+ (eventloopv18-now-ms ev) d) iv src nil nest)))
+          (res/Ok (cons tid
+                    (ev-upd ev (eventloopv18-now-ms ev) (fx+ tid 1) (eventloopv18-steps-used ev)
+                      (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                      (eventloopv18-micros ev) (append ts (list task)) (eventloopv18-rafs ev) (eventloopv18-observers ev))))))))
+
+  (def- cancel-timer-go ((ts (list TimerTaskV18)) (tid i64) (acc (list TimerTaskV18))) -> (list TimerTaskV18)
+    (if (null ts) (reverse acc)
+      (let ((t0 (car ts)))
+        (cancel-timer-go (cdr ts) tid
+          (cons (if (fx= (timertaskv18-id t0) tid)
+                  (make-timertaskv18 (timertaskv18-id t0) (timertaskv18-due-ms t0)
+                    (timertaskv18-interval-ms t0) (timertaskv18-src t0) t (timertaskv18-nesting t0))
+                  t0)
+                acc)))))
+
+  (def v18-sched-clear-timer ((ev EventLoopV18) (tid i64)) -> EventLoopV18
+    (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+      (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+      (eventloopv18-micros ev) (cancel-timer-go (eventloopv18-timers ev) tid nil)
+      (eventloopv18-rafs ev) (eventloopv18-observers ev)))
+
+  (def v18-sched-enqueue-raf ((ev EventLoopV18) (src str)) -> (res/Result EventLoopV18 str)
+    (let ((rs (eventloopv18-rafs ev)))
+      (if (not (sched-gate-ok? ev (len (eventloopv18-micros ev)) (len (eventloopv18-timers ev))
+                 (fx+ (len rs) 1) (len (eventloopv18-observers ev)) 4 (eventloopv18-steps-used ev)))
+        (res/Err "ERR_QUOTA: rAF queue cap (16) or fuel budget exceeded")
+        (res/Ok (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                  (eventloopv18-micros ev) (eventloopv18-timers ev) (append rs (list src)) (eventloopv18-observers ev))))))
+
+  (def v18-sched-add-observer ((ev EventLoopV18) (target str) (cb str) (attrs bool) (child-list bool) (subtree bool))
+      -> (res/Result EventLoopV18 str)
+    (let ((obs (eventloopv18-observers ev)))
+      (if (not (sched-gate-ok? ev (len (eventloopv18-micros ev)) (len (eventloopv18-timers ev))
+                 (len (eventloopv18-rafs ev)) (fx+ (len obs) 1) 4 (eventloopv18-steps-used ev)))
+        (res/Err "ERR_QUOTA: MutationObserver cap (16) or fuel budget exceeded")
+        (let ((nid (eventloopv18-next-id ev)))
+          (res/Ok (ev-upd ev (eventloopv18-now-ms ev) (fx+ nid 1) (eventloopv18-steps-used ev)
+                    (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                    (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev)
+                    (append obs (list (d18/v18-mut-obs-new nid target cb attrs child-list subtree)))))))))
+
+  (def- notify-obs-go ((obs (list d18/MutObsV18)) (rec d18/MutRecordV18) (acc (list d18/MutObsV18))) -> (list d18/MutObsV18)
+    (if (null obs) (reverse acc)
+      (let* ((o (car obs))
+             (hit (and (or (equal (d18/mutobsv18-target o) (d18/mutrecordv18-target rec)) (d18/mutobsv18-subtree o))
+                       (or (and (equal (d18/mutrecordv18-kind rec) "attributes") (d18/mutobsv18-attrs o))
+                           (and (equal (d18/mutrecordv18-kind rec) "childList") (d18/mutobsv18-child-list o))))))
+        (notify-obs-go (cdr obs) rec (cons (if hit (d18/v18-mut-push-record o rec) o) acc)))))
+
+  (def v18-sched-notify-mutation ((ev EventLoopV18) (kind str) (target str) (attr str) (old-val str)) -> EventLoopV18
+    (let ((rec (d18/make-mutrecordv18 kind target attr old-val)))
+      (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+        (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+        (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev)
+        (notify-obs-go (eventloopv18-observers ev) rec nil))))
+
+  ;; Advance monotonic virtual clock by clamped `delta-ms in [0, 86,400,000]`.
+  (def v18-sched-advance-ms ((ev EventLoopV18) (delta-ms i64)) -> EventLoopV18
+    (let ((d (clampi delta-ms 0 (V18-MAX-DELAY-MS))))
+      (ev-upd ev (fx+ (eventloopv18-now-ms ev) d) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+        (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+        (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev) (eventloopv18-observers ev))))
+
+  ;; Mark an EventLoopV18 permanently halted (`terminated = t`) while charging cumulative navigation fuel
+  ;; (and clearing all pending queues so no further callbacks can ever fire on a fatal realm).
+  (def- halt-ev ((ev EventLoopV18) (charge i64)) -> EventLoopV18
+    (let* ((used (fx+ (eventloopv18-nav-fuel-used ev) charge))
+           (capped (if (fx> used (V18-NAV-FUEL-BUDGET)) (V18-NAV-FUEL-BUDGET) used)))
+      (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+        capped t (eventloopv18-nesting-depth ev) nil nil nil nil)))
+
+  ;; Execute one bounded callback charging cumulative navigation fuel (`V18-TURN-FUEL-COST`) against 20M cap;
+  ;; on ANY VM/desugar/fuel error, returns `(res/Err (pair halted-ev msg))` with `terminated = t` and fuel debited!
+  (def- exec-one-js ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits))
+      -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
+    (let* ((used (eventloopv18-nav-fuel-used ev))
+           (next-used (fx+ used (V18-TURN-FUEL-COST))))
+      (cond
+        ((eventloopv18-terminated ev)
+         (res/Err (cons ev "ERR_TERMINATED: realm permanently halted after StepFatal")))
+        ((fx> next-used (V18-NAV-FUEL-BUDGET))
+         (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: 20M cumulative navigation fuel budget exhausted")))
+        (t
+         (match (es6/v18-es6-desugar src)
+           ((res/Err e) (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) e)))
+           ((res/Ok js5)
+            (match (vm/js-exec-source js5 realm lims)
+              ((res/Err e) (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) e)))
+              ((res/Ok pr)
+               (res/Ok (cons (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev)
+                               (eventloopv18-steps-used ev) next-used (eventloopv18-terminated ev)
+                               (eventloopv18-nesting-depth ev)
+                               (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev)
+                               (eventloopv18-observers ev))
+                             (cdr pr)))))))))))
+
+  (struct MutFlushRes (ev EventLoopV18) (obs (list d18/MutObsV18)) (realm vm/JsRealm) (steps i64))
+
+  ;; Drain pending MutationObserver callbacks as microtasks with cumulative fuel & step accounting.
+  (def- flush-mut-obs ((ev EventLoopV18) (obs (list d18/MutObsV18)) (realm vm/JsRealm) (lims lim/BrowserLimits)
+                       (steps i64) (acc (list d18/MutObsV18))) -> (res/Result MutFlushRes (pair EventLoopV18 str))
+    (if (null obs)
+      (res/Ok (make-mutflushres ev (reverse acc) realm steps))
+      (let* ((o (car obs))
+             (tk (d18/v18-mut-take-records o))
+             (recs (car tk))
+             (o1 (cdr tk)))
+        (if (null recs)
+          (flush-mut-obs ev (cdr obs) realm lims steps (cons o1 acc))
+          (if (fx>= steps (V18-MAX-DRAIN-STEPS))
+            (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain budget exceeded"))
+            (match (exec-one-js ev (d18/mutobsv18-cb o1) realm lims)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr) (flush-mut-obs (car pr) (cdr obs) (cdr pr) lims (fx+ steps 1) (cons o1 acc)))))))))
+
+  ;; Select the earliest ready timer by minimum `(due-ms, id)` (HTML5 timer ordering).
+  (def- find-earliest-ready ((ts (list TimerTaskV18)) (now i64) (best (? TimerTaskV18))) -> (? TimerTaskV18)
+    (if (null ts)
+      best
+      (let ((t0 (car ts)))
+        (if (or (timertaskv18-canceled t0) (fx> (timertaskv18-due-ms t0) now))
+          (find-earliest-ready (cdr ts) now best)
+          (let ((better (if (null best) t
+                          (or (fx< (timertaskv18-due-ms t0) (timertaskv18-due-ms best))
+                              (and (fx= (timertaskv18-due-ms t0) (timertaskv18-due-ms best))
+                                   (fx< (timertaskv18-id t0) (timertaskv18-id best)))))))
+            (find-earliest-ready (cdr ts) now (if better t0 best)))))))
+
+  (def- remove-or-rearm ((ts (list TimerTaskV18)) (tid i64) (now i64) (acc (list TimerTaskV18))) -> (list TimerTaskV18)
+    (if (null ts)
+      (reverse acc)
+      (let ((t0 (car ts)))
+        (cond
+          ((timertaskv18-canceled t0) (remove-or-rearm (cdr ts) tid now acc))
+          ((fx= (timertaskv18-id t0) tid)
+           (if (fx> (timertaskv18-interval-ms t0) 0)
+             (let* ((nnest (fx+ (timertaskv18-nesting t0) 1))
+                    (iv0 (timertaskv18-interval-ms t0))
+                    (iv (if (and (fx> nnest 5) (fx< iv0 4)) 4 iv0)))
+               (remove-or-rearm (cdr ts) tid now
+                 (cons (make-timertaskv18 tid (fx+ now iv) iv (timertaskv18-src t0) nil nnest) acc)))
+             (remove-or-rearm (cdr ts) tid now acc)))
+          (t (remove-or-rearm (cdr ts) tid now (cons t0 acc)))))))
+
+  (def- pop-ready-timer ((ts (list TimerTaskV18)) (now i64) (acc (list TimerTaskV18)))
+      -> (pair (? TimerTaskV18) (list TimerTaskV18))
+    (let* ((_ acc) (best (find-earliest-ready ts now nil)))
+      (if (null best) (cons nil ts)
+        (cons best (remove-or-rearm ts (timertaskv18-id best) now nil)))))
+
+  ;; Deterministic bounded drain: microtasks -> MutationObservers -> due timers -> rAF.
+  ;; On any fatal error or budget exhaustion, returns `(res/Err (pair halted-ev msg))` with `terminated = t`.
+  (def- drain-go ((ev EventLoopV18) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool))
+      -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
+    (let ((steps (eventloopv18-steps-used ev)))
+      (cond
+        ((eventloopv18-terminated ev)
+         (res/Err (cons ev "ERR_TERMINATED: realm permanently halted")))
+        ((fx>= steps (V18-MAX-DRAIN-STEPS))
+         (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain cap reached")))
+        ((not (null (eventloopv18-micros ev)))
+         (let* ((m (car (eventloopv18-micros ev)))
+                (ev1 (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (fx+ steps 1)
+                       (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                       (cdr (eventloopv18-micros ev)) (eventloopv18-timers ev) (eventloopv18-rafs ev)
+                       (eventloopv18-observers ev))))
+           (match (exec-one-js ev1 m realm lims)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))
+        (t
+         (match (flush-mut-obs ev (eventloopv18-observers ev) realm lims steps nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mf)
+            (let* ((ev-m (mutflushres-ev mf)) (obs1 (mutflushres-obs mf))
+                   (r1 (mutflushres-realm mf)) (st1 (mutflushres-steps mf))
+                   (ev2 (ev-upd ev-m (eventloopv18-now-ms ev-m) (eventloopv18-next-id ev-m) st1
+                          (eventloopv18-nav-fuel-used ev-m) (eventloopv18-terminated ev-m) (eventloopv18-nesting-depth ev-m)
+                          (eventloopv18-micros ev-m) (eventloopv18-timers ev-m) (eventloopv18-rafs ev-m) obs1))
+                   (pt (pop-ready-timer (eventloopv18-timers ev2) (eventloopv18-now-ms ev2) nil))
+                   (tk (car pt)))
+              (cond
+                ((and (not (null tk)) (fx< st1 (V18-MAX-DRAIN-STEPS)))
+                 (let ((ev3 (ev-upd ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) (fx+ st1 1)
+                              (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) (timertaskv18-nesting tk)
+                              (eventloopv18-micros ev2) (cdr pt) (eventloopv18-rafs ev2) obs1)))
+                   (match (exec-one-js ev3 (timertaskv18-src tk) r1 lims)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))
+                ((and run-raf? (not (null (eventloopv18-rafs ev2))) (fx< st1 (V18-MAX-DRAIN-STEPS)))
+                 (let* ((cb (car (eventloopv18-rafs ev2)))
+                        (ev3 (ev-upd ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) (fx+ st1 1)
+                               (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) 0
+                               (eventloopv18-micros ev2) (eventloopv18-timers ev2) (cdr (eventloopv18-rafs ev2)) obs1)))
+                   (match (exec-one-js ev3 cb r1 lims)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))
+                ;; Reset `nesting-depth` back to 0 when the turn finishes so subsequent top-level turns do not inherit timer nesting.
+                (t (res/Ok (cons (ev-upd ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) st1
+                                   (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) 0
+                                   (eventloopv18-micros ev2) (eventloopv18-timers ev2) (eventloopv18-rafs ev2) obs1)
+                                 r1)))))))))))
+
+  ;; Drain pending microtasks, MutationObservers, due timers, and (when `run-raf?`) queued rAF callbacks.
+  (def v18-sched-drain ((ev EventLoopV18) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool))
+      -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
+    (let ((ev0 (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) 0
+                 (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                 (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev) (eventloopv18-observers ev))))
+      (drain-go ev0 realm (lim/browser-clamp-limits lims) run-raf?)))
+
+  ;; Desugar ES6 source, evaluate in `realm`, and drain all resulting callbacks; latches `terminated = t` on error.
+  (def v18-sched-eval ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool))
+      -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
+    (let ((cl (lim/browser-clamp-limits lims)))
+      (match (exec-one-js ev src realm cl)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (v18-sched-drain (car pr) (cdr pr) cl run-raf?))))))

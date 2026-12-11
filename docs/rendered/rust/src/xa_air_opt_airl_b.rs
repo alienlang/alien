@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -726,10 +726,7 @@ pub fn xa_air_opt_gvn_filter_keys(keys: Val, src: Val, acc: Val) -> Val {
     }
 }
 
-/// Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
-/// (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
-/// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
-/// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+/// Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe).
 pub fn xa_air_opt_gvn_filter_pure(pm: Val) -> Val {
     if (pm[0].len() == 0) {
         pm
@@ -922,7 +919,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
         };
         let sub_chg = (if al_truthy(&(chg)) { chg } else { (!(al_eq(orig, ins))) });
         if key.is_none() {
-            let next = (if (!al_truthy(&(av_nonempty))) { av } else { (if (op == "h.arena.exit") { xa_air_opt_gvn_av_empty() } else { (if al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs))) { xa_air_opt_gvn_filter_pure(av) } else { av }) }) });
+            let next = (if (!al_truthy(&(av_nonempty))) { av } else { (if (op == "h.arena.exit") { xa_air_opt_gvn_av_empty() } else { (if ((!al_truthy(&(hi))) && attrs.is_none() && ((op == "l.store") || (op == "l.storex"))) { xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) } else { (if al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs))) { xa_air_opt_gvn_filter_pure(av) } else { av }) }) }) });
             let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
             xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1)
         } else {
@@ -4365,9 +4362,9 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))));
-    let f1 = xa_air_opt_licm_fn(f0);
+pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
+    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))));
+    let f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
     let caps1 = xa_air_fn_caps(f1);
     let f2 = if ((!(al_eq(f1, f0))) &&
             numberp(caps1) &&
@@ -4377,7 +4374,11 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     } else {
         f1
     };
-    xa_air_wproof_l_check(xa_air_opt_lv_id_tramp_fn(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))))))
+    xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))
+}
+
+pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
+    xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
@@ -4566,7 +4567,10 @@ pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
         xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     } else {
         let fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-        let fns1 = xa_air_opt_par_l_fns(fns0);
+        let fns1 = xa_air_ptw_post_fns(
+            xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(fns0, None), xa_air_mod_data(lmod)),
+            None
+        );
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
         xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))

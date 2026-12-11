@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -41,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -831,12 +830,7 @@ export function xaAirOptGvnFilterKeys(keys: unknown, src: unknown, acc: unknown)
   }
 }
 
-/**
- * Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
- * (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
- * survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
- * Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
- */
+/** Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe). */
 export function xaAirOptGvnFilterPure(pm: unknown): unknown {
   if ((al_len(al_vec_ref(pm, 0n)) === 0n)) {
     return pm;
@@ -1033,7 +1027,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
     if ((key === null)) {
-      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnFilterPure(av) : av)));
+      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (((!al_truthy(hi)) && (attrs === null) && (al_equal(op, "l.store") || al_equal(op, "l.storex"))) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnFilterPure(av) : av))));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
       return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1);
     } else {
@@ -4411,9 +4405,9 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
  * W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
  */
-export function xaAirOptLFn(fn0: unknown): unknown {
-  const f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))));
-  const f1 = xaAirOptLicmFn(f0);
+export function xaAirOptLFnPre(fn0: unknown): unknown {
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))));
+  const f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0));
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
     ((!(al_eq(f1, f0))) &&
@@ -4423,7 +4417,11 @@ export function xaAirOptLFn(fn0: unknown): unknown {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirWproofLCheck(xaAirOptLvIdTrampFn(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))));
+  return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))));
+}
+
+export function xaAirOptLFn(fn0: unknown): unknown {
+  return xaAirOptLFnPost(xaAirOptLFnPre(fn0));
 }
 
 /**
@@ -4585,7 +4583,7 @@ export function xaAirOptLMod(lmod: unknown): unknown {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
-    const fns1 = xaAirOptParLFns(fns0);
+    const fns1 = xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)), null);
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));

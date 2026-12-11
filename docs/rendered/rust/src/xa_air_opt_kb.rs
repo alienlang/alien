@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -641,8 +641,8 @@ pub fn xa_air_opt_kb_ext(zext_p: Val, args: Val, valtbl: Val) -> Val {
 }
 
 /// `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
-/// length slen-m records.
-pub fn xa_air_opt_kb_load(args: Val, slen_m: Val) -> Val {
+/// length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
+pub fn xa_air_opt_kb_load(args: Val, slen_m: Val, valtbl: Val) -> Val {
     let ty = head(args);
     let base = nth(1, args);
     let off = nth(2, args);
@@ -656,6 +656,12 @@ pub fn xa_air_opt_kb_load(args: Val, slen_m: Val) -> Val {
         } else {
             xa_air_opt_kb_k(n)
         }
+    } else if (al_eq(xa_air_v_op_tag(ty), sym("imm-type")) &&
+        (xa_air_v_op_arg1(ty).to_string() == "i64") &&
+        al_eq(xa_air_v_op_tag(base), sym("var")) &&
+        (off == vec![sym("imm-i"), 3]) &&
+        al_truthy(&(xa_air_opt_licm_pvec_kind_p(xa_air_v_val_facts(xa_air_v_op_arg1(base), valtbl))))) {
+        xa_air_opt_kb_mk(None, 0, 2251799813685247, 0, 1125899906842624)
     } else {
         None
     }
@@ -699,7 +705,7 @@ pub fn xa_air_opt_kb_xfer(opstr: Val, args: Val, av_m: Val, fold_m: Val, slen_m:
     } else if (opstr == "l.sext") {
         xa_air_opt_kb_ext(None, args, valtbl)
     } else if (opstr == "l.load") {
-        xa_air_opt_kb_load(args, slen_m)
+        xa_air_opt_kb_load(args, slen_m, valtbl)
     } else if ((opstr == "call.rt") && pairp(args)) {
         let rtn = xa_air_v_callee_name(args);
         if (rtn == "rt_b_i32_vec_ref") {
@@ -1048,7 +1054,7 @@ pub fn xa_air_opt_kb_insts(insts: Vec<Val>, i: i64, n: i64, blkidx: Val, valtbl:
         let op = xa_air_inst_op(ins);
         let opstr = (if stringp(op) { op } else { op.to_string() });
         let c0 = (if (opstr.len() >= 4) { al_at(opstr, 0) } else { 0 });
-        let r = (if (c0 == 108) { xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) } else { (if (c0 == 104) { xa_air_opt_kb_step_h(ins, opstr, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand) } else { None }) });
+        let r = (if (c0 == 108) { xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) } else { (if (c0 == 104) { xa_air_opt_kb_step_h(ins, opstr, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand) } else { (if ((c0 == 99) && (opstr == "call.rt")) { xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) } else { None }) }) });
         if r.is_none() {
             xa_air_opt_kb_insts(insts, al_wrap((i + 1)), n, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand)
         } else {
@@ -1161,16 +1167,46 @@ pub fn xa_air_opt_kb_tails(edges: Val, acc: Val) -> Val {
     }
 }
 
+/// Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil.
+pub fn xa_air_opt_kb_param_rng(fs: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if (pairp(head(fs)) &&
+        (head(head(fs)).to_string() == "range") &&
+        pairp(tail(head(fs))) &&
+        pairp(tail(tail(head(fs)))) &&
+        numberp(nth(1, head(fs))) &&
+        (!(f64p(nth(1, head(fs))))) &&
+        numberp(nth(2, head(fs))) &&
+        (!(f64p(nth(2, head(fs))))) &&
+        (nth(1, head(fs)) <= nth(2, head(fs)))) {
+        cons(nth(1, head(fs)), nth(2, head(fs)))
+    } else {
+        xa_air_opt_kb_param_rng(tail(fs))
+    }
+}
+
 /// Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
-/// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+/// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
 pub fn xa_air_opt_kb_params(params: Val, edges: Val, av_m: Val) -> Val {
     if params.is_none() {
         av_m
     } else {
         let p = head(params);
         let j = (if edges.is_none() { None } else { xa_air_opt_kb_join_heads(tail(edges), head(head(edges))) });
-        let av = (if (!j.is_none()) { j } else { (if ((xa_air_v_param_type(p).to_string() == "val") &&
-            al_truthy(&(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix")))) { vec![None, 0, -8, None, None] } else { None }) });
+        let fs = xa_air_v_param_facts(p);
+        let av = (if (!j.is_none()) { j } else { (if ((xa_air_v_param_type(p).to_string() == "val") && al_truthy(&(xa_air_v_has_fact_p(fs, "fix")))) { {
+            let rg = xa_air_opt_kb_param_rng(fs);
+            if ((!rg.is_none()) &&
+                ((head(rg) * 8) >= -9223372036854775808) &&
+                ((tail(rg) * 8) <= 9223372036854775807)) {
+                let lo8 = (head(rg) * 8);
+                let hi8 = (tail(rg) * 8);
+                xa_air_opt_kb_mk(None, 0, (if (lo8 >= 0) { 9223372036854775800 } else { -8 }), lo8, hi8)
+            } else {
+                vec![None, 0, -8, None, None]
+            }
+        } } else { None }) });
         xa_air_opt_kb_params(tail(params), (if edges.is_none() { None } else { xa_air_opt_kb_tails(edges, None) }), (if av.is_none() { av_m } else { map_put(av_m, xa_air_v_param_name(p), av) }))
     }
 }
@@ -1745,6 +1781,8 @@ pub fn xa_air_opt_kb_near_av(insts: Vec<Val>, i: i64, v: Val, valtbl: Val, depth
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
     if (!(al_eq(xa_air_v_op_tag(v), sym("var")))) {
         xa_air_opt_kb_opnd(v, HashMap::new())
+    } else if (op == "call.rt") {
+        xa_air_opt_kb_xfer(op, xa_air_inst_args(d), HashMap::new(), HashMap::new(), HashMap::new(), valtbl)
     } else if (d.is_none() ||
         (!(al_truthy(&(xa_air_opt_kb_range_op_p(op))) || (op == "l.fix.word") || (op == "l.val.bits")))) {
         None
@@ -1796,7 +1834,12 @@ pub fn xa_air_opt_kb_def_av(v: Val, valtbl: Val, blocks: Val) -> Val {
     } else {
         let op = head(d);
         let args = xa_air_inst_args(tail(d));
-        if ((op == "l.and") || (op == "l.shr") || (op == "l.sar") || (op == "l.zext") || (op == "l.sext")) {
+        if ((op == "l.and") ||
+            (op == "l.shr") ||
+            (op == "l.sar") ||
+            (op == "l.zext") ||
+            (op == "l.sext") ||
+            (op == "call.rt")) {
             xa_air_opt_kb_xfer(op, args, HashMap::new(), HashMap::new(), HashMap::new(), valtbl)
         } else {
             None

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2504,7 +2504,7 @@ def xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, acc):
         return reverse(acc)
     else:
         return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, kd_ctx, cons(
-            xa_air_opt_l_fn(
+            xa_air_opt_l_fn_pre(
                 xa_air_opt_kd_apply_one(
                     xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds),
                     kd_ctx
@@ -2513,14 +2513,14 @@ def xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, acc):
             acc
         ))
 
-# Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+# Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket.
 # local
 def xa_air_opt_hl_par_loop(items, dk, kd_ctx, acc):
     if (items is None):
         return cons(True, reverse(acc))
     else:
         it = head(items)
-        nfn = xa_air_opt_l_fn(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx))
+        nfn = xa_air_opt_l_fn_pre(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx))
         return xa_air_opt_hl_par_loop(tail(items), dk, kd_ctx, cons(cons(head(it), nfn), acc))
 
 # Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
@@ -2544,6 +2544,90 @@ def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
     else:
         return xa_air_opt_hl_merge_loop(res_vec, al_wrap((idx + 1)), n, xa_rev_prepend(al_at(res_vec, idx), acc_rev))
 
+# True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+# (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+def xa_air_ptw_forbid_attr_p(fn):
+    attrs = xa_air_fn_attrs(fn)
+    fname = xa_air_fn_name(fn)
+    return al_or(
+        xa_air_v_has_attr_p(attrs, "raw-f64-v2"),
+        lambda: al_or(
+            xa_air_v_has_attr_p(attrs, "raw-mv"),
+            lambda: al_or(
+                xa_air_v_has_attr_p(attrs, "wproof-body"),
+                lambda: al_or(
+                    xa_air_v_has_attr_p(attrs, "no-tc"),
+                    lambda: al_or(
+                        xa_air_v_has_attr_p(attrs, "isr"),
+                        lambda: al_or(
+                            xa_air_v_has_attr_p(attrs, "noguard"),
+                            lambda: al_or(
+                                xa_air_v_has_attr_p(attrs, "abi-entry"),
+                                lambda: al_or(
+                                    xa_air_v_has_attr_p(attrs, "prof"),
+                                    lambda: al_or(
+                                        xa_air_v_has_attr_p(attrs, "prof-id"),
+                                        lambda: al_or(
+                                            xa_air_v_has_attr_p(attrs, "prof-fid"),
+                                            lambda: al_or(xa_air_v_has_attr_p(attrs, "trace"), lambda: xa_air_wproof_worker_sym_p(fname))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+# `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+# local
+def xa_air_ptw_mask_fns(fns, acc, origs):
+    if (fns is None):
+        return cons(reverse(acc), origs)
+    else:
+        fn = head(fns)
+        attrs = xa_air_fn_attrs(fn)
+        if (al_truthy(xa_air_ptw_forbid_attr_p(fn)) and
+            (not al_truthy(xa_air_v_has_attr_p(attrs, "ffi-export")))):
+            mfn = xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                xa_air_fn_blocks(fn),
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                cons("ffi-export", attrs)
+            )
+            return xa_air_ptw_mask_fns(tail(fns), cons(mfn, acc), map_put(origs, xa_air_fn_name(fn), fn))
+        else:
+            return xa_air_ptw_mask_fns(tail(fns), cons(fn, acc), origs)
+
+# Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`.
+# local
+def xa_air_ptw_unmask_fns(fns, origs, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        orig = origs.get(xa_air_fn_name(fn))
+        return xa_air_ptw_unmask_fns(tail(fns), origs, cons((fn if (orig is None) else orig), acc))
+
+# Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+# twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+def xa_air_ptw_mod_pass_safe(fns, mod_data):
+    mr = xa_air_ptw_mask_fns(fns, None, {})
+    origs = tail(mr)
+    if al_num_eq(al_len(origs), 0):
+        return xa_air_ptw_mod_pass(fns, mod_data)
+    else:
+        return xa_air_ptw_unmask_fns(xa_air_ptw_mod_pass(head(mr), mod_data), origs, None)
+
 # Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 def xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, min_n: int, min_w: int):
     wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0)
@@ -2553,13 +2637,21 @@ def xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, min_n: int, min_w: int):
     tg = xa_air_opt_par_tag_all(fns, 0, None, 0)
     n = nth(1, tg)
     tw = nth(2, tg)
-    if ((n < min_n) or (tw < min_w)):
-        return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
-    else:
-        buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None))
-        tasks = xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None)
-        m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks))
-        return xa_air_opt_par_strip_idx(tail(m), None)
+    pre = (
+        xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
+        if ((n < min_n) or (tw < min_w))
+        else (
+            lambda buckets:
+                (
+                    lambda tasks:
+                        (
+                            lambda m:
+                                xa_air_opt_par_strip_idx(tail(m), None)
+                        )(xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks)))
+                )(xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None))
+        )(xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None)))
+    )
+    return xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), None)
 
 # Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 # the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.

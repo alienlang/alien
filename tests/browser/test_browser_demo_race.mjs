@@ -27,6 +27,12 @@ import {
   REQUIRED_WEB_EXPORTS,
   REQUIRED_MEDIA_EXPORTS,
   REQUIRED_JS_EXPORTS,
+  stripChromeBidi,
+  canDispatchPageInput,
+  validateWasmMemoryCeiling,
+  atomicHostCommitFrame,
+  decodeImageViaImgdecWasm,
+  extractInlineMediaViaImgdecWasm,
 } from "../../examples/alien_browser/web/browser_demo.mjs";
 
 const TE = new TextEncoder();
@@ -310,7 +316,10 @@ async function splitMediaDecodeAndPaintE2e() {
       W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
     assert.ok(render0 && render0.length === fbCap);
 
-    const inlineItems = W.callJson("browser_web_inline_media_json", []);
+    assert.equal(Number(W.e.browser_web_has_inline_media()), 1, "cold V18 detector must flag inline data URI + SVG");
+    const inlineItems = M.e.browser_media_inline_media_json
+      ? M.withStrings([html], (h) => M.callJson("browser_media_inline_media_json", [...h, 24n]))
+      : W.callJson("browser_web_inline_media_json", []);
     assert.ok(Array.isArray(inlineItems) && inlineItems.length >= 2, "expected inline data URI + SVG items");
 
     // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
@@ -869,8 +878,8 @@ async function v17ShellGuards() {
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), true, "fresh matching click token succeeds once");
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
   const h = mod.homeHtml();
-  assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V17 Obsidian home must remain 100% script/SVG-free");
-  assert.ok(h.includes("472 KiB") && h.includes("751 Proofs"), "V17 Obsidian home must reflect V17 telemetry");
+  assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V18 home must remain 100% script/SVG-free");
+  assert.ok(h.includes("419 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
   // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
   const webPath = process.env.ALIEN_WEB_WASM || "";
   if (webPath && fs.existsSync(webPath)) {
@@ -959,7 +968,132 @@ async function v17ShellGuards() {
   }
 }
 
-for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e, webAudioNavigateBeforeStartCancellation, v17ShellGuards]) {
+async function v18ShellGuardsAndFourTierWasmE2e() {
+  assert.equal(stripChromeBidi("pay\u202Emoc.live\u202C.com"), "paymoc.live.com");
+  assert.equal(stripChromeBidi("a\u061Cb\u200Ec\u200Fd\u2066e\u2067f\u2068g\u2069h"), "abcdefgh");
+  assert.equal(stripChromeBidi(null), "");
+
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7 }), true);
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, blitInFlight: true }), false);
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, resizeInFlight: true }), false);
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, navPending: true }), false);
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, modalOpen: true }), false);
+  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 0 }), false);
+
+  const calls = [];
+  const mockOk = { e: {
+    browser_web_prepare_commit_frame: (id) => { calls.push(["prep", Number(id)]); return 1n; },
+    browser_web_finalize_commit_frame: (id) => { calls.push(["fin", Number(id)]); return 1n; },
+    browser_web_abort_frame: (id) => { calls.push(["abort", Number(id)]); return 1n; },
+  } };
+  assert.equal(atomicHostCommitFrame(mockOk, 5, () => calls.push(["blit", 5])), true);
+  assert.deepEqual(calls, [["prep", 5], ["blit", 5], ["fin", 5]]);
+
+  const abortOnThrow = [];
+  const mockThrow = { e: {
+    browser_web_prepare_commit_frame: () => 1n,
+    browser_web_finalize_commit_frame: () => 1n,
+    browser_web_abort_frame: (id) => { abortOnThrow.push(Number(id)); return 1n; },
+  } };
+  assert.equal(atomicHostCommitFrame(mockThrow, 9, () => { throw new Error("putImageData failed"); }), false);
+  assert.deepEqual(abortOnThrow, [9]);
+
+  const abortOnFinFail = [];
+  const mockFinFail = { e: {
+    browser_web_prepare_commit_frame: () => 1n,
+    browser_web_finalize_commit_frame: () => 0n,
+    browser_web_abort_frame: (id) => { abortOnFinFail.push(Number(id)); return 1n; },
+  } };
+  assert.equal(atomicHostCommitFrame(mockFinFail, 11, () => {}), false);
+  assert.deepEqual(abortOnFinFail, [11]);
+
+  const webPath = process.env.ALIEN_WEB_WASM || "";
+  if (webPath && fs.existsSync(webPath)) {
+    const wb = fs.readFileSync(webPath);
+    const wm = new WebAssembly.Module(wb);
+    assert.equal(WebAssembly.Module.imports(wm).length, 0, "V18 cold web Wasm must have 0 imports");
+    const wi = new WebAssembly.Instance(wm, {});
+    const we = wi.exports;
+    const jp = we.alien_wasm_alloc(8192);
+    const stN = Number(we.browser_web_status_json(jp, 8192n));
+    const stObj = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, stN)));
+    assert.equal(stObj.version, "18.0");
+    assert.equal(stObj.lean4_theorems, 850);
+    assert.equal(stObj.imgdec_sandbox_64m, true);
+    const alloc = (s) => { const bs = TE.encode(s); const p = we.alien_wasm_alloc(bs.length || 1); new Uint8Array(we.memory.buffer, p, bs.length).set(bs); return [p, BigInt(bs.length)]; };
+    const u = alloc("https://v18.example/");
+    const fb = we.alien_wasm_alloc(320 * 180 * 4);
+    const hText = alloc("<!doctype html><html><body><h1>Plain V18</h1></body></html>");
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...hText, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    assert.equal(Number(we.browser_web_has_inline_media()), 0, "text-only page reports 0 inline media");
+    const mN = Number(we.browser_web_meta_json(jp, 8192n));
+    const mObj = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, mN)));
+    const fid = BigInt(mObj.frame_id);
+    // Finalize WITHOUT prepare must fail closed!
+    assert.equal(Number(we.browser_web_finalize_commit_frame(fid)), 0, "finalize without prepare must fail");
+    // Prepare moves pframe -> staged-pf and sets live pframe NON-INTERACTIVE while blit is in flight!
+    assert.equal(Number(we.browser_web_prepare_commit_frame(fid)), 1);
+    const midN = Number(we.browser_web_click_dev_json(fid, 10n, 10n, jp, 8192n));
+    const midObj = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, midN)));
+    assert.equal(midObj.ok, false, "click between prepare and finalize must be rejected by renderer");
+    assert.equal(midObj.stale, true);
+    // Finalize promotes staged-pf -> interactive pframe!
+    assert.equal(Number(we.browser_web_finalize_commit_frame(fid)), 1);
+    const postN = Number(we.browser_web_click_dev_json(fid, 10n, 10n, jp, 8192n));
+    assert.equal(JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, postN))).ok, true);
+    // Abort with fid=0 wildcard is rejected; abort with matching fid clears pframe!
+    assert.equal(Number(we.browser_web_abort_frame(0n)), 0, "fid<=0 wildcard abort must be rejected");
+    assert.equal(Number(we.browser_web_abort_frame(fid)), 1);
+    assert.equal(Number(we.browser_web_prepare_commit_frame(fid)), 0, "aborted frame cannot commit");
+    // parse_gen-bound form restore: wrong parse_gen rejected, matching parse_gen succeeds
+    const curGen = BigInt(we.browser_web_dom_tree_rev());
+    const fr = alloc(JSON.stringify({ state: { "n:1:2": "saved", "p:1:3": "secret" }, logs: [], click_keys: [], scripts_ran: 0 }));
+    assert.equal(Number(we.browser_web_stage_form_restore_json(curGen + 99n, ...fr)), -1, "wrong parse_gen form restore rejected");
+    assert.ok(Number(we.browser_web_stage_form_restore_json(curGen, ...fr)) >= 1, "matching parse_gen form restore succeeds");
+    // Memory ceiling validator rejects 256 MiB web.wasm for imgdec slot
+    assert.equal(validateWasmMemoryCeiling(wb, 1024, true), false, "256 MiB web.wasm must fail 64 MiB ceiling check");
+    const hSvg = alloc("<!doctype html><html><body><svg width='24' height='24'><rect width='24' height='24' fill='#0ea5e9'/></svg></body></html>");
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...hSvg, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    assert.equal(Number(we.browser_web_has_inline_media()), 1, "SVG page triggers lazy imgdec load");
+  }
+
+  const imgdecPath = process.env.ALIEN_IMGDEC_WASM || "";
+  if (imgdecPath && fs.existsSync(imgdecPath)) {
+    const ib = fs.readFileSync(imgdecPath);
+    assert.equal(validateWasmMemoryCeiling(ib, 1024, true), true, "imgdec.wasm must pass 64 MiB + no-eh ceiling check");
+    const im = new WebAssembly.Module(ib);
+    assert.equal(WebAssembly.Module.imports(im).length, 0, "64 MiB imgdec sandbox must have 0 imports");
+    const ii = new WebAssembly.Instance(im, {});
+    const iw = new AlienWasm(ii.exports);
+    const st = iw.callJson("browser_imgdec_status_json", []);
+    assert.equal(st.ok, true);
+    assert.equal(st.max_pages, 1024);
+    assert.equal(st.max_bytes, 67108864);
+    const items = extractInlineMediaViaImgdecWasm(iw, "<html><body><svg width='16' height='16'><rect width='16' height='16' fill='#00e5ff'/></svg></body></html>", 8);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].key, "iseq:0");
+    const dec = decodeImageViaImgdecWasm(iw, TE.encode(items[0].payload), false);
+    assert.ok(dec && dec.w === 16 && dec.h === 16 && dec.rgba.length === 16 * 16 * 4, "64 MiB imgdec sandbox decodes SVG to exact RGBA");
+  }
+
+  const jsPath = process.env.ALIEN_JS_WASM || "";
+  if (jsPath && fs.existsSync(jsPath)) {
+    const jb = fs.readFileSync(jsPath);
+    const jm = new WebAssembly.Module(jb);
+    assert.equal(WebAssembly.Module.imports(jm).length, 0);
+    const ji = new WebAssembly.Instance(jm, {});
+    const jw = new AlienWasm(ji.exports);
+    if (jw.e.browser_js_v18_eval_es6_json) {
+      const res = jw.withStrings(["const add = (a,b) => a+b; console.log(`v18=${add(9,9)}`);", "https://v18.example"], (s, o) =>
+        jw.callJson("browser_js_v18_eval_es6_json", [...s, ...o]));
+      assert.equal(res.ok, true);
+      assert.equal(res.version, 18);
+      assert.deepEqual(res.logs, ["v18=18"]);
+    }
+  }
+}
+
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e, webAudioNavigateBeforeStartCancellation, v17ShellGuards, v18ShellGuardsAndFourTierWasmE2e]) {
   await t();
   console.log(`[PASS] browser_demo proxy race: ${t.name}`);
 }

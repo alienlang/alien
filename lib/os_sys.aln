@@ -12,7 +12,9 @@
           os-cap-flag-oneshot os-profile-all os-syscall-names os-service-names os-op-known-p
           os-handle-id os-handle-fid os-handle-gen os-effect os-vec-list os-vec-push
           sys-mem-alloc-pages sys-mem-unmap sys-dma-alloc-pinned sys-cap-derive sys-cap-revoke
-          sys-cap-inspect sys-ipc-send-move sys-ipc-recv sys-ipc-wait sys-domain-spawn sys-domain-kill
+          sys-cap-inspect sys-ipc-send-move sys-ipc-send-move-gen-prov sys-ipc-send-ticket-event-prov
+          OP-IPC-SEND-MOVE-GEN-PROV OP-IPC-SEND-TICKET-EVENT-PROV
+          sys-ipc-recv sys-ipc-wait sys-domain-spawn sys-domain-kill
           sys-irq-register sys-irq-ack sys-clock-ns sys-yield
           svc-fs-read svc-fs-stat svc-fs-write svc-fs-list svc-frame-read svc-dom-info
           svc-ipc-reserve-move svc-ipc-commit-detach svc-ipc-abort-move svc-ipc-release-frame
@@ -114,9 +116,16 @@
   ;; Named service calls carried over the same trap (section 5.2).
   (def os-service-names () -> (list str)
     '("fs_read" "fs_stat" "fs_write" "fs_list" "frame_read" "dom_info" "ipc_reserve_move" "ipc_commit_detach"
-      "ipc_abort_move" "ipc_release_frame" "domain_begin_crash" "domain_begin_recovery"
+      "ipc_abort_move" "ipc_release_frame" "ipc_send_move_gen_prov" "ipc_send_ticket_event_prov"
+      "domain_begin_crash" "domain_begin_recovery"
       "domain_finish_respawn" "domain_fail" "latch_ro"
       "dev_mmio_map" "dev_dma_map" "dev_dma_unmap" "dev_dma_lend" "dev_reset"))
+
+  ;; Trap op name for generation-checked IPC frame move with real egress + provenance merge.
+  (def OP-IPC-SEND-MOVE-GEN-PROV () -> str "ipc_send_move_gen_prov")
+
+  ;; Trap op name for generation-checked frame-free ticket event with real egress + provenance merge.
+  (def OP-IPC-SEND-TICKET-EVENT-PROV () -> str "ipc_send_ticket_event_prov")
 
   ;; True for any op a conforming driver must recognize (unknown ops fail ERR_NOSYS).
   (def os-op-known-p ((op str)) -> bool
@@ -201,6 +210,16 @@
   ;; Syscall 7: move a linear frame to `dst` over a channel slot in one transition.
   (def sys-ipc-send-move ((d OsDriver) (k any) (p Principal) (slot str) (h str) (dst str)) -> (vec any)
     (os-trap d k p "ipc_send_move" (vec slot h dst)))
+  ;; Generation-checked move-and-provenance IPC send: verifies dst_gen == expected_dst_gen,
+  ;; runs os-acc-check-egress(SINK-IPC-LOCAL = 4) + os-acc-hwm-recv before enqueueing frame.
+  (def sys-ipc-send-move-gen-prov ((d OsDriver) (k any) (p Principal) (slot str) (h str) (dst str)
+                                   (expected-dst-gen i64)) -> (vec any)
+    (os-trap d k p (OP-IPC-SEND-MOVE-GEN-PROV) (vec slot h dst expected-dst-gen)))
+  ;; Generation-checked frame-free ticket event send (durable unscoped send cap only) with
+  ;; real os-acc-check-egress(SINK-IPC-LOCAL = 4) + os-acc-hwm-recv before publishing event.
+  (def sys-ipc-send-ticket-event-prov ((d OsDriver) (k any) (p Principal) (slot str) (dst str)
+                                       (expected-dst-gen i64) (payload any)) -> (vec any)
+    (os-trap d k p (OP-IPC-SEND-TICKET-EVENT-PROV) (vec slot dst expected-dst-gen payload)))
   ;; Syscall 8: receive the oldest queued frame handle for the caller, or nil.
   (def sys-ipc-recv ((d OsDriver) (k any) (p Principal) (slot str)) -> (vec any)
     (os-trap d k p "ipc_recv" (vec slot)))

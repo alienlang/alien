@@ -608,15 +608,42 @@
   (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
 
-  ;; Paint solid clipped rectangle using exact straight-alpha blend (single in-place u8-vec-set-u32 per pixel!).
-  (def- blend-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (if (fx>= x x1) buf
+  (def- fill-u32-4! ((buf !u8-vec) (off i64) (end4 i64) (px i64)) -> !u8-vec
+    (if (fx>= off end4) buf
+      (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px))
+             ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
+             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px))
+             ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) px)))
+        (fill-u32-4! b3 (fx+ off 16) end4 px))))
+
+  (def- fill-u32-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
+    (if (fx>= off end) buf
+      (fill-u32-1! (u8-vec-set-u32 buf off px) (fx+ off 4) end px)))
+
+  ;; Fast straight-alpha blend row with hoisted `sr*sa` / `255-sa` and 4-px unrolled opaque fast path.
+  (def- blend-row-alpha! ((buf !u8-vec) (off i64) (end i64) (rs i64) (gs i64) (bs i64) (inv i64)) -> !u8-vec
+    (if (fx>= off end) buf
       (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
-             (nr (v15-blend-channel sr dr sa))
-             (ng (v15-blend-channel sg dg sa))
-             (nb (v15-blend-channel sb db sa))
+             (nr (fxshr (fx* (fx+ (fx+ rs (fx* dr inv)) 128) 257) 16))
+             (ng (fxshr (fx* (fx+ (fx+ gs (fx* dg inv)) 128) 257) 16))
+             (nb (fxshr (fx* (fx+ (fx+ bs (fx* db inv)) 128) 257) 16))
              ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
-        (blend-row! b1 (fx+ off 4) (fx+ x 1) x1 sr sg sb sa))))
+        (blend-row-alpha! b1 (fx+ off 4) end rs gs bs inv))))
+
+  (def- blend-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (let ((cnt (fx- x1 x)))
+      (cond
+        ((fx<= cnt 0) buf)
+        ((fx>= sa 255)
+         (let* ((end (fx+ off (fxshl cnt 2)))
+                (end4 (fx+ off (fxshl (fxand cnt -4) 2)))
+                (px (pack-le-opaque sr sg sb))
+                ((b1 !u8-vec) (fill-u32-4! buf off end4 px)))
+           (fill-u32-1! b1 end4 end px)))
+        (t
+         (let ((end (fx+ off (fxshl cnt 2)))
+               (inv (fx- 255 sa)))
+           (blend-row-alpha! buf off end (fx* sr sa) (fx* sg sa) (fx* sb sa) inv))))))
 
   (def- blend-rect! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64) (eff-op i64)) -> !u8-vec
     (if (fx>= y y1) buf
@@ -626,7 +653,7 @@
           (let (((b1 !u8-vec) (blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1 sr sg sb sa)))
             (blend-rect! b1 bw x0 (fx+ y 1) x1 y1 rgba eff-op))))))
 
-  ;; Paint one gradient pixel row (linear or radial) into RGBA buf.
+  ;; Paint one gradient pixel row (linear or radial) into RGBA buf (with opaque u32 fast path).
   (def- grad-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (y i64) (bx i64) (by i64) (gw i64) (gh i64)
                    (g CssGradient) (eff-op i64)) -> !u8-vec
     (if (fx>= x x1) buf
@@ -653,19 +680,34 @@
              (col (v15-grad-sample g (clampi t0 0 1000)))
              (sa (v15-div255-exact (fx* (fxand col 255) eff-op)))
              (sr (fxand (fxshr col 24) 255)) (sg (fxand (fxshr col 16) 255)) (sb (fxand (fxshr col 8) 255)))
-        (if (fx= sa 0)
-          (grad-row! buf (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op)
-          (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
-                 (nr (v15-blend-channel sr dr sa))
-                 (ng (v15-blend-channel sg dg sa))
-                 (nb (v15-blend-channel sb db sa))
-                 ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
-            (grad-row! b1 (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op))))))
+        (cond
+          ((fx= sa 0) (grad-row! buf (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op))
+          ((fx>= sa 255)
+           (grad-row! (u8-vec-set-u32 buf off (pack-le-opaque sr sg sb))
+             (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op))
+          (t
+           (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
+                  (nr (v15-blend-channel sr dr sa))
+                  (ng (v15-blend-channel sg dg sa))
+                  (nb (v15-blend-channel sb db sa))
+                  ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
+             (grad-row! b1 (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op)))))))
 
   (def- grad-rows! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64)
                     (bx i64) (by i64) (gw i64) (gh i64) (g CssGradient) (eff-op i64)) -> !u8-vec
     (if (fx>= y y1) buf
-      (let (((b1 !u8-vec) (grad-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1 y bx by gw gh g eff-op)))
+      (let* ((vert? (and (fx= (cssgradient-kind g) 1)
+                         (let ((a (cssgradient-angle g))) (or (fx= a 0) (fx= a 180)))))
+             ((b1 !u8-vec)
+              (if vert?
+                (let* ((ty (fx/ (fx* (fx- y by) 1000) gh))
+                       (t0 (if (fx= (cssgradient-angle g) 0) (fx- 1000 ty) ty))
+                       (col (v15-grad-sample g (clampi t0 0 1000)))
+                       (sa (v15-div255-exact (fx* (fxand col 255) eff-op))))
+                  (if (fx= sa 0) buf
+                    (blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1
+                      (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
+                (grad-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1 y bx by gw gh g eff-op))))
         (grad-rows! b1 bw x0 (fx+ y 1) x1 y1 bx by gw gh g eff-op))))
 
   ;; Paint gradient using full box geometry `(x y w h)` while strictly clipping drawn pixels to `[rx0..rx1) x [ry0..ry1)`!
