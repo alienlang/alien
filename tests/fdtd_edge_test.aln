@@ -172,6 +172,32 @@
         (run-trials (fx+ i 1) u (fx+ n-ok (if valid 1 0)) s2 s3 sa lim wvec)
         (error (cat "FDTD edge mismatch at trial " (str i) " tag=" (str tag)))))))
 
+;; Verify one large (>28k cells) 3D grid matches 4-worker parallel bit-for-bit across all 6 fields with div(H) < 1e-14.
+(def- slab3d-grid-ok? ((nx i64) (ny i64) (nz i64) (z1 i64) (z2 i64) (bc sym) (steps i64) (lim m2/FdtdLimits)) -> bool
+  (let* ((n (fx* nx (fx* ny nz))) (nxy (fx* nx ny))
+         (eps (f64-vec-set (f64-vec-set (f64-vec-make n 1.0) (fx+ (fx* z1 nxy) (fx+ (fx* 8 nx) 10)) 2.25)
+                (fx+ (fx* z2 nxy) (fx+ (fx* 6 nx) 8)) 1.5))
+         (dt (ok (m3/maxwell3d-cfl-dt 1.0 1.0 1.0 1.0 0.5)))
+         (s0 (ok (m3/maxwell3d-init nx ny nz 1.0 1.0 1.0 dt 1.0 bc bc bc (r/Some eps) lim)))
+         (src1 (ok (m3/fdtd-source3d-point 12 16 z1 'ez 'soft 'ricker 1.0 4.0 0.15)))
+         (src2 (ok (m3/fdtd-source3d-point 20 14 z2 'ex 'soft 'gaussian 0.5 3.0 2.0)))
+         (r1 (ok (m3/maxwell3d-run s0 steps (vec src1 src2) 1)))
+         (r4 (ok (m3/maxwell3d-run s0 steps (vec src1 src2) 4)))
+         (dh1 (ok (m3/maxwell3d-div-h-max r1))))
+    (and (f64< dh1 1.0e-14)
+         (equal (bytes-from-tvec (m3/maxwell3d-ex r1) 0 n) (bytes-from-tvec (m3/maxwell3d-ex r4) 0 n))
+         (equal (bytes-from-tvec (m3/maxwell3d-ey r1) 0 n) (bytes-from-tvec (m3/maxwell3d-ey r4) 0 n))
+         (equal (bytes-from-tvec (m3/maxwell3d-ez r1) 0 n) (bytes-from-tvec (m3/maxwell3d-ez r4) 0 n))
+         (equal (bytes-from-tvec (m3/maxwell3d-hx r1) 0 n) (bytes-from-tvec (m3/maxwell3d-hx r4) 0 n))
+         (equal (bytes-from-tvec (m3/maxwell3d-hy r1) 0 n) (bytes-from-tvec (m3/maxwell3d-hy r4) 0 n))
+         (equal (bytes-from-tvec (m3/maxwell3d-hz r1) 0 n) (bytes-from-tvec (m3/maxwell3d-hz r4) 0 n)))))
+
+;; Verify large-grid (>28k cells) 4-slab PEC (divisible 32^3, non-divisible nz=29) and periodic flat-fallback parity.
+(def- check-slab3d-parity ((lim m2/FdtdLimits)) -> bool
+  (and (slab3d-grid-ok? 32 32 32 16 8 'pec 6 lim)
+       (slab3d-grid-ok? 33 32 29 6 7 'pec 6 lim)
+       (slab3d-grid-ok? 32 32 30 15 8 'periodic 4 lim)))
+
 ;; Entry point (compiled with --strict-types --caps none: any unexpected raise terminates with nonzero exit).
 (def main () -> str
   (let* ((lim (m2/fdtd-default-limits))
@@ -179,8 +205,8 @@
          (s3 (ok (m3/maxwell3d-init 5 5 5 1.0 1.0 1.0 0.4 1.0 'pec 'pec 'pec (r/None) lim)))
          (sa (ok (ac/acoustic2d-init-uniform 8 8 1.0 1.0 0.5 1.0 1.0 'cpml 'cpml 2 lim)))
          (wvec (wide-ints)))
-    (if (not (check-forgeries s2 s3 sa lim))
-      (error "FDTD forgery check failed")
+    (if (not (and (check-forgeries s2 s3 sa lim) (check-slab3d-parity lim)))
+      (error "FDTD forgery or 4-slab parity check failed")
       (let ((n-ok (run-trials 0 20261206 0 s2 s3 sa lim wvec)))
         (cat "FDTD_EDGE_OK trials=56000 finite=" (str n-ok)
           " rejected=" (str (fx- 56000 n-ok)) " raises=0")))))
