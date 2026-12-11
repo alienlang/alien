@@ -1,0 +1,906 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_tls_live_test.aln -- Wave anet-v3-2 native TLS 1.3 live & T1-TLS-CA test suite.
+;;;
+;;; Exercises every Wave 2 exit-gate obligation in docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 9.1
+;;; and all adversarial review regressions using a realistic stateful zero-crypto TlsSansIoPortV2:
+;;;   1. tls-sans-io-port-self-test-p positive & 6 negative fault-injected providers (pre-Ready
+;;;      seal-app allowed, ERR_SIZE mutating tx-seq or slot-handle, TlsFatal dirty out_buf or
+;;;      unconfirmed wipe, and scrub-keys! failing to wipe the underlying slot-handle).
+;;;   2. Migrated t1-tls-boot-production-v2 + end-to-end t1-tls-live-run-peer-exchange through
+;;;      S1..S9, broker-derived policy/slot/route, real os_net_tcp ciphertext pumping, PIN-only
+;;;      allow-ca=nil refusing tls-mode=1, expired PeerFacts refusal, TlsAppFatalAlert refusal,
+;;;      and live cap/lease/quarantine/ifc-epoch revocation between seal and alert post cut.
+;;;   3. Live v2 TlsSansIoState: unauthenticated outer REC-ALERT/REC-KEY-UPDATE rejected, middlebox
+;;;      CCS ignored, encrypted HS in type-23 accepted, peer close_notify + FIN accepted in
+;;;      TLS-PHASE-CLOSING (4), per-suite AEAD limits & proactive KeyUpdate at seq == eff-lim - 1,
+;;;      true stateful fragmented HS reassembly, and real os_net_tcp KeyUpdate backpressure.
+;;;   4. T1-TLS-CA: 174,576 B <= 192 KiB static envelope, policy-derived on-link IPv4 ZONE-LAN
+;;;      Roughtime UDP-2002 (refusing off-link 8.8.8.8 & missing DOM-TIMED grant), os_net_timed
+;;;      quorum replies, holdover expiry, and provider-authenticated TlsPeerFacts.cert-bounds.
+;;;   5. End-to-end TL1..TL8 wrapper-level refinement observations and mutant kills.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_core_state :as cs)
+(import os_net_core_pipe :as pipe)
+(import os_net_tcp :as tcp)
+(import os_net_tls_access :as tacc)
+(import os_net_tls_native :as tls)
+(import os_net_entropy_hal :as ent)
+(import os_net_t1_tls_loop :as t1tls)
+(import os_net_t1_tls_ca_loop :as t1ca)
+(import os_net_timed :as timed)
+(import os_time :as ot)
+
+;; Record one boolean check and print diagnostic on failure.
+(def- chk ((ok bool) (name str) (acc bool)) -> bool !io
+  (if ok
+    acc
+    (progn (print-err (cat "[FAIL] " name)) nil)))
+
+;; True iff r is (Err code).
+(def- (is-err-code a) ((r (res/Result a str)) (code str)) -> bool
+  (match r
+    ((res/Err e) (equal e code))
+    ((res/Ok _) nil)))
+
+;; Deterministic 32-byte test seed (zero crypto imports).
+(def- test-seed32 () -> str
+  (cat "0123456789abcdef" "fedcba9876543210"))
+
+;; Build a 256-byte pool of strictly distinct bytes (0..255) for multi-exchange entropy draws.
+(def- test-pool-256-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (test-pool-256-loop (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 17) 255)))))
+
+;; Deterministic 256-byte distinct entropy pool for consecutive live TLS exchanges.
+(def- test-pool-256 () -> str
+  (test-pool-256-loop 0 (strbuf-new 256)))
+
+;; Deterministic 32-byte test SPKI pin.
+(def- test-pin32 () -> str
+  (cat "aaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbb"))
+
+;; Build a 1-byte raw string.
+(def- byte1 ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand b 255))))
+
+;; Build a 2-byte raw string.
+(def- bytes2 ((a i64) (b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand a 255)) (fxand b 255))))
+
+;; Encode a 5-byte RFC 8446 record header + payload.
+(def- enc-rec ((rtype i64) (payload str)) -> str
+  (let* ((plen (len payload))
+         ((sb !strbuf) (strbuf-new (fx+ 5 plen)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand rtype 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb 3))
+         ((sb !strbuf) (strbuf-push-byte! sb 3))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr plen 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand plen 255)))
+         ((sb !strbuf) (strbuf-push-str! sb payload)))
+    (strbuf-to-str sb)))
+
+;; Strip 5-byte RFC 8446 record header when present, else return s unchanged.
+(def- rec-payload ((s str)) -> str
+  (if (and (fx>= (len s) 5) (fx= (byte s 1) 3) (fx= (byte s 2) 3))
+    (sub s 5 (len s))
+    s))
+
+;; Build a certified PIN-only T1-TLS policy (PROFILE-T1-TLS = 2, BACKEND-NATIVE, tls_mode = 3).
+(def- build-pin-policy () -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (pins (list (prof/make-netpinset 1 (list (test-pin32)))))
+         (hm (list (prof/make-nethostmapentry "sensor.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0
+                                               4096 65536 1 63 0 "" "sensor.lan"))))
+    (prof/make-netpolicy (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 4 aosp1
+                         (prof/os-net-zero-digest32) doms ifcs nil pins hm grants)))
+
+;; Build a certified AOSN1 v6 T1-TLS-CA policy (PROFILE-T1-TLS = 2, allow_t1_tls_ca = 4).
+(def- build-ca-policy ((include-timed-grant bool)) -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (ca-dig (cat "ca0123456789abcd" "ef0123456789abcd"))
+         (doms (list (prof/make-netdomainspec 9 nil t)
+                     (prof/make-netdomainspec 33 nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (hm (list (prof/make-nethostmapentry "ca.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))
+                   (prof/make-nethostmapentry "roughtime.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 2))))))
+         (g-ca (prof/make-netgrantspec 9 1 0 1 16 2 1 1 0 0 0 0 0 443 443 1 0
+                                       4096 65536 1 63 0 "" "ca.lan"))
+         (g-tm (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 2002 2002 1 0
+                                       2048 2048 0 63 0 "" "roughtime.lan"))
+         (grants (if include-timed-grant (list g-ca g-tm) (list g-ca)))
+         (v6-ext (v6p/make-netpolicyv6ext (v6p/V6FLAG-ALLOW-T1-TLS-CA) nil nil nil)))
+    (prof/make-netpolicy-v6 (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 70 aosp1 ca-dig
+                            doms ifcs nil nil hm grants v6-ext)))
+
+;; Find first endpoint slot ID owned by dom-id in a NetCapTable.
+(def- find-slot-id ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (fx= (cs/netcaprecord-owner-dom s) dom) k (find-slot-id (cdr ks) slots dom)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Stateful Zero-Crypto Test TlsSansIoPortV2 Provider & Fault Injectors
+;; ---------------------------------------------------------------------------
+
+;; Configuration flags for the stateful zero-crypto test TlsSansIoPortV2 provider.
+(struct TestProvOpts
+  (bad-retry-mutate bool) (bad-retry-slot bool) (bad-fatal-nozero bool)
+  (bad-fatal-nowipe bool) (bad-allow-preready bool) (bad-nowipe-slot bool)
+  (suite-id i64) (aead-limit i64) (cert-bounds (list (pair i64 i64))))
+
+;; Default healthy TestProvOpts with valid certificate validity bounds covering 1700000100000..1700000200000.
+(def- good-prov-opts ((aead-limit i64)) -> TestProvOpts
+  (make-testprovopts
+    nil nil nil nil nil nil (tls/TLS-SUITE-GCM) aead-limit
+    (list (cons 1700000000000 1700000500000) (cons 1699000000000 1700001000000))))
+
+;; True iff ctx is wiped or has an invalidated slot-handle.
+(def- prov-ctx-wiped-p ((ctx tls/TlsCryptoCtx)) -> bool
+  (or (tls/tlscryptoctx-wiped ctx) (fx<= (tls/tlscryptoctx-slot-handle ctx) 0)))
+
+;; True iff ctx is post-Ready (epoch >= 1) and not wiped.
+(def- prov-ctx-ready-p ((ctx tls/TlsCryptoCtx)) -> bool
+  (and (not (prov-ctx-wiped-p ctx)) (fx>= (tls/tlscryptoctx-epoch ctx) 1)))
+
+;; Construct a TlsFatal outcome honoring fault-injection flags in opts.
+(def- prov-mk-fatal ((opts TestProvOpts) (ctx tls/TlsCryptoCtx)
+                     (out-sp tls/TlsByteSpan) (code str)) -> tls/TlsPortOutcome
+  (tls/TlsFatal
+    (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx)
+                            (not (testprovopts-bad-fatal-nowipe opts)))
+    (if (testprovopts-bad-fatal-nozero opts) out-sp (tls/tls-span-scrub out-sp))
+    code))
+
+;; Pure-functional on-hs-record handler with genuine ctx0 -> ctx1 -> ctx2 fragment reassembly.
+(def- prov-on-hs-record ((opts TestProvOpts) (ctx tls/TlsCryptoCtx)
+                         (cfg tls/TlsSansIoConfig) (rec str)
+                         (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+  (let* ((sh (tls/tlscryptoctx-slot-handle ctx))
+         (pay (rec-payload rec)))
+    (cond
+      ((prov-ctx-wiped-p ctx) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
+      ((equal pay "HS-BAD-TAG") (prov-mk-fatal opts ctx out-sp "ERR_TLS_BAD_RECORD_MAC"))
+      ((equal pay "HS-FRAG-1")
+       (let ((ctx1 (tls/make-tlscryptoctx
+                     (tls/tlscryptoctx-ctx-id ctx) 0 0 0
+                     (tls/tlscryptoctx-aead-limit ctx)
+                     (tls/tlscryptoctx-cipher-suite-id ctx) nil 1701)))
+         (tls/TlsProgress
+           (tls/make-tlsprogressres
+             ctx1 (tls/TLS-FEED-OK) (len rec) 0
+             (tls/tls-span-write out-sp "" 0) (res/None) (tls/TlsAppNone)))))
+      ((and (equal pay "HS-FRAG-2") (not (fx= sh 1701)))
+       (prov-mk-fatal opts ctx out-sp "ERR_NET_PROTO"))
+      ((fx< out-cap 13) (tls/TlsRetryable ctx "ERR_SIZE"))
+      (t
+       (let* ((fin (enc-rec 22 "CFIN-OK!"))
+              (cbounds (testprovopts-cert-bounds opts))
+              (leaf-nb (if (null cbounds) 0 (car (car cbounds))))
+              (leaf-na (if (null cbounds) 0 (cdr (car cbounds))))
+              (ctx-rdy (tls/make-tlscryptoctx
+                         (tls/tlscryptoctx-ctx-id ctx) 1 0 0
+                         (tls/tlscryptoctx-aead-limit ctx)
+                         (tls/tlscryptoctx-cipher-suite-id ctx) nil 701))
+              (facts (tls/make-tlspeerfacts
+                       13 "pk" "pk" (list (tls/tlssansioconfig-sni cfg)) nil
+                       t t t t "http/1.1" nil leaf-nb leaf-na
+                       (len cbounds) 2048 nil 0 (testprovopts-aead-limit opts) cbounds)))
+         (tls/TlsProgress
+           (tls/make-tlsprogressres
+             ctx-rdy (tls/TLS-FEED-HANDSHAKE-DONE) (len rec) (len fin)
+             (tls/tls-span-write out-sp fin (len fin))
+             (res/Some facts) (tls/TlsAppNone))))))))
+
+;; Pure-functional open-app handler emitting AEAD-authenticated TlsAppEvent variants.
+(def- prov-open-app ((opts TestProvOpts) (ctx tls/TlsCryptoCtx) (rec str)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+  (let* ((sh (tls/tlscryptoctx-slot-handle ctx))
+         (pay (rec-payload rec))
+         (adv (lambda ((ep i64) (rx i64)) -> tls/TlsCryptoCtx
+                (tls/make-tlscryptoctx
+                  (tls/tlscryptoctx-ctx-id ctx) ep (tls/tlscryptoctx-tx-seq ctx) rx
+                  (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
+                  nil sh))))
+    (cond
+      ((not (prov-ctx-ready-p ctx)) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
+      ((or (equal pay "BAD-TAMPERED-RECORD") (equal pay "APP-BAD-TAG"))
+       (prov-mk-fatal opts ctx out-sp "ERR_TLS_BAD_RECORD_MAC"))
+      ((equal pay "APP-FATAL-ALERT")
+       (tls/TlsProgress
+         (tls/make-tlsprogressres
+           (adv (tls/tlscryptoctx-epoch ctx) (fx+ (tls/tlscryptoctx-rx-seq ctx) 1))
+           (tls/TLS-FEED-OK) (len rec) 0 (tls/tls-span-scrub out-sp)
+           (res/None) (tls/TlsAppFatalAlert 40))))
+      ((equal pay "APP-CLOSE-NOTIFY")
+       (tls/TlsProgress
+         (tls/make-tlsprogressres
+           (adv (tls/tlscryptoctx-epoch ctx) (fx+ (tls/tlscryptoctx-rx-seq ctx) 1))
+           (tls/TLS-FEED-AUTH-EOF) (len rec) 0 (tls/tls-span-scrub out-sp)
+           (res/None) (tls/TlsAppAuthCloseNotify))))
+      ((equal pay "APP-PEER-KEY-UPDATE")
+       (tls/TlsProgress
+         (tls/make-tlsprogressres
+           (adv (fx+ (tls/tlscryptoctx-epoch ctx) 1) 0)
+           (tls/TLS-FEED-OK) (len rec) 0 (tls/tls-span-scrub out-sp)
+           (res/None) (tls/TlsAppPeerKeyUpdate t))))
+      ((fx< out-cap (len pay)) (tls/TlsRetryable ctx "ERR_SIZE"))
+      (t
+       (tls/TlsProgress
+         (tls/make-tlsprogressres
+           (adv (tls/tlscryptoctx-epoch ctx) (fx+ (tls/tlscryptoctx-rx-seq ctx) 1))
+           (tls/TLS-FEED-OK) (len rec) (len pay) (tls/tls-span-write out-sp pay (len pay))
+           (res/None) (tls/TlsAppPlaintext (len pay))))))))
+
+;; Pure-functional seal-app handler enforcing pre-Ready refusal and fault-injection options.
+(def- prov-seal-app ((opts TestProvOpts) (ctx tls/TlsCryptoCtx) (pt str)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+  (let* ((sh (tls/tlscryptoctx-slot-handle ctx))
+         (wire (enc-rec 23 (cat "AEAD[" (str (tls/tlscryptoctx-epoch ctx)) ":"
+                                (str (tls/tlscryptoctx-tx-seq ctx)) "]:" pt))))
+    (cond
+      ((prov-ctx-wiped-p ctx) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
+      ((and (not (prov-ctx-ready-p ctx)) (not (testprovopts-bad-allow-preready opts)))
+       (tls/TlsRetryable ctx "ERR_STATE"))
+      ((fx< out-cap (len wire))
+       (let ((ret-ctx (tls/make-tlscryptoctx
+                        (tls/tlscryptoctx-ctx-id ctx) (tls/tlscryptoctx-epoch ctx)
+                        (if (testprovopts-bad-retry-mutate opts)
+                          (fx+ (tls/tlscryptoctx-tx-seq ctx) 1)
+                          (tls/tlscryptoctx-tx-seq ctx))
+                        (tls/tlscryptoctx-rx-seq ctx)
+                        (tls/tlscryptoctx-aead-limit ctx)
+                        (tls/tlscryptoctx-cipher-suite-id ctx) nil
+                        (if (testprovopts-bad-retry-slot opts) (fx+ sh 1) sh))))
+         (tls/TlsRetryable ret-ctx "ERR_SIZE")))
+      (t
+       (let ((ctx1 (tls/make-tlscryptoctx
+                     (tls/tlscryptoctx-ctx-id ctx) (tls/tlscryptoctx-epoch ctx)
+                     (fx+ (tls/tlscryptoctx-tx-seq ctx) 1) (tls/tlscryptoctx-rx-seq ctx)
+                     (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
+                     nil sh)))
+         (tls/TlsProgress
+           (tls/make-tlsprogressres
+             ctx1 (tls/TLS-WRITE-OK) (len pt) (len wire)
+             (tls/tls-span-write out-sp wire (len wire))
+             (res/None) (tls/TlsAppNone))))))))
+
+;; Build a realistic pure-functional zero-crypto TlsSansIoPortV2 provider from TestProvOpts.
+(def- mk-test-port-v2 ((opts TestProvOpts)) -> tls/TlsSansIoPortV2
+  (let* ((init-fn
+          (lambda ((cfg tls/TlsSansIoConfig) (seed32 str)
+                   (out-sp tls/TlsByteSpan) (out-cap i64)) -> (res/Result tls/TlsInitRes str)
+            (let ((ch (enc-rec 22 (cat "CH:" (cat (tls/tlssansioconfig-sni cfg) (cat ":" seed32))))))
+              (cond
+                ((not (fx= (len seed32) 32)) (res/Err "ERR_ENTROPY"))
+                ((fx< out-cap (len ch)) (res/Err "ERR_SIZE"))
+                (t
+                 (res/Ok (tls/make-tlsinitres
+                           (tls/make-tlscryptoctx
+                             101 0 0 0 (testprovopts-aead-limit opts)
+                             (testprovopts-suite-id opts) nil 701)
+                           (tls/tls-span-write out-sp ch (len ch)) (len ch))))))))
+         (hs-fn
+          (lambda ((ctx tls/TlsCryptoCtx) (cfg tls/TlsSansIoConfig) (rec str)
+                   (_iv abi/NetTimeInterval) (out-sp tls/TlsByteSpan) (out-cap i64))
+            -> tls/TlsPortOutcome
+            (prov-on-hs-record opts ctx cfg rec out-sp out-cap)))
+         (open-fn
+          (lambda ((ctx tls/TlsCryptoCtx) (rec str)
+                   (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+            (prov-open-app opts ctx rec out-sp out-cap)))
+         (seal-app-fn
+          (lambda ((ctx tls/TlsCryptoCtx) (pt str)
+                   (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+            (prov-seal-app opts ctx pt out-sp out-cap)))
+         (seal-ku-fn
+          (lambda ((ctx tls/TlsCryptoCtx) (_req bool)
+                   (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+            (let* ((sh (tls/tlscryptoctx-slot-handle ctx))
+                   (wire (enc-rec 23 (cat "KU-EP:" (str (tls/tlscryptoctx-epoch ctx))))))
+              (cond
+                ((not (prov-ctx-ready-p ctx)) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
+                ((fx< out-cap (len wire)) (tls/TlsRetryable ctx "ERR_SIZE"))
+                (t
+                 (let ((ctx1 (tls/make-tlscryptoctx
+                               (tls/tlscryptoctx-ctx-id ctx) (fx+ (tls/tlscryptoctx-epoch ctx) 1)
+                               0 (tls/tlscryptoctx-rx-seq ctx)
+                               (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
+                               nil sh)))
+                   (tls/TlsProgress
+                     (tls/make-tlsprogressres
+                       ctx1 (tls/TLS-WRITE-OK) 0 (len wire)
+                       (tls/tls-span-write out-sp wire (len wire))
+                       (res/None) (tls/TlsAppNone)))))))))
+         (seal-cn-fn
+          (lambda ((ctx tls/TlsCryptoCtx) (out-sp tls/TlsByteSpan) (out-cap i64))
+            -> tls/TlsPortOutcome
+            (let ((wire (enc-rec 23 "TLS-CLOSE-NOTIFY")))
+              (cond
+                ((not (prov-ctx-ready-p ctx)) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
+                ((fx< out-cap (len wire)) (tls/TlsRetryable ctx "ERR_SIZE"))
+                (t
+                 (tls/TlsProgress
+                   (tls/make-tlsprogressres
+                     ctx (tls/TLS-WRITE-OK) 0 (len wire)
+                     (tls/tls-span-write out-sp wire (len wire))
+                     (res/None) (tls/TlsAppNone))))))))
+         (scrub-fn
+          (lambda ((ctx tls/TlsCryptoCtx)) -> (pair tls/TlsCryptoCtx tls/TlsWipedProof)
+            (let ((ctx-w (if (testprovopts-bad-nowipe-slot opts)
+                           ctx
+                           (tls/make-tlscryptoctx
+                             (tls/tlscryptoctx-ctx-id ctx) (tls/tlscryptoctx-epoch ctx)
+                             (tls/tlscryptoctx-tx-seq ctx) (tls/tlscryptoctx-rx-seq ctx)
+                             (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
+                             t 0))))
+              (cons ctx-w (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) t))))))
+    (tls/make-tlssansioportv2
+      init-fn hs-fn open-fn seal-app-fn seal-ku-fn seal-cn-fn scrub-fn
+      "test-v2-functional" (enc-rec 23 "RFC8448-VECTOR-HS-OK"))))
+
+;; Build a pure-functional os_net_tcp peer responder using seg.ack as the peer's next seq:
+;;   SYN -> SYN-ACK, ClientHello -> ACK + middlebox CCS + encrypted HS record,
+;;   Client Finished -> ACK, App request -> ACK + peer-app-rec.
+(def- mk-peer-tcp-responder ((peer-hs-rec str) (peer-app-rec str))
+  -> (fn (tcp/TcpSegment) (list tcp/TcpSegment))
+  (lambda ((seg tcp/TcpSegment)) -> (list tcp/TcpSegment)
+    (let* ((flags (tcp/tcpsegment-flags seg))
+           (pay (tcp/tcpsegment-payload seg))
+           (plen (len pay))
+           (pseq (tcp/tcpsegment-ack seg))
+           (sport (tcp/tcpsegment-dst-port seg))
+           (dport (tcp/tcpsegment-src-port seg)))
+      (cond
+        ;; SYN (flags & 2 != 0)
+        ((not (fx= (fxand flags 2) 0))
+         (list (tcp/make-tcpsegment sport dport 50000 (fx+ (tcp/tcpsegment-seq seg) 1)
+                                    5 18 16384 0 0 1460 "")))
+        ;; ClientHello data -> ACK + middlebox CCS + encrypted HS record (type 23)
+        ((and (fx> plen 0) (fx>= (string-find pay "CH:" 0) 0))
+         (let ((reply (cat (enc-rec 20 (byte1 1)) peer-hs-rec)))
+           (list (tcp/make-tcpsegment sport dport pseq (fx+ (tcp/tcpsegment-seq seg) plen)
+                                      5 24 16384 0 0 1460 reply))))
+        ;; Client Finished -> pure ACK
+        ((and (fx> plen 0) (fx>= (string-find pay "CFIN-OK!" 0) 0))
+         (list (tcp/make-tcpsegment sport dport pseq (fx+ (tcp/tcpsegment-seq seg) plen)
+                                    5 16 16384 0 0 1460 "")))
+        ;; App request -> ACK + peer encrypted app response
+        ((fx> plen 0)
+         (list (tcp/make-tcpsegment sport dport pseq (fx+ (tcp/tcpsegment-seq seg) plen)
+                                    5 24 16384 0 0 1460 peer-app-rec)))
+        (t nil)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Suite A: Self-Test Positive & 6 Negative Fault-Injected Providers
+;; ---------------------------------------------------------------------------
+
+;; Verify tls-sans-io-port-self-test-p positive and all 6 negative fault-injected providers.
+(def- test-port-self-test ((acc bool)) -> bool !io
+  (let* ((cb (list (cons 1700000000000 1700000500000) (cons 1699000000000 1700001000000)))
+         (lim (tacc/TLS-AEAD-LIMIT-GCM))
+         (good (mk-test-port-v2 (good-prov-opts lim)))
+         (bad-mut (mk-test-port-v2 (make-testprovopts t nil nil nil nil nil 1 lim cb)))
+         (bad-slot (mk-test-port-v2 (make-testprovopts nil t nil nil nil nil 1 lim cb)))
+         (bad-nz (mk-test-port-v2 (make-testprovopts nil nil t nil nil nil 1 lim cb)))
+         (bad-nw (mk-test-port-v2 (make-testprovopts nil nil nil t nil nil 1 lim cb)))
+         (bad-pre (mk-test-port-v2 (make-testprovopts nil nil nil nil t nil 1 lim cb)))
+         (bad-sc (mk-test-port-v2 (make-testprovopts nil nil nil nil nil t 1 lim cb)))
+         (ok (chk (tls/tls-sans-io-port-self-test-p good)
+                  "self-test: stateful RFC 8446 TlsSansIoPortV2 passes" acc))
+         (ok (chk (tls/tls-sans-io-port-v2-live-p (res/Some good))
+                  "self-test: tls-sans-io-port-v2-live-p accepts good provider" ok))
+         (ok (chk (not (tls/tls-sans-io-port-v2-live-p (res/None)))
+                  "self-test: None provider fails closed" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-mut))
+                  "self-test-neg: ERR_SIZE mutating tx-seq rejected" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-slot))
+                  "self-test-neg: ERR_SIZE aliasing slot-handle rejected (M2)" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-nz))
+                  "self-test-neg: TlsFatal dirty out_buf rejected" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-nw))
+                  "self-test-neg: TlsFatal unconfirmed wipe rejected" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-pre))
+                  "self-test-neg: pre-Ready seal-app allowed rejected (F2)" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-p bad-sc))
+                  "self-test-neg: scrub-keys! failing to wipe slot rejected (F2/M2)" ok))
+         (ok (chk (not (tls/tls-sans-io-port-self-test-with-transcript-p good ""))
+                  "self-test-neg N4: empty transcript rejected" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Suite B: Live Production Boot, Full S1..S9 TCP Exchange, Policy & Alert Cut Mutants
+;; ---------------------------------------------------------------------------
+
+;; Mutate NetBrokerState to deactivate slot-id (cap-live = nil).
+(def- revoke-slot-br ((br cs/NetBrokerState) (sid i64)) -> cs/NetBrokerState
+  (let* ((s (get (cs/netbrokerstate-slots br) sid))
+         (s2 (cs/make-netcaprecord
+               (cs/netcaprecord-slot-id s) (cs/netcaprecord-cap-kind s)
+               (cs/netcaprecord-parent-slot-id s) (cs/netcaprecord-parent-slot-epoch s)
+               (cs/netcaprecord-depth s) (cs/netcaprecord-boot-id s)
+               (cs/netcaprecord-owner-dom s) (cs/netcaprecord-owner-gen s)
+               (cs/netcaprecord-grantor-dom s) (cs/netcaprecord-net-epoch s)
+               (cs/netcaprecord-slot-epoch s) (cs/netcaprecord-op-mask s)
+               (cs/netcaprecord-sink-mask s) (cs/netcaprecord-zone-mask s)
+               (cs/netcaprecord-scheme-mask s) (cs/netcaprecord-tls-mode s)
+               (cs/netcaprecord-kex-policy s) (cs/netcaprecord-pin-set-id s)
+               (cs/netcaprecord-resolver-id s) (cs/netcaprecord-meta-mask s)
+               (cs/netcaprecord-flags s) (cs/netcaprecord-host-pattern s)
+               (cs/netcaprecord-port-min s) (cs/netcaprecord-port-max s)
+               (cs/netcaprecord-max-conns s) (cs/netcaprecord-max-redirects s)
+               (cs/netcaprecord-max-req-bytes s) (cs/netcaprecord-max-resp-bytes s)
+               (cs/netcaprecord-ingress-cls s) (cs/netcaprecord-ingress-sinks s)
+               (cs/netcaprecord-flow-method s) (cs/netcaprecord-flow-path s)
+               (cs/netcaprecord-lease-exp s) nil (cs/netcaprecord-active-conns s)
+               (cs/netcaprecord-bound s) (cs/netcaprecord-burned-by-conn s)
+               (cs/netcaprecord-burned-by-gen s) (cs/netcaprecord-refs s))))
+    (cs/net-broker-with-slots
+      br (put (cs/netbrokerstate-slots br) sid s2)
+      (cs/netbrokerstate-next-slot-id br) (cs/netbrokerstate-total-slots br))))
+
+;; Mutate NetBrokerState so slot-id has an expired lease (lease-exp < now-ms).
+(def- expire-lease-br ((br cs/NetBrokerState) (sid i64)) -> cs/NetBrokerState
+  (let* ((s (get (cs/netbrokerstate-slots br) sid))
+         (s2 (cs/make-netcaprecord
+               (cs/netcaprecord-slot-id s) (cs/netcaprecord-cap-kind s)
+               (cs/netcaprecord-parent-slot-id s) (cs/netcaprecord-parent-slot-epoch s)
+               (cs/netcaprecord-depth s) (cs/netcaprecord-boot-id s)
+               (cs/netcaprecord-owner-dom s) (cs/netcaprecord-owner-gen s)
+               (cs/netcaprecord-grantor-dom s) (cs/netcaprecord-net-epoch s)
+               (cs/netcaprecord-slot-epoch s) (cs/netcaprecord-op-mask s)
+               (cs/netcaprecord-sink-mask s) (cs/netcaprecord-zone-mask s)
+               (cs/netcaprecord-scheme-mask s) (cs/netcaprecord-tls-mode s)
+               (cs/netcaprecord-kex-policy s) (cs/netcaprecord-pin-set-id s)
+               (cs/netcaprecord-resolver-id s) (cs/netcaprecord-meta-mask s)
+               (cs/netcaprecord-flags s) (cs/netcaprecord-host-pattern s)
+               (cs/netcaprecord-port-min s) (cs/netcaprecord-port-max s)
+               (cs/netcaprecord-max-conns s) (cs/netcaprecord-max-redirects s)
+               (cs/netcaprecord-max-req-bytes s) (cs/netcaprecord-max-resp-bytes s)
+               (cs/netcaprecord-ingress-cls s) (cs/netcaprecord-ingress-sinks s)
+               (cs/netcaprecord-flow-method s) (cs/netcaprecord-flow-path s)
+               500 (cs/netcaprecord-active s) (cs/netcaprecord-active-conns s)
+               (cs/netcaprecord-bound s) (cs/netcaprecord-burned-by-conn s)
+               (cs/netcaprecord-burned-by-gen s) (cs/netcaprecord-refs s))))
+    (cs/net-broker-with-slots
+      br (put (cs/netbrokerstate-slots br) sid s2)
+      (cs/netbrokerstate-next-slot-id br) (cs/netbrokerstate-total-slots br))))
+
+;; Mutate NetBrokerState to bump interface 1's epoch (ifc-epoch-match = nil).
+(def- bump-ifc-epoch-br ((br cs/NetBrokerState)) -> cs/NetBrokerState
+  (let* ((ifc (get (cs/netbrokerstate-ifcs br) 1))
+         (ifc2 (cs/make-netinterfacestate
+                 (cs/netinterfacestate-ifc-id ifc)
+                 (fx+ (cs/netinterfacestate-ifc-epoch ifc) 1)
+                 (cs/netinterfacestate-ifc-up ifc)
+                 (cs/netinterfacestate-addr ifc)
+                 (cs/netinterfacestate-prefix-len ifc)
+                 (cs/netinterfacestate-mtu ifc))))
+    (cs/net-broker-with-ifcs-gen
+      br (put (cs/netbrokerstate-ifcs br) 1 ifc2) (cs/netbrokerstate-next-gen br))))
+
+;; Verify migrated t1-tls-boot-production-v2 + end-to-end S1..S9 real os_net_tcp peer exchange,
+;; PIN-only allow-ca=nil refusal of tls-mode=1, TlsAppFatalAlert refusal, and live H3 alert cut flips.
+(def- test-migrated-t1-tls-production ((acc bool)) -> bool !io
+  (let* ((pol (build-pin-policy))
+         (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (e2 (ent/hal-entropy-v2-test-new 11 22 1 (test-pool-256)))
+         (good (mk-test-port-v2 (good-prov-opts (tacc/TLS-AEAD-LIMIT-GCM))))
+         (bad-p (mk-test-port-v2 (make-testprovopts t nil nil nil nil nil 1 100 nil)))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (r-none (t1tls/t1-tls-boot-production-v2 br e2 (res/None) (res/None) t nil nil 1000))
+         (r-bad (t1tls/t1-tls-boot-production-v2 br e2 (res/None) (res/Some bad-p) t nil nil 1000))
+         (r-bm-no (t1tls/t1-tls-boot-production-v2 br e2 (res/None) (res/Some good) nil nil nil 1000))
+         (r-bm-ok (t1tls/t1-tls-boot-production-v2 br e2 (res/None) (res/Some good) nil t nil 1000))
+         (r-hl-ok (t1tls/t1-tls-boot-production-v2 br e2 (res/None) (res/Some good) t nil nil 1000))
+         (ok (chk (is-err-code r-none "ERR_NOSYS") "prod-v2: absent provider fails closed ERR_NOSYS" acc))
+         (ok (chk (is-err-code r-bad "ERR_NOSYS") "prod-v2: bad self-test provider fails closed ERR_NOSYS" ok))
+         (ok (chk (is-err-code r-bm-no "ERR_NOSYS") "prod-v2: bare-metal hard_heap_cap_ok=nil fails closed ERR_NOSYS" ok))
+         (ok (chk (res/ok-p r-bm-ok) "prod-v2: bare-metal hard_heap_cap_ok=t passes" ok))
+         (ok (chk (res/ok-p r-hl-ok) "prod-v2: host-Linux qualification mode passes" ok)))
+    (if (not ok)
+      nil
+      (let* ((live (res/ok-val r-hl-ok))
+             (slots (cs/netbrokerstate-slots br))
+             (sid (find-slot-id (map-keys slots) slots 9))
+             (caller (cs/make-netcaller 1 9 1))
+             (hs-rec (enc-rec 23 "HS-SRV-OK"))
+             (app-rec (enc-rec 23 "HTTP/1.1 200 OK"))
+             (ex-auth (t1tls/t1-tls-live-run-peer-exchange
+                        live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                        (mk-peer-tcp-responder hs-rec app-rec) iv t))
+             (ex-noauth (t1tls/t1-tls-live-run-peer-exchange
+                          live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                          (mk-peer-tcp-responder hs-rec app-rec) iv nil))
+             ;; Peer sends TlsAppFatalAlert -> MUST fail closed ERR_NET_RESET (F1)
+             (ex-fatal (t1tls/t1-tls-live-run-peer-exchange
+                         live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                         (mk-peer-tcp-responder hs-rec (enc-rec 23 "APP-FATAL-ALERT")) iv t))
+             (ok (chk (match ex-auth
+                        ((res/Ok pr)
+                         (and (equal (car (cdr pr)) "HTTP/1.1 200 OK")
+                              (equal (cdr (cdr pr)) (enc-rec 23 "TLS-CLOSE-NOTIFY"))))
+                        ((res/Err e) (progn (print-err (cat "  ex-auth Err: " e)) nil)))
+                      "prod-v2: full S1..S9 + real os_net_tcp exchange returns plaintext + close_notify" ok))
+             (ok (chk (match ex-noauth
+                        ((res/Ok pr) (and (equal (car (cdr pr)) "HTTP/1.1 200 OK")
+                                          (equal (cdr (cdr pr)) "")))
+                        ((res/Err _) nil))
+                      "prod-v2: orderly_close_auth=nil emits 0 wire alert bytes" ok))
+             (ok (chk (is-err-code ex-fatal "ERR_NET_RESET")
+                      "prod-v2: TlsAppFatalAlert fails closed ERR_NET_RESET (F1)" ok))
+             ;; H3: flipping cap-live, lease-ok, quarantined, or ifc-epoch-match between seal and alert post -> 0 B!
+             (ex-rev (t1tls/t1-tls-live-run-peer-exchange-with-hook
+                       live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                       (mk-peer-tcp-responder hs-rec app-rec) iv t
+                       (lambda ((b cs/NetBrokerState)) -> cs/NetBrokerState (revoke-slot-br b sid))))
+             (ex-lse (t1tls/t1-tls-live-run-peer-exchange-with-hook
+                       live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                       (mk-peer-tcp-responder hs-rec app-rec) iv t
+                       (lambda ((b cs/NetBrokerState)) -> cs/NetBrokerState (expire-lease-br b sid))))
+             (ex-qur (t1tls/t1-tls-live-run-peer-exchange-with-hook
+                       live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                       (mk-peer-tcp-responder hs-rec app-rec) iv t
+                       (lambda ((b cs/NetBrokerState)) -> cs/NetBrokerState
+                         (cs/net-broker-with-quar b 1 "TEST_QUAR" nil))))
+             (ex-ifc (t1tls/t1-tls-live-run-peer-exchange-with-hook
+                       live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                       (mk-peer-tcp-responder hs-rec app-rec) iv t
+                       (lambda ((b cs/NetBrokerState)) -> cs/NetBrokerState (bump-ifc-epoch-br b))))
+             (ok (chk (and (match ex-rev ((res/Ok pr) (equal (cdr (cdr pr)) "")) (_ nil))
+                           (match ex-lse ((res/Ok pr) (equal (cdr (cdr pr)) "")) (_ nil))
+                           (match ex-qur ((res/Ok pr) (equal (cdr (cdr pr)) "")) (_ nil))
+                           (match ex-ifc ((res/Ok pr) (equal (cdr (cdr pr)) "")) (_ nil)))
+                      "prod-v2 H3: live cap/lease/quarantine/ifc-epoch flip drops close_notify to 0 B" ok))
+             ;; N5: pre-close-br transform (br-cut) MUST NOT be persisted into returned NetPipeState!
+             (ok (chk (match ex-rev
+                        ((res/Ok pr)
+                         (let* ((br-out (pipe/netpipestate-broker
+                                          (t1tls/t1tlsloopstate-pipe
+                                            (t1tls/t1tlslivestate-loop (car pr)))))
+                                (s-out (get (cs/netbrokerstate-slots br-out) sid)))
+                           (cs/netcaprecord-active s-out)))
+                        (_ nil))
+                      "prod-v2 N5: br-cut read-only probe is NEVER persisted into returned NetPipeState" ok))
+             ;; N1 & N2: Two consecutive exchanges MUST draw strictly distinct 32-byte handshake seeds
+             ;; (verified on the actual wire ClientHello) and thread updated HalEntropyStateV2;
+             ;; mismatched HAL seqlock reader fails closed ERR_STATE!
+             (pool256 (test-pool-256))
+             (seed-exp1 (sub pool256 0 32))
+             (seed-exp2 (sub pool256 36 68))
+             (mk-expect-seed-peer
+              (lambda ((exp-seed str)) -> (fn (tcp/TcpSegment) (list tcp/TcpSegment))
+                (let ((base (mk-peer-tcp-responder hs-rec app-rec)))
+                  (lambda ((seg tcp/TcpSegment)) -> (list tcp/TcpSegment)
+                    (let* ((pay (tcp/tcpsegment-payload seg))
+                           (pos (string-find pay "CH:sensor.lan:" 0)))
+                      (if (fx>= pos 0)
+                        (if (and (fx>= (len pay) (fx+ pos 46))
+                                 (equal (sub pay (fx+ pos 14) (fx+ pos 46)) exp-seed))
+                          (base seg)
+                          nil)
+                        (base seg)))))))
+             (seq1 (t1tls/t1-tls-live-run-peer-exchange
+                     live caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                     (mk-expect-seed-peer seed-exp1) iv t))
+             (seq2 (match seq1
+                     ((res/Ok pr1)
+                      (t1tls/t1-tls-live-run-peer-exchange
+                        (car pr1) caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                        (mk-expect-seed-peer seed-exp2) iv t))
+                     ((res/Err e) (res/Err e))))
+             (bad-rdr (lambda ((_i i64)) -> ent/HalEntropySnap
+                        (ent/make-halentropysnap 2 2 999 22 1 t t)))
+             (ex-bad-hal (t1tls/t1-tls-live-run-peer-exchange
+                           (t1tls/t1-tls-live-with-hal-snap-reader live bad-rdr)
+                           caller sid 1 "https://sensor.lan/v1" "GET" nil "" nil
+                           (mk-peer-tcp-responder hs-rec app-rec) iv t))
+             (ok (chk (and (not (equal seed-exp1 seed-exp2))
+                           (res/ok-p seq1) (res/ok-p seq2)
+                           (match seq2
+                             ((res/Ok pr2)
+                              (let* ((lp2 (t1tls/t1tlslivestate-loop (car pr2)))
+                                     (c2 (t1tls/t1tlsloopstate-tcp lp2))
+                                     (ent2 (t1tls/t1tlsloopstate-entropy lp2)))
+                                (and (fx>= (tcp/tcpconn-local-port c2) 49152)
+                                     (not (fx= (tcp/tcpconn-snd-una c2) 10000))
+                                     (fx= (ent/halentropystatev2-draws ent2) 4))))
+                             (_ nil))
+                           (is-err-code ex-bad-hal "ERR_STATE"))
+                      "prod-v2 N1/N2: consecutive exchanges draw distinct 32B seeds, live ISN/port & real HAL reader" ok))
+             ;; C2: PIN-only live state (allow-ca = nil) MUST REFUSE a CA slot (tls-mode = 1)!
+             (pol-ca (build-ca-policy t))
+             (br-ca (res/ok-val (cs/net-broker-boot 1 1000 pol-ca nil nil (cs/net-boot-prereqs-ok))))
+             (live-pin-only (res/ok-val (t1tls/t1-tls-boot-production-v2
+                                          br-ca e2 (res/None) (res/Some good) t nil nil 1000)))
+             (sid-ca (find-slot-id (map-keys (cs/netbrokerstate-slots br-ca))
+                                   (cs/netbrokerstate-slots br-ca) 9))
+             (ex-ca-denied (t1tls/t1-tls-live-run-peer-exchange
+                             live-pin-only caller sid-ca 1 "https://ca.lan/v1" "GET" nil ""
+                             (list "DER-CA") (mk-peer-tcp-responder hs-rec app-rec) iv t))
+             (ok (chk (is-err-code ex-ca-denied "ERR_ARG")
+                      "prod-v2 C2: PIN-only allow-ca=nil refuses CA slot tls-mode=1" ok)))
+        ok))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Suite C: Live v2 TlsSansIoState (C1, F3, M1, F6, Fragmented HS, Real TCP KU Backpressure)
+;; ---------------------------------------------------------------------------
+
+;; Open & advance a v2 TlsSansIoState + TcpConn to Ready (conn-open = t).
+(def- open-ready-v2-session ((port tls/TlsSansIoPortV2) (tx-lim i64)
+                             (iv abi/NetTimeInterval))
+  -> (pair tls/TlsSansIoState (pair tcp/TcpConn tcp/TcpTwTable))
+  (let* ((cfg (tls/make-tlssansioconfig 3 1 "sensor.lan" "http/1.1" nil (list (test-pin32)) nil nil tx-lim))
+         (tls0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                             port cfg 3 (prof/PROFILE-T1-TLS) nil
+                             (tls/tls-backing-bufs-new) (test-seed32) 11 22 1)))
+         (c0 (tcp/os-net-tcp-conn-empty 1 16640 8192))
+         (tw0 (tcp/os-net-tcp-tw-table-new 8))
+         (op (tcp/os-net-tcp-open c0 tw0 t t 10000 1 nil 1 1 1 1 11 22 1 1 1 4
+                                  (prof/os-net-ipv4-bytes 192 168 1 20) 49152
+                                  (prof/os-net-ipv4-bytes 192 168 1 10) 443 1500 nil t 1000))
+         (synack (tcp/make-tcpsegment 443 49152 50000 10001 5 18 16384 0 0 1460 ""))
+         (est (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
+                                         synack 1005 0 10))
+         (p1 (tls/os-net-tls-native-pump-tx-to-tcp
+               tls0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est) 8192 1010 11 22 1 t))
+         ;; Middlebox CCS (type 20) + encrypted HS inside type-23 record
+         (hs-wire (cat (enc-rec 20 (byte1 1)) (enc-rec 23 "HS-SRV-OK")))
+         (fo (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p1) hs-wire (len hs-wire) nil iv))
+         (p2 (tls/os-net-tls-native-pump-tx-to-tcp
+               (tls/tlsfeedoutcome-state fo) (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
+               8192 1015 11 22 1 t)))
+    (cons (tls/tlstcpstepoutcome-tls p2)
+          (cons (tls/tlstcpstepoutcome-tcp p2) (tls/tlstcpstepoutcome-tw p2)))))
+
+;; Verify C1, F3, M1, F6, stateful fragmented HS, bad tag, and real os_net_tcp KU backpressure.
+(def- test-v2-state-machine-and-protocol ((acc bool)) -> bool !io
+  (let* ((iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (port (mk-test-port-v2 (good-prov-opts 3)))
+         (ses (open-ready-v2-session port 3 iv))
+         (st-rdy (car ses))
+         (c-rdy (car (cdr ses)))
+         (tw-rdy (cdr (cdr ses)))
+         ;; C1: Unauthenticated plaintext outer REC-ALERT (21) close_notify MUST be rejected on v2!
+         (fake-cn (enc-rec 21 (bytes2 1 0)))
+         (fo-fake-cn (tls/tls-sans-io-feed-ciphertext st-rdy fake-cn (len fake-cn) nil iv))
+         ;; C1: Forged outer REC-KEY-UPDATE (24) MUST be rejected on v2!
+         (fake-ku (enc-rec 24 "KU"))
+         (fo-fake-ku (tls/tls-sans-io-feed-ciphertext st-rdy fake-ku (len fake-ku) nil iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-fake-cn) "ERR_NET_PROTO")
+                       (not (tls/tlssansiostate-auth-eof (tls/tlsfeedoutcome-state fo-fake-cn)))
+                       (equal (tls/tlsfeedoutcome-err-code fo-fake-ku) "ERR_NET_PROTO"))
+                  "v2 C1: unauthenticated plaintext close_notify (21) & forged KU (24) rejected" acc))
+         ;; F3: Peer AEAD close_notify + TCP FIN accepted while in TLS-PHASE-CLOSING (4)!
+         (cn-out (tls/tls-sans-io-close-notify st-rdy (tls/tls-span-new 50 128) 128))
+         (st-closing (tls/tlsclosenotifyoutcome-state cn-out))
+         (peer-cn (enc-rec 23 "APP-CLOSE-NOTIFY"))
+         (fo-closing (tls/tls-sans-io-feed-ciphertext st-closing peer-cn (len peer-cn) t iv))
+         (ok (chk (and (fx= (tls/tlssansiostate-phase st-closing) (tls/TLS-PHASE-CLOSING))
+                       (equal (tls/tlsfeedoutcome-err-code fo-closing) "")
+                       (fx= (tls/tlsfeedoutcome-status fo-closing) (tls/TLS-FEED-AUTH-EOF)))
+                  "v2 F3: peer authenticated close_notify + FIN accepted in TLS-PHASE-CLOSING (4)" ok))
+         ;; M1: Unknown cipher-suite-id refused fail-closed; GCM suite caps limit at 2^23!
+         (ctx-unk (tls/make-tlscryptoctx 9 1 0 0 100 99 nil 1))
+         (ctx-gcm-over (tls/make-tlscryptoctx 9 1 0 0 (tacc/TLS-AEAD-LIMIT-CHACHA) (tls/TLS-SUITE-GCM) nil 1))
+         (ok (chk (and (fx= (tls/tls-v2-effective-limit ctx-unk) 0)
+                       (fx= (tls/tls-v2-effective-limit ctx-gcm-over) (tacc/TLS-AEAD-LIMIT-GCM)))
+                  "v2 M1: unknown suite refused (0) and AES-GCM capped at 2^23" ok))
+         ;; H4/H5 + F6: Real os_net_tcp backpressure during peer KeyUpdate + proactive KU!
+         ;; Fill TcpConn's TX ring to within 10 B of capacity (real TCP TX backpressure):
+         ;; receive peer KeyUpdate -> write-plaintext seals CLS-SESSION-CTL (KU) + CLS-APP;
+         ;; pump-tx-to-tcp fills the remaining 10 B of the TCP TX ring and stops with uncommitted
+         ;; ciphertext still queued in tx-queue -> next write-plaintext MUST return BACKPRESSURED!
+         (ses2 (open-ready-v2-session port 2 iv))
+         (fo-ku (tls/tls-sans-io-feed-ciphertext
+                  (car ses2) (enc-rec 23 "APP-PEER-KEY-UPDATE") (len (enc-rec 23 "APP-PEER-KEY-UPDATE")) nil iv))
+         (wr-ku (res/ok-val (tls/tls-sans-io-write-plaintext (tls/tlsfeedoutcome-state fo-ku) "STAGED-APP" 10)))
+         ;; Pre-fill TcpConn TX ring (8192 B cap) with 8182 B of unacked app data so only 10 B remain free!
+         (fill-s (let* ((s16 "0123456789abcdef")
+                        (s64 (cat (cat s16 s16) (cat s16 s16)))
+                        (s256 (cat (cat s64 s64) (cat s64 s64)))
+                        (s1k (cat (cat s256 s256) (cat s256 s256)))
+                        (s4k (cat (cat s1k s1k) (cat s1k s1k)))
+                        (s8k (cat s4k s4k))
+                        (used0 (len (tcp/tcpconn-tx-buf (car (cdr ses2)))))
+                        (need (fx- (fx- 8192 used0) 10)))
+                   (sub s8k 0 (if (fx> need 0) need 0))))
+         (fill-step (tcp/os-net-tcp-app-send (car (cdr ses2)) (cdr (cdr ses2)) fill-s 99 1018))
+         (p-part (tls/os-net-tls-native-pump-tx-to-tcp
+                   (tls/tlswriteoutcome-state wr-ku) (tcp/tcpstepout-conn fill-step)
+                   (tcp/tcpstepout-tw-table fill-step) 8192 1020 11 22 1 t))
+         (wr-bp (res/ok-val (tls/tls-sans-io-write-plaintext (tls/tlstcpstepoutcome-tls p-part) "MORE" 4)))
+         (ok (chk (and (not (null (tls/tlssansiostate-tx-queue (tls/tlstcpstepoutcome-tls p-part))))
+                       (fx= (tls/tlswriteoutcome-status wr-bp) (tls/TLS-WRITE-BACKPRESSURED))
+                       (fx= (tls/tlssansiostate-key-updates-sent (tls/tlswriteoutcome-state wr-ku)) 1))
+                  "v2 H4/H5: real os_net_tcp full TX ring backpressures write-plaintext during KeyUpdate" ok))
+         ;; Genuine fragmented HS: HS-FRAG-2 alone fails; HS-FRAG-1 (ctx0 -> ctx1) then HS-FRAG-2 (ctx1 -> ctx2) succeeds!
+         (cfg3 (tls/make-tlssansioconfig 3 1 "sensor.lan" "http/1.1" nil (list (test-pin32)) nil nil 10))
+         (ir-a (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg3 (test-seed32) (tls/tls-span-new 1 256) 256)))
+         (bad-f2 ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-a) cfg3
+                  (enc-rec 23 "HS-FRAG-2") iv (tls/tls-span-new 2 256) 256))
+         (ir-b (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg3 (test-seed32) (tls/tls-span-new 1 256) 256)))
+         (f1 ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-b) cfg3
+              (enc-rec 23 "HS-FRAG-1") iv (tls/tls-span-new 2 256) 256))
+         (f2 (match f1
+               ((tls/TlsProgress pr1)
+                ((tls/tlssansioportv2-on-hs-record port) (tls/tlsprogressres-ctx pr1) cfg3
+                 (enc-rec 23 "HS-FRAG-2") iv (tls/tls-span-new 2 256) 256))
+               (_ (tls/TlsFatal (tls/make-tlswipedproof 0 nil) (tls/tls-span-new 2 8) "ERR"))))
+         (ok (chk (and (match bad-f2 ((tls/TlsFatal _ _ _) t) (_ nil))
+                       (match f1 ((tls/TlsProgress pr1) (fx= (tls/tlsprogressres-status pr1) (tls/TLS-FEED-OK))) (_ nil))
+                       (match f2 ((tls/TlsProgress pr) (fx= (tls/tlsprogressres-status pr)
+                                                            (tls/TLS-FEED-HANDSHAKE-DONE))) (_ nil)))
+                  "v2 H5: genuine fragmented HS rejects out-of-order HS-FRAG-2 and reassembles ctx0->ctx1->ctx2" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 5. Suite D: T1-TLS-CA Envelope, Policy-Derived On-Link Relay, Timed Quorum & Provider Cert Bounds
+;; ---------------------------------------------------------------------------
+
+;; Verify T1-TLS-CA envelope, policy-derived on-link relay (refusing 8.8.8.8 & missing DOM-TIMED),
+;; os_net_timed quorum replies, holdover expiry, and provider-authenticated TlsPeerFacts.cert-bounds.
+(def- test-t1-tls-ca-suite ((acc bool)) -> bool !io
+  (let* ((pol (build-ca-policy t))
+         (pol-notimed (build-ca-policy nil))
+         (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (br-notimed (res/ok-val (cs/net-broker-boot 1 1000 pol-notimed nil nil (cs/net-boot-prereqs-ok))))
+         (e2 (ent/hal-entropy-v2-test-new 11 22 1 (test-pool-256)))
+         (good (mk-test-port-v2 (good-prov-opts (tacc/TLS-AEAD-LIMIT-GCM))))
+         (exp-prov (mk-test-port-v2
+                     (make-testprovopts
+                       nil nil nil nil nil nil 1 (tacc/TLS-AEAD-LIMIT-GCM)
+                       (list (cons 1700000000000 1700000100500) (cons 1699000000000 1700001000000)))))
+         (bufs (t1ca/t1-tls-ca-static-bufs-new))
+         (ok (chk (and (t1ca/t1-tls-ca-envelope-valid-p bufs)
+                       (fx= (t1ca/T1-TLS-CA-LOGICAL-TOTAL-BYTES) 174576))
+                  "t1-tls-ca: 174,576 B <= 192 KiB static envelope valid" acc))
+         ;; F4 / M3: On-link 192.168.1.2 accepted; off-link 8.8.8.8, wrong port, IPv6, and missing
+         ;; DOM-TIMED grant ALL refused directly from certified NetPolicy!
+         (ip-lan (prof/os-net-ipv4-bytes 192 168 1 2))
+         (ip-pub (prof/os-net-ipv4-bytes 8 8 8 8))
+         (ok (chk (and (t1ca/t1-tls-ca-roughtime-relay-ok-p pol ip-lan 2002)
+                       (not (t1ca/t1-tls-ca-roughtime-relay-ok-p pol ip-pub 2002))
+                       (not (t1ca/t1-tls-ca-roughtime-relay-ok-p pol ip-lan 123))
+                       (not (t1ca/t1-tls-ca-roughtime-relay-ok-p pol-notimed ip-lan 2002)))
+                  "t1-tls-ca F4/M3: on-link 192.168.1.2 accepted; 8.8.8.8 & missing DOM-TIMED refused" ok))
+         (tcfg (ot/make-timeconfig 1 1700000000000 86400000 60000 1000 100 nil))
+         (tb0 (res/ok-val (ot/time-broker-init tcfg 1000000 1700000000000 1700000000000)))
+         (ok (chk (is-err-code (t1ca/t1-tls-ca-boot-production
+                                 br e2 (res/None) (res/Some good) t nil tb0 ip-pub 1000) "ERR_PERM")
+                  "t1-tls-ca F4: boot refuses off-link 8.8.8.8 ERR_PERM (no caller zone override)" ok))
+         (ok (chk (is-err-code (t1ca/t1-tls-ca-boot-production
+                                 br-notimed e2 (res/None) (res/Some good) t nil tb0 ip-lan 1000) "ERR_PERM")
+                  "t1-tls-ca M3: boot refuses policy without DOM-TIMED UDP-2002 grant ERR_PERM" ok))
+         (ca-r (t1ca/t1-tls-ca-boot-production br e2 (res/None) (res/Some good) t nil tb0 ip-lan 1000))
+         (ca-exp-r (t1ca/t1-tls-ca-boot-production br e2 (res/None) (res/Some exp-prov) t nil tb0 ip-lan 1000))
+         (ok (chk (and (res/ok-p ca-r) (res/ok-p ca-exp-r))
+                  "t1-tls-ca: boot with on-link LAN relay + verified provider passes" ok)))
+    (if (not ok)
+      nil
+      (let* ((ca0 (res/ok-val ca-r))
+             (ca-exp0 (res/ok-val ca-exp-r))
+             ;; M3: Apply verified os_net_timed quorum replies (3 distinct operators)
+             (base-us 1700000100500000)
+             (replies (list (timed/make-roughtimereply 1 base-us 200000 (fx- base-us 200000) (fx+ base-us 200000) 2000000)
+                            (timed/make-roughtimereply 2 base-us 200000 (fx- base-us 200000) (fx+ base-us 200000) 2000000)
+                            (timed/make-roughtimereply 3 base-us 200000 (fx- base-us 200000) (fx+ base-us 200000) 2000000)))
+             (ca-spoof (t1ca/t1-tls-ca-apply-roughtime-replies ca0 ip-pub replies 3 1000 100 2000000))
+             (ca1 (res/ok-val (t1ca/t1-tls-ca-apply-roughtime-replies ca0 ip-lan replies 3 1000 100 2000000)))
+             (ca-exp1 (res/ok-val (t1ca/t1-tls-ca-apply-roughtime-replies ca-exp0 ip-lan replies 3 1000 100 2000000)))
+             (ok (chk (is-err-code ca-spoof "ERR_PERM")
+                      "t1-tls-ca L-b: spoofed Roughtime reply src-ip rejected ERR_PERM" ok))
+             (sid (find-slot-id (map-keys (cs/netbrokerstate-slots br))
+                                (cs/netbrokerstate-slots br) 9))
+             (caller (cs/make-netcaller 1 9 1))
+             (hs-rec (enc-rec 23 "HS-CA-OK"))
+             (app-rec (enc-rec 23 "HTTP/1.1 200 CA-OK"))
+             ;; H2: Provider-authenticated valid cert-bounds passes; expired cert-bounds fails!
+             (ex-ok (t1ca/t1-tls-ca-run-peer-exchange
+                      ca1 caller sid 1 "https://ca.lan/v1" "GET" nil "" (list "DER-CA")
+                      (mk-peer-tcp-responder hs-rec app-rec) 2002000 t))
+             (ex-exp (t1ca/t1-tls-ca-run-peer-exchange
+                       ca-exp1 caller sid 1 "https://ca.lan/v1" "GET" nil "" (list "DER-CA")
+                       (mk-peer-tcp-responder hs-rec app-rec) 2002000 t))
+             ;; Holdover expired (advance mono_us by 120s > 60s holdover) -> ERR_TIME!
+             (ex-hold (t1ca/t1-tls-ca-run-peer-exchange
+                        ca1 caller sid 1 "https://ca.lan/v1" "GET" nil "" (list "DER-CA")
+                        (mk-peer-tcp-responder hs-rec app-rec) 125000000 t))
+             (ok (chk (res/ok-p ex-ok)
+                      "t1-tls-ca H2: live exchange succeeds with provider-authenticated valid cert-bounds" ok))
+             (ok (chk (is-err-code ex-exp "ERR_STATE")
+                      "t1-tls-ca H2: live exchange refuses provider-authenticated expired cert-bounds" ok))
+             (ok (chk (is-err-code ex-hold "ERR_TIME")
+                      "t1-tls-ca: live exchange refuses expired holdover ERR_TIME" ok)))
+        ok))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Suite E: End-to-End TL1..TL8 Wrapper-Level Refinement Observations (F5)
+;; ---------------------------------------------------------------------------
+
+;; Observe live os_net_tls_native wrappers across TL1..TL8 to verify refinement to os_net_tls_access.
+(def- test-refinement-and-mutant-kills ((acc bool)) -> bool !io
+  (let* ((iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (port (mk-test-port-v2 (good-prov-opts 3)))
+         (cfg (tls/make-tlssansioconfig 3 1 "sensor.lan" "http/1.1" nil (list (test-pin32)) nil nil 3))
+         ;; TL1 wrapper: pre-Ready write-plaintext -> ERR_STATE; read-plaintext -> 0 bytes
+         (st-pre (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                               port cfg 3 (prof/PROFILE-T1-TLS) nil
+                               (tls/tls-backing-bufs-new) (test-seed32) 11 22 1)))
+         (pre-wr (tls/tls-sans-io-write-plaintext st-pre "EARLY" 5))
+         (pre-rd (tls/tls-sans-io-read-plaintext st-pre (tls/tls-span-new 60 64) 64))
+         (ok (chk (and (is-err-code pre-wr "ERR_STATE")
+                       (fx= (tls/tlsreadoutcome-written-bytes pre-rd) 0)
+                       (not (tacc/os-net-tls-app-tx-ok (tls/tlssansiostate-phase st-pre) 0 1 1 0)))
+                  "refinement TL1: pre-Ready write-plaintext & read-plaintext blocked" acc))
+         ;; TL2 wrapper: feed-ciphertext rejects unauthenticated FIN (ERR_NET_RESET), accepts auth close_notify+FIN
+         (ses (open-ready-v2-session port 3 iv))
+         (st-rdy (car ses))
+         (fo-trunc (tls/tls-sans-io-feed-ciphertext st-rdy "" 0 t iv))
+         (cn-wire (enc-rec 23 "APP-CLOSE-NOTIFY"))
+         (fo-auth (tls/tls-sans-io-feed-ciphertext st-rdy cn-wire (len cn-wire) t iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-trunc) "ERR_NET_RESET")
+                       (equal (tls/tlsfeedoutcome-err-code fo-auth) "")
+                       (fx= (tls/tlsfeedoutcome-status fo-auth) (tls/TLS-FEED-AUTH-EOF)))
+                  "refinement TL2: feed-ciphertext distinguishes auth close_notify from TCP FIN truncation" ok))
+         ;; TL3 wrapper: tls-v2-seal-tx-checked rejects seq == eff-lim and unknown suite ID with ERR_LIMIT
+         (ctx-at-lim (tls/make-tlscryptoctx 1 1 2 0 2 (tls/TLS-SUITE-GCM) nil 1))
+         (s-lim (tls/tls-v2-seal-tx-checked port ctx-at-lim "X" nil 0 nil (tls/tls-span-new 61 64) 64))
+         (ok (chk (and (match s-lim ((tls/TlsFatal _ _ e) (equal e "ERR_LIMIT")) (_ nil))
+                       (not (tacc/os-net-tls-seq-ok 0 (fx+ (tacc/TLS-AEAD-LIMIT-CHACHA) 1))))
+                  "refinement TL3: seal-tx-checked & upper-domain seq limit enforced" ok))
+         ;; TL4 wrapper: whole-interval rejects straddling cert and upper-domain TLS-MAX-ID + 1
+         (ok (chk (and (not (tls/os-net-tls-native-verify-chain-time
+                              (list (cons 500 1050)) (abi/make-nettimeinterval 3 1000 1100)))
+                       (not (tls/os-net-tls-native-verify-chain-time
+                              (list (cons 0 (fx+ (tacc/TLS-MAX-ID) 1))) (abi/make-nettimeinterval 3 100 200))))
+                  "refinement TL4: whole-interval wrapper rejects straddling & upper-domain cert bounds" ok))
+         ;; TL5 wrapper: take-ciphertext separates CLS-HS (pre-Ready) and never mixes classes; ku-order-ok
+         (tk-hs (tls/tls-sans-io-take-ciphertext st-pre (tls/tls-span-new 62 256) 256))
+         (ok (chk (and (fx= (tls/tlstakeoutcome-record-class tk-hs) (tls/TLS-CLS-HS))
+                       (tacc/os-net-tls-tx-drain-ok (tls/TLS-CLS-HS) 0)
+                       (not (tacc/os-net-tls-tx-homogeneous-ok (tls/TLS-CLS-HS) (tls/TLS-CLS-APP))))
+                  "refinement TL5: take-ciphertext class-homogeneous drain matches root" ok))
+         ;; TL6 & TL7 wrapper: invalidate scrubs to terminal phase 6 with 0 wire close_notify & no resurrection
+         (inv (tls/os-net-tls-native-invalidate st-rdy (car (cdr ses)) (cdr (cdr ses)) "ERR_PERM"))
+         (st-inv (tls/tlstcpstepoutcome-tls inv))
+         (post-inv-wr (tls/tls-sans-io-write-plaintext st-inv "Z" 1))
+         (ok (chk (and (fx= (tls/tlssansiostate-phase st-inv) (tls/TLS-PHASE-ABORTED))
+                       (tls/tlssansiostate-scrubbed st-inv)
+                       (is-err-code post-inv-wr "ERR_STATE")
+                       (not (tacc/os-net-tls-state-step 6 3 1)))
+                  "refinement TL6/TL7: invalidate scrubs to terminal phase 6 with zero resurrection" ok))
+         ;; TL8 wrapper: tls-native-emit-alert-cut matches os-net-tls-alert-post-ok on all 6 guards
+         (ok (chk (and (equal (tls/tls-native-emit-alert-cut "CN" t t t nil t) "CN")
+                       (equal (tls/tls-native-emit-alert-cut "CN" nil t t nil t) "")
+                       (equal (tls/tls-native-emit-alert-cut "CN" t nil t nil t) "")
+                       (equal (tls/tls-native-emit-alert-cut "CN" t t nil nil t) "")
+                       (equal (tls/tls-native-emit-alert-cut "CN" t t t t t) "")
+                       (equal (tls/tls-native-emit-alert-cut "CN" t t t nil nil) "")
+                       (equal (tls/tls-native-emit-alert-cut "" t t t nil t) ""))
+                  "refinement TL8: tls-native-emit-alert-cut matches os-net-tls-alert-post-ok" ok)))
+    ok))
+
+;; CLI entry point for the Wave anet-v3-2 native TLS 1.3 live & T1-TLS-CA test suite.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok (test-port-self-test t))
+         (ok (test-migrated-t1-tls-production ok))
+         (ok (test-v2-state-machine-and-protocol ok))
+         (ok (test-t1-tls-ca-suite ok))
+         (ok (test-refinement-and-mutant-kills ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_tls_live_test: all Wave anet-v3-2 live TLS 1.3 & T1-TLS-CA checks passed") 0)
+      1)))
