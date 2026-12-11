@@ -1,0 +1,33 @@
+;;; lib/game/wasm_frame_elision_guard.aln -- Pure integer guard kernel for Wasm32 nogc shadow-frame
+;;; elision preconditions and compact BFS tile-grid pathfinding bounds (G-P17).
+;;;
+;;; Mechanically extracted to Lean 4 via `alien-lean` (bench/verify/game/GameExtracted.lean).
+;;; Pure (--caps none --strict-types), zero floats, zero I/O, zero lib/os_* imports.
+
+(module game.wasm_frame_elision_guard
+  (export g17-frame-elide-ok? g17-bfs-grid-valid? g17-bfs-idx-ok?
+          g17-bfs-step-cardinal? g17-wasm-size-ok?)
+
+  ;; Wasm32 shadow-stack frame elision is sound iff GC root slots (k), handler/slot locals (s),
+  ;; alloca bytes (r), native reserve (nat), exception handlers (has-eh) are all zero and all callees are nogc.
+  (def g17-frame-elide-ok? ((k i64) (s i64) (r i64) (nat i64) (has-eh i64) (nogc-callees i64)) -> i64
+    (if (and (fx= k 0) (fx= s 0) (fx= r 0) (fx= nat 0) (fx= has-eh 0) (fx= nogc-callees 1)) 1 0))
+
+  ;; Compact BFS grid bounds from lib/game/grid_path.aln: positive w, h, w*h <= 4096, len >= w*h.
+  (def g17-bfs-grid-valid? ((w i64) (h i64) (cells-len i64)) -> i64
+    (if (and (fx> w 0) (fx> h 0) (fx<= (fx* w h) 4096) (fx>= cells-len (fx* w h))) 1 0))
+
+  ;; Flat index (y * w + x) lies within [0, w * h) whenever 0 <= x < w and 0 <= y < h.
+  (def g17-bfs-idx-ok? ((w i64) (h i64) (x i64) (y i64)) -> i64
+    (if (and (fx> w 0) (fx> h 0) (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)) 1 0))
+
+  ;; Cardinal step invariant: Manhattan distance |dx| + |dy| == 1.
+  (def g17-bfs-step-cardinal? ((dx i64) (dy i64)) -> i64
+    (let ((ax (if (fx< dx 0) (fx- 0 dx) dx))
+          (ay (if (fx< dy 0) (fx- 0 dy) dy)))
+      (if (fx= (fx+ ax ay) 1) 1 0)))
+
+  ;; Shipping Wasm32 game gzip-9 payload ceiling (<= 64 KiB).
+  (def g17-wasm-size-ok? ((gz-bytes i64)) -> i64
+    (if (and (fx>= gz-bytes 1024) (fx<= gz-bytes 65536)) 1 0))
+)

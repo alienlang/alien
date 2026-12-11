@@ -86,12 +86,12 @@
       (let* ((s1 (gcore/ag-rng-next s)) (s2 (gcore/ag-rng-next s1))
              (o (fx* i 8))
              (lane (f64- (f64* (gcore/ag-rng-f64 s1) 4.4) 2.2))
-             (z (f64+ 8.0 (f64* (f64 i) 3.4)))
+             (z (f64+ 8.0 (f64* (gcore/ag-i64->f64 i) 3.4)))
              (k (fxmod i 3))
              (hy (if (fx= k 0) 1.55 (if (fx= k 1) 0.95 0.65)))
              (y (if (fx= k 2) 0.25 (f64- hy 1.55))))
         (seed-obs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ob
-                    o 1.0) (fx+ o 1) lane) (fx+ o 2) y) (fx+ o 3) z) (fx+ o 4) 0.42) (fx+ o 5) hy) (fx+ o 6) (f64 k)) (fx+ o 7) 1.0)
+                    o 1.0) (fx+ o 1) lane) (fx+ o 2) y) (fx+ o 3) z) (fx+ o 4) 0.42) (fx+ o 5) hy) (fx+ o 6) (gcore/ag-i64->f64 k)) (fx+ o 7) 1.0)
                   (fx+ i 1) s2))))
 
   (def- seed-gates ((gt f64-vec) (i i64) (s i64)) -> f64-vec
@@ -99,10 +99,10 @@
       (let* ((s1 (gcore/ag-rng-next s))
              (o (fx* i 8))
              (gx (f64* (f64- (gcore/ag-rng-f64 s1) 0.5) 2.4))
-             (z (f64+ 12.0 (f64* (f64 i) 13.0))))
+             (z (f64+ 12.0 (f64* (gcore/ag-i64->f64 i) 13.0))))
         (seed-gates (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set gt
-                      o 1.0) (fx+ o 1) gx) (fx+ o 2) -0.15) (fx+ o 3) z) (fx+ o 4) 1.25) (fx+ o 5) (f64* (f64 i) 0.6))
-                      (fx+ o 6) 0.0) (fx+ o 7) (f64 (fxmod i 2)))
+                      o 1.0) (fx+ o 1) gx) (fx+ o 2) -0.15) (fx+ o 3) z) (fx+ o 4) 1.25) (fx+ o 5) (f64* (gcore/ag-i64->f64 i) 0.6))
+                      (fx+ o 6) 0.0) (fx+ o 7) (gcore/ag-i64->f64 (fxmod i 2)))
                     (fx+ i 1) s1))))
 
   (def h3-init ((seed i64) (vw i64) (vh i64)) -> HyperionState
@@ -136,10 +136,10 @@
 
   (def- burst-shards ((sh f64-vec) (k i64) (x f64) (y f64) (z f64) (hue f64) (seed i64)) -> f64-vec
     (if (fx>= k 10) sh
-      (let* ((a (f64* (f64 k) 0.6283185307))
+      (let* ((a (f64* (gcore/ag-i64->f64 k) 0.6283185307))
              (vx (f64* (gcore/ag-cos a) 4.2))
              (vy (f64+ 1.2 (f64* (gcore/ag-sin a) 3.6)))
-             (vz (f64- (f64* (f64 (fxmod (fx+ seed k) 5)) 1.1) 2.2)))
+             (vz (f64- (f64* (gcore/ag-i64->f64 (fxmod (fx+ seed k) 5)) 1.1) 2.2)))
         (burst-shards (spawn-shard sh 0 x y z vx vy vz hue) (fx+ k 1) x y z hue seed))))
 
   (def- step-obs ((ob f64-vec) (i i64) (dz f64) (rng i64)) -> f64-vec
@@ -237,7 +237,7 @@
            (rng1 (gcore/ag-rng-next (fx+ (u32-at sc0 4) tick)))
            (vw-i (if (fx< (gcore/aginput-vw in) 160) (i32-vec-ref sc0 10) (gcore/aginput-vw in)))
            (vh-i (if (fx< (gcore/aginput-vh in) 160) (i32-vec-ref sc0 11) (gcore/aginput-vh in)))
-           (vw (f64 vw-i)) (vh (f64 vh-i))
+           (vw (gcore/ag-i64->f64 vw-i)) (vh (gcore/ag-i64->f64 vh-i))
            (sx0 (f64-vec-ref sf0 0)) (sy0 (f64-vec-ref sf0 1))
            (kd (gcore/aginput-keys-down in))
            (pf (gcore/aginput-ptr-flags in))
@@ -248,10 +248,10 @@
            (has-key (or (not (f64= dx-k 0.0)) (not (f64= dy-k 0.0))))
            (target-x (if has-ptr (gcore/ag-f64-clamp (f64* (f64- (f64/ ptx vw) 0.5) 4.4) -2.1 2.1)
                        (if has-key (gcore/ag-f64-clamp (f64+ sx0 (f64* (f64* dx-k (f64-vec-ref p 12)) dt)) -2.1 2.1)
-                         (f64* (gcore/ag-sin (f64* (f64 tick) 0.036)) 1.35))))
+                         (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.036)) 1.35))))
            (target-y (if has-ptr (gcore/ag-f64-clamp (f64- 0.65 (f64* (f64/ pty vh) 1.75)) -0.95 0.75)
                        (if has-key (gcore/ag-f64-clamp (f64+ sy0 (f64* (f64* dy-k 2.6) dt)) -0.95 0.75)
-                         (f64+ -0.25 (f64* (gcore/ag-cos (f64* (f64 tick) 0.05)) 0.36)))))
+                         (f64+ -0.25 (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 tick) 0.05)) 0.36)))))
            (sx (f64+ sx0 (f64* (f64- target-x sx0) 0.18)))
            (sy (f64+ sy0 (f64* (f64- target-y sy0) 0.18)))
            (svx (f64/ (f64- sx sx0) dt))
@@ -310,10 +310,10 @@
 
   (def- emit-warp-stars ((db gdraw/AgDrawBuf) (i i64) (cx f64) (cy f64) (zscr f64) (slen f64)) -> gdraw/AgDrawBuf
     (if (fx>= i 28) db
-      (let* ((ang (f64* (f64 i) 2.39996323))
-             (rad (f64+ 0.45 (f64* (f64 (fxmod (fx* i 7) 13)) 0.14)))
-             (raw (f64+ zscr (f64* (f64 i) 1.37)))
-             (z0 (f64- 26.0 (f64- raw (f64* (f64 (f64->int (f64/ raw 24.0))) 24.0))))
+      (let* ((ang (f64* (gcore/ag-i64->f64 i) 2.39996323))
+             (rad (f64+ 0.45 (f64* (gcore/ag-i64->f64 (fxmod (fx* i 7) 13)) 0.14)))
+             (raw (f64+ zscr (f64* (gcore/ag-i64->f64 i) 1.37)))
+             (z0 (f64- 26.0 (f64- raw (f64* (gcore/ag-i64->f64 (f64->int (f64/ raw 24.0))) 24.0))))
              (z1 (if (f64< z0 1.2) 1.2 z0))
              (z2 (f64+ z1 (f64* 2.2 slen)))
              (wx (f64* (gcore/ag-cos ang) (f64* rad 3.6)))
@@ -325,7 +325,7 @@
 
   (def- emit-floor-h ((db gdraw/AgDrawBuf) (k i64) (zoff f64) (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 14) db
-      (let ((z (f64- (f64+ 2.4 (f64* (f64 k) 3.0)) zoff)))
+      (let ((z (f64- (f64+ 2.4 (f64* (gcore/ag-i64->f64 k) 3.0)) zoff)))
         (if (f64< z 1.1)
           (emit-floor-h db (fx+ k 1) zoff cx cy focal cr sr)
           (let* ((lx (m3/m3-proj-x -3.2 -1.55 z cx focal cr sr)) (ly (m3/m3-proj-y -3.2 -1.55 z cy focal cr sr))
@@ -335,7 +335,7 @@
 
   (def- emit-floor-v ((db gdraw/AgDrawBuf) (k i64) (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx> k 6) db
-      (let* ((wx (f64- (f64* (f64 k) 1.06) 3.18))
+      (let* ((wx (f64- (f64* (gcore/ag-i64->f64 k) 1.06) 3.18))
              (x0 (m3/m3-proj-x wx -1.55 1.2 cx focal cr sr)) (y0 (m3/m3-proj-y wx -1.55 1.2 cy focal cr sr))
              (x1 (m3/m3-proj-x wx -1.55 44.0 cx focal cr sr)) (y1 (m3/m3-proj-y wx -1.55 44.0 cy focal cr sr))
              (col (if (or (fx= k 0) (fx= k 6)) 886282700 951974007)))
@@ -343,8 +343,8 @@
 
   (def- emit-canyon-walls ((db gdraw/AgDrawBuf) (k i64) (zoff f64) (wh f64) (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx< k 0) db
-      (let* ((z (f64- (f64+ 3.5 (f64* (f64 k) 5.2)) zoff))
-             (h (f64* (f64+ 1.6 (f64* (f64 (fxmod k 3)) 0.55)) wh))
+      (let* ((z (f64- (f64+ 3.5 (f64* (gcore/ag-i64->f64 k) 5.2)) zoff))
+             (h (f64* (f64+ 1.6 (f64* (gcore/ag-i64->f64 (fxmod k 3)) 0.55)) wh))
              (d1 (m3/m3-emit-box db -4.1 (f64- h 1.55) z 0.95 h 2.2 cx cy focal cr sr 506018815 584314623 185608447 46.0))
              (d2 (m3/m3-emit-box d1 4.1 (f64- h 1.55) z 0.95 h 2.2 cx cy focal cr sr 506018815 3900307967 185608447 46.0)))
         (emit-canyon-walls d2 (fx- k 1) zoff wh cx cy focal cr sr))))
@@ -379,7 +379,7 @@
   (def- emit-depth-all ((db gdraw/AgDrawBuf) (sl i64) (ob f64-vec) (gt f64-vec)
                         (cx f64) (cy f64) (focal f64) (cr f64) (sr f64) (os f64)) -> gdraw/AgDrawBuf
     (if (fx< sl 0) db
-      (let* ((zlo (f64+ 0.8 (f64* (f64 sl) 4.0))) (zhi (f64+ zlo 4.0))
+      (let* ((zlo (f64+ 0.8 (f64* (gcore/ag-i64->f64 sl) 4.0))) (zhi (f64+ zlo 4.0))
              (d1 (emit-obs-slice db 0 zlo zhi ob cx cy focal cr sr os))
              (d2 (emit-gate-slice d1 0 zlo zhi gt cx cy focal cr sr)))
         (emit-depth-all d2 (fx- sl 1) ob gt cx cy focal cr sr os))))
@@ -409,18 +409,18 @@
     (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st)) (p (hyperionstate-params st))
            (tick (u32-at sc 0))
            (vw-i (i32-vec-ref sc 10)) (vh-i (i32-vec-ref sc 11))
-           (vw (f64 vw-i)) (vh (f64 vh-i))
+           (vw (gcore/ag-i64->f64 vw-i)) (vh (gcore/ag-i64->f64 vh-i))
            (sh (f64-vec-ref sf 6))
-           (shx (f64* (gcore/ag-sin (f64* (f64 tick) 2.1)) sh))
-           (shy (f64* (gcore/ag-cos (f64* (f64 tick) 2.5)) sh))
+           (shx (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 2.1)) sh))
+           (shy (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 tick) 2.5)) sh))
            (cx (f64+ (f64* vw 0.5) shx))
            (cy (f64+ (f64* vh 0.36) shy))
            (focal (f64-vec-ref p 2))
            (roll (f64-vec-ref sf 4))
            (cr (gcore/ag-cos roll)) (sr (gcore/ag-sin roll))
            (zscr (f64-vec-ref sf 5))
-           (zoff-g (f64- zscr (f64* (f64 (f64->int (f64/ zscr 3.0))) 3.0)))
-           (zoff-w (f64- zscr (f64* (f64 (f64->int (f64/ zscr 5.2))) 5.2)))
+           (zoff-g (f64- zscr (f64* (gcore/ag-i64->f64 (f64->int (f64/ zscr 3.0))) 3.0)))
+           (zoff-w (f64- zscr (f64* (gcore/ag-i64->f64 (f64->int (f64/ zscr 5.2))) 5.2)))
            (zone (i32-vec-ref sc 2))
            (bg-top (if (fx= zone 0) 84417791 (if (fx= zone 1) 369567999 68429055)))
            (bg-bot (if (fx= zone 0) 371083519 (if (fx= zone 1) 873548543 187386879)))
@@ -429,7 +429,7 @@
            (ship-sx (m3/m3-proj-x (f64-vec-ref sf 0) (f64-vec-ref sf 1) 2.25 cx focal cr sr))
            (ship-sy (m3/m3-proj-y (f64-vec-ref sf 0) (f64-vec-ref sf 1) 2.25 cy focal cr sr))
            (boost (if (fx> (i32-vec-ref sc 8) 0) 1.0 0.25))
-           (pulse (gcore/ag-sin (f64* (f64 tick) 0.5)))
+           (pulse (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.5)))
            (db0 (gdraw/agdl-begin vw-i vh-i 0 tick (u32-at sc 15) (u32-at sc 16) 24576))
            (db1 (gdraw/agdl-world-theme db0 zone 0 bg-top bg-bot acc glw))
            (db2 (gdraw/agdl-clear db1 bg-top))
@@ -458,9 +458,9 @@
     (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st))
            ((sb !strbuf) (strbuf-new 512))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (f64 (u32-at sc 0))) (f64 (i32-vec-ref sc 1))) (f64 (i32-vec-ref sc 5))) (f64-vec-ref sf 8)))
+                           (gcore/ag-i64->f64 (u32-at sc 0))) (gcore/ag-i64->f64 (i32-vec-ref sc 1))) (gcore/ag-i64->f64 (i32-vec-ref sc 5))) (f64-vec-ref sf 8)))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (f64-vec-ref sf 0)) (f64-vec-ref sf 3)) (f64 (u32-at sc 16))))
+                           (f64-vec-ref sf 0)) (f64-vec-ref sf 3)) (gcore/ag-i64->f64 (u32-at sc 16))))
            ((sb !strbuf) (push-f64-zeros sb 57)))
       (strbuf-to-str sb)))
 
