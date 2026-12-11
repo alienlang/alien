@@ -276,7 +276,7 @@
     "  }\n"
     "  fclose(fp); opus_decoder_destroy(d);\n"
     "  double best=-999;\n"
-    "  for(int dl=0;dl<=140;dl++){\n"
+    "  for(int dl=0;dl<=360;dl++){\n"
     "    double sp=0,ep=0;\n"
     "    for(int f=2;f<9;f++) for(int i=0;i<960;i++) for(int c=0;c<ch;c++){\n"
     "      double r=sig_s(f*960+i-dl,c,voice), g=all[(f*960+i)*ch+c]; sp+=r*r; ep+=(r-g)*(r-g);\n"
@@ -404,15 +404,15 @@
             (let ((f1 (fx+ (fx+ (check-libopus-to-alien work "celt24m" 1 80.0)
                                 (check-libopus-to-alien work "celt64m" 1 80.0))
                            (fx+ (check-libopus-to-alien work "celt128s" 2 80.0)
-                                (check-libopus-to-alien work "silk16m" 1 45.0))))
-                  (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 45.0)
-                           (check-libopus-to-alien work "hyb48m" 1 30.0)))
+                                (check-libopus-to-alien work "silk16m" 1 150.0))))
+                  (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 150.0)
+                           (check-libopus-to-alien work "hyb48m" 1 120.0)))
                   (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil "10.0")
                                 (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil "18.0"))
                            (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil "18.0")
-                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "6.0"))))
-                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "4.0")
-                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "4.0"))))
+                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "25.0"))))
+                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "18.0")
+                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "14.0"))))
               (fx+ (fx+ f1 f2) (fx+ f3 f4)))))))))
 
 ;; ===========================================================================
