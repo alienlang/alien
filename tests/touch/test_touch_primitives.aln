@@ -30,6 +30,7 @@
     (need (window-is (p/grid-window g -88 88 0) 0 0) "negative overscroll")
     (need (window-is (p/grid-window g 613272 160 0) 9999 10000) "partial last row")
     (need (window-is (p/grid-window g 613432 160 0) 10000 10000) "after grid")
+    (need (window-is (p/grid-window (p/grid 10 2 100 20000000 0 20000000) 0 1000 0) 0 2) "large h/y-gap > 16M grid window")
     (need (null (p/grid-item g 10000)) "invalid grid index")
     (grid-geometry g 0)))
 
