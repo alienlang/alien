@@ -9,13 +9,17 @@
           tilelimits-max-input-bytes tilelimits-max-img-w tilelimits-max-img-h
           tilelimits-max-roi-pixels tilelimits-max-roi-bytes tilelimits-max-working-bytes
           tilelimits-max-work tilelimits-validate-tail
+          ThumbResult thumbresult-p make-thumbresult
+          thumbresult-frame thumbresult-orientation thumbresult-orient-applied
           tile-png-scratch-bytes tile-jpeg-scratch-bytes
-          media-probe media-decode-region media-decode-strips media-decode-thumbnail)
+          media-probe media-decode-region media-decode-strips
+          media-decode-thumbnail-meta media-decode-thumbnail)
 
   (import result :as res)
   (import image :as img)
   (import media_tile_geom :as mtg)
   (import jpeg_thumb_geom :as jtg)
+  (import jpeg_thumb :as jth)
   (import media_frame :as mf)
   (import media_image :as mi)
   (import media_resize :as mr)
@@ -1356,6 +1360,17 @@
                        ((d1 !i32-vec) (idct/idct-pass2-st-i32 s2 dst base4 s4 0)))
                   (prog-idct-rows! coef qzz bw by0 (fx+ bx 1) by by1 s2 d1))))))))
 
+  ;; Computes full-width halo IDCT block work across components 0..nf-1 for progressive MCU row mr.
+  (def- prog-row-idct-work ((nf i64) (mv i64) (bws i64-vec) (bhs i64-vec) (vs i64-vec)
+                            (mr i64) (ci i64) (acc i64)) -> i64
+    (if (fx>= ci nf)
+      acc
+      (let* ((bw (i64-vec-ref bws ci)) (bh (i64-vec-ref bhs ci)) (vi (i64-vec-ref vs ci))
+             (pad (if (fx< vi mv) 1 0))
+             (by0 (imax 0 (fx- (fx* mr vi) pad)))
+             (by1 (imin bh (fx+ (fx* (fx+ mr 1) vi) pad))))
+        (prog-row-idct-work nf mv bws bhs vs mr (fx+ ci 1) (fx+ acc (fx* (fx* bw (fx- by1 by0)) 64))))))
+
   ;; Renders progressive SOF2 ROI [rx..rx+rw) x [ry..ry+rh) strictly one MCU row at a time with +/-1 chroma halo.
   (def- prog-region-loop ((pp jpg/JpegProgParsed) (qzzs (vec i64-vec)) (tabs jcol/YccTabs) (mode i64)
                           (obpp i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
@@ -1364,14 +1379,16 @@
       (res/Ok (freeze-u8 dst))
       (let* ((iw (jpg/jpegprogparsed-w pp)) (ih (jpg/jpegprogparsed-h pp))
              (nf (jpg/jpegprogparsed-ncomp pp)) (mv (jpg/jpegprogparsed-max-v pp))
+             (bws (jpg/jpegprogparsed-comp-bw pp)) (bhs (jpg/jpegprogparsed-comp-bh pp))
+             (vs (jpg/jpegprogparsed-comp-v pp))
              (mpxh (fxshl mv 3))
              (y0 (imax ry (fx* mr mpxh)))
              (y1 (imin (fx+ ry rh) (imin ih (fx* (fx+ mr 1) mpxh))))
-             (cost (fx* (fx- y1 y0) (fx* iw obpp))))
+             (idct-cost (prog-row-idct-work nf mv bws bhs vs mr 0 0))
+             (cost (fx+ idct-cost (fx* (fx- y1 y0) (fx* iw obpp)))))
         (if (fx< rw cost)
           (res/Err "tile: work budget exceeded")
-          (let* ((bws (jpg/jpegprogparsed-comp-bw pp)) (bhs (jpg/jpegprogparsed-comp-bh pp))
-                 (vs (jpg/jpegprogparsed-comp-v pp)) (coefs (jpg/jpegprogparsed-coefs pp))
+          (let* ((coefs (jpg/jpegprogparsed-coefs pp))
                  (mk-pl (lambda ((ci i64)) -> (pair i32-vec i64)
                           (if (fx>= ci nf)
                             (cons (i32-vec-make 0 0) 0)
@@ -1458,7 +1475,33 @@
                 (webp-find-vp8x-chunk data riff-end nxt kind s0 e0 o1 (fx+ chunks 1))))
              (t (webp-find-vp8x-chunk data riff-end nxt kind s0 e0 ori (fx+ chunks 1))))))))
 
-  ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting ALPH and animation).
+  ;; Validates that a VP8X canvas (cw x ch) matches the enclosed VP8 or VP8L chunk dimensions.
+  (def- webp-check-vp8x-dims ((data str) (ck WebpChunk) (cw i64) (ch i64)) -> (res/Result WebpChunk str)
+    (let ((s0 (webpchunk-start ck))
+          (e0 (webpchunk-end ck)))
+      (cond
+        ((eq (webpchunk-kind ck) 'vp8)
+         (if (or (fx< (fx- e0 s0) 10)
+                 (not (fx= (fxand (byte data s0) 1) 0))
+                 (not (fx= (byte data (fx+ s0 3)) 157)) (not (fx= (byte data (fx+ s0 4)) 1))
+                 (not (fx= (byte data (fx+ s0 5)) 42)))
+           (res/Err "tile: invalid WebP VP8 keyframe header")
+           (let ((iw (fxand (le16 data (fx+ s0 6)) 16383))
+                 (ih (fxand (le16 data (fx+ s0 8)) 16383)))
+             (if (and (fx= iw cw) (fx= ih ch))
+               (res/Ok ck)
+               (res/Err "tile: VP8X canvas dimension mismatch")))))
+        ((or (fx< (fx- e0 s0) 5) (not (fx= (byte data s0) 47)))
+         (res/Err "tile: invalid WebP VP8L header"))
+        (t
+         (let* ((hd (le32 data (fx+ s0 1)))
+                (iw (fx+ 1 (fxand hd 16383)))
+                (ih (fx+ 1 (fxand (fxshr hd 14) 16383))))
+           (if (and (fx= iw cw) (fx= ih ch))
+             (res/Ok ck)
+             (res/Err "tile: VP8X canvas dimension mismatch")))))))
+
+  ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting ALPH, animation, and VP8X dim mismatch).
   (def- webp-locate-still-chunk ((data str) (n i64)) -> (res/Result WebpChunk str)
     (if (fx< n 20)
       (res/Err "tile: truncated WebP header")
@@ -1473,10 +1516,14 @@
               ((string-eq-at data 12 "VP8X")
                (if (not (fx= clen 10))
                  (res/Err "tile: invalid WebP VP8X header")
-                 (let ((flags (byte data 20)))
+                 (let ((flags (byte data 20))
+                       (cw (fx+ 1 (fxor (byte data 24) (fxor (fxshl (byte data 25) 8) (fxshl (byte data 26) 16)))))
+                       (ch (fx+ 1 (fxor (byte data 27) (fxor (fxshl (byte data 28) 8) (fxshl (byte data 29) 16))))))
                    (if (not (fx= (fxand flags 18) 0))
                      (res/Err "tile: VP8X+ALPH and animated WebP are unsupported in region mode")
-                     (webp-find-vp8x-chunk data riff-end (fx+ 20 (fx+ clen (fxand clen 1))) 'none 0 0 0 1)))))
+                     (match (webp-find-vp8x-chunk data riff-end (fx+ 20 (fx+ clen (fxand clen 1))) 'none 0 0 0 1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ck) (webp-check-vp8x-dims data ck cw ch)))))))
               (t (res/Err "tile: unsupported WebP chunk"))))))))
 
   ;; Clamps fixed-point Q6 value to [0, 255] matching libwebp VP8Clip8.
@@ -1542,9 +1589,9 @@
            (vp8-crop-rgba! yuv rx ry rw-px rh (fx+ dx 1) dy
                            (u8-vec-set-u32 dst doff (vp8-yuv->u32 yv uv vv)))))))
 
-  ;; Decodes a VP8 lossy WebP ROI in bounded RAM using tile-vp8-mb-end and tile-vp8-work-ok?.
-  (def- decode-webp-vp8-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                (lim TileLimits)) -> (res/Result mf/Frame str)
+  ;; Decodes a VP8 lossy WebP ROI in bounded RAM and returns (Frame . rem-work).
+  (def- decode-webp-vp8-region-rw ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                                   (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
     (if (or (fx< (fx- e0 s0) 10)
             (not (fx= (fxand (byte data s0) 1) 0))
             (not (fx= (byte data (fx+ s0 3)) 157)) (not (fx= (byte data (fx+ s0 4)) 1))
@@ -1571,8 +1618,17 @@
                       (if (fx< rw1 crop-cost)
                         (res/Err "tile: work budget exceeded")
                         (let ((pix (vp8-crop-rgba! yuv rx ry rw-px rh 0 0 (u8-vec-make crop-cost 0))))
-                          (mf/frame-make-packed rw-px rh 'rgba8 pix
-                                                (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))))))))))))
+                          (match (mf/frame-make-packed rw-px rh 'rgba8 pix
+                                                       (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok fr) (res/Ok (cons fr (fx- rw1 crop-cost)))))))))))))))))
+
+  ;; Decodes a VP8 lossy WebP ROI in bounded RAM using tile-vp8-mb-end and tile-vp8-work-ok?.
+  (def- decode-webp-vp8-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                                (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (decode-webp-vp8-region-rw data s0 e0 rx ry rw-px rh lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Pre-swizzles 256-entry ARGB palette into little-endian RGBA u32 words for stride-aware VP8L crop sink.
   (def- vp8l-swizzle-pal ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
@@ -1599,9 +1655,9 @@
                 (doff (fxshl (fx+ (fx* dy rw-px) dx) 2)))
            (vp8l-crop-sink! src rpal mode iw rx ry rw-px rh (fx+ dx 1) dy (u8-vec-set-u32 dst doff px))))))
 
-  ;; Decodes a VP8L lossless WebP ROI in bounded RAM using tile-vp8l-work-ok?, max-groups=512, rem-lut=65536.
-  (def- decode-webp-vp8l-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                 (lim TileLimits)) -> (res/Result mf/Frame str)
+  ;; Decodes a VP8L lossless WebP ROI in bounded RAM and returns (Frame . rem-work).
+  (def- decode-webp-vp8l-region-rw ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                                    (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
     (if (or (fx< (fx- e0 s0) 5) (not (fx= (byte data s0) 47)))
       (res/Err "tile: invalid WebP VP8L header")
       (let* ((hd (le32 data (fx+ s0 1)))
@@ -1633,8 +1689,17 @@
                                (rpal (if (fx= mode 2) (vp8l-swizzle-pal pal 0 (i64-vec-make 256 0)) (i64-vec-make 0 0)))
                                (pix (vp8l-crop-sink! (wtr/rgbaready-data rd) rpal mode w rx ry rw-px rh 0 0
                                                      (u8-vec-make crop-cost 0))))
-                          (mf/frame-make-packed rw-px rh 'rgba8 pix
-                                                (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))))))))))))
+                          (match (mf/frame-make-packed rw-px rh 'rgba8 pix
+                                                       (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok fr) (res/Ok (cons fr (fx- rw1 crop-cost)))))))))))))))))
+
+  ;; Decodes a VP8L lossless WebP ROI in bounded RAM using tile-vp8l-work-ok?, max-groups=512, rem-lut=65536.
+  (def- decode-webp-vp8l-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                                 (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (decode-webp-vp8l-region-rw data s0 e0 rx ry rw-px rh lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Dispatches WebP region decode (VP8 lossy or VP8L lossless; rejects VP8X+ALPH and animated WebP).
   (def- decode-webp-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
@@ -1650,23 +1715,39 @@
   ;; Composed thumbnail decode (JPEG 1/2-1/4-1/8 IDCT + PNG/WebP + EXIF orient + ResizeBilinear)
   ;; ---------------------------------------------------------------------------
 
-  ;; Applies optional EXIF orientation and optional ResizeBilinear after composed preflight admission.
+  ;; Thumbnail decode output carrying Frame, resolved EXIF orientation (1..8), and whether auto-orient was applied.
+  (struct ThumbResult
+    (frame mf/Frame)
+    (orientation i64)
+    (orient-applied bool))
+
+  ;; Applies optional EXIF orientation (swapping limits for orient 5..8) and ResizeBilinear under remaining rem-work.
   (def- thumb-finish-frame ((fr0 mf/Frame) (ori i64) (auto-orient bool) (tw i64) (th i64)
-                            (lim TileLimits)) -> (res/Result mf/Frame str)
-    (let* ((mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
-           (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim))
-           (flim-big (mf/frame-limits mw mh 67108864 67108864))
-           (plim-big (mf/pipeline-limits mwb mwrk))
-           (fr1-res (if (and auto-orient (fx> ori 1) (fx<= ori 8))
-                      (mf/frame-orient fr0 ori flim-big plim-big)
-                      (res/Ok fr0))))
-      (match fr1-res
-        ((res/Err e) (res/Err e))
-        ((res/Ok fr1)
-         (if (and (fx= (mf/frame-width fr1) tw) (fx= (mf/frame-height fr1) th))
-           (res/Ok fr1)
-           (let ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim))))
-             (mr/resize-frame fr1 tw th (mr/ResizeBilinear) flim-out plim-big)))))))
+                            (lim TileLimits) (rem-work i64)) -> (res/Result ThumbResult str)
+    (if (fx< rem-work 0)
+      (res/Err "tile: work budget exceeded")
+      (let* ((mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
+             (mwb (tilelimits-max-working-bytes lim))
+             (do-ori (and auto-orient (fx> ori 1) (fx<= ori 8)))
+             (swap (and do-ori (fx>= ori 5) (fx<= ori 8)))
+             (flim-ori (mf/frame-limits (if swap mh mw) (if swap mw mh) 67108864 67108864))
+             (ori-work (if do-ori
+                         (fx* (fx* (mf/frame-width fr0) (mf/frame-height fr0))
+                              (mf/format-packed-channels (mf/frame-format fr0)))
+                         0))
+             (fr1-res (if do-ori (mf/frame-orient fr0 ori flim-ori (mf/pipeline-limits mwb rem-work)) (res/Ok fr0))))
+        (match fr1-res
+          ((res/Err e) (res/Err e))
+          ((res/Ok fr1)
+           (let ((rw1 (fx- rem-work ori-work)))
+             (cond
+               ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
+               ((and (fx= (mf/frame-width fr1) tw) (fx= (mf/frame-height fr1) th))
+                (res/Ok (make-thumbresult fr1 ori do-ori)))
+               (t (let ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim))))
+                    (match (mr/resize-frame fr1 tw th (mr/ResizeBilinear) flim-out (mf/pipeline-limits mwb rw1))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok fr2) (res/Ok (make-thumbresult fr2 ori do-ori)))))))))))))
 
   ;; Computes exact resize working bytes and work for (src-w x src-h) -> (tw x th), or (0 . 0) when no resize needed.
   (def- thumb-resize-cost ((sw i64) (sh i64) (tw i64) (th i64) (ch i64) (lim TileLimits)
@@ -1679,9 +1760,9 @@
           ((res/Err e) (res/Err e))
           ((res/Ok rb) (res/Ok (cons (mr/resizebudget-working-bytes rb) (mr/resizebudget-work rb))))))))
 
-  ;; JPEG thumbnail route: actual-route composed admission + jpeg-decode-scaled + orient + ResizeBilinear.
+  ;; JPEG thumbnail route: actual-peak composed admission (incl. retained planes & CMYK fallback) + orient + ResizeBilinear.
   (def- thumb-jpeg ((data str) (max-w i64) (max-h i64) (auto-orient bool)
-                    (lim TileLimits)) -> (res/Result mf/Frame str)
+                    (lim TileLimits)) -> (res/Result ThumbResult str)
     (match (jpg/jpeg-probe-sof-layout data (tilelimits-max-img-w lim) (tilelimits-max-img-h lim))
       ((res/Err e) (res/Err e))
       ((res/Ok lay)
@@ -1689,6 +1770,7 @@
                (w (jpg/jpegsoflayout-w lay))
                (h (jpg/jpegsoflayout-h lay))
                (nf (jpg/jpegsoflayout-ncomp lay))
+               (mh (jpg/jpegsoflayout-max-h lay))
                (mv (jpg/jpegsoflayout-max-v lay))
                (tot-blks (jpg/jpegsoflayout-total-blocks lay))
                (fast? (jpg/jpegsoflayout-fast-layout lay))
@@ -1706,24 +1788,27 @@
                (eh (jtg/jpeg-scaled-dim h eff-s))
                (disp-ew (if swap eh ew))
                (disp-eh (if swap ew eh))
-               (out-ch
-                 (cond
-                   ((fx= nf 1) 1)
-                   ((fx= nf 3) 3)
-                   (t 4))))
+               (out-ch (if (fx= nf 1) 1 3)))
           (cond
-            ((not (or (fx= nf 1) (fx= nf 3))) (res/Err "tile: 4-component JPEG unsupported in thumbnail mode"))
+            ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (res/Err "tile: unsupported JPEG component count"))
             ((not (mtg/roi-admit? tw th out-ch (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
              (res/Err "tile: thumbnail exceeds pixel or byte limit"))
             ((and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
              (res/Err "tile: working memory budget exceeded"))
-            (t (let* ((dec-out (fx* (fx* ew eh) out-ch))
+            (t (let* ((planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
+                                                         (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
+                                                         mh eff-s))
+                      (dec-out (fx* (fx* ew eh) out-ch))
+                      (raw-out (fx* (fx* ew eh) nf))
                       (dec-peak (if prog
-                                  (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks))) dec-out)
-                                  (fx+ (jtg/tile-jpeg-scratch-bytes ew mv) dec-out)))
+                                  (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks)))
+                                       (fx+ planes-b (if (fx= nf 4) (fx+ raw-out dec-out) dec-out)))
+                                  (fx+ 393216 (if (fx= nf 4)
+                                                (imax (fx+ planes-b raw-out) (fx+ raw-out dec-out))
+                                                (fx+ planes-b dec-out)))))
                       (ori-copy (if (and auto-orient (fx> ori 1)) dec-out 0))
-                      (dec-work (fx+ (fx* (if prog tot-blks (fx/ (fx+ (fx* ew eh) 63) 64)) 64) dec-out))
-                      (ori-work (if (and auto-orient (fx> ori 1)) (fx* 2 dec-out) 0)))
+                      (dec-work (fx+ (fx* tot-blks 64) raw-out))
+                      (ori-work (if (and auto-orient (fx> ori 1)) dec-out 0)))
                  (cond
                    ((fx> (fx+ dec-peak ori-copy) mwb) (res/Err "tile: working memory budget exceeded"))
                    ((fx> (fx+ dec-work ori-work) mwrk) (res/Err "tile: work budget exceeded"))
@@ -1737,16 +1822,17 @@
                             (res/Err "tile: work budget exceeded"))
                            (t (let ((ilim (img/image-limits (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
                                                             67108864 mwb)))
-                                (match (jpg/jpeg-decode-scaled data eff-s ilim)
+                                (match (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)
                                   ((res/Err e) (res/Err e))
-                                  ((res/Ok im)
-                                   (match (mi/image-to-frame im (mf/frame-limits ew eh (fx* ew eh) dec-out))
+                                  ((res/Ok pr)
+                                   (match (mi/image-to-frame (car pr) (mf/frame-limits ew eh (fx* ew eh) dec-out))
                                      ((res/Err e) (res/Err e))
-                                     ((res/Ok fr0) (thumb-finish-frame fr0 ori auto-orient tw th lim)))))))))))))))))))
+                                     ((res/Ok fr0)
+                                      (thumb-finish-frame fr0 ori auto-orient tw th lim (cdr pr))))))))))))))))))))
 
   ;; PNG thumbnail route: composed admission via live media_decode_core/png-admit-budget-with + orient + ResizeBilinear.
   (def- thumb-png ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)
-                   (lim TileLimits)) -> (res/Result mf/Frame str)
+                   (lim TileLimits)) -> (res/Result ThumbResult str)
     (match (probe-png data n lim)
       ((res/Err e) (res/Err e))
       ((res/Ok prb)
@@ -1764,7 +1850,7 @@
                    (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
                    (dec-out (fx* (fx* w h) ch))
                    (ori-copy (if (and auto-orient (fx> ori 1)) dec-out 0))
-                   (ori-work (if (and auto-orient (fx> ori 1)) (fx* 2 dec-out) 0))
+                   (ori-work (if (and auto-orient (fx> ori 1)) dec-out 0))
                    (dec-wb (mdc/pngbudget-working-bytes bud))
                    (dec-wrk (mdc/pngbudget-work bud)))
               (cond
@@ -1782,11 +1868,12 @@
                          (res/Err "tile: work budget exceeded"))
                         (t (match (mdc/decode-png-to-frame data flim-full)
                              ((res/Err e) (res/Err e))
-                             ((res/Ok fr0) (thumb-finish-frame fr0 ori auto-orient tw th lim))))))))))))))))
+                             ((res/Ok fr0)
+                              (thumb-finish-frame fr0 ori auto-orient tw th lim (fx- mwrk dec-wrk)))))))))))))))))
 
   ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear.
   (def- thumb-webp ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)
-                    (lim TileLimits)) -> (res/Result mf/Frame str)
+                    (lim TileLimits)) -> (res/Result ThumbResult str)
     (match (webp-locate-still-chunk data n)
       ((res/Err e) (res/Err e))
       ((res/Ok ck)
@@ -1817,7 +1904,7 @@
                    (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
                    (dec-out (fxshl (fx* w h) 2))
                    (ori-copy (if (and auto-orient (fx> ori 1)) dec-out 0))
-                   (ori-work (if (and auto-orient (fx> ori 1)) (fx* 2 dec-out) 0))
+                   (ori-work (if (and auto-orient (fx> ori 1)) dec-out 0))
                    (mb-w (fx/ (fx+ w 15) 16)) (mb-h (fx/ (fx+ h 15) 16))
                    (may-unb (and (not is-vp8) (fx< (fx+ s0 5) e0) (not (fx= (fxand (byte data (fx+ s0 5)) 1) 0))))
                    (dec-ok (if is-vp8 (mtg/tile-vp8-work-ok? mb-w mb-h mwb) (mtg/tile-vp8l-work-ok? w h may-unb mwb)))
@@ -1843,10 +1930,11 @@
                         (t (let ((rlim (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim)
                                                         (tilelimits-max-img-h lim) (fx* w h) dec-out mwb mwrk
                                                         (tilelimits-validate-tail lim))))
-                             (match (if is-vp8 (decode-webp-vp8-region data s0 e0 0 0 w h rlim)
-                                      (decode-webp-vp8l-region data s0 e0 0 0 w h rlim))
+                             (match (if is-vp8 (decode-webp-vp8-region-rw data s0 e0 0 0 w h rlim)
+                                      (decode-webp-vp8l-region-rw data s0 e0 0 0 w h rlim))
                                ((res/Err e) (res/Err e))
-                               ((res/Ok fr0) (thumb-finish-frame fr0 ori auto-orient tw th lim))))))))))))))))
+                               ((res/Ok pr)
+                                (thumb-finish-frame (car pr) ori auto-orient tw th lim (cdr pr)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public streaming region, strip, and thumbnail entrypoints
@@ -1870,9 +1958,9 @@
          ((webp-sig? data) (decode-webp-region data n rx ry rw rh lim))
          (t (res/Err "tile: region decode supports PNG, JPEG (SOF0/SOF1/SOF2), and WebP (VP8/VP8L)"))))))
 
-  ;; Decodes an aspect-preserving, no-upscale thumbnail fitting within (max-w, max-h) with composed admission.
-  (def media-decode-thumbnail ((data str) (max-w i64) (max-h i64) (auto-orient bool)
-                               (lim TileLimits)) -> (res/Result mf/Frame str)
+  ;; Decodes an aspect-preserving, no-upscale thumbnail returning ThumbResult (Frame + orientation + orient-applied).
+  (def media-decode-thumbnail-meta ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                                    (lim TileLimits)) -> (res/Result ThumbResult str)
     (if (or (fx< max-w 1) (fx> max-w 65535) (fx< max-h 1) (fx> max-h 65535))
       (res/Err "tile: invalid thumbnail max dimensions")
       (match (check-limits-input data lim)
@@ -1883,6 +1971,13 @@
            ((png-sig? data) (thumb-png data n max-w max-h auto-orient lim))
            ((webp-sig? data) (thumb-webp data n max-w max-h auto-orient lim))
            (t (res/Err "tile: unsupported image format for thumbnail decode")))))))
+
+  ;; Decodes an aspect-preserving, no-upscale thumbnail fitting within (max-w, max-h) with composed admission.
+  (def media-decode-thumbnail ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                               (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (media-decode-thumbnail-meta data max-w max-h auto-orient lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tr) (res/Ok (thumbresult-frame tr)))))
 
   ;; Streams PNG or single-scan SOF0/SOF1 JPEG into horizontal strips (1 <= strip-h <= 1024), folding each strip.
   (def (media-decode-strips a) ((data str) (strip-h i64) (lim TileLimits) (init a)
