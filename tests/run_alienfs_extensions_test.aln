@@ -986,6 +986,29 @@
          (st9 (car rd-os)) (os-cap (cdr rd-os))
          (rq-os1 (os-fs-query-by-tag st9 os-cap 5 112 sid nil "doc" 5))
          (rq-os2 (os-fs-query-by-tag (car (res/ok-val rq-os1)) os-cap 5 113 sid nil "doc" 5))
+         ;; Opaque volatile O(1) CoW ReadView pin (H1): requires OP-SNAPSHOT, respects DeliveryGate, denies ONESHOT;
+         ;; rows are readable ONLY via os-fs-query-exec-on-view, enforcing live PolicyFloor, live fences, Root-13 & Root-9 HWM.
+         (rv-ok (os-fs-query-pin-read-view st8 cap1 1 114 sid))
+         (rv-deny (os-fs-query-pin-read-view st8 qcap 5 115 sid))
+         (st8-ex (res/ok-val (os-fs-enter-delivery-excl st8)))
+         (rv-gate (os-fs-query-pin-read-view st8-ex cap1 1 116 sid))
+         (rd-rvos (derive-cap st8 cap1 1 1 117 sid 0 16 1 1 1 (acc/CAP-FLAG-ONESHOT) 0))
+         (rv-os-deny (os-fs-query-pin-read-view (car rd-rvos) (cdr rd-rvos) 1 118 sid))
+         (rv0 (cdr (res/ok-val rv-ok)))
+         ;; Mutate Space AFTER pinning rv0:
+         ;; (1) add a 5th doc -> rv0 stays isolated to its pinned 4 entries (matched=2 for dom 5, hiding cls=2 oid2 & UI-only oid3);
+         ;; (2) tighten oid1 PolicyFloor to cls=2 (> qcap max_cls=1) -> live PolicyFloor hides oid1 on rv0 (matched=1);
+         ;; (3) erase the remaining visible pinned doc (oid4) -> live fence hides oid4 on rv0 (matched=0);
+         ;; (4) revoke Space -> op-revoked denies exec-on-view with ERR_RIGHTS!
+         (st8-after (fsoutcome-store (os-fs-create (car (res/ok-val rv-ok)) cap1 1 119 sid 1 0 63 0 "a/after.txt" (list "doc") (map) "after")))
+         (rq-live-after (os-fs-query-by-tag st8-after qcap 5 120 sid nil "doc" 10))
+         (rq-rv (os-fs-query-exec-on-view st8-after qcap 5 120 rv0 (os-fs-query-make-spec "doc" "" 0 -1 -1 "obj_id" 10 0)))
+         (st8-flr (fsoutcome-store (os-fs-update st8-after cap1 1 121 sid (fsoutcome-val o1) 2 1 0 (list "doc") (map) nil)))
+         (rq-rv-flr (os-fs-query-exec-on-view st8-flr qcap 5 122 rv0 (os-fs-query-make-spec "doc" "" 0 -1 -1 "obj_id" 10 0)))
+         (st8-er (fsoutcome-store (os-fs-erase st8-flr cap1 1 123 sid (fsoutcome-val o4))))
+         (rq-rv-er (os-fs-query-exec-on-view st8-er qcap 5 124 rv0 (os-fs-query-make-spec "doc" "" 0 -1 -1 "obj_id" 10 0)))
+         (st8-rev (fsoutcome-store (os-fs-revoke-space st8-er cap1 1 125 sid)))
+         (rq-rv-rev (os-fs-query-exec-on-view st8-rev qcap 5 126 rv0 (os-fs-query-make-spec "doc" "" 0 -1 -1 "obj_id" 10 0)))
          (ok t)
          (ok (chk (and (res/err-p rq-tm0) (s/starts-with (res/err-err rq-tm0) "ERR_RIGHTS"))
                   "os_fs_query denies type_mask == 0 with ERR_RIGHTS" ok))
@@ -1000,7 +1023,19 @@
                        (fx= (queryresult-total-matched (cdr (res/ok-val rq-flr))) 2))
                   "os_fs_query applies PolicyFloor overlay (hides tightened cls=2 obj)" ok))
          (ok (chk (and (res/ok-p rq-os1) (res/err-p rq-os2))
-                  "os_fs_query burns CAP-FLAG-ONESHOT on first execution" ok)))
+                  "os_fs_query burns CAP-FLAG-ONESHOT on first execution" ok))
+         (ok (chk (and (res/ok-p rv-ok)
+                       (equal (readview-root-cid rv0) (spacestate-root-cid (get (fsstore-spaces st8) sid)))
+                       (fx= (map-len (spacestate-entries (get (fsstore-spaces st8-after) sid))) 5)
+                       (res/ok-p rq-live-after) (fx= (queryresult-total-matched (cdr (res/ok-val rq-live-after))) 3)
+                       (res/ok-p rq-rv) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv))) 2)
+                       (res/ok-p rq-rv-flr) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv-flr))) 1)
+                       (res/ok-p rq-rv-er) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv-er))) 0)
+                       (res/err-p rq-rv-rev) (s/starts-with (res/err-err rq-rv-rev) "ERR_RIGHTS")
+                       (res/err-p rv-deny) (s/starts-with (res/err-err rv-deny) "ERR_RIGHTS")
+                       (res/err-p rv-gate) (s/starts-with (res/err-err rv-gate) "ERR_STATE")
+                       (res/err-p rv-os-deny) (s/starts-with (res/err-err rv-os-deny) "ERR_RIGHTS"))
+                  "os_fs_query_pin_read_view + exec_on_view enforces opaque CoW isolation, live PolicyFloor, live erase & Space revoke" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
