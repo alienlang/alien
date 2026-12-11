@@ -2587,8 +2587,7 @@
                  mc0))
          (all-air-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
          (nogc0 (xa-be-wasm-nogc-set all-air-fns))
-         (mc0c (put (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
-                      "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (xa-be-wasm-o mc0b "no-tail-call")))
+         (mc0c (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
                     "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map)))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
@@ -2610,7 +2609,9 @@
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
                    (xa-be-wasm-mput "rt_wasm_ffi_base" t) (xa-be-wasm-mput "rt_wasm_ffi_limit" t)))
-         (mc1 (->> (car r5) (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))
+         (mc1 (->> (car r5)
+                (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5)))
+                (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))
          ;; compile AIR functions
          (cu (xa-be-wasm-compile-fns-par ufns data-map fn-lbl-map nil mc1))
          (cr (xa-be-wasm-compile-fns-par rfns rt-dm rt-lbl-map t (cdr cu)))
