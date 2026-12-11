@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xac_warn_analyze_unreachable/1, xac_warn_analyze_non_exhaustive/1, xac_warn_analyze_implicit_any/1]).
 
@@ -1339,17 +1339,34 @@ xac_warn_analyze_unreachable(Src) ->
             end
     end.
 
-%% Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+%% Extract declared lowercased field type names (`""` when untyped or non-atomic) from variant field specs `fs`.
+% local
+% -spec xac_wne_field_types(list(list()), list(string())) -> list(string()).
+xac_wne_field_types(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Ft = case ((al_at(F, 0) =:= list) andalso al_pairp(al_at(F, 1)) andalso al_pairp(al_cdr(al_at(F, 1)))) of
+                true -> xac_wu_sym_low(al_nth(1, al_at(F, 1)));
+                false -> ""
+            end,
+            xac_wne_field_types(al_cdr(Fs), al_cons(Ft, Acc))
+    end.
+
+%% Extract constructor descriptors `(vec low-name orig-name arity ftypes)` from `(data TypeName (Ctor ...) ...)`,
 %% skipping `:keyword` option pairs (e.g. `:derive (...)`).
 % local
-% -spec xac_wne_data_ctors(list(list()), list(string())) -> list(string()).
+% -spec xac_wne_data_ctors(list(list()), list(list())) -> list(list()).
 xac_wne_data_ctors(Vs, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             V = al_car(Vs),
             K = al_at(V, 0),
-            case ((K =:= sym) andalso (al_len(al_at(V, 1)) > 0) andalso (al_at(al_at(V, 1), 0) =:= 58)) of
+            case (((K =:= sym) orelse (K =:= bsym)) andalso
+                (al_len(al_at(V, 1)) > 0) andalso
+                (al_at(al_at(V, 1), 0) =:= 58)) of
                 true -> xac_wne_data_ctors(
                     case al_pairp(al_cdr(Vs)) of
                         true -> al_cdr(al_cdr(Vs));
@@ -1359,49 +1376,61 @@ xac_wne_data_ctors(Vs, Acc) ->
                 );
                 false -> case ((K =:= list) andalso
                     al_pairp(al_at(V, 1)) andalso
-                    (al_at(al_car(al_at(V, 1)), 0) =:= sym) andalso
+                    ((al_at(al_car(al_at(V, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(V, 1)), 0) =:= bsym)) andalso
                     (al_len(al_at(al_car(al_at(V, 1)), 1)) > 0) andalso
                     (al_at(al_at(al_car(al_at(V, 1)), 1), 0) =:= 58)) of
                     true -> xac_wne_data_ctors(al_cdr(Vs), Acc);
-                    false -> Cn = case (K =:= sym) of
-                        true -> al_at(V, 1);
-                        false -> case ((K =:= list) andalso al_pairp(al_at(V, 1)) andalso (al_at(al_car(al_at(V, 1)), 0) =:= sym)) of
-                            true -> al_at(al_car(al_at(V, 1)), 1);
-                            false -> ""
+                    false -> case ((K =:= sym) orelse (K =:= bsym)) of
+                        true -> Orig = al_at(V, 1),
+                        xac_wne_data_ctors(
+                            al_cdr(Vs),
+                            case (al_len(Orig) > 0) of
+                                true -> al_cons(al_vec([string:lowercase(Orig), Orig, 0, nil]), Acc);
+                                false -> Acc
+                            end
+                        );
+                        false -> case ((K =:= list) andalso
+                            al_pairp(al_at(V, 1)) andalso
+                            ((al_at(al_car(al_at(V, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(V, 1)), 0) =:= bsym))) of
+                            true -> Elems = al_at(V, 1),
+                            Orig_1 = al_at(al_car(Elems), 1),
+                            Ar = al_len(al_cdr(Elems)),
+                            Fts = xac_wne_field_types(al_cdr(Elems), nil),
+                            xac_wne_data_ctors(
+                                al_cdr(Vs),
+                                case (al_len(Orig_1) > 0) of
+                                    true -> al_cons(al_vec([string:lowercase(Orig_1), Orig_1, Ar, Fts]), Acc);
+                                    false -> Acc
+                                end
+                            );
+                            false -> xac_wne_data_ctors(al_cdr(Vs), Acc)
                         end
-                    end,
-                    xac_wne_data_ctors(
-                        al_cdr(Vs),
-                        case (al_len(Cn) > 0) of
-                            true -> al_cons(Cn, Acc);
-                            false -> Acc
-                        end
-                    )
+                    end
                 end
             end
     end.
 
-%% Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+%% Register lowercased constructor names from `ctors` for `tlow` into `ctor-adt` (marking collisions as `""`).
 % local
-% -spec xac_wne_reg_ctors(list(string()), string(), map()) -> map().
-xac_wne_reg_ctors(Ctors, Tname, M) ->
+% -spec xac_wne_reg_ctors(list(list()), string(), map()) -> map().
+xac_wne_reg_ctors(Ctors, Tlow, M) ->
     case (Ctors =:= nil orelse Ctors =:= []) of
         true -> M;
         false ->
-            C = al_car(Ctors),
+            C = al_at(al_car(Ctors), 0),
             Prev = maps:get(C, M, nil),
             Val = case (Prev =:= nil orelse Prev =:= []) of
-                true -> Tname;
-                false -> case (Prev =:= Tname) of
-                    true -> Tname;
+                true -> Tlow;
+                false -> case (Prev =:= Tlow) of
+                    true -> Tlow;
                     false -> ""
                 end
             end,
-            xac_wne_reg_ctors(al_cdr(Ctors), Tname, al_put(M, C, Val))
+            xac_wne_reg_ctors(al_cdr(Ctors), Tlow, al_put(M, C, Val))
     end.
 
-%% Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
-%% duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+%% Collect `(cons adt-m c2a)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+%% `adt-m` maps lowercased type name -> `(vec orig-tname ctors)` (or `nil` on cross-module duplicate).
 % local
 % -spec xac_wne_collect_adts(list(list()), map(), map()) -> {map(), map()}.
 xac_wne_collect_adts(Forms, AdtM, C2a) ->
@@ -1418,30 +1447,31 @@ xac_wne_collect_adts(Forms, AdtM, C2a) ->
                     al_pairp(al_cdr(al_at(Nd, 1))) andalso
                     al_pairp(al_cdr(al_cdr(al_at(Nd, 1))))) of
                     true -> TnNd = al_nth(1, al_at(Nd, 1)),
-                    Tname = case (al_at(TnNd, 0) =:= sym) of
+                    Orig = case ((al_at(TnNd, 0) =:= sym) orelse (al_at(TnNd, 0) =:= bsym)) of
                         true -> al_at(TnNd, 1);
                         false -> case ((al_at(TnNd, 0) =:= list) andalso
                             al_pairp(al_at(TnNd, 1)) andalso
-                            (al_at(al_car(al_at(TnNd, 1)), 0) =:= sym)) of
+                            ((al_at(al_car(al_at(TnNd, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(TnNd, 1)), 0) =:= bsym))) of
                             true -> al_at(al_car(al_at(TnNd, 1)), 1);
                             false -> ""
                         end
                     end,
+                    Tlow = string:lowercase(Orig),
                     Ctors = xac_wne_data_ctors(al_cdr(al_cdr(al_at(Nd, 1))), nil),
-                    case ((al_len(Tname) > 0) andalso (is_list(Ctors) andalso Ctors =/= [])) of
+                    case ((al_len(Tlow) > 0) andalso (is_list(Ctors) andalso Ctors =/= [])) of
                         true ->
-                            Dup = maps:is_key(Tname, AdtM),
+                            Dup = maps:is_key(Tlow, AdtM),
                             xac_wne_collect_adts(
                                 al_cdr(Forms),
-                                al_put(AdtM, Tname, case al_truthy(Dup) of
+                                al_put(AdtM, Tlow, case al_truthy(Dup) of
                                     true -> nil;
-                                    false -> Ctors
+                                    false -> al_vec([Orig, Ctors])
                                 end),
                                 xac_wne_reg_ctors(
                                     Ctors,
                                     case al_truthy(Dup) of
                                         true -> "";
-                                        false -> Tname
+                                        false -> Tlow
                                     end,
                                     C2a
                                 )
@@ -1453,84 +1483,515 @@ xac_wne_collect_adts(Forms, AdtM, C2a) ->
             end
     end.
 
-%% True when match arm `elems` carries a `:when` guard keyword at position 1.
+%% True when match arm `elems` carries a `:when` guard keyword (case-insensitive) at position 1.
 % local
 % -spec xac_wne_guarded_p(list(list())) -> boolean().
 xac_wne_guarded_p(Elems) ->
-    (al_pairp(al_cdr(Elems)) andalso
-        (al_at(al_nth(1, Elems), 0) =:= sym) andalso
-        (al_at(al_nth(1, Elems), 1) =:= ":when")).
+    (al_pairp(al_cdr(Elems)) andalso (xac_wu_sym_low(al_nth(1, Elems)) =:= ":when")).
 
-%% Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+%% True when spanned pattern `pat` is an irrefutable wildcard or variable binder (not a literal, keyword, bool, or ADT ctor).
 % local
-% -spec xac_wne_scan_pats(list(list()), map(), boolean(), map()) -> {boolean(), map()}.
-xac_wne_scan_pats(Pats, C2a, Wild, Seen) ->
-    case ((Pats =:= nil orelse Pats =:= []) orelse al_truthy(Wild)) of
-        true -> al_cons(Wild, Seen);
+% -spec xac_wne_irrefut_p(list(), map()) -> boolean().
+xac_wne_irrefut_p(Pat, C2a) ->
+    Pk = al_at(Pat, 0),
+    case (not ((Pk =:= sym) orelse (Pk =:= bsym))) of
+        true -> nil;
+        false ->
+            Nm = string:lowercase(al_at(Pat, 1)),
+            case ((Nm =:= "_") orelse (Nm =:= "else") orelse (Nm =:= "otherwise")) of
+                true -> true;
+                false -> case (not al_null(maps:get(Nm, C2a, nil))) of
+                    true -> nil;
+                    false -> case ((Nm =:= "nil") orelse
+                        (Nm =:= "t") orelse
+                        (Nm =:= "true") orelse
+                        (Nm =:= "false") orelse
+                        ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 58))) of
+                        true -> nil;
+                        false -> true
+                    end
+                end
+            end
+    end.
+
+%% True when every subpattern in `ps` is irrefutable.
+% local
+% -spec xac_wne_all_irrefut_p(list(list()), map()) -> boolean().
+xac_wne_all_irrefut_p(Ps, C2a) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_truthy(xac_wne_irrefut_p(al_car(Ps), C2a)) of
+            true -> xac_wne_all_irrefut_p(al_cdr(Ps), C2a);
+            false -> nil
+        end
+    end.
+
+%% Prepend a field-pattern row `row` onto constructor `cn`'s row list in `rows-m`.
+% local
+% -spec xac_wne_add_row(map(), string(), list(list())) -> map().
+xac_wne_add_row(RowsM, Cn, Row) ->
+    al_put(RowsM, Cn, al_cons(Row, al_map_get_or(RowsM, Cn, nil))).
+
+%% Fold pattern worklist `pats` (expanding `(or ...)` case-insensitively) into `(vec wild refs seen rows-m)`.
+%% When `guarded` is true, only `refs` is updated so guarded arms identify the ADT without claiming coverage.
+% local
+% -spec xac_wne_scan_pats(list(list()), map(), boolean(), boolean(), map(), map(), map()) -> list().
+xac_wne_scan_pats(Pats, C2a, Guarded, Wild, Refs, Seen, RowsM) ->
+    case ((Pats =:= nil orelse Pats =:= []) orelse ((not al_truthy(Guarded)) andalso al_truthy(Wild))) of
+        true -> al_vec([Wild, Refs, Seen, RowsM]);
         false ->
             Pat = al_car(Pats),
             Pk = al_at(Pat, 0),
-            case (Pk =:= sym) of
-                true -> Nm = al_at(Pat, 1),
+            case ((Pk =:= sym) orelse (Pk =:= bsym)) of
+                true -> Nm = string:lowercase(al_at(Pat, 1)),
                 case ((Nm =:= "_") orelse (Nm =:= "else") orelse (Nm =:= "otherwise")) of
-                    true -> xac_wne_scan_pats(al_cdr(Pats), C2a, true, Seen);
+                    true -> xac_wne_scan_pats(
+                        al_cdr(Pats),
+                        C2a,
+                        Guarded,
+                        case al_truthy(Guarded) of
+                            true -> Wild;
+                            false -> true
+                        end,
+                        Refs,
+                        Seen,
+                        RowsM
+                    );
                     false -> case (not al_null(maps:get(Nm, C2a, nil))) of
-                        true -> xac_wne_scan_pats(al_cdr(Pats), C2a, Wild, al_put(Seen, Nm, true));
+                        true -> xac_wne_scan_pats(
+                            al_cdr(Pats),
+                            C2a,
+                            Guarded,
+                            Wild,
+                            al_put(Refs, Nm, true),
+                            case al_truthy(Guarded) of
+                                true -> Seen;
+                                false -> al_put(Seen, Nm, true)
+                            end,
+                            RowsM
+                        );
                         false -> case ((Nm =:= "nil") orelse
                             (Nm =:= "t") orelse
                             (Nm =:= "true") orelse
                             (Nm =:= "false") orelse
                             ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 58))) of
-                            true -> xac_wne_scan_pats(al_cdr(Pats), C2a, Wild, Seen);
-                            false -> xac_wne_scan_pats(al_cdr(Pats), C2a, true, Seen)
+                            true -> xac_wne_scan_pats(al_cdr(Pats), C2a, Guarded, Wild, Refs, Seen, RowsM);
+                            false -> xac_wne_scan_pats(
+                                al_cdr(Pats),
+                                C2a,
+                                Guarded,
+                                case al_truthy(Guarded) of
+                                    true -> Wild;
+                                    false -> true
+                                end,
+                                Refs,
+                                Seen,
+                                RowsM
+                            )
                         end
                     end
                 end;
                 false -> case ((Pk =:= list) andalso
                     al_pairp(al_at(Pat, 1)) andalso
-                    (al_at(al_car(al_at(Pat, 1)), 0) =:= sym)) of
-                    true -> Cn = al_at(al_car(al_at(Pat, 1)), 1),
+                    ((al_at(al_car(al_at(Pat, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(Pat, 1)), 0) =:= bsym))) of
+                    true -> Elems = al_at(Pat, 1),
+                    Cn = string:lowercase(al_at(al_car(Elems), 1)),
+                    Fargs = al_cdr(Elems),
                     case (Cn =:= "or") of
-                        true -> xac_wne_scan_pats((al_cdr(al_at(Pat, 1)) ++ al_cdr(Pats)), C2a, Wild, Seen);
-                        false ->
-                            xac_wne_scan_pats(
-                                al_cdr(Pats),
-                                C2a,
-                                Wild,
-                                case (not al_null(maps:get(Cn, C2a, nil))) of
-                                    true -> al_put(Seen, Cn, true);
-                                    false -> Seen
-                                end
-                            )
+                        true -> xac_wne_scan_pats((Fargs ++ al_cdr(Pats)), C2a, Guarded, Wild, Refs, Seen, RowsM);
+                        false -> case (not al_null(maps:get(Cn, C2a, nil))) of
+                            true -> Refs1 = al_put(Refs, Cn, true),
+                            Irref = case (not al_truthy(Guarded)) of true -> xac_wne_all_irrefut_p(Fargs, C2a); false -> nil end,
+                            Seen1 = case al_truthy(Irref) of
+                                true -> al_put(Seen, Cn, true);
+                                false -> Seen
+                            end,
+                            Rows1 = case (al_truthy(Guarded) orelse al_truthy(Irref)) of
+                                true -> RowsM;
+                                false -> xac_wne_add_row(RowsM, Cn, Fargs)
+                            end,
+                            xac_wne_scan_pats(al_cdr(Pats), C2a, Guarded, Wild, Refs1, Seen1, Rows1);
+                            false -> xac_wne_scan_pats(al_cdr(Pats), C2a, Guarded, Wild, Refs, Seen, RowsM)
+                        end
                     end;
-                    false -> xac_wne_scan_pats(al_cdr(Pats), C2a, Wild, Seen)
+                    false -> xac_wne_scan_pats(al_cdr(Pats), C2a, Guarded, Wild, Refs, Seen, RowsM)
                 end
             end
     end.
 
-%% Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+%% Scan match arms `(pat [:when g] body...)` returning `(vec has-catchall refs seen rows-m)`.
 % local
-% -spec xac_wne_scan_arms(list(list()), map(), boolean(), map()) -> {boolean(), map()}.
-xac_wne_scan_arms(Arms, C2a, Wild, Seen) ->
+% -spec xac_wne_scan_arms(list(list()), map(), boolean(), map(), map(), map()) -> list().
+xac_wne_scan_arms(Arms, C2a, Wild, Refs, Seen, RowsM) ->
     case ((Arms =:= nil orelse Arms =:= []) orelse al_truthy(Wild)) of
-        true -> al_cons(Wild, Seen);
+        true -> al_vec([Wild, Refs, Seen, RowsM]);
         false ->
             Arm = al_car(Arms),
             case ((not (al_at(Arm, 0) =:= list)) orelse al_null(al_at(Arm, 1))) of
-                true -> xac_wne_scan_arms(al_cdr(Arms), C2a, Wild, Seen);
+                true -> xac_wne_scan_arms(al_cdr(Arms), C2a, Wild, Refs, Seen, RowsM);
                 false ->
                     Elems = al_at(Arm, 1),
-                    Pat = al_car(Elems),
-                    case al_truthy(xac_wne_guarded_p(Elems)) of
-                        true -> xac_wne_scan_arms(al_cdr(Arms), C2a, Wild, Seen);
-                        false ->
-                            Pr = xac_wne_scan_pats([Pat], C2a, Wild, Seen),
-                            xac_wne_scan_arms(al_cdr(Arms), C2a, al_car(Pr), al_cdr(Pr))
-                    end
+                    St = xac_wne_scan_pats([al_car(Elems)], C2a, xac_wne_guarded_p(Elems), Wild, Refs, Seen, RowsM),
+                    xac_wne_scan_arms(al_cdr(Arms), C2a, al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3))
             end
     end.
 
-%% Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+%% Return element at 0-based index `idx` of pattern row `row`, or nil.
+% local
+% -spec xac_wne_row_at(list(list()), integer()) -> any().
+xac_wne_row_at(Row, Idx) ->
+    case (Row =:= nil orelse Row =:= []) of
+        true -> nil;
+        false -> case (Idx =:= 0) of
+            true -> al_car(Row);
+            false -> xac_wne_row_at(al_cdr(Row), al_wrap((Idx - 1)))
+        end
+    end.
+
+%% Find the first column index in `row` holding a refutable pattern, or -1 if all irrefutable.
+% local
+% -spec xac_wne_row_refut_col(list(list()), map(), integer()) -> integer().
+xac_wne_row_refut_col(Row, C2a, Idx) ->
+    case (Row =:= nil orelse Row =:= []) of
+        true -> -1;
+        false -> case (not al_truthy(xac_wne_irrefut_p(al_car(Row), C2a))) of
+            true -> Idx;
+            false -> xac_wne_row_refut_col(al_cdr(Row), C2a, al_wrap((Idx + 1)))
+        end
+    end.
+
+%% True when any row in `rows` has all irrefutable patterns.
+% local
+% -spec xac_wne_any_wild_row_p(list(list(list())), map()) -> boolean().
+xac_wne_any_wild_row_p(Rows, C2a) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> nil;
+        false -> case al_truthy(xac_wne_all_irrefut_p(al_car(Rows), C2a)) of
+            true -> true;
+            false -> xac_wne_any_wild_row_p(al_cdr(Rows), C2a)
+        end
+    end.
+
+%% Find the smallest column index across `rows` holding a refutable pattern, or -1.
+% local
+% -spec xac_wne_first_refut_col(list(list(list())), map(), integer()) -> integer().
+xac_wne_first_refut_col(Rows, C2a, Best) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> Best;
+        false ->
+            C = xac_wne_row_refut_col(al_car(Rows), C2a, 0),
+            xac_wne_first_refut_col(
+                al_cdr(Rows),
+                C2a,
+                case ((C >= 0) andalso ((Best < 0) orelse (C < Best))) of
+                    true -> C;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Inspect pattern `p` (expanding `(or ...)`) to update `(vec adt-name has-bool has-other)` for column classification.
+% local
+% -spec xac_wne_pat_col_info(list(list()), map(), string(), boolean(), boolean()) -> list().
+xac_wne_pat_col_info(Ps, C2a, Adt, Hbool, Hoth) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse al_truthy(Hoth)) of
+        true -> al_vec([Adt, Hbool, Hoth]);
+        false ->
+            P = al_car(Ps),
+            Pk = al_at(P, 0),
+            case al_truthy(xac_wne_irrefut_p(P, C2a)) of
+                true -> xac_wne_pat_col_info(al_cdr(Ps), C2a, Adt, Hbool, Hoth);
+                false -> case ((Pk =:= sym) orelse (Pk =:= bsym)) of
+                    true -> Nm = string:lowercase(al_at(P, 1)),
+                    case ((Nm =:= "t") orelse (Nm =:= "true") orelse (Nm =:= "nil") orelse (Nm =:= "false")) of
+                        true -> xac_wne_pat_col_info(al_cdr(Ps), C2a, Adt, true, Hoth);
+                        false -> case (not al_null(maps:get(Nm, C2a, nil))) of
+                            true -> Tn = al_map_get_or(C2a, Nm, ""),
+                            case ((Tn =:= "") orelse ((not (Adt =:= "")) andalso (not (Adt =:= Tn)))) of
+                                true -> al_vec(["", Hbool, true]);
+                                false -> xac_wne_pat_col_info(al_cdr(Ps), C2a, Tn, Hbool, Hoth)
+                            end;
+                            false -> al_vec(["", Hbool, true])
+                        end
+                    end;
+                    false -> case ((Pk =:= list) andalso
+                        al_pairp(al_at(P, 1)) andalso
+                        ((al_at(al_car(al_at(P, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(P, 1)), 0) =:= bsym))) of
+                        true -> Cn = string:lowercase(al_at(al_car(al_at(P, 1)), 1)),
+                        case (Cn =:= "or") of
+                            true -> xac_wne_pat_col_info((al_cdr(al_at(P, 1)) ++ al_cdr(Ps)), C2a, Adt, Hbool, Hoth);
+                            false -> case (not al_null(maps:get(Cn, C2a, nil))) of
+                                true -> Tn_1 = al_map_get_or(C2a, Cn, ""),
+                                case ((Tn_1 =:= "") orelse ((not (Adt =:= "")) andalso (not (Adt =:= Tn_1)))) of
+                                    true -> al_vec(["", Hbool, true]);
+                                    false -> xac_wne_pat_col_info(al_cdr(Ps), C2a, Tn_1, Hbool, Hoth)
+                                end;
+                                false -> al_vec(["", Hbool, true])
+                            end
+                        end;
+                        false -> al_vec(["", Hbool, true])
+                    end
+                end
+            end
+    end.
+
+%% Classify column `col` across all `rows` as `(vec adt-name has-bool has-other)`.
+% local
+% -spec xac_wne_col_info(list(list(list())), integer(), map(), string(), boolean(), boolean()) -> list().
+xac_wne_col_info(Rows, Col, C2a, Adt, Hbool, Hoth) ->
+    case ((Rows =:= nil orelse Rows =:= []) orelse al_truthy(Hoth)) of
+        true -> al_vec([Adt, Hbool, Hoth]);
+        false ->
+            P = xac_wne_row_at(al_car(Rows), Col),
+            case (P =:= nil orelse P =:= []) of
+                true -> xac_wne_col_info(al_cdr(Rows), Col, C2a, Adt, Hbool, Hoth);
+                false ->
+                    St = xac_wne_pat_col_info([P], C2a, Adt, Hbool, Hoth),
+                    xac_wne_col_info(al_cdr(Rows), Col, C2a, al_at(St, 0), al_at(St, 1), al_at(St, 2))
+            end
+    end.
+
+%% Build `n` synthetic wildcard pattern nodes.
+% local
+% -spec xac_wne_wild_n(integer(), list(list())) -> list(list()).
+xac_wne_wild_n(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xac_wne_wild_n(al_wrap((N - 1)), al_cons(al_vec([sym, "_", 0, 0, 0, 0]), Acc))
+    end.
+
+%% Replace column `col` in `row` with replacement pattern list `rep`.
+% local
+% -spec xac_wne_splice_col(list(list()), integer(), list(list()), list(list())) -> list(list()).
+xac_wne_splice_col(Row, Col, Rep, Acc) ->
+    case (Row =:= nil orelse Row =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (Col =:= 0) of
+            true -> (lists:reverse(Acc) ++ (Rep ++ al_cdr(Row)));
+            false -> xac_wne_splice_col(al_cdr(Row), al_wrap((Col - 1)), Rep, al_cons(al_car(Row), Acc))
+        end
+    end.
+
+%% Collect all subpattern lists matching constructor `(clow, arity)` from pattern worklist `ps` (expanding `(or ...)`).
+% local
+% -spec xac_wne_match_ctor_pats(list(list()), string(), integer(), map(), list(list(list()))) -> list(list(list())).
+xac_wne_match_ctor_pats(Ps, Clow, Arity, C2a, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            Pk = al_at(P, 0),
+            case al_truthy(xac_wne_irrefut_p(P, C2a)) of
+                true -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, al_cons(xac_wne_wild_n(Arity, nil), Acc));
+                false -> case ((Pk =:= sym) orelse (Pk =:= bsym)) of
+                    true -> Nm = string:lowercase(al_at(P, 1)),
+                    case ((Nm =:= Clow) andalso (Arity =:= 0)) of
+                        true -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, al_cons(nil, Acc));
+                        false -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, Acc)
+                    end;
+                    false -> case ((Pk =:= list) andalso
+                        al_pairp(al_at(P, 1)) andalso
+                        ((al_at(al_car(al_at(P, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(P, 1)), 0) =:= bsym))) of
+                        true -> Elems = al_at(P, 1),
+                        Cn = string:lowercase(al_at(al_car(Elems), 1)),
+                        Fargs = al_cdr(Elems),
+                        case (Cn =:= "or") of
+                            true -> xac_wne_match_ctor_pats((Fargs ++ al_cdr(Ps)), Clow, Arity, C2a, Acc);
+                            false -> case ((Cn =:= Clow) andalso (al_len(Fargs) =:= Arity)) of
+                                true -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, al_cons(Fargs, Acc));
+                                false -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, Acc)
+                            end
+                        end;
+                        false -> xac_wne_match_ctor_pats(al_cdr(Ps), Clow, Arity, C2a, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Append spliced rows for each replacement subpattern list in `reps`.
+% local
+% -spec xac_wne_push_spliced(list(list()), integer(), list(list(list())), list(list(list()))) -> list(list(list())).
+xac_wne_push_spliced(Row, Col, Reps, Acc) ->
+    case (Reps =:= nil orelse Reps =:= []) of
+        true -> Acc;
+        false ->
+            xac_wne_push_spliced(
+                Row,
+                Col,
+                al_cdr(Reps),
+                al_cons(xac_wne_splice_col(Row, Col, al_car(Reps), nil), Acc)
+            )
+    end.
+
+%% Specialize pattern matrix `rows` on column `col` for ADT constructor `(clow, arity)`.
+% local
+% -spec xac_wne_spec_ctor(list(list(list())), integer(), string(), integer(), map(), list(list(list()))) -> list(list(list())).
+xac_wne_spec_ctor(Rows, Col, Clow, Arity, C2a, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Row = al_car(Rows),
+            P = xac_wne_row_at(Row, Col),
+            Reps = case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false -> xac_wne_match_ctor_pats([P], Clow, Arity, C2a, nil)
+            end,
+            xac_wne_spec_ctor(al_cdr(Rows), Col, Clow, Arity, C2a, xac_wne_push_spliced(Row, Col, Reps, Acc))
+    end.
+
+%% True when pattern worklist `ps` (expanding `(or ...)`) matches boolean value `want-t`.
+% local
+% -spec xac_wne_match_bool_p(list(list()), boolean(), map()) -> boolean().
+xac_wne_match_bool_p(Ps, WantT, C2a) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Ps),
+            Pk = al_at(P, 0),
+            case al_truthy(xac_wne_irrefut_p(P, C2a)) of
+                true -> true;
+                false -> case ((Pk =:= sym) orelse (Pk =:= bsym)) of
+                    true -> Nm = string:lowercase(al_at(P, 1)),
+                    case al_truthy(case al_truthy(WantT) of
+                        true -> ((Nm =:= "t") orelse (Nm =:= "true"));
+                        false -> ((Nm =:= "nil") orelse (Nm =:= "false"))
+                    end) of
+                        true -> true;
+                        false -> xac_wne_match_bool_p(al_cdr(Ps), WantT, C2a)
+                    end;
+                    false -> case ((Pk =:= list) andalso
+                        al_pairp(al_at(P, 1)) andalso
+                        (xac_wu_sym_low(al_car(al_at(P, 1))) =:= "or")) of
+                        true -> xac_wne_match_bool_p((al_cdr(al_at(P, 1)) ++ al_cdr(Ps)), WantT, C2a);
+                        false -> xac_wne_match_bool_p(al_cdr(Ps), WantT, C2a)
+                    end
+                end
+            end
+    end.
+
+%% Specialize pattern matrix `rows` on column `col` for boolean `want-t`.
+% local
+% -spec xac_wne_spec_bool(list(list(list())), integer(), boolean(), map(), list(list(list()))) -> list(list(list())).
+xac_wne_spec_bool(Rows, Col, WantT, C2a, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Row = al_car(Rows),
+            P = xac_wne_row_at(Row, Col),
+            case ((not (P =:= nil orelse P =:= [])) andalso al_truthy(xac_wne_match_bool_p([P], WantT, C2a))) of
+                true ->
+                    xac_wne_spec_bool(
+                        al_cdr(Rows),
+                        Col,
+                        WantT,
+                        C2a,
+                        al_cons(xac_wne_splice_col(Row, Col, nil, nil), Acc)
+                    );
+                false -> xac_wne_spec_bool(al_cdr(Rows), Col, WantT, C2a, Acc)
+            end
+    end.
+
+%% Return string element at 0-based index `idx` of `xs`, or "".
+% local
+% -spec xac_wne_str_at(list(string()), integer()) -> string().
+xac_wne_str_at(Xs, Idx) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> "";
+        false -> case (Idx =:= 0) of
+            true -> al_car(Xs);
+            false -> xac_wne_str_at(al_cdr(Xs), al_wrap((Idx - 1)))
+        end
+    end.
+
+%% Replace column `col` in field-type list `fts` with replacement type list `rep`.
+% local
+% -spec xac_wne_splice_fts(list(string()), integer(), list(string()), list(string())) -> list(string()).
+xac_wne_splice_fts(Fts, Col, Rep, Acc) ->
+    case (Fts =:= nil orelse Fts =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (Col =:= 0) of
+            true -> (lists:reverse(Acc) ++ (Rep ++ al_cdr(Fts)));
+            false -> xac_wne_splice_fts(al_cdr(Fts), al_wrap((Col - 1)), Rep, al_cons(al_car(Fts), Acc))
+        end
+    end.
+
+%% Check whether all ADT constructors `ctors` are exhausted by `rows` at column `col`.
+% local
+% -spec xac_wne_ctors_exhaust_p(list(list()), list(list(list())), list(string()), integer(), map(), map(), integer()) -> boolean().
+xac_wne_ctors_exhaust_p(Ctors, Rows, Fts, Col, AdtM, C2a, Depth) ->
+    case (Ctors =:= nil orelse Ctors =:= []) of
+        true -> true;
+        false ->
+            Cd = al_car(Ctors),
+            Spec = xac_wne_spec_ctor(Rows, Col, al_at(Cd, 0), al_at(Cd, 2), C2a, nil),
+            Fts1 = xac_wne_splice_fts(Fts, Col, al_at(Cd, 3), nil),
+            case (is_list(Spec) andalso Spec =/= []) of
+                true ->
+                    case al_truthy(xac_wne_rows_exhaust_p(Spec, Fts1, AdtM, C2a, al_wrap((Depth - 1)))) of
+                        true ->
+                            xac_wne_ctors_exhaust_p(al_cdr(Ctors), Rows, Fts, Col, AdtM, C2a, Depth);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Bounded Maranget matrix exhaustiveness check over unguarded refutable field-pattern rows for one variant.
+% local
+% -spec xac_wne_rows_exhaust_p(list(list(list())), list(string()), map(), map(), integer()) -> boolean().
+xac_wne_rows_exhaust_p(Rows, Fts, AdtM, C2a, Depth) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> nil;
+        false -> case al_truthy(xac_wne_any_wild_row_p(Rows, C2a)) of
+            true -> true;
+            false -> case (Depth =< 0) of
+                true -> nil;
+                false -> Col = xac_wne_first_refut_col(Rows, C2a, -1),
+                case (Col < 0) of
+                    true -> true;
+                    false ->
+                        Ci = xac_wne_col_info(Rows, Col, C2a, "", nil, nil),
+                        Adt = al_at(Ci, 0),
+                        Hbool = al_at(Ci, 1),
+                        Hoth = al_at(Ci, 2),
+                        Ft = xac_wne_str_at(Fts, Col),
+                        case al_truthy(Hoth) of
+                            true -> nil;
+                            false -> case ((not (Adt =:= "")) andalso (not al_truthy(Hbool)) andalso (Ft =:= Adt)) of
+                                true -> Rec = al_map_get_or(AdtM, Adt, nil),
+                                case (Rec =:= nil orelse Rec =:= []) of
+                                    true -> nil;
+                                    false -> xac_wne_ctors_exhaust_p(al_at(Rec, 1), Rows, Fts, Col, AdtM, C2a, Depth)
+                                end;
+                                false -> case (al_truthy(Hbool) andalso (Adt =:= "") andalso (Ft =:= "bool")) of
+                                    true -> Fts1 = xac_wne_splice_fts(Fts, Col, nil, nil),
+                                    case al_truthy(xac_wne_rows_exhaust_p(
+                                        xac_wne_spec_bool(Rows, Col, true, C2a, nil),
+                                        Fts1,
+                                        AdtM,
+                                        C2a,
+                                        al_wrap((Depth - 1))
+                                    )) of
+                                        true ->
+                                            xac_wne_rows_exhaust_p(
+                                                xac_wne_spec_bool(Rows, Col, nil, C2a, nil),
+                                                Fts1,
+                                                AdtM,
+                                                C2a,
+                                                al_wrap((Depth - 1))
+                                            );
+                                        false -> nil
+                                    end;
+                                    false -> nil
+                                end
+                            end
+                        end
+                end
+            end
+        end
+    end.
+
+%% Resolve referenced constructor keys to a single unambiguous lowercased ADT type name, or "".
 % local
 % -spec xac_wne_match_adt(list(string()), map(), string()) -> string().
 xac_wne_match_adt(Ks, C2a, Cur) ->
@@ -1550,19 +2011,37 @@ xac_wne_match_adt(Ks, C2a, Cur) ->
             end
     end.
 
-%% Filter `ctors` keeping those absent from `seen`.
+%% Filter ADT constructor descriptors `ctors` keeping original names of variants not exhausted by `seen` or `rows-m`.
 % local
-% -spec xac_wne_missing(list(string()), map(), list(string())) -> list(string()).
-xac_wne_missing(Ctors, Seen, Acc) ->
+% -spec xac_wne_missing(list(list()), map(), map(), map(), map(), list(string())) -> list(string()).
+xac_wne_missing(Ctors, Seen, RowsM, AdtM, C2a, Acc) ->
     case (Ctors =:= nil orelse Ctors =:= []) of
         true -> lists:reverse(Acc);
         false ->
+            Cd = al_car(Ctors),
+            Clow = al_at(Cd, 0),
+            Orig = al_at(Cd, 1),
+            Cov = case (not al_null(maps:get(Clow, Seen, nil))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    begin
+                        Rs = al_map_get_or(RowsM, Clow, nil),
+                        case (is_list(Rs) andalso Rs =/= []) of
+                            true ->
+                                xac_wne_rows_exhaust_p(Rs, al_at(Cd, 3), AdtM, C2a, 8);
+                            false -> nil
+                        end
+                    end
+            end,
             xac_wne_missing(
                 al_cdr(Ctors),
                 Seen,
-                case al_null(maps:get(al_car(Ctors), Seen, nil)) of
-                    true -> al_cons(al_car(Ctors), Acc);
-                    false -> Acc
+                RowsM,
+                AdtM,
+                C2a,
+                case al_truthy(Cov) of
+                    true -> Acc;
+                    false -> al_cons(Orig, Acc)
                 end
             )
     end.
@@ -1587,25 +2066,25 @@ xac_wne_walk(Stk, AdtM, C2a, Ws) ->
                         false ->
                             Ws1 = case ((H =:= "match") andalso al_pairp(al_cdr(Elems)) andalso al_pairp(al_cdr(al_cdr(Elems)))) of
                                 true ->
-                                    Sr = xac_wne_scan_arms(al_cdr(al_cdr(Elems)), C2a, nil, #{}),
-                                    Tname = case al_truthy(al_car(Sr)) of
+                                    Sr = xac_wne_scan_arms(al_cdr(al_cdr(Elems)), C2a, nil, #{}, #{}, #{}),
+                                    Tlow = case al_truthy(al_at(Sr, 0)) of
                                         true -> "";
-                                        false -> xac_wne_match_adt(maps:keys(al_cdr(Sr)), C2a, "")
+                                        false -> xac_wne_match_adt(maps:keys(al_at(Sr, 1)), C2a, "")
                                     end,
-                                    Ctors = case (Tname =:= "") of
+                                    Rec = case (Tlow =:= "") of
                                         true -> nil;
-                                        false -> al_map_get_or(AdtM, Tname, nil)
+                                        false -> al_map_get_or(AdtM, Tlow, nil)
                                     end,
-                                    Miss = case (Ctors =:= nil orelse Ctors =:= []) of
+                                    Miss = case (Rec =:= nil orelse Rec =:= []) of
                                         true -> nil;
-                                        false -> xac_wne_missing(Ctors, al_cdr(Sr), nil)
+                                        false -> xac_wne_missing(al_at(Rec, 1), al_at(Sr, 2), al_at(Sr, 3), AdtM, C2a, nil)
                                     end,
                                     case (is_list(Miss) andalso Miss =/= []) of
                                         true ->
                                             al_cons(al_vec([
     "non-exhaustive",
-    Tname,
-    ("non-exhaustive match on " ++ Tname ++ ": missing " ++ string_join(Miss, ", ")),
+    al_at(Rec, 0),
+    ("non-exhaustive match on " ++ al_at(Rec, 0) ++ ": missing " ++ string_join(Miss, ", ")),
     al_at(Nd, 2),
     al_at(Nd, 3)
 ]), Ws);
@@ -1643,7 +2122,7 @@ xac_warn_analyze_non_exhaustive(Src) ->
             end
     end.
 
-%% Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+%% Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters (case-insensitive).
 % local
 % -spec xac_wia_params(list(list()), string(), list(list())) -> list(list()).
 xac_wia_params(Ps, Fname, Ws) ->
@@ -1652,12 +2131,13 @@ xac_wia_params(Ps, Fname, Ws) ->
         false ->
             P = al_car(Ps),
             Pk = al_at(P, 0),
-            case (Pk =:= sym) of
+            case ((Pk =:= sym) orelse (Pk =:= bsym)) of
                 true -> Nm = al_at(P, 1),
-                case ((Nm =:= "&rest") orelse
-                    (Nm =:= "&optional") orelse
-                    (Nm =:= "&key") orelse
-                    (Nm =:= "&body") orelse
+                Low = string:lowercase(Nm),
+                case ((Low =:= "&rest") orelse
+                    (Low =:= "&optional") orelse
+                    (Low =:= "&key") orelse
+                    (Low =:= "&body") orelse
                     ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 95))) of
                     true -> xac_wia_params(al_cdr(Ps), Fname, Ws);
                     false ->
@@ -1676,10 +2156,10 @@ xac_wia_params(Ps, Fname, Ws) ->
                 false -> case ((Pk =:= list) andalso
                     al_pairp(al_at(P, 1)) andalso
                     al_pairp(al_cdr(al_at(P, 1))) andalso
-                    (al_at(al_car(al_at(P, 1)), 0) =:= sym)) of
+                    ((al_at(al_car(al_at(P, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(P, 1)), 0) =:= bsym))) of
                     true -> Nm_1 = al_at(al_car(al_at(P, 1)), 1),
                     Ty = al_nth(1, al_at(P, 1)),
-                    IsAny = ((al_at(Ty, 0) =:= sym) andalso (al_at(Ty, 1) =:= "any")),
+                    IsAny = (xac_wu_sym_low(Ty) =:= "any"),
                     xac_wia_params(
                         al_cdr(Ps),
                         Fname,
@@ -1714,14 +2194,15 @@ xac_wia_walk(Forms, Ws) ->
                 false -> case (((H =:= "def") orelse (H =:= "def-")) andalso
                     (al_at(Nd, 0) =:= list) andalso
                     al_pairp(al_cdr(al_at(Nd, 1))) andalso
-                    al_pairp(al_cdr(al_cdr(al_at(Nd, 1))))) of
+                    al_pairp(al_cdr(al_cdr(al_at(Nd, 1)))) andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(al_at(Nd, 1)))))) of
                     true -> Elems = al_at(Nd, 1),
                     NmNd = al_nth(1, Elems),
-                    Fname = case (al_at(NmNd, 0) =:= sym) of
+                    Fname = case ((al_at(NmNd, 0) =:= sym) orelse (al_at(NmNd, 0) =:= bsym)) of
                         true -> al_at(NmNd, 1);
                         false -> case ((al_at(NmNd, 0) =:= list) andalso
                             al_pairp(al_at(NmNd, 1)) andalso
-                            (al_at(al_car(al_at(NmNd, 1)), 0) =:= sym)) of
+                            ((al_at(al_car(al_at(NmNd, 1)), 0) =:= sym) orelse (al_at(al_car(al_at(NmNd, 1)), 0) =:= bsym))) of
                             true -> al_at(al_car(al_at(NmNd, 1)), 1);
                             false -> ""
                         end
@@ -1734,11 +2215,10 @@ xac_wia_walk(Forms, Ws) ->
                             Ws1 = xac_wia_params(al_at(PNd, 1), Fname, Ws),
                             HasArrow = ((is_list(After) andalso After =/= []) andalso
                                 al_pairp(al_cdr(After)) andalso
-                                (al_at(al_car(After), 0) =:= sym) andalso
-                                (al_at(al_car(After), 1) =:= "->")),
+                                (xac_wu_sym_low(al_car(After)) =:= "->")),
                             RetAny = case al_truthy(HasArrow) of
                                 true ->
-                                    ((al_at(al_nth(1, After), 0) =:= sym) andalso (al_at(al_nth(1, After), 1) =:= "any"));
+                                    (xac_wu_sym_low(al_nth(1, After)) =:= "any");
                                 false -> nil
                             end,
                             Ws2 = case (not al_truthy(HasArrow)) of

@@ -2042,6 +2042,32 @@ def xal_st_dbg_parity() -> str | None:
             None
         ))):
         return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
+    elif (al_truthy(xa_xao_ae_worker_kind_ok_p(
+            "raw-f64-v2",
+            "x86_64-pc-windows-msvc",
+            [sym("f64"), sym("f64")],
+            [sym("f64")]
+        )) or
+        al_truthy(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "x86_64-linux",
+            [sym("i64")],
+            [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+        )) or
+        al_truthy(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "x86_64-pc-windows-msvc",
+            [sym("f64")],
+            [sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")]
+        )) or
+        (not al_truthy(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "aarch64-linux",
+            [sym("i64")],
+            [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+        ))) or
+        (not al_truthy(xa_xao_ae_worker_kind_ok_p("raw-f64-v2", "x86_64-linux", [sym("f64"), sym("f64")], [sym("f64")])))):
+        return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
     else:
         return None
 

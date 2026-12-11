@@ -2616,6 +2616,54 @@ func xalStDbgParity() *string {
 		return (!(dec == nil))
 	}()) {
 		return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
+	} else if (alTruthy(xaXaoAeWorkerKindOkP(
+			"raw-f64-v2",
+			"x86_64-pc-windows-msvc",
+			[]any{alSym("f64"), alSym("f64")},
+			[]any{alSym("f64")},
+		)) ||
+		alTruthy(xaXaoAeWorkerKindOkP(
+			"raw-mv",
+			"x86_64-linux",
+			[]any{alSym("i64")},
+			[]any{alSym("i64"), alSym("i64"), alSym("i64"), alSym("i64"), alSym("i64")},
+		)) ||
+		alTruthy(xaXaoAeWorkerKindOkP(
+			"raw-mv",
+			"x86_64-pc-windows-msvc",
+			[]any{alSym("f64")},
+			[]any{
+				alSym("f64"),
+				alSym("f64"),
+				alSym("f64"),
+				alSym("f64"),
+				alSym("f64"),
+				alSym("f64"),
+				alSym("f64"),
+			},
+		)) ||
+		(!alTruthy(xaXaoAeWorkerKindOkP(
+			"raw-mv",
+			"aarch64-linux",
+			[]any{alSym("i64")},
+			[]any{
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+				alSym("i64"),
+			},
+		))) ||
+		(!(alTruthy(xaXaoAeWorkerKindOkP(
+			"raw-f64-v2",
+			"x86_64-linux",
+			[]any{alSym("f64"), alSym("f64")},
+			[]any{alSym("f64")},
+		))))) {
+		return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
 	} else {
 		return nil
 	}

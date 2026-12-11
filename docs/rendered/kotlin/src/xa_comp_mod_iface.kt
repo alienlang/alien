@@ -4392,40 +4392,47 @@ fun xaXifAbiGuardsP(xs: Any?): Any? {
     }
 }
 
-// True when rep list `rs` contains at least one `f64` representation.
-fun xaXifAbiHasF64P(rs: Any?): Any? {
+// Count `(ngpr . nfp)` representations in rep list `rs`.
+fun xaXifAbiCntReps(rs: Any?, ng: Any?, nf: Any?): Any? {
     when {
         rs == null -> {
-            return null
+            return Pair(ng, nf)
         }
         rs.first.toString() == "f64" -> {
-            return true
+            return xaXifAbiCntReps(rs.second, ng, nf + 1L)
         }
         else -> {
-            return xaXifAbiHasF64P(rs.second)
+            return xaXifAbiCntReps(rs.second, ng + 1L, nf)
         }
     }
 }
 
-// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-fun xaXifAbiWorkerKindOkP(k: Any?, ps: Any?, rs: Any?): Any? {
+// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+fun xaXifAbiWorkerKindOkP(k: Any?, tgt: Any?, ps: Any?, rs: Any?): Any? {
     val nrs = xaListLen(rs)
     val nps = xaListLen(ps)
+    val rc = xaXifAbiCntReps(rs, 0L, 0L)
+    val ng = rc.first
+    val nf = rc.second
+    val win64 = (stringFind(tgt, "windows", 0L) >= 0L || tgt == "win64")
+    val x64 = (win64 != null || stringFind(tgt, "x86_64", 0L) >= 0L || stringFind(tgt, "x86-64", 0L) >= 0L)
+    val mvOk = (nrs >= 2L && nrs <= 8L && (!(x64 != null) || ng <= 4L) && (!(win64 != null) || nf <= 6L))
+    val v2Ok = (!(win64 != null) && nps <= 32L && (xaXifAbiCntReps(ps, 0L, 0L)).second > 0L)
     when {
         (k == "raw-f64" || k == "raw-f64+unchecked") -> {
-            return (nrs == 1L && (xaXifAbiHasF64P(ps) != null || xaXifAbiHasF64P(rs) != null))
+            return (nrs == 1L && ((xaXifAbiCntReps(ps, 0L, 0L)).second > 0L || nf > 0L))
         }
         k == "unchecked" -> {
             return nrs == 1L
         }
         (k == "raw-f64-v2" || k == "raw-f64-v2+unchecked") -> {
-            return (nrs == 1L && nps <= 32L && xaXifAbiHasF64P(ps) != null)
+            return (nrs == 1L && v2Ok != null)
         }
         (k == "raw-mv" || k == "raw-mv+unchecked") -> {
-            return (nrs >= 2L && nrs <= 8L)
+            return mvOk
         }
         (k == "raw-f64-v2+raw-mv" || k == "raw-f64-v2+raw-mv+unchecked") -> {
-            return (nrs >= 2L && nrs <= 8L && nps <= 32L && xaXifAbiHasF64P(ps) != null)
+            return (mvOk != null && v2Ok != null)
         }
         else -> {
             return null
@@ -4434,7 +4441,7 @@ fun xaXifAbiWorkerKindOkP(k: Any?, ps: Any?, rs: Any?): Any? {
 }
 
 // True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+// `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 fun xaXifAbiEntryValidP(m: Any?): Any? {
     val ab = xaXifAbiField(m, "abi")
     val pv = xaXifAbiField(m, "provider")
@@ -4468,7 +4475,10 @@ fun xaXifAbiEntryValidP(m: Any?): Any? {
         pairp(dg) &&
         xaXifAbiGuardsP(dg.second) != null &&
         pairp(wk) &&
-        xaXifAbiWorkerKindOkP((nth(1L, wk)).toString(), ps.second, rs.second) != null &&
+        pairp(wk.second) &&
+        wk.second.second == null &&
+        symbolp(nth(1L, wk)) &&
+        xaXifAbiWorkerKindOkP((nth(1L, wk)).toString(), nth(1L, tg), ps.second, rs.second) != null &&
         nth(2L, m) == xaXifAbiEntryWsym(m))
 }
 
@@ -4549,6 +4559,43 @@ fun xaXifAbiEntrySelftest(): Any? {
     )
     val badName = Pair("abi-entry", Pair("other", r.second.second))
     val badAbi = xaXifAbiStSet(r, "abi", listOf("abi", 2L))
+    val badW64V2 = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-f64-v2",
+        listOf("f64", "f64"),
+        listOf("f64"),
+        null,
+        "x86_64-pc-windows-msvc",
+        "o2",
+        obj
+    )
+    val badX64Mv = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-mv",
+        listOf("i64"),
+        listOf("i64", "i64", "i64", "i64", "i64"),
+        null,
+        "x86_64-linux",
+        "o2",
+        obj
+    )
+    val badW64Mvf = xaXifAbiEntryMk(
+        "k",
+        "m1",
+        "raw-mv",
+        listOf("f64"),
+        listOf("f64", "f64", "f64", "f64", "f64", "f64", "f64"),
+        null,
+        "x86_64-pc-windows-msvc",
+        "o2",
+        obj
+    )
+    val wkStr0 = xaXifAbiStSet(r, "worker-kind", listOf("worker-kind", "unchecked"))
+    val wkStr = Pair("abi-entry", Pair("rows", Pair(xaXifAbiEntryWsym(wkStr0), wkStr0.second.second.second)))
+    val wkExt0 = xaXifAbiStSet(r, "worker-kind", listOf("worker-kind", "unchecked", "extra"))
+    val wkExt = Pair("abi-entry", Pair("rows", Pair(xaXifAbiEntryWsym(wkExt0), wkExt0.second.second.second)))
     val items = listOf(
         listOf("xif-meta", r),
         listOf("xif-sig", "f", 1L, null),
@@ -4573,6 +4620,11 @@ fun xaXifAbiEntrySelftest(): Any? {
         Pair("no-provider", !(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", listOf("provider", ""))) != null)),
         Pair("tampered", !(xaXifAbiEntryValidP(badName) != null)),
         Pair("version", !(xaXifAbiEntryValidP(badAbi) != null)),
+        Pair("win64-v2", !(xaXifAbiEntryValidP(badW64V2) != null)),
+        Pair("x64-mv5g", !(xaXifAbiEntryValidP(badX64Mv) != null)),
+        Pair("win64-mv7f", !(xaXifAbiEntryValidP(badW64Mvf) != null)),
+        Pair("wk-str", !(xaXifAbiEntryValidP(wkStr) != null)),
+        Pair("wk-extra", !(xaXifAbiEntryValidP(wkExt) != null)),
         Pair("stale", xaXifAbiEntryStaleItems(items) == listOf(items.first, nth(1L, items))),
         Pair("no-records-eq", run {
             val xs = listOf(listOf("xif-sig", "f", 1L, null))

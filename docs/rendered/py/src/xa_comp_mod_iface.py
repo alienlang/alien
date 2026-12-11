@@ -3586,42 +3586,60 @@ def xa_xif_abi_guards_p(xs):
     else:
         return None
 
-# True when rep list `rs` contains at least one `f64` representation.
-def xa_xif_abi_has_f64_p(rs):
+# Count `(ngpr . nfp)` representations in rep list `rs`.
+def xa_xif_abi_cnt_reps(rs, ng, nf):
     if (rs is None):
-        return None
+        return cons(ng, nf)
     elif al_equal(str(head(rs)), "f64"):
-        return True
+        return xa_xif_abi_cnt_reps(tail(rs), ng, al_wrap((nf + 1)))
     else:
-        return xa_xif_abi_has_f64_p(tail(rs))
+        return xa_xif_abi_cnt_reps(tail(rs), al_wrap((ng + 1)), nf)
 
-# True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-def xa_xif_abi_worker_kind_ok_p(k, ps, rs):
+# True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+def xa_xif_abi_worker_kind_ok_p(k, tgt, ps, rs):
     nrs = xa_list_len(rs)
     nps = xa_list_len(ps)
+    rc = xa_xif_abi_cnt_reps(rs, 0, 0)
+    ng = head(rc)
+    nf = tail(rc)
+    win64 = (al_bool((string_find(tgt, "windows", 0) >= 0)) or al_equal(tgt, "win64"))
+    x64 = (
+        win64
+        if al_truthy(win64)
+        else (al_bool((string_find(tgt, "x86_64", 0) >= 0)) or al_bool((string_find(tgt, "x86-64", 0) >= 0)))
+    )
+    mv_ok = (
+        al_bool((nrs >= 2)) and
+        (
+            al_bool((nrs <= 8)) and
+            (
+                (al_bool((not al_truthy(x64))) or al_bool((ng <= 4))) and
+                (al_bool((not al_truthy(win64))) or al_bool((nf <= 6)))
+            )
+        )
+    )
+    v2_ok = (
+        al_bool((not al_truthy(win64))) and
+        (al_bool((nps <= 32)) and al_bool((tail(xa_xif_abi_cnt_reps(ps, 0, 0)) > 0)))
+    )
     if (al_equal(k, "raw-f64") or al_equal(k, "raw-f64+unchecked")):
         return (
-            al_or(xa_xif_abi_has_f64_p(ps), lambda: xa_xif_abi_has_f64_p(rs))
-            if al_num_eq(nrs, 1)
-            else None
+            al_bool(al_num_eq(nrs, 1)) and
+            (al_bool((tail(xa_xif_abi_cnt_reps(ps, 0, 0)) > 0)) or al_bool((nf > 0)))
         )
     elif al_equal(k, "unchecked"):
         return al_bool(al_num_eq(nrs, 1))
     elif (al_equal(k, "raw-f64-v2") or al_equal(k, "raw-f64-v2+unchecked")):
-        return ((xa_xif_abi_has_f64_p(ps) if (nps <= 32) else None) if al_num_eq(nrs, 1) else None)
+        return (v2_ok if al_num_eq(nrs, 1) else None)
     elif (al_equal(k, "raw-mv") or al_equal(k, "raw-mv+unchecked")):
-        return (al_bool((nrs >= 2)) and al_bool((nrs <= 8)))
+        return mv_ok
     elif (al_equal(k, "raw-f64-v2+raw-mv") or al_equal(k, "raw-f64-v2+raw-mv+unchecked")):
-        return (
-            ((xa_xif_abi_has_f64_p(ps) if (nps <= 32) else None) if (nrs <= 8) else None)
-            if (nrs >= 2)
-            else None
-        )
+        return (v2_ok if al_truthy(mv_ok) else None)
     else:
         return None
 
 # True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-# `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+# `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 def xa_xif_abi_entry_valid_p(m):
     ab = xa_xif_abi_field(m, "abi")
     pv = xa_xif_abi_field(m, "provider")
@@ -3656,8 +3674,20 @@ def xa_xif_abi_entry_valid_p(m):
                                                                                         (
                                                                                             (
                                                                                                 (
-                                                                                                    al_equal(nth(2, m), xa_xif_abi_entry_wsym(m))
-                                                                                                    if al_truthy(xa_xif_abi_worker_kind_ok_p(str(nth(1, wk)), tail(ps), tail(rs)))
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                al_equal(nth(2, m), xa_xif_abi_entry_wsym(m))
+                                                                                                                if al_truthy(xa_xif_abi_worker_kind_ok_p(str(nth(1, wk)), nth(1, tg), tail(ps), tail(rs)))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if symbolp(nth(1, wk))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if (tail(tail(wk)) is None)
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if pairp(tail(wk))
                                                                                                     else None
                                                                                                 )
                                                                                                 if pairp(wk)
@@ -3775,6 +3805,19 @@ def xa_xif_abi_entry_selftest():
     r2 = xa_xif_abi_entry_mk("rows", "m2", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0, [sym("len-lin"), 1, [1, 1]]]], "x86_64-linux", "o2", obj)
     bad_name = cons(sym("abi-entry"), cons("other", tail(tail(r))))
     bad_abi = xa_xif_abi_st_set(r, "abi", [sym("abi"), 2])
+    bad_w64_v2 = xa_xif_abi_entry_mk("k", "m1", "raw-f64-v2", [sym("f64"), sym("f64")], [sym("f64")], None, "x86_64-pc-windows-msvc", "o2", obj)
+    bad_x64_mv = xa_xif_abi_entry_mk("k", "m1", "raw-mv", [sym("i64")], [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")], None, "x86_64-linux", "o2", obj)
+    bad_w64_mvf = xa_xif_abi_entry_mk("k", "m1", "raw-mv", [sym("f64")], [sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")], None, "x86_64-pc-windows-msvc", "o2", obj)
+    wk_str0 = xa_xif_abi_st_set(r, "worker-kind", [sym("worker-kind"), "unchecked"])
+    wk_str = cons(
+        sym("abi-entry"),
+        cons("rows", cons(xa_xif_abi_entry_wsym(wk_str0), tail(tail(tail(wk_str0)))))
+    )
+    wk_ext0 = xa_xif_abi_st_set(r, "worker-kind", [sym("worker-kind"), sym("unchecked"), sym("extra")])
+    wk_ext = cons(
+        sym("abi-entry"),
+        cons("rows", cons(xa_xif_abi_entry_wsym(wk_ext0), tail(tail(tail(wk_ext0)))))
+    )
     items = [
         [sym("xif-meta"), r],
         [sym("xif-sig"), "f", 1, None],
@@ -3818,6 +3861,11 @@ def xa_xif_abi_entry_selftest():
         ),
         cons("tampered", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_name))))),
         cons("version", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_abi))))),
+        cons("win64-v2", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_w64_v2))))),
+        cons("x64-mv5g", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_x64_mv))))),
+        cons("win64-mv7f", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_w64_mvf))))),
+        cons("wk-str", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(wk_str))))),
+        cons("wk-extra", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(wk_ext))))),
         cons("stale", al_equal(xa_xif_abi_entry_stale_items(items), [head(items), nth(1, items)])),
         cons(
             "no-records-eq",
