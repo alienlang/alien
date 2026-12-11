@@ -417,7 +417,7 @@ xca_step_alu(C, St, Ins, Idx) ->
         end,
         NeedVn = ((not (N =:= 31)) andalso (not (D =:= N)) andalso (Va0 =:= nil orelse Va0 =:= [])),
         Va = case al_truthy(NeedVn) of
-            true -> xcb_fresh(Idx);
+            true -> ("n" ++ al_str(Idx));
             false -> Va0
         end,
         St2 = case al_truthy(NeedVn) of
@@ -494,7 +494,7 @@ xca_step_addi(C, St, Ins, Idx) ->
                 false -> nil
             end,
             Va = case al_truthy(NeedVn) of
-                true -> xcb_fresh(Idx);
+                true -> ("n" ++ al_str(Idx));
                 false -> Va0
             end,
             St2 = case al_truthy(NeedVn) of
@@ -553,7 +553,10 @@ xca_step_bfm(C, St, Ins, Idx) ->
     Immr = al_nth(3, Ins),
     Imms = al_nth(4, Ins),
     A = xca_rz(St, al_nth(2, Ins)),
-    Vn = xcb_vn(St, al_nth(2, Ins)),
+    Vn = case (al_nth(2, Ins) =:= 31) of
+        true -> nil;
+        false -> xcb_vn(St, al_nth(2, Ins))
+    end,
     LslK = case ((not al_truthy(Sg)) andalso (Imms < 63) andalso (al_wrap((Imms + 1)) =:= Immr)) of
         true -> al_wrap((64 - Immr));
         false -> -1
@@ -705,11 +708,14 @@ xca_step_mul(C, St, Ins, Idx) ->
                             false -> 63
                         end)
                     );
-                    false -> case ((Op =:= udiv32) orelse
-                        (Op =:= rorv32) orelse
-                        al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
-                        true -> xct_zext(xct_data([A, B]), 32);
-                        false -> xct_data([A, B])
+                    false -> case ((Op =:= asrv) andalso al_truthy(xct_fx(A))) of
+                        true -> al_put(xct_data([A, B]), 4, true);
+                        false -> case ((Op =:= udiv32) orelse
+                            (Op =:= rorv32) orelse
+                            al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
+                            true -> xct_zext(xct_data([A, B]), 32);
+                            false -> xct_data([A, B])
+                        end
                     end
                 end
             end

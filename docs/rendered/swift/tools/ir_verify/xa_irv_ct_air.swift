@@ -2896,10 +2896,12 @@ func xctEvalShift(_ c: XaiCfgMap, _ op: String, _ dst: String, _ args: [Any]) ->
     if !(xctAllP([a, cnt])) {
         return c
     } else if k == nil {
+        let r0 = xctData([a, cnt])
+        let r = ((op == "l.sar" && xctFx(a) != nil) ? r0.merging([4: true]) { _, new in new } : r0)
         return xctDef(
             (xctS(cnt) != nil ? xctViol(c, xctWhere(c) + ": secret variable shift count in " + op) : c),
             dst,
-            xctData([a, cnt])
+            r
         )
     } else if op == "l.shl" {
         let c1 = (xctFx(a) != nil ? c.merging(["cdefs": c["cdefs"].merging(["sh3:" + dst: xctVn(c, nth(0, args))]) { _, new in new }]) { _, new in new } : c)
