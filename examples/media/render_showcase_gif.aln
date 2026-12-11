@@ -24,6 +24,8 @@
 (import media_lut :as mlut)
 (import media_filter :as mfilt)
 (import media_pipeline :as mp)
+(import media_tile :as mt)
+(import media_meta :as mm)
 
 ;; Unwraps a Result value or aborts with a clear message.
 (def- (unwrap a) ((r (res/Result a str)) (ctx str)) -> a
@@ -86,7 +88,7 @@
       ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549) ((fx= ch 88) 23213)
       ((fx= ch 89) 23186) ((fx= ch 90) 29351)
       ((fx= ch 45) 448) ((fx= ch 43) 1488) ((fx= ch 40) 10530) ((fx= ch 41) 8778)
-      ((fx= ch 46) 2) ((fx= ch 58) 1040) ((fx= ch 62) 17492) ((fx= ch 47) 4772)
+      ((fx= ch 46) 2) ((fx= ch 44) 20) ((fx= ch 58) 1040) ((fx= ch 62) 17492) ((fx= ch 47) 4772)
       ((fx= ch 33) 9346) ((fx= ch 37) 21673) ((fx= ch 61) 3640) ((fx= ch 124) 9362)
       ((fx= ch 48) 31599) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
       ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
@@ -184,6 +186,22 @@
          ((s5 !strbuf) (strbuf-push-str! s4 tiff)))
     (strbuf-to-str (strbuf-push-str! s5 (sub jpeg 2 (len jpeg))))))
 
+;; Injects an APP1 XMP segment right after JPEG SOI (FF D8).
+(def- inject-jpeg-xmp ((jpeg str) (xmp-xml str)) -> str
+  (let* ((ns "http://ns.adobe.com/xap/1.0/")
+         (seg-len (fx+ 2 (fx+ (fx+ (len ns) 1) (len xmp-xml))))
+         ((sb !strbuf) (strbuf-new (fx+ (len jpeg) (fx+ seg-len 2))))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 255) 216))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 255) 225))
+         ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s2 (fxshr seg-len 8)) (fxand seg-len 255)))
+         ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-str! s3 ns) 0))
+         ((s5 !strbuf) (strbuf-push-str! s4 xmp-xml)))
+    (strbuf-to-str (strbuf-push-str! s5 (sub jpeg 2 (len jpeg))))))
+
+;; Unwraps an optional byte-string length (0 when nil).
+(def- opt-str-len ((o (? str))) -> i64
+  (if (null o) 0 (len o)))
+
 ;; Blits a packed RGB8 or RGBA8 Frame centered inside viewport (vx, vy, vw, vh) using nearest integer scale.
 (def- blit-frame-loop ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (fw i64) (fh i64) (fch i64)
                        (ox i64) (oy i64) (dw i64) (dh i64) (x i64) (y i64)) -> !u8-vec
@@ -235,12 +253,12 @@
                                   (if (fx= stage 1) 14 18) (if (fx= stage 1) 66 26) (if (fx= stage 1) 102 46)))
          ((b2 !u8-vec) (draw-box b1 cw ch 14 358 144 28
                                  (if (fx= stage 1) 56 38) (if (fx= stage 1) 189 52) (if (fx= stage 1) 248 86)))
-         ((b3 !u8-vec) (draw-text b2 cw ch "1. EXIF-6 RAW" 0 28 369 1 230 238 252))
+         ((b3 !u8-vec) (draw-text b2 cw ch "1. EXIF + META" 0 26 369 1 230 238 252))
          ((b4 !u8-vec) (fill-rect b3 cw ch 168 358 312 386
                                   (if (fx= stage 2) 14 18) (if (fx= stage 2) 66 26) (if (fx= stage 2) 102 46)))
          ((b5 !u8-vec) (draw-box b4 cw ch 168 358 144 28
                                  (if (fx= stage 2) 52 38) (if (fx= stage 2) 211 52) (if (fx= stage 2) 153 86)))
-         ((b6 !u8-vec) (draw-text b5 cw ch "2. D4 ORIENT" 0 184 369 1 230 238 252))
+         ((b6 !u8-vec) (draw-text b5 cw ch "2. THUMB + ROI" 0 180 369 1 230 238 252))
          ((b7 !u8-vec) (fill-rect b6 cw ch 322 358 466 386
                                   (if (fx= stage 3) 14 18) (if (fx= stage 3) 66 26) (if (fx= stage 3) 102 46)))
          ((b8 !u8-vec) (draw-box b7 cw ch 322 358 144 28
@@ -312,20 +330,28 @@
                                   (res/None) stages (mp/NoResize))))))
       (unwrap (mp/pipeline-run src spec flim plim) "pipeline-run"))))
 
-;; Builds all 18 live-rendered showcase frames and delays from real codec outputs.
+;; Builds all 18 live-rendered Studio v2 showcase frames and delays from real codec outputs.
 (def- build-showcase-frames () -> (pair (list img/Image) (list i64))
   (let* ((flim (mf/frame-default-limits))
          (plim (mf/pipeline-default-limits))
          (mlim (md/media-default-limits))
+         (tlim (mt/tile-default-limits))
          (side-buf (fill-sideways-loop (u8-vec-make (fx* 160 (fx* 112 3)) 0) 0 0))
          (side-img (unwrap (img/image-make 160 112 3 8 side-buf) "side-img"))
          (raw-jpg (unwrap (jenc/jpeg-encode side-img 88) "seed-jpeg"))
-         (exif-jpg (inject-jpeg-exif raw-jpg 6))
-         (ori (unwrap (mex/exif-jpeg-orientation exif-jpg) "exif-ori"))
+         (exif-jpg (inject-jpeg-xmp (inject-jpeg-exif raw-jpg 6)
+                                    "<x:xmpmeta>ALIEN MEDIA STUDIO V2</x:xmpmeta>"))
+         (pr (unwrap (mt/media-probe exif-jpg tlim) "probe"))
+         (meta (unwrap (mm/media-extract-meta exif-jpg (mm/meta-default-limits)) "extract-meta"))
+         (ori (mt/mediaprobe-orientation pr))
+         (exif-b (opt-str-len (mm/mediameta-exif meta)))
+         (xmp-b (opt-str-len (mm/mediameta-xmp meta)))
          (dec-raw (unwrap (md/decode-image-raster-limits-only-opts exif-jpg mlim 'none t) "decode-raw"))
          (dec-ori (unwrap (md/decode-image-raster-limits-only-opts exif-jpg mlim 'all t) "decode-ori"))
          (f-raw (md/decodedmedia-frame dec-raw))
          (f-ori (md/decodedmedia-frame dec-ori))
+         (f-thumb (mt/thumbresult-frame (unwrap (mt/media-decode-thumbnail-meta exif-jpg 28 40 t tlim) "thumb-1/4")))
+         (f-roi (unwrap (mt/media-decode-region exif-jpg 40 28 80 56 tlim) "roi-center50"))
          (lut (mlut/lut-g5-reference-33))
          (f-p0 (grade-frame f-ori 0 lut flim plim))
          (f-p1 (grade-frame f-ori 1 lut flim plim))
@@ -343,15 +369,19 @@
          (rt-vp8l (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-vp8l mlim 'all t) "rt-vp8l")))
          (rt-png (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-png mlim 'all t) "rt-png")))
          (bj (len enc-jpg)) (bv (len enc-vp8)) (bl (len enc-vp8l)) (bp (len enc-png))
-         (s-ori (cat "DETECTED EXIF ORIENTATION: " (str ori) " (90 CW)"))
-         (im0 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "AUTO-ORIENT: OFF (STORED SIDEWAYS)" bj bv bl bp 0))
-         (im1 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "READING APP1 TIFF IFD0 TAG 0X0112" bj bv bl bp 0))
-         (im2 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "LOSSLESS D4 TRANSFORM READY" bj bv bl bp 0))
-         (im3 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "SNAPPING TO UPRIGHT PORTRAIT..." bj bv bl bp 0))
-         (im4 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "AUTO-ORIENT: ON (BIJECTIVE D4 SWAP)" bj bv bl bp 0))
-         (im5 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "160X112 -> 112X160 ZERO-LOSS ROTATE" bj bv bl bp 0))
-         (im6 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "PROVEN BIJECTION IN LEAN 4 (P15)" bj bv bl bp 0))
-         (im7 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "ENTERING LIVE CAMERA PIPELINE..." bj bv bl bp 0))
+         (s-probe (cat "PROBE: JPEG " (str (mt/mediaprobe-width pr)) "X" (str (mt/mediaprobe-height pr))
+                       " 3CH EXIF-" (str ori)))
+         (s-meta (cat "META: EXIF " (str exif-b) " B | XMP " (str xmp-b) " B | ICC 0 B"))
+         (s-thumb (cat "1/4 THUMB: " (str (mf/frame-width f-thumb)) " X " (str (mf/frame-height f-thumb)) " (16X FEWER PX)"))
+         (s-roi (cat "ROI CROP: (40,28) " (str (mf/frame-width f-roi)) " X " (str (mf/frame-height f-roi))))
+         (im0 (render-base-frame f-raw 1 "STAGE 1: PROBE + RAW EXIF-6" s-probe "HEADER PROBE: ZERO RASTER ALLOC" bj bv bl bp 0))
+         (im1 (render-base-frame f-raw 1 "STAGE 1: METADATA INSPECTOR" s-meta "XMP: ALIEN MEDIA STUDIO V2" bj bv bl bp 0))
+         (im2 (render-base-frame f-ori 1 "STAGE 1: EXIF D4 AUTO-ORIENT" s-probe "160X112 -> 112X160 ZERO-LOSS D4" bj bv bl bp 0))
+         (im3 (render-base-frame f-ori 1 "STAGE 1: EXIF D4 AUTO-ORIENT" s-meta "PROVEN BIJECTION IN LEAN 4 (P15)" bj bv bl bp 0))
+         (im4 (render-base-frame f-thumb 2 "STAGE 2: FAST 1/4 THUMBNAIL" s-thumb "DECODETHUMBNAIL: ASPECT-PRESERVING" bj bv bl bp 0))
+         (im5 (render-base-frame f-thumb 2 "STAGE 2: FAST 1/4 THUMBNAIL" s-thumb "EXIF-6 D4 APPLIED ON THUMBNAIL" bj bv bl bp 0))
+         (im6 (render-base-frame f-roi 2 "STAGE 2: INTERACTIVE ROI CROP" s-roi "DECODEREGION: CENTER 50% BOUNDED" bj bv bl bp 0))
+         (im7 (render-base-frame f-roi 2 "STAGE 2: INTERACTIVE ROI CROP" s-roi "ENTERING LIVE 3D LUT PIPELINE..." bj bv bl bp 0))
          (im8 (render-base-frame f-p0 3 "STAGE 3: PRESET 0 - ORIGINAL" "PIPELINE: PURE-ALIEN GRADE" "PRESET: ORIGINAL (IDENTITY)" bj bv bl bp 0))
          (im9 (render-base-frame f-p1 3 "STAGE 3: PRESET 1 - WARM FILM" "PIPELINE: MATRIX + CONTRAST + GRAIN" "PRESET: WARM FILM" bj bv bl bp 0))
          (im10 (render-base-frame f-p2 3 "STAGE 3: PRESET 2 - CRISP MONO" "PIPELINE: DESAT + CONTRAST + VIG" "PRESET: CRISP MONO" bj bv bl bp 0))
@@ -363,7 +393,7 @@
          (im16 (render-base-frame rt-vp8l 4 "STAGE 4: LIVE WEBP VP8L LOSSLESS" "ENCODER: WEBP VP8L (RFC 9649)" (cat "OUTPUT: " (str bl) " BYTES (ROUND-TRIP OK)") bj bv bl bp 3))
          (im17 (render-base-frame rt-png 4 "STAGE 4: LIVE PNG LOSSLESS" "ENCODER: PNG DEFLATE + PAETH" (cat "OUTPUT: " (str bp) " BYTES (ROUND-TRIP OK)") bj bv bl bp 4)))
     (cons (list im0 im1 im2 im3 im4 im5 im6 im7 im8 im9 im10 im11 im12 im13 im14 im15 im16 im17)
-          (list 35 35 35 35 40 40 40 40 50 55 55 55 55 65 70 70 70 85))))
+          (list 45 45 45 45 55 55 55 55 45 50 50 50 50 65 70 70 70 85))))
 
 ;; Reads little-endian u16 from str at offset off.
 (def- read-u16le ((s str) (off i64)) -> i64

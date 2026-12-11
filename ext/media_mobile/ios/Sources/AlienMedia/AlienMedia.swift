@@ -72,6 +72,76 @@ public struct AlienMediaMeta: Equatable, Sendable {
     public let icc: Data?
     public let exif: Data?
     public let xmp: Data?
+
+    public init(icc: Data?, exif: Data?, xmp: Data?) {
+        self.icc = icc
+        self.exif = exif
+        self.xmp = xmp
+    }
+
+    public var hasIcc: Bool { !(icc?.isEmpty ?? true) }
+    public var hasExif: Bool { !(exif?.isEmpty ?? true) }
+    public var hasXmp: Bool { !(xmp?.isEmpty ?? true) }
+
+    public var totalBytes: Int {
+        (icc?.count ?? 0) + (exif?.count ?? 0) + (xmp?.count ?? 0)
+    }
+
+    /// Safely decodes raw XMP bytes as UTF-8, or returns `nil` when absent or invalid UTF-8.
+    public var xmpString: String? {
+        guard let xmp = xmp, !xmp.isEmpty else { return nil }
+        return String(data: xmp, encoding: .utf8)
+    }
+
+    /// Parses EXIF IFD0 orientation (`1..8`) from the normalized TIFF payload, defaulting to `1`.
+    public var exifOrientation: Int32 {
+        guard let exif = exif, exif.count >= 8 else { return 1 }
+        let b0 = exif[exif.startIndex]
+        let b1 = exif[exif.startIndex + 1]
+        let littleEndian: Bool
+        if b0 == 0x49 && b1 == 0x49 {
+            littleEndian = true
+        } else if b0 == 0x4d && b1 == 0x4d {
+            littleEndian = false
+        } else {
+            return 1
+        }
+        func readU16(_ off: Int) -> UInt16? {
+            guard off >= 0 && off + 2 <= exif.count else { return nil }
+            let i = exif.startIndex + off
+            let lo = UInt16(exif[i])
+            let hi = UInt16(exif[i + 1])
+            return littleEndian ? (lo | (hi << 8)) : ((lo << 8) | hi)
+        }
+        func readU32(_ off: Int) -> UInt32? {
+            guard off >= 0 && off + 4 <= exif.count else { return nil }
+            let i = exif.startIndex + off
+            let v0 = UInt32(exif[i])
+            let v1 = UInt32(exif[i + 1])
+            let v2 = UInt32(exif[i + 2])
+            let v3 = UInt32(exif[i + 3])
+            return littleEndian
+                ? (v0 | (v1 << 8) | (v2 << 16) | (v3 << 24))
+                : ((v0 << 24) | (v1 << 16) | (v2 << 8) | v3)
+        }
+        guard readU16(2) == 42, let ifdOffU32 = readU32(4) else { return 1 }
+        let ifdOff = Int(ifdOffU32)
+        guard let count = readU16(ifdOff) else { return 1 }
+        let entries = min(Int(count), 64)
+        for idx in 0..<entries {
+            let eOff = ifdOff + 2 + idx * 12
+            guard let tag = readU16(eOff), let typ = readU16(eOff + 2), let cnt = readU32(eOff + 4) else {
+                break
+            }
+            if tag == 0x0112 && typ == 3 && cnt == 1 {
+                if let val = readU16(eOff + 8), val >= 1 && val <= 8 {
+                    return Int32(val)
+                }
+                return 1
+            }
+        }
+        return 1
+    }
 }
 
 public enum AlienMedia {

@@ -953,7 +953,17 @@ export class AlienMediaWasm {
       const icc = iccLen > 0 ? new Uint8Array(mem, usePtr, iccLen).slice() : null;
       const exif = exifLen > 0 ? new Uint8Array(mem, usePtr + iccLen, exifLen).slice() : null;
       const xmp = xmpLen > 0 ? new Uint8Array(mem, usePtr + iccLen + exifLen, xmpLen).slice() : null;
-      return { icc, exif, xmp };
+      const xmpText = xmp !== null ? textDecoder.decode(xmp) : null;
+      return {
+        icc,
+        exif,
+        xmp,
+        hasIcc: iccLen > 0,
+        hasExif: exifLen > 0,
+        hasXmp: xmpLen > 0,
+        totalBytes: totalLen,
+        xmpText,
+      };
     } finally {
       if (tmpPtr && this._exports && !this._trapped) {
         this._exports.alien_wasm_free(tmpPtr, tmpCap);
