@@ -3677,6 +3677,7 @@
     (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
     (vec "OsWholeSystemSafetyV2" 'proof "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" nil nil)
     (vec "OsWholeSystemSafetyV3" 'proof "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" nil nil)
+    (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
 
@@ -9666,6 +9667,8 @@
     ((equal label "OsWholeSystemSafetyV3.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetIpv6Extracted"
            "OsNetTcpSrvExtracted" "OsVaultV2Extracted" "OsUiV2SmExtracted" "OsAccessSafety"))
+    ((equal label "OsFsFlashJournalSafety.lean")
+     (list "Init"))
     ((equal label "OsWholeSystemObligations.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
@@ -10987,6 +10990,16 @@
              "W12e_witness_r41_both_store_phases"
              "W12e_witness_r42_all_4_media_phases_and_speaker_denied"
              "W12e_witness_r43_r44_same_boot_reboot_reset_and_nonparticipant")))
+    ((equal label "OsFsFlashJournalSafety.lean")
+     (rv-prefix-names "OsFsFlashJournalSafety."
+       (list "EJ1_handshake_and_single_fault_survival"
+             "EJ2_unbounded_restart_closure_no_rollback"
+             "EJ3_four_segment_floor_and_terminal_ro"
+             "EJ4_recovery_gated_e1_and_e2_blank_cert"
+             "EJ5_torn_pressure_bounds_and_post_recovery_count"
+             "EJ6_two_phase_promotion_unaffected_equiv_and_genesis_disjoint"
+             "EJ7_physical_wipe_non_forgery"
+             "EJ8_constructive_non_vacuity_and_refutation_witnesses")))
     ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
     ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
     (t nil)))
