@@ -128,8 +128,6 @@
           (ir/make-region "rv480_perm" (ir/EI32) 240 16 (ir/KState) owner)
           (ir/make-region "rv480_tw" (ir/EF32) 472 16 (ir/KState) owner)
           (ir/make-region "rv480_unp" (ir/EF32) 240 16 (ir/KState) owner)
-          (ir/make-region "rv512_perm" (ir/EI32) 512 16 (ir/KState) owner)
-          (ir/make-region "rv512_tw" (ir/EF32) 1008 16 (ir/KState) owner)
           ;; Invocation-local scratch buffers:
           (ir/make-region "rv_in24" (ir/EF32) 240 16 (ir/KScratch) owner)
           (ir/make-region "rv_lpr" (ir/EF32) 864 16 (ir/KScratch) owner)
@@ -143,14 +141,6 @@
           (ir/make-region "rv_ac12" (ir/EF32) 148 16 (ir/KScratch) owner)
           (ir/make-region "rv_ac24" (ir/EF32) 296 16 (ir/KScratch) owner)
           (ir/make-region "rv_yy" (ir/EF32) 388 16 (ir/KScratch) owner)
-          (ir/make-region "rv_x512" (ir/EF32) 512 16 (ir/KScratch) owner)
-          (ir/make-region "rv_h512" (ir/EF32) 512 16 (ir/KScratch) owner)
-          (ir/make-region "rv_f512r" (ir/EF32) 512 16 (ir/KScratch) owner)
-          (ir/make-region "rv_f512m" (ir/EF32) 512 16 (ir/KScratch) owner)
-          (ir/make-region "rv_x512r" (ir/EF32) 260 16 (ir/KScratch) owner)
-          (ir/make-region "rv_x512m" (ir/EF32) 260 16 (ir/KScratch) owner)
-          (ir/make-region "rv_h512r" (ir/EF32) 260 16 (ir/KScratch) owner)
-          (ir/make-region "rv_h512m" (ir/EF32) 260 16 (ir/KScratch) owner)
           (ir/make-region "rv_w480" (ir/EF32) 480 16 (ir/KScratch) owner)
           (ir/make-region "rv_f240r" (ir/EF32) 240 16 (ir/KScratch) owner)
           (ir/make-region "rv_f240m" (ir/EF32) 240 16 (ir/KScratch) owner)
@@ -242,11 +232,10 @@
             (ir/SStore f32 "rv_hvorb480" (ir/IVar "hi") (ir/XVar "hv"))
             (ir/SStore f32 "rv_hvorb480" (ir/IAdd (ir/IConst 479) (ir/IMulc -1 (ir/IVar "hi"))) (ir/XVar "hv")))))))
 
-  ;; Unpack `rv480_{perm,unp,tw}` and `rv512_{perm,tw}` via shared `nodes_fft` quarter-wave unpackers.
+  ;; Unpack `rv480_{perm,unp,tw}` via shared `nodes_fft` quarter-wave unpackers.
   (def- emit-unpack-fft-tables () -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append
-        (list
+      (list
           ;; `rv480_perm[0..239]` via flat depth-1 loop with running `(n0, n1, n2, n3)` counters (zero divisions/nesting).
           (ir/SLet "p0" i32 (ki32 0)) (ir/SLet "p1" i32 (ki32 0))
           (ir/SLet "p2" i32 (ki32 0)) (ir/SLet "p3" i32 (ki32 0))
@@ -300,8 +289,7 @@
                         (ir/SLet "ta" i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "km") (ir/XIdx (ir/IVar "tj"))))
                         (ir/SLet "dc" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "cb") (ir/XIdx (ir/IVar "tj"))))
                         (ir/SLet "ds" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "dc") (ir/XVar "sq"))))
-                      (nfft/emit-qcos-cs-store "rv480_qcos" "rv480_tw" 471 480 "ta" "dc" "ds"))))))))
-        (nfft/emit-unpack-fft-qcos "rv512" 512))))
+                      (nfft/emit-qcos-cs-store "rv480_qcos" "rv480_tw" 471 480 "ta" "dc" "ds"))))))))))
 
   ;; One-time frame-0 unpack guard: expands compact `KConst` tables into `KState` once when `rv_i[3] == 0`.
   (def- emit-rnn-vad-unpack-once () -> (list ir/Stmt)
@@ -748,7 +736,8 @@
   ;; Emit exact `FindBestPitchPeriods` (strict `>` ratio tie-breaking) binding `b1-v` (best) and `b2-v` (2nd).
   (def- emit-find-best-pitch ((fused bool) (pfx str) (ac-rn str) (ac-n i64) (pb-rn str) (fr-n i64)
                               (b1-v str) (b2-v str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+    (let* ((_ (if (fx= (fxand fr-n 15) 0) t (error "audio_rt.nodes_rnn_vad: fr-n must be multiple of 16")))
+           (f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (yyv (cat pfx "_yy")) (bnv (cat pfx "_bn")) (bdv (cat pfx "_bd"))
            (snv (cat pfx "_sn")) (sdv (cat pfx "_sd"))
            (xlv (cat pfx "_xl"))
