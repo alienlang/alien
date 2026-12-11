@@ -4218,13 +4218,17 @@ xa_be_x64_base_cold_p(Bid, Blk, BjoinM) ->
         true ->
             case case al_pairp(xa_air_blk_attrs(Blk)) of
                 true ->
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold");
+                    case xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "pwf-cold")
+                    end;
                 false -> nil
             end of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     case ((not (BjoinM =:= nil orelse BjoinM =:= [])) andalso maps:is_key(xa_air_blk_name(Blk), BjoinM)) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             xa_be_x64_neg_err_stub_p(Blk)
                     end

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 9 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 10 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -28,6 +28,12 @@ def xa_air_rt_w1d_hmac_data():
             "rt_d_sha256_mid_bad_arg",
             "string",
             "bytes-sha256-from-midstate: invalid state, prefix, or output length\n"
+        ],
+        [
+            sym("data"),
+            "rt_d_sha256_slice_bad_arg",
+            "string",
+            "bytes-sha256-slice: invalid offset, length, or total size\n"
         ]
     ]
 
@@ -976,8 +982,8 @@ def xa_air_rt_w1d_sha256_midstate_routines():
         ]
     ]
 
-# Finalize SHA-256 from precomputed 32-byte midstate over `hdr || msg` with total byte length `pfx + len(hdr) + len(msg)`,
-# writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch with release stores + fence.
+# Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
+# `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
 # local
 def xa_air_rt_w1d_sha256_from_mid_raw_routine():
     return [
@@ -987,7 +993,8 @@ def xa_air_rt_w1d_sha256_from_mid_raw_routine():
             [
                 [sym("st_p"), sym("i64")],
                 [sym("hdr_obj"), sym("i64")],
-                [sym("msg_obj"), sym("i64")],
+                [sym("mp_i64"), sym("i64")],
+                [sym("mlen"), sym("i64")],
                 [sym("pfx"), sym("i64")],
                 [sym("out_obj"), sym("i64")]
             ],
@@ -1002,8 +1009,7 @@ def xa_air_rt_w1d_sha256_from_mid_raw_routine():
                     [sym("sptr"), sym("ptr"), [sym("i64->ptr"), sym("st_p")]],
                     [sym("hp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("hdr_obj"), 16]]],
                     [sym("hlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hdr_obj")], 8]],
-                    [sym("mp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("msg_obj"), 16]]],
-                    [sym("mlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("msg_obj")], 8]],
+                    [sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("mp_i64")]],
                     [sym("olen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("out_obj")], 8]],
                     [sym("tot_tail"), sym("i64"), [sym("+"), sym("hlen"), sym("mlen")]],
                     [
@@ -1018,20 +1024,10 @@ def xa_air_rt_w1d_sha256_from_mid_raw_routine():
                     ],
                     [sym("wipe_n"), sym("i64"), 96]
                 ],
-                [
-                    sym("vstore"),
-                    [sym("vec"), sym("i8"), 16],
-                    sym("scratch"),
-                    0,
-                    [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sptr"), 0]
-                ],
-                [
-                    sym("vstore"),
-                    [sym("vec"), sym("i8"), 16],
-                    sym("scratch"),
-                    16,
-                    [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sptr"), 16]
-                ],
+                [sym("store"), sym("i64"), sym("scratch"), 0, [sym("load"), sym("i64"), sym("sptr"), 0]],
+                [sym("store"), sym("i64"), sym("scratch"), 8, [sym("load"), sym("i64"), sym("sptr"), 8]],
+                [sym("store"), sym("i64"), sym("scratch"), 16, [sym("load"), sym("i64"), sym("sptr"), 16]],
+                [sym("store"), sym("i64"), sym("scratch"), 24, [sym("load"), sym("i64"), sym("sptr"), 24]],
                 [
                     sym("if"),
                     [sym("<"), sym("tot_tail"), 56],
@@ -1210,14 +1206,14 @@ def xa_air_rt_w1d_sha256_from_mid_raw_routine():
                                         sym("call-void"),
                                         "rt_sha256_blocks_shani",
                                         sym("scratch"),
-                                        [sym("+"), [sym("+"), sym("msg_obj"), 16], sym("mpos")],
+                                        [sym("+"), sym("mp_i64"), sym("mpos")],
                                         sym("nb")
                                     ],
                                     [
                                         sym("call-void"),
                                         "rt_w1d_sha256_blocks_scalar",
                                         sym("scratch"),
-                                        [sym("+"), [sym("+"), sym("msg_obj"), 16], sym("mpos")],
+                                        [sym("+"), sym("mp_i64"), sym("mpos")],
                                         sym("nb")
                                     ]
                                 ],
@@ -1441,6 +1437,7 @@ def xa_air_rt_w1d_sha256_from_mid_builtin():
                         [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("st32")], 2]],
                         [sym("oh"), sym("i64"), [sym("-"), [sym("val->i64"), sym("hdr")], 2]],
                         [sym("om"), sym("i64"), [sym("-"), [sym("val->i64"), sym("msg")], 2]],
+                        [sym("ml"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("om")], 8]],
                         [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2]]
                     ],
                     [
@@ -1448,7 +1445,8 @@ def xa_air_rt_w1d_sha256_from_mid_builtin():
                         "rt_w1d_sha256_from_mid_raw",
                         [sym("+"), sym("os"), 16],
                         sym("oh"),
-                        sym("om"),
+                        [sym("+"), sym("om"), 16],
+                        sym("ml"),
                         sym("pfx"),
                         sym("oo")
                     ]
@@ -1556,8 +1554,176 @@ def xa_air_rt_w1d_sha256_from_mid_builtin():
                                 "rt_w1d_sha256_from_mid_raw",
                                 [sym("+"), sym("os0"), 16],
                                 sym("oh0"),
-                                sym("om0"),
+                                [sym("+"), sym("om0"), 16],
+                                sym("mlen"),
                                 sym("pfx"),
+                                sym("hp0")
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Frameless tailcall entrypoint `bytes-sha256-slice(hdr, data, off, slen) -> str(32)` computing zero-copy
+# SHA-256(hdr || data[off..off+slen)) via the shared SHA-NI / scalar streaming core.
+# local
+def xa_air_rt_w1d_sha256_slice_builtin():
+    return [
+        [
+            sym("routine"),
+            "rt_w1d_sha256_slice_bad_arg",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sha256_slice_bad_arg"]],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_sha256_slice_slow",
+            [
+                [sym("hdr"), sym("val")],
+                [sym("data"), sym("val")],
+                [sym("off_v"), sym("val")],
+                [sym("slen_v"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("off"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3]],
+                    [sym("slen"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("slen_v")], 3]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("hl"),
+                                sym("i64"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hdr")], 2]], 8]
+                            ]
+                        ],
+                        [
+                            sym("call-void"),
+                            "rt_w1d_sb_charge",
+                            [sym("+"), 1, [sym("shr"), [sym("+"), [sym("+"), sym("hl"), sym("slen")], 8], 6]]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", 32]],
+                        [sym("oh"), sym("i64"), [sym("-"), [sym("val->i64"), sym("hdr")], 2]],
+                        [sym("od"), sym("i64"), [sym("-"), [sym("val->i64"), sym("data")], 2]],
+                        [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2]]
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_sha256_from_mid_raw",
+                        [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]],
+                        sym("oh"),
+                        [sym("+"), [sym("+"), sym("od"), 16], sym("off")],
+                        sym("slen"),
+                        0,
+                        sym("oo")
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_sha256_slice",
+            [
+                [sym("hdr"), sym("val")],
+                [sym("data"), sym("val")],
+                [sym("off_v"), sym("val")],
+                [sym("slen_v"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("wh"), sym("i64"), [sym("val->i64"), sym("hdr")]],
+                    [sym("wd"), sym("i64"), [sym("val->i64"), sym("data")]],
+                    [sym("wo"), sym("i64"), [sym("val->i64"), sym("off_v")]],
+                    [sym("wl"), sym("i64"), [sym("val->i64"), sym("slen_v")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("!="), [sym("and"), sym("wh"), 7], 2], [sym("!="), [sym("and"), sym("wd"), 7], 2]],
+                    [sym("tailcall"), "rt_w1d_err_not_str_val"]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("!="), [sym("and"), sym("wo"), 7], 0], [sym("!="), [sym("and"), sym("wl"), 7], 0]],
+                    [sym("tailcall"), "rt_w1d_err_not_num_val"]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("oh0"), sym("i64"), [sym("-"), sym("wh"), 2]],
+                        [sym("od0"), sym("i64"), [sym("-"), sym("wd"), 2]],
+                        [sym("off"), sym("i64"), [sym("sar"), sym("wo"), 3]],
+                        [sym("slen"), sym("i64"), [sym("sar"), sym("wl"), 3]],
+                        [sym("hlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("oh0")], 8]],
+                        [sym("dlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("od0")], 8]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("<"), sym("off"), 0],
+                            [sym("<"), sym("slen"), 0],
+                            [sym(">"), sym("off"), sym("dlen")],
+                            [sym(">"), sym("slen"), [sym("-"), sym("dlen"), sym("off")]],
+                            [sym(">"), [sym("+"), sym("hlen"), sym("slen")], 536870912]
+                        ],
+                        [sym("tailcall"), "rt_w1d_sha256_slice_bad_arg"]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("hp0"), sym("i64"), [sym("hp-get")]],
+                            [sym("lim"), sym("i64"), [sym("hl-get")]],
+                            [sym("nxt"), sym("i64"), [sym("+"), sym("hp0"), 56]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                                [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                [sym("u<"), sym("nxt"), sym("hp0")],
+                                [sym("u>"), sym("nxt"), sym("lim")]
+                            ],
+                            [sym("tailcall"), "rt_w1d_sha256_slice_slow", sym("hdr"), sym("data"), sym("off_v"), sym("slen_v")]
+                        ],
+                        [sym("hp-set"), sym("nxt")],
+                        [
+                            sym("let"),
+                            [[sym("op"), sym("ptr"), [sym("i64->ptr"), sym("hp0")]]],
+                            [sym("store"), sym("i64"), sym("op"), 0, 14352],
+                            [sym("store"), sym("i64"), sym("op"), 8, 32],
+                            [sym("store"), sym("i64"), sym("op"), 48, 0],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_sha256_from_mid_raw",
+                                [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]],
+                                sym("oh0"),
+                                [sym("+"), [sym("+"), sym("od0"), 16], sym("off")],
+                                sym("slen"),
+                                0,
                                 sym("hp0")
                             ]
                         ]
@@ -1577,7 +1743,8 @@ def xa_air_rt_w1d_hmac_routines():
             xa_air_rt_w1d_hmac_mac_builtin(),
             xa_air_rt_w1d_sha256_midstate_routines(),
             xa_air_rt_w1d_sha256_from_mid_raw_routine(),
-            xa_air_rt_w1d_sha256_from_mid_builtin()
+            xa_air_rt_w1d_sha256_from_mid_builtin(),
+            xa_air_rt_w1d_sha256_slice_builtin()
         ]
     )
 

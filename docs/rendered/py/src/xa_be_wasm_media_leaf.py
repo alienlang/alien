@@ -1266,6 +1266,8 @@ def xa_be_wasm_media_leaf_known_p(nm):
 def xa_be_wasm_media_leaf_rec(nm, ns):
     if al_equal(nm, "rt_media_hw_probe"):
         return [nm, [126], [126], None, xa_obj_wasm_i64_const((0 if al_truthy(ns) else 1), None)]
+    elif al_equal(nm, "rt_w1x_fill64"):
+        return xa_be_wasm_fill64_rec(ns)
     elif (stringp(nm) and
         (al_len(nm) >= 6) and
         (al_truthy(string_eq_at(nm, 0, "rt_r4_")) or al_truthy(string_eq_at(nm, 0, "rt_r5_"))) and
@@ -5670,16 +5672,15 @@ def xa_be_wasm_edge_seq(eargs, params, fx, mc, acc):
         r = xa_be_wasm_op(head(eargs), vt, None, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return xa_be_wasm_edge_seq(tail(eargs), tail(params), fx, tail(r), xa_be_wasm_set_pre(nm, sk, vt, fx, head(r)))
 
-# Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+# Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 def xa_be_wasm_edge_copy_opt(eargs, params, fx, mc, acc):
     if ((params is None) and (eargs is None)):
         return cons(acc, mc)
-    elif (al_num_eq(xa_list_len(eargs), xa_list_len(params)) and
-        (not al_truthy(xa_be_wasm_edge_uses_any_p(eargs, xa_be_wasm_edge_pset(params, {}), fx)))):
-        return xa_be_wasm_edge_seq(eargs, params, fx, mc, acc)
-    else:
+    elif (not al_num_eq(xa_list_len(eargs), xa_list_len(params))):
         r = xa_be_wasm_edge_push(eargs, params, fx, mc, acc)
         return cons(xa_be_wasm_edge_pop(reverse(params), fx, head(r)), tail(r))
+    else:
+        return xa_be_wasm_edge_copy_topo(eargs, params, fx, mc, acc)
 
 # Peek next non-`dbg` item in forward post-coloring stream `xs`, returning `(cons rest-from-item dbg-rev)` or nil.
 # local

@@ -4063,13 +4063,14 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
     al_eq(xaAirVOpTag(head(tail(args))), sym("var")) &&
     al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")))) {
     const v = xaAirVOpArg1(head(tail(args)));
+    const rv = xaAirOptDpRefGet(v, ptrM);
     const off = xaAirVOpArg1(nth(2n, args));
     if ((!(al_truthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val"))))) {
       return null;
     } else if (al_equal(off, -5n)) {
-      return cons(mapPut(ptrM, ("hdr:" + d0), v), srng);
+      return cons(mapPut(ptrM, ("hdr:" + d0), rv), srng);
     } else if ((al_equal(off, 3n) &&
-      (((al_len(ptrM) > 0n) && ptrM.has(("s104:" + v))) ||
+      (((al_len(ptrM) > 0n) && (ptrM.has(("s104:" + v)) || ptrM.has(("s104:" + rv)))) ||
         al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl))))) {
       return cons(ptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n)));
     } else if ((al_equal(off, 6n) && al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
@@ -4102,7 +4103,7 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
   }
 }
 
-/** Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds. */
+/** Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag. */
 function xaAirOptDpSub104Edge(cinfo, ptrM) {
   if (((al_len(ptrM) === 0n) || (!pairp(cinfo)))) {
     return ptrM;
@@ -4111,7 +4112,11 @@ function xaAirOptDpSub104Edge(cinfo, ptrM) {
     const b = nth(2n, cinfo);
     const ta = xaAirVOpTag(a);
     const tb = xaAirVOpTag(b);
-    const sn = ((al_eq(ta, sym("var")) && al_eq(tb, sym("imm-i")) && al_equal(xaAirVOpArg1(b), 104n)) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) && al_eq(ta, sym("imm-i")) && al_equal(xaAirVOpArg1(a), 104n)) ? xaAirVOpArg1(b) : null));
+    const sn = ((al_eq(ta, sym("var")) &&
+      al_eq(tb, sym("imm-i")) &&
+      al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(b)))) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) &&
+      al_eq(ta, sym("imm-i")) &&
+      al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(a)))) ? xaAirVOpArg1(b) : null));
     const v = ((sn === null) ? null : (ptrM.get(("sub:" + sn)) ?? null));
     if ((v === null)) {
       return ptrM;

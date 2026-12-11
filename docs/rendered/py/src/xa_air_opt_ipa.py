@@ -3431,13 +3431,14 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))):
         v = xa_air_v_op_arg1(head(tail(args)))
+        rv = xa_air_opt_dp_ref_get(v, ptr_m)
         off = xa_air_v_op_arg1(nth(2, args))
         if (not al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val"))):
             return None
         elif al_equal(off, -5):
-            return cons(map_put(ptr_m, ("hdr:" + d0), v), srng)
+            return cons(map_put(ptr_m, ("hdr:" + d0), rv), srng)
         elif (al_equal(off, 3) and
-            (((al_len(ptr_m) > 0) and (("s104:" + v) in ptr_m)) or
+            (((al_len(ptr_m) > 0) and ((("s104:" + v) in ptr_m) or (("s104:" + rv) in ptr_m))) or
                 al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))):
             return cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
         elif (al_equal(off, 6) and al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
@@ -3466,7 +3467,7 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
     else:
         return None
 
-# Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+# Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
     if (al_num_eq(al_len(ptr_m), 0) or (not pairp(cinfo))):
         return ptr_m
@@ -3475,7 +3476,11 @@ def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
         b = nth(2, cinfo)
         ta = xa_air_v_op_tag(a)
         tb = xa_air_v_op_tag(b)
-        sn = (xa_air_v_op_arg1(a) if (al_eq(ta, sym("var")) and al_eq(tb, sym("imm-i")) and al_equal(xa_air_v_op_arg1(b), 104)) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and al_eq(ta, sym("imm-i")) and al_equal(xa_air_v_op_arg1(a), 104)) else None))
+        sn = (xa_air_v_op_arg1(a) if (al_eq(ta, sym("var")) and
+            al_eq(tb, sym("imm-i")) and
+            al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b)))) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and
+            al_eq(ta, sym("imm-i")) and
+            al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a)))) else None))
         v = (None if (sn is None) else ptr_m.get(("sub:" + sn)))
         if (v is None):
             return ptr_m

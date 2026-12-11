@@ -197,6 +197,10 @@
   (list
     (list "__wasm_pro_nat" (list "i32") nil (list 127) nil)
     (list "__wasm_pro_nat_ng" (list "i32") nil (list 127) nil)
+    (list "__wasm_epi_ssp" (list "i32") nil (list 127) nil)
+    (list "__wasm_pro_ssp384" nil nil nil nil)
+    (list "__wasm_pro_ssp384_ng" nil nil nil nil)
+    (list "__wasm_epi_ssp384" nil nil nil nil)
     (list "__wasm_ld32" (list "i64") (list "i64") (list 126) (list 126))
     (list "__wasm_ld32_o" (list "i64" "i64") (list "i64") (list 126 126) (list 126))
     (list "__wasm_st32" (list "i64" "i64") nil (list 126 126) nil)
@@ -259,19 +263,25 @@
     (let ((info (xa-be-wasm-fn-info (cat pfx (str k)) mc)))
       (xa-be-wasm-slot-fidx-map pfx (fx+ k 1) lim mc (if (null info) m (put m k (nth 0 info)))))))
 
-;; Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+;; Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 (def- xa-be-wasm-pro-nat-body (ng mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
         (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
-    (list (list 126 127)
+    (list (list 126)
       (xa-be-wasm-asm nil
         (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 125) (ltee 1)
         (i64 lim) (op 83) (trap-if err mc)
-        (gget (xa-be-wasm-g-ssp)) (op 167) (i32 16) (op 107) (ltee 2)
-        (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
-        (lget 2) (i64 0) (mem 55 3 0)
-        (lget 2) (i32 8) (op 106) (op 173) (gset (xa-be-wasm-g-fp))
         (lget 1) (gset (xa-be-wasm-g-ssp))))))
+
+;; Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+(def- xa-be-wasm-pro-ssp384-body (ng mc)
+  (let ((lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
+        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
+    (list (list 126)
+      (xa-be-wasm-asm nil
+        (gget (xa-be-wasm-g-ssp)) (i64 384) (op 125) (ltee 0)
+        (i64 lim) (op 83) (trap-if err mc)
+        (lget 0) (gset (xa-be-wasm-g-ssp))))))
 
 ;; Bodies of Wave 2 outlined compact helper stubs (`pro_nat`, `ld32`/`st32`, `x8`/`x4`, `div`/`rem`, `f64_to_i64`, `memcpy`/`memset`).
 (def xa-be-wasm-diet-stub-body (nm mc)
@@ -293,6 +303,12 @@
     ("__wasm_w10" (xa-be-wasm-wslot-body 10)) ("__wasm_w11" (xa-be-wasm-wslot-body 11))
     ("__wasm_pro_nat" (xa-be-wasm-pro-nat-body nil mc))
     ("__wasm_pro_nat_ng" (xa-be-wasm-pro-nat-body t mc))
+    ("__wasm_epi_ssp"
+     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 124) (gset (xa-be-wasm-g-ssp)))))
+    ("__wasm_pro_ssp384" (xa-be-wasm-pro-ssp384-body nil mc))
+    ("__wasm_pro_ssp384_ng" (xa-be-wasm-pro-ssp384-body t mc))
+    ("__wasm_epi_ssp384"
+     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (i64 384) (op 124) (gset (xa-be-wasm-g-ssp)))))
     ("__wasm_ld32" (list nil (xa-be-wasm-asm nil (lget 0) (call-fn "__wasm_chk4" mc) (mem 52 2 0))))
     ("__wasm_ld32_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (call-fn "__wasm_chk4" mc) (mem 52 2 0))))
     ("__wasm_st32" (list nil (xa-be-wasm-asm nil (lget 0) (call-fn "__wasm_chk4" mc) (lget 1) (mem 62 2 0))))

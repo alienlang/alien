@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 137 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 138 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_verify_bin/1, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_verify_bin_selftest_cli/0, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4, xa_be_wasm_slot_compact_selftest_cli/0]).
 
@@ -462,6 +462,10 @@ xa_be_wasm_diet_stub_specs() ->
     [
         ["__wasm_pro_nat", ["i32"], nil, [127], nil],
         ["__wasm_pro_nat_ng", ["i32"], nil, [127], nil],
+        ["__wasm_epi_ssp", ["i32"], nil, [127], nil],
+        ["__wasm_pro_ssp384", nil, nil, nil, nil],
+        ["__wasm_pro_ssp384_ng", nil, nil, nil, nil],
+        ["__wasm_epi_ssp384", nil, nil, nil, nil],
         ["__wasm_ld32", ["i64"], ["i64"], [126], [126]],
         ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
         ["__wasm_st32", ["i64", "i64"], nil, [126, 126], nil],
@@ -544,7 +548,7 @@ xa_be_wasm_slot_fidx_map(Pfx, K, Lim, Mc, M) ->
             )
     end.
 
-%% Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+%% Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 % local
 xa_be_wasm_pro_nat_body(Ng, Mc) ->
     Lim = case al_truthy(Ng) of
@@ -556,7 +560,7 @@ xa_be_wasm_pro_nat_body(Ng, Mc) ->
         false -> "rt_sb_stack_err"
     end,
     [
-        [126, 127],
+        [126],
         xa_be_wasm_asm(
             nil,
             gget(xa_be_wasm_g_ssp()),
@@ -567,22 +571,34 @@ xa_be_wasm_pro_nat_body(Ng, Mc) ->
             i64(Lim),
             op(83),
             trap_if(Err, Mc),
-            gget(xa_be_wasm_g_ssp()),
-            op(167),
-            i32(16),
-            op(107),
-            ltee(2),
-            gget(xa_be_wasm_g_fp()),
-            mem(55, 3, 8),
-            lget(2),
-            i64(0),
-            mem(55, 3, 0),
-            lget(2),
-            i32(8),
-            op(106),
-            op(173),
-            gset(xa_be_wasm_g_fp()),
             lget(1),
+            gset(xa_be_wasm_g_ssp())
+        )
+    ].
+
+%% Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+% local
+xa_be_wasm_pro_ssp384_body(Ng, Mc) ->
+    Lim = case al_truthy(Ng) of
+        true -> xa_be_wasm_shadow_lo();
+        false -> xa_be_wasm_shadow_soft()
+    end,
+    Err = case (al_truthy(Ng) orelse al_null(xa_be_wasm_fn_info("rt_sb_stack_err", Mc))) of
+        true -> "rt_wasm_stack_trap";
+        false -> "rt_sb_stack_err"
+    end,
+    [
+        [126],
+        xa_be_wasm_asm(
+            nil,
+            gget(xa_be_wasm_g_ssp()),
+            i64(384),
+            op(125),
+            ltee(0),
+            i64(Lim),
+            op(83),
+            trap_if(Err, Mc),
+            lget(0),
             gset(xa_be_wasm_g_ssp())
         )
     ].
@@ -622,6 +638,13 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
         ("__wasm_w11")(xa_be_wasm_wslot_body(11)),
         ("__wasm_pro_nat")(xa_be_wasm_pro_nat_body(nil, Mc)),
         ("__wasm_pro_nat_ng")(xa_be_wasm_pro_nat_body(true, Mc)),
+        ("__wasm_epi_ssp")([
+            nil,
+            xa_be_wasm_asm(nil, gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(124), gset(xa_be_wasm_g_ssp()))
+        ]),
+        ("__wasm_pro_ssp384")(xa_be_wasm_pro_ssp384_body(nil, Mc)),
+        ("__wasm_pro_ssp384_ng")(xa_be_wasm_pro_ssp384_body(true, Mc)),
+        ("__wasm_epi_ssp384")([nil, xa_be_wasm_asm(nil, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))]),
         ("__wasm_ld32")([nil, xa_be_wasm_asm(nil, lget(0), call_fn("__wasm_chk4", Mc), mem(52, 2, 0))]),
         ("__wasm_ld32_o")([nil, xa_be_wasm_asm(nil, lget(0), lget(1), op(124), call_fn("__wasm_chk4", Mc), mem(52, 2, 0))]),
         ("__wasm_st32")([nil, xa_be_wasm_asm(nil, lget(0), call_fn("__wasm_chk4", Mc), lget(1), mem(62, 2, 0))]),

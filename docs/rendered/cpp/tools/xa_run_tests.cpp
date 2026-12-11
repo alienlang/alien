@@ -3692,6 +3692,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "wasm32-codegen-opt",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "wasm32-simd-2x128",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nullptr),

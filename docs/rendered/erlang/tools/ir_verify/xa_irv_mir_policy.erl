@@ -1208,7 +1208,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_siv_seal") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_siv_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
-                        (Nm =:= "rt_b_bytes_keccak_xof4x")) of
+                        (Nm =:= "rt_b_bytes_keccak_xof4x") orelse
+                        (Nm =:= "rt_b_bytes_sha256_slice")) of
                         true -> 4;
                         false -> case ((Nm =:= "rt_b_bytes_blake2b_param") orelse (Nm =:= "rt_b_bytes_sha256_from_midstate")) of
                             true -> 5;

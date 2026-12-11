@@ -4439,7 +4439,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
-    al_list(int64_t{126}, int64_t{127}, int64_t{127}),
+    al_list(int64_t{126}, int64_t{127}, int64_t{127}, int64_t{127}),
     xa_be_wasm_asm(
       nullptr,
       gget(xa_be_wasm_g_ssp()),
@@ -4460,32 +4460,22 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       op(int64_t{116}),
       ltee(int64_t{5}),
       op(int64_t{106}),
+      ltee(int64_t{6}),
       gget(xa_be_wasm_g_fp()),
       mem(int64_t{55}, int64_t{3}, int64_t{8}),
-      lget(int64_t{4}),
-      lget(int64_t{5}),
-      op(int64_t{106}),
+      lget(int64_t{6}),
       lget(int64_t{2}),
       op(int64_t{173}),
       mem(int64_t{55}, int64_t{3}, int64_t{0}),
-      lget(int64_t{2}),
-      if_(int64_t{64}),
-      lget(int64_t{4}),
-      i32(int64_t{0}),
-      lget(int64_t{5}),
-      mfill(),
-      end(),
-      lget(int64_t{4}),
-      lget(int64_t{5}),
-      op(int64_t{106}),
+      xa_be_wasm_pro_zero_slots(int64_t{4}, int64_t{2}, int64_t{5}),
+      lget(int64_t{6}),
       i32(int64_t{8}),
       op(int64_t{106}),
       op(int64_t{173}),
       gset(xa_be_wasm_g_fp()),
       lget(int64_t{3}),
       gset(xa_be_wasm_g_ssp()),
-      lget(int64_t{4}),
-      gset(xa_be_wasm_g_tsb()),
+      xa_be_wasm_set_tsb_opt(int64_t{4}, mc),
       lget(int64_t{4})
     )
   );
@@ -4646,7 +4636,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         i64(int64_t{8}),
         op(int64_t{124}),
         gset(xa_be_wasm_g_ssp()),
-        xa_be_wasm_sync_tsb_from_fp(int64_t{1})
+        xa_be_wasm_sync_tsb_opt(int64_t{1}, mc)
       )
     )),
     "__wasm_epi1"(al_list(
@@ -4664,7 +4654,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         i64(int64_t{8}),
         op(int64_t{124}),
         gset(xa_be_wasm_g_ssp()),
-        xa_be_wasm_sync_tsb_from_fp(int64_t{1})
+        xa_be_wasm_sync_tsb_opt(int64_t{1}, mc)
       )
     )),
     "__wasm_try_alloc"(al_list(
@@ -7223,9 +7213,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return mc0;
     }
   }();
-  const auto all_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
-  const auto nogc0 = xa_be_wasm_nogc_set(all_fns);
-  const auto mc0c = al_put(al_put(al_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call")));
+  const auto all_air_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
+  const auto nogc0 = xa_be_wasm_nogc_set(all_air_fns);
+  const auto mc0c = al_put(al_put(al_put(al_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_air_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_air_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call"))), "mvn-obs", xa_be_wasm_mvn_obs_set(all_air_fns, bclo_flbls, cmod1, fn_lbl_map, rt_lbl_map));
   const auto stub_specs = xa_be_wasm_stub_specs();
   const auto r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
   const auto r1 = xa_be_wasm_reg_air(ufns, al_tail(r0), al_head(r0), true);

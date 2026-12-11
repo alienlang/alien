@@ -3981,7 +3981,7 @@ def xa_air_opt_l_fn_core(fn0):
         al_truthy(tail(dr)) or
         al_truthy(nth(2, pc))):
         nfn = xa_air_opt_rebuild_fn_bi(fn, head(cr), nth(1, pc))
-        if (al_truthy(o2_p) and (al_truthy(nth(2, gv)) or al_truthy(nth(2, pc)))):
+        if (al_truthy(o2_p) and (al_truthy(sr_chg) or al_truthy(nth(2, gv)) or al_truthy(nth(2, pc)))):
             dfn = xa_air_opt_l_dom_prop_fn(nfn)
             if al_eq(dfn, nfn):
                 return nfn

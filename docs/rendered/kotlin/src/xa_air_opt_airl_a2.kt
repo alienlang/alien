@@ -3043,8 +3043,9 @@ fun xaAirOptKbAlignHi(hi: Any?, step: Any?): Any? {
 }
 
 // Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-// and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, attrs: Any?, valtbl: Any?, addM0: Any?): Any? {
+// CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+// regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, attrs: Any?, valtbl: Any?, ptrM: Any?, addM0: Any?): Any? {
     when {
         !(one != null && dty == "i64" && facts == null && attrs == null) -> {
             return null
@@ -3058,12 +3059,35 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
             xaAirVOpTag(nth(1L, args)) == "var" &&
             xaAirVOpTag(nth(2L, args)) == "imm-i" &&
             xaAirVOpArg1(nth(2L, args)) == 3L) -> {
-            val fs = xaAirVValFacts(xaAirVOpArg1(nth(1L, args)), valtbl)
-            val k = if (xaAirDpVecKindP(fs) != null) xaAirDpLenIsFact(fs) else null
-            if (k == null) {
-                return null
-            } else {
-                return Pair("imm", k)
+            val vn = xaAirVOpArg1(nth(1L, args))
+            val rv = run {
+                val r = if (ptrM.size > 0L) ptrM["ref:" + vn] else null
+                if (r == null) {
+                    vn
+                } else {
+                    r
+                }
+            }
+            val fs = xaAirVValFacts(vn, valtbl)
+            val vk = xaAirDpVecKindP(fs)
+            val k = if (vk != null) xaAirDpLenIsFact(fs) else null
+            when {
+                k != null -> {
+                    return Pair("imm", k)
+                }
+                (vk != null ||
+                    (ptrM.size > 0L && (ptrM.containsKey("s104:" + vn) || ptrM.containsKey("s104:" + rv)))) -> {
+                    val ck = "vl:" + rv
+                    val hit = addM0[ck]
+                    if (hit == null) {
+                        return Pair("rec", ck)
+                    } else {
+                        return Pair("hit", hit)
+                    }
+                }
+                else -> {
+                    return null
+                }
             }
         }
         (op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
@@ -6026,6 +6050,7 @@ fun xaAirIpa2SoundnessStP(): Any? {
         listOf(listOf("imm-type", "i64"), listOf("var", "v"), listOf("imm-i", 3L)),
         listOf(listOf("len-of", "v")),
         null,
+        emptyMap(),
         emptyMap(),
         emptyMap()
     )) == null

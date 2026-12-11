@@ -4289,16 +4289,17 @@ fun xaAirOptDpTrackI64(d0: Any?, op: Any?, args: Any?, valtbl: Any?, ptrM: Any?,
             xaAirVOpTag(cadr(args)) == "var" &&
             xaAirVOpTag(nth(2L, args)) == "imm-i") -> {
             val v = xaAirVOpArg1(cadr(args))
+            val rv = xaAirOptDpRefGet(v, ptrM)
             val off = xaAirVOpArg1(nth(2L, args))
             when {
                 !(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val") != null) -> {
                     return null
                 }
                 off == -5L -> {
-                    return Pair((ptrM + ("hdr:" + d0 to v)), srng)
+                    return Pair((ptrM + ("hdr:" + d0 to rv)), srng)
                 }
                 (off == 3L &&
-                    ((ptrM.size > 0L && ptrM.containsKey("s104:" + v)) ||
+                    ((ptrM.size > 0L && (ptrM.containsKey("s104:" + v) || ptrM.containsKey("s104:" + rv))) ||
                         xaAirOptLSrLenLoadFit61P(args, valtbl) != null)) -> {
                     return Pair(ptrM, (srng + (d0 to Pair(0L, 1152921504606846975L))))
                 }
@@ -4350,7 +4351,7 @@ fun xaAirOptDpTrackI64(d0: Any?, op: Any?, args: Any?, valtbl: Any?, ptrM: Any?,
     }
 }
 
-// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 fun xaAirOptDpSub104Edge(cinfo: Any?, ptrM: Any?): Any? {
     if (ptrM.size == 0L || !pairp(cinfo)) {
         return ptrM
@@ -4361,10 +4362,10 @@ fun xaAirOptDpSub104Edge(cinfo: Any?, ptrM: Any?): Any? {
         val tb = xaAirVOpTag(b)
         val sn = run {
             when {
-                (ta == "var" && tb == "imm-i" && xaAirVOpArg1(b) == 104L) -> {
+                (ta == "var" && tb == "imm-i" && xaAirOptDpVecSubtagP(xaAirVOpArg1(b)) != null) -> {
                     xaAirVOpArg1(a)
                 }
-                (tb == "var" && ta == "imm-i" && xaAirVOpArg1(a) == 104L) -> {
+                (tb == "var" && ta == "imm-i" && xaAirOptDpVecSubtagP(xaAirVOpArg1(a)) != null) -> {
                     xaAirVOpArg1(b)
                 }
                 else -> {
