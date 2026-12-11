@@ -1215,11 +1215,24 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
         let is_rm5 = ((op == 2) && ((!soffs.is_none()) && (xav_i2(ins) == 5)));
         let rm_dst = (if al_truthy(&(is_rm5)) { xav_i1(ins) } else { -1 });
         let rm_off = (if al_truthy(&(is_rm5)) { xav_i3(ins) } else { 0 });
-        let soffs1 = if al_truthy(&(is_uncounted_cs_save)) {
+        let soffs0 = if al_truthy(&(is_uncounted_cs_save)) {
             xav_amir_soffs_put(soffs, xav_i3(ins), disp)
         } else {
             soffs
         };
+        let is_rm_rest_3 = if (al_at(st, 1) == 0) {
+            if (rm_dst == 3) {
+                {
+                    let o = al_at(soffs0, 0);
+                    ((!(o == 0)) && (rm_off == o))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let soffs1 = (if al_truthy(&(is_rm_rest_3)) { xav_amir_soffs_del(soffs0, 3) } else { soffs0 });
         let in_mir_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name);
         let fpm_bare = xav_fpm_bare_p(fpm);
         let is_cp_push = if (op == 18) {
@@ -1236,7 +1249,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
             (if al_truthy(&(is_cp_pop)) { (xav_i1(ins) == 3) } else { None }),
             || if (rm_dst == 3) {
                 {
-                    let o = al_at(soffs1, 0);
+                    let o = al_at(soffs0, 0);
                     ((!(o == 0)) && (rm_off == o))
                 }
             } else {
@@ -1318,11 +1331,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
                 fc0
             }
         } }) });
-        let f4 = if (al_truthy(&(is_uncounted_cs_save)) && (!(xav_amir_cs_saved_bit(xav_i3(ins)) == 0))) {
-            xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins)))
-        } else {
-            f3c
-        };
+        let f4 = (if (al_truthy(&(is_uncounted_cs_save)) && (!(xav_amir_cs_saved_bit(xav_i3(ins)) == 0))) { xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins))) } else { (if al_truthy(&(is_rm_rest_3)) { xav_flag_clr(f3c, 8) } else { f3c }) });
         let w12 = (!((wmask & 4096) == 0));
         let w13 = (!((wmask & 8192) == 0));
         let nhr_cs0 = (if al_truthy(&(fpm_bare)) { 0 } else { al_map_get_or(fpm, 39, 0) });
@@ -3647,7 +3656,7 @@ pub fn xav_amir_has_guard_p(insts: Vec<Val>, min_frame: Val) -> bool {
 /// Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 /// label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 // local
-fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
+fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts: Val) -> Val {
     let flen = (if pairp(fent) { xav_list_len(fent) } else { -1 });
     if (!((flen == 5) || (flen == 6))) {
         "malformed AIR MIR function entry"
@@ -3677,7 +3686,7 @@ fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: 
                 fn_entries,
                 code_lbls,
                 strict_p,
-                allow_fpx
+                bopts
             )
         }
     }
@@ -4109,7 +4118,7 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Val) -> Val {
                 } else {
                     let fn_entries = xav_amir_collect_entries(mir_fns, HashMap::new());
                     let strict_p = xav_rt_strict_unpriv_p(rt_tbls);
-                    let allow_fpx = xav_rt_image_fpx_p(rt_tbls);
+                    let bopts = ((if al_truthy(&(xav_rt_image_fpx_p(rt_tbls))) { 1 } else { 0 }) | (if al_truthy(&(xav_rt_allow_priv_isa_p(rt_tbls))) { 2 } else { 0 }));
                     let d4a_err = if ((!al_truthy(&(strict_p))) && ((!hmod.is_none()) || (!lmod.is_none()))) {
                         xav_amir_check_unpriv_d4a_fns(mir_fns)
                     } else {
@@ -4121,7 +4130,7 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Val) -> Val {
                         let (b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext) = if (mir_fns.is_none() || (!dup_err.is_none())) {
     (None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
 } else {
-    xav_amir_compute_interproc(mir_fns, llmaps, vec![fn_entries, code_lbls, strict_p, allow_fpx])
+    xav_amir_compute_interproc(mir_fns, llmaps, vec![fn_entries, code_lbls, strict_p, bopts])
 };
                         let fn_mvmin1 = if ((!mir_fns.is_none()) && dup_err.is_none() && b_err.is_none()) {
                             xav_t2_seed_raw_mv_mvmin(nth(4, form), lmod, fn_mvmin, icache)

@@ -1163,7 +1163,20 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
     const isRm5 = (al_bool((op === 2n)) && (al_bool((!(soffs === null))) && al_bool((xavI2(ins) === 5n))));
     const rmDst = (al_truthy(isRm5) ? xavI1(ins) : -1n);
     const rmOff = (al_truthy(isRm5) ? xavI3(ins) : 0n);
-    const soffs1 = (al_truthy(isUncountedCsSave) ? xavAmirSoffsPut(soffs, xavI3(ins), disp) : soffs);
+    const soffs0 = (al_truthy(isUncountedCsSave) ? xavAmirSoffsPut(soffs, xavI3(ins), disp) : soffs);
+    const isRmRest3 = (
+      (al_at(st, 1n) === 0n)
+        ? (
+          (rmDst === 3n)
+            ? (() => {
+              const o = al_at(soffs0, 0n);
+              return (al_bool((!(o === 0n))) && al_bool((rmOff === o)));
+            })()
+            : null
+        )
+        : null
+    );
+    const soffs1 = (al_truthy(isRmRest3) ? xavAmirSoffsDel(soffs0, 3n) : soffs0);
     const inMirNhr = xavRtInNhrP(rtTbls, fnName);
     const fpmBare = xavFpmBareP(fpm);
     const isCpPush = (
@@ -1177,7 +1190,7 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
       () => (
         (rmDst === 3n)
           ? (() => {
-            const o = al_at(soffs1, 0n);
+            const o = al_at(soffs0, 0n);
             return (al_bool((!(o === 0n))) && al_bool((rmOff === o)));
           })()
           : null
@@ -1258,11 +1271,7 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
         return fc0;
       }
     })()));
-    const f4 = (
-      (al_truthy(isUncountedCsSave) && (!(xavAmirCsSavedBit(xavI3(ins)) === 0n)))
-        ? xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins)))
-        : f3c
-    );
+    const f4 = ((al_truthy(isUncountedCsSave) && (!(xavAmirCsSavedBit(xavI3(ins)) === 0n))) ? xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins))) : (al_truthy(isRmRest3) ? xavFlagClr(f3c, 8n) : f3c));
     const w12 = al_bool((!((wmask & 4096n) === 0n)));
     const w13 = al_bool((!((wmask & 8192n) === 0n)));
     const nhrCs0 = (al_truthy(fpmBare) ? 0n : al_map_get_or(fpm, 39n, 0n));
@@ -3618,7 +3627,7 @@ export function xavAmirHasGuardP(insts: readonly unknown[], minFrame: unknown): 
  * label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
  */
 // local
-function xavAmirFnBoundsErr(fent: unknown, ll: unknown, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: boolean, allowFpx: boolean): unknown {
+function xavAmirFnBoundsErr(fent: unknown, ll: unknown, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: boolean, bopts: unknown): unknown {
   const flen = (pairp(fent) ? xavListLen(fent) : -1n);
   if ((!((flen === 5n) || (flen === 6n)))) {
     return "malformed AIR MIR function entry";
@@ -3644,7 +3653,7 @@ function xavAmirFnBoundsErr(fent: unknown, ll: unknown, fnEntries: XaiStrSet, co
         fnEntries,
         codeLbls,
         strictP,
-        allowFpx
+        bopts
       );
     }
   }
@@ -4082,7 +4091,7 @@ export function xavVerifyAirFormRt(form: unknown, rtTbls: unknown): unknown {
         } else {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const strictP = xavRtStrictUnprivP(rtTbls);
-          const allowFpx = xavRtImageFpxP(rtTbls);
+          const bopts = ((al_truthy(xavRtImageFpxP(rtTbls)) ? 1n : 0n) | (al_truthy(xavRtAllowPrivIsaP(rtTbls)) ? 2n : 0n));
           const d4aErr = (
             ((!al_truthy(strictP)) && ((!(hmod === null)) || (!(lmod === null))))
               ? xavAmirCheckUnprivD4aFns(mirFns)
@@ -4094,7 +4103,7 @@ export function xavVerifyAirFormRt(form: unknown, rtTbls: unknown): unknown {
             const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt] = (
   ((mirFns === null) || (!(dupErr === null)))
     ? [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]
-    : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx])
+    : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, bopts])
 );
             const fnMvmin1 = (
               ((!(mirFns === null)) && (dupErr === null) && (bErr === null))

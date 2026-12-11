@@ -1781,15 +1781,27 @@
     (let ((rem (fxand off (fx- align 1))))
       (if (fx= rem 0) off (fx+ off (fx- align rem))))))
 
-;; Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-(def xa-ffi-classify-win64-loop (ps idx acc)
+;; Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+(def xa-ffi-classify-win64-at (ps idx pos acc)
   (if (null ps)
     (reverse acc)
     (let* ((ty (xa-ffi-param-ty-of (car ps)))
-           (sz (xa-ffi-type-size ty))
-           (cls (if (fx< idx 4) (if (xa-ffi-type-is-fpr-p ty) "fpr" "gpr") "stack"))
-           (slot (if (fx< idx 4) idx (fx+ 32 (fx* (fx- idx 4) 8)))))
-      (xa-ffi-classify-win64-loop (cdr ps) (fx+ idx 1) (cons (list idx cls slot sz) acc)))))
+           (sz (xa-ffi-type-size ty)))
+      (if (equal ty "c-bytes")
+        (let* ((p-cls (if (fx< pos 4) "gpr" "stack"))
+               (p-slot (if (fx< pos 4) pos (fx+ 32 (fx* (fx- pos 4) 8))))
+               (p1 (fx+ pos 1))
+               (l-cls (if (fx< p1 4) "gpr" "stack"))
+               (l-slot (if (fx< p1 4) p1 (fx+ 32 (fx* (fx- p1 4) 8)))))
+          (xa-ffi-classify-win64-at (cdr ps) (fx+ idx 1) (fx+ pos 2)
+            (cons (list idx "cbytes" (cons p-cls p-slot) (cons l-cls l-slot)) acc)))
+        (let ((cls (if (fx< pos 4) (if (xa-ffi-type-is-fpr-p ty) "fpr" "gpr") "stack"))
+              (slot (if (fx< pos 4) pos (fx+ 32 (fx* (fx- pos 4) 8)))))
+          (xa-ffi-classify-win64-at (cdr ps) (fx+ idx 1) (fx+ pos 1) (cons (list idx cls slot sz) acc)))))))
+
+;; Wrapper for Win64 argument classification starting at positional slot `idx`.
+(def xa-ffi-classify-win64-loop (ps idx acc)
+  (xa-ffi-classify-win64-at ps idx idx acc))
 
 ;; Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
 (def xa-ffi-classify-indep8-loop (ps idx gpr fpr stk-off max-gpr acc)

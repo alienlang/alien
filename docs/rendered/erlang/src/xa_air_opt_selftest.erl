@@ -3395,6 +3395,42 @@ xa_air_opt_st_scan_iv_selftest() ->
                             al_put(#{}, 70000, true)
                         ) =:= [[0, "fn"], [4, 0, 1], [21], [0, 70000], [4, 0, 7], [21]]),
                         "x64-ddb-ref0-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        begin
+                            P = xa_air_parse_str(("(air-module o2fold " ++ "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) " ++ "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) " ++ "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) " ++ "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) " ++ "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) " ++ "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) " ++ "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) " ++ "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) " ++ "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))")),
+                            Hm = case al_null(al_car(P)) of
+                                true -> nil;
+                                false -> al_cdr(P)
+                            end,
+                            Fs = case (Hm =:= nil orelse Hm =:= []) of
+                                true -> nil;
+                                false -> xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(Hm), #{})
+                            end,
+                            Fc = case (Fs =:= nil orelse Fs =:= []) of
+                                true -> nil;
+                                false -> xa_air_opt_st_find_fn_loop(Fs, "c")
+                            end,
+                            Vr = case (Fs =:= nil orelse Fs =:= []) of
+                                true -> nil;
+                                false -> xa_air_verify_mod(xa_air_mk_mod("o2fold", nil, Fs, nil))
+                            end,
+                            case (not (Fc =:= nil orelse Fc =:= [])) of
+                                true ->
+                                    case (not (Vr =:= nil orelse Vr =:= [])) of
+                                        true ->
+                                            case al_truthy(al_car(Vr)) of
+                                                true ->
+                                                    ((xa_air_opt_st_count_callee(Fc, "m") =:= 0) andalso
+                                                        (xa_air_opt_st_count_callee(Fc, "l") =:= 0));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                        end,
+                        "o2-interpass-fold-3hop-verified"
                     )
                 ] ++ xa_air_opt_st_srng_binop_checks()),
                 (xa_air_opt_su_selftest() ++ xa_air_opt_kd_selftest())

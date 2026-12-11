@@ -4481,12 +4481,12 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         ? cons(irCcsw, tail(em))
         : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em))
     );
-    const irScm = xaBeA64PeepSinkColdMov(head(swRes));
+    const irScm = (al_truthy(isrP) ? head(swRes) : xaBeA64PeepSinkColdMov(head(swRes)));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
-    const irPost = xaBeA64PeepPost(irThr);
-    const irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls);
-    const irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
+    const irPost = (al_truthy(isrP) ? irThr : xaBeA64PeepPost(irThr));
+    const irPair = xaBeA64PeepPairLdstBp(irPost, (al_truthy(hasVol) ? hasVol : isrP), bpLbls);
+    const irRelo = (al_truthy(isrP) ? irPair : xaBeA64PeepFinalReloads(irPair, safeSlotMin, null));
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
     const singleRetP = (
       al_truthy(noTcP)

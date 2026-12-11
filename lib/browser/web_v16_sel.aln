@@ -163,6 +163,24 @@
 
   (def v16-nth-matches? ((expr str) (idx i64)) -> bool (nth-matches? expr idx))
 
+  ;; Strict integer parser for CSS `<An+B>`: returns `(pair ok? val)`, requiring full string consumption (no trailing garbage).
+  ;; When `sign-ws?` is true, allows CSS whitespace between leading `+`/`-` and digits (e.g. `2n + 1`, `2n - 1`).
+  (def- parse-nth-int ((raw str) (sign-ws? bool) (need-sign? bool)) -> (pair bool i64)
+    (let* ((s (trim raw)) (n (len s)))
+      (if (fx= n 0)
+        (cons nil 0)
+        (let* ((b0 (byte s 0))
+               (neg (fx= b0 45))
+               (has-sign (or neg (fx= b0 43))))
+          (if (and need-sign? (not has-sign))
+            (cons nil 0)
+            (let* ((st0 (if has-sign 1 0))
+                   (st (if (and has-sign sign-ws?) (skip-ws s st0 n) st0))
+                   (pr (parse-int-go s st n 0)))
+              (if (or (fx= (cdr pr) st) (not (fx= (cdr pr) n)))
+                (cons nil 0)
+                (cons t (if neg (fx- 0 (car pr)) (car pr))))))))))
+
   (def- nth-matches? ((expr str) (idx i64)) -> bool
     (let ((e (bytes-ascii-downcase (trim expr))))
       (cond
@@ -172,16 +190,20 @@
         (t
          (let ((np (find-b e 0 (len e) 110)))
            (if (fx< np 0)
-             (fx= idx (parse-sint e -1))
+             (let ((pr (parse-nth-int e nil nil))) (and (car pr) (fx= idx (cdr pr))))
              (let* ((as (trim (sub e 0 np)))
-                    (a (cond ((equal as "") 1) ((equal as "+") 1) ((equal as "-") -1) (t (parse-sint as 0))))
+                    (ap (cond ((or (equal as "") (equal as "+")) (cons t 1))
+                              ((equal as "-") (cons t -1))
+                              (t (parse-nth-int as nil nil))))
                     (bs (trim (sub e (fx+ np 1) (len e))))
-                    (b (if (fx= (len bs) 0) 0 (parse-sint bs 0)))
-                    (diff (fx- idx b)))
-               (cond
-                 ((fx= a 0) (fx= idx b))
-                 ((fx> a 0) (and (fx>= diff 0) (fx= (mod diff a) 0)))
-                 (t (and (fx<= diff 0) (fx= (mod (fx- 0 diff) (fx- 0 a)) 0)))))))))))
+                    (bp (if (fx= (len bs) 0) (cons t 0) (parse-nth-int bs t t))))
+               (if (or (not (car ap)) (not (car bp)))
+                 nil
+                 (let* ((a (cdr ap)) (b (cdr bp)) (diff (fx- idx b)))
+                   (cond
+                     ((fx= a 0) (fx= idx b))
+                     ((fx> a 0) (and (fx>= diff 0) (fx= (mod diff a) 0)))
+                     (t (and (fx<= diff 0) (fx= (mod (fx- 0 diff) (fx- 0 a)) 0)))))))))))))
 
   (def- unquote-css ((raw str)) -> str
     (let* ((s (trim raw)) (n (len s)))

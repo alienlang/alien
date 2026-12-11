@@ -11,6 +11,8 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
 
 ## 1. Supported Targets & Default Static Invariant
 
+Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets for full GC-managed Alien programs and 2 freestanding bare-metal targets (`x86-64-none` and `aarch64-none`) for no-GC [Typed Alien-S](ALIEN-S.md) kernel, HAL, and runtime leaves.
+
 - **`x86-64-linux` *(default)*:**
   - **Accepted Aliases:** `x86_64-linux`, `x86-64`
   - **Object Format:** `ELF64`
@@ -61,6 +63,21 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
   - **Object Format:** `WebAssembly`
   - **Symbol Prefix:** *(none)*
   - **Default Mode & Target Restrictions:** Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks
+- **`x86-64-none` *(freestanding bare-metal)*:**
+  - **Accepted Aliases:** `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`
+  - **Object Format:** `ELF64` (`ET_REL` / `ET_EXEC`) or flat binary (`--out-bin`)
+  - **Symbol Prefix:** *(none; optional `--sym-prefix`)*
+  - **Default Mode & Target Restrictions:** Typed Alien-S only; zero hosted runtime, zero libc, zero GC, zero TLS (`gs:`); emits `--out-obj`, `--out-elf`, `--out-bin`, `--emit-header`, `--emit-symmap`, `--emit-mir`; supports `--verify-ir` (`--strict-unpriv`), opt-in `--allow-priv-isa`, opt-in `--allow-fp-simd`
+- **`aarch64-none` *(freestanding bare-metal)*:**
+  - **Accepted Aliases:** `arm64-none`, `aarch64-unknown-none`, `aarch64-none-elf`
+  - **Object Format:** `ELF64` (`ET_REL` / `ET_EXEC`) or flat binary (`--out-bin`)
+  - **Symbol Prefix:** *(none; optional `--sym-prefix`)*
+  - **Default Mode & Target Restrictions:** Typed Alien-S only; zero hosted runtime, zero libc, zero GC, zero TLS (`x28`); emits `--out-obj`, `--out-elf`, `--out-bin`, `--emit-header`, `--emit-symmap`, `--emit-mir`; supports `--verify-ir` (`--strict-unpriv`), opt-in `--allow-priv-isa`, opt-in `--allow-fp-simd`
+
+**Freestanding bare-metal targets (`x86-64-none` and `aarch64-none`):**
+- Compile [Typed Alien-S](ALIEN-S.md) leaf modules directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), and zero external assembler or linker.
+- Combine outputs freely in one invocation: relocatable ELF64 `.o` (`--out-obj`, optional `--section`), standalone W^X callable leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry`), position-independent flat machine code (`--out-bin`), freestanding C99/C++20 header (`--emit-header`, `#include <stdint.h>` only), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`).
+- Enforce fail-closed safety by default: GPR-only integer baseline (`--allow-fp-simd` opts into non-ISR hardware `popcnt`), unprivileged AIR/MIR (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir` (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa]`; see [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 
 **What stays untouched by default:**
 - `alien --file app.aln --out-elf app` on `x86-64-linux` and `aarch64-linux` remains 100% static, zero-libc, and zero-`as`/`ld`/`cc` with unchanged runtime speed (`src/xa_air_rt_x64_tmpl.aln` serves this fast path).

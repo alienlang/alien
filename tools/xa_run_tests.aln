@@ -1057,7 +1057,7 @@
         "src/xa_air_rt_x64_tmpl_pal.aln"
         "src/xa_air_opt.aln" "src/xa_air_opt_b.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_ipa.aln" "src/xa_air_opt_ipa_ret.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a2.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_loop_vec.aln" "src/xa_air_opt_loop_vec_u8.aln" "src/xa_air_opt_loop_slp.aln" "src/xa_air_opt_loop_bw.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_x64_media_leaf.aln" "src/xa_be_x64_r5_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_peep.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_media_leaf.aln" "src/xa_be_a64_r5_leaf.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln" "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln" "src/xa_be_wasm_diet.aln" "src/xa_be_wasm_cfg.aln" "src/xa_be_wasm_media_leaf.aln" "src/xa_be_wasm_r5_leaf.aln"
         "src/xa_comp_mac.aln" "src/xa_comp_mac_struct.aln" "src/xa_comp_newtype.aln" "src/xa_comp_mac_match.aln" "src/xa_comp_mpat.aln" "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_expand_b.aln" "src/xa_comp_mac_hygiene.aln" "src/xa_comp_mac_module.aln" "src/xa_comp_traits.aln" "src/xa_comp_traits_mono.aln" "src/xa_comp_traits_prepass.aln" "src/xa_comp_traits_mp.aln" "src/xa_comp_traits_at.aln" "src/xa_comp_traits_xu.aln" "src/xa_comp_tref.aln" "src/xa_comp_trdyn.aln" "src/xa_comp_types.aln" "src/xa_comp_types_unify.aln" "src/xa_comp_types_join.aln" "src/xa_comp_types_bipoly.aln" "src/xa_comp_types_apply.aln" "src/xa_comp_types_chk.aln" "src/xa_comp_types_strict.aln" "src/xa_comp_nt_erase.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln" "src/xa_comp_caps_check.aln" "src/xa_comp_borrow.aln" "src/xa_comp_effclaim.aln" "src/xa_comp_sym.aln" "src/xa_comp_vecn.aln" "src/xa_comp_vecn_lin.aln" "src/xa_comp_vecn_unify.aln" "src/xa_comp_refine.aln" "src/xa_comp_refine_ctr.aln" "src/xa_comp_rec.aln" "src/xa_comp_rec_ty.aln" "src/xa_comp_mty.aln"
-        "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_aead_a64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
+        "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_mod_freestanding.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_aead_a64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln"
         "src/xa_acr_runtime_sched.aln" "src/xa_acr_dirty_io.aln"
@@ -1812,7 +1812,9 @@
       (xrt-cmd-job "lib-bss-gc-cap" "" (xrt-aln-script repo "tests/multi_target/lib_bss_gc_cap_test.aln" nil) env wd 180)
       (xrt-cmd-job "p5-a64-leaf-export" "" (xrt-aln-script repo "tests/multi_target/p5_a64_leaf_export_test.aln" nil) env wd 180)
       (xrt-cmd-job "p7-leaf-export-parity" "" (xrt-aln-script repo "tests/multi_target/p7_leaf_export_parity_test.aln" nil) env wd 180)
-      (xrt-cmd-job "export-c-zerocopy-cstr" "" (xrt-aln-script repo "tests/multi_target/export_c_zerocopy_cstr_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "export-c-zerocopy-cstr" "" (xrt-aln-script repo "tests/multi_target/export_c_zerocopy_cstr_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_core_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_e2e_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)
@@ -1862,6 +1864,8 @@
       (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/run_alien_s_s2_atomics_test.aln" nil) env-s))
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
+    (xrt-cmd-job "alien-s-lean-extract" "" (xrt-aln-script repo "tests/run_alien_s_lean_extract_test.aln" nil)
+      env-s wd 180)
     (xrt-mk-job 'temp-cmd "air-selftest" ""
       (vec repo need-cd "air-st" (xrt-aln-script repo "tests/run_air_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m1-selftest" ""
@@ -1994,6 +1998,8 @@
       (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
       (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o2-air-midlevel-opt" ""
+      (vec repo need-cd "o2airmid" (xrt-aln-script repo "tests/multi_target/o2_air_midlevel_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
       (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "zero-gap-codegen" ""
@@ -2259,15 +2265,22 @@
       (let ((st (xrt-do-examples-body (xrt-new-state nil) cfg jobs)))
         (car (xrt-summary st))))))
 
-;; Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+;; Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 (def xrt-cmd-verify (cfg) (!io !fs !exec !try)
   (let ((drc (xrt-ensure-deps cfg)))
     (if (not (fx= drc 0))
       drc
       (let* ((job (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
                     (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") nil nil)))
-             (st (xrt-run-serial-step (xrt-new-state nil) job)))
-        (car (xrt-summary st))))))
+             (st1 (xrt-run-serial-step (xrt-new-state nil) job))
+             (as-job (xrt-mk-job 'verify-cmd "verify-alien-s-extract" ""
+                       (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
+                            (list "--alien-s-extract") nil)))
+             (st2 (if (null (sh/find-lean))
+                    (xrt-record-step st1 "verify-alien-s-extract" "" 0
+                      "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                    (xrt-run-serial-step st1 as-job))))
+        (car (xrt-summary st2))))))
 
 ;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
 ;; gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
@@ -2293,10 +2306,17 @@
                  (vjob (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
                          (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") vargs2
                               (list (cons "UPDATE_BENCH_DOCS" "0")))))
-                 (st3 (xrt-run-serial-step st2 vjob)))
+                 (st3 (xrt-run-serial-step st2 vjob))
+                 (as-job (xrt-mk-job 'verify-cmd "verify-alien-s-extract" ""
+                           (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
+                                (list "--alien-s-extract") nil)))
+                 (st4 (if (null (sh/find-lean))
+                        (xrt-record-step st3 "verify-alien-s-extract" "" 0
+                          "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                        (xrt-run-serial-step st3 as-job))))
             (progn
               (sh/rm-rf vdir)
-              (car (xrt-summary st3)))))))))
+              (car (xrt-summary st4)))))))))
 
 ;; Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary.
 (def xrt-cmd-fuzz (cfg jobs) (!io !fs !exec !try)

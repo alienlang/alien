@@ -6,6 +6,7 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db_mobile.validate :as val)
+(import db_mobile.log :as lg)
 (import db_mobile.codec :as cd)
 
 ;; Fail-closed assertion helper.
@@ -338,7 +339,30 @@
                 (bind (c1 p1 b1 s1) (cd/flush-dirty-chunks d1 (map) (map) 0 mono)
                   (bind (c2 p2 b2 s2) (cd/flush-dirty-chunks d1 (map) (map) 0 shuf)
                     (and (fx= b1 b2) (fx= s1 s2) (fx> b1 0)
-                         (equal c1 c2) (equal p1 p2)))))))))
+                         (equal c1 c2) (equal p1 p2))))))
+         (chk "adml-write-frame-parts + disjoint split/materialize/lookup parity"
+              (let* ((ops (list (cd/OpPut 1 r-pos0) (cd/OpDel 1 99)))
+                     (full-ok (match (cd/admw-encode ops)
+                                ((res/Ok admw)
+                                 (match (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 7 admw)
+                                   ((res/Ok ref-f)
+                                    (match (cd/adml-write-frame-parts "SALT0001" 7 ops 1048576)
+                                      ((res/Ok pr) (equal ref-f (cat (car pr) (bytes-u32 (cdr pr)))))
+                                      (_ nil)))
+                                   (_ nil)))
+                                (_ nil)))
+                     (rm (put (put (put (put (put (put (put (put (put (put (map) -5 r-pos0) 0 r-pos0) 1 r-pos0)
+                                                  2 r-pos0) 3 r-pos0) 4 r-pos0) 5 r-pos0) 6 r-pos0)
+                                   7 r-pos0) 200 r-pos0)))
+                (bind (sp chs chb) (cd/split-map-to-chunks-charged rm)
+                  (and full-ok
+                       (fx= (map-len chs) 1)
+                       (fx= (map-len sp) 2)
+                       (has sp -5) (has sp 200) (not (has sp 0))
+                       (fx= chb (cd/CHUNK-VEC-BYTES))
+                       (cd/delta-has sp chs -5) (cd/delta-has sp chs 3) (cd/delta-has sp chs 200)
+                       (not (cd/delta-has sp chs 99))
+                       (equal (cd/materialize-delta-map sp chs) rm))))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64

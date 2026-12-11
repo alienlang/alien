@@ -3522,6 +3522,9 @@ private fun xavFxGuardSlotScan(imap: XaiInstVec, s: Long, j: Long, tr: Long): An
                     return null
                 }
             }
+            (op == 1L && nth(1L, ins) == tr && numberp(nth(2L, ins)) && !(nth(2L, ins) == 5L)) -> {
+                return xavFxGuardSlotScan(imap, s, j - 1L, nth(2L, ins))
+            }
             xavFxSlotSkipP(ins, tr) -> {
                 return xavFxGuardSlotScan(imap, s, j - 1L, tr)
             }
@@ -3572,7 +3575,20 @@ fun xavFxGuardSlot(imap: XaiInstVec, s: Long, e: Long): Any? {
             if (tr < 0L || tr == 5L || !((killM and xavBitm(tr)) == 0L)) {
                 return null
             } else {
-                return xavFxGuardSlotScan(imap, s, k - 1L, tr)
+                val prev = imap[(k - 1L).toInt()]
+                if (prev.first == 25L && nth(1L, prev) == tr && (k - 2L) >= s) {
+                    val r2 = nth(2L, prev)
+                    val s1 = xavFxGuardSlotScan(imap, s, k - 2L, tr)
+                    if (s1 != null) {
+                        return s1
+                    } else if (numberp(r2) && !(r2 == 5L)) {
+                        return xavFxGuardSlotScan(imap, s, k - 2L, r2)
+                    } else {
+                        return null
+                    }
+                } else {
+                    return xavFxGuardSlotScan(imap, s, k - 1L, tr)
+                }
             }
         }
     }

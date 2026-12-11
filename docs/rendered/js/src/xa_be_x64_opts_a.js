@@ -2042,6 +2042,7 @@ function xaBeX64LvTryMovNext(ins, op, rem, o0, l0, out, outLives, lblToBid, live
     } else if ((((op === 11n) || (op === 12n)) &&
       (nth(1n, ins) === r) &&
       ((l0 & 65536n) === 0n) &&
+      (!(pairp(rem) && (head(head(rem)) === 15n) && (nth(1n, head(rem)) === r))) &&
       al_truthy((() => {
         const disp = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
         return xaBeX64I32Fits(disp);
@@ -2201,7 +2202,7 @@ function xaBeX64LvRetargetScan(ins, r, xs, ls, touched, steps, midRev, lblToBid,
  * Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
  * returning `(list nlive new-out new-lives)` or nil.
  */
-function xaBeX64LvTryMovNext2(ins, op, o0, o1, l1, out, outLives, lblToBid, liveInM, callArityM, retMask) {
+function xaBeX64LvTryMovNext2(ins, op, rem, o0, o1, l1, out, outLives, lblToBid, liveInM, callArityM, retMask) {
   const op0 = head(o0);
   const dst = (pairp(o1) ? nth(1n, o1) : -1n);
   const r = (pairp(o1) ? nth(2n, o1) : -1n);
@@ -2215,6 +2216,7 @@ function xaBeX64LvTryMovNext2(ins, op, o0, o1, l1, out, outLives, lblToBid, live
     ((l1 & al_wrap((1n << (r & 63n)))) === 0n) &&
     ((op === 11n) || (op === 12n)) &&
     (nth(1n, ins) === r) &&
+    (!(pairp(rem) && (head(head(rem)) === 15n) && (nth(1n, head(rem)) === r))) &&
     ((l1 & 65536n) === 0n) &&
     ((op0 === 1n) || (op0 === 2n) || (op0 === 4n) || (op0 === 14n)) &&
     (!(nth(1n, o0) === r)) &&
@@ -3065,7 +3067,7 @@ function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, c
           } else {
             const mv2 = (
               pairp(tail(out))
-                ? xaBeX64LvTryMovNext2(ins, op, o0, nth(1n, out), nth(1n, outLives), out, outLives, lblToBid, liveInM, callArityM, retMask)
+                ? xaBeX64LvTryMovNext2(ins, op, rem, o0, nth(1n, out), nth(1n, outLives), out, outLives, lblToBid, liveInM, callArityM, retMask)
                 : null
             );
             if ((!(mv2 === null))) {

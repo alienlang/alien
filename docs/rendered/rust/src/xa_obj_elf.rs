@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1139,21 +1139,28 @@ pub fn xa_obj_elf_next_map(starts: Val, end: Val, m: Val) -> Val {
 }
 
 /// `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
-/// extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
-pub fn xa_obj_elf_size_funcs(defs: Val, nxt: Val, acc: Val) -> Val {
+/// extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
+pub fn xa_obj_elf_size_funcs_ex(defs: Val, nxt: Val, explicit_m: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
         let d = head(defs);
-        let nx = if ((xa_obj_sym_size(d) == 0) && al_truthy(&(xa_obj_elf_entry_func_p(d)))) {
+        let nm = xa_obj_sym_name(d);
+        let ex = if ((!explicit_m.is_none()) && explicit_m.contains_key(nm)) {
+            explicit_m.get(nm)
+        } else {
+            None
+        };
+        let nx = if (ex.is_none() && (xa_obj_sym_size(d) == 0) && al_truthy(&(xa_obj_elf_entry_func_p(d)))) {
             nxt.get(xa_obj_sym_off(d))
         } else {
             None
         };
-        xa_obj_elf_size_funcs(tail(defs), nxt, cons(
-            if (numberp(nx) && (nx > xa_obj_sym_off(d))) {
+        let nsz = (if numberp(ex) { ex } else { (if (numberp(nx) && (nx > xa_obj_sym_off(d))) { (nx - xa_obj_sym_off(d)) } else { None }) });
+        xa_obj_elf_size_funcs_ex(tail(defs), nxt, explicit_m, cons(
+            if numberp(nsz) {
                 xa_append_fast(
-                    vec![nth(0, d), nth(1, d), nth(2, d), (nx - xa_obj_sym_off(d)), nth(4, d)],
+                    vec![nth(0, d), nth(1, d), nth(2, d), nsz, nth(4, d)],
                     tail(tail(tail(tail(tail(d)))))
                 )
             } else {
@@ -1162,6 +1169,11 @@ pub fn xa_obj_elf_size_funcs(defs: Val, nxt: Val, acc: Val) -> Val {
             acc
         ))
     }
+}
+
+/// Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map.
+pub fn xa_obj_elf_size_funcs(defs: Val, nxt: Val, acc: Val) -> Val {
+    xa_obj_elf_size_funcs_ex(defs, nxt, None, acc)
 }
 
 /// True when a symbol/reloc section tag denotes `.bss`.
@@ -1372,10 +1384,58 @@ pub fn xa_obj_prune_bss_bundle(bundle: Val) -> Val {
     }
 }
 
+/// Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
+// local
+fn xa_obj_elf_build_shstr(text_sec_name: Val) -> Val {
+    let rt_name = concat(".rela", text_sec_name);
+    let o_text = 1;
+    let o_data = al_wrap((o_text + al_wrap((text_sec_name.len() + 1))));
+    let o_bss = al_wrap((o_data + 6));
+    let o_rt = al_wrap((o_bss + 5));
+    let o_rd = al_wrap((o_rt + al_wrap((rt_name.len() + 1))));
+    let o_sym = al_wrap((o_rd + 11));
+    let o_str = al_wrap((o_sym + 8));
+    let o_shstr = al_wrap((o_str + 8));
+    let o_gnu = al_wrap((o_shstr + 10));
+    let shstr_rev = {
+        let __th_1 = vec![0];
+        let __th_2 = xa_obj_elf_push_cstr(text_sec_name, __th_1);
+        let __th_3 = xa_obj_elf_push_cstr(".data", __th_2);
+        let __th_4 = xa_obj_elf_push_cstr(".bss", __th_3);
+        let __th_5 = xa_obj_elf_push_cstr(rt_name, __th_4);
+        let __th_6 = xa_obj_elf_push_cstr(".rela.data", __th_5);
+        let __th_7 = xa_obj_elf_push_cstr(".symtab", __th_6);
+        let __th_8 = xa_obj_elf_push_cstr(".strtab", __th_7);
+        let __th_9 = xa_obj_elf_push_cstr(".shstrtab", __th_8);
+        xa_obj_elf_push_cstr(".note.GNU-stack", __th_9)
+    };
+    let shstr_str = xa_obj_elf_blist_str_loop(reverse(shstr_rev), None, 0, None);
+    vec![shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu]
+}
+
+/// Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`.
+// local
+fn xa_obj_elf_tail_meta(bundle: Val) -> Val {
+    let tail_2 = xa_obj_bss_drop(bundle, 15);
+    let m = (if (pairp(tail_2) && pairp(head(tail_2))) { head(tail_2) } else { None });
+    let sec = (if (pairp(m) && stringp(nth(0, m)) && ((nth(0, m)).len() > 0)) { nth(0, m) } else { ".text" });
+    let al = if (pairp(m) && pairp(tail(m)) && numberp(nth(1, m)) && (nth(1, m) > 0)) {
+        nth(1, m)
+    } else {
+        32
+    };
+    let szm = (if (pairp(m) && pairp(tail(m)) && pairp(tail(tail(m)))) { nth(2, m) } else { None });
+    vec![sec, al, szm]
+}
+
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let bundle = xa_obj_prune_bss_bundle(bundle0);
+    let tmeta = xa_obj_elf_tail_meta(bundle);
+    let text_sec_name = nth(0, tmeta);
+    let text_align = nth(1, tmeta);
+    let explicit_sz_m = nth(2, tmeta);
     let arch = xa_obj_b_arch(bundle);
     let text_p = xa_obj_b_text(bundle);
     let data_p = xa_obj_b_data(bundle);
@@ -1402,7 +1462,7 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let gseen = xa_obj_elf_check_globals(global_defs, text_sz, data_sz, bss_sz, HashMap::new());
     let __2 = xa_obj_elf_check_exts(ext_syms, gseen);
     let nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(xa_obj_elf_func_offs(local_defs, xa_obj_elf_func_offs(global_defs, None))), text_sz, HashMap::new());
-    let emit_locals = xa_obj_elf_size_funcs(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, None);
+    let emit_locals = xa_obj_elf_size_funcs_ex(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, explicit_sz_m, None);
     let str_st0 = vec![HashMap::new(), 1, vec![bytes_byte(0)], 1, None];
     let sym0 = {
         let __th_1 = vec![None, 0, None];
@@ -1413,7 +1473,7 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     };
     let loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, 0, sym0, str_st0);
     let first_global = al_wrap((4 + xa_list_len(emit_locals)));
-    let glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs(global_defs, nxt, None), 1, head(loc_r), tail(loc_r));
+    let glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs_ex(global_defs, nxt, explicit_sz_m, None), 1, head(loc_r), tail(loc_r));
     let ext_start = al_wrap((first_global + xa_list_len(global_defs)));
     let ext_r = xa_obj_elf_emit_ext_syms_blk(ext_syms, ext_start, HashMap::new(), head(glob_r), tail(glob_r));
     let ext_idx_m = nth(0, ext_r);
@@ -1426,19 +1486,8 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let rd_str = xa_obj_elf_emit_drelocs_str(drelocs, (if al_truthy(&(is_x64)) { 1 } else { 257 }), data_sz, local_m, ext_idx_m, vec![None, 0, None]);
     let rt_sz = rt_str.len();
     let rd_sz = rd_str.len();
-    let shstr_rev = {
-        let __th_1 = vec![0];
-        let __th_2 = xa_obj_elf_push_cstr(".text", __th_1);
-        let __th_3 = xa_obj_elf_push_cstr(".data", __th_2);
-        let __th_4 = xa_obj_elf_push_cstr(".bss", __th_3);
-        let __th_5 = xa_obj_elf_push_cstr(".rela.text", __th_4);
-        let __th_6 = xa_obj_elf_push_cstr(".rela.data", __th_5);
-        let __th_7 = xa_obj_elf_push_cstr(".symtab", __th_6);
-        let __th_8 = xa_obj_elf_push_cstr(".strtab", __th_7);
-        let __th_9 = xa_obj_elf_push_cstr(".shstrtab", __th_8);
-        xa_obj_elf_push_cstr(".note.GNU-stack", __th_9)
-    };
-    let shstr_str = xa_obj_elf_blist_str_loop(reverse(shstr_rev), None, 0, None);
+    let shs = xa_obj_elf_build_shstr(text_sec_name);
+    let shstr_str = nth(0, shs);
     let shstr_sz = shstr_str.len();
     let text_off = 64;
     let data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16);
@@ -1458,15 +1507,15 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let shdr_rev = {
         let __th_1 = None;
         let __th_2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1);
-        let __th_3 = xa_obj_elf_push_shdr(1, 1, 6, 0, text_off, text_sz, 0, 0, 32, 0, __th_2);
-        let __th_4 = xa_obj_elf_push_shdr(7, 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3);
-        let __th_5 = xa_obj_elf_push_shdr(13, 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4);
-        let __th_6 = xa_obj_elf_push_shdr(18, 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5);
-        let __th_7 = xa_obj_elf_push_shdr(29, 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6);
-        let __th_8 = xa_obj_elf_push_shdr(40, 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7);
-        let __th_9 = xa_obj_elf_push_shdr(48, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8);
-        let __th_10 = xa_obj_elf_push_shdr(56, 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9);
-        xa_obj_elf_push_shdr(66, 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10)
+        let __th_3 = xa_obj_elf_push_shdr(nth(1, shs), 1, 6, 0, text_off, text_sz, 0, 0, text_align, 0, __th_2);
+        let __th_4 = xa_obj_elf_push_shdr(nth(2, shs), 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3);
+        let __th_5 = xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4);
+        let __th_6 = xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5);
+        let __th_7 = xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6);
+        let __th_8 = xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7);
+        let __th_9 = xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8);
+        let __th_10 = xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9);
+        xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10)
     };
     let shdr_str = xa_obj_elf_blist_str_loop(reverse(shdr_rev), None, 0, None);
     bytes_concat(

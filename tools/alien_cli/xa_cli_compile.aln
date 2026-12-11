@@ -1791,11 +1791,15 @@
      (let ((dr (xac-build-staging-dir destination)))
        (if (car dr) (cons t (vec (cdr dr) nil)) dr)))))
 
-;; Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+;; Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 (def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
-  (if (xac-obj-mode-p opts)
-    (xac-do-compile-obj opts compiler t0)
-    (let* ((destination (get opts "bin"))
+  (cond
+    ((xac-freestanding-target-p opts)
+     (xac-dispatch-freestanding opts self-dir t0))
+    ((xac-obj-mode-p opts)
+     (xac-do-compile-obj opts compiler t0))
+    (t
+     (let* ((destination (get opts "bin"))
            ;; An explicit XAO destination is published by the linker, including
            ;; its support for creating a missing destination parent.
            (xao-destination (and (get opts "xao-cache") destination)))
@@ -1852,7 +1856,7 @@
                 ((and (not (null staged-file)) (not (fx= brc 0)))
                  (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
                 (t nil))
-              (if (and (fx= rc 0) (get opts "check-only")) (xac-emit-check-ok opts t0) rc))))))))
+              (if (and (fx= rc 0) (get opts "check-only")) (xac-emit-check-ok opts t0) rc)))))))))
 
 ;; Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
 (def- xac-emit-check-ok ((opts xac-Opts) (t0 i64)) -> i64 !io
@@ -1937,10 +1941,12 @@
           (xac-forward-io out err)
           nrc)))))
 
-;; Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
+;; Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4.
 (def xac-do-lean ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
+      ((get opts "alien-s")
+       (xac-do-lean-alien-s opts self-dir t0))
       ((get opts "no-typecheck")
        (xac-err-opts opts "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)" 1 t0))
       ((xac-non-x64-target-p opts)

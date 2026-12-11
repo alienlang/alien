@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2324,15 +2324,27 @@ func xaAirOptHCfoldInsts(insts any, i any, n any, cvalM any, cb1M any, acc any, 
 			)
 		} else if (alEqual(opstr, "h.refine") && stringp(d0) && pairp(args)) {
 			cv := xaAirOptHResolveCval(alHead(args), cvalM)
-			return xaAirOptHCfoldInsts(
-				insts,
-				alWrap((i + 1)),
-				n,
-				func() any { if alEq(alHead(cv), alSym("vec")) { return alPut(cvalM, d0, cv) }; return cvalM }(),
-				cb1M,
-				alCons(ins, acc),
-				chg,
-			)
+			if (pairp(cv) && alEq(alHead(cv), alSym("fix")) && (attrs == nil)) {
+				return xaAirOptHCfoldInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					alPut(cvalM, d0, cv),
+					cb1M,
+					alCons(xaAirMkInst(dsts, "h.const", []any{[]any{alSym("imm-i"), alTail(cv)}}, []any{"fix"}, src, nil), acc),
+					true,
+				)
+			} else {
+				return xaAirOptHCfoldInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					func() any { if (!(cv == nil)) { return alPut(cvalM, d0, cv) }; return cvalM }(),
+					cb1M,
+					alCons(ins, acc),
+					chg,
+				)
+			}
 		} else if (stringp(d0) && pairp(args) && (alEqual(opstr, "h.vec.len") || alEqual(opstr, "h.vec.ref"))) {
 			cv := xaAirOptHCfoldVecRead(opstr, args, cvalM)
 			if (cv == nil) {
@@ -4858,34 +4870,76 @@ func xaAirOptHTcDevirtFnsLoop(fns any, orig any, candMap any, acc any, chg any) 
 	}
 }
 
-// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
-// become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
-// actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
-func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
-	retsMap := xaAirOptHInlineBuildRetsMap(funcs, map[any]any{})
-	candMap := xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, map[any]any{})
-	if (alLen(candMap) == 0) {
+// At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions.
+// local
+func xaAirOptHInlineFoldOne(fn any) any {
+	f1 := xaAirOptHFnWithLiterals(fn, nil)
+	bs := xaAirFnBlocks(f1)
+	nb := alLen(bs)
+	if ((nb <= 1) || alTruthy(xaAirOptHasHandlerP(bs, 0, nb))) {
+		return f1
+	} else {
+		sc := xaAirOptLSimpCfgCore(bs, bs, xaAirFnBlkidx(f1), xaAirFnValtbl(f1), nil, nil, true)
+		if (nth(2, sc) == nil) {
+			return f1
+		} else {
+			return xaAirOptHFnWithLiterals(xaAirOptRebuildFnBi(f1, nth(0, sc), nth(1, sc)), nil)
+		}
+	}
+}
+
+// local
+func xaAirOptHInlineFoldO2(old any, new_2 any, acc any, chg any) any {
+	if ((old == nil) || (new_2 == nil)) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		f0 := alHead(old)
+		f1 := alHead(new_2)
+		nf := func() any { if ((!(alEq(f0, f1))) && alTruthy(xaAirIpaLoopOptP(f1))) { return xaAirOptHInlineFoldOne(f1) }; return f1 }()
+		return xaAirOptHInlineFoldO2(
+			alTail(old),
+			alTail(new_2),
+			alCons(nf, acc),
+			alOr(chg, func() any { return (!(alEq(nf, f1))) }),
+		)
+	}
+}
+
+// Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2).
+// local
+func xaAirOptHInlinePassLoop(funcs any, dataKinds any, retsMap any, candMap any, rem any) any {
+	if ((rem <= 0) || (alLen(candMap) == 0)) {
 		return funcs
 	} else {
 		devirtFns := xaAirOptParTcDevirtFns(funcs, funcs, candMap)
 		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap) }()
-		fixM1 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) }; return map[any]any{} }()
-		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
-		if alEq(pass1, devirtFns) {
+		fixM := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) }; return map[any]any{} }()
+		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM, nil, nil)
+		if (alEq(pass1, devirtFns) || (rem <= 1)) {
 			return pass1
 		} else {
-			candP1 := xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
-			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptParTcDevirtFns(pass1, pass1, candP1) }()
-			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1) }()
-			fixM2 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap3), candMap3)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, nil)) }; return map[any]any{} }()
-			if (alLen(candMap3) == 0) {
-				return devirt2
-			} else {
-				return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, fixM2, nil, nil)
-			}
+			p1f0 := xaAirOptHInlineFoldO2(devirtFns, pass1, nil, nil)
+			pass1b := func() any { if (p1f0 == nil) { return pass1 }; return p1f0 }()
+			candNext := xaAirOptHInlineUpdateCands(devirtFns, pass1b, dataKinds, retsMap, candMap2)
+			return xaAirOptHInlinePassLoop(pass1b, dataKinds, retsMap, candNext, alWrap((rem - 1)))
 		}
 	}
+}
+
+func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
+	retsMap := xaAirOptHInlineBuildRetsMap(funcs, map[any]any{})
+	candMap := xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, map[any]any{})
+	return xaAirOptHInlinePassLoop(
+		funcs,
+		dataKinds,
+		retsMap,
+		candMap,
+		func() any { if alTruthy(xaAirOptParAnyLoopOptP(funcs)) { return 4 }; return 2 }(),
+	)
 }
 
 // Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.

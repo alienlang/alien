@@ -960,8 +960,8 @@ xa_air_opt_gvn_sandbox_key(Args, Attrs) ->
 %% stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 %% rarely runs.
 % local
-% -spec xa_air_opt_gvn_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, Vctx) ->
+% -spec xa_air_opt_gvn_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, Vctx, Lb1) ->
     case (I >= N) of
         true ->
             [
@@ -973,7 +973,8 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                 Subst,
                 Tests,
                 Chg,
-                Vctx
+                Vctx,
+                Lb1
             ];
         false ->
             Orig = al_at(Insts, I),
@@ -1100,7 +1101,8 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                         SubChg,
                         Hi,
                         Valtbl,
-                        Vctx1
+                        Vctx1,
+                        xa_air_opt_gvn_lb1_next(Op, Attrs, Lb1)
                     );
                 false ->
                     Dst = al_car(Dsts),
@@ -1167,10 +1169,12 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                             true,
                             Hi,
                             Valtbl,
-                            Vctx1
+                            Vctx1,
+                            Lb1
                         );
                         false -> case ((is_list(Hit) andalso Hit =/= []) andalso
                             al_truthy(xa_air_type_eq_p(xa_air_v_dst_type(Dst), al_nth(1, Hit))) andalso
+                            (al_truthy(Hi) orelse (not al_truthy(Pred)) orelse maps:is_key(al_car(Hit), Lb1)) andalso
                             ((Facts =:= nil orelse Facts =:= []) orelse (Facts =:= al_nth(2, Hit)))) of
                             true -> xa_air_opt_gvn_insts(
                                 Insts,
@@ -1187,7 +1191,8 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                                 true,
                                 Hi,
                                 Valtbl,
-                                Vctx1
+                                Vctx1,
+                                Lb1
                             );
                             false -> Nacc_1 = case al_truthy(Chg) of
                                 true -> al_cons(Ins, Acc);
@@ -1218,7 +1223,11 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                                 SubChg,
                                 Hi,
                                 Valtbl,
-                                Vctx2
+                                Vctx2,
+                                case ((not al_truthy(Hi)) andalso al_truthy(Pred)) of
+                                    true -> al_put(Lb1, Name, true);
+                                    false -> Lb1
+                                end
                             )
                         end
                     end
@@ -1483,7 +1492,8 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
                                 nil,
                                 Hi,
                                 Valtbl,
-                                Vctx
+                                Vctx,
+                                #{}
                             ),
                             Av = al_nth(1, Ir),
                             Nsubst = al_nth(2, Ir),
@@ -1505,7 +1515,7 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
                                 (al_str(xa_air_term_op(Nterm)) =:= "jump")),
                             Br0 = case (al_truthy(NoS) orelse al_truthy(FoldedJ)) of
                                 true -> nil;
-                                false -> xa_air_opt_gvn_branch(Nterm, Av, Ntests)
+                                false -> xa_air_opt_gvn_branch_ex(Nterm, Av, Ntests, al_nth(6, Ir))
                             end,
                             Br1 = case al_truthy(FoldedJ) of
                                 true -> al_cons(only, xa_air_v_op_arg1(al_car(xa_air_term_args(Nterm))));
@@ -1762,7 +1772,8 @@ xa_air_opt_gvn_opt_aux_v(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP, V
                 case al_truthy(VtrackP) of
                     true -> [#{}, #{}, #{}, #{}];
                     false -> nil
-                end
+                end,
+                #{}
             ),
             Nsubst = al_nth(2, Ir),
             Term = case (al_len(Nsubst) =:= 0) of
@@ -6090,10 +6101,8 @@ xa_air_opt_l_mod(Lmod) ->
         true -> xa_air_err("xa-air-opt-l-mod: expected air-mod record");
         false ->
             Fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(Lmod), xa_air_mod_data(Lmod)),
-            Fns1 = xa_air_ptw_post_fns_data(
-                xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(Fns0, nil), xa_air_mod_data(Lmod)),
-                xa_air_mod_data(Lmod)
-            ),
+            Fns0b = xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(Fns0, nil), xa_air_mod_data(Lmod)),
+            Fns1 = xa_air_ptw_post_fns_data(Fns0b, xa_air_mod_data(Lmod)),
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),
             xa_air_ok(xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns, xa_air_mod_attrs(Lmod)))

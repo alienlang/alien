@@ -31,6 +31,11 @@
 (struct WasmRevealRcpt
   (id i64) (entry-id i64) (exp-ms i64) (used bool))
 
+;; Wasm-resident single-use HMAC-bound TCB consent challenge (enforces 400 ms arming delay & full scope binding INSIDE Wasm!).
+(struct WasmPendingConsent
+  (id i64) (entry-id i64) (act-mask i64) (agent-dom i64) (auth-mode i64) (max-tier i64)
+  (armed-at-ms i64) (exp-ms i64) (tok-hex str))
+
 ;; GC-rooted stateful broker session stored via ffi-state-set / ffi-state-get.
 (struct WasmVaultState
   (be vs/VaultSlotBackend)
@@ -40,7 +45,9 @@
   (next-lease-id i64)
   (leases (list WasmLease))
   (next-rcpt-id i64)
-  (receipts (list WasmRevealRcpt)))
+  (receipts (list WasmRevealRcpt))
+  (next-cid i64)
+  (consents (list WasmPendingConsent)))
 
 ;; Pure i64 -> decimal string (avoids pulling rt_w1d_fmt_* / big-digit formatters into slim Wasm!).
 (def- i64-pos-loop ((n i64) (acc (list str))) -> str
@@ -102,10 +109,10 @@
 (def- err-out ((e str) (out-b any) (out-cap i64)) -> i64 !ffi
   (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
 
-;; Pure domain-separated VaultRngPort from host-pushed >= 16-byte CSPRNG seed.
+;; Pure RFC 5869 domain-separated VaultRngPort (salt=lbl, ikm=seed; never inverted!).
 (def- host-seed-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
   (lambda ((n i64) (lbl str)) -> (res/Result str str)
-    (cr/hkdf-sha256 seed lbl "alienkey-wasm-rng-v1" n)))
+    (cr/hkdf-sha256 lbl seed "alienkey-wasm-rng-v1" n)))
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -183,12 +190,54 @@
 (def- state-install! ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (seed str)) -> i64 !ffi
   (let* ((_w (state-wipe!))
          (bkey (cr/sha256 (cat "AOSVLT-WASM-BOOT-KEY-V1" (bytes-byte 0) seed))))
-    (ffi-state-set (make-wasmvaultstate be sess bkey 0 1 nil 1 nil)) 1))
+    (ffi-state-set (make-wasmvaultstate be sess bkey 0 1 nil 1 nil 1 nil)) 1))
+
+;; Install rotated session WITHOUT double-wiping or resetting monotonic clock / ID counters (fixes Opus H1 / Neon C1!).
+(def- state-rotate-install! ((st WasmVaultState) (be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (seed str)) -> i64 !ffi
+  (let ((bkey (cr/sha256 (cat "AOSVLT-WASM-BOOT-KEY-V1" (bytes-byte 0) seed))))
+    (ffi-state-set (make-wasmvaultstate be sess bkey (wasmvaultstate-last-now-ms st)
+                     (wasmvaultstate-next-lease-id st) nil (wasmvaultstate-next-rcpt-id st) nil
+                     (wasmvaultstate-next-cid st) nil)) 1))
+
+(def- take-k-consents ((cs (list WasmPendingConsent)) (k i64) (acc (list WasmPendingConsent))) -> (list WasmPendingConsent)
+  (if (or (null cs) (fx<= k 0)) (reverse acc) (take-k-consents (cdr cs) (fx- k 1) (cons (car cs) acc))))
 
 (def- state-update! ((st WasmVaultState) (be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
                      (now-ms i64) (nlid i64) (ls (list WasmLease))
                      (nrid i64) (rs (list WasmRevealRcpt))) -> i64 !ffi
-  (ffi-state-set (make-wasmvaultstate be sess (wasmvaultstate-boot-key st) now-ms nlid ls nrid rs)) 1)
+  (ffi-state-set (make-wasmvaultstate be sess (wasmvaultstate-boot-key st) now-ms nlid ls nrid rs
+                   (wasmvaultstate-next-cid st) (wasmvaultstate-consents st))) 1)
+
+(def- state-update-c! ((st WasmVaultState) (be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                       (now-ms i64) (nlid i64) (ls (list WasmLease))
+                       (nrid i64) (rs (list WasmRevealRcpt))
+                       (ncid i64) (cs (list WasmPendingConsent))) -> i64 !ffi
+  (ffi-state-set (make-wasmvaultstate be sess (wasmvaultstate-boot-key st) now-ms nlid ls nrid rs ncid cs)) 1)
+
+(def- prune-consents ((cs (list WasmPendingConsent)) (now-ms i64) (acc (list WasmPendingConsent))) -> (list WasmPendingConsent)
+  (if (null cs) (reverse acc)
+    (let ((c (car cs)))
+      (if (fx> now-ms (wasmpendingconsent-exp-ms c))
+        (prune-consents (cdr cs) now-ms acc)
+        (prune-consents (cdr cs) now-ms (cons c acc))))))
+
+(def- find-consent ((cs (list WasmPendingConsent)) (cid i64)) -> (? WasmPendingConsent)
+  (cond ((null cs) nil) ((fx= (wasmpendingconsent-id (car cs)) cid) (car cs)) (t (find-consent (cdr cs) cid))))
+
+(def- drop-consent ((cs (list WasmPendingConsent)) (cid i64) (acc (list WasmPendingConsent))) -> (list WasmPendingConsent)
+  (if (null cs) (reverse acc)
+    (if (fx= (wasmpendingconsent-id (car cs)) cid)
+      (drop-consent (cdr cs) cid acc)
+      (drop-consent (cdr cs) cid (cons (car cs) acc)))))
+
+(def- burn-entry-consents ((cs (list WasmPendingConsent)) (eid i64) (acc (list WasmPendingConsent))) -> (list WasmPendingConsent)
+  (if (null cs) (reverse acc)
+    (if (fx= (wasmpendingconsent-entry-id (car cs)) eid)
+      (burn-entry-consents (cdr cs) eid acc)
+      (burn-entry-consents (cdr cs) eid (cons (car cs) acc)))))
+
+(def- dir-find ((ds (list ui/VaultEntrySummary)) (eid i64)) -> (? ui/VaultEntrySummary)
+  (cond ((null ds) nil) ((fx= (ui/vaultentrysummary-entry-id (car ds)) eid) (car ds)) (t (dir-find (cdr ds) eid))))
 
 (def- check-monotonic-now ((st WasmVaultState) (now-ms i64)) -> bool
   (and (va/os-vlt-valid-id-p now-ms) (fx>= now-ms (wasmvaultstate-last-now-ms st))))
@@ -265,16 +314,15 @@
         (burn-entry-rcpts (cdr rs) eid (cons r acc))))))
 
 ;; Compact loop to seed synthetic showcase credentials across OS / Native App / Web Site + Ed25519 Passkey.
-(def- seed-list-loop ((es (list abi/VaultPlainEntry)) (be vs/VaultSlotBackend) (s vs/VaultUnlockedSession)
-                      (rng (fn (i64 str) (res/Result str str))))
+(def- seed-list-loop ((es (list abi/VaultPlainEntry)) (idx i64) (be vs/VaultSlotBackend) (s vs/VaultUnlockedSession)
+                      (seed str))
     -> (res/Result (pair vs/VaultSlotBackend vs/VaultUnlockedSession) str)
   (if (null es) (res/Ok (cons be s))
-    (match (vs/vlt-store-create-entry be s (car es) rng)
+    (match (vs/vlt-store-create-entry be s (car es) (host-seed-rng (cat seed ":seed:" (i64-str idx))))
       ((res/Err e) (res/Err e))
-      ((res/Ok c) (seed-list-loop (cdr es) (cdr (car c)) (cdr c) rng)))))
+      ((res/Ok c) (seed-list-loop (cdr es) (fx+ idx 1) (cdr (car c)) (cdr c) seed)))))
 
-(def- seed-demo-entries ((be0 vs/VaultSlotBackend) (s0 vs/VaultUnlockedSession)
-                         (rng (fn (i64 str) (res/Result str str))))
+(def- seed-demo-entries ((be0 vs/VaultSlotBackend) (s0 vs/VaultUnlockedSession) (seed str))
     -> (res/Result (pair vs/VaultSlotBackend vs/VaultUnlockedSession) str)
   (let ((es (list
               (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1000
@@ -292,23 +340,25 @@
               (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1004
                 3 (abi/VLT-HDR-AUTH-BEARER) 0 0 0 0 0 0 0 "Cloud API Key" "agent-svc"
                 "https://api.example.com" "/v1/jobs" "" "" "" "sk_synth_demo_42"))))
-    (match (seed-list-loop es be0 s0 rng)
+    (match (seed-list-loop es 1 be0 s0 seed)
       ((res/Err e) (res/Err e))
       ((res/Ok p)
        (match (vs/vlt-passkey-create-ed25519 (car p) (cdr p) "Bank Passkey (Ed25519)"
                                              "alice@bank.example" "https://bank.example"
-                                             "bank.example" "uid-demo-1" t 1005 rng)
+                                             "bank.example" "uid-demo-1" t 1005 (host-seed-rng (cat seed ":pk")))
          ((res/Err e) (res/Err e))
          ((res/Ok pk) (res/Ok (cons (cdr (car pk)) (cdr pk)))))))))
 
-;; Compact shared JSON formatter for committed store mutations (saves Wasm code size + includes audit_head!).
+;; Compact shared JSON formatter for committed store mutations (saves Wasm code size + includes prod_kdf & audit_head!).
 (def- commit-json ((extra-kv str) (be vs/VaultSlotBackend) (s vs/VaultUnlockedSession) (with-entries bool)) -> str
   (let* ((raw (backend-active-raw be))
          (hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s)))
          (gen (abi/vaultheader-vault-gen hdr))
+         (prod-b (fx= (fxand (abi/vaultheader-flags hdr) (abi/AOSVLT1-FLAG-TEST-KDF)) 0))
          (ah (abi/vlt-bytes-to-hex (abi/vaultheader-audit-head hdr))))
     (cat "{\"ok\":true" extra-kv
          ",\"vault_gen\":" (i64-str gen)
+         ",\"prod_kdf\":" (if prod-b "true" "false")
          ",\"audit_head\":" (qstr ah)
          ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
          ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
@@ -328,10 +378,10 @@
            (fl (if (fx= prod-kdf 1) 0 (abi/AOSVLT1-FLAG-TEST-KDF)))
            (mem (if (fx= prod-kdf 1) 19456 512))
            (passes (if (fx= prod-kdf 1) 2 1)))
-      (match (vs/vlt-store-init-new (vs/vlt-backend-empty) pol pass fl mem passes 1 rng)
+      (match (vs/vlt-store-init-new (vs/vlt-backend-empty) pol pass fl mem passes 1 (host-seed-rng (cat seed ":init")))
         ((res/Err e) (err-out e out-b out-cap))
         ((res/Ok p0)
-         (match (seed-demo-entries (car p0) (cdr p0) rng)
+         (match (seed-demo-entries (car p0) (cdr p0) seed)
            ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! (cdr p0)))) (err-out e out-b out-cap)))
            ((res/Ok p1)
             (let* ((be1 (car p1)) (s1 (cdr p1))
@@ -359,30 +409,92 @@
               ((res/Ok sess)
                (let* ((hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img sess)))
                       (gen (abi/vaultheader-vault-gen hdr))
+                      (prod-b (fx= (fxand (abi/vaultheader-flags hdr) (abi/AOSVLT1-FLAG-TEST-KDF)) 0))
                       (ah (abi/vlt-bytes-to-hex (abi/vaultheader-audit-head hdr)))
                       (dir (vs/vaultunlockedsession-dir sess))
                       (_ins (state-install! be sess seed)))
                  (write-out (cat "{\"ok\":true,\"vault_gen\":" (i64-str gen)
+                                 ",\"prod_kdf\":" (if prod-b "true" "false")
                                  ",\"audit_head\":" (qstr ah)
                                  ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
                                  ",\"entry_count\":" (i64-str (len dir))
                                  ",\"entries\":" (entries-json dir) "}") out-b out-cap)))))))))))
 
-;; 3. Issue a single-use Wasm-resident TCB reveal receipt (dom=14 -> dom=18, 15 s TTL).
-(def vlt-wasm-issue-reveal-receipt ((eid i64) (now-ms i64) (out-b any) (out-cap i64)) -> i64 !ffi
+;; 2b. Begin a single-use HMAC-bound TCB consent ceremony INSIDE vaultd.wasm!
+;;     scope-pack = agent_dom | (auth_mode << 16) | (max_tier << 24) (binds agent, mode, and max scope tier!).
+;;     Note: 400 ms arming is a broker timing control; user presence still relies on the trusted UI surface.
+(def vlt-wasm-begin-consent ((eid i64) (act-mask i64) (scope-pack i64) (now-ms i64) (out-b any) (out-cap i64)) -> i64 !ffi
+  (let* ((st (state-get))
+         (adom (fxand scope-pack 65535))
+         (amode (fxand (fxshr scope-pack 16) 255))
+         (mtier (fxand (fxshr scope-pack 24) 255)))
+    (cond
+      ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
+      ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
+      ((not (or (fx= act-mask 1) (fx= act-mask 16))) (err-out "ERR_ARG: unsupported consent action" out-b out-cap))
+      (t
+       (let ((sum (dir-find (vs/vaultunlockedsession-dir (wasmvaultstate-sess st)) eid)))
+         (cond
+           ((null sum) (err-out "ERR_NOENT: entry not found" out-b out-cap))
+           ((fx= (ui/vaultentrysummary-category sum) (ui/VLT-CAT-OS))
+            (err-out "ERR_PERM: CAT-OS entry forbidden for UI reveal or agent delegation" out-b out-cap))
+           ((and (fx= act-mask 1) (not (ui/vaultentrysummary-delegable sum)))
+            (err-out "ERR_PERM: non-delegable entry cannot begin blind delegation consent" out-b out-cap))
+           ((and (fx= act-mask 16) (fx= (ui/vaultentrysummary-cred-kind sum) (ui/VLT-KIND-SITE-PASSKEY)))
+            (err-out "ERR_PERM: Passkey private key cannot be revealed" out-b out-cap))
+           (t
+            (let* ((live-cs (prune-consents (wasmvaultstate-consents st) now-ms nil))
+                   (cid (wasmvaultstate-next-cid st))
+                   (armed (if (fx= act-mask 1) (fx+ now-ms 400) now-ms))
+                   (exp (fx+ now-ms (if (fx= act-mask 1) 30000 15000)))
+                   (eff-mt (if (fx= act-mask 1) (if (or (fx= amode 2) (fx= mtier 1)) 1 2) 0))
+                   (tok (abi/vlt-bytes-to-hex
+                          (cr/hmac-sha256 (wasmvaultstate-boot-key st)
+                            (cat "AOSVLT-CONSENT-V2:" (i64-str cid) ":" (i64-str eid) ":" (i64-str act-mask) ":"
+                                 (i64-str adom) ":" (i64-str amode) ":" (i64-str eff-mt) ":"
+                                 (i64-str armed) ":" (i64-str exp)))))
+                   (nc (make-wasmpendingconsent cid eid act-mask adom amode eff-mt armed exp tok))
+                   ;; Keep newest 3 existing consents so oldest (not newest!) is evicted at cap 4!
+                   (cs1 (cons nc (take-k-consents live-cs 3 nil)))
+                   (_u (state-update-c! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
+                         (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
+                         (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st)
+                         (fx+ cid 1) cs1)))
+              (write-out (cat "{\"ok\":true,\"consent_id\":" (i64-str cid)
+                              ",\"consent_token\":" (qstr tok)
+                              ",\"armed_at_ms\":" (i64-str armed)
+                              ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap)))))))))
+
+;; 3. Issue a single-use Wasm-resident TCB reveal receipt (requires verified single-use consent token for eid & act=16!).
+(def vlt-wasm-issue-reveal-receipt ((eid i64) (cid i64) (tok-p any) (tok-n i64) (now-ms i64)
+                                    (out-b any) (out-cap i64)) -> i64 !ffi
   (let ((st (state-get)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
+      ((or (fx< cid 1) (ffi-ptr-null? tok-p) (not (fx= tok-n 64)))
+       (err-out "ERR_PERM: missing or invalid TCB reveal consent token" out-b out-cap))
       (t
-       (let* ((rid (wasmvaultstate-next-rcpt-id st)) (exp (fx+ now-ms 15000))
-              (live-rs (prune-rcpts (wasmvaultstate-receipts st) now-ms nil))
-              (_u (state-update! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
-                    (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
-                    (fx+ rid 1) (cons (make-wasmrevealrcpt rid eid exp nil) live-rs))))
-         (write-out (cat "{\"ok\":true,\"receipt_id\":" (i64-str rid) ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap))))))
+       (let* ((tok (ffi-read-str tok-p tok-n))
+              (pc (find-consent (wasmvaultstate-consents st) cid))
+              (c-ok (and (not (null pc))
+                         (fx= (wasmpendingconsent-entry-id pc) eid)
+                         (fx= (wasmpendingconsent-act-mask pc) 16)
+                         (va/os-vlt-lease-time-ok now-ms (wasmpendingconsent-exp-ms pc))
+                         (cr/ct-eq (wasmpendingconsent-tok-hex pc) tok))))
+         (if (not c-ok) (err-out "ERR_PERM: TCB reveal consent token invalid, wrong entry, or expired" out-b out-cap)
+           (let* ((rid (wasmvaultstate-next-rcpt-id st)) (exp (fx+ now-ms 15000))
+                  (live-rs (prune-rcpts (wasmvaultstate-receipts st) now-ms nil))
+                  (cs1 (drop-consent (wasmvaultstate-consents st) cid nil)))
+             (if (fx>= (len live-rs) 8)
+               (err-out "ERR_LIMIT: max 8 active reveal receipts" out-b out-cap)
+               (let ((_u (state-update-c! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
+                           (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
+                           (fx+ rid 1) (cons (make-wasmrevealrcpt rid eid exp nil) live-rs)
+                           (wasmvaultstate-next-cid st) cs1)))
+                 (write-out (cat "{\"ok\":true,\"receipt_id\":" (i64-str rid) ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap))))))))))
 
-;; 4. Receipt-gated single reveal or live RFC 6238 TOTP code (burns receipt; enforces Lean Root 8!).
+;; 4. Receipt-gated single reveal or live RFC 6238 TOTP code (burns receipt; enforces Lean Root 8; guards per > 0!).
 (def vlt-wasm-reveal-or-totp ((caller-dom i64) (eid i64) (rcpt-id i64) (now-ms i64)
                               (out-b any) (out-cap i64)) -> i64 !ffi
   (let ((st (state-get)))
@@ -400,8 +512,10 @@
            ((res/Err e) (err-out e out-b out-cap))
            ((res/Ok re)
             (let* ((ent (cdr re)) (ck (abi/vaultplainentry-cred-kind ent))
-                   (per (if (fx= ck (ui/VLT-KIND-SITE-TOTP)) (abi/vaultplainentry-totp-period ent) 30))
-                   (tok (if (and (fx= ck (ui/VLT-KIND-SITE-TOTP)) (vs/vlt-totp-interval-ok-p now-ms now-ms per)) 1 0))
+                   (raw-per (if (fx= ck (ui/VLT-KIND-SITE-TOTP)) (abi/vaultplainentry-totp-period ent) 30))
+                   (per-ok (or (fx= raw-per 30) (fx= raw-per 60)))
+                   (per (if per-ok raw-per 30))
+                   (tok (if (and (fx= ck (ui/VLT-KIND-SITE-TOTP)) per-ok (vs/vlt-totp-interval-ok-p now-ms now-ms per)) 1 0))
                    (ok8 (va/os-vlt-reveal-ok caller-dom 0 1 ck tok rv ru 18 7 16 rv rm 1 1 1 1 now-ms rexp))
                    (_u (state-update! st (wasmvaultstate-be st) sess now-ms
                          (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
@@ -410,10 +524,11 @@
                            (wasmvaultstate-receipts st)))))
               (if (not ok8) (err-out "ERR_PERM: blocked by Lean Root 8 os-vlt-reveal-ok" out-b out-cap)
                 (let* ((vr (if (fx= ck (ui/VLT-KIND-SITE-TOTP))
-                             (if (fx= (abi/vaultplainentry-totp-alg ent) (abi/VLT-TOTP-SHA256))
-                               (totp-sha256-slim (abi/vaultplainentry-secret ent) (fx/ now-ms 1000) per
-                                                 (abi/vaultplainentry-totp-digits ent))
-                               (res/Err "ERR_NOSYS: slim Wasm TOTP supports SHA-256 only"))
+                             (if (not per-ok) (res/Err "ERR_CORRUPT: invalid TOTP period")
+                               (if (fx= (abi/vaultplainentry-totp-alg ent) (abi/VLT-TOTP-SHA256))
+                                 (totp-sha256-slim (abi/vaultplainentry-secret ent) (fx/ now-ms 1000) per
+                                                   (abi/vaultplainentry-totp-digits ent))
+                                 (res/Err "ERR_NOSYS: slim Wasm TOTP supports SHA-256 only")))
                              (res/Ok (abi/vaultplainentry-secret ent))))
                        (rem (fx- per (fxmod (fx/ now-ms 1000) per))))
                   (match vr
@@ -422,8 +537,9 @@
                      (write-out (cat "{\"ok\":true,\"kind\":" (i64-str ck) ",\"value\":" (qstr v)
                                      ",\"totp_rem_sec\":" (i64-str rem) "}") out-b out-cap)))))))))))))
 
-;; 5. Mint a Wasm-resident blind agent lease after TCB consent (enforces Lean Roots 9 & 10 inside vaultd.wasm!).
-(def vlt-wasm-mint-lease ((agent-dom i64) (eid i64) (auth-mode i64) (scope-tier i64) (now-ms i64)
+;; 5. Mint a Wasm-resident blind agent lease after Wasm-verified single-use TCB consent (enforces 400 ms arming delay + Roots 9 & 10!).
+(def vlt-wasm-mint-lease ((agent-dom i64) (eid i64) (auth-mode i64) (scope-tier i64)
+                          (cid i64) (tok-p any) (tok-n i64) (now-ms i64)
                           (out-b any) (out-cap i64)) -> i64 !ffi
   (let ((st (state-get)))
     (cond
@@ -434,7 +550,21 @@
          ((res/Err e) (err-out e out-b out-cap))
          ((res/Ok re)
           (let* ((rec (car re)) (ent (cdr re))
+                 (tok (if (or (ffi-ptr-null? tok-p) (not (fx= tok-n 64))) "" (ffi-read-str tok-p tok-n)))
+                 (pc (find-consent (wasmvaultstate-consents st) cid))
                  (tier (if (or (fx= auth-mode 2) (fx= scope-tier 1)) 1 2))
+                 (c-present (if (null pc) nil
+                              (and (fx= (len tok) 64)
+                                   (cr/ct-eq (wasmpendingconsent-tok-hex pc) tok)
+                                   (fx= (wasmpendingconsent-entry-id pc) eid)
+                                   (fx= (wasmpendingconsent-act-mask pc) 1)
+                                   (fx= (wasmpendingconsent-agent-dom pc) agent-dom)
+                                   (fx= (wasmpendingconsent-auth-mode pc) auth-mode)
+                                   (fx<= tier (wasmpendingconsent-max-tier pc)))))
+                 (c-armed (if (null pc) nil (and c-present (fx>= now-ms (wasmpendingconsent-armed-at-ms pc)))))
+                 (c-v (if c-present 1 0))
+                 (c-dec (if c-armed 1 0))
+                 (c-exp (if (null pc) 0 (if c-present (wasmpendingconsent-exp-ms pc) 0)))
                  (max-u (if (fx= tier 1) 1 3))
                  (ttl (if (fx= tier 1) 120000 900000))
                  (exp (fx+ now-ms ttl))
@@ -442,18 +572,24 @@
                  (ag-l (count-wasm-leases (wasmvaultstate-leases st) agent-dom now-ms 0))
                  (ag-ok (if (fx= agent-dom 13) 1 0))
                  (tlen (len (abi/vaultplainentry-target ent)))
-                 (ok10 (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 tier now-ms (fx+ now-ms 15000) exp
+                 ;; Pass REAL Wasm-verified consent evidence (c-v, c-dec, c-exp) into Lean Root 10 — zero fabricated constants!
+                 (ok10 (va/os-vlt-lease-mint-ok c-v c-v 18 6 c-v c-v c-v c-v c-dec tier now-ms c-exp exp
                                                 3 900000 agent-dom ag-ok 0 (abi/vaultplainentry-category ent)
                                                 (abi/vaultplainentry-delegable ent) (abi/vaultplainentry-cred-kind ent)
                                                 auth-mode max-u ttl max-u ttl tlen 1 tot-l ag-l)))
-            (if (not ok10) (err-out "ERR_PERM: lease mint denied by Lean Roots 9/10" out-b out-cap)
+            (if (not ok10)
+              (err-out (if (and c-present (not c-armed))
+                         "ERR_ARMING: 400 ms anti-clickjacking delay active inside vaultd.wasm"
+                         "ERR_PERM: lease mint denied by Wasm consent check / Lean Roots 9 & 10") out-b out-cap)
               (let* ((lid (wasmvaultstate-next-lease-id st))
                      (live-ls (prune-leases (wasmvaultstate-leases st) now-ms nil))
+                     (cs1 (drop-consent (wasmvaultstate-consents st) cid nil))
                      (nl (make-wasmlease lid agent-dom eid (abi/vaultwirerecord-policy-ver rec)
                                          auth-mode 0 max-u exp 1 0))
-                     (_u (state-update! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
+                     (_u (state-update-c! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
                            (fx+ lid 1) (cons nl live-ls)
-                           (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
+                           (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st)
+                           (wasmvaultstate-next-cid st) cs1)))
                 (write-out (cat "{\"ok\":true,\"lease_id\":" (i64-str lid)
                                 ",\"max_uses\":" (i64-str max-u) ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap))))))))))
 
@@ -581,7 +717,7 @@
        (res/Err "ERR_ARG: invalid os:// target")))
     (t (res/Err "ERR_ARG: unsupported entry category"))))
 
-;; 9. Track M4 Interactive Production CRUD: Add Entry (persisted via A/B vault_hex + authenticated vault_gen!).
+;; 9. Track M4/R3 Interactive Production CRUD: Add Entry (forbids CAT-OS creation from UI; canonicalizes URL+path; rejects usr > 128 B!).
 (def vlt-wasm-add-entry ((cat-id i64) (lbl-p any) (lbl-n i64) (usr-p any) (usr-n i64)
                          (url-p any) (url-n i64) (sec-p any) (sec-n i64)
                          (seed-p any) (seed-n i64) (now-ms i64)
@@ -589,6 +725,7 @@
   (let ((st (state-get)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
+      ((fx= cat-id (ui/VLT-CAT-OS)) (err-out "ERR_PERM: cannot create device-local CAT-OS entry from UI" out-b out-cap))
       ((or (ffi-ptr-null? lbl-p) (fx<= lbl-n 0) (fx> lbl-n 64)
            (fx< usr-n 0) (fx> usr-n 128) (and (fx> usr-n 0) (ffi-ptr-null? usr-p))
            (ffi-ptr-null? url-p) (fx<= url-n 0) (fx> url-n 320)
@@ -597,9 +734,7 @@
        (err-out "ERR_ARG: invalid add-entry arguments" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       (t
-       (let* ((cid (cond ((fx= cat-id (ui/VLT-CAT-APP)) (ui/VLT-CAT-APP))
-                         ((fx= cat-id (ui/VLT-CAT-OS)) (ui/VLT-CAT-OS))
-                         (t (ui/VLT-CAT-SITE))))
+       (let* ((cid (if (fx= cat-id (ui/VLT-CAT-APP)) (ui/VLT-CAT-APP) (ui/VLT-CAT-SITE)))
               (url (ffi-read-str url-p url-n)))
          (match (split-target-url cid url)
            ((res/Err e) (err-out e out-b out-cap))
@@ -608,12 +743,9 @@
                    (usr (if (fx<= usr-n 0) "" (ffi-read-str usr-p usr-n)))
                    (sec (ffi-read-str sec-p sec-n))
                    (rng (host-seed-rng (ffi-read-str seed-p seed-n)))
-                   (ck (cond ((fx= cid (ui/VLT-CAT-APP)) (ui/VLT-KIND-APP-TOKEN))
-                             ((fx= cid (ui/VLT-CAT-OS)) (ui/VLT-KIND-OS-WIFI))
-                             (t (ui/VLT-KIND-SITE-PASSWORD))))
-                   (ent (abi/make-vaultplainentry cid ck 3 (if (fx= cid (ui/VLT-CAT-OS)) 0 1) 0 0 now-ms
-                          0 0 0 0 0 0 0 0 (if (fx= cid (ui/VLT-CAT-OS)) 7 0)
-                          lbl usr (car tp) (cdr tp) "" "" "" sec)))
+                   (ck (if (fx= cid (ui/VLT-CAT-APP)) (ui/VLT-KIND-APP-TOKEN) (ui/VLT-KIND-SITE-PASSWORD)))
+                   (ent (abi/make-vaultplainentry cid ck 3 1 0 0 now-ms
+                          0 0 0 0 0 0 0 0 0 lbl usr (car tp) (cdr tp) "" "" "" sec)))
               (match (vs/vlt-store-create-entry (wasmvaultstate-be st) (wasmvaultstate-sess st) ent rng)
                 ((res/Err e) (err-out e out-b out-cap))
                 ((res/Ok cr)
@@ -622,7 +754,7 @@
                               (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
                    (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap))))))))))))
 
-;; 9b. Track R2-3 Interactive Production CRUD: In-Place Edit Entry (bumps policy_ver, revokes stale leases & receipts!).
+;; 9b. Track R2-3/R3 Interactive Production CRUD: In-Place Edit Entry (canonicalizes URL+path, blocks TOTP raw-text overwrite, revokes leases/receipts/consents!).
 (def vlt-wasm-edit-entry ((eid i64) (lbl-p any) (lbl-n i64) (usr-p any) (usr-n i64)
                           (url-p any) (url-n i64) (sec-p any) (sec-n i64)
                           (seed-p any) (seed-n i64) (now-ms i64)
@@ -672,79 +804,137 @@
                       ((res/Err e) (err-out e out-b out-cap))
                       ((res/Ok p)
                        (let* ((be1 (car p)) (s1 (cdr p))
-                              (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
+                              (_u (state-update-c! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
                                     (revoke-entry-leases (wasmvaultstate-leases st) eid nil)
                                     (wasmvaultstate-next-rcpt-id st)
-                                    (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil))))
+                                    (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil)
+                                    (wasmvaultstate-next-cid st)
+                                    (burn-entry-consents (wasmvaultstate-consents st) eid nil))))
                          (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap))))))))))))))))
 
-;; 9c. Track R2-3 Confined Live Import Entry: preserves exact portable kind, canonical target+path, TOTP params
-;;     & binary hex TOTP seeds, and ALWAYS enforces delegable=0 (Design Section 4.1 confinement invariant!).
-(def- portable-kind-ok-p ((cid i64) (ck i64)) -> bool
-  (or (and (fx= cid (ui/VLT-CAT-APP)) (or (fx= ck (ui/VLT-KIND-APP-LOGIN)) (fx= ck (ui/VLT-KIND-APP-TOKEN))))
-      (and (fx= cid (ui/VLT-CAT-SITE))
-           (or (fx= ck (ui/VLT-KIND-SITE-PASSWORD)) (fx= ck (ui/VLT-KIND-SITE-TOTP)) (fx= ck (ui/VLT-KIND-SITE-API-KEY))))))
-
-(def vlt-wasm-import-entry ((meta-bits i64)
+;; 9c. Track R3-2 Worker-Internal Typed Import Insert: strictly enforces delegable=0, canonicalizes URL+path,
+;;     preserves TOTP params & raw binary TOTP seeds, and rejects CAT-OS / SSH(4) / Passkey(9)!
+;;     meta-pack = cat | (kind<<8) | (totp_alg<<16) | (totp_per<<24) | (totp_dig<<32)
+(def vlt-wasm-import-entry ((meta-pack i64)
                             (lbl-p any) (lbl-n i64) (usr-p any) (usr-n i64)
-                            (tgt-p any) (tgt-n i64) (pth-p any) (pth-n i64)
-                            (sec-p any) (sec-n i64)
-                            (seed-p any) (seed-n i64) (now-ms i64)
-                            (out-b any) (out-cap i64)) -> i64 !ffi
+                            (url-p any) (url-n i64) (sec-p any) (sec-n i64)
+                            (seed-p any) (seed-n i64) (now-ms i64) (out-b any) (out-cap i64)) -> i64 !ffi
   (let* ((st (state-get))
-         (cat-id (fxand meta-bits 15))
-         (cred-kind (fxand (fxshr meta-bits 4) 15))
-         (totp-alg (fxand (fxshr meta-bits 8) 15))
-         (totp-per (fxand (fxshr meta-bits 12) 255))
-         (totp-dig (fxand (fxshr meta-bits 20) 15))
-         (method-mask (fxand (fxshr meta-bits 24) 255))
-         (hdr-kind (fxand (fxshr meta-bits 32) 15))
-         (sec-is-hex (fxand (fxshr meta-bits 36) 1)))
+         (cat-id (fxand meta-pack 255))
+         (cred-kind (fxand (fxshr meta-pack 8) 255))
+         (totp-alg (fxand (fxshr meta-pack 16) 255))
+         (totp-per (fxand (fxshr meta-pack 24) 255))
+         (totp-dig (fxand (fxshr meta-pack 32) 255)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
-      ((or (fx< meta-bits 0) (not (fx= (fxshr meta-bits 37) 0)))
-       (err-out "ERR_ARG: invalid import meta-bits" out-b out-cap))
-      ((not (portable-kind-ok-p cat-id cred-kind))
-       (err-out "ERR_PERM: import forbids CAT-OS, SSH or Passkey kinds" out-b out-cap))
+      ((or (fx< meta-pack 0) (not (fx= (fxshr meta-pack 40) 0)))
+       (err-out "ERR_ARG: invalid import meta-pack" out-b out-cap))
+      ((or (fx= cat-id (ui/VLT-CAT-OS)) (fx= cred-kind (ui/VLT-KIND-OS-SSH)) (fx= cred-kind (ui/VLT-KIND-SITE-PASSKEY)))
+       (err-out "ERR_PERM: cannot import CAT-OS, SSH(4) or Passkey(9)" out-b out-cap))
+      ((not (or (and (fx= cat-id (ui/VLT-CAT-APP))
+                     (or (fx= cred-kind (ui/VLT-KIND-APP-LOGIN)) (fx= cred-kind (ui/VLT-KIND-APP-TOKEN))))
+                (and (fx= cat-id (ui/VLT-CAT-SITE))
+                     (or (fx= cred-kind (ui/VLT-KIND-SITE-PASSWORD)) (fx= cred-kind (ui/VLT-KIND-SITE-TOTP))
+                         (fx= cred-kind (ui/VLT-KIND-SITE-API-KEY))))))
+       (err-out "ERR_ARG: unsupported import cat/cred_kind" out-b out-cap))
       ((or (ffi-ptr-null? lbl-p) (fx<= lbl-n 0) (fx> lbl-n 64)
            (fx< usr-n 0) (fx> usr-n 128) (and (fx> usr-n 0) (ffi-ptr-null? usr-p))
-           (ffi-ptr-null? tgt-p) (fx<= tgt-n 0) (fx> tgt-n 320)
-           (fx< pth-n 0) (fx> pth-n 256) (and (fx> pth-n 0) (ffi-ptr-null? pth-p))
-           (ffi-ptr-null? sec-p) (fx<= sec-n 0) (fx> sec-n 8192)
+           (ffi-ptr-null? url-p) (fx<= url-n 0) (fx> url-n 320)
+           (ffi-ptr-null? sec-p) (fx<= sec-n 0) (fx> sec-n 4096)
            (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256))
        (err-out "ERR_ARG: invalid import-entry arguments" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       (t
-       (let* ((raw-sec (ffi-read-str sec-p sec-n))
-              (sec-r (if (fx= sec-is-hex 1) (hex-decode raw-sec) (res/Ok raw-sec))))
-         (match sec-r
-           ((res/Err e) (err-out e out-b out-cap))
-           ((res/Ok sec)
-            (match (split-target-url cat-id (ffi-read-str tgt-p tgt-n))
-              ((res/Err e) (err-out e out-b out-cap))
-              ((res/Ok tp)
-               (let* ((pth-in (if (fx<= pth-n 0) "" (ffi-read-str pth-p pth-n)))
-                      (pth (if (fx> (len pth-in) 0) pth-in (cdr tp))))
-                 (if (and (fx> (len pth) 0) (not (abi/vlt-path-valid-p pth 256)))
-                   (err-out "ERR_ARG: invalid imported path" out-b out-cap)
-                   (let* ((lbl (ffi-read-str lbl-p lbl-n))
-                          (usr (if (fx<= usr-n 0) "" (ffi-read-str usr-p usr-n)))
-                          (mm (if (fx= cred-kind (ui/VLT-KIND-SITE-API-KEY)) method-mask 0))
-                          (hk (if (fx= cred-kind (ui/VLT-KIND-SITE-API-KEY)) hdr-kind 0))
-                          (ta (if (fx= cred-kind (ui/VLT-KIND-SITE-TOTP)) totp-alg 0))
-                          (tpe (if (fx= cred-kind (ui/VLT-KIND-SITE-TOTP)) totp-per 0))
-                          (td (if (fx= cred-kind (ui/VLT-KIND-SITE-TOTP)) totp-dig 0))
-                          ;; ALWAYS delegable=0 on imported/restored credentials!
-                          (ent (abi/make-vaultplainentry cat-id cred-kind 3 0 0 0 now-ms
-                                 mm hk 0 0 ta tpe td 0 0 lbl usr (car tp) pth "" "" "" sec))
-                          (rng (host-seed-rng (ffi-read-str seed-p seed-n))))
-                     (match (vs/vlt-store-create-entry (wasmvaultstate-be st) (wasmvaultstate-sess st) ent rng)
-                       ((res/Err e) (err-out e out-b out-cap))
-                       ((res/Ok cr)
-                        (let* ((eid (car (car cr))) (be1 (cdr (car cr))) (s1 (cdr cr))
-                               (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
-                                     (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
-                          (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap))))))))))))))))
+       (match (split-target-url cat-id (ffi-read-str url-p url-n))
+         ((res/Err e) (err-out e out-b out-cap))
+         ((res/Ok tp)
+          (let* ((is-totp (fx= cred-kind (ui/VLT-KIND-SITE-TOTP)))
+                 (lbl (ffi-read-str lbl-p lbl-n))
+                 (usr (if (fx<= usr-n 0) "" (ffi-read-str usr-p usr-n)))
+                 (sec (ffi-read-str sec-p sec-n))
+                 (t-alg (if is-totp totp-alg 0)) (t-per (if is-totp totp-per 0)) (t-dig (if is-totp totp-dig 0))
+                 (totp-ok (or (not is-totp)
+                              (and (or (fx= t-alg (abi/VLT-TOTP-LEGACY)) (fx= t-alg (abi/VLT-TOTP-SHA256)) (fx= t-alg (abi/VLT-TOTP-SHA512)))
+                                   (or (fx= t-per 30) (fx= t-per 60)) (or (fx= t-dig 6) (fx= t-dig 8))
+                                   (fx>= (len sec) 16) (fx<= (len sec) 64)))))
+            (if (not totp-ok) (err-out "ERR_ARG: invalid imported TOTP parameters" out-b out-cap)
+              (let ((ent (abi/make-vaultplainentry cat-id cred-kind 3 0 0 0 now-ms
+                           0 0 0 0 t-alg t-per t-dig 0 0 lbl usr (car tp) (cdr tp) "" "" "" sec)))
+                (match (vs/vlt-store-create-entry (wasmvaultstate-be st) (wasmvaultstate-sess st) ent
+                         (host-seed-rng (ffi-read-str seed-p seed-n)))
+                  ((res/Err e) (err-out e out-b out-cap))
+                  ((res/Ok cr)
+                   (let* ((eid (car (car cr))) (be1 (cdr (car cr))) (s1 (cdr cr))
+                          (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
+                                (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
+                     (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))))))
+
+;; Base32 & RFC 4180 CSV helpers for Worker-internal live vault backup export (ZERO UI plaintext!).
+(def- b32-enc-loop ((b str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> str
+  (let ((alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
+    (cond
+      ((fx>= bits 5)
+       (let ((nb (fx- bits 5)))
+         (b32-enc-loop b i n buf nb (strbuf-push-byte! sb (byte alpha (fxand (fxshr buf nb) 31))))))
+      ((fx< i n)
+       (b32-enc-loop b (fx+ i 1) n (fxor (fxshl buf 8) (byte b i)) (fx+ bits 8) sb))
+      ((fx> bits 0)
+       (strbuf-to-str (strbuf-push-byte! sb (byte alpha (fxand (fxshl buf (fx- 5 bits)) 31)))))
+      (t (strbuf-to-str sb)))))
+
+(def- csv-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((c (byte s i)))
+      (csv-esc-loop s (fx+ i 1) n
+        (if (fx= c 34) (strbuf-push-byte! (strbuf-push-byte! sb 34) 34) (strbuf-push-byte! sb c))))))
+
+(def- csv-esc ((s str)) -> str (csv-esc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 4)) 34)))
+
+;; Fail closed on any entry open error and track exact excluded non-portable entry count (zero silent drops!).
+(def- export-csv-loop ((sess vs/VaultUnlockedSession) (ds (list ui/VaultEntrySummary)) (cnt i64) (excl i64) (sb !strbuf))
+    -> (res/Result (pair (pair i64 i64) str) str)
+  (if (null ds) (res/Ok (cons (cons cnt excl) (strbuf-to-str sb)))
+    (let* ((d (car ds)) (cid (ui/vaultentrysummary-category d)) (ck (ui/vaultentrysummary-cred-kind d)))
+      (if (or (fx= cid (ui/VLT-CAT-OS)) (fx= ck (ui/VLT-KIND-OS-SSH)) (fx= ck (ui/VLT-KIND-SITE-PASSKEY)))
+        (export-csv-loop sess (cdr ds) cnt (fx+ excl 1) sb)
+        (match (vs/vlt-store-open-entry sess (ui/vaultentrysummary-entry-id d))
+          ((res/Err e) (res/Err (cat "ERR_CORRUPT: export failed to open entry #" (i64-str (ui/vaultentrysummary-entry-id d)) ": " e)))
+          ((res/Ok re)
+           (let* ((ent (cdr re))
+                  (tgt (abi/vaultplainentry-target ent))
+                  (full-url (cat tgt (abi/vaultplainentry-path ent))))
+             (if (or (fx< (len full-url) 9) (not (equal (sub full-url 0 8) "https://")))
+               (export-csv-loop sess (cdr ds) cnt (fx+ excl 1) sb)
+               (let* ((is-totp (fx= ck (ui/VLT-KIND-SITE-TOTP)))
+                      (alg-s (cond ((fx= (abi/vaultplainentry-totp-alg ent) (abi/VLT-TOTP-SHA256)) "SHA256")
+                                   ((fx= (abi/vaultplainentry-totp-alg ent) (abi/VLT-TOTP-SHA512)) "SHA512")
+                                   (t (cat "SH" "A1"))))
+                      (totp-uri (if is-totp
+                                  (cat "otpauth://totp/AlienKey?secret="
+                                       (b32-enc-loop (abi/vaultplainentry-secret ent) 0 (len (abi/vaultplainentry-secret ent)) 0 0 (strbuf-new 64))
+                                       "&algorithm=" alg-s
+                                       "&digits=" (i64-str (abi/vaultplainentry-totp-digits ent))
+                                       "&period=" (i64-str (abi/vaultplainentry-totp-period ent))) ""))
+                      (pw-col (if is-totp "" (abi/vaultplainentry-secret ent)))
+                      (line (cat (csv-esc (abi/vaultplainentry-label ent)) ","
+                                 (csv-esc (abi/vaultplainentry-username ent)) ","
+                                 (csv-esc full-url) ","
+                                 (csv-esc pw-col) ","
+                                 (csv-esc totp-uri) "\n")))
+                 (export-csv-loop sess (cdr ds) (fx+ cnt 1) excl (strbuf-push-str! sb line)))))))))))
+
+;; 9d. Track R3-2 Worker-Internal Live Portable Export (NEVER returned to UI! Passed strictly Worker -> vaultd_v2.wasm!).
+(def vlt-wasm-export-portable-csv ((out-b any) (out-cap i64)) -> i64 !ffi
+  (let ((st (state-get)))
+    (if (null st) (err-out "ERR_STATE: vault locked" out-b out-cap)
+      (let ((sess (wasmvaultstate-sess st)))
+        (match (export-csv-loop sess (vs/vaultunlockedsession-dir sess) 0 0
+                 (strbuf-push-str! (strbuf-new 1024) "label,username,url,password,totp_uri\n"))
+          ((res/Err e) (err-out e out-b out-cap))
+          ((res/Ok pr)
+           (write-out (cat "{\"ok\":true,\"count\":" (i64-str (car (car pr)))
+                           ",\"excluded_count\":" (i64-str (cdr (car pr)))
+                           ",\"csv\":" (qstr (cdr pr)) "}") out-b out-cap)))))))
 
 ;; 10. Track M4 Interactive Production CRUD: Delete Entry (persisted via A/B vault_hex + authenticated vault_gen!).
 (def vlt-wasm-delete-entry ((eid i64) (seed-p any) (seed-n i64) (now-ms i64)
@@ -766,10 +956,12 @@
               ((res/Err e) (err-out e out-b out-cap))
               ((res/Ok p)
                (let* ((be1 (car p)) (s1 (cdr p))
-                      (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
+                      (_u (state-update-c! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
                             (revoke-entry-leases (wasmvaultstate-leases st) eid nil)
                             (wasmvaultstate-next-rcpt-id st)
-                            (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil))))
+                            (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil)
+                            (wasmvaultstate-next-cid st)
+                            (burn-entry-consents (wasmvaultstate-consents st) eid nil))))
                  (write-out (commit-json (cat ",\"deleted_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))))
 
 ;; 11. Track M4 CSPRNG Password Generator (`vs/vlt-generate-password`).
@@ -808,37 +1000,39 @@
                         (abi/AOSVLT1-FLAG-TEST-KDF)) 0))
        (err-out "ERR_POLICY: cannot downgrade production KDF vault to test KDF" out-b out-cap))
       (t
-       (let* ((mem (if (fx= prod-kdf 1) 19456 512))
+       (let* ((cur-fl (abi/vaultheader-flags (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img (wasmvaultstate-sess st)))))
+              (cur-prod (if (fx= (fxand cur-fl (abi/AOSVLT1-FLAG-TEST-KDF)) 0) 1 0))
+              (mem (if (fx= prod-kdf 1) 19456 512))
               (passes (if (fx= prod-kdf 1) 2 1))
               (fl (if (fx= prod-kdf 1) 0 (abi/AOSVLT1-FLAG-TEST-KDF)))
-              (rng (host-seed-rng (ffi-read-str seed-p seed-n))))
-         ;; Verify current master passphrase BEFORE re-wrapping VMK!
-         (match (vs/vlt-store-unlock (wasmvaultstate-be st) (wasm-policy prod-kdf)
-                  (ffi-read-str old-p old-n) rng)
+              (seed (ffi-read-str seed-p seed-n)))
+         ;; Verify current master passphrase using CURRENT vault KDF policy (allows test -> prod upgrade on rotate!).
+         (match (vs/vlt-store-unlock (wasmvaultstate-be st) (wasm-policy cur-prod)
+                  (ffi-read-str old-p old-n) (host-seed-rng (cat seed ":rot-chk")))
            ((res/Err _e) (err-out "ERR_AUTH: current passphrase incorrect" out-b out-cap))
            ((res/Ok chk-s)
             (let ((_wc (vs/vlt-store-lock-wipe! chk-s)))
-              (match (vs/vlt-store-rotate-passphrase! (wasmvaultstate-be st) (wasmvaultstate-sess st)
-                       (ffi-read-str new-p new-n) fl mem passes 1 rng)
+              (match (vs/vlt-store-rotate-passphrase-live! (wasmvaultstate-be st) (wasmvaultstate-sess st)
+                       (ffi-read-str new-p new-n) fl mem passes 1 (host-seed-rng (cat seed ":rot-wrap")))
                 ((res/Err e) (let ((_w (state-wipe!))) (err-out e out-b out-cap)))
                 ((res/Ok p)
-                 ;; CS-V2: vlt-store-rotate-passphrase! wipes both old and new VMK slots; wipe broker state too!
-                 (let* ((be1 (car p)) (s1 (cdr p))
-                        (out-js (commit-json ",\"locked_after_rotate\":true" be1 s1 nil))
-                        (_w (state-wipe!)))
-                   (write-out out-js out-b out-cap))))))))))))
+                 (let* ((be1 (car p)) (s-live (cdr p))
+                        (_u (state-rotate-install! st be1 s-live seed)))
+                   (write-out (commit-json "" be1 s-live nil) out-b out-cap))))))))))))
 
 (export-c "vlt_wasm_init_demo" vlt-wasm-init-demo
   ((pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_unlock_list" vlt-wasm-unlock-list
   ((hex-p c-ptr) (hex-n i64) (anc-p c-ptr) (anc-n i64) (pass-p c-ptr) (pass-n i64)
    (seed-p c-ptr) (seed-n i64) (prod-kdf i64) (out-b c-ptr) (out-cap i64)) -> i64)
+(export-c "vlt_wasm_begin_consent" vlt-wasm-begin-consent
+  ((eid i64) (act-mask i64) (scope-pack i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_issue_reveal_receipt" vlt-wasm-issue-reveal-receipt
-  ((eid i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
+  ((eid i64) (cid i64) (tok-p c-ptr) (tok-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_reveal_or_totp" vlt-wasm-reveal-or-totp
   ((caller-dom i64) (eid i64) (rcpt-id i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_mint_lease" vlt-wasm-mint-lease
-  ((agent-dom i64) (eid i64) (auth-mode i64) (scope-tier i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
+  ((agent-dom i64) (eid i64) (auth-mode i64) (scope-tier i64) (cid i64) (tok-p c-ptr) (tok-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_revoke_lease" vlt-wasm-revoke-lease
   ((lease-id i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_blind_exec" vlt-wasm-blind-exec
@@ -855,11 +1049,10 @@
    (url-p c-ptr) (url-n i64) (sec-p c-ptr) (sec-n i64)
    (seed-p c-ptr) (seed-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_import_entry" vlt-wasm-import-entry
-  ((meta-bits i64)
-   (lbl-p c-ptr) (lbl-n i64) (usr-p c-ptr) (usr-n i64)
-   (tgt-p c-ptr) (tgt-n i64) (pth-p c-ptr) (pth-n i64)
-   (sec-p c-ptr) (sec-n i64)
+  ((meta-pack i64) (lbl-p c-ptr) (lbl-n i64) (usr-p c-ptr) (usr-n i64)
+   (url-p c-ptr) (url-n i64) (sec-p c-ptr) (sec-n i64)
    (seed-p c-ptr) (seed-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
+(export-c "vlt_wasm_export_portable_csv" vlt-wasm-export-portable-csv ((out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_delete_entry" vlt-wasm-delete-entry
   ((eid i64) (seed-p c-ptr) (seed-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_gen_password" vlt-wasm-gen-password

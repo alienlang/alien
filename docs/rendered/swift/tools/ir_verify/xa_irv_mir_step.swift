@@ -1107,7 +1107,14 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
         let isRm5 = (op == 2 && soffs != nil && xavI2(ins) == 5)
         let rmDst = (isRm5 != nil ? xavI1(ins) : -1)
         let rmOff = (isRm5 != nil ? xavI3(ins) : 0)
-        let soffs1 = (isUncountedCsSave != nil ? xavAmirSoffsPut(soffs, xavI3(ins), disp) : soffs)
+        let soffs0 = (isUncountedCsSave != nil ? xavAmirSoffsPut(soffs, xavI3(ins), disp) : soffs)
+        let isRmRest3 = (st[1] == 0 &&
+            rmDst == 3 &&
+            ({
+                let o = soffs0[0]
+                return (!(o == 0) && rmOff == o)
+            }()))
+        let soffs1 = (isRmRest3 != nil ? xavAmirSoffsDel(soffs0, 3) : soffs0)
         let inMirNhr = xavRtInNhrP(rtTbls, fnName)
         let fpmBare = xavFpmBareP(fpm)
         let isCpPush = (op == 18 &&
@@ -1116,7 +1123,7 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
         let isRest3 = ((isCpPop != nil && xavI1(ins) == 3) ||
             (rmDst == 3 &&
                 ({
-                    let o = soffs1[0]
+                    let o = soffs0[0]
                     return (!(o == 0) && rmOff == o)
                 }())))
         let isRest14 = ((isCpPop != nil && xavI1(ins) == 14) ||
@@ -1206,7 +1213,15 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
                 }
             }
         }())
-        let f4 = ((isUncountedCsSave != nil && !(xavAmirCsSavedBit(xavI3(ins)) == 0)) ? xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins))) : f3c)
+        let f4 = ({
+            if (isUncountedCsSave != nil && !(xavAmirCsSavedBit(xavI3(ins)) == 0)) {
+                return xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins)))
+            } else if isRmRest3 != nil {
+                return xavFlagClr(f3c, 8)
+            } else {
+                return f3c
+            }
+        }())
         let w12 = !((wmask & 4096) == 0)
         let w13 = !((wmask & 8192) == 0)
         let nhrCs0 = (fpmBare != nil ? 0 : fpm[39, default: 0])
@@ -3890,7 +3905,7 @@ func xavAmirHasGuardP(_ insts: [Any], _ minFrame: Any?) -> Bool {
 
 /// Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 /// label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
-private func xavAmirFnBoundsErr(_ fent: Any?, _ ll: Any?, _ fnEntries: XaiStrSet, _ codeLbls: XaiStrSet, _ strictP: Bool, _ allowFpx: Bool) -> Any? {
+private func xavAmirFnBoundsErr(_ fent: Any?, _ ll: Any?, _ fnEntries: XaiStrSet, _ codeLbls: XaiStrSet, _ strictP: Bool, _ bopts: Any?) -> Any? {
     let flen = (pairp(fent) ? xavListLen(fent) : -1)
     if !(flen == 5 || flen == 6) {
         return "malformed AIR MIR function entry"
@@ -3916,7 +3931,7 @@ private func xavAmirFnBoundsErr(_ fent: Any?, _ ll: Any?, _ fnEntries: XaiStrSet
                 fnEntries,
                 codeLbls,
                 strictP,
-                allowFpx
+                bopts
             )
         }
     }
@@ -4411,12 +4426,12 @@ func xavVerifyAirFormRt(_ form: Any?, _ rtTbls: Any) -> Any? {
                 } else {
                     let fnEntries = xavAmirCollectEntries(mirFns, [:])
                     let strictP = xavRtStrictUnprivP(rtTbls)
-                    let allowFpx = xavRtImageFpxP(rtTbls)
+                    let bopts = ((xavRtImageFpxP(rtTbls) != nil ? 1 : 0)) | ((xavRtAllowPrivIsaP(rtTbls) != nil ? 2 : 0))
                     let d4aErr = ((!(strictP != nil) && (hmod != nil || lmod != nil)) ? xavAmirCheckUnprivD4aFns(mirFns) : nil)
                     if d4aErr != nil {
                         return (nil, "[" + String(mode) + " MIR] " + d4aErr, nfH + nfL, 0, 0)
                     } else {
-                        let (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = ((mirFns == nil || dupErr != nil) ? (nil, [:], [:], [:], [:], [:], [:]) : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx]))
+                        let (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = ((mirFns == nil || dupErr != nil) ? (nil, [:], [:], [:], [:], [:], [:]) : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, bopts]))
                         let fnMvmin1 = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) : fnMvmin)
                         let mirNhr = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeNhrSet(mirFns, xavRtTbl(rtTbls, 0, [:]), icache) : [:])
                         let mirIpra = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeIpra(mirFns, mirNhr, icache) : [:])

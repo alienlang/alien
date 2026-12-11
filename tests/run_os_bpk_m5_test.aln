@@ -464,6 +464,15 @@
          ;; If burn-consent ran, it would return distinct token "CONSENT-TRAP-HIT" instead of "ERR_RIGHTS"!
          (con-trap (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Err "CONSENT-TRAP-HIT"))))
          (r-rot-unauth (pi/pkg-install-admit-and-commit br-so adm-cap 99 b hws-so agg-so reg-so store-keys 1 1 lin 1 2 2 10 6 ceils con-trap (lambda (r) (ku/PERSIST-OK)) pkg2))
+         ;; Static Root 13 failure (min_os_svn=99 > os_svn=1) MUST fail BEFORE T-RESERVE (dom_hwm/agg_gen unchanged) & consent!
+         (bad-os-wire (bc/bpk-aosa1-encode
+                        (bc/make-appmanifest "com.alien.badsvn" 1 0 0 1 99 4096 4 1 (bc/bpk-zero32) 8 1 1 0 1
+                                             (list (bc/make-appentry 2 (bb/bpk-blob-cid e1 4096) (len e1) "main"))
+                                             nil nil nil nil nil nil "BadMinOs")))
+         (pkg-bad-os (pi/make-aosainstallpkg bad-os-wire
+                                             (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) (c/sha256 bad-os-wire)))
+                                             "" nil 0 "" "" "" "" nil 0 (list e1) nil))
+         (r-static-r13 (pi/pkg-install-admit-and-commit br-so adm-cap 1 b hws-so agg-so reg-so store-keys 1 1 lin 1 2 2 10 6 ceils con-trap (lambda (r) (ku/PERSIST-OK)) pkg-bad-os))
          ;; Wildcard host pattern MUST NOT satisfy exact-host even if allowed-host has wildcard!
          (ceils-wc (pi/make-installceilings t 3 15 4095 15 7 3 3 1 t 1 16 4 1 1 1 443 443 8 4 65536 65536 0 1 1 "*.example.com" ""))
          (wc-net (list (bc/make-netrequest 1 1 16 4 1 1 1 443 443 2 1 4096 4096 0 "" "*.example.com" 0)))
@@ -482,6 +491,11 @@
          (ok (chk (and (res/err-p (at r-rot-unauth 4))
                        (s/contains (res/err-err (at r-rot-unauth 4)) "ERR_RIGHTS")
                        (not (s/contains (res/err-err (at r-rot-unauth 4)) "CONSENT-TRAP-HIT"))
+                       (res/err-p (at r-static-r13 4))
+                       (s/contains (res/err-err (at r-static-r13 4)) "ERR_POLICY")
+                       (not (s/contains (res/err-err (at r-static-r13 4)) "CONSENT-TRAP-HIT"))
+                       (fx= (pi/pkgregistry-dom-hwm (at r-static-r13 3)) (pi/pkgregistry-dom-hwm reg-so))
+                       (fx= (ku/aggfreshcoord-agg-gen (at r-static-r13 2)) (ku/aggfreshcoord-agg-gen agg-so))
                        (res/err-p (at r-wc-deny 4))
                        (res/ok-p (at r-rot 4)) (fx= (pi/pkgregrow-dom-id row2) 67)
                        (fx= (pi/pkgregrow-rot-seq row2) 1) (equal (pi/pkgregrow-pub-pin row2) pin2)

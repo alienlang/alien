@@ -341,6 +341,18 @@ Alongside the core Layer-0 microkernel suite in `bench/verify/os/*.lean` (`make 
   - Design: [`docs/ALIEN-OS-NETWORKING-DESIGN.md`](ALIEN-OS-NETWORKING-DESIGN.md)
   - Modules: `bench/verify/os/OsNetAccess*.lean`, `bench/verify/os/AlienOsNetCert.lean`
 
+## Direct Mechanized Typed Alien-S Extraction (`alien-lean --alien-s`)
+
+Alongside the dedicated OS decision-kernel extractors above, `build/alien --lean --alien-s` (and standalone `build/alien-lean --alien-s`) provides first-class Init-only Lean 4 extraction directly over Typed Alien-S modules and standalone portable runtime leaves (see [`docs/ALIEN-S.md`](ALIEN-S.md) and [`docs/ALIEN-S-FREESTANDING-LEAN-DESIGN.md`](ALIEN-S-FREESTANDING-LEAN-DESIGN.md)):
+
+- **Shared `AlienSModel` prelude (`--emit-prelude` / `--import-prelude`):**
+  - Defines three-way `SRes` outcomes (`ok` / `trap` / `outOfFuel`), `Flow`, checked little-endian RAM/struct/MMIO/64-bit-atomic operations (enforcing both slice base and offset alignment), `(attrs isr)` discipline, and unified stepped `IoEnv` device/ISA transaction traces (`--mmio-model trace|ram`, `--isa-oracle x86-64|aarch64`, strict RAM-vs-MMIO slice partition).
+  - Includes byte-exact `--check` drift detection and `--verify-lean` elaboration checks (`--lean-exe <path>` on `build/alien`).
+- **Extracted proof suites under `bench/verify/alien_s/`:**
+  - **AArch64 HW-HAL 13 leaves** (`examples/alien_os/unified_a64/a64_hal_leaves.aln`): 8 unprivileged GICv3/VirtIO-MMIO leaves plus 5 privileged D4a system-register leaves (`--target aarch64-none` / `--isa-oracle aarch64`, `--mmio-model trace`).
+  - **Checked 64-bit atomic and `(attrs isr)` fixture:** alignment trap bounds (including misaligned `base`/`off` pairs), CAS spinlock state threading, and SWAR population-count equivalence.
+  - **4 standalone portable runtime leaves (`--standalone-leaves`):** `rt_w1d_cmp_bytes`, `rt_w1d_eq_bytes_raw` (portable body), `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp`. Scope boundary: x86-64 dispatches `rt_w1d_eq_bytes_raw` to its hand-written SSE2 fast path `rt_w1x_eq_bytes`, which is validated differentially against the portable leaf rather than via Lean extraction.
+
 ## Running the Gate
 
 The static scanner rejects `!`-prefixed interpolation (including with spaces, tabs, or comments between `!` and the opening quote) and blocks Init's `Macro.trace` interpolation form. Negative self-tests run even without Lean. The direct runner skips kernel checks when `lean` is absent; `--require-lean` exits `1` instead.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3479,9 +3479,21 @@ pub fn xa_obj_main_nursery_bytes_td(raw: Val, td: Val) -> Val {
 }
 
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+/// Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_cli() -> Val {
     let av = xa_obj_cli_after_dd(sys_argv());
+    if al_truthy(&(xa_fs_argv_freestanding_p(av))) {
+        xa_fs_compile_cli(av)
+    } else {
+        xa_compile_air_obj_cli_hosted(av)
+    }
+}
+
+/// Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
+// local
+// !caps: (!io !fs !exec !try !jit)
+fn xa_compile_air_obj_cli_hosted(av: Val) -> Val {
     let defaults = map_put(map_put(map_put(map_put(HashMap::new(), "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
     let opts = xa_obj_cli_parse(av, defaults);
     let out_obj = opts.get("out-obj");

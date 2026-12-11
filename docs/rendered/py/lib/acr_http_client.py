@@ -1,8 +1,9 @@
-# [Alien pure view (python) | 25 fns, 2 structs | 15 effectful]
+# [Alien pure view (python) | 31 fns, 2 structs | 19 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
 def map_put(m, k, v): return {**m, k: v}
+def map_del(m, k): return {kk: vv for kk, vv in m.items() if kk != k}
 def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -47,7 +48,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_client
 
-# export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+# export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
 import acr_net as net
 
@@ -759,5 +760,75 @@ def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max
             ),
             dlres_rest(br),
             dlres_src(br)
+        )
+
+# Each origin has a bounded list of truly idle sockets with monotonic expiries.
+type AcrHttpClient__HttpPoolIdle = dict[str, list[tuple[int, int]]]
+
+# Closes expired entries without probing TCP or waiting for network activity.
+# !caps: !io
+def acr_http_client__pool_expire_entries(entries: list[tuple[int, int]], now: int, stop: bool) -> list[tuple[int, int]]:
+    if (entries is None):
+        return None
+    elif (al_truthy(stop) or (tail(head(entries)) <= now)):
+        net.acr_tcp_close(head(head(entries)))
+        return acr_http_client__pool_expire_entries(tail(entries), now, stop)
+    else:
+        return cons(head(entries), acr_http_client__pool_expire_entries(tail(entries), now, stop))
+
+# Counts sockets rather than origins for the public idle statistic.
+def acr_http_client__pool_idle_count(idle: AcrHttpClient__HttpPoolIdle, keys: list[str]) -> int:
+    if (keys is None):
+        return 0
+    else:
+        return al_wrap((al_len(idle.get(head(keys))) + acr_http_client__pool_idle_count(idle, tail(keys))))
+
+# Releases expired sockets during a sweep, or all sockets on graceful stop.
+# !caps: !io
+def acr_http_client__pool_expire_idle(idle: AcrHttpClient__HttpPoolIdle, keys: list[str], now_ns: int, stop: bool) -> AcrHttpClient__HttpPoolIdle:
+    if (keys is None):
+        return idle
+    else:
+        key = head(keys)
+        entries = acr_http_client__pool_expire_entries(idle.get(key), now_ns, stop)
+        return acr_http_client__pool_expire_idle((map_del(idle, key) if (entries is None) else map_put(idle, key, entries)), tail(keys), now_ns, stop)
+
+# Reports write completion separately so stale-cache failures are not counted as hits.
+# !caps: !io
+def acr_http_client__pool_exchange(fd: int, wire: str, method: str, timeout_ms: int) -> tuple[AcrHttpClient__HttpClientResp | None, bool, bool]:
+    __xar_t18_tmp304 = net.acr_tcp_write_opt(fd, wire, timeout_ms)
+    if (__xar_t18_tmp304 is None):
+        return [None, None, None]
+    else:
+        nw = __xar_t18_tmp304
+        if al_num_eq(nw, al_len(wire)):
+            result = acr_http_client__read_http_response_loop(fd, "", method, timeout_ms, 16)
+            return [head(result), tail(result), True]
+        else:
+            return [None, None, None]
+
+# Pops the first non-expired idle socket for an origin, closing any expired entries found.
+# !caps: !io
+def acr_http_client__pool_pop_live(entries: list[tuple[int, int]], now: int) -> tuple[int | None, list[tuple[int, int]]]:
+    if (entries is None):
+        return cons(None, None)
+    elif (tail(head(entries)) <= now):
+        net.acr_tcp_close(head(head(entries)))
+        return acr_http_client__pool_pop_live(tail(entries), now)
+    else:
+        return cons(head(head(entries)), tail(entries))
+
+# Rejects caller-controlled framing and connection headers, including case aliases and lists.
+def acr_http_client__pool_headers_safe_p[K, U](headers: dict[K, U], keys: list[K]) -> bool:
+    if (keys is None):
+        return True
+    else:
+        name = http_ascii_lower(http_trim_ows(str(head(keys))))
+        return (
+            acr_http_client__pool_headers_safe_p(headers, tail(keys))
+            if (not (al_equal(name, "transfer-encoding") or
+                al_equal(name, "content-length") or
+                al_equal(name, "connection")))
+            else None
         )
 

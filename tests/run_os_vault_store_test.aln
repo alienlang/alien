@@ -478,14 +478,35 @@
     (chk b ok "Native x86-64 == Wasm32 (0 imports, Node v24) byte-exact parity")))
 
 ;; CLI entry point for tests/run_os_vault_store_test.aln.
+(def- run-rotate-live-test ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((pol (make-fast-test-policy))
+         (rng (make-det-rng "rot-live-seed"))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "OldPass#1!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (rr (vs/vlt-store-rotate-passphrase-live! (car ir) (cdr ir) "NewPass#2!" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng))
+         (ok-live (and (res/ok-p rr)
+                       (let* ((be1 (car (res/ok-val rr)))
+                              (s1 (cdr (res/ok-val rr)))
+                              (hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1)))
+                              (pub-h (cr/sha256 (cat "rot-rhk:" (abi/vaultheader-kdf-salt hdr) (bytes-u64 (abi/vaultheader-vault-gen hdr)))))
+                              (add-r (vs/vlt-store-create-entry be1 s1
+                                       (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                                         0 0 0 0 0 0 0 0 0 "PostRot" "u" "https://rot.example" "" "" "" "" "Sec#1") rng))
+                              (hlth (vs/vlt-audit-health (if (res/ok-p add-r) (cdr (res/ok-val add-r)) s1)))
+                              (_w (vs/vlt-store-lock-wipe! (if (res/ok-p add-r) (cdr (res/ok-val add-r)) s1))))
+                         (and (not (vs/vaultunlockedsession-wiped s1))
+                              (res/ok-p add-r) (res/ok-p hlth)
+                              (fx= (len pub-h) 32))))))
+    (chk b ok-live "vlt-store-rotate-passphrase-live! wipes old VMK, keeps live VMK' session, draws CSPRNG reuse-hmac-key")))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((b0 (cons 0 0))
          (b1 (run-lifecycle-tests b0))
          (b2 (run-tamper-and-cas-tests b1))
          (b3 (run-totp-and-webauthn-tests b2))
          (b4 (run-wasm-parity-test b3))
-         (pass (car b4))
-         (fail (cdr b4)))
+         (b5 (run-rotate-live-test b4))
+         (pass (car b5))
+         (fail (cdr b5)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_store_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

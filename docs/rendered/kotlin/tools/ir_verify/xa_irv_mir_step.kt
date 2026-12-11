@@ -1180,7 +1180,14 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
         val isRm5 = (op == 2L && soffs != null && xavI2(ins) == 5L)
         val rmDst = if (isRm5 != null) xavI1(ins) else -1L
         val rmOff = if (isRm5 != null) xavI3(ins) else 0L
-        val soffs1 = if (isUncountedCsSave != null) xavAmirSoffsPut(soffs, xavI3(ins), disp) else soffs
+        val soffs0 = if (isUncountedCsSave != null) xavAmirSoffsPut(soffs, xavI3(ins), disp) else soffs
+        val isRmRest3 = (st[1] == 0L &&
+            rmDst == 3L &&
+            run {
+                val o = soffs0[0]
+                (!(o == 0L) && rmOff == o)
+            })
+        val soffs1 = if (isRmRest3 != null) xavAmirSoffsDel(soffs0, 3L) else soffs0
         val inMirNhr = xavRtInNhrP(rtTbls, fnName)
         val fpmBare = xavFpmBareP(fpm)
         val isCpPush = (op == 18L &&
@@ -1189,7 +1196,7 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
         val isRest3 = ((isCpPop != null && xavI1(ins) == 3L) ||
             (rmDst == 3L &&
                 run {
-                    val o = soffs1[0]
+                    val o = soffs0[0]
                     (!(o == 0L) && rmOff == o)
                 }))
         val isRest14 = ((isCpPop != null && xavI1(ins) == 14L) ||
@@ -1297,7 +1304,19 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
                 }
             }
         }
-        val f4 = if (isUncountedCsSave != null && !(xavAmirCsSavedBit(xavI3(ins)) == 0L)) xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins))) else f3c
+        val f4 = run {
+            when {
+                (isUncountedCsSave != null && !(xavAmirCsSavedBit(xavI3(ins)) == 0L)) -> {
+                    xavFlagSet(f3c, xavAmirCsSavedBit(xavI3(ins)))
+                }
+                isRmRest3 != null -> {
+                    xavFlagClr(f3c, 8L)
+                }
+                else -> {
+                    f3c
+                }
+            }
+        }
         val w12 = !((wmask and 4096L) == 0L)
         val w13 = !((wmask and 8192L) == 0L)
         val nhrCs0 = if (fpmBare != null) 0L else fpm.getOrDefault(39L, 0L)
@@ -4141,7 +4160,7 @@ fun xavAmirHasGuardP(insts: List<Any?>, minFrame: Any?): Boolean {
 
 // Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 // label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
-private fun xavAmirFnBoundsErr(fent: Any?, ll: Any?, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: Boolean, allowFpx: Boolean): Any? {
+private fun xavAmirFnBoundsErr(fent: Any?, ll: Any?, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: Boolean, bopts: Any?): Any? {
     val flen = if (pairp(fent)) xavListLen(fent) else -1L
     if (!(flen == 5L || flen == 6L)) {
         return "malformed AIR MIR function entry"
@@ -4170,7 +4189,7 @@ private fun xavAmirFnBoundsErr(fent: Any?, ll: Any?, fnEntries: XaiStrSet, codeL
                     fnEntries,
                     codeLbls,
                     strictP,
-                    allowFpx
+                    bopts
                 )
             }
         }
@@ -4733,12 +4752,12 @@ fun xavVerifyAirFormRt(form: Any?, rtTbls: Any?): Any? {
                         else -> {
                             val fnEntries = xavAmirCollectEntries(mirFns, emptyMap())
                             val strictP = xavRtStrictUnprivP(rtTbls)
-                            val allowFpx = xavRtImageFpxP(rtTbls)
+                            val bopts = (if (xavRtImageFpxP(rtTbls) != null) 1L else 0L) or (if (xavRtAllowPrivIsaP(rtTbls) != null) 2L else 0L)
                             val d4aErr = if (!(strictP != null) && (hmod != null || lmod != null)) xavAmirCheckUnprivD4aFns(mirFns) else null
                             if (d4aErr != null) {
                                 return listOf(null, "[" + mode.toString() + " MIR] " + d4aErr, nfH + nfL, 0L, 0L)
                             } else {
-                                val (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = if (mirFns == null || dupErr != null) listOf(null, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()) else xavAmirComputeInterproc(mirFns, llmaps, listOf(fnEntries, codeLbls, strictP, allowFpx))
+                                val (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = if (mirFns == null || dupErr != null) listOf(null, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()) else xavAmirComputeInterproc(mirFns, llmaps, listOf(fnEntries, codeLbls, strictP, bopts))
                                 val fnMvmin1 = if (mirFns != null && dupErr == null && bErr == null) xavT2SeedRawMvMvmin(nth(4L, form), lmod, fnMvmin, icache) else fnMvmin
                                 val mirNhr = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeNhrSet(mirFns, xavRtTbl(rtTbls, 0L, emptyMap()), icache) else emptyMap()
                                 val mirIpra = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeIpra(mirFns, mirNhr, icache) else emptyMap()

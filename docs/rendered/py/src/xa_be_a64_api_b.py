@@ -3446,12 +3446,12 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
                     al_truthy(xa_be_a64_ir_has_exact_op_p(ir_ccsw, [sym("str-x"), 31, 28, 224]))))
             else xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
         )
-        ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
+        ir_scm = (head(sw_res) if al_truthy(isr_p) else xa_be_a64_peep_sink_cold_mov(head(sw_res)))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
-        ir_post = xa_be_a64_peep_post(ir_thr)
-        ir_pair = xa_be_a64_peep_pair_ldst_bp(ir_post, has_vol, bp_lbls)
-        ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
+        ir_post = (ir_thr if al_truthy(isr_p) else xa_be_a64_peep_post(ir_thr))
+        ir_pair = xa_be_a64_peep_pair_ldst_bp(ir_post, (has_vol if al_truthy(has_vol) else isr_p), bp_lbls)
+        ir_relo = (ir_pair if al_truthy(isr_p) else xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None))
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
         single_ret_p = (
             (

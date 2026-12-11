@@ -772,9 +772,9 @@ func xaAirOptGvnSandboxKey(_ args: Any?, _ attrs: Any?) -> Any? {
 /// block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
 /// stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 /// rarely runs.
-private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?, _ cold: Any?, _ subst: Any?, _ tests: Any?, _ acc: Any?, _ chg: Any?, _ hi: Any?, _ valtbl: Any?, _ vctx: Any?) -> Any? {
+private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?, _ cold: Any?, _ subst: Any?, _ tests: Any?, _ acc: Any?, _ chg: Any?, _ hi: Any?, _ valtbl: Any?, _ vctx: Any?, _ lb1: Any?) -> Any? {
     if i >= n {
-        return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg, vctx]
+        return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg, vctx, lb1]
     } else {
         let orig = insts[i]
         let ins = (Int64(subst.count) == 0 ? orig : xaAirOptSubstInst(orig, subst))
@@ -858,7 +858,21 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                     return nil
                 }
             }())
-            return xaAirOptGvnInsts(insts, i + 1, n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1)
+            return xaAirOptGvnInsts(
+                insts,
+                i + 1,
+                n,
+                next,
+                cold,
+                subst,
+                tests,
+                nacc,
+                subChg,
+                hi,
+                valtbl,
+                vctx1,
+                xaAirOptGvnLb1Next(op, attrs, lb1)
+            )
         } else {
             let dst = dsts.0
             let name = xaAirVDstName(dst)
@@ -897,10 +911,12 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                     true,
                     hi,
                     valtbl,
-                    vctx1
+                    vctx1,
+                    lb1
                 )
             } else if (pairp(hit) &&
                 xaAirTypeEqP(xaAirVDstType(dst), nth(1, hit)) != nil &&
+                (hi != nil || !(pred != nil) || (lb1.index(forKey: hit.0) != nil)) &&
                 (facts == nil || facts == nth(2, hit))) {
                 return xaAirOptGvnInsts(
                     insts,
@@ -914,7 +930,8 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                     true,
                     hi,
                     valtbl,
-                    vctx1
+                    vctx1,
+                    lb1
                 )
             } else {
                 let nacc = ({
@@ -950,7 +967,8 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                     subChg,
                     hi,
                     valtbl,
-                    vctx2
+                    vctx2,
+                    ((!(hi != nil) && pred != nil) ? lb1.merging([name: true]) { _, new in new } : lb1)
                 )
             }
         }
@@ -1159,7 +1177,8 @@ private func xaAirOptGvnRpoOpt(_ rpo: Any?, _ blocks: [Any], _ predM: Any?, _ ex
                     nil,
                     hi,
                     valtbl,
-                    vctx
+                    vctx,
+                    [:]
                 )
                 let av = nth(1, ir)
                 let nsubst = nth(2, ir)
@@ -1170,7 +1189,7 @@ private func xaAirOptGvnRpoOpt(_ rpo: Any?, _ blocks: [Any], _ predM: Any?, _ ex
                 let edP = (nth(4, ir) != nil || !(nterm == term0))
                 let noS = xaAirOptGvnNoSuccP(nterm)
                 let foldedJ = (!(noS != nil) && !(nterm == term) && String(xaAirTermOp(nterm)) == "jump")
-                let br0 = ((noS != nil || foldedJ != nil) ? nil : xaAirOptGvnBranch(nterm, av, ntests))
+                let br0 = ((noS != nil || foldedJ != nil) ? nil : xaAirOptGvnBranchEx(nterm, av, ntests, nth(6, ir)))
                 let br1 = ({
                     if foldedJ != nil {
                         return ("only", xaAirVOpArg1(xaAirTermArgs(nterm).0))
@@ -1366,7 +1385,8 @@ private func xaAirOptGvnOptAuxV(_ blocks: Any?, _ blkidx: Any?, _ rrOpt: Any?, _
             nil,
             nil,
             valtbl,
-            (vtrackP != nil ? [[:], [:], [:], [:]] : nil)
+            (vtrackP != nil ? [[:], [:], [:], [:]] : nil),
+            [:]
         )
         let nsubst = nth(2, ir)
         let term = (Int64(nsubst.count) == 0 ? term0 : xaAirOptSubstTerm(term0, nsubst))
@@ -5137,10 +5157,8 @@ func xaAirOptLMod(_ lmod: Any?) -> Any? {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
         let fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-        let fns1 = xaAirPtwPostFnsData(
-            xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)),
-            xaAirModData(lmod)
-        )
+        let fns0b = xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod))
+        let fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
         let privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         let fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))

@@ -1099,6 +1099,7 @@
                                       ((and (pairp (xav-a64-csp-tnames fr))
                                             (xav-a64-csp-tok-has-p x (car (xav-a64-csp-tnames fr))))
                                        (put m (car pr) (funcall tn pr)))
+                                      ((and (pairp fr) (eq (car fr) 'k) (equal x fr)) (put m (car pr) (funcall tn pr)))
                                       ((and (pairp fr) (eq (car fr) 'c) (xav-a64-csp-gc-safe-p x (cdr fr))) (put m (car pr) (funcall tn pr)))
                                       ((and (pairp fr) (eq (car fr) 'sel) (xav-a64-csp-sel-match-p x (cdr fr) gcs))
                                        (put m (car pr) (funcall tn pr)))

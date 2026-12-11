@@ -1,0 +1,616 @@
+;;; xa_cli_freestanding.aln -- Freestanding Typed Alien-S targets (x86-64-none / aarch64-none)
+;;; and direct --lean --alien-s passthrough for build/alien.
+;;; Pure-by-default v2 compliant: zero defvar/setq/while, 100% tail-recursive.
+
+;; ---------------------------------------------------------------------------
+;; Repeatable Flag Helper & Freestanding Help Section
+;; ---------------------------------------------------------------------------
+
+;; Consume a repeatable non-empty string flag (--quoted-def, --source), rejecting control chars.
+(def xac-take-rep-str ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (let ((val (car rest)))
+      (if (or (fx= (len val) 0) (xac-has-bad-path-ctrl-p val))
+        (cons nil (cat "invalid " flag " value (empty or contains control characters)"))
+        (xac-parse-args-loop (cdr rest) (put opts key (cons val (map-get-or opts key nil))))))))
+
+;; Print freestanding Typed Alien-S compilation and --lean --alien-s passthrough CLI flags.
+(def xac-print-help-freestanding () -> i64 !io
+  (progn
+    (print "")
+    (print "Freestanding Typed Alien-S (--target x86-64-none / aarch64-none) & --lean --alien-s:")
+    (print "  --alien-s                 Explicit Typed Alien-S mode (implied on *-none; selects Alien-S in --lean)")
+    (print "  --quoted-def <d1,d2,...>  Extract Typed Alien-S forms from 0-arg quoted defs in --file (repeatable)")
+    (print "  --out-bin <path>          Emit flat position-independent machine code bytes")
+    (print "  --emit-symmap <path>      Emit deterministic symbol/layout/reloc/SHA-256 manifest (.json for JSON)")
+    (print "  --emit-mir <path>         Emit canonical post-RA MIR dump")
+    (print "  --base-addr <addr>        Page-aligned virtual load address for --out-elf (decimal or 0x-hex)")
+    (print "  --phys-addr <addr>        Page-aligned physical load address for --out-elf (required for high-half VA)")
+    (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: first leaf)")
+    (print "  --section <name>          Executable section name for --out-obj (default: .text)")
+    (print "  --sym-prefix <pfx>        Optional symbol prefix for emitted ELF/C/symmap leaf names")
+    (print "  --leaf-align <1|4|16|32|64> Per-leaf alignment in bytes (default: 32; 1 rejected on aarch64-none)")
+    (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
+    (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
+    (print "  --allow-fp-simd           Permit hardware popcnt in non-ISR leaves (off by default)")
+    (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir")
+    (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
+    (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
+    (print "  --roots <a,b,...>         Extract only listed roots and transitive callees in --lean --alien-s")
+    (print "  --emit-prelude            Emit versioned Init-only AlienSModel.lean prelude in --lean --alien-s")
+    (print "  --import-prelude          Import shared prelude module in --lean --alien-s")
+    (print "  --prelude-module <Mod>    Override imported prelude module name (requires --import-prelude)")
+    (print "  --mmio-model <trace|ram>  MMIO semantics for --lean --alien-s (default: trace)")
+    (print "  --isa-oracle <x86-64|aarch64> Target-gated privileged ISA oracle for --lean --alien-s")
+    (print "  --model-unchecked-as-checked Model at-unchecked as checked loads in --lean --alien-s")
+    (print "  --check                   Drift-check extracted Lean output against --out in --lean --alien-s")
+    (print "  --verify-lean             Run Lean elaboration check on extracted output in --lean --alien-s")
+    (print "  --lean-exe <path>         Path to lean executable forwarded as alien-lean --lean <path>")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Option Key Formatting & Positive Allowlist Validation
+;; ---------------------------------------------------------------------------
+
+;; Map any internal CLI options key back to its user-facing flag spelling for fail-closed diagnostics.
+(def xac-fs-flag-name ((opts xac-Opts) (k str)) -> str
+  (cond
+    ((equal k "bin") "--out-elf")
+    ((equal k "manifest") "--aln-manifest")
+    ((equal k "o2") "-O2")
+    ((equal k "o1-set") "-O1")
+    ((equal k "debug-info") "-g")
+    ((equal k "warn-mask") "--warn")
+    ((equal k "warn-error") "-Werror")
+    ((equal k "runtime-set") "--runtime")
+    ((equal k "quoted-defs-rev") "--quoted-def")
+    ((equal k "sources-rev") "--source")
+    ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
+    ((equal k "target-set") "--target")
+    (t (xac-flag-for-key opts k))))
+
+;; Strict positive allowlist of CLI option keys permitted on freestanding (*-none) compile targets.
+(def xac-fs-allowed-key-p ((k str)) -> bool
+  (or (equal k "target") (equal k "target-set")
+      (equal k "alien-s") (equal k "file") (equal k "orig-file")
+      (equal k "quoted-defs-rev") (equal k "o1-set") (equal k "o2")
+      (equal k "caps") (equal k "compiler") (equal k "ir-verify-bin") (equal k "json")
+      (equal k "out-obj") (equal k "bin") (equal k "out-bin")
+      (equal k "emit-header") (equal k "emit-symmap") (equal k "emit-mir")
+      (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
+      (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
+      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd")
+      (equal k "verify-ir")))
+
+;; Find the first active option key from keys and return its user-facing flag spelling, or nil.
+(def- xac-first-active-key ((opts xac-Opts) (keys xac-StrList)) -> any
+  (cond
+    ((null keys) nil)
+    ((not (null (get opts (car keys)))) (xac-fs-flag-name opts (car keys)))
+    (t (xac-first-active-key opts (cdr keys)))))
+
+;; Reject freestanding-only or --lean --alien-s-only flags when invoked on a hosted target/mode.
+(def xac-hosted-fs-flag-err ((opts xac-Opts)) -> any
+  (let ((fs-f (xac-first-active-key opts
+                (list "out-bin" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
+                      "section" "sym-prefix" "leaf-align" "trap-mode"
+                      "allow-priv-isa" "allow-fp-simd" "ir-verify-bin")))
+        (ln-f (xac-first-active-key opts
+                (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
+                      "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
+                      "check" "verify-lean" "lean-exe"))))
+    (cond
+      ((not (null fs-f))
+       (cons "cli" (cat fs-f " is only valid with freestanding targets (--target x86-64-none or --target aarch64-none)")))
+      ((get opts "alien-s")
+       (cons "cli" "--alien-s requires a freestanding target (--target x86-64-none / aarch64-none) or --lean --alien-s"))
+      ((not (null (get opts "quoted-defs-rev")))
+       (cons "cli" "--quoted-def requires a freestanding target (--target x86-64-none / aarch64-none) or --lean --alien-s"))
+      ((not (null ln-f))
+       (cons "cli" (cat ln-f " requires --lean --alien-s")))
+      (t nil))))
+
+;; Validate --leaf-align (1|4|16|32|64; 1 forbidden on aarch64-none).
+(def- xac-fs-leaf-align-err ((opts xac-Opts)) -> any
+  (let ((la (get opts "leaf-align"))
+        (tgt (xac-target-name opts)))
+    (cond
+      ((null la) nil)
+      ((and (equal la "1") (equal tgt "aarch64-none"))
+       "--leaf-align 1 is not supported on aarch64-none (minimum alignment is 4)")
+      ((or (equal la "1") (equal la "4") (equal la "16") (equal la "32") (equal la "64")) nil)
+      (t (cat "invalid --leaf-align value: " la " (expected 1, 4, 16, 32, or 64)")))))
+
+;; Validate --trap-mode (inline, extern, or sym:<NAME>; extern/sym: allowed only with --out-obj).
+(def- xac-fs-trap-mode-err ((opts xac-Opts)) -> any
+  (let ((tm (get opts "trap-mode")))
+    (cond
+      ((or (null tm) (equal tm "inline")) nil)
+      ((or (equal tm "extern")
+           (and (xac-starts-with-p tm "sym:") (fx> (len tm) 4) (not (xac-has-bad-path-ctrl-p tm))))
+       (cond
+         ((null (get opts "out-obj")) (cat "--trap-mode " tm " requires --out-obj"))
+         ((or (not (null (get opts "bin"))) (not (null (get opts "out-bin"))))
+          (cat "--trap-mode " tm " cannot be combined with --out-elf or --out-bin"))
+         (t nil)))
+      (t (cat "invalid --trap-mode value: " tm " (expected inline, extern, or sym:<NAME>)")))))
+
+;; Validate a list of non-empty control-char-free string option keys, returning the first error or nil.
+(def- xac-fs-check-str-opts ((opts xac-Opts) (keys xac-StrList)) -> any
+  (if (null keys)
+    nil
+    (let* ((k (car keys))
+           (v (get opts k)))
+      (if (and (not (null v)) (or (fx= (len v) 0) (xac-has-bad-path-ctrl-p v)))
+        (cat "invalid " (xac-fs-flag-name opts k) " value (empty or contains control characters)")
+        (xac-fs-check-str-opts opts (cdr keys))))))
+
+;; Validate all freestanding compile options against the Section 2.2 positive allowlist and flag dependencies.
+(def xac-fs-validate-opts ((opts xac-Opts)) -> any
+  (let* ((tgt (xac-target-name opts))
+         (badk (xac-find-bad-opt-key (map-keys opts) opts xac-fs-allowed-key-p))
+         (caps (get opts "caps"))
+         (has-primary (or (not (null (get opts "out-obj")))
+                          (not (null (get opts "bin")))
+                          (not (null (get opts "out-bin")))))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section"))))
+    (cond
+      ((not (null badk))
+       (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
+      ((and (not (null caps)) (not (equal caps "none")))
+       (cat "freestanding target " tgt " only supports --caps none (got --caps " caps ")"))
+      ((null (get opts "file")) "freestanding compilation requires --file <path>")
+      ((or (fx= (len (get opts "file")) 0) (xac-has-bad-path-ctrl-p (get opts "file"))) "invalid --file path")
+      ((not has-primary)
+       "freestanding compilation requires at least one primary output (--out-obj, --out-elf, or --out-bin)")
+      ((and (not (null (get opts "base-addr"))) (null (get opts "bin"))) "--base-addr requires --out-elf")
+      ((and (not (null (get opts "phys-addr"))) (null (get opts "bin"))) "--phys-addr requires --out-elf")
+      ((and (not (null (get opts "entry"))) (null (get opts "bin"))) "--entry requires --out-elf")
+      ((and (not (null (get opts "section"))) (null (get opts "out-obj"))) "--section requires --out-obj")
+      ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
+       "--ir-verify-bin requires --verify-ir")
+      ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
+      ((not (null (xac-fs-trap-mode-err opts))) (xac-fs-trap-mode-err opts))
+      ((not (null serr)) serr)
+      ((and (not (null (get opts "sym-prefix"))) (xac-has-bad-path-ctrl-p (get opts "sym-prefix")))
+       "invalid --sym-prefix value (contains control characters)")
+      (t nil))))
+
+;; ---------------------------------------------------------------------------
+;; Output Path Validation & Pairwise Path-Alias Rejection
+;; ---------------------------------------------------------------------------
+
+;; Extract the final filename component of a POSIX path.
+(def- xac-fs-basename ((path str)) -> str
+  (let* ((n (len path))
+         (idx (if (fx> n 0) (xac-last-slash path (fx- n 1)) -1)))
+    (if (fx< idx 0) path (sub path (fx+ idx 1) n))))
+
+;; Collect active freestanding outputs as #(key flag dest) entries in deterministic order.
+(def- xac-fs-collect-specs ((opts xac-Opts) (pairs (list xac-StrPair)) (acc (list (vec any)))) -> (list (vec any))
+  (if (null pairs)
+    (reverse acc)
+    (let* ((p (car pairs))
+           (v (get opts (car p))))
+      (xac-fs-collect-specs opts (cdr pairs)
+        (if (null v) acc (cons (vec (car p) (cdr p) v) acc))))))
+
+;; Return active freestanding output specs across all 6 output flags.
+(def- xac-fs-output-specs ((opts xac-Opts)) -> (list (vec any))
+  (xac-fs-collect-specs opts
+    (list (cons "out-obj" "--out-obj") (cons "bin" "--out-elf") (cons "out-bin" "--out-bin")
+          (cons "emit-header" "--emit-header") (cons "emit-symmap" "--emit-symmap")
+          (cons "emit-mir" "--emit-mir"))
+    nil))
+
+;; Check whether two paths refer to the same file via raw equality, canonicalized path, or hard link.
+(def xac-fs-paths-alias-p ((p1 str) (p2 str)) -> bool (!fs-ro !exec !try)
+  (if (equal p1 p2)
+    t
+    (let ((r1 (xac-realpath-missing p1))
+          (r2 (xac-realpath-missing p2)))
+      (if (and (stringp r1) (stringp r2) (equal r1 r2))
+        t
+        (xac-output-alias-p p1 p2)))))
+
+;; Validate each output path against empty/control bytes, trailing slashes, symlinks, and directories.
+(def- xac-fs-check-out-paths ((specs (list (vec any)))) -> any (!fs-ro !exec !try)
+  (if (null specs)
+    nil
+    (let* ((sp (car specs))
+           (flag (at sp 1))
+           (out-p (at sp 2))
+           (n (len out-p)))
+      (cond
+        ((or (fx= n 0) (xac-has-bad-path-ctrl-p out-p)) (cat "invalid " flag " path: " out-p))
+        ((fx= (at out-p (fx- n 1)) 47) (cat flag " path is a directory: " out-p))
+        ((let ((bn (xac-fs-basename out-p))) (or (fx= (len bn) 0) (equal bn ".") (equal bn "..")))
+         (cat "invalid " flag " path: " out-p))
+        (t
+         (let ((shit (xac-path-symlink-hit out-p)))
+           (cond
+             ((not (null shit)) (cat "Security error: refusing symlinked " flag " path: " shit))
+             ((let ((st (xac-try-stat out-p))) (and st (nth 3 st))) (cat flag " path is a directory: " out-p))
+             (t (xac-fs-check-out-paths (cdr specs))))))))))
+
+;; Compare one (flag . path) entry against every later entry for path aliasing.
+(def- xac-fs-check-alias-one ((entry xac-StrPair) (rest (list xac-StrPair))) -> any (!fs-ro !exec !try)
+  (if (null rest)
+    nil
+    (let ((other (car rest)))
+      (if (xac-fs-paths-alias-p (cdr entry) (cdr other))
+        (cat "path alias: " (car entry) " and " (car other) " refer to the same path (" (cdr entry) ")")
+        (xac-fs-check-alias-one entry (cdr rest))))))
+
+;; Pairwise path-alias scan across all active input and output paths.
+(def- xac-fs-check-alias-loop ((entries (list xac-StrPair))) -> any (!fs-ro !exec !try)
+  (if (null entries)
+    nil
+    (let ((e (xac-fs-check-alias-one (car entries) (cdr entries))))
+      (if (not (null e)) e (xac-fs-check-alias-loop (cdr entries))))))
+
+;; Convert #(key flag dest) output specs into (flag . dest) pairs for pairwise alias checking.
+(def- xac-fs-specs-to-pairs ((specs (list (vec any))) (acc (list xac-StrPair))) -> (list xac-StrPair)
+  (if (null specs)
+    (reverse acc)
+    (let ((sp (car specs)))
+      (xac-fs-specs-to-pairs (cdr specs) (cons (cons (at sp 1) (at sp 2)) acc)))))
+
+;; Check all freestanding output paths and pairwise aliases across --file and every requested output.
+(def- xac-fs-check-paths-and-aliases ((opts xac-Opts) (specs (list (vec any)))) -> any (!fs-ro !exec !try)
+  (let ((oerr (xac-fs-check-out-paths specs)))
+    (if (not (null oerr))
+      oerr
+      (let* ((out-pairs (xac-fs-specs-to-pairs specs nil))
+             (file-p (get opts "file"))
+             (orig-f (get opts "orig-file"))
+             (e1 (xac-fs-check-alias-loop (cons (cons "--file" file-p) out-pairs))))
+        (if (or (not (null e1)) (null orig-f) (equal orig-f file-p))
+          e1
+          (xac-fs-check-alias-one (cons "--file" orig-f) out-pairs))))))
+
+;; Check that no freestanding output path aliases a resolved tool binary (compiler or alien-ir-verify).
+(def- xac-fs-check-tool-alias ((specs (list (vec any))) (tool-path str) (label str)) -> any (!fs-ro !exec !try)
+  (cond
+    ((null specs) nil)
+    ((xac-fs-paths-alias-p (at (car specs) 2) tool-path)
+     (cat (at (car specs) 1) " aliases the " label " binary (" tool-path ")"))
+    (t (xac-fs-check-tool-alias (cdr specs) tool-path label))))
+
+;; Pre-dispatch freestanding validation hook called from xa-cli-main before hosted conflict checks.
+(def xac-fs-pre-err ((opts xac-Opts)) -> any (!fs-ro !exec !try)
+  (let ((verr (xac-fs-validate-opts opts)))
+    (if (not (null verr))
+      (cons "cli" verr)
+      (let ((perr (xac-fs-check-paths-and-aliases opts (xac-fs-output-specs opts))))
+        (if (not (null perr)) (cons "cli" perr) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Sibling Atomic Staging, Compiler / Verifier Execution & Publication
+;; ---------------------------------------------------------------------------
+
+;; Clean up every temporary staging directory in dirs.
+(def- xac-fs-rm-dirs ((dirs xac-StrList)) !exec
+  (if (null dirs)
+    nil
+    (progn (xac-rm-temp-dir (car dirs)) (xac-fs-rm-dirs (cdr dirs)))))
+
+;; Allocate private sibling staging dirs and paths (#(key flag dest staged)) for every requested output.
+(def- xac-fs-stage-alloc ((specs (list (vec any))) (dmap xac-StrMap) (dirs xac-StrList)
+                          (used xac-StrSet) (acc (list (vec any)))) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (null specs)
+    (cons t (cons dirs (reverse acc)))
+    (let* ((sp (car specs))
+           (dest (at sp 2))
+           (dkey (xac-dirname dest))
+           (bn (xac-fs-basename dest))
+           (existing-sd (get dmap dkey))
+           (reuse-ok (and (stringp existing-sd) (not (has used (xac-path-join existing-sd bn))))))
+      (if reuse-ok
+        (let ((spath (xac-path-join existing-sd bn)))
+          (xac-fs-stage-alloc (cdr specs) dmap dirs (put used spath t)
+            (cons (vec (at sp 0) (at sp 1) dest spath) acc)))
+        (let ((dr (xac-build-staging-dir dest)))
+          (if (null (car dr))
+            (progn (xac-fs-rm-dirs dirs) dr)
+            (let* ((sd (cdr dr))
+                   (spath (xac-path-join sd bn))
+                   (dmap2 (if (null existing-sd) (put dmap dkey sd) dmap)))
+              (xac-fs-stage-alloc (cdr specs) dmap2 (cons sd dirs) (put used spath t)
+                (cons (vec (at sp 0) (at sp 1) dest spath) acc)))))))))
+
+;; Find the staged path for an output key in staged specs, or nil if absent.
+(def- xac-fs-find-staged ((staged (list (vec any))) (key str)) -> any
+  (cond
+    ((null staged) nil)
+    ((equal (at (car staged) 0) key) (at (car staged) 3))
+    (t (xac-fs-find-staged (cdr staged) key))))
+
+;; Append repeated flag/value pairs onto a reversed argv accumulator in original CLI order.
+(def- xac-fs-push-rep ((rev xac-StrList) (flag str) (items xac-StrList)) -> xac-StrList
+  (if (null items)
+    rev
+    (xac-fs-push-rep (cons (car items) (cons flag rev)) flag (cdr items))))
+
+;; Append staged output flag/path pairs onto a reversed argv accumulator.
+(def- xac-fs-push-staged ((rev xac-StrList) (staged (list (vec any)))) -> xac-StrList
+  (if (null staged)
+    rev
+    (let ((sp (car staged)))
+      (xac-fs-push-staged (cons (at sp 3) (cons (at sp 1) rev)) (cdr staged)))))
+
+;; Append a list of optional (key . flag) string options onto a reversed argv accumulator.
+(def- xac-fs-push-kvs ((opts xac-Opts) (pairs (list xac-StrPair)) (rev xac-StrList)) -> xac-StrList
+  (if (null pairs)
+    rev
+    (let ((p (car pairs)))
+      (xac-fs-push-kvs opts (cdr pairs) (xac-push-opt-kv rev (cdr p) (get opts (car p)))))))
+
+;; Append a list of optional (key . flag) boolean options onto a reversed argv accumulator.
+(def- xac-fs-push-flags ((opts xac-Opts) (pairs (list xac-StrPair)) (rev xac-StrList)) -> xac-StrList
+  (if (null pairs)
+    rev
+    (let ((p (car pairs)))
+      (xac-fs-push-flags opts (cdr pairs) (xac-push-opt-flag rev (cdr p) (get opts (car p)))))))
+
+;; Build the compiler argv for freestanding xa-compile-air-obj-cli using staged output paths.
+(def- xac-fs-compile-argv ((opts xac-Opts) (compiler str) (staged (list (vec any))) (tmp-mir any)) -> xac-StrList
+  (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--"
+                            "--target" (xac-target-name opts) "--file" (get opts "file"))))
+         (r1 (xac-push-opt-flag r0 "--alien-s" (get opts "alien-s")))
+         (r2 (xac-fs-push-rep r1 "--quoted-def" (reverse (map-get-or opts "quoted-defs-rev" nil))))
+         (r3 (xac-push-opt-kv (cons (if (get opts "o2") "-O2" "-O1") r2) "--caps" (get opts "caps")))
+         (r4 (xac-fs-push-staged r3 staged)))
+    (->> (if (not (null tmp-mir)) (xac-push-opt-kv r4 "--emit-mir" tmp-mir) r4)
+      (xac-fs-push-kvs opts
+        (list (cons "base-addr" "--base-addr") (cons "phys-addr" "--phys-addr")
+              (cons "entry" "--entry") (cons "section" "--section")
+              (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
+              (cons "trap-mode" "--trap-mode")))
+      (xac-fs-push-flags opts
+        (list (cons "allow-priv-isa" "--allow-priv-isa")
+              (cons "allow-fp-simd" "--allow-fp-simd")
+              (cons "verify-ir" "--verify-ir")))
+      reverse)))
+
+;; Confirm every requested output was written as a regular staged file before publication.
+(def- xac-fs-check-staged-files ((staged (list (vec any)))) -> any (!fs-ro !try)
+  (cond
+    ((null staged) nil)
+    ((not (xac-regular-file-p (at (car staged) 3)))
+     (cat "compiler produced no output for " (at (car staged) 1)))
+    (t (xac-fs-check-staged-files (cdr staged)))))
+
+;; Publish every staged output to its destination via atomic sys-rename.
+(def- xac-fs-publish-staged ((staged (list (vec any)))) -> any (!fs !try)
+  (cond
+    ((null staged) nil)
+    ((not (sys-rename (at (car staged) 3) (at (car staged) 2)))
+     (cat "could not publish output: " (at (car staged) 2)))
+    (t (xac-fs-publish-staged (cdr staged)))))
+
+;; Run independent Tier-B alien-ir-verify over the staged MIR dump before publishing any output.
+(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
+  (if (not (xac-regular-file-p mir-path))
+    (cons nil (xac-err-opts opts "verify-ir" "compiler produced no MIR dump for --verify-ir" 1 t0))
+    (let* ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" mir-path "--strict-unpriv")))
+           (ex (sys-exec (reverse (xac-push-opt-flag r0 "--allow-priv-isa" (get opts "allow-priv-isa"))) ""))
+           (rc (nth 0 ex))
+           (out (nth 1 ex))
+           (err (nth 2 ex))
+           (nrc (xac-norm-rc rc)))
+      (if (fx= rc 0)
+        (cons t 0)
+        (let ((frc (if (fx= nrc 0) 1 nrc)))
+          (cons nil
+            (if (get opts "json")
+              (xac-emit-json-err "verify-ir" (xac-pick-err-msg out err "alien-ir-verify failed") frc t0)
+              (progn (xac-forward-io out err) frc))))))))
+
+;; Execute staged freestanding compile, optional independent MIR verification, and atomic publication.
+(def- xac-fs-exec-staged ((opts xac-Opts) (compiler str) (irv-bin any) (staged (list (vec any)))
+                          (all-dirs xac-StrList) (tmp-mir any) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((ex (sys-exec (xac-fs-compile-argv opts compiler staged tmp-mir) ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex))
+         (err (nth 2 ex)))
+    (if (not (fx= rc 0))
+      (progn (xac-fs-rm-dirs all-dirs)
+             (xac-emit-build-fail opts out err rc "freestanding compilation failed" t0))
+      (let ((miss-err (xac-fs-check-staged-files staged)))
+        (if (not (null miss-err))
+          (progn
+            (xac-fs-rm-dirs all-dirs)
+            (if (get opts "json")
+              (xac-emit-json-err "compile" (xac-pick-err-msg out err miss-err) 1 t0)
+              (progn (xac-forward-io out err) (xac-err miss-err))))
+          (let* ((mir-path (or tmp-mir (xac-fs-find-staged staged "emit-mir")))
+                 (iv-res (if (get opts "verify-ir")
+                           (xac-fs-run-ir-verify opts irv-bin mir-path t0)
+                           (cons t 0))))
+            (if (null (car iv-res))
+              (progn (xac-fs-rm-dirs all-dirs) (cdr iv-res))
+              (let ((pub-err (xac-fs-publish-staged staged)))
+                (xac-fs-rm-dirs all-dirs)
+                (if (not (null pub-err))
+                  (xac-err-opts opts "compile" pub-err 1 t0)
+                  (let ((primary (or (get opts "out-obj") (get opts "bin") (get opts "out-bin"))))
+                    (xac-emit-build-ok opts primary "freestanding" err t0)
+                    0))))))))))
+
+;; Top-level freestanding target dispatcher: validate allowlist/aliases, resolve tools, stage, verify, and publish.
+(def xac-dispatch-freestanding ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let ((pre (xac-fs-pre-err opts)))
+    (if (not (null pre))
+      (xac-err-opts opts (car pre) (cdr pre) 1 t0)
+      (let ((file-p (get opts "file")))
+        (if (not (xac-regular-file-p file-p))
+          (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0)
+          (let ((specs (xac-fs-output-specs opts)))
+            (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+              ((compiler (xac-resolve-compiler opts self-dir)))
+              (xac-let-ok-with (e (xac-err-opts opts "verify-ir" e 1 t0))
+                ((irv-bin (if (get opts "verify-ir") (xac-resolve-ir-verify-bin opts self-dir) (cons t nil))))
+                (let ((t-err (or (xac-fs-check-tool-alias specs compiler "compiler")
+                                 (if (stringp irv-bin) (xac-fs-check-tool-alias specs irv-bin "ir verifier") nil))))
+                  (if (not (null t-err))
+                    (xac-err-opts opts "compile" t-err 1 t0)
+                    (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+                      ((st-pair (xac-fs-stage-alloc specs (map) nil (map) nil)))
+                      (let ((sdirs (car st-pair))
+                            (staged (cdr st-pair)))
+                        (xac-let-ok-with (e (progn (xac-fs-rm-dirs sdirs)
+                                                   (xac-err-opts opts "compile" e 1 t0)))
+                          ((tmir (if (and (get opts "verify-ir") (null (get opts "emit-mir")))
+                                   (xac-let-ok ((mdir (xac-mktemp-dir "xa_cli_fs_mir")))
+                                     (cons t (cons mdir (xac-path-join mdir "verify.mir"))))
+                                   (cons t nil))))
+                          (let ((all-dirs (if (null tmir) sdirs (cons (car tmir) sdirs)))
+                                (tmp-mir (if (null tmir) nil (cdr tmir))))
+                            (xac-fs-exec-staged opts compiler irv-bin staged all-dirs tmp-mir t0)))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Direct --lean --alien-s Passthrough (Bypassing Hosted Bundling/Macros/Opt)
+;; ---------------------------------------------------------------------------
+
+;; Positive allowlist of CLI option keys permitted for --lean --alien-s passthrough.
+(def xac-lean-alien-s-allowed-key-p ((k str)) -> bool
+  (or (equal k "lean") (equal k "alien-s")
+      (equal k "file") (equal k "orig-file")
+      (equal k "sources-rev") (equal k "quoted-defs-rev")
+      (equal k "standalone-leaves") (equal k "roots")
+      (equal k "lean-out") (equal k "lean-out-flag") (equal k "lean-module")
+      (equal k "emit-prelude") (equal k "import-prelude") (equal k "prelude-module")
+      (equal k "mmio-model") (equal k "isa-oracle") (equal k "model-unchecked-as-checked")
+      (equal k "check") (equal k "verify-lean") (equal k "lean-exe")
+      (equal k "lean-bin") (equal k "stats")
+      (equal k "target") (equal k "target-set") (equal k "json")))
+
+;; Validate --target and --isa-oracle consistency for --lean --alien-s (accepting only *-none targets).
+(def- xac-lean-alien-s-target-err ((opts xac-Opts)) -> any
+  (let ((tgt (get opts "target"))
+        (oracle (get opts "isa-oracle")))
+    (cond
+      ((and (not (null oracle)) (not (equal oracle "x86-64")) (not (equal oracle "aarch64")))
+       (cat "invalid --isa-oracle value: " oracle " (expected x86-64 or aarch64)"))
+      ((null tgt) nil)
+      ((not (xac-freestanding-target-p opts))
+       (cat "--lean --alien-s does not support hosted --target " tgt " (use x86-64-none or aarch64-none)"))
+      ((and (equal tgt "x86-64-none") (equal oracle "aarch64"))
+       "--target x86-64-none conflicts with --isa-oracle aarch64")
+      ((and (equal tgt "aarch64-none") (equal oracle "x86-64"))
+       "--target aarch64-none conflicts with --isa-oracle x86-64")
+      (t nil))))
+
+;; Find the last index `<= i` of byte `b` in string `s`, or `-1` when absent.
+(def- xac-rfind-byte ((s str) (i i64) (b i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) b) i)
+    (t (xac-rfind-byte s (fx- i 1) b))))
+
+;; Extract the file path prefix from a --source <path[:defs]> entry (splitting at the last `:`) and check if it aliases out-p.
+(def- xac-lean-sources-alias-err ((srcs xac-StrList) (out-p str)) -> any (!fs-ro !exec !try)
+  (if (null srcs)
+    nil
+    (let* ((s (car srcs))
+           (colon (xac-rfind-byte s (fx- (len s) 1) 58))
+           (p (if (fx> colon 0) (sub s 0 colon) s)))
+      (if (or (xac-fs-paths-alias-p s out-p) (xac-fs-paths-alias-p p out-p))
+        (cat "path alias: --source and --out refer to the same path (" p ")")
+        (xac-lean-sources-alias-err (cdr srcs) out-p)))))
+
+;; Validate all --lean --alien-s options fail-closed (rejecting --opt, --no-typecheck, --strict-types, hosted --target).
+(def xac-lean-alien-s-pre-err ((opts xac-Opts)) -> any (!fs-ro !exec !try)
+  (let* ((terr (xac-lean-alien-s-target-err opts))
+         (badk (xac-find-bad-opt-key (map-keys opts) opts xac-lean-alien-s-allowed-key-p))
+         (mmio (get opts "mmio-model"))
+         (file-p (get opts "file"))
+         (srcs (get opts "sources-rev"))
+         (out-p (get opts "lean-out"))
+         (serr (xac-fs-check-str-opts opts (list "roots" "prelude-module" "lean-exe"))))
+    (cond
+      ((get opts "no-typecheck") (cons "lean" "--lean --alien-s cannot be combined with --no-typecheck"))
+      ((get opts "strict-types") (cons "lean" "--lean --alien-s cannot be combined with --strict-types"))
+      ((get opts "opt") (cons "lean" "--lean --alien-s cannot be combined with --opt"))
+      ((not (null terr)) (cons "lean" terr))
+      ((not (null badk))
+       (cons "lean" (cat "--lean --alien-s cannot be combined with " (xac-fs-flag-name opts badk))))
+      ((not (null serr)) (cons "lean" serr))
+      ((and (not (null mmio)) (not (equal mmio "trace")) (not (equal mmio "ram")))
+       (cons "lean" (cat "invalid --mmio-model value: " mmio " (expected trace or ram)")))
+      ((and (not (null (get opts "prelude-module"))) (not (get opts "import-prelude")))
+       (cons "lean" "--prelude-module requires --import-prelude"))
+      ((and (not (null file-p)) (not (null srcs)))
+       (cons "lean" "--file and --source are mutually exclusive"))
+      ((and (not (get opts "emit-prelude")) (null file-p) (null srcs))
+       (cons "lean" "--lean --alien-s requires --file <path>, --source <spec>, or --emit-prelude"))
+      ((and (get opts "check") (null out-p)) (cons "lean" "--check requires --out <path>"))
+      ((and (not (null (get opts "lean-out-flag"))) (not (equal (get opts "lean-out-flag") "--out")))
+       (cons "lean" (cat "--lean --alien-s accepts only --out (got " (get opts "lean-out-flag") ")")))
+      ((and (not (null out-p)) (or (fx= (len out-p) 0) (xac-has-bad-path-ctrl-p out-p)))
+       (cons "lean" (cat "invalid --out path: " out-p)))
+      ((and (not (null file-p)) (not (null out-p)) (xac-fs-paths-alias-p file-p out-p))
+       (cons "lean" (cat "path alias: --file and --out refer to the same path (" file-p ")")))
+      ((and (not (null srcs)) (not (null out-p)) (not (null (xac-lean-sources-alias-err srcs out-p))))
+       (cons "lean" (xac-lean-sources-alias-err srcs out-p)))
+      (t nil))))
+
+;; Build direct alien-lean argv for --lean --alien-s (mapping --lean-exe to alien-lean --lean and forwarding --target as --isa-oracle).
+(def- xac-lean-alien-s-argv ((opts xac-Opts) (lean-bin str)) -> xac-StrList
+  (let* ((r0 (reverse (list lean-bin "--alien-s")))
+         (r1 (xac-push-opt-kv r0 "--file" (get opts "file")))
+         (r2 (xac-fs-push-rep r1 "--source" (reverse (map-get-or opts "sources-rev" nil))))
+         (tgt (get opts "target"))
+         (oracle (or (get opts "isa-oracle")
+                     (cond ((equal tgt "x86-64-none") "x86-64")
+                           ((equal tgt "aarch64-none") "aarch64")
+                           (t nil))))
+         (opts2 (if (null oracle) opts (put opts "isa-oracle" oracle))))
+    (->> nil
+      (map-get-or opts "quoted-defs-rev")
+      reverse
+      (xac-fs-push-rep r2 "--quoted-def")
+      (xac-fs-push-kvs opts2
+        (list (cons "roots" "--roots") (cons "lean-out" "--out")
+              (cons "lean-module" "--module") (cons "prelude-module" "--prelude-module")
+              (cons "mmio-model" "--mmio-model") (cons "isa-oracle" "--isa-oracle")
+              (cons "lean-exe" "--lean")))
+      (xac-fs-push-flags opts
+        (list (cons "standalone-leaves" "--standalone-leaves")
+              (cons "emit-prelude" "--emit-prelude")
+              (cons "import-prelude" "--import-prelude")
+              (cons "model-unchecked-as-checked" "--model-unchecked-as-checked")
+              (cons "check" "--check") (cons "verify-lean" "--verify-lean")
+              (cons "stats" "--stats")))
+      reverse)))
+
+;; Handle --lean --alien-s directly by forwarding all Typed Alien-S flags to build/alien-lean.
+(def xac-do-lean-alien-s ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let ((pre (xac-lean-alien-s-pre-err opts)))
+    (if (not (null pre))
+      (xac-err-opts opts (car pre) (cdr pre) 1 t0)
+      (let ((file-p (get opts "file")))
+        (if (and (not (null file-p)) (not (xac-regular-file-p file-p)))
+          (xac-err-opts opts "lean" (cat "input file not found: " file-p) 1 t0)
+          (xac-let-ok-with (e (xac-err-opts opts "lean" e 1 t0))
+            ((lean-bin (xac-resolve-lean-bin opts self-dir)))
+            (let* ((ex (sys-exec (xac-lean-alien-s-argv opts lean-bin) ""))
+                   (rc (nth 0 ex))
+                   (out (nth 1 ex))
+                   (err (nth 2 ex))
+                   (nrc (xac-norm-rc rc))
+                   (label (or (xac-orig-label opts "file") "")))
+              (if (get opts "json")
+                (if (fx= rc 0)
+                  (progn
+                    (print
+                      (bytes-concat
+                        (list "{\"ok\":true,\"stage\":\"lean\",\"file\":" (xac-json-str label)
+                              ",\"stdout\":" (xac-json-str out)
+                              ",\"stderr\":" (xac-json-str err)
+                              ",\"rc\":0,\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))
+                    0)
+                  (xac-emit-json-err "lean" (xac-pick-err-msg out err "alien-lean failed") nrc t0))
+                (progn (xac-forward-io out err) nrc)))))))))

@@ -1468,6 +1468,7 @@ func xaBeX64LvTryMovNext(ins any, op any, rem any, o0 any, l0 any, out any, outL
 		} else if (((op == 11) || (op == 12)) &&
 			(nth(1, ins) == r) &&
 			((l0 & 65536) == 0) &&
+			(!(pairp(rem) && (alHead(alHead(rem)) == 15) && (nth(1, alHead(rem)) == r))) &&
 			alTruthy(func() any {
 				disp := func() any { if (op == 11) { return nth(2, ins) }; return alWrap((0 - nth(2, ins))) }()
 				return xaBeX64I32Fits(disp)
@@ -1610,7 +1611,7 @@ func xaBeX64LvRetargetScan(ins any, r any, xs any, ls any, touched any, steps an
 
 // Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 // returning `(list nlive new-out new-lives)` or nil.
-func xaBeX64LvTryMovNext2(ins any, op any, o0 any, o1 any, l1 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+func xaBeX64LvTryMovNext2(ins any, op any, rem any, o0 any, o1 any, l1 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
 	op0 := alHead(o0)
 	dst := func() any { if pairp(o1) { return nth(1, o1) }; return -1 }()
 	r := func() any { if pairp(o1) { return nth(2, o1) }; return -1 }()
@@ -1624,6 +1625,7 @@ func xaBeX64LvTryMovNext2(ins any, op any, o0 any, o1 any, l1 any, out any, outL
 		((l1 & alWrap(alShl(1, r))) == 0) &&
 		((op == 11) || (op == 12)) &&
 		(nth(1, ins) == r) &&
+		(!(pairp(rem) && (alHead(alHead(rem)) == 15) && (nth(1, alHead(rem)) == r))) &&
 		((l1 & 65536) == 0) &&
 		((op0 == 1) || (op0 == 2) || (op0 == 4) || (op0 == 14)) &&
 		(!(nth(1, o0) == r)) &&
@@ -2416,6 +2418,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 								return xaBeX64LvTryMovNext2(
 									ins,
 									op,
+									rem,
 									o0,
 									nth(1, out),
 									nth(1, outLives),

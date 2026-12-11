@@ -2999,10 +2999,12 @@ function xacAllocBuildStage(opts, destination, xaoDestination) {
   }
 }
 
-/** Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
+/** Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
 /** @param {XacOpts} opts @param {string} compiler @param {string} selfDir @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoCompileWith(opts, compiler, selfDir, t0) {
-  if (al_truthy(xacObjModeP(opts))) {
+  if (al_truthy(xacFreestandingTargetP(opts))) {
+    return xacDispatchFreestanding(opts, selfDir, t0);
+  } else if (al_truthy(xacObjModeP(opts))) {
     return xacDoCompileObj(opts, compiler, t0);
   } else {
     const destination = (opts.get("bin") ?? null);
@@ -3203,11 +3205,13 @@ function xacRunLeanOn(opts, selfDir, srcPath, origPath, t0) {
   );
 }
 
-/** Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4. */
+/** Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4. */
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacDoLean(opts, selfDir, t0) {
   const fileP = (opts.get("file") ?? null);
-  if (al_truthy((opts.get("no-typecheck") ?? null))) {
+  if (al_truthy((opts.get("alien-s") ?? null))) {
+    return xacDoLeanAlienS(opts, selfDir, t0);
+  } else if (al_truthy((opts.get("no-typecheck") ?? null))) {
     return xacErrOpts(
       opts,
       "lean",

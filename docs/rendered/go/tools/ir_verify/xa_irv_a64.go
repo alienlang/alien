@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -855,11 +855,11 @@ func xavA64ChkInstG2(ins []any, fnName string, idx int64, op any, n int64) strin
 }
 
 // Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-func xavA64CheckInstOp(ins any, fnName string, idx int64, prevTrapBl bool, strictP bool) string {
+func xavA64CheckInstOp(ins any, fnName string, idx int64, prevTrapBl bool, strictP bool, allowPriv bool) string {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": non-list AArch64 instruction")
 	} else if alTruthy(xavA64D4aPrivOpP(alHead(ins))) {
-		return xavA64ChkD4aOp(ins, fnName, idx, strictP)
+		return xavA64ChkD4aOp(ins, fnName, idx, strictP, allowPriv)
 	} else if alTruthy(xavA64PrivOpP(alHead(ins))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction: ", alStr(alHead(ins)))
 	} else if (alEq(alHead(ins), alSym("brk")) && (!alTruthy(prevTrapBl))) {
@@ -3700,14 +3700,14 @@ func xavA64IndexLoop(insts []any, idx int64, curS int64, nb int64, prevTerm bool
 	}
 }
 
-// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
 // local
-func xavA64PrecheckLoop(imap []any, i int64, n int64, prevTrapBl bool, fnName string, strictP bool) string {
+func xavA64PrecheckLoopOpts(imap []any, i int64, n int64, prevTrapBl bool, fnName string, strictP bool, allowPriv bool) string {
 	if (i >= n) {
 		return ""
 	} else {
 		ins := alAt(imap, i)
-		e := xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP)
+		e := xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP, allowPriv)
 		if (!(alEqual(e, ""))) {
 			return e
 		} else {
@@ -3717,9 +3717,15 @@ func xavA64PrecheckLoop(imap []any, i int64, n int64, prevTrapBl bool, fnName st
 					return alAnd(alEq(alHead(ins), alSym("bl")), func() any { return xavA64TrapLblP(xavI1(ins)) })
 				},
 			)
-			return xavA64PrecheckLoop(imap, alWrap((i + 1)), n, isTrapBl, fnName, strictP)
+			return xavA64PrecheckLoopOpts(imap, alWrap((i + 1)), n, isTrapBl, fnName, strictP, allowPriv)
 		}
 	}
+}
+
+// Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+// local
+func xavA64PrecheckLoop(imap []any, i int64, n int64, prevTrapBl bool, fnName string, strictP bool) string {
+	return xavA64PrecheckLoopOpts(imap, i, n, prevTrapBl, fnName, strictP, nil)
 }
 
 // Clone an AArch64 34-slot abstract state vector for an edge refinement.
@@ -4963,7 +4969,8 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any, l
 			if (!(pairp(entryIns) && alEq(alHead(entryIns), alSym("lbl")) && alEqual(nth(1, entryIns), fnName))) {
 				return nil, alCat(fnName, ": AArch64 function must start with (lbl \"", fnName, "\")"), 0
 			} else {
-				pe := func() any { if pairp(cfg) { return "" }; return xavA64PrecheckLoop(imap, 0, n, nil, fnName, strictP) }()
+				allowPriv := ((alLen(ctx) > 11) && (!(alAt(ctx, 11) == nil)))
+				pe := func() any { if (pairp(cfg) && (!alTruthy(allowPriv))) { return "" }; return xavA64PrecheckLoopOpts(imap, 0, n, nil, fnName, strictP, allowPriv) }()
 				if (!(alEqual(pe, ""))) {
 					return nil, pe, 0
 				} else {
@@ -5006,6 +5013,7 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any, l
 		mvWr,
 		alAt(ctx, 9),
 		alHas(alAt(ctx, 10), fnName),
+		allowPriv,
 	},
 )
 					ok1, msg1 := func() any { if alTruthy(ok) { return xavA64CspCheck(fent, imap, cfg, lmod) }; return alValues(ok, msg) }()
@@ -5083,6 +5091,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 		lmod := nth(3, form)
 		mirFns := nth(4, form)
 		strictP := xavRtStrictUnprivP(rtTbls)
+		allowPriv := xavRtAllowPrivIsaP(rtTbls)
 		okH, msgH, nfH := func() any { if (hmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyModOpts(hmod, (mirFns == nil)) }()
 		if (okH == nil) {
 			return nil, alCat("[", mode, " AIR-H] ", msgH), 0, 0, 0
@@ -5104,7 +5113,11 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 				if (!(dup == nil)) {
 					return nil, alCat("[", mode, " A64-MIR] ", dup), alWrap((nfH + nfL)), 0, 0
 				} else {
-					cfgs, env1, added := xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, map[any]any{}), strictP)
+					cfgs, env1, added := xavA64EnvCfgs(
+	mirFns,
+	xavA64CollectEntries(mirFns, map[any]any{}),
+	alAnd(strictP, func() any { return (!alTruthy(allowPriv)) }),
+)
 					entries := func() any { if (alLen(added) == 0) { return env1 }; return xavA64EnvFixRounds(cfgs, env1, added, 63) }()
 					roots, am := xavA64AllocRootsAm(
 	cfgs,
@@ -5142,7 +5155,20 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 					v2P := alEqual(nth(1, xavMirDumpRootOf(form, "a64")), 2)
 					rmvM, t2Pm := xavT2A64AirMaps(mirFns, lmod)
 					saInfo := xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod)
-					ctx := []any{am1, rmvM, cfgm, nil, mvSets, t2Pm, 1, nil, nil, saInfo, xavT2RawMvSet(mirFns, lmod)}
+					ctx := []any{
+						am1,
+						rmvM,
+						cfgm,
+						nil,
+						mvSets,
+						t2Pm,
+						1,
+						nil,
+						nil,
+						saInfo,
+						xavT2RawMvSet(mirFns, lmod),
+						allowPriv,
+					}
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(
 	mirFns,
 	entries,

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_rewrite_blk/11, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5]).
+-export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/12, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_rewrite_blk/11, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5]).
 
 %% Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
 xa_be_x64_lv_arity_use_mask(K) ->
@@ -1219,6 +1219,9 @@ xa_be_x64_lv_try_mov_next(Ins, Op, Rem, O0, L0, Out, OutLives, LblToBid, LiveInM
                     false -> case (((Op =:= 11) orelse (Op =:= 12)) andalso
                         (al_nth(1, Ins) =:= R) andalso
                         ((L0 band 65536) =:= 0) andalso
+                        (not ((is_list(Rem) andalso Rem =/= []) andalso
+                            (al_car(al_car(Rem)) =:= 15) andalso
+                            (al_nth(1, al_car(Rem)) =:= R))) andalso
                         al_truthy(begin
                             Disp = case (Op =:= 11) of
                                 true -> al_nth(2, Ins);
@@ -1382,7 +1385,7 @@ xa_be_x64_lv_retarget_scan(Ins, R, Xs, Ls, Touched, Steps, MidRev, LblToBid, Liv
 
 %% Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 %% returning `(list nlive new-out new-lives)` or nil.
-xa_be_x64_lv_try_mov_next2(Ins, Op, O0, O1, L1, Out, OutLives, LblToBid, LiveInM, CallArityM, RetMask) ->
+xa_be_x64_lv_try_mov_next2(Ins, Op, Rem, O0, O1, L1, Out, OutLives, LblToBid, LiveInM, CallArityM, RetMask) ->
     Op0 = al_car(O0),
     Dst = case (is_list(O1) andalso O1 =/= []) of
         true -> al_nth(1, O1);
@@ -1402,6 +1405,9 @@ xa_be_x64_lv_try_mov_next2(Ins, Op, O0, O1, L1, Out, OutLives, LblToBid, LiveInM
         ((L1 band al_wrap((1 bsl (R band 63)))) =:= 0) andalso
         ((Op =:= 11) orelse (Op =:= 12)) andalso
         (al_nth(1, Ins) =:= R) andalso
+        (not ((is_list(Rem) andalso Rem =/= []) andalso
+            (al_car(al_car(Rem)) =:= 15) andalso
+            (al_nth(1, al_car(Rem)) =:= R))) andalso
         ((L1 band 65536) =:= 0) andalso
         ((Op0 =:= 1) orelse (Op0 =:= 2) orelse (Op0 =:= 4) orelse (Op0 =:= 14)) andalso
         (not (al_nth(1, O0) =:= R)) andalso
@@ -2169,6 +2175,7 @@ xa_be_x64_lv_rewrite_blk(RevInsts, Live, Out, OutLives, LblToBid, LiveInM, CallA
                                                     xa_be_x64_lv_try_mov_next2(
                                                         Ins,
                                                         Op,
+                                                        Rem,
                                                         O0,
                                                         al_nth(1, Out),
                                                         al_nth(1, OutLives),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3634,6 +3634,88 @@ func xaBeX64PeepKillMask(mask any, cm any, sm any) any {
 		return alCons(cm, sm)
 	} else {
 		return alCons(func() any { if (cm == nil) { return nil }; return xaBeX64PeepCmMask(mask, cm, nil) }(), func() any { if (sm == nil) { return nil }; return xaBeX64PeepSmMask(mask, sm, nil) }())
+	}
+}
+
+// True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+// immediately followed by `(75)` (`pause` unreachable trap tail).
+func xaBeX64TrapCallOnlyP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), "rt_prim_oob")) {
+			return nil
+		} else if (((op == 7) || (op == 8)) && alEqual(nth(1, ins), "rt_prim_oob")) {
+			return nil
+		} else if ((op == 9) && alEqual(nth(1, ins), "rt_prim_oob")) {
+			if (pairp(r1) && alEqual(alHead(r1), []any{75})) {
+				return xaBeX64TrapCallOnlyP(alTail(r1))
+			} else {
+				return nil
+			}
+		} else {
+			return xaBeX64TrapCallOnlyP(r1)
+		}
+	}
+}
+
+// Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`).
+// local
+func xaBeX64TrapScan(xs any, mx any, framed any, prev any) any {
+	if (xs == nil) {
+		return alCons(mx, framed)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		mx1 := func() any { if ((op == 0) && numberp(nth(1, ins)) && (nth(1, ins) > mx)) { return nth(1, ins) }; return mx }()
+		fr1 := alOr(
+			framed,
+			func() any {
+				return (alEqual(ins, []any{1, 5, 4}) && alEqual(prev, []any{18, 5}))
+			},
+		)
+		return xaBeX64TrapScan(alTail(xs), mx1, fr1, ins)
+	}
+}
+
+// Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched.
+// local
+func xaBeX64TrapRedir(xs any, stubLbl any, hit any, acc any) any {
+	if (xs == nil) {
+		return alCons(reverse(acc), hit)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), "rt_prim_oob")) {
+			return xaBeX64TrapRedir(alTail(xs), stubLbl, true, alCons([]any{op, nth(1, ins), stubLbl}, acc))
+		} else if (((op == 7) || (op == 8)) && alEqual(nth(1, ins), "rt_prim_oob")) {
+			return xaBeX64TrapRedir(alTail(xs), stubLbl, true, alCons([]any{op, stubLbl}, acc))
+		} else {
+			return xaBeX64TrapRedir(alTail(xs), stubLbl, hit, alCons(ins, acc))
+		}
+	}
+}
+
+// Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+// templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+func xaBeX64PeepKeepCallTrap(ir any, keepCallTrapP any) any {
+	if ((keepCallTrapP == nil) || alTruthy(xaBeX64TrapCallOnlyP(ir))) {
+		return ir
+	} else {
+		sc := xaBeX64TrapScan(ir, 10000, nil, nil)
+		stubLbl := alWrap((alHead(sc) + 1))
+		framed := alTail(sc)
+		rd := xaBeX64TrapRedir(ir, stubLbl, nil, nil)
+		stub := func() any { if alTruthy(framed) { return []any{[]any{0, stubLbl}, []any{9, "rt_prim_oob"}, []any{75}} }; return []any{[]any{0, stubLbl}, []any{18, 5}, []any{1, 5, 4}, []any{9, "rt_prim_oob"}, []any{75}} }()
+		out := func() any { if alTruthy(alTail(rd)) { return xaAppendFast(alHead(rd), stub) }; return alHead(rd) }()
+		if alTruthy(xaBeX64TrapCallOnlyP(out)) {
+			return out
+		} else {
+			panic("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")
+		}
 	}
 }
 

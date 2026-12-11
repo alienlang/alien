@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 132 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_imm_pow2_k/1, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/11, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/7, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_max_insts/5, xa_be_a64_tier2_max_blks/5, xa_be_a64_tier2_out_bytes/1, xa_be_a64_ir_has_tier2_in_p/1, xa_be_a64_tier2_in_p/1, xa_be_a64_entry_split_v2/11, xa_be_a64_load_tier2_params/3, xa_be_a64_emit_entry_params_v2/8, xa_be_a64_split_call_args_lay/11, xa_be_a64_store_tier2_args/6, xa_be_a64_emit_abi_args_setup/10, xa_be_a64_raw_mv_gpr_pairs/4, xa_be_a64_emit_recv_raw_mv/6, xa_be_a64_t2_scan_entry/5, xa_be_a64_t2_scan_calls/4, xa_be_a64_tier2_dump_ev/2, xa_be_a64_lower_isa/8]).
 
@@ -4340,6 +4340,21 @@ xa_be_a64_args_all_gpr_p(Args, Valtbl) ->
             end
     end.
 
+%% Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+% local
+xa_be_a64_stage_argv_regs_loop(J, Argc, Fr, St) ->
+    case (J >= Argc) of
+        true -> St;
+        false ->
+            Off = xa_be_a64_gc_slot_off(al_wrap((xa_be_a64_fr_stage_start(Fr) + al_wrap((al_wrap((Argc - 1)) - J))))),
+            xa_be_a64_stage_argv_regs_loop(
+                al_wrap((J + 1)),
+                Argc,
+                Fr,
+                xa_be_a64_emit_store_off(x, J, 29, Off, 17, St)
+            )
+    end.
+
 %% Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 %% falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCntM, St) ->
@@ -4355,29 +4370,28 @@ xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCnt
             LdoneR = xa_be_a64_new_lbl(".Lccdn_", al_cdr(LslowR)),
             Ldone = al_car(LdoneR),
             St0 = al_cdr(LdoneR),
-            St1a = begin
-                _Th1 = St0,
-                _Th2 = xa_be_a64_load_op_gpr(OpClo, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-                _Th3 = xa_be_a64_emit(['and-bm', 17, 16, 0, 2], _Th2),
-                _Th4 = xa_be_a64_emit(['cmp-i', 17, 4], _Th3),
-                _Th5 = xa_be_a64_emit([bcond, "ne", Lslow], _Th4),
-                xa_be_a64_emit(['ldur-x', 17, 16, 12], _Th5)
-            end,
-            St1 = case (Argc =:= 0) of
-                true -> xa_be_a64_emit([cbnz, 17, Lslow], St1a);
-                false ->
-                    _Th1_1 = St1a,
-                    _Th2_1 = xa_be_a64_emit(['cmp-i', 17, Argc], _Th1_1),
-                    xa_be_a64_emit([bcond, "ne", Lslow], _Th2_1)
-            end,
             CloPair = case (xa_air_v_op_tag(OpClo) =:= var) of
                 true -> [al_cons("x9", xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(OpClo))))];
                 false -> nil
             end,
-            St2 = xa_be_a64_emit_fixed_args_setup(Cargs, CloPair, Valtbl, LocMap, Vmap, Fr, DataMap, St1),
-            St3 = case (xa_air_v_op_tag(OpClo) =:= var) of
-                true -> St2;
-                false -> xa_be_a64_load_op_gpr(OpClo, 9, LocMap, Vmap, Fr, nil, DataMap, St2)
+            St1 = xa_be_a64_emit_fixed_args_setup(Cargs, CloPair, Valtbl, LocMap, Vmap, Fr, DataMap, St0),
+            St2 = case (xa_air_v_op_tag(OpClo) =:= var) of
+                true -> St1;
+                false -> xa_be_a64_load_op_gpr(OpClo, 9, LocMap, Vmap, Fr, nil, DataMap, St1)
+            end,
+            St3a = begin
+                _Th1 = St2,
+                _Th2 = xa_be_a64_emit(['and-bm', 17, 9, 0, 2], _Th1),
+                _Th3 = xa_be_a64_emit(['cmp-i', 17, 4], _Th2),
+                _Th4 = xa_be_a64_emit([bcond, "ne", Lslow], _Th3),
+                xa_be_a64_emit(['ldur-x', 17, 9, 12], _Th4)
+            end,
+            St3 = case (Argc =:= 0) of
+                true -> xa_be_a64_emit([cbnz, 17, Lslow], St3a);
+                false ->
+                    _Th1_1 = St3a,
+                    _Th2_1 = xa_be_a64_emit(['cmp-i', 17, Argc], _Th1_1),
+                    xa_be_a64_emit([bcond, "ne", Lslow], _Th2_1)
             end,
             St4 = begin
                 _Th1_2 = St3,
@@ -4385,23 +4399,19 @@ xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCnt
                 _Th3_1 = xa_be_a64_emit([blr, 16], _Th2_2),
                 xa_be_a64_emit([lbl, Ldone], _Th3_1)
             end,
-            St5a = xa_be_a64_stage_argv_loop(
-                Cargs,
+            St5a = xa_be_a64_stage_argv_regs_loop(
                 0,
                 Argc,
                 Fr,
-                LocMap,
-                Vmap,
-                DataMap,
                 [al_cons([lbl, Lslow], al_nth(1, St4)), al_nth(0, St4), al_nth(2, St4)]
             ),
             St5b = begin
                 _Th1_3 = St5a,
-                _Th2_3 = xa_be_a64_load_op_gpr(OpClo, 0, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                _Th2_3 = xa_be_a64_emit(['mov-rr', 0, 9], _Th1_3),
                 _Th3_2 = xa_be_a64_emit_imm64(1, Argc, _Th2_3),
                 _Th4_1 = xa_be_a64_emit_argv_ptr(2, Argc, Fr, _Th3_2),
-                _Th5_1 = xa_be_a64_emit([bl, "rt_call_clo"], _Th4_1),
-                _Th6 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th5_1),
+                _Th5 = xa_be_a64_emit([bl, "rt_call_clo"], _Th4_1),
+                _Th6 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th5),
                 xa_be_a64_emit([b, Ldone], _Th6)
             end,
             St5 = [al_nth(1, St5b), al_nth(0, St5b), al_nth(2, St5b)],

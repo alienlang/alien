@@ -270,9 +270,9 @@
            (if (null src) op (xa-air-ipa-resolve src vt blocks inc1 (fx- fuel 1)))))
         (t op)))))
 
-;; Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-;; runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-;; proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+;; Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+;; or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+;; 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 (def xa-air-ipa-f64-class (op ctx)
   (let ((r (xa-air-ipa-resolve op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) 16)))
     (if (not (eq (xa-air-v-op-tag r) 'var))
@@ -288,8 +288,8 @@
                   (args (xa-air-inst-args ins)))
              (cond
                ((not (xa-air-sroa-bx-def-f64-p ins opstr args (nth 3 ctx))) nil)
-               ((or (equal opstr "h.f64.box") (and (equal opstr "call.rt") (xa-air-sroa-bx-raw-def-p opstr args t))) 'fresh)
-               ((equal opstr "h.const") 'const)
+               ((or (equal opstr "h.f64.box") (and (equal opstr "call.rt") (xa-air-sroa-bx-raw-def-p opstr args t))) (xa-air-ipa-fresh-cls op ctx))
+               ((equal opstr "h.const") (if (eq (xa-air-ipa-fresh-cls op ctx) 'fresh) 'const 'f64))
                (t 'f64)))))))))
 
 ;; True when an operand of box class `c` may travel as a raw `f64` lane: a fresh box or an `f64` datum (unboxing a box
@@ -514,7 +514,7 @@
           nil
           (let* ((vt (xa-air-fn-valtbl fn))
                  (use-cnt (xa-air-opt-count-uses-blks blocks 0 nb (map)))
-                 (ctx (list vt blocks (xa-air-ipa-inc1 (map-keys inc) inc (xa-air-blk-name (vec-ref blocks 0)) (map)) dk))
+                 (ctx (list vt blocks (xa-air-ipa-inc1 (map-keys inc) inc (xa-air-blk-name (vec-ref blocks 0)) (map)) dk use-cnt))
                  (sp (if (null (nth 0 sf)) nil (xa-air-ipa-sites-spec (nth 0 sf) n fn use-cnt ctx))))
             (list (nth 0 sf) (nth 1 sf) joins sp ctx use-cnt)))))))
 

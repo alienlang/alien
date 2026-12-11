@@ -2861,6 +2861,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (((op == int64_t{11}) || (op == int64_t{12})) &&
       (al_nth(int64_t{1}, ins) == r) &&
       ((l0 & int64_t{65536}) == int64_t{0}) &&
+      (!(al_is_pair(rem) &&
+        (al_head(al_head(rem)) == int64_t{15}) &&
+        (al_nth(int64_t{1}, al_head(rem)) == r))) &&
       al_truthy([&]() -> AlVal {
         const auto disp = al_if((op == int64_t{11}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_fx_sub(int64_t{0}, al_nth(int64_t{2}, ins)); });
         return xa_be_x64_i32_fits(disp);
@@ -3057,7 +3060,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 /// returning `(list nlive new-out new-lives)` or nil.
-[[nodiscard]] AlVal xa_be_x64_lv_try_mov_next2(auto ins, auto op, auto o0, auto o1, auto l1, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, auto ret_mask) {
+[[nodiscard]] AlVal xa_be_x64_lv_try_mov_next2(auto ins, auto op, auto rem, auto o0, auto o1, auto l1, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, auto ret_mask) {
   const auto op0 = al_head(o0);
   const auto dst = al_if(al_is_pair(o1), [&]() { return al_nth(int64_t{1}, o1); }, [&]() { return int64_t{-1}; });
   const auto r = al_if(al_is_pair(o1), [&]() { return al_nth(int64_t{2}, o1); }, [&]() { return int64_t{-1}; });
@@ -3071,6 +3074,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ((l1 & al_shl(int64_t{1}, r)) == int64_t{0}) &&
     ((op == int64_t{11}) || (op == int64_t{12})) &&
     (al_nth(int64_t{1}, ins) == r) &&
+    (!(al_is_pair(rem) &&
+      (al_head(al_head(rem)) == int64_t{15}) &&
+      (al_nth(int64_t{1}, al_head(rem)) == r))) &&
     ((l1 & int64_t{65536}) == int64_t{0}) &&
     ((op0 == int64_t{1}) || (op0 == int64_t{2}) || (op0 == int64_t{4}) || (op0 == int64_t{14})) &&
     (!(al_nth(int64_t{1}, o0) == r)) &&
@@ -4169,6 +4175,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 return xa_be_x64_lv_try_mov_next2(
                   ins,
                   op,
+                  rem,
                   o0,
                   al_nth(int64_t{1}, out),
                   al_nth(int64_t{1}, out_lives),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 145 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1718,24 +1718,44 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
-/// extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
-[[nodiscard]] AlVal xa_obj_elf_size_funcs(auto defs, auto nxt, auto acc) {
+/// extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
+[[nodiscard]] AlVal xa_obj_elf_size_funcs_ex(auto defs, auto nxt, auto explicit_m, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
   } else {
     const auto d = al_head(defs);
-    const auto nx = al_if((al_equal(xa_obj_sym_size(d), int64_t{0}) && al_truthy(xa_obj_elf_entry_func_p(d))), [&]() { return al_get(nxt, xa_obj_sym_off(d)); }, [&]() { return nullptr; });
-    return xa_obj_elf_size_funcs(
+    const auto nm = xa_obj_sym_name(d);
+    const auto ex = al_if(((!al_is_null(explicit_m)) && al_has(explicit_m, nm)), [&]() { return al_get(explicit_m, nm); }, [&]() { return nullptr; });
+    const auto nx = [&]() -> AlVal {
+      if (al_is_null(ex) &&
+        al_equal(xa_obj_sym_size(d), int64_t{0}) &&
+        al_truthy(xa_obj_elf_entry_func_p(d))) {
+        return al_get(nxt, xa_obj_sym_off(d));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto nsz = [&]() -> AlVal {
+      if (al_is_int(ex)) {
+        return ex;
+      } else if (al_is_int(nx) && (nx > xa_obj_sym_off(d))) {
+        return (nx - xa_obj_sym_off(d));
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_obj_elf_size_funcs_ex(
       al_tail(defs),
       nxt,
+      explicit_m,
       al_cons([&]() -> AlVal {
-        if (al_is_int(nx) && (nx > xa_obj_sym_off(d))) {
+        if (al_is_int(nsz)) {
           return xa_append_fast(
             al_list(
               al_nth(int64_t{0}, d),
               al_nth(int64_t{1}, d),
               al_nth(int64_t{2}, d),
-              (nx - xa_obj_sym_off(d)),
+              nsz,
               al_nth(int64_t{4}, d)
             ),
             al_tail(al_tail(al_tail(al_tail(al_tail(d)))))
@@ -1746,6 +1766,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       }(), acc)
     );
   }
+}
+
+/// Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map.
+[[nodiscard]] AlVal xa_obj_elf_size_funcs(auto defs, auto nxt, auto acc) {
+  return xa_obj_elf_size_funcs_ex(defs, nxt, nullptr, acc);
 }
 
 /// True when a symbol/reloc section tag denotes `.bss`.
@@ -1979,10 +2004,71 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
+// local
+[[nodiscard]] AlVal xa_obj_elf_build_shstr(auto text_sec_name) {
+  const auto rt_name = al_cat(".rela", text_sec_name);
+  const auto o_text = int64_t{1};
+  const auto o_data = al_fx_add(o_text, al_fx_add(al_len(text_sec_name), int64_t{1}));
+  const auto o_bss = al_fx_add(o_data, int64_t{6});
+  const auto o_rt = al_fx_add(o_bss, int64_t{5});
+  const auto o_rd = al_fx_add(o_rt, al_fx_add(al_len(rt_name), int64_t{1}));
+  const auto o_sym = al_fx_add(o_rd, int64_t{11});
+  const auto o_str = al_fx_add(o_sym, int64_t{8});
+  const auto o_shstr = al_fx_add(o_str, int64_t{8});
+  const auto o_gnu = al_fx_add(o_shstr, int64_t{10});
+  const auto shstr_rev = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_list(int64_t{0});
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_elf_push_cstr(text_sec_name, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_elf_push_cstr(".data", _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_elf_push_cstr(".bss", _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_obj_elf_push_cstr(rt_name, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_obj_elf_push_cstr(".rela.data", _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_obj_elf_push_cstr(".symtab", _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_obj_elf_push_cstr(".strtab", _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = xa_obj_elf_push_cstr(".shstrtab", _x_th_8);
+    return xa_obj_elf_push_cstr(".note.GNU-stack", _x_th_9);
+  }();
+  const auto shstr_str = xa_obj_elf_blist_str_loop(al_reverse(shstr_rev), nullptr, int64_t{0}, nullptr);
+  return al_list(shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu);
+}
+
+/// Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`.
+// local
+[[nodiscard]] AlVal xa_obj_elf_tail_meta(auto bundle) {
+  const auto tail = xa_obj_bss_drop(bundle, int64_t{15});
+  const auto m = al_if((al_is_pair(tail) && al_is_pair(al_head(tail))), [&]() { return al_head(tail); }, [&]() { return nullptr; });
+  const auto sec = [&]() -> AlVal {
+    if (al_is_pair(m) &&
+      al_is_str(al_nth(int64_t{0}, m)) &&
+      (al_len(al_nth(int64_t{0}, m)) > int64_t{0})) {
+      return al_nth(int64_t{0}, m);
+    } else {
+      return ".text";
+    }
+  }();
+  const auto al = [&]() -> AlVal {
+    if (al_is_pair(m) &&
+      al_is_pair(al_tail(m)) &&
+      al_is_int(al_nth(int64_t{1}, m)) &&
+      (al_nth(int64_t{1}, m) > int64_t{0})) {
+      return al_nth(int64_t{1}, m);
+    } else {
+      return int64_t{32};
+    }
+  }();
+  const auto szm = al_if((al_is_pair(m) && al_is_pair(al_tail(m)) && al_is_pair(al_tail(al_tail(m)))), [&]() { return al_nth(int64_t{2}, m); }, [&]() { return nullptr; });
+  return al_list(sec, al, szm);
+}
+
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 [[nodiscard]] AlVal xa_obj_elf_emit(auto bundle0) {
   const auto bundle = xa_obj_prune_bss_bundle(bundle0);
+  const auto tmeta = xa_obj_elf_tail_meta(bundle);
+  const auto text_sec_name = al_nth(int64_t{0}, tmeta);
+  const auto text_align = al_nth(int64_t{1}, tmeta);
+  const auto explicit_sz_m = al_nth(int64_t{2}, tmeta);
   const auto arch = xa_obj_b_arch(bundle);
   const auto text_p = xa_obj_b_text(bundle);
   const auto data_p = xa_obj_b_data(bundle);
@@ -2026,9 +2112,10 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     text_sz,
     AlMap{}
   );
-  const auto emit_locals = xa_obj_elf_size_funcs(
+  const auto emit_locals = xa_obj_elf_size_funcs_ex(
     xa_obj_elf_filter_locals(local_defs, gseen, nullptr),
     nxt,
+    explicit_sz_m,
     nullptr
   );
   const auto str_st0 = al_list(AlMap{}, int64_t{1}, al_list(al_bytes_byte(int64_t{0})), int64_t{1}, nullptr);
@@ -2074,7 +2161,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, int64_t{0}, sym0, str_st0);
   const auto first_global = al_fx_add(int64_t{4}, xa_list_len(emit_locals));
   const auto glob_r = xa_obj_elf_emit_def_syms_blk(
-    xa_obj_elf_size_funcs(global_defs, nxt, nullptr),
+    xa_obj_elf_size_funcs_ex(global_defs, nxt, explicit_sz_m, nullptr),
     int64_t{1},
     al_head(loc_r),
     al_tail(loc_r)
@@ -2111,19 +2198,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   );
   const auto rt_sz = al_len(rt_str);
   const auto rd_sz = al_len(rd_str);
-  const auto shstr_rev = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_list(int64_t{0});
-    [[maybe_unused]] const auto _x_th_2 = xa_obj_elf_push_cstr(".text", _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_obj_elf_push_cstr(".data", _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_obj_elf_push_cstr(".bss", _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = xa_obj_elf_push_cstr(".rela.text", _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_obj_elf_push_cstr(".rela.data", _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_obj_elf_push_cstr(".symtab", _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_obj_elf_push_cstr(".strtab", _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = xa_obj_elf_push_cstr(".shstrtab", _x_th_8);
-    return xa_obj_elf_push_cstr(".note.GNU-stack", _x_th_9);
-  }();
-  const auto shstr_str = xa_obj_elf_blist_str_loop(al_reverse(shstr_rev), nullptr, int64_t{0}, nullptr);
+  const auto shs = xa_obj_elf_build_shstr(text_sec_name);
+  const auto shstr_str = al_nth(int64_t{0}, shs);
   const auto shstr_sz = al_len(shstr_str);
   const auto text_off = int64_t{64};
   const auto data_off = xa_obj_elf_align(al_fx_add(text_off, text_sz), int64_t{16});
@@ -2161,7 +2237,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_1
     );
     [[maybe_unused]] const auto _x_th_3 = xa_obj_elf_push_shdr(
-      int64_t{1},
+      al_nth(int64_t{1}, shs),
       int64_t{1},
       int64_t{6},
       int64_t{0},
@@ -2169,12 +2245,12 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       text_sz,
       int64_t{0},
       int64_t{0},
-      int64_t{32},
+      text_align,
       int64_t{0},
       _x_th_2
     );
     [[maybe_unused]] const auto _x_th_4 = xa_obj_elf_push_shdr(
-      int64_t{7},
+      al_nth(int64_t{2}, shs),
       int64_t{1},
       int64_t{3},
       int64_t{0},
@@ -2187,7 +2263,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_3
     );
     [[maybe_unused]] const auto _x_th_5 = xa_obj_elf_push_shdr(
-      int64_t{13},
+      al_nth(int64_t{3}, shs),
       int64_t{8},
       int64_t{3},
       int64_t{0},
@@ -2200,7 +2276,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_4
     );
     [[maybe_unused]] const auto _x_th_6 = xa_obj_elf_push_shdr(
-      int64_t{18},
+      al_nth(int64_t{4}, shs),
       int64_t{4},
       int64_t{64},
       int64_t{0},
@@ -2213,7 +2289,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_5
     );
     [[maybe_unused]] const auto _x_th_7 = xa_obj_elf_push_shdr(
-      int64_t{29},
+      al_nth(int64_t{5}, shs),
       int64_t{4},
       int64_t{64},
       int64_t{0},
@@ -2226,7 +2302,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_6
     );
     [[maybe_unused]] const auto _x_th_8 = xa_obj_elf_push_shdr(
-      int64_t{40},
+      al_nth(int64_t{6}, shs),
       int64_t{2},
       int64_t{0},
       int64_t{0},
@@ -2239,7 +2315,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_7
     );
     [[maybe_unused]] const auto _x_th_9 = xa_obj_elf_push_shdr(
-      int64_t{48},
+      al_nth(int64_t{7}, shs),
       int64_t{3},
       int64_t{0},
       int64_t{0},
@@ -2252,7 +2328,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_8
     );
     [[maybe_unused]] const auto _x_th_10 = xa_obj_elf_push_shdr(
-      int64_t{56},
+      al_nth(int64_t{8}, shs),
       int64_t{3},
       int64_t{0},
       int64_t{0},
@@ -2265,7 +2341,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       _x_th_9
     );
     return xa_obj_elf_push_shdr(
-      int64_t{66},
+      al_nth(int64_t{9}, shs),
       int64_t{1},
       int64_t{0},
       int64_t{0},
