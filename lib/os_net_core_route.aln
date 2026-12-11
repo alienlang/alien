@@ -48,6 +48,7 @@
     os-net-check-all-addrs-ok-p os-net-check-all-addrs-ok-v3 os-net-route-valid-p
     os-net-select-native-route-v4 os-net-select-native-route-v4-gw
     os-net-select-native-route-v6 os-net-select-native-route-v6-v3
+    os-net-select-p2p-wwan-route-v4 os-net-select-p2p-wwan-route-v6
     route-s3-speculative-v3
     ;; Unauthenticated-link (OWE / WWAN) scalar route guards (Root 21 parity, zero os_net_wl* import)
     route-unauth-link-ok route-is-unauth-link route-inbound-peer-zone route-listen-allowed-p)
@@ -217,8 +218,17 @@
   ;; 3. IPv4 Effective-Zone Classification (Moved Out of os_net_core_pipe)
   ;; ---------------------------------------------------------------------------
 
+  ;; True iff is has the point-to-point dynamic WWAN shape (both prefix lengths 0,
+  ;; empty link-local and empty gateway IPv6; note NetInterfaceState does not yet carry link-kind).
+  (def- ifc-is-p2p-wwan-p ((is cs/NetInterfaceState)) -> bool
+    (and (fx= (cs/netinterfacestate-prefix-len is) 0)
+         (fx= (cs/netinterfacestate-v6-prefix-len is) 0)
+         (equal (cs/netinterfacestate-link-local-ipv6 is) "")
+         (equal (cs/netinterfacestate-gateway-ipv6 is) "")))
+
   ;; Scan certified native interfaces for own-address, network/broadcast deny, and on-link membership.
-  ;; Fails closed (denied = t) if any interface row has a malformed IP or prefix outside 1..32.
+  ;; Handles p2p WWAN (ifc-is-p2p-wwan-p): unassigned skips only this ifc; 4 B denies own /32 with
+  ;; empty on-link set; malformed rows or prefix outside 1..32 fail closed (denied = t).
   (def scan-ifcs-eff-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                            (addr str) (on-link bool)) -> (pair bool bool)
     (if (null ks)
@@ -226,13 +236,24 @@
       (let* ((is (get imap (car ks)))
              (own (cs/netinterfacestate-addr is))
              (plen (cs/netinterfacestate-prefix-len is)))
-        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
-          (cons t on-link)
-          (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
-                 (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
-            (if (or (equal addr own) is-nb)
-              (cons t on-link)
-              (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx))))))))
+        (cond
+          ((ifc-is-p2p-wwan-p is)
+           (cond
+             ((equal own "")
+              (scan-ifcs-eff-loop (cdr ks) imap addr on-link))
+             ((fx= (len own) 4)
+              (if (equal addr own)
+                (cons t on-link)
+                (scan-ifcs-eff-loop (cdr ks) imap addr on-link)))
+             (t (cons t on-link))))
+          ((or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
+           (cons t on-link))
+          (t
+           (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
+                  (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
+             (if (or (equal addr own) is-nb)
+               (cons t on-link)
+               (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx)))))))))
 
   ;; Compute Section 5.4 effective IPv4 zone for one 4-byte address (native interface-aware or raw host).
   (def pipe-effective-zone-v4 ((addr str) (is-native bool) (ks (list i64))
@@ -312,7 +333,8 @@
          (v6-host-zero-loop target 0 plen)))
 
   ;; Scan certified native interfaces for IPv6 own/link-local/anycast deny and on-link membership.
-  ;; Skips has_v6 = 0 rows; fails closed (denied = t) if any has_v6 = 1 row is malformed.
+  ;; Skips has_v6 = 0 and unassigned p2p WWAN rows; assigned p2p WWAN acts as /128 own-address deny
+  ;; with empty on-link set; fails closed (denied = t) on any malformed row.
   (def- scan-ifcs-eff-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                (ip6 str) (on-link bool)) -> (pair bool bool)
     (if (null ks)
@@ -323,15 +345,26 @@
           (let ((own6 (cs/netinterfacestate-ipv6 is))
                 (ll6 (cs/netinterfacestate-link-local-ipv6 is))
                 (plen (cs/netinterfacestate-v6-prefix-len is)))
-            (if (or (not (fx= (len own6) 16)) (not (fx= (len ll6) 16))
-                    (fx< plen 8) (fx> plen 126))
-              (cons t on-link)
-              (let* ((same-pfx (os-net-ipv6-on-link-p ip6 own6 plen))
-                     (is-anycast (and same-pfx (os-net-ipv6-subnet-anycast-p ip6 plen)))
-                     (is-own (or (equal ip6 own6) (and (fx= (len ll6) 16) (equal ip6 ll6)))))
-                (if (or is-own is-anycast)
-                  (cons t on-link)
-                  (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 (or on-link same-pfx))))))))))
+            (cond
+              ((ifc-is-p2p-wwan-p is)
+               (cond
+                 ((equal own6 "")
+                  (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 on-link))
+                 ((fx= (len own6) 16)
+                  (if (equal ip6 own6)
+                    (cons t on-link)
+                    (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 on-link)))
+                 (t (cons t on-link))))
+              ((or (not (fx= (len own6) 16)) (not (fx= (len ll6) 16))
+                   (fx< plen 8) (fx> plen 126))
+               (cons t on-link))
+              (t
+               (let* ((same-pfx (os-net-ipv6-on-link-p ip6 own6 plen))
+                      (is-anycast (and same-pfx (os-net-ipv6-subnet-anycast-p ip6 plen)))
+                      (is-own (or (equal ip6 own6) (and (fx= (len ll6) 16) (equal ip6 ll6)))))
+                 (if (or is-own is-anycast)
+                   (cons t on-link)
+                   (scan-ifcs-eff-v6-loop (cdr ks) imap ip6 (or on-link same-pfx)))))))))))
 
   ;; Backend-aware IPv6 effective-zone classifier mirroring pipe-effective-zone-v4 verbatim (v2 Section 4.1):
   ;; Step 0 normalizes ::ffff:0:0/96 to IPv4 and denies NAT64 64:ff9b::/96; non-native returns raw
@@ -417,7 +450,7 @@
                              (gw-ip str) (gw-mac str)) -> bool
     (fx> (os-net-v4-ingress-zone src-ip src-mac own-ip plen gw-ip gw-mac) 0))
 
-  ;; Longest-prefix native IPv4 on-link route selection loop (ties: lowest ifc_id).
+  ;; Longest-prefix native IPv4 on-link route selection loop (ties: lowest ifc_id; skips p2p WWAN).
   (def- select-native-v4-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                (addr str) (best-id i64) (best-plen i64)
                                (best-ep i64) (best-src str)) -> (? RouteChoice)
@@ -428,6 +461,7 @@
              (plen (cs/netinterfacestate-prefix-len is))
              (ip (cs/netinterfacestate-addr is))
              (on-link (and (cs/netinterfacestate-ifc-up is)
+                           (not (ifc-is-p2p-wwan-p is))
                            (ifc/net-ipv4-on-link-p addr ip plen)
                            (not (ifc/net-ipv4-network-or-bcast-p addr ip plen))
                            (not (equal addr ip)))))
@@ -452,28 +486,82 @@
           (select-native-v4-gw-loop (cdr ks) imap addr k (cs/netinterfacestate-ifc-epoch is) gw own)
           (select-native-v4-gw-loop (cdr ks) imap addr best-id best-ep best-gw best-src)))))
 
+  ;; Select lowest-ifc-id UP point-to-point WWAN IPv4 default route (p2p WWAN, len(own) == 4).
+  (def- select-p2p-wwan-v4-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                 (addr str) (best-id i64) (best-ep i64)
+                                 (best-src str)) -> (? RouteChoice)
+    (if (null ks)
+      (if (fx<= best-id 0) nil (make-routechoice best-id best-ep addr best-src addr 3))
+      (let* ((k (car ks))
+             (is (get imap k))
+             (own (cs/netinterfacestate-addr is))
+             (p2p-ok (and (cs/netinterfacestate-ifc-up is)
+                          (ifc-is-p2p-wwan-p is)
+                          (fx= (len own) 4)
+                          (not (equal addr own)))))
+        (if (and p2p-ok (or (fx<= best-id 0) (fx< k best-id)))
+          (select-p2p-wwan-v4-loop (cdr ks) imap addr k (cs/netinterfacestate-ifc-epoch is) own)
+          (select-p2p-wwan-v4-loop (cdr ks) imap addr best-id best-ep best-src)))))
+
+  ;; Select gateway-less p2p ZONE-PUBLIC (3) IPv4 default route over an assigned UP WWAN interface.
+  (def os-net-select-p2p-wwan-route-v4 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                        (addr str)) -> (? RouteChoice)
+    (if (fx= (pipe-effective-zone-v4 addr t ks imap) 3)
+      (select-p2p-wwan-v4-loop ks imap addr 0 0 "")
+      nil))
+
   ;; Deterministic native IPv4 route selection with explicit V17 allow-gw gate (v3 Section 3.1):
-  ;; prefers longest-prefix on-link (ZONE-LAN 2, next-hop = addr); else when allow-gw is true and
-  ;; effective zone is ZONE-PUBLIC (3), selects certified gateway (next-hop = ifc.gateway-v4);
-  ;; refuses off-link ZONE-LAN or uncertified gateway == 0.
+  ;; checks effective zone first (failing closed on DENY/LOOPBACK incl. own dynamic WWAN IP),
+  ;; prefers longest-prefix on-link, then certified gateway (if allow-gw), else p2p WWAN PUBLIC.
   (def os-net-select-native-route-v4-gw ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                          (addr str) (allow-gw bool)) -> (? RouteChoice)
-    (let ((on-link-rt (select-native-v4-loop ks imap addr 0 -1 0 "")))
-      (cond
-        ((not (null on-link-rt)) on-link-rt)
-        ((not allow-gw) nil)
-        (t
-         (let ((eff-z (pipe-effective-zone-v4 addr t ks imap)))
-           (if (fx= eff-z 3)
-             (select-native-v4-gw-loop ks imap addr 0 0 "" "")
-             nil))))))
+    (let ((eff-z (pipe-effective-zone-v4 addr t ks imap)))
+      (if (fx<= eff-z 1)
+        nil
+        (let ((on-link-rt (select-native-v4-loop ks imap addr 0 -1 0 "")))
+          (cond
+            ((not (null on-link-rt)) on-link-rt)
+            ((not (fx= eff-z 3)) nil)
+            (t
+             (let ((gw-rt (if allow-gw (select-native-v4-gw-loop ks imap addr 0 0 "" "") nil)))
+               (if (not (null gw-rt))
+                 gw-rt
+                 (select-p2p-wwan-v4-loop ks imap addr 0 0 "")))))))))
 
-  ;; Deterministic native IPv4 route selection (on-link LAN or positively certified off-link gateway).
+  ;; Deterministic native IPv4 route selection (on-link LAN, certified off-link gateway, or p2p WWAN).
   (def os-net-select-native-route-v4 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                       (addr str)) -> (? RouteChoice)
     (os-net-select-native-route-v4-gw ks imap addr t))
 
-  ;; Longest-prefix native IPv6 route selection loop: prefers on-link match, else off-link gateway for PUBLIC.
+  ;; Select lowest-ifc-id UP point-to-point WWAN IPv6 default route (has_v6, p2p WWAN, 16 B own6).
+  (def- select-p2p-wwan-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                 (ip6 str) (best-id i64) (best-ep i64)
+                                 (best-src str)) -> (? RouteChoice)
+    (if (null ks)
+      (if (fx<= best-id 0) nil (make-routechoice best-id best-ep ip6 best-src ip6 3))
+      (let* ((k (car ks))
+             (is (get imap k))
+             (own6 (cs/netinterfacestate-ipv6 is))
+             (p2p-ok (and (cs/netinterfacestate-ifc-up is)
+                          (cs/netinterfacestate-has-v6 is)
+                          (ifc-is-p2p-wwan-p is)
+                          (fx= (len own6) 16)
+                          (not (equal ip6 own6)))))
+        (if (and p2p-ok (or (fx<= best-id 0) (fx< k best-id)))
+          (select-p2p-wwan-v6-loop (cdr ks) imap ip6 k (cs/netinterfacestate-ifc-epoch is) own6)
+          (select-p2p-wwan-v6-loop (cdr ks) imap ip6 best-id best-ep best-src)))))
+
+  ;; Select gateway-less p2p ZONE-PUBLIC (3) IPv6 default route over an assigned UP WWAN interface.
+  (def os-net-select-p2p-wwan-route-v6 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                                        (ip6 str)) -> (? RouteChoice)
+    (if (and (fx= (len ip6) 16)
+             (not (and (fx= (byte ip6 0) 0) (v6-is-mapped-p ip6)))
+             (fx= (os-net-effective-zone-v6 ip6 t imap) 3))
+      (select-p2p-wwan-v6-loop ks imap ip6 0 0 "")
+      nil))
+
+  ;; Longest-prefix native IPv6 route selection loop: prefers on-link match, else off-link gateway
+  ;; or gateway-less p2p WWAN default route strictly for ZONE-PUBLIC (3).
   (def- select-native-v6-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                (ip6 str) (eff-z i64) (best-id i64) (best-plen i64)
                                (best-ep i64) (best-nh str) (best-src str)
@@ -483,22 +571,28 @@
       (let* ((k (car ks))
              (is (get imap k))
              (has6 (and (cs/netinterfacestate-ifc-up is) (cs/netinterfacestate-has-v6 is)))
+             (is-wwan (ifc-is-p2p-wwan-p is))
              (own6 (cs/netinterfacestate-ipv6 is))
              (gw6 (cs/netinterfacestate-gateway-ipv6 is))
              (plen (cs/netinterfacestate-v6-prefix-len is)))
         (cond
           ((not has6)
            (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z))
-          ((and (fx= eff-z 2) (os-net-ipv6-on-link-p ip6 own6 plen)
+          ((and (not is-wwan) (fx= eff-z 2) (os-net-ipv6-on-link-p ip6 own6 plen)
                 (not (os-net-ipv6-subnet-anycast-p ip6 plen)) (not (equal ip6 own6)))
            (if (or (fx> plen best-plen) (and (fx= plen best-plen) (fx< k best-id)))
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k plen (cs/netinterfacestate-ifc-epoch is)
                                     ip6 own6 2)
              (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
-          ((and (fx= eff-z 3) (fx= (len gw6) 16) (not (v6-unspec-or-mcast-p gw6)))
+          ((and (not is-wwan) (fx= eff-z 3) (fx= (len gw6) 16) (not (v6-unspec-or-mcast-p gw6)))
            (if (or (fx<= best-id 0) (fx< k best-id))
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k 0 (cs/netinterfacestate-ifc-epoch is)
                                     gw6 own6 3)
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
+          ((and is-wwan (fx= eff-z 3) (fx= (len own6) 16) (not (equal ip6 own6)))
+           (if (or (fx<= best-id 0) (fx< k best-id))
+             (select-native-v6-loop (cdr ks) imap ip6 eff-z k 0 (cs/netinterfacestate-ifc-epoch is)
+                                    ip6 own6 3)
              (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
           (t (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z))))))
 
@@ -545,6 +639,7 @@
                       (os-net-select-native-route-v4 (map-keys ifcs) ifcs peer))))
            (and (not (null rt2)) (fx= (routechoice-ifc-id rt2) iid)
                 (fx= (routechoice-ifc-epoch rt2) iep)
+                (fx= (routechoice-eff-zone rt2) (routechoice-eff-zone route))
                 (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
                 (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
 
@@ -799,19 +894,30 @@
                           (match (os-net-select-native-route-v6-v3 iks imap first-ip norm-fn scan-fn)
                             ((res/Err ec) (make-s3specresult nil ec nil ticket from-cache cache-expires-ms))
                             ((res/Ok rt-opt)
-                             (if (null rt-opt)
-                               (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
-                               (make-s3specresult t "" rt-opt ticket from-cache cache-expires-ms)))))
+                             (cond
+                               ((null rt-opt)
+                                (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                               ((and (fx= (ifc/net-ifc-link-kind st (routechoice-ifc-id rt-opt)) 2)
+                                     (or (not (route-unauth-link-ok 1 0 eff-z (cs/netcaprecord-tls-mode slot)))
+                                         (not (null ticket))))
+                                (make-s3specresult nil "ERR_RIGHTS: wwan_unauth_link" nil ticket from-cache cache-expires-ms))
+                               (t (make-s3specresult t "" rt-opt ticket from-cache cache-expires-ms))))))
                          (t
                           (let ((rt-opt (os-net-select-native-route-v4 iks imap first-ip)))
-                            (if (null rt-opt)
-                              (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
-                              (make-s3specresult
-                                t ""
-                                (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
-                                                  (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
-                                                  first-ip eff-z)
-                                ticket from-cache cache-expires-ms)))))))))))))))))
+                            (cond
+                              ((null rt-opt)
+                               (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                              ((and (fx= (ifc/net-ifc-link-kind st (routechoice-ifc-id rt-opt)) 2)
+                                    (or (not (route-unauth-link-ok 1 0 eff-z (cs/netcaprecord-tls-mode slot)))
+                                        (not (null ticket))))
+                               (make-s3specresult nil "ERR_RIGHTS: wwan_unauth_link" nil ticket from-cache cache-expires-ms))
+                              (t
+                               (make-s3specresult
+                                 t ""
+                                 (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                                   (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                                   first-ip eff-z)
+                                 ticket from-cache cache-expires-ms))))))))))))))))))
 
   ;; Generate 16 deterministic ephemeral UDP candidate ports in [49152..65535] (Sections 4.6, 6.7).
   (def route-s4-candidate-ports ((i i64) (seed i64) (acc-rev (list i64))) -> (list i64)
