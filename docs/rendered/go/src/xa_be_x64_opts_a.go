@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -5339,9 +5353,6 @@ func xaBeX64PpFlagsDeadP(xs any, fuel int64) any {
 			(op == 31) ||
 			(op == 32) ||
 			(op == 33) ||
-			(op == 34) ||
-			(op == 35) ||
-			(op == 36) ||
 			(op == 163)) {
 			return true
 		} else if ((op == 5) ||
@@ -5523,7 +5534,7 @@ func xaBeX64TrimFramedCs(ir any) any {
 
 // True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 // (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-func xaBeX64PpDeadAtLblP(r any, lbl any, ltM any) any {
+func xaBeX64PpDeadAtLblP(r any, lbl any, ltM any, singleRetP any) any {
 	tail := alGet(ltM, lbl)
 	if ((tail == nil) ||
 		(r == 3) ||
@@ -5535,7 +5546,7 @@ func xaBeX64PpDeadAtLblP(r any, lbl any, ltM any) any {
 		(r == 15)) {
 		return nil
 	} else {
-		return xaBeX64PpConstRetP(r, tail, 12)
+		return xaBeX64PpConstRetP(r, tail, 12, singleRetP)
 	}
 }
 
@@ -5546,14 +5557,18 @@ func xaBeX64PpNonArgP(r any) any {
 }
 
 // Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-func xaBeX64PpConstRetP(r any, xs any, fuel int64) any {
+func xaBeX64PpConstRetP(r any, xs any, fuel int64, singleRetP any) any {
 	if ((xs == nil) || (fuel <= 0)) {
 		return nil
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
 		if (op == 21) {
-			return (!(r == 0))
+			if alTruthy(singleRetP) {
+				return (!(r == 0))
+			} else {
+				return ((r == 10) || (r == 11))
+			}
 		} else if (((op == 7) || (op == 9)) && alTruthy(xaBeX64NoreturnRtP(nth(1, ins)))) {
 			return xaBeX64PpNonArgP(r)
 		} else if ((op == 4) && (alHead(alTail(ins)) == r)) {
@@ -5561,15 +5576,15 @@ func xaBeX64PpConstRetP(r any, xs any, fuel int64) any {
 		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == r) && (nth(2, ins) == r)) {
 			return true
 		} else if ((op == 4) || (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == nth(2, ins)))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)), singleRetP)
 		} else if ((op == 2) && (nth(2, ins) == 5) && (!(alHead(alTail(ins)) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)), singleRetP)
 		} else if ((op == 33) && (!(alHead(alTail(ins)) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)), singleRetP)
 		} else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)), singleRetP)
 		} else if (alEqual(ins, []any{1, 4, 5}) || (op == 19) || ((op == 11) && (alHead(alTail(ins)) == 4))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)), singleRetP)
 		} else {
 			return nil
 		}
@@ -5709,7 +5724,8 @@ func xaBeX64PpOwWork(a any, work any, ltM any, singleRetP any) any {
 				return xaBeX64PpOwWork(a, alCons(alCons(alTail(xs), alWrap((fuel - 1))), restW), ltM, singleRetP)
 			} else if ((op == 5) || (op == 6)) {
 				tgt := nth(2, ins)
-				if (alTruthy(xaBeX64PpDeadAtLblP(a, tgt, ltM)) || alTruthy(xaBeX64PpLblOverwritesP(a, tgt, ltM))) {
+				if (alTruthy(xaBeX64PpDeadAtLblP(a, tgt, ltM, singleRetP)) ||
+					alTruthy(xaBeX64PpLblOverwritesP(a, tgt, ltM))) {
 					return xaBeX64PpOwWork(a, alCons(alCons(alTail(xs), alWrap((fuel - 1))), restW), ltM, singleRetP)
 				} else if ((fuel > 12) && alHas(ltM, tgt)) {
 					return xaBeX64PpOwWork(
@@ -5739,14 +5755,14 @@ func xaBeX64PpOverwritesSoonSrP(a any, xs any, ltM any, fuel int64, singleRetP a
 }
 
 // True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-func xaBeX64PpDeadAtTgtP(r any, lbl any, ltM any) any {
+func xaBeX64PpDeadAtTgtP(r any, lbl any, ltM any, singleRetP any) any {
 	return alOr(
-		xaBeX64PpDeadAtLblP(r, lbl, ltM),
+		xaBeX64PpDeadAtLblP(r, lbl, ltM, singleRetP),
 		func() any {
 			return alOr(
 				xaBeX64PpLblOverwritesP(r, lbl, ltM),
 				func() any {
-					return xaBeX64PpOverwritesSoonP(r, alGet(ltM, lbl), ltM, 36)
+					return xaBeX64PpOverwritesSoonSrP(r, alGet(ltM, lbl), ltM, 36, singleRetP)
 				},
 			)
 		},

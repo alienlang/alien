@@ -4151,21 +4151,23 @@ private func xaBeX64PpTzcntCoal(_ d: Any?, _ s: Any?, _ r: Any?, _ rest: Any?, _
 }
 
 /// True when `xs` only uses `rcx` (1) as shift count in `(57/58/67 r)` before `rcx` dies (no other reads of `rcx` or flags).
-private func xaBeX64PpRcxShiftOnlyP(_ xs: Any?, _ ltM: Any?, _ fuel: Int64) -> Any? {
+private func xaBeX64PpRcxShiftOnlyP(_ xs: Any?, _ ltM: Any?, _ fuel: Int64, _ singleRetP: Any?) -> Any? {
     if (xs == nil || fuel <= 0) {
         return nil
     } else {
         let ins = xs.0
         let op = ins.0
         if (op == 57 || op == 58 || op == 67) {
-            return (!(cadr(ins) == 1) && xaBeX64PpConstRetP(1, xs.1, 8) != nil)
+            return (!(cadr(ins) == 1) && xaBeX64PpConstRetP(1, xs.1, 8, singleRetP) != nil)
         } else if (op == 10 || op == 12 || op == 11 || op == 4) {
-            return (!(cadr(ins) == 1) && xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1) != nil)
+            return (!(cadr(ins) == 1) && xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1, singleRetP) != nil)
         } else if op == 22 {
-            return (!(cadr(ins) == 1) && !(nth(2, ins) == 1) && xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1) != nil)
+            return (!(cadr(ins) == 1) &&
+                !(nth(2, ins) == 1) &&
+                xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1, singleRetP) != nil)
         } else if (op == 5 || op == 6) {
-            return (xaBeX64PpDeadAtLblP(1, nth(2, ins), ltM) != nil &&
-                xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1) != nil)
+            return (xaBeX64PpDeadAtLblP(1, nth(2, ins), ltM, singleRetP) != nil &&
+                xaBeX64PpRcxShiftOnlyP(xs.1, ltM, fuel - 1, singleRetP) != nil)
         } else {
             return nil
         }
@@ -4174,7 +4176,7 @@ private func xaBeX64PpRcxShiftOnlyP(_ xs: Any?, _ ltM: Any?, _ fuel: Int64) -> A
 
 /// Skip a short prefix of instructions that do not touch GPR `r` (stopping at `(0 L)` labels, indirect transfers, or returns)
 /// before an equality compare on `r`. Returns `(cons rev-prefix tail)` or nil.
-private func xaBeX64PpSkipIndep(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int64, _ acc: Any?) -> Any? {
+private func xaBeX64PpSkipIndep(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int64, _ singleRetP: Any?, _ acc: Any?) -> Any? {
     if (xs == nil || fuel <= 0) {
         return nil
     } else {
@@ -4183,9 +4185,9 @@ private func xaBeX64PpSkipIndep(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int6
         if (op == 10 && cadr(ins) == r) {
             return (acc, xs)
         } else if (op == 51 || op == 191) {
-            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, (ins, acc))
-        } else if ((op == 5 || op == 6) && xaBeX64PpDeadAtTgtP(r, nth(2, ins), ltM) != nil) {
-            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, (ins, acc))
+            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, singleRetP, (ins, acc))
+        } else if ((op == 5 || op == 6) && xaBeX64PpDeadAtTgtP(r, nth(2, ins), ltM, singleRetP) != nil) {
+            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, singleRetP, (ins, acc))
         } else if ((op == 1 ||
                 op == 2 ||
                 op == 14 ||
@@ -4197,11 +4199,11 @@ private func xaBeX64PpSkipIndep(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int6
                 op == 143) &&
             !(cadr(ins) == r) &&
             !(nth(2, ins) == r)) {
-            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, (ins, acc))
+            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, singleRetP, (ins, acc))
         } else if ((op == 4 || op == 10 || op == 31 || op == 141) && !(cadr(ins) == r)) {
-            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, (ins, acc))
+            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, singleRetP, (ins, acc))
         } else if (op == 140 && !(nth(2, ins) == r)) {
-            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, (ins, acc))
+            return xaBeX64PpSkipIndep(r, xs.1, ltM, fuel - 1, singleRetP, (ins, acc))
         } else {
             return nil
         }
@@ -4211,7 +4213,7 @@ private func xaBeX64PpSkipIndep(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: Int6
 /// Fold `(143 r b d) (31 r 65535)` (`movswq` + `and 0xffff`) when `r` is only tested for zero (`e`/`ne` -> macro-fused
 /// `test r, r`) or compared for equality against 16-bit constants (`0..65535` -> signed `sext16` compare without `and`).
 /// Returns `(cons emitted-rev rest)` or nil.
-private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?) -> Any? {
+private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?, _ singleRetP: Any?) -> Any? {
     let r = cadr(ins)
     if (r == 4 ||
         r == 5 ||
@@ -4229,17 +4231,17 @@ private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?) -> Any? {
             (cadr(i2) == "e" || cadr(i2) == "ne") &&
             xaBeX64PpFlagsDeadP(r2.1, 16) != nil &&
             xaBeX64PpFlagsDeadP(ltM[nth(2, i2)], 16) != nil &&
-            xaBeX64PpDeadAtTgtP(r, nth(2, i2), ltM) != nil &&
-            xaBeX64PpOverwritesSoonP(r, r2.1, ltM, 24) != nil) {
+            xaBeX64PpDeadAtTgtP(r, nth(2, i2), ltM, singleRetP) != nil &&
+            xaBeX64PpOverwritesSoonSrP(r, r2.1, ltM, 24, singleRetP) != nil) {
             return ([i2, [28, r, r], ins], r2.1)
         } else if ((op2 == 144 || op2 == 39) &&
             nth(3, i2) == r &&
             !(nth(1, i2) == r) &&
-            xaBeX64PpOverwritesSoonP(r, r2.1, ltM, 40) != nil &&
+            xaBeX64PpOverwritesSoonSrP(r, r2.1, ltM, 40, singleRetP) != nil &&
             xaBeX64PpFlagsDeadP(r2.1, 16) != nil) {
             return ([i2, ins], r2.1)
         } else {
-            let sk = (xaBeX64PpFlagsDeadP(r2, 16) != nil ? xaBeX64PpSkipIndep(r, r2, ltM, 24, nil) : nil)
+            let sk = (xaBeX64PpFlagsDeadP(r2, 16) != nil ? xaBeX64PpSkipIndep(r, r2, ltM, 24, singleRetP, nil) : nil)
             if sk == nil {
                 return nil
             } else {
@@ -4254,7 +4256,7 @@ private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?) -> Any? {
                     pairp(c2.1) &&
                     (cadr(c2).0 == 5 || cadr(c2).0 == 6) &&
                     (cadr(cadr(c2)) == "e" || cadr(cadr(c2)) == "ne") &&
-                    xaBeX64PpDeadAtTgtP(r, nth(2, cadr(c2)), ltM) != nil &&
+                    xaBeX64PpDeadAtTgtP(r, nth(2, cadr(c2)), ltM, singleRetP) != nil &&
                     xaBeX64PpFlagsDeadP(ltM[nth(2, cadr(c2))], 16) != nil) {
                     return nil
                 } else {
@@ -4263,7 +4265,8 @@ private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?) -> Any? {
                     let j1 = cadr(c2)
                     let r3 = c2.1.1
                     let mid = xaAppendFast(preRev, [ins])
-                    if (xaBeX64PpOverwritesSoonP(r, r3, ltM, 8) != nil && xaBeX64PpFlagsDeadP(r3, 16) != nil) {
+                    if (xaBeX64PpOverwritesSoonSrP(r, r3, ltM, 8, singleRetP) != nil &&
+                        xaBeX64PpFlagsDeadP(r3, 16) != nil) {
                         return ((j1, ([10, r, sk1], mid)), r3)
                     } else if (pairp(r3) &&
                         r3.0.0 == 10 &&
@@ -4274,10 +4277,10 @@ private func xaBeX64PpTryU16Mask(_ ins: Any?, _ r1: Any?, _ ltM: Any?) -> Any? {
                         pairp(r3.1) &&
                         (cadr(r3).0 == 5 || cadr(r3).0 == 6) &&
                         (cadr(cadr(r3)) == "e" || cadr(cadr(r3)) == "ne") &&
-                        xaBeX64PpDeadAtTgtP(r, nth(2, cadr(r3)), ltM) != nil &&
+                        xaBeX64PpDeadAtTgtP(r, nth(2, cadr(r3)), ltM, singleRetP) != nil &&
                         xaBeX64PpFlagsDeadP(ltM[nth(2, cadr(r3))], 16) != nil &&
                         xaBeX64PpFlagsDeadP(r3.1.1, 16) != nil &&
-                        xaBeX64PpOverwritesSoonP(r, r3.1.1, ltM, 16) != nil) {
+                        xaBeX64PpOverwritesSoonSrP(r, r3.1.1, ltM, 16, singleRetP) != nil) {
                         let k2 = nth(2, r3.0)
                         let sk2 = (k2 >= 32768 ? k2 - 65536 : k2)
                         let j2 = cadr(r3)
@@ -4312,7 +4315,9 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
                 let k = nth(2, ins)
                 let j = r1.0
                 let subi = cadr(r1)
-                return (cadr(subi) == r && nth(2, subi) == k && xaBeX64PpDeadAtLblP(r, nth(2, j), ltM) != nil)
+                return (cadr(subi) == r &&
+                    nth(2, subi) == k &&
+                    xaBeX64PpDeadAtLblP(r, nth(2, j), ltM, singleRetP) != nil)
             }()) != nil) {
             return xaBeX64PpRawLoop(r1.1.1, ltM, align32P, singleRetP, (r1.0, (cadr(r1), acc)))
         } else if (op == 189 &&
@@ -4360,8 +4365,8 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
                     cadr(cmpi) == a &&
                     !(nth(2, cmpi) == 11) &&
                     !(nth(2, cmpi) == a) &&
-                    xaBeX64PpDeadAtLblP(a, nth(2, j), ltM) != nil &&
-                    xaBeX64PpDeadAtLblP(11, nth(2, j), ltM) != nil &&
+                    xaBeX64PpDeadAtLblP(a, nth(2, j), ltM, singleRetP) != nil &&
+                    xaBeX64PpDeadAtLblP(11, nth(2, j), ltM, singleRetP) != nil &&
                     xaBeX64PpOverwritesSoonSrP(a, cddr(r1).1.1, ltM, 10, singleRetP) != nil &&
                     xaBeX64PpOverwritesSoonSrP(11, cddr(r1).1.1, ltM, 10, singleRetP) != nil)
             }()) != nil) {
@@ -4382,7 +4387,7 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
             nth(2, ins) == 63 &&
             pairp(r1) &&
             (r1.0.0 == 10 || r1.0.0 == 12 || r1.0.0 == 22) &&
-            xaBeX64PpRcxShiftOnlyP(r1, ltM, 8) != nil) {
+            xaBeX64PpRcxShiftOnlyP(r1, ltM, 8, singleRetP) != nil) {
             return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, acc)
         } else if (op == 34 &&
             ({
@@ -4434,8 +4439,8 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
                 singleRetP,
                 ([190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), aop], (inv, acc))
             )
-        } else if (op == 143 && (xaBeX64PpTryU16Mask(ins, r1, ltM)) != nil) {
-            let m = xaBeX64PpTryU16Mask(ins, r1, ltM)
+        } else if (op == 143 && (xaBeX64PpTryU16Mask(ins, r1, ltM, singleRetP)) != nil) {
+            let m = xaBeX64PpTryU16Mask(ins, r1, ltM, singleRetP)
             return xaBeX64PpRawLoop(m.1, ltM, align32P, singleRetP, append(m.0, acc))
         } else if (op == 34 && (xaBeX64PpTryShlLea(ins, r1, acc, ltM)) != nil) {
             let m = xaBeX64PpTryShlLea(ins, r1, acc, ltM)
@@ -4646,7 +4651,11 @@ func xaBeX64PostPeepRawOpts(_ ir: Any?, _ align32P: Any?, _ singleRetP: Any?) ->
         return ir
     } else {
         let ir1 = xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, [:]), align32P, singleRetP, nil)
-        return xaBeX64PpExtPass(ir1)
+        if singleRetP != nil {
+            return xaBeX64PpExtPass(ir1)
+        } else {
+            return ir1
+        }
     }
 }
 

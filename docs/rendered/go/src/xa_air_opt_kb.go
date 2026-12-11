@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -533,6 +547,8 @@ func xaAirOptKbWord(op any, avM any, valtbl any) any {
 func xaAirOptKbAndC(f any, c any) any {
 	if alEq(alHead(f), alSym("k")) {
 		return xaAirOptKbK(xaAirOptKbAnd(nth(2, f), c))
+	} else if alEqual(xaAirOptKbAnd(nth(2, f), c), nth(2, f)) {
+		return f
 	} else {
 		lo := nth(3, f)
 		hi := xaAirOptKbHi(f)
@@ -546,7 +562,7 @@ func xaAirOptKbAndC(f any, c any) any {
 				} else if (lo == nil) {
 					return nil
 				} else {
-					return (lo - xaAirOptKbNot(c))
+					return (lo - xaAirOptKbAnd(nth(2, f), xaAirOptKbNot(c)))
 				}
 			}(),
 			func() any {
@@ -890,7 +906,8 @@ func xaAirOptKbHconst(args any) any {
 	a0 := alHead(args)
 	if (alEq(xaAirVOpTag(a0), alSym("imm-i")) &&
 		numberp(xaAirVOpArg1(a0)) &&
-		(!f64p(xaAirVOpArg1(a0)))) {
+		(!f64p(xaAirVOpArg1(a0))) &&
+		alTruthy(xaAirLFixnumFits(xaAirVOpArg1(a0)))) {
 		return xaAirOptKbK(xaAirOptKbWrap((8 * xaAirVOpArg1(a0))))
 	} else if alEq(xaAirVOpTag(a0), alSym("imm-nil")) {
 		return xaAirOptKbK(7)
@@ -923,6 +940,15 @@ func xaAirOptKbXfer(opstr any, args any, avM any, foldM any, slenM any, valtbl a
 		return xaAirOptKbExt(nil, args, valtbl)
 	} else if alEqual(opstr, "l.load") {
 		return xaAirOptKbLoad(args, slenM)
+	} else if (alEqual(opstr, "call.rt") && pairp(args)) {
+		rtn := xaAirVCalleeName(args)
+		if alEqual(rtn, "rt_b_i32_vec_ref") {
+			return xaAirOptKbMk(nil, 0, -8, -17179869184, 17179869176)
+		} else if alEqual(rtn, "rt_b_u8_vec_ref") {
+			return xaAirOptKbMk(nil, 0, 2040, 0, 2040)
+		} else {
+			return nil
+		}
 	} else if (alEqual(opstr, "l.select") &&
 		pairp(args) &&
 		pairp(alTail(args)) &&

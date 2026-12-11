@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3550,15 +3564,25 @@ func xaBeX64PeepArm1(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, c
 				(nth(3, rmw) == d),
 				func() any {
 					return alAnd(
-						(!(nth(1, rmw) == 11)),
+						(!(nth(1, rmw) == d)),
 						func() any {
 							return alAnd(
-								(!(nth(2, rmw) == 11)),
+								(!(nth(2, rmw) == d)),
 								func() any {
 									return alAnd(
-										xaBeX64PeepDeadAfterP(d, alTail(alTail(r1)), 6),
+										(!(nth(1, rmw) == 11)),
 										func() any {
-											return xaBeX64PeepDeadAfterP(11, alTail(alTail(r1)), 6)
+											return alAnd(
+												(!(nth(2, rmw) == 11)),
+												func() any {
+													return alAnd(
+														xaBeX64PeepDeadAfterP(d, alTail(alTail(r1)), 6),
+														func() any {
+															return xaBeX64PeepDeadAfterP(11, alTail(alTail(r1)), 6)
+														},
+													)
+												},
+											)
 										},
 									)
 								},
@@ -4704,7 +4728,7 @@ func xaBeX64ExtSkipU16(r any, xs any, ltM any, lrcM any, inM any, pendM any, fue
 		} else if ((op == 5) || (op == 6)) {
 			l := nth(2, ins)
 			in1 := alPut(inM, l, alWrap((func() any { if alHas(inM, l) { return alGet(inM, l) }; return 0 }() + 1)))
-			deadP := xaBeX64PpDeadAtTgtP(r, l, ltM)
+			deadP := xaBeX64PpDeadAtTgtP(r, l, ltM, true)
 			p1 := func() any { if alTruthy(deadP) { return pendM }; return alPut(pendM, l, true) }()
 			return xaBeX64ExtSkipU16(r, alTail(xs), ltM, lrcM, in1, p1, alWrap((fuel - 1)), alCons(ins, acc))
 		} else if alTruthy(xaBeX64ExtIndepInsP(ins, r)) {
@@ -4745,7 +4769,7 @@ func xaBeX64ExtTryU16Join(ins any, r1 any, ltM any, lrcM any) any {
 				((alHead(alHead(alTail(c2))) == 5) || (alHead(alHead(alTail(c2))) == 6)) &&
 				(alEqual(alHead(alTail(alHead(alTail(c2)))), "e") ||
 					alEqual(alHead(alTail(alHead(alTail(c2)))), "ne")) &&
-				alTruthy(xaBeX64PpDeadAtTgtP(r, nth(2, alHead(alTail(c2))), ltM)) &&
+				alTruthy(xaBeX64PpDeadAtTgtP(r, nth(2, alHead(alTail(c2))), ltM, true)) &&
 				alTruthy(xaBeX64PpFlagsDeadP(alGet(ltM, nth(2, alHead(alTail(c2)))), 16)))) {
 				return nil
 			} else {
@@ -4765,7 +4789,7 @@ func xaBeX64ExtTryU16Join(ins any, r1 any, ltM any, lrcM any) any {
 					((alHead(alHead(alTail(r3))) == 5) || (alHead(alHead(alTail(r3))) == 6)) &&
 					(alEqual(alHead(alTail(alHead(alTail(r3)))), "e") ||
 						alEqual(alHead(alTail(alHead(alTail(r3)))), "ne")) &&
-					alTruthy(xaBeX64PpDeadAtTgtP(r, nth(2, alHead(alTail(r3))), ltM)) &&
+					alTruthy(xaBeX64PpDeadAtTgtP(r, nth(2, alHead(alTail(r3))), ltM, true)) &&
 					alTruthy(xaBeX64PpFlagsDeadP(alGet(ltM, nth(2, alHead(alTail(r3)))), 16)) &&
 					alTruthy(xaBeX64PpFlagsDeadP(alTail(alTail(r3)), 16)) &&
 					alTruthy(xaBeX64PpOverwritesSoonP(r, alTail(alTail(r3)), ltM, 16))) {
@@ -4812,8 +4836,8 @@ func xaBeX64ExtScanU16Pair(r1 any, xs any, ltM any, fuel int64, acc any) any {
 			if ((((ca == r1) && (cb == r2)) || ((ca == r2) && (cb == r1))) &&
 				alTruthy(xaBeX64PpFlagsDeadP(tail, 16)) &&
 				alTruthy(xaBeX64PpFlagsDeadP(alGet(ltM, nth(2, jcc)), 16)) &&
-				alTruthy(xaBeX64PpDeadAtTgtP(r1, nth(2, jcc), ltM)) &&
-				alTruthy(xaBeX64PpDeadAtTgtP(r2, nth(2, jcc), ltM)) &&
+				alTruthy(xaBeX64PpDeadAtTgtP(r1, nth(2, jcc), ltM, true)) &&
+				alTruthy(xaBeX64PpDeadAtTgtP(r2, nth(2, jcc), ltM, true)) &&
 				alTruthy(xaBeX64PpOverwritesSoonP(r1, tail, ltM, 16)) &&
 				alTruthy(xaBeX64PpOverwritesSoonP(r2, tail, ltM, 16))) {
 				return alCons(alCons(jcc, alCons(cmpi, alCons(ins, acc))), tail)
@@ -4837,7 +4861,7 @@ func xaBeX64ExtScanU16Pair(r1 any, xs any, ltM any, fuel int64, acc any) any {
 				alWrap((fuel - 2)),
 				alCons(alHead(rest), alCons([]any{10, r1, xaBeX64ExtSext16(nth(2, ins))}, acc)),
 			)
-		} else if (((op == 5) || (op == 6)) && alTruthy(xaBeX64PpDeadAtTgtP(r1, nth(2, ins), ltM))) {
+		} else if (((op == 5) || (op == 6)) && alTruthy(xaBeX64PpDeadAtTgtP(r1, nth(2, ins), ltM, true))) {
 			return xaBeX64ExtScanU16Pair(r1, rest, ltM, alWrap((fuel - 1)), alCons(ins, acc))
 		} else if alTruthy(xaBeX64ExtIndepInsP(ins, r1)) {
 			return xaBeX64ExtScanU16Pair(r1, rest, ltM, alWrap((fuel - 1)), alCons(ins, acc))
@@ -4982,8 +5006,10 @@ func xaBeX64ExtDefMask(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 210, 211:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 210, 211:
 		return 0
+	case 17:
+		return 2048
 	case 1, 2, 4, 11, 12, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 148, 163, 183, 187, 189:
 		return alWrap(alShl(1, nth(1, ins)))
 	case 76, 140, 145:
@@ -7168,7 +7194,11 @@ func xaBeX64SpScanAddLea(v any, j any, n any, r any, imm1 any, ltM any, fuel int
 			(alHead(alTail(ins)) == r) &&
 			(nth(4, ins) == 0) &&
 			(((nth(3, ins) == r) && (!(nth(2, ins) == r))) || ((nth(2, ins) == r) && (!(nth(3, ins) == r)))) &&
-			alTruthy(xaBeX64I32Fits((imm1 + nth(5, ins))))) {
+			alTruthy(func() any {
+				b := func() any { if (nth(3, ins) == r) { return nth(2, ins) }; return nth(3, ins) }()
+				d2 := (imm1 + nth(5, ins))
+				return alAnd(xaBeX64I32Fits(d2), func() any { return (!((b == 5) && (d2 < 0))) })
+			}())) {
 			b := func() any { if (nth(3, ins) == r) { return nth(2, ins) }; return nth(3, ins) }()
 			return alCons(alCons([]any{148, r, b, r, 0, (imm1 + nth(5, ins))}, acc), alWrap((j + 1)))
 		} else if (((op == 4) || (op == 10) || (op == 11) || (op == 12)) && (!(alHead(alTail(ins)) == r))) {

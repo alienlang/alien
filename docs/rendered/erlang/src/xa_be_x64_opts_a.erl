@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/3, xa_be_x64_pp_const_ret_p/3, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/3, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8]).
+-export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8]).
 
 %% Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
 xa_be_x64_lv_arity_use_mask(K) ->
@@ -5169,9 +5169,6 @@ xa_be_x64_pp_flags_dead_p(Xs, Fuel) ->
                 (Op =:= 31) orelse
                 (Op =:= 32) orelse
                 (Op =:= 33) orelse
-                (Op =:= 34) orelse
-                (Op =:= 35) orelse
-                (Op =:= 36) orelse
                 (Op =:= 163)) of
                 true -> true;
                 false -> case ((Op =:= 5) orelse
@@ -5356,7 +5353,7 @@ xa_be_x64_trim_framed_cs(Ir) ->
 
 %% True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 %% (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-xa_be_x64_pp_dead_at_lbl_p(R, Lbl, LtM) ->
+xa_be_x64_pp_dead_at_lbl_p(R, Lbl, LtM, SingleRetP) ->
     Tail = maps:get(Lbl, LtM, nil),
     case ((Tail =:= nil orelse Tail =:= []) orelse
         (R =:= 3) orelse
@@ -5367,7 +5364,7 @@ xa_be_x64_pp_dead_at_lbl_p(R, Lbl, LtM) ->
         (R =:= 14) orelse
         (R =:= 15)) of
         true -> nil;
-        false -> xa_be_x64_pp_const_ret_p(R, Tail, 12)
+        false -> xa_be_x64_pp_const_ret_p(R, Tail, 12, SingleRetP)
     end.
 
 %% True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
@@ -5376,15 +5373,18 @@ xa_be_x64_pp_non_arg_p(R) ->
     ((R =:= 0) orelse (R =:= 10) orelse (R =:= 11)).
 
 %% Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-% -spec xa_be_x64_pp_const_ret_p(any(), any(), integer()) -> any().
-xa_be_x64_pp_const_ret_p(R, Xs, Fuel) ->
+% -spec xa_be_x64_pp_const_ret_p(any(), any(), integer(), any()) -> any().
+xa_be_x64_pp_const_ret_p(R, Xs, Fuel, SingleRetP) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Fuel =< 0)) of
         true -> nil;
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case (Op =:= 21) of
-                true -> (not (R =:= 0));
+                true -> case al_truthy(SingleRetP) of
+                    true -> (not (R =:= 0));
+                    false -> ((R =:= 10) orelse (R =:= 11))
+                end;
                 false -> case (((Op =:= 7) orelse (Op =:= 9)) andalso al_truthy(xa_be_x64_noreturn_rt_p(al_nth(1, Ins)))) of
                     true -> xa_be_x64_pp_non_arg_p(R);
                     false -> case ((Op =:= 4) andalso (al_car(al_cdr(Ins)) =:= R)) of
@@ -5395,20 +5395,20 @@ xa_be_x64_pp_const_ret_p(R, Xs, Fuel) ->
                             true -> true;
                             false -> case ((Op =:= 4) orelse
                                 (((Op =:= 27) orelse (Op =:= 163)) andalso (al_car(al_cdr(Ins)) =:= al_nth(2, Ins)))) of
-                                true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)), SingleRetP);
                                 false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5) andalso (not (al_car(al_cdr(Ins)) =:= R))) of
-                                    true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                    true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)), SingleRetP);
                                     false -> case ((Op =:= 33) andalso (not (al_car(al_cdr(Ins)) =:= R))) of
-                                        true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                        true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)), SingleRetP);
                                         false -> case ((Op =:= 190) andalso
                                             (not (al_nth(1, Ins) =:= R)) andalso
                                             (not (al_nth(2, Ins) =:= R)) andalso
                                             (not (al_nth(3, Ins) =:= R))) of
-                                            true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                            true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)), SingleRetP);
                                             false -> case ((Ins =:= [1, 4, 5]) orelse
                                                 (Op =:= 19) orelse
                                                 ((Op =:= 11) andalso (al_car(al_cdr(Ins)) =:= 4))) of
-                                                true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                                true -> xa_be_x64_pp_const_ret_p(R, al_cdr(Xs), al_wrap((Fuel - 1)), SingleRetP);
                                                 false -> nil
                                             end
                                         end
@@ -5588,7 +5588,7 @@ xa_be_x64_pp_ow_work(A, Work, LtM, SingleRetP) ->
                                             true -> xa_be_x64_pp_ow_work(A, al_cons(al_cons(al_cdr(Xs), al_wrap((Fuel - 1))), RestW), LtM, SingleRetP);
                                             false -> case ((Op =:= 5) orelse (Op =:= 6)) of
                                                 true -> Tgt = al_nth(2, Ins),
-                                                case (al_truthy(xa_be_x64_pp_dead_at_lbl_p(A, Tgt, LtM)) orelse
+                                                case (al_truthy(xa_be_x64_pp_dead_at_lbl_p(A, Tgt, LtM, SingleRetP)) orelse
                                                     al_truthy(xa_be_x64_pp_lbl_overwrites_p(A, Tgt, LtM))) of
                                                     true -> xa_be_x64_pp_ow_work(A, al_cons(al_cons(al_cdr(Xs), al_wrap((Fuel - 1))), RestW), LtM, SingleRetP);
                                                     false -> case ((Fuel > 12) andalso maps:is_key(Tgt, LtM)) of
@@ -5623,14 +5623,14 @@ xa_be_x64_pp_overwrites_soon_sr_p(A, Xs, LtM, Fuel, SingleRetP) ->
     xa_be_x64_pp_ow_work(A, [al_cons(Xs, Fuel)], LtM, SingleRetP).
 
 %% True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-xa_be_x64_pp_dead_at_tgt_p(R, Lbl, LtM) ->
-    case xa_be_x64_pp_dead_at_lbl_p(R, Lbl, LtM) of
+xa_be_x64_pp_dead_at_tgt_p(R, Lbl, LtM, SingleRetP) ->
+    case xa_be_x64_pp_dead_at_lbl_p(R, Lbl, LtM, SingleRetP) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case xa_be_x64_pp_lbl_overwrites_p(R, Lbl, LtM) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    xa_be_x64_pp_overwrites_soon_p(R, maps:get(Lbl, LtM, nil), LtM, 36)
+                    xa_be_x64_pp_overwrites_soon_sr_p(R, maps:get(Lbl, LtM, nil), LtM, 36, SingleRetP)
             end
     end.
 

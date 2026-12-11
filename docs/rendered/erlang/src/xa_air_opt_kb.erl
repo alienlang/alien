@@ -359,8 +359,9 @@ xa_air_opt_kb_word(Op, AvM, Valtbl) ->
 xa_air_opt_kb_and_c(F, C) ->
     case (al_car(F) =:= k) of
         true -> xa_air_opt_kb_k(xa_air_opt_kb_and(al_nth(2, F), C));
-        false ->
-            Lo = al_nth(3, F),
+        false -> case (xa_air_opt_kb_and(al_nth(2, F), C) =:= al_nth(2, F)) of
+            true -> F;
+            false -> Lo = al_nth(3, F),
             Hi = xa_air_opt_kb_hi(F),
             xa_air_opt_kb_mk(
                 al_car(F),
@@ -370,7 +371,7 @@ xa_air_opt_kb_and_c(F, C) ->
                     true -> 0;
                     false -> case (Lo =:= nil orelse Lo =:= []) of
                         true -> nil;
-                        false -> (Lo - xa_air_opt_kb_not(C))
+                        false -> (Lo - xa_air_opt_kb_and(al_nth(2, F), xa_air_opt_kb_not(C)))
                     end
                 end,
                 case (C < 0) of
@@ -384,6 +385,7 @@ xa_air_opt_kb_and_c(F, C) ->
                     end
                 end
             )
+        end
     end.
 
 %% `a & b` of two non-constant words: masks intersect and a non-negative operand bounds the result by its bound.
@@ -787,7 +789,8 @@ xa_air_opt_kb_hconst(Args) ->
     A0 = al_car(Args),
     case ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso
         is_number(xa_air_v_op_arg1(A0)) andalso
-        (not is_float(xa_air_v_op_arg1(A0)))) of
+        (not is_float(xa_air_v_op_arg1(A0))) andalso
+        al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(A0)))) of
         true -> xa_air_opt_kb_k(xa_air_opt_kb_wrap((8 * xa_air_v_op_arg1(A0))));
         false -> case (xa_air_v_op_tag(A0) =:= 'imm-nil') of
             true -> xa_air_opt_kb_k(7);
@@ -820,25 +823,35 @@ xa_air_opt_kb_xfer(Opstr, Args, AvM, FoldM, SlenM, Valtbl) ->
                                 true -> xa_air_opt_kb_ext(nil, Args, Valtbl);
                                 false -> case (Opstr =:= "l.load") of
                                     true -> xa_air_opt_kb_load(Args, SlenM);
-                                    false -> case ((Opstr =:= "l.select") andalso
-                                        (is_list(Args) andalso Args =/= []) andalso
-                                        al_pairp(al_cdr(Args)) andalso
-                                        al_pairp(al_cdr(al_cdr(Args)))) of
-                                        true -> Cv = case (xa_air_v_op_tag(al_car(Args)) =:= var) of
-                                            true -> maps:get(xa_air_v_op_arg1(al_car(Args)), FoldM, nil);
-                                            false -> nil
-                                        end,
-                                        case (Cv =:= '$alien:sym:true') of
-                                            true -> xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl);
-                                            false -> case (Cv =:= '$alien:sym:false') of
-                                                true -> xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl);
-                                                false -> xa_air_opt_kb_join(
-                                                    xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl),
-                                                    xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl)
-                                                )
+                                    false -> case ((Opstr =:= "call.rt") andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> Rtn = xa_air_v_callee_name(Args),
+                                        case (Rtn =:= "rt_b_i32_vec_ref") of
+                                            true -> xa_air_opt_kb_mk(nil, 0, -8, -17179869184, 17179869176);
+                                            false -> case (Rtn =:= "rt_b_u8_vec_ref") of
+                                                true -> xa_air_opt_kb_mk(nil, 0, 2040, 0, 2040);
+                                                false -> nil
                                             end
                                         end;
-                                        false -> nil
+                                        false -> case ((Opstr =:= "l.select") andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            al_pairp(al_cdr(Args)) andalso
+                                            al_pairp(al_cdr(al_cdr(Args)))) of
+                                            true -> Cv = case (xa_air_v_op_tag(al_car(Args)) =:= var) of
+                                                true -> maps:get(xa_air_v_op_arg1(al_car(Args)), FoldM, nil);
+                                                false -> nil
+                                            end,
+                                            case (Cv =:= '$alien:sym:true') of
+                                                true -> xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl);
+                                                false -> case (Cv =:= '$alien:sym:false') of
+                                                    true -> xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl);
+                                                    false -> xa_air_opt_kb_join(
+                                                        xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl),
+                                                        xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl)
+                                                    )
+                                                end
+                                            end;
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
