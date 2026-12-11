@@ -434,8 +434,9 @@
                (null (sc/program-delays p)) (null (sc/program-banks p))
                (equal (ir/step-kind (car sts)) (ir/SKFrame))
                (cfg-direct-outs-p (sc/program-out-wires p) 0 co))
-        (let ((sp (car (opt/step-split-licm-budget k (car sts) 512))))
-          (not (null (opt/step-match-sfor-interchange k co (car sp) (cdr sp)))))
+        (let* ((sp (car (opt/step-split-licm-budget k (car sts) 512)))
+               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
+          (and (not (null pl)) (fx<= (len (opt/sfi-vg-flush pl)) 3)))
         nil)))
 
   ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
