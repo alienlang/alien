@@ -149,7 +149,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **15x** smaller than Go (`5.65 MB`) and **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **206-module** compiler (**186** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
+  - **210-module** compiler (**190** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (NIST FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, and `SecretSlot` non-moving key slabs) with **27** Lean 4 `0 sorry` proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - Faster than or at parity with OpenSSL 3.5.9 (up to **3.46x**) and Go 1.27.3 (up to **4.73x**) across PQC, ECC, AEAD, and hashes ([benchmarks](bench/crypto/README.md)).
@@ -400,7 +400,7 @@ def loss_and_grads(params, x, target):
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
   - **63.99–64.16 KiB** gzipped cold Web/PWA UI shell (`29.84 KiB` Clang 22 / `30.01 KiB` Clang 21 AOT-only core, zero JS framework or bridge)
-  - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
+  - **0.46 ms** incremental edits even at **25,000 LOC** (**190.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
   - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), pure zero-dependency image codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md), [Wasm32 Media Studio](examples/media/studio/README.md), `73` public / `152` total Lean 4 proofs), and real-time DSP (`audio_rt`) with **0 B** core UI bloat
@@ -1167,13 +1167,13 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 206-module compiler (`186` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 210-module compiler (`190` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 206 Stage-0 compiler sources (`186` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 210 Stage-0 compiler sources (`190` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 16 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
