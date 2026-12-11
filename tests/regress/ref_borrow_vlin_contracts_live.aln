@@ -1,0 +1,69 @@
+;; regress: modes=o1,noa64
+;; Verifies --check-contracts enforcement on borrowed containers (&vec Port, &map str Port, inline &vec refinement)
+;; and compound linear-length vectors (vec Port (+ n 1)) across compiled tiers and alien-eval, plus &record XIF1 t15.
+
+;; Program exercising borrowed container and compound-length vector element refinements.
+(def- rbv-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(def read-bor-vec ((ps (&vec Port))) -> i64 (vec-ref ps 0))"
+      "(def read-bor-map ((m (&map str Port))) -> i64 (get m \"a\"))"
+      "(def read-bor-inline ((ps (&vec (i64 p (> p 0))))) -> i64 (vec-ref ps 0))"
+      "(def (read-vlin n) ((a (vec i64 n)) (ps (vec Port (+ n 1)))) -> i64 (+ (len a) (vec-ref ps 0)))"
+      "(def ok () -> (list i64)"
+      "  (list (read-bor-vec (vec 80)) (read-bor-map (map \"a\" 443))"
+      "        (read-bor-inline (vec 7)) (read-vlin (vec 1) (vec 80 443))))"
+      "(def bad-vec () -> i64 (read-bor-vec (vec 999999)))"
+      "(def bad-map () -> i64 (read-bor-map (map \"a\" 999999)))"
+      "(def bad-inline () -> i64 (read-bor-inline (vec -5)))"
+      "(def bad-vlin () -> i64 (read-vlin (vec 1) (vec 999999 80)))")
+    "\n"))
+
+;; Runs `./build/alien --file <path> <extra...> --run <fn>` and returns combined stdout + stderr.
+(def- rbv-run ((path str) (extra (list str)) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--run" fn))) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Runs `./build/alien-eval --check-contracts --eval-file <path> --call <fn>` and returns stdout + stderr.
+(def- rbv-eval ((path str) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien-eval" "--check-contracts" "--eval-file" path "--call" fn) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- rbv-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Verifies all contract traps and valid call at one compiled tier.
+(def- rbv-tier ((path str) (tier (list str))) -> (list bool) (!io !fs !exec)
+  (let ((cc (append tier (list "--check-contracts"))))
+    (list (rbv-has (rbv-run path cc "ok") "(80 443 7 81)")
+      (rbv-has (rbv-run path cc "bad-vec") "Contract violation: requires in read-bor-vec")
+      (rbv-has (rbv-run path cc "bad-map") "Contract violation: requires in read-bor-map")
+      (rbv-has (rbv-run path cc "bad-inline") "Contract violation: requires in read-bor-inline")
+      (rbv-has (rbv-run path cc "bad-vlin") "Contract violation: requires in read-vlin"))))
+
+;; Verifies XIF1 interface emission includes the t15 feature marker for a &record-only unit.
+(def- rbv-xif-bor-rec ((path str)) -> bool (!io !fs !exec)
+  (let* ((_w (write-file path "(def read-r ((r (&record (:x i64)))) -> i64 (get r ':x))\n"))
+         (r (sys-exec (list "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" path) "")))
+    (and (fx= (car r) 0) (rbv-has (cadr r) "(__xa_xif_feat \\\"t15\\\")"))))
+
+;; Drives compiled (-O1, -O2, --strict-types), evaluator parity, and &record XIF1 checks.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((pfx (cat "/tmp/alien_ref_borrow_vlin_" (str (sys-time-ns))))
+         (path (cat pfx ".aln"))
+         (rpath (cat pfx "_rec.aln"))
+         (_w (write-file path (rbv-src)))
+         (res (append (rbv-tier path nil)
+                (append (rbv-tier path (list "-O2"))
+                  (append (rbv-tier path (list "--strict-types"))
+                    (list (rbv-has (rbv-eval path "ok") "(80 443 7 81)")
+                      (rbv-has (rbv-eval path "bad-vec") "Contract violation")
+                      (rbv-has (rbv-eval path "bad-map") "Contract violation")
+                      (rbv-has (rbv-eval path "bad-inline") "Contract violation")
+                      (rbv-has (rbv-eval path "bad-vlin") "Contract violation")
+                      (rbv-xif-bor-rec rpath))))))
+         (_rm1 (xa-try (lambda () (sys-unlink path))))
+         (_rm2 (xa-try (lambda () (sys-unlink rpath)))))
+    res))

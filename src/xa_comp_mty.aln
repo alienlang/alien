@@ -189,6 +189,8 @@
          ((xa-str-in nm "pid" "future") (list (cat "K:" nm)))
          (t (xa-mty-nom-classes nm st0)))))
     ((and (pairp m) (equal (car m) "h")) (if (equal (nth 1 m) "vec") (list "VEC") (list "NIL" "PAIR")))
+    ((and (pairp m) (equal (car m) "vn"))
+     (if (equal (nth 1 m) "vec") (list "VEC") (list (cat "K:" (nth 1 m)))))
     ((and (pairp m) (equal (car m) "fn")) (list "K:fn"))
     (t (list "ANY"))))
 
@@ -309,9 +311,12 @@
 ;; as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
 ;; arguments, not slots, so it may hold one.
 (def xa-mty-vec-sym-p (m hk cx)
-  (if (and (pairp m) (equal (car m) "g") (pairp (nth 2 m)) (null (xa-mty-nt-member-p m (nth 1 cx))))
-    (xa-mty-hdr-mems-p (xa-mty-members (car (nth 2 m)) (nth 0 cx)) hk (nth 1 cx))
-    t))
+  (cond
+    ((and (pairp m) (equal (car m) "g") (pairp (nth 2 m)) (null (xa-mty-nt-member-p m (nth 1 cx))))
+     (xa-mty-hdr-mems-p (xa-mty-members (car (nth 2 m)) (nth 0 cx)) hk (nth 1 cx)))
+    ((and (pairp m) (equal (car m) "vn") (equal (nth 1 m) "vec"))
+     (xa-mty-hdr-mems-p (xa-mty-members (nth 2 m) (nth 0 cx)) hk (nth 1 cx)))
+    (t t)))
 
 ;; True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
 (def xa-mty-hdr-mems-p (ms hk st0)
@@ -409,6 +414,8 @@
          ((xa-str-in nm "pid" "future") (equal cls (cat "K:" nm)))
          ((not (null (xa-nt-rep nm (nth 1 cx)))) (xa-mty-nt-may-p nm m cls cx))
          (t (xa-mty-nom-may-p nm m cls cx)))))
+    ((and (pairp tm) (equal (car tm) "vn"))
+     (if (equal (nth 1 tm) "vec") (xa-mty-vecp-cls-p cls) (equal cls (cat "K:" (nth 1 tm)))))
     ((and (pairp tm) (equal (car tm) "fn")) (equal cls "K:fn"))
     (t t)))
 
@@ -873,7 +880,7 @@
 ;; arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 ;; classes of their own (`xa-mty-classes`).
 (def xa-mty-rigid-p (m)
-  (and (pairp m) (not (xa-str-in (car m) "uv" "g" "m" "h" "fn"))))
+  (and (pairp m) (not (xa-str-in (car m) "uv" "g" "m" "h" "fn" "vn"))))
 
 ;; True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
 ;; every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
@@ -915,6 +922,9 @@
      (xa-mty-rep-n (car (nth 2 m)) n nil))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "tuple") (pairp (nth 2 m)))
      (if (equal (xa-list-len (nth 2 m)) (+ n 1)) (cdr (nth 2 m)) 'none))
+    ((and (pairp m) (equal (car m) "vn") (equal (nth 1 m) "vec"))
+     (let ((ln (xa-vlu-deref-len (nth 3 m) (nth 0 cx))))
+       (if (and (numberp ln) (not (equal ln (+ n 1)))) 'none (xa-mty-rep-n (nth 2 m) n nil))))
     ((and (pairp m) (equal (car m) "h"))
      (xa-mty-het-slots (if (pairp (cdr (cdr m))) (nth 2 m) nil) 1 n nil))
     (t (xa-mty-rep-n nil n nil))))
