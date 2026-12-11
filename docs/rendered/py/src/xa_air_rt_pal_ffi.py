@@ -897,10 +897,17 @@ def xa_air_rt_pal_ffi_bytes_and_strings():
                             sym("progn"),
                             [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8], 0],
                             [
-                                sym("memcpy"),
-                                [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
-                                [sym("i64->ptr"), sym("p")],
-                                sym("n")
+                                sym("impl"),
+                                [sym("aarch64"), [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("raw"), 16], sym("p"), sym("n")]],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
+                                        [sym("i64->ptr"), sym("p")],
+                                        sym("n")
+                                    ]
+                                ]
                             ]
                         ]
                     ],
@@ -1167,7 +1174,14 @@ def xa_air_rt_pal_ffi_bytes_and_strings():
                     [
                         sym("if"),
                         [sym(">"), sym("n"), 0],
-                        [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")]
+                        [
+                            sym("impl"),
+                            [sym("aarch64"), [sym("call"), "rt_ffi_memcpy_raw", sym("dst"), sym("p"), sym("n")]],
+                            [
+                                sym("portable"),
+                                [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")]
+                            ]
+                        ]
                     ],
                     [sym("ret"), sym("s")]
                 ]
@@ -2437,10 +2451,20 @@ def xa_air_rt_pal_ffi_f64_vectors():
                         sym("if"),
                         [sym(">"), sym("n"), 0],
                         [
-                            sym("memcpy"),
-                            [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
-                            [sym("i64->ptr"), sym("p")],
-                            [sym("shl"), sym("n"), 3]
+                            sym("impl"),
+                            [
+                                sym("aarch64"),
+                                [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("raw"), 16], sym("p"), [sym("shl"), sym("n"), 3]]
+                            ],
+                            [
+                                sym("portable"),
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
+                                    [sym("i64->ptr"), sym("p")],
+                                    [sym("shl"), sym("n"), 3]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("raw"), 5]]]
@@ -2610,10 +2634,20 @@ def xa_air_rt_pal_ffi_f64_vectors():
                                 sym("progn"),
                                 [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
                                 [
-                                    sym("memcpy"),
-                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                    [sym("i64->ptr"), sym("p")],
-                                    [sym("shl"), sym("n"), 3]
+                                    sym("impl"),
+                                    [
+                                        sym("aarch64"),
+                                        [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("ov"), 16], sym("p"), [sym("shl"), sym("n"), 3]]
+                                    ],
+                                    [
+                                        sym("portable"),
+                                        [
+                                            sym("memcpy"),
+                                            [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                            [sym("i64->ptr"), sym("p")],
+                                            [sym("shl"), sym("n"), 3]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ],
@@ -2687,10 +2721,20 @@ def xa_air_rt_pal_ffi_f64_vectors():
                                     sym("progn"),
                                     [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
                                     [
-                                        sym("memcpy"),
-                                        [sym("i64->ptr"), sym("p")],
-                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                        [sym("shl"), sym("n"), 3]
+                                        sym("impl"),
+                                        [
+                                            sym("aarch64"),
+                                            [sym("call"), "rt_ffi_memcpy_raw", sym("p"), [sym("+"), sym("ov"), 16], [sym("shl"), sym("n"), 3]]
+                                        ],
+                                        [
+                                            sym("portable"),
+                                            [
+                                                sym("memcpy"),
+                                                [sym("i64->ptr"), sym("p")],
+                                                [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                                [sym("shl"), sym("n"), 3]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -2760,10 +2804,20 @@ def xa_air_rt_pal_ffi_i64_vectors():
                         sym("if"),
                         [sym(">"), sym("n"), 0],
                         [
-                            sym("memcpy"),
-                            [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
-                            [sym("i64->ptr"), sym("p")],
-                            [sym("shl"), sym("n"), 3]
+                            sym("impl"),
+                            [
+                                sym("aarch64"),
+                                [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("raw"), 16], sym("p"), [sym("shl"), sym("n"), 3]]
+                            ],
+                            [
+                                sym("portable"),
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("raw"), 16]],
+                                    [sym("i64->ptr"), sym("p")],
+                                    [sym("shl"), sym("n"), 3]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("raw"), 5]]]
@@ -2835,10 +2889,20 @@ def xa_air_rt_pal_ffi_i64_vectors():
                                     sym("progn"),
                                     [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
                                     [
-                                        sym("memcpy"),
-                                        [sym("i64->ptr"), sym("p")],
-                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                        [sym("shl"), sym("n"), 3]
+                                        sym("impl"),
+                                        [
+                                            sym("aarch64"),
+                                            [sym("call"), "rt_ffi_memcpy_raw", sym("p"), [sym("+"), sym("ov"), 16], [sym("shl"), sym("n"), 3]]
+                                        ],
+                                        [
+                                            sym("portable"),
+                                            [
+                                                sym("memcpy"),
+                                                [sym("i64->ptr"), sym("p")],
+                                                [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                                [sym("shl"), sym("n"), 3]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -9425,9 +9489,68 @@ def xa_air_rt_pal_ffi_scan_routines():
                     sym("if"),
                     [sym("u>"), sym("n"), 64],
                     [
-                        sym("progn"),
-                        [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")],
-                        [sym("ret"), [sym("fix-word"), [sym("shl"), sym("n"), 3]]]
+                        sym("impl"),
+                        [
+                            sym("aarch64"),
+                            [
+                                sym("let"),
+                                [
+                                    [sym("dp"), sym("i64"), sym("d")],
+                                    [sym("sp"), sym("i64"), sym("s")],
+                                    [sym("rem"), sym("i64"), sym("n")]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("u>="), sym("rem"), 64],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [sym("sv"), sym("ptr"), [sym("i64->ptr"), sym("sp")]],
+                                            [sym("dv"), sym("ptr"), [sym("i64->ptr"), sym("dp")]],
+                                            [sym("v0"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 0]],
+                                            [sym("v1"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 16]],
+                                            [sym("v2"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 32]],
+                                            [sym("v3"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 48]]
+                                        ],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 0, sym("v0")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 16, sym("v1")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 32, sym("v2")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 48, sym("v3")],
+                                        [sym("set!"), sym("sp"), [sym("+"), sym("sp"), 64]],
+                                        [sym("set!"), sym("dp"), [sym("+"), sym("dp"), 64]],
+                                        [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 64]]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">"), sym("rem"), 0],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [sym("sv"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("+"), sym("s"), sym("n")], 64]]],
+                                            [sym("dv"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("+"), sym("d"), sym("n")], 64]]],
+                                            [sym("v0"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 0]],
+                                            [sym("v1"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 16]],
+                                            [sym("v2"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 32]],
+                                            [sym("v3"), [sym("vec"), sym("i8"), 16], [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sv"), 48]]
+                                        ],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 0, sym("v0")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 16, sym("v1")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 32, sym("v2")],
+                                        [sym("vstore"), [sym("vec"), sym("i8"), 16], sym("dv"), 48, sym("v3")]
+                                    ]
+                                ],
+                                [sym("ret"), [sym("fix-word"), [sym("shl"), sym("n"), 3]]]
+                            ]
+                        ],
+                        [
+                            sym("portable"),
+                            [
+                                sym("progn"),
+                                [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")],
+                                [sym("ret"), [sym("fix-word"), [sym("shl"), sym("n"), 3]]]
+                            ]
+                        ]
                     ]
                 ],
                 [sym("if"), [sym("<="), sym("n"), 0], [sym("ret"), [sym("fix-word"), 0]]],

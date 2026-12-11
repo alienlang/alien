@@ -133,13 +133,13 @@
   '(
     ;; Apple arms sign-extend libSystem int results, (sext i64 (trunc i32 ...)): AAPCS64 leaves the upper half
     ;; of x0 unspecified for a 32-bit return, so a -1 would otherwise read as 4294967295.
-    ;; Probe Linux x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and AVX2+FMA CPUID/XGETBV for C-hosted objects/libs,
-    ;; honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF startup semantics.
+    ;; Probe Linux/Android x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and AVX2+FMA+F16C CPUID/XGETBV for C-hosted
+    ;; objects/libs, honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF startup.
     (routine "rt_pal_init_fsgsbase" () -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
-        (x86-64-linux
+        (x86-64
           (let* ((hw2 i64 (call-ext-raw "getauxval" 0 26))
                  (p_no_avx i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_avx2")) 14)))
                  (p_no_fma i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_fma3")) 14)))

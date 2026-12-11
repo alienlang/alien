@@ -221,7 +221,7 @@ def xa_air_rt_pal_core_open_flags():
                 sym("impl"),
                 [sym("static"), [sym("ret")]],
                 [
-                    sym("x86-64-linux"),
+                    sym("x86-64"),
                     [
                         sym("let*"),
                         [

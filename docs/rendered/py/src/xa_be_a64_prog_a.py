@@ -265,7 +265,10 @@ def xa_be_a64_rt_data_hw_tail_opts(tgt_desc, minos, shani_p):
             [sym("lbl"), "rt_has_sha_ni"],
             [sym("u64"), (1 if al_truthy(apple_p) else 0)],
             [sym("lbl"), "rt_has_sse42"],
-            [sym("u64"), (1 if al_truthy(crc32_p) else 2)]
+            [
+                sym("u64"),
+                (1 if al_truthy(crc32_p) else (0 if ((not (tgt_desc is None)) and al_truthy(xa_tgt_linux_kernel_p(tgt_desc))) else 2))
+            ]
         ],
         xa_append_fast(
             (

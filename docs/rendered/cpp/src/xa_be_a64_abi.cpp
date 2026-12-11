@@ -786,7 +786,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_string_eq_at") ||
             al_equal(rt_name, "rt_b_bytes_u32_at") ||
             al_equal(rt_name, "rt_val_to_raw_i64") ||
-            al_equal(rt_name, "rt_w1d_in_nursery"));
+            al_equal(rt_name, "rt_w1d_in_nursery") ||
+            al_equal(rt_name, "rt_ffi_memcpy_raw"));
         }
         case int64_t{18}:
         {

@@ -69,7 +69,7 @@
             (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_w1d_hash_seed")))
     (17 (or (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_string_eq_at")
             (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")
-            (equal rt-name "rt_w1d_in_nursery")))
+            (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_ffi_memcpy_raw")))
     (18 (or (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_bytes_skip_ws")
             (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_recv_deadline")
             (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_b_f64_vec_dot_u")))

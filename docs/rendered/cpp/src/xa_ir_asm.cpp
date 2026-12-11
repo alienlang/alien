@@ -2022,8 +2022,9 @@ template <typename A = AlVal>
   );
 }
 
-/// Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
-/// that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+/// Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2 for C-hosted `--out-obj`/`--lib`
+/// binaries that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_f16c` and `rt_has_avx2_fma` when
+/// active. Preserves rbx.
 [[nodiscard]] AlVal xa_rt_x64_detect_avx2_onto(auto acc) {
   return xa_asm(
     acc,
@@ -2031,12 +2032,29 @@ template <typename A = AlVal>
     push(int64_t{3}),
     mov_ri(int64_t{0}, int64_t{0}),
     cpuid(),
-    cmp_ri(int64_t{0}, int64_t{7}),
+    mov_rr(int64_t{8}, int64_t{0}),
+    cmp_ri(int64_t{8}, int64_t{1}),
     jcc("b", ".Lrt_det_avx2_done"),
     mov_ri(int64_t{0}, int64_t{1}),
     cpuid(),
-    and_ri(int64_t{1}, int64_t{402657280}),
-    cmp_ri(int64_t{1}, int64_t{402657280}),
+    mov_rr(int64_t{9}, int64_t{1}),
+    mov_rr(int64_t{10}, int64_t{9}),
+    and_ri(int64_t{10}, int64_t{939524096}),
+    cmp_ri(int64_t{10}, int64_t{939524096}),
+    jcc("ne", ".Lrt_det_chk_avx2"),
+    xor_rr(int64_t{1}, int64_t{1}),
+    xgetbv(),
+    and_ri(int64_t{0}, int64_t{6}),
+    cmp_ri(int64_t{0}, int64_t{6}),
+    jcc("ne", ".Lrt_det_avx2_done"),
+    mov_ri(int64_t{0}, int64_t{1}),
+    mov_ripr("rt_has_f16c", int64_t{0}),
+    label(".Lrt_det_chk_avx2"),
+    cmp_ri(int64_t{8}, int64_t{7}),
+    jcc("b", ".Lrt_det_avx2_done"),
+    mov_rr(int64_t{10}, int64_t{9}),
+    and_ri(int64_t{10}, int64_t{402657280}),
+    cmp_ri(int64_t{10}, int64_t{402657280}),
     jcc("ne", ".Lrt_det_avx2_done"),
     xor_rr(int64_t{1}, int64_t{1}),
     xgetbv(),
