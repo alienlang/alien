@@ -86,6 +86,8 @@
     ((equal path "/connect-open") "HTTP/1.1 200 Connection Established\r\n\r\n")
     ((equal path "/connect-cl0") "HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
     ((equal path "/connect-407") "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nnope")
+    ((equal path "/204-cl") "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n")
+    ((equal path "/204-te") "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
     (t nil)))
 
 ;; Serve scripted requests on fd (keep-alive) until EOF; /slow never answers and /trickle trickles a head.
@@ -624,6 +626,26 @@
              (and (not (null rp)) (fx= (hc/httprespex-status rp) 407)
                   (equal (hc/httprespex-body rp) "nope") (not (hc/httprespex-keep-alive rp))))))))
 
+;; Verify pinned-ex rejects caller framing headers (TE/CL/Connection) pre-I/O and rejects 204 with CL/TE.
+(def- test-framing-smuggle-ex ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+  (let ((o (opts 2000 65536 0 nil)))
+    (chk "pinned-ex rejects caller Transfer-Encoding pre-I/O"
+      (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "POST" "/ok"
+                    (map " \tTransfer-Encoding\t " "chunked") "0\r\n\r\n" o))
+        "invalid:ERR_POOL_REQUEST"))
+    (chk "pinned-ex rejects caller Content-Length pre-I/O"
+      (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "POST" "/ok"
+                    (map "Content-Length" "0") "abc" o))
+        "invalid:ERR_POOL_REQUEST"))
+    (chk "pinned-ex rejects caller Connection pre-I/O"
+      (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "GET" "/ok"
+                    (map "Connection" "close") "" o))
+        "invalid:ERR_POOL_REQUEST"))
+    (chk "pinned-ex rejects 204 with Content-Length as protocol error"
+      (equal (tag (get-ex p "http" (dial) port "/204-cl" o)) "protocol:framing header in 204 response"))
+    (chk "pinned-ex rejects 204 with Transfer-Encoding as protocol error"
+      (equal (tag (get-ex p "http" (dial) port "/204-te" o)) "protocol:framing header in 204 response"))))
+
 ;; Every suite; prints the PASS marker.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (net/acr-tcp-listen-opt 0)) (_ (chk "listen" (not (null lp)))) (lfd (if (null lp) -1 (car lp))) (port (if (null lp) 0 (cdr lp)))
@@ -633,6 +655,7 @@
     (test-plain p port cnt)
     (test-legacy-slow-drip p port)
     (test-connect-ex port)
+    (test-framing-smuggle-ex p port)
     (test-errors p port)
     (test-tls p)
     (test-noreuse-psk)

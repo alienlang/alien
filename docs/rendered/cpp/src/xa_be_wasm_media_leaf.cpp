@@ -9490,7 +9490,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       }
     }()),
     "l.fix.word"([&]() -> AlVal {
-      if (!(al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")))) {
+      if (al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))) {
         return xa_be_wasm_move(ins, fx, mc, acc);
       } else {
         const auto r = xa_be_wasm_op(

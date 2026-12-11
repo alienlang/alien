@@ -381,26 +381,29 @@
              (dec-open-defs-map (cdr xs) (put acc tid sd))))))))
 
   ;; Collect ADMF views and ADMD records owned by tid from loaded-segs, rejecting duplicate seg-ids (tail-rec).
+  ;; Honors open-verify: 2 (LAZY_BLOCK) uses O(1) manifest-CRC-preverified view unwrap; default FULL validates all.
   (def- collect-tid-search-segs ((segs (list sg/SegEntry)) (tid i64) (smap (map str ext-bytes))
-                                 (hm (map str bool)) (views (map i64 sseg/SearchSegView))
+                                 (hm (map str bool)) (open-verify i64) (views (map i64 sseg/SearchSegView))
                                  (dels (map i64 sseg/SearchDelRec)) (max-sid i64))
       -> (res/Result (pair (map i64 sseg/SearchSegView) (pair (map i64 sseg/SearchDelRec) i64)) i64)
     (if (null segs)
       (res/Ok (cons views (cons dels max-sid)))
       (let* ((se (car segs)) (k (sg/segentry-kind se)) (oid (sg/segentry-owner-id se)) (nm (sg/segentry-name se)))
         (cond
-          ((not (fx= oid tid)) (collect-tid-search-segs (cdr segs) tid smap hm views dels max-sid))
+          ((not (fx= oid tid)) (collect-tid-search-segs (cdr segs) tid smap hm open-verify views dels max-sid))
           ((fx= k (sg/SEG-KIND-SEARCH))
            (if (not (has smap nm))
              (res/Err (sc/STATUS-INDEX-UNAVAILABLE))
-             (match (sseg/search-seg-unwrap-adms-ext (get smap nm) (map-get-or hm nm nil))
+             (match (if (fx= open-verify 2)
+                      (sseg/search-seg-unwrap-adms-preverified-ext (get smap nm) (map-get-or hm nm nil))
+                      (sseg/search-seg-unwrap-adms-ext (get smap nm) (map-get-or hm nm nil)))
                ((res/Err e) (res/Err (sc/status-from-search-seg (sseg/search-seg-err-code e))))
                ((res/Ok pr0)
                 (let* ((v (cdr pr0)) (sid (sseg/search-seg-view-seg-id v))
                        (ms (if (fx> sid max-sid) sid max-sid)))
                   (if (has views sid)
                     (res/Err (sc/STATUS-INDEX-UNAVAILABLE))
-                    (collect-tid-search-segs (cdr segs) tid smap hm (put views sid v) dels ms)))))))
+                    (collect-tid-search-segs (cdr segs) tid smap hm open-verify (put views sid v) dels ms)))))))
           ((fx= k (sg/SEG-KIND-SEARCH-DEL))
            (if (not (has smap nm))
              (res/Err (sc/STATUS-INDEX-UNAVAILABLE))
@@ -410,8 +413,8 @@
                 (let* ((dr (cdr pr0)) (sid (sseg/searchdelrec-target-seg-id dr)))
                   (if (has dels sid)
                     (res/Err (sc/STATUS-INDEX-UNAVAILABLE))
-                    (collect-tid-search-segs (cdr segs) tid smap hm views (put dels sid dr) max-sid)))))))
-          (t (collect-tid-search-segs (cdr segs) tid smap hm views dels max-sid))))))
+                    (collect-tid-search-segs (cdr segs) tid smap hm open-verify views (put dels sid dr) max-sid)))))))
+          (t (collect-tid-search-segs (cdr segs) tid smap hm open-verify views dels max-sid))))))
 
   ;; Pair validated ADMF views with matching ADMD records into SegMapped SearchSegs (all 5 header checks).
   (def- pair-mapped-segs ((sd srch/SearchDef) (sids (list i64)) (views (map i64 sseg/SearchSegView))
@@ -450,23 +453,23 @@
 
   ;; Recover all STRUCT-KIND-SEARCH indexes during OP-OPEN-END (zero-copy SegMapped + empty-table vs pre-R2 check).
   (def- recover-search-structs ((structs (list sg/StructEntry)) (m0 sg/Manifest) (smap (map str ext-bytes))
-                                (hm (map str bool)) (cut-tbls (map i64 en/TableSnap))
+                                (hm (map str bool)) (open-verify i64) (cut-tbls (map i64 en/TableSnap))
                                 (pub-tbls (map i64 en/TableSnap)) (defs (map i64 srch/SearchDef))
                                 (acc (map i64 srch/SearchIndex))) -> (res/Result (map i64 srch/SearchIndex) i64)
     (if (null structs)
       (res/Ok acc)
       (let ((se (car structs)))
         (if (not (fx= (sg/structentry-kind se) (sg/STRUCT-KIND-SEARCH)))
-          (recover-search-structs (cdr structs) m0 smap hm cut-tbls pub-tbls defs acc)
+          (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs acc)
           (let ((tid (sg/structentry-id se))
                 (dv (sg/structentry-def-version se)))
             (if (not (has defs tid))
               ;; Non-breaking open without OP-OPEN-DEFS: leave index unregistered (index-unavailable on OP-SEARCH).
-              (recover-search-structs (cdr structs) m0 smap hm cut-tbls pub-tbls defs acc)
+              (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs acc)
               (let ((sd (get defs tid)))
                 (if (not (fx= (srch/searchdef-def-version sd) dv))
                   (res/Err (sc/STATUS-INDEX-UNAVAILABLE))
-                  (match (collect-tid-search-segs (sg/manifest-segs m0) tid smap hm (map) (map) 0)
+                  (match (collect-tid-search-segs (sg/manifest-segs m0) tid smap hm open-verify (map) (map) 0)
                     ((res/Err e) (res/Err e))
                     ((res/Ok cpr)
                       (let* ((views (car cpr))
@@ -487,7 +490,7 @@
                                            (let* ((ts (get pub-tbls tid)) (rs (en/tablesnap-delta-rows ts)))
                                              (replay-delta-search idx0 rs (cd/sort-i64 (map-keys rs) nil))))
                                           (t idx0))))
-                                 (recover-search-structs (cdr structs) m0 smap hm cut-tbls pub-tbls defs
+                                 (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs
                                                          (put acc tid idx1))))))
                           ((not (fx= (len sids) (len (map-keys dels))))
                            (res/Err (sc/STATUS-INDEX-UNAVAILABLE)))
@@ -505,7 +508,7 @@
                                                        (rs (en/tablesnap-delta-rows ts)))
                                                   (replay-delta-search i1 rs (cd/sort-i64 (map-keys rs) nil)))
                                                 idx0)))
-                                   (recover-search-structs (cdr structs) m0 smap hm cut-tbls pub-tbls defs
+                                   (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs
                                                            (put acc tid idx1))))))))))))))))))))
 
   ;; Execute OP-OPEN-END under SearchState, pairing persisted ADMF+ADMD segments with pre-replay OP-OPEN-DEFS.
@@ -514,6 +517,7 @@
            (smap (core/corestate-loaded-segs c))
            (r2 (core/corestate-r2 c))
            (hm (ss/r2extstate-loaded-mapped r2))
+           (ov (ss/r2extstate-open-verify r2))
            (raw-defs (ss/r2extstate-open-search-defs r2))
            (cut-tbls (core/corestate-cut-tbls c))
            (co (core/core-step-msg c msg))
@@ -527,7 +531,7 @@
             (match (dec-open-defs-map raw-defs (map))
               ((res/Err e) (fail-out st e "adms: invalid pre-replay search definitions"))
               ((res/Ok defs)
-               (match (recover-search-structs structs m0 smap hm cut-tbls
+               (match (recover-search-structs structs m0 smap hm ov cut-tbls
                                               (en/dbsnap-tables (en/engine-pub-snap eng1)) defs (map))
                  ((res/Err e) (fail-out st e "adms: search segment recovery failed"))
                  ((res/Ok idxs1)
@@ -572,9 +576,12 @@
 
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under SearchState.
   (def search-step-raw-budget ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
-    (match (pr/admq-decode raw budget)
-      ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-      ((res/Ok msg) (search-step-msg st msg))))
+    (let ((fo (core/core-fast-step-open-select (searchstate-core st) raw budget)))
+      (if (not (null fo))
+        (wrap-core-out st fo)
+        (match (pr/admq-decode raw budget)
+          ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+          ((res/Ok msg) (search-step-msg st msg))))))
 
   ;; Decode one raw ADMQ binary request and execute it under SearchState.
   (def search-step-raw ((st SearchState) (raw str)) -> SearchStepOut

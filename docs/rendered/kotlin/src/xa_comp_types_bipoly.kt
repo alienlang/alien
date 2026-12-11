@@ -4639,6 +4639,7 @@ fun xaGtypChkApplyEachClaim(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any
     val _bs = xaGtypChkApplySinks(hn, ets, tk, state, dyn)
     val sp = state[10]
     if (xaGtypEffClaimP(listOf(tk), dyn.first, 0L) != null ||
+        xaGtypTypeHasNtP(tk, state[3], dyn.first) != null ||
         (sp != null &&
             (xaGtypTypeHasTypedPidP(tk, dyn.first) != null || xaGtypTypeHasFnP(tk, dyn.first) != null))) {
         return xaGtypChkApplyHardLoop(hn, ets, tk, state, dyn)
@@ -4675,7 +4676,7 @@ fun xaGtypChkApplySinks(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any?): 
     }
 }
 
-// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 fun xaGtypChkApplyHardLoop(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any?): Any? {
     if (ets == null) {
         return dyn
@@ -4683,7 +4684,9 @@ fun xaGtypChkApplyHardLoop(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any?
         val ta = ets.first
         if (ta == null &&
             state[10] != null &&
-            (xaGtypTypeHasTypedPidP(tk, dyn.first) != null || xaGtypTypeHasFnP(tk, dyn.first) != null)) {
+            (xaGtypTypeHasTypedPidP(tk, dyn.first) != null ||
+                xaGtypTypeHasFnP(tk, dyn.first) != null ||
+                xaGtypTypeHasNtP(tk, state[3], dyn.first) != null)) {
             error("Type error in " + state[0] + ": argument to " + hn + " expected " + xaGtypFmtEval(tk, dyn.first, null) + ", got any")
         } else {
             return xaGtypChkApplyHardLoop(

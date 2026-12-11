@@ -3747,6 +3747,7 @@ func xaGtypChkApplyEachClaim(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?,
     let _bs = xaGtypChkApplySinks(hn, ets, tk, state, dyn)
     let sp = state[10]
     if (xaGtypEffClaimP([tk], dyn.0, 0) != nil ||
+        xaGtypTypeHasNtP(tk, state[3], dyn.0) != nil ||
         (sp != nil && (xaGtypTypeHasTypedPidP(tk, dyn.0) != nil || xaGtypTypeHasFnP(tk, dyn.0) != nil))) {
         return xaGtypChkApplyHardLoop(hn, ets, tk, state, dyn)
     } else {
@@ -3782,7 +3783,7 @@ func xaGtypChkApplySinks(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, _ d
     }
 }
 
-/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 func xaGtypChkApplyHardLoop(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if ets == nil {
         return dyn
@@ -3790,7 +3791,9 @@ func xaGtypChkApplyHardLoop(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, 
         let ta = ets.0
         if (ta == nil &&
             state[10] != nil &&
-            (xaGtypTypeHasTypedPidP(tk, dyn.0) != nil || xaGtypTypeHasFnP(tk, dyn.0) != nil)) {
+            (xaGtypTypeHasTypedPidP(tk, dyn.0) != nil ||
+                xaGtypTypeHasFnP(tk, dyn.0) != nil ||
+                xaGtypTypeHasNtP(tk, state[3], dyn.0) != nil)) {
             fatalError("Type error in " + state[0] + ": argument to " + hn + " expected " + xaGtypFmtEval(tk, dyn.0, nil) + ", got any")
         } else {
             return xaGtypChkApplyHardLoop(hn, ets.1, tk, state, xaGtypChkArgPairs(hn, [ta], [tk], state, dyn))

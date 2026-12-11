@@ -3236,6 +3236,7 @@ def xa_gtyp_chk_apply_each_claim(hn, ets, tk, state, dyn):
     _bs = xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn)
     sp = state[10]
     if (al_truthy(xa_gtyp_eff_claim_p([tk], head(dyn), 0)) or
+        al_truthy(xa_gtyp_type_has_nt_p(tk, state[3], head(dyn))) or
         (al_truthy(sp) and
             (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, head(dyn))) or
                 al_truthy(xa_gtyp_type_has_fn_p(tk, head(dyn)))))):
@@ -3266,7 +3267,7 @@ def xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn):
         _bs = xa_gtyp_chk_bot_sinks(hn, [head(ets)], [tk], state, dyn)
         return xa_gtyp_chk_apply_sinks(hn, tail(ets), tk, state, dyn)
 
-# Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+# Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 def xa_gtyp_chk_apply_hard_loop(hn, ets, tk, state, dyn):
     if (ets is None):
         return dyn
@@ -3275,7 +3276,8 @@ def xa_gtyp_chk_apply_hard_loop(hn, ets, tk, state, dyn):
         if ((ta is None) and
             al_truthy(state[10]) and
             (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, head(dyn))) or
-                al_truthy(xa_gtyp_type_has_fn_p(tk, head(dyn))))):
+                al_truthy(xa_gtyp_type_has_fn_p(tk, head(dyn))) or
+                al_truthy(xa_gtyp_type_has_nt_p(tk, state[3], head(dyn))))):
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected " + (xa_gtyp_fmt_eval(tk, head(dyn), None) + ", got any")))))))
         else:
             return xa_gtyp_chk_apply_hard_loop(hn, tail(ets), tk, state, xa_gtyp_chk_arg_pairs(hn, [ta], [tk], state, dyn))

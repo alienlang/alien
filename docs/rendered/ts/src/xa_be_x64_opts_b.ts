@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -618,7 +618,8 @@ export function xaBeX64PeepholeSvEx(irList: unknown, fr: unknown, hasJtblP: unkn
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
     const p4 = xaBeX64DeadMvClear(p3h, fr, svM);
     const p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin);
-    return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP);
+    const p4n = xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP);
+    return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP);
   }
 }
 
@@ -5055,6 +5056,18 @@ function xaBeX64CrfFilterSaves(saves: unknown, usedCs: unknown, acc: unknown): u
   }
 }
 
+/** True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header. */
+// local
+function xaBeX64CrfHasHeapP(saves: unknown): unknown {
+  if ((saves === null)) {
+    return null;
+  } else if (((tail(head(saves)) === 12n) || (tail(head(saves)) === 13n))) {
+    return true;
+  } else {
+    return xaBeX64CrfHasHeapP(tail(saves));
+  }
+}
+
 /**
  * Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
  * and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
@@ -5977,9 +5990,10 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
           const effRetCall = (al_truthy(hasRetCall) ? al_bool((!al_truthy(tailOpt))) : null);
           const pad8 = (al_truthy(effRetCall) ? evenK : null);
           const padTraps = ((!al_truthy(effRetCall)) ? (al_truthy(hasTrapCall) ? evenK : null) : null);
-          if ((al_truthy(hasTrapJmp) && ((!al_truthy(evenK)) || al_truthy(pad8)))) {
+          if ((al_truthy(xaBeX64CrfHasHeapP(kept)) ||
+            (al_truthy(hasTrapJmp) && ((!al_truthy(evenK)) || al_truthy(pad8))))) {
             if (al_truthy(rawOk)) {
-              return xaBeX64TrimFramedCs(ir1);
+              return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), al_bool((!al_truthy(isRtFn))));
             } else {
               return ir1;
             }

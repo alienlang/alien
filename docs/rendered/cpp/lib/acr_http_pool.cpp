@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 109 fns, 17 structs | 70 effectful]
+// [Alien pure view (cpp) | 110 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -1179,6 +1179,21 @@ template <typename M = AlVal>
   }
 }
 
+/// Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+/// caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+// local
+[[nodiscard]] bool pool_h1_headers_safe_p(std::unordered_map<std::string, std::string> headers, std::vector<std::string> keys) {
+  if (al_list_empty(keys)) {
+    return true;
+  } else {
+    const auto name = hp::http_ascii_lower(hp::http_trim_ows(al_head(keys)));
+    return ((!(al_equal(name, "transfer-encoding") ||
+        al_equal(name, "content-length") ||
+        al_equal(name, "connection"))) &&
+      pool_h1_headers_safe_p(headers, al_tail(keys)));
+  }
+}
+
 /// Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
 /// for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
 // local
@@ -1802,9 +1817,11 @@ template <typename M = AlVal>
       } else {
         return abandon_h1(al_head(g), origin, reply_to, tok, std::nullopt);
       }
-    } else {
+    } else if (_x_acr_rt_pid_alive(reply_to)) {
       const auto o1 = originst_with_waiters(o, al_append(o.waiters, al_list(al_cons(reply_to, tok))));
       return poolst_with_origins(st0, al_put(st0.origins, origin, o1));
+    } else {
+      return st0;
     }
   }
 }
@@ -1824,37 +1841,43 @@ template <typename M = AlVal>
     const auto live_cnt = h2_live_slot_count(o.h2_slots, int64_t{0});
     const auto acq = h2_acquire_slot(o.h2_slots, max_s, now, {});
     const auto slot = al_head(acq);
-    if (!al_is_null(slot)) {
-      const auto st1 = track_lease(
-        poolst_with_h2_streams_muxed(
-          poolst_with_reuses(
-            poolst_with_origins(
-              st0,
-              al_put(st0.origins, origin, originst_with_h2_slots(o, al_tail(acq)))
+    if (!_x_acr_rt_pid_alive(reply_to)) {
+      return st0;
+    } else if (!al_is_null(slot)) {
+      if (safe_send(reply_to, CheckoutH2Use{tok, slot.id, slot.client, true})) {
+        return track_lease(
+          poolst_with_h2_streams_muxed(
+            poolst_with_reuses(
+              poolst_with_origins(
+                st0,
+                al_put(st0.origins, origin, originst_with_h2_slots(o, al_tail(acq)))
+              ),
+              al_fx_add(st0.reuses, int64_t{1})
             ),
-            al_fx_add(st0.reuses, int64_t{1})
+            al_fx_add(st0.h2_streams_muxed, int64_t{1})
           ),
-          al_fx_add(st0.h2_streams_muxed, int64_t{1})
-        ),
-        reply_to,
-        tok,
-        LeaseH2Stream{origin, slot.id}
-      );
-      (void)(safe_send(reply_to, CheckoutH2Use{tok, slot.id, slot.client, true}));
-      return st1;
+          reply_to,
+          tok,
+          LeaseH2Stream{origin, slot.id}
+        );
+      } else {
+        return st0;
+      }
     } else if ((live_cnt == int64_t{0}) && (o.h2_connecting > int64_t{0})) {
       const auto o1 = originst_with_h2_waiters(o, al_append(o.h2_waiters, al_list(al_cons(reply_to, tok))));
       return poolst_with_origins(st0, al_put(st0.origins, origin, o1));
     } else if (al_fx_add(live_cnt, o.h2_connecting) < max_c) {
-      const auto o1 = originst_with_h2_connecting(o, al_fx_add(o.h2_connecting, int64_t{1}));
-      const auto st1 = track_lease(
-        poolst_with_origins(st0, al_put(st0.origins, origin, o1)),
-        reply_to,
-        tok,
-        LeaseH2Conn{origin}
-      );
-      (void)(safe_send(reply_to, CheckoutH2Connect{tok, o.ticket}));
-      return st1;
+      if (safe_send(reply_to, CheckoutH2Connect{tok, o.ticket})) {
+        const auto o1 = originst_with_h2_connecting(o, al_fx_add(o.h2_connecting, int64_t{1}));
+        return track_lease(
+          poolst_with_origins(st0, al_put(st0.origins, origin, o1)),
+          reply_to,
+          tok,
+          LeaseH2Conn{origin}
+        );
+      } else {
+        return st0;
+      }
     } else {
       const auto o1 = originst_with_h2_waiters(o, al_append(o.h2_waiters, al_list(al_cons(reply_to, tok))));
       return poolst_with_origins(st0, al_put(st0.origins, origin, o1));
@@ -1876,29 +1899,36 @@ template <typename M = AlVal>
     const auto live_cnt = h2_live_slot_count(o.h2_slots, int64_t{0});
     const auto acq = h2_acquire_slot(o.h2_slots, max_s, now, {});
     const auto slot = al_head(acq);
-    if (!al_is_null(slot)) {
-      const auto o1 = originst_with_h2_waiters(originst_with_h2_slots(o, al_tail(acq)), al_tail(ws));
-      const auto st1 = track_lease(
-        poolst_with_h2_streams_muxed(
-          poolst_with_reuses(st, al_fx_add(st.reuses, int64_t{1})),
-          al_fx_add(st.h2_streams_muxed, int64_t{1})
-        ),
-        al_head(w),
-        al_tail(w),
-        LeaseH2Stream{origin, slot.id}
-      );
-      (void)(safe_send(al_head(w), CheckoutH2Use{al_tail(w), slot.id, slot.client, true}));
-      return h2_wake_waiters(st1, origin, o1, now);
+    if (!_x_acr_rt_pid_alive(al_head(w))) {
+      return h2_wake_waiters(st, origin, originst_with_h2_waiters(o, al_tail(ws)), now);
+    } else if (!al_is_null(slot)) {
+      if (safe_send(al_head(w), CheckoutH2Use{al_tail(w), slot.id, slot.client, true})) {
+        const auto o1 = originst_with_h2_waiters(originst_with_h2_slots(o, al_tail(acq)), al_tail(ws));
+        const auto st1 = track_lease(
+          poolst_with_h2_streams_muxed(
+            poolst_with_reuses(st, al_fx_add(st.reuses, int64_t{1})),
+            al_fx_add(st.h2_streams_muxed, int64_t{1})
+          ),
+          al_head(w),
+          al_tail(w),
+          LeaseH2Stream{origin, slot.id}
+        );
+        return h2_wake_waiters(st1, origin, o1, now);
+      } else {
+        return h2_wake_waiters(st, origin, originst_with_h2_waiters(o, al_tail(ws)), now);
+      }
     } else if ((o.h2_connecting == int64_t{0}) && (live_cnt < max_c)) {
-      const auto o1 = originst_with_h2_connecting(originst_with_h2_waiters(o, al_tail(ws)), int64_t{1});
-      const auto st1 = track_lease(
-        poolst_with_origins(st, al_put(st.origins, origin, o1)),
-        al_head(w),
-        al_tail(w),
-        LeaseH2Conn{origin}
-      );
-      (void)(safe_send(al_head(w), CheckoutH2Connect{al_tail(w), o.ticket}));
-      return st1;
+      if (safe_send(al_head(w), CheckoutH2Connect{al_tail(w), o.ticket})) {
+        const auto o1 = originst_with_h2_connecting(originst_with_h2_waiters(o, al_tail(ws)), int64_t{1});
+        return track_lease(
+          poolst_with_origins(st, al_put(st.origins, origin, o1)),
+          al_head(w),
+          al_tail(w),
+          LeaseH2Conn{origin}
+        );
+      } else {
+        return h2_wake_waiters(st, origin, originst_with_h2_waiters(o, al_tail(ws)), now);
+      }
     } else {
       return poolst_with_origins(st, al_put(st.origins, origin, o));
     }
@@ -2057,27 +2087,32 @@ template <typename M = AlVal>
       return h2_wake_waiters(st0, origin, o1, now);
     } else {
       const auto sid = st0.next_h2_id;
-      const auto slot = make_h2slot(sid, client, int64_t{1}, now, nullptr);
+      const auto delivered = (_x_acr_rt_pid_alive(reply_to) &&
+        safe_send(reply_to, CheckoutH2Use{reg_tok, sid, (*client), false}));
+      const auto slot = make_h2slot(sid, client, (al_truthy(delivered) ? int64_t{1} : int64_t{0}), now, nullptr);
       const auto o2 = originst_with_h2_slots(o1, al_cons(slot, o1.h2_slots));
-      const auto st1 = track_lease(
-        poolst_with_h2_streams_muxed(
-          poolst_with_h2_conns_opened(
-            poolst_with_psk_resumptions(
-              poolst_with_connects(
-                poolst_with_next_h2_id(st0, al_fx_add(sid, int64_t{1})),
-                al_fx_add(st0.connects, int64_t{1})
-              ),
-              al_if(resumed, [&]() { return al_fx_add(st0.psk_resumptions, int64_t{1}); }, [&]() { return st0.psk_resumptions; })
-            ),
-            al_fx_add(st0.h2_conns_opened, int64_t{1})
+      const auto st_base = poolst_with_h2_conns_opened(
+        poolst_with_psk_resumptions(
+          poolst_with_connects(
+            poolst_with_next_h2_id(st0, al_fx_add(sid, int64_t{1})),
+            al_fx_add(st0.connects, int64_t{1})
           ),
-          al_fx_add(st0.h2_streams_muxed, int64_t{1})
+          al_if(resumed, [&]() { return al_fx_add(st0.psk_resumptions, int64_t{1}); }, [&]() { return st0.psk_resumptions; })
         ),
-        reply_to,
-        reg_tok,
-        LeaseH2Stream{origin, sid}
+        al_fx_add(st0.h2_conns_opened, int64_t{1})
       );
-      (void)(safe_send(reply_to, CheckoutH2Use{reg_tok, sid, (*client), false}));
+      const auto st1 = [&]() -> AlVal {
+        if (al_truthy(delivered)) {
+          return track_lease(
+            poolst_with_h2_streams_muxed(st_base, al_fx_add(st_base.h2_streams_muxed, int64_t{1})),
+            reply_to,
+            reg_tok,
+            LeaseH2Stream{origin, sid}
+          );
+        } else {
+          return st_base;
+        }
+      }();
       return h2_wake_waiters(st1, origin, o2, now);
     }
   }
@@ -3151,8 +3186,13 @@ template <typename M = AlVal>
       const auto tkt1 = al_at_c<2>(cr);
       const auto tok2 = next_tok(pool);
       const auto r_ms = ms_left(deadline_ns);
-      if ((tok2 < int64_t{0}) ||
-        (!(safe_send(coord, PoolH2Register{origin, cli, al_truthy(resumed), tkt1, me, tok, tok2})))) {
+      if (tok2 < int64_t{0}) {
+        if (!al_is_null(cli)) {
+          (void)(close_h2_async(cli));
+        }
+        (void)(safe_send(coord, PoolH2Register{origin, std::nullopt, false, "", me, tok, int64_t{0}}));
+        return std::nullopt;
+      } else if (!(safe_send(coord, PoolH2Register{origin, cli, al_truthy(resumed), tkt1, me, tok, tok2}))) {
         if (!al_is_null(cli)) {
           (void)(close_h2_async(cli));
         }
@@ -3161,6 +3201,8 @@ template <typename M = AlVal>
         const auto reg = [&]() -> AlVal {
           const auto xar_msg = al_recv_timeout(al_if((r_ms > int64_t{0}), [&]() { return r_ms; }, [&]() { return int64_t{500}; })); // recv-match
           if (al_is_null(xar_msg)) {
+            (void)(safe_send(coord, PoolWaitCancel{origin, true, me, tok2}));
+            (void)(drain_cancel_h2(coord, origin, me, tok2));
             return CheckoutDenied{tok2, "register timeout"};
           } else {
             const auto xar_m_2 = al_at_c<1>(xar_msg);
@@ -3438,35 +3480,43 @@ template <typename M = AlVal>
     (port > int64_t{0}))) {
     return std::nullopt;
   } else if (al_equal(scheme, "http")) {
-    return exec_h1(
-      pool,
-      origin,
-      false,
-      host,
-      port,
-      method,
-      req_path,
-      headers,
-      body,
-      deadline_ns,
-      cap,
-      topts
-    );
+    if (pool_h1_headers_safe_p(headers, al_map_keys(headers))) {
+      return exec_h1(
+        pool,
+        origin,
+        false,
+        host,
+        port,
+        method,
+        req_path,
+        headers,
+        body,
+        deadline_ns,
+        cap,
+        topts
+      );
+    } else {
+      return std::nullopt;
+    }
   } else if (al_equal(scheme, "https")) {
-    return exec_h1(
-      pool,
-      origin,
-      true,
-      host,
-      port,
-      method,
-      req_path,
-      headers,
-      body,
-      deadline_ns,
-      cap,
-      topts
-    );
+    if (pool_h1_headers_safe_p(headers, al_map_keys(headers))) {
+      return exec_h1(
+        pool,
+        origin,
+        true,
+        host,
+        port,
+        method,
+        req_path,
+        headers,
+        body,
+        deadline_ns,
+        cap,
+        topts
+      );
+    } else {
+      return std::nullopt;
+    }
   } else if (al_equal(scheme, "h2c")) {
     return exec_h2(
       pool,
@@ -4186,7 +4236,8 @@ template <typename M = AlVal>
     return res::err(PoolErrInvalid{"ERR_POOL_SCHEME"});
   } else if (!(al_truthy(hp::http_token_range_p(method, int64_t{0}, al_len(method))) &&
     (!(al_equal(method, "CONNECT"))) &&
-    al_truthy(hp::wire_atom_p(req_path)))) {
+    al_truthy(hp::wire_atom_p(req_path)) &&
+    pool_h1_headers_safe_p(headers, al_map_keys(headers)))) {
     return res::err(PoolErrInvalid{"ERR_POOL_REQUEST"});
   } else if ((mh < int64_t{64}) ||
     (mh > int64_t{1048576}) ||

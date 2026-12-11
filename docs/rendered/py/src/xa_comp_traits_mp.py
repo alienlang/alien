@@ -1248,7 +1248,8 @@ def xa_trmp_ptys(ps, acc):
 
 # Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 # table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-def xa_trmp_want_ctor(hn, n, w0, ctx):
+def xa_trmp_want_ctor(hn0, n, w0, ctx):
+    hn = xa_bi_name(hn0)
     w = xa_trmp_unopt(w0)
     wh = (string_downcase(str(head(w))) if (pairp(w) and symbolp(head(w))) else None)
     wa = (tail(w) if pairp(w) else None)
@@ -1284,7 +1285,7 @@ def xa_trmp_want_ctor(hn, n, w0, ctx):
         else:
             return None
     else:
-        return xa_trmp_want_fields(hn, w, ctx)
+        return xa_trmp_want_fields(hn0, w, ctx)
 
 # `n` copies of one expected type.
 def xa_trmp_repeat(x, n, acc):

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 267 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4451,6 +4451,84 @@ function xaAirPtwB0KindOkP(rec, exits) {
   }
 }
 
+/**
+ * Inside a `<fn>__pwf` twin's `lv-wdisp` loop-versioning dispatch block, fold `l.tc.load sandbox` to `0` and
+ * `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits V) 5))` to `1` when `V` is proven writable at block entry (`b-st`).
+ */
+// local
+function xaAirPtwElideWdispInsts(insts, i, n, bSt, bitsM, obM, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    const dst = xaAirPwfDst(ins);
+    const bitsM1 = (
+      (al_equal(op, "l.val.bits") &&
+        pairp(args) &&
+        (!(dst === null)) &&
+        (!(xaAirPwfVar(head(args)) === null)))
+        ? mapPut(bitsM, dst, xaAirPwfVar(head(args)))
+        : bitsM
+    );
+    const obM1 = (
+      (al_equal(op, "l.sub") &&
+        (xaListLen(args) === 2n) &&
+        (!(dst === null)) &&
+        al_equal(nth(1n, args), [sym("imm-i"), 5n]) &&
+        (!(xaAirPwfVar(head(args)) === null)) &&
+        bitsM1.has(xaAirPwfVar(head(args))))
+        ? mapPut(obM, dst, (bitsM1.get(xaAirPwfVar(head(args))) ?? null))
+        : obM
+    );
+    const nins = ((al_equal(op, "l.tc.load") &&
+      (xaListLen(args) === 2n) &&
+      al_equal(nth(1n, args), [sym("imm-sym"), "sandbox"]) &&
+      (!(dst === null))) ? xaAirMkInst(xaAirInstDsts(ins), "l.add", [[sym("imm-i"), 0n], [sym("imm-i"), 0n]], null, null, null) : ((al_equal(op, "call.rt") &&
+      (xaListLen(args) === 2n) &&
+      al_equal(xaAirVCalleeName(args), "rt_w1d_vec_writable") &&
+      (!(dst === null)) &&
+      (!(xaAirPwfVar(nth(1n, args)) === null)) &&
+      al_truthy((() => {
+        const vn = (obM1.get(xaAirPwfVar(nth(1n, args))) ?? null);
+        return (al_bool((!(vn === null))) && al_bool(bSt.has(vn)));
+      })())) ? xaAirMkInst(xaAirInstDsts(ins), "l.add", [[sym("imm-i"), 1n], [sym("imm-i"), 0n]], null, null, null) : ins));
+    return xaAirPtwElideWdispInsts(insts, al_wrap((i + 1n)), n, bSt, bitsM1, obM1, cons(nins, acc));
+  }
+}
+
+/** Apply `xa-air-ptw-elide-wdisp-insts` to every `lv-wdisp` block of a `<fn>__pwf` twin. */
+// local
+function xaAirPtwElideLvWdisp(blocks, i, nb, nst, acc) {
+  if ((i >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, i);
+    const bSt = (
+      al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wdisp"))
+        ? (nst.get(xaAirBlkName(blk)) ?? null)
+        : null
+    );
+    const nblk = (
+      (bSt === null)
+        ? blk
+        : (() => {
+          const insts = xaAirBlkInsts(blk);
+          return xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            xaAirPtwElideWdispInsts(insts, 0n, xaAirVNinsts(insts), bSt, new Map(), new Map(), null),
+            xaAirBlkTerm(blk),
+            xaAirBlkAttrs(blk)
+          );
+        })()
+    );
+    return xaAirPtwElideLvWdisp(blocks, al_wrap((i + 1n)), nb, nst, cons(nblk, acc));
+  }
+}
+
 // local
 function xaAirPtwBuildTwin(rec, twins, conv, retp) {
   const fn = al_vec_ref(rec, 0n);
@@ -4504,8 +4582,9 @@ function xaAirPtwBuildTwin(rec, twins, conv, retp) {
   const tfn1 = xaAirOptLCfgDce(xaAirOptRebuildFn(tfn0, bv3));
   const nst = (al_truthy(head(vr)) ? xaAirPtwNameExits(blocks0, 0n, nb, nth(2n, vr), new Map()) : new Map());
   const b1 = xaAirFnBlocks(tfn1);
-  const uses1 = xaAirPwfUses(b1, 0n, al_len(b1), new Map());
-  const b2 = xaAirPtwInlineColdBlks(b1, 0n, al_len(b1), al_vec_ref(rec, 3n), nst, uses1, null, null);
+  const b1b = xaAirPtwElideLvWdisp(b1, 0n, al_len(b1), nst, null);
+  const uses1 = xaAirPwfUses(b1b, 0n, al_len(b1b), new Map());
+  const b2 = xaAirPtwInlineColdBlks(b1b, 0n, al_len(b1b), al_vec_ref(rec, 3n), nst, uses1, null, null);
   const tfn2 = xaAirOptLFnCore(xaAirOptRebuildFn(tfn1, b2));
   return xaAirOptLCfgDce(xaAirOptBwFn(xaAirOptLicmFn(xaAirOptLFnCore(xaAirOptLCfgDce(tfn2)))));
 }
@@ -4725,8 +4804,257 @@ function xaAirPtwApplyFns(fns, twins, conv, retp, acc, extra) {
   }
 }
 
+/** Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirBrsTakenInsts(insts, i, n, taken) {
+  if ((i >= n)) {
+    return taken;
+  } else {
+    const ds = xaAirInstDsts(xaAirVInstAt(insts, i));
+    return xaAirBrsTakenInsts(insts, al_wrap((i + 1n)), n, (pairp(ds) ? xaAirBrsTakenParams(ds, taken) : taken));
+  }
+}
+
+/** Collect all block parameter and instruction destination names across `blocks[i..nb-1]`. */
+// local
+/** @param {bigint} i @param {bigint} nb */
+function xaAirBrsTakenBlks(blocks, i, nb, taken) {
+  if ((i >= nb)) {
+    return taken;
+  } else {
+    const blk = al_vec_ref(blocks, i);
+    const t1 = xaAirBrsTakenParams(xaAirBlkParams(blk), taken);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirBrsTakenBlks(blocks, al_wrap((i + 1n)), nb, xaAirBrsTakenInsts(insts, 0n, xaAirVNinsts(insts), t1));
+  }
+}
+
+/** Insert block parameter names into `taken`. */
+// local
+function xaAirBrsTakenParams(ps, taken) {
+  if ((ps === null)) {
+    return taken;
+  } else {
+    return xaAirBrsTakenParams(tail(ps), mapPut(taken, xaAirVDstName(head(ps)), true));
+  }
+}
+
+/** Build a map from block name to block vector for `blocks[i..nb-1]`. */
+// local
+/** @param {bigint} i @param {bigint} nb */
+function xaAirBrsBlkMap(blocks, i, nb, m) {
+  if ((i >= nb)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, i);
+    return xaAirBrsBlkMap(blocks, al_wrap((i + 1n)), nb, mapPut(m, xaAirBlkName(blk), blk));
+  }
+}
+
+/** Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`. */
+// local
+/** @param {bigint} k */
+function xaAirBrsFresh(k, taken) {
+  const nm = ("brc_" + numberToString(k));
+  if (taken.has(nm)) {
+    return xaAirBrsFresh(al_wrap((k + 1n)), taken);
+  } else {
+    return [nm, al_wrap((k + 1n)), mapPut(taken, nm, true)];
+  }
+}
+
+/** Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil. */
+// local
+/** @param {bigint} ndiff @param {bigint} k */
+function xaAirBrsMatch(condOp, tps, targs, fargs, ndiff, k, taken, sels, rargs) {
+  if (((tps === null) && (targs === null) && (fargs === null))) {
+    return [reverse(sels), reverse(rargs), k, taken];
+  } else if (((tps === null) || (targs === null) || (fargs === null))) {
+    return null;
+  } else if (al_equal(head(targs), head(fargs))) {
+    return xaAirBrsMatch(condOp, tail(tps), tail(targs), tail(fargs), ndiff, k, taken, sels, cons(head(targs), rargs));
+  } else if ((ndiff >= 2n)) {
+    return null;
+  } else {
+    const p = head(tps);
+    const ty = xaAirOptLicmOpstr(nth(1n, p));
+    const noFacts = (al_bool((xaListLen(p) < 3n)) || al_bool((nth(2n, p) === null)));
+    const ta = head(targs);
+    const fa = head(fargs);
+    if ((al_truthy(noFacts) &&
+      (al_equal(ty, "val") || al_equal(ty, "i64")) &&
+      al_truthy(xaAirOptLicmVarP(ta)) &&
+      al_truthy(xaAirOptLicmVarP(fa)))) {
+      const fr = xaAirBrsFresh(k, taken);
+      const nm = nth(0n, fr);
+      const ins = xaAirMkInst([[nm, ty]], "l.select", [condOp, ta, fa], null, null, null);
+      return xaAirBrsMatch(condOp, tail(tps), tail(targs), tail(fargs), al_wrap((ndiff + 1n)), nth(1n, fr), nth(2n, fr), cons(ins, sels), cons([sym("var"), nm], rargs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Append a small list of `l.select` instructions onto `insts` (vector). */
+// local
+function xaAirBrsAppendInsts(insts, extra) {
+  if ((extra === null)) {
+    return insts;
+  } else {
+    const n = xaAirVNinsts(insts);
+    const lst = xaAirBrsInstsToList(insts, 0n, n, null);
+    return xaAirListToVec(xaAppendFast(lst, extra));
+  }
+}
+
+/** Convert instruction vector `insts[i..n-1]` into a list. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirBrsInstsToList(insts, i, n, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    return xaAirBrsInstsToList(insts, al_wrap((i + 1n)), n, cons(xaAirVInstAt(insts, i), acc));
+  }
+}
+
+/** Rewrite same-target `(br c (T a...) (T b...))` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (T r...))`. */
+// local
+/** @param {bigint} i @param {bigint} nb @param {bigint} k */
+function xaAirBrsRewriteBlks(blocks, i, nb, bmap, k, taken, acc, changed) {
+  if ((i >= nb)) {
+    return cons(changed, xaAirListToVec(reverse(acc)));
+  } else {
+    const blk = al_vec_ref(blocks, i);
+    const term = xaAirBlkTerm(blk);
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const sameBr = (
+      (!(term === null))
+        ? (
+          al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br")
+            ? (
+              (xaListLen(targs) === 3n)
+                ? (
+                  al_truthy(xaAirOptLicmVarP(nth(0n, targs)))
+                    ? (
+                      pairp(nth(1n, targs)) &&
+                      (
+                        al_eq(head(nth(1n, targs)), sym("blk-ref")) &&
+                        (
+                          pairp(nth(2n, targs)) &&
+                          (
+                            al_eq(head(nth(2n, targs)), sym("blk-ref")) &&
+                            (
+                              al_equal(nth(1n, nth(1n, targs)), nth(1n, nth(2n, targs))) &&
+                              al_bool((!(al_equal(nth(1n, nth(1n, targs)), xaAirBlkName(blk)))))
+                            )
+                          )
+                        )
+                      )
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const tblk = (al_truthy(sameBr) ? (bmap.get(nth(1n, nth(1n, targs))) ?? null) : null);
+    const m = (
+      (tblk === null)
+        ? null
+        : xaAirBrsMatch(nth(0n, targs), xaAirBlkParams(tblk), nth(2n, nth(1n, targs)), nth(2n, nth(2n, targs)), 0n, k, taken, null, null)
+    );
+    if ((m === null)) {
+      return xaAirBrsRewriteBlks(blocks, al_wrap((i + 1n)), nb, bmap, k, taken, cons(blk, acc), changed);
+    } else {
+      const ninsts = xaAirBrsAppendInsts(xaAirBlkInsts(blk), nth(0n, m));
+      const nterm = xaAirOptLoopJump([sym("blk-ref"), nth(1n, nth(1n, targs)), nth(1n, m)]);
+      const nblk = xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        ninsts,
+        nterm,
+        xaAirBlkAttrs(blk)
+      );
+      return xaAirBrsRewriteBlks(blocks, al_wrap((i + 1n)), nb, bmap, nth(2n, m), nth(3n, m), cons(nblk, acc), true);
+    }
+  }
+}
+
+/** Same-target `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`. */
+function xaAirOptBrSelectFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const bmap = xaAirBrsBlkMap(blocks, 0n, nb, new Map());
+  const taken = xaAirBrsTakenBlks(blocks, 0n, nb, xaAirBrsTakenParams(xaAirFnParams(fn), new Map()));
+  const res = xaAirBrsRewriteBlks(blocks, 0n, nb, bmap, 0n, taken, null, null);
+  if (al_truthy(head(res))) {
+    return xaAirOptLCfgDce(xaAirOptRebuildFn(fn, tail(res)));
+  } else {
+    return fn;
+  }
+}
+
+/** Re-optimize newly created `__pwf` twins after writable-check elision so LICM, Loop BCE, and BW coalescing fire. */
+// local
+function xaAirOptLPwfReopt(fn) {
+  const nm = xaAirFnName(fn);
+  const nl = al_len(nm);
+  if (((nl > 5n) &&
+    al_equal(al_sub(nm, al_wrap((nl - 5n)), nl), "__pwf") &&
+    al_truthy(xaAirOptLoopEnabledP(fn)))) {
+    const f0 = xaAirOptLFnCore(xaAirOptBrSelectFn(fn));
+    const f1 = xaAirOptLicmFn(f0);
+    const f2 = xaAirOptBwFn(xaAirOptLoopFn(f1));
+    return xaAirOptLO2Post(xaAirOptBrSelectFn(f2));
+  } else {
+    return fn;
+  }
+}
+
+/** True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`. */
+/** @param {bigint} k @param {bigint} b @param {bigint} n */
+function xaAirOptBwUleDomP(vr, k, b, cx, n) {
+  const p = ((al_vec_ref(cx, 5n)).get(b) ?? null);
+  const tm = (((p === null) || (p === b)) ? null : xaAirBlkTerm(xaAirOptBwBlk(p, cx)));
+  const as = ((tm === null) ? null : xaAirTermArgs(tm));
+  if (((tm === null) || (n <= 0n))) {
+    return null;
+  } else if ((al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+    (xaListLen(as) === 3n) &&
+    al_equal(xaAirOptBwRid(nth(1n, as), cx), b) &&
+    (!(al_equal(xaAirOptBwRid(nth(2n, as), cx), b))) &&
+    al_equal(((al_vec_ref(cx, 3n)).get(b) ?? null), [p]) &&
+    al_equal(xaAirOptLoopDefOp(nth(0n, as), cx), "l.ule") &&
+    al_truthy((() => {
+      const ca = xaAirOptLoopDefArgs(nth(0n, as), cx);
+      const k2 = ((xaListLen(ca) === 2n) ? xaAirOptLoopImm(nth(0n, ca)) : null);
+      return (
+        numberp(k2)
+          ? (
+            (k2 >= k)
+              ? (
+                al_truthy(xaAirOptLicmVarP(nth(1n, ca)))
+                  ? al_equal(xaAirOptBwCount(nth(1n, ca), p, cx), vr)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    })()))) {
+    return true;
+  } else {
+    return xaAirOptBwUleDomP(vr, k, p, cx, al_wrap((n - 1n)));
+  }
+}
+
 function xaAirOptLFnPost(fn) {
-  return xaAirWproofLCheck(xaAirOptLvIdTrampFn(xaAirOptPwfFn(fn)));
+  return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFn(fn)))));
 }
 
 function xaAirOptLFnsPreLoop(fns, acc) {
@@ -4737,9 +5065,24 @@ function xaAirOptLFnsPreLoop(fns, acc) {
   }
 }
 
-/** Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes. */
+/** Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA. */
+// local
+function xaAirWproofLCheckPreIpa(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    return xaAirWproofLCheckPreIpa(tail(fns), cons(((xaAirWproofCallsOf(fn) === null) ? fn : xaAirWproofLCheck(fn)), acc));
+  }
+}
+
+/**
+ * Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+ * before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
+ */
 function xaAirPtwPostFnsData(fns, modData) {
-  const fns1 = xaAirIpaLenRangeLMod(fns, modData);
+  const fns0 = xaAirWproofLCheckPreIpa(fns, null);
+  const fns1 = xaAirIpaLenRangeLMod(fns0, modData);
   const fns2 = xaAirIpaSvnmPromoteX64(fns1);
   return xaAirPtwPostFns(fns2, null);
 }
@@ -4781,9 +5124,9 @@ function xaAirOptLoopRangeLo(fs) {
   }
 }
 
-/** True when constant loop limit `lim` minus known IV lower bound is statically `< 8 * c` (versioned loop is dead). */
-/** @param {bigint} c */
-function xaAirOptLoopShortTripP(lim, iv, fx_2, c) {
+/** True when constant loop limit `lim` minus known IV lower bound is statically `< mt * c` (versioned loop is dead). */
+/** @param {bigint} c @param {bigint} mt */
+function xaAirOptLoopShortTripP(lim, iv, fx_2, c, mt) {
   const lv = xaAirOptLoopImm(lim);
   if ((lv === null)) {
     return null;
@@ -4792,7 +5135,7 @@ function xaAirOptLoopShortTripP(lim, iv, fx_2, c) {
     const pval = al_vec_ref(iv, 2n);
     const lo0 = xaAirOptLoopRangeLo(xaAirVValFacts(pnm, al_vec_ref(fx_2, 2n)));
     const lo = ((lo0 === null) ? null : (al_truthy(pval) ? (lo0 * 8n) : lo0));
-    return (al_bool((!(lo === null))) && al_bool(((lv - lo) < al_wrap((8n * c)))));
+    return (al_bool((!(lo === null))) && al_bool(((lv - lo) < al_wrap((mt * c)))));
   }
 }
 

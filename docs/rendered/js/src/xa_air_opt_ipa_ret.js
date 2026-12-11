@@ -2041,25 +2041,29 @@ function xaAirIpaAnySpecP(ks, specs) {
  * `data-kinds` name the `f64` literals).
  */
 function xaAirIpaRetSroa(funcs, dataKinds) {
-  const fm = xaAirSroaFnMap(funcs, new Map());
-  const lcs = xaAirIpaRetLocals(mapKeys(xaAirIpaCalledNames(funcs, new Map())), fm, dataKinds, new Map(), new Map());
-  if ((al_len(lcs) === 0n)) {
+  if ((pairp(funcs) && al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "wasm-compact")))) {
     return funcs;
   } else {
-    const specs = xaAirIpaSpecFix(mapKeys(lcs), lcs, new Map(), fm, al_wrap((al_len(lcs) + 1n)));
-    if ((!(al_truthy(xaAirIpaAnySpecP(mapKeys(specs), specs))))) {
+    const fm = xaAirSroaFnMap(funcs, new Map());
+    const lcs = xaAirIpaRetLocals(mapKeys(xaAirIpaCalledNames(funcs, new Map())), fm, dataKinds, new Map(), new Map());
+    if ((al_len(lcs) === 0n)) {
       return funcs;
     } else {
-      const p1 = xaAirIpaRetSroaLoop(funcs, true, [fm, specs, new Map(), 0n, 0n, 0n, null, lcs], null, null);
-      const p2 = xaAirIpaRetSroaLoop(nth(0n, p1), null, nth(1n, p1), null, null);
-      const c1 = reverse(nth(6n, nth(1n, p2)));
-      const st2 = xaAirIpaStNewFns(nth(1n, p2), null);
-      const p3 = xaAirIpaRetSroaLoop(c1, true, st2, null, null);
-      const p4 = xaAirIpaRetSroaLoop(nth(0n, p3), null, nth(1n, p3), null, null);
-      if ((al_truthy(nth(2n, p1)) || al_truthy(nth(2n, p2)))) {
-        return xaAppendFast(nth(0n, p2), xaAppendFast(nth(0n, p4), reverse(nth(6n, nth(1n, p4)))));
-      } else {
+      const specs = xaAirIpaSpecFix(mapKeys(lcs), lcs, new Map(), fm, al_wrap((al_len(lcs) + 1n)));
+      if ((!(al_truthy(xaAirIpaAnySpecP(mapKeys(specs), specs))))) {
         return funcs;
+      } else {
+        const p1 = xaAirIpaRetSroaLoop(funcs, true, [fm, specs, new Map(), 0n, 0n, 0n, null, lcs], null, null);
+        const p2 = xaAirIpaRetSroaLoop(nth(0n, p1), null, nth(1n, p1), null, null);
+        const c1 = reverse(nth(6n, nth(1n, p2)));
+        const st2 = xaAirIpaStNewFns(nth(1n, p2), null);
+        const p3 = xaAirIpaRetSroaLoop(c1, true, st2, null, null);
+        const p4 = xaAirIpaRetSroaLoop(nth(0n, p3), null, nth(1n, p3), null, null);
+        if ((al_truthy(nth(2n, p1)) || al_truthy(nth(2n, p2)))) {
+          return xaAppendFast(nth(0n, p2), xaAppendFast(nth(0n, p4), reverse(nth(6n, nth(1n, p4)))));
+        } else {
+          return funcs;
+        }
       }
     }
   }

@@ -1,0 +1,41 @@
+;;; lib/ml/recsys_dlrm_cfg.aln -- Zero-tensor DLRM configuration struct and triu index list helper.
+;;;
+;;; 100% pure (--caps none) with zero imports, allowing serving plan/bundle/quant modules to
+;;; reference DlrmCfg without pulling ml.tensor, ml.math_pure, ml.shape, or ml.tensor_kernels.
+
+(module ml.recsys_dlrm_cfg
+  (export DlrmCfg make-dlrmcfg dlrmcfg-p
+          dlrmcfg-num-dense-features dlrmcfg-embedding-dim
+          dlrmcfg-table-names dlrmcfg-table-sizes
+          dlrmcfg-dense-arch-layers dlrmcfg-over-arch-layers
+          dlrmcfg-pooling-mode
+          dlrm-triu-indices-list)
+
+  ;; Hyperparameter configuration for a DLRM (Deep Learning Recommendation Model).
+  (struct DlrmCfg
+    (num-dense-features i64)
+    (embedding-dim i64)
+    (table-names (list str))
+    (table-sizes (list i64))
+    (dense-arch-layers (list i64))
+    (over-arch-layers (list i64))
+    (pooling-mode sym))
+
+  ;; Prepends triangular indices backward, hoisting each row offset to avoid list reversal.
+  (def- triu-flat-loop ((m i64) (r i64) (base i64) (c i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx< r 0) acc)
+      ((fx<= c r) (triu-flat-loop m (fx- r 1) (fx- base m) (fx- m 1) acc))
+      (t (triu-flat-loop m r base (fx- c 1) (cons (fx+ base c) acc)))))
+
+  ;; Returns flat upper-triangular index list for F sparse features and one dense feature.
+  (def dlrm-triu-indices-list ((num-sparse i64)) -> (list i64)
+    (cond
+      ((fx< num-sparse 0)
+       (error "dlrm-triu-indices: num-sparse must be non-negative"))
+      ((fx>= num-sparse 1073741823)
+       (error "dlrm-triu-indices: square feature shape exceeds fixnum range"))
+      (t
+       (let* ((m (fx+ num-sparse 1))
+              (r (fx- m 2)))
+         (triu-flat-loop m r (fx* r m) (fx- m 1) nil))))))

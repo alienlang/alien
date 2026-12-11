@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -445,6 +445,76 @@ func xaGtypTypeHasFnP(t0 any, subst any) any {
 		return nil
 	} else {
 		return xaGtypTypeHasFnLoop([]any{d}, subst)
+	}
+}
+
+// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+// generic newtype application).
+func xaGtypTypeHasNtLoop(stk any, st0 any, subst any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		d := xaGtypDeref(alHead(stk), subst)
+		rem := alTail(stk)
+		if (d == nil) {
+			return xaGtypTypeHasNtLoop(rem, st0, subst)
+		} else if stringp(d) {
+			if alTruthy(xaNtCodeP(d)) {
+				return true
+			} else {
+				return xaGtypTypeHasNtLoop(rem, st0, subst)
+			}
+		} else if (!pairp(d)) {
+			return xaGtypTypeHasNtLoop(rem, st0, subst)
+		} else if (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) {
+			if (stringp(nth(1, d)) && (!(xaNtRep(nth(1, d), st0) == nil))) {
+				return true
+			} else {
+				s1 := xaRevPrepend(nth(2, d), rem)
+				lits := xaNthSafe(3, d)
+				s2 := func() any { if pairp(lits) { return xaRevPrepend(lits, s1) }; return s1 }()
+				return xaGtypTypeHasNtLoop(s2, st0, subst)
+			}
+		} else if alEqual(alHead(d), "h") {
+			lits := xaNthSafe(2, d)
+			return xaGtypTypeHasNtLoop(
+				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				st0,
+				subst,
+			)
+		} else if (alEqual(alHead(d), "?") && pairp(alTail(d))) {
+			return xaGtypTypeHasNtLoop(alCons(nth(1, d), rem), st0, subst)
+		} else if alTruthy(xaGtypOrP(d)) {
+			return xaGtypTypeHasNtLoop(xaRevPrepend(nth(1, d), rem), st0, subst)
+		} else if alTruthy(xaGtypVnP(d)) {
+			return xaGtypTypeHasNtLoop(alCons(nth(2, d), rem), st0, subst)
+		} else if (alEqual(alHead(d), "u") && pairp(alTail(alTail(d)))) {
+			return xaGtypTypeHasNtLoop(alCons(nth(1, d), alCons(nth(2, d), rem)), st0, subst)
+		} else if (alEqual(alHead(d), "fn") && pairp(alTail(alTail(d)))) {
+			return xaGtypTypeHasNtLoop(alCons(nth(2, d), xaRevPrepend(nth(1, d), rem)), st0, subst)
+		} else if (alEqual(alHead(d), "values") && pairp(alTail(d))) {
+			return xaGtypTypeHasNtLoop(xaRevPrepend(nth(1, d), rem), st0, subst)
+		} else {
+			return xaGtypTypeHasNtLoop(rem, st0, subst)
+		}
+	}
+}
+
+// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+func xaGtypTypeHasNtP(t0 any, st0 any, subst any) any {
+	if (xaNteNeededP(st0) == nil) {
+		return nil
+	} else {
+		d := xaGtypDeref(t0, subst)
+		if (d == nil) {
+			return nil
+		} else if stringp(d) {
+			return xaNtCodeP(d)
+		} else if (!pairp(d)) {
+			return nil
+		} else {
+			return xaGtypTypeHasNtLoop([]any{d}, st0, subst)
+		}
 	}
 }
 

@@ -498,6 +498,8 @@
       ((not (offsets-i32-ok-p offsets 0 (len offsets) 0))
        (cons 'err "serve-pool-pad-offsets-i32: offsets must be non-negative and monotonic"))
       ((fx= b b-cap) (cons 'ok offsets))
+      ((fx> (fx* n-tables b-cap) 33554432)
+       (cons 'err "serve-pool-pad-offsets-i32: padded offset count exceeds 33554432 element limit"))
       (t
        (let (((dst !i32-vec) (i32-vec-make (fx+ (fx* n-tables b-cap) 1) 0)))
          (cons 'ok (pad-offsets-i32-tables offsets dst 0 n-tables b b-cap))))))
@@ -541,6 +543,8 @@
       ((not (offsets-i64-ok-p offsets 0 (len offsets) 0))
        (cons 'err "serve-pool-pad-offsets-i64: offsets must be non-negative and monotonic"))
       ((fx= b b-cap) (cons 'ok offsets))
+      ((fx> (fx* n-tables b-cap) 33554432)
+       (cons 'err "serve-pool-pad-offsets-i64: padded offset count exceeds 33554432 element limit"))
       (t
        (let (((dst !i64-vec) (i64-vec-make (fx+ (fx* n-tables b-cap) 1) 0)))
          (cons 'ok (pad-offsets-i64-tables offsets dst 0 n-tables b b-cap))))))
@@ -560,6 +564,8 @@
         ((or (fx< nnz-cap 1) (fx< nnz-cap nnz))
          (cons 'err "serve-pool-pad-indices-i64: require nnz-cap >= max(1, len(indices))"))
         ((fx= nnz nnz-cap) (cons 'ok indices))
+        ((fx> nnz-cap 33554432)
+         (cons 'err "serve-pool-pad-indices-i64: nnz-cap exceeds 33554432 element limit"))
         (t
          (let ((out (copy-i64-loop indices (i64-vec-make nnz-cap 0) 0 nnz)))
            (cons 'ok out))))))

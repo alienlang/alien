@@ -340,10 +340,46 @@ static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
 static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle); /* rt_nccl_p2p.h */
 static void rt_cu_aux_force_join(RtState *st); /* rt_cuda_graph.h */
+#if defined(__linux__)
+/* CUDA 12/13 libcublasLt.so / libcublas.so register lazy C++/driver teardown hooks on first
+ * matmul that run during cuDevicePrimaryCtxRelease() and exit(). Pin already-loaded physical
+ * CUDA/cuBLAS DSOs with RTLD_NOLOAD | RTLD_NODELETE so dlclose() cannot unmap them before
+ * those hooks execute (eliminating SIGSEGV 139 / compute-sanitizer exit errors in both daemon
+ * and shared-library builds without preventing libalien_ml_rt.so itself from unloading). */
+static void rt_pin_cuda_dso_nodelete(void *sym) {
+    if (!sym) return;
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr(sym, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+        void *h = dlopen(dli.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+        if (h) dlclose(h);
+    }
+}
+static void rt_pin_cublas_libs_nodelete(const RtState *st) {
+    if (!st || st->cu.is_mock) return;
+    if (st->cublas.dl_handle && st->cublas.cublasDestroy_v2)
+        rt_pin_cuda_dso_nodelete((void *)(uintptr_t)st->cublas.cublasDestroy_v2);
+    if (st->cublaslt) {
+        static const char *const k_lt[] = {
+            "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"
+        };
+        for (int i = 0; i < 3; ++i) {
+            void *h = dlopen(k_lt[i], RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+            if (h) { dlclose(h); break; }
+        }
+    }
+    if (st->cu.dl_handle && st->cu.cuCtxSetCurrent && (st->cublaslt || st->cublas.dl_handle))
+        rt_pin_cuda_dso_nodelete((void *)(uintptr_t)st->cu.cuCtxSetCurrent);
+}
+#else
+static void rt_pin_cublas_libs_nodelete(const RtState *st) { (void)st; }
+#endif
+
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
+        rt_pin_cublas_libs_nodelete(st);
         rt_cgraph_shutdown_all_prepare(st);
         rt_cu_aux_force_join(st);
         if (st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
@@ -354,14 +390,13 @@ static void rt_cuda_shutdown(RtState *st) {
         /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
         rt_cuda_streams_shutdown(st);
         if (st->cu.stream) (void)rt_cuda_sync(st);
-        /* 3. Libraries: release engine cuBLASLt caches before tearing down cuBLAS/cuBLASLt. */
+        /* 3. Libraries: release engine cuBLASLt caches BEFORE tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);
         if (st->cu.fp8_lt_teardown) st->cu.fp8_lt_teardown(st);
-        rt_cublas_shutdown(st);
-        /* L2: Tear down FP4/FP8 cuBLASLt engines BEFORE rt_cublaslt_shutdown destroys st->cublaslt->handle. */
         if (st->fp4_lt_teardown) st->fp4_lt_teardown(st);
         if (st->flash_b128_teardown) st->flash_b128_teardown(st);
+        rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
         rt_cuda_cast_unbind(st); /* CR9-W1 */
@@ -400,6 +435,16 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.xform_mod) {
             st->cu.cuModuleUnload(st->cu.xform_mod);
             st->cu.xform_mod = NULL;
+        }
+        if (st->cu.xform_det_mod) {
+            st->cu.cuModuleUnload(st->cu.xform_det_mod);
+            st->cu.xform_det_mod = NULL;
+            st->cu.xform_det_fn = NULL;
+        }
+        if (st->cu.flash.det_mod) {
+            st->cu.cuModuleUnload(st->cu.flash.det_mod);
+            st->cu.flash.det_mod = NULL;
+            memset(st->cu.flash.det_fn, 0, sizeof(st->cu.flash.det_fn));
         }
         if (st->cu.flash.mod) {
             st->cu.cuModuleUnload(st->cu.flash.mod);

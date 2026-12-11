@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 171 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -433,6 +433,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_trdyn_bind_of(auto nm, auto binds);
 [[nodiscard]] AlVal xa_trdyn_proj_in(auto stk, auto tp, auto assocs, auto binds);
 [[nodiscard]] AlVal xa_trdyn_assoc_declared_p(auto nm, auto assocs);
+[[nodiscard]] AlVal xa_trdyn_col_sfields(auto fs, auto rem);
+[[nodiscard]] AlVal xa_trdyn_collect_m(auto stk, auto acc, auto ctx);
 [[nodiscard]] AlVal xa_trdyn_dyn_ty_p(auto x, auto ctx);
 [[nodiscard]] AlVal xa_trdyn_pack_form_p(auto x);
 [[nodiscard]] AlVal xa_trdyn_qq_form_p(auto x);
@@ -443,6 +445,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_trdyn_fn_kinds(auto xs, auto acc);
 [[nodiscard]] AlVal xa_trdyn_field_types(auto order, auto selft, auto binds, auto ctx, auto acc);
 [[nodiscard]] AlVal xa_trdyn_method_fty(auto ent, auto selft, auto binds, auto ctx, auto sigma);
+[[nodiscard]] AlVal xa_trdyn_rw_ty_elems(auto xs, auto ctx, auto acc);
+[[nodiscard]] AlVal xa_trdyn_rw_ty1(auto x, auto ctx);
+[[nodiscard]] AlVal xa_trdyn_rw_sfields(auto fs, auto ctx, auto acc);
+[[nodiscard]] AlVal xa_trdyn_rw_pat1(auto p, auto ctx);
+[[nodiscard]] AlVal xa_trdyn_rw_pat_elems(auto xs, auto ctx, auto acc);
+[[nodiscard]] AlVal xa_trdyn_rw_rec_items(auto its, auto ctx, auto acc);
 [[nodiscard]] AlVal xa_trdyn_rw_elems(auto xs, auto ctx, auto acc);
 [[nodiscard]] AlVal xa_trdyn_rw1(auto x, auto ctx);
 [[nodiscard]] AlVal xa_trdyn_rw_qq(auto x, auto depth, auto ctx);
@@ -1065,28 +1073,410 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Every dyn spec written anywhere in a form list (`(dyn spec)` types and `(pack-dyn spec e)` coercions), quoted
-/// data excluded.
-[[nodiscard]] AlVal xa_trdyn_collect(auto stk, auto acc, auto ctx) {
+/// Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+[[nodiscard]] AlVal xa_trdyn_tag_mode(auto xs, auto mode, auto acc) {
+  if (al_is_pair(xs)) {
+    return xa_trdyn_tag_mode(al_tail(xs), mode, al_cons(al_cons(al_head(xs), mode), acc));
+  } else if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return al_reverse(al_cons(al_cons(xs, mode), acc));
+  }
+}
+
+/// Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+[[nodiscard]] AlVal xa_trdyn_push_mode(auto xs, auto mode, auto rem) {
+  if (al_truthy(xa_proper_list_p(xs))) {
+    return xa_append_fast(xa_trdyn_tag_mode(xs, mode, nullptr), rem);
+  } else {
+    return al_cons(al_cons(al_head(xs), mode), al_cons(al_cons(al_tail(xs), mode), rem));
+  }
+}
+
+/// Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+[[nodiscard]] AlVal xa_trdyn_col_params(auto ps, auto rem) {
+  if (!al_is_pair(ps)) {
+    return rem;
+  } else {
+    const auto p = al_head(ps);
+    const auto r1 = al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, p), al_sym("ty")), xa_trdyn_push_mode(al_tail(al_tail(p)), al_sym("expr"), rem)); }, [&]() { return rem; });
+    return xa_trdyn_col_params(al_tail(ps), r1);
+  }
+}
+
+/// Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
+/// typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+[[nodiscard]] AlVal xa_trdyn_col_bnds(auto bs, auto rem) {
+  if (!al_is_pair(bs)) {
+    return rem;
+  } else {
+    const auto b = al_head(bs);
+    const auto r1 = [&]() -> AlVal {
+      if (al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b)))) {
+        const auto r0 = al_cons(al_cons(al_nth(int64_t{1}, b), al_sym("expr")), rem);
+        if (al_is_pair(al_head(b)) && al_is_pair(al_tail(al_head(b)))) {
+          return al_cons(al_cons(al_nth(int64_t{1}, al_head(b)), al_sym("ty")), xa_trdyn_push_mode(al_tail(al_tail(al_head(b))), al_sym("expr"), r0));
+        } else {
+          return r0;
+        }
+      } else {
+        return al_cons(al_cons(b, al_sym("expr")), rem);
+      }
+    }();
+    return xa_trdyn_col_bnds(al_tail(bs), r1);
+  }
+}
+
+/// Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+[[nodiscard]] AlVal xa_trdyn_col_some(auto spec, auto rem) {
+  if (!al_is_pair(spec)) {
+    return rem;
+  } else if (al_is_sym(al_head(spec))) {
+    return xa_trdyn_col_bnds(al_list(spec), rem);
+  } else if (al_is_pair(al_head(spec)) &&
+    al_is_pair(al_tail(spec)) &&
+    al_is_null(al_tail(al_tail(spec))) &&
+    al_is_sym(al_head(al_head(spec))) &&
+    al_is_pair(al_tail(al_head(spec))) &&
+    al_is_null(al_tail(al_tail(al_head(spec)))) &&
+    (!(al_is_pair(al_nth(int64_t{1}, spec)) &&
+      al_is_pair(al_tail(al_nth(int64_t{1}, spec))) &&
+      al_is_null(al_tail(al_tail(al_nth(int64_t{1}, spec))))))) {
+    return xa_trdyn_col_bnds(al_list(spec), rem);
+  } else {
+    return xa_trdyn_col_bnds(spec, rem);
+  }
+}
+
+/// Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+[[nodiscard]] AlVal xa_trdyn_col_sig_tail(auto xs, auto rem) {
+  if (al_is_pair(xs) &&
+    al_is_sym(al_head(xs)) &&
+    (!al_is_null(al_head(xs))) &&
+    al_equal(al_str(al_head(xs)), "->") &&
+    al_is_pair(al_tail(xs))) {
+    return al_cons(al_cons(al_nth(int64_t{1}, xs), al_sym("ty")), xa_trdyn_push_mode(al_tail(al_tail(xs)), al_sym("expr"), rem));
+  } else {
+    return xa_trdyn_push_mode(xs, al_sym("expr"), rem);
+  }
+}
+
+/// Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+[[nodiscard]] AlVal xa_trdyn_col_sfields1(auto fs, auto rem) {
+  return xa_trdyn_col_sfields(fs, rem);
+}
+
+/// Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+[[nodiscard]] AlVal xa_trdyn_col_sfields(auto fs, auto rem) {
+  if (!al_is_pair(fs)) {
+    return rem;
+  } else {
+    const auto f = al_head(fs);
+    const auto r1 = [&]() -> AlVal {
+      if (!al_is_pair(f)) {
+        return rem;
+      } else if (al_is_pair(al_head(f))) {
+        return xa_trdyn_col_sfields1(f, rem);
+      } else if (al_is_pair(al_tail(f))) {
+        return al_cons(al_cons(al_nth(int64_t{1}, f), al_sym("ty")), xa_trdyn_push_mode(al_tail(al_tail(f)), al_sym("expr"), rem));
+      } else {
+        return rem;
+      }
+    }();
+    return xa_trdyn_col_sfields(al_tail(fs), r1);
+  }
+}
+
+/// Pushes `data` variant specs `(V field...)` onto `rem`.
+[[nodiscard]] AlVal xa_trdyn_col_dvars(auto vs, auto rem) {
+  if (!al_is_pair(vs)) {
+    return rem;
+  } else {
+    const auto v = al_head(vs);
+    return xa_trdyn_col_dvars(
+      al_tail(vs),
+      al_if(al_is_pair(v), [&]() { return xa_trdyn_col_sfields(al_tail(v), rem); }, [&]() { return rem; })
+    );
+  }
+}
+
+/// Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+[[nodiscard]] AlVal xa_trdyn_col_case_cls(auto cls, auto rem) {
+  if (!al_is_pair(cls)) {
+    return rem;
+  } else {
+    const auto cl = al_head(cls);
+    return xa_trdyn_col_case_cls(
+      al_tail(cls),
+      al_if(al_is_pair(cl), [&]() { return xa_trdyn_push_mode(al_tail(cl), al_sym("expr"), rem); }, [&]() { return rem; })
+    );
+  }
+}
+
+/// Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+[[nodiscard]] AlVal xa_trdyn_col_mcls(auto cls, auto recv_p, auto rem) {
+  if (!al_is_pair(cls)) {
+    return rem;
+  } else {
+    const auto cl = al_head(cls);
+    const auto r1 = [&]() -> AlVal {
+      if (al_is_pair(cl)) {
+        const auto pat = al_head(cl);
+        const auto r0 = xa_trdyn_push_mode(al_tail(cl), al_sym("expr"), rem);
+        if (al_truthy(recv_p) && al_truthy(xa_trdyn_head_p(pat, ":after"))) {
+          return xa_trdyn_push_mode(al_tail(pat), al_sym("expr"), r0);
+        } else {
+          return al_cons(al_cons(pat, al_sym("pat")), r0);
+        }
+      } else {
+        return rem;
+      }
+    }();
+    return xa_trdyn_col_mcls(al_tail(cls), recv_p, r1);
+  }
+}
+
+/// Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+[[nodiscard]] AlVal xa_trdyn_col_rec_items(auto its, auto rem) {
+  if (!al_is_pair(its)) {
+    return rem;
+  } else {
+    const auto it = al_head(its);
+    const auto r1 = [&]() -> AlVal {
+      if (!(al_is_pair(it) && al_truthy(xa_proper_list_p(it)))) {
+        return rem;
+      } else {
+        const auto n = xa_list_len(it);
+        if (al_equal(n, int64_t{4})) {
+          return al_cons(al_cons(al_nth(int64_t{3}, it), al_sym("expr")), rem);
+        } else if (al_equal(n, int64_t{3})) {
+          return al_cons(al_cons(al_nth(int64_t{2}, it), al_sym("pat")), rem);
+        } else if (al_equal(n, int64_t{2})) {
+          return al_cons(al_cons(al_nth(int64_t{1}, it), al_sym("pat")), rem);
+        } else {
+          return rem;
+        }
+      }
+    }();
+    return xa_trdyn_col_rec_items(al_tail(its), r1);
+  }
+}
+
+/// Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+[[nodiscard]] AlVal xa_trdyn_col_impl(auto es, auto rem) {
+  if (!al_is_pair(es)) {
+    return rem;
+  } else {
+    const auto e = al_head(es);
+    const auto r1 = [&]() -> AlVal {
+      if (al_truthy(xa_trdyn_head_p(e, ":type")) &&
+        al_is_pair(al_tail(e)) &&
+        al_is_pair(al_tail(al_tail(e)))) {
+        return al_cons(al_cons(al_nth(int64_t{2}, e), al_sym("ty")), rem);
+      } else {
+        return al_cons(al_cons(e, al_sym("expr")), rem);
+      }
+    }();
+    return xa_trdyn_col_impl(al_tail(es), r1);
+  }
+}
+
+/// Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+[[nodiscard]] AlVal xa_trdyn_col_expr_step(auto x, auto rem, auto acc, auto ctx) {
+  if (!(al_is_sym(al_head(x)) && (!al_is_null(al_head(x))))) {
+    return xa_trdyn_collect_m(xa_trdyn_push_mode(x, al_sym("expr"), rem), acc, ctx);
+  } else {
+    const auto hn = al_string_downcase(al_str(al_head(x)));
+    const auto args = al_tail(x);
+    if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
+      return xa_trdyn_collect_m(rem, acc, ctx);
+    } else if (al_truthy(xa_trdyn_qq_form_p(x))) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_push_mode(xa_trdyn_qq_holes(x, nullptr), al_sym("expr"), rem),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_trdyn_pack_form_p(x))) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_push_mode(al_tail(args), al_sym("expr"), rem),
+        al_if(al_truthy(xa_trdyn_ty_name(al_head(args))), [&]() { return acc; }, [&]() { return al_cons(al_head(args), acc); }),
+        ctx
+      );
+    } else if (al_equal(hn, "case") && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_head(args), al_sym("expr")), xa_trdyn_col_case_cls(al_tail(args), rem)),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(hn, "let", "let*", "par-let")) && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_col_bnds(al_head(args), xa_trdyn_push_mode(al_tail(args), al_sym("expr"), rem)),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(hn, "mv-let", "bind")) && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_col_params(
+          al_head(args),
+          xa_trdyn_push_mode(al_tail(args), al_sym("expr"), rem)
+        ),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(hn, "if-some", "when-some")) && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_col_some(al_head(args), xa_trdyn_push_mode(al_tail(args), al_sym("expr"), rem)),
+        acc,
+        ctx
+      );
+    } else if (al_equal(hn, "match") && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_head(args), al_sym("expr")), xa_trdyn_col_mcls(al_tail(args), nullptr, rem)),
+        acc,
+        ctx
+      );
+    } else if (al_equal(hn, "recv-match")) {
+      return xa_trdyn_collect_m(xa_trdyn_col_mcls(args, true, rem), acc, ctx);
+    } else if (al_truthy(xa_str_in(hn, "if-match", "when-match")) && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_head(args), al_sym("pat")), xa_trdyn_push_mode(al_tail(args), al_sym("expr"), rem)),
+        acc,
+        ctx
+      );
+    } else if (al_equal(hn, "lambda") && al_is_pair(args)) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_col_params(al_head(args), xa_trdyn_col_sig_tail(al_tail(args), rem)),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(hn, "def", "def-", "defun", "defun-local")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      const auto r1 = xa_trdyn_col_params(
+        al_nth(int64_t{1}, args),
+        xa_trdyn_col_sig_tail(al_tail(al_tail(args)), rem)
+      );
+      const auto r2 = al_if(al_is_pair(al_head(args)), [&]() { return xa_trdyn_push_mode(al_tail(al_head(args)), al_sym("ty"), r1); }, [&]() { return r1; });
+      return xa_trdyn_collect_m(r2, acc, ctx);
+    } else if (al_truthy(xa_str_in(hn, "struct", "defstruct")) && al_is_pair(args)) {
+      return xa_trdyn_collect_m(xa_trdyn_col_sfields(al_tail(args), rem), acc, ctx);
+    } else if (al_equal(hn, "data") && al_is_pair(args)) {
+      return xa_trdyn_collect_m(xa_trdyn_col_dvars(al_tail(args), rem), acc, ctx);
+    } else if (al_truthy(xa_str_in(hn, "type", "newtype")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_nth(int64_t{1}, args), al_sym("ty")), rem),
+        acc,
+        ctx
+      );
+    } else if (al_equal(hn, "impl") && al_is_pair(args)) {
+      return xa_trdyn_collect_m(xa_trdyn_col_impl(al_tail(args), rem), acc, ctx);
+    } else if (al_equal(hn, "__xa_mod_top") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_nth(int64_t{1}, args), al_sym("expr")), rem),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(
+      hn,
+      "__xa_struct_meta",
+      "__xa_data_meta",
+      "__xa_type_meta",
+      "__xa_newtype_meta",
+      "__xa_trait_meta",
+      "__xa_trait_meta2"
+    ))) {
+      return xa_trdyn_collect_m(xa_trdyn_push_mode(args, al_sym("ty"), rem), acc, ctx);
+    } else if (al_equal(hn, "__xa_uniq") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+      const auto q = xa_nth_safe(int64_t{2}, args);
+      const auto r1 = al_if((al_truthy(xa_trdyn_head_p(q, "quote")) && al_is_pair(al_tail(q))), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, q), al_sym("ty")), rem); }, [&]() { return rem; });
+      return xa_trdyn_collect_m(
+        al_cons(al_cons(al_nth(int64_t{1}, args), al_sym("expr")), r1),
+        acc,
+        ctx
+      );
+    } else if (al_truthy(xa_str_in(hn, "law", "bidi-law", "verify-theorem")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      return xa_trdyn_collect_m(
+        xa_trdyn_col_params(
+          al_nth(int64_t{1}, args),
+          xa_trdyn_push_mode(al_tail(al_tail(args)), al_sym("expr"), rem)
+        ),
+        acc,
+        ctx
+      );
+    } else {
+      return xa_trdyn_collect_m(xa_trdyn_push_mode(args, al_sym("expr"), rem), acc, ctx);
+    }
+  }
+}
+
+/// Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
+/// and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
+/// datum lists as dyn types.
+[[nodiscard]] AlVal xa_trdyn_collect_m(auto stk, auto acc, auto ctx) {
   if (al_is_null(stk)) {
     return acc;
-  } else if (al_is_null(al_is_pair(al_head(stk)))) {
-    return xa_trdyn_collect(al_tail(stk), acc, ctx);
-  } else if (al_truthy(xa_trdyn_head_p(al_head(stk), "quote"))) {
-    return xa_trdyn_collect(al_tail(stk), acc, ctx);
-  } else if (al_truthy(xa_trdyn_qq_form_p(al_head(stk)))) {
-    return xa_trdyn_collect(xa_trdyn_qq_holes(al_head(stk), al_tail(stk)), acc, ctx);
-  } else if (al_truthy(xa_trdyn_dyn_ty_p(al_head(stk), ctx))) {
-    return xa_trdyn_collect(al_tail(stk), al_cons(al_nth(int64_t{1}, al_head(stk)), acc), ctx);
-  } else if (al_truthy(xa_trdyn_pack_form_p(al_head(stk)))) {
-    return xa_trdyn_collect(
-      xa_append_fast(al_tail(al_tail(al_head(stk))), al_tail(stk)),
-      al_if(al_truthy(xa_trdyn_ty_name(al_nth(int64_t{1}, al_head(stk)))), [&]() { return acc; }, [&]() { return al_cons(al_nth(int64_t{1}, al_head(stk)), acc); }),
-      ctx
-    );
   } else {
-    return xa_trdyn_collect(xa_trdyn_push_elems(al_head(stk), al_tail(stk)), acc, ctx);
+    const auto it = al_head(stk);
+    const auto x = al_head(it);
+    const auto mode = al_tail(it);
+    const auto rem = al_tail(stk);
+    if (al_is_null(al_is_pair(x))) {
+      return xa_trdyn_collect_m(rem, acc, ctx);
+    } else if (al_eq(mode, al_sym("ty"))) {
+      if (al_truthy(xa_trdyn_head_p(x, "quote")) || al_truthy(xa_trdyn_head_p(x, "__xa_vec_lit"))) {
+        return xa_trdyn_collect_m(rem, acc, ctx);
+      } else if (al_truthy(xa_trdyn_qq_form_p(x))) {
+        return xa_trdyn_collect_m(
+          xa_trdyn_push_mode(xa_trdyn_qq_holes(x, nullptr), al_sym("expr"), rem),
+          acc,
+          ctx
+        );
+      } else if (al_truthy(xa_trdyn_dyn_ty_p(x, ctx))) {
+        return xa_trdyn_collect_m(rem, al_cons(al_nth(int64_t{1}, x), acc), ctx);
+      } else if (al_truthy(xa_trdyn_pack_form_p(x))) {
+        return xa_trdyn_collect_m(
+          xa_trdyn_push_mode(al_tail(al_tail(x)), al_sym("expr"), rem),
+          al_if(al_truthy(xa_trdyn_ty_name(al_nth(int64_t{1}, x))), [&]() { return acc; }, [&]() { return al_cons(al_nth(int64_t{1}, x), acc); }),
+          ctx
+        );
+      } else {
+        return xa_trdyn_collect_m(xa_trdyn_push_mode(x, al_sym("ty"), rem), acc, ctx);
+      }
+    } else if (al_eq(mode, al_sym("pat"))) {
+      if (al_truthy(xa_trdyn_head_p(x, "quote")) || al_truthy(xa_trdyn_head_p(x, "__xa_vec_lit"))) {
+        return xa_trdyn_collect_m(rem, acc, ctx);
+      } else if (al_truthy(xa_trdyn_head_p(x, ":")) &&
+        al_truthy(xa_proper_list_p(x)) &&
+        al_equal(xa_list_len(x), int64_t{3})) {
+        return xa_trdyn_collect_m(
+          al_cons(al_cons(al_nth(int64_t{1}, x), al_sym("pat")), al_cons(al_cons(al_nth(int64_t{2}, x), al_sym("ty")), rem)),
+          acc,
+          ctx
+        );
+      } else if (al_truthy(xa_trdyn_head_p(x, "record"))) {
+        return xa_trdyn_collect_m(xa_trdyn_col_rec_items(al_tail(x), rem), acc, ctx);
+      } else {
+        return xa_trdyn_collect_m(xa_trdyn_push_mode(al_tail(x), al_sym("pat"), rem), acc, ctx);
+      }
+    } else {
+      return xa_trdyn_col_expr_step(x, rem, acc, ctx);
+    }
   }
+}
+
+/// Every dyn spec written in type positions or `(pack-dyn spec e)` coercions of a form list, quoted data and
+/// non-type positions (`let` bindings, `case` keys, expression calls) excluded.
+[[nodiscard]] AlVal xa_trdyn_collect(auto stk, auto acc, auto ctx) {
+  return xa_trdyn_collect_m(xa_trdyn_tag_mode(stk, al_sym("expr"), nullptr), acc, ctx);
+}
+
+/// Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+[[nodiscard]] AlVal xa_trdyn_collect_ty(auto stk, auto acc, auto ctx) {
+  return xa_trdyn_collect_m(xa_trdyn_tag_mode(stk, al_sym("ty"), nullptr), acc, ctx);
 }
 
 /// Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
@@ -1345,12 +1735,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   );
 }
 
-/// Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-/// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
-[[nodiscard]] AlVal xa_trdyn_rw(auto x, auto ctx) {
+/// Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+[[nodiscard]] AlVal xa_trdyn_rw_ty(auto x, auto ctx) {
   if (al_is_null(al_is_pair(x))) {
     return x;
-  } else if (al_truthy(xa_trdyn_head_p(x, "quote"))) {
+  } else if (al_truthy(xa_trdyn_head_p(x, "quote")) || al_truthy(xa_trdyn_head_p(x, "__xa_vec_lit"))) {
     return x;
   } else if (al_truthy(xa_trdyn_qq_form_p(x))) {
     return al_list(al_head(x), xa_trdyn_rw_qq(al_nth(int64_t{1}, x), int64_t{0}, ctx));
@@ -1359,7 +1748,326 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else if (al_truthy(xa_trdyn_pack_form_p(x))) {
     return al_cons(al_head(x), al_cons(xa_trdyn_nominal(al_nth(int64_t{1}, x), ctx), xa_trdyn_rw_elems(al_tail(al_tail(x)), ctx, nullptr)));
   } else {
+    return xa_trdyn_rw_ty_elems(x, ctx, nullptr);
+  }
+}
+
+/// Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+[[nodiscard]] AlVal xa_trdyn_rw_ty_elems(auto xs, auto ctx, auto acc) {
+  if (al_is_pair(xs)) {
+    return xa_trdyn_rw_ty_elems(al_tail(xs), ctx, al_cons(xa_trdyn_rw_ty1(al_head(xs), ctx), acc));
+  } else {
+    return xa_rev_prepend(acc, xs);
+  }
+}
+
+/// Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+[[nodiscard]] AlVal xa_trdyn_rw_ty1(auto x, auto ctx) {
+  return xa_trdyn_rw_ty(x, ctx);
+}
+
+/// Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+[[nodiscard]] AlVal xa_trdyn_rw_params(auto ps, auto ctx, auto acc) {
+  if (!al_is_pair(ps)) {
+    return xa_rev_prepend(acc, ps);
+  } else {
+    const auto p = al_head(ps);
+    const auto np = al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return al_cons(al_head(p), al_cons(xa_trdyn_rw_ty1(al_nth(int64_t{1}, p), ctx), xa_trdyn_rw_elems(al_tail(al_tail(p)), ctx, nullptr))); }, [&]() { return p; });
+    return xa_trdyn_rw_params(al_tail(ps), ctx, al_cons(np, acc));
+  }
+}
+
+/// Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+[[nodiscard]] AlVal xa_trdyn_rw_bnds(auto bs, auto ctx, auto acc) {
+  if (!al_is_pair(bs)) {
+    return xa_rev_prepend(acc, bs);
+  } else {
+    const auto b = al_head(bs);
+    const auto nb = [&]() -> AlVal {
+      if (al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b)))) {
+        const auto nlhs = al_if((al_is_pair(al_head(b)) && al_is_pair(al_tail(al_head(b)))), [&]() { return al_cons(al_head(al_head(b)), al_cons(xa_trdyn_rw_ty1(al_nth(int64_t{1}, al_head(b)), ctx), xa_trdyn_rw_elems(al_tail(al_tail(al_head(b))), ctx, nullptr))); }, [&]() { return al_head(b); });
+        return al_list(nlhs, xa_trdyn_rw1(al_nth(int64_t{1}, b), ctx));
+      } else {
+        return xa_trdyn_rw1(b, ctx);
+      }
+    }();
+    return xa_trdyn_rw_bnds(al_tail(bs), ctx, al_cons(nb, acc));
+  }
+}
+
+/// Rewrites `if-some`/`when-some` binding spec.
+[[nodiscard]] AlVal xa_trdyn_rw_some(auto spec, auto ctx) {
+  if (!al_is_pair(spec)) {
+    return spec;
+  } else if (al_is_sym(al_head(spec))) {
+    return al_head(xa_trdyn_rw_bnds(al_list(spec), ctx, nullptr));
+  } else if (al_is_pair(al_head(spec)) &&
+    al_is_pair(al_tail(spec)) &&
+    al_is_null(al_tail(al_tail(spec))) &&
+    al_is_sym(al_head(al_head(spec))) &&
+    al_is_pair(al_tail(al_head(spec))) &&
+    al_is_null(al_tail(al_tail(al_head(spec)))) &&
+    (!(al_is_pair(al_nth(int64_t{1}, spec)) &&
+      al_is_pair(al_tail(al_nth(int64_t{1}, spec))) &&
+      al_is_null(al_tail(al_tail(al_nth(int64_t{1}, spec))))))) {
+    return al_head(xa_trdyn_rw_bnds(al_list(spec), ctx, nullptr));
+  } else {
+    return xa_trdyn_rw_bnds(spec, ctx, nullptr);
+  }
+}
+
+/// Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+[[nodiscard]] AlVal xa_trdyn_rw_sig_tail(auto xs, auto ctx) {
+  if (al_is_pair(xs) &&
+    al_is_sym(al_head(xs)) &&
+    (!al_is_null(al_head(xs))) &&
+    al_equal(al_str(al_head(xs)), "->") &&
+    al_is_pair(al_tail(xs))) {
+    return al_cons(al_head(xs), al_cons(xa_trdyn_rw_ty1(al_nth(int64_t{1}, xs), ctx), xa_trdyn_rw_elems(al_tail(al_tail(xs)), ctx, nullptr)));
+  } else {
+    return xa_trdyn_rw_elems(xs, ctx, nullptr);
+  }
+}
+
+/// Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+[[nodiscard]] AlVal xa_trdyn_rw_sfields1(auto fs, auto ctx) {
+  return xa_trdyn_rw_sfields(fs, ctx, nullptr);
+}
+
+/// Rewrites `struct`/`defstruct` or `data`-variant field specs.
+[[nodiscard]] AlVal xa_trdyn_rw_sfields(auto fs, auto ctx, auto acc) {
+  if (!al_is_pair(fs)) {
+    return xa_rev_prepend(acc, fs);
+  } else {
+    const auto f = al_head(fs);
+    const auto nf = [&]() -> AlVal {
+      if (!al_is_pair(f)) {
+        return f;
+      } else if (al_is_pair(al_head(f))) {
+        return xa_trdyn_rw_sfields1(f, ctx);
+      } else if (al_is_pair(al_tail(f))) {
+        return al_cons(al_head(f), al_cons(xa_trdyn_rw_ty1(al_nth(int64_t{1}, f), ctx), xa_trdyn_rw_elems(al_tail(al_tail(f)), ctx, nullptr)));
+      } else {
+        return f;
+      }
+    }();
+    return xa_trdyn_rw_sfields(al_tail(fs), ctx, al_cons(nf, acc));
+  }
+}
+
+/// Rewrites `data` variant specs `(V field...)`.
+[[nodiscard]] AlVal xa_trdyn_rw_dvars(auto vs, auto ctx, auto acc) {
+  if (!al_is_pair(vs)) {
+    return xa_rev_prepend(acc, vs);
+  } else {
+    const auto v = al_head(vs);
+    const auto nv = al_if(al_is_pair(v), [&]() { return al_cons(al_head(v), xa_trdyn_rw_sfields(al_tail(v), ctx, nullptr)); }, [&]() { return v; });
+    return xa_trdyn_rw_dvars(al_tail(vs), ctx, al_cons(nv, acc));
+  }
+}
+
+/// Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+[[nodiscard]] AlVal xa_trdyn_rw_case_cls(auto cls, auto ctx, auto acc) {
+  if (!al_is_pair(cls)) {
+    return xa_rev_prepend(acc, cls);
+  } else {
+    const auto cl = al_head(cls);
+    const auto ncl = al_if(al_is_pair(cl), [&]() { return al_cons(al_head(cl), xa_trdyn_rw_elems(al_tail(cl), ctx, nullptr)); }, [&]() { return cl; });
+    return xa_trdyn_rw_case_cls(al_tail(cls), ctx, al_cons(ncl, acc));
+  }
+}
+
+/// Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+[[nodiscard]] AlVal xa_trdyn_rw_pat(auto p, auto ctx) {
+  if (!al_is_pair(p)) {
+    return p;
+  } else if (al_truthy(xa_trdyn_head_p(p, "quote")) || al_truthy(xa_trdyn_head_p(p, "__xa_vec_lit"))) {
+    return p;
+  } else if (al_truthy(xa_trdyn_head_p(p, ":")) &&
+    al_truthy(xa_proper_list_p(p)) &&
+    al_equal(xa_list_len(p), int64_t{3})) {
+    return al_list(
+      al_head(p),
+      xa_trdyn_rw_pat1(al_nth(int64_t{1}, p), ctx),
+      xa_trdyn_rw_ty1(al_nth(int64_t{2}, p), ctx)
+    );
+  } else if (al_truthy(xa_trdyn_head_p(p, "record"))) {
+    return al_cons(al_head(p), xa_trdyn_rw_rec_items(al_tail(p), ctx, nullptr));
+  } else {
+    return al_cons(al_head(p), xa_trdyn_rw_pat_elems(al_tail(p), ctx, nullptr));
+  }
+}
+
+/// Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+[[nodiscard]] AlVal xa_trdyn_rw_pat1(auto p, auto ctx) {
+  return xa_trdyn_rw_pat(p, ctx);
+}
+
+/// Rewrites sub-pattern list elements in `'pat` mode.
+[[nodiscard]] AlVal xa_trdyn_rw_pat_elems(auto xs, auto ctx, auto acc) {
+  if (al_is_pair(xs)) {
+    return xa_trdyn_rw_pat_elems(
+      al_tail(xs),
+      ctx,
+      al_cons(xa_trdyn_rw_pat1(al_head(xs), ctx), acc)
+    );
+  } else {
+    return xa_rev_prepend(acc, xs);
+  }
+}
+
+/// Rewrites `(record ...)` pattern field items.
+[[nodiscard]] AlVal xa_trdyn_rw_rec_items(auto its, auto ctx, auto acc) {
+  if (!al_is_pair(its)) {
+    return xa_rev_prepend(acc, its);
+  } else {
+    const auto it = al_head(its);
+    const auto nit = [&]() -> AlVal {
+      if (!(al_is_pair(it) && al_truthy(xa_proper_list_p(it)))) {
+        return it;
+      } else {
+        const auto n = xa_list_len(it);
+        if (al_equal(n, int64_t{4})) {
+          return al_list(
+            al_nth(int64_t{0}, it),
+            al_nth(int64_t{1}, it),
+            al_nth(int64_t{2}, it),
+            xa_trdyn_rw1(al_nth(int64_t{3}, it), ctx)
+          );
+        } else if (al_equal(n, int64_t{3})) {
+          return al_list(
+            al_nth(int64_t{0}, it),
+            al_nth(int64_t{1}, it),
+            xa_trdyn_rw_pat1(al_nth(int64_t{2}, it), ctx)
+          );
+        } else if (al_equal(n, int64_t{2})) {
+          return al_list(al_nth(int64_t{0}, it), xa_trdyn_rw_pat1(al_nth(int64_t{1}, it), ctx));
+        } else {
+          return it;
+        }
+      }
+    }();
+    return xa_trdyn_rw_rec_items(al_tail(its), ctx, al_cons(nit, acc));
+  }
+}
+
+/// Rewrites `match` / `recv-match` clauses.
+[[nodiscard]] AlVal xa_trdyn_rw_mcls(auto cls, auto recv_p, auto ctx, auto acc) {
+  if (!al_is_pair(cls)) {
+    return xa_rev_prepend(acc, cls);
+  } else {
+    const auto cl = al_head(cls);
+    const auto ncl = [&]() -> AlVal {
+      if (al_is_pair(cl)) {
+        const auto pat = al_head(cl);
+        return al_cons(al_if((al_truthy(recv_p) && al_truthy(xa_trdyn_head_p(pat, ":after"))), [&]() { return al_cons(al_head(pat), xa_trdyn_rw_elems(al_tail(pat), ctx, nullptr)); }, [&]() { return xa_trdyn_rw_pat1(pat, ctx); }), xa_trdyn_rw_elems(al_tail(cl), ctx, nullptr));
+      } else {
+        return cl;
+      }
+    }();
+    return xa_trdyn_rw_mcls(al_tail(cls), recv_p, ctx, al_cons(ncl, acc));
+  }
+}
+
+/// Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+[[nodiscard]] AlVal xa_trdyn_rw_impl(auto es, auto ctx, auto acc) {
+  if (!al_is_pair(es)) {
+    return xa_rev_prepend(acc, es);
+  } else {
+    const auto e = al_head(es);
+    const auto ne = [&]() -> AlVal {
+      if (al_truthy(xa_trdyn_head_p(e, ":type")) &&
+        al_is_pair(al_tail(e)) &&
+        al_is_pair(al_tail(al_tail(e)))) {
+        return al_list(
+          al_nth(int64_t{0}, e),
+          al_nth(int64_t{1}, e),
+          xa_trdyn_rw_ty1(al_nth(int64_t{2}, e), ctx)
+        );
+      } else {
+        return xa_trdyn_rw1(e, ctx);
+      }
+    }();
+    return xa_trdyn_rw_impl(al_tail(es), ctx, al_cons(ne, acc));
+  }
+}
+
+/// Rewrites `(dyn spec)` in type positions and `(pack-dyn spec e)` in expressions of a form/expression tree,
+/// leaving quoted data, quasiquote templates (outside holes), `case` datum lists, `let` binder pairs, and
+/// expression calls `(dyn ...)` untouched.
+[[nodiscard]] AlVal xa_trdyn_rw(auto x, auto ctx) {
+  if (al_is_null(al_is_pair(x))) {
+    return x;
+  } else if (!(al_is_sym(al_head(x)) && (!al_is_null(al_head(x))))) {
     return xa_trdyn_rw_elems(x, ctx, nullptr);
+  } else {
+    const auto hd = al_head(x);
+    const auto hn = al_string_downcase(al_str(al_head(x)));
+    const auto args = al_tail(x);
+    if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
+      return x;
+    } else if (al_truthy(xa_trdyn_qq_form_p(x))) {
+      return al_list(hd, xa_trdyn_rw_qq(al_head(args), int64_t{0}, ctx));
+    } else if (al_truthy(xa_trdyn_pack_form_p(x))) {
+      return al_cons(hd, al_cons(xa_trdyn_nominal(al_head(args), ctx), xa_trdyn_rw_elems(al_tail(args), ctx, nullptr)));
+    } else if (al_equal(hn, "case") && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw1(al_head(args), ctx), xa_trdyn_rw_case_cls(al_tail(args), ctx, nullptr)));
+    } else if (al_truthy(xa_str_in(hn, "let", "let*", "par-let")) && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw_bnds(al_head(args), ctx, nullptr), xa_trdyn_rw_elems(al_tail(args), ctx, nullptr)));
+    } else if (al_truthy(xa_str_in(hn, "mv-let", "bind")) && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw_params(al_head(args), ctx, nullptr), xa_trdyn_rw_elems(al_tail(args), ctx, nullptr)));
+    } else if (al_truthy(xa_str_in(hn, "if-some", "when-some")) && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw_some(al_head(args), ctx), xa_trdyn_rw_elems(al_tail(args), ctx, nullptr)));
+    } else if (al_equal(hn, "match") && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw1(al_head(args), ctx), xa_trdyn_rw_mcls(al_tail(args), nullptr, ctx, nullptr)));
+    } else if (al_equal(hn, "recv-match")) {
+      return al_cons(hd, xa_trdyn_rw_mcls(args, true, ctx, nullptr));
+    } else if (al_truthy(xa_str_in(hn, "if-match", "when-match")) && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw_pat1(al_head(args), ctx), xa_trdyn_rw_elems(al_tail(args), ctx, nullptr)));
+    } else if (al_equal(hn, "lambda") && al_is_pair(args)) {
+      return al_cons(hd, al_cons(xa_trdyn_rw_params(al_head(args), ctx, nullptr), xa_trdyn_rw_sig_tail(al_tail(args), ctx)));
+    } else if (al_truthy(xa_str_in(hn, "def", "def-", "defun", "defun-local")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      const auto nhdr = al_if(al_is_pair(al_head(args)), [&]() { return al_cons(al_head(al_head(args)), xa_trdyn_rw_ty_elems(al_tail(al_head(args)), ctx, nullptr)); }, [&]() { return al_head(args); });
+      return al_cons(hd, al_cons(nhdr, al_cons(xa_trdyn_rw_params(al_nth(int64_t{1}, args), ctx, nullptr), xa_trdyn_rw_sig_tail(al_tail(al_tail(args)), ctx))));
+    } else if (al_truthy(xa_str_in(hn, "struct", "defstruct")) && al_is_pair(args)) {
+      return al_cons(hd, al_cons(al_head(args), xa_trdyn_rw_sfields(al_tail(args), ctx, nullptr)));
+    } else if (al_equal(hn, "data") && al_is_pair(args)) {
+      return al_cons(hd, al_cons(al_head(args), xa_trdyn_rw_dvars(al_tail(args), ctx, nullptr)));
+    } else if (al_truthy(xa_str_in(hn, "type", "newtype")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      return al_cons(hd, al_cons(al_head(args), al_cons(xa_trdyn_rw_ty1(al_nth(int64_t{1}, args), ctx), al_tail(al_tail(args)))));
+    } else if (al_equal(hn, "impl") && al_is_pair(args)) {
+      return al_cons(hd, al_cons(al_head(args), xa_trdyn_rw_impl(al_tail(args), ctx, nullptr)));
+    } else if (al_equal(hn, "__xa_mod_top") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+      return al_list(hd, al_head(args), xa_trdyn_rw1(al_nth(int64_t{1}, args), ctx));
+    } else if (al_truthy(xa_str_in(
+      hn,
+      "__xa_struct_meta",
+      "__xa_data_meta",
+      "__xa_type_meta",
+      "__xa_newtype_meta",
+      "__xa_trait_meta",
+      "__xa_trait_meta2"
+    ))) {
+      return al_cons(hd, xa_trdyn_rw_ty_elems(args, ctx, nullptr));
+    } else if (al_equal(hn, "__xa_uniq") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+      const auto q = xa_nth_safe(int64_t{2}, args);
+      const auto nq = al_if((al_truthy(xa_trdyn_head_p(q, "quote")) && al_is_pair(al_tail(q))), [&]() { return al_list(al_head(q), xa_trdyn_rw_ty1(al_nth(int64_t{1}, q), ctx)); }, [&]() { return q; });
+      if (al_is_pair(al_tail(al_tail(args)))) {
+        return al_cons(hd, al_cons(al_head(args), al_cons(xa_trdyn_rw1(al_nth(int64_t{1}, args), ctx), al_cons(nq, al_tail(al_tail(al_tail(args)))))));
+      } else {
+        return al_list(hd, al_head(args), xa_trdyn_rw1(al_nth(int64_t{1}, args), ctx));
+      }
+    } else if (al_truthy(xa_str_in(hn, "law", "bidi-law", "verify-theorem")) &&
+      al_is_pair(args) &&
+      al_is_pair(al_tail(args))) {
+      return al_cons(hd, al_cons(al_head(args), al_cons(xa_trdyn_rw_params(al_nth(int64_t{1}, args), ctx, nullptr), xa_trdyn_rw_elems(al_tail(al_tail(args)), ctx, nullptr))));
+    } else {
+      return al_cons(hd, xa_trdyn_rw_elems(args, ctx, nullptr));
+    }
   }
 }
 
@@ -1496,7 +2204,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return xa_trdyn_trec_specs(
       al_tail(tns),
       ctx,
-      xa_trdyn_collect(xa_trdyn_trec_types(xa_trmp_trec(al_head(tns), ctx)), acc, ctx)
+      xa_trdyn_collect_ty(xa_trdyn_trec_types(xa_trmp_trec(al_head(tns), ctx)), acc, ctx)
     );
   }
 }
@@ -1567,7 +2275,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
               nullptr
             ),
             int64_t{3},
-            xa_trdyn_rw(al_nth(int64_t{3}, r), ctx),
+            xa_trdyn_rw_ty(al_nth(int64_t{3}, r), ctx),
             nullptr
           );
         } else {
@@ -1586,7 +2294,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return xa_trdyn_rw_ps(
       al_tail(ps),
       ctx,
-      al_cons(al_if(al_is_pair(al_head(ps)), [&]() { return al_cons(al_head(al_head(ps)), xa_trdyn_rw(al_tail(al_head(ps)), ctx)); }, [&]() { return al_head(ps); }), acc)
+      al_cons(al_if(al_is_pair(al_head(ps)), [&]() { return al_cons(al_head(al_head(ps)), xa_trdyn_rw_ty(al_tail(al_head(ps)), ctx)); }, [&]() { return al_head(ps); }), acc)
     );
   }
 }
@@ -1601,7 +2309,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return xa_trdyn_rw_trecs(
       al_tail(tns),
       ctx0,
-      al_if((al_is_null(tr) || al_is_null(xa_trdyn_collect(xa_trdyn_trec_types(tr), nullptr, ctx0))), [&]() { return ctx; }, [&]() { return xa_avl_put(al_cat("t:", al_head(tns)), xa_trdyn_rw_trec(tr, ctx0), ctx); })
+      al_if((al_is_null(tr) || al_is_null(xa_trdyn_collect_ty(xa_trdyn_trec_types(tr), nullptr, ctx0))), [&]() { return ctx; }, [&]() { return xa_avl_put(al_cat("t:", al_head(tns)), xa_trdyn_rw_trec(tr, ctx0), ctx); })
     );
   }
 }

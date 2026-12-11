@@ -1079,7 +1079,7 @@ def xa_be_wasm_mchk_aff_inst(ins, aff):
             al_equal(op, "l.val.from.i64") or
             al_equal(op, "l.mov") or
             (al_equal(op, "l.fix.word") and
-                (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None)))):
+                al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")))):
             if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
                 vn = str(xa_air_v_op_arg1(head(args)))
                 p = aff.get(vn)

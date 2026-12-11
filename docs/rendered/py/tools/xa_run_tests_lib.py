@@ -463,6 +463,7 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[str]:
         "tests/compiler/m8_irv_parity_wasm_test.aln",
         "tests/multi_target/m8_xao_wasm_stack_warn_test.aln",
         "tests/multi_target/p9_a64_lib_simd_ffi_test.aln",
+        "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln",
         "tests/compiler/m8_simd_copy_bce_a64_test.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
@@ -879,7 +880,8 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[str]:
         "tests/textidx_edge_test.aln",
         "tests/act_harness_common.aln",
         "tests/act_auth_check.aln",
-        "tests/act_tcp_check.aln"
+        "tests/act_tcp_check.aln",
+        "tests/compiler/r434_frontend_soundness_hygiene_test.aln"
     ]
 
 # Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.

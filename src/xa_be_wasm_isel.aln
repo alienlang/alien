@@ -206,9 +206,13 @@
                (let* ((srm (get fx "slot-res"))
                       (sk (if (null srm) nil (get srm a1))))
                  (if (not (null sk))
-                   (cons (xa-be-wasm-conv 126 want
-                           (xa-obj-wasm-mem 41 3 (fx* 8 sk) (xa-obj-wasm-local-get (get fx "tsb") acc)))
-                         mc)
+                   (let* ((rm (get fx "rslot-m"))
+                          (rf (if (null rm) nil (get rm sk))))
+                     (cons (xa-be-wasm-conv 126 want
+                             (if (not (null rf))
+                               (xa-obj-wasm-call rf acc)
+                               (xa-obj-wasm-mem 41 3 (fx* 8 sk) (xa-obj-wasm-local-get (get fx "tsb") acc))))
+                           mc))
                    (cons (xa-be-wasm-conv (xa-be-wasm-lvt a1 fx) want (xa-obj-wasm-local-get (xa-be-wasm-loc a1 fx) acc)) mc))))))))
       ((eq tag 'imm-i)
        (cond
@@ -250,12 +254,17 @@
   (let* ((srm (get fx "slot-res"))
          (sk (if (null srm) nil (get srm name))))
     (if (not (null sk))
-      (let ((ta (get fx "ta")))
-        (->> (xa-be-wasm-conv from 126 acc)
-          (xa-obj-wasm-local-set ta)
-          (xa-obj-wasm-local-get (get fx "tsb"))
-          (xa-obj-wasm-local-get ta)
-          (xa-obj-wasm-mem 55 3 (fx* 8 sk))))
+      (let* ((wm (get fx "wslot-m"))
+             (wf (if (null wm) nil (get wm sk)))
+             (a0 (xa-be-wasm-conv from 126 acc)))
+        (if (not (null wf))
+          (xa-obj-wasm-call wf a0)
+          (let ((ta (get fx "ta")))
+            (->> a0
+              (xa-obj-wasm-local-set ta)
+              (xa-obj-wasm-local-get (get fx "tsb"))
+              (xa-obj-wasm-local-get ta)
+              (xa-obj-wasm-mem 55 3 (fx* 8 sk))))))
       (xa-obj-wasm-local-set (xa-be-wasm-loc name fx) (xa-be-wasm-conv from (xa-be-wasm-lvt name fx) acc)))))
 
 ;; Sign-extend the i64 on the stack to the canonical form of a narrow integer type (no-op for 64-bit types).
@@ -490,12 +499,16 @@
            (srm (get fx "slot-res")))
       (if (and (not (null srm)) (not (null (get srm nm))))
         (xa-be-wasm-spill (cdr names) fx acc)
-        (let ((k (get (get fx "slots") nm)))
+        (let* ((k (get (get fx "slots") nm))
+               (wm (get fx "wslot-m"))
+               (wf (if (null wm) nil (get wm k))))
           (xa-be-wasm-spill (cdr names) fx
-            (->> acc
-              (xa-obj-wasm-local-get (get fx "tsb"))
-              (xa-obj-wasm-local-get (xa-be-wasm-loc nm fx))
-              (xa-obj-wasm-mem 55 3 (fx* 8 k)))))))))
+            (if (not (null wf))
+              (xa-obj-wasm-call wf (xa-obj-wasm-local-get (xa-be-wasm-loc nm fx) acc))
+              (->> acc
+                (xa-obj-wasm-local-get (get fx "tsb"))
+                (xa-obj-wasm-local-get (xa-be-wasm-loc nm fx))
+                (xa-obj-wasm-mem 55 3 (fx* 8 k))))))))))
 
 ;; Reload the given val names from their shadow slots (skipping slot-resident vals, always read directly from their slot).
 (def xa-be-wasm-reload (names fx acc)
@@ -505,12 +518,16 @@
            (srm (get fx "slot-res")))
       (if (and (not (null srm)) (not (null (get srm nm))))
         (xa-be-wasm-reload (cdr names) fx acc)
-        (let ((k (get (get fx "slots") nm)))
+        (let* ((k (get (get fx "slots") nm))
+               (rm (get fx "rslot-m"))
+               (rf (if (null rm) nil (get rm k))))
           (xa-be-wasm-reload (cdr names) fx
-            (->> acc
-              (xa-obj-wasm-local-get (get fx "tsb"))
-              (xa-obj-wasm-mem 41 3 (fx* 8 k))
-              (xa-obj-wasm-local-set (xa-be-wasm-loc nm fx)))))))))
+            (if (not (null rf))
+              (xa-obj-wasm-local-set (xa-be-wasm-loc nm fx) (xa-obj-wasm-call rf acc))
+              (->> acc
+                (xa-obj-wasm-local-get (get fx "tsb"))
+                (xa-obj-wasm-mem 41 3 (fx* 8 k))
+                (xa-obj-wasm-local-set (xa-be-wasm-loc nm fx))))))))))
 
 ;; True when at least one name in `names` is NOT slot-resident (needs local spill/reload around a safepoint).
 (def xa-be-wasm-any-local-val-p (names fx)

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_open_flags_routine/0, xa_air_rt_w1f_fd_open_routine/0, xa_air_rt_w1f_fd_close_routine/0, xa_air_rt_w1f_fd_size_routine/0, xa_air_rt_w1f_fd_pread_routine/0, xa_air_rt_w1f_fd_pwrite_routine/0, xa_air_rt_w1f_fd_write_append_routine/0, xa_air_rt_w1f_fd_pread_u8_routine/0, xa_air_rt_w1f_fd_pwrite_u8_routine/0, xa_air_rt_w1f_fd_fdatasync_routine/0, xa_air_rt_w1f_fd_ftruncate_routine/0, xa_air_rt_w1f_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_keep_routine/0, xa_air_rt_w1f_fd_fsync_dir_routine/0, xa_air_rt_w1f_fd_flock_routine/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc32c_sw_routine/0, xa_air_rt_w1f_crc32c_raw_routine/0, xa_air_rt_w1f_crc32c_u8_vec_routine/0, xa_air_rt_w1f_crc32c_str_routine/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_media_hw_probe_routine/0, xa_air_rt_w1f_crc32_ieee_hw_routine/0, xa_air_rt_w1f_adler32_hw_routine/0, xa_air_rt_w1f_media_hw_flags_routine/0, xa_air_rt_w1f_crc32_ieee_sw_routine/0, xa_air_rt_w1f_crc32_ieee_raw_slow_routine/0, xa_air_rt_w1f_crc32_ieee_raw_routine/0, xa_air_rt_w1f_crc32_ieee_sb_routine/0, xa_air_rt_w1f_crc32_ieee_u8_vec_routine/0, xa_air_rt_w1f_crc32_ieee_str_routine/0, xa_air_rt_w1f_adler32_sw_routine/0, xa_air_rt_w1f_adler32_raw_routine/0, xa_air_rt_w1f_adler32_update_routine/0, xa_air_rt_w1f_adler32_combine_routine/0, xa_air_rt_w1f_u8_vec_u16_at_routine/0, xa_air_rt_w1f_u8_vec_u32_at_routine/0, xa_air_rt_w1f_u8_vec_u56_at_routine/0, xa_air_rt_w1f_u8_set_word_routine/0, xa_air_rt_w1f_u8_vec_set_u16_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u16_routine/0, xa_air_rt_w1f_u8_vec_set_u32_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u32_routine/0, xa_air_rt_w1f_u8_vec_set_u56_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u56_routine/0, xa_air_rt_w1f_u8_copy_avx_routine/0, xa_air_rt_w1f_u8_copy_routine/0, xa_air_rt_w1f_u8_vec_copy_routine/0, xa_air_rt_w1f_fbip_u8_vec_copy_routine/0, xa_air_rt_w1f_u8_fill_routine/0, xa_air_rt_w1f_u8_vec_fill_routine/0, xa_air_rt_w1f_fbip_u8_vec_fill_routine/0, xa_air_rt_w1f_u8_vec_eq_range_routine/0, xa_air_rt_w1f_routines/0]).
 
@@ -2136,6 +2136,170 @@ xa_air_rt_w1f_u8_copy_avx_routine() ->
                 ]
             ],
             [portable, [memcpy, ['i64->ptr', d], ['i64->ptr', s], n]]
+        ]
+    ].
+
+%% AVX2 32B-destination-aligned 256B/iter 2D row blit for `rt_w1d_blit2d_rows` (`dst != 0`, `min(dst, w) >= 32`,
+%% `rows >= 1`): amortizes `vzeroupper` and call overhead across all rows; portable arm uses rowwise `memcpy`.
+% local
+xa_air_rt_w1f_blit2d_rows_avx_routine() ->
+    [
+        routine,
+        "rt_w1f_blit2d_rows_avx",
+        [[dp, i64], [dst, i64], [sp, i64], [sst, i64], [w, i64], [rows, i64]],
+        '->',
+        nil,
+        [attrs, noguard, noinline],
+        [
+            impl,
+            [
+                'x86-64',
+                ['if', ['<=', rows, 0], [ret]],
+                [
+                    'let*',
+                    [
+                        [k, i64, ['if', ['u<', dst, w], dst, w]],
+                        [nmain, i64, ['if', ['==', k, w], rows, ['-', rows, 1]]],
+                        [r, i64, nmain],
+                        [d, i64, dp],
+                        [s, i64, sp]
+                    ],
+                    [
+                        'if',
+                        ['u<', k, 128],
+                        [
+                            while,
+                            ['>', r, 0],
+                            [
+                                'let',
+                                [[dp0, ptr, ['i64->ptr', d]], [sp0, ptr, ['i64->ptr', s]], ['rem', i64, k]],
+                                [
+                                    'if',
+                                    ['u>=', 'rem', 64],
+                                    [
+                                        'let',
+                                        [
+                                            [v0, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 0]],
+                                            [v1, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 32]]
+                                        ],
+                                        [vstore, [vec, i32, 8], dp0, 0, v0],
+                                        [vstore, [vec, i32, 8], dp0, 32, v1],
+                                        ['set!', dp0, ['ptr+', dp0, 64]],
+                                        ['set!', sp0, ['ptr+', sp0, 64]],
+                                        ['set!', 'rem', ['-', 'rem', 64]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['u>=', 'rem', 32],
+                                    [
+                                        progn,
+                                        [vstore, [vec, i32, 8], dp0, 0, [vload, [vec, i32, 8], sp0, 0]],
+                                        ['set!', 'rem', ['-', 'rem', 32]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['>', 'rem', 0],
+                                    [
+                                        vstore,
+                                        [vec, i32, 8],
+                                        ['i64->ptr', ['+', d, ['-', k, 32]]],
+                                        0,
+                                        [vload, [vec, i32, 8], ['i64->ptr', ['+', s, ['-', k, 32]]], 0]
+                                    ]
+                                ]
+                            ],
+                            ['set!', d, ['+', d, dst]],
+                            ['set!', s, ['+', s, sst]],
+                            ['set!', r, ['-', r, 1]]
+                        ],
+                        [
+                            while,
+                            ['>', r, 0],
+                            [
+                                'let*',
+                                [
+                                    [adv, i64, ['-', 32, ['and', d, 31]]],
+                                    [dp0, ptr, ['i64->ptr', ['+', d, adv]]],
+                                    [sp0, ptr, ['i64->ptr', ['+', s, adv]]],
+                                    ['rem', i64, ['-', k, adv]]
+                                ],
+                                [vstore, [vec, i32, 8], ['i64->ptr', d], 0, [vload, [vec, i32, 8], ['i64->ptr', s], 0]],
+                                [
+                                    while,
+                                    ['u>=', 'rem', 256],
+                                    [
+                                        'let',
+                                        [
+                                            [v0, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 0]],
+                                            [v1, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 32]],
+                                            [v2, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 64]],
+                                            [v3, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 96]]
+                                        ],
+                                        [vstore, [vec, i32, 8], dp0, 0, v0],
+                                        [vstore, [vec, i32, 8], dp0, 32, v1],
+                                        [vstore, [vec, i32, 8], dp0, 64, v2],
+                                        [vstore, [vec, i32, 8], dp0, 96, v3]
+                                    ],
+                                    [
+                                        'let',
+                                        [
+                                            [v4, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 128]],
+                                            [v5, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 160]],
+                                            [v6, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 192]],
+                                            [v7, [vec, i32, 8], [vload, [vec, i32, 8], sp0, 224]]
+                                        ],
+                                        [vstore, [vec, i32, 8], dp0, 128, v4],
+                                        [vstore, [vec, i32, 8], dp0, 160, v5],
+                                        [vstore, [vec, i32, 8], dp0, 192, v6],
+                                        [vstore, [vec, i32, 8], dp0, 224, v7]
+                                    ],
+                                    ['set!', dp0, ['ptr+', dp0, 256]],
+                                    ['set!', sp0, ['ptr+', sp0, 256]],
+                                    ['set!', 'rem', ['-', 'rem', 256]]
+                                ],
+                                [
+                                    while,
+                                    ['u>=', 'rem', 32],
+                                    [vstore, [vec, i32, 8], dp0, 0, [vload, [vec, i32, 8], sp0, 0]],
+                                    ['set!', dp0, ['ptr+', dp0, 32]],
+                                    ['set!', sp0, ['ptr+', sp0, 32]],
+                                    ['set!', 'rem', ['-', 'rem', 32]]
+                                ],
+                                [
+                                    vstore,
+                                    [vec, i32, 8],
+                                    ['i64->ptr', ['+', d, ['-', k, 32]]],
+                                    0,
+                                    [vload, [vec, i32, 8], ['i64->ptr', ['+', s, ['-', k, 32]]], 0]
+                                ]
+                            ],
+                            ['set!', d, ['+', d, dst]],
+                            ['set!', s, ['+', s, sst]],
+                            ['set!', r, ['-', r, 1]]
+                        ]
+                    ],
+                    [vzeroupper],
+                    ['if', ['!=', k, w], [tailcall, "rt_w1f_u8_copy_avx", d, s, w]]
+                ]
+            ],
+            [
+                portable,
+                [
+                    'let',
+                    [[k, i64, ['if', ['u<', dst, w], dst, w]], [r, i64, rows], [d, i64, dp], [s, i64, sp]],
+                    [
+                        while,
+                        ['>', r, 1],
+                        [memcpy, ['i64->ptr', d], ['i64->ptr', s], k],
+                        ['set!', d, ['+', d, dst]],
+                        ['set!', s, ['+', s, sst]],
+                        ['set!', r, ['-', r, 1]]
+                    ],
+                    [memcpy, ['i64->ptr', d], ['i64->ptr', s], w]
+                ]
+            ]
         ]
     ].
 
@@ -5177,6 +5341,7 @@ xa_air_rt_w1f_routines() ->
     xa_air_rt_w1f_u8_vec_set_u56_routine(),
     xa_air_rt_w1f_fbip_u8_vec_set_u56_routine(),
     xa_air_rt_w1f_u8_copy_avx_routine(),
+    xa_air_rt_w1f_blit2d_rows_avx_routine(),
     xa_air_rt_w1f_u8_fill_avx_routine(),
     xa_air_rt_w1f_u8_copy_routine(),
     xa_air_rt_w1f_u8_vec_copy_routine(),

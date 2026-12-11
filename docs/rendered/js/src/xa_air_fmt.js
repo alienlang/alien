@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3375,6 +3375,79 @@ function xaAirWproofStPeerDropP() {
       al_bool((xaAirVParamFacts(nth(0n, ps)) === null)) &&
       (al_equal(xaAirVParamFacts(nth(1n, ps)), [["len-of", "a"]]) && al_eq(xaAirWproofPeerDrop(d), d))
     )
+  );
+}
+
+/**
+ * Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+ * and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+ */
+function xaAirWproofIpaStP() {
+  const lrSrc = ("(air-module st_wp_lr\n" + "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((w val (fix))) (ret w)))\n" + "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((w val (fix))) (ret w)))\n" + "  (func main ((k val)) -> (val) (attrs entry)\n" + "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n" + "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n" + "      (= (r1 val) (call (sym f) o)) (ret r1))))");
+  const tcSrc = ("(air-module st_wp_tc\n" + "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((w val (fix))) (ret w)))\n" + "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((w val (fix))) (ret w)))\n" + "  (func main ((k val)) -> (val) (attrs entry)\n" + "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n" + "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n" + "      (tailcall (sym __air_u_f) z))))");
+  const plSrc = ("(air-module st_wp_pl\n" + "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((x val)) (ret x)))\n" + "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((x val)) (ret x)))\n" + "  (func main ((k val)) -> (val) (attrs entry)\n" + "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n" + "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n" + "      (= (r1 val) (call (sym f) e)) (ret r1))))");
+  const svSrc = ("(air-module st_wp_sv\n" + "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n" + "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n" + "  (func __air_u_f ((x val)) -> (val)\n" + "    (block entry ((x val)) (ret x)))\n" + "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n" + "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))");
+  const kdSrc = ("(air-module st_wp_kd\n" + "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n" + "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n" + "  (func main ((k val)) -> (val) (attrs entry)\n" + "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n" + "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n" + "      (= (r1 val) (call (sym f) b)) (ret r1))))");
+  const lrP = xaAirParseStr(lrSrc);
+  const tcP = xaAirParseStr(tcSrc);
+  const plP = xaAirParseStr(plSrc);
+  const svP = xaAirParseStr(svSrc);
+  const kdP = xaAirParseStr(kdSrc);
+  const lrFns = (al_truthy(xaAirErrP(lrP)) ? null : xaAirIpaLenRangeLMod(xaAirModFuncs(tail(lrP)), null));
+  const tcFns = (al_truthy(xaAirErrP(tcP)) ? null : xaAirIpaLenRangeLMod(xaAirModFuncs(tail(tcP)), null));
+  const plFns = (al_truthy(xaAirErrP(plP)) ? null : xaAirIpaPlistMod(xaAirModFuncs(tail(plP)), new Map()));
+  const svFns0 = (al_truthy(xaAirErrP(svP)) ? null : xaAirModFuncs(tail(svP)));
+  const svC0 = ((pairp(svFns0) && pairp(tail(svFns0)) && pairp(tail(tail(svFns0)))) ? nth(2n, svFns0) : null);
+  const svC1 = (
+    (svC0 === null)
+      ? null
+      : xaAirMkFn(
+        xaAirFnName(svC0),
+        xaAirFnParams(svC0),
+        xaAirFnRets(svC0),
+        xaAirFnEffects(svC0),
+        xaAirFnCaps(svC0),
+        xaAirFnBlocks(svC0),
+        xaAirFnValtbl(svC0),
+        xaAirFnValord(svC0),
+        xaAirFnBlkidx(svC0),
+        cons("sv-nomv-a64", xaAirFnAttrs(svC0))
+      )
+  );
+  const svFns = ((svC1 === null) ? null : xaAirIpaSvnmPromoteX64([nth(0n, svFns0), nth(1n, svFns0), svC1]));
+  const kdSr = (al_truthy(xaAirErrP(kdP)) ? null : xaAirOptKdCollectSeeds(xaAirModFuncs(tail(kdP)), null));
+  const lrR = (pairp(lrFns) ? xaAirOptKbParamRng(xaAirVParamFacts(head(xaAirFnParams(head(lrFns))))) : null);
+  const tcR = (pairp(tcFns) ? xaAirOptKbParamRng(xaAirVParamFacts(head(xaAirFnParams(head(tcFns))))) : null);
+  const plFs = (pairp(plFns) ? xaAirVParamFacts(head(xaAirFnParams(head(plFns)))) : null);
+  const svOk = (
+    pairp(svFns) &&
+    (
+      pairp(tail(tail(svFns))) &&
+      al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(nth(2n, svFns)), "sv-nomv")))))
+    )
+  );
+  const kdTup = (pairp(kdSr) ? (tail(kdSr).get("f") ?? null) : null);
+  const kdOk = (pairp(kdTup) && (pairp(head(kdTup)) && al_bool((head(head(kdTup)) <= -40n))));
+  return (
+    pairp(lrR)
+      ? (
+        (head(lrR) <= 0n)
+          ? (
+            (tail(lrR) >= 1n)
+              ? (
+                pairp(tcR)
+                  ? (
+                    (head(tcR) <= 0n)
+                      ? ((tail(tcR) >= 2n) ? ((plFs === null) ? (al_truthy(svOk) ? kdOk : null) : null) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
   );
 }
 

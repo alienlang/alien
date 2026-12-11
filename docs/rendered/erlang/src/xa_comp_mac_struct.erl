@@ -148,11 +148,11 @@ xa_rev_prepend_safe(Xs, Acc) ->
         end
     end.
 
-%% Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+%% Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 xa_mac_build_map_put(Kvs, Acc) ->
     case ((Kvs =:= nil orelse Kvs =:= []) orelse al_null(al_cdr(Kvs))) of
         true -> Acc;
-        false -> xa_mac_build_map_put(al_cdr(al_cdr(Kvs)), ['map-put', Acc, al_car(Kvs), al_car(al_cdr(Kvs))])
+        false -> xa_mac_build_map_put(al_cdr(al_cdr(Kvs)), ['__xa_b_map-put', Acc, al_car(Kvs), al_car(al_cdr(Kvs))])
     end.
 
 %% Case-normalized fallback for `xa-mac-has-match-loop` that detects macro-expandable forms on mixed-case

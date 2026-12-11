@@ -2839,6 +2839,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(rtn, "rt_ext_bytes_crc32c") ||
       al_equal(rtn, "rt_ext_bytes_cmp_str_range")) {
       return "fix";
+    } else if (al_equal(rtn, "rt_b_i64_vec_ref") ||
+      al_equal(rtn, "rt_i64_to_val") ||
+      al_equal(rtn, "rt_u64_to_val") ||
+      al_equal(rtn, "rt_b_f64_to_int") ||
+      al_equal(rtn, "rt_b_int") ||
+      al_equal(rtn, "rt_ffi_i64_to_val") ||
+      al_equal(rtn, "rt_ffi_u64_to_val") ||
+      al_equal(rtn, "rt_ffi_read_i64") ||
+      al_equal(rtn, "rt_ffi_read_i32") ||
+      al_equal(rtn, "rt_ffi_read_u32") ||
+      al_equal(rtn, "rt_ffi_read_u8") ||
+      al_equal(rtn, "rt_ffi_read_u32_be") ||
+      al_equal(rtn, "rt_ffi_read_u64_be")) {
+      return "int";
+    } else if (al_equal(rtn, "rt_add2") ||
+      al_equal(rtn, "rt_sub2") ||
+      al_equal(rtn, "rt_mul2") ||
+      al_equal(rtn, "rt_div2") ||
+      al_equal(rtn, "rt_mod2") ||
+      al_equal(rtn, "rt_neg")) {
+      return "number";
     } else if (al_equal(rtn, "rt_b_future")) {
       return "future";
     } else if (al_equal(rtn, "rt_b_len") ||

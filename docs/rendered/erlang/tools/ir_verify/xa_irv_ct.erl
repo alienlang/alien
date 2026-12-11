@@ -2481,7 +2481,8 @@ xcb_pure_tail_p(C, I, N) ->
                 false -> case ((Op =:= 2) andalso ((al_nth(2, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 4))) of
                     true -> xcb_pure_tail_p(C, al_wrap((I + 1)), al_wrap((N + 1)));
                     false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso
-                        is_number(al_nth(1, Ins)) andalso
+                        (is_number(al_nth(1, Ins)) orelse
+                            (is_list(al_nth(1, Ins)) andalso al_truthy(xav_str_starts_with_p(al_nth(1, Ins), ".")))) andalso
                         maps:is_key(al_nth(1, Ins), maps:get("lmap", C, nil))) of
                         true -> xcb_pure_tail_p(C, maps:get(al_nth(1, Ins), maps:get("lmap", C, nil), nil), al_wrap((N + 1)));
                         false -> nil
@@ -2498,7 +2499,11 @@ xcb_step_jcc(C, St, Ins, Idx) ->
     Fl = xcb_flags(St),
     Dec = xcb_decide(al_nth(1, Ins), al_at(Fl, 1)),
     Tgt = al_nth(2, Ins),
-    Local = (is_number(Tgt) andalso maps:is_key(Tgt, maps:get("lmap", C, nil))),
+    Local = case (is_number(Tgt) orelse (is_list(Tgt) andalso al_truthy(xav_str_starts_with_p(Tgt, ".")))) of
+        true ->
+            maps:is_key(Tgt, maps:get("lmap", C, nil));
+        false -> nil
+    end,
     Sel = case al_truthy(Local) of
         true ->
             case al_truthy(xct_declass_p(C, maps:get("fnname", C, nil))) of
@@ -2663,7 +2668,8 @@ xcb_step_jmp(C, St, Ins, Idx) ->
             false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret with unbalanced or untracked stack (fail closed)")), St, 3, nil}
         end;
         false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso
-            is_number(al_nth(1, Ins)) andalso
+            (is_number(al_nth(1, Ins)) orelse
+                (is_list(al_nth(1, Ins)) andalso al_truthy(xav_str_starts_with_p(al_nth(1, Ins), ".")))) andalso
             maps:is_key(al_nth(1, Ins), maps:get("lmap", C, nil))) of
             true -> {values, C, St, 2, maps:get(al_nth(1, Ins), maps:get("lmap", C, nil), nil)};
             false -> case ((Op =:= 7) andalso is_list(al_nth(1, Ins))) of

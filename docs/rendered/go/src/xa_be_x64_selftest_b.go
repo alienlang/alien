@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3205,6 +3205,162 @@ func xaBeX64RawMvPeepSelftest() any {
 		return true
 	} else {
 		panic("x64 raw-mv peephole/RCS selftest failed")
+	}
+}
+
+// Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+// post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+func xaBeX64NoopTmpsaveSelftest() any {
+	fr := []any{
+		alSym("x64-frame"),
+		true,
+		nil,
+		4,
+		0,
+		5,
+		0,
+		nil,
+		nil,
+		alPut(alPut(map[any]any{}, 1, -48), 0, -56),
+		-80,
+		-96,
+		-112,
+		-128,
+		144,
+		144,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		0,
+		0,
+		map[any]any{},
+		0,
+		0,
+		map[any]any{},
+		nil,
+		0,
+		true,
+	}
+	irPos := []any{
+		[]any{0, "xfn_nts_pos"},
+		[]any{14, 2, 5, -40},
+		[]any{3, 5, -96, 1},
+		[]any{148, 0, 2, 11, 0, 11},
+		[]any{2, 1, 5, -96},
+		[]any{21},
+	}
+	outPos := xaBeX64DropNoopTmpsave(irPos, fr, -1000000000, nil)
+	irWr := []any{
+		[]any{0, "xfn_nts_wr"},
+		[]any{3, 5, -96, 1},
+		[]any{4, 1, 7},
+		[]any{2, 1, 5, -96},
+		[]any{21},
+	}
+	outWr := xaBeX64DropNoopTmpsave(irWr, fr, -1000000000, nil)
+	irRd := []any{
+		[]any{0, "xfn_nts_rd"},
+		[]any{3, 5, -96, 1},
+		[]any{148, 0, 2, 11, 0, 11},
+		[]any{2, 1, 5, -96},
+		[]any{2, 6, 5, -96},
+		[]any{21},
+	}
+	outRd := xaBeX64DropNoopTmpsave(irRd, fr, -1000000000, nil)
+	irUe := []any{
+		[]any{0, "xfn_nts_ue"},
+		[]any{3, 5, -96, 1},
+		[]any{148, 0, 2, 11, 0, 11},
+		[]any{2, 1, 5, -96},
+		[]any{0, 1},
+		[]any{2, 6, 5, -96},
+		[]any{21},
+	}
+	outUe := xaBeX64DropNoopTmpsave(irUe, fr, -1000000000, nil)
+	irEsc := []any{
+		[]any{0, "xfn_nts_esc"},
+		[]any{14, 2, 5, -96},
+		[]any{3, 5, -96, 1},
+		[]any{148, 0, 2, 11, 0, 11},
+		[]any{2, 1, 5, -96},
+		[]any{21},
+	}
+	outEsc := xaBeX64DropNoopTmpsave(irEsc, fr, -1000000000, nil)
+	irDef := []any{
+		[]any{0, "xfn_nts_def"},
+		[]any{4, 1, 9},
+		[]any{3, 5, -96, 1},
+		[]any{148, 0, 2, 11, 0, 11},
+		[]any{2, 1, 5, -96},
+		[]any{21},
+	}
+	outDef := xaBeX64DropNoopTmpsave(irDef, fr, -1000000000, nil)
+	ok := alAnd(
+		(!(alTruthy(xaBeX64IrHasExactOpP(outPos, []any{3, 5, -96, 1})))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xaBeX64IrHasExactOpP(outPos, []any{2, 1, 5, -96})))),
+				func() any {
+					return alAnd(
+						xaBeX64IrHasExactOpP(outPos, []any{148, 0, 2, 11, 0, 11}),
+						func() any {
+							return alAnd(
+								xaBeX64IrHasExactOpP(outWr, []any{3, 5, -96, 1}),
+								func() any {
+									return alAnd(
+										xaBeX64IrHasExactOpP(outWr, []any{2, 1, 5, -96}),
+										func() any {
+											return alAnd(
+												xaBeX64IrHasExactOpP(outRd, []any{3, 5, -96, 1}),
+												func() any {
+													return alAnd(
+														xaBeX64IrHasExactOpP(outRd, []any{2, 1, 5, -96}),
+														func() any {
+															return alAnd(
+																xaBeX64IrHasExactOpP(outUe, []any{3, 5, -96, 1}),
+																func() any {
+																	return alAnd(
+																		xaBeX64IrHasExactOpP(outUe, []any{2, 1, 5, -96}),
+																		func() any {
+																			return alAnd(
+																				xaBeX64IrHasExactOpP(outEsc, []any{3, 5, -96, 1}),
+																				func() any {
+																					return alAnd(
+																						xaBeX64IrHasExactOpP(outEsc, []any{2, 1, 5, -96}),
+																						func() any {
+																							return alAnd(
+																								xaBeX64IrHasExactOpP(outDef, []any{3, 5, -96, 1}),
+																								func() any {
+																									return xaBeX64IrHasExactOpP(outDef, []any{2, 1, 5, -96})
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return true
+	} else {
+		panic("x64 noop-tmpsave selftest failed")
 	}
 }
 

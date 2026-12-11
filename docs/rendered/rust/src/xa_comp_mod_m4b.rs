@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2149,7 +2149,7 @@ fn xa_air_m4b_merge_jumps(fn_: Val) -> Val {
         fn_
     } else {
         let kept = xa_air_m4b_mj_keep(blocks, 0, nb, nth(0, r), nth(1, r), None);
-        xa_air_opt_rebuild_fn(fn_, xa_air_opt_apply_subst_blks(kept, 0, kept.len(), nth(2, r), None))
+        xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(fn_, xa_air_opt_apply_subst_blks(kept, 0, kept.len(), nth(2, r), None)), None)
     }
 }
 
@@ -2560,17 +2560,25 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
     let wt4 = tail(tail(tail(tail(wopts))));
     let hoist_bclo = (if pairp(wt4) { head(wt4) } else { None });
     let hoist_tgt = (if (pairp(wt4) && pairp(tail(wt4))) { head(tail(wt4)) } else { None });
+    let o1_ctx = if (pairp(wt4) && pairp(tail(wt4)) && pairp(tail(tail(wt4)))) {
+        head(tail(tail(wt4)))
+    } else {
+        None
+    };
     let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, base_did);
     let st0a = xa_air_l_st_set_opts(st0, pure_clo, None, None, top_fn);
     let lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None);
     if al_truthy(&(xa_air_err_p(lr))) {
         panic!("{}", tail(lr));
     } else {
-        let hfuncs = head(tail(lr));
+        let hfuncs0 = head(tail(lr));
         let chunk_data = tail(tail(lr));
-        let data_map = xa_air_build_data_map_loop(chunk_data, HashMap::new());
-        let data_kinds = xa_air_h2l_build_data_kinds(chunk_data, HashMap::new());
-        let hfuncs1 = (if al_truthy(&(inline_p)) { xa_air_opt_h_known_clo_local(hfuncs) } else { hfuncs });
+        let leaf_data = (if o1_ctx.is_none() { None } else { nth(2, o1_ctx) });
+        let dm0 = xa_air_build_data_map_loop(chunk_data, HashMap::new());
+        let data_map = (if leaf_data.is_none() { dm0 } else { xa_air_build_data_map_loop(leaf_data, dm0) });
+        let dk0 = xa_air_h2l_build_data_kinds(chunk_data, HashMap::new());
+        let data_kinds = (if leaf_data.is_none() { dk0 } else { xa_air_h2l_build_data_kinds(leaf_data, dk0) });
+        let hfuncs1 = (if al_truthy(&(inline_p)) { xa_air_opt_h_known_clo_local(hfuncs0) } else { (if (!o1_ctx.is_none()) { xa_air_m4b_o1_chunk_opt(hfuncs0, o1_ctx, data_kinds) } else { hfuncs0 }) });
         let objpfx = xa_cat3("_c", k.to_string(), "_");
         let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs1, fn_lbl_map0, objpfx, 0);
         let m0 = xa_cmod_upd(
@@ -2658,6 +2666,1654 @@ fn xa_air_m4b_qs_cells_sum(quos: Val, acc: Val) -> Val {
         let qv = tail(head(quos));
         let n = (if pairp(qv) { xa_qs_cells_loop(vec![qv], 0) } else { -1 });
         xa_air_m4b_qs_cells_sum(tail(quos), (if (n >= xa_qs_min_cells()) { al_wrap((acc + n)) } else { acc }))
+    }
+}
+
+/// True when `call.rt` callee `rtn` always allocates and returns a fresh boxed `f64` value (`rt_b_f64` is excluded
+/// because it returns an existing `f64` argument unchanged, preserving `eq` identity).
+// local
+fn xa_air_m4b_f64_rt_fresh_p(op: Val, args: Val) -> Val {
+    if (op == "call.rt") {
+        if pairp(args) {
+            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                {
+                    let rtn = xa_air_v_op_arg1(head(args)).to_string();
+                    (
+                        (rtn == "rt_b_f64_add") ||
+                        (
+                            (rtn == "rt_b_f64_sub") ||
+                            (
+                                (rtn == "rt_b_f64_mul") ||
+                                (
+                                    (rtn == "rt_b_f64_div") ||
+                                    ((rtn == "rt_b_f64_sqrt") || ((rtn == "rt_b_f64_vec_ref") || (rtn == "rt_b_f32_vec_ref")))
+                                )
+                            )
+                        )
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `call.rt` callee `rtn` is guaranteed to return a boxed `f64` value (may alias its input, e.g. `rt_b_f64`).
+// local
+fn xa_air_m4b_f64_rt_known_p(op: Val, args: Val) -> Val {
+    al_or(
+        xa_air_m4b_f64_rt_fresh_p(op, args),
+        || (
+            (op == "call.rt") &&
+            (
+                pairp(args) &&
+                (
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                    (xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64")
+                )
+            )
+        )
+    )
+}
+
+/// True when instruction `(op args)` consumes boxed `f64` operands without observing `eq` identity or escaping them.
+/// When `allow-unbox-p` is nil, `h.f64.unbox` is treated as escaping so Rule 2(b) leaves box->unbox chains for Rule 1.
+// local
+fn xa_air_m4b_f64_rt_safe_use_p(op: Val, args: Val, allow_unbox_p: Val) -> Val {
+    al_or(
+        (if al_truthy(&(allow_unbox_p)) { (op == "h.f64.unbox") } else { None }),
+        || if (op == "call.rt") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                    {
+                        let rtn = xa_air_v_op_arg1(head(args)).to_string();
+                        (
+                            (rtn == "rt_b_f64_add") ||
+                            (
+                                (rtn == "rt_b_f64_sub") ||
+                                (
+                                    (rtn == "rt_b_f64_mul") ||
+                                    (
+                                        (rtn == "rt_b_f64_div") ||
+                                        (
+                                            (rtn == "rt_b_f64_sqrt") ||
+                                            (
+                                                (rtn == "rt_b_f64_lt") ||
+                                                (
+                                                    (rtn == "rt_b_f64_gt") ||
+                                                    (
+                                                        (rtn == "rt_b_f64_eq") ||
+                                                        ((rtn == "rt_b_f64_to_int") || ((rtn == "rt_b_f64_vec_set") || (rtn == "rt_b_f32_vec_set")))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    )
+}
+
+/// Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`.
+// local
+fn xa_air_m4b_mark_ops(ops: Val, esc: Val) -> Val {
+    if ops.is_none() {
+        esc
+    } else {
+        let o = head(ops);
+        let tg = xa_air_v_op_tag(o);
+        if al_eq(tg, sym("var")) {
+            xa_air_m4b_mark_ops(tail(ops), map_put(esc, xa_air_v_op_arg1(o), true))
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_air_m4b_mark_ops(xa_append_fast(nth(2, o), tail(ops)), esc)
+        } else if (pairp(o) && al_eq(head(o), sym("sw-arm"))) {
+            xa_air_m4b_mark_ops(cons(nth(2, o), tail(ops)), esc)
+        } else {
+            xa_air_m4b_mark_ops(tail(ops), esc)
+        }
+    }
+}
+
+/// Record operands of instructions that may escape or observe identity on a `val` into `esc`.
+// local
+fn xa_air_m4b_f64_esc_insts(insts: Val, i: Val, n: Val, allow_unbox_p: Val, esc: Val) -> Val {
+    if (i >= n) {
+        esc
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        xa_air_m4b_f64_esc_insts(insts, al_wrap((i + 1)), n, allow_unbox_p, if al_truthy(&(xa_air_m4b_f64_rt_safe_use_p(op, args, allow_unbox_p))) {
+            esc
+        } else {
+            xa_air_m4b_mark_ops(args, esc)
+        })
+    }
+}
+
+/// Collect all variables in `blocks` that reach a terminator or any non-f64-consumer instruction.
+// local
+fn xa_air_m4b_f64_esc_blks(blocks: Val, b: Val, nb: Val, allow_unbox_p: Val, esc: Val) -> Val {
+    if (b >= nb) {
+        esc
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let term = xa_air_blk_term(blk);
+        let e1 = xa_air_m4b_f64_esc_insts(iv, 0, iv.len(), allow_unbox_p, esc);
+        let e2 = (if term.is_none() { e1 } else { xa_air_m4b_mark_ops(xa_air_term_args(term), e1) });
+        xa_air_m4b_f64_esc_blks(blocks, al_wrap((b + 1)), nb, allow_unbox_p, e2)
+    }
+}
+
+/// Live use count of `nm` from incremental map `rem` (falling back to initial `uses`).
+// local
+fn xa_air_m4b_live_use(nm: Val, uses: Val, rem: Val) -> Val {
+    let c0 = rem.get(nm);
+    let c = (if c0.is_none() { uses.get(nm) } else { c0 });
+    if numberp(c) {
+        c
+    } else {
+        0
+    }
+}
+
+/// Update live use counts `rem` when folding instruction `d0 -> tgt` that consumed operand `consumed`.
+// local
+fn xa_air_m4b_transfer_uses(d0: Val, consumed: Val, tgt: Val, uses: Val, rem: Val) -> Val {
+    let dc = xa_air_m4b_live_use(d0, uses, rem);
+    let cc = xa_air_m4b_live_use(consumed, uses, rem);
+    let r1 = map_put(rem, consumed, al_wrap((cc - 1)));
+    let tc = xa_air_m4b_live_use(tgt, uses, r1);
+    map_put(r1, tgt, al_wrap((tc + dc)))
+}
+
+/// Fast check for whether any instruction in `blocks` is `h.f64.box` or `h.f64.unbox`.
+// local
+fn xa_air_m4b_has_f64_box_insts_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let op = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
+        ((op == "h.f64.box") || (op == "h.f64.unbox"))
+    })) {
+        true
+    } else {
+        xa_air_m4b_has_f64_box_insts_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// Fast scan across all blocks of a function to skip `xa-air-m4b-f64-clean` with zero allocations when absent.
+// local
+fn xa_air_m4b_has_f64_box_p(blocks: Val, b: Val, nb: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else {
+        let iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+        if al_truthy(&(xa_air_m4b_has_f64_box_insts_p(iv, 0, iv.len()))) {
+            true
+        } else {
+            xa_air_m4b_has_f64_box_p(blocks, al_wrap((b + 1)), nb)
+        }
+    }
+}
+
+/// Fold same-block `(h.f64.unbox (h.f64.box raw))` and `(h.f64.box (h.f64.unbox x))` roundtrips in one block.
+/// `st` is `(box-src unb-src fresh-f64 known-f64 rem cand-dead sub chg)`. Returns `(insts-vec rem cand-dead sub chg)`.
+// local
+fn xa_air_m4b_f64_clean_insts(insts: Val, i: Val, n: Val, vt: Val, kinds: Val, uses: Val, esc: Val, st: Val, acc: Val) -> Val {
+    if (i >= n) {
+        vec![xa_air_list_to_vec(reverse(acc)), nth(4, st), nth(5, st), nth(6, st), nth(7, st)]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let sub = nth(6, st);
+        let args0 = xa_air_inst_args(ins);
+        let args = (if (sub.len() == 0) { args0 } else { xa_air_opt_subst_ops(args0, sub, None) });
+        let ins1 = if al_eq(args, args0) {
+            ins
+        } else {
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                args,
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+        };
+        let ds = xa_air_inst_dsts(ins);
+        let d0 = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
+        let uq = al_or(
+            xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique"),
+            || (if al_truthy(&(d0)) { xa_air_opt_h_inline_dsts_unique_p(ds, vt) } else { None })
+        );
+        let a0v = if (pairp(args) && tail(args).is_none() && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+            xa_air_v_op_arg1(head(args))
+        } else {
+            None
+        };
+        if (al_truthy(&(d0)) &&
+            (!al_truthy(&(uq))) &&
+            al_truthy(&(a0v)) &&
+            (op == "h.f64.unbox") &&
+            (nth(0, st)).contains_key(a0v)) {
+            let raw = (nth(0, st)).get(a0v);
+            let rem1 = xa_air_m4b_transfer_uses(d0, a0v, raw, uses, nth(4, st));
+            xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, vec![
+                nth(0, st),
+                nth(1, st),
+                nth(2, st),
+                nth(3, st),
+                rem1,
+                map_put(nth(5, st), a0v, true),
+                map_put(sub, d0, vec![sym("var"), raw]),
+                true
+            ], acc)
+        } else if (al_truthy(&(d0)) &&
+            (!al_truthy(&(uq))) &&
+            al_truthy(&(a0v)) &&
+            (op == "h.f64.box") &&
+            (nth(1, st)).contains_key(a0v) &&
+            al_truthy(&({
+                let x = (nth(1, st)).get(a0v);
+                if (!(al_truthy(&(xa_air_v_has_fact_p(xa_air_v_val_facts(x, vt), "unique"))))) {
+                    if ((nth(2, st)).contains_key(x) &&
+                            (xa_air_m4b_live_use(x, uses, nth(4, st)) == 1) &&
+                            (xa_air_m4b_live_use(a0v, uses, nth(4, st)) == 1)) {
+                        true
+                    } else {
+                        if (!esc.contains_key(d0)) {
+                            if (nth(3, st)).contains_key(x) {
+                                true
+                            } else {
+                                xa_air_opt_h_facts_satisfy_p(xa_air_v_val_facts(x, vt), "f64")
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }))) {
+            let x = (nth(1, st)).get(a0v);
+            let fr1 = (if (nth(2, st)).contains_key(x) { map_del(nth(2, st), x) } else { nth(2, st) });
+            let rem1 = xa_air_m4b_transfer_uses(d0, a0v, x, uses, nth(4, st));
+            xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, vec![
+                nth(0, st),
+                nth(1, st),
+                fr1,
+                nth(3, st),
+                rem1,
+                map_put(nth(5, st), a0v, true),
+                map_put(sub, d0, vec![sym("var"), x]),
+                true
+            ], acc)
+        } else {
+            let bs1 = if (al_truthy(&(d0)) && (!al_truthy(&(uq))) && al_truthy(&(a0v)) && (op == "h.f64.box")) {
+                map_put(nth(0, st), d0, a0v)
+            } else {
+                nth(0, st)
+            };
+            let us1 = if (al_truthy(&(d0)) && (!al_truthy(&(uq))) && al_truthy(&(a0v)) && (op == "h.f64.unbox")) {
+                map_put(nth(1, st), d0, a0v)
+            } else {
+                nth(1, st)
+            };
+            let is_fr = if al_truthy(&(d0)) {
+                if (!al_truthy(&(uq))) {
+                    (if (op == "h.f64.box") { true } else { xa_air_m4b_f64_rt_fresh_p(op, args) })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let fr1 = (if al_truthy(&(is_fr)) { map_put(nth(2, st), d0, true) } else { nth(2, st) });
+            let is_kn = if al_truthy(&(is_fr)) {
+                is_fr
+            } else {
+                al_or(
+                    if al_truthy(&(d0)) {
+                        (if (!al_truthy(&(uq))) { xa_air_m4b_f64_rt_known_p(op, args) } else { None })
+                    } else {
+                        None
+                    },
+                    || if al_truthy(&(d0)) {
+                        (
+                            (!kinds.is_none()) &&
+                            (
+                                (op == "h.const") &&
+                                (
+                                    pairp(args) &&
+                                    (
+                                        al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) &&
+                                        (xa_sb_get_val(xa_air_v_op_arg1(head(args)).to_string(), kinds) == "f64")
+                                    )
+                                )
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                )
+            };
+            let kn1 = (if al_truthy(&(is_kn)) { map_put(nth(3, st), d0, true) } else { nth(3, st) });
+            xa_air_m4b_f64_clean_insts(insts, al_wrap((i + 1)), n, vt, kinds, uses, esc, vec![bs1, us1, fr1, kn1, nth(4, st), nth(5, st), sub, nth(7, st)], cons(ins1, acc))
+        }
+    }
+}
+
+/// Filter instructions of `iv` dropping any `cand-dead` def whose final post-substitution use count in `uses2` is 0.
+// local
+fn xa_air_m4b_prune_dead_insts(iv: Val, i: Val, n: Val, cand_dead: Val, uses2: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let ds = xa_air_inst_dsts(ins);
+        let d0 = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
+        let drop = (if al_truthy(&(d0)) { (cand_dead.contains_key(d0) && uses2.get(d0).is_none()) } else { None });
+        xa_air_m4b_prune_dead_insts(iv, al_wrap((i + 1)), n, cand_dead, uses2, (if al_truthy(&(drop)) { acc } else { cons(ins, acc) }))
+    }
+}
+
+/// Drop truly dead `cand-dead` box/unbox instructions across all substituted blocks using exact post-subst `uses2`.
+// local
+fn xa_air_m4b_prune_dead_blks(blocks: Val, b: Val, nb: Val, cand_dead: Val, uses2: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let niv = xa_air_m4b_prune_dead_insts(iv, 0, iv.len(), cand_dead, uses2, None);
+        xa_air_m4b_prune_dead_blks(blocks, al_wrap((b + 1)), nb, cand_dead, uses2, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                niv,
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Run same-block `h.f64.box`/`h.f64.unbox` cleanup over all blocks of a function.
+// local
+fn xa_air_m4b_f64_clean_blks(blocks: Val, b: Val, nb: Val, vt: Val, kinds: Val, uses: Val, esc: Val, rem: Val, cdead: Val, sub: Val, chg: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        vec![xa_air_list_to_vec(reverse(acc)), cdead, sub, chg]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let r = xa_air_m4b_f64_clean_insts(iv, 0, iv.len(), vt, kinds, uses, esc, vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), rem, cdead, sub, chg], None);
+        let sub1 = nth(3, r);
+        let term0 = xa_air_blk_term(blk);
+        let term1 = (if (sub1.len() == 0) { term0 } else { xa_air_opt_subst_term(term0, sub1) });
+        xa_air_m4b_f64_clean_blks(blocks, al_wrap((b + 1)), nb, vt, kinds, uses, esc, nth(1, r), nth(2, r), sub1, nth(4, r), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                term1,
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Eliminate redundant same-block `h.f64.box`/`h.f64.unbox` pairs left by M4b jump merging or -O1 `_rmv` unboxing.
+pub fn xa_air_m4b_f64_clean(fn_: Val, kinds: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    if (!(al_truthy(&(xa_air_m4b_has_f64_box_p(blocks, 0, nb))))) {
+        fn_
+    } else {
+        let vt = xa_air_fn_valtbl(fn_);
+        let uses = xa_air_opt_count_uses_blks(blocks, 0, nb, HashMap::new());
+        let esc = xa_air_m4b_f64_esc_blks(blocks, 0, nb, None, HashMap::new());
+        let r = xa_air_m4b_f64_clean_blks(blocks, 0, nb, vt, kinds, uses, esc, HashMap::new(), HashMap::new(), HashMap::new(), None, None);
+        if (!(al_truthy(&(nth(3, r))))) {
+            fn_
+        } else {
+            let bs1 = nth(0, r);
+            let cdead = nth(1, r);
+            let sub = nth(2, r);
+            let bs2 = (if (sub.len() == 0) { bs1 } else { xa_air_opt_apply_subst_blks(bs1, 0, bs1.len(), sub, None) });
+            let bs3 = if (cdead.len() == 0) {
+                bs2
+            } else {
+                xa_air_m4b_prune_dead_blks(bs2, 0, bs2.len(), cdead, xa_air_opt_count_uses_blks(bs2, 0, bs2.len(), HashMap::new()), None)
+            };
+            xa_air_opt_rebuild_fn(fn_, bs3)
+        }
+    }
+}
+
+/// True when `fn` is a closed-world `_rmv` / `_rmv6` multi-return worker eligible for in-place `f64` slot unboxing.
+// local
+fn xa_air_m4b_rmv_worker_p(fn_: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let rets = xa_air_fn_rets(fn_);
+    let n = xa_list_len(rets);
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "closed-world"))) {
+        if al_truthy(&(al_or(xa_air_w13b_ends_with_p(nm, "_rmv"), || xa_air_w13b_ends_with_p(nm, "_rmv6")))) {
+            (if (n >= 2) { (if (n <= 8) { xa_air_ipa_all_val_p(rets) } else { None }) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `fns` contains at least one closed-world `_rmv` / `_rmv6` worker.
+pub fn xa_air_m4b_rmv_any_p(fns: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if al_truthy(&({
+        let nm = xa_air_fn_name(head(fns));
+        if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "closed-world"))) {
+            al_or(xa_air_w13b_ends_with_p(nm, "_rmv"), || xa_air_w13b_ends_with_p(nm, "_rmv6"))
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        xa_air_m4b_rmv_any_p(tail(fns))
+    }
+}
+
+/// True when any function in `fns` already carries the `raw-mv` attribute (indicating `xa-air-w13b-promote-mod` ran).
+pub fn xa_air_m4b_any_raw_mv_p(fns: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "raw-mv"))) {
+        true
+    } else {
+        xa_air_m4b_any_raw_mv_p(tail(fns))
+    }
+}
+
+/// True when S-expression worklist `stk` contains a `(values ...)` form anywhere outside quotes.
+// local
+fn xa_air_m4b_sexp_has_values_p(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (!pairp(x)) {
+            xa_air_m4b_sexp_has_values_p(rem)
+        } else if al_eq(head(x), sym("quote")) {
+            xa_air_m4b_sexp_has_values_p(rem)
+        } else if (symbolp(head(x)) &&
+            (head(x).to_string() == "values") &&
+            pairp(tail(x)) &&
+            pairp(tail(tail(x)))) {
+            true
+        } else {
+            xa_air_m4b_sexp_has_values_p(cons(head(x), cons(tail(x), rem)))
+        }
+    }
+}
+
+/// True when any private `def-` in `names` contains a multi-value `(values ...)` form.
+// local
+fn xa_air_m4b_priv_has_values_p(names: Val, funs: Val) -> Val {
+    if names.is_none() {
+        None
+    } else if al_truthy(&({
+        let rec = xa_sb_get_val(head(names), funs);
+        (if pairp(rec) { xa_air_m4b_sexp_has_values_p(nth(3, rec)) } else { None })
+    })) {
+        true
+    } else {
+        xa_air_m4b_priv_has_values_p(tail(names), funs)
+    }
+}
+
+/// Fast AST check for whether `-O1` `cmod` can produce any closed-world `_rmv` workers.
+pub fn xa_air_m4b_o1_has_rmv_p(cmod: Val) -> Val {
+    if al_truthy(&(xa_air_w13b_mode_on_p(cmod))) {
+        {
+            let exports = xa_build_name_set(xa_cmod_xcmexports(cmod), None);
+            let priv_ = xa_air_m4b_inline_private(xa_cmod_xcmfunord(cmod), xa_cmod_xcmlocals(cmod), exports, None);
+            xa_air_m4b_priv_has_values_p(priv_, xa_cmod_xcmfuns(cmod))
+        }
+    } else {
+        None
+    }
+}
+
+/// Collect eligible closed-world `_rmv` workers into map `acc`.
+// local
+fn xa_air_m4b_rmv_collect_cands(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        xa_air_m4b_rmv_collect_cands(tail(fns), if al_truthy(&(xa_air_m4b_rmv_worker_p(fn_))) {
+            map_put(acc, xa_air_fn_name(fn_), fn_)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Bitmask of destination indices `j` in `dsts` whose variable appears in `esc` (cannot unbox `'const` slots).
+// local
+fn xa_air_m4b_rmv_dst_esc_mask(dsts: Val, j: Val, esc: Val, mask: Val) -> Val {
+    if dsts.is_none() {
+        mask
+    } else {
+        let nm = xa_air_v_dst_name(head(dsts));
+        xa_air_m4b_rmv_dst_esc_mask(tail(dsts), al_wrap((j + 1)), esc, (if esc.contains_key(nm) { (mask | al_wrap((1 << (j & 63)))) } else { mask }))
+    }
+}
+
+/// Scan instructions of one caller block for calls targeting `_rmv` candidates `cands`, updating `(bad . ncm)`.
+// local
+fn xa_air_m4b_rmv_scan_insts(insts: Val, i: Val, n: Val, vt: Val, esc: Val, cands: Val, bad: Val, ncm: Val) -> Val {
+    if (i >= n) {
+        cons(bad, ncm)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let cname = if (((op == "call") || (op == "call.u")) &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(args)).to_string()
+        } else {
+            None
+        };
+        let cfn = (if cname.is_none() { None } else { cands.get(cname) });
+        if cfn.is_none() {
+            xa_air_m4b_rmv_scan_insts(insts, al_wrap((i + 1)), n, vt, esc, cands, bad, ncm)
+        } else {
+            let ok = if (op == "call") {
+                if al_truthy(&(xa_air_ipa_call_ok_p(ins, vt))) {
+                    if xa_air_inst_facts(ins).is_none() {
+                        if (xa_air_v_get_attr(xa_air_inst_attrs(ins), "abi")).is_none() {
+                            if al_truthy(&(xa_air_opt_h_inline_args_match_p(tail(args), xa_air_fn_params(cfn), vt))) {
+                                xa_air_opt_h_inline_dsts_match_p(xa_air_inst_dsts(ins), xa_air_fn_rets(cfn))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let nbad = (if al_truthy(&(ok)) { bad } else { map_put(bad, cname, true) });
+            let m0 = {
+                let v = ncm.get(cname);
+                if v.is_none() {
+                    0
+                } else {
+                    v
+                }
+            };
+            let m1 = xa_air_m4b_rmv_dst_esc_mask(xa_air_inst_dsts(ins), 0, esc, m0);
+            xa_air_m4b_rmv_scan_insts(insts, al_wrap((i + 1)), n, vt, esc, cands, nbad, map_put(ncm, cname, m1))
+        }
+    }
+}
+
+/// Scan blocks of one caller for `_rmv` call safety and non-plain `tailcall` / `tailcall.u` into candidates.
+// local
+fn xa_air_m4b_rmv_scan_blks(blocks: Val, b: Val, nb: Val, vt: Val, esc: Val, cands: Val, bad: Val, ncm: Val) -> Val {
+    if (b >= nb) {
+        cons(bad, ncm)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let r = xa_air_m4b_rmv_scan_insts(iv, 0, iv.len(), vt, esc, cands, bad, ncm);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let tc = if (((top == "tailcall") || (top == "tailcall.u")) &&
+                pairp(targs) &&
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(targs)).to_string()
+        } else {
+            None
+        };
+        let nbad = if (al_truthy(&(tc)) &&
+                cands.contains_key(tc) &&
+                ((top == "tailcall.u") || (!xa_air_term_attrs(term).is_none()))) {
+            map_put(head(r), tc, true)
+        } else {
+            head(r)
+        };
+        xa_air_m4b_rmv_scan_blks(blocks, al_wrap((b + 1)), nb, vt, esc, cands, nbad, tail(r))
+    }
+}
+
+/// Scan all callers in `fns` for unsafe `_rmv` sites and per-slot escape masks. Returns `(bad . ncm)`.
+// local
+fn xa_air_m4b_rmv_scan_callers(fns: Val, cands: Val, bad: Val, ncm: Val) -> Val {
+    if fns.is_none() {
+        cons(bad, ncm)
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = blks.len();
+        let esc = xa_air_m4b_f64_esc_blks(blks, 0, nb, true, HashMap::new());
+        let r = xa_air_m4b_rmv_scan_blks(blks, 0, nb, xa_air_fn_valtbl(fn_), esc, cands, bad, ncm);
+        xa_air_m4b_rmv_scan_callers(tail(fns), cands, head(r), tail(r))
+    }
+}
+
+/// True when operand `op` has exact use count 1 at every hop along single-edge params and checks back to a fresh
+/// non-aliasing producer (rejecting `rt_b_f64` and any box that also escapes into a list, vec, or sibling slot).
+// local
+fn xa_air_m4b_rmv_unique_chain_p(op: Val, vt: Val, blocks: Val, inc1: Val, use_cnt: Val, fuel: Val) -> Val {
+    if ((fuel <= 0) || (!(al_eq(xa_air_v_op_tag(op), sym("var"))))) {
+        None
+    } else {
+        let nm = xa_air_v_op_arg1(op);
+        if (!(use_cnt.get(nm) == 1)) {
+            None
+        } else {
+            let ve = vt.get(nm);
+            let dop = (if ve.is_none() { "" } else { nth(5, ve) });
+            if (dop == "param") {
+                let blk = al_vec_ref(blocks, nth(3, ve));
+                let args = inc1.get(xa_air_blk_name(blk));
+                let j = (if args.is_none() { -1 } else { xa_air_ipa_param_idx(xa_air_blk_params(blk), nm, 0) });
+                if ((j < 0) || (j >= xa_list_len(args))) {
+                    None
+                } else {
+                    xa_air_m4b_rmv_unique_chain_p(nth(j, args), vt, blocks, inc1, use_cnt, al_wrap((fuel - 1)))
+                }
+            } else if ((dop == "h.check") || (dop == "h.refine")) {
+                let ins = xa_air_ipa_def_inst(nm, vt, blocks);
+                let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
+                let src = (if (dop == "h.check") { nth(1, args) } else { head(args) });
+                if src.is_none() {
+                    None
+                } else {
+                    xa_air_m4b_rmv_unique_chain_p(src, vt, blocks, inc1, use_cnt, al_wrap((fuel - 1)))
+                }
+            } else if (dop == "call.rt") {
+                let ins = xa_air_ipa_def_inst(nm, vt, blocks);
+                let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
+                (!(pairp(args) &&
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                    (xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64")))
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Classify slot `j` across all return `sites`: `'f64` when every site is uniquely-used fresh (or fresh/const with >=1
+/// uniquely-used fresh and `allow-const` true), else `'val`.
+// local
+fn xa_air_m4b_rmv_slot_cls(sites: Val, j: Val, ctx: Val, use_cnt: Val, allow_const: Val, has_fresh: Val) -> Val {
+    if sites.is_none() {
+        if al_truthy(&(has_fresh)) {
+            sym("f64")
+        } else {
+            sym("val")
+        }
+    } else {
+        let op = nth(j, nth(1, head(sites)));
+        let c = xa_air_ipa_f64_class(op, ctx);
+        if (al_eq(c, sym("fresh")) &&
+            al_truthy(&(xa_air_m4b_rmv_unique_chain_p(op, nth(0, ctx), nth(1, ctx), nth(2, ctx), use_cnt, 16)))) {
+            xa_air_m4b_rmv_slot_cls(tail(sites), j, ctx, use_cnt, allow_const, true)
+        } else if (al_truthy(&(allow_const)) && al_eq(c, sym("const"))) {
+            xa_air_m4b_rmv_slot_cls(tail(sites), j, ctx, use_cnt, allow_const, has_fresh)
+        } else {
+            sym("val")
+        }
+    }
+}
+
+/// Classify all `n` return slots of a candidate `_rmv` worker from `j` upward.
+// local
+fn xa_air_m4b_rmv_cls_loop(sites: Val, j: Val, n: Val, ctx: Val, use_cnt: Val, ncm: Val, acc: Val) -> Val {
+    if (j >= n) {
+        reverse(acc)
+    } else {
+        let allow_c = ((ncm & al_wrap((1 << (j & 63)))) == 0);
+        xa_air_m4b_rmv_cls_loop(sites, al_wrap((j + 1)), n, ctx, use_cnt, ncm, cons(xa_air_m4b_rmv_slot_cls(sites, j, ctx, use_cnt, allow_c, None), acc))
+    }
+}
+
+/// True when `cls` fits `raw-mv` hardware registers (`ng <= 4`, `nf <= fp-lim`, `ng + nf <= 8`).
+// local
+fn xa_air_m4b_rmv_lanes_ok_p(cls: Val, fp_lim: Val, ng: Val, nf: Val) -> Val {
+    if cls.is_none() {
+        ((ng <= 4) && ((nf <= fp_lim) && (al_wrap((ng + nf)) <= 8)))
+    } else if al_eq(head(cls), sym("f64")) {
+        xa_air_m4b_rmv_lanes_ok_p(tail(cls), fp_lim, ng, al_wrap((nf + 1)))
+    } else {
+        xa_air_m4b_rmv_lanes_ok_p(tail(cls), fp_lim, al_wrap((ng + 1)), nf)
+    }
+}
+
+/// Local multi-return `f64`-unboxing analysis of closed-world `_rmv` worker `fn` (`2..8` slots).
+// local
+fn xa_air_m4b_rmv_local(fn_: Val, dk: Val, ncm: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let rets = xa_air_fn_rets(fn_);
+    let n = xa_list_len(rets);
+    let fp_lim = (if al_truthy(&(xa_air_w13b_ends_with_p(nm, "_rmv6"))) { 6 } else { 8 });
+    if (!(al_truthy(&(xa_air_ipa_callee_ok_p(fn_, 600))))) {
+        None
+    } else {
+        let blocks = xa_air_fn_blocks(fn_);
+        let nb = blocks.len();
+        let inc = xa_air_ipa_inc_blks(blocks, 0, nb, HashMap::new());
+        let rc = xa_air_ipa_rj_cands(blocks, 0, nb, n, inc, HashMap::new());
+        let joins = xa_air_ipa_rj_keep(map_keys(rc), rc, al_wrap((rc.len() + 1)), HashMap::new());
+        let sf = xa_air_ipa_ret_sites(blocks, 0, nb, joins, None, None);
+        if (sf.is_none() || ((nth(0, sf)).is_none() && (nth(1, sf)).is_none())) {
+            None
+        } else {
+            let vt = xa_air_fn_valtbl(fn_);
+            let use_cnt = xa_air_opt_count_uses_blks(blocks, 0, nb, HashMap::new());
+            let ctx = vec![
+                vt,
+                blocks,
+                xa_air_ipa_inc1(map_keys(inc), inc, xa_air_blk_name(blocks[0]), HashMap::new()),
+                dk
+            ];
+            let cls = if (nth(0, sf)).is_none() {
+                None
+            } else {
+                xa_air_m4b_rmv_cls_loop(nth(0, sf), 0, n, ctx, use_cnt, ncm, None)
+            };
+            let sp = if (al_truthy(&(cls)) &&
+                    al_truthy(&(xa_air_v_in_list_p(sym("f64"), cls))) &&
+                    al_truthy(&(xa_air_m4b_rmv_lanes_ok_p(cls, fp_lim, 0, 0)))) {
+                vec![sym("mv"), cls]
+            } else {
+                None
+            };
+            vec![nth(0, sf), nth(1, sf), joins, sp, ctx, use_cnt]
+        }
+    }
+}
+
+/// Analyze all non-escaped, non-bad `_rmv` candidates in `names` into `(lcs . specs)`.
+// local
+fn xa_air_m4b_rmv_analyze(names: Val, cands: Val, esc: Val, bad_mv: Val, bad: Val, nstail: Val, ncm: Val, dk: Val, lcs: Val, specs: Val) -> Val {
+    if names.is_none() {
+        cons(lcs, specs)
+    } else {
+        let nm = head(names);
+        let skip = (esc.contains_key(nm) || (bad_mv.contains_key(nm) || bad.contains_key(nm)));
+        let mask = if nstail.contains_key(nm) {
+            -1
+        } else {
+            {
+                let v = ncm.get(nm);
+                if v.is_none() {
+                    0
+                } else {
+                    v
+                }
+            }
+        };
+        let lc = (if al_truthy(&(skip)) { None } else { xa_air_m4b_rmv_local(cands.get(nm), dk, mask) });
+        let sp0 = (if lc.is_none() { None } else { nth(3, lc) });
+        xa_air_m4b_rmv_analyze(tail(names), cands, esc, bad_mv, bad, nstail, ncm, dk, (if lc.is_none() { lcs } else { map_put(lcs, nm, lc) }), (if lc.is_none() { specs } else { (if (!sp0.is_none()) { map_put(specs, nm, sp0) } else { (if (!(nth(1, lc)).is_none()) { map_put(specs, nm, sym("pending")) } else { specs }) }) }))
+    }
+}
+
+/// Resolve forwarding `fwds` of candidate `nm` against `specs`: returns `cur`, `'pending`, or `nil` (reject).
+// local
+fn xa_air_m4b_rmv_fwds_ok(fwds: Val, nm: Val, cur: Val, specs: Val) -> Val {
+    if fwds.is_none() {
+        cur
+    } else {
+        let tgt = nth(1, head(fwds));
+        let tsp = (if (tgt == nm) { cur } else { specs.get(tgt) });
+        if (tgt == nm) {
+            xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, cur, specs)
+        } else if tsp.is_none() {
+            None
+        } else if al_eq(tsp, sym("pending")) {
+            xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, (if cur.is_none() { sym("pending") } else { cur }), specs)
+        } else if (cur.is_none() || al_eq(cur, sym("pending"))) {
+            xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, tsp, specs)
+        } else if (cur == tsp) {
+            xa_air_m4b_rmv_fwds_ok(tail(fwds), nm, cur, specs)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every tailcall target in `tgts` of caller `caller` agrees with `caller`'s spec in `specs`.
+// local
+fn xa_air_m4b_rmv_tedge_ok_p(tgts: Val, caller: Val, csp: Val, specs: Val) -> Val {
+    if tgts.is_none() {
+        true
+    } else if al_truthy(&({
+        let tgt = head(tgts);
+        let tsp = (if symbolp(tgt) { None } else { specs.get(tgt) });
+        (((!csp.is_none()) && (!(csp == tsp))) || ((!tsp.is_none()) && (!(csp == tsp))))
+    })) {
+        None
+    } else {
+        xa_air_m4b_rmv_tedge_ok_p(tail(tgts), caller, csp, specs)
+    }
+}
+
+/// Demote any candidate in `specs` touched by an inconsistent tailcall edge in `tkeys` / `tedges`.
+// local
+fn xa_air_m4b_rmv_demote_tedges(tkeys: Val, tedges: Val, specs: Val, chg: Val) -> Val {
+    if tkeys.is_none() {
+        cons(specs, chg)
+    } else {
+        let caller = head(tkeys);
+        let tgts = tedges.get(caller);
+        let csp = specs.get(caller);
+        if al_truthy(&(xa_air_m4b_rmv_tedge_ok_p(tgts, caller, csp, specs))) {
+            xa_air_m4b_rmv_demote_tedges(tail(tkeys), tedges, specs, chg)
+        } else {
+            let s1 = (if csp.is_none() { specs } else { map_del(specs, caller) });
+            let s2 = xa_air_m4b_rmv_del_tgts(tgts, s1);
+            xa_air_m4b_rmv_demote_tedges(tail(tkeys), tedges, s2, true)
+        }
+    }
+}
+
+/// Remove every string target in `tgts` present in `specs`.
+// local
+fn xa_air_m4b_rmv_del_tgts(tgts: Val, specs: Val) -> Val {
+    if tgts.is_none() {
+        specs
+    } else {
+        let t0 = head(tgts);
+        xa_air_m4b_rmv_del_tgts(tail(tgts), (if (stringp(t0) && specs.contains_key(t0)) { map_del(specs, t0) } else { specs }))
+    }
+}
+
+/// One pass resolving `fwds` and checking symmetric tailcall agreement across `lcs` and `tedges`.
+// local
+fn xa_air_m4b_rmv_fix_step(names: Val, lcs: Val, specs: Val, acc: Val, chg: Val) -> Val {
+    if names.is_none() {
+        cons(acc, chg)
+    } else {
+        let nm = head(names);
+        let old = specs.get(nm);
+        let lc = lcs.get(nm);
+        let cur = (if (old.is_none() || al_eq(old, sym("pending"))) { nth(3, lc) } else { old });
+        let nxt = (if old.is_none() { None } else { xa_air_m4b_rmv_fwds_ok(nth(1, lc), nm, cur, specs) });
+        xa_air_m4b_rmv_fix_step(tail(names), lcs, specs, (if nxt.is_none() { acc } else { map_put(acc, nm, nxt) }), (if al_truthy(&(chg)) { chg } else { (!(nxt == old)) }))
+    }
+}
+
+/// Drop any unresolved `'pending` entries from `specs`.
+// local
+fn xa_air_m4b_rmv_drop_pending(names: Val, specs: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let sp = specs.get(head(names));
+        xa_air_m4b_rmv_drop_pending(tail(names), specs, (if (pairp(sp) && al_eq(head(sp), sym("mv"))) { map_put(acc, head(names), sp) } else { acc }))
+    }
+}
+
+/// Resolve forwarding `fwds` to fixpoint before dropping unresolved `'pending` entries.
+// local
+fn xa_air_m4b_rmv_resolve_loop(names: Val, lcs: Val, specs: Val, fuel: Val) -> Val {
+    if (fuel <= 0) {
+        xa_air_m4b_rmv_drop_pending(map_keys(specs), specs, HashMap::new())
+    } else {
+        let r = xa_air_m4b_rmv_fix_step(names, lcs, specs, HashMap::new(), None);
+        if (!al_truthy(&(tail(r)))) {
+            xa_air_m4b_rmv_drop_pending(map_keys(head(r)), head(r), HashMap::new())
+        } else {
+            xa_air_m4b_rmv_resolve_loop(names, lcs, head(r), al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Repeatedly demote any candidate in `specs` incident to an inconsistent tailcall edge until fixpoint.
+// local
+fn xa_air_m4b_rmv_demote_loop(tkeys: Val, tedges: Val, specs: Val, fuel: Val) -> Val {
+    if (fuel <= 0) {
+        specs
+    } else {
+        let r = xa_air_m4b_rmv_demote_tedges(tkeys, tedges, specs, None);
+        if (!al_truthy(&(tail(r)))) {
+            head(r)
+        } else {
+            xa_air_m4b_rmv_demote_loop(tkeys, tedges, head(r), al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Iterate `_rmv` spec resolution first, then symmetric tailcall demotion to fixpoint.
+// local
+fn xa_air_m4b_rmv_fix(names: Val, tkeys: Val, lcs: Val, tedges: Val, specs: Val, fuel: Val) -> Val {
+    let sp1 = xa_air_m4b_rmv_resolve_loop(names, lcs, specs, fuel);
+    xa_air_m4b_rmv_demote_loop(tkeys, tedges, sp1, fuel)
+}
+
+/// Identity map `nm -> nm` for in-place `_rmv` rewrites.
+// local
+fn xa_air_m4b_id_map(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xa_air_m4b_id_map(tail(names), map_put(acc, head(names), head(names)))
+    }
+}
+
+/// Rewrite one surviving `_rmv` worker in place to return raw `f64` lanes for its unboxed slots.
+// local
+fn xa_air_m4b_rmv_rewrite_callee(fn_: Val, sp: Val, lc: Val, names: Val, dk: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let sm = xa_air_ipa_by_blk(nth(0, lc), HashMap::new());
+    let fwm = xa_air_ipa_by_blk(nth(1, lc), HashMap::new());
+    let tys = xa_air_ipa_spec_rets(sp);
+    let nblks = xa_air_ipa_clone_blks(blks, 0, blks.len(), fn_, sp, lc, sm, fwm, names, tys, HashMap::new(), None);
+    let eff = ({
+        let e = xa_air_fn_effects(fn_);
+        if numberp(e) {
+            e
+        } else {
+            0
+        }
+    } | xa_air_eff_bit("trap"));
+    let nf0 = xa_air_mk_fn(
+        xa_air_fn_name(fn_),
+        xa_air_fn_params(fn_),
+        tys,
+        eff,
+        xa_air_fn_caps(fn_),
+        nblks,
+        None,
+        None,
+        None,
+        xa_air_fn_attrs(fn_)
+    );
+    xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(nf0, nblks), dk)
+}
+
+/// Rewrite direct `call` sites targeting in-place unboxed `_rmv` workers in one block's instructions.
+// local
+fn xa_air_m4b_rmv_rw_insts(insts: Val, i: Val, n: Val, specs: Val, used: Val, cnt: Val, chg: Val, acc: Val) -> Val {
+    if (i >= n) {
+        vec![xa_air_list_to_vec(reverse(acc)), used, cnt, chg]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let args = xa_air_inst_args(ins);
+        let cname = if ((xa_air_inst_op(ins).to_string() == "call") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(args)).to_string()
+        } else {
+            None
+        };
+        let sp = (if cname.is_none() { None } else { specs.get(cname) });
+        if sp.is_none() {
+            xa_air_m4b_rmv_rw_insts(insts, al_wrap((i + 1)), n, specs, used, cnt, chg, cons(ins, acc))
+        } else {
+            let src = xa_air_inst_src(ins);
+            let mr = xa_air_ipa_mv_dsts(nth(1, sp), xa_air_inst_dsts(ins), src, used, cnt, None, None);
+            let attrs0 = xa_air_inst_attrs(ins);
+            let attrs = if al_truthy(&(xa_air_v_has_attr_p(attrs0, "mv-exact"))) {
+                attrs0
+            } else {
+                cons(vec!["mv-exact", true], attrs0)
+            };
+            let ncall = xa_air_mk_inst(nth(0, mr), "call", args, None, src, attrs);
+            xa_air_m4b_rmv_rw_insts(insts, al_wrap((i + 1)), n, specs, nth(2, mr), nth(3, mr), true, xa_append_fast(nth(1, mr), cons(ncall, acc)))
+        }
+    }
+}
+
+/// Rewrite all blocks of one caller for in-place unboxed `_rmv` callees in `specs`.
+// local
+fn xa_air_m4b_rmv_rw_blks(blocks: Val, b: Val, nb: Val, specs: Val, used: Val, cnt: Val, chg: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        cons(xa_air_list_to_vec(reverse(acc)), chg)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let r = xa_air_m4b_rmv_rw_insts(iv, 0, iv.len(), specs, used, cnt, chg, None);
+        xa_air_m4b_rmv_rw_blks(blocks, al_wrap((b + 1)), nb, specs, nth(1, r), nth(2, r), nth(3, r), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Rewrite one function in place: first its own return sites if in `specs`, then every direct call to `specs`.
+// local
+fn xa_air_m4b_rmv_rw_fn(fn_: Val, specs: Val, lcs: Val, names: Val, dk: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let sp = specs.get(nm);
+    let f1 = if sp.is_none() {
+        fn_
+    } else {
+        xa_air_m4b_rmv_rewrite_callee(fn_, sp, lcs.get(nm), names, dk)
+    };
+    let blks = xa_air_fn_blocks(f1);
+    let nb = blks.len();
+    let r = xa_air_m4b_rmv_rw_blks(blks, 0, nb, specs, xa_air_fn_valtbl(f1), 0, None, None);
+    if (!al_truthy(&(tail(r)))) {
+        f1
+    } else {
+        xa_air_m4b_f64_clean(xa_air_opt_rebuild_fn(f1, head(r)), dk)
+    }
+}
+
+/// Apply in-place `_rmv` rewrites to all functions of `fns`.
+// local
+fn xa_air_m4b_rmv_rw_fns(fns: Val, specs: Val, lcs: Val, names: Val, dk: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_m4b_rmv_rw_fns(tail(fns), specs, lcs, names, dk, cons(xa_air_m4b_rmv_rw_fn(head(fns), specs, lcs, names, dk), acc))
+    }
+}
+
+/// Strip `"closed-world"` from `attrs` so an excluded `_rmv` worker stays on legacy multi-return.
+// local
+fn xa_air_m4b_drop_cw_attr(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if ((head(attrs) == "closed-world") ||
+        (symbolp(head(attrs)) && (symbol_to_string(head(attrs)) == "closed-world"))) {
+        xa_air_m4b_drop_cw_attr(tail(attrs), acc)
+    } else {
+        xa_air_m4b_drop_cw_attr(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
+/// Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+// local
+fn xa_air_m4b_rmv_strip_excl(fns: Val, excl: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        xa_air_m4b_rmv_strip_excl(tail(fns), excl, cons(
+            if excl.contains_key(xa_air_fn_name(fn_)) {
+                xa_air_mk_fn(
+                    xa_air_fn_name(fn_),
+                    xa_air_fn_params(fn_),
+                    xa_air_fn_rets(fn_),
+                    xa_air_fn_effects(fn_),
+                    xa_air_fn_caps(fn_),
+                    xa_air_fn_blocks(fn_),
+                    xa_air_fn_valtbl(fn_),
+                    xa_air_fn_valord(fn_),
+                    xa_air_fn_blkidx(fn_),
+                    xa_air_m4b_drop_cw_attr(xa_air_fn_attrs(fn_), None)
+                )
+            } else {
+                fn_
+            },
+            acc
+        ))
+    }
+}
+
+/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
+pub fn xa_air_m4b_o1_unbox_rmv_fns_excl(fns: Val, data_kinds: Val, excl: Val) -> Val {
+    let fns0 = if (excl.is_none() || (excl.len() == 0)) {
+        fns
+    } else {
+        xa_air_m4b_rmv_strip_excl(fns, excl, None)
+    };
+    if (!al_truthy(&(xa_air_m4b_rmv_any_p(fns0)))) {
+        xa_air_w13b_promote_mod(fns0, data_kinds)
+    } else {
+        let cands = xa_air_m4b_rmv_collect_cands(fns0, HashMap::new());
+        let fns1 = if (cands.len() == 0) {
+            fns0
+        } else {
+            {
+                let fm = xa_air_l_build_fn_map(fns0, HashMap::new());
+                let sc = xa_air_w13b_scan_mod(fns0, fm, vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]);
+                let cr = xa_air_m4b_rmv_scan_callers(fns0, cands, HashMap::new(), HashMap::new());
+                let an = xa_air_m4b_rmv_analyze(map_keys(cands), cands, nth(0, sc), nth(3, sc), head(cr), nth(1, sc), tail(cr), data_kinds, HashMap::new(), HashMap::new());
+                let lcs = head(an);
+                let specs = xa_air_m4b_rmv_fix(map_keys(lcs), map_keys(nth(2, sc)), lcs, nth(2, sc), tail(an), al_wrap((lcs.len() + 4)));
+                if (specs.len() == 0) {
+                    fns0
+                } else {
+                    xa_air_m4b_rmv_rw_fns(fns0, specs, lcs, xa_air_m4b_id_map(map_keys(specs), HashMap::new()), data_kinds, None)
+                }
+            }
+        };
+        xa_air_w13b_promote_mod(fns1, data_kinds)
+    }
+}
+
+/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
+pub fn xa_air_m4b_o1_unbox_rmv_fns(fns: Val, data_kinds: Val) -> Val {
+    xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, None)
+}
+
+/// Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
+/// in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
+/// <= 12 AST nodes) -> -1.
+// local
+fn xa_air_m4b_o1_leaf_ast_loop(names: Val, funs: Val, utbl: Val, privs: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let name = head(names);
+        let priv_p = xa_sb_has_p(name, privs);
+        let rec = xa_sb_get_val(name, funs);
+        let body = nth(3, rec);
+        let max_ar = (if al_truthy(&(priv_p)) { 6 } else { 4 });
+        let max_nd = (if al_truthy(&(priv_p)) { 20 } else { 12 });
+        let cost = if (numberp(nth(1, rec)) &&
+                (nth(1, rec) <= max_ar) &&
+                pairp(body) &&
+                tail(body).is_none() &&
+                (xa_air_expr_weight_loop(body, 0, al_wrap((max_nd + 1))) <= max_nd) &&
+                (!(al_truthy(&(xa_uq_fn_has_uparam_p(name, utbl)))))) {
+            xa_o2_inline_ast_loop(body, name, funs, 0, 0, 0)
+        } else {
+            None
+        };
+        xa_air_m4b_o1_leaf_ast_loop(tail(names), funs, utbl, privs, if (al_truthy(&(cost)) && (nth(1, cost) == 0) && (nth(2, cost) == 0) && (head(cost) <= max_nd)) {
+            map_put(acc, name, (if al_truthy(&(priv_p)) { 0 } else { -1 }))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Build the `-O1` tiny leaf inline plan without any whole-module call-count scan.
+pub fn xa_air_m4b_o1_inline_plan(cmod: Val) -> Val {
+    let names = xa_cmod_xcmfunord(cmod);
+    let exports = xa_build_name_set(xa_cmod_xcmexports(cmod), None);
+    let privs = xa_build_name_set(xa_air_m4b_inline_private(names, xa_cmod_xcmlocals(cmod), exports, None), None);
+    if names.is_none() {
+        HashMap::new()
+    } else {
+        xa_air_m4b_o1_leaf_ast_loop(names, xa_cmod_xcmfuns(cmod), xa_cmod_utbl(cmod), privs, HashMap::new())
+    }
+}
+
+/// True when every instruction in `insts` is strictly trap-free (never traps at runtime, so `-O1` backtraces never drop
+/// a frame): pure arithmetic/compare on proven params, `h.const`, `h.f64.box`/`unbox`, and compiler struct `l.load`.
+// local
+fn xa_air_m4b_o1_trapfree_insts_p(insts: Val, i: Val, n: Val, vt: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let ok = (if ((op == "h.const") ||
+            (op == "h.f64.box") ||
+            (op == "h.null?") ||
+            (op == "h.truthy?") ||
+            (op == "h.eq") ||
+            (op == "h.fx.add") ||
+            (op == "h.fx.sub") ||
+            (op == "h.fx.mul") ||
+            (op == "h.fx.and") ||
+            (op == "h.fx.or") ||
+            (op == "h.fx.xor") ||
+            (op == "h.fx.shl") ||
+            (op == "h.fx.shr") ||
+            (op == "h.fx.lt") ||
+            (op == "h.fx.le") ||
+            (op == "h.fx.gt") ||
+            (op == "h.fx.ge") ||
+            (op == "h.fx.eq")) { true } else { (if ((op == "h.f64.unbox") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { {
+            let v = xa_air_v_op_arg1(head(args));
+            let ve = vt.get(v);
+            let dop = (if ve.is_none() { "" } else { nth(5, ve) });
+            if (dop == "h.f64.box") {
+                true
+            } else {
+                if (dop == "call.rt") {
+                    true
+                } else {
+                    xa_air_opt_h_facts_satisfy_p((if ve.is_none() { None } else { nth(2, ve) }), "f64")
+                }
+            }
+        } } else { (if ((op == "l.load") &&
+            (xa_list_len(args) == 3) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+            (xa_air_v_op_arg1(nth(1, args)) == "__xa_sv")) { true } else { (if ((op == "call.rt") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) { {
+            let rtn = xa_air_v_op_arg1(head(args)).to_string();
+            (
+                (rtn == "rt_b_f64_add") ||
+                (
+                    (rtn == "rt_b_f64_sub") ||
+                    (
+                        (rtn == "rt_b_f64_mul") ||
+                        (
+                            (rtn == "rt_b_f64_div") ||
+                            (
+                                (rtn == "rt_b_f64_sqrt") ||
+                                (
+                                    (rtn == "rt_b_f64_lt") ||
+                                    (
+                                        (rtn == "rt_b_f64_gt") ||
+                                        ((rtn == "rt_b_f64_eq") || ((rtn == "rt_b_null") || (rtn == "rt_b_eq")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        } } else { None }) }) }) });
+        if al_truthy(&(ok)) {
+            xa_air_m4b_o1_trapfree_insts_p(insts, al_wrap((i + 1)), n, vt)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when all blocks of `fn` use only strictly trap-free ops and non-trapping terminators.
+// local
+fn xa_air_m4b_o1_leaf_blks_p(blocks: Val, b: Val, nb: Val, vt: Val) -> Val {
+    if (b >= nb) {
+        true
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        if (((top == "ret") || (top == "jump") || (top == "br") || (top == "switch")) &&
+            al_truthy(&(xa_air_m4b_o1_trapfree_insts_p(iv, 0, iv.len(), vt)))) {
+            xa_air_m4b_o1_leaf_blks_p(blocks, al_wrap((b + 1)), nb, vt)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every parameter of a trap-free `-O1` leaf has a statically proven scalar/struct type (never trapping on entry).
+// local
+fn xa_air_m4b_o1_trapfree_params_p(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if (!pairp(head(ps))) {
+        None
+    } else if al_truthy(&({
+        let nm = xa_air_v_param_name(head(ps));
+        let ty = xa_air_v_param_type(head(ps)).to_string();
+        let fs = xa_air_v_param_facts(head(ps));
+        if (ty == "f64") {
+            true
+        } else {
+            if (ty == "i64") {
+                true
+            } else {
+                if (ty == "b1") {
+                    true
+                } else {
+                    al_or(
+                        xa_air_v_has_fact_p(fs, "fix"),
+                        || al_or(
+                            xa_air_opt_h_facts_satisfy_p(fs, "f64"),
+                            || if (nm == "__xa_sv") {
+                                al_or(
+                                    xa_air_opt_h_facts_satisfy_p(fs, "vec"),
+                                    || al_or(
+                                        xa_air_opt_h_facts_satisfy_p(fs, "raw-f64-struct"),
+                                        || xa_air_opt_h_facts_satisfy_p(fs, "raw-i64-struct")
+                                    )
+                                )
+                            } else {
+                                None
+                            }
+                        )
+                    )
+                }
+            }
+        }
+    })) {
+        xa_air_m4b_o1_trapfree_params_p(tail(ps))
+    } else {
+        None
+    }
+}
+
+/// Filter normalized AIR-H inline candidates `cands` into `(all . micro)` for `-O1`: strictly trap-free single-return
+/// leaves (`nb <= 2`, private `ni <= 10`, exported `ni <= 6`; `micro` holds size-neutral `ni <= 6` leaves).
+pub fn xa_air_m4b_o1_leaf_cands(names: Val, cands: Val, plan: Val, all: Val, micro: Val) -> Val {
+    if names.is_none() {
+        cons(all, micro)
+    } else {
+        let nm = head(names);
+        let fn_ = cands.get(nm);
+        let pv = plan.get(nm);
+        let priv_p = (numberp(pv) && (pv >= 0));
+        let bs = xa_air_fn_blocks(fn_);
+        let nb = bs.len();
+        let ni = xa_air_opt_h_inline_count_insts_blks(bs, 0, nb, 0);
+        let nrets = xa_list_len(xa_air_fn_rets(fn_));
+        let ok = if (nrets == 1) {
+            if (nb <= 2) {
+                if (ni <= (if al_truthy(&(priv_p)) { 10 } else { 6 })) {
+                    if al_truthy(&(xa_air_m4b_o1_trapfree_params_p(xa_air_fn_params(fn_)))) {
+                        xa_air_m4b_o1_leaf_blks_p(bs, 0, nb, xa_air_fn_valtbl(fn_))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mic_p = (if al_truthy(&(ok)) { (ni <= 6) } else { None });
+        xa_air_m4b_o1_leaf_cands(tail(names), cands, plan, (if al_truthy(&(ok)) { map_put(all, nm, fn_) } else { all }), (if al_truthy(&(mic_p)) { map_put(micro, nm, fn_) } else { micro }))
+    }
+}
+
+/// Build a name -> t set from list `names`.
+pub fn xa_air_m4b_name_set(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xa_air_m4b_name_set(tail(names), map_put(acc, head(names), true))
+    }
+}
+
+/// Run `xa-air-m4b-f64-clean` with `kinds` on every function in `fns` whose identity changed during inlining.
+pub fn xa_air_m4b_f64_clean_changed(orig: Val, cur: Val, kinds: Val, acc: Val) -> Val {
+    if cur.is_none() {
+        reverse(acc)
+    } else {
+        let o = head(orig);
+        let c = head(cur);
+        xa_air_m4b_f64_clean_changed(tail(orig), tail(cur), kinds, cons((if al_eq(o, c) { c } else { xa_air_m4b_f64_clean(c, kinds) }), acc))
+    }
+}
+
+/// Keep only scanned `defs` in `plan` that are single-return, cap-free, and already pass `xa-air-m4b-o1-trapfree-params-p`
+/// so untyped defs are never lowered unnecessarily on the parent thread.
+pub fn xa_air_m4b_filter_defs(defs: Val, plan: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(defs);
+        xa_air_m4b_filter_defs(tail(defs), plan, if (plan.contains_key(nth(0, d)) &&
+                (nth(2, d) == 1) &&
+                al_truthy(&({
+                    let c = nth(3, d);
+                    (c.is_none() || (c == 0))
+                })) &&
+                al_truthy(&(xa_air_m4b_o1_trapfree_params_p(nth(1, d))))) {
+            cons(d, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect `_rmv` / `_rmv6` worker names present in `defs` into map `acc`.
+// local
+fn xa_air_m4b_rmv_def_workers(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else {
+        let nm = nth(0, head(defs));
+        xa_air_m4b_rmv_def_workers(tail(defs), if (al_truthy(&(xa_air_w13b_ends_with_p(nm, "_rmv"))) ||
+                al_truthy(&(xa_air_w13b_ends_with_p(nm, "_rmv6")))) {
+            map_put(acc, nm, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Map every `_rmv` worker and its dual-entry owner name (and lowercased spelling) to its worker name in `acc`.
+// local
+fn xa_air_m4b_rmv_owner_map(keys: Val, sigs: Val, rmv_w: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let k = head(keys);
+        let w = xa_air_l_dual_target(xa_sb_get_val(k, sigs));
+        if (stringp(w) && rmv_w.contains_key(w)) {
+            xa_air_m4b_rmv_owner_map(tail(keys), sigs, rmv_w, map_put(map_put(map_put(map_put(acc, k, w), string_downcase(k), w), w, w), string_downcase(w), w))
+        } else {
+            xa_air_m4b_rmv_owner_map(tail(keys), sigs, rmv_w, acc)
+        }
+    }
+}
+
+/// Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk`.
+// local
+fn xa_air_m4b_sexp_hit_omap(stk: Val, omap: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            let s = x.to_string();
+            let w0 = omap.get(s);
+            let w = (if w0.is_none() { omap.get(string_downcase(s)) } else { w0 });
+            xa_air_m4b_sexp_hit_omap(rem, omap, (if w.is_none() { acc } else { map_put(acc, w, true) }))
+        } else if pairp(x) {
+            xa_air_m4b_sexp_hit_omap(cons(head(x), cons(tail(x), rem)), omap, acc)
+        } else {
+            xa_air_m4b_sexp_hit_omap(rem, omap, acc)
+        }
+    }
+}
+
+/// True when S-expression worklist `stk` contains any symbol present in `omap`.
+// local
+fn xa_air_m4b_sexp_any_omap_p(stk: Val, omap: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            let s = x.to_string();
+            if (omap.contains_key(s) || omap.contains_key(string_downcase(s))) {
+                true
+            } else {
+                xa_air_m4b_sexp_any_omap_p(rem, omap)
+            }
+        } else if pairp(x) {
+            xa_air_m4b_sexp_any_omap_p(cons(head(x), cons(tail(x), rem)), omap)
+        } else {
+            xa_air_m4b_sexp_any_omap_p(rem, omap)
+        }
+    }
+}
+
+/// Partition `defs` into `(rmv-defs . rest-defs)`: any def naming or mentioning an `_rmv` worker/owner joins `rmv-defs`.
+// local
+fn xa_air_m4b_split_rmv_defs(defs: Val, omap: Val, r_acc: Val, o_acc: Val) -> Val {
+    if defs.is_none() {
+        cons(reverse(r_acc), reverse(o_acc))
+    } else {
+        let d = head(defs);
+        let nm = nth(0, d);
+        let hit = if omap.contains_key(nm) {
+            true
+        } else {
+            if omap.contains_key(string_downcase(nm)) {
+                true
+            } else {
+                xa_air_m4b_sexp_any_omap_p(vec![nth(4, d)], omap)
+            }
+        };
+        xa_air_m4b_split_rmv_defs(tail(defs), omap, (if al_truthy(&(hit)) { cons(d, r_acc) } else { r_acc }), (if al_truthy(&(hit)) { o_acc } else { cons(d, o_acc) }))
+    }
+}
+
+/// Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk-0 `_rmv` promotion).
+// local
+fn xa_air_m4b_top_rmv_excl(top_defs: Val, omap: Val, acc: Val) -> Val {
+    if top_defs.is_none() {
+        acc
+    } else {
+        xa_air_m4b_top_rmv_excl(tail(top_defs), omap, xa_air_m4b_sexp_hit_omap(vec![nth(4, head(top_defs))], omap, acc))
+    }
+}
+
+/// Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
+/// and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
+/// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+pub fn xa_air_m4b_o1_par_prep(cmod0: Val, fn_sigs: Val, defs: Val, top_defs: Val, top_fn: Val, pure_clo: Val, nchunks: Val) -> Val {
+    let plan0 = xa_air_m4b_o1_inline_plan(cmod0);
+    let plan = if (plan0.len() == 0) {
+        plan0
+    } else {
+        xa_air_m4b_inline_plan_duals(map_keys(plan0), fn_sigs, plan0)
+    };
+    let ldefs = (if (plan.len() == 0) { None } else { xa_air_m4b_filter_defs(defs, plan, None) });
+    let lres = if ldefs.is_none() {
+        vec![HashMap::new(), HashMap::new(), None]
+    } else {
+        {
+            let lr = xa_air_l_lower_defs_loop(
+                ldefs,
+                xa_air_l_st_set_opts(xa_air_l_mk_st(fn_sigs, HashMap::new(), None, 0), pure_clo, None, None, top_fn),
+                None
+            );
+            if al_truthy(&(xa_air_err_p(lr))) {
+                vec![HashMap::new(), HashMap::new(), None]
+            } else {
+                let lfns = head(tail(lr));
+                let ldata = tail(tail(lr));
+                let ldk = xa_air_opt_h_inline_build_data_kinds(ldata, HashMap::new());
+                let c0 = xa_air_m4b_inline_air_candidates(lfns, plan, fn_sigs, ldk, xa_air_l_build_fn_map(lfns, HashMap::new()), HashMap::new());
+                let cp = if (c0.len() == 0) {
+                    cons(HashMap::new(), HashMap::new())
+                } else {
+                    xa_air_m4b_o1_leaf_cands(map_keys(c0), c0, plan, HashMap::new(), HashMap::new())
+                };
+                vec![head(cp), tail(cp), (if (head(cp).len() == 0) { None } else { ldata })]
+            }
+        }
+    };
+    let rmv_w = xa_air_m4b_rmv_def_workers(defs, HashMap::new());
+    let omap = if (rmv_w.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_m4b_rmv_owner_map(map_keys(fn_sigs), fn_sigs, rmv_w, HashMap::new())
+    };
+    let rmv_excl = if (omap.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_m4b_top_rmv_excl(top_defs, omap, HashMap::new())
+    };
+    let sp = (if (omap.len() == 0) { None } else { xa_air_m4b_split_rmv_defs(defs, omap, None, None) });
+    let use_rc = ((!sp.is_none()) && ((!head(sp).is_none()) && (xa_list_len(head(sp)) <= 128)));
+    let chunks = if al_truthy(&(use_rc)) {
+        {
+            let rc = if tail(sp).is_none() {
+                None
+            } else {
+                xa_air_lpt_partition(xa_air_weight_defs_loop(tail(sp), None), (if (nchunks > 1) { al_wrap((nchunks - 1)) } else { 1 }))
+            };
+            cons(head(sp), rc)
+        }
+    } else {
+        xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
+    };
+    vec![chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_excl]
+}
+
+/// Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
+pub fn xa_air_m4b_o1_chunk_opt(hfuncs: Val, o1_ctx: Val, data_kinds: Val) -> Val {
+    let leaves = nth(0, o1_ctx);
+    let micro = nth(1, o1_ctx);
+    let rmv_p = nth(3, o1_ctx);
+    let rmv_excl = nth(4, o1_ctx);
+    let h1 = if (leaves.len() == 0) {
+        hfuncs
+    } else {
+        {
+            let room = al_wrap(al_div(al_wrap((15 * al_wrap((xa_air_m4b_fns_insts(hfuncs, 0) + 200)))), 1000));
+            let p1 = xa_air_m4b_thin_pass(
+                hfuncs,
+                leaves,
+                xa_air_m4b_name_set(map_keys(leaves), HashMap::new()),
+                true,
+                room,
+                None,
+                None
+            );
+            let p2 = if (micro.len() == 0) {
+                p1
+            } else {
+                xa_air_m4b_thin_pass(
+                    nth(0, p1),
+                    micro,
+                    xa_air_m4b_name_set(map_keys(micro), HashMap::new()),
+                    None,
+                    nth(1, p1),
+                    nth(2, p1),
+                    None
+                )
+            };
+            if al_truthy(&(nth(2, p2))) {
+                xa_air_m4b_f64_clean_changed(hfuncs, nth(0, p2), data_kinds, None)
+            } else {
+                hfuncs
+            }
+        }
+    };
+    if al_truthy(&(rmv_p)) {
+        xa_air_m4b_o1_unbox_rmv_fns_excl(h1, data_kinds, rmv_excl)
+    } else {
+        h1
     }
 }
 

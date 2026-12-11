@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2943,6 +2943,144 @@ pub fn xa_be_x64_raw_mv_peep_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 raw-mv peephole/RCS selftest failed");
+    }
+}
+
+/// Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+/// post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+pub fn xa_be_x64_noop_tmpsave_selftest() -> Val {
+    let fr = vec![
+        sym("x64-frame"),
+        true,
+        None,
+        4,
+        0,
+        5,
+        0,
+        None,
+        None,
+        map_put(map_put(HashMap::new(), 1, -48), 0, -56),
+        -80,
+        -96,
+        -112,
+        -128,
+        144,
+        144,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        None,
+        0,
+        0,
+        HashMap::new(),
+        0,
+        0,
+        HashMap::new(),
+        None,
+        0,
+        true
+    ];
+    let ir_pos = vec![
+        vec![0, "xfn_nts_pos"],
+        vec![14, 2, 5, -40],
+        vec![3, 5, -96, 1],
+        vec![148, 0, 2, 11, 0, 11],
+        vec![2, 1, 5, -96],
+        vec![21]
+    ];
+    let out_pos = xa_be_x64_drop_noop_tmpsave(ir_pos, fr, -1000000000, None);
+    let ir_wr = vec![vec![0, "xfn_nts_wr"], vec![3, 5, -96, 1], vec![4, 1, 7], vec![2, 1, 5, -96], vec![21]];
+    let out_wr = xa_be_x64_drop_noop_tmpsave(ir_wr, fr, -1000000000, None);
+    let ir_rd = vec![
+        vec![0, "xfn_nts_rd"],
+        vec![3, 5, -96, 1],
+        vec![148, 0, 2, 11, 0, 11],
+        vec![2, 1, 5, -96],
+        vec![2, 6, 5, -96],
+        vec![21]
+    ];
+    let out_rd = xa_be_x64_drop_noop_tmpsave(ir_rd, fr, -1000000000, None);
+    let ir_ue = vec![
+        vec![0, "xfn_nts_ue"],
+        vec![3, 5, -96, 1],
+        vec![148, 0, 2, 11, 0, 11],
+        vec![2, 1, 5, -96],
+        vec![0, 1],
+        vec![2, 6, 5, -96],
+        vec![21]
+    ];
+    let out_ue = xa_be_x64_drop_noop_tmpsave(ir_ue, fr, -1000000000, None);
+    let ir_esc = vec![
+        vec![0, "xfn_nts_esc"],
+        vec![14, 2, 5, -96],
+        vec![3, 5, -96, 1],
+        vec![148, 0, 2, 11, 0, 11],
+        vec![2, 1, 5, -96],
+        vec![21]
+    ];
+    let out_esc = xa_be_x64_drop_noop_tmpsave(ir_esc, fr, -1000000000, None);
+    let ir_def = vec![
+        vec![0, "xfn_nts_def"],
+        vec![4, 1, 9],
+        vec![3, 5, -96, 1],
+        vec![148, 0, 2, 11, 0, 11],
+        vec![2, 1, 5, -96],
+        vec![21]
+    ];
+    let out_def = xa_be_x64_drop_noop_tmpsave(ir_def, fr, -1000000000, None);
+    let ok = if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_pos, vec![3, 5, -96, 1]))))) {
+        if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_pos, vec![2, 1, 5, -96]))))) {
+            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_pos, vec![148, 0, 2, 11, 0, 11]))) {
+                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_wr, vec![3, 5, -96, 1]))) {
+                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_wr, vec![2, 1, 5, -96]))) {
+                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_rd, vec![3, 5, -96, 1]))) {
+                            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_rd, vec![2, 1, 5, -96]))) {
+                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_ue, vec![3, 5, -96, 1]))) {
+                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_ue, vec![2, 1, 5, -96]))) {
+                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_esc, vec![3, 5, -96, 1]))) {
+                                            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_esc, vec![2, 1, 5, -96]))) {
+                                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_def, vec![3, 5, -96, 1]))) {
+                                                    xa_be_x64_ir_has_exact_op_p(out_def, vec![2, 1, 5, -96])
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        true
+    } else {
+        panic!("{}", "x64 noop-tmpsave selftest failed");
     }
 }
 

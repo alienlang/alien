@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3235,4 +3235,112 @@ def xa_be_x64_raw_mv_peep_selftest():
         return True
     else:
         raise RuntimeError("x64 raw-mv peephole/RCS selftest failed")
+
+# Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+# post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+def xa_be_x64_noop_tmpsave_selftest():
+    fr = [
+        sym("x64-frame"),
+        True,
+        None,
+        4,
+        0,
+        5,
+        0,
+        None,
+        None,
+        map_put(map_put({}, 1, -48), 0, -56),
+        -80,
+        -96,
+        -112,
+        -128,
+        144,
+        144,
+        {},
+        None,
+        {},
+        None,
+        0,
+        0,
+        {},
+        0,
+        0,
+        {},
+        None,
+        0,
+        True
+    ]
+    ir_pos = [[0, "xfn_nts_pos"], [14, 2, 5, -40], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]]
+    out_pos = xa_be_x64_drop_noop_tmpsave(ir_pos, fr, -1000000000, None)
+    ir_wr = [[0, "xfn_nts_wr"], [3, 5, -96, 1], [4, 1, 7], [2, 1, 5, -96], [21]]
+    out_wr = xa_be_x64_drop_noop_tmpsave(ir_wr, fr, -1000000000, None)
+    ir_rd = [[0, "xfn_nts_rd"], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [2, 6, 5, -96], [21]]
+    out_rd = xa_be_x64_drop_noop_tmpsave(ir_rd, fr, -1000000000, None)
+    ir_ue = [
+        [0, "xfn_nts_ue"],
+        [3, 5, -96, 1],
+        [148, 0, 2, 11, 0, 11],
+        [2, 1, 5, -96],
+        [0, 1],
+        [2, 6, 5, -96],
+        [21]
+    ]
+    out_ue = xa_be_x64_drop_noop_tmpsave(ir_ue, fr, -1000000000, None)
+    ir_esc = [[0, "xfn_nts_esc"], [14, 2, 5, -96], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]]
+    out_esc = xa_be_x64_drop_noop_tmpsave(ir_esc, fr, -1000000000, None)
+    ir_def = [[0, "xfn_nts_def"], [4, 1, 9], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]]
+    out_def = xa_be_x64_drop_noop_tmpsave(ir_def, fr, -1000000000, None)
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    xa_be_x64_ir_has_exact_op_p(out_def, [2, 1, 5, -96])
+                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(out_def, [3, 5, -96, 1]))
+                                                    else None
+                                                )
+                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(out_esc, [2, 1, 5, -96]))
+                                                else None
+                                            )
+                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(out_esc, [3, 5, -96, 1]))
+                                            else None
+                                        )
+                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(out_ue, [2, 1, 5, -96]))
+                                        else None
+                                    )
+                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(out_ue, [3, 5, -96, 1]))
+                                    else None
+                                )
+                                if al_truthy(xa_be_x64_ir_has_exact_op_p(out_rd, [2, 1, 5, -96]))
+                                else None
+                            )
+                            if al_truthy(xa_be_x64_ir_has_exact_op_p(out_rd, [3, 5, -96, 1]))
+                            else None
+                        )
+                        if al_truthy(xa_be_x64_ir_has_exact_op_p(out_wr, [2, 1, 5, -96]))
+                        else None
+                    )
+                    if al_truthy(xa_be_x64_ir_has_exact_op_p(out_wr, [3, 5, -96, 1]))
+                    else None
+                )
+                if al_truthy(xa_be_x64_ir_has_exact_op_p(out_pos, [148, 0, 2, 11, 0, 11]))
+                else None
+            )
+            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_pos, [2, 1, 5, -96])))
+            else None
+        )
+        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_pos, [3, 5, -96, 1])))
+        else None
+    )
+    if al_truthy(ok):
+        return True
+    else:
+        raise RuntimeError("x64 noop-tmpsave selftest failed")
 

@@ -424,8 +424,8 @@
             (let ((sv (en/tablesnap-seg-view ts)))
               (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
 
-  ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState & Engine.
-  ;; Warm hits (dirty == nil && cid == nil) return st unchanged with zero allocation.
+  ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState (& writable Engine)
+  ;; in a single CoreState allocation (skips copying 33-field Engine on read-only handles where writes/ckpts cannot run).
   (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
                                        (cid (? vv/VerifiedSegId))) -> (CoreState r m)
     (if (and (not dirty) (null cid))
@@ -434,10 +434,22 @@
              (r21 (if dirty (r2-with-vcache r20 vc) r20))
              (r22 (if (null cid) r21 (r2-mark-corrupt r21 cid)))
              (eng0 (corestate-eng st))
-             (st1 (if (and dirty (not (null eng0)))
-                    (core-state-with-eng st (en/eng-with-vcache eng0 vc))
-                    st)))
-        (core-state-with-r2 st1 r22))))
+             (eng1 (if (and dirty (not (null eng0)) (not (en/engine-read-only eng0)))
+                     (en/eng-with-vcache eng0 vc)
+                     eng0)))
+        (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng1
+                        (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                        (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
+                        (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
+                        (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
+                        (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
+                        (corestate-has-more-obsolete st) (corestate-obsolete-files st)
+                        (corestate-pending-suspects st) (corestate-loaded-segs st) (corestate-loaded-logs st)
+                        (corestate-loaded-bytes st) (corestate-load-verified st) (corestate-cut-tbls st)
+                        (corestate-open-end-gen st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                        (corestate-pending-reg-seg st) (corestate-staged-tids st) (corestate-sub-specs st)
+                        (corestate-decode-budget st) (corestate-last-staged-lsn st)
+                        (corestate-last-published-ops st) (corestate-last-dropped-pks st) r22))))
 
   ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
   (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))

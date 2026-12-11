@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -488,7 +488,8 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
         let p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
         let p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min);
-        xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
+        let p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p);
+        xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)
     }
 }
 
@@ -3903,6 +3904,18 @@ fn xa_be_x64_crf_filter_saves(saves: Val, used_cs: Val, acc: Val) -> Val {
     }
 }
 
+/// True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+// local
+fn xa_be_x64_crf_has_heap_p(saves: Val) -> Val {
+    if saves.is_none() {
+        None
+    } else if ((tail(head(saves)) == 12) || (tail(head(saves)) == 13)) {
+        true
+    } else {
+        xa_be_x64_crf_has_heap_p(tail(saves))
+    }
+}
+
 /// Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 /// and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 // local
@@ -4823,9 +4836,10 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
                 } else {
                     None
                 };
-                if (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8)))) {
+                if (al_truthy(&(xa_be_x64_crf_has_heap_p(kept))) ||
+                    (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8))))) {
                     if al_truthy(&(raw_ok)) {
-                        xa_be_x64_trim_framed_cs(ir1)
+                        xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
                     } else {
                         ir1
                     }

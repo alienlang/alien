@@ -3596,11 +3596,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
 // local
-[[nodiscard]] AlVal xa_be_a64_peep_thread_jmps_late(auto ir_list) {
+[[nodiscard]] AlVal xa_be_a64_peep_thread_jmps_late(auto ir_list, auto bp_lbls) {
   const auto r = xa_be_a64_peep_build_jmp_only(ir_list, AlMap{}, nullptr);
-  const auto jm = al_head(r);
+  const auto jm = xa_be_a64_peep_drop_keys(al_head(r), bp_lbls);
   const auto has_jm = (al_len(jm) > int64_t{0});
   if (!(al_truthy(has_jm) || al_truthy(al_tail(r)))) {
     return ir_list;
@@ -5578,8 +5578,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }();
     const auto isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
     const auto raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn);
+    const auto bp_lbls = xa_be_a64_bp_lbl_map(blks, int64_t{0}, nblks, blk_lbl_map, AlMap{});
     const auto ir_pre = al_if(al_truthy(isr_p), [&]() { return al_head(em); }, [&]() { return xa_be_a64_peep_pre(al_head(em)); });
-    const auto ir_peep = al_if(al_truthy(isr_p), [&]() { return ir_pre; }, [&]() { return xa_be_a64_peephole_core_sv_ex(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p); });
+    const auto ir_peep = [&]() -> AlVal {
+      if (al_truthy(isr_p)) {
+        return ir_pre;
+      } else {
+        return xa_be_a64_peephole_core_sv_bp(
+          ir_pre,
+          safe_slot_min,
+          has_sw,
+          call_use_m,
+          sv_m,
+          raw_mv_p,
+          bp_lbls
+        );
+      }
+    }();
     const auto ir_tco = al_if((al_truthy(isr_p) || al_truthy(raw_mv_p)), [&]() { return ir_peep; }, [&]() { return xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m); });
     const auto ir_rcs = al_if(al_truthy(isr_p), [&]() { return ir_tco; }, [&]() { return xa_be_a64_remap_callee_saved_ex(ir_tco, fr, clo_self_vids, has_fp, call_use_m, raw_mv_p); });
     const auto ir_dss = al_if(al_truthy(isr_p), [&]() { return ir_rcs; }, [&]() { return xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp); });
@@ -5612,10 +5627,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     const auto ir_scm = xa_be_a64_peep_sink_cold_mov(al_head(sw_res));
-    const auto ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
+    const auto ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls);
     const auto has_vol = xa_be_a64_fn_has_vol_p(blks, int64_t{0}, nblks);
     const auto ir_post = xa_be_a64_peep_post(ir_thr);
-    const auto ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, nullptr, has_vol);
+    const auto ir_pair = xa_be_a64_peep_pair_ldst_bp(ir_post, has_vol, bp_lbls);
     const auto ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, nullptr);
     const auto no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc");
     const auto single_ret_p = al_and(

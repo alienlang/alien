@@ -2796,6 +2796,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("gc-los-nonmoving", "", xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", None), env, wd, 180),
         xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180),
         xrt_cmd_job("rt-gc-num-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_gc_num_perf_test.aln", None), env, wd, 180),
+        xrt_cmd_job("rt-scan-strbuf-gc-fastpath", "", xrt_aln_script(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", None), env, wd, 180),
         xrt_cmd_job("r2-ext-bytes", "", xrt_aln_script(repo, "tests/multi_target/r2_ext_bytes_test.aln", None), env, wd, 180),
         xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180),
         xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180),
@@ -3278,6 +3279,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             xrt_aln_script(repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p9-wasm-frame-f64-acr-obj", "", vec![
+            repo,
+            need_cd,
+            "p9t1",
+            xrt_aln_script(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "m8-simd-copy-bce-a64", "", vec![
             repo,
             need_cd,
@@ -3311,6 +3319,20 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             need_cd,
             "zerogapcg",
             xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", vec![
+            repo,
+            need_cd,
+            "r434fe",
+            xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o1-mv-leaf-abi-r4", "", vec![
+            repo,
+            need_cd,
+            "o1mvleaf",
+            xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", None),
             env_s
         ])
     ]

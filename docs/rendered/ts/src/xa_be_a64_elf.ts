@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3376,17 +3376,191 @@ export function xaBeA64PeepStripDeadBlks(ir: unknown): unknown {
   }
 }
 
+/** Collect block labels whose AIR block carries block parameters (so jump-threading never bypasses `csp-v1` renames). */
+export function xaBeA64BpLblMap(blks: unknown, i: unknown, n: unknown, blkLblMap: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    return xaBeA64BpLblMap(blks, al_wrap((i + 1n)), n, blkLblMap, (pairp(xaAirBlkParams(blk)) ? mapPut(acc, xaBeA64BlockLabel(blkLblMap, i), true) : acc));
+  }
+}
+
+/** True when `r1` (tail after a local `(lbl L)`) begins with a threadable label/branch hitting a label in `bp-lbls`. */
+// local
+function xaBeA64BpNextHitsP(r1: unknown, bpLbls: unknown): unknown {
+  if ((r1 === null)) {
+    return null;
+  } else {
+    const nxt = head(r1);
+    const nop = head(nxt);
+    const aft = tail(r1);
+    const fl = ((pairp(aft) && al_eq(head(head(aft)), sym("lbl"))) ? nth(1n, head(aft)) : null);
+    switch (nop) {
+      case sym("lbl"):
+      case sym("b"):
+      {
+        return al_bool(bpLbls.has(nth(1n, nxt)));
+      }
+      case sym("cbz"):
+      case sym("cbnz"):
+      {
+        return (al_bool(bpLbls.has(nth(2n, nxt))) || (al_bool((!(fl === null))) && al_bool(bpLbls.has(fl))));
+      }
+      case sym("tbz"):
+      case sym("tbnz"):
+      {
+        return (al_bool(bpLbls.has(nth(3n, nxt))) || (al_bool((!(fl === null))) && al_bool(bpLbls.has(fl))));
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when `(lbl L)` followed by `r1` must be guarded against jump-threading across a block-parameter edge. */
+// local
+function xaBeA64BpLblGuardP(ins: unknown, r1: unknown, bpLbls: unknown): unknown {
+  return (
+    al_eq(head(ins), sym("lbl"))
+      ? (
+        pairp(r1)
+          ? (() => {
+            const nop = head(head(r1));
+            return (
+              (al_eq(nop, sym("lbl")) ||
+                al_eq(nop, sym("b")) ||
+                al_eq(nop, sym("cbz")) ||
+                al_eq(nop, sym("cbnz")) ||
+                al_eq(nop, sym("tbz")) ||
+                al_eq(nop, sym("tbnz")))
+                ? (bpLbls.has(nth(1n, ins)) ? true : xaBeA64BpNextHitsP(r1, bpLbls))
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when any local `(lbl L)` in `xs` needs a temporary guard against jump-threading across a block-param edge. */
+// local
+function xaBeA64BpGuardNeededP(xs: unknown, bpLbls: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null))) {
+    return null;
+  } else if (al_truthy(xaBeA64BpLblGuardP(head(xs), tail(xs), bpLbls))) {
+    return true;
+  } else {
+    return xaBeA64BpGuardNeededP(tail(xs), bpLbls);
+  }
+}
+
+/** Insert sentinel `tok` (`(nop)`) right after every threadable label that enters or leaves a `bp-lbls` edge. */
+// local
+function xaBeA64BpGuardInsert(xs: unknown, bpLbls: unknown, tok: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const r1 = tail(xs);
+    if (al_truthy(xaBeA64BpLblGuardP(ins, r1, bpLbls))) {
+      return xaBeA64BpGuardInsert(r1, bpLbls, tok, cons(tok, cons(ins, acc)));
+    } else {
+      return xaBeA64BpGuardInsert(r1, bpLbls, tok, cons(ins, acc));
+    }
+  }
+}
+
+/** Strip sentinel `tok` (by `eq` identity) from `xs`, preserving object identity on every real instruction. */
+// local
+function xaBeA64BpGuardStrip(xs: unknown, tok: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    return xaBeA64BpGuardStrip(tail(xs), tok, (al_eq(ins, tok) ? acc : cons(ins, acc)));
+  }
+}
+
+/** Run `xa-be-a64-peep-pair-ldst-ex` while preventing `merge-epilogues` from threading across any `bp-lbls` edge. */
+export function xaBeA64PeepPairLdstBp(xs: unknown, fpOnly: unknown, bpLbls: unknown): unknown {
+  if ((al_truthy(fpOnly) ||
+    (bpLbls === null) ||
+    (al_len(bpLbls) === 0n) ||
+    (!(al_truthy(xaBeA64BpGuardNeededP(xs, bpLbls)))))) {
+    return xaBeA64PeepPairLdstEx(xs, null, fpOnly);
+  } else {
+    const tok = [sym("nop")];
+    return xaBeA64BpGuardStrip(xaBeA64PeepPairLdstEx(xaBeA64BpGuardInsert(xs, bpLbls, tok, null), null, fpOnly), tok, null);
+  }
+}
+
+/** Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`). */
+// local
+function xaBeA64PeepDropKeysLoop(ks: unknown, m: unknown, dropM: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const v = (m.get(k) ?? null);
+    const hit = (
+      dropM.has(k)
+        ? true
+        : (
+          pairp(v)
+            ? (
+              al_bool(dropM.has(nth(3n, v))) ||
+              (al_bool((!(nth(4n, v) === null))) && al_bool(dropM.has(nth(4n, v))))
+            )
+            : al_bool(dropM.has(v))
+        )
+    );
+    return xaBeA64PeepDropKeysLoop(tail(ks), m, dropM, (al_truthy(hit) ? acc : mapPut(acc, k, v)));
+  }
+}
+
+/** Return `m` with every key in `drop-m` (or targeting a label in `drop-m`) removed. */
+export function xaBeA64PeepDropKeys(m: unknown, dropM: unknown): unknown {
+  if (((m === null) || (dropM === null) || (al_len(m) === 0n) || (al_len(dropM) === 0n))) {
+    return m;
+  } else {
+    return xaBeA64PeepDropKeysLoop(mapKeys(m), m, dropM, new Map());
+  }
+}
+
+/** Thread local `L: b M` chains and known-condition branches without bypassing any block-parameter label in `bp-lbls`. */
+export function xaBeA64PeepThreadJmpsBp(irList: unknown, bpLbls: unknown): unknown {
+  const r = xaBeA64PeepBuildJmpMapEx(irList, new Map(), new Map(), null);
+  const jm = xaBeA64PeepDropKeys(nth(0n, r), bpLbls);
+  const cm = xaBeA64PeepDropKeys(nth(1n, r), bpLbls);
+  const hasJm = al_bool((al_len(jm) > 0n));
+  const hasCm = al_bool((al_len(cm) > 0n));
+  if ((al_truthy(hasJm) || al_truthy(hasCm) || al_truthy(nth(2n, r)))) {
+    return xaBeA64PeepRewriteJmpsEx(
+      irList,
+      (al_truthy(hasJm) ? jm : null),
+      (al_truthy(hasCm) ? cm : null),
+      null
+    );
+  } else {
+    return irList;
+  }
+}
+
 /**
- * Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+ * Run loop layout, jump-threading (preserving `bp-lbls`), label stripping, forward edge/const/tag/range peephole,
  * unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
  * When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
  */
-export function xaBeA64PeepholeCoreSvEx(irList: unknown, safeSlotMin: unknown, hasJtblP: unknown, callUseM: unknown, svM: unknown, rawMvP: unknown): unknown {
+export function xaBeA64PeepholeCoreSvBp(irList: unknown, safeSlotMin: unknown, hasJtblP: unknown, callUseM: unknown, svM: unknown, rawMvP: unknown, bpLbls: unknown): unknown {
   if ((irList === null)) {
     return irList;
   } else {
     const ir0 = (al_truthy(hasJtblP) ? irList : xaBeA64PeepRotateLoops(irList, null));
-    const ir1 = xaBeA64PeepThreadJmps(ir0);
+    const ir1 = xaBeA64PeepThreadJmpsBp(ir0, bpLbls);
     const info = xaBeA64PeepLabelInfoEx(ir1, new Map(), new Map(), new Map(), new Map(), new Map());
     const ir1s = xaBeA64PeepStripUnrefLbls(ir1, nth(0n, info));
     const x16Ok = al_bool((!(al_truthy(xaBeA64PeepX16UeP(ir1s, null)))));
@@ -3420,6 +3594,15 @@ export function xaBeA64PeepholeCoreSvEx(irList: unknown, safeSlotMin: unknown, h
     const ir3 = xaBeA64PeepDceRetargetEx(ir2d, flagM2, callUseM, rawMvP);
     return xaBeA64PeepMvclrOpt(ir3, svM);
   }
+}
+
+/**
+ * Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+ * unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
+ * When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+ */
+export function xaBeA64PeepholeCoreSvEx(irList: unknown, safeSlotMin: unknown, hasJtblP: unknown, callUseM: unknown, svM: unknown, rawMvP: unknown): unknown {
+  return xaBeA64PeepholeCoreSvBp(irList, safeSlotMin, hasJtblP, callUseM, svM, rawMvP, null);
 }
 
 /** Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`). */

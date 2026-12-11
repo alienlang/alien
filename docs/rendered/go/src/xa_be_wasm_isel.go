@@ -432,10 +432,12 @@ func xaBeWasmOp(op any, want any, boxed any, fx any, mc any, acc any) any {
 				srm := alGet(fx, "slot-res")
 				sk := func() any { if (srm == nil) { return nil }; return alGet(srm, a1) }()
 				if (!(sk == nil)) {
+					rm := alGet(fx, "rslot-m")
+					rf := func() any { if (rm == nil) { return nil }; return alGet(rm, sk) }()
 					return alCons(xaBeWasmConv(
 						126,
 						want,
-						xaObjWasmMem(41, 3, alWrap((8 * sk)), xaObjWasmLocalGet(alGet(fx, "tsb"), acc)),
+						func() any { if (!(rf == nil)) { return xaObjWasmCall(rf, acc) }; return xaObjWasmMem(41, 3, alWrap((8 * sk)), xaObjWasmLocalGet(alGet(fx, "tsb"), acc)) }(),
 					), mc)
 				} else {
 					return alCons(xaBeWasmConv(xaBeWasmLvt(a1, fx), want, xaObjWasmLocalGet(xaBeWasmLoc(a1, fx), acc)), mc)
@@ -505,12 +507,19 @@ func xaBeWasmSet(name any, from any, fx any, acc any) any {
 	srm := alGet(fx, "slot-res")
 	sk := func() any { if (srm == nil) { return nil }; return alGet(srm, name) }()
 	if (!(sk == nil)) {
-		ta := alGet(fx, "ta")
-		__th_1 := xaBeWasmConv(from, 126, acc)
-		__th_2 := xaObjWasmLocalSet(ta, __th_1)
-		__th_3 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_2)
-		__th_4 := xaObjWasmLocalGet(ta, __th_3)
-		return xaObjWasmMem(55, 3, alWrap((8 * sk)), __th_4)
+		wm := alGet(fx, "wslot-m")
+		wf := func() any { if (wm == nil) { return nil }; return alGet(wm, sk) }()
+		a0 := xaBeWasmConv(from, 126, acc)
+		if (!(wf == nil)) {
+			return xaObjWasmCall(wf, a0)
+		} else {
+			ta := alGet(fx, "ta")
+			__th_1 := a0
+			__th_2 := xaObjWasmLocalSet(ta, __th_1)
+			__th_3 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_2)
+			__th_4 := xaObjWasmLocalGet(ta, __th_3)
+			return xaObjWasmMem(55, 3, alWrap((8 * sk)), __th_4)
+		}
 	} else {
 		return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc))
 	}
@@ -884,14 +893,20 @@ func xaBeWasmSpill(names any, fx any, acc any) any {
 			return xaBeWasmSpill(alTail(names), fx, acc)
 		} else {
 			k := alGet(alGet(fx, "slots"), nm)
+			wm := alGet(fx, "wslot-m")
+			wf := func() any { if (wm == nil) { return nil }; return alGet(wm, k) }()
 			return xaBeWasmSpill(
 				alTail(names),
 				fx,
 				func() any {
-					__th_1 := acc
-					__th_2 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_1)
-					__th_3 := xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
-					return xaObjWasmMem(55, 3, alWrap((8 * k)), __th_3)
+					if (!(wf == nil)) {
+						return xaObjWasmCall(wf, xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), acc))
+					} else {
+						__th_1 := acc
+						__th_2 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_1)
+						__th_3 := xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
+						return xaObjWasmMem(55, 3, alWrap((8 * k)), __th_3)
+					}
 				}(),
 			)
 		}
@@ -909,14 +924,20 @@ func xaBeWasmReload(names any, fx any, acc any) any {
 			return xaBeWasmReload(alTail(names), fx, acc)
 		} else {
 			k := alGet(alGet(fx, "slots"), nm)
+			rm := alGet(fx, "rslot-m")
+			rf := func() any { if (rm == nil) { return nil }; return alGet(rm, k) }()
 			return xaBeWasmReload(
 				alTail(names),
 				fx,
 				func() any {
-					__th_1 := acc
-					__th_2 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_1)
-					__th_3 := xaObjWasmMem(41, 3, alWrap((8 * k)), __th_2)
-					return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+					if (!(rf == nil)) {
+						return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), xaObjWasmCall(rf, acc))
+					} else {
+						__th_1 := acc
+						__th_2 := xaObjWasmLocalGet(alGet(fx, "tsb"), __th_1)
+						__th_3 := xaObjWasmMem(41, 3, alWrap((8 * k)), __th_2)
+						return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+					}
 				}(),
 			)
 		}

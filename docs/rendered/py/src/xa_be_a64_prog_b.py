@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1641,6 +1641,33 @@ def xa_be_a64_build_elf_from_air(forms, caps_str, shk, pure, o2):
 # !caps: (!jit !io !try)
 def xa_be_a64_compile_elf_packed(forms):
     return xa_be_a64_build_elf_from_air(forms, "all", True, True, None)
+
+# Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+# stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+# !caps: (!jit !io !try)
+def xa_be_a64_compile_elf_eval(forms):
+    tc_mode = (True if al_truthy(xa_cli_no_typecheck_p()) else (sym("strict") if al_truthy(xa_cli_strict_types_p()) else None))
+    return xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_air_prep_cmod_core(
+                forms,
+                "all",
+                True,
+                None,
+                True,
+                None,
+                None,
+                None,
+                True,
+                tc_mode,
+                None,
+                True,
+                None
+            ),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
+    ), None)
 
 # Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.
 # !caps: (!jit !fs !io !try)

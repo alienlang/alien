@@ -5165,19 +5165,6 @@ private fun xaAirRtW1dSimdPart07(): Any? {
                     listOf("if", listOf("==", "pa", "pb"), listOf("ret", 1L)),
                     listOf(
                         "if",
-                        listOf(
-                            "and",
-                            listOf(">=", "n", 64L),
-                            listOf(
-                                "!=",
-                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
-                                0L
-                            )
-                        ),
-                        listOf("tailcall", "rt_w1x_eq_bytes_avx", "pa", "pb", "n")
-                    ),
-                    listOf(
-                        "if",
                         listOf(">=", "n", 16L),
                         listOf(
                             "let",
@@ -5187,22 +5174,21 @@ private fun xaAirRtW1dSimdPart07(): Any? {
                             ),
                             listOf(
                                 "if",
-                                listOf(">=", "n", 32L),
+                                listOf("<=", "n", 32L),
                                 listOf(
-                                    "let",
-                                    listOf(listOf("k", "i64", listOf("shr", listOf("-", "n", 1L), 5L))),
+                                    "ret",
                                     listOf(
-                                        "if",
+                                        "select",
                                         listOf(
-                                            "!=",
+                                            "==",
                                             listOf(
                                                 "and",
                                                 listOf(
                                                     "vmask",
                                                     listOf(
                                                         "veq",
-                                                        listOf("vload", listOf("vec", "i8", 16L), "a", listOf("-", "n", 32L)),
-                                                        listOf("vload", listOf("vec", "i8", 16L), "b", listOf("-", "n", 32L))
+                                                        listOf("vload", listOf("vec", "i8", 16L), "a", 0L),
+                                                        listOf("vload", listOf("vec", "i8", 16L), "b", 0L)
                                                     )
                                                 ),
                                                 listOf(
@@ -5216,59 +5202,43 @@ private fun xaAirRtW1dSimdPart07(): Any? {
                                             ),
                                             65535L
                                         ),
-                                        listOf("ret", 0L)
-                                    ),
-                                    listOf(
-                                        "while",
-                                        listOf(">", "k", 0L),
-                                        listOf(
-                                            "if",
-                                            listOf(
-                                                "!=",
-                                                listOf(
-                                                    "and",
-                                                    listOf(
-                                                        "vmask",
-                                                        listOf(
-                                                            "veq",
-                                                            listOf("vload", listOf("vec", "i8", 16L), "a", 0L),
-                                                            listOf("vload", listOf("vec", "i8", 16L), "b", 0L)
-                                                        )
-                                                    ),
-                                                    listOf(
-                                                        "vmask",
-                                                        listOf(
-                                                            "veq",
-                                                            listOf("vload", listOf("vec", "i8", 16L), "a", 16L),
-                                                            listOf("vload", listOf("vec", "i8", 16L), "b", 16L)
-                                                        )
-                                                    )
-                                                ),
-                                                65535L
-                                            ),
-                                            listOf("ret", 0L)
-                                        ),
-                                        listOf("set!", "a", listOf("ptr+", "a", 32L)),
-                                        listOf("set!", "b", listOf("ptr+", "b", 32L)),
-                                        listOf("set!", "k", listOf("-", "k", 1L))
-                                    ),
-                                    listOf("ret", 1L)
+                                        1L,
+                                        0L
+                                    )
                                 )
                             ),
                             listOf(
-                                "ret",
+                                "if",
                                 listOf(
-                                    "select",
+                                    "and",
+                                    listOf(">=", "n", 64L),
                                     listOf(
-                                        "==",
+                                        "!=",
+                                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
+                                        0L
+                                    )
+                                ),
+                                listOf("tailcall", "rt_w1x_eq_bytes_avx", "pa", "pb", "n")
+                            ),
+                            listOf(
+                                "let",
+                                listOf(
+                                    listOf("a0", "ptr", "a"),
+                                    listOf("b0", "ptr", "b"),
+                                    listOf("k", "i64", listOf("shr", listOf("-", "n", 1L), 5L))
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "!=",
                                         listOf(
                                             "and",
                                             listOf(
                                                 "vmask",
                                                 listOf(
                                                     "veq",
-                                                    listOf("vload", listOf("vec", "i8", 16L), "a", 0L),
-                                                    listOf("vload", listOf("vec", "i8", 16L), "b", 0L)
+                                                    listOf("vload", listOf("vec", "i8", 16L), "a", listOf("-", "n", 32L)),
+                                                    listOf("vload", listOf("vec", "i8", 16L), "b", listOf("-", "n", 32L))
                                                 )
                                             ),
                                             listOf(
@@ -5282,9 +5252,43 @@ private fun xaAirRtW1dSimdPart07(): Any? {
                                         ),
                                         65535L
                                     ),
-                                    1L,
-                                    0L
-                                )
+                                    listOf("ret", 0L)
+                                ),
+                                listOf(
+                                    "while",
+                                    listOf(">", "k", 0L),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "!=",
+                                            listOf(
+                                                "and",
+                                                listOf(
+                                                    "vmask",
+                                                    listOf(
+                                                        "veq",
+                                                        listOf("vload", listOf("vec", "i8", 16L), "a", 0L),
+                                                        listOf("vload", listOf("vec", "i8", 16L), "b", 0L)
+                                                    )
+                                                ),
+                                                listOf(
+                                                    "vmask",
+                                                    listOf(
+                                                        "veq",
+                                                        listOf("vload", listOf("vec", "i8", 16L), "a", 16L),
+                                                        listOf("vload", listOf("vec", "i8", 16L), "b", 16L)
+                                                    )
+                                                )
+                                            ),
+                                            65535L
+                                        ),
+                                        listOf("ret", 0L)
+                                    ),
+                                    listOf("set!", "a", listOf("ptr+", "a", 32L)),
+                                    listOf("set!", "b", listOf("ptr+", "b", 32L)),
+                                    listOf("set!", "k", listOf("-", "k", 1L))
+                                ),
+                                listOf("ret", 1L)
                             )
                         )
                     ),

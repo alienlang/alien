@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1060,7 +1060,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min),
       safe_slot_min
     );
-    return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p);
+    const auto p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p);
+    return xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p);
   }
 }
 
@@ -6825,6 +6826,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+// local
+[[nodiscard]] AlVal xa_be_x64_crf_has_heap_p(auto saves) {
+  if (al_is_null(saves)) {
+    return nullptr;
+  } else if ((al_tail(al_head(saves)) == int64_t{12}) || (al_tail(al_head(saves)) == int64_t{13})) {
+    return true;
+  } else {
+    return xa_be_x64_crf_has_heap_p(al_tail(saves));
+  }
+}
+
 /// Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 /// and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 // local
@@ -8181,9 +8194,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return al_and(has_trap_call, [&]() -> AlVal { return even_k; });
           }
         );
-        if (al_truthy(has_trap_jmp) && ((!al_truthy(even_k)) || al_truthy(pad8))) {
+        if (al_truthy(xa_be_x64_crf_has_heap_p(kept)) ||
+          (al_truthy(has_trap_jmp) && ((!al_truthy(even_k)) || al_truthy(pad8)))) {
           if (al_truthy(raw_ok)) {
-            return xa_be_x64_trim_framed_cs(ir1);
+            return xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(is_rt_fn)));
           } else {
             return ir1;
           }
