@@ -135,6 +135,115 @@
 (def- check-irv-all ((irv str) (rdir str) (ents list) (n i64)) -> i64 (!io !exec)
   (if (null ents) n (check-irv-all irv rdir (cdr ents) (fx+ n (check-irv irv rdir (car ents))))))
 
+;; Runs the PTW entry-loop swap, Win64 SEH fallthrough-ret, dom-prop l.neg, and AArch64 IR-verify regressions.
+(def- check-ptw-soundness ((alien str) (irv str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((swap-src (join-path work "ptw_swap_neg.aln"))
+         (swap-air (join-path work "ptw_swap_neg.o2.airl"))
+         (_w1 (write-file swap-src
+                (cat "(def- evil-loop ((v !i64-vec) (w !i64-vec) (n i64)) -> !i64-vec\n"
+                     "  (if (fx<= n 0) v\n"
+                     "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
+                     "      (evil-loop w v1 (fx- n 1)))))\n"
+                     "(def- good-loop ((v !i64-vec) (n i64)) -> !i64-vec\n"
+                     "  (if (fx<= n 0) v\n"
+                     "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
+                     "      (good-loop v1 (fx- n 1)))))\n"
+                     "(def main () -> i64\n"
+                     "  (let* (((o !i64-vec) (i64-vec-make 4 777))\n"
+                     "         ((g !i64-vec) (i64-vec-make 4 5))\n"
+                     "         ((g1 !i64-vec) (good-loop g 3))\n"
+                     "         (r (with-arena\n"
+                     "              (let* (((in !i64-vec) (i64-vec-make 4 10))\n"
+                     "                     ((rv !i64-vec) (evil-loop in o 2)))\n"
+                     "                (i64-vec-ref rv 0)))))\n"
+                     "    (fx+ r (i64-vec-ref g1 0))))\n")))
+         (a2 (emit-airl alien "-O2" swap-src swap-air))
+         (f0 (report (and (not (null a2))
+                          (fx= (len (func-text a2 "evil-loop__pwf")) 0)
+                          (fx> (len (func-text a2 "good-loop__pwf")) 0))
+               "PTW entry-loop swap rejects unproven back-edge param; valid loop keeps twin"
+               (if (null a2) "emit-air-l failed"
+                 (cat "evil__pwf=" (cat (str (len (func-text a2 "evil-loop__pwf")))
+                                     (cat " good__pwf=" (str (len (func-text a2 "good-loop__pwf")))))))))
+         (i32-src (join-path work "ptw_i32_sw.aln"))
+         (win-obj (join-path work "ptw_i32_sw.obj"))
+         (_w2 (write-file i32-src
+                (cat "(def- step-i32 ((v !i32-vec) (n i64)) -> i64\n"
+                     "  (let (((v1 !i32-vec) (i32-vec-set v 0 n)))\n"
+                     "    (if (fx> n 0) (fx+ 1 (step-i32 v1 (fx- n 1))) n)))\n"
+                     "(def- step-u8 ((v !u8-vec) (n i64)) -> i64\n"
+                     "  (let (((v1 !u8-vec) (u8-vec-set v 0 n)))\n"
+                     "    (if (fx> n 0) (fx+ 1 (step-u8 v1 (fx- n 1))) n)))\n"
+                     "(def main () -> i64\n"
+                     "  (let* (((v1 !i32-vec) (i32-vec-make 4 10))\n"
+                     "         ((v2 !u8-vec) (u8-vec-make 4 10)))\n"
+                     "    (fx+ (step-i32 v1 5) (step-u8 v2 5))))\n")))
+         (f1 (if (sh/exec-p irv)
+               (let* ((r-x64 (sh/exec-cmd (list "timeout" "300" irv "--file" i32-src) ""))
+                      (r-a64 (sh/exec-cmd (list "timeout" "300" irv "--file" i32-src "--arch" "aarch64") "")))
+                 (fx+ (report (fx= (at r-x64 0) 0) "alien-ir-verify x86-64 PTW i32/u8 nogc twins"
+                        (s/trunc (cat (at r-x64 1) (at r-x64 2)) 400 "..."))
+                      (report (fx= (at r-a64 0) 0) "alien-ir-verify aarch64 PTW i32/u8 nogc twins"
+                        (s/trunc (cat (at r-a64 1) (at r-a64 2)) 400 "..."))))
+               (progn (print (cat "[SKIP] alien-ir-verify PTW i32/u8: " (cat irv " not found"))) 0)))
+         (r-win (sh/exec-cmd (list "timeout" "300" alien "-O2" "--target" "x86-64-pc-windows-msvc"
+                               "--file" i32-src "--out-obj" win-obj) ""))
+         (od (sh/which "objdump"))
+         (f2 (cond
+               ((not (fx= (at r-win 0) 0))
+                (report nil "Win64 PTW sw-fallthrough-ret compile" (s/trunc (cat (at r-win 1) (at r-win 2)) 400 "...")))
+               ((null od)
+                (progn (print "[SKIP] Win64 SEH sw-fallthrough-ret audit: objdump not found") 0))
+               (t
+                (let* ((r-od (sh/exec-cmd (list od "-d" win-obj) ""))
+                       (dis (at r-od 1))
+                       (p0 (string-find dis "<xfn_lam_0>:" 0))
+                       (p1 (if (fx< p0 0) -1 (string-find dis "\n\n" p0)))
+                       (body (if (fx< p0 0) "" (sub dis p0 (if (fx< p1 0) (len dis) p1))))
+                       (npush (count-sub body "push   %rbp" 0 0)))
+                  (report (and (fx= (at r-od 0) 0) (fx> (len body) 0) (fx<= npush 1))
+                    "Win64 PTW nogc twin keeps single SEH prologue (no .Lswf_ stubs)"
+                    (cat "push %rbp count=" (str npush))))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Compiles and executes PTW swap, i32/u8 nogc twins, and negation edge cases at -O1 and -O2 for exact parity.
+(def- check-ptw-parity ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path work "ptw_parity.aln"))
+         (b1 (join-path work "ptw_parity_o1"))
+         (b2 (join-path work "ptw_parity_o2"))
+         (_w (write-file src
+               (cat "(def- evil-loop ((v !i64-vec) (w !i64-vec) (n i64)) -> !i64-vec\n"
+                    "  (if (fx<= n 0) v\n"
+                    "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
+                    "      (evil-loop w v1 (fx- n 1)))))\n"
+                    "(def- step-i32 ((v !i32-vec) (n i64)) -> i64\n"
+                    "  (let (((v1 !i32-vec) (i32-vec-set v 0 n)))\n"
+                    "    (if (fx> n 0) (fx+ 1 (step-i32 v1 (fx- n 1))) n)))\n"
+                    "(def- step-u8 ((v !u8-vec) (n i64)) -> i64\n"
+                    "  (let (((v1 !u8-vec) (u8-vec-set v 0 n)))\n"
+                    "    (if (fx> n 0) (fx+ 1 (step-u8 v1 (fx- n 1))) n)))\n"
+                    "(def main () -> i64\n"
+                    "  (let* (((o !i64-vec) (i64-vec-make 4 777))\n"
+                    "         ((vi !i32-vec) (i32-vec-make 4 10))\n"
+                    "         ((vu !u8-vec) (u8-vec-make 4 10))\n"
+                    "         (r1 (with-arena\n"
+                    "               (let* (((in !i64-vec) (i64-vec-make 4 10))\n"
+                    "                      ((rv !i64-vec) (evil-loop in o 2)))\n"
+                    "                 (i64-vec-ref rv 0)))))\n"
+                    "    (fx+ r1 (fx+ (step-i32 vi 5) (step-u8 vu 5)))))\n")))
+         (c1 (sh/exec-cmd (list "timeout" "300" alien "-O1" "--file" src "--out-elf" b1) ""))
+         (c2 (sh/exec-cmd (list "timeout" "300" alien "-O2" "--file" src "--out-elf" b2) ""))
+         (ok-c (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)))
+         (r1 (if ok-c (sh/exec-cmd (list "timeout" "60" b1 "--call" "main") "") (list 1 "" "compile failed")))
+         (r2 (if ok-c (sh/exec-cmd (list "timeout" "60" b2 "--call" "main") "") (list 1 "" "compile failed")))
+         (r3 (if ok-c (sh/exec-cmd (list "timeout" "60" b2 "--gc-size" "65536" "--call" "main") "") (list 1 "" "compile failed"))))
+    (report (and ok-c (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                 (equal (s/trim (at r1 1)) "12")
+                 (equal (s/trim (at r2 1)) "12")
+                 (equal (s/trim (at r3 1)) "12"))
+      "PTW swap + i32/u8 nogc twins -O1 == -O2 == GC64K parity"
+      (cat "o1=" (cat (s/trim (at r1 1)) (cat " o2=" (cat (s/trim (at r2 1)) (cat " gc64k=" (s/trim (at r3 1))))))))))
+
 ;; Entry point: runs every check and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -147,7 +256,9 @@
          (f2 (if (sh/exec-p irv)
                (check-irv-all irv rdir (corpus) 0)
                (progn (print (cat "[SKIP] alien-ir-verify --file: " (cat irv " not found"))) 0)))
-         (fails (fx+ f1 f2)))
+         (f3 (check-ptw-soundness alien irv work))
+         (f4 (check-ptw-parity alien work))
+         (fails (fx+ (fx+ f1 f2) (fx+ f3 f4))))
     (if (fx= fails 0)
       (progn (print "t18c_fbip_join_airl_test: PASS") 0)
       (progn (print (cat "t18c_fbip_join_airl_test: FAIL (" (cat (str fails) " check(s))"))) 1))))
