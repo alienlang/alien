@@ -580,4 +580,217 @@ await test('10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHe
   }
 });
 
+// 11. R438 Adversarial Hardening Regressions: confined delegable=0 + binary TOTP lossless import,
+//     cross-session lock-fence import abort, CS-V2 lock-on-rotate, Passkey auditHead advance,
+//     revokeLease+lockFence non-brick, RK1-sealed backup round-trip + whitespace RK1 restore,
+//     Edit Entry URL/path canonicalization + TOTP raw-edit block + username fail-closed, & UI DOM/file DoS races!
+await test('11. R438 Adversarial Web/Wasm hardening (delegable=0 TOTP import, lock-fence races, CS-V2 rotate, RK1 backup, URL canon, UI DoS)', async () => {
+  const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
+  const v2Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm'));
+  const fetchAll = async (url) => {
+    const buf = url.includes('vaultd_v2.wasm') ? v2Buf : v1Buf;
+    return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+  };
+  const store = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, val) => { store.set(k, String(val)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  try {
+    const v = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 30, testHarness: true });
+    const u0 = await v.unlockVault('R438HardPass#1', { freshDemo: true });
+    assert.equal(u0.ok, true);
+
+    // 11a. Default CSV with binary 0xFF TOTP seed: BOTH entries import losslessly with delegable=false, path preserved, live TOTP works!
+    const csvWithBinTotp =
+      'label,username,url,password,totp_uri\n' +
+      'GitLab,alice,https://gitlab.example/login,SynthPw#2026!,otpauth://totp/GL-Bin?secret=77777777777777777777777777777777&algorithm=SHA256\n';
+    const imp = await v.importIntoLiveVault('csv', csvWithBinTotp);
+    assert.equal(imp.ok, true, `CSV+TOTP import failed: ${imp.error}`);
+    assert.equal(imp.importedCount, 2, 'both SITE-PASSWORD and binary SITE-TOTP must import');
+    assert.match(imp.auditHead || '', /^[0-9a-f]{64}$/);
+    const pwEnt = imp.entries.find((e) => e.label === 'GitLab');
+    const totpEnt = imp.entries.find((e) => e.label === 'GL-Bin');
+    assert.ok(pwEnt && pwEnt.kind === 8 && pwEnt.delegable === false && pwEnt.path === '/login', 'imported password must be delegable=false with /login path');
+    assert.ok(totpEnt && totpEnt.kind === 10 && totpEnt.delegable === false && totpEnt.path === '/login', 'imported TOTP must stay kind=10, delegable=false, path=/login');
+    assert.equal(v.openBlindConsent(pwEnt.id).ok, false, 'imported delegable=false entry must refuse blind delegation');
+    const liveTotp = await v.revealOrTotp(totpEnt.id, 19);
+    assert.equal(liveTotp.ok, true, `imported binary TOTP reveal failed: ${liveTotp.error}`);
+    assert.match(liveTotp.value, /^\d{6}$/, 'imported binary 0xFF TOTP seed must compute valid 6-digit RFC 6238 code');
+
+    // 11b. Direct Wasm IMPORT_ENTRY forbids CAT-OS/SSH/Passkey & rejects out-of-range metadata!
+    const badCat = await v._callWorker('IMPORT_ENTRY', {
+      catId: 1, kind: 3, label: 'EvilOS', username: 'u', target: 'os://wifi/evil', path: '', secret: 'abc', secretIsHex: false,
+    });
+    assert.equal(badCat.ok, false, 'IMPORT_ENTRY must reject CAT-OS');
+    const badRange = await v._callWorker('IMPORT_ENTRY', {
+      catId: 19, kind: 8, label: 'AliasCat', username: 'u', target: 'https://a.example', path: '', secret: 'abc', secretIsHex: false,
+    });
+    assert.equal(badRange.ok, false, 'IMPORT_ENTRY must reject out-of-range catId bitmask aliasing');
+
+    // 11c. Edit Entry canonicalizes URL+path (no /login/session concat), rejects >128 B username, blocks TOTP plain-text secret overwrite!
+    const edPath = await v.editEntry(3, { label: 'GH Canon', username: 'octo', url: 'https://gitlab.com/login', secret: '' });
+    assert.equal(edPath.ok, true, `editEntry canonical URL failed: ${edPath.error}`);
+    const e3 = edPath.entries.find((e) => e.id === 3);
+    assert.equal(e3.target, 'https://gitlab.com');
+    assert.equal(e3.path, '/login');
+    const edBadUrl = await v.editEntry(3, { label: 'GH Bad', username: 'octo', url: 'https://evil@gitlab.com/login', secret: '' });
+    assert.equal(edBadUrl.ok, false, 'editEntry must reject non-canonical userinfo URL');
+    const edLongUsr = await v.editEntry(3, { label: 'GH LongUsr', username: 'U'.repeat(200), url: 'https://gitlab.com', secret: '' });
+    assert.equal(edLongUsr.ok, false, 'editEntry must reject >128 B username without silent truncation');
+    const edTotpSec = await v.editEntry(4, { label: 'GH 2FA', username: 'octo', url: 'https://github.com', secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP' });
+    assert.equal(edTotpSec.ok, false, 'editEntry must refuse raw text secret overwrite on SITE-TOTP');
+    const edTotpMeta = await v.editEntry(4, { label: 'GH 2FA Renamed', username: 'octo', url: 'https://github.com/2fa', secret: '' });
+    assert.equal(edTotpMeta.ok, true, `editEntry TOTP metadata-only failed: ${edTotpMeta.error}`);
+
+    // 11d. Passkey blind_exec advances live bridge auditHead matching persisted header!
+    const ahBeforePk = v.auditHead;
+    v.openBlindConsent(6);
+    const pkRes = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
+    assert.equal(pkRes.ok, true);
+    assert.notEqual(v.auditHead, ahBeforePk, 'Passkey blind_exec must advance bridge auditHead');
+    assert.equal(v.getRedactedSnapshot().auditHead, v.auditHead, 'getRedactedSnapshot must expose live auditHead');
+
+    // 11e. RK1-sealed .aosvltbk1 export + restore with leading/trailing whitespace on RK1 kit!
+    const rkDemo = await v.runV2Lab('rk1');
+    assert.equal(rkDemo.ok, true);
+    const rkExp = await v.runV2Lab('backup_export', {
+      backupPass: rkDemo.rk1_kit,
+      importText: 'label,username,url,password,totp_uri\nRkSite,ops,https://rk.example/app,RkPass#2026!,\n',
+    });
+    assert.equal(rkExp.ok, true, `RK1 backup_export failed: ${rkExp.error}`);
+    assert.equal(rkExp.seal_mode, 'rk1_kit');
+    assert.equal(rkExp.rk1_matches_backup, true);
+    assert.equal(rkExp.wrong_pass_rejected, true);
+    const rkRestWs = await v.importIntoLiveVault('aosvltbk1', rkExp.backup_hex, `  ${rkDemo.rk1_kit}\n`);
+    assert.equal(rkRestWs.ok, true, `whitespace-padded RK1 restore failed: ${rkRestWs.error}`);
+    assert.equal(rkRestWs.importedCount, 1);
+    const rkEnt = rkRestWs.entries.find((e) => e.label === 'RkSite');
+    assert.ok(rkEnt && rkEnt.delegable === false && rkEnt.path === '/app');
+
+    // 11f. Cross-session lock->re-unlock fence during importIntoLiveVault MUST abort and NEVER leak RowB into new vault!
+    const twoRowCsv = 'label,username,url,password,totp_uri\nRowA,u,https://a.example,PassA#123456,\nRowB,u,https://b.example,PassB#123456,\n';
+    const origImp = v._importEntryFenced.bind(v);
+    let impCalls = 0;
+    v._importEntryFenced = async (fields, ep, aep) => {
+      impCalls++;
+      const r = await origImp(fields, ep, aep);
+      if (impCalls === 1) {
+        await v.onLockFence();
+        await v.unlockVault('OtherVaultPass#99', { freshDemo: true });
+      }
+      return r;
+    };
+    const fencedImp = await v.importIntoLiveVault('csv', twoRowCsv);
+    v._importEntryFenced = origImp;
+    assert.equal(fencedImp.ok, false, 'mid-import lock->re-unlock MUST fail closed');
+    assert.match(String(fencedImp.error), /ERR_REVOKED/);
+    assert.ok(!v.entries.some((e) => e.label === 'RowB'), 'RowB MUST NEVER leak into newly unlocked vault');
+
+    // 11g. revokeLease racing with onLockFence MUST NOT permanently brick storeUncertain!
+    v.openBlindConsent(3);
+    const formL = await v.decideBlindConsent(1, 2, { forceElapsedMs: 500 });
+    assert.equal(formL.ok, true);
+    const [revRace] = await Promise.all([v.revokeLease(formL.lease.id), v.onLockFence()]);
+    assert.equal(revRace.ok, true);
+    assert.equal(v.storeUncertain, false, 'revokeLease + onLockFence race must NEVER brick storeUncertain');
+
+    // 11h. CS-V2 lock-on-rotate: rotatePassphrase persists, locks & wipes cleanly, returns new auditHead, and re-unlocks with new pass!
+    const uPreRot = await v.unlockVault('OtherVaultPass#99');
+    assert.equal(uPreRot.ok, true);
+    const ahPreRot = v.auditHead;
+    const rotR = await v.rotatePassphrase('OtherVaultPass#99', 'RotatedClean#2026');
+    assert.equal(rotR.ok, true, `rotatePassphrase failed: ${rotR.error}`);
+    assert.equal(rotR.locked, true, 'rotatePassphrase must lock cleanly per CS-V2 (no zombie session)');
+    assert.equal(v.locked, true);
+    assert.match(rotR.auditHead || '', /^[0-9a-f]{64}$/);
+    assert.notEqual(rotR.auditHead, ahPreRot, 'rotatePassphrase must advance auditHead');
+    const uPostRot = await v.unlockVault('RotatedClean#2026');
+    assert.equal(uPostRot.ok, true, 'fresh unlock with rotated passphrase must succeed');
+    assert.equal(uPostRot.auditHead, rotR.auditHead, 'persisted auditHead must match rotated auditHead');
+
+    // 11i. Headless DOM harness for mountAlienKeyPanel: file-size OOM DoS cap, async file lock-fence race,
+    //      stale editId cleanup on delete, CAT_CLASSES prototype safety, and XSS/CSV-formula textContent safety!
+    const { mountAlienKeyPanel } = await import('../../examples/alien_os/desktop/web/desktop_vault_ui.mjs');
+    const mkEl = (tag) => {
+      let _tc = '';
+      const node = {
+        tagName: tag.toUpperCase(), id: '', className: '', value: '', type: '',
+        placeholder: '', autocomplete: '', accept: '', disabled: false, hidden: false,
+        dataset: {}, children: [], listeners: new Map(), files: [],
+        get textContent() { return _tc; },
+        set textContent(val) { _tc = String(val ?? ''); this.children = []; },
+        appendChild(ch) { this.children.push(ch); return ch; },
+        addEventListener(ev, fn) { this.listeners.set(ev, fn); },
+        click() { const fn = this.listeners.get('click'); if (fn) return fn({ isTrusted: true }); },
+        findById(want) {
+          if (this.id === want) return this;
+          for (const ch of this.children) { const r = ch.findById?.(want); if (r) return r; }
+          return null;
+        },
+        findByData(k, val) {
+          if (this.dataset && this.dataset[k] === val) return this;
+          for (const ch of this.children) { const r = ch.findByData?.(k, val); if (r) return r; }
+          return null;
+        },
+        collectText() {
+          return [this.textContent, ...this.children.map((c) => c.collectText())].join('\n');
+        },
+      };
+      return node;
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = { createElement: mkEl };
+    try {
+      // Add entry with XSS + CSV formula payload & test prototype-key cat_tag safety!
+      const xssAdd = await v.addEntry({ catId: 3, label: '=CMD|<img src=x onerror=alert(1)>', username: 'u', url: 'https://xss.example', secret: 'XssPass#2026!' });
+      assert.equal(xssAdd.ok, true);
+      const root = mkEl('section');
+      const unmount = mountAlienKeyPanel(root, v);
+      assert.ok(root.collectText().includes('=CMD|<img src=x onerror=alert(1)>'), 'XSS/formula label renders strictly as textContent');
+
+      // Open Edit on xssAdd entry, then delete it -> edit form MUST disappear (stale editId cleared)!
+      const editBtn = root.findByData('akEdit', String(xssAdd.entryId));
+      assert.ok(editBtn);
+      editBtn.click();
+      assert.ok(root.findById('ak-edit-label'), 'edit form open before delete');
+      await v.deleteEntry(xssAdd.entryId);
+      assert.equal(root.findById('ak-edit-label'), null, 'deleting edited entry must clear stale editId');
+
+      // Switch to V2LAB tab and test oversized file DoS rejection (> 64 KiB CSV / > 128 KiB .aosvltbk1) BEFORE reading!
+      const v2Tab = root.findByData('akTab', 'V2LAB');
+      assert.ok(v2Tab);
+      v2Tab.click();
+      const fInp = root.findById('ak-v2-file');
+      assert.ok(fInp);
+      let readCalled = false;
+      fInp.files = [{ name: 'huge.csv', size: 10 * 1024 * 1024, text: async () => { readCalled = true; return ''; } }];
+      await fInp.listeners.get('change')();
+      assert.equal(readCalled, false, 'oversized CSV file MUST be rejected BEFORE calling file.text()');
+      assert.match(v.lastStatus, /ERR_LIMIT/);
+
+      // Test async file-read lock-fence race: locking vault mid-read MUST discard loaded plaintext file!
+      let releaseFile = null;
+      fInp.files = [{
+        name: 'secrets.csv', size: 120,
+        text: () => new Promise((res) => { releaseFile = () => res('label,username,url,password,totp_uri\nLeak,u,https://leak.example,TopSecret#99,\n'); }),
+      }];
+      const pFile = fInp.listeners.get('change')();
+      await v.onLockFence();
+      releaseFile();
+      await pFile;
+      assert.equal(v.locked, true);
+      assert.ok(!v.lastStatus.includes('secrets.csv'), 'late file read after onLockFence must NOT overwrite locked status');
+      unmount();
+    } finally {
+      globalThis.document = prevDoc;
+    }
+    await v.onLockFence();
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
+});
+
 console.log(`[PASS] desktop_vault_e2e_test: ${passed}/${passed} checks passed`);
