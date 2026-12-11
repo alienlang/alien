@@ -679,9 +679,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 450,
+    "theorems_verified": 475,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "450/450 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "475/475 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
