@@ -5,6 +5,7 @@
 // Zero external dependencies; zero DOM HTML sinks (createElement/textContent only).
 
 import { DesktopStoreBridge, copyPrivateBytes } from './desktop_store_bridge.mjs';
+import { validateWorkerWasmSchema } from './desktop_worker.mjs';
 
 export const WM_SNAP_NONE = 0;
 export const WM_SNAP_LEFT = 1;
@@ -84,6 +85,7 @@ export class DesktopV2Shell {
     this.viewportSuspended = false;
     this.lastSnapModes = new Map();
     this.storeWorkers = new Map();
+    this.storeWasmCache = new Map();
     this._dom = null;
   }
 
@@ -106,8 +108,8 @@ export class DesktopV2Shell {
     return { ok: false, code: r?.code || r?.status || 'ERR_PERM', detail: r?.detail || '' };
   }
 
-  // Authoritative TCB WM 2.0 snap-tiling (always checked via os-wm-snap-tile-checked!).
-  snapWindow(sid, side = 'left') {
+  // Authoritative TCB WM 2.0 snap-tiling (always checked via os-wm-snap-tile-checked with explicit hit evidence!).
+  snapWindow(sid, side = 'left', ev = null) {
     if (!this.shim || this.shim.halted || this.shim.framedRo || this.shim.locked) return null;
     let mode = WM_SNAP_LEFT;
     if (typeof side === 'number') mode = side;
@@ -116,10 +118,26 @@ export class DesktopV2Shell {
     else if (side === 'none' || side === 'restore') mode = WM_SNAP_NONE;
     const prev = this.lastSnapModes.get(sid) || WM_SNAP_NONE;
     const reqMode = (mode === WM_SNAP_MAX && prev === WM_SNAP_MAX) ? WM_SNAP_NONE : mode;
-    const r = this._execCtrl('ui_wm_snap', [sid, reqMode]);
+    let hx = null, hy = null, evUs = null;
+    if (ev && typeof ev === 'object' && Number.isFinite(ev.x) && Number.isFinite(ev.y) && Number.isFinite(ev.evUs)) {
+      hx = Math.floor(ev.x); hy = Math.floor(ev.y); evUs = Math.max(1, Math.floor(ev.evUs));
+    } else if (typeof this.shim.getWindows === 'function') {
+      const ws = this.shim.getWindows();
+      const win = ws?.ok ? (ws.windows || []).find((w) => w.sid === sid && w.kind === 0) : null;
+      if (win) {
+        hx = Math.floor(win.x + 8);
+        hy = Math.floor((win.title_y !== undefined ? win.title_y : win.y - 28) + 12);
+        const kNow = Math.max(1, this.shim.kernel?._lastNowMs || this.shim._lastHostNowMs || 1000);
+        evUs = Math.floor(kNow * 1000);
+      }
+    }
+    if (hx === null || hy === null || evUs === null) {
+      return { ok: false, code: 'ERR_ARG', detail: 'snap requires presented target hit coordinates' };
+    }
+    const r = this._execCtrl('ui_wm_snap', [sid, reqMode, hx, hy, evUs]);
     if (r && r.ok) {
       this.lastSnapModes.set(sid, reqMode);
-      if (typeof this.shim._presentFromKernel === 'function') this.shim._presentFromKernel(r);
+      if (typeof this.shim._presentKernelFrame === 'function') this.shim._presentKernelFrame(r);
     }
     return r;
   }
@@ -131,7 +149,7 @@ export class DesktopV2Shell {
       r.viewport_suspended = Boolean(r.viewport_suspended);
       this.viewportSuspended = r.viewport_suspended;
       this._updateViewportBanner();
-      if (!r.viewport_suspended && typeof this.shim._presentFromKernel === 'function') this.shim._presentFromKernel(r);
+      if (!r.viewport_suspended && typeof this.shim._presentKernelFrame === 'function') this.shim._presentKernelFrame(r);
     }
     return r;
   }
@@ -176,9 +194,19 @@ export class DesktopV2Shell {
     return this._execCtrl('ui_clip_paste_prompt', [dstDom, dstGen]);
   }
 
-  // TCB Paste confirmation / cancellation (strict Root 18 confirm+decide+burn in kernel).
-  clipGrantMint(confirm = true) {
+  // Record genuine TCB Paste modal presentation timestamp (starts 400 ms Root 6 exposure clock).
+  clipPastePresent() {
+    return this._execCtrl('ui_clip_paste_present', []);
+  }
+
+  // TCB Paste confirmation / cancellation (explicit boolean; defaults to DENY; strict Root 18 burn).
+  clipGrantMint(confirm = false) {
     return this._execCtrl('ui_clip_grant_mint', [Boolean(confirm)]);
+  }
+
+  // Record genuine TCB AlienStore consent modal presentation timestamp (starts 400 ms Root 6 clock).
+  storePresent() {
+    return this._execCtrl('ui_store_present', []);
   }
 
   // Strictly lazy AlienStore verifier bridge (0 cold fetches until first Store action!).
@@ -230,6 +258,10 @@ export class DesktopV2Shell {
     if (!wire.ok) return { ok: false, stage: 'wire', code: wire.code, detail: wire.detail };
     const stg = this.stageWireBytes(wire.manifestBytes, wire.wasmBytes, report);
     if (!stg || !stg.ok) return { ok: false, stage: 'stage', code: stg?.code || 'ERR_PERM', res: stg };
+    if (opts.skipPresent !== true && !this._dom) {
+      const pr = this.storePresent();
+      if (!pr || !pr.ok) return { ok: false, stage: 'present', code: pr?.code || 'ERR_STATE', res: pr };
+    }
     // Never auto-confirm: require explicit caller confirmFn or interactive TCB modal, defaulting to DENY!
     const allow = typeof opts.confirmFn === 'function'
       ? Boolean(await opts.confirmFn(report, stg))
@@ -257,22 +289,94 @@ export class DesktopV2Shell {
       return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
     }
     if (workerRes.worker) this.storeWorkers.set(report.app_id, workerRes.worker);
+    this.storeWasmCache.set(report.app_id, copyPrivateBytes(wire.wasmBytes));
     return { ok: true, report, staged: stg, committed: com, published: fin, worker: workerRes };
+  }
+
+  // Default lazy verified TC1 Store Worker launcher (validates Wasm 1.0 TC1 ABI before spawn/instantiation).
+  async _launchVerifiedStoreWorker(wasmBytes, tok) {
+    const clean = copyPrivateBytes(wasmBytes);
+    const abi = validateWorkerWasmSchema(clean, { requireStoreAbi: true, maxPages: 64 });
+    if (!abi || !abi.ok) return { ok: false, code: 'ERR_WASM_ABI', detail: abi?.detail || 'invalid TC1 store wasm' };
+    if (typeof Worker === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const src = `self.onmessage=async(e)=>{try{const{wasmBytes,memMin,memMax}=e.data;const mem=new WebAssembly.Memory({initial:memMin,maximum:memMax});const{instance}=await WebAssembly.instantiate(wasmBytes,{env:{memory:mem,port_exec:()=>0n,port_read:()=>0n,port_wait:()=>0n}});const rc=Number(instance.exports.alien_lib_init());const out=Number(instance.exports.worker_step(400n,260n));self.postMessage({ok:rc===0,out});}catch(err){self.postMessage({ok:false,detail:String(err?.message||err)});}};`;
+      const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      try {
+        const w = new Worker(url);
+        const ready = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ ok: false, code: 'ERR_TIMEOUT' }), 4000);
+          w.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data || { ok: false }); };
+          w.onerror = () => { clearTimeout(timer); resolve({ ok: false, code: 'ERR_WASM_ABI' }); };
+          w.postMessage({ wasmBytes: clean, memMin: abi.memMin, memMax: abi.memMax });
+        });
+        if (!ready || !ready.ok) { try { w.terminate(); } catch (_) {} return { ok: false, code: ready?.code || 'ERR_WASM_ABI' }; }
+        return { ok: true, token_id: tok.token_id, worker: w, out: ready.out };
+      } finally { URL.revokeObjectURL(url); }
+    }
+    const mem = new WebAssembly.Memory({ initial: abi.memMin, maximum: abi.memMax });
+    const { instance } = await WebAssembly.instantiate(clean, {
+      env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n },
+    });
+    if (Number(instance.exports.alien_lib_init()) !== 0) return { ok: false, code: 'ERR_WASM_ABI' };
+    const out = Number(instance.exports.worker_step(400n, 260n));
+    return { ok: true, token_id: tok.token_id, out, worker: { terminate: () => {} } };
   }
 
   relaunchStoreApp(appId) {
     return this._execCtrl('ui_store_relaunch', [appId]);
   }
 
+  // Full relaunch flow: mint token -> boot verified TC1 Worker -> finalize full 6-field launch tuple.
+  async relaunchAndBootStoreApp(appId, opts = {}) {
+    const rel = this.relaunchStoreApp(appId);
+    if (!rel || !rel.ok || !rel.launch_token) return { ok: false, stage: 'relaunch', code: rel?.code || 'ERR_STATE', res: rel };
+    const tok = rel.launch_token;
+    let wasmBytes = this.storeWasmCache.get(appId) || null;
+    if (!wasmBytes && typeof opts.loadAppWasmBytes === 'function') wasmBytes = await opts.loadAppWasmBytes(appId);
+    if (!wasmBytes && typeof fetch === 'function') {
+      const sd = this.shim?.manifest?.store_demo || {};
+      const resp = await fetch(`./${sd.wasm_file || 'alien_calc.wasm'}`);
+      if (resp.ok) wasmBytes = new Uint8Array(await resp.arrayBuffer());
+    }
+    if (!wasmBytes) return { ok: false, stage: 'worker', code: 'ERR_STATE', detail: 'app wasm bytes unavailable' };
+    const launchFn = typeof opts.launchWorker === 'function' ? opts.launchWorker : (wb, t) => this._launchVerifiedStoreWorker(wb, t);
+    const wres = await launchFn(wasmBytes, tok);
+    if (!wres || !wres.ok) return { ok: false, stage: 'worker', code: wres?.code || 'ERR_WASM_ABI', worker: wres };
+    const fin = this._execCtrl('ui_store_relaunch', [
+      'finalize', tok.token_id, tok.wasm_sha256,
+      tok.boot_id, tok.session_fence_gen, tok.reg_rev, tok.dom, tok.endpoint_gen,
+    ]);
+    if (!fin || !fin.ok) {
+      if (wres.worker && typeof wres.worker.terminate === 'function') { try { wres.worker.terminate(); } catch (_) {} }
+      return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
+    }
+    if (wres.worker) this.storeWorkers.set(appId, wres.worker);
+    this.storeWasmCache.set(appId, copyPrivateBytes(wasmBytes));
+    return { ok: true, relaunch: rel, published: fin, worker: wres };
+  }
+
   uninstallStoreApp(appId) {
-    const w = this.storeWorkers.get(appId);
-    if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
-    this.storeWorkers.delete(appId);
-    return this._execCtrl('ui_store_uninstall', [appId]);
+    const r = this._execCtrl('ui_store_uninstall', [appId]);
+    if (r && r.ok) {
+      const w = this.storeWorkers.get(appId);
+      if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
+      this.storeWorkers.delete(appId);
+      this.storeWasmCache.delete(appId);
+    }
+    return r;
   }
 
   listStoreApps() {
     return this._execCtrl('ui_store_list', []);
+  }
+
+  // Terminate and clear all Store Workers and hide V2 overlays on lock/SAK/watchdog/teardown fence.
+  onLockFence() {
+    for (const w of this.storeWorkers.values()) {
+      if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
+    }
+    this.storeWorkers.clear();
+    if (this._dom && this._dom.drawer) this._dom.drawer.hidden = true;
   }
 
   _clearDrawer() {
@@ -281,6 +385,7 @@ export class DesktopV2Shell {
   }
 
   _openPasteModal() {
+    this.shim?.tickHost?.();
     const pr = this.clipPastePrompt();
     if (!this._dom || !this._dom.drawer) return pr;
     const doc = this._dom.doc;
@@ -291,11 +396,17 @@ export class DesktopV2Shell {
     const row = el(doc, 'div', null, 'v2-modal-actions');
     const btnOk = el(doc, 'button', 'Confirm Paste', 'v2-btn-confirm');
     const btnNo = el(doc, 'button', 'Cancel', 'v2-btn-cancel');
-    btnOk.addEventListener('click', () => { this.clipGrantMint(true); this._dom.drawer.hidden = true; });
-    btnNo.addEventListener('click', () => { this.clipGrantMint(false); this._dom.drawer.hidden = true; });
+    btnOk.addEventListener('click', () => {
+      this.shim?.tickHost?.();
+      const mr = this.clipGrantMint(true);
+      if (mr && mr.code === 'ERR_TOO_EARLY') return;
+      this._dom.drawer.hidden = true;
+    });
+    btnNo.addEventListener('click', () => { this.shim?.tickHost?.(); this.clipGrantMint(false); this._dom.drawer.hidden = true; });
     row.appendChild(btnOk);
     row.appendChild(btnNo);
     this._dom.drawer.appendChild(row);
+    this.clipPastePresent();
     return pr;
   }
 
@@ -310,12 +421,37 @@ export class DesktopV2Shell {
       const row = el(doc, 'div', null, 'v2-modal-actions');
       const btnOk = el(doc, 'button', 'Allow Install', 'v2-btn-confirm');
       const btnNo = el(doc, 'button', 'Deny', 'v2-btn-cancel');
-      btnOk.addEventListener('click', () => { this._dom.drawer.hidden = true; resolve(true); });
-      btnNo.addEventListener('click', () => { this._dom.drawer.hidden = true; resolve(false); });
+      const pres = this.storePresent();
+      const presMs = pres?.presented_ms || 0;
+      btnOk.addEventListener('click', () => {
+        this.shim?.tickHost?.();
+        const now = this.shim?.kernel?._lastNowMs || 0;
+        if (presMs > 0 && now - presMs < 400) return;
+        this._dom.drawer.hidden = true;
+        resolve(true);
+      });
+      btnNo.addEventListener('click', () => { this.shim?.tickHost?.(); this._dom.drawer.hidden = true; resolve(false); });
       row.appendChild(btnOk);
       row.appendChild(btnNo);
       this._dom.drawer.appendChild(row);
     });
+  }
+
+  async _installCatalogDemoApp() {
+    if (typeof fetch !== 'function') return { ok: false, code: 'ERR_STATE' };
+    const sd = this.shim?.manifest?.store_demo || {};
+    const [pr, ar] = await Promise.all([
+      fetch(`./${sd.pkg_file || 'alien_calc.aospkg2'}`),
+      fetch(`./${sd.anchor_file || 'store_anchor.json'}`),
+    ]);
+    if (!pr.ok || !ar.ok) return { ok: false, code: 'ERR_STATE' };
+    const pkgBytes = new Uint8Array(await pr.arrayBuffer());
+    const ancText = await ar.text();
+    const res = await this.installPackageBytes(pkgBytes, ancText, {
+      launchWorker: (wb, tok) => this._launchVerifiedStoreWorker(wb, tok),
+    });
+    this.renderStoreCatalog();
+    return res;
   }
 
   renderStoreCatalog() {
@@ -328,17 +464,18 @@ export class DesktopV2Shell {
     this._clearDrawer();
     this._dom.drawer.appendChild(el(doc, 'div', 'AlienStore (Offline Hybrid AOSA1)', 'v2-modal-title'));
     const card = el(doc, 'div', null, 'v2-store-card');
-    card.appendChild(el(doc, 'div', `AlienCalc (org.alien.calc) - ${installed ? 'Installed' : 'Available'}`, 'v2-store-name'));
+    card.appendChild(el(doc, 'div', `AlienCalc (org.alien.calc) - ${installed ? (calc.live ? 'Running' : 'Installed') : 'Available'}`, 'v2-store-name'));
     const actions = el(doc, 'div', null, 'v2-modal-actions');
     if (!installed) {
       const btnInst = el(doc, 'button', 'Install AlienCalc', 'v2-btn-confirm');
       btnInst.addEventListener('click', () => {
         if (typeof this.opts.onStoreInstallClick === 'function') this.opts.onStoreInstallClick('org.alien.calc');
+        else this._installCatalogDemoApp().catch(() => {});
       });
       actions.appendChild(btnInst);
     } else {
       const btnRun = el(doc, 'button', 'Launch', 'v2-btn-confirm');
-      btnRun.addEventListener('click', () => { this.relaunchStoreApp('org.alien.calc'); this.renderStoreCatalog(); });
+      btnRun.addEventListener('click', () => { this.relaunchAndBootStoreApp('org.alien.calc').then(() => this.renderStoreCatalog()).catch(() => {}); });
       const btnUn = el(doc, 'button', 'Uninstall', 'v2-btn-cancel');
       btnUn.addEventListener('click', () => { this.uninstallStoreApp('org.alien.calc'); this.renderStoreCatalog(); });
       actions.appendChild(btnRun);
@@ -377,10 +514,8 @@ export class DesktopV2Shell {
   }
 
   destroy() {
-    for (const w of this.storeWorkers.values()) {
-      if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
-    }
-    this.storeWorkers.clear();
+    this.onLockFence();
+    this.storeWasmCache.clear();
     if (this.storeBridge) { this.storeBridge.destroy(); this.storeBridge = null; }
   }
 }

@@ -3917,6 +3917,13 @@ async function testWaveV21BShellWmClipStore() {
   assert.equal(pr6.unconfirmable, undefined, 'paste prompt must not leak unconfirmable');
   assert.equal(pr6.consent_id, undefined, 'paste prompt must not leak consent_id');
   assert.equal(pr6.action_digest, undefined, 'paste prompt must not leak action_digest');
+  const pres6 = shim.v2Shell.clipPastePresent();
+  assert.equal(pres6.ok, true); assert.equal(pres6.presented, true);
+  // Root 6 exposure delay: premature click < 400 ms must fail ERR_TOO_EARLY!
+  const mnEarly = shim.v2Shell.clipGrantMint(true);
+  assert.equal(mnEarly.ok, false); assert.equal(mnEarly.code, 'ERR_TOO_EARLY');
+  const tNow = Math.max(1150, k._lastNowMs || 1150);
+  assert.equal(k.execHostCtrl({ op: 'host_tick', now_ms: tNow + 450, wall_ms: tNow + 450 }).ok, true);
   const mn6 = shim.v2Shell.clipGrantMint(true);
   assert.equal(mn6.ok, true); assert.equal(mn6.event, 'EV-CLIP-GRANT-READY');
   const cr6 = shim.v2Shell.clipRead('alien-pic', 1);
@@ -3926,18 +3933,40 @@ async function testWaveV21BShellWmClipStore() {
   const cr6Rep = shim.v2Shell.clipRead('alien-pic', 1);
   assert.equal(cr6Rep.ok, false); assert.equal(cr6Rep.code, 'ERR_STALE');
 
-  // 3. host_tick watchdog gap pet (no false lock across 6x250ms ticks) vs real >1000ms stall FULL lock fence!
-  for (let t = 1350; t <= 2600; t += 250) {
+  // M4: Rejected snap of dom=5 must leave BOTH dom=5 AND dom=100 SUB 100% unchanged!
+  const bWin = shim.launchApp('alien-browser');
+  assert.equal(bWin.ok, true);
+  const wsPreSnap = shim.getWindows();
+  const bPre = wsPreSnap.windows.find((w) => w.sid === bWin.sid);
+  const subPre = wsPreSnap.windows.find((w) => w.dom === 100);
+  const badSnap = shim.snapWindow(bWin.sid, 'left', { x: 0, y: 0, evUs: (tNow + 450) * 1000 });
+  assert.equal(badSnap.ok, false, 'snap with non-titlebar hit coords must be rejected');
+  const wsPostBad = shim.getWindows();
+  const bPost = wsPostBad.windows.find((w) => w.sid === bWin.sid);
+  const subPost = wsPostBad.windows.find((w) => w.dom === 100);
+  assert.equal(bPost.w, bPre.w); assert.equal(bPost.h, bPre.h);
+  if (subPre && subPost) { assert.equal(subPost.w, subPre.w); assert.equal(subPost.h, subPre.h); }
+
+  // 3. host_tick watchdog gap pet (no false lock across 6x250ms ticks) vs real >1000ms stall FULL lock fence + onFence!
+  const tBase = Math.max(tNow + 450, k._lastNowMs || 1600);
+  for (let i = 1; i <= 6; i++) {
+    const t = tBase + i * 250;
     const tk = k.execHostCtrl({ op: 'host_tick', now_ms: t, wall_ms: t });
     assert.equal(tk.ok, true); assert.equal(tk.watchdog_gap, false, `host_tick at ${t}ms must pet watchdog`);
     assert.equal(tk.lock_state, 1, `host_tick at ${t}ms must stay unlocked`);
   }
-  const tkStall = k.execHostCtrl({ op: 'host_tick', now_ms: 4000, wall_ms: 4000 });
+  const fenceReasons = [];
+  const origOnFence = k.onFence;
+  k.onFence = (reason, gen) => { fenceReasons.push(reason); if (origOnFence) origOnFence(reason, gen); };
+  const tStall = tBase + 6 * 250 + 1400;
+  const tkStall = k.execHostCtrl({ op: 'host_tick', now_ms: tStall, wall_ms: tStall });
   assert.equal(tkStall.ok, true); assert.equal(tkStall.watchdog_gap, true, '>1000ms stall must fire watchdog gap fence');
   assert.equal(tkStall.locked, true, '>1000ms stall must commit FULL lock fence');
   assert.equal(tkStall.lock_state, 3, '>1000ms stall must transition UNLOCKED -> LOCKING(3)');
+  assert.ok(fenceReasons.includes('watchdog_gap'), 'host_tick watchdog_gap must emit onFence("watchdog_gap")');
+  assert.equal(shim.locked, true, 'watchdog_gap fence must set shim.locked = true');
 
-  // 4. Lazy AlienStore: default-deny consent, real ABI rejection, explicit confirmFn + TC1 Worker, tamper & uninstall!
+  // 4. Lazy AlienStore: default-deny consent, real ABI rejection, explicit confirmFn + >=400ms delay + TC1 Worker, tamper & uninstall!
   const k2 = await loadKernel();
   const shim2 = new DesktopHostShim(k2, { manifest });
   shim2.bootDesktop(1280, 800, 1000);
@@ -3957,7 +3986,11 @@ async function testWaveV21BShellWmClipStore() {
   let terminated = false;
   const instRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
     loadWasmBytes: async () => { verifierLoads++; return pvBytes; },
-    confirmFn: async () => true,
+    confirmFn: async () => {
+      const n2 = Math.max(1150, k2._lastNowMs || 1150);
+      k2.execHostCtrl({ op: 'host_tick', now_ms: n2 + 450, wall_ms: n2 + 450 });
+      return true;
+    },
     launchWorker: async (wasmBytes, tok) => {
       const abi = validateWorkerWasmSchema(wasmBytes, { requireStoreAbi: true, maxPages: 64 });
       assert.equal(abi.ok, true, `AlienCalc TC1 store ABI check failed: ${abi.detail || ''}`);
@@ -3985,10 +4018,12 @@ async function testWaveV21BShellWmClipStore() {
   const badRes = await shim2.v2Shell.installPackageBytes(badPkg, ancJson, { confirmFn: async () => true });
   assert.equal(badRes.ok, false, '1-bit tampered AOSPKG2 must be rejected');
 
-  // Uninstall terminates registered worker & retires row without reusing dom_hwm=65!
+  // M3: Failed uninstall (unknown app) must NOT terminate existing worker; valid uninstall terminates AFTER kernel ok!
+  const badUn = shim2.v2Shell.uninstallStoreApp('org.alien.nonexistent');
+  assert.equal(badUn.ok, false); assert.equal(terminated, false, 'failed uninstall must not terminate workers');
   const unRes = shim2.v2Shell.uninstallStoreApp('org.alien.calc');
   assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 65);
-  assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker');
+  assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker after kernel ok');
 
   shim.destroy();
   shim2.destroy();
