@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -382,14 +382,36 @@ function xavA64D4aPrivOpP(op) {
   }
 }
 
-/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access. */
+/** Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF). */
+/** @returns {boolean} */
+function xavA64FsPrivOpP(op) {
+  switch (op) {
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
+    case sym("hvc"):
+    case sym("smc"):
+    case sym("wfi"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table. */
 // local
 /** @param {bigint} enc @returns {boolean} */
-function xavA64SysregReadableP(enc) {
+function xavA64FsSysregReadableP(enc) {
   switch (enc) {
     case 16389n:
     case 16432n:
-    case 16640n:
     case 16944n:
     case 17984n:
     case 17986n:
@@ -419,12 +441,11 @@ function xavA64SysregReadableP(enc) {
   }
 }
 
-/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access. */
+/** True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table. */
 // local
 /** @param {bigint} enc @returns {boolean} */
-function xavA64SysregWritableP(enc) {
+function xavA64FsSysregWritableP(enc) {
   switch (enc) {
-    case 16640n:
     case 16944n:
     case 17985n:
     case 17987n:
@@ -451,17 +472,34 @@ function xavA64SysregWritableP(enc) {
   }
 }
 
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access. */
+// local
+/** @param {bigint} enc @returns {boolean} */
+function xavA64SysregReadableP(enc) {
+  return ((enc === 16640n) ? true : xavA64FsSysregReadableP(enc));
+}
+
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access. */
+// local
+/** @param {bigint} enc @returns {boolean} */
+function xavA64SysregWritableP(enc) {
+  return ((enc === 16640n) ? true : xavA64FsSysregWritableP(enc));
+}
+
 /**
  * Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
- * reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+ * reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
  */
-/** @param {readonly unknown[]} ins @param {string} fnName @param {bigint} idx @param {boolean} strictP @returns {string} */
-function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
-  if (al_truthy(strictP)) {
+/** @param {readonly unknown[]} ins @param {string} fnName @param {bigint} idx @param {boolean} strictP @param {boolean} allowPriv @returns {string} */
+function xavA64ChkD4aOp(ins, fnName, idx, strictP, allowPriv) {
+  if ((al_truthy(strictP) && (!al_truthy(allowPriv)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + al_str(head(ins)));
+  } else if ((al_truthy(strictP) && al_truthy(allowPriv) && (!al_truthy(xavA64FsPrivOpP(head(ins)))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: " + al_str(head(ins)));
   } else {
     const op = head(ins);
     const n = xavListLen(ins);
+    const fsP = (al_truthy(strictP) ? allowPriv : null);
     switch (op) {
       case sym("mrs-sysreg"):
       {
@@ -471,7 +509,7 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
           (xavI2(ins) >= 0n) &&
           (xavI2(ins) <= 65535n)))) {
           return (fnName + "@" + al_str(idx) + ": invalid mrs-sysreg operands");
-        } else if ((!al_truthy(xavA64SysregReadableP(xavI2(ins))))) {
+        } else if ((!(al_truthy((al_truthy(fsP) ? xavA64FsSysregReadableP(xavI2(ins)) : xavA64SysregReadableP(xavI2(ins))))))) {
           return (fnName + "@" + al_str(idx) + ": disallowed mrs-sysreg encoding: " + al_str(xavI2(ins)));
         } else {
           return "";
@@ -487,7 +525,7 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
           return (fnName + "@" + al_str(idx) + ": invalid msr-sysreg operands");
         } else if ((xavI1(ins) === 28n)) {
           return (fnName + "@" + al_str(idx) + ": forbidden msr-sysreg from x28");
-        } else if ((!al_truthy(xavA64SysregWritableP(xavI2(ins))))) {
+        } else if ((!(al_truthy((al_truthy(fsP) ? xavA64FsSysregWritableP(xavI2(ins)) : xavA64SysregWritableP(xavI2(ins))))))) {
           return (fnName + "@" + al_str(idx) + ": disallowed msr-sysreg encoding: " + al_str(xavI2(ins)));
         } else {
           return "";
@@ -496,10 +534,12 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
       case sym("hvc"):
       case sym("smc"):
       {
-        if (((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 65535n))) {
-          return "";
-        } else {
+        if ((!((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 65535n)))) {
           return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " immediate");
+        } else if ((al_truthy(fsP) && (!(xavI1(ins) === 0n)))) {
+          return (fnName + "@" + al_str(idx) + ": disallowed " + al_str(op) + " immediate under --allow-priv-isa (only #0 allowed): " + al_str(xavI1(ins)));
+        } else {
+          return "";
         }
       }
       case sym("wfi"):
@@ -515,10 +555,14 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
       case sym("dc-ivac"):
       case sym("ic-ivau"):
       {
-        if (((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins))))) {
-          return "";
-        } else {
+        if ((!((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins)))))) {
           return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+        } else if ((xavI1(ins) === 28n)) {
+          return (fnName + "@" + al_str(idx) + ": forbidden " + al_str(op) + " from x28");
+        } else if ((al_eq(op, sym("dc-ivac")) && (xavI1(ins) === 29n))) {
+          return (fnName + "@" + al_str(idx) + ": forbidden dc-ivac from frame pointer x29");
+        } else {
+          return "";
         }
       }
       case sym("tlbi-aside1is"):
@@ -1270,27 +1314,35 @@ function xavA64CheckPtrEscape(ins, st, base, lo, fnName, idx) {
   }
 }
 
-/** True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`). */
+/**
+ * True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+ * save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
+ */
 /** @param {readonly unknown[]} ins @returns {boolean} */
 function xavA64CdStpPreP(ins) {
   return (
-    al_eq(head(ins), sym("stp-pre")) &&
-    (
-      al_equal(xavI3(ins), 31n) &&
-      (
-        al_equal(xavI4(ins), -2n) &&
-        (
-          (al_equal(xavI1(ins), 0n) && al_equal(xavI2(ins), 1n)) ||
-          (
-            (al_equal(xavI1(ins), 2n) && al_equal(xavI2(ins), 3n)) ||
-            (
-              (al_equal(xavI1(ins), 4n) && al_equal(xavI2(ins), 5n)) ||
-              (al_equal(xavI1(ins), 6n) && al_equal(xavI2(ins), 7n))
-            )
+    al_eq(head(ins), sym("stp-pre"))
+      ? (
+        al_equal(xavI3(ins), 31n)
+          ? (
+            al_equal(xavI4(ins), -2n)
+              ? (
+                al_truthy(fixnump(xavI1(ins)))
+                  ? (
+                    al_truthy(fixnump(xavI2(ins)))
+                      ? (
+                        al_bool((xavI1(ins) >= 0n)) &&
+                        (al_bool((xavI1(ins) < 16n)) && (al_bool((xavI2(ins) >= 0n)) && al_bool((xavI2(ins) < 16n))))
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 
@@ -1809,11 +1861,17 @@ function xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx
     case sym("msr-daifset"):
     case sym("msr-daifclr"):
     {
-      if (al_truthy(strictP)) {
+      const allowPriv = (al_bool((al_len(ctx) > 11n)) && al_bool((!(al_at(ctx, 11n) === null))));
+      if ((al_truthy(strictP) && ((!al_truthy(allowPriv)) || (!al_truthy(xavA64FsPrivOpP(op)))))) {
         return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + al_str(op));
+      } else if ((al_eq(op, sym("dc-ivac")) && al_truthy(xavA64FrameAddrRegP(xavI1(ins), st)))) {
+        return (fnName + "@" + al_str(idx) + ": forbidden dc-ivac from frame/stack/TC/unknown pointer x" + al_str(xavI1(ins)));
       } else if (((al_eq(op, sym("msr-sysreg")) ||
           al_eq(op, sym("tlbi-aside1is")) ||
-          al_eq(op, sym("tlbi-vae1is"))) &&
+          al_eq(op, sym("tlbi-vae1is")) ||
+          al_eq(op, sym("dc-cvac")) ||
+          al_eq(op, sym("dc-civac")) ||
+          al_eq(op, sym("ic-ivau"))) &&
         (al_truthy(xavA64TcRegP(xavI1(ins), st)) || al_truthy(xavA64UnkPtrRegP(xavI1(ins), st))))) {
         return (fnName + "@" + al_str(idx) + ": forbidden " + al_str(op) + " from TC/unknown pointer x" + al_str(xavI1(ins)));
       } else {
@@ -3027,8 +3085,8 @@ function xavA64CatchTailErr(st, imap, s, bodyEnd) {
 }
 
 /**
- * Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
- * `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+ * Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+ * `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
  */
 // local
 /** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {readonly unknown[]} nst @returns {readonly unknown[]} */

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2718,21 +2718,35 @@ pub fn xa_ffi_align_up(off: Val, align: Val) -> Val {
     }
 }
 
-/// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-pub fn xa_ffi_classify_win64_loop(ps: Val, idx: Val, acc: Val) -> Val {
+/// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+pub fn xa_ffi_classify_win64_at(ps: Val, idx: Val, pos: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
         let ty = xa_ffi_param_ty_of(head(ps));
         let sz = xa_ffi_type_size(ty);
-        let cls = if (idx < 4) {
-            (if al_truthy(&(xa_ffi_type_is_fpr_p(ty))) { "fpr" } else { "gpr" })
+        if (ty == "c-bytes") {
+            let p_cls = (if (pos < 4) { "gpr" } else { "stack" });
+            let p_slot = (if (pos < 4) { pos } else { al_wrap((32 + al_wrap((al_wrap((pos - 4)) * 8)))) });
+            let p1 = al_wrap((pos + 1));
+            let l_cls = (if (p1 < 4) { "gpr" } else { "stack" });
+            let l_slot = (if (p1 < 4) { p1 } else { al_wrap((32 + al_wrap((al_wrap((p1 - 4)) * 8)))) });
+            xa_ffi_classify_win64_at(tail(ps), al_wrap((idx + 1)), al_wrap((pos + 2)), cons(vec![idx, "cbytes", cons(p_cls, p_slot), cons(l_cls, l_slot)], acc))
         } else {
-            "stack"
-        };
-        let slot = (if (idx < 4) { idx } else { al_wrap((32 + al_wrap((al_wrap((idx - 4)) * 8)))) });
-        xa_ffi_classify_win64_loop(tail(ps), al_wrap((idx + 1)), cons(vec![idx, cls, slot, sz], acc))
+            let cls = if (pos < 4) {
+                (if al_truthy(&(xa_ffi_type_is_fpr_p(ty))) { "fpr" } else { "gpr" })
+            } else {
+                "stack"
+            };
+            let slot = (if (pos < 4) { pos } else { al_wrap((32 + al_wrap((al_wrap((pos - 4)) * 8)))) });
+            xa_ffi_classify_win64_at(tail(ps), al_wrap((idx + 1)), al_wrap((pos + 1)), cons(vec![idx, cls, slot, sz], acc))
+        }
     }
+}
+
+/// Wrapper for Win64 argument classification starting at positional slot `idx`.
+pub fn xa_ffi_classify_win64_loop(ps: Val, idx: Val, acc: Val) -> Val {
+    xa_ffi_classify_win64_at(ps, idx, idx, acc)
 }
 
 /// Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).

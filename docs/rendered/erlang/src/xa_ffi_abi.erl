@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 207 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_parse_params_loop/4, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names_core/1, xa_ffi_eb_rt_roots/0, xa_ffi_tgt_has_eb_host_p/1, xa_ffi_lifecycle_names/1, xa_ffi_lifecycle_names_for_tgt/2, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_check_exp_params_loop/6, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_list_ltr/2, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_append_tail_loop/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_label_of/2, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_check_cb_params_loop/5, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_c99_params_loop/4, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_emit_exports_loop_cb/3, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_for_tgt/4, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1, xa_ffi_cstr_rt_map/1, xa_ffi_cstr_rt_fix_p/1, xa_ffi_cstr_rt_bail_p/1, xa_ffi_cstr_air_closure_ok/5]).
+-export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_parse_params_loop/4, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names_core/1, xa_ffi_eb_rt_roots/0, xa_ffi_tgt_has_eb_host_p/1, xa_ffi_lifecycle_names/1, xa_ffi_lifecycle_names_for_tgt/2, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_check_exp_params_loop/6, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_list_ltr/2, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_append_tail_loop/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_label_of/2, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_check_cb_params_loop/5, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_c99_params_loop/4, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_emit_exports_loop_cb/3, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_for_tgt/4, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_at/4, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1, xa_ffi_cstr_rt_map/1, xa_ffi_cstr_rt_fix_p/1, xa_ffi_cstr_rt_bail_p/1, xa_ffi_cstr_air_closure_ok/5]).
 
 %% Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
 xa_ffi_mk_extern(AlienName, CSym, ParamsTyped, RetType) ->
@@ -2888,27 +2888,63 @@ xa_ffi_align_up(Off, Align) ->
             end
     end.
 
-%% Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-xa_ffi_classify_win64_loop(Ps, Idx, Acc) ->
+%% Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+xa_ffi_classify_win64_at(Ps, Idx, Pos, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Ty = xa_ffi_param_ty_of(al_car(Ps)),
             Sz = xa_ffi_type_size(Ty),
-            Cls = case (Idx < 4) of
+            case (Ty =:= "c-bytes") of
                 true ->
-                    case al_truthy(xa_ffi_type_is_fpr_p(Ty)) of
-                        true -> "fpr";
-                        false -> "gpr"
-                    end;
-                false -> "stack"
-            end,
-            Slot = case (Idx < 4) of
-                true -> Idx;
-                false -> al_wrap((32 + al_wrap((al_wrap((Idx - 4)) * 8))))
-            end,
-            xa_ffi_classify_win64_loop(al_cdr(Ps), al_wrap((Idx + 1)), al_cons([Idx, Cls, Slot, Sz], Acc))
+                    PCls = case (Pos < 4) of
+                        true -> "gpr";
+                        false -> "stack"
+                    end,
+                    PSlot = case (Pos < 4) of
+                        true -> Pos;
+                        false -> al_wrap((32 + al_wrap((al_wrap((Pos - 4)) * 8))))
+                    end,
+                    P1 = al_wrap((Pos + 1)),
+                    LCls = case (P1 < 4) of
+                        true -> "gpr";
+                        false -> "stack"
+                    end,
+                    LSlot = case (P1 < 4) of
+                        true -> P1;
+                        false -> al_wrap((32 + al_wrap((al_wrap((P1 - 4)) * 8))))
+                    end,
+                    xa_ffi_classify_win64_at(
+                        al_cdr(Ps),
+                        al_wrap((Idx + 1)),
+                        al_wrap((Pos + 2)),
+                        al_cons([Idx, "cbytes", al_cons(PCls, PSlot), al_cons(LCls, LSlot)], Acc)
+                    );
+                false ->
+                    Cls = case (Pos < 4) of
+                        true ->
+                            case al_truthy(xa_ffi_type_is_fpr_p(Ty)) of
+                                true -> "fpr";
+                                false -> "gpr"
+                            end;
+                        false -> "stack"
+                    end,
+                    Slot = case (Pos < 4) of
+                        true -> Pos;
+                        false -> al_wrap((32 + al_wrap((al_wrap((Pos - 4)) * 8))))
+                    end,
+                    xa_ffi_classify_win64_at(
+                        al_cdr(Ps),
+                        al_wrap((Idx + 1)),
+                        al_wrap((Pos + 1)),
+                        al_cons([Idx, Cls, Slot, Sz], Acc)
+                    )
+            end
     end.
+
+%% Wrapper for Win64 argument classification starting at positional slot `idx`.
+xa_ffi_classify_win64_loop(Ps, Idx, Acc) ->
+    xa_ffi_classify_win64_at(Ps, Idx, Idx, Acc).
 
 %% Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
 xa_ffi_classify_indep8_loop(Ps, Idx, Gpr, Fpr, StkOff, MaxGpr, Acc) ->

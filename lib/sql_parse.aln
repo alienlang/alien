@@ -912,16 +912,18 @@
             (check-count (length cols) (max-columns) (cat "too many columns on " name))
             (values (SCreate name ifne cols cons nil) j))))))
 
-  ;; Column definitions and table constraints up to ")".
+  ;; Column definitions and table constraints up to ")" (self-tail-recursive for Wasm32 O(1) stack).
   (def- p-defs ((p Ps) (i i64) (cs (list ColDef)) (ks (list TblCons))) -> (values (list ColDef) (list TblCons) i64)
     (let ((i0 (constraint-name p i)))
       (cond
         ((and (is p i0 "primary") (is p (fx+ i0 1) "key"))
          (bind (names j) (p-index-cols p (expect p (fx+ i0 2) "(") nil)
-           (p-defs-next p j cs (cons (TblCons 1 names) ks))))
+           (let ((ks1 (cons (TblCons 1 names) ks)))
+             (if (is p j ",") (p-defs p (fx+ j 1) cs ks1) (values (reverse cs) (reverse ks1) (expect p j ")"))))))
         ((is p i0 "unique")
          (bind (names j) (p-index-cols p (expect p (fx+ i0 1) "(") nil)
-           (p-defs-next p j cs (cons (TblCons 2 names) ks))))
+           (let ((ks1 (cons (TblCons 2 names) ks)))
+             (if (is p j ",") (p-defs p (fx+ j 1) cs ks1) (values (reverse cs) (reverse ks1) (expect p j ")"))))))
         ((or (is p i0 "check") (is p i0 "foreign")) (values cs ks (fail "CHECK and FOREIGN KEY constraints are not supported")))
         ((not (null ks)) (values cs ks (perr p i0)))
         (t (let ((name (ident-raw p i0)))
@@ -929,13 +931,8 @@
                (ident-at p i0)
                (bind (decl j seen) (p-typename p (fx+ i0 1) "" nil nil)
                  (bind (cd k) (p-colcons p j (ColDef name decl seen nil nil nil nil nil))
-                   (p-defs-next p k (cons cd cs) ks)))))))))
-
-  ;; Continues after one definition: "," or the closing ")".
-  (def- p-defs-next ((p Ps) (i i64) (cs (list ColDef)) (ks (list TblCons))) -> (values (list ColDef) (list TblCons) i64)
-    (if (is p i ",")
-      (p-defs p (fx+ i 1) cs ks)
-      (values (reverse cs) (reverse ks) (expect p i ")"))))
+                   (let ((cs1 (cons cd cs)))
+                     (if (is p k ",") (p-defs p (fx+ k 1) cs1 ks) (values (reverse cs1) (reverse ks) (expect p k ")"))))))))))))
 
   ;; Column constraints: PRIMARY KEY [ASC|DESC] [AUTOINCREMENT], NOT NULL, NULL, UNIQUE, DEFAULT, COLLATE BINARY.
   (def- p-colcons ((p Ps) (i i64) (cd ColDef)) -> (values ColDef i64)

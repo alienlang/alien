@@ -189,11 +189,11 @@
     (map "file" "alien_browser_v16.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))
 
 
-;; Compile the opt-in lazy-loaded AlienKey vaultd.wasm broker (0 imports, 1 memory, max 1024 pages, <= 170 KiB gz9).
+;; Compile the opt-in lazy-loaded AlienKey vaultd.wasm broker (0 imports, 1 memory, max 2048 pages for prod->prod Argon2id rotate, <= 170 KiB gz9).
 (def- build-vaultd ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "vaultd.wasm"))
          (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "1024" "--lib-dir" "lib"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "2048" "--lib-dir" "lib"
                                "--file" "examples/alien_os/desktop/vaultd_wasm.aln" "--out-obj" out) ""))
          (_ok (need (fx= (at r 0) 0) (cat "compile failed for vaultd.wasm: " (at r 2))))
          (wb (read-file out))
@@ -205,13 +205,13 @@
          (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd.wasm"))
          (gzb (int (s/trim (at gz 1))))
          (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
-    (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
+    (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 2048 "lazy" t)))
 
-;; Compile the opt-in lazy-loaded AlienKey v2 Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 220 KiB gz9).
+;; Compile the opt-in lazy-loaded AlienKey v2 Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 1024 pages for 19.5 MiB Argon2id backups, <= 220 KiB gz9).
 (def- build-vaultd-v2 ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "vaultd_v2.wasm"))
          (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "512" "--lib-dir" "lib"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "1024" "--lib-dir" "lib"
                                "--file" "examples/alien_os/desktop/vaultd_v2_wasm.aln" "--out-obj" out) ""))
          (_ok (need (fx= (at r 0) 0) (cat "compile failed for vaultd_v2.wasm: " (at r 2))))
          (wb (read-file out))
@@ -223,7 +223,7 @@
          (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd_v2.wasm"))
          (gzb (int (s/trim (at gz 1))))
          (_gcap (need (fx<= gzb 225280) (cat "vaultd_v2.wasm gz9 exceeds 220 KiB budget: " (str gzb)))))
-    (map "file" "vaultd_v2.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 512 "lazy" t)))
+    (map "file" "vaultd_v2.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
 
 ;; Compile the opt-in lazy-loaded AlienKey v2.1 PQ Hybrid engine (vaultd_pq.wasm: 0 imports, 1 memory, max 512 pages, <= 160 KiB gz9).
 (def- build-vaultd-pq ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)

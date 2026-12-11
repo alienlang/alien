@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5256,6 +5256,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+// local
+[[nodiscard]] AlVal xa_be_a64_stage_argv_regs_loop(auto j, auto argc, auto fr, auto st) {
+  if (j >= argc) {
+    return st;
+  } else {
+    const auto off = xa_be_a64_gc_slot_off(al_fx_add(xa_be_a64_fr_stage_start(fr), al_fx_sub(al_fx_sub(argc, int64_t{1}), j)));
+    return xa_be_a64_stage_argv_regs_loop(
+      al_fx_add(j, int64_t{1}),
+      argc,
+      fr,
+      xa_be_a64_emit_store_off(al_sym("x"), j, int64_t{29}, off, int64_t{17}, st)
+    );
+  }
+}
+
 /// Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 /// falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 [[nodiscard]] AlVal xa_be_a64_emit_call_clo_ex(auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto valtbl, auto data_map, auto use_cnt_m, auto st) {
@@ -5270,40 +5286,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto ldone_r = xa_be_a64_new_lbl(".Lccdn_", al_tail(lslow_r));
     const auto ldone = al_head(ldone_r);
     const auto st0 = al_tail(ldone_r);
-    const auto st1a = [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = st0;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(
-        op_clo,
-        int64_t{16},
-        loc_map,
-        vmap,
-        fr,
-        nullptr,
-        data_map,
-        _x_th_1
-      );
-      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
-        al_list(al_sym("and-bm"), int64_t{17}, int64_t{16}, int64_t{0}, int64_t{2}),
-        _x_th_2
-      );
-      [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{17}, int64_t{4}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(al_list(al_sym("bcond"), "ne", lslow), _x_th_4);
-      return xa_be_a64_emit(
-        al_list(al_sym("ldur-x"), int64_t{17}, int64_t{16}, int64_t{12}),
-        _x_th_5
-      );
-    }();
-    const auto st1 = [&]() -> AlVal {
-      if (argc == int64_t{0}) {
-        return xa_be_a64_emit(al_list(al_sym("cbnz"), int64_t{17}, lslow), st1a);
-      } else {
-        [[maybe_unused]] const auto _x_th_1 = st1a;
-        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{17}, argc), _x_th_1);
-        return xa_be_a64_emit(al_list(al_sym("bcond"), "ne", lslow), _x_th_2);
-      }
-    }();
     const auto clo_pair = al_if(al_eq(xa_air_v_op_tag(op_clo), al_sym("var")), [&]() { return al_list(al_cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))); }, [&]() { return nullptr; });
-    const auto st2 = xa_be_a64_emit_fixed_args_setup(
+    const auto st1 = xa_be_a64_emit_fixed_args_setup(
       cargs,
       clo_pair,
       valtbl,
@@ -5311,23 +5295,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
       vmap,
       fr,
       data_map,
-      st1
+      st0
     );
-    const auto st3 = al_if(al_eq(xa_air_v_op_tag(op_clo), al_sym("var")), [&]() { return st2; }, [&]() { return xa_be_a64_load_op_gpr(op_clo, int64_t{9}, loc_map, vmap, fr, nullptr, data_map, st2); });
+    const auto st2 = al_if(al_eq(xa_air_v_op_tag(op_clo), al_sym("var")), [&]() { return st1; }, [&]() { return xa_be_a64_load_op_gpr(op_clo, int64_t{9}, loc_map, vmap, fr, nullptr, data_map, st1); });
+    const auto st3a = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = st2;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+        al_list(al_sym("and-bm"), int64_t{17}, int64_t{9}, int64_t{0}, int64_t{2}),
+        _x_th_1
+      );
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{17}, int64_t{4}), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(al_list(al_sym("bcond"), "ne", lslow), _x_th_3);
+      return xa_be_a64_emit(al_list(al_sym("ldur-x"), int64_t{17}, int64_t{9}, int64_t{12}), _x_th_4);
+    }();
+    const auto st3 = [&]() -> AlVal {
+      if (argc == int64_t{0}) {
+        return xa_be_a64_emit(al_list(al_sym("cbnz"), int64_t{17}, lslow), st3a);
+      } else {
+        [[maybe_unused]] const auto _x_th_1 = st3a;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{17}, argc), _x_th_1);
+        return xa_be_a64_emit(al_list(al_sym("bcond"), "ne", lslow), _x_th_2);
+      }
+    }();
     const auto st4 = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = st3;
       [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("ldur-x"), int64_t{16}, int64_t{9}, int64_t{4}), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("blr"), int64_t{16}), _x_th_2);
       return xa_be_a64_emit(al_list(al_sym("lbl"), ldone), _x_th_3);
     }();
-    const auto st5a = xa_be_a64_stage_argv_loop(
-      cargs,
+    const auto st5a = xa_be_a64_stage_argv_regs_loop(
       int64_t{0},
       argc,
       fr,
-      loc_map,
-      vmap,
-      data_map,
       al_list(
         al_cons(al_list(al_sym("lbl"), lslow), al_nth(int64_t{1}, st4)),
         al_nth(int64_t{0}, st4),
@@ -5336,7 +5335,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
     const auto st5b = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = st5a;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(op_clo, int64_t{0}, loc_map, vmap, fr, nullptr, data_map, _x_th_1);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{0}, int64_t{9}), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_imm64(int64_t{1}, argc, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit_argv_ptr(int64_t{2}, argc, fr, _x_th_3);
       [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(al_list(al_sym("bl"), "rt_call_clo"), _x_th_4);

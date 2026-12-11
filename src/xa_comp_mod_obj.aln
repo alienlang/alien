@@ -2078,9 +2078,16 @@
       nb)))
 
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+;; Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 (def xa-compile-air-obj-cli () (!io !fs !exec !try !jit)
-  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
-         (defaults (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
+  (let ((av (xa-obj-cli-after-dd (sys-argv))))
+    (if (xa-fs-argv-freestanding-p av)
+      (xa-fs-compile-cli av)
+      (xa-compile-air-obj-cli-hosted av))))
+
+;; Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
+(def- xa-compile-air-obj-cli-hosted (av) (!io !fs !exec !try !jit)
+  (let* ((defaults (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
          (opts (xa-obj-cli-parse av defaults))
          (out-obj (get opts "out-obj"))
          (_ochk (if (and (stringp out-obj) (fx> (len out-obj) 0)) t

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 145 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_strtab_add_blk/2, xa_obj_elf_strtab_finish/1, xa_obj_elf_blk_finish/1, xa_obj_elf_push_sym/7, xa_obj_elf_symblk_push/7, xa_obj_elf_emit_def_syms_blk/4, xa_obj_elf_emit_ext_syms_blk/5, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_relablk_push/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_decode_a64_treloc/4, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_trelocs_str/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_emit_drelocs_str/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_entry_func_p/1, xa_obj_elf_func_offs/2, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_elf_size_funcs/3, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_clone_one/7]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_strtab_add_blk/2, xa_obj_elf_strtab_finish/1, xa_obj_elf_blk_finish/1, xa_obj_elf_push_sym/7, xa_obj_elf_symblk_push/7, xa_obj_elf_emit_def_syms_blk/4, xa_obj_elf_emit_ext_syms_blk/5, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_relablk_push/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_decode_a64_treloc/4, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_trelocs_str/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_emit_drelocs_str/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_entry_func_p/1, xa_obj_elf_func_offs/2, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_elf_size_funcs_ex/4, xa_obj_elf_size_funcs/3, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_clone_one/7]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -1107,29 +1107,48 @@ xa_obj_elf_next_map(Starts, End, M) ->
     end.
 
 %% `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
-%% extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
-xa_obj_elf_size_funcs(Defs, Nxt, Acc) ->
+%% extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
+xa_obj_elf_size_funcs_ex(Defs, Nxt, ExplicitM, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             D = al_car(Defs),
-            Nx = case ((xa_obj_sym_size(D) =:= 0) andalso al_truthy(xa_obj_elf_entry_func_p(D))) of
+            Nm = xa_obj_sym_name(D),
+            Ex = case ((not (ExplicitM =:= nil orelse ExplicitM =:= [])) andalso maps:is_key(Nm, ExplicitM)) of
+                true -> maps:get(Nm, ExplicitM, nil);
+                false -> nil
+            end,
+            Nx = case ((Ex =:= nil orelse Ex =:= []) andalso
+                (xa_obj_sym_size(D) =:= 0) andalso
+                al_truthy(xa_obj_elf_entry_func_p(D))) of
                 true -> maps:get(xa_obj_sym_off(D), Nxt, nil);
                 false -> nil
             end,
-            xa_obj_elf_size_funcs(
+            Nsz = case is_number(Ex) of
+                true -> Ex;
+                false -> case (is_number(Nx) andalso (Nx > xa_obj_sym_off(D))) of
+                    true -> (Nx - xa_obj_sym_off(D));
+                    false -> nil
+                end
+            end,
+            xa_obj_elf_size_funcs_ex(
                 al_cdr(Defs),
                 Nxt,
-                al_cons(case (is_number(Nx) andalso (Nx > xa_obj_sym_off(D))) of
+                ExplicitM,
+                al_cons(case is_number(Nsz) of
                     true ->
                         xa_append_fast(
-                            [al_nth(0, D), al_nth(1, D), al_nth(2, D), (Nx - xa_obj_sym_off(D)), al_nth(4, D)],
+                            [al_nth(0, D), al_nth(1, D), al_nth(2, D), Nsz, al_nth(4, D)],
                             al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(D)))))
                         );
                     false -> D
                 end, Acc)
             )
     end.
+
+%% Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map.
+xa_obj_elf_size_funcs(Defs, Nxt, Acc) ->
+    xa_obj_elf_size_funcs_ex(Defs, Nxt, nil, Acc).
 
 %% True when a symbol/reloc section tag denotes `.bss`.
 % local
@@ -1343,10 +1362,67 @@ xa_obj_prune_bss_bundle(Bundle) ->
             end
     end.
 
+%% Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
+% local
+xa_obj_elf_build_shstr(TextSecName) ->
+    RtName = (".rela" ++ TextSecName),
+    OText = 1,
+    OData = al_wrap((OText + al_wrap((al_len(TextSecName) + 1)))),
+    OBss = al_wrap((OData + 6)),
+    ORt = al_wrap((OBss + 5)),
+    ORd = al_wrap((ORt + al_wrap((al_len(RtName) + 1)))),
+    OSym = al_wrap((ORd + 11)),
+    OStr = al_wrap((OSym + 8)),
+    OShstr = al_wrap((OStr + 8)),
+    OGnu = al_wrap((OShstr + 10)),
+    ShstrRev = begin
+        _Th1 = [0],
+        _Th2 = xa_obj_elf_push_cstr(TextSecName, _Th1),
+        _Th3 = xa_obj_elf_push_cstr(".data", _Th2),
+        _Th4 = xa_obj_elf_push_cstr(".bss", _Th3),
+        _Th5 = xa_obj_elf_push_cstr(RtName, _Th4),
+        _Th6 = xa_obj_elf_push_cstr(".rela.data", _Th5),
+        _Th7 = xa_obj_elf_push_cstr(".symtab", _Th6),
+        _Th8 = xa_obj_elf_push_cstr(".strtab", _Th7),
+        _Th9 = xa_obj_elf_push_cstr(".shstrtab", _Th8),
+        xa_obj_elf_push_cstr(".note.GNU-stack", _Th9)
+    end,
+    ShstrStr = xa_obj_elf_blist_str_loop(lists:reverse(ShstrRev), nil, 0, nil),
+    [ShstrStr, OText, OData, OBss, ORt, ORd, OSym, OStr, OShstr, OGnu].
+
+%% Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`.
+% local
+xa_obj_elf_tail_meta(Bundle) ->
+    Tail = xa_obj_bss_drop(Bundle, 15),
+    M = case ((is_list(Tail) andalso Tail =/= []) andalso al_pairp(al_car(Tail))) of
+        true -> al_car(Tail);
+        false -> nil
+    end,
+    Sec = case ((is_list(M) andalso M =/= []) andalso is_list(al_nth(0, M)) andalso (al_len(al_nth(0, M)) > 0)) of
+        true -> al_nth(0, M);
+        false -> ".text"
+    end,
+    Al = case ((is_list(M) andalso M =/= []) andalso
+        al_pairp(al_cdr(M)) andalso
+        is_number(al_nth(1, M)) andalso
+        (al_nth(1, M) > 0)) of
+        true -> al_nth(1, M);
+        false -> 32
+    end,
+    Szm = case ((is_list(M) andalso M =/= []) andalso al_pairp(al_cdr(M)) andalso al_pairp(al_cdr(al_cdr(M)))) of
+        true -> al_nth(2, M);
+        false -> nil
+    end,
+    [Sec, Al, Szm].
+
 %% Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 %% Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 xa_obj_elf_emit(Bundle0) ->
     Bundle = xa_obj_prune_bss_bundle(Bundle0),
+    Tmeta = xa_obj_elf_tail_meta(Bundle),
+    TextSecName = al_nth(0, Tmeta),
+    TextAlign = al_nth(1, Tmeta),
+    ExplicitSzM = al_nth(2, Tmeta),
     Arch = xa_obj_b_arch(Bundle),
     TextP = xa_obj_b_text(Bundle),
     DataP = xa_obj_b_data(Bundle),
@@ -1385,7 +1461,7 @@ xa_obj_elf_emit(Bundle0) ->
         TextSz,
         #{}
     ),
-    EmitLocals = xa_obj_elf_size_funcs(xa_obj_elf_filter_locals(LocalDefs, Gseen, nil), Nxt, nil),
+    EmitLocals = xa_obj_elf_size_funcs_ex(xa_obj_elf_filter_locals(LocalDefs, Gseen, nil), Nxt, ExplicitSzM, nil),
     StrSt0 = [#{}, 1, [bytes_byte(0)], 1, nil],
     Sym0 = begin
         _Th1 = [nil, 0, nil],
@@ -1397,7 +1473,7 @@ xa_obj_elf_emit(Bundle0) ->
     LocR = xa_obj_elf_emit_def_syms_blk(EmitLocals, 0, Sym0, StrSt0),
     FirstGlobal = al_wrap((4 + xa_list_len(EmitLocals))),
     GlobR = xa_obj_elf_emit_def_syms_blk(
-        xa_obj_elf_size_funcs(GlobalDefs, Nxt, nil),
+        xa_obj_elf_size_funcs_ex(GlobalDefs, Nxt, ExplicitSzM, nil),
         1,
         al_car(LocR),
         al_cdr(LocR)
@@ -1424,19 +1500,8 @@ xa_obj_elf_emit(Bundle0) ->
     ),
     RtSz = al_len(RtStr),
     RdSz = al_len(RdStr),
-    ShstrRev = begin
-        _Th1_1 = [0],
-        _Th2_1 = xa_obj_elf_push_cstr(".text", _Th1_1),
-        _Th3_1 = xa_obj_elf_push_cstr(".data", _Th2_1),
-        _Th4_1 = xa_obj_elf_push_cstr(".bss", _Th3_1),
-        _Th5 = xa_obj_elf_push_cstr(".rela.text", _Th4_1),
-        _Th6 = xa_obj_elf_push_cstr(".rela.data", _Th5),
-        _Th7 = xa_obj_elf_push_cstr(".symtab", _Th6),
-        _Th8 = xa_obj_elf_push_cstr(".strtab", _Th7),
-        _Th9 = xa_obj_elf_push_cstr(".shstrtab", _Th8),
-        xa_obj_elf_push_cstr(".note.GNU-stack", _Th9)
-    end,
-    ShstrStr = xa_obj_elf_blist_str_loop(lists:reverse(ShstrRev), nil, 0, nil),
+    Shs = xa_obj_elf_build_shstr(TextSecName),
+    ShstrStr = al_nth(0, Shs),
     ShstrSz = al_len(ShstrStr),
     TextOff = 64,
     DataOff = xa_obj_elf_align(al_wrap((TextOff + TextSz)), 16),
@@ -1459,17 +1524,17 @@ xa_obj_elf_emit(Bundle0) ->
         nil
     ),
     ShdrRev = begin
-        _Th1_2 = nil,
-        _Th2_2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1_2),
-        _Th3_2 = xa_obj_elf_push_shdr(1, 1, 6, 0, TextOff, TextSz, 0, 0, 32, 0, _Th2_2),
-        _Th4_2 = xa_obj_elf_push_shdr(7, 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3_2),
-        _Th5_1 = xa_obj_elf_push_shdr(13, 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4_2),
-        _Th6_1 = xa_obj_elf_push_shdr(18, 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th5_1),
-        _Th7_1 = xa_obj_elf_push_shdr(29, 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th6_1),
-        _Th8_1 = xa_obj_elf_push_shdr(40, 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th7_1),
-        _Th9_1 = xa_obj_elf_push_shdr(48, 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th8_1),
-        _Th10 = xa_obj_elf_push_shdr(56, 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th9_1),
-        xa_obj_elf_push_shdr(66, 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th10)
+        _Th1_1 = nil,
+        _Th2_1 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1_1),
+        _Th3_1 = xa_obj_elf_push_shdr(al_nth(1, Shs), 1, 6, 0, TextOff, TextSz, 0, 0, TextAlign, 0, _Th2_1),
+        _Th4_1 = xa_obj_elf_push_shdr(al_nth(2, Shs), 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3_1),
+        _Th5 = xa_obj_elf_push_shdr(al_nth(3, Shs), 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4_1),
+        _Th6 = xa_obj_elf_push_shdr(al_nth(4, Shs), 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th5),
+        _Th7 = xa_obj_elf_push_shdr(al_nth(5, Shs), 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th6),
+        _Th8 = xa_obj_elf_push_shdr(al_nth(6, Shs), 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th7),
+        _Th9 = xa_obj_elf_push_shdr(al_nth(7, Shs), 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th8),
+        _Th10 = xa_obj_elf_push_shdr(al_nth(8, Shs), 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th9),
+        xa_obj_elf_push_shdr(al_nth(9, Shs), 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th10)
     end,
     ShdrStr = xa_obj_elf_blist_str_loop(lists:reverse(ShdrRev), nil, 0, nil),
     bytes_concat(

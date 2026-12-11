@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -461,38 +461,64 @@ func xavA64D4aPrivOpP(op any) bool {
 	}
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
-// local
-func xavA64SysregReadableP(enc int64) bool {
-	__xar_case_k := enc
+// Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF).
+func xavA64FsPrivOpP(op any) bool {
+	__xar_case_k := op
 	switch __xar_case_k {
-	case 16389, 16432, 16640, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
+	case alSym("mrs-sysreg"), alSym("msr-sysreg"), alSym("hvc"), alSym("smc"), alSym("wfi"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
 		return true
 	default:
 		return nil
 	}
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
+// True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
 // local
-func xavA64SysregWritableP(enc int64) bool {
+func xavA64FsSysregReadableP(enc int64) bool {
 	__xar_case_k := enc
 	switch __xar_case_k {
-	case 16640, 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
+	case 16389, 16432, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
 		return true
 	default:
 		return nil
 	}
+}
+
+// True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
+// local
+func xavA64FsSysregWritableP(enc int64) bool {
+	__xar_case_k := enc
+	switch __xar_case_k {
+	case 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
+		return true
+	default:
+		return nil
+	}
+}
+
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access.
+// local
+func xavA64SysregReadableP(enc int64) bool {
+	return ((enc == 16640) || alTruthy(xavA64FsSysregReadableP(enc)))
+}
+
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access.
+// local
+func xavA64SysregWritableP(enc int64) bool {
+	return ((enc == 16640) || alTruthy(xavA64FsSysregWritableP(enc)))
 }
 
 // Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
-// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
-func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
-	if alTruthy(strictP) {
+// reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
+func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool, allowPriv bool) string {
+	if (alTruthy(strictP) && (!alTruthy(allowPriv))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", alStr(alHead(ins)))
+	} else if (alTruthy(strictP) && alTruthy(allowPriv) && (!alTruthy(xavA64FsPrivOpP(alHead(ins))))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: ", alStr(alHead(ins)))
 	} else {
 		op := alHead(ins)
 		n := xavListLen(ins)
+		fsP := alAnd(strictP, func() any { return allowPriv })
 		__xar_case_k := op
 		switch __xar_case_k {
 		case alSym("mrs-sysreg"):
@@ -502,7 +528,7 @@ func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
 				(xavI2(ins) >= 0) &&
 				(xavI2(ins) <= 65535))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid mrs-sysreg operands")
-			} else if (!alTruthy(xavA64SysregReadableP(xavI2(ins)))) {
+			} else if (!(alTruthy(func() any { if alTruthy(fsP) { return xavA64FsSysregReadableP(xavI2(ins)) }; return xavA64SysregReadableP(xavI2(ins)) }()))) {
 				return alCat(fnName, "@", alStr(idx), ": disallowed mrs-sysreg encoding: ", alStr(xavI2(ins)))
 			} else {
 				return ""
@@ -516,16 +542,18 @@ func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
 				return alCat(fnName, "@", alStr(idx), ": invalid msr-sysreg operands")
 			} else if (xavI1(ins) == 28) {
 				return alCat(fnName, "@", alStr(idx), ": forbidden msr-sysreg from x28")
-			} else if (!alTruthy(xavA64SysregWritableP(xavI2(ins)))) {
+			} else if (!(alTruthy(func() any { if alTruthy(fsP) { return xavA64FsSysregWritableP(xavI2(ins)) }; return xavA64SysregWritableP(xavI2(ins)) }()))) {
 				return alCat(fnName, "@", alStr(idx), ": disallowed msr-sysreg encoding: ", alStr(xavI2(ins)))
 			} else {
 				return ""
 			}
 		case alSym("hvc"), alSym("smc"):
-			if ((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 65535)) {
-				return ""
-			} else {
+			if (!((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 65535))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " immediate")
+			} else if (alTruthy(fsP) && (!(xavI1(ins) == 0))) {
+				return alCat(fnName, "@", alStr(idx), ": disallowed ", alStr(op), " immediate under --allow-priv-isa (only #0 allowed): ", alStr(xavI1(ins)))
+			} else {
+				return ""
 			}
 		case alSym("wfi"):
 			if (n == 1) {
@@ -534,10 +562,14 @@ func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
 				return alCat(fnName, "@", alStr(idx), ": unexpected operand on wfi")
 			}
 		case alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
-			if ((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins)))) {
-				return ""
-			} else {
+			if (!((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins))))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
+			} else if (xavI1(ins) == 28) {
+				return alCat(fnName, "@", alStr(idx), ": forbidden ", alStr(op), " from x28")
+			} else if (alEq(op, alSym("dc-ivac")) && (xavI1(ins) == 29)) {
+				return alCat(fnName, "@", alStr(idx), ": forbidden dc-ivac from frame pointer x29")
+			} else {
+				return ""
 			}
 		case alSym("tlbi-aside1is"), alSym("tlbi-vae1is"):
 			if (!((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins))))) {
@@ -1176,15 +1208,18 @@ func xavA64CheckPtrEscape(ins []any, st []any, base int64, lo int64, fnName stri
 	}
 }
 
-// True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+// True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+// save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
 func xavA64CdStpPreP(ins []any) bool {
 	return (alEq(alHead(ins), alSym("stp-pre")) &&
 		alEqual(xavI3(ins), 31) &&
 		alEqual(xavI4(ins), -2) &&
-		((alEqual(xavI1(ins), 0) && alEqual(xavI2(ins), 1)) ||
-			(alEqual(xavI1(ins), 2) && alEqual(xavI2(ins), 3)) ||
-			(alEqual(xavI1(ins), 4) && alEqual(xavI2(ins), 5)) ||
-			(alEqual(xavI1(ins), 6) && alEqual(xavI2(ins), 7))))
+		alTruthy(fixnump(xavI1(ins))) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		(xavI1(ins) >= 0) &&
+		(xavI1(ins) < 16) &&
+		(xavI2(ins) >= 0) &&
+		(xavI2(ins) < 16))
 }
 
 // Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
@@ -1519,11 +1554,17 @@ func xavA64InstPolicyErr(ins []any, st []any, fnEntries XaiStrSet, localLbls Xai
 			return ""
 		}
 	case alSym("mrs-sysreg"), alSym("msr-sysreg"), alSym("hvc"), alSym("smc"), alSym("wfi"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"), alSym("tlbi-aside1is"), alSym("tlbi-vae1is"), alSym("msr-daifset"), alSym("msr-daifclr"):
-		if alTruthy(strictP) {
+		allowPriv := ((alLen(ctx) > 11) && (!(alAt(ctx, 11) == nil)))
+		if (alTruthy(strictP) && ((!alTruthy(allowPriv)) || (!alTruthy(xavA64FsPrivOpP(op))))) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", alStr(op))
+		} else if (alEq(op, alSym("dc-ivac")) && alTruthy(xavA64FrameAddrRegP(xavI1(ins), st))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden dc-ivac from frame/stack/TC/unknown pointer x", alStr(xavI1(ins)))
 		} else if ((alEq(op, alSym("msr-sysreg")) ||
 				alEq(op, alSym("tlbi-aside1is")) ||
-				alEq(op, alSym("tlbi-vae1is"))) &&
+				alEq(op, alSym("tlbi-vae1is")) ||
+				alEq(op, alSym("dc-cvac")) ||
+				alEq(op, alSym("dc-civac")) ||
+				alEq(op, alSym("ic-ivau"))) &&
 			(alTruthy(xavA64TcRegP(xavI1(ins), st)) || alTruthy(xavA64UnkPtrRegP(xavI1(ins), st)))) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden ", alStr(op), " from TC/unknown pointer x", alStr(xavI1(ins)))
 		} else {
@@ -2507,8 +2548,8 @@ func xavA64CatchTailErr(st []any, imap []any, s int64, bodyEnd int64) string {
 	}
 }
 
-// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
-// `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+// `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
 // local
 func xavA64MarkCdStp(ins []any, st []any, nst []any) []any {
 	cd := alAt(st, 33)

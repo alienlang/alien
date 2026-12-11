@@ -86,11 +86,12 @@
 
   (struct VaultPqMember
     (dev-id str) (ed-pk str) (x-pk str) (mldsa-pk str) (mlkem-ek str)
-    (slot-quota i64) (pop VaultPqMemberPop))
+    (slot-quota i64) (pop VaultPqMemberPop)
+    (mlkem-ek-exp (? kem/EncapsKey)) (mlkem-ek-sha str))
 
   (struct VaultPqDeviceKeys
     (dev-id str) (ed-sk32 str) (x-sk32 str) (mldsa-xi32 str) (mlkem-dk str)
-    (member VaultPqMember) (mlkem-ek-sha str))
+    (member VaultPqMember) (mlkem-ek-sha str) (mlkem-dk-exp (? kem/DecapsKey)))
 
   (struct VaultPqTombstone
     (dev-id str) (ed-pk str) (x-pk str) (mldsa-pk-sha str) (mlkem-ek-sha str))
@@ -236,11 +237,14 @@
                                       (match (dsa/mldsa-sign 65 dsa-xi pmsg "AOSVLTSYNC2-POP-V1" pop-rnd)
                                         ((res/Err e) (res/Err e))
                                         ((res/Ok s-dsa)
-                                         (let ((mem (make-vaultpqmember dev-id ed-pk x-pk dsa-pk kem-ek quota
-                                                      (make-vaultpqmemberpop s-ed s-dsa))))
+                                         (let* ((ek-sha (cr/sha256 kem-ek))
+                                                (ek-exp (match (kem/mlkem768-expand-ek kem-ek) ((res/Ok e) e) (_ nil)))
+                                                (dk-exp (match (kem/mlkem768-expand-dk kem-dk) ((res/Ok d) d) (_ nil)))
+                                                (mem (make-vaultpqmember dev-id ed-pk x-pk dsa-pk kem-ek quota
+                                                       (make-vaultpqmemberpop s-ed s-dsa) ek-exp ek-sha)))
                                            (if (not (vlt-pq-verify-member-pop uuid mem))
                                              (res/Err "ERR_CRYPTO: generated PoP failed self-check")
-                                             (res/Ok (make-vaultpqdevicekeys dev-id ed-sk x-sk dsa-xi kem-dk mem (cr/sha256 kem-ek))))))))))))))))))))))))))))))
+                                             (res/Ok (make-vaultpqdevicekeys dev-id ed-sk x-sk dsa-xi kem-dk mem ek-sha dk-exp)))))))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Dual-PRF Hybrid Epoch Wrap (ML-KEM-768 + X25519) & 32-Byte Key Commitment
@@ -284,26 +288,31 @@
                    (match (cr/x25519 eph-sk xpk)
                      ((res/Err e) (res/Err e))
                      ((res/Ok ss-x)
-                      (match (kem/mlkem768-encaps-internal kek kem-m)
-                        ((res/Err _e) (res/Err "ERR_CRYPTO: recipient PQ/X25519 key invalid"))
-                        ((res/Ok ke)
-                         (let* ((kct (kem/kemenc-ct ke))
-                                (ss-m (kem/kemenc-ss ke))
-                                (ct-h (cr/sha256 kct))
-                                (info (wrap-info-ep8 uuid ep8 did eph-pk xpk ct-h (cr/sha256 kek))))
-                           (match (cr/hkdf-sha256 ss-m ss-x info 32)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok wk32)
-                              (match (cs/gcm-siv256-slot-key wk32)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok wslot)
-                                 (let* ((aad (wrap-aad-ep8 uuid ep8 did key-commit ct-h eph-pk))
-                                        (ct-r (cs/gcm-siv256-slot-seal wslot n12 aad ek32))
-                                        (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
-                                   (match ct-r
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok wek)
-                                      (res/Ok (make-vaultpqepochwrap did eph-pk ct-h kct n12 wek))))))))))))))))))))))))
+                      (let* ((eek-c (vaultpqmember-mlkem-ek-exp m))
+                             (kem-r (if (and (not (null eek-c)) (equal (kem/encapskey-ek eek-c) kek))
+                                      (kem/mlkem-encaps-expanded eek-c kem-m)
+                                      (kem/mlkem768-encaps-internal kek kem-m))))
+                        (match kem-r
+                          ((res/Err _e) (res/Err "ERR_CRYPTO: recipient PQ/X25519 key invalid"))
+                          ((res/Ok ke)
+                           (let* ((kct (kem/kemenc-ct ke))
+                                  (ss-m (kem/kemenc-ss ke))
+                                  (ct-h (cr/sha256 kct))
+                                  (ek-h (cr/sha256 kek))
+                                  (info (wrap-info-ep8 uuid ep8 did eph-pk xpk ct-h ek-h)))
+                             (match (cr/hkdf-sha256 ss-m ss-x info 32)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok wk32)
+                                (match (cs/gcm-siv256-slot-key wk32)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok wslot)
+                                   (let* ((aad (wrap-aad-ep8 uuid ep8 did key-commit ct-h eph-pk))
+                                          (ct-r (cs/gcm-siv256-slot-seal wslot n12 aad ek32))
+                                          (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
+                                     (match ct-r
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok wek)
+                                        (res/Ok (make-vaultpqepochwrap did eph-pk ct-h kct n12 wek)))))))))))))))))))))))))
 
   ;; Receiver unwrap:
   ;;  - Checks pre-crypto sha256(kem_ct) == kem_ct_hash -> transient non-latching ERR_FRAME on relay tamper!
@@ -333,33 +342,41 @@
            (match (cr/x25519 (vaultpqdevicekeys-x-sk32 my) eph-pk)
              ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
              ((res/Ok ss-x)
-              (match (kem/mlkem768-decaps (vaultpqdevicekeys-mlkem-dk my) kct)
-                ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
-                ((res/Ok ss-m)
-                 (let ((info (wrap-info-ep8 uuid ep8 did eph-pk (vaultpqmember-x-pk mem) ct-h ek-h)))
-                   (match (cr/hkdf-sha256 ss-m ss-x info 32)
-                     ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
-                     ((res/Ok wk32)
-                      (match (cs/gcm-siv256-slot-key wk32)
-                        ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
-                        ((res/Ok wslot)
-                         (let* ((aad (wrap-aad-ep8 uuid ep8 did expected-kc ct-h eph-pk))
-                                (pt-r (cs/gcm-siv256-slot-open wslot n12 aad wek))
-                                (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
-                           (match pt-r
-                             ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
-                             ((res/Ok ek)
-                              (match (vlt-pq-compute-key-commit ek uuid ep)
-                                ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
-                                ((res/Ok got-kc)
-                                 (let ((kc-ok (b2i (cr/ct-eq got-kc expected-kc)))
-                                       (ek-ok (if (fx= (len ek-sha) 32) 1
-                                                (b2i (kem/mlkem768-check-ek (vaultpqmember-mlkem-ek mem))))))
-                                   (if (pqa/os-vlt-pq-wrap-ok
-                                         ep 1 0 (len eph-pk) 1 ek-ok
-                                         (len kct) (len n12) (len wek) 1 1 kc-ok)
-                                     (res/Ok ek)
-                                     (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))))))))))))))))))))))
+              (let* ((edk-c (vaultpqdevicekeys-mlkem-dk-exp my))
+                     (raw-dk (vaultpqdevicekeys-mlkem-dk my))
+                     (dec-r (if (and (not (null edk-c))
+                                     (fx= (len raw-dk) 2400)
+                                     (equal (kem/encapskey-ek (kem/decapskey-ekey edk-c)) (vaultpqmember-mlkem-ek mem))
+                                     (equal (sub raw-dk 1152 2336) (vaultpqmember-mlkem-ek mem)))
+                              (kem/mlkem-decaps-expanded edk-c kct)
+                              (kem/mlkem768-decaps raw-dk kct))))
+                (match dec-r
+                  ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                  ((res/Ok ss-m)
+                   (let ((info (wrap-info-ep8 uuid ep8 did eph-pk (vaultpqmember-x-pk mem) ct-h ek-h)))
+                     (match (cr/hkdf-sha256 ss-m ss-x info 32)
+                       ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                       ((res/Ok wk32)
+                        (match (cs/gcm-siv256-slot-key wk32)
+                          ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                          ((res/Ok wslot)
+                           (let* ((aad (wrap-aad-ep8 uuid ep8 did expected-kc ct-h eph-pk))
+                                  (pt-r (cs/gcm-siv256-slot-open wslot n12 aad wek))
+                                  (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
+                             (match pt-r
+                               ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                               ((res/Ok ek)
+                                (match (vlt-pq-compute-key-commit ek uuid ep)
+                                  ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                                  ((res/Ok got-kc)
+                                   (let ((kc-ok (b2i (cr/ct-eq got-kc expected-kc)))
+                                         (ek-ok (if (fx= (len ek-sha) 32) 1
+                                                  (b2i (kem/mlkem768-check-ek (vaultpqmember-mlkem-ek mem))))))
+                                     (if (pqa/os-vlt-pq-wrap-ok
+                                           ep 1 0 (len eph-pk) 1 ek-ok
+                                           (len kct) (len n12) (len wek) 1 1 kc-ok)
+                                       (res/Ok ek)
+                                       (res/Err "ERR_AUTH: hybrid wrap unwrap failed")))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Canonical Sorting, Tombstone Overflow Folding, & 142-B Header Body Codec

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -60,9 +60,24 @@ def xav_make_rt_tables_opts(strict_unpriv: bool) -> list[Any]:
 def xav_make_rt_tables_image() -> list[Any]:
     return append(xav_make_rt_tables(), [{}, None, True])
 
-# Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+# Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`).
 def xav_rt_image_fpx_p(rt_tbls: Any) -> bool:
-    return al_bool((not (xav_rt_tbl(rt_tbls, 7, None) is None)))
+    return al_eq(xav_rt_tbl(rt_tbls, 7, None), True)
+
+# Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
+def xav_rt_allow_priv_isa_p(rt_tbls: Any) -> bool:
+    if pairp(rt_tbls):
+        return xav_list_fold(
+            (lambda acc, x: (acc if al_truthy(acc) else al_eq(x, sym("allow-priv-isa")))),
+            None,
+            rt_tbls
+        )
+    else:
+        return None
+
+# Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
+def xav_rt_with_allow_priv_isa(rt_tbls: list[Any]) -> list[Any]:
+    return append(rt_tbls, [sym("allow-priv-isa")])
 
 # Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 def xav_amir_build_jspan_map(jtbls, acc: XaiStrIntMap) -> XaiStrIntMap:

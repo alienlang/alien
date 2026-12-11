@@ -1010,9 +1010,10 @@
     ((fx<= imm 32767) (cons 'sext 15))
     (t (cons 'sext 31))))
 
-;; Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+;; Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+;; lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 (def xa-be-a64-peep-cp-reg (r copy-m)
-  (if (or (null copy-m) (not (fx< r 31)) (fx= r 29))
+  (if (or (null copy-m) (not (fx< r 31)) (fx= r 29) (fx= r 9))
     r
     (let ((s (xa-be-a64-peep-al-get r copy-m)))
       (if (and (not (null s)) (fx>= s 0) (fx<= s 28)

@@ -1837,9 +1837,10 @@ fun xaBeA64PeepMovnExt(imm: Any?, hw: Any?): Any? {
     }
 }
 
-// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+// lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 fun xaBeA64PeepCpReg(r: Any?, copyM: Any?): Any? {
-    if (copyM == null || !(r < 31L) || r == 29L) {
+    if (copyM == null || !(r < 31L) || r == 29L || r == 9L) {
         return r
     } else {
         val s = xaBeA64PeepAlGet(r, copyM)

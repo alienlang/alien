@@ -1273,6 +1273,7 @@ pub fn xa_be_x64_lv_try_mov_next(ins: Val, op: Val, rem: Val, o0: Val, l0: Val, 
         } else if (((op == 11) || (op == 12)) &&
             (nth(1, ins) == r) &&
             ((l0 & 65536) == 0) &&
+            (!(pairp(rem) && (head(head(rem)) == 15) && (nth(1, head(rem)) == r))) &&
             al_truthy(&({
                 let disp = (if (op == 11) { nth(2, ins) } else { al_wrap((0 - nth(2, ins))) });
                 xa_be_x64_i32_fits(disp)
@@ -1416,7 +1417,7 @@ fn xa_be_x64_lv_retarget_scan(ins: Val, r: Val, xs: Val, ls: Val, touched: Val, 
 
 /// Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 /// returning `(list nlive new-out new-lives)` or nil.
-pub fn xa_be_x64_lv_try_mov_next2(ins: Val, op: Val, o0: Val, o1: Val, l1: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+pub fn xa_be_x64_lv_try_mov_next2(ins: Val, op: Val, rem: Val, o0: Val, o1: Val, l1: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
     let op0 = head(o0);
     let dst = (if pairp(o1) { nth(1, o1) } else { -1 });
     let r = (if pairp(o1) { nth(2, o1) } else { -1 });
@@ -1430,6 +1431,7 @@ pub fn xa_be_x64_lv_try_mov_next2(ins: Val, op: Val, o0: Val, o1: Val, l1: Val, 
         ((l1 & al_wrap((1 << (r & 63)))) == 0) &&
         ((op == 11) || (op == 12)) &&
         (nth(1, ins) == r) &&
+        (!(pairp(rem) && (head(head(rem)) == 15) && (nth(1, head(rem)) == r))) &&
         ((l1 & 65536) == 0) &&
         ((op0 == 1) || (op0 == 2) || (op0 == 4) || (op0 == 14)) &&
         (!(nth(1, o0) == r)) &&
@@ -2125,7 +2127,7 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                         xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r, local_slot_m)
                     } else {
                         let mv2 = if pairp(tail(out)) {
-                            xa_be_x64_lv_try_mov_next2(ins, op, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+                            xa_be_x64_lv_try_mov_next2(ins, op, rem, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                         } else {
                             None
                         };

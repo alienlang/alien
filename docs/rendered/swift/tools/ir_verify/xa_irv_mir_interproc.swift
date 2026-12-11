@@ -3603,8 +3603,9 @@ private func xavA64Names910P(_ xs: Any?) -> Bool {
     }
 }
 
-/// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
-private func xavA64X9EpiTailP(_ imap: [Any], _ i: Int64, _ n: Int64) -> Bool {
+/// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`,
+/// crossing shared epilogue labels `(lbl L)` and bounded local branches `(b L)` to tail-merged epilogues.
+private func xavA64X9EpiTailP(_ imap: [Any], _ i: Int64, _ n: Int64, _ bmap: [Any], _ l2b: XaiStrIntMap, _ hops: Int64) -> Bool {
     if i >= n {
         return nil
     } else {
@@ -3617,6 +3618,11 @@ private func xavA64X9EpiTailP(_ imap: [Any], _ i: Int64, _ n: Int64) -> Bool {
             imap[i + 1] == ["ldp-post", 29, 30, 31, 2] &&
             imap[i + 2] == ["ret"]) {
             return true
+        } else if op == "lbl" {
+            return xavA64X9EpiTailP(imap, i + 1, n, bmap, l2b, hops)
+        } else if (op == "b" && hops > 0 && (l2b.index(forKey: xavLblKey(xavI1(ins))) != nil)) {
+            let tb = l2b[xavLblKey(xavI1(ins))]
+            return xavA64X9EpiTailP(imap, bmap[tb].0, n, bmap, l2b, hops - 1)
         } else if ((op == "ldp-off" ||
                 op == "ldp-d-off" ||
                 op == "ldur-x" ||
@@ -3624,7 +3630,7 @@ private func xavA64X9EpiTailP(_ imap: [Any], _ i: Int64, _ n: Int64) -> Bool {
                 op == "ldur-d" ||
                 op == "ldr-d") &&
             (((op == "ldp-off" || op == "ldp-d-off") ? xavI3(ins) : xavI2(ins))) == 29) {
-            return xavA64X9EpiTailP(imap, i + 1, n)
+            return xavA64X9EpiTailP(imap, i + 1, n, bmap, l2b, hops)
         } else {
             return nil
         }
@@ -3664,11 +3670,11 @@ private func xavA64AnyMemBase(_ ins: [Any]) -> Int64 {
 /// via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
 /// `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
 /// Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
-private func xavA64X9SlotOkP(_ imap: [Any], _ i: Int64, _ n: Int64, _ saveIdx: Int64, _ slot: Int64, _ seenReload: Bool, _ depth: Int64) -> Bool {
+private func xavA64X9SlotOkP(_ imap: [Any], _ i: Int64, _ n: Int64, _ saveIdx: Int64, _ slot: Int64, _ seenReload: Bool, _ depth: Int64, _ bmap: [Any], _ l2b: XaiStrIntMap) -> Bool {
     if i >= n {
         return (seenReload && depth == 0)
     } else if i == saveIdx {
-        return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+        return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
     } else {
         let ins = imap[i]
         let op = ins.0
@@ -3676,31 +3682,31 @@ private func xavA64X9SlotOkP(_ imap: [Any], _ i: Int64, _ n: Int64, _ saveIdx: I
         if rng != nil {
             if (rng.0 < (slot + 8) && rng.1 > slot) {
                 return (xavA64X9SlotReloadP(ins, slot) &&
-                    xavA64X9EpiTailP(imap, i + 1, n) &&
-                    xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, true, depth))
+                    xavA64X9EpiTailP(imap, i + 1, n, bmap, l2b, 4) &&
+                    xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, true, depth, bmap, l2b))
             } else {
-                return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+                return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
             }
         } else if op == "lbl" {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         } else if (i < saveIdx &&
             (ins == ["stp-pre", 29, 30, 31, -2] ||
                 ins == ["mov-rr", 29, 31] ||
                 ((op == "sub-i" || op == "sub-i12" || op == "sub-ext") && xavI1(ins) == 31 && xavI2(ins) == 31))) {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         } else if (i > saveIdx &&
             ins == ["mov-rr", 31, 29] &&
             (i + 2) < n &&
             imap[i + 1] == ["ldp-post", 29, 30, 31, 2] &&
             imap[i + 2] == ["ret"]) {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         } else if (i > saveIdx &&
             ins == ["ldp-post", 29, 30, 31, 2] &&
             i > 0 &&
             imap[i - 1] == ["mov-rr", 31, 29] &&
             (i + 1) < n &&
             imap[i + 1] == ["ret"]) {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         } else if (i > saveIdx &&
             op == "stp-pre" &&
             xavI3(ins) == 31 &&
@@ -3709,7 +3715,7 @@ private func xavA64X9SlotOkP(_ imap: [Any], _ i: Int64, _ n: Int64, _ saveIdx: I
             !(xavI2(ins) == 29) &&
             !(xavI1(ins) == 31) &&
             !(xavI2(ins) == 31)) {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth + 1)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth + 1, bmap, l2b)
         } else if (i > saveIdx &&
             depth > 0 &&
             op == "ldp-post" &&
@@ -3719,35 +3725,46 @@ private func xavA64X9SlotOkP(_ imap: [Any], _ i: Int64, _ n: Int64, _ saveIdx: I
             !(xavI2(ins) == 29) &&
             !(xavI1(ins) == 31) &&
             !(xavI2(ins) == 31)) {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth - 1)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth - 1, bmap, l2b)
         } else if (op == "stp-pre" || op == "ldp-post") {
             return nil
         } else if xavA64AnyMemP(ins) {
             let b = xavA64AnyMemBase(ins)
-            if (b == 29 || b == 31 || xavA64OpHasRegP(ins.1, 29)) {
+            let ix = xavA64AnyMemIdxReg(ins)
+            if (b == 29 ||
+                b == 31 ||
+                ix == 29 ||
+                !((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0) ||
+                !((xavA64GprWriteMask(ins) & xavBit(29)) == 0)) {
                 return nil
             } else {
-                return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+                return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
             }
-        } else if (xavA64OpHasRegP(ins.1, 29) ||
-            !((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0) ||
+        } else if (!((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0) ||
             !((xavA64GprWriteMask(ins) & xavBit(29)) == 0) ||
-            (op == "mov-rr" && xavI1(ins) == 31)) {
+            (({
+                    switch op {
+                    case "mov-rr", "add-i", "add-i12", "sub-i", "sub-i12", "add-ext", "sub-ext":
+                        return true
+                    default:
+                        return nil
+                    }
+                }()) != nil &&
+                xavI1(ins) == 31)) {
             return nil
         } else {
-            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         }
     }
 }
 
-/// True when operand list `xs` contains register number `reg`.
-private func xavA64OpHasRegP(_ xs: Any?, _ reg: Int64) -> Bool {
-    if !pairp(xs) {
-        return nil
-    } else if xs.0 == reg {
-        return true
-    } else {
-        return xavA64OpHasRegP(xs.1, reg)
+/// Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
+private func xavA64AnyMemIdxReg(_ ins: [Any]) -> Int64 {
+    switch ins.0 {
+    case "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldr-rd", "ldr-rs", "ldr-rq", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq":
+        return xavI3(ins)
+    default:
+        return -1
     }
 }
 
@@ -3755,11 +3772,11 @@ private func xavA64OpHasRegP(_ xs: Any?, _ reg: Int64) -> Bool {
 /// (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
 /// 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
 /// prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
-private func xavA64X9BlkEff(_ imap: [Any], _ i: Int64, _ e: Int64, _ env: XaiStrSet, _ x10e: Bool, _ entryP: Bool) -> Int64 {
+private func xavA64X9BlkEff(_ imap: [Any], _ i: Int64, _ e: Int64, _ env: XaiStrSet, _ x10e: Bool, _ entryP: Bool, _ bmap: [Any], _ l2b: XaiStrIntMap) -> Int64 {
     if i >= e {
         return 0
     } else if !xavA64X9CandP(imap[i]) {
-        return xavA64X9BlkEff(imap, i + 1, e, env, x10e, entryP)
+        return xavA64X9BlkEff(imap, i + 1, e, env, x10e, entryP, bmap, l2b)
     } else {
         let ins = imap[i]
         let op = ins.0
@@ -3767,12 +3784,12 @@ private func xavA64X9BlkEff(_ imap: [Any], _ i: Int64, _ e: Int64, _ env: XaiStr
         let sl = xavA64X9SpillSlot(ins)
         let ri = (sl >= -4096 ? xavA64X9RestoreIdx(imap, i + 1, e, sl, env) : -1)
         if ri >= 0 {
-            return xavA64X9BlkEff(imap, ri + 1, e, env, x10e, entryP)
+            return xavA64X9BlkEff(imap, ri + 1, e, env, x10e, entryP, bmap, l2b)
         } else if (entryP &&
             sl >= -4096 &&
             sl <= -8 &&
-            xavA64X9SlotOkP(imap, 0, Int64(imap.count), i, sl, nil, 0)) {
-            return xavA64X9BlkEff(imap, i + 1, e, env, x10e, nil)
+            xavA64X9SlotOkP(imap, 0, Int64(imap.count), i, sl, nil, 0, bmap, l2b)) {
+            return xavA64X9BlkEff(imap, i + 1, e, env, x10e, nil, bmap, l2b)
         } else if (xavA64X9ReadP(ins, env) ||
             (x10e && (op == "b" || op == "bl") && xavI1(ins) == "rt_tail_guard")) {
             return 1
@@ -3793,7 +3810,9 @@ private func xavA64X9BlkEff(_ imap: [Any], _ i: Int64, _ e: Int64, _ env: XaiStr
                         return x10e
                     }
                 }()),
-                entryP
+                entryP,
+                bmap,
+                l2b
             )
         }
     }
@@ -3900,7 +3919,7 @@ private func xavA64X9Pass(_ cfg: [Any], _ b: Int64, _ env: XaiStrSet, _ live: Xa
         let l2b = nth(3, cfg)
         let addr = nth(4, cfg)
         let jt = nth(5, cfg)
-        let eff = ((live.index(forKey: b) != nil) ? 3 : xavA64X9BlkEff(imap, bmap[b].0, bmap[b].1, env, nil, b == 0))
+        let eff = ((live.index(forKey: b) != nil) ? 3 : xavA64X9BlkEff(imap, bmap[b].0, bmap[b].1, env, nil, b == 0, bmap, l2b))
         let on = (eff == 1 ||
             (eff == 0 &&
                 xavListFold(

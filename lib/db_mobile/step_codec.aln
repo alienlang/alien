@@ -14,7 +14,7 @@
     mv-ok-resp mv-err-resp
     fast-decode-get-req fast-decode-write-req fast-decode-write-req-vcache
     encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
-    encode-delta-range-body encode-write-ok-resp
+    encode-delta-range-body encode-write-ok-resp encode-write-ok-resp-parts
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
     dbval-to-mv mv-to-dbval dbrow-to-mv mv-to-dbrow dbrows-to-mv
     mv-to-mobile-table mv-to-mobile-tables
@@ -827,6 +827,34 @@
                 ((sb2 !strbuf) (strbuf-push-str! sb1 tail)))
            (strbuf-to-str (strbuf-push-u32! sb2 crc)))))))
 
+  ;; Zero-copy OP-WRITE ADMR encoder accepting split ADML prefix `raw0` + u32 trailer `fcrc` (eliminates 85 KiB copy).
+  (def encode-write-ok-resp-parts ((lsn i64) (raw0 str) (fcrc i64) (fbp bool) (tids (list i64))) -> str
+    (let* ((ntids (len tids)) (r0len (len raw0)) (flen (fx+ r0len 4))
+           (tlen (fx+ 6 (fx* ntids 9))) (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
+      (cond
+        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
+         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) (pr/proto-err-msg (pr/ProtoListTooLong))))
+        ((fx> total (pr/ADMR-MAX-BYTES))
+         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) (pr/proto-err-msg (pr/ProtoTooLarge))))
+        (t
+         (let* ((hdr (strbuf-to-str
+                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte!
+                         (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32!
+                           (strbuf-push-u32! (strbuf-push-str! (strbuf-new 35) "ADMR") (pr/ADMP-VERSION))
+                           total) (STATUS-OK)) 7) 4) 3) lsn) 6) flen)))
+                (fcrc-b (bytes-u32 fcrc))
+                (tail (strbuf-to-str
+                        (push-i64-list-mv!
+                          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1)) 7) ntids)
+                          tids)))
+                (c1 (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 35) raw0 0 r0len) fcrc-b 0 4))
+                (crc (crc32c-str c1 tail 0 tlen))
+                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new total) hdr))
+                ((sb1 !strbuf) (strbuf-push-str! sb0 raw0))
+                ((sb2 !strbuf) (strbuf-push-u32! sb1 fcrc))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 tail)))
+           (strbuf-to-str (strbuf-push-u32! sb3 crc)))))))
+
   ;; Encode raw OP-GET Mv body [found-bool, row-or-null] without ADMR envelope or CRC (for in-process R1 API).
   (def encode-get-body ((r0 (? dbt/DbRow))) -> str
     (if (null r0)
@@ -855,16 +883,17 @@
                  ((sb1 !strbuf) (push-dbrows-mv! sb0 rows)))
             (strbuf-to-str sb1))))))
 
-  ;; Single-pass loop pushing delta rows in [cur..hi] directly into sb, failing closed before exceeding rem-bytes.
-  (def- push-delta-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (lim i64) (cnt i64)
-                               (rem-bytes i64) (sb !strbuf)) -> (values str i64 bool)
+  ;; Single-pass loop pushing disjoint (delta, chunks) rows in [cur..hi] directly into sb (O(span), zero map rebuild).
+  (def- push-delta-range-loop ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
+                               (cur i64) (hi i64) (lim i64) (cnt i64) (rem-bytes i64) (sb !strbuf))
+      -> (values str i64 bool)
     (if (fx>= cnt lim)
       (values (strbuf-to-str sb) cnt t)
-      (let ((r (get-or rmap cur nil)))
+      (let ((r (cd/delta-lookup delta chunks cur)))
         (if (null r)
           (if (fx= cur hi)
             (values (strbuf-to-str sb) cnt t)
-            (push-delta-range-loop rmap (fx+ cur 1) hi lim cnt rem-bytes sb))
+            (push-delta-range-loop delta chunks (fx+ cur 1) hi lim cnt rem-bytes sb))
           (let ((rsz (dbrow-mv-size r)))
             (if (fx> rsz rem-bytes)
               (values "" 0 nil)
@@ -873,15 +902,16 @@
                     (rb1 (fx- rem-bytes rsz)))
                 (if (fx= cur hi)
                   (values (strbuf-to-str sb1) nc t)
-                  (push-delta-range-loop rmap (fx+ cur 1) hi lim nc rb1 sb1)))))))))
+                  (push-delta-range-loop delta chunks (fx+ cur 1) hi lim nc rb1 sb1)))))))))
 
   ;; Checked single-pass direct encoder for narrow delta-only PK range [lo..hi] up to lim (returns nil if > ADMR max).
-  (def encode-delta-range-body ((rmap (map i64 dbt/DbRow)) (lo i64) (hi i64) (span i64) (lim i64)) -> (? str)
+  (def encode-delta-range-body ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
+                                (lo i64) (hi i64) (span i64) (lim i64)) -> (? str)
     (let* ((safe-span (if (fx< span 1) 1 span))
            (eff-lim (cond ((fx<= lim 0) safe-span) ((fx> lim safe-span) safe-span) (t lim)))
            (max-body (fx- (pr/ADMR-MAX-BYTES) 5))
            ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (fx* eff-lim 96))) 7) eff-lim)))
-      (bind (s cnt ok) (push-delta-range-loop rmap lo hi eff-lim 0 max-body sb0)
+      (bind (s cnt ok) (push-delta-range-loop delta chunks lo hi eff-lim 0 max-body sb0)
         (cond
           ((not ok) nil)
           ((fx= cnt eff-lim) s)
@@ -1051,7 +1081,7 @@
                         (values nil nil nil off (status-from-eng (en/EngNotFound)) vc dirty nil)
                         (let ((ntids (if (null tids) (list tid) tids)))
                           (if (null (en/tablesnap-seg-view ts0))
-                            (let ((cur (get-or (en/tablesnap-delta-rows ts0) pk nil)))
+                            (let ((cur (cd/delta-lookup (en/tablesnap-delta-rows ts0) (en/tablesnap-delta-chunks ts0) pk)))
                               (if (and (fx= kind 1) (not (null cur)))
                                 (values nil nil nil off (STATUS-DUPLICATE-KEY) vc dirty nil)
                                 (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
@@ -1149,7 +1179,7 @@
                             (rem1 (fx- rem op-charge)))
                        (if (or (null ts0) (not (null (en/tablesnap-seg-view ts0))))
                          (values nil nil nil off -1)
-                         (let ((cur (get-or (en/tablesnap-delta-rows ts0) pk nil)))
+                         (let ((cur (cd/delta-lookup (en/tablesnap-delta-rows ts0) (en/tablesnap-delta-chunks ts0) pk)))
                            (if (and (fx= kind 1) (not (null cur)))
                              (values nil nil nil off (STATUS-DUPLICATE-KEY))
                              (let ((ntids (if (null tids) (list tid) tids))

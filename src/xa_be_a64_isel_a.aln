@@ -2374,6 +2374,13 @@
         nil
         (xa-be-a64-args-all-gpr-p (cdr args) valtbl)))))
 
+;; Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+(def- xa-be-a64-stage-argv-regs-loop (j argc fr st)
+  (if (fx>= j argc)
+    st
+    (let ((off (xa-be-a64-gc-slot-off (fx+ (xa-be-a64-fr-stage-start fr) (fx- (fx- argc 1) j)))))
+      (xa-be-a64-stage-argv-regs-loop (fx+ j 1) argc fr (xa-be-a64-emit-store-off 'x j 29 off 17 st)))))
+
 ;; Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 ;; falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 (def xa-be-a64-emit-call-clo-ex (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)
@@ -2386,34 +2393,34 @@
              (ldone-r (xa-be-a64-new-lbl ".Lccdn_" (cdr lslow-r)))
              (ldone (car ldone-r))
              (st0 (cdr ldone-r))
-             ;; Check tag == 4 and fixed arity == argc BEFORE clobbering any arg/live reg
-             (st1a (->> st0
-                     (xa-be-a64-load-op-gpr op-clo 16 loc-map vmap fr nil data-map)
-                     (xa-be-a64-emit (list 'and-bm 17 16 0 2))
-                     (xa-be-a64-emit (list 'cmp-i 17 4))
-                     (xa-be-a64-emit (list 'bcond "ne" lslow))
-                     (xa-be-a64-emit (list 'ldur-x 17 16 12))))
-             (st1 (if (fx= argc 0)
-                    (xa-be-a64-emit (list 'cbnz 17 lslow) st1a)
-                    (->> st1a
-                      (xa-be-a64-emit (list 'cmp-i 17 argc))
-                      (xa-be-a64-emit (list 'bcond "ne" lslow)))))
+             ;; Stage args into x0..x(argc-1) and closure into x9 first, then validate x9 directly before blr
+             ;; so the validated closure register is never reloaded from a stack spill across argument setup.
              (clo-pair (if (eq (xa-air-v-op-tag op-clo) 'var)
                          (list (cons "x9" (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op-clo)))))
                          nil))
-             (st2 (xa-be-a64-emit-fixed-args-setup cargs clo-pair valtbl loc-map vmap fr data-map st1))
-             (st3 (if (eq (xa-air-v-op-tag op-clo) 'var)
-                    st2
-                    (xa-be-a64-load-op-gpr op-clo 9 loc-map vmap fr nil data-map st2)))
+             (st1 (xa-be-a64-emit-fixed-args-setup cargs clo-pair valtbl loc-map vmap fr data-map st0))
+             (st2 (if (eq (xa-air-v-op-tag op-clo) 'var)
+                    st1
+                    (xa-be-a64-load-op-gpr op-clo 9 loc-map vmap fr nil data-map st1)))
+             (st3a (->> st2
+                     (xa-be-a64-emit (list 'and-bm 17 9 0 2))
+                     (xa-be-a64-emit (list 'cmp-i 17 4))
+                     (xa-be-a64-emit (list 'bcond "ne" lslow))
+                     (xa-be-a64-emit (list 'ldur-x 17 9 12))))
+             (st3 (if (fx= argc 0)
+                    (xa-be-a64-emit (list 'cbnz 17 lslow) st3a)
+                    (->> st3a
+                      (xa-be-a64-emit (list 'cmp-i 17 argc))
+                      (xa-be-a64-emit (list 'bcond "ne" lslow)))))
              (st4 (->> st3
                     (xa-be-a64-emit (list 'ldur-x 16 9 4))
                     (xa-be-a64-emit (list 'blr 16))
                     (xa-be-a64-emit (list 'lbl ldone))))
-             ;; Cold slow path: stage in GC slots, call rt_call_clo, scrub, jump back to ldone
-             (st5a (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map
+             ;; Cold slow path: stage x0..x(argc-1) into GC slots, move closure x9 -> x0, call rt_call_clo, scrub, jump back
+             (st5a (xa-be-a64-stage-argv-regs-loop 0 argc fr
                      (list (cons (list 'lbl lslow) (nth 1 st4)) (nth 0 st4) (nth 2 st4))))
              (st5b (->> st5a
-                     (xa-be-a64-load-op-gpr op-clo 0 loc-map vmap fr nil data-map)
+                     (xa-be-a64-emit (list 'mov-rr 0 9))
                      (xa-be-a64-emit-imm64 1 argc)
                      (xa-be-a64-emit-argv-ptr 2 argc fr)
                      (xa-be-a64-emit (list 'bl "rt_call_clo"))

@@ -20,7 +20,7 @@
   (export crc32 crc32-update adler32 adler32-update default-max-out-bytes
           DeflateCtx deflate-fixed-ctx
           deflate-decompress deflate-decompress-limit deflate-decompress-at-limit deflate-compress deflate-compress-level
-          zlib-decompress zlib-decompress-limit zlib-decompress-at-limit zlib-decompress-at-ctx
+          zlib-decompress zlib-decompress-limit zlib-decompress-range zlib-decompress-at-limit zlib-decompress-at-ctx
           zlib-compress zlib-compress-level zlib-compress-filtered-level
           gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
           GzipOpts make-gzipopts gzipopts-name gzipopts-comment gzipopts-extra gzipopts-mtime gzipopts-hcrc
@@ -718,62 +718,67 @@
   (def deflate-decompress ((src str)) -> (res/Result str str)
     (deflate-decompress-limit src (default-max-out-bytes)))
 
-  ;; Internal helper for zlib-decompress-at-ctx and zlib-decompress-at-limit with configurable initial buffer hint.
-  (def- zlib-decompress-at-impl ((src str) (offset i64) (max-out i64) (cx DeflateCtx) (init-cap i64)) -> (res/Result (pair str i64) str)
-    (let ((n (len src)))
-      (if (or (fx< offset 0) (fx> offset (fx- n 2)))
-        (res/Err "zlib: truncated header")
-        (let ((cmf (byte src offset))
-              (flg (byte src (fx+ offset 1))))
-          (cond
-            ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
-            ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
-            ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
-            ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
-            (t (match (inflate-at-ctx src (fx+ offset 2) (clamp-limit max-out) cx init-cap)
+  ;; Internal helper for zlib-decompress-range, zlib-decompress-at-ctx and zlib-decompress-at-limit over src[offset..end).
+  (def- zlib-decompress-at-impl ((src str) (offset i64) (end i64) (max-out i64) (cx DeflateCtx) (init-cap i64)) -> (res/Result (pair str i64) str)
+    (if (or (fx< offset 0) (fx< end offset) (fx> end (len src)) (fx< (fx- end offset) 2))
+      (res/Err "zlib: truncated header")
+      (let ((cmf (byte src offset))
+            (flg (byte src (fx+ offset 1))))
+        (cond
+          ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
+          ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
+          ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
+          ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
+          (t (let ((lim (clamp-limit max-out)))
+               (match (inf-block src end (fx+ offset 2) 0 0 (strbuf-new (imin lim init-cap)) cx 0 lim)
                  ((InfError err) (res/Err (inflate-error-msg err)))
                  ((InfDone o e _)
                   (cond
-                    ((fx> e (fx- n 4)) (res/Err "zlib: truncated adler-32 trailer"))
+                    ((fx> e (fx- end 4)) (res/Err "zlib: truncated adler-32 trailer"))
                     ((not (fx= (be32 src e) (adler32 o))) (res/Err "zlib: adler-32 mismatch"))
                     (t (res/Ok (cons o (fx+ e 4)))))))))))))
 
   ;; Decompresses one zlib stream (RFC 1950) starting at offset inside src with output capped at max-out bytes,
   ;; reusing prebuilt fixed Huffman tables from cx and returning (Ok (cons bytes next-offset)).
   (def zlib-decompress-at-ctx ((src str) (offset i64) (max-out i64) (cx DeflateCtx)) -> (res/Result (pair str i64) str)
-    (zlib-decompress-at-impl src offset max-out cx 65536))
+    (zlib-decompress-at-impl src offset (len src) max-out cx 65536))
 
   ;; Decompresses one zlib stream (RFC 1950) starting at byte offset inside src with output capped at max-out bytes,
   ;; returning (Ok (cons bytes next-offset)) without rejecting trailing bytes after the Adler-32 trailer.
   (def zlib-decompress-at-limit ((src str) (offset i64) (max-out i64)) -> (res/Result (pair str i64) str)
-    (zlib-decompress-at-impl src offset max-out (ctx0) 4096))
+    (zlib-decompress-at-impl src offset (len src) max-out (ctx0) 4096))
 
   ;; Smallest power of two in [4096, 16777216] that is at least v (keeps strbuf growth on the exact 4 KiB doubling ladder).
   (def- pow2-up-4k ((v i64) (p i64)) -> i64
     (if (or (fx>= p v) (fx>= p 16777216)) p (pow2-up-4k v (fxshl p 1))))
 
-  ;; Cap-bounded, power-of-two aligned initial strbuf capacity hint for whole-stream zlib/first-member gzip decode.
+  ;; Cap-bounded, power-of-two aligned initial strbuf capacity hint over src[start..end) (4x input, capped at 16 MiB).
   ;; Falls back to <= 4096 B on short inputs or reserved first-block BTYPE == 3 to avoid speculative reservation.
-  (def- stream-init-hint ((src str) (start i64) (min-tail i64) (lim i64)) -> i64
+  (def- stream-init-hint-range ((src str) (start i64) (end i64) (min-tail i64) (lim i64)) -> i64
     (let ((n (len src)))
-      (if (or (fx< start 0) (fx> (fx+ start min-tail) n)
+      (if (or (fx< start 0) (fx< end start) (fx> end n) (fx< (fx- end start) min-tail)
               (fx= (fxand (fxshr (byte src start) 1) 3) 3))
         (imin lim 4096)
-        (let* ((rem (fx- n start))
-               (est (imin 16777216 (fx* (imin rem 16777216) 3))))
+        (let* ((rem (fx- end start))
+               (est (imin 16777216 (fxshl (imin rem 4194304) 2))))
           (imin lim (pow2-up-4k est 4096))))))
+
+  ;; Decompresses a zero-copy zlib stream bounded strictly to src[start .. end), rejecting trailing bytes inside the slice.
+  (def zlib-decompress-range ((src str) (start i64) (end i64) (max-out i64)) -> (res/Result str str)
+    (let* ((lim (clamp-limit max-out))
+           (hint (if (or (fx< start 0) (fx< end start) (fx> end (len src)) (fx< (fx- end start) 6))
+                   (imin lim 4096)
+                   (stream-init-hint-range src (fx+ start 2) end 4 lim))))
+      (match (zlib-decompress-at-impl src start end max-out (ctx0) hint)
+        ((res/Err m) (res/Err m))
+        ((res/Ok span)
+         (if (fx< (cdr span) end) (res/Err "zlib: trailing data after stream") (res/Ok (car span)))))))
 
   ;; Decompresses a zlib stream (RFC 1950): validates CM = 8, CINFO <= 7, FCHECK and FDICT = 0 (preset
   ;; dictionaries are unsupported) and the Adler-32 trailer, and rejects trailing bytes. Output is capped as in
   ;; deflate-decompress-limit.
   (def zlib-decompress-limit ((src str) (max-out i64)) -> (res/Result str str)
-    (let ((hint (stream-init-hint src 2 4 (clamp-limit max-out))))
-      (match (zlib-decompress-at-impl src 0 max-out (ctx0) hint)
-        ((res/Err m) (res/Err m))
-        ((res/Ok span)
-         (if (fx< (cdr span) (len src))
-           (res/Err "zlib: trailing data after stream")
-           (res/Ok (car span)))))))
+    (zlib-decompress-range src 0 (len src) max-out))
 
   ;; Decompresses a zlib stream with the default 16 MiB output cap.
   (def zlib-decompress ((src str)) -> (res/Result str str)
@@ -824,7 +829,7 @@
   ;; Initial strbuf capacity hint for gzip member at offset h (compressed payload at q): speculative pre-sizing applies
   ;; strictly on the first physical member (h == 0); every subsequent member (h > 0) uses 4096 B.
   (def- gz-member-hint ((s str) (h i64) (q i64) (lim i64)) -> i64
-    (if (fx= h 0) (stream-init-hint s q 8 lim) 4096))
+    (if (fx= h 0) (stream-init-hint-range s q (len s) 8 lim) 4096))
 
   ;; Decodes the member at h and every member after it, checking each CRC-32 and ISIZE trailer. Fixed Huffman tables
   ;; are built once per stream, and earlier member outputs live in one builder. Speculative pre-sizing applies strictly

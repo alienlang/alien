@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 25 fns, 2 structs | 15 effectful]
+% [Alien pure view (erlang) | 31 fns, 2 structs | 19 effectful]
 -module(acr_http_client).
--export([format_http_request_wire/7, read_http_response_loop/5, read_http_response_cap/6, http_request_impl/7, tls_read_http_response_loop/5, tls_read_http_response_cap/6, http_ipv4_literal_p/1, http_authority_split/1, https_fetch_pinned_impl/8, tls_connect_safe/4, https_fetch_dial_impl/9, read_http_response_ex/6, tls_read_http_response_ex/6]).
--export_type([httpclientresp/0]).
+-export([format_http_request_wire/7, read_http_response_loop/5, read_http_response_cap/6, http_request_impl/7, tls_read_http_response_loop/5, tls_read_http_response_cap/6, http_ipv4_literal_p/1, http_authority_split/1, https_fetch_pinned_impl/8, tls_connect_safe/4, https_fetch_dial_impl/9, read_http_response_ex/6, tls_read_http_response_ex/6, pool_expire_entries/3, pool_idle_count/2, pool_expire_idle/4, pool_exchange/4, pool_pop_live/2, pool_headers_safe_p/2]).
+-export_type([httpclientresp/0, httppoolidle/0]).
 
 %% Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
 %% count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
@@ -13,6 +13,9 @@
 
 %% Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
 -type httpclientresp() :: #{':body' := string(), ':headers' := #{string() => string() | list(string())}, ':reason' := string(), ':status' := integer(), ':version' := string()}.
+
+%% Each origin has a bounded list of truly idle sockets with monotonic expiries.
+-type httppoolidle() :: #{string() => list({integer(), integer()})}.
 
 % module acr_http_client
 
@@ -852,6 +855,93 @@ resp_ex_body(S, Rest, Method, Dl, MaxBody, Ver, Status, Hm, Hl, Hb) ->
             )
     end.
 
+%% Closes expired entries without probing TCP or waiting for network activity.
+% !caps: !io
+% -spec pool_expire_entries(list({integer(), integer()}), integer(), boolean()) -> list({integer(), integer()}).
+pool_expire_entries(Entries, Now, Stop) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> nil;
+        false -> case (al_truthy(Stop) orelse (al_cdr(al_car(Entries)) =< Now)) of
+            true -> acr_net:acr_tcp_close(al_car(al_car(Entries))),
+            pool_expire_entries(al_cdr(Entries), Now, Stop);
+            false -> al_cons(al_car(Entries), pool_expire_entries(al_cdr(Entries), Now, Stop))
+        end
+    end.
+
+%% Counts sockets rather than origins for the public idle statistic.
+% -spec pool_idle_count(httppoolidle(), list(string())) -> integer().
+pool_idle_count(Idle, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> 0;
+        false -> al_wrap((al_len(maps:get(al_car(Keys), Idle, nil)) + pool_idle_count(Idle, al_cdr(Keys))))
+    end.
+
+%% Releases expired sockets during a sweep, or all sockets on graceful stop.
+% !caps: !io
+% -spec pool_expire_idle(httppoolidle(), list(string()), integer(), boolean()) -> httppoolidle().
+pool_expire_idle(Idle, Keys, NowNs, Stop) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Idle;
+        false ->
+            Key = al_car(Keys),
+            Entries = pool_expire_entries(maps:get(Key, Idle, nil), NowNs, Stop),
+            pool_expire_idle(
+                case (Entries =:= nil orelse Entries =:= []) of
+                    true -> maps:remove(Key, Idle);
+                    false -> al_put(Idle, Key, Entries)
+                end,
+                al_cdr(Keys),
+                NowNs,
+                Stop
+            )
+    end.
+
+%% Reports write completion separately so stale-cache failures are not counted as hits.
+% !caps: !io
+% -spec pool_exchange(integer(), string(), string(), integer()) -> {httpclientresp() | nil, boolean(), boolean()}.
+pool_exchange(Fd, Wire, Method, TimeoutMs) ->
+    _XarT18Tmp304 = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
+    case (_XarT18Tmp304 =:= nil orelse _XarT18Tmp304 =:= false) of
+        true -> al_vec([nil, nil, nil]);
+        false ->
+            Nw = _XarT18Tmp304,
+            case (Nw =:= al_len(Wire)) of
+                true ->
+                    Result = read_http_response_loop(Fd, "", Method, TimeoutMs, 16),
+                    al_vec([al_car(Result), al_cdr(Result), true]);
+                false -> al_vec([nil, nil, nil])
+            end
+    end.
+
+%% Pops the first non-expired idle socket for an origin, closing any expired entries found.
+% !caps: !io
+% -spec pool_pop_live(list({integer(), integer()}), integer()) -> {integer() | nil, list({integer(), integer()})}.
+pool_pop_live(Entries, Now) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> [nil];
+        false -> case (al_cdr(al_car(Entries)) =< Now) of
+            true -> acr_net:acr_tcp_close(al_car(al_car(Entries))),
+            pool_pop_live(al_cdr(Entries), Now);
+            false -> al_cons(al_car(al_car(Entries)), al_cdr(Entries))
+        end
+    end.
+
+%% Rejects caller-controlled framing and connection headers, including case aliases and lists.
+% -spec pool_headers_safe_p(#{K => U}, list(K)) -> boolean().
+pool_headers_safe_p(Headers, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> true;
+        false ->
+            Name = http_ascii_lower(http_trim_ows(al_str(al_car(Keys)))),
+            case (not ((Name =:= "transfer-encoding") orelse
+                (Name =:= "content-length") orelse
+                (Name =:= "connection"))) of
+                true ->
+                    pool_headers_safe_p(Headers, al_cdr(Keys));
+                false -> nil
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -901,6 +991,9 @@ al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);

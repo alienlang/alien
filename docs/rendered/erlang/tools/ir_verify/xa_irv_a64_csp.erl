@@ -2486,15 +2486,18 @@ xav_a64_csp_rename(St, Pairs, Gcs) ->
                         false -> case (al_pairp(xav_a64_csp_tnames(Fr)) andalso
                             al_truthy(xav_a64_csp_tok_has_p(X, al_car(xav_a64_csp_tnames(Fr))))) of
                             true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
-                            false -> case ((is_list(Fr) andalso Fr =/= []) andalso
-                                (al_car(Fr) =:= c) andalso
-                                al_truthy(xav_a64_csp_gc_safe_p(X, al_cdr(Fr)))) of
+                            false -> case ((is_list(Fr) andalso Fr =/= []) andalso (al_car(Fr) =:= k) andalso (X =:= Fr)) of
                                 true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
                                 false -> case ((is_list(Fr) andalso Fr =/= []) andalso
-                                    (al_car(Fr) =:= sel) andalso
-                                    al_truthy(xav_a64_csp_sel_match_p(X, al_cdr(Fr), Gcs))) of
+                                    (al_car(Fr) =:= c) andalso
+                                    al_truthy(xav_a64_csp_gc_safe_p(X, al_cdr(Fr)))) of
                                     true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
-                                    false -> M
+                                    false -> case ((is_list(Fr) andalso Fr =/= []) andalso
+                                        (al_car(Fr) =:= sel) andalso
+                                        al_truthy(xav_a64_csp_sel_match_p(X, al_cdr(Fr), Gcs))) of
+                                        true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
+                                        false -> M
+                                    end
                                 end
                             end
                         end

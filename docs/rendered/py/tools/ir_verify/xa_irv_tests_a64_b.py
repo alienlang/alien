@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 41 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9,6 +9,11 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -2814,8 +2819,8 @@ def xav_a64_w93_pos_cases() -> list[Any]:
         ]
     ]
 
-# Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
-# x9 closure-environment read.
+# Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+# an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
 # local
 def xav_a64_isr_x9_pos_cases() -> list[Any]:
     return [
@@ -2865,11 +2870,86 @@ def xav_a64_isr_x9_pos_cases() -> list[Any]:
                     ]
                 ]
             ]
+        ],
+        [
+            "a64-pos-isr-x9-multi-exit",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64p2",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64p2"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stp-off"), 9, 10, 29, -2],
+                            [sym("cmp-i"), 1, 8],
+                            [sym("bcond"), "lt", 29],
+                            [sym("movz"), 0, 29, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")],
+                            [sym("lbl"), 29],
+                            [sym("movn"), 0, 0, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-isr-x9-tail-merged-epi",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64p3",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64p3"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stp-off"), 9, 10, 29, -2],
+                            [sym("cmp-i"), 1, 8],
+                            [sym("bcond"), "ge", ".Lge"],
+                            [sym("movn"), 0, 0, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("b"), ".Ltm_0"],
+                            [sym("lbl"), ".Lge"],
+                            [sym("movz"), 0, 0, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("lbl"), ".Ltm_0"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 
 # Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
-# and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+# add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
 # local
 def xav_a64_isr_x9_neg_cases() -> list[Any]:
     return [
@@ -3102,6 +3182,86 @@ def xav_a64_isr_x9_neg_cases() -> list[Any]:
                             [sym("stur-x"), 9, 29, -16],
                             [sym("ldp-post"), 0, 1, 31, 2],
                             [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-multi-exit-env-read",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n6",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n6"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stp-off"), 9, 10, 29, -2],
+                            [sym("cmp-i"), 1, 8],
+                            [sym("bcond"), "ge", ".Lge"],
+                            [sym("ldr-x"), 0, 9, 8],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")],
+                            [sym("lbl"), ".Lge"],
+                            [sym("movz"), 0, 0, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-tail-merge-bad-jump",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n7",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n7"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stp-off"), 9, 10, 29, -2],
+                            [sym("cmp-i"), 1, 8],
+                            [sym("bcond"), "ge", ".Lge"],
+                            [sym("ldp-off"), 9, 10, 29, -2],
+                            [sym("b"), ".Lbad"],
+                            [sym("lbl"), ".Lbad"],
+                            [sym("mov-rr"), 0, 9],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")],
+                            [sym("lbl"), ".Lge"],
+                            [sym("movz"), 0, 0, 0],
+                            [sym("ldp-off"), 9, 10, 29, -2],
                             [sym("mov-rr"), 31, 29],
                             [sym("ldp-post"), 29, 30, 31, 2],
                             [sym("ret")]
@@ -5093,6 +5253,765 @@ def xav_a64_neg_m8_interproc_cases() -> list[Any]:
         ]
     ]
 
+# Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`.
+# local
+def xav_fs_x64_dump(insts: list[Any]) -> list[Any]:
+    return [
+        sym("xa-air-mir-dump"),
+        "fs-x64",
+        None,
+        None,
+        [["xfn_fsp", 0, 0, True, cons([0, "xfn_fsp"], insts)]]
+    ]
+
+# Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`.
+# local
+def xav_fs_a64_v2_dump(insts: list[Any]) -> list[Any]:
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-alien-s",
+        None,
+        None,
+        [
+            [
+                "leaf_fsa",
+                0,
+                32,
+                True,
+                cons([sym("lbl"), "leaf_fsa"], insts),
+                None,
+                [sym("ev"), 1, [sym("csp-v1"), 0, -1, [sym("imap")], [sym("def")], [sym("use")], [sym("calls")]]]
+            ]
+        ]
+    ]
+
+# Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`.
+# local
+def xav_fs_run_rows(rows: list[Any], rt_tbls: list[Any], req_arch, fs_p: bool) -> str | None:
+    if (rows is None):
+        return None
+    else:
+        r = head(rows)
+        lbl = nth(0, r)
+        dump = nth(1, r)
+        want_ok = nth(2, r)
+        sub_s = nth(3, r)
+        ok, msg, _af, _mf, _mi = xav_verify_dump_form_bound_rt(dump, rt_tbls, req_arch, fs_p)
+        if (al_truthy(want_ok) and (not al_truthy(ok))):
+            return ("fs-irv positive failed [" + lbl + "]: " + msg)
+        elif ((not al_truthy(want_ok)) and al_truthy(ok)):
+            return ("fs-irv negative unexpectedly passed [" + lbl + "]")
+        elif ((not al_truthy(want_ok)) and
+            stringp(sub_s) and
+            (not al_truthy(xav_str_contains_p(msg, sub_s)))):
+            return ("fs-irv negative wrong msg [" + lbl + "]: got '" + msg + "' expected '" + sub_s + "'")
+        else:
+            return xav_fs_run_rows(tail(rows), rt_tbls, req_arch, fs_p)
+
+# Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`.
+# local
+def xav_fs_check_x64_ops(ops: list[Any], rt_b: list[Any], rt_bp: list[Any]) -> str | None:
+    if (ops is None):
+        return None
+    else:
+        op = head(ops)
+        d = xav_fs_x64_dump([[op], [4, 0, 7], [21]])
+        ok1, _m1, _a1, _f1, _i1 = xav_verify_air_form_rt(d, rt_b)
+        ok2, m2, _a2, _f2, _i2 = xav_verify_air_form_rt(d, rt_bp)
+        if al_truthy(ok1):
+            return ("fs-irv x64 op " + str(op) + " unexpectedly passed --strict-unpriv")
+        elif (not al_truthy(ok2)):
+            return ("fs-irv x64 op " + str(op) + " failed --strict-unpriv --allow-priv-isa: " + m2)
+        else:
+            return xav_fs_check_x64_ops(tail(ops), rt_b, rt_bp)
+
+# Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries.
+# local
+def xav_fs_test_x64_priv_isa(rt_b: list[Any], rt_bp: list[Any]) -> str | None:
+    e0 = xav_fs_check_x64_ops([227, 228, 229, 230, 231, 232, 233, 234, 237], rt_b, rt_bp)
+    if (not (e0 is None)):
+        return e0
+    else:
+        return xav_fs_run_rows([
+            ["x64-pos-rdtsc", xav_fs_x64_dump([[68], [4, 0, 7], [21]]), True, None],
+            [
+                "x64-pos-cpuid",
+                xav_fs_x64_dump([[18, 3], [4, 0, 0], [4, 1, 0], [103], [19, 3], [4, 0, 7], [21]]),
+                True,
+                None
+            ],
+            [
+                "x64-pos-cpuid-slot-reuse",
+                xav_fs_x64_dump([
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 48],
+                    [3, 5, -32, 3],
+                    [4, 0, 0],
+                    [4, 1, 0],
+                    [103],
+                    [2, 3, 5, -32],
+                    [3, 5, -32, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]),
+                True,
+                None
+            ],
+            [
+                "x64-neg-cpuid-clobber-after-restore",
+                xav_fs_x64_dump([
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 48],
+                    [3, 5, -32, 3],
+                    [4, 0, 0],
+                    [4, 1, 0],
+                    [103],
+                    [2, 3, 5, -32],
+                    [4, 3, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]),
+                None,
+                "unsaved callee-saved reg rbx"
+            ],
+            ["x64-pos-rdrand", xav_fs_x64_dump([[235, 0], [4, 0, 7], [21]]), True, None],
+            ["x64-pos-rdseed", xav_fs_x64_dump([[236, 0], [4, 0, 7], [21]]), True, None],
+            ["x64-neg-syscall", xav_fs_x64_dump([[53], [4, 0, 7], [21]]), None, "forbidden raw syscall"],
+            ["x64-neg-rdgsbase", xav_fs_x64_dump([[177, 0], [4, 0, 7], [21]]), None, "forbidden rdgsbase"],
+            ["x64-neg-wrgsbase", xav_fs_x64_dump([[178, 0], [4, 0, 7], [21]]), None, "forbidden wrgsbase"],
+            [
+                "x64-neg-ind-call",
+                xav_fs_x64_dump([[18, 5], [1, 5, 4], [20, 0], [59, 0], [1, 4, 5], [19, 5], [21]]),
+                None,
+                "call"
+            ],
+            ["x64-neg-ind-jmp", xav_fs_x64_dump([[60, 0]]), None, "jmp"],
+            ["x64-neg-gs-write", xav_fs_x64_dump([[71, 0, 0], [4, 0, 7], [21]]), None, "gs:"],
+            [
+                "x64-neg-rt-ffi",
+                xav_fs_x64_dump([[18, 5], [1, 5, 4], [20, 0], [12, 4, 8], [9, "rt_b_ffi_call"], [4, 0, 7], [1, 4, 5], [19, 5], [21]]),
+                None,
+                "rt_b_ffi_call"
+            ],
+            [
+                "x64-neg-rt-io",
+                xav_fs_x64_dump([
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [9, "rt_b_read_file"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]),
+                None,
+                "rt_b_read_file"
+            ],
+            [
+                "x64-neg-rt-fd-open",
+                xav_fs_x64_dump([[18, 5], [1, 5, 4], [20, 0], [12, 4, 8], [9, "rt_b_fd_open"], [4, 0, 7], [1, 4, 5], [19, 5], [21]]),
+                None,
+                "rt_b_fd_open"
+            ],
+            [
+                "x64-neg-cross-unit",
+                xav_fs_x64_dump([[18, 5], [1, 5, 4], [20, 0], [12, 4, 8], [9, "xfn_ext_other"], [4, 0, 7], [1, 4, 5], [19, 5], [21]]),
+                None,
+                "cross-unit"
+            ],
+            ["x64-neg-cpuid-rbx", xav_fs_x64_dump([[4, 0, 0], [103], [4, 0, 7], [21]]), None, "rbx"]
+        ], rt_bp, "x86-64", True)
+
+# Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`.
+# local
+def xav_fs_check_a64_sysregs(op, encs: list[Any], rt_b: list[Any], rt_bp: list[Any]) -> str | None:
+    if (encs is None):
+        return None
+    else:
+        enc = head(encs)
+        d = xav_fs_a64_v2_dump([[op, 0, enc], [sym("movz"), 0, 7, 0], [sym("ret")]])
+        ok1, _m1, _a1, _f1, _i1 = xav_a64_verify_form_rt(d, rt_b)
+        ok2, m2, _a2, _f2, _i2 = xav_a64_verify_form_rt(d, rt_bp)
+        if al_truthy(ok1):
+            return ("fs-irv a64 " + str(op) + " " + str(enc) + " unexpectedly passed --strict-unpriv")
+        elif (not al_truthy(ok2)):
+            return ("fs-irv a64 " + str(op) + " " + str(enc) + " failed --strict-unpriv --allow-priv-isa: " + m2)
+        else:
+            return xav_fs_check_a64_sysregs(op, tail(encs), rt_b, rt_bp)
+
+# Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`.
+# local
+def xav_fs_check_a64_priv_ops(ins_list: list[Any], rt_b: list[Any], rt_bp: list[Any]) -> str | None:
+    if (ins_list is None):
+        return None
+    else:
+        ins = head(ins_list)
+        d = xav_fs_a64_v2_dump([ins, [sym("movz"), 0, 7, 0], [sym("ret")]])
+        ok1, _m1, _a1, _f1, _i1 = xav_a64_verify_form_rt(d, rt_b)
+        ok2, m2, _a2, _f2, _i2 = xav_a64_verify_form_rt(d, rt_bp)
+        if al_truthy(ok1):
+            return ("fs-irv a64 " + str(head(ins)) + " unexpectedly passed --strict-unpriv")
+        elif (not al_truthy(ok2)):
+            return ("fs-irv a64 " + str(head(ins)) + " failed --strict-unpriv --allow-priv-isa: " + m2)
+        else:
+            return xav_fs_check_a64_priv_ops(tail(ins_list), rt_b, rt_bp)
+
+# Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
+# local
+def xav_fs_test_a64_priv_isa(rt_b: list[Any], rt_bp: list[Any]) -> str | None:
+    ro_rw = [
+        16389,
+        16432,
+        16944,
+        17984,
+        17986,
+        17987,
+        18011,
+        18016,
+        18018,
+        18019,
+        18020,
+        18021,
+        18022,
+        18023,
+        22816,
+        22817,
+        24320,
+        24322,
+        24344,
+        24345,
+        24346
+    ]
+    wo_rw = [
+        16944,
+        17985,
+        17987,
+        18009,
+        18013,
+        18014,
+        18015,
+        18017,
+        18019,
+        18020,
+        18021,
+        18022,
+        18023,
+        24344,
+        24345,
+        24346
+    ]
+    e1 = xav_fs_check_a64_sysregs(sym("mrs-sysreg"), ro_rw, rt_b, rt_bp)
+    e2 = (xav_fs_check_a64_sysregs(sym("msr-sysreg"), wo_rw, rt_b, rt_bp) if (e1 is None) else e1)
+    e3 = (
+        xav_fs_check_a64_priv_ops([
+            [sym("hvc"), 0],
+            [sym("smc"), 0],
+            [sym("wfi")],
+            [sym("dc-cvac"), 0],
+            [sym("dc-civac"), 0],
+            [sym("dc-ivac"), 0],
+            [sym("ic-ivau"), 0]
+        ], rt_b, rt_bp)
+        if (e2 is None)
+        else e2
+    )
+    if (not (e3 is None)):
+        return e3
+    else:
+        return xav_fs_run_rows([
+            [
+                "a64-pos-fences",
+                xav_fs_a64_v2_dump([
+                    [sym("dmb-oshld")],
+                    [sym("dmb-osh")],
+                    [sym("dsb-sy")],
+                    [sym("dsb-ish")],
+                    [sym("dsb-ishst")],
+                    [sym("isb")],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("ret")]
+                ]),
+                True,
+                None
+            ],
+            [
+                "a64-pos-llsc-stp-pre-x13x14",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("stp-pre"), 13, 14, 31, -2],
+                    [sym("movz"), 13, 1, 0],
+                    [sym("movz"), 14, 2, 0],
+                    [sym("ldp-post"), 13, 14, 31, 2],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                True,
+                None
+            ],
+            [
+                "a64-neg-llsc-stp-pre-x13-ret",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("stp-pre"), 13, 14, 31, -2],
+                    [sym("movz"), 13, 1, 0],
+                    [sym("movz"), 14, 2, 0],
+                    [sym("ldp-post"), 13, 14, 31, 2],
+                    [sym("mov-rr"), 0, 13],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "call-clobbered dead register"
+            ],
+            [
+                "a64-neg-mrs-16640",
+                xav_fs_a64_v2_dump([[sym("mrs-sysreg"), 0, 16640], [sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 16640"
+            ],
+            [
+                "a64-neg-msr-16640",
+                xav_fs_a64_v2_dump([[sym("msr-sysreg"), 0, 16640], [sym("ret")]]),
+                None,
+                "disallowed msr-sysreg encoding: 16640"
+            ],
+            [
+                "a64-neg-mrs-unlisted",
+                xav_fs_a64_v2_dump([[sym("mrs-sysreg"), 0, 16512], [sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 16512"
+            ],
+            [
+                "a64-neg-mrs-wo",
+                xav_fs_a64_v2_dump([[sym("mrs-sysreg"), 0, 18013], [sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 18013"
+            ],
+            [
+                "a64-neg-msr-ro",
+                xav_fs_a64_v2_dump([[sym("msr-sysreg"), 0, 24322], [sym("ret")]]),
+                None,
+                "disallowed msr-sysreg encoding: 24322"
+            ],
+            [
+                "a64-neg-msr-x28",
+                xav_fs_a64_v2_dump([[sym("msr-sysreg"), 28, 24345], [sym("ret")]]),
+                None,
+                "forbidden msr-sysreg from x28"
+            ],
+            [
+                "a64-neg-msr-tc-copy",
+                xav_fs_a64_v2_dump([[sym("mov-rr"), 0, 28], [sym("msr-sysreg"), 0, 24345], [sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            [
+                "a64-neg-dc-cvac-x28",
+                xav_fs_a64_v2_dump([[sym("dc-cvac"), 28], [sym("ret")]]),
+                None,
+                "forbidden dc-cvac from x28"
+            ],
+            [
+                "a64-neg-dc-civac-x28",
+                xav_fs_a64_v2_dump([[sym("dc-civac"), 28], [sym("ret")]]),
+                None,
+                "forbidden dc-civac from x28"
+            ],
+            [
+                "a64-neg-dc-ivac-x28",
+                xav_fs_a64_v2_dump([[sym("dc-ivac"), 28], [sym("ret")]]),
+                None,
+                "forbidden dc-ivac from x28"
+            ],
+            [
+                "a64-neg-ic-ivau-x28",
+                xav_fs_a64_v2_dump([[sym("ic-ivau"), 28], [sym("ret")]]),
+                None,
+                "forbidden ic-ivau from x28"
+            ],
+            [
+                "a64-neg-dc-cvac-tc",
+                xav_fs_a64_v2_dump([[sym("mov-rr"), 0, 28], [sym("dc-cvac"), 0], [sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            [
+                "a64-neg-dc-civac-tc",
+                xav_fs_a64_v2_dump([[sym("add-i"), 0, 28, 16], [sym("dc-civac"), 0], [sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            [
+                "a64-pos-dc-cvac-sp-derived",
+                xav_fs_a64_v2_dump([[sym("add-i"), 0, 31, 0], [sym("dc-cvac"), 0], [sym("movz"), 0, 7, 0], [sym("ret")]]),
+                True,
+                None
+            ],
+            [
+                "a64-neg-dc-ivac-x29-frame",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("dc-ivac"), 29],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "frame pointer x29"
+            ],
+            [
+                "a64-neg-dc-ivac-sp-derived",
+                xav_fs_a64_v2_dump([[sym("add-i"), 0, 31, 0], [sym("dc-ivac"), 0], [sym("ret")]]),
+                None,
+                "frame/stack/TC/unknown pointer"
+            ],
+            [
+                "a64-neg-dc-ivac-unk",
+                xav_fs_a64_v2_dump([[sym("add-r"), 0, 28, 1], [sym("dc-ivac"), 0], [sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            [
+                "a64-neg-ic-ivau-unk",
+                xav_fs_a64_v2_dump([[sym("add-r"), 0, 28, 1], [sym("ic-ivau"), 0], [sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            ["a64-neg-hvc-1", xav_fs_a64_v2_dump([[sym("hvc"), 1], [sym("ret")]]), None, "only #0 allowed"],
+            ["a64-neg-smc-1", xav_fs_a64_v2_dump([[sym("smc"), 1], [sym("ret")]]), None, "only #0 allowed"],
+            [
+                "a64-neg-dead-hvc-1",
+                xav_fs_a64_v2_dump([[sym("movz"), 0, 7, 0], [sym("ret")], [sym("hvc"), 1]]),
+                None,
+                "only #0 allowed"
+            ],
+            [
+                "a64-neg-tlbi-asid",
+                xav_fs_a64_v2_dump([[sym("tlbi-aside1is"), 0], [sym("ret")]]),
+                None,
+                "tlbi-aside1is"
+            ],
+            [
+                "a64-neg-tlbi-va",
+                xav_fs_a64_v2_dump([[sym("tlbi-vae1is"), 0], [sym("ret")]]),
+                None,
+                "tlbi-vae1is"
+            ],
+            [
+                "a64-neg-daifset",
+                xav_fs_a64_v2_dump([[sym("msr-daifset"), 2], [sym("ret")]]),
+                None,
+                "msr-daifset"
+            ],
+            [
+                "a64-neg-daifclr",
+                xav_fs_a64_v2_dump([[sym("msr-daifclr"), 2], [sym("ret")]]),
+                None,
+                "msr-daifclr"
+            ],
+            [
+                "a64-neg-dead-tlbi",
+                xav_fs_a64_v2_dump([[sym("movz"), 0, 7, 0], [sym("ret")], [sym("tlbi-aside1is"), 0]]),
+                None,
+                "tlbi-aside1is"
+            ],
+            [
+                "a64-neg-svc",
+                xav_fs_a64_v2_dump([[sym("svc"), 0], [sym("ret")]]),
+                None,
+                "forbidden privileged/system instruction: svc"
+            ],
+            [
+                "a64-neg-blr",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("blr"), 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "unvalidated indirect call blr"
+            ],
+            [
+                "a64-neg-rt-io",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("bl"), "rt_b_read_file"],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "rt_b_read_file"
+            ],
+            [
+                "a64-neg-rt-fd-open",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("bl"), "rt_b_fd_open"],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "rt_b_fd_open"
+            ],
+            [
+                "a64-neg-rt-ffi",
+                xav_fs_a64_v2_dump([
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("bl"), "rt_b_ffi_call"],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                None,
+                "rt_b_ffi_call"
+            ]
+        ], rt_bp, "aarch64", True)
+
+# Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
+# local
+def xav_fs_check_target_aliases(cases: list[Any]) -> str | None:
+    if (cases is None):
+        return None
+    else:
+        c = head(cases)
+        tr = nth(0, c)
+        wa = nth(1, c)
+        wfs = nth(2, c)
+        argv = (
+            ["--target", tr, "--strict-unpriv", "--allow-priv-isa"]
+            if al_truthy(wfs)
+            else ["--target", tr, "--strict-unpriv"]
+        )
+        pr = xav_parse_args_loop(argv, xav_default_cfg())
+        if (head(pr) is None):
+            return ("fs-irv target parse failed for " + tr + ": " + str(tail(pr)))
+        elif (not al_equal(tail(pr).get("arch"), wa)):
+            return ("fs-irv wrong arch for " + tr)
+        elif (not al_truthy(tail(pr).get("arch-explicit"))):
+            return ("fs-irv missing arch-explicit for " + tr)
+        elif (not al_eq(al_bool((not (tail(pr).get("fs-target") is None))), wfs)):
+            return ("fs-irv wrong fs-target for " + tr)
+        elif (not al_truthy(tail(pr).get("strict-unpriv"))):
+            return ("fs-irv missing strict-unpriv for " + tr)
+        elif (not al_eq(al_bool((not (tail(pr).get("allow-priv-isa") is None))), wfs)):
+            return ("fs-irv wrong allow-priv-isa for " + tr)
+        else:
+            return xav_fs_check_target_aliases(tail(cases))
+
+# Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
+# local
+def xav_fs_test_target_and_root_binding(rt_a: list[Any], rt_b: list[Any]) -> str | None:
+    e0 = xav_fs_check_target_aliases([
+        ["x86-64-none", "x86-64", True],
+        ["x86_64-none", "x86-64", True],
+        ["x86_64-unknown-none", "x86-64", True],
+        ["x86-64-unknown-none", "x86-64", True],
+        ["x86_64-none-elf", "x86-64", True],
+        ["aarch64-none", "aarch64", True],
+        ["arm64-none", "aarch64", True],
+        ["aarch64-unknown-none", "aarch64", True],
+        ["aarch64-none-elf", "aarch64", True],
+        ["x86_64-linux", "x86-64", None],
+        ["x86-64-linux", "x86-64", None],
+        ["aarch64-linux", "aarch64", None]
+    ])
+    bad_t = xav_parse_args_loop(["--target", "riscv64-none"], xav_default_cfg())
+    x64_v1 = xav_fs_x64_dump([[4, 0, 7], [21]])
+    x64_v2 = [
+        sym("xa-air-mir-dump-v2"),
+        "fs-v2",
+        None,
+        None,
+        [["xfn_fsv2", 0, 0, True, [[0, "xfn_fsv2"], [4, 0, 7], [21]], None, [sym("ev"), 1, sym("sec")]]]
+    ]
+    a64_v2 = xav_fs_a64_v2_dump([[sym("movz"), 0, 7, 0], [sym("ret")]])
+    a64_v1 = [
+        sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        None,
+        None,
+        [["leaf_v1", 0, 32, True, [[sym("lbl"), "leaf_v1"], [sym("movz"), 0, 7, 0], [sym("ret")]]]]
+    ]
+    air_ok = [
+        sym("air-module"),
+        sym("m"),
+        [
+            sym("func"),
+            sym("f"),
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("block"), sym("entry"), None, [sym("ret"), None]]
+        ]
+    ]
+    rt_leg = xav_a64_csp_legacy_tbls(rt_b)
+    if (not (e0 is None)):
+        return e0
+    elif al_truthy(head(bad_t)):
+        return "fs-irv invalid --target riscv64-none unexpectedly parsed"
+    else:
+        return al_or(
+            xav_fs_run_rows([
+                ["bind-fs-x64-v1", x64_v1, True, None],
+                ["bind-fs-x64-v2", x64_v2, True, None],
+                ["bind-fs-x64-rej-a64v2", a64_v2, None, "does not match"],
+                ["bind-fs-x64-rej-a64v1", a64_v1, None, "does not match"],
+                ["bind-fs-x64-rej-air", air_ok, None, "requires a MIR dump"]
+            ], rt_b, "x86-64", True),
+            lambda: al_or(
+                xav_fs_run_rows([
+                    ["bind-fs-a64-v2", a64_v2, True, None],
+                    ["bind-fs-a64-v1-noleg", a64_v1, None, "requires --legacy-dump"],
+                    ["bind-fs-a64-rej-x64v1", x64_v1, None, "does not match"],
+                    ["bind-fs-a64-rej-x64v2", x64_v2, None, "does not match"],
+                    ["bind-fs-a64-rej-air", air_ok, None, "requires a MIR dump"]
+                ], rt_b, "aarch64", True),
+                lambda: al_or(
+                    xav_fs_run_rows([["bind-fs-a64-v1-leg", a64_v1, True, None]], rt_leg, "aarch64", True),
+                    lambda: al_or(
+                        xav_fs_run_rows([
+                            ["bind-hosted-x64-v2", x64_v2, True, None],
+                            ["bind-hosted-x64-air", air_ok, True, None],
+                            ["bind-hosted-x64-rej-a64", a64_v2, None, "does not match"]
+                        ], rt_a, "x86-64", None),
+                        lambda: al_or(
+                            xav_fs_run_rows([
+                                ["bind-hosted-a64-v2", a64_v2, True, None],
+                                ["bind-hosted-a64-rej-x64", x64_v2, None, "does not match"]
+                            ], rt_a, "aarch64", None),
+                            lambda: xav_fs_run_rows([
+                                ["bind-auto-x64-v1", x64_v1, True, None],
+                                ["bind-auto-x64-v2", x64_v2, True, None],
+                                ["bind-auto-a64-v2", a64_v2, True, None],
+                                ["bind-auto-air", air_ok, True, None]
+                            ], rt_a, None, None)
+                        )
+                    )
+                )
+            )
+        )
+
+# Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+# requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
+# local
+def xav_fs_test_cli_guards() -> str | None:
+    c1 = xav_parse_args_loop(
+        ["--target", "x86-64-none", "--arch", "aarch64", "--strict-unpriv"],
+        xav_default_cfg()
+    )
+    c2 = xav_parse_args_loop(
+        ["--arch", "aarch64", "--target", "x86-64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    )
+    c3 = xav_parse_args_loop(
+        ["--target", "x86-64-none", "--arch", "x86-64", "--strict-unpriv"],
+        xav_default_cfg()
+    )
+    c4 = xav_parse_args_loop(
+        ["--arch", "x86-64", "--target", "x86-64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    )
+    c5 = xav_parse_args_loop(["--target", "x86_64-linux", "--arch", "aarch64"], xav_default_cfg())
+    c6 = xav_parse_args_loop(["--target", "x86_64-linux", "--arch", "x86-64"], xav_default_cfg())
+    c7 = xav_parse_args_loop(["--allow-priv-isa"], xav_default_cfg())
+    c8 = xav_parse_args_loop(["--target", "aarch64-none", "--allow-priv-isa"], xav_default_cfg())
+    c9 = xav_parse_args_loop(
+        ["--target", "aarch64-none", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    )
+    c10 = xav_parse_args_loop(["--target", "x86-64-none"], xav_default_cfg())
+    c11 = xav_parse_args_loop(["--target", "aarch64-none"], xav_default_cfg())
+    c12 = xav_parse_args_loop(
+        ["--target", "x86-64-none", "--target", "aarch64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    )
+    c13 = xav_parse_args_loop(["--arch", "x86-64", "--arch", "aarch64"], xav_default_cfg())
+    c14 = xav_parse_args_loop(
+        ["--target", "x86-64-linux", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    )
+    c15 = xav_parse_args_loop(
+        ["--target", "aarch64-linux", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    )
+    c16 = xav_parse_args_loop(["--strict-unpriv", "--allow-priv-isa"], xav_default_cfg())
+    if al_truthy(head(c1)):
+        return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
+    elif al_truthy(head(c2)):
+        return "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed"
+    elif al_truthy(head(c3)):
+        return "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed"
+    elif al_truthy(head(c4)):
+        return "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed"
+    elif al_truthy(head(c5)):
+        return "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed"
+    elif ((head(c6) is None) or
+        (not al_equal(tail(c6).get("arch"), "x86-64")) or
+        al_truthy(tail(c6).get("fs-target"))):
+        return "fs-irv L1 failed: agreeing hosted --target/--arch rejected"
+    elif al_truthy(head(c7)):
+        return "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed"
+    elif al_truthy(head(c8)):
+        return "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed"
+    elif (head(c9) is None):
+        return "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected"
+    elif al_truthy(head(c10)):
+        return "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed"
+    elif al_truthy(head(c11)):
+        return "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed"
+    elif al_truthy(head(c12)):
+        return "fs-irv L-c failed: duplicate --target unexpectedly parsed"
+    elif al_truthy(head(c13)):
+        return "fs-irv L-c failed: duplicate --arch unexpectedly parsed"
+    elif al_truthy(head(c14)):
+        return "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+    elif al_truthy(head(c15)):
+        return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+    elif al_truthy(head(c16)):
+        return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+    else:
+        return None
+
+# Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
+def xav_run_fs_irv_tests(rt_a: list[Any], rt_b: list[Any]) -> str | None:
+    rt_bp = xav_rt_with_allow_priv_isa(rt_b)
+    return al_or(
+        xav_fs_test_x64_priv_isa(rt_b, rt_bp),
+        lambda: al_or(
+            xav_fs_test_a64_priv_isa(rt_b, rt_bp),
+            lambda: al_or(xav_fs_test_target_and_root_binding(rt_a, rt_b), lambda: xav_fs_test_cli_guards())
+        )
+    )
+
 # Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 # Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 # !caps: (!fs !exec !try)
@@ -5327,23 +6246,27 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
         if (okn is None):
             return [None, nn, np, None, errn]
         else:
-            rc = xav_a64_csp_run_real(comp, td, rt_a)
-            if stringp(rc):
-                return [None, nn, np, None, rc]
+            fse = xav_run_fs_irv_tests(rt_a, rt_b)
+            if (not (fse is None)):
+                return [None, nn, np, None, fse]
             else:
-                okct, nct, errct = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0)
-                if (okct is None):
-                    return [None, nn, np, None, errct]
+                rc = xav_a64_csp_run_real(comp, td, rt_a)
+                if stringp(rc):
+                    return [None, nn, np, None, rc]
                 else:
-                    okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
-                    if (okr is None):
-                        return [None, nn, np, logs, errr]
+                    okct, nct, errct = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0)
+                    if (okct is None):
+                        return [None, nn, np, None, errct]
                     else:
-                        return [
-                            True,
-                            al_wrap((al_wrap((nn + nct)) + rc)),
-                            np,
-                            logs,
-                            ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))
-                        ]
+                        okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
+                        if (okr is None):
+                            return [None, nn, np, logs, errr]
+                        else:
+                            return [
+                                True,
+                                al_wrap((al_wrap((nn + nct)) + rc)),
+                                np,
+                                logs,
+                                ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))
+                            ]
 

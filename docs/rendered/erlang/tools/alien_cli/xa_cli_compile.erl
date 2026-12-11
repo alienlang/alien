@@ -3372,14 +3372,15 @@ xac_alloc_build_stage(Opts, Destination, XaoDestination) ->
         end
     end.
 
-%% Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+%% Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 % !caps: (!io !fs !net !exec !try)
 % -spec xac_do_compile_with(xac_opts(), string(), string(), integer()) -> integer().
 xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
-    case al_truthy(xac_obj_mode_p(Opts)) of
-        true -> xac_do_compile_obj(Opts, Compiler, T0);
-        false ->
-            Destination = maps:get("bin", Opts, nil),
+    case al_truthy(xac_freestanding_target_p(Opts)) of
+        true -> xac_dispatch_freestanding(Opts, SelfDir, T0);
+        false -> case al_truthy(xac_obj_mode_p(Opts)) of
+            true -> xac_do_compile_obj(Opts, Compiler, T0);
+            false -> Destination = maps:get("bin", Opts, nil),
             XaoDestination = case al_truthy(maps:get("xao-cache", Opts, nil)) of true -> Destination; false -> nil end,
             xac_let_ok_with(
                 e(xac_err_opts(Opts, "compile", e, 1, T0)),
@@ -3488,6 +3489,7 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                     end
                 end
             )
+        end
     end.
 
 %% Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
@@ -3635,75 +3637,78 @@ xac_run_lean_on(Opts, SelfDir, SrcPath, OrigPath, T0) ->
         end
     ).
 
-%% Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
+%% Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4.
 % !caps: (!io !fs !exec !try)
 % -spec xac_do_lean(xac_opts(), string(), integer()) -> integer().
 xac_do_lean(Opts, SelfDir, T0) ->
     FileP = maps:get("file", Opts, nil),
-    case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-        true -> xac_err_opts(
-            Opts,
-            "lean",
-            "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)",
-            1,
-            T0
-        );
-        false -> case al_truthy(xac_non_x64_target_p(Opts)) of
+    case al_truthy(maps:get("alien-s", Opts, nil)) of
+        true -> xac_do_lean_alien_s(Opts, SelfDir, T0);
+        false -> case al_truthy(maps:get("no-typecheck", Opts, nil)) of
             true -> xac_err_opts(
                 Opts,
                 "lean",
-                ("--lean does not support --target " ++ maps:get("target", Opts, nil)),
+                "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)",
                 1,
                 T0
             );
-            false -> case (FileP =:= nil orelse FileP =:= []) of
-                true -> xac_err_opts(Opts, "lean", "--lean requires --file <path>", 1, T0);
-                false -> case (not al_truthy(xac_regular_file_p(FileP))) of
-                    true -> xac_err_opts(Opts, "lean", ("input file not found: " ++ FileP), 1, T0);
-                    false -> xac_let_tagged(
-                        e(xac_err_opts(Opts, "lean", e, 1, T0)),
-                        bundled,
-                        'work-path0',
-                        bpair,
-                        xac_prepare_bundled_file(Opts, FileP, SelfDir),
-                        xac_let_tagged(
-                            e(
-                                begin
-                                    xac_cleanup_bundle(bpair),
-                                    xac_err_opts(Opts, "lean", e, 1, T0)
-                                end
-                            ),
-                            expanded,
-                            'work-path',
-                            mpair,
-                            xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
-                            case al_truthy(maps:get("opt", Opts, nil)) of
-                                true ->
-                                    xac_let_ok_with(
-                                        e(
+            false -> case al_truthy(xac_non_x64_target_p(Opts)) of
+                true -> xac_err_opts(
+                    Opts,
+                    "lean",
+                    ("--lean does not support --target " ++ maps:get("target", Opts, nil)),
+                    1,
+                    T0
+                );
+                false -> case (FileP =:= nil orelse FileP =:= []) of
+                    true -> xac_err_opts(Opts, "lean", "--lean requires --file <path>", 1, T0);
+                    false -> case (not al_truthy(xac_regular_file_p(FileP))) of
+                        true -> xac_err_opts(Opts, "lean", ("input file not found: " ++ FileP), 1, T0);
+                        false -> xac_let_tagged(
+                            e(xac_err_opts(Opts, "lean", e, 1, T0)),
+                            bundled,
+                            'work-path0',
+                            bpair,
+                            xac_prepare_bundled_file(Opts, FileP, SelfDir),
+                            xac_let_tagged(
+                                e(
+                                    begin
+                                        xac_cleanup_bundle(bpair),
+                                        xac_err_opts(Opts, "lean", e, 1, T0)
+                                    end
+                                ),
+                                expanded,
+                                'work-path',
+                                mpair,
+                                xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
+                                case al_truthy(maps:get("opt", Opts, nil)) of
+                                    true ->
+                                        xac_let_ok_with(
+                                            e(
+                                                begin
+                                                    xac_cleanup_mac(mpair),
+                                                    xac_cleanup_bundle(bpair),
+                                                    xac_err_opts(Opts, "opt", e, 1, T0)
+                                                end
+                                            ),
+                                            (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
                                             begin
+                                                Rc = xac_run_lean_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
+                                                xac_cleanup_opt_pair('opt-pair'),
                                                 xac_cleanup_mac(mpair),
                                                 xac_cleanup_bundle(bpair),
-                                                xac_err_opts(Opts, "opt", e, 1, T0)
+                                                Rc
                                             end
-                                        ),
-                                        (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
-                                        begin
-                                            Rc = xac_run_lean_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
-                                            xac_cleanup_opt_pair('opt-pair'),
-                                            xac_cleanup_mac(mpair),
-                                            xac_cleanup_bundle(bpair),
-                                            Rc
-                                        end
-                                    );
-                                false ->
-                                    Rc_1 = xac_run_lean_on(Opts, SelfDir, 'work-path', FileP, T0),
-                                    xac_cleanup_mac(mpair),
-                                    xac_cleanup_bundle(bpair),
-                                    Rc_1
-                            end
+                                        );
+                                    false ->
+                                        Rc_1 = xac_run_lean_on(Opts, SelfDir, 'work-path', FileP, T0),
+                                        xac_cleanup_mac(mpair),
+                                        xac_cleanup_bundle(bpair),
+                                        Rc_1
+                                end
+                            )
                         )
-                    )
+                    end
                 end
             end
         end

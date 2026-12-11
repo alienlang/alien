@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1206,8 +1206,9 @@ pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
 /// Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
 /// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
 /// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
+/// Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
 // local
-fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, ipra: Val, acc: Val) -> Val {
+fn xa_be_x64_compile_mod_loop_facts_ex(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, ipra: Val, keep_call_trap_p: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_air_ok(vec![reverse(acc), cmod])
     } else {
@@ -1216,20 +1217,26 @@ fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, 
             res
         } else {
             let payload = tail(res);
-            let fn_ir = nth(0, payload);
+            let fn_ir = xa_be_x64_peep_keep_call_trap(nth(0, payload), keep_call_trap_p);
             let cmod1 = nth(1, payload);
             let e = if al_truthy(&(check_p)) {
-                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), xa_peephole_for_mod(fn_ir, cmod1), nth(2, payload))
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), xa_be_x64_peep_keep_call_trap(xa_peephole_for_mod(fn_ir, cmod1), keep_call_trap_p), nth(2, payload))
             } else {
                 None
             };
             if al_truthy(&(e)) {
                 xa_air_err(e)
             } else {
-                xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+                xa_be_x64_compile_mod_loop_facts_ex(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), keep_call_trap_p, cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
             }
         }
     }
+}
+
+/// Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates.
+// local
+fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, ipra: Val, acc: Val) -> Val {
+    xa_be_x64_compile_mod_loop_facts_ex(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, ipra, None, acc)
 }
 
 /// Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
@@ -1263,8 +1270,8 @@ pub fn xa_be_x64_compile_mod_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cm
     xa_be_x64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, true, acc)
 }
 
-/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
-pub fn xa_be_x64_compile_mod_full_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fast_ra_p: Val, allow_priv_p: Val, verify_p: Val, check_p: Val) -> Val {
+/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
+pub fn xa_be_x64_compile_mod_full_opts_ex(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fast_ra_p: Val, allow_priv_p: Val, verify_p: Val, check_p: Val, keep_call_trap_p: Val) -> Val {
     let vres = if al_truthy(&(verify_p)) {
         xa_air_verify_mod_opts(air_l_mod, allow_priv_p)
     } else {
@@ -1274,8 +1281,17 @@ pub fn xa_be_x64_compile_mod_full_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Va
         xa_air_err(concat("AIR module verification failed: ", xa_be_x64_join_errs(nth(1, vres))))
     } else {
         let dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(air_l_mod), HashMap::new());
-        xa_be_x64_compile_mod_loop_opts(xa_air_mod_funcs(air_l_mod), fn_lbl_map, dm, cmod, fast_ra_p, check_p, None)
+        let funcs = xa_air_mod_funcs(air_l_mod);
+        let target = xa_air_ra_target_x64();
+        let sv_m = xa_be_x64_compute_sv_lbls(funcs, fn_lbl_map);
+        let nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target);
+        xa_be_x64_compile_mod_loop_facts_ex(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), dm, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (if al_truthy(&(fast_ra_p)) { None } else { xa_be_x64_ipra_init(funcs, nhr_ctx) }), keep_call_trap_p, None)
     }
+}
+
+/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
+pub fn xa_be_x64_compile_mod_full_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fast_ra_p: Val, allow_priv_p: Val, verify_p: Val, check_p: Val) -> Val {
+    xa_be_x64_compile_mod_full_opts_ex(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_priv_p, verify_p, check_p, None)
 }
 
 /// Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.

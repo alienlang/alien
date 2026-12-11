@@ -23481,6 +23481,7 @@ static bool rt_cuda_ensure_xform_mod(RtState *st, char *errcode, char *errbuf, s
     }
     if (st->cu.is_capturing) {
         /* cuModuleLoadDataEx is not legal inside THREAD_LOCAL stream capture. */
+        rt_cgraph_mark_failed(st);
         XF_ERR("ERR_INVALID_ARG", "XFORM kernels not loaded yet: run any XFORM verb once before CGRAPH_BEGIN");
         return false;
     }
@@ -24640,6 +24641,7 @@ static bool rt_xf_det_embed_fn(RtState *st, CUfunction *out, char *errcode, char
         return true;
     }
     if (st->cu.is_capturing) {
+        rt_cgraph_mark_failed(st);
         XF_ERR("ERR_INVALID_ARG", "deterministic XFORM_EMBED_BWD kernel not loaded yet: run it once under "
                "SET_DETERMINISTIC 1 before CGRAPH_BEGIN");
         return false;

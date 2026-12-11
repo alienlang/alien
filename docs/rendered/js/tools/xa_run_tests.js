@@ -1858,6 +1858,7 @@ function xrtCompilerModules() {
     "src/xa_comp_mod_m4b.aln",
     "src/xa_comp_mod_m4b_b.aln",
     "src/xa_comp_mod_obj.aln",
+    "src/xa_comp_mod_freestanding.aln",
     "src/xa_comp_modscope.aln",
     "src/xa_comp_word.aln",
     "src/xa_comp_aead_x64.aln",
@@ -2891,7 +2892,9 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("lib-bss-gc-cap", "", xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", null), env, wd, 180n),
     xrtCmdJob("p5-a64-leaf-export", "", xrtAlnScript(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", null), env, wd, 180n),
     xrtCmdJob("p7-leaf-export-parity", "", xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", null), env, wd, 180n),
-    xrtCmdJob("export-c-zerocopy-cstr", "", xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null), env, wd, 180n)
+    xrtCmdJob("export-c-zerocopy-cstr", "", xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null), env, wd, 180n),
+    xrtCmdJob("alien-s-freestanding-core", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", null), env, wd, 180n),
+    xrtCmdJob("alien-s-freestanding-e2e", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null), env, wd, 180n)
   ];
 }
 
@@ -2984,6 +2987,7 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
         envS
       ]),
       xrtCmdJob("alien-s-num-selftest", "", xrtAlnScript(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), envS, wd, null),
+      xrtCmdJob("alien-s-lean-extract", "", xrtAlnScript(repo, "tests/run_alien_s_lean_extract_test.aln", null), envS, wd, 180n),
       xrtMkJob(sym("temp-cmd"), "air-selftest", "", [repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", null), envS]),
       xrtMkJob(sym("temp-cmd"), "air-m1-selftest", "", [repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", null), envS]),
       xrtMkJob(sym("temp-cmd"), "air-m2-selftest", "", [repo, needCd, "air-m2", xrtAlnScript(repo, "tests/run_air_m2_selftest.aln", null), envS]),
@@ -3222,6 +3226,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       needCd,
       "o2gvnshl3",
       xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o2-air-midlevel-opt", "", [
+      repo,
+      needCd,
+      "o2airmid",
+      xrtAlnScript(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", null),
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [
@@ -3630,7 +3641,7 @@ function xrtCmdExamples(cfg, jobs) {
   }
 }
 
-/** Run the `verify` command: deps preflight, bench/verify/run_verify, and summary. */
+/** Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary. */
 /** @caps (!io !fs !exec !try) */
 function xrtCmdVerify(cfg) {
   const drc = xrtEnsureDeps(cfg);
@@ -3644,8 +3655,20 @@ function xrtCmdVerify(cfg) {
       null,
       null
     ]);
-    const st = xrtRunSerialStep(xrtNewState(null), job);
-    return head(xrtSummary(st));
+    const st1 = xrtRunSerialStep(xrtNewState(null), job);
+    const asJob = xrtMkJob(sym("verify-cmd"), "verify-alien-s-extract", "", [
+      (cfg.get("repo") ?? null),
+      (cfg.get("need-cd") ?? null),
+      (cfg.get("script-path") ?? null),
+      ["--alien-s-extract"],
+      null
+    ]);
+    const st2 = (
+      (sh.findLean() === null)
+        ? xrtRecordStep(st1, "verify-alien-s-extract", "", 0n, "[SKIP] verify-alien-s-extract: lean not found\n", "")
+        : xrtRunSerialStep(st1, asJob)
+    );
+    return head(xrtSummary(st2));
   }
 }
 
@@ -3678,8 +3701,20 @@ function xrtCmdAll(cfg, jobs) {
         [cons("UPDATE_BENCH_DOCS", "0")]
       ]);
       const st3 = xrtRunSerialStep(st2, vjob);
+      const asJob = xrtMkJob(sym("verify-cmd"), "verify-alien-s-extract", "", [
+        (cfg.get("repo") ?? null),
+        (cfg.get("need-cd") ?? null),
+        (cfg.get("script-path") ?? null),
+        ["--alien-s-extract"],
+        null
+      ]);
+      const st4 = (
+        (sh.findLean() === null)
+          ? xrtRecordStep(st3, "verify-alien-s-extract", "", 0n, "[SKIP] verify-alien-s-extract: lean not found\n", "")
+          : xrtRunSerialStep(st3, asJob)
+      );
       sh.rmRf(vdir);
-      return head(xrtSummary(st3));
+      return head(xrtSummary(st4));
     }
   }
 }

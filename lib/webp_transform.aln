@@ -47,10 +47,6 @@
             (fx+ (adiff (fxand a# 255) (fxand b# 255))
                  (adiff (fxand (fxshr a# 24) 255) (fxand (fxshr b# 24) 255))))))
 
-  ;; Branchless signed 8-bit interpretation of a byte in 0..255.
-  (defmacro s8-inl (v)
-    `(fx- (fxxor ,v 128) 128))
-
   ;; Branchless 2-lane 16-bit SWAR clamp255(s - 0x01000100) for biased lane sum s in [1, 766].
   ;; Bit 8 = in-range [0, 255], bit 9 = overflow > 255, both 0 = underflow < 0.
   (defmacro swar-clamp2-biased (s)
@@ -185,59 +181,24 @@
   ;; In-place tile-hoisted, division-free inverse cross-color transform (RFC 9649 Section 3.5.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Inline cross-color pixel update preserving sign-extended alpha & green bits (no redundant inner & 255 masks).
-  (defmacro color-px (v g2r g2b r2b)
-    `(let* ((__v ,v)
-            (__gs (s8-inl (fxand (fxshr __v 8) 255)))
-            (__r (fxand (fx+ (fxshr __v 16) (fxshr (fx* ,g2r __gs) 5)) 255))
-            (__rs (s8-inl __r))
-            (__b (fxand (fx+ __v (fx+ (fxshr (fx* ,g2b __gs) 5) (fxshr (fx* ,r2b __rs) 5))) 255)))
-       (fxor (fxand __v -16711936) (fxor (fxshl __r 16) __b))))
-
-  ;; Single full-row BCE-eligible cross-color loop (step 4, 4-way parallel ILP, zero per-tile calls, identity skip).
-  ;; Every tile width (1 << shift, shift >= 2) is a multiple of 4, so [i..i+3] always share one tile when i < tend.
-  (def- color-tile-run! ((buf !i32-vec) (tab i32-vec) (tidx i64) (i i64) (tend i64) (rend i64)
-                         (tw-px i64) (g2r i64) (g2b i64) (r2b i64)) -> !i32-vec
-    (cond
-      ((fx>= i rend) buf)
-      ((fx>= i tend)
-       (let* ((k (i32-vec-ref tab tidx))
-              (nt0 (fx+ i tw-px))
-              (nt (if (fx< nt0 rend) nt0 rend)))
-         (if (fx= (fxand k 16777215) 0)
-           (color-tile-run! buf tab (fx+ tidx 1) nt nt rend tw-px 0 0 0)
-           (color-tile-run! buf tab (fx+ tidx 1) i nt rend tw-px
-                            (s8-inl (fxand k 255))
-                            (s8-inl (fxand (fxshr k 8) 255))
-                            (s8-inl (fxand (fxshr k 16) 255))))))
-      ((fx<= (fx+ i 4) rend)
-       (let* ((v0 (i32-vec-ref buf i))
-              (v1 (i32-vec-ref buf (fx+ i 1)))
-              (v2 (i32-vec-ref buf (fx+ i 2)))
-              (v3 (i32-vec-ref buf (fx+ i 3)))
-              (p0 (color-px v0 g2r g2b r2b))
-              (p1 (color-px v1 g2r g2b r2b))
-              (p2 (color-px v2 g2r g2b r2b))
-              (p3 (color-px v3 g2r g2b r2b))
-              ((b1 !i32-vec) (i32-vec-set buf i p0))
-              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
-              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
-         (color-tile-run! (i32-vec-set b3 (fx+ i 3) p3) tab tidx (fx+ i 4) tend rend tw-px g2r g2b r2b)))
-      (t
-       (color-tile-run! (i32-vec-set buf i (color-px (i32-vec-ref buf i) g2r g2b r2b))
-                        tab tidx (fx+ i 1) tend rend tw-px g2r g2b r2b))))
-
-  ;; Walks horizontal tiles on one row in a single BCE-eligible loop with zero per-tile function call overhead.
-  (def- color-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
-                          (shift i64) (tx i64) (tw i64)) -> !i32-vec
-    (color-tile-run! buf tab (fx+ trow tx) (fx+ rbase (fxshl tx shift)) (fx+ rbase (fxshl tx shift))
-                     (fx+ rbase w) (fxshl 1 shift) 0 0 0))
+  ;; Walks horizontal tiles on one row in place, calling R5 SIMD cross-color (op 14) on non-identity tiles.
+  (def- color-row-tiles! ((buf !i32-vec) (tab i32-vec) (tidx i64) (i i64) (rend i64) (tw-px i64)) -> !i32-vec
+    (if (fx>= i rend)
+      buf
+      (let* ((nt0 (fx+ i tw-px))
+             (nt (if (fx< nt0 rend) nt0 rend))
+             (k (i32-vec-ref tab tidx))
+             ((b1 !i32-vec) (if (fx= (fxand k 16777215) 0)
+                              buf
+                              (i32-vec-vp8l-xform 14 buf i tab tidx (fx- nt i)))))
+        (color-row-tiles! b1 tab (fx+ tidx 1) nt rend tw-px))))
 
   ;; Applies tile-hoisted cross-color inverse across rows y = 0..height-1 in place.
   (def- undo-color! ((buf !i32-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64) (y i64)) -> !i32-vec
     (if (fx>= y height)
       buf
-      (let (((b1 !i32-vec) (color-row-tiles! buf tab (fx* (fxshr y shift) tw) (fx* y w) w shift 0 tw)))
+      (let* ((rbase (fx* y w))
+             ((b1 !i32-vec) (color-row-tiles! buf tab (fx* (fxshr y shift) tw) rbase (fx+ rbase w) (fxshl 1 shift))))
         (undo-color! b1 tab w height shift tw (fx+ y 1)))))
 
   ;; Adds green back to red and blue in place over buf[i..n) via R5 SIMD leaf.
@@ -267,7 +228,7 @@
     (if (fx>= y height)
       buf
       (let* ((rbase (fx* y w))
-             ((bc !i32-vec) (color-row-tiles! buf ctab (fx* (fxshr y csh) ctw) rbase w csh 0 ctw))
+             ((bc !i32-vec) (color-row-tiles! buf ctab (fx* (fxshr y csh) ctw) rbase (fx+ rbase w) (fxshl 1 csh)))
              (p0 (add-argb-s32 (i32-vec-ref bc rbase) (i32-vec-ref bc (fx- rbase w))))
              ((b0 !i32-vec) (i32-vec-set bc rbase p0))
              ((b1 !i32-vec)
@@ -281,54 +242,17 @@
     (let* ((w (transform-width ptr))
            (csh (transform-shift ctr)) (ctw (p/ceil-shift w csh)) (ctab (transform-aux ctr))
            (psh (transform-shift ptr)) (ptw (p/ceil-shift w psh)) (ptab (transform-aux ptr))
-           ((bc0 !i32-vec) (color-row-tiles! buf ctab 0 0 w csh 0 ctw))
+           ((bc0 !i32-vec) (color-row-tiles! buf ctab 0 0 w (fxshl 1 csh)))
            (p0 (add-argb-s32 (i32-vec-ref bc0 0) -16777216))
            ((b0 !i32-vec) (i32-vec-set bc0 0 p0))
            ((b1 !i32-vec) (if (fx> w 1) (pred-m1! b0 1 w p0) b0)))
       (if (fx> height 1) (undo-color-pred-rows! b1 ctab csh ctw ptab psh ptw w height 1) b1)))
 
-  ;; Inline fused cross-color + subtract-green inverse pixel update (saves an entire full-frame DRAM pass).
-  (defmacro color-green-px (v g2r g2b r2b)
-    `(let* ((__v ,v)
-            (__g (fxand (fxshr __v 8) 255))
-            (__gs (s8-inl __g))
-            (__r0 (fxand (fx+ (fxand (fxshr __v 16) 255) (fxshr (fx* ,g2r __gs) 5)) 255))
-            (__rs (s8-inl __r0))
-            (__r (fxand (fx+ __r0 __g) 255))
-            (__b (fxand (fx+ (fx+ (fxand __v 255) __g) (fx+ (fxshr (fx* ,g2b __gs) 5) (fxshr (fx* ,r2b __rs) 5))) 255)))
-       (fxor (fxand __v -16711936) (fxor (fxshl __r 16) __b))))
-
-  ;; Applies fused cross-color + subtract-green across tile span [i, end): 4x sequential stores + tail.
-  (def- color-green-tile-run! ((buf !i32-vec) (i i64) (end i64) (g2r i64) (g2b i64) (r2b i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* (((b1 !i32-vec) (i32-vec-set buf i (color-green-px (i32-vec-ref buf i) g2r g2b r2b)))
-              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) (color-green-px (i32-vec-ref b1 (fx+ i 1)) g2r g2b r2b)))
-              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) (color-green-px (i32-vec-ref b2 (fx+ i 2)) g2r g2b r2b))))
-         (color-green-tile-run! (i32-vec-set b3 (fx+ i 3) (color-green-px (i32-vec-ref b3 (fx+ i 3)) g2r g2b r2b))
-                                (fx+ i 4) end g2r g2b r2b)))
-      ((fx< i end)
-       (color-green-tile-run! (i32-vec-set buf i (color-green-px (i32-vec-ref buf i) g2r g2b r2b))
-                              (fx+ i 1) end g2r g2b r2b))
-      (t buf)))
-
-  ;; Walks horizontal tiles tx = 0..tw-1 on one row for fused cross-color + subtract-green (runs undo-green! on identity tiles).
-  (def- color-green-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
-                                (shift i64) (tx i64) (tw i64)) -> !i32-vec
-    (if (fx>= tx tw)
-      buf
-      (let* ((k (i32-vec-ref tab (fx+ trow tx)))
-             (x0 (fxshl tx shift))
-             (xe (fxshl (fx+ tx 1) shift))
-             (x1 (if (fx< xe w) xe w))
-             ((b1 !i32-vec)
-              (if (fx= (fxand k 16777215) 0)
-                (undo-green! buf (fx+ rbase x0) (fx+ rbase x1))
-                (color-green-tile-run! buf (fx+ rbase x0) (fx+ rbase x1)
-                                       (s8-inl (fxand k 255))
-                                       (s8-inl (fxand (fxshr k 8) 255))
-                                       (s8-inl (fxand (fxshr k 16) 255))))))
-        (color-green-row-tiles! b1 tab trow rbase w shift (fx+ tx 1) tw))))
+  ;; Applies row-wise R5 SIMD cross-color (op 14) followed by R5 SIMD subtract-green (op 0) while row stays hot in L1d.
+  (def- color-green-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64) (shift i64)) -> !i32-vec
+    (let* ((rend (fx+ rbase w))
+           ((b1 !i32-vec) (color-row-tiles! buf tab trow rbase rend (fxshl 1 shift))))
+      (undo-green! b1 rbase rend)))
 
   ;; Fused row-by-row inverse cross-color + subtract-green + predictor (keeps each row hot in L1d across all 3 passes).
   (def- undo-cgp-rows! ((buf !i32-vec) (ctab i32-vec) (csh i64) (ctw i64)
@@ -336,7 +260,7 @@
     (if (fx>= y height)
       buf
       (let* ((rbase (fx* y w))
-             ((bc !i32-vec) (color-green-row-tiles! buf ctab (fx* (fxshr y csh) ctw) rbase w csh 0 ctw))
+             ((bc !i32-vec) (color-green-row-tiles! buf ctab (fx* (fxshr y csh) ctw) rbase w csh))
              (p0 (add-argb-s32 (i32-vec-ref bc rbase) (i32-vec-ref bc (fx- rbase w))))
              ((b0 !i32-vec) (i32-vec-set bc rbase p0))
              ((b1 !i32-vec)
@@ -350,7 +274,7 @@
     (let* ((w (transform-width ptr))
            (csh (transform-shift ctr)) (ctw (p/ceil-shift w csh)) (ctab (transform-aux ctr))
            (psh (transform-shift ptr)) (ptw (p/ceil-shift w psh)) (ptab (transform-aux ptr))
-           ((bc0 !i32-vec) (color-green-row-tiles! buf ctab 0 0 w csh 0 ctw))
+           ((bc0 !i32-vec) (color-green-row-tiles! buf ctab 0 0 w csh))
            (p0 (add-argb-s32 (i32-vec-ref bc0 0) -16777216))
            ((b0 !i32-vec) (i32-vec-set bc0 0 p0))
            ((b1 !i32-vec) (if (fx> w 1) (pred-m1! b0 1 w p0) b0)))

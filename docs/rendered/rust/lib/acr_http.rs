@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 7 structs | 89 effectful]
+// [Alien pure view (rust) | 110 fns, 7 structs | 89 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -84,9 +84,6 @@ pub mod acr_http {
     /// Re-export parsed client response record from acr_http_client.
     pub type HttpClientResp = hc::Httpclientresp;
 
-    /// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
-    pub type HttpRespHeaders = HashMap<String, Option<AlienVal<(String, Vec<String>)>>>;
-
     /// HTTP/1.1 request record passed to server handlers (HTTPS adds optional :tls-conn and gate bindings).
     pub type HttpReq = HashMap<Val, Val> /* record {:body: String, :fd: i64, :headers: Httpheaders, :keep-alive: bool, :method: String, :path: String, :query: String, :tls-conn?: tls::Tlsconnection, :tls-epoch?: i64, :tls-gate?: Pid<TlsGateCmd>, :tls-owner?: Pid<TlsGateAns>, :version: String, :write-timeout-ms: i64} */;
 
@@ -97,7 +94,7 @@ pub mod acr_http {
     pub type HttpSendFileReq = HashMap<Val, Val> /* record {:fd?: i64, :keep-alive?: bool, :method: String, :tls-conn?: tls::Tlsconnection, :write-timeout-ms?: i64} open */;
 
     /// Buffered HTTP/1.1 response record built by acr-http-response / acr-http-json / acr-http-text.
-    pub type HttpResp = HashMap<Val, Val> /* record {:body: String, :headers: HttpRespHeaders, :status: i64} */;
+    pub type HttpResp = HashMap<Val, Val> /* record {:body: String, :headers: Httprespheaders, :status: i64} */;
 
     /// Active chunked/SSE stream handle returned by acr-http-stream-start.
     pub type HttpStreamHandle = HashMap<Val, Val> /* record {:fd: i64, :keep-alive: bool, :no-body: bool, :ok: bool, :raw: bool, :timeout-ms: i64, :tls-fd?: i64, :tls-gate?: Pid<TlsGateCmd>, :tls-sid?: i64, :tls-starter?: Pid<TlsGateAns>} */;
@@ -148,7 +145,7 @@ pub mod acr_http {
     }
 
     /// Builds an HTTP response record with :status, :headers, and :body fields.
-    pub fn acr_http_response(status: i64, headers: Option<HttpRespHeaders>, body: String) -> HttpResp {
+    pub fn acr_http_response(status: i64, headers: Option<Httprespheaders>, body: String) -> HttpResp {
         HashMap::from([
             (sym(":status"), status),
             (sym(":headers"), (if headers.is_none() { HashMap::new() } else { headers })),
@@ -166,159 +163,27 @@ pub mod acr_http {
         acr_http_response(status, HashMap::from([("content-type", "text/plain; charset=utf-8")]), body)
     }
 
-    /// Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
     // local
-    fn status_no_body_p(status: i64) -> bool {
-        (((status >= 100) && (status < 200)) || ((status == 204) || (status == 304)))
-    }
-
-    /// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
-    // local
-    fn status_interim_p(status: i64) -> bool {
-        ((status >= 100) && (status < 200))
-    }
-
-    /// Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
-    // local
-    fn valid_http_status(status: i64) -> i64 {
-        if ((status >= 100) && (status <= 999)) {
-            status
-        } else {
-            200
-        }
-    }
-
-    /// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
-    // local
-    fn headers_close_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> bool {
-        if keys.is_none() {
+    // !caps: !io
+    fn __acr_rt_tcp_read(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<String> {
+        let _t = sys_time_ns();
+        if ((_t == 0) || (fd < 0) || (max_bytes < 0) || (timeout_ms < -1)) {
             None
         } else {
-            let k0 = head(keys);
-            let name = http_trim_ows(k0.to_string());
-            if ((name.len() == 10) &&
-                al_truthy(&(http_eq_ci_slice_p(name, 0, 10, "connection"))) &&
-                al_truthy(&(http_header_has_token_ci_p(sanitize_hdr_str(hdrs.get(k0).to_string()), "close")))) {
-                true
-            } else {
-                headers_close_loop(hdrs, tail(keys))
-            }
+            ""
         }
     }
 
-    /// Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
     // local
-    fn headers_closes_conn_p<K, U>(hdrs: HashMap<K, U>) -> bool {
-        headers_close_loop(hdrs, map_keys(hdrs))
-    }
-
-    /// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
-    // local
-    fn hdrs_closes_conn_p(hdrs: HttpRespHeaders) -> bool {
-        if (hdrs.len() > 0) {
-            if (!((hdrs.len() == 1) && hdrs.contains_key("content-type"))) {
-                headers_closes_conn_p(hdrs)
-            } else {
-                None
-            }
-        } else {
+    // !caps: !io
+    fn __acr_rt_tcp_write(fd: i64, data: String, timeout_ms: i64) -> Option<i64> {
+        let _t = sys_time_ns();
+        if ((_t == 0) || (fd < 0) || (!stringp(data)) || (timeout_ms < -1)) {
             None
-        }
-    }
-
-    /// Returns a complete wire line for either built-in media type without converting or sanitizing it.
-    // local
-    fn canonical_content_type_line<U>(ct: U) -> Option<String> {
-        if (ct == "application/json; charset=utf-8") {
-            "content-type: application/json; charset=utf-8\r\n"
-        } else if (ct == "text/plain; charset=utf-8") {
-            "content-type: text/plain; charset=utf-8\r\n"
         } else {
-            None
-        }
-    }
-
-    /// Small responses can reuse decimal length strings instead of allocating a conversion per write.
-    // local
-    fn body_length_text(size: i64) -> String {
-        if (size < 100) {
-            al_at(vec!["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size)
-        } else {
-            size.to_string()
-        }
-    }
-
-    /// Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
-    // local
-    fn format_simple_response(status_line: String, type_line: String, conn_line: String, body: String, body_size: i64, no_body: bool) -> String {
-        if al_truthy(&(no_body)) {
-            concat(status_line, type_line, conn_line)
-        } else {
-            concat(status_line, type_line, "content-length: ", body_length_text(body_size), "\r\n", conn_line, body)
-        }
-    }
-
-    /// Serializes a complete non-chunked HTTP/1.1 response into a single wire string. For HEAD
-    /// requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
-    /// carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
-    /// response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
-    // local
-    fn format_http_response_parts(status0: i64, hdrs: HttpRespHeaders, body0: String, keep_alive: bool, head_p: bool) -> String {
-        let status = valid_http_status(status0);
-        let no_body = status_no_body_p(status);
-        let body = (if (al_truthy(&(head_p)) || al_truthy(&(no_body))) { "" } else { body0 });
-        let status_line = format_status_line(status);
-        let hlen = hdrs.len();
-        let conn_hdr = if al_truthy(&(keep_alive)) {
-            "connection: keep-alive\r\n\r\n"
-        } else {
-            "connection: close\r\n\r\n"
-        };
-        if (hlen == 0) {
-            format_simple_response(status_line, "", conn_hdr, body, body0.len(), no_body)
-        } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
-            let ct = hdrs.get("content-type");
-            format_simple_response(status_line, {
-                let __xar_t18_tmp698 = canonical_content_type_line(ct);
-                if (__xar_t18_tmp698).is_none() {
-                    concat("content-type: ", sanitize_hdr_str(ct.to_string()), "\r\n")
-                } else {
-                    let line = __xar_t18_tmp698;
-                    line
-                }
-            }, conn_hdr, body, body0.len(), no_body)
-        } else {
-            let keep_cl = al_or((if al_truthy(&(head_p)) { (!al_truthy(&(no_body))) } else { None }), || (status == 304));
-            let ft = format_headers_tracked(
-                hdrs,
-                map_keys(hdrs),
-                vec![status_line],
-                None,
-                None,
-                None,
-                None,
-                (!al_truthy(&(keep_cl))),
-                true
-            );
-            let h1 = al_at(ft, 0);
-            let has_cl = al_at(ft, 1);
-            let has_conn = al_at(ft, 2);
-            let has_te = al_at(ft, 3);
-            let h2 = if (al_truthy(&(no_body)) || al_truthy(&(has_cl)) || al_truthy(&(has_te))) {
-                h1
-            } else {
-                cons(concat("content-length: ", body0.len().to_string(), "\r\n"), h1)
-            };
-            let h3 = if al_truthy(&(has_conn)) {
-                h2
-            } else {
-                cons(
-                    (if al_truthy(&(keep_alive)) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }),
-                    h2
-                )
-            };
-            let parts = (if (body.len() > 0) { cons(body, cons("\r\n", h3)) } else { cons("\r\n", h3) });
-            bytes_concat(reverse(parts))
+            0
         }
     }
 
@@ -326,11 +191,11 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn write_http_wire(fd: i64, wire: String, timeout_ms: i64) -> bool {
-        let __xar_t18_tmp698 = net::acr_tcp_write_opt(fd, wire, timeout_ms);
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, wire, timeout_ms);
+        if (__xar_t18_tmp693).is_none() {
             None
         } else {
-            let nw = __xar_t18_tmp698;
+            let nw = __xar_t18_tmp693;
             (nw == wire.len())
         }
     }
@@ -338,7 +203,7 @@ pub mod acr_http {
     /// Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
     // local
     // !caps: !io
-    fn write_http_response_parts(fd: i64, status: i64, hdrs: HttpRespHeaders, body: String, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
+    fn write_http_response_parts(fd: i64, status: i64, hdrs: Httprespheaders, body: String, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
         write_http_wire(fd, format_http_response_parts(status, hdrs, body, keep_alive, head_p), timeout_ms)
     }
 
@@ -346,14 +211,14 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn write_http_response(fd: i64, resp: HttpResp, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
-        let __xar_t18_tmp698 = resp;
+        let __xar_t18_tmp693 = resp;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":status")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":headers")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":body"))))) {
-            let status = ((__xar_t18_tmp698).get(&(sym(":status"))).cloned()).expect("record key present");
-            let hdrs = ((__xar_t18_tmp698).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let body = ((__xar_t18_tmp698).get(&(sym(":body"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp693).contains_key(&(sym(":status")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":headers")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":body"))))) {
+            let status = ((__xar_t18_tmp693).get(&(sym(":status"))).cloned()).expect("record key present");
+            let hdrs = ((__xar_t18_tmp693).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let body = ((__xar_t18_tmp693).get(&(sym(":body"))).cloned()).expect("record key present");
             write_http_response_parts(fd, status, hdrs, body, keep_alive, timeout_ms, head_p)
         } else {
             panic!("{}", "Match failure");
@@ -363,7 +228,7 @@ pub mod acr_http {
     /// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
     // local
     // !caps: !io
-    fn tls_write_http_response_parts(conn: tls::Tlsconnection, status: i64, hdrs: HttpRespHeaders, body: String, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
+    fn tls_write_http_response_parts(conn: tls::Tlsconnection, status: i64, hdrs: Httprespheaders, body: String, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
         let wire = format_http_response_parts(status, hdrs, body, keep_alive, head_p);
         tls::acr_tls_write(conn, wire)
     }
@@ -372,14 +237,14 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn tls_write_http_response(conn: tls::Tlsconnection, resp: HttpResp, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
-        let __xar_t18_tmp698 = resp;
+        let __xar_t18_tmp693 = resp;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":status")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":headers")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":body"))))) {
-            let status = ((__xar_t18_tmp698).get(&(sym(":status"))).cloned()).expect("record key present");
-            let hdrs = ((__xar_t18_tmp698).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let body = ((__xar_t18_tmp698).get(&(sym(":body"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp693).contains_key(&(sym(":status")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":headers")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":body"))))) {
+            let status = ((__xar_t18_tmp693).get(&(sym(":status"))).cloned()).expect("record key present");
+            let hdrs = ((__xar_t18_tmp693).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let body = ((__xar_t18_tmp693).get(&(sym(":body"))).cloned()).expect("record key present");
             tls_write_http_response_parts(conn, status, hdrs, body, keep_alive, head_p)
         } else {
             panic!("{}", "Match failure");
@@ -630,16 +495,16 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn tls_gate_call(st: HttpStreamHandle, wire: String, finish: bool) -> bool {
-        let __xar_t18_tmp698 = st;
+        let __xar_t18_tmp693 = st;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":tls-gate")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":tls-sid")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":tls-fd")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":timeout-ms"))))) {
-            let gate = ((__xar_t18_tmp698).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
-            let sid = ((__xar_t18_tmp698).get(&(sym(":tls-sid"))).cloned()).expect("record key present");
-            let raw_fd = ((__xar_t18_tmp698).get(&(sym(":tls-fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp698).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp693).contains_key(&(sym(":tls-gate")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":tls-sid")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":tls-fd")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms"))))) {
+            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
+            let sid = ((__xar_t18_tmp693).get(&(sym(":tls-sid"))).cloned()).expect("record key present");
+            let raw_fd = ((__xar_t18_tmp693).get(&(sym(":tls-fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
             let me: Pid<TlsGateAns> = self_();
             let nonce = sys_time_ns();
             let res = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (if (tmo > 0) { tmo } else { 15000 }), raw_fd);
@@ -647,40 +512,6 @@ pub mod acr_http {
         } else {
             None
         }
-    }
-
-    /// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
-    // local
-    fn stream_head_wire<K, U>(status: i64, hdrs: HashMap<K, U>, no_body: bool, raw: bool, ka_eff: bool) -> String {
-        let status_line = format_status_line(status);
-        let hdrs_out = (if al_truthy(&(raw)) { strip_framing_loop(hdrs, map_keys(hdrs)) } else { hdrs });
-        let ft = format_headers_tracked(
-            hdrs_out,
-            map_keys(hdrs_out),
-            vec![status_line],
-            None,
-            None,
-            None,
-            None,
-            true,
-            true
-        );
-        let h1 = al_at(ft, 0);
-        let has_conn = al_at(ft, 2);
-        let h2 = if (al_truthy(&(no_body)) || al_truthy(&(raw))) {
-            h1
-        } else {
-            cons("transfer-encoding: chunked\r\n", h1)
-        };
-        let h3 = if al_truthy(&(has_conn)) {
-            h2
-        } else {
-            cons(
-                (if al_truthy(&(ka_eff)) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }),
-                h2
-            )
-        };
-        bytes_concat(reverse(cons("\r\n", h3)))
     }
 
     /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
@@ -691,18 +522,18 @@ pub mod acr_http {
     /// connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
     // !caps: (!io !actors)
     pub fn acr_http_stream_start<K, U>(rq: HttpStreamReq, status0: i64, headers: Option<HashMap<K, U>>) -> HttpStreamHandle {
-        let __xar_t18_tmp698 = rq;
+        let __xar_t18_tmp693 = rq;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":method")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":version")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":keep-alive")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":write-timeout-ms"))))) {
-            let fd = ((__xar_t18_tmp698).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let method = ((__xar_t18_tmp698).get(&(sym(":method"))).cloned()).expect("record key present");
-            let version = ((__xar_t18_tmp698).get(&(sym(":version"))).cloned()).expect("record key present");
-            let req_ka = ((__xar_t18_tmp698).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp698).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":method")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":version")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms"))))) {
+            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
+            let version = ((__xar_t18_tmp693).get(&(sym(":version"))).cloned()).expect("record key present");
+            let req_ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
             let status = valid_http_status(status0);
             let no_body = al_or(status_no_body_p(status), || (method == "HEAD"));
             let raw = ((!al_truthy(&(no_body))) && (version == "HTTP/1.0"));
@@ -714,16 +545,16 @@ pub mod acr_http {
                 None
             };
             let wire = stream_head_wire(status, hdrs, no_body, raw, ka_eff);
-            let __xar_t18_tmp698_2 = rq;
+            let __xar_t18_tmp693_2 = rq;
             if (true &&
-                ((__xar_t18_tmp698_2).contains_key(&(sym(":tls-conn")))) &&
-                ((__xar_t18_tmp698_2).contains_key(&(sym(":tls-owner")))) &&
-                ((__xar_t18_tmp698_2).contains_key(&(sym(":tls-gate")))) &&
-                ((__xar_t18_tmp698_2).contains_key(&(sym(":tls-epoch"))))) {
-                let tls_conn = ((__xar_t18_tmp698_2).get(&(sym(":tls-conn"))).cloned()).expect("record key present");
-                let owner = ((__xar_t18_tmp698_2).get(&(sym(":tls-owner"))).cloned()).expect("record key present");
-                let gate = ((__xar_t18_tmp698_2).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
-                let epoch = ((__xar_t18_tmp698_2).get(&(sym(":tls-epoch"))).cloned()).expect("record key present");
+                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-conn")))) &&
+                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-owner")))) &&
+                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-gate")))) &&
+                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-epoch"))))) {
+                let tls_conn = ((__xar_t18_tmp693_2).get(&(sym(":tls-conn"))).cloned()).expect("record key present");
+                let owner = ((__xar_t18_tmp693_2).get(&(sym(":tls-owner"))).cloned()).expect("record key present");
+                let gate = ((__xar_t18_tmp693_2).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
+                let epoch = ((__xar_t18_tmp693_2).get(&(sym(":tls-epoch"))).cloned()).expect("record key present");
                 let me: Pid<TlsGateAns> = self_();
                 if (me == owner) {
                     let raw_fd = tls_conn_fd(tls_conn);
@@ -751,7 +582,7 @@ pub mod acr_http {
                         (sym(":raw"), None)
                     ])
                 }
-            } else if (true && ((__xar_t18_tmp698_2).contains_key(&(sym(":tls-conn"))))) {
+            } else if (true && ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-conn"))))) {
                 HashMap::from([
                     (sym(":fd"), fd),
                     (sym(":keep-alive"), None),
@@ -762,11 +593,11 @@ pub mod acr_http {
                 ])
             } else {
                 let ok = {
-                    let __xar_t18_tmp698_3 = net::acr_tcp_write_opt(fd, wire, tmo);
-                    if (__xar_t18_tmp698_3).is_none() {
+                    let __xar_t18_tmp693_3 = net::acr_tcp_write_opt(fd, wire, tmo);
+                    if (__xar_t18_tmp693_3).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp698_3;
+                        let nw = __xar_t18_tmp693_3;
                         (nw == wire.len())
                     }
                 };
@@ -788,32 +619,32 @@ pub mod acr_http {
     /// handle st (HTTP or HTTPS), returning t on success.
     // !caps: (!io !actors)
     pub fn acr_http_stream_chunk(st: HttpStreamHandle, data: String) -> bool {
-        let __xar_t18_tmp698 = st;
+        let __xar_t18_tmp693 = st;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":ok")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":no-body")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":timeout-ms")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":raw"))))) {
-            let ok = ((__xar_t18_tmp698).get(&(sym(":ok"))).cloned()).expect("record key present");
-            let no_body = ((__xar_t18_tmp698).get(&(sym(":no-body"))).cloned()).expect("record key present");
-            let fd = ((__xar_t18_tmp698).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp698).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
-            let raw = ((__xar_t18_tmp698).get(&(sym(":raw"))).cloned()).expect("record key present");
-            let gate = ((__xar_t18_tmp698).get(&(sym(":tls-gate"))).cloned());
+            ((__xar_t18_tmp693).contains_key(&(sym(":ok")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":no-body")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":raw"))))) {
+            let ok = ((__xar_t18_tmp693).get(&(sym(":ok"))).cloned()).expect("record key present");
+            let no_body = ((__xar_t18_tmp693).get(&(sym(":no-body"))).cloned()).expect("record key present");
+            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            let raw = ((__xar_t18_tmp693).get(&(sym(":raw"))).cloned()).expect("record key present");
+            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned());
             if (!al_truthy(&(ok))) {
                 None
             } else if (al_truthy(&(no_body)) || (data.len() == 0)) {
                 true
             } else {
                 let frame = (if al_truthy(&(raw)) { data } else { concat(int_to_hex(data.len()), "\r\n", data, "\r\n") });
-                let __xar_t18_tmp698_2 = gate;
-                if (__xar_t18_tmp698_2).is_none() {
-                    let __xar_t18_tmp698_3 = net::acr_tcp_write_opt(fd, frame, tmo);
-                    if (__xar_t18_tmp698_3).is_none() {
+                let __xar_t18_tmp693_2 = gate;
+                if (__xar_t18_tmp693_2).is_none() {
+                    let __xar_t18_tmp693_3 = net::acr_tcp_write_opt(fd, frame, tmo);
+                    if (__xar_t18_tmp693_3).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp698_3;
+                        let nw = __xar_t18_tmp693_3;
                         (nw == frame.len())
                     }
                 } else {
@@ -829,21 +660,21 @@ pub mod acr_http {
     /// returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
     // !caps: (!io !actors)
     pub fn acr_http_stream_end(st: HttpStreamHandle) -> HttpStreamDone {
-        let __xar_t18_tmp698 = st;
+        let __xar_t18_tmp693 = st;
         if (true &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":ok")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":keep-alive")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":no-body")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":raw")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp698).contains_key(&(sym(":timeout-ms"))))) {
-            let ok = ((__xar_t18_tmp698).get(&(sym(":ok"))).cloned()).expect("record key present");
-            let ka = ((__xar_t18_tmp698).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-            let no_body = ((__xar_t18_tmp698).get(&(sym(":no-body"))).cloned()).expect("record key present");
-            let raw = ((__xar_t18_tmp698).get(&(sym(":raw"))).cloned()).expect("record key present");
-            let fd = ((__xar_t18_tmp698).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp698).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
-            let gate = ((__xar_t18_tmp698).get(&(sym(":tls-gate"))).cloned());
+            ((__xar_t18_tmp693).contains_key(&(sym(":ok")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":no-body")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":raw")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms"))))) {
+            let ok = ((__xar_t18_tmp693).get(&(sym(":ok"))).cloned()).expect("record key present");
+            let ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+            let no_body = ((__xar_t18_tmp693).get(&(sym(":no-body"))).cloned()).expect("record key present");
+            let raw = ((__xar_t18_tmp693).get(&(sym(":raw"))).cloned()).expect("record key present");
+            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned());
             if (!al_truthy(&(ok))) {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
             } else if (!gate.is_none()) {
@@ -857,11 +688,11 @@ pub mod acr_http {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), ka), (sym(":ok"), true)])
             } else {
                 let wrote_ok = {
-                    let __xar_t18_tmp698_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
-                    if (__xar_t18_tmp698_2).is_none() {
+                    let __xar_t18_tmp693_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
+                    if (__xar_t18_tmp693_2).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp698_2;
+                        let nw = __xar_t18_tmp693_2;
                         (nw == 5)
                     }
                 };
@@ -876,38 +707,6 @@ pub mod acr_http {
         }
     }
 
-    /// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
-    /// hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
-    // local
-    fn strip_framing_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> HashMap<K, U> {
-        if keys.is_none() {
-            hdrs
-        } else {
-            let k0 = head(keys);
-            let name = http_trim_ows(k0.to_string());
-            let n = name.len();
-            let drop = al_or(
-                (if (n == 14) { http_eq_ci_slice_p(name, 0, 14, "content-length") } else { None }),
-                || al_or(
-                    (if (n == 17) { http_eq_ci_slice_p(name, 0, 17, "transfer-encoding") } else { None }),
-                    || (if (n == 10) { http_eq_ci_slice_p(name, 0, 10, "connection") } else { None })
-                )
-            );
-            strip_framing_loop((if al_truthy(&(drop)) { map_del(hdrs, k0) } else { hdrs }), tail(keys))
-        }
-    }
-
-    /// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
-    // local
-    fn copy_str_headers<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: HashMap<String, String>) -> HashMap<String, String> {
-        if keys.is_none() {
-            acc
-        } else {
-            let k0 = head(keys);
-            copy_str_headers(hdrs, tail(keys), map_put(acc, k0.to_string(), hdrs.get(k0).to_string()))
-        }
-    }
-
     /// Read path into a buffered HTTP response for HTTPS or fd-less requests, turning any read failure into 404.
     // local
     // !caps: (!fs-ro !try)
@@ -917,7 +716,11 @@ pub mod acr_http {
                 read_file(path)
             })
         );
-        let hdrs_tls = copy_str_headers(hdrs, map_keys(hdrs), (if al_truthy(&(closes)) { HashMap::from([("connection", "close")]) } else { HashMap::new() }));
+        let hdrs_tls = copy_str_headers(
+            hdrs,
+            map_keys(hdrs),
+            (if al_truthy(&(closes)) { HashMap::from([("connection", "close")]) } else { HashMap::new() })
+        );
         if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok")) && stringp(al_at(rd, 1))) {
             acr_http_response(status, hdrs_tls, al_at(rd, 1))
         } else {
@@ -958,11 +761,11 @@ pub mod acr_http {
         if ((body_cnt + wire.len()) > 1152921504606846975) {
             acr_http_text(500, "Internal Server Error")
         } else {
-            let __xar_t18_tmp698 = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
+            if (__xar_t18_tmp693).is_none() {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
             } else {
-                let nw = __xar_t18_tmp698;
+                let nw = __xar_t18_tmp693;
                 if (nw < 0) {
                     acr_http_text(404, "Not Found")
                 } else {
@@ -995,26 +798,26 @@ pub mod acr_http {
         } else if (head(st) > 1152921504606846975) {
             acr_http_text(500, "Internal Server Error")
         } else {
-            let __xar_t18_tmp698 = rq;
-            if (true && ((__xar_t18_tmp698).contains_key(&(sym(":tls-conn"))))) {
+            let __xar_t18_tmp693 = rq;
+            if (true && ((__xar_t18_tmp693).contains_key(&(sym(":tls-conn"))))) {
                 send_file_read_fallback(status, hdrs, closes, path)
             } else if (true &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":fd")))) &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":method"))))) {
-                let __xar_t18_tmp699 = if ((__xar_t18_tmp698).contains_key(&(sym(":keep-alive")))) {
-                    ((__xar_t18_tmp698).get(&(sym(":keep-alive"))).cloned()).expect("record key present")
+                ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
+                ((__xar_t18_tmp693).contains_key(&(sym(":method"))))) {
+                let __xar_t18_tmp694 = if ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) {
+                    ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present")
                 } else {
                     None
                 };
-                let __xar_t18_tmp700 = if ((__xar_t18_tmp698).contains_key(&(sym(":write-timeout-ms")))) {
-                    ((__xar_t18_tmp698).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp695 = if ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms")))) {
+                    ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
                 } else {
                     15000
                 };
-                let fd = ((__xar_t18_tmp698).get(&(sym(":fd"))).cloned()).expect("record key present");
-                let method = ((__xar_t18_tmp698).get(&(sym(":method"))).cloned()).expect("record key present");
-                let req_ka = __xar_t18_tmp699;
-                let tmo = __xar_t18_tmp700;
+                let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
+                let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
+                let req_ka = __xar_t18_tmp694;
+                let tmo = __xar_t18_tmp695;
                 send_file_zero_copy(fd, method, req_ka, tmo, status, hdrs, closes, path, head(st))
             } else {
                 send_file_read_fallback(status, hdrs, closes, path)
@@ -1071,11 +874,11 @@ pub mod acr_http {
                 index_routes(tail(routes), al_wrap((rank + 1)), exact, cons(rank, dynamic))
             } else {
                 let paths = {
-                    let __xar_t18_tmp698 = exact.get(method);
-                    if (__xar_t18_tmp698).is_none() {
+                    let __xar_t18_tmp693 = exact.get(method);
+                    if (__xar_t18_tmp693).is_none() {
                         HashMap::new()
                     } else {
-                        let old = __xar_t18_tmp698;
+                        let old = __xar_t18_tmp693;
                         old
                     }
                 };
@@ -1145,18 +948,18 @@ pub mod acr_http {
             let dynamic = tail(table);
             let entries: Vec<Route> = apply(vec, routes);
             (|req: RouteReq| {
-                let __xar_t18_tmp698 = req;
-                if (mapp(__xar_t18_tmp698) &&
-                    ((__xar_t18_tmp698).contains_key(&(sym(":method")))) &&
-                    ((__xar_t18_tmp698).contains_key(&(sym(":path"))))) {
-                    let method = ((__xar_t18_tmp698).get(&(sym(":method"))).cloned()).expect("record key present");
-                    let path = ((__xar_t18_tmp698).get(&(sym(":path"))).cloned()).expect("record key present");
+                let __xar_t18_tmp693 = req;
+                if (mapp(__xar_t18_tmp693) &&
+                    ((__xar_t18_tmp693).contains_key(&(sym(":method")))) &&
+                    ((__xar_t18_tmp693).contains_key(&(sym(":path"))))) {
+                    let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
+                    let path = ((__xar_t18_tmp693).get(&(sym(":path"))).cloned()).expect("record key present");
                     let hit = {
-                        let __xar_t18_tmp698_2 = exact.get(method);
-                        if (__xar_t18_tmp698_2).is_none() {
+                        let __xar_t18_tmp693_2 = exact.get(method);
+                        if (__xar_t18_tmp693_2).is_none() {
                             None
                         } else {
-                            let by_path = __xar_t18_tmp698_2;
+                            let by_path = __xar_t18_tmp693_2;
                             by_path.get(path)
                         }
                     };
@@ -1184,7 +987,7 @@ pub mod acr_http {
 
     /// Coerce a runtime-checked map into HttpRespHeaders at the shallow container guard boundary.
     // local
-    fn coerce_resp_hdrs(h: HttpRespHeaders) -> HttpRespHeaders {
+    fn coerce_resp_hdrs(h: Httprespheaders) -> Httprespheaders {
         h
     }
 
@@ -1234,19 +1037,12 @@ pub mod acr_http {
         r
     }
 
-    /// Tail-invokes a legacy handler so AIR lowers funcall to tailcall.clo instead of rt_b_funcall.
-    // local
-    // !caps: !dyn
-    fn invoke_legacy_raw<H, R, O>(fn0: H, req0: R) -> O {
-        (if (0 == 1) { sym("fn") } else { fn0 })((if (0 == 1) { sym("req") } else { req0 }))
-    }
-
     /// Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut.
     // local
     // !caps: !dyn
     fn wrap_legacy_handler<H>(handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
         (|req| {
-            let out = invoke_legacy_raw(handler, req);
+            let out = (if (0 == 1) { sym("fn") } else { handler })((if (0 == 1) { sym("req") } else { req }));
             let res = (if (0 == 1) { sym("res") } else { out });
             if (!mapp(res)) {
                 acr_http_text(500, "Invalid Handler Response")
@@ -1301,8 +1097,45 @@ pub mod acr_http {
         }
     }
 
+    /// Dispatches a single exact 4..8B legacy route with direct closure call and zero-tag-check 32-bit path compares.
+    // local
+    // !caps: !dyn
+    fn legacy_single_exact_4_8<H>(method: String, plen: i64, w0: i64, off1: i64, w1: i64, handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
+        (|req| {
+            if (!mapp(req)) {
+                acr_http_text(404, "Not Found")
+            } else {
+                let m = req.get(sym(":method"));
+                let p = req.get(sym(":path"));
+                if ((al_eq(method, m) || (method == m)) &&
+                    stringp(p) &&
+                    al_eq(p.len(), plen) &&
+                    al_eq(bytes_u32_at(p, 0), w0) &&
+                    al_eq(bytes_u32_at(p, off1), w1)) {
+                    let out = (if (0 == 1) { sym("fn") } else { handler })((if (0 == 1) { sym("req") } else { req }));
+                    let res = (if (0 == 1) { sym("res") } else { out });
+                    if (!mapp(res)) {
+                        acr_http_text(500, "Invalid Handler Response")
+                    } else if (al_eq(res.len(), 3) &&
+                        al_truthy(&({
+                            let st = res.get(sym(":status"));
+                            (if al_truthy(&(fixnump(st))) { ((st >= 100) && (st <= 999)) } else { None })
+                        })) &&
+                        mapp(res.get(sym(":headers"))) &&
+                        stringp(res.get(sym(":body")))) {
+                        out
+                    } else {
+                        normalize_handler_map(res)
+                    }
+                } else {
+                    acr_http_text(404, "Not Found")
+                }
+            }
+        })
+    }
+
     /// Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
-    /// 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
+    /// typed-capture direct-call closure and keeps a compact fused closure for wildcard or non-4..8B paths.
     // local
     // !caps: !dyn
     fn legacy_single_exact_router<H>(method0: String, path: String, handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
@@ -1310,40 +1143,7 @@ pub mod acr_http {
         let any_method = (method == "*");
         let plen = path.len();
         if ((!al_truthy(&(any_method))) && (plen >= 4) && (plen <= 8)) {
-            let w0 = bytes_u32_at(path, 0);
-            let off1 = al_wrap((plen - 4));
-            let w1 = bytes_u32_at(path, al_wrap((plen - 4)));
-            (|req| {
-                if (!mapp(req)) {
-                    acr_http_text(404, "Not Found")
-                } else {
-                    let m = req.get(sym(":method"));
-                    let p = req.get(sym(":path"));
-                    if ((al_eq(method, m) || (method == m)) &&
-                        stringp(p) &&
-                        (p.len() == plen) &&
-                        (bytes_u32_at(p, 0) == w0) &&
-                        (bytes_u32_at(p, off1) == w1)) {
-                        let out = invoke_legacy_raw(handler, req);
-                        let res = (if (0 == 1) { sym("res") } else { out });
-                        if (!mapp(res)) {
-                            acr_http_text(500, "Invalid Handler Response")
-                        } else if ((res.len() == 3) &&
-                            al_truthy(&({
-                                let st = res.get(sym(":status"));
-                                (if al_truthy(&(fixnump(st))) { ((st >= 100) && (st <= 999)) } else { None })
-                            })) &&
-                            mapp(res.get(sym(":headers"))) &&
-                            stringp(res.get(sym(":body")))) {
-                            out
-                        } else {
-                            normalize_handler_map(res)
-                        }
-                    } else {
-                        acr_http_text(404, "Not Found")
-                    }
-                }
-            })
+            legacy_single_exact_4_8(method, plen, bytes_u32_at(path, 0), al_wrap((plen - 4)), bytes_u32_at(path, al_wrap((plen - 4))), handler)
         } else {
             (|req| {
                 if (!mapp(req)) {
@@ -1354,7 +1154,7 @@ pub mod acr_http {
                     if ((al_truthy(&(any_method)) || al_eq(method, m) || (method == m)) &&
                         stringp(p) &&
                         (al_eq(path, p) || (path == p))) {
-                        let out = invoke_legacy_raw(handler, req);
+                        let out = (if (0 == 1) { sym("fn") } else { handler })((if (0 == 1) { sym("req") } else { req }));
                         let res = (if (0 == 1) { sym("res") } else { out });
                         if (!mapp(res)) {
                             acr_http_text(500, "Invalid Handler Response")
@@ -1431,7 +1231,14 @@ pub mod acr_http {
             let body = (if stringp(b0) { b0 } else { "" });
             if ((!type_line.is_none()) && (!line.is_none())) {
                 let conn = (if al_truthy(&(ka)) { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" });
-                let wire = format_simple_response(line, type_line, conn, (if al_truthy(&(head_p)) { "" } else { body }), body.len(), None);
+                let wire = format_simple_response(
+                    line,
+                    type_line,
+                    conn,
+                    (if al_truthy(&(head_p)) { "" } else { body }),
+                    body.len(),
+                    None
+                );
                 (if al_truthy(&(write_http_wire(fd, wire, wr_tmo))) { ka } else { None })
             } else {
                 let keep = if al_truthy(&(ka)) {
@@ -1450,7 +1257,7 @@ pub mod acr_http {
 
     /// Last canonical keep-alive response on this connection: #(status body content-type wire wire-len head-p headers
     /// resp). Kept as a tuple so per-request slot-7 identity reads avoid a struct-accessor HttpResp record check.
-    pub type WireCache = (i64, String, Option<String>, String, i64, bool, Option<HttpRespHeaders>, Option<HttpResp>);
+    pub type WireCache = (i64, String, Option<String>, String, i64, bool, Option<Httprespheaders>, Option<HttpResp>);
 
     /// Start each connection with no response to reuse.
     // local
@@ -1477,7 +1284,7 @@ pub mod acr_http {
         }
     }
 
-    /// Handle a response that missed the cached-response pointer hit in serve-keep-alive or conn-serve-repeated.
+    /// Handle a response that missed the cached-response pointer hit in serve-keep-alive, conn-serve-exact, or conn-serve-memo.
     // local
     // !caps: !io
     fn serve_keep_alive_miss<V>(fd: i64, resp: HashMap<Symbol, V>, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
@@ -1501,11 +1308,11 @@ pub mod acr_http {
     fn serve_keep_alive<V, Q>(fd: i64, handler: impl Fn(Q) -> HashMap<Symbol, V>, req: Q, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
         let resp = handler(req);
         if (al_eq(resp, al_at(cache, 7)) && (!resp.is_none()) && al_eq(head_p, al_at(cache, 5))) {
-            let __xar_t18_tmp698 = net::acr_tcp_write_opt(fd, al_at(cache, 3), wr_tmo);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
+            if (__xar_t18_tmp693).is_none() {
                 None
             } else {
-                let nw = __xar_t18_tmp698;
+                let nw = __xar_t18_tmp693;
                 if (nw == al_at(cache, 4)) {
                     cache
                 } else {
@@ -1532,11 +1339,11 @@ pub mod acr_http {
             al_eq(body0, al_at(cache, 1)) &&
             al_eq(ct, al_at(cache, 2)) &&
             al_eq(head_p, al_at(cache, 5))) {
-            let __xar_t18_tmp698 = net::acr_tcp_write_opt(fd, al_at(cache, 3), wr_tmo);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
+            if (__xar_t18_tmp693).is_none() {
                 None
             } else {
-                let nw = __xar_t18_tmp698;
+                let nw = __xar_t18_tmp693;
                 if (nw == al_at(cache, 4)) {
                     cache
                 } else {
@@ -1547,7 +1354,14 @@ pub mod acr_http {
             let line = (if (status == 200) { "HTTP/1.1 200 OK\r\n" } else { (if (status == 404) { "HTTP/1.1 404 Not Found\r\n" } else { None }) });
             let type_line = (if ((!line.is_none()) && (!ct.is_none())) { canonical_content_type_line(ct) } else { None });
             if ((!line.is_none()) && (!type_line.is_none()) && stringp(ct)) {
-                let wire = format_simple_response(line, type_line, "connection: keep-alive\r\n\r\n", (if al_truthy(&(head_p)) { "" } else { body0 }), body0.len(), None);
+                let wire = format_simple_response(
+                    line,
+                    type_line,
+                    "connection: keep-alive\r\n\r\n",
+                    (if al_truthy(&(head_p)) { "" } else { body0 }),
+                    body0.len(),
+                    None
+                );
                 if al_truthy(&(write_http_wire(fd, wire, wr_tmo))) {
                     vec![
                         (if (status == 200) { 200 } else { 404 }),
@@ -1574,7 +1388,20 @@ pub mod acr_http {
         }
     }
 
-    /// Inline 7-byte SWAR visible ASCII test [32..126] (private to acr_http for closed-world inlining in conn-memo-delta).
+    /// Inline 7-byte SWAR visible non-space ASCII test [33..126]: proves both RFC 9112 non-CTL and zero OWS in one check.
+    // local
+    fn vis_nosp_word7_p(w: i64) -> bool {
+        let high = 36170086419038336;
+        (
+            ((w & high) == 0) &&
+            (
+                ((al_wrap(((w | high) - 9325100404908321)) & high) == high) &&
+                ((al_wrap((w + 282578800148737)) & high) == 0)
+            )
+        )
+    }
+
+    /// Inline 7-byte SWAR visible ASCII test [32..126] (private to acr_http for closed-world inlining in memo-extract-slow).
     // local
     fn vis_word7_p(w: i64) -> bool {
         let high = 36170086419038336;
@@ -1587,40 +1414,49 @@ pub mod acr_http {
         )
     }
 
-    /// Private zero-guard keep-alive memo delta fast path (status 2 = updated, 1 = exact repeat, 0 = full parse).
+    /// Serve the first single-header-delta request after try-delta-step succeeds, then enter the unpacked memo loop.
     // local
-    fn conn_memo_delta<U>(chunk: String, w: String, req: HashMap<Symbol, U>, hdrs: Httpheaders, memo: Deltamemo) -> (i64, HashMap<Symbol, U>, Httpheaders, Option<Deltamemo>) {
-        let cn = chunk.len();
-        let vlo0 = al_at(memo, 2);
-        let nel = al_wrap((cn - al_at(memo, 3)));
-        if (!((cn <= 256) &&
-            (vlo0 <= nel) &&
-            al_truthy(&(string_eq_at(chunk, nel, al_at(memo, 1)))) &&
-            al_truthy(&(string_eq_at(chunk, 0, al_at(memo, 0)))))) {
-            try_delta_step(chunk, w, req, hdrs, al_at(memo, 4))
-        } else if ((cn == w.len()) &&
-            ((vlo0 == nel) ||
-                ((al_at(chunk, al_wrap((nel - 1))) == al_at(w, al_wrap((nel - 1)))) &&
-                    (http_common_prefix_len(chunk, w, vlo0, nel) == nel)))) {
-            (1, req, hdrs, memo)
-        } else if (!(al_truthy(&({
-            let vl = al_wrap((nel - vlo0));
-            if (vl <= 0) {
-                true
-            } else if ((vl >= 8) && (vl <= 14)) {
-                if (al_truthy(&(vis_word7_p(bytes_u56_at(chunk, vlo0)))) &&
-                    al_truthy(&(vis_word7_p(bytes_u56_at(chunk, al_wrap((nel - 7))))))) {
-                    true
-                } else {
-                    http_no_ctl_p(chunk, vlo0, nel)
-                }
-            } else if ((vl <= 7) && (nel >= 7) && al_truthy(&(vis_word7_p(bytes_u56_at(chunk, al_wrap((nel - 7))))))) {
-                true
+    // !caps: (!io !actors !e)
+    fn conn_serve_delta_enter<V, U, R>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, nwire: String, nreq: HashMap<Symbol, U>, nhdrs: Httpheaders, memo: Deltamemo, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache, cwire: String, cwlen: i64, cresp: R) -> Symbol {
+        let resp = handler((if (0 == 1) { sym("req") } else { nreq }));
+        let wlen = nwire.len();
+        let suflen = al_at(memo, 3);
+        let wel = al_wrap((wlen - suflen));
+        let wtail7 = (if (wel >= 7) { bytes_u56_at(nwire, al_wrap((wel - 7))) } else { -1 });
+        if ((!cresp.is_none()) && al_eq(resp, cresp)) {
+            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+            if (__xar_t18_tmp693).is_none() {
+                sym("done")
             } else {
-                http_no_ctl_p(chunk, vlo0, nel)
+                let nw = __xar_t18_tmp693;
+                if (nw == cwlen) {
+                    conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                } else {
+                    sym("done")
+                }
             }
-        })))) {
-            (0, req, hdrs, None)
+        } else {
+            let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+            if (__xar_t18_tmp693).is_none() {
+                sym("done")
+            } else {
+                let nc = __xar_t18_tmp693;
+                conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
+            }
+        }
+    }
+
+    /// Cold fallback for conn-serve-memo when the inline 7-byte SWAR fast path sees OWS, obs-text, long values or CTLs.
+    // local
+    fn memo_extract_slow(chunk: String, vlo0: i64, nel: i64) -> Option<String> {
+        let vl = al_wrap((nel - vlo0));
+        if (!(al_truthy(&((if (vl <= 0) { true } else { (if ((vl >= 8) && (vl <= 14)) { if (al_truthy(&(vis_word7_p(bytes_u56_at(chunk, vlo0)))) &&
+                al_truthy(&(vis_word7_p(bytes_u56_at(chunk, al_wrap((nel - 7))))))) {
+            true
+        } else {
+            http_no_ctl_p(chunk, vlo0, nel)
+        } } else { (if ((vl <= 7) && (nel >= 7) && al_truthy(&(vis_word7_p(bytes_u56_at(chunk, al_wrap((nel - 7))))))) { true } else { http_no_ctl_p(chunk, vlo0, nel) }) }) }))))) {
+            None
         } else {
             let v1 = al_wrap((vlo0 + 1));
             let vlo = if ((vlo0 < nel) && (al_at(chunk, vlo0) <= 32)) {
@@ -1637,67 +1473,170 @@ pub mod acr_http {
             } else {
                 nel
             };
-            let nhdrs = map_put(hdrs, al_at(memo, 4), if (vlo < vhi) {
+            if (vlo < vhi) {
                 (&chunk[vlo..vhi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             } else {
                 ""
-            });
-            let nreq = map_put(req, sym(":headers"), (if (0 == 1) { req.get(sym(":headers")) } else { nhdrs }));
-            (2, nreq, nhdrs, memo)
+            }
         }
     }
 
-    /// Serves repeated or single-header-delta GET/HEAD keep-alive requests without re-parsing the head or boxing a
-    /// TcpReq vector; falls back to conn-serve-loop on any other frame.
+    /// Unpacked direct keep-alive loop for single-header-delta GET/HEAD requests; runs handlers outside any arena so
+    /// large FBIP vectors keep in-place updates and fresh dynamic responses never trigger old-gen arena evacuation.
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_repeated<V, U>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, req: HashMap<Symbol, U>, hdrs: Httpheaders, memo: Option<Deltamemo>, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
-        let __xar_t18_tmp698 = net::acr_tcp_read_opt(fd, want, rd_tmo);
-        if (__xar_t18_tmp698).is_none() {
+    fn conn_serve_memo<V, U, R>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, wlen: i64, wtail7: i64, req: HashMap<Symbol, U>, hdrs: Httpheaders, pre: String, suf: String, vlo0: i64, suflen: i64, key: String, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache, cwire: String, cwlen: i64, cresp: R) -> Symbol {
+        let chunk = __acr_rt_tcp_read(fd, want, rd_tmo);
+        if (!stringp(chunk)) {
             sym("timeout")
         } else {
-            let chunk = __xar_t18_tmp698;
             let cn = chunk.len();
+            let nel = al_wrap((cn - suflen));
             if (cn == 0) {
                 sym("eof")
             } else if (rem_reqs <= 1) {
                 conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, make_prev_req((if (0 == 1) { sym("req") } else { req }), wire))
+            } else if ((cn > 256) ||
+                (nel < vlo0) ||
+                (!(al_truthy(&(string_eq_at(chunk, nel, suf))))) ||
+                (!(al_truthy(&(string_eq_at(chunk, 0, pre)))))) {
+                let (st, nreq, nhdrs, nmemo): (i64, HashMap<Symbol, U>, Httpheaders, Option<Deltamemo>) = try_delta_step(chunk, wire, req, hdrs, key);
+                if ((st == 2) && (!nmemo.is_none())) {
+                    conn_serve_delta_enter(fd, handler, cfg, rem_reqs, chunk, nreq, nhdrs, nmemo, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                } else {
+                    conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, make_prev_req((if (0 == 1) { sym("req") } else { req }), wire))
+                }
             } else {
-                let (st, nreq, nhdrs, nmemo): (i64, HashMap<Symbol, U>, Httpheaders, Option<Deltamemo>) = if memo.is_none() {
-        if ((cn == wire.len()) && al_truthy(&(string_eq_at(chunk, 0, wire)))) {
-            (1, req, hdrs, None)
-        } else {
-            try_delta_step(chunk, wire, req, hdrs, "")
-        }
-    } else {
-        conn_memo_delta(chunk, wire, req, hdrs, memo)
-    };
-                if (st > 0) {
-                    let nwire = (if (st == 1) { wire } else { chunk });
-                    let resp = handler((if (0 == 1) { sym("req") } else { nreq }));
-                    if (al_eq(resp, al_at(cache, 7)) && (!resp.is_none()) && al_eq(head_p, al_at(cache, 5))) {
-                        let __xar_t18_tmp698_2 = net::acr_tcp_write_opt(fd, al_at(cache, 3), wr_tmo);
-                        if (__xar_t18_tmp698_2).is_none() {
+                let has_t7 = (nel >= 7);
+                let tail7 = (if al_truthy(&(has_t7)) { bytes_u56_at(chunk, al_wrap((nel - 7))) } else { -1 });
+                let same_val = if (cn == wlen) {
+                    if (vlo0 == nel) {
+                        true
+                    } else {
+                        if al_truthy(&(if (al_truthy(&(has_t7)) && (wtail7 >= 0)) {
+                                (tail7 == wtail7)
+                            } else {
+                                (al_at(chunk, al_wrap((nel - 1))) == al_at(wire, al_wrap((nel - 1))))
+                            })) {
+                            (http_common_prefix_len(chunk, wire, vlo0, nel) == nel)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if al_truthy(&(same_val)) {
+                    let resp = handler((if (0 == 1) { sym("req") } else { req }));
+                    if ((!cresp.is_none()) && al_eq(resp, cresp)) {
+                        let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                        if (__xar_t18_tmp693).is_none() {
                             sym("done")
                         } else {
-                            let nw = __xar_t18_tmp698_2;
-                            if (nw == al_at(cache, 4)) {
-                                conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, nreq, nhdrs, nmemo, head_p, want, rd_tmo, wr_tmo, cache)
+                            let nw = __xar_t18_tmp693;
+                            if (nw == cwlen) {
+                                conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                             } else {
                                 sym("done")
                             }
                         }
                     } else {
-                        let __xar_t18_tmp698_2 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-                        if (__xar_t18_tmp698_2).is_none() {
+                        let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                        if (__xar_t18_tmp693).is_none() {
                             sym("done")
                         } else {
-                            let next = __xar_t18_tmp698_2;
-                            conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, nreq, nhdrs, nmemo, head_p, want, rd_tmo, wr_tmo, next)
+                            let nc = __xar_t18_tmp693;
+                            conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
                         }
                     }
                 } else {
+                    let vl = al_wrap((nel - vlo0));
+                    let val = (if ((vl >= 8) &&
+                        (vl <= 14) &&
+                        al_truthy(&(has_t7)) &&
+                        al_truthy(&(vis_nosp_word7_p(bytes_u56_at(chunk, vlo0)))) &&
+                        al_truthy(&(vis_nosp_word7_p(tail7)))) { (&chunk[vlo0..nel] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if ((vl > 0) && (vl <= 7) && al_truthy(&(has_t7)) && al_truthy(&(vis_nosp_word7_p(tail7)))) { (&chunk[vlo0..nel] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { memo_extract_slow(chunk, vlo0, nel) }) });
+                    if val.is_none() {
+                        let (st, nreq, nhdrs, nmemo): (i64, HashMap<Symbol, U>, Httpheaders, Option<Deltamemo>) = try_delta_step(chunk, wire, req, hdrs, key);
+                        if ((st == 2) && (!nmemo.is_none())) {
+                            conn_serve_delta_enter(fd, handler, cfg, rem_reqs, chunk, nreq, nhdrs, nmemo, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                        } else {
+                            conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, make_prev_req((if (0 == 1) { sym("req") } else { req }), wire))
+                        }
+                    } else {
+                        let nhdrs = map_put(hdrs, key, val);
+                        let nreq = map_put(req, sym(":headers"), (if (0 == 1) { req.get(sym(":headers")) } else { nhdrs }));
+                        let resp = handler((if (0 == 1) { sym("req") } else { nreq }));
+                        if ((!cresp.is_none()) && al_eq(resp, cresp)) {
+                            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                            if (__xar_t18_tmp693).is_none() {
+                                sym("done")
+                            } else {
+                                let nw = __xar_t18_tmp693;
+                                if (nw == cwlen) {
+                                    conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                                } else {
+                                    sym("done")
+                                }
+                            }
+                        } else {
+                            let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                            if (__xar_t18_tmp693).is_none() {
+                                sym("done")
+                            } else {
+                                let nc = __xar_t18_tmp693;
+                                conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct keep-alive loop for byte-identical GET/HEAD requests; promotes to conn-serve-memo on a single non-framing
+    /// header delta, or falls back to conn-serve-loop on any other frame without opening an arena around user handlers.
+    // local
+    // !caps: (!io !actors !e)
+    fn conn_serve_exact<V, U, R>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, wlen: i64, req: HashMap<Symbol, U>, hdrs: Httpheaders, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache, cwire: String, cwlen: i64, cresp: R) -> Symbol {
+        let chunk = __acr_rt_tcp_read(fd, want, rd_tmo);
+        if (!stringp(chunk)) {
+            sym("timeout")
+        } else {
+            let cn = chunk.len();
+            if (cn == 0) {
+                sym("eof")
+            } else if (rem_reqs <= 1) {
+                conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, make_prev_req((if (0 == 1) { sym("req") } else { req }), wire))
+            } else if ((!(cn == wlen)) || (!(al_truthy(&(string_eq_at(chunk, 0, wire)))))) {
+                let (st, nreq, nhdrs, nmemo): (i64, HashMap<Symbol, U>, Httpheaders, Option<Deltamemo>) = try_delta_step(chunk, wire, req, hdrs, "");
+                if ((st == 2) && (!nmemo.is_none())) {
+                    conn_serve_delta_enter(fd, handler, cfg, rem_reqs, chunk, nreq, nhdrs, nmemo, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                } else {
                     conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, make_prev_req((if (0 == 1) { sym("req") } else { req }), wire))
+                }
+            } else {
+                let resp = handler((if (0 == 1) { sym("req") } else { req }));
+                if ((!cresp.is_none()) && al_eq(resp, cresp)) {
+                    let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                    if (__xar_t18_tmp693).is_none() {
+                        sym("done")
+                    } else {
+                        let nw = __xar_t18_tmp693;
+                        if (nw == cwlen) {
+                            conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
+                        } else {
+                            sym("done")
+                        }
+                    }
+                } else {
+                    let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                    if (__xar_t18_tmp693).is_none() {
+                        sym("done")
+                    } else {
+                        let nc = __xar_t18_tmp693;
+                        conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
+                    }
                 }
             }
         }
@@ -1711,16 +1650,16 @@ pub mod acr_http {
         if (rem_reqs <= 0) {
             sym("max-requests")
         } else {
-            let __xar_t18_tmp698 = cfg;
-            if (mapp(__xar_t18_tmp698) &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":read-timeout-ms")))) &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":write-timeout-ms")))) &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":max-header-bytes")))) &&
-                ((__xar_t18_tmp698).contains_key(&(sym(":max-body-bytes"))))) {
-                let rd_tmo = ((__xar_t18_tmp698).get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present");
-                let wr_tmo = ((__xar_t18_tmp698).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
-                let max_hdr = ((__xar_t18_tmp698).get(&(sym(":max-header-bytes"))).cloned()).expect("record key present");
-                let max_body = ((__xar_t18_tmp698).get(&(sym(":max-body-bytes"))).cloned()).expect("record key present");
+            let __xar_t18_tmp693 = cfg;
+            if (mapp(__xar_t18_tmp693) &&
+                ((__xar_t18_tmp693).contains_key(&(sym(":read-timeout-ms")))) &&
+                ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms")))) &&
+                ((__xar_t18_tmp693).contains_key(&(sym(":max-header-bytes")))) &&
+                ((__xar_t18_tmp693).contains_key(&(sym(":max-body-bytes"))))) {
+                let rd_tmo = ((__xar_t18_tmp693).get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present");
+                let wr_tmo = ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
+                let max_hdr = ((__xar_t18_tmp693).get(&(sym(":max-header-bytes"))).cloned()).expect("record key present");
+                let max_body = ((__xar_t18_tmp693).get(&(sym(":max-body-bytes"))).cloned()).expect("record key present");
                 let rr = read_http_request_from(fd, buf, start, rd_tmo, max_hdr, max_body, wr_tmo, prev);
                 let req0 = al_at(rr, 2);
                 if ((!(al_eq(al_at(rr, 0), sym("ok")))) || req0.is_none()) {
@@ -1736,14 +1675,14 @@ pub mod acr_http {
                     }
                     tag
                 } else {
-                    let __xar_t18_tmp698_2 = req0;
-                    if (mapp(__xar_t18_tmp698_2) &&
-                        ((__xar_t18_tmp698_2).contains_key(&(sym(":keep-alive")))) &&
-                        ((__xar_t18_tmp698_2).contains_key(&(sym(":method")))) &&
-                        ((__xar_t18_tmp698_2).contains_key(&(sym(":headers"))))) {
-                        let req_ka = ((__xar_t18_tmp698_2).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-                        let method = ((__xar_t18_tmp698_2).get(&(sym(":method"))).cloned()).expect("record key present");
-                        let hdrs = ((__xar_t18_tmp698_2).get(&(sym(":headers"))).cloned()).expect("record key present");
+                    let __xar_t18_tmp693_2 = req0;
+                    if (mapp(__xar_t18_tmp693_2) &&
+                        ((__xar_t18_tmp693_2).contains_key(&(sym(":keep-alive")))) &&
+                        ((__xar_t18_tmp693_2).contains_key(&(sym(":method")))) &&
+                        ((__xar_t18_tmp693_2).contains_key(&(sym(":headers"))))) {
+                        let req_ka = ((__xar_t18_tmp693_2).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+                        let method = ((__xar_t18_tmp693_2).get(&(sym(":method"))).cloned()).expect("record key present");
+                        let hdrs = ((__xar_t18_tmp693_2).get(&(sym(":headers"))).cloned()).expect("record key present");
                         let next_buf = al_at(rr, 3);
                         let next_start = al_at(rr, 4);
                         let ka = (if al_truthy(&(req_ka)) { (rem_reqs > 1) } else { None });
@@ -1753,14 +1692,14 @@ pub mod acr_http {
                             serve_tcp_request(fd, handler, req, None, head_p, wr_tmo);
                             sym("done")
                         } else {
-                            let __xar_t18_tmp698_3 = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
-                            if (__xar_t18_tmp698_3).is_none() {
+                            let __xar_t18_tmp693_3 = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
+                            if (__xar_t18_tmp693_3).is_none() {
                                 sym("done")
                             } else {
-                                let next = __xar_t18_tmp698_3;
+                                let next = __xar_t18_tmp693_3;
                                 if al_truthy(&(al_at(rr, 5))) {
                                     let lim = al_wrap((max_hdr + 4));
-                                    conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, hdrs, None, head_p, (if (lim < 4096) { lim } else { 4096 }), rd_tmo, wr_tmo, next)
+                                    conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, next_buf.len(), req, hdrs, head_p, (if (lim < 4096) { lim } else { 4096 }), rd_tmo, wr_tmo, next, al_at(next, 3), al_at(next, 4), (if al_eq(head_p, al_at(next, 5)) { al_at(next, 7) } else { None }))
                                 } else {
                                     conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next, rr)
                                 }
@@ -1854,11 +1793,11 @@ pub mod acr_http {
             if (rem_ms <= 0) {
                 None
             } else {
-                let __xar_t18_tmp698 = recv_timeout(rem_ms);
-                if (__xar_t18_tmp698).is_none() {
+                let __xar_t18_tmp693 = recv_timeout(rem_ms);
+                if (__xar_t18_tmp693).is_none() {
                     None
                 } else {
-                    let got = __xar_t18_tmp698;
+                    let got = __xar_t18_tmp693;
                     let msg = tail(got);
                     if (pairp(msg) && al_eq(head(msg), sym("down"))) {
                         let cpid = nth(1, msg);
@@ -2034,8 +1973,8 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn accept_loop_actor(lfd: i64, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Symbol {
-        let __xar_t18_tmp698 = net::acr_tcp_accept_opt(lfd, poll_ms);
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = net::acr_tcp_accept_opt(lfd, poll_ms);
+        if (__xar_t18_tmp693).is_none() {
             if al_truthy(&(listener_closed_p(lfd))) {
                 send(reaper, cons(sym("drained"), cons(self_(), None)));
                 acceptor_park()
@@ -2043,7 +1982,7 @@ pub mod acr_http {
                 accept_loop_actor(lfd, reaper, poll_ms)
             }
         } else {
-            let cfd = __xar_t18_tmp698;
+            let cfd = __xar_t18_tmp693;
             send(reaper, cfd);
             accept_loop_actor(lfd, reaper, poll_ms)
         }
@@ -2068,12 +2007,12 @@ pub mod acr_http {
         if (remaining <= 0) {
             reverse(listeners)
         } else {
-            let __xar_t18_tmp698 = net::acr_tcp_listen_reuseport_opt(port);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = net::acr_tcp_listen_reuseport_opt(port);
+            if (__xar_t18_tmp693).is_none() {
                 close_http_listeners(listeners);
                 None
             } else {
-                let lp = __xar_t18_tmp698;
+                let lp = __xar_t18_tmp693;
                 bind_http_listeners(port, al_wrap((remaining - 1)), cons(head(lp), listeners))
             }
         }
@@ -2115,8 +2054,8 @@ pub mod acr_http {
     /// Build an HttpCfg record from optional startup options.
     // local
     fn build_http_cfg(opts: Option<HttpStartOpts>) -> Httpcfg {
-        let __xar_t18_tmp698 = opts;
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = opts;
+        if (__xar_t18_tmp693).is_none() {
             HashMap::from([
                 (sym(":read-timeout-ms"), 15000),
                 (sym(":write-timeout-ms"), 15000),
@@ -2124,37 +2063,37 @@ pub mod acr_http {
                 (sym(":max-body-bytes"), 16777216),
                 (sym(":max-keep-alive-requests"), 1000)
             ])
-        } else if (__xar_t18_tmp698).is_some() {
-            let __xar_t18_tmp699 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":read-timeout-ms")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present")
+        } else if (__xar_t18_tmp693).is_some() {
+            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":read-timeout-ms")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present")
             } else {
                 15000
             };
-            let __xar_t18_tmp700 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":write-timeout-ms")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
+            let __xar_t18_tmp695 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":write-timeout-ms")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
             } else {
                 15000
             };
-            let __xar_t18_tmp701 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-header-bytes")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":max-header-bytes"))).cloned()).expect("record key present")
+            let __xar_t18_tmp696 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-header-bytes")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-header-bytes"))).cloned()).expect("record key present")
             } else {
                 65536
             };
-            let __xar_t18_tmp702 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-body-bytes")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":max-body-bytes"))).cloned()).expect("record key present")
+            let __xar_t18_tmp697 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-body-bytes")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-body-bytes"))).cloned()).expect("record key present")
             } else {
                 16777216
             };
-            let __xar_t18_tmp703 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-keep-alive-requests")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":max-keep-alive-requests"))).cloned()).expect("record key present")
+            let __xar_t18_tmp698 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-keep-alive-requests")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-keep-alive-requests"))).cloned()).expect("record key present")
             } else {
                 1000
             };
-            let rd = __xar_t18_tmp699;
-            let wr = __xar_t18_tmp700;
-            let mh = __xar_t18_tmp701;
-            let mb = __xar_t18_tmp702;
-            let mk = __xar_t18_tmp703;
+            let rd = __xar_t18_tmp694;
+            let wr = __xar_t18_tmp695;
+            let mh = __xar_t18_tmp696;
+            let mb = __xar_t18_tmp697;
+            let mk = __xar_t18_tmp698;
             HashMap::from([
                 (sym(":read-timeout-ms"), rd),
                 (sym(":write-timeout-ms"), wr),
@@ -2171,15 +2110,15 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors !e)
     fn http_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>, n: i64, reuseport: bool) -> Option<HttpServerHandle> {
-        let __xar_t18_tmp698 = if al_truthy(&(reuseport)) {
+        let __xar_t18_tmp693 = if al_truthy(&(reuseport)) {
             net::acr_tcp_listen_reuseport_opt(port)
         } else {
             net::acr_tcp_listen_opt(port)
         };
-        if (__xar_t18_tmp698).is_none() {
+        if (__xar_t18_tmp693).is_none() {
             None
         } else {
-            let lp = __xar_t18_tmp698;
+            let lp = __xar_t18_tmp693;
             let lfd = head(lp);
             let bound_port = tail(lp);
             let listeners = if al_truthy(&(reuseport)) {
@@ -2193,14 +2132,14 @@ pub mod acr_http {
             } else {
                 let cfg = build_http_cfg(opts);
                 let poll_ms = {
-                    let __xar_t18_tmp698_2 = opts;
-                    if (__xar_t18_tmp698_2).is_some() {
-                        let __xar_t18_tmp699 = if (__xar_t18_tmp698_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
-                            (__xar_t18_tmp698_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
+                    let __xar_t18_tmp693_2 = opts;
+                    if (__xar_t18_tmp693_2).is_some() {
+                        let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
+                            (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
                         } else {
                             200
                         };
-                        let p = __xar_t18_tmp699;
+                        let p = __xar_t18_tmp694;
                         p
                     } else {
                         200
@@ -2247,22 +2186,22 @@ pub mod acr_http {
     // !caps: (!io !actors !e)
     pub fn acr_http_start<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         let def_n = (if (port < 0) { 1 } else { 4 });
-        let __xar_t18_tmp698 = opts;
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = opts;
+        if (__xar_t18_tmp693).is_none() {
             http_start_impl(port, handler, opts, def_n, None)
-        } else if (__xar_t18_tmp698).is_some() {
-            let __xar_t18_tmp699 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
+        } else if (__xar_t18_tmp693).is_some() {
+            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
             } else {
                 def_n
             };
-            let __xar_t18_tmp700 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reuseport")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":reuseport"))).cloned()).expect("record key present")
+            let __xar_t18_tmp695 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reuseport")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":reuseport"))).cloned()).expect("record key present")
             } else {
                 None
             };
-            let n = __xar_t18_tmp699;
-            let reuseport = __xar_t18_tmp700;
+            let n = __xar_t18_tmp694;
+            let reuseport = __xar_t18_tmp695;
             http_start_impl(port, handler, opts, (if (n < 1) { 1 } else { (if (n > 16) { 16 } else { n }) }), reuseport)
         } else {
             panic!("{}", "Match failure");
@@ -2283,12 +2222,12 @@ pub mod acr_http {
 
     /// Returns the bound TCP port number of a running HTTP server handle.
     pub fn acr_http_port(handle: Option<HttpServerHandle>) -> i64 {
-        let __xar_t18_tmp698 = handle;
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = handle;
+        if (__xar_t18_tmp693).is_none() {
             panic!("{}", "acr-http-port: nil server handle");
-        } else if ((__xar_t18_tmp698).is_some() &&
-            (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":port"))))) {
-            let port = (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":port"))).cloned()).expect("record key present");
+        } else if ((__xar_t18_tmp693).is_some() &&
+            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":port"))))) {
+            let port = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":port"))).cloned()).expect("record key present");
             port
         } else {
             panic!("{}", "Match failure");
@@ -2341,30 +2280,30 @@ pub mod acr_http {
     /// Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
     // !caps: (!io !actors)
     pub fn acr_http_stop(handle: Option<HttpServerHandle>) -> bool {
-        let __xar_t18_tmp698 = handle;
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = handle;
+        if (__xar_t18_tmp693).is_none() {
             None
-        } else if ((__xar_t18_tmp698).is_some() &&
-            (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":sup")))) &&
-            (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":lfd")))) &&
-            (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reaper"))))) {
-            let __xar_t18_tmp699 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
-                (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
+        } else if ((__xar_t18_tmp693).is_some() &&
+            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":sup")))) &&
+            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":lfd")))) &&
+            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reaper"))))) {
+            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
+                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
             } else {
                 1
             };
-            let sup_pid = (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":sup"))).cloned()).expect("record key present");
-            let lfd = (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":lfd"))).cloned()).expect("record key present");
-            let reaper = (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":reaper"))).cloned()).expect("record key present");
-            let acceptors = __xar_t18_tmp699;
+            let sup_pid = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":sup"))).cloned()).expect("record key present");
+            let lfd = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":lfd"))).cloned()).expect("record key present");
+            let reaper = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":reaper"))).cloned()).expect("record key present");
+            let acceptors = __xar_t18_tmp694;
             let me: Pid<sup::Supnotice> = self_();
             monitor(reaper);
             send(reaper, cons(sym("drain"), cons(acceptors, cons(me, None))));
             {
-                let __xar_t18_tmp698_2 = handle;
-                if ((__xar_t18_tmp698_2).is_some() &&
-                    (__xar_t18_tmp698_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":listeners"))))) {
-                    let ls = (__xar_t18_tmp698_2).as_ref().and_then(|__m| __m.get(&(sym(":listeners"))).cloned()).expect("record key present");
+                let __xar_t18_tmp693_2 = handle;
+                if ((__xar_t18_tmp693_2).is_some() &&
+                    (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":listeners"))))) {
+                    let ls = (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":listeners"))).cloned()).expect("record key present");
                     close_http_listeners(ls);
                 } else {
                     net::acr_tcp_close(lfd);
@@ -2444,19 +2383,19 @@ pub mod acr_http {
                     c1
                 }
             } else {
-                let __xar_t18_tmp698 = req0;
-                if (mapp(__xar_t18_tmp698) &&
-                    ((__xar_t18_tmp698).contains_key(&(sym(":keep-alive")))) &&
-                    ((__xar_t18_tmp698).contains_key(&(sym(":method"))))) {
-                    let req_ka = ((__xar_t18_tmp698).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-                    let method = ((__xar_t18_tmp698).get(&(sym(":method"))).cloned()).expect("record key present");
+                let __xar_t18_tmp693 = req0;
+                if (mapp(__xar_t18_tmp693) &&
+                    ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
+                    ((__xar_t18_tmp693).contains_key(&(sym(":method"))))) {
+                    let req_ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+                    let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
                     let me: Pid<TlsGateAns> = self_();
                     let gate = {
-                        let __xar_t18_tmp698_2 = gate0;
-                        if (__xar_t18_tmp698_2).is_none() {
+                        let __xar_t18_tmp693_2 = gate0;
+                        if (__xar_t18_tmp693_2).is_none() {
                             tls_gate_spawn(me)
                         } else {
-                            let g = (__xar_t18_tmp698_2).as_ref().expect("non-nil binding").clone();
+                            let g = (__xar_t18_tmp693_2).as_ref().expect("non-nil binding").clone();
                             g
                         }
                     };
@@ -2470,11 +2409,11 @@ pub mod acr_http {
                     let closed = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClose(me, epoch, nonce), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), tls_conn_fd(c1));
                     let outcome = al_at(closed, 0);
                     if al_eq(outcome, sym("done")) {
-                        let __xar_t18_tmp698_2 = al_at(closed, 1);
-                        if (__xar_t18_tmp698_2).is_none() {
+                        let __xar_t18_tmp693_2 = al_at(closed, 1);
+                        if (__xar_t18_tmp693_2).is_none() {
                             None
                         } else {
-                            let cf = __xar_t18_tmp698_2;
+                            let cf = __xar_t18_tmp693_2;
                             if (al_truthy(&(ka)) &&
                                 al_truthy(&(al_at(closed, 2))) &&
                                 mapp(resp) &&
@@ -2505,11 +2444,11 @@ pub mod acr_http {
                         } else {
                             None
                         };
-                        let __xar_t18_tmp698_2 = tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p);
-                        if (__xar_t18_tmp698_2).is_none() {
+                        let __xar_t18_tmp693_2 = tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p);
+                        if (__xar_t18_tmp693_2).is_none() {
                             None
                         } else {
-                            let c2 = __xar_t18_tmp698_2;
+                            let c2 = __xar_t18_tmp693_2;
                             if al_truthy(&(ka2)) {
                                 https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
                             } else {
@@ -2530,27 +2469,27 @@ pub mod acr_http {
     // local
     // !caps: (!io !fs-ro !actors !e)
     fn https_conn_actor<V>(cfd: i64, tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper: Pid<HttpsReaperMsg>) -> Symbol {
-        let __xar_t18_tmp698 = {
-            let __xar_t18_tmp698 = tcfg;
-            if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = {
+            let __xar_t18_tmp693 = tcfg;
+            if (__xar_t18_tmp693).is_none() {
                 None
             } else {
-                let tc = (__xar_t18_tmp698).as_ref().expect("non-nil binding").clone();
+                let tc = (__xar_t18_tmp693).as_ref().expect("non-nil binding").clone();
                 tls::acr_tls_accept_fd_opts(cfd, tc, hs_tmo)
             }
         };
-        if (__xar_t18_tmp698).is_none() {
+        if (__xar_t18_tmp693).is_none() {
             net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("bad-handshake")
         } else {
-            let conn = __xar_t18_tmp698;
+            let conn = __xar_t18_tmp693;
             {
-                let __xar_t18_tmp698_2 = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
-                if (__xar_t18_tmp698_2).is_none() {
+                let __xar_t18_tmp693_2 = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
+                if (__xar_t18_tmp693_2).is_none() {
                     None;
                 } else {
-                    let final_conn = __xar_t18_tmp698_2;
+                    let final_conn = __xar_t18_tmp693_2;
                     tls::acr_tls_close_notify(final_conn);
                     linger_drain(cfd, 20);
                 }
@@ -2572,11 +2511,11 @@ pub mod acr_http {
             if (rem_ms <= 0) {
                 None
             } else {
-                let __xar_t18_tmp698 = recv_timeout(rem_ms);
-                if (__xar_t18_tmp698).is_none() {
+                let __xar_t18_tmp693 = recv_timeout(rem_ms);
+                if (__xar_t18_tmp693).is_none() {
                     None
                 } else {
-                    let got = __xar_t18_tmp698;
+                    let got = __xar_t18_tmp693;
                     let msg = tail(got);
                     if (pairp(msg) && al_eq(head(msg), sym("down"))) {
                         let cpid = nth(1, msg);
@@ -2652,8 +2591,8 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn https_accept_loop_actor(lfd: i64, reaper: Pid<HttpsReaperMsg>, poll_ms: i64) -> Symbol {
-        let __xar_t18_tmp698 = net::acr_tcp_accept_opt(lfd, poll_ms);
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = net::acr_tcp_accept_opt(lfd, poll_ms);
+        if (__xar_t18_tmp693).is_none() {
             if al_truthy(&(listener_closed_p(lfd))) {
                 send(reaper, cons(sym("drained"), cons(self_(), None)));
                 acceptor_park()
@@ -2661,7 +2600,7 @@ pub mod acr_http {
                 https_accept_loop_actor(lfd, reaper, poll_ms)
             }
         } else {
-            let cfd = __xar_t18_tmp698;
+            let cfd = __xar_t18_tmp693;
             send(reaper, cons(sym("accept-fd"), cons(cfd, None)));
             https_accept_loop_actor(lfd, reaper, poll_ms)
         }
@@ -2671,38 +2610,38 @@ pub mod acr_http {
     // local
     // !caps: (!io !fs-ro !actors !e)
     fn https_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, tcfg: tls::Tlsservercfg, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
-        let __xar_t18_tmp698 = net::acr_tcp_listen_opt(port);
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = net::acr_tcp_listen_opt(port);
+        if (__xar_t18_tmp693).is_none() {
             None
         } else {
-            let lp = __xar_t18_tmp698;
+            let lp = __xar_t18_tmp693;
             let lfd = head(lp);
             let bound_port = tail(lp);
             let cfg = build_http_cfg(opts);
             let rd_tmo = cfg.get(sym(":read-timeout-ms"));
             let hs_tmo = {
-                let __xar_t18_tmp698_2 = opts;
-                if (__xar_t18_tmp698_2).is_some() {
-                    let __xar_t18_tmp699 = if (__xar_t18_tmp698_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":handshake-timeout-ms")))) {
-                        (__xar_t18_tmp698_2).as_ref().and_then(|__m| __m.get(&(sym(":handshake-timeout-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp693_2 = opts;
+                if (__xar_t18_tmp693_2).is_some() {
+                    let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":handshake-timeout-ms")))) {
+                        (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":handshake-timeout-ms"))).cloned()).expect("record key present")
                     } else {
                         rd_tmo
                     };
-                    let h = __xar_t18_tmp699;
+                    let h = __xar_t18_tmp694;
                     h
                 } else {
                     rd_tmo
                 }
             };
             let poll_ms = {
-                let __xar_t18_tmp698_2 = opts;
-                if (__xar_t18_tmp698_2).is_some() {
-                    let __xar_t18_tmp699 = if (__xar_t18_tmp698_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
-                        (__xar_t18_tmp698_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp693_2 = opts;
+                if (__xar_t18_tmp693_2).is_some() {
+                    let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
+                        (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
                     } else {
                         200
                     };
-                    let p = __xar_t18_tmp699;
+                    let p = __xar_t18_tmp694;
                     p
                 } else {
                     200
@@ -2755,14 +2694,14 @@ pub mod acr_http {
     // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve_opts<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cert_der: String, priv_seed: String, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         let tickets = {
-            let __xar_t18_tmp698 = opts;
-            if (__xar_t18_tmp698).is_some() {
-                let __xar_t18_tmp699 = if (__xar_t18_tmp698).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":tls-session-tickets")))) {
-                    (__xar_t18_tmp698).as_ref().and_then(|__m| __m.get(&(sym(":tls-session-tickets"))).cloned()).expect("record key present")
+            let __xar_t18_tmp693 = opts;
+            if (__xar_t18_tmp693).is_some() {
+                let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":tls-session-tickets")))) {
+                    (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":tls-session-tickets"))).cloned()).expect("record key present")
                 } else {
                     None
                 };
-                let enabled = __xar_t18_tmp699;
+                let enabled = __xar_t18_tmp694;
                 enabled
             } else {
                 None
@@ -2773,11 +2712,11 @@ pub mod acr_http {
         } else {
             HashMap::new()
         };
-        let __xar_t18_tmp698 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
-        if (__xar_t18_tmp698).is_none() {
+        let __xar_t18_tmp693 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
+        if (__xar_t18_tmp693).is_none() {
             None
         } else {
-            let tcfg = __xar_t18_tmp698;
+            let tcfg = __xar_t18_tmp693;
             https_start_impl(port, handler, tcfg, opts)
         }
     }
@@ -2834,11 +2773,11 @@ pub mod acr_http {
         if (!(al_truthy(&(wire_atom_p(host))) && (expected_pub.len() == 32))) {
             None
         } else {
-            let __xar_t18_tmp698 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
+            if (__xar_t18_tmp693).is_none() {
                 None
             } else {
-                let conn = __xar_t18_tmp698;
+                let conn = __xar_t18_tmp693;
                 make_httpssession(conn, host, port, "")
             }
         }
@@ -2861,11 +2800,11 @@ pub mod acr_http {
             let port = httpssession_port(sess);
             let buf = httpssession_buf(sess);
             let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
-            let __xar_t18_tmp698 = tls::acr_tls_write(conn, wire);
-            if (__xar_t18_tmp698).is_none() {
+            let __xar_t18_tmp693 = tls::acr_tls_write(conn, wire);
+            if (__xar_t18_tmp693).is_none() {
                 None
             } else {
-                let c2 = __xar_t18_tmp698;
+                let c2 = __xar_t18_tmp693;
                 let rr = hc::tls_read_http_response_loop(c2, buf, method, timeout_ms, 16);
                 let resp = al_at(rr, 1);
                 if (al_eq(al_at(rr, 0), sym("ok")) && (!resp.is_none())) {
@@ -2897,23 +2836,6 @@ pub mod acr_http {
         http_start_impl(port, handler, opts, (if (n_acceptors < 1) { 1 } else { (if (n_acceptors > 16) { 16 } else { n_acceptors }) }), true)
     }
 
-    /// Each origin has a bounded list of truly idle sockets with monotonic expiries.
-    pub type HttpPoolIdle = HashMap<String, Vec<(i64, i64)>>;
-
-    /// Closes expired entries without probing TCP or waiting for network activity.
-    // local
-    // !caps: !io
-    fn pool_expire_entries(entries: Vec<(i64, i64)>, now: i64, stop: bool) -> Vec<(i64, i64)> {
-        if entries.is_none() {
-            None
-        } else if (al_truthy(&(stop)) || (tail(head(entries)) <= now)) {
-            net::acr_tcp_close(head(head(entries)));
-            pool_expire_entries(tail(entries), now, stop)
-        } else {
-            cons(head(entries), pool_expire_entries(tail(entries), now, stop))
-        }
-    }
-
     /// Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
     /// Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
     pub type HttpPoolPending = HashMap<Pid<HttpPoolReply>, (i64, i64, i64)>;
@@ -2936,73 +2858,18 @@ pub mod acr_http {
         }
     }
 
-    /// Counts sockets rather than origins for the public idle statistic.
-    // local
-    fn pool_idle_count(idle: HttpPoolIdle, keys: Vec<String>) -> i64 {
-        if keys.is_none() {
-            0
-        } else {
-            al_wrap((idle.get(head(keys)).len() + pool_idle_count(idle, tail(keys))))
-        }
-    }
-
-    /// Releases expired sockets during a sweep, or all sockets on graceful stop.
-    // local
-    // !caps: !io
-    fn pool_expire_idle(idle: HttpPoolIdle, keys: Vec<String>, now_ns: i64, stop: bool) -> HttpPoolIdle {
-        if keys.is_none() {
-            idle
-        } else {
-            let key = head(keys);
-            let entries = pool_expire_entries(idle.get(key), now_ns, stop);
-            pool_expire_idle((if entries.is_none() { map_del(idle, key) } else { map_put(idle, key, entries) }), tail(keys), now_ns, stop)
-        }
-    }
-
-    /// Reports write completion separately so stale-cache failures are not counted as hits.
-    // local
-    // !caps: !io
-    fn pool_exchange(fd: i64, wire: String, method: String, timeout_ms: i64) -> (Option<HttpClientResp>, bool, bool) {
-        let __xar_t18_tmp698 = net::acr_tcp_write_opt(fd, wire, timeout_ms);
-        if (__xar_t18_tmp698).is_none() {
-            vec![None, None, None]
-        } else {
-            let nw = __xar_t18_tmp698;
-            if (nw == wire.len()) {
-                let result = hc::read_http_response_loop(fd, "", method, timeout_ms, 16);
-                vec![head(result), tail(result), true]
-            } else {
-                vec![None, None, None]
-            }
-        }
-    }
-
-    /// Pops the first non-expired idle socket for an origin, closing any expired entries found.
-    // local
-    // !caps: !io
-    fn pool_pop_live(entries: Vec<(i64, i64)>, now: i64) -> (Option<i64>, Vec<(i64, i64)>) {
-        if entries.is_none() {
-            cons(None, None)
-        } else if (tail(head(entries)) <= now) {
-            net::acr_tcp_close(head(head(entries)));
-            pool_pop_live(tail(entries), now)
-        } else {
-            cons(head(head(entries)), tail(entries))
-        }
-    }
-
     /// Only manages idle ownership and statistics; no connect/read/write can stall other callers.
     /// Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
     /// full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
     // local
     // !caps: (!io !actors)
-    fn pool_actor_loop(limit: i64, idle_ns: i64, old_idle: HttpPoolIdle, old_pending: HttpPoolPending, hits: i64, misses: i64, sweep_cnt: i64, seq: i64) -> Symbol {
+    fn pool_actor_loop(limit: i64, idle_ns: i64, old_idle: hc::Httppoolidle, old_pending: HttpPoolPending, hits: i64, misses: i64, sweep_cnt: i64, seq: i64) -> Symbol {
         let got = recv_timeout(1000);
         let now = net::acr_monotonic_ns();
         let sweep_due = (got.is_none() || (sweep_cnt >= 63));
         let next_sweep = (if al_truthy(&(sweep_due)) { 0 } else { al_wrap((sweep_cnt + 1)) });
         let idle = if (al_truthy(&(sweep_due)) && (old_idle.len() > 0)) {
-            pool_expire_idle(old_idle, map_keys(old_idle), now, None)
+            hc::pool_expire_idle(old_idle, map_keys(old_idle), now, None)
         } else {
             old_idle
         };
@@ -3017,7 +2884,7 @@ pub mod acr_http {
                 let popped = if (entries.is_none() || (now >= deadline)) {
                     cons(None, entries)
                 } else {
-                    pool_pop_live(entries, now)
+                    hc::pool_pop_live(entries, now)
                 };
                 let cached = head(popped);
                 let rem_entries = tail(popped);
@@ -3068,7 +2935,7 @@ pub mod acr_http {
             acr_http::HttpPoolCmd::HttpPoolCheckin(reply_to, nonce, key, fd, hit, miss) => {
                 let entries = al_map_get_or(idle, key, None);
                 let live = if ((!fd.is_none()) && (idle_ns > 0) && (entries.len() >= limit)) {
-                    pool_expire_entries(entries, now, None)
+                    hc::pool_expire_entries(entries, now, None)
                 } else {
                     entries
                 };
@@ -3086,7 +2953,7 @@ pub mod acr_http {
             }
             acr_http::HttpPoolCmd::HttpPoolStats(reply_to, nonce) => {
                 let s_idle = if ((!al_truthy(&(sweep_due))) && (idle.len() > 0)) {
-                    pool_expire_idle(idle, map_keys(idle), now, None)
+                    hc::pool_expire_idle(idle, map_keys(idle), now, None)
                 } else {
                     idle
                 };
@@ -3103,35 +2970,20 @@ pub mod acr_http {
                         HashMap::from([
                             (sym("hits"), hits),
                             (sym("misses"), misses),
-                            (sym("idle"), pool_idle_count(s_idle, map_keys(s_idle)))
+                            (sym("idle"), hc::pool_idle_count(s_idle, map_keys(s_idle)))
                         ])
                     )
                 );
                 pool_actor_loop(limit, idle_ns, s_idle, s_pending, hits, misses, 0, seq)
             }
             acr_http::HttpPoolCmd::HttpPoolStop(reply_to, nonce) => {
-                pool_expire_idle(idle, map_keys(idle), now, true);
+                hc::pool_expire_idle(idle, map_keys(idle), now, true);
                 pool_expire_pending(pending, map_keys(pending), now, true);
                 send(reply_to, acr_http::HttpPoolReply::HttpPoolStopped(self_(), nonce));
                 sym("stopped")
             }
             _ => {
                 pool_actor_loop(limit, idle_ns, idle, pending, hits, misses, next_sweep, seq)
-            }
-        }
-    }
-
-    /// Rejects caller-controlled framing and connection headers, including case aliases and lists.
-    // local
-    fn pool_headers_safe_p<K, U>(headers: HashMap<K, U>, keys: Vec<K>) -> bool {
-        if keys.is_none() {
-            true
-        } else {
-            let name = http_ascii_lower(http_trim_ows(head(keys).to_string()));
-            if (!((name == "transfer-encoding") || (name == "content-length") || (name == "connection"))) {
-                pool_headers_safe_p(headers, tail(keys))
-            } else {
-                None
             }
         }
     }
@@ -3154,7 +3006,7 @@ pub mod acr_http {
         let first = if fd.is_none() {
             vec![None, None, None]
         } else {
-            pool_exchange(fd, wire, method, timeout_ms)
+            hc::pool_exchange(fd, wire, method, timeout_ms)
         };
         let retry = if al_truthy(&(clean)) {
             (
@@ -3178,7 +3030,7 @@ pub mod acr_http {
             if fresh.is_none() {
                 vec![None, None, None]
             } else {
-                pool_exchange(fresh, wire, method, timeout_ms)
+                hc::pool_exchange(fresh, wire, method, timeout_ms)
             }
         } else {
             first
@@ -3246,7 +3098,7 @@ pub mod acr_http {
         if (!(al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
             al_truthy(&(wire_atom_p(req_path))) &&
             al_truthy(&(wire_atom_p(host))) &&
-            (headers.is_none() || al_truthy(&(pool_headers_safe_p(headers, map_keys(headers))))))) {
+            (headers.is_none() || al_truthy(&(hc::pool_headers_safe_p(headers, map_keys(headers))))))) {
             None
         } else {
             let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);

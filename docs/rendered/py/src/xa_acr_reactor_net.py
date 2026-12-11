@@ -3252,7 +3252,8 @@ def xa_acr_reactor_tcp_write_routines():
                                     sym("=="),
                                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0],
                                     [sym("shr"), sym("th"), 20]
-                                ]
+                                ],
+                                [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 40], 0]
                             ],
                             [
                                 sym("let"),
@@ -3402,20 +3403,43 @@ def xa_acr_reactor_tcp_write_routines():
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0],
                                 0
                             ]
-                        ]
+                        ],
+                        [
+                            sym("on"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_pbuf_on"]], 0]
+                        ],
+                        [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("dw"), 2]], 8]]
                     ],
                     [
                         sym("if"),
                         [
                             sym("and"),
                             [sym("!="), sym("cw"), 0],
-                            [
-                                sym("=="),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_pbuf_on"]], 0],
-                                0
-                            ],
                             [sym(">="), sym("th"), 1048576],
-                            [sym("u<"), sym("th"), 1152921504606846976]
+                            [sym("u<"), sym("th"), 1152921504606846976],
+                            [
+                                sym("or"),
+                                [sym("=="), sym("on"), 0],
+                                [
+                                    sym("and"),
+                                    [sym("=="), [sym("and"), sym("on"), 65536], 0],
+                                    [sym("<="), sym("slen"), 65536],
+                                    [
+                                        sym("or"),
+                                        [sym("<"), sym("slen"), 16384],
+                                        [
+                                            sym("=="),
+                                            [
+                                                sym("and"),
+                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_p3_ok"]], 0],
+                                                4
+                                            ],
+                                            0
+                                        ]
+                                    ]
+                                ]
+                            ]
                         ],
                         [
                             sym("tailcall"),
