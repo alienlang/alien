@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 251 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 271 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,9 +28,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -3328,43 +3328,61 @@ def xa_air_opt_sroa_inl_rt_p(rt_name, data_kinds):
                 xa_word_rt_bitop_p(rt_name),
                 lambda: al_or(
                     xa_word_rt_fix_p(rt_name),
-                    lambda: (
-                        al_equal(rt_name, "rt_val_to_raw_i64") or
-                        (
-                            al_equal(rt_name, "rt_i64_to_val") or
+                    lambda: al_or(
+                        xa_word_u64_rt_p(rt_name),
+                        lambda: (
+                            al_equal(rt_name, "rt_val_to_raw_i64") or
                             (
-                                al_equal(rt_name, "rt_b_vec_ref") or
+                                al_equal(rt_name, "rt_i64_to_val") or
                                 (
-                                    al_equal(rt_name, "rt_b_f64") or
+                                    al_equal(rt_name, "rt_b_vec_ref") or
                                     (
-                                        al_equal(rt_name, "rt_b_f64_add") or
+                                        al_equal(rt_name, "rt_b_f64") or
                                         (
-                                            al_equal(rt_name, "rt_b_f64_sub") or
+                                            al_equal(rt_name, "rt_b_f64_add") or
                                             (
-                                                al_equal(rt_name, "rt_b_f64_mul") or
+                                                al_equal(rt_name, "rt_b_f64_sub") or
                                                 (
-                                                    al_equal(rt_name, "rt_b_f64_div") or
+                                                    al_equal(rt_name, "rt_b_f64_mul") or
                                                     (
-                                                        al_equal(rt_name, "rt_b_f64_lt") or
+                                                        al_equal(rt_name, "rt_b_f64_div") or
                                                         (
-                                                            al_equal(rt_name, "rt_b_f64_gt") or
+                                                            al_equal(rt_name, "rt_b_f64_lt") or
                                                             (
-                                                                al_equal(rt_name, "rt_b_f64_eq") or
+                                                                al_equal(rt_name, "rt_b_f64_gt") or
                                                                 (
-                                                                    al_equal(rt_name, "rt_b_f64_sqrt") or
+                                                                    al_equal(rt_name, "rt_b_f64_eq") or
                                                                     (
-                                                                        al_equal(rt_name, "rt_b_f64_to_int") or
+                                                                        al_equal(rt_name, "rt_b_f64_sqrt") or
                                                                         (
-                                                                            al_equal(rt_name, "rt_b_f64_to_bits") or
+                                                                            al_equal(rt_name, "rt_b_f64_to_int") or
                                                                             (
-                                                                                al_equal(rt_name, "rt_b_bits_to_f64") or
+                                                                                al_equal(rt_name, "rt_b_f64_to_bits") or
                                                                                 (
-                                                                                    al_equal(rt_name, "rt_b_f64_vec_ref") or
+                                                                                    al_equal(rt_name, "rt_b_bits_to_f64") or
                                                                                     (
-                                                                                        al_equal(rt_name, "rt_b_f32_vec_ref") or
+                                                                                        al_equal(rt_name, "rt_b_f64_vec_ref") or
                                                                                         (
-                                                                                            al_equal(rt_name, "rt_b_i64_vec_ref") or
-                                                                                            (al_equal(rt_name, "rt_b_i32_vec_ref") or al_equal(rt_name, "rt_b_u8_vec_ref"))
+                                                                                            al_equal(rt_name, "rt_b_f32_vec_ref") or
+                                                                                            (
+                                                                                                al_equal(rt_name, "rt_b_i64_vec_ref") or
+                                                                                                (
+                                                                                                    al_equal(rt_name, "rt_b_i32_vec_ref") or
+                                                                                                    (
+                                                                                                        al_equal(rt_name, "rt_b_u8_vec_ref") or
+                                                                                                        (
+                                                                                                            al_equal(rt_name, "rt_fbip_i64_vec_set") or
+                                                                                                            (
+                                                                                                                al_equal(rt_name, "rt_fbip_f64_vec_set") or
+                                                                                                                (
+                                                                                                                    al_equal(rt_name, "rt_fbip_i32_vec_set") or
+                                                                                                                    (al_equal(rt_name, "rt_fbip_f32_vec_set") or al_equal(rt_name, "rt_fbip_u8_vec_set"))
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -3666,4 +3684,494 @@ def xa_air_sroa_selftest():
             ],
             reverse(xa_air_sroa_bx_selftest())
         )
+
+# Opcode string of an AIR-L instruction.
+# local
+def xa_air_bsw_op(ins):
+    o = xa_air_inst_op(ins)
+    if stringp(o):
+        return o
+    else:
+        return str(o)
+
+# Single destination SSA name of an instruction when its type is `want` (or any when `want` is nil), else nil.
+# local
+def xa_air_bsw_dst(ins, want):
+    ds = xa_air_inst_dsts(ins)
+    if (pairp(ds) and
+        (tail(ds) is None) and
+        ((want is None) or al_equal(str(xa_air_v_dst_type(head(ds))), want))):
+        return xa_air_v_dst_name(head(ds))
+    else:
+        return None
+
+# SSA variable name of operand `o`, or nil.
+# local
+def xa_air_bsw_var(o):
+    if (pairp(o) and al_eq(xa_air_v_op_tag(o), sym("var"))):
+        return xa_air_v_op_arg1(o)
+    else:
+        return None
+
+# Integer immediate value of operand `o` (non-f64), or nil.
+# local
+def xa_air_bsw_imm(o):
+    if (pairp(o) and
+        al_eq(xa_air_v_op_tag(o), sym("imm-i")) and
+        numberp(xa_air_v_op_arg1(o)) and
+        (not f64p(xa_air_v_op_arg1(o)))):
+        return xa_air_v_op_arg1(o)
+    else:
+        return None
+
+# Map `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
+# local
+def xa_air_bsw_and_vk(ins):
+    if (not al_equal(xa_air_bsw_op(ins), "l.and")):
+        return None
+    else:
+        as_ = xa_air_inst_args(ins)
+        v0 = (xa_air_bsw_var(nth(0, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        v1 = (xa_air_bsw_var(nth(1, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        k0 = (xa_air_bsw_imm(nth(0, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        k1 = (xa_air_bsw_imm(nth(1, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        if ((not (v0 is None)) and (not (k1 is None))):
+            return cons(v0, k1)
+        elif ((not (v1 is None)) and (not (k0 is None))):
+            return cons(v1, k0)
+        else:
+            return None
+
+# `(var . k)` for `(l.shl|l.shr|l.sar v k)` matching predicate `sh-ok` (0=shl, 1=shr/sar), else nil.
+# local
+def xa_air_bsw_sh_vk(ins, dir):
+    op = xa_air_bsw_op(ins)
+    if (not al_truthy((
+        al_equal(op, "l.shl")
+        if al_num_eq(dir, 0)
+        else (al_equal(op, "l.shr") or al_equal(op, "l.sar"))
+    ))):
+        return None
+    else:
+        as_ = xa_air_inst_args(ins)
+        v = (xa_air_bsw_var(nth(0, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        k = (xa_air_bsw_imm(nth(1, as_)) if al_num_eq(xa_list_len(as_), 2) else None)
+        if ((not (v is None)) and (not (k is None))):
+            return cons(v, k)
+        else:
+            return None
+
+# Type string of SSA operand `o`, checking newly emitted `defs` before `valtbl`.
+# local
+def xa_air_bsw_op_ty(o, defs, valtbl):
+    vn = xa_air_bsw_var(o)
+    di = (None if (vn is None) else defs.get(vn))
+    if (not (di is None)):
+        return str(xa_air_v_dst_type(head(xa_air_inst_dsts(di))))
+    else:
+        return str(xa_air_v_op_type(o, valtbl))
+
+# True when SSA name `vn` is provably bounded unsigned in `[0, lim]` (bits above `lim` are zero).
+# local
+def xa_air_bsw_ubound_p(vn, lim, defs, valtbl):
+    ins = defs.get(vn)
+    if (ins is None):
+        return None
+    else:
+        op = xa_air_bsw_op(ins)
+        as_ = xa_air_inst_args(ins)
+        if al_equal(op, "l.and"):
+            vk = xa_air_bsw_and_vk(ins)
+            return (al_bool((not (vk is None))) and (al_bool((tail(vk) >= 0)) and al_bool((tail(vk) <= lim))))
+        elif (al_equal(op, "l.zext") and al_num_eq(xa_list_len(as_), 2)):
+            st = xa_air_bsw_op_ty(nth(1, as_), defs, valtbl)
+            return (
+                (al_equal(st, "i8") and al_bool((lim >= 255))) or
+                (
+                    (al_equal(st, "i16") and al_bool((lim >= 65535))) or
+                    (al_equal(st, "i32") and al_bool((lim >= 4294967295)))
+                )
+            )
+        elif (al_equal(op, "l.shl") and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_equal(xa_air_bsw_imm(nth(1, as_)), 3) and
+            (not (xa_air_bsw_var(nth(0, as_)) is None))):
+            return xa_air_bsw_ubound_p(xa_air_bsw_var(nth(0, as_)), (lim >> 3), defs, valtbl)
+        else:
+            return None
+
+# Unwrap `(l.val.bits (l.fix.word (attr tag0 t) w))` to SSA name `w`, else return `vn`.
+# local
+def xa_air_bsw_peel_bits(vn, defs):
+    di = defs.get(vn)
+    if ((not (di is None)) and
+        al_equal(xa_air_bsw_op(di), "l.val.bits") and
+        pairp(xa_air_inst_args(di))):
+        fv = xa_air_bsw_var(head(xa_air_inst_args(di)))
+        fi = (None if (fv is None) else defs.get(fv))
+        if ((not (fi is None)) and
+            al_equal(xa_air_bsw_op(fi), "l.fix.word") and
+            al_truthy(xa_air_opt_tags_has_p(xa_air_inst_attrs(fi), "tag0")) and
+            pairp(xa_air_inst_args(fi)) and
+            (not (xa_air_bsw_var(head(xa_air_inst_args(fi))) is None))):
+            return xa_air_bsw_var(head(xa_air_inst_args(fi)))
+        else:
+            return vn
+    else:
+        return vn
+
+# Classify a shifted+masked byte-extraction leaf `vn` into `(x-var . (kind . lane-bit))` for bswap32/bswap16
+# (kind 32=raw32, 35=tagged32, 16=raw16, 19=tagged16), or nil.
+# local
+def xa_air_bsw_leaf(vn, defs, valtbl):
+    ins = defs.get(vn)
+    if (ins is None):
+        return None
+    else:
+        ak = xa_air_bsw_and_vk(ins)
+        sl = xa_air_bsw_sh_vk(ins, 0)
+        sr = xa_air_bsw_sh_vk(ins, 1)
+        if (not (sl is None)):
+            d1 = defs.get(head(sl))
+            a1 = (None if (d1 is None) else xa_air_bsw_and_vk(d1))
+            k = tail(sl)
+            m = (-1 if (a1 is None) else tail(a1))
+            if (a1 is None):
+                return None
+            elif (al_num_eq(k, 24) and al_equal(m, 255)):
+                return cons(head(a1), cons(32, 1))
+            elif (al_num_eq(k, 8) and al_equal(m, 65280)):
+                return cons(head(a1), cons(32, 2))
+            elif (al_num_eq(k, 24) and al_equal(m, 2040)):
+                return cons(head(a1), cons(35, 1))
+            elif (al_num_eq(k, 8) and al_equal(m, 522240)):
+                return cons(head(a1), cons(35, 2))
+            elif (al_num_eq(k, 8) and al_equal(m, 255)):
+                return cons(head(a1), cons(16, 1))
+            elif (al_num_eq(k, 8) and al_equal(m, 2040)):
+                return cons(head(a1), cons(19, 1))
+            else:
+                return None
+        elif (not (sr is None)):
+            d1 = defs.get(head(sr))
+            a1 = (None if (d1 is None) else xa_air_bsw_and_vk(d1))
+            k = tail(sr)
+            m = (-1 if (a1 is None) else tail(a1))
+            if ((not (a1 is None)) and al_num_eq(k, 8) and al_equal(m, 16711680)):
+                return cons(head(a1), cons(32, 4))
+            elif ((not (a1 is None)) and al_num_eq(k, 24) and al_equal(m, 4278190080)):
+                return cons(head(a1), cons(32, 8))
+            elif ((not (a1 is None)) and al_num_eq(k, 8) and al_equal(m, 133693440)):
+                return cons(head(a1), cons(35, 4))
+            elif ((not (a1 is None)) and al_num_eq(k, 24) and al_equal(m, 34225520640)):
+                return cons(head(a1), cons(35, 8))
+            elif ((not (a1 is None)) and al_num_eq(k, 8) and al_equal(m, 65280)):
+                return cons(head(a1), cons(16, 2))
+            elif ((not (a1 is None)) and al_num_eq(k, 8) and al_equal(m, 522240)):
+                return cons(head(a1), cons(19, 2))
+            elif (al_num_eq(k, 24) and al_truthy(xa_air_bsw_ubound_p(head(sr), 4294967295, defs, valtbl))):
+                return cons(head(sr), cons(32, 8))
+            elif (al_num_eq(k, 8) and al_truthy(xa_air_bsw_ubound_p(head(sr), 65535, defs, valtbl))):
+                return cons(head(sr), cons(16, 2))
+            else:
+                return None
+        elif (not (ak is None)):
+            d1 = defs.get(head(ak))
+            s0 = (None if (d1 is None) else xa_air_bsw_sh_vk(d1, 0))
+            s1 = (None if (d1 is None) else xa_air_bsw_sh_vk(d1, 1))
+            m = tail(ak)
+            if ((not (s0 is None)) and al_num_eq(tail(s0), 24) and al_equal(m, 4278190080)):
+                return cons(head(s0), cons(32, 1))
+            elif ((not (s0 is None)) and al_num_eq(tail(s0), 8) and al_equal(m, 16711680)):
+                return cons(head(s0), cons(32, 2))
+            elif ((not (s0 is None)) and al_num_eq(tail(s0), 24) and al_equal(m, 34225520640)):
+                return cons(head(s0), cons(35, 1))
+            elif ((not (s0 is None)) and al_num_eq(tail(s0), 8) and al_equal(m, 133693440)):
+                return cons(head(s0), cons(35, 2))
+            elif ((not (s0 is None)) and al_num_eq(tail(s0), 8) and al_equal(m, 65280)):
+                return cons(head(s0), cons(16, 1))
+            elif ((not (s0 is None)) and al_num_eq(tail(s0), 8) and al_equal(m, 522240)):
+                return cons(head(s0), cons(19, 1))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 8) and al_equal(m, 65280)):
+                return cons(head(s1), cons(32, 4))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 24) and al_equal(m, 255)):
+                return cons(head(s1), cons(32, 8))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 8) and al_equal(m, 522240)):
+                return cons(head(s1), cons(35, 4))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 24) and al_equal(m, 2040)):
+                return cons(head(s1), cons(35, 8))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 8) and al_equal(m, 255)):
+                return cons(head(s1), cons(16, 2))
+            elif ((not (s1 is None)) and al_num_eq(tail(s1), 8) and al_equal(m, 2040)):
+                return cons(head(s1), cons(19, 2))
+            elif ((not (s1 is None)) and
+                al_num_eq(tail(s1), 24) and
+                al_equal(m, -8) and
+                al_truthy(xa_air_bsw_ubound_p(head(s1), 34359738360, defs, valtbl))):
+                return cons(head(s1), cons(35, 8))
+            elif ((not (s1 is None)) and
+                al_num_eq(tail(s1), 8) and
+                al_equal(m, -8) and
+                al_truthy(xa_air_bsw_ubound_p(head(s1), 524280, defs, valtbl))):
+                return cons(head(s1), cons(19, 2))
+            else:
+                return None
+        else:
+            return None
+
+# Flatten an `l.or`/`l.xor` tree (worklist `wl`) into up to 4 leaf variable names, or nil if deeper/non-var.
+# local
+def xa_air_bsw_flat(wl, defs, acc, n: int):
+    if (n > 4):
+        return None
+    elif (wl is None):
+        return acc
+    else:
+        vn = xa_air_bsw_var(head(wl))
+        ins = (None if (vn is None) else defs.get(vn))
+        op = ("" if (ins is None) else xa_air_bsw_op(ins))
+        as_ = (None if (ins is None) else xa_air_inst_args(ins))
+        if (vn is None):
+            return None
+        elif ((al_equal(op, "l.or") or al_equal(op, "l.xor")) and al_num_eq(xa_list_len(as_), 2)):
+            return xa_air_bsw_flat(cons(nth(0, as_), cons(nth(1, as_), tail(wl))), defs, acc, n)
+        else:
+            return xa_air_bsw_flat(tail(wl), defs, cons(vn, acc), al_wrap((n + 1)))
+
+# Match flattened leaves `ls` as one complete bswap32 (4 lanes) or bswap16 (2 lanes) over one `x`: `(x . kind)` or nil.
+# local
+def xa_air_bsw_check_leaves(ls, defs, valtbl, x, kd: int, mask: int):
+    if (ls is None):
+        if (((al_num_eq(kd, 32) or al_num_eq(kd, 35)) and al_num_eq(mask, 15)) or
+            ((al_num_eq(kd, 16) or al_num_eq(kd, 19)) and al_num_eq(mask, 3))):
+            return cons(x, kd)
+        else:
+            return None
+    else:
+        lf = xa_air_bsw_leaf(head(ls), defs, valtbl)
+        if (lf is None):
+            return None
+        else:
+            lx = head(lf)
+            lk = head(tail(lf))
+            lb = tail(tail(lf))
+            if (((not (x is None)) and (not al_equal(lx, x))) or
+                ((kd > 0) and (not al_num_eq(lk, kd))) or
+                (not al_num_eq((mask & lb), 0))):
+                return None
+            else:
+                return xa_air_bsw_check_leaves(tail(ls), defs, valtbl, lx, lk, (mask | lb))
+
+# Fresh SSA name `bsw_<n>` absent from `valtbl`, returning `(name . next-id)`.
+# local
+def xa_air_bsw_fresh(nid: int, valtbl):
+    nm = ("bsw_" + str(nid))
+    if (nm in valtbl):
+        return xa_air_bsw_fresh(al_wrap((nid + 1)), valtbl)
+    else:
+        return cons(nm, al_wrap((nid + 1)))
+
+# Emit the `l.bswap` instruction sequence replacing SWAR root `dst` (`(x . kd)`): `(rev-insts . next-id)`.
+# local
+def xa_air_bsw_emit(dst, x, kd: int, src, nid: int, valtbl):
+    tag_p = (al_bool(al_num_eq(kd, 35)) or al_bool(al_num_eq(kd, 19)))
+    mty = ("i32" if (al_num_eq(kd, 32) or al_num_eq(kd, 35)) else "i16")
+    r0 = (xa_air_bsw_fresh(nid, valtbl) if al_truthy(tag_p) else cons(x, nid))
+    r1 = xa_air_bsw_fresh(tail(r0), valtbl)
+    r2 = xa_air_bsw_fresh(tail(r1), valtbl)
+    r3 = (xa_air_bsw_fresh(tail(r2), valtbl) if al_truthy(tag_p) else cons(dst, tail(r2)))
+    i_sar = (
+        [xa_air_mk_inst([[head(r0), "i64"]], "l.sar", [[sym("var"), x], [sym("imm-i"), 3]], None, src, None)]
+        if al_truthy(tag_p)
+        else None
+    )
+    i_tr = xa_air_mk_inst(
+        [[head(r1), mty]],
+        "l.trunc",
+        [[sym("imm-type"), mty], [sym("var"), head(r0)]],
+        None,
+        src,
+        None
+    )
+    i_bs = xa_air_mk_inst([[head(r2), mty]], "l.bswap", [[sym("var"), head(r1)]], None, src, None)
+    i_zx = xa_air_mk_inst(
+        [[head(r3), "i64"]],
+        "l.zext",
+        [[sym("imm-type"), "i64"], [sym("var"), head(r2)]],
+        None,
+        src,
+        None
+    )
+    i_sh = (
+        [
+            xa_air_mk_inst(
+                [[dst, "i64"]],
+                "l.shl",
+                [[sym("var"), head(r3)], [sym("imm-i"), 3]],
+                None,
+                src,
+                None
+            )
+        ]
+        if al_truthy(tag_p)
+        else None
+    )
+    return cons(append(reverse(i_sh), cons(i_zx, cons(i_bs, cons(i_tr, i_sar)))), tail(r3))
+
+# Collect single-dst `i64`/`i32`/`i16` instruction definitions across all blocks and detect any `l.or`/`l.xor` candidate.
+# local
+def xa_air_bsw_scan_blks(blocks: list[Any], b: int, nb: int, defs, has_cand):
+    if (b >= nb):
+        return cons(defs, has_cand)
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_air_bsw_scan_insts(insts, 0, al_len(insts), defs, has_cand)
+        return xa_air_bsw_scan_blks(blocks, al_wrap((b + 1)), nb, head(r), tail(r))
+
+# Scan one block's instructions for `xa-air-bsw-scan-blks`.
+# local
+def xa_air_bsw_scan_insts(insts: list[Any], i: int, n: int, defs, has_cand):
+    if (i >= n):
+        return cons(defs, has_cand)
+    else:
+        ins = al_vec_ref(insts, i)
+        d = xa_air_bsw_dst(ins, None)
+        op = xa_air_bsw_op(ins)
+        return xa_air_bsw_scan_insts(insts, al_wrap((i + 1)), n, (defs if (d is None) else map_put(defs, d, ins)), (
+            has_cand
+            if al_truthy(has_cand)
+            else (
+                al_bool((not (d is None))) and
+                (
+                    al_equal(op, "l.or") or
+                    (al_equal(op, "l.xor") or (al_equal(op, "l.trunc") or al_equal(op, "l.sar")))
+                )
+            )
+        ))
+
+# Rewrite SWAR bswap32/bswap16 trees and narrow `(sar (shl (zext x) 3) 3)` / `(trunc (zext x))` round-trips in one block.
+# local
+def xa_air_bsw_rw_insts(insts: list[Any], i: int, n: int, defs, valtbl, nid: int, sub, acc, chg):
+    if (i >= n):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), defs, nid, sub, chg]
+    else:
+        ins0 = al_vec_ref(insts, i)
+        ins = (ins0 if al_num_eq(al_len(sub), 0) else xa_air_opt_subst_inst(ins0, sub))
+        op = xa_air_bsw_op(ins)
+        as_ = xa_air_inst_args(ins)
+        d = xa_air_bsw_dst(ins, None)
+        dty = ("" if (d is None) else str(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))))
+        if ((not (d is None)) and
+            al_equal(dty, "i64") and
+            (al_equal(op, "l.or") or al_equal(op, "l.xor")) and
+            al_num_eq(xa_list_len(as_), 2)):
+            ls = xa_air_bsw_flat(as_, defs, None, 0)
+            m = (
+                None
+                if ((ls is None) or (not (al_num_eq(xa_list_len(ls), 4) or al_num_eq(xa_list_len(ls), 2))))
+                else xa_air_bsw_check_leaves(ls, defs, valtbl, None, 0, 0)
+            )
+            if (m is None):
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
+            else:
+                em = xa_air_bsw_emit(d, head(m), tail(m), xa_air_inst_src(ins), nid, valtbl)
+                d1 = xa_air_bsw_put_list(head(em), defs)
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, d1, valtbl, tail(em), sub, xa_append_fast(head(em), acc), True)
+        elif ((not (d is None)) and
+            al_equal(op, "l.sar") and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_equal(xa_air_bsw_imm(nth(1, as_)), 3) and
+            (not (xa_air_bsw_var(nth(0, as_)) is None))):
+            di = defs.get(xa_air_bsw_peel_bits(xa_air_bsw_var(nth(0, as_)), defs))
+            sh = (None if (di is None) else xa_air_bsw_sh_vk(di, 0))
+            zv = (head(sh) if ((not (sh is None)) and al_num_eq(tail(sh), 3)) else None)
+            zi = (None if (zv is None) else defs.get(zv))
+            if ((not (zi is None)) and
+                al_equal(xa_air_bsw_op(zi), "l.zext") and
+                al_truthy(xa_air_bsw_ubound_p(zv, 4294967295, defs, valtbl))):
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, [sym("var"), zv]), acc, True)
+            else:
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
+        elif ((not (d is None)) and
+            al_equal(op, "l.trunc") and
+            al_num_eq(xa_list_len(as_), 2) and
+            (not (xa_air_bsw_var(nth(1, as_)) is None))):
+            zi = defs.get(xa_air_bsw_var(nth(1, as_)))
+            zas = (
+                xa_air_inst_args(zi)
+                if ((not (zi is None)) and al_equal(xa_air_bsw_op(zi), "l.zext"))
+                else None
+            )
+            xv = (xa_air_bsw_var(nth(1, zas)) if (pairp(zas) and al_num_eq(xa_list_len(zas), 2)) else None)
+            xdi = (None if (xv is None) else defs.get(xv))
+            xty = ("" if (xv is None) else (str(xa_air_v_dst_type(head(xa_air_inst_dsts(xdi)))) if (not (xdi is None)) else str(xa_air_v_op_type([sym("var"), xv], valtbl))))
+            if ((not (xv is None)) and al_equal(xty, dty)):
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, [sym("var"), xv]), acc, True)
+            else:
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
+        else:
+            return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, (defs if (d is None) else map_put(defs, d, ins)), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
+
+# Add instructions in list `xs` into `defs` by their single destination name.
+# local
+def xa_air_bsw_put_list(xs, defs):
+    if (xs is None):
+        return defs
+    else:
+        d = xa_air_bsw_dst(head(xs), None)
+        return xa_air_bsw_put_list(tail(xs), (defs if (d is None) else map_put(defs, d, head(xs))))
+
+# Rewrite all blocks of `blocks` in order for `xa-air-opt-l-bswap-fn`.
+# local
+def xa_air_bsw_rw_blks(blocks: list[Any], b: int, nb: int, defs, valtbl, nid: int, sub, acc, chg):
+    if (b >= nb):
+        return [reverse(acc), sub, chg]
+    else:
+        blk = al_vec_ref(blocks, b)
+        r = xa_air_bsw_rw_insts(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), defs, valtbl, nid, sub, None, None)
+        ni = nth(0, r)
+        tm0 = xa_air_blk_term(blk)
+        tm = (
+            tm0
+            if ((tm0 is None) or al_num_eq(al_len(nth(3, r)), 0))
+            else xa_air_opt_subst_term(tm0, nth(3, r))
+        )
+        bchg = al_or(nth(4, r), lambda: al_bool((not al_eq(tm, tm0))))
+        nbk = (
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ni,
+                tm,
+                xa_air_blk_attrs(blk)
+            )
+            if al_truthy(bchg)
+            else blk
+        )
+        return xa_air_bsw_rw_blks(blocks, al_wrap((b + 1)), nb, nth(1, r), valtbl, nth(2, r), nth(3, r), cons(nbk, acc), (chg if al_truthy(chg) else bchg))
+
+# Recognize tagged/untagged SWAR bswap32 and bswap16 byte-reversal trees into `l.bswap` and fold narrow round-trips.
+def xa_air_opt_l_bswap_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    if al_num_eq(nb, 0):
+        return fn
+    else:
+        sc = xa_air_bsw_scan_blks(blocks, 0, nb, {}, None)
+        if (not al_truthy(tail(sc))):
+            return fn
+        else:
+            valtbl = xa_air_fn_valtbl(fn)
+            r = xa_air_bsw_rw_blks(blocks, 0, nb, head(sc), valtbl, 0, {}, None, None)
+            if (not al_truthy(nth(2, r))):
+                return fn
+            else:
+                bv0 = xa_air_list_to_vec(nth(0, r))
+                bv = (
+                    bv0
+                    if al_num_eq(al_len(nth(1, r)), 0)
+                    else xa_air_opt_apply_subst_blks(bv0, 0, nb, nth(1, r), None)
+                )
+                return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, bv))
 
