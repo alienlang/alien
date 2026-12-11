@@ -987,18 +987,22 @@
          (_st (stop-server! probe (car sv) port)))
     (if (eq (at tr 0) 'ok) t (error (cat "Gate 5 failed: " (str (at tr 1)))))))
 
-;; Polls /v1/workers until worker 0 shows restarts >= 1 and status == "healthy".
-(def- wait-worker0-recovered! ((probe str) (port i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+;; Polls /v1/workers until worker 0 shows restarts >= min-restarts and status == "healthy".
+(def- wait-worker0-restarts! ((probe str) (port i64) (min-restarts i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
   (if (fx<= tries 0)
     (error "timed out waiting for crashed worker 0 to recover")
     (let* ((w (http-req! probe port "GET" "/v1/workers" ""))
            (wm (assert-ok "workers poll" (sjson/decode (cdr w))))
            (w0 (at (get wm "workers") 0)))
-      (if (and (fx>= (get w0 "restarts") 1) (equal (get w0 "status") "healthy"))
+      (if (and (fx>= (get w0 "restarts") min-restarts) (equal (get w0 "status") "healthy"))
         w0
         (progn
           (sh/exec-cmd (list "sleep" "0.1") "")
-          (wait-worker0-recovered! probe port (fx- tries 1)))))))
+          (wait-worker0-restarts! probe port min-restarts (fx- tries 1)))))))
+
+;; Polls /v1/workers until worker 0 shows restarts >= 1 and status == "healthy".
+(def- wait-worker0-recovered! ((probe str) (port i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (wait-worker0-restarts! probe port 1 tries))
 
 ;; Verifies SIGKILLing a daemon worker causes HTTP 503 (never hangs) and --daemon-recovery restart recovery.
 (def- test-gate6-crash-recovery! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
@@ -1032,10 +1036,23 @@
                         (ok-r (http-req! probe port "POST" "/v1/predict" pbody))
                         (_c200 (assert-eq "recovered predict 200" 200 (car ok-r)))
                         (ok-m (assert-ok "recovered json" (sjson/decode (cdr ok-r))))
-                        (_eq (assert-close "recovered logit exact" ref0 (json-num-f64 (at (get ok-m "logits") 0)) 1e-5)))
+                        (_eq (assert-close "recovered logit exact" ref0 (json-num-f64 (at (get ok-m "logits") 0)) 1e-5))
+                        ;; SIGKILL the recovered daemon and hit /v1/bench-rpc: bench-rpc MUST trigger worker-fault!
+                        ;; (auto-restarting the worker rather than leaving closed handles live for the next predict).
+                        (kr2 (sh/exec-cmd (list "kill" "-9" (str new-dpid)) ""))
+                        (_kc2 (assert-eq "kill -9 recovered daemon succeeded" 0 (at kr2 0)))
+                        (_sl2 (sh/exec-cmd (list "sleep" "0.05") ""))
+                        (br (http-req! probe port "GET" "/v1/bench-rpc?iters=5" ""))
+                        (_b503 (assert-eq "bench-rpc on dead daemon returns HTTP 503" 503 (car br)))
+                        (w0-rec2 (wait-worker0-restarts! probe port 2 50))
+                        (dpid2 (get w0-rec2 "daemon_pid"))
+                        (_nd2 (assert-true "bench-rpc recovery spawned fresh daemon" (not (fx= dpid2 new-dpid))))
+                        (ok-r2 (http-req! probe port "POST" "/v1/predict" pbody))
+                        (_c200b (assert-eq "post-bench-rpc recovered predict 200" 200 (car ok-r2))))
                    (print (cat "  [OK] Gate 6: Crashed daemon (pid=" (str old-dpid)
                                ") failed in-flight request with HTTP 503 and auto-restarted (new pid="
-                               (str new-dpid) ", restarts=" (str (get w0-rec "restarts")) ")"))
+                               (str new-dpid) ", bench-rpc crash recovery pid=" (str dpid2)
+                               ", restarts=" (str (get w0-rec2 "restarts")) ")"))
                    t))))
          (_st (stop-server! probe (car sv) port)))
     (if (eq (at tr 0) 'ok) t (error (cat "Gate 6 failed: " (str (at tr 1)))))))
