@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/audio_rt/opus_parity_test.aln -- Live parity, conformance, interop, security fuzzer, and 0-ULP
 ;;; DSP kernel oracle suite against pinned staged upstream `libopus` 1.5.2 and official RFC 8251 vectors
 ;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3.2 and 8).
