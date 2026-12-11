@@ -836,7 +836,7 @@
          (check-unfilter-u8-fts 4 0)
          (check-unfilter-u8-fts 6 0)
          (check-unfilter-u8-fts 8 0)
-         (match ov ((res/Err m) (equal m "png: overlapping scanline spans")) ((res/Ok _) nil))
+         (match ov ((res/Err m) (equal m "png: overlapping current and previous scanline spans")) ((res/Ok _) nil))
          (match oob ((res/Err m) (equal m "png: invalid destination scanline span")) ((res/Ok _) nil))
          (match bad-ft ((res/Err m) (equal m "png: invalid scanline filter type")) ((res/Ok _) nil)))))
 
