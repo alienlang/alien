@@ -35,19 +35,23 @@
   ;; Check a strictly positive parameter without allowing an infinity.
   (def- positive? ((x f64)) -> bool (and (num/finite? x) (f64> x 0.0)))
 
-  ;; Bounds-check all independent block probabilities before computing products or DP.
+  ;; Bounds-check all independent block probabilities before computing products or DP (typed f64-vec-ref, BCE-friendly).
   (def- probs? ((p f64-vec) (i i64) (n i64)) -> bool
-    (if (fx= i n) t
-      (let ((x (at p i)))
+    (if (fx>= i n) t
+      (let ((x (f64-vec-ref p i)))
         (and (nonnegative? x) (not (f64> x 1.0)) (probs? p (fx+ i 1) n)))))
 
-  ;; Restore the probability range after roundoff, not as a substitute for validation.
-  (def- clamp ((x f64)) -> f64 (num/min-f 1.0 (num/max-f 0.0 x)))
+  ;; Restore the probability range after roundoff in raw f64 without boxing loop accumulators.
+  (def- clamp ((x f64)) -> f64
+    (cond
+      ((f64< x 0.0) 0.0)
+      ((f64> x 1.0) 1.0)
+      (t x)))
 
   ;; Fold failure as an OR rather than subtracting a nearly unit product.
   (def- blocks ((p f64-vec) (i i64) (n i64) (series bool) (acc f64)) -> f64
-    (if (fx= i n) (clamp acc)
-      (let ((x (at p i)))
+    (if (fx>= i n) (clamp acc)
+      (let ((x (f64-vec-ref p i)))
         (blocks p (fx+ i 1) n series (if series (f64* acc x) (f64+ acc (f64* x (f64- 1.0 acc))))))))
 
   ;; Reliability of independent blocks in series; an empty series is operational.
@@ -120,16 +124,16 @@
         (prefixes p (fx+ i 1) n w fail
           (prefix-row (f64-vec-set tab dst v0) base dst 1 w pr fr)))))
 
-  ;; Forward-strided dot product of prefix row tab[base..base+w) and reversed rolling suffix v[0..w).
+  ;; Forward-strided dot product of prefix row tab[base..base+w) and reversed rolling suffix v[0..w) (acc unboxed f64).
   (def- pivotal-fwd ((tab f64-vec) (v &f64-vec) (base i64) (j i64) (w i64) (acc f64)) -> f64
-    (if (fx>= j w) (clamp acc)
+    (if (fx>= j w) (f64- acc 0.0)
       (pivotal-fwd tab v base (fx+ j 1) w
         (f64+ acc (f64* (f64-vec-ref tab (fx+ base j)) (f64-vec-ref v j))))))
 
   ;; Emit each derivative and advance the reversed rolling suffix in place (zero extra allocations).
   (def- suffixes ((p f64-vec) (i i64) (w i64) (fail bool) (tab f64-vec) (v !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx< i 0) out
-      (let* ((s (f64-vec-ref p i)) (last (fx- w 1)) (a (pivotal-fwd tab v (fx* i w) 0 w 0.0)))
+      (let* ((s (f64-vec-ref p i)) (last (fx- w 1)) (a (clamp (pivotal-fwd tab v (fx* i w) 0 w 0.0))))
         (suffixes p (fx- i 1) w fail tab
           (mass-step-rev v 0 last (if fail (f64- 1.0 s) s) (if fail s (f64- 1.0 s)))
           (f64-vec-set out i a)))))
@@ -149,16 +153,16 @@
 
   ;; Check a CSR cut and multiply failure probabilities for its distinct components.
   (def- cut-prob ((p f64-vec) (ids i32-vec) (i i64) (end i64) (prev i64) (acc f64)) -> f64
-    (if (fx= i end) acc
-      (let ((v (at ids i)))
+    (if (fx>= i end) acc
+      (let ((v (i32-vec-ref ids i)))
         (if (and (fx> v prev) (fx< v (len p)))
-          (cut-prob p ids (fx+ i 1) end v (f64* acc (f64- 1.0 (at p v)))) -1.0))))
+          (cut-prob p ids (fx+ i 1) end v (f64* acc (f64- 1.0 (f64-vec-ref p v)))) -1.0))))
 
   ;; The union bound and maximum single-cut probability need no independence between cuts.
   (def- cut-bounds ((p f64-vec) (offsets i32-vec) (ids i32-vec) (i i64) (lo i64) (sum f64) (max f64)) -> (r/Result ReliabilityBounds str)
-    (if (fx= i (len offsets))
+    (if (fx>= i (len offsets))
       (r/Ok (make-reliabilitybounds (clamp (f64- 1.0 sum)) (clamp (f64- 1.0 max))))
-      (let ((hi (at offsets i)))
+      (let ((hi (i32-vec-ref offsets i)))
         (if (and (fx> hi lo) (fx<= hi (len ids)))
           (let ((cut (cut-prob p ids lo hi -1 1.0)))
             (if (f64< cut 0.0) (r/Err "cut bounds: component IDs must be distinct and sorted")
@@ -170,7 +174,7 @@
     (let ((n (len p)) (c (len offsets)) (e (len ids)) (cap (q/queue-limit-cells lim)))
       (if (and (fx> c 0) (fx<= c cap) (fx<= n cap) (fx<= e cap)
                (fx<= (fx+ (fx+ n c) e) (q/queue-limit-work lim))
-               (fx= (at offsets 0) 0) (fx= (at offsets (fx- c 1)) e) (probs? p 0 n))
+               (fx= (i32-vec-ref offsets 0) 0) (fx= (i32-vec-ref offsets (fx- c 1)) e) (probs? p 0 n))
         (cut-bounds p offsets ids 1 0 0.0 0.0) (r/Err "cut bounds: invalid inputs or budget"))))
 
   ;; Mission reliability of a component with constant failure rate.
@@ -205,27 +209,27 @@
 
   ;; Integrate samples with alternating Simpson coefficients along a uniform mission-time grid.
   (def- simpson ((v f64-vec) (i i64) (last i64) (acc f64)) -> f64
-    (if (fx= i last) (f64+ acc (at v last))
-      (simpson v (fx+ i 1) last (f64+ acc (f64* (at v i) (if (fx= (fxmod i 2) 0) 2.0 4.0))))))
+    (if (fx>= i last) (f64+ acc (f64-vec-ref v last))
+      (simpson v (fx+ i 1) last (f64+ acc (f64* (f64-vec-ref v i) (if (fx= (fxand i 1) 0) 2.0 4.0))))))
 
   ;; Approximate the truncated integral of system reliability; choose the horizon separately.
   (def (queue-mttf-simpson a) ((lim a) (step f64) (v f64-vec)) -> (r/Result f64 str)
     (let ((n (len v)))
-      (if (and (positive? step) (fx>= n 3) (fx= (fxmod n 2) 1) (fx<= n (q/queue-limit-work lim))
+      (if (and (positive? step) (fx>= n 3) (fx= (fxand n 1) 1) (fx<= n (q/queue-limit-work lim))
                (fx<= n (q/queue-limit-cells lim)) (probs? v 0 n))
-        (num/finite-result (f64* step (f64/ (simpson v 1 (fx- n 1) (at v 0)) 3.0)))
+        (num/finite-result (f64* step (f64/ (simpson v 1 (fx- n 1) (f64-vec-ref v 0)) 3.0)))
         (r/Err "MTTF integral: invalid step, grid, or budget"))))
 
   ;; Sum one side of the up/down partition without losing a tiny opposite tail.
   (def- sum-probs ((p f64-vec) (i i64) (n i64) (acc f64) (err f64)) -> f64
-    (if (fx= i n) (clamp acc)
-      (let* ((y (f64- (at p i) err)) (s (f64+ acc y)))
+    (if (fx>= i n) (clamp acc)
+      (let* ((y (f64- (f64-vec-ref p i) err)) (s (f64+ acc y)))
         (sum-probs p (fx+ i 1) n s (f64- (f64- s acc) y)))))
 
   ;; Extract mean up and down spells from the probability flux across the failure threshold.
   (def- availability ((pi f64-vec) (last-up i64) (k i64) (rate f64)) -> (r/Result RepairAvailability str)
     (let* ((j (fx+ last-up 1)) (up (sum-probs pi 0 j 0.0 0.0)) (down (sum-probs pi j (len pi) 0.0 0.0))
-           (freq (f64* (at pi last-up) (f64* (f64 k) rate)))
+           (freq (f64* (f64-vec-ref pi last-up) (f64* (f64 k) rate)))
            (mtbf (f64/ up freq)) (mttr (f64/ down freq)) (dmin 2.2250738585072014e-308))
       (if (and (positive? freq) (positive? mtbf) (positive? mttr)
                (not (or (f64< up dmin) (f64< down dmin) (f64< freq dmin) (f64< mtbf dmin) (f64< mttr dmin))))

@@ -47,7 +47,7 @@
       (cons bytes (fx* y row-bytes))
       (let* ((ci (fx/ y chunk-rows))
              (ry (fx- y (fx* ci chunk-rows))))
-        (cons (vec-ref chunks ci) (fx* ry row-bytes)))))
+        (cons (at chunks ci) (fx* ry row-bytes)))))
 
   ;; Reads one 8-bit or big-endian 16-bit sample at byte offset off inside buf.
   (def read-sample ((buf u8-vec) (off i64) (depth i64)) -> i64
@@ -81,11 +81,12 @@
         (let ((crows (imax 1 (fx/ (chunk-target-bytes) row-bytes))))
           (vec (u8-vec-make 0 0) (alloc-chunks-loop row-bytes h crows nil) crows)))))
 
-  ;; Copies n bytes from src[soff .. soff+n) into affine dst[doff .. doff+n).
+  ;; Copies n bytes from src[soff .. soff+n) into affine dst[doff .. doff+n) via bulk u8-vec-copy.
   (def- copy-u8-span ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64)) -> !u8-vec
-    (if (fx<= n 0)
-      dst
-      (copy-u8-span (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- n 1))))
+    (cond
+      ((fx<= n 0) dst)
+      ((fx> n 8) (u8-vec-copy dst doff src soff n))
+      (t (copy-u8-span (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- n 1)))))
 
   ;; Builds a vector of strip descriptors (y-start . y-end) for parallel or chunked row rendering.
   (def- make-strip-ranges ((y i64) (h i64) (step i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -98,7 +99,7 @@
   (def- concat-strips-into ((dst !u8-vec) (strips (vec u8-vec)) (i i64) (n i64) (off i64)) -> u8-vec
     (if (fx>= i n)
       (freeze-u8-local dst)
-      (let* ((st (vec-ref strips i))
+      (let* ((st (at strips i))
              (sl (u8-vec-len st)))
         (concat-strips-into (copy-u8-span dst off st 0 sl) strips (fx+ i 1) n (fx+ off sl)))))
 
@@ -134,9 +135,8 @@
                        (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
     (if (fx>= y ye)
       (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow y))
-             ((d1 !u8-vec) (row-16-to-8 dst doff (car sr) (cdr sr) drow)))
-        (strip-16-to-8 bytes chunks crows srow drow (fx+ y 1) ye d1 (fx+ doff drow)))))
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+        (strip-16-to-8 bytes chunks crows srow drow (fx+ y 1) ye (row-16-to-8 dst doff sb so drow) (fx+ doff drow)))))
 
   ;; Converts a 16-bit pixel buffer to 8-bit; returns unchanged if already 8-bit.
   (def convert-depth-16-to-8 ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -162,9 +162,8 @@
                        (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
     (if (fx>= y ye)
       (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow y))
-             ((d1 !u8-vec) (row-8-to-16 dst doff (car sr) (cdr sr) srow)))
-        (strip-8-to-16 bytes chunks crows srow drow (fx+ y 1) ye d1 (fx+ doff drow)))))
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+        (strip-8-to-16 bytes chunks crows srow drow (fx+ y 1) ye (row-8-to-16 dst doff sb so srow) (fx+ doff drow)))))
 
   ;; Converts an 8-bit pixel buffer to 16-bit big-endian; returns unchanged if already 16-bit.
   (def convert-depth-8-to-16 ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -214,14 +213,14 @@
                        (rgb-luma r gv b depth))))))
         (row-to-gray (write-sample dst doff depth g) (fx+ doff bps) src (fx+ soff step) (fx- w 1) ch depth cs))))
 
-  ;; Converts rows [y .. ye) to grayscale into affine dst.
+  ;; Converts rows [y .. ye) to grayscale into affine dst, fast-pathing 8-bit RGB/RGBA.
   (def- strip-to-gray ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
                        (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye)
-      (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow y))
-             ((d1 !u8-vec) (row-to-gray dst doff (car sr) (cdr sr) w ch depth cs)))
-        (strip-to-gray bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye d1 (fx+ doff drow)))))
+    (if (fx>= y ye) (freeze-u8-local dst)
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+        (strip-to-gray bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
+          (if (and (fx= depth 8) (or (eq cs 'rgb) (eq cs 'rgba))) (row-rgbx-to-gray8 dst doff sb so w ch) (row-to-gray dst doff sb so w ch depth cs))
+          (fx+ doff drow)))))
 
   ;; Converts any image colorspace to 1-channel grayscale preserving bit depth.
   (def convert-to-gray ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
@@ -261,14 +260,17 @@
         (row-to-rgb (write-sample d2 (fx+ doff (fx* 2 bps)) depth b)
                     (fx+ doff dstep) src (fx+ soff step) (fx- w 1) ch depth cs))))
 
-  ;; Converts rows [y .. ye) to RGB into affine dst.
+  ;; Converts rows [y .. ye) to RGB into affine dst, fast-pathing 8-bit RGBA.
   (def- strip-to-rgb ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
                       (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
     (if (fx>= y ye)
       (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow y))
-             ((d1 !u8-vec) (row-to-rgb dst doff (car sr) (cdr sr) w ch depth cs)))
-        (strip-to-rgb bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye d1 (fx+ doff drow)))))
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+        (let (((d1 !u8-vec)
+               (if (and (fx= depth 8) (eq cs 'rgba))
+                 (row-rgba-to-rgb8 dst doff sb so w)
+                 (row-to-rgb dst doff sb so w ch depth cs))))
+          (strip-to-rgb bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye d1 (fx+ doff drow))))))
 
   ;; Converts any image colorspace to 3-channel RGB preserving bit depth.
   (def convert-to-rgb ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
@@ -314,14 +316,14 @@
         (row-to-rgba (write-sample d3 (fx+ doff (fx* 3 bps)) depth a)
                      (fx+ doff dstep) src (fx+ soff step) (fx- w 1) ch depth cs))))
 
-  ;; Converts rows [y .. ye) to RGBA into affine dst.
+  ;; Converts rows [y .. ye) to RGBA into affine dst, fast-pathing 8-bit RGB.
   (def- strip-to-rgba ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
                        (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye)
-      (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow y))
-             ((d1 !u8-vec) (row-to-rgba dst doff (car sr) (cdr sr) w ch depth cs)))
-        (strip-to-rgba bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye d1 (fx+ doff drow)))))
+    (if (fx>= y ye) (freeze-u8-local dst)
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+        (strip-to-rgba bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
+          (if (and (fx= depth 8) (eq cs 'rgb)) (row-rgb-to-rgba8 dst doff sb so w) (row-to-rgba dst doff sb so w ch depth cs))
+          (fx+ doff drow)))))
 
   ;; Converts any image colorspace to 4-channel RGBA preserving bit depth.
   (def convert-to-rgba ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
@@ -343,11 +345,10 @@
   ;; Copies cropped rows [dy .. ye) from offset (xoff, y0 + dy) into affine dst.
   (def- strip-crop ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (srow i64) (drow i64) (xoff i64)
                     (y0 i64) (dy i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= dy ye)
-      (freeze-u8-local dst)
-      (let* ((sr (row-u8-ref bytes chunks crows srow (fx+ y0 dy)))
-             ((d1 !u8-vec) (copy-u8-span dst doff (car sr) (fx+ (cdr sr) xoff) drow)))
-        (strip-crop bytes chunks crows srow drow xoff y0 (fx+ dy 1) ye d1 (fx+ doff drow)))))
+    (if (fx>= dy ye) (freeze-u8-local dst)
+      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow (fx+ y0 dy))
+        (strip-crop bytes chunks crows srow drow xoff y0 (fx+ dy 1) ye
+                    (copy-u8-span dst doff sb (fx+ so xoff) drow) (fx+ doff drow)))))
 
   ;; Crops a validated sub-rectangle (x, y0, cw, ch-h) into new contiguous or chunked pixel storage.
   (def crop-pixels ((w i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64)
@@ -364,22 +365,24 @@
   ;; Bilinear resize (pixel-center coordinates, 16-bit fixed-point weights)
   ;; ---------------------------------------------------------------------------
 
-  ;; Precomputes (x0, x1, wx-q16) triples for each destination coordinate d in 0..dst-n.
-  (def- build-bilin-tab ((src-n i64) (dst-n i64) (d i64) (tab !i64-vec)) -> i64-vec
+  ;; Precomputes (i0*scale, i1*scale, wq-q16) triples for each destination coordinate d in 0..dst-n.
+  (def- build-bilin-tab ((src-n i64) (dst-n i64) (scale i64) (d i64) (tab !i64-vec)) -> i64-vec
     (if (fx>= d dst-n)
       tab
       (let* ((sf (f64- (f64/ (f64* (f64+ (f64 d) 0.5) (f64 src-n)) (f64 dst-n)) 0.5))
              (cl (cond ((f64< sf 0.0) 0.0) ((f64> sf (f64 (fx- src-n 1))) (f64 (fx- src-n 1))) (t sf)))
-             (i0 (iclamp (f64->int cl) 0 (fx- src-n 1)))
+             (i00 (f64->int cl))
+             (i0 (iclamp (if (fixnump i00) (fx+ i00 0) 0) 0 (fx- src-n 1)))
              (i1 (imin (fx+ i0 1) (fx- src-n 1)))
              (frac (f64- cl (f64 i0)))
-             (wq (iclamp (f64->int (f64+ (f64* frac 65536.0) 0.5)) 0 65536))
+             (wq0 (f64->int (f64+ (f64* frac 65536.0) 0.5)))
+             (wq (iclamp (if (fixnump wq0) (fx+ wq0 0) 0) 0 65536))
              (b (fx* d 3))
-             ((t1 !i64-vec) (i64-vec-set tab b i0))
-             ((t2 !i64-vec) (i64-vec-set t1 (fx+ b 1) i1)))
-        (build-bilin-tab src-n dst-n (fx+ d 1) (i64-vec-set t2 (fx+ b 2) wq)))))
+             ((t1 !i64-vec) (i64-vec-set tab b (fx* i0 scale)))
+             ((t2 !i64-vec) (i64-vec-set t1 (fx+ b 1) (fx* i1 scale))))
+        (build-bilin-tab src-n dst-n scale (fx+ d 1) (i64-vec-set t2 (fx+ b 2) wq)))))
 
-  ;; Interpolates channels c..ch of one bilinear output pixel into affine dst.
+  ;; Interpolates channels c..ch of one bilinear output pixel into affine dst (16-bit general path).
   (def- bilin-px-ch ((dst !u8-vec) (doff i64) (r0 u8-vec) (o00 i64) (o01 i64) (r1 u8-vec) (o10 i64) (o11 i64)
                      (wx i64) (wy i64) (depth i64) (c i64) (ch i64)) -> !u8-vec
     (if (fx>= c ch)
@@ -399,32 +402,32 @@
         (bilin-px-ch (write-sample dst (fx+ doff co) depth (iclamp v 0 mv))
                      doff r0 o00 o01 r1 o10 o11 wx wy depth (fx+ c 1) ch))))
 
-  ;; Renders one bilinear output row across dx in 0..dst-w.
+  ;; Renders one bilinear output row across dx in 0..dst-w using pre-scaled xtab byte offsets (16-bit path).
   (def- bilin-row-loop ((dst !u8-vec) (doff i64) (r0 u8-vec) (ro0 i64) (r1 u8-vec) (ro1 i64)
-                        (xtab i64-vec) (dx i64) (dst-w i64) (wy i64) (ch i64) (depth i64)) -> !u8-vec
-    (if (fx>= dx dst-w)
+                        (xtab i64-vec) (tb i64) (end i64) (wy i64) (ch i64) (depth i64) (bpp i64)) -> !u8-vec
+    (if (fx>= tb end)
       dst
-      (let* ((bpp (fx* ch (fxshr depth 3)))
-             (tb (fx* dx 3))
-             (x0 (i64-vec-ref xtab tb))
+      (let* ((x0 (i64-vec-ref xtab tb))
              (x1 (i64-vec-ref xtab (fx+ tb 1)))
              (wx (i64-vec-ref xtab (fx+ tb 2)))
-             ((d1 !u8-vec) (bilin-px-ch dst doff r0 (fx+ ro0 (fx* x0 bpp)) (fx+ ro0 (fx* x1 bpp))
-                                        r1 (fx+ ro1 (fx* x0 bpp)) (fx+ ro1 (fx* x1 bpp)) wx wy depth 0 ch)))
-        (bilin-row-loop d1 (fx+ doff bpp) r0 ro0 r1 ro1 xtab (fx+ dx 1) dst-w wy ch depth))))
+             ((d1 !u8-vec) (bilin-px-ch dst doff r0 (fx+ ro0 x0) (fx+ ro0 x1)
+                                        r1 (fx+ ro1 x0) (fx+ ro1 x1) wx wy depth 0 ch)))
+        (bilin-row-loop d1 (fx+ doff bpp) r0 ro0 r1 ro1 xtab (fx+ tb 3) end wy ch depth bpp))))
 
-  ;; Renders bilinear rows [dy .. ye) into affine dst.
+  ;; Renders bilinear rows [dy .. ye) into affine dst, fast-pathing 8-bit images.
   (def- strip-bilin ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (srow i64) (drow i64) (dw i64)
                      (ch i64) (depth i64) (xtab i64-vec) (ytab i64-vec) (dy i64) (ye i64)
                      (dst !u8-vec) (doff i64)) -> u8-vec
     (if (fx>= dy ye)
       (freeze-u8-local dst)
-      (let* ((yb (fx* dy 3))
-             (sr0 (row-u8-ref bytes chunks crows srow (i64-vec-ref ytab yb)))
-             (sr1 (row-u8-ref bytes chunks crows srow (i64-vec-ref ytab (fx+ yb 1))))
-             ((d1 !u8-vec) (bilin-row-loop dst doff (car sr0) (cdr sr0) (car sr1) (cdr sr1)
-                                           xtab 0 dw (i64-vec-ref ytab (fx+ yb 2)) ch depth)))
-        (strip-bilin bytes chunks crows srow drow dw ch depth xtab ytab (fx+ dy 1) ye d1 (fx+ doff drow)))))
+      (let ((yb (fx* dy 3)) (end (fx* dw 3)) (wy (i64-vec-ref ytab (fx+ (fx* dy 3) 2))))
+        (bind ((b0 u8-vec) (o0 i64)) (row-ref bytes chunks crows srow (i64-vec-ref ytab yb))
+          (bind ((b1 u8-vec) (o1 i64)) (row-ref bytes chunks crows srow (i64-vec-ref ytab (fx+ yb 1)))
+            (let (((d1 !u8-vec)
+                   (if (fx= depth 8)
+                     (bilin-row-u8 dst doff b0 o0 b1 o1 xtab 0 end wy 0 ch)
+                     (bilin-row-loop dst doff b0 o0 b1 o1 xtab 0 end wy ch depth (fx* ch (fxshr depth 3))))))
+              (strip-bilin bytes chunks crows srow drow dw ch depth xtab ytab (fx+ dy 1) ye d1 (fx+ doff drow))))))))
 
   ;; Resizes an image with bilinear interpolation; parallelizes strips via pmap-vec for large contiguous outputs.
   (def resize-bilinear-pixels ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -432,8 +435,8 @@
     (let* ((bpp (fx* ch (fxshr depth 3)))
            (srow (fx* w bpp))
            (drow (fx* dw bpp))
-           (xtab (build-bilin-tab w dw 0 (i64-vec-make (fx* dw 3) 0)))
-           (ytab (build-bilin-tab h dh 0 (i64-vec-make (fx* dh 3) 0))))
+           (xtab (build-bilin-tab w dw bpp 0 (i64-vec-make (fx* dw 3) 0)))
+           (ytab (build-bilin-tab h dh 1 0 (i64-vec-make (fx* dh 3) 0))))
       (if (and (fx<= (fx* dh drow) (max-u8-vec-bytes)) (fx>= (fx* dw dh) 131072) (fx>= dh 32))
         (let* ((step (imax 16 (fx/ dh 8)))
                (ranges (make-strip-ranges 0 dh step nil))
@@ -442,61 +445,100 @@
                                      (strip-bilin bytes chunks crows srow drow dw ch depth xtab ytab y0 y1
                                                   (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0)))
                                  ranges)))
-          (vec (concat-strips-into (u8-vec-make (fx* dh drow) 0) strips 0 (vec-len strips) 0) (vec) 0))
+          (vec (concat-strips-into (u8-vec-make (fx* dh drow) 0) strips 0 (len strips) 0) (vec) 0))
         (build-storage dh drow
           (lambda ((y0 i64) (y1 i64)) -> u8-vec
             (strip-bilin bytes chunks crows srow drow dw ch depth xtab ytab y0 y1
                          (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Area resize (exact separable 2-pass box filter with 1-row streaming cache)
+  ;; Area resize (exact separable 2-pass box filter with precomputed x spans and reusable buffers)
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulates horizontal box-filter weights across source x in [xs .. xe] for one output pixel dx.
+  ;; Precomputes horizontal box-filter spans [xs, xe] into hi (2*dw) and [s0, s1, inv] into hf (3*dw) once per resize.
+  (def- build-area-xtab ((w i64) (dw i64) (dx i64) (hi !i64-vec) (hf !f64-vec)) -> (values i64-vec f64-vec)
+    (if (fx>= dx dw)
+      (values hi hf)
+      (let* ((wf (f64 w)) (dwf (f64 dw))
+             (s0 (f64/ (f64* (f64 dx) wf) dwf))
+             (s1 (f64/ (f64* (f64 (fx+ dx 1)) wf) dwf))
+             (xs0 (f64->int s0))
+             (xs (iclamp (if (fixnump xs0) (fx+ xs0 0) 0) 0 (fx- w 1)))
+             (xe00 (f64->int s1))
+             (xe0 (if (fixnump xe00) (fx+ xe00 0) w))
+             (xe (iclamp (if (f64> s1 (f64 xe0)) xe0 (fx- xe0 1)) xs (fx- w 1)))
+             (inv (f64/ 1.0 (f64- s1 s0)))
+             (bi (fxshl dx 1))
+             (bf (fx* dx 3))
+             ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi bi xs) (fx+ bi 1) xe))
+             ((hf1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hf bf s0) (fx+ bf 1) s1) (fx+ bf 2) inv)))
+        (build-area-xtab w dw (fx+ dx 1) hi1 hf1))))
+
+  ;; Fused 3-channel 8-bit horizontal box accumulation computing lo/hi/wt once per source pixel (bit-exact per channel).
+  (def- area-h-px-u8-c3 ((hrow !i64-vec) (base i64) (src u8-vec) (soff i64) (sx i64) (xe i64) (s0 f64) (s1 f64) (inv f64)
+                         (a0 f64) (a1 f64) (a2 f64)) -> !i64-vec
+    (if (fx> sx xe)
+      (let* ((q00 (f64->int (f64+ (f64* (f64* a0 inv) 256.0) 0.5)))
+             (q10 (f64->int (f64+ (f64* (f64* a1 inv) 256.0) 0.5)))
+             (q20 (f64->int (f64+ (f64* (f64* a2 inv) 256.0) 0.5)))
+             ((h1 !i64-vec) (i64-vec-set hrow base (if (fixnump q00) (fx+ q00 0) 0)))
+             ((h2 !i64-vec) (i64-vec-set h1 (fx+ base 1) (if (fixnump q10) (fx+ q10 0) 0))))
+        (i64-vec-set h2 (fx+ base 2) (if (fixnump q20) (fx+ q20 0) 0)))
+      (let* ((sxf (f64 sx))
+             (lo (if (f64> sxf s0) sxf s0))
+             (hi (if (f64< (f64+ sxf 1.0) s1) (f64+ sxf 1.0) s1))
+             (wt (f64- hi lo))
+             (p (fx+ soff (fx* sx 3))))
+        (area-h-px-u8-c3 hrow base src soff (fx+ sx 1) xe s0 s1 inv
+                         (f64+ a0 (f64* (f64 (u8-vec-ref src p)) wt))
+                         (f64+ a1 (f64* (f64 (u8-vec-ref src (fx+ p 1))) wt))
+                         (f64+ a2 (f64* (f64 (u8-vec-ref src (fx+ p 2))) wt))))))
+
+  ;; Accumulates horizontal box-filter weights across source x in [xs .. xe] for one channel (general path).
   (def- area-h-px-ch ((src u8-vec) (soff i64) (sx i64) (xe i64) (s0 f64) (s1 f64) (inv-span f64)
-                      (bpp i64) (depth i64) (c i64) (acc f64)) -> f64
+                      (bpp i64) (depth i64) (co i64) (acc f64)) -> f64
     (if (fx> sx xe)
       (f64* acc inv-span)
-      (let* ((lo (if (f64> (f64 sx) s0) (f64 sx) s0))
-             (hi (if (f64< (f64 (fx+ sx 1)) s1) (f64 (fx+ sx 1)) s1))
+      (let* ((sxf (f64 sx))
+             (lo (if (f64> sxf s0) sxf s0))
+             (hi (if (f64< (f64+ sxf 1.0) s1) (f64+ sxf 1.0) s1))
              (wt (f64- hi lo))
-             (co (fx* c (fxshr depth 3)))
              (v (f64 (read-sample src (fx+ soff (fx+ (fx* sx bpp) co)) depth))))
-        (area-h-px-ch src soff (fx+ sx 1) xe s0 s1 inv-span bpp depth c (f64+ acc (f64* v wt))))))
+        (area-h-px-ch src soff (fx+ sx 1) xe s0 s1 inv-span bpp depth co (f64+ acc (f64* v wt))))))
 
   ;; Writes all channels of one horizontally box-filtered pixel dx into affine Q8 i64-vec hrow.
   (def- area-h-ch-loop ((hrow !i64-vec) (base i64) (src u8-vec) (soff i64) (xs i64) (xe i64)
                         (s0 f64) (s1 f64) (inv-span f64) (bpp i64) (depth i64) (c i64) (ch i64)) -> !i64-vec
     (if (fx>= c ch)
       hrow
-      (let* ((v (area-h-px-ch src soff xs xe s0 s1 inv-span bpp depth c 0.0))
-             (q8 (f64->int (f64+ (f64* v 256.0) 0.5))))
+      (let* ((v (area-h-px-ch src soff xs xe s0 s1 inv-span bpp depth (fx* c (fxshr depth 3)) 0.0))
+             (q80 (f64->int (f64+ (f64* v 256.0) 0.5)))
+             (q8 (if (fixnump q80) (fx+ q80 0) 0)))
         (area-h-ch-loop (i64-vec-set hrow (fx+ base c) q8) base src soff xs xe s0 s1 inv-span bpp depth (fx+ c 1) ch))))
 
-  ;; Computes one horizontally area-resampled scanline into affine Q8 i64-vec hrow (length dw * ch).
-  (def- area-h-row ((hrow !i64-vec) (src u8-vec) (soff i64) (w i64) (dw i64) (dx i64) (ch i64)
-                    (depth i64)) -> i64-vec
+  ;; Computes one horizontally area-resampled scanline into reusable affine Q8 i64-vec hrow (length dw * ch).
+  (def- area-h-row ((hrow !i64-vec) (src u8-vec) (soff i64) (hi i64-vec) (hf f64-vec)
+                    (dx i64) (dw i64) (base i64) (ch i64) (depth i64) (bpp i64)) -> !i64-vec
     (if (fx>= dx dw)
       hrow
-      (let* ((s0 (f64/ (f64* (f64 dx) (f64 w)) (f64 dw)))
-             (s1 (f64/ (f64* (f64 (fx+ dx 1)) (f64 w)) (f64 dw)))
-             (xs (iclamp (f64->int s0) 0 (fx- w 1)))
-             (xe0 (f64->int s1))
-             (xe (iclamp (if (f64> s1 (f64 xe0)) xe0 (fx- xe0 1)) xs (fx- w 1)))
-             (inv (f64/ 1.0 (f64- s1 s0)))
-             (bpp (fx* ch (fxshr depth 3)))
-             ((h1 !i64-vec) (area-h-ch-loop hrow (fx* dx ch) src soff xs xe s0 s1 inv bpp depth 0 ch)))
-        (area-h-row h1 src soff w dw (fx+ dx 1) ch depth))))
+      (let* ((bi (fxshl dx 1)) (bf (fx* dx 3))
+             (xs (i64-vec-ref hi bi)) (xe (i64-vec-ref hi (fx+ bi 1)))
+             (s0 (f64-vec-ref hf bf)) (s1 (f64-vec-ref hf (fx+ bf 1))) (inv (f64-vec-ref hf (fx+ bf 2)))
+             ((h1 !i64-vec)
+              (if (and (fx= depth 8) (fx= ch 3))
+                (area-h-px-u8-c3 hrow base src soff xs xe s0 s1 inv 0.0 0.0 0.0)
+                (area-h-ch-loop hrow base src soff xs xe s0 s1 inv bpp depth 0 ch))))
+        (area-h-row h1 src soff hi hf (fx+ dx 1) dw (fx+ base ch) ch depth bpp))))
 
-  ;; Accumulates wq24 * hrow[i] into affine i64-vec acc[i] across i in 0..n (Q32 fixed point).
-  (def- area-v-accum ((acc !i64-vec) (hrow i64-vec) (wq24 i64) (i i64) (n i64)) -> !i64-vec
+  ;; Accumulates wq24 * wk[n+i] (cached h-row) into wk[i] (accumulator) across i in 0..n, setting directly on first=t.
+  (def- area-v-accum ((wk !i64-vec) (n i64) (wq24 i64) (first bool) (i i64)) -> !i64-vec
     (if (fx>= i n)
-      acc
-      (area-v-accum (i64-vec-set acc i (fx+ (i64-vec-ref acc i) (fx* (i64-vec-ref hrow i) wq24)))
-                    hrow wq24 (fx+ i 1) n)))
+      wk
+      (let ((term (fx* (i64-vec-ref wk (fx+ n i)) wq24)))
+        (area-v-accum (i64-vec-set wk i (if first term (fx+ (i64-vec-ref wk i) term))) n wq24 first (fx+ i 1)))))
 
   ;; Quantizes accumulated Q32 area-filter sums into 8-bit or 16-bit samples in dst[doff..].
-  (def- area-v-store ((dst !u8-vec) (doff i64) (acc i64-vec) (depth i64) (i i64) (n i64)) -> !u8-vec
+  (def- area-v-store ((dst !u8-vec) (doff i64) (acc &i64-vec) (depth i64) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       dst
       (let* ((mv (if (fx= depth 8) 255 65535))
@@ -504,39 +546,48 @@
              (bps (fxshr depth 3)))
         (area-v-store (write-sample dst doff depth v) (fx+ doff bps) acc depth (fx+ i 1) n))))
 
-  ;; Accumulates source rows sy..ye into acc using 1-row cache (csy, chrow); returns (tuple acc-final new-csy new-chrow).
-  (def- area-v-rows ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (srow i64) (dw i64)
-                     (ch i64) (depth i64) (sy i64) (ye i64) (s0 f64) (s1 f64) (inv-span f64)
-                     (acc !i64-vec) (csy i64) (chrow i64-vec)) -> (tuple i64-vec i64 i64-vec)
+  ;; Accumulates source rows sy..ye of one output row into the work buffer wk = [acc (n) | cached h-row (n) | cached sy].
+  (def- area-v-rows ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (srow i64) (dw i64) (ch i64) (depth i64)
+                     (hi-tab i64-vec) (hf-tab f64-vec) (sy i64) (ye i64) (s0 f64) (s1 f64) (inv-span f64)
+                     (first bool) (wk !i64-vec) (n i64)) -> !i64-vec
     (if (fx> sy ye)
-      (vec acc csy chrow)
-      (let* ((lo (if (f64> (f64 sy) s0) (f64 sy) s0))
-             (hi (if (f64< (f64 (fx+ sy 1)) s1) (f64 (fx+ sy 1)) s1))
-             (wq24 (f64->int (f64+ (f64* (f64* (f64- hi lo) inv-span) 16777216.0) 0.5)))
-             (hr (if (fx= sy csy)
-                   chrow
-                   (let ((sr (row-u8-ref bytes chunks crows srow sy)))
-                     (area-h-row (i64-vec-make (fx* dw ch) 0) (car sr) (cdr sr) w dw 0 ch depth))))
-             ((a1 !i64-vec) (area-v-accum acc hr wq24 0 (fx* dw ch))))
-        (area-v-rows bytes chunks crows w srow dw ch depth (fx+ sy 1) ye s0 s1 inv-span a1 sy hr))))
+      wk
+      (let* ((syf (f64 sy))
+             (lo (if (f64> syf s0) syf s0))
+             (hi (if (f64< (f64+ syf 1.0) s1) (f64+ syf 1.0) s1))
+             (wq0 (f64->int (f64+ (f64* (f64* (f64- hi lo) inv-span) 16777216.0) 0.5)))
+             (wq24 (if (fixnump wq0) (fx+ wq0 0) 0)))
+        (if (fx= sy (i64-vec-ref wk (fxshl n 1)))
+          (area-v-rows bytes chunks crows srow dw ch depth hi-tab hf-tab (fx+ sy 1) ye s0 s1 inv-span nil
+                       (area-v-accum wk n wq24 first 0) n)
+          (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow sy)
+            (let (((w1 !i64-vec) (area-h-row wk sb so hi-tab hf-tab 0 dw n ch depth (fx* ch (fxshr depth 3)))))
+              (area-v-rows bytes chunks crows srow dw ch depth hi-tab hf-tab (fx+ sy 1) ye s0 s1 inv-span nil
+                           (area-v-accum (i64-vec-set w1 (fxshl n 1) sy) n wq24 first 0) n)))))))
 
-  ;; Fills area-resized rows [dy .. y-end) into affine dst carrying the 1-row horizontal cache.
-  (def- area-fill-strip ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64) (srow i64)
-                         (dw i64) (dh i64) (drow i64) (ch i64) (depth i64) (dy i64) (y-end i64)
-                         (dst !u8-vec) (doff i64) (csy i64) (chrow i64-vec)) -> u8-vec
+  ;; Fills area-resized rows [dy .. y-end) into affine dst reusing one work buffer per strip (self-recursive loop only).
+  (def- area-fill-strip ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (h i64) (srow i64)
+                         (dw i64) (dh i64) (drow i64) (ch i64) (depth i64) (hi-tab i64-vec) (hf-tab f64-vec)
+                         (dy i64) (y-end i64) (dst !u8-vec) (doff i64) (wk !i64-vec) (n i64)) -> u8-vec
     (if (fx>= dy y-end)
       (freeze-u8-local dst)
-      (let* ((s0 (f64/ (f64* (f64 dy) (f64 h)) (f64 dh)))
-             (s1 (f64/ (f64* (f64 (fx+ dy 1)) (f64 h)) (f64 dh)))
-             (ys (iclamp (f64->int s0) 0 (fx- h 1)))
-             (ye0 (f64->int s1))
+      (let* ((hf (f64 h)) (dhf (f64 dh))
+             (s0 (f64/ (f64* (f64 dy) hf) dhf))
+             (s1 (f64/ (f64* (f64 (fx+ dy 1)) hf) dhf))
+             (ys0 (f64->int s0))
+             (ys (iclamp (if (fixnump ys0) (fx+ ys0 0) 0) 0 (fx- h 1)))
+             (ye00 (f64->int s1))
+             (ye0 (if (fixnump ye00) (fx+ ye00 0) h))
              (ye (iclamp (if (f64> s1 (f64 ye0)) ye0 (fx- ye0 1)) ys (fx- h 1)))
              (inv (f64/ 1.0 (f64- s1 s0)))
-             (res (area-v-rows bytes chunks crows w srow dw ch depth ys ye s0 s1 inv
-                               (i64-vec-make (fx* dw ch) 0) csy chrow))
-             ((d1 !u8-vec) (area-v-store dst doff (vec-ref res 0) depth 0 (fx* dw ch))))
-        (area-fill-strip bytes chunks crows w h srow dw dh drow ch depth (fx+ dy 1) y-end
-                         d1 (fx+ doff drow) (vec-ref res 1) (vec-ref res 2)))))
+             ((w1 !i64-vec) (area-v-rows bytes chunks crows srow dw ch depth hi-tab hf-tab ys ye s0 s1 inv t wk n))
+             ((d1 !u8-vec) (area-v-store dst doff w1 depth 0 n)))
+        (area-fill-strip bytes chunks crows h srow dw dh drow ch depth hi-tab hf-tab
+                         (fx+ dy 1) y-end d1 (fx+ doff drow) w1 n))))
+
+  ;; Fresh per-strip area work buffer [acc | cached h-row | cached sy = -1].
+  (def- area-work ((n i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-make (fx+ (fxshl n 1) 1) 0) (fxshl n 1) -1))
 
   ;; Resizes an image with exact separable area-weighted box filtering.
   (def resize-area-pixels ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -544,20 +595,25 @@
     (let* ((bpp (fx* ch (fxshr depth 3)))
            (srow (fx* w bpp))
            (drow (fx* dw bpp))
-           (tot (fx* dh drow)))
-      (if (and (fx<= tot (max-u8-vec-bytes)) (fx>= (fx* w h) 131072) (fx>= dh 32))
-        (let* ((step (imax 8 (fx/ dh 8)))
-               (ranges (make-strip-ranges 0 dh step nil))
-               (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                   (let ((y0 (car rg)) (y1 (cdr rg)))
-                                     (area-fill-strip bytes chunks crows w h srow dw dh drow ch depth y0 y1
-                                                      (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0 -1 (i64-vec-make 0 0))))
-                                 ranges)))
-          (vec (concat-strips-into (u8-vec-make tot 0) strips 0 (vec-len strips) 0) (vec) 0))
-        (build-storage dh drow
-          (lambda ((y0 i64) (y1 i64)) -> u8-vec
-            (area-fill-strip bytes chunks crows w h srow dw dh drow ch depth y0 y1
-                             (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0 -1 (i64-vec-make 0 0)))))))
+           (tot (fx* dh drow))
+           (hlen (fx* dw ch)))
+      (bind ((hi-tab i64-vec) (hf-tab f64-vec))
+        (build-area-xtab w dw 0 (i64-vec-make (fxshl dw 1) 0) (f64-vec-make (fx* dw 3) 0.0))
+        (if (and (fx<= tot (max-u8-vec-bytes)) (fx>= (fx* w h) 131072) (fx>= dh 32))
+          (let* ((step (imax 8 (fx/ dh 8)))
+                 (ranges (make-strip-ranges 0 dh step nil))
+                 (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                     (let ((y0 (car rg)) (y1 (cdr rg)))
+                                       (area-fill-strip bytes chunks crows h srow dw dh drow ch depth hi-tab hf-tab
+                                                        y0 y1 (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0
+                                                        (area-work hlen) hlen)))
+                                   ranges)))
+            (vec (concat-strips-into (u8-vec-make tot 0) strips 0 (len strips) 0) (vec) 0))
+          (build-storage dh drow
+            (lambda ((y0 i64) (y1 i64)) -> u8-vec
+              (area-fill-strip bytes chunks crows h srow dw dh drow ch depth hi-tab hf-tab
+                               y0 y1 (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0
+                               (area-work hlen) hlen)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Normalize to f32-vec (HWC / CHW) for ml vision preprocessing
@@ -593,25 +649,23 @@
       (build-norm-lut mv sv (fx+ c 1) ch
                       (fill-lut-ch lut c (f64-vec-ref mv c) (f64/ 1.0 (f64-vec-ref sv c)) 0))))
 
-  ;; Writes one 8-bit scanline into HWC affine f32-vec via LUT.
+  ;; Writes one 8-bit scanline into HWC affine f32-vec via LUT using incremental source/LUT offsets.
   (def- norm-hwc-u8-row ((out !f32-vec) (doff i64) (src u8-vec) (soff i64) (lut f32-vec)
-                         (x i64) (w i64) (c i64) (ch i64)) -> !f32-vec
+                         (rem i64) (c i64) (lbase i64) (ch i64)) -> !f32-vec
     (cond
-      ((fx>= x w) out)
-      ((fx>= c ch) (norm-hwc-u8-row out doff src soff lut (fx+ x 1) w 0 ch))
-      (t (let ((v (u8-vec-ref src (fx+ soff (fx+ (fx* x ch) c)))))
-           (norm-hwc-u8-row (f32-vec-set out doff (f32-vec-ref lut (fx+ (fxshl c 8) v)))
-                            (fx+ doff 1) src soff lut x w (fx+ c 1) ch)))))
+      ((fx<= rem 0) out)
+      ((fx>= c ch) (norm-hwc-u8-row out doff src soff lut (fx- rem 1) 0 0 ch))
+      (t (norm-hwc-u8-row (f32-vec-set out doff (f32-vec-ref lut (fx+ lbase (u8-vec-ref src soff))))
+                          (fx+ doff 1) src (fx+ soff 1) lut rem (fx+ c 1) (fx+ lbase 256) ch))))
 
-  ;; Writes one 8-bit scanline into CHW affine f32-vec via LUT.
-  (def- norm-chw-u8-row ((out !f32-vec) (pbase i64) (plane i64) (src u8-vec) (soff i64) (lut f32-vec)
-                         (x i64) (w i64) (c i64) (ch i64)) -> !f32-vec
+  ;; Writes one 8-bit scanline into CHW affine f32-vec via LUT using incremental source/plane/LUT offsets.
+  (def- norm-chw-u8-row ((out !f32-vec) (pbase i64) (poff i64) (plane i64) (src u8-vec) (soff i64) (lut f32-vec)
+                         (rem i64) (c i64) (lbase i64) (ch i64)) -> !f32-vec
     (cond
-      ((fx>= x w) out)
-      ((fx>= c ch) (norm-chw-u8-row out (fx+ pbase 1) plane src soff lut (fx+ x 1) w 0 ch))
-      (t (let ((v (u8-vec-ref src (fx+ soff (fx+ (fx* x ch) c)))))
-           (norm-chw-u8-row (f32-vec-set out (fx+ (fx* c plane) pbase) (f32-vec-ref lut (fx+ (fxshl c 8) v)))
-                            pbase plane src soff lut x w (fx+ c 1) ch)))))
+      ((fx<= rem 0) out)
+      ((fx>= c ch) (norm-chw-u8-row out (fx+ pbase 1) (fx+ pbase 1) plane src soff lut (fx- rem 1) 0 0 ch))
+      (t (norm-chw-u8-row (f32-vec-set out poff (f32-vec-ref lut (fx+ lbase (u8-vec-ref src soff))))
+                          pbase (fx+ poff plane) plane src (fx+ soff 1) lut rem (fx+ c 1) (fx+ lbase 256) ch))))
 
   ;; Writes one 16-bit scanline into HWC or CHW affine f32-vec.
   (def- norm-u16-row ((out !f32-vec) (y i64) (w i64) (plane i64) (src u8-vec) (soff i64) (mv f64-vec)
@@ -624,23 +678,23 @@
                 (idx (if chw (fx+ (fx* c plane) (fx+ (fx* y w) x)) (fx+ (fx* (fx+ (fx* y w) x) ch) c))))
            (norm-u16-row (f32-vec-set out idx nv) y w plane src soff mv sv chw x (fx+ c 1) ch)))))
 
-  ;; Loops over all rows y in 0..h populating the normalized f32-vec.
+  ;; Loops over all rows y in 0..h populating the normalized f32-vec without per-row pair allocation.
   (def- norm-rows-loop ((out !f32-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64)
                         (ch i64) (depth i64) (chw bool) (lut f32-vec) (mv f64-vec) (sv f64-vec)
                         (y i64)) -> f32-vec
     (if (fx>= y h)
       out
-      (let* ((srow (fx* (fx* w ch) (fxshr depth 3)))
-             (sr (row-u8-ref bytes chunks crows srow y))
-             (plane (fx* w h))
-             ((o1 !f32-vec)
-              (cond
-                ((and (fx= depth 8) chw)
-                 (norm-chw-u8-row out (fx* y w) plane (car sr) (cdr sr) lut 0 w 0 ch))
-                ((fx= depth 8)
-                 (norm-hwc-u8-row out (fx* (fx* y w) ch) (car sr) (cdr sr) lut 0 w 0 ch))
-                (t (norm-u16-row out y w plane (car sr) (cdr sr) mv sv chw 0 0 ch)))))
-        (norm-rows-loop o1 bytes chunks crows w h ch depth chw lut mv sv (fx+ y 1)))))
+      (let ((srow (fx* (fx* w ch) (fxshr depth 3)))
+            (plane (fx* w h)))
+        (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+          (let (((o1 !f32-vec)
+                 (cond
+                   ((and (fx= depth 8) chw)
+                    (let ((p0 (fx* y w))) (norm-chw-u8-row out p0 p0 plane sb so lut w 0 0 ch)))
+                   ((fx= depth 8)
+                    (norm-hwc-u8-row out (fx* (fx* y w) ch) sb so lut w 0 0 ch))
+                   (t (norm-u16-row out y w plane sb so mv sv chw 0 0 ch)))))
+            (norm-rows-loop o1 bytes chunks crows w h ch depth chw lut mv sv (fx+ y 1)))))))
 
   ;; Normalizes an image to an f32-vec in 'hwc or 'chw layout using per-channel mean and std.
   (def normalize-to-f32 ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -671,11 +725,11 @@
                          (dx i64)) -> !u8-vec
     (if (fx>= dx dw)
       dst
-      (let* ((sx (eg/d4-map-x sw sh orient dx dy))
-             (sy (eg/d4-map-y sw sh orient dx dy))
-             (sr (row-u8-ref bytes chunks crows srow sy))
-             ((d1 !u8-vec) (copy-u8-span dst doff (car sr) (fx+ (cdr sr) (fx* sx bpp)) bpp)))
-        (orient-row-loop d1 (fx+ doff bpp) bytes chunks crows sw sh srow dw bpp orient dy (fx+ dx 1)))))
+      (let ((sx (eg/d4-map-x sw sh orient dx dy))
+            (sy (eg/d4-map-y sw sh orient dx dy)))
+        (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow sy)
+          (let (((d1 !u8-vec) (copy-u8-span dst doff sb (fx+ so (fx* sx bpp)) bpp)))
+            (orient-row-loop d1 (fx+ doff bpp) bytes chunks crows sw sh srow dw bpp orient dy (fx+ dx 1)))))))
 
   ;; Renders EXIF-oriented rows [dy .. ye) into affine dst.
   (def- strip-orient ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (sw i64) (sh i64) (srow i64)
@@ -700,4 +754,59 @@
                    (lambda ((y0 i64) (y1 i64)) -> u8-vec
                      (strip-orient bytes chunks crows w h srow dw drow bpp orient y0 y1
                                    (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0)))))
-        (vec dw dh (vec-ref st 0) (vec-ref st 1) (vec-ref st 2))))))
+        (vec dw dh (at st 0) (at st 1) (at st 2)))))
+
+  ;; Reads row y base buffer and byte offset without allocating a pair.
+  (def- row-ref ((bytes u8-vec) (chunks (vec u8-vec)) (chunk-rows i64) (row-bytes i64) (y i64)) -> (values u8-vec i64)
+    (if (fx= chunk-rows 0)
+      (values bytes (fx* y row-bytes))
+      (let* ((ci (fx/ y chunk-rows))
+             (ry (fx- y (fx* ci chunk-rows))))
+        (values (at chunks ci) (fx* ry row-bytes)))))
+
+  ;; Fast 8-bit RGB/RGBA (step 3 or 4) to 1-channel Rec.601 grayscale row loop.
+  (def- row-rgbx-to-gray8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64)) -> !u8-vec
+    (if (fx<= w 0)
+      dst
+      (let* ((r (u8-vec-ref src soff))
+             (g (u8-vec-ref src (fx+ soff 1)))
+             (b (u8-vec-ref src (fx+ soff 2)))
+             (lv (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx+ (fx* 29 b) 128)) 8)))
+        (row-rgbx-to-gray8 (u8-vec-set dst doff lv) (fx+ doff 1) src (fx+ soff step) (fx- w 1) step))))
+
+  ;; Fast 8-bit RGBA to 3-channel RGB row loop (zero per-pixel symbol or depth dispatch).
+  (def- row-rgba-to-rgb8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec
+    (if (fx<= w 0)
+      dst
+      (let* (((d1 !u8-vec) (u8-vec-set dst doff (u8-vec-ref src soff)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (u8-vec-ref src (fx+ soff 1)))))
+        (row-rgba-to-rgb8 (u8-vec-set d2 (fx+ doff 2) (u8-vec-ref src (fx+ soff 2)))
+                          (fx+ doff 3) src (fx+ soff 4) (fx- w 1)))))
+
+  ;; Fast 8-bit RGB to 4-channel RGBA row loop writing one packed 32-bit word per pixel.
+  (def- row-rgb-to-rgba8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec
+    (if (fx<= w 0)
+      dst
+      (let* ((r (u8-vec-ref src soff))
+             (g (u8-vec-ref src (fx+ soff 1)))
+             (b (u8-vec-ref src (fx+ soff 2)))
+             (px (fxor (fxor r (fxshl g 8)) (fxor (fxshl b 16) 4278190080))))
+        (row-rgb-to-rgba8 (u8-vec-set-u32 dst doff px) (fx+ doff 4) src (fx+ soff 3) (fx- w 1)))))
+
+  ;; Fast single-loop 8-bit bilinear row kernel over pixels and channels (no inner helper clone, pre-scaled xtab).
+  (def- bilin-row-u8 ((dst !u8-vec) (doff i64) (r0 u8-vec) (ro0 i64) (r1 u8-vec) (ro1 i64)
+                      (xtab i64-vec) (tb i64) (end i64) (wy i64) (c i64) (ch i64)) -> !u8-vec
+    (cond
+      ((fx>= tb end) dst)
+      ((fx>= c ch) (bilin-row-u8 dst (fx+ doff ch) r0 ro0 r1 ro1 xtab (fx+ tb 3) end wy 0 ch))
+      (t (let* ((x0 (fx+ (i64-vec-ref xtab tb) c))
+                (x1 (fx+ (i64-vec-ref xtab (fx+ tb 1)) c))
+                (wx (i64-vec-ref xtab (fx+ tb 2)))
+                (p00 (u8-vec-ref r0 (fx+ ro0 x0)))
+                (p01 (u8-vec-ref r0 (fx+ ro0 x1)))
+                (p10 (u8-vec-ref r1 (fx+ ro1 x0)))
+                (p11 (u8-vec-ref r1 (fx+ ro1 x1)))
+                (t1 (fxshr (fx+ (fx+ (fxshl p00 16) (fx* (fx- p01 p00) wx)) 128) 8))
+                (b1 (fxshr (fx+ (fx+ (fxshl p10 16) (fx* (fx- p11 p10) wx)) 128) 8))
+                (v (fxshr (fx+ (fx+ (fxshl t1 16) (fx* (fx- b1 t1) wy)) 8388608) 24)))
+           (bilin-row-u8 (u8-vec-set dst (fx+ doff c) v) doff r0 ro0 r1 ro1 xtab tb end wy (fx+ c 1) ch))))))
