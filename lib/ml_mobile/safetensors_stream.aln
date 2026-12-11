@@ -566,8 +566,9 @@
         (q8-blocks s (fx+ off 128) (fx- nb 1) (cons (cat (ad/le16 (rn/f32-to-f16-bits d)) (q8-quants s off 0 id nil)) acc)))))
 
   ;; True when every block scale of layout-0 Q8_0 bytes is finite binary16: a finite F32 block whose amax / 127
-  ;; exceeds 65,504 narrows to an infinite scale (0x7C00), which the packer must refuse naming the tensor.
-  (def q8-0-scales-finite-p ((q str)) -> bool (q8-scales-loop q 0 (len q)))
+  ;; exceeds 65,504 narrows to an infinite scale (0x7C00), which the packer must refuse naming the tensor; nil when
+  ;; the length is not a whole number of 34-byte blocks.
+  (def q8-0-scales-finite-p ((q str)) -> bool (and (fx= (fxmod (len q) 34) 0) (q8-scales-loop q 0 (len q))))
 
   ;; Loop of q8-0-scales-finite-p over 34-byte blocks.
   (def- q8-scales-loop ((q str) (i i64) (n i64)) -> bool
