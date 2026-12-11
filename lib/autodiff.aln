@@ -406,7 +406,8 @@
     (let ((n (len x)))
       (cond
         ((not (and (r/ad-shape? limits n m) (r/ad-finite-vec? x))) (res/Err "autodiff: invalid Jacobian input"))
-        ((not c0-ok) (res/Err "autodiff: invalid callback output"))
+        ((not (and c0-ok (fx= (len vals) m) (fx= (len c0) m) (r/ad-finite-vec? vals) (r/ad-finite-vec? c0)))
+         (res/Err "autodiff: invalid callback output"))
         (t (let (((out !f64-vec) (write-col0 c0 0 m n 0 (f64-vec-make (fx* m n) 0.0))))
              (if (fx= n 1) (res/Ok (make-adjacobian vals out))
                (columns f x (dual-input-basis x -1) 1 m n vals out)))))))
