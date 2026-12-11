@@ -58,6 +58,7 @@
           mmoe-ple-packed-plan-compile! mmoe-ple-packed-serve-plan-compile! mmoe-ple-packed-train-plan-compile!
           mmoe-ple-plan-run! mmoe-ple-plan-free!)
   (import ml.cuda_mmoe_ple_packed :as pk)
+  (import ml.cuda_mmoe_tower_fused :as tf)
   (import ml.cuda_mmoe_ple_packed :only
     (ceil-div check-dt! check-arch! dt-vec-w dt-esz
      ins map-ins cat-lines for-n rg
@@ -1112,6 +1113,14 @@
   (def mmoe-ple-train-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
     (mmoe-ple-train-kernels-for "sm_80" c))
 
+  ;; True when packed inference can fuse tower0 + ReLU + tower1 into Tensor-Core mmoe_tower01_tc_fwd.
+  (def- use-tc-tower01-p ((c MmoePleCfg)) -> bool
+    (let ((dt (mmoeplecfg-dt c)))
+      (and (or (eq dt 'bf16) (eq dt 'f16))
+           (fx= (fxmod (mmoeplecfg-b c) 64) 0)
+           (fx= (fxmod (mmoeplecfg-d-dim c) 32) 0)
+           (fx= (fxmod (mmoeplecfg-tw c) 256) 0))))
+
   ;; Forward PTX kernels required by mmoe-ple-packed-plan-build targeting arch ("sm_80" or "sm_90").
   (def mmoe-ple-packed-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
     (let* ((_a (check-arch! "mmoe-ple-packed-kernels-for" arch))
@@ -1123,8 +1132,11 @@
                                  (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
               (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
                                  (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256))
-            (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
-                               (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256))))
+            (if (use-tc-tower01-p c)
+              (make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-name dt)
+                                 (tf/mmoe-tower01-tc-fwd-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
+                                 (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)))))
 
   ;; Portable sm_80 forward PTX kernels for mmoe-ple-packed-plan-build.
   (def mmoe-ple-packed-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
@@ -1148,7 +1160,8 @@
               (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
               (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
               (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
-              (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256))
+              (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256)
+              (make-mmoeplekspec (tf/mmoe-dxgate-add-dx-name dt) (tf/mmoe-dxgate-add-dx-ptx-for arch dt) 256))
         (if (fx> sk-wt0 1)
           (list (make-mmoeplekspec (pk/mmoe-splitk-sum-name dt) (pk/mmoe-splitk-sum-ptx-for arch dt) 256))
           nil)
@@ -1196,7 +1209,13 @@
                       (make-mmoeplekspec (pk/mmoe-splitk-sum-name dt)
                                          (pk/mmoe-splitk-sum-ptx-for arch dt) 256)
                       (make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
-                                         (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256))
+                                         (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (tf/mmoe-dxgate-add-dx-name dt)
+                                         (tf/mmoe-dxgate-add-dx-ptx-for arch dt) 256))
+                (if (not (eq dt 'f32))
+                  (list (make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-name dt)
+                                           (tf/mmoe-tower01-tc-fwd-ptx-for arch dt) 256))
+                  nil)
                 (cat-kspecs (cdr dts) arch)))))
 
   ;; Shared forward pass emitter: expert MLP -> gate proj -> fused gate-combine -> per-task towers.
@@ -1416,8 +1435,8 @@
       (list p2 r-epre (last-reg p2))))
 
   ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine +
-  ;; batched BMM tower-0 + fused ReLU+GEMV tower-1.
-  (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe))
+  ;; either fused TC tower0+ReLU+tower1 (inference when eligible) or BMM tower-0 + ReLU+GEMV tower-1.
+  (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe) (need-t0p bool))
     -> (pair PlePe (map str i64))
     (let* ((dt (mmoeplecfg-dt c)) (dts (str dt))
            (bb (mmoeplecfg-b c)) (dd (mmoeplecfg-d-dim c))
@@ -1443,19 +1462,29 @@
                                 (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
-           (p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t)) (r-t0p (last-reg p6))
-           (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
-           (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
-                        (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
-                              (cat "w:" dts ":" (rref r-log))
-                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)) (cat "s:u32:" (str tw))))))
-      (cons p8 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
-                         "t0_pre" r-t0p) "logits" r-log))))
+           (use-tc (and (not need-t0p) (use-tc-tower01-p c))))
+      (if use-tc
+        (let* ((p6 (alloc p5 dt (fx* tt bb) nil)) (r-log (last-reg p6))
+               (p7 (klaunch p6 kids (tf/mmoe-tower01-tc-fwd-name dt) (tf/mmoe-tower01-tc-fwd-grid bb tt) 256
+                            (list (cat "r:" dts ":" (rref r-ymix)) (cat "r:" dts ":" rwt0)
+                                  (cat "r:" dts ":" rwt1) (cat "w:" dts ":" (rref r-log))
+                                  (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
+                                  (cat "s:u32:" (str dd)) (cat "s:u32:" (str tw))))))
+          (cons p7 (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                        "logits" r-log)))
+        (let* ((p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t)) (r-t0p (last-reg p6))
+               (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
+               (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
+                            (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
+                                  (cat "w:" dts ":" (rref r-log))
+                                  (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)) (cat "s:u32:" (str tw))))))
+          (cons p8 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                             "t0_pre" r-t0p) "logits" r-log))))))
 
   ;; Pure CUDA-Graph PLAN_CREATE builder for packed high-batch MMoE / PLE inference (logits, probs, y_mix).
   (def mmoe-ple-packed-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
     (let* ((_c (check-cfg! "mmoe-ple-packed-plan-build" c))
-           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0) nil))
            (pe (car fr)) (rm (cdr fr))
            (r-log (map-get-or rm "logits" -1))
            (r-pr (map-get-or rm "probs" -1))
@@ -1467,7 +1496,7 @@
   ;; Pure CUDA-Graph PLAN_CREATE builder for packed serving (returns only logits; avoids copying y_mix).
   (def mmoe-ple-packed-serve-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
     (let* ((_c (check-cfg! "mmoe-ple-packed-serve-plan-build" c))
-           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0) nil))
            (pe (car fr)) (rm (cdr fr))
            (r-log (map-get-or rm "logits" -1)))
       (make-mmoepleplan (reverse (plepe-rev pe))
@@ -1485,7 +1514,7 @@
            (rx (ref-of refs "x")) (rtgt (ref-of refs "targets")) (rtw (ref-of refs "task_w"))
            (rwe (ref-of refs "w_exp")) (rwg (ref-of refs "w_gate"))
            (rwt0 (ref-of refs "w_t0")) (rwt1 (ref-of refs "w_t1"))
-           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0) t))
            (p0 (car fr)) (rm0 (cdr fr))
            (r-eout (map-get-or rm0 "exp_out" -1)) (r-ymix (map-get-or rm0 "y_mix" -1))
            (r-pr (map-get-or rm0 "probs" -1)) (r-t0p (map-get-or rm0 "t0_pre" -1))
@@ -1560,7 +1589,12 @@
            (p15 (lt-gemm p14 "none" (rref r-depre) rx (fx* etot dd) id bb t nil)) (r-dwe (last-reg p15))
            (p16 (lt-gemm p15 "none" (rref r-dgl) rx (fx* tt ek) id bb t nil)) (r-dwg (last-reg p16))
            (p17 (lt-gemm p16 "none" (rref r-depre) rwe bb id (fx* etot dd) nil nil)) (r-dxe (last-reg p17))
-           (p18 (lt-gemm-acc p17 (rref r-dgl) rwg (rref r-dxe) bb id (fx* tt ek) nil nil)) (r-dx (last-reg p18))
+           (p18a (alloc p17 dt (fx* bb id) nil)) (r-dx (last-reg p18a))
+           (p18 (klaunch p18a kids (tf/mmoe-dxgate-add-dx-name dt) (tf/mmoe-dxgate-add-dx-grid dt bb id) 256
+                         (list (cat "r:" dts ":" (rref r-dxe)) (cat "r:" dts ":" (rref r-dgl))
+                               (cat "r:" dts ":" rwg) (cat "w:" dts ":" (rref r-dx))
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str id))
+                               (cat "s:u32:" (str (fx* tt ek))))))
            (rm (put (put (put (put (put (put rm0 "loss" r-loss) "d_x" r-dx) "d_w_exp" r-dwe)
                               "d_w_gate" r-dwg) "d_w_t0" r-dwt0) "d_w_t1" r-dwt1)))
       (make-mmoepleplan (reverse (plepe-rev p18))

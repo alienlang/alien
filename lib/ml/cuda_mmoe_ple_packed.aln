@@ -1595,7 +1595,8 @@
   ;; Kernel H: mmoe-splitk-sum-ptx (deterministic FP32 split-K BMM reducer [T, S, MN] -> [T, MN])
   ;; ---------------------------------------------------------------------------
 
-  ;; Split-K factor S for d_wt0 = d_t0p^T @ y_mix BMM (raises CTA occupancy on tall-K f32 BMM).
+  ;; Split-K factor S for f32 d_wt0 = d_t0p^T @ y_mix BMM (raises CTA occupancy on tall-K f32
+  ;; BMM while keeping 16-bit d_wt0 single-pass bit-identical with zero partial-sum rounding).
   (def mmoe-dwt0-splits ((dt sym) (bb i64) (tw i64) (dd i64)) -> i64
     (let ((mn (fx* tw dd)))
       (cond
