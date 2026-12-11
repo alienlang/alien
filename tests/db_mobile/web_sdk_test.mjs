@@ -2919,4 +2919,140 @@ await test('R2 Web SDK: AbortSignal cancellation, queue saturation, stale token 
   await AlienDBMobile.destroy('R2WebCancelDb', { host });
 });
 
+await test('R2 Web SDK: admp_codec opcode gate (9,10,71,72) & E2E open({ searchDefs }) via OP-OPEN-DEFS', async () => {
+  // 1. Verify encode + decode accept R2 opcodes 9, 10, 71, 72 and reject out-of-range 11, 73.
+  for (const op of [OP.LOAD_CHUNK, OP.OPEN_DEFS, OP.CHECKPOINT_READ_CHUNK, OP.CHECKPOINT_ATTACH_EXT]) {
+    const enc = admqEncode(op, [1n]);
+    const dec = admqDecode(enc);
+    assert.equal(dec.code, op);
+    assert.deepEqual(dec.body, [1n]);
+  }
+  assert.throws(
+    () => admqEncode(11, null),
+    (err) => err instanceof AlienDBError && err.code === 'protocol-error',
+  );
+  assert.throws(
+    () => admqEncode(73, null),
+    (err) => err instanceof AlienDBError && err.code === 'protocol-error',
+  );
+
+  // 2. Verify golden 90-byte OP-OPEN-DEFS body matching Swift/Kotlin/Alien encoders byte-for-byte.
+  const openDefsMsg = admqEncode(OP.OPEN_DEFS, [
+    [1n, 2n, [[1n, 2.5], [3n, 1.0]], true, 4n, true],
+  ]);
+  const openDefsBody = openDefsMsg.slice(16, openDefsMsg.byteLength - 4);
+  const expectedGolden = new Uint8Array([
+    7, 1, 0, 0, 0,
+    7, 6, 0, 0, 0,
+    3, 1, 0, 0, 0, 0, 0, 0, 0,
+    3, 2, 0, 0, 0, 0, 0, 0, 0,
+    7, 2, 0, 0, 0,
+    7, 2, 0, 0, 0,
+    3, 1, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 4, 64,
+    7, 2, 0, 0, 0,
+    3, 3, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 240, 63,
+    2,
+    3, 4, 0, 0, 0, 0, 0, 0, 0,
+    2,
+  ]);
+  assert.equal(openDefsBody.byteLength, 90);
+  assert.deepEqual(openDefsBody, expectedGolden);
+
+  // 3. Real E2E Web SDK open({ searchDefs }) through admp_codec.mjs + searchWasmMod!
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(988),
+    wasmModules: { search: searchWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+  await AlienDBMobile.create({
+    name: 'OpenDefsWebDb',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'full',
+    profile: 'search',
+    host,
+  });
+  const db1 = await AlienDBMobile.open({
+    name: 'OpenDefsWebDb',
+    profile: 'search',
+    requireWritable: true,
+    host,
+  });
+  // Register SearchDef on empty table -> checkpoint (persists STRUCT-KIND-SEARCH with cut_rows=0).
+  await db1.maintain([10n, 1n, 1n, [[1n, 2.0]], false, 0n, false]);
+  await db1.maintainCheckpoint();
+  // Write post-cut rows into ADML log so OP-OPEN-DEFS replay populates SearchIndex automatically.
+  await db1.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 10n, values: [10n, 'quantum physics handbook', 50n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 20n, values: [20n, 'quick brown fox recipe', 60n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 30n, values: [30n, 'quantum computing primer', 70n] } },
+  ]);
+  await db1.flush();
+  await db1.close();
+
+  // Mismatched defVersion in searchDefs MUST fail closed during open!
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'OpenDefsWebDb',
+      profile: 'search',
+      requireWritable: true,
+      searchDefs: [
+        {
+          tableId: 1n,
+          defVersion: 2n,
+          fields: [[1n, 2.0]],
+          hasRank: false,
+          rankCol: 0n,
+          rankDesc: false,
+        },
+      ],
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'index-unavailable' && err.status === STATUS.INDEX_UNAVAILABLE,
+  );
+
+  // Reopen WITHOUT searchDefs -> index stays unregistered (908 index-unavailable).
+  const dbNoDefs = await AlienDBMobile.open({
+    name: 'OpenDefsWebDb',
+    profile: 'search',
+    requireWritable: true,
+    host,
+  });
+  await assert.rejects(
+    dbNoDefs.search({ tableId: 1n, query: 'quant', k: 5n, allPrefix: true }),
+    (err) => err instanceof AlienDBError && err.code === 'index-unavailable' && err.status === STATUS.INDEX_UNAVAILABLE,
+  );
+  await dbNoDefs.close();
+
+  // Reopen WITH matching searchDefs -> OP-OPEN-DEFS recovers SearchIndex + replays post-cut ADML rows!
+  const db2 = await AlienDBMobile.open({
+    name: 'OpenDefsWebDb',
+    profile: 'search',
+    requireWritable: true,
+    searchDefs: [
+      {
+        tableId: 1n,
+        defVersion: 1n,
+        fields: [[1n, 2.0]],
+        hasRank: false,
+        rankCol: 0n,
+        rankDesc: false,
+      },
+    ],
+    host,
+  });
+  const sRes = await db2.search({ tableId: 1n, query: 'quant', k: 5n, allPrefix: true });
+  assert.equal(sRes.hits.length, 2);
+  const hitPks = new Set(sRes.hits.map((h) => h.pk));
+  assert.equal(hitPks.has(10n), true);
+  assert.equal(hitPks.has(30n), true);
+  await db2.close();
+  await AlienDBMobile.destroy('OpenDefsWebDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);
