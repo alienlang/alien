@@ -56,19 +56,29 @@
   (def- f-pp ((ty ir/Ty)) -> i64
     (match ty ((ir/TF32) 2) ((ir/TF64) 3) ((ir/TF32x4) 0) (_ 1)))
 
-  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` or `TF32x4` via branchless 4-insn XMM
-  ;; (`vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`, zero branches and zero XMM->GPR domain crossings).
+  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` (off-critical-path integer-ALU check, zero `.rodata`
+  ;; loads, 0c FP critical-path latency on normal audio) or `TF32x4` (4-insn SIMD `vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`).
   (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
-    (let ((t0 (SCR-V0)))
-      (if pin-p
-        (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
-               (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-               (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
-          (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
-        (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
-               (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-               (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
-          (enc/x-vint-rr b3 1 223 dst t0 ra))))) ;; vpandn dst, t0, ra
+    (if (equal ty (ir/TF32))
+      (let* ((g0 (SCR-G0))
+             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
+             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+             (b2 (enc/x-vmovd-rx b1 g0 ra))
+             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
+             (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))                 ;; add eax, 0xF2800000 (-0x0D800000)
+             (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 g0 1912602624) (enc/CC-B) l-ok)) ;; cmp eax, 0x72000000; jb ok
+             (b6 (enc/x-vfp-rr b5 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
+        (enc/buf-def-lbl b6 l-ok))
+      (let ((t0 (SCR-V0)))
+        (if pin-p
+          (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
+                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+                 (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
+            (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
+          (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
+                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+                 (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
+            (enc/x-vint-rr b3 1 223 dst t0 ra)))))) ;; vpandn dst, t0, ra
 
   ;; Emit exact `safe32` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-safe-f32-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf

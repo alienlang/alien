@@ -931,21 +931,19 @@
                   (enc/x-vbroadcastss-rm b k (ops/SCR-G0) (fx* k 4)))))
         (emit-bcast-k b1 (fx+ k 1) m ymm-p))))
 
-  ;; Emit `m` SIB FMAs for one `GemvItem` against `woffs` using `ymm0..ymm{m-1}` and `[rbx + rdx*4 + woff + coff*4]`.
-  (def- emit-xcorr-item-fmas ((b enc/X64Buf) (it GemvItem) (woffs (list i64)) (k i64) (fused bool)) -> enc/X64Buf
+  ;; Emit `m` fused SIB FMAs for one `GemvItem` against `woffs` using `ymm0..ymm{m-1}` and `[rbx + rdx*4 + woff + coff*4]`.
+  (def- emit-xcorr-item-fmas ((b enc/X64Buf) (it GemvItem) (woffs (list i64)) (k i64)) -> enc/X64Buf
     (if (null woffs) b
       (let* ((rl (GemvItem-lo-reg it)) (ym (fx>= (GemvItem-hi-reg it) 0))
              (disp (fx+ (car woffs) (fx* (GemvItem-coff it) 4)))
-             (b1 (cond
-                   ((and ym fused) (enc/x-vfma256-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp))
-                   (ym (enc/x-vfp256-rr (enc/x-vfp256-rsib b 0 89 15 k (enc/RBX) (ops/SCR-G2) 4 disp) 0 88 rl rl 15))
-                   (fused (enc/x-vfma-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp))
-                   (t (enc/x-vfp-rr (enc/x-vfp-rsib b 0 89 15 k (enc/RBX) (ops/SCR-G2) 4 disp) 0 88 rl rl 15)))))
-        (emit-xcorr-item-fmas b1 it (cdr woffs) (fx+ k 1) fused))))
+             (b1 (if ym
+                   (enc/x-vfma256-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp)
+                   (enc/x-vfma-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp))))
+        (emit-xcorr-item-fmas b1 it (cdr woffs) (fx+ k 1)))))
 
-  ;; Emit all `GemvItem` SIB FMAs for multi-splat YMM xcorr.
-  (def- emit-xcorr-ymm-items ((b enc/X64Buf) (its (list GemvItem)) (woffs (list i64)) (fused bool)) -> enc/X64Buf
-    (if (null its) b (emit-xcorr-ymm-items (emit-xcorr-item-fmas b (car its) woffs 0 fused) (cdr its) woffs fused)))
+  ;; Emit all `GemvItem` fused SIB FMAs for multi-splat YMM xcorr.
+  (def- emit-xcorr-ymm-items ((b enc/X64Buf) (its (list GemvItem)) (woffs (list i64))) -> enc/X64Buf
+    (if (null its) b (emit-xcorr-ymm-items (emit-xcorr-item-fmas b (car its) woffs 0) (cdr its) woffs)))
 
   ;; Try emitting multi-splat paired 256-bit YMM cross-correlation loop (e.g. `opus_pitch_xcorr`, 0-ULP exact).
   (def- try-emit-xcorr-multi-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
@@ -973,7 +971,7 @@
                            (b2 (emit-pack-pairs b1 its))
                            (lt-p (enc/buf-new-lbl b2)) (l-top (car lt-p)) (b3 (cdr lt-p))
                            (b4 (emit-bcast-k (enc/buf-def-lbl b3 l-top) 0 m use-ymm))
-                           (b5 (emit-xcorr-ymm-items b4 its woffs fused))
+                           (b5 (emit-xcorr-ymm-items b4 its woffs))
                            (b6 (enc/x-alu-ri b5 0 1 rax 16))
                            (b7 (enc/x-alu-ri b6 0 1 rdx 4))
                            (b8 (enc/x-alu-ri b7 0 0 rdi 1))
