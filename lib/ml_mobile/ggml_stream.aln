@@ -168,6 +168,33 @@
                   (cons nil (cons "truncated ggml token bytes" (cons off nil)))
                   (read-vocab-loop read-at fsize (fx+ (fx+ off 4) tlen) (fx- rem 1) (cons (cdr sr) acc))))))))))
 
+  ;; Count exact occurrences of target in xs.
+  (def- count-tok-occ ((xs (list str)) (target str) (acc i64)) -> i64
+    (cond ((null xs) acc)
+          ((equal (car xs) target) (count-tok-occ (cdr xs) target (fx+ acc 1)))
+          (t (count-tok-occ (cdr xs) target acc))))
+
+  ;; True when s is one of Whisper's generated standard special/control tokens.
+  (def- reserved-whisper-special-p ((s str)) -> bool
+    (or (equal s "<|endoftext|>") (equal s "<|startoftranscript|>") (equal s "<|translate|>")
+        (equal s "<|transcribe|>") (equal s "<|startoflm|>") (equal s "<|startofprev|>")
+        (equal s "<|nospeech|>") (equal s "<|notimestamps|>") (equal s "<|0.00|>")))
+
+  ;; Validate stored base tokens of a standard Whisper vocabulary: reject any misplaced or duplicate
+  ;; special control token, and when eot-idx >= 0 require token eot-idx to be "<|endoftext|>".
+  (def- std-base-vocab-error ((ts (list str)) (i i64) (eot-idx i64)) -> (? str)
+    (if (null ts)
+      nil
+      (let ((s (car ts)))
+        (cond
+          ((fx= i eot-idx)
+           (if (equal s "<|endoftext|>")
+             (std-base-vocab-error (cdr ts) (fx+ i 1) eot-idx)
+             "Whisper English-only n_tokens=50257 requires token 50256 to be <|endoftext|>"))
+          ((reserved-whisper-special-p s)
+           (cat "duplicate or misplaced special token in Whisper base vocabulary: " s))
+          (t (std-base-vocab-error (cdr ts) (fx+ i 1) eot-idx))))))
+
   ;; Find first index of exact string target in xs starting at i, or -1.
   (def- find-tok-idx ((xs (list str)) (target str) (i i64)) -> i64
     (cond ((null xs) -1) ((equal (car xs) target) i) (t (find-tok-idx (cdr xs) target (fx+ i 1)))))
@@ -234,6 +261,17 @@
       (cond
         ((or (fx<= eot 0) (fx<= fts eot) (fx>= fts n-vocab))
          (cons nil (cons "Whisper vocab missing valid <|endoftext|> / <|0.00|> boundaries" nil)))
+        ((not (fx= (count-tok-occ toks "<|endoftext|>" 0) 1))
+         (cons nil (cons "Whisper vocab must contain exactly one <|endoftext|> token" nil)))
+        ((or (not (fx= (count-tok-occ toks "<|startoftranscript|>" 0) 1))
+             (not (fx= (count-tok-occ toks "<|startofprev|>" 0) 1))
+             (not (fx= (count-tok-occ toks "<|notimestamps|>" 0) 1))
+             (not (fx= (count-tok-occ toks "<|0.00|>" 0) 1)))
+         (cons nil (cons "Whisper vocab must contain each required control token exactly once" nil)))
+        ((or (fx> (count-tok-occ toks "<|startoflm|>" 0) 1)
+             (and multi (or (not (fx= (count-tok-occ toks "<|transcribe|>" 0) 1))
+                            (not (fx= (count-tok-occ toks "<|translate|>" 0) 1)))))
+         (cons nil (cons "duplicate special control token in Whisper vocabulary" nil)))
         ((not (fx< (fx+ fts 50) n-vocab))
          (cons nil (cons "Whisper vocab has fewer than the 51 timestamp tokens max_initial_ts = 1.0 s needs" nil)))
         ((fx< blank 0)
@@ -351,18 +389,25 @@
           (cond
             ((or (fx< ntok 1) (fx> ntok nv))
              (cons nil (cons "Whisper vocab n_tokens out of range" nil)))
-            ((and (fx< ntok nv) (or (fx< nv 51864) (not (fx= ntok (if multi 50257 50256)))))
-             (cons nil (cons "Whisper n_tokens < n_vocab requires the standard vocabulary (50256 base tokens for n_vocab 51864, 50257 for n_vocab >= 51865)" nil)))
+            ((and (fx< ntok nv)
+                  (or (fx< nv 51864)
+                      (not (if multi (fx= ntok 50257) (or (fx= ntok 50256) (fx= ntok 50257))))))
+             (cons nil (cons "Whisper n_tokens < n_vocab requires the standard vocabulary (50256 or 50257 base tokens for n_vocab 51864, 50257 for n_vocab >= 51865)" nil)))
             (t (let ((vr (read-vocab-loop read-at fsize (fx+ voff 4) ntok nil)))
                  (if (not (car vr))
                    (cons nil (cons (car (cdr vr)) nil))
                    (let* ((was-std (fx< ntok nv))
-                          (full-toks (if was-std
-                                       (append (cdr (cdr (cdr vr)))
-                                               (fill-std-whisper-toks ntok nv multi (if multi (fx- nv 51766) 99) nil))
-                                       (cdr (cdr (cdr vr))))))
-                     (finish-whisper-stream read-at fsize hp nmel nfft mel-raw full-toks was-std
-                                            (car (cdr (cdr vr)))))))))))))
+                          (raw-toks (cdr (cdr (cdr vr))))
+                          (eot-idx (if (and was-std (not multi) (fx= ntok 50257)) 50256 -1))
+                          (base-err (if was-std (std-base-vocab-error raw-toks 0 eot-idx) nil)))
+                     (if (not (null base-err))
+                       (cons nil (cons base-err nil))
+                       (let ((full-toks (if was-std
+                                          (append raw-toks
+                                                  (fill-std-whisper-toks ntok nv multi (if multi (fx- nv 51766) 99) nil))
+                                          raw-toks)))
+                         (finish-whisper-stream read-at fsize hp nmel nfft mel-raw full-toks was-std
+                                                (car (cdr (cdr vr)))))))))))))))
 
   ;; Derive the WhisperMeta inventory from the full vocabulary and stream the tensor directory from toff.
   (def- (finish-whisper-stream !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (hp GgmlWhisperHparams)
