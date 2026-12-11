@@ -229,6 +229,121 @@
       "    (print (cat \"NTRY:\" (str oob-ok) \":\" (str c1) \":\" (str c2))) 0))")
     "\n"))
 
+;; Build Suite 7: 64-bit u64 arithmetic/mulhi/div/rem/rot/bswap/carry/borrow, clz/ctz/popcnt, and dense/sparse case.
+(def- suite-u64-sw-src () -> str
+  (string-join
+    (list
+      "(def- sw-dense ((k i64)) -> i64"
+      "  (case k ((-2) 101) ((-1) 202) ((0) 303) ((1) 404) ((2) 505)"
+      "          ((3) 606) ((4) 707) ((5) 808) ((6) 909) ((7) 1010) (else (fx+ k 9999))))"
+      "(def- sw-sparse ((k i64)) -> i64"
+      "  (case k ((-1000) 11) ((0) 22) ((42) 33) ((1024) 44) ((65536) 55) (else (fx* k 3))))"
+      "(def- bit-step ((i i64) (acc any)) -> any"
+      "  (let* ((x (fx- (fx* i 1000003) 5000001))"
+      "         (d (if (fx= (fxmod i 5) 0) -7 9))"
+      "         (q (fx/ x d)) (m (fxmod x d))"
+      "         (u1 (u64+ (u64 x) (u64 (fx+ i 1234567))))"
+      "         (u2 (u64* u1 (u64 2654435761)))"
+      "         (uh (u64-mulhi u2 (u64 11400714819323198485)))"
+      "         (u3 (u64-xor (u64-rotr u2 17) (u64-rotl uh 13)))"
+      "         (u4 (u64-bswap (u64-xor u3 (u64-div u2 (u64 (fx+ (fxmod i 11) 3))))))"
+      "         (u5 (u64-rem u4 (u64 65521)))"
+      "         (lz (i64-clz (fxor (fxand x 65535) 1)))"
+      "         (tz (i64-ctz (fxshl (fx+ i 1) (fxand i 7))))"
+      "         (pc (i64-popcnt (fxand x 1048575)))"
+      "         (s1 (sw-dense (fx- (fxmod i 13) 3)))"
+      "         (s2 (sw-sparse (cond ((fx= i 3) -1000) ((fx= i 7) 42) ((fx= i 11) 65536) (t i)))))"
+      "    (bind (cs cc) (u64-add-carry u2 u3)"
+      "      (bind (bd bb) (u64-sub-borrow cs u4)"
+      "        (+ (mod acc 268435456) (+ (+ q m) (+ (+ (u64->i64 u5) (+ (if cc 1 0) (if bb 2 0)))"
+      "           (+ (+ (u64->i64 (u64-and bd (u64 65535))) (+ lz (+ tz pc))) (+ s1 s2)))))))))"
+      "(def- run-bits ((i i64) (n i64) (acc any)) -> any"
+      "  (if (fx>= i n) acc (run-bits (fx+ i 1) n (bit-step i acc))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (print (cat \"U64BIT:\" (str (run-bits 0 64 0)))) 0)")
+    "\n"))
+
+;; Build Suite 8: Nested loops, reverse-stride i32-vec, f32-vec FMA dot, and -0.0 min/max signbit preservation.
+(def- suite-loop-fp-src () -> str
+  (string-join
+    (list
+      "(def- f64-mm-check ((a f64) (b f64)) -> i64"
+      "  (let* ((mn (if (f64< a b) a b)) (mx (if (f64> a b) a b))"
+      "         (s1 (if (f64< (f64/ 1.0 mn) 0.0) 1 0)) (s2 (if (f64> (f64/ 1.0 mx) 0.0) 2 0)))"
+      "    (fx+ s1 s2)))"
+      "(def- fill-f32 ((i i64) (n i64) (v !f32-vec)) -> !f32-vec"
+      "  (if (fx>= i n) v (fill-f32 (fx+ i 1) n (f32-vec-set v i (f64* (f64 (fx- i 16)) 0.25)))))"
+      "(def- dot-f32 ((i i64) (n i64) (a f32-vec) (b f32-vec) (acc f64)) -> f64"
+      "  (if (fx>= i n) acc (dot-f32 (fx+ i 1) n a b (f64-fma (f32-vec-ref a i) (f32-vec-ref b i) acc))))"
+      "(def- fill-i32 ((i i64) (n i64) (v !i32-vec)) -> !i32-vec"
+      "  (if (fx>= i n) v (fill-i32 (fx+ i 1) n (i32-vec-set v i (fx- (fxand (fx+ (fx* i 977) 13) 65535) 32768)))))"
+      "(def- sum-i32-rev ((i i64) (v i32-vec) (acc i64)) -> i64"
+      "  (if (fx< i 0) acc (sum-i32-rev (fx- i 1) v (fx+ acc (fx* (i32-vec-ref v i) (fx+ (fxand i 7) 1))))))"
+      "(def- nested-inner ((j i64) (n i64) (i i64) (iv i64-vec) (acc i64)) -> i64"
+      "  (if (fx>= j n) acc"
+      "    (let* ((a (i64-vec-ref iv i)) (b (i64-vec-ref iv j)) (c (if (fx< a b) (fx- b a) (fx+ a j))))"
+      "      (nested-inner (fx+ j 1) n i iv (fx+ acc c)))))"
+      "(def- nested-acc ((i i64) (n i64) (iv i64-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (nested-acc (fx+ i 1) n iv (fx+ acc (nested-inner 0 n i iv 0)))))"
+      "(def- fill-i64 ((i i64) (n i64) (v !i64-vec)) -> !i64-vec"
+      "  (if (fx>= i n) v (fill-i64 (fx+ i 1) n (i64-vec-set v i (fx- (fx* i 31) 200)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((nz (f64* -1.0 0.0)) (pz (f64- 0.0 0.0))"
+      "         (mm1 (f64-mm-check nz pz)) (mm2 (f64-mm-check pz nz))"
+      "         (fv (fill-f32 0 40 (f32-vec-make 40 0.0))) (dp (dot-f32 0 40 fv fv 0.0))"
+      "         (uv (fill-i32 0 48 (i32-vec-make 48 0))) (us (sum-i32-rev 47 uv 0))"
+      "         (iv (fill-i64 0 24 (i64-vec-make 24 0))) (ns (nested-acc 0 24 iv 0)))"
+      "    (print (cat \"LOOPFP:\" (str mm1) \":\" (str mm2) \":\" (str (f64->int (f64* dp 16.0))) \":\" (str us) \":\" (str ns))) 0))")
+    "\n"))
+
+;; Build Suite 9: Mutual tail recursion, unboxed raw-f64 direct vs indirect funcall, and HAMT/pvec GC64K stress.
+(def- suite-tco-hamt-src () -> str
+  (string-join
+    (list
+      "(def- raw-f64-helper ((x f64) (y f64)) -> f64 (f64+ (f64* x 1.5) (f64- y 0.25)))"
+      "(def- apply-f64 ((f any) (x f64) (y f64)) -> f64 (funcall f x y))"
+      "(def- ping ((n i64) (acc (list i64))) -> i64 (if (fx<= n 0) (len acc) (pong (fx- n 1) (cons n acc))))"
+      "(def- pong ((n i64) (acc (list i64))) -> i64 (if (fx<= n 0) (fx+ (len acc) 1000) (ping (fx- n 1) (cons (fx* n 2) acc))))"
+      "(def- build-map ((i i64) (n i64) (m (map str i64))) -> (map str i64)"
+      "  (if (fx>= i n) m (build-map (fx+ i 1) n (put m (cat \"k_\" (str i)) (fx* i i)))))"
+      "(def- sum-map ((i i64) (n i64) (m (map str i64)) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (sum-map (fx+ i 1) n m (fx+ acc (get-or m (cat \"k_\" (str i)) -1)))))"
+      "(def- build-pvec ((i i64) (n i64) (pv (pvec i64))) -> (pvec i64)"
+      "  (if (fx>= i n) pv (build-pvec (fx+ i 1) n (pvec-push pv (fx+ (fx* i 3) 1)))))"
+      "(def- sum-pvec ((i i64) (n i64) (pv (pvec i64)) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (sum-pvec (fx+ i 1) n pv (fx+ acc (pvec-ref pv i)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((d1 (raw-f64-helper 2.5 1.0)) (d2 (apply-f64 raw-f64-helper 2.5 1.0))"
+      "         (t1 (ping 200 nil)) (t2 (pong 199 nil))"
+      "         (m (build-map 0 120 (map))) (ms (sum-map 0 120 m 0))"
+      "         (pv (build-pvec 0 150 (pvec-empty))) (ps (sum-pvec 0 150 pv 0)))"
+      "    (print (cat \"TCOGC:\" (str d1) \":\" (str d2) \":\" (str t1) \":\" (str t2) \":\" (str ms) \":\" (str ps))) 0))")
+    "\n"))
+
+;; Build Suite 10: String equality, bytes-xxh64, and bytes-crc32c across AVX2/NEON/SIMD128 boundary lengths 0..129.
+(def- suite-bytes-simd-src () -> str
+  (string-join
+    (list
+      "(def- mk-str-loop ((i i64) (n i64) (alp str) (acc (list str))) -> str"
+      "  (if (fx>= i n) (string-join (reverse acc) \"\")"
+      "    (let ((k (fxmod (fx+ (fx* i 37) 11) 64)))"
+      "      (mk-str-loop (fx+ i 1) n alp (cons (sub alp k (fx+ k 1)) acc)))))"
+      "(def- test-len ((n i64) (alp str)) -> any"
+      "  (let* ((s1 (mk-str-loop 0 n alp nil)) (s2 (mk-str-loop 0 n alp nil))"
+      "         (eq1 (if (equal s1 s2) 1 0))"
+      "         (s3 (if (fx> n 0) (cat (sub s1 0 (fx- n 1)) \"!\") s1))"
+      "         (eq2 (if (equal s1 s3) 1 0))"
+      "         (h (mod (bytes-xxh64 s1 0 n 42) 65536))"
+      "         (c (fxand (bytes-crc32c s1 0 n) 65535)))"
+      "    (+ (+ (* eq1 1000000) (* eq2 100000)) (+ h c))))"
+      "(def- run-lens ((ls (list i64)) (alp str) (acc any)) -> any"
+      "  (if (null ls) acc (run-lens (cdr ls) alp (+ (mod acc 1073741824) (test-len (car ls) alp)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((alp \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_\")"
+      "         (r (run-lens (list 0 1 2 7 8 15 16 17 31 32 33 63 64 65 127 128 129) alp 0)))"
+      "    (print (cat \"BYTES:\" (str r))) 0))")
+    "\n"))
+
 ;; Compile and run one fixture on x86-64 (-O1/-O2/GC64K + --verify-ir), AArch64 (--verify-ir + qemu), and optional Wasm32.
 (def- run-diff-suite ((alien str) (tdir str) (name str) (src str) (want str) (run-wasm bool)
                       (qemu (? str)) (node (? str))) -> i64 (!io !fs !exec !try)
@@ -306,7 +421,7 @@
         "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
         "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_compile_b.aln"))
 
-;; Entry point: verify headroom splits and run all 6 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Entry point: verify headroom splits and run all 10 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -322,7 +437,11 @@
              (fd (run-diff-suite alien tdir "clo_mv" (suite-clo-mv-src) "CLOMV:531:1203" t qemu node))
              (fe (run-diff-suite alien tdir "gen_fuzz" (suite-gen-fuzz-src) "GEN:416:8632841" t qemu node))
              (ff (run-diff-suite alien tdir "native_try" (suite-native-try-src) "NTRY:1:1228:514" nil qemu node))
-             (fails (fx+ f0 (fx+ fa (fx+ fb (fx+ fc (fx+ fd (fx+ fe ff))))))))
+             (fg (run-diff-suite alien tdir "u64_bit_sw" (suite-u64-sw-src) "U64BIT:108380735" t qemu node))
+             (fh (run-diff-suite alien tdir "loop_simd_fp" (suite-loop-fp-src) "LOOPFP:2:1:5820:-1869624:156200" t qemu node))
+             (fi (run-diff-suite alien tdir "tco_hamt_gc" (suite-tco-hamt-src) "TCOGC:4.5:4.5:200:199:568820:33675" t qemu node))
+             (fj (run-diff-suite alien tdir "bytes_simd_edge" (suite-bytes-simd-src) "BYTES:18278164" t qemu node))
+             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi fj)))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
