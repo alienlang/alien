@@ -66,15 +66,15 @@
           s1
           (we/sb-op! (emit-rate-ok! s1 (cdr rs)) (we/OP-I32-OR))))))
 
-  ;; Emit static writes of all `ResetInit` regions in `init`.
-  (def- emit-all-resets! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rs (list sc/ResetInit))) -> !strbuf
+  ;; Emit compact run-length-encoded writes of all `ResetInit` regions in `init` (skipping zeros since slab is pre-zeroed).
+  (def- emit-all-resets! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rs (list sc/ResetInit)) (li i64)) -> !strbuf
     (if (null rs) sb
       (let* ((ri (car rs))
              (rn (sc/resetinit-region ri))
              (r (ir/kernel-find-region (sc/program-kernel p) rn)))
         (emit-all-resets!
-          (if (null r) sb (wrt/emit-reset-writes! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0))
-          p wml (cdr rs)))))
+          (if (null r) sb (wrt/emit-reset-writes-rle! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0 li t))
+          p wml (cdr rs) li))))
 
   ;; Emit compact loop initializing every parameter from read-only `param_meta[0..np-1]` (O(1) code size).
   (def- emit-init-params! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (li i64) (lptr i64)) -> !strbuf
@@ -159,7 +159,7 @@
            ((s2b !strbuf) (wrt/emit-zero-range! s2a (fx+ sbase 132) 124 1))
            ((s2c !strbuf) (wrt/emit-zero-range! s2b (fx+ sbase 264) 120 1))
            ((s2 !strbuf) (wrt/emit-zero-range! s2c (fx+ sbase 384) (fx- sbytes 384) 1))
-           ((s3 !strbuf) (emit-all-resets! s2 p wml (sc/program-resets p)))
+           ((s3 !strbuf) (emit-all-resets! s2 p wml (sc/program-resets p) 1))
            ((s4 !strbuf) (emit-init-params! s3 p wml 1 2))
            ((s5 !strbuf) (emit-init-tables! s4 p wml (sc/program-tables p)))
            ((s6 !strbuf) (emit-init-banks! s5 p wml (sc/program-banks p)))
@@ -1413,7 +1413,7 @@
            ((s3 !strbuf) (we/sb-end! (we/sb-ret! (we/sb-i32-c! (wrt/emit-bump-stat! s2 p wml (sc/STAT-REJECTED-CALLS) -1 1)
                                                      (sc/ADSP-ERR-ARG)))))
            ((s4 !strbuf) (we/sb-if! (we/sb-op! (we/sb-lget! s3 0) (we/OP-I32-EQZ)) (we/WT-VOID)))
-           ((s5 !strbuf) (we/sb-end! (we/sb-ret! (we/sb-i32-c! s4 (sc/ADSP-OK)))))
+           ((s5 !strbuf) (ex/emit-pool-const-init! (we/sb-end! (we/sb-ret! (we/sb-i32-c! s4 (sc/ADSP-OK)))) pl1))
            ;; load pos & drain
            ((s6 !strbuf) (we/sb-lset! (wrt/emit-hdr-ld! s5 wml (lay/HDR-POS-OFF) shared) l-pos))
            ((s7 !strbuf) (wrt/emit-drain! s6 p wml shared l-pos 0 l-staged dls cls-ls l-malf l-late))

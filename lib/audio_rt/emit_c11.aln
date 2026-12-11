@@ -18,6 +18,7 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.xfade :as xf)
   (import audio_rt.opt_licm :as opt)
+  (import audio_rt.emit_common :as ec)
   (import audio_rt.emit_c11_rt :as rt)
 
   ;; Format a signed 32-bit integer safely as a C11 int32_t literal (avoiding -2147483648 negation warnings).
@@ -570,18 +571,37 @@
     (if (null rs) (if first "0" acc)
       (emit-rate-check (cdr rs) nil (cat acc (if first "" " || ") "sample_rate == " (str (car rs)) "u"))))
 
-  ;; Emit writes for one ResetInit entry into pointer variable `ptr`.
+  ;; Emit one C11 reset store expression at byte offset expression `off-e` for element `el` and value `v`.
+  (def- c-reset-store ((ptr str) (off-e str) (el ir/Elem) (v ev/Val)) -> str
+    (match el
+      ((ir/EF32) (cat "adsp_wr_f32(" ptr ", " off-e ", " (c-f32 (match v ((ev/VF x) x) (_ 0.0))) ");"))
+      ((ir/EF64) (cat "adsp_wr_f64(" ptr ", " off-e ", " (c-f64 (match v ((ev/VF x) x) (_ 0.0))) ");"))
+      ((ir/EI32) (cat "adsp_wr_i32(" ptr ", " off-e ", " (c-i32 (match v ((ev/VI x) x) (_ 0))) ");"))
+      ((ir/EI64) (cat "adsp_wr_i64(" ptr ", " off-e ", " (c-i64 (match v ((ev/VI x) x) (_ 0))) ");"))
+      ((ir/EI16) (cat "adsp_wr_i16(" ptr ", " off-e ", (int16_t)" (str (match v ((ev/VI x) x) (_ 0))) ");"))))
+
+  ;; Emit compact run-length-encoded writes for one ResetInit entry into pointer variable `ptr`.
   (def- emit-reset-writes ((p sc/Program) (ptr str) (rn str) (el ir/Elem) (vs (list ev/Val)) (i i64) (acc str)) -> str
-    (if (null vs) acc
-      (let* ((eb (ir/elem-bytes el))
+    (if (null vs)
+      acc
+      (let* ((v0 (car vs))
+             (bits (ec/reset-val-bits el v0))
+             (rr (ec/count-reset-run el bits (cdr vs) 1))
+             (cnt (car rr))
+             (rest (cdr rr))
+             (eb (ir/elem-bytes el))
              (off (fx+ (slab-off p rn) (fx* i eb)))
-             (line (match el
-                     ((ir/EF32) (cat "  adsp_wr_f32(" ptr ", " (str off) "u, " (c-f32 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
-                     ((ir/EF64) (cat "  adsp_wr_f64(" ptr ", " (str off) "u, " (c-f64 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
-                     ((ir/EI32) (cat "  adsp_wr_i32(" ptr ", " (str off) "u, " (c-i32 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
-                     ((ir/EI64) (cat "  adsp_wr_i64(" ptr ", " (str off) "u, " (c-i64 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
-                     ((ir/EI16) (cat "  adsp_wr_i16(" ptr ", " (str off) "u, (int16_t)" (str (match (car vs) ((ev/VI x) x) (_ 0))) ");\n")))))
-        (emit-reset-writes p ptr rn el (cdr vs) (fx+ i 1) (cat acc line)))))
+             (chunk
+               (cond
+                 ((fx>= cnt 3)
+                  (cat "  for (uint32_t _ri = 0u; _ri < " (str cnt) "u; ++_ri) "
+                       (c-reset-store ptr (cat (str off) "u + (size_t)_ri * " (str eb) "u") el v0) "\n"))
+                 ((fx= cnt 2)
+                  (cat "  " (c-reset-store ptr (cat (str off) "u") el v0) "\n"
+                       "  " (c-reset-store ptr (cat (str (fx+ off eb)) "u") el v0) "\n"))
+                 (t
+                  (cat "  " (c-reset-store ptr (cat (str off) "u") el v0) "\n")))))
+        (emit-reset-writes p ptr rn el rest (fx+ i cnt) (cat acc chunk)))))
 
   ;; Emit all ResetInit writes for `init`.
   (def- emit-all-resets ((p sc/Program) (rs (list sc/ResetInit)) (acc str)) -> str
@@ -749,30 +769,17 @@
     (if (null ns) acc
       (let* ((rn (car ns))
              (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (ri (find-reset-init (sc/program-resets p) rn)))
+             (ri (ec/find-reset-init (sc/program-resets p) rn)))
         (if (null r) (emit-bank-state-resets p ptr (cdr ns) acc)
           (let ((code (if (null ri)
                         (cat "    adsp_zero_bytes(" ptr " + " (str (slab-off p rn)) "u, " (str (ir/region-bytes r)) "u);\n")
                         (emit-reset-writes p ptr rn (ir/region-elem r) (sc/resetinit-values ri) 0 ""))))
             (emit-bank-state-resets p ptr (cdr ns) (cat acc code)))))))
 
-  ;; Find ResetInit matching `rn`, or nil.
-  (def- find-reset-init ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
-    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-reset-init (cdr rs) rn))))
-
   ;; Compute word index inside `_adsp_sched` where bank metadata starts.
   (def- bank-sched-base ((p sc/Program)) -> i64
     (let ((sts (ir/kernel-steps (sc/program-kernel p))))
-      (fx+ 1 (fx+ (len (sc/program-delays p)) (fx+ (cnt-kind sts t 0) (cnt-kind sts nil 0))))))
-
-  ;; Count SKBlock (is-blk true) or SKControl (is-blk false) steps.
-  (def- cnt-kind ((sts (list ir/Step)) (is-blk bool) (acc i64)) -> i64
-    (if (null sts) acc
-      (cnt-kind (cdr sts) is-blk
-                (match (ir/step-kind (car sts))
-                  ((ir/SKBlock _) (if is-blk (fx+ acc 1) acc))
-                  ((ir/SKControl _) (if is-blk acc (fx+ acc 1)))
-                  (_ acc)))))
+      (fx+ 1 (fx+ (len (sc/program-delays p)) (fx+ (ec/cnt-step-kind sts t 0) (ec/cnt-step-kind sts nil 0))))))
 
   ;; Emit `_adsp_i_do_bank_set(b, bid, coeffs, n)`.
   (def- emit-bank-set-helper ((p sc/Program) (bs (list sc/BankSpec))) -> str
@@ -1168,7 +1175,7 @@
   (def- emit-seg-min ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
-             (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
+             (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
@@ -1187,7 +1194,7 @@
   (def- emit-periodic-pre ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
-             (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
+             (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
@@ -1206,7 +1213,7 @@
   (def- emit-periodic-post ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
-             (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
+             (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock _)
@@ -1243,7 +1250,7 @@
   (def- emit-phase2 ((p sc/Program) (sts (list ir/Step)) (si i64) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
-             (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
+             (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
