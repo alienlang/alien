@@ -2,11 +2,16 @@
 ;;; tools/scripts/check-ml-rt-size.aln -- alien-ml-rt binary-size and embedded-PTX footprint ratchet
 ;;; Measures every ext/ml/*.h runtime header (total bytes and the bytes of embedded PTX string-literal lines in
 ;;; headers that carry a `.version` PTX image), the tracked headers with explicit byte budgets, the aggregate header
-;;; and PTX-header footprints, and the compiled ext/ml/build/alien-ml-rt binary when it is built ([SKIP] otherwise).
+;;; and PTX-header footprints, and the compiled ext/ml/build/alien-ml-rt and ext/ml/build/libalien_ml_rt.so when they
+;;; are built ([SKIP] otherwise). A binary carrying packed PTX blobs (`make ml-runtime`, tools/scripts/pack-ptx.aln)
+;;; must fit the packed budget; an unpacked build (ML_RT_PACK_PTX=0 or lib/ml/runtime_build.aln) keeps the legacy
+;;; unpacked budget.
 ;;; Budgets are ceilings with about 10% headroom over the measured footprint (more for headers under active kernel
 ;;; work). Lower a budget when its header shrinks; raise one only with a reviewed reason stated in the same commit.
 ;;; A missing tracked header is a stale budget and fails the check.
-;;; Usage: tools/scripts/check-ml-rt-size.aln [--check] [--root DIR] [--bin PATH]
+;;; Usage: tools/scripts/check-ml-rt-size.aln [--check] [--require-packed] [--root DIR] [--bin PATH] [--lib PATH]
+;;;   --require-packed  fail when a built alien-ml-rt or libalien_ml_rt.so carries no packed PTX (a silent fallback
+;;;                     to an unpacked build; `make test-ml-cpu` passes it when ML_RT_PACK_PTX=1)
 ;;;   --check  exit 1 when any footprint exceeds its budget or a tracked header is missing (default: report only)
 
 (import sh :as sh)
@@ -26,7 +31,8 @@
         (cons "rt_cuda_flash_fa4_sm100.h" 2097152)
         (cons "rt_cuda_mxfp4.h" 1310720)
         (cons "rt_cublaslt_fp4.h" 524288)
-        (cons "rt_cublaslt_fp8.h" 196608)))
+        (cons "rt_cublaslt_fp8.h" 196608)
+        (cons "rt_cuda_flash_det.h" 1048576)))
 
 ;; Aggregate budget for all ext/ml/*.h headers.
 (def- all-headers-budget () -> i64 67108864)
@@ -34,8 +40,15 @@
 ;; Aggregate budget for headers that embed PTX images.
 (def- ptx-headers-budget () -> i64 62914560)
 
-;; Budget for the compiled alien-ml-rt binary (default -O2 build of `make ml-runtime`).
-(def- binary-budget () -> i64 54525952)
+;; Budget for a packed-PTX alien-ml-rt or libalien_ml_rt.so (default -O2 `make ml-runtime`, measured 10,235,896 and
+;; 10,572,104 B; about 19% headroom).
+(def- packed-binary-budget () -> i64 12582912)
+
+;; Budget for an unpacked alien-ml-rt or libalien_ml_rt.so (ML_RT_PACK_PTX=0 or lib/ml/runtime_build.aln).
+(def- unpacked-binary-budget () -> i64 54525952)
+
+;; Packed-PTX blob magic (RT_PTXZ_MAGIC in ext/ml/rt_ptx_codec.h).
+(def- ptxz-magic () -> str (cat (bytes-byte 127) "APTXZ1" (bytes-byte 10)))
 
 ;; True when a sys-stat tuple describes a regular file (S_IFREG).
 (def- reg-stat-p ((st any)) -> bool
@@ -172,42 +185,50 @@
                               (nth 1 row) (cdr (car bs)))))
           (check-tracked rows (cdr bs) (fx+ fails f)))))))
 
-;; Checks the binary budget when the binary exists; returns 0 on pass/skip, 1 on failure or stat error.
-(def- check-binary ((bin str)) -> i64 (!io !fs-ro !try)
+;; Checks the size budget of one built artifact (label at path) when it exists, choosing the packed budget when the
+;; file carries packed PTX blobs (req-packed fails an unpacked artifact); returns 0 on pass/skip, 1 on failure.
+(def- check-binary ((label str) (bin str) (req-packed bool)) -> i64 (!io !fs-ro !try)
   (let ((lr (xa-try (lambda () -> any (sys-lstat bin)))))
     (cond
       ((not (eq (at lr 0) 'ok))
-       (print (cat "[FAIL] alien-ml-rt binary: cannot stat " bin " (" (str (at lr 1)) ")")) 1)
+       (print (cat "[FAIL] " label ": cannot stat " bin " (" (str (at lr 1)) ")")) 1)
       ((null (at lr 1))
-       (print (cat "[SKIP] alien-ml-rt binary: not built at " bin " (make ml-runtime)")) 0)
+       (print (cat "[SKIP] " label ": not built at " bin " (make ml-runtime)")) 0)
       (t
        (let ((sr (xa-try (lambda () -> any (sys-stat bin)))))
          (cond
            ((not (eq (at sr 0) 'ok))
-            (print (cat "[FAIL] alien-ml-rt binary: cannot stat " bin " (" (str (at sr 1)) ")")) 1)
+            (print (cat "[FAIL] " label ": cannot stat " bin " (" (str (at sr 1)) ")")) 1)
            ((not (reg-stat-p (at sr 1)))
-            (print (cat "[FAIL] alien-ml-rt binary: not a regular file at " bin)) 1)
-           (t (report-line "alien-ml-rt binary" (car (at sr 1)) (binary-budget)))))))))
+            (print (cat "[FAIL] " label ": not a regular file at " bin)) 1)
+           (t (let ((packed (fx>= (string-find (read-file bin) (ptxz-magic) 0) 0)))
+                (if (and req-packed (not packed))
+                  (progn (print (cat "[FAIL] " label ": no packed PTX in " bin " (--require-packed; rebuild with make ml-runtime)")) 1)
+                  (report-line (cat label (if packed " (packed PTX)" " (unpacked PTX)")) (car (at sr 1))
+                               (if packed (packed-binary-budget) (unpacked-binary-budget))))))))))))
 
-;; Parses CLI flags strictly: returns (t check-p root bin) or (nil error-msg).
-(def- parse-args ((args (list str)) (chk bool) (root str) (bin str)) -> (list any)
+;; argv without every occurrence of flag.
+(def- remove-flag ((args (list str)) (flag str) (acc (list str))) -> (list str)
+  (cond ((null args) (reverse acc))
+        ((equal (car args) flag) (remove-flag (cdr args) flag acc))
+        (t (remove-flag (cdr args) flag (cons (car args) acc)))))
+
+;; Parses CLI flags strictly: returns (t check-p root bin lib) or (nil error-msg).
+(def- parse-args ((args (list str)) (chk bool) (root str) (bin str) (lib str)) -> (list any)
   (if (null args)
-    (list t chk root bin)
-    (let ((a (car args)))
+    (list t chk root bin lib)
+    (let ((a (car args)) (v (if (null (cdr args)) "" (car (cdr args)))))
       (cond
-        ((equal a "--check") (parse-args (cdr args) t root bin))
-        ((equal a "--root")
-         (if (or (null (cdr args)) (fx= (len (car (cdr args))) 0))
-           (list nil "missing directory argument after --root")
-           (parse-args (cdr (cdr args)) chk (car (cdr args)) bin)))
-        ((equal a "--bin")
-         (if (or (null (cdr args)) (fx= (len (car (cdr args))) 0))
-           (list nil "missing path argument after --bin")
-           (parse-args (cdr (cdr args)) chk root (car (cdr args)))))
-        (t (list nil (cat "unknown argument '" a "' (expected --check, --root DIR, --bin PATH)")))))))
+        ((equal a "--check") (parse-args (cdr args) t root bin lib))
+        ((and (or (equal a "--root") (equal a "--bin") (equal a "--lib")) (fx= (len v) 0))
+         (list nil (cat "missing " (if (equal a "--root") "directory" "path") " argument after " a)))
+        ((equal a "--root") (parse-args (cdr (cdr args)) chk v bin lib))
+        ((equal a "--bin") (parse-args (cdr (cdr args)) chk root v lib))
+        ((equal a "--lib") (parse-args (cdr (cdr args)) chk root bin v))
+        (t (list nil (cat "unknown argument '" a "' (expected --check, --require-packed, --root DIR, --bin PATH, --lib PATH)")))))))
 
 ;; Runs the audit for root; returns the number of budget failures.
-(def- audit ((root str) (bin str)) -> i64 (!io !fs-ro !try)
+(def- audit ((root str) (bin str) (lib str) (req bool)) -> i64 (!io !fs-ro !try)
   (let* ((dir (sh/path-join root "ext/ml"))
          (mr (measure dir (header-names dir) nil 0))
          (rows (car mr))
@@ -221,8 +242,9 @@
     (let* ((f1 (check-tracked rows (header-budgets) 0))
            (f2 (report-line "all ext/ml/*.h headers" all-b (all-headers-budget)))
            (f3 (report-line "PTX-embedding headers" ptx-h (ptx-headers-budget)))
-           (f4 (check-binary bin)))
-      (fx+ rfails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+           (f4 (check-binary "alien-ml-rt binary" bin req))
+           (f5 (check-binary "libalien_ml_rt.so" lib req)))
+      (fx+ rfails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
 
 ;; Rows that embed PTX.
 (def- filter-ptx ((rows (list (list any))) (acc (list (list any)))) -> (list (list any))
@@ -232,12 +254,14 @@
 
 ;; Entry point: report, and with --check exit 1 on any budget failure.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
-  (let ((parsed (parse-args (cdr (sys-argv)) nil "" "")))
+  (let* ((argv (cdr (sys-argv))) (req (not (null (member "--require-packed" argv))))
+         (parsed (parse-args (remove-flag argv "--require-packed" nil) nil "" "" "")))
     (if (not (nth 0 parsed))
       (progn (print-err (cat "[FAIL] check-ml-rt-size: " (nth 1 parsed))) 1)
       (let* ((chk (nth 1 parsed))
              (r0 (nth 2 parsed))
              (b0 (nth 3 parsed))
+             (l0 (nth 4 parsed))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
              (r1 (if (fx> (len r0) 0) r0 (find-root (sh/cwd))))
              (root (if (and (null r1) (not (null script))) (find-root (sh/dirname script)) r1))
@@ -249,7 +273,8 @@
           (progn (print-err "[FAIL] check-ml-rt-size: run from the Alien repo root or pass --root DIR") 1)
           (let* ((root-s (cat "" root))
                  (bin (if (fx> (len b0) 0) b0 (sh/path-join root-s "ext/ml/build/alien-ml-rt")))
-                 (fails (audit root-s bin)))
+                 (lib (if (fx> (len l0) 0) l0 (sh/path-join root-s "ext/ml/build/libalien_ml_rt.so")))
+                 (fails (audit root-s bin lib req)))
             (cond
               ((fx= fails 0) (progn (print "[PASS] check-ml-rt-size: every footprint is within budget") 0))
               (chk (progn (print-err (cat "[FAIL] check-ml-rt-size: " (str fails) " over budget")) 1))
