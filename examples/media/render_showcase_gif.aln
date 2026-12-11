@@ -1,0 +1,416 @@
+#!/usr/bin/env alien-run
+;;; examples/media/render_showcase_gif.aln -- Pure-Alien GIF89a showcase builder for Alien Mobile Media.
+;;;
+;;; Executes real pure-Alien codecs (JPEG, EXIF D4 auto-orient, 3D LUT/preset pipeline, WebP VP8,
+;;; WebP VP8L, PNG) and renders a 640x400 dark studio UI showcase into docs/assets/alien-media-showcase.gif.
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib examples/media/render_showcase_gif.aln
+;;;   ./build/alien-run --lib-dir lib examples/media/render_showcase_gif.aln --check
+
+(import sh :as sh)
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import gif_encode :as gife)
+(import png :as png)
+(import jpeg_enc :as jenc)
+(import webp_encode :as wenc)
+(import webp_vp8_enc :as vp8e)
+(import media_frame :as mf)
+(import media_decode :as md)
+(import media_exif :as mex)
+(import media_yuv :as myuv)
+(import media_lut :as mlut)
+(import media_filter :as mfilt)
+(import media_pipeline :as mp)
+
+;; Unwraps a Result value or aborts with a clear message.
+(def- (unwrap a) ((r (res/Result a str)) (ctx str)) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "render_showcase_gif: " ctx ": " e)))))
+
+;; Clamps an i64 value to [lo, hi].
+(def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< v lo) lo)
+    ((fx> v hi) hi)
+    (t v)))
+
+;; Absolute value for i64.
+(def- abs-i ((v i64)) -> i64
+  (if (fx< v 0) (fx- 0 v) v))
+
+;; Sets one RGB pixel on the 640x400 canvas with bounds check.
+(def- put-px ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x cw) (fx< y 0) (fx>= y ch))
+    buf
+    (let ((idx (fx* (fx+ (fx* y cw) x) 3)))
+      (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0))))
+
+;; Fills a horizontal pixel span [x, x1) on row y.
+(def- fill-row ((buf !u8-vec) (cw i64) (ch i64) (x i64) (x1 i64) (y i64)
+                (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= x x1) buf
+    (fill-row (put-px buf cw ch x y r0 g0 b0) cw ch (fx+ x 1) x1 y r0 g0 b0)))
+
+;; Fills clipped rectangle [x0, x1) x [y0, y1).
+(def- fill-rect ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                 (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((cx0 (if (fx< x0 0) 0 x0))
+         (cy0 (if (fx< y0 0) 0 y0))
+         (cx1 (if (fx> x1 cw) cw x1))
+         (cy1 (if (fx> y1 ch) ch y1)))
+    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf
+      (fill-rect (fill-row buf cw ch cx0 cx1 cy0 r0 g0 b0)
+                 cw ch cx0 (fx+ cy0 1) cx1 cy1 r0 g0 b0))))
+
+;; Draws a 1-pixel rectangle border at (x0, y0, w, h).
+(def- draw-box ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64)
+                (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf cw ch x0 y0 (fx+ x0 w) (fx+ y0 1) r0 g0 b0))
+         ((b2 !u8-vec) (fill-rect b1 cw ch x0 (fx+ y0 (fx- h 1)) (fx+ x0 w) (fx+ y0 h) r0 g0 b0))
+         ((b3 !u8-vec) (fill-rect b2 cw ch x0 y0 (fx+ x0 1) (fx+ y0 h) r0 g0 b0)))
+    (fill-rect b3 cw ch (fx+ x0 (fx- w 1)) y0 (fx+ x0 w) (fx+ y0 h) r0 g0 b0)))
+
+;; Crisp 3x5 bitmap font glyph bits (auto-uppercases a..z).
+(def- glyph-bits ((ch0 i64)) -> i64
+  (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
+    (cond
+      ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
+      ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+      ((fx= ch 73) 29847) ((fx= ch 74) 4714) ((fx= ch 75) 23277) ((fx= ch 76) 18727)
+      ((fx= ch 77) 24365) ((fx= ch 78) 31597) ((fx= ch 79) 31599) ((fx= ch 80) 27556)
+      ((fx= ch 81) 11131) ((fx= ch 82) 27565) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
+      ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549) ((fx= ch 88) 23213)
+      ((fx= ch 89) 23186) ((fx= ch 90) 29351)
+      ((fx= ch 45) 448) ((fx= ch 43) 1488) ((fx= ch 40) 10530) ((fx= ch 41) 8778)
+      ((fx= ch 46) 2) ((fx= ch 58) 1040) ((fx= ch 62) 17492) ((fx= ch 47) 4772)
+      ((fx= ch 33) 9346) ((fx= ch 37) 21673) ((fx= ch 61) 3640) ((fx= ch 124) 9362)
+      ((fx= ch 48) 31599) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
+      ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+      ((fx= ch 56) 31727) ((fx= ch 57) 31689) (t 0))))
+
+;; Renders one 3x5 glyph scaled by sc at (x, y).
+(def- draw-glyph ((buf !u8-vec) (cw i64) (ch i64) (bits i64) (x i64) (y i64) (sc i64) (i i64)
+                  (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i 15) buf
+    (let* ((bit (fxand (fxshr bits (fx- 14 i)) 1))
+           (gx (fx+ x (fx* (fxmod i 3) sc)))
+           (gy (fx+ y (fx* (fx/ i 3) sc)))
+           ((b1 !u8-vec) (if (fx= bit 1)
+                           (fill-rect buf cw ch gx gy (fx+ gx sc) (fx+ gy sc) r0 g0 b0)
+                           buf)))
+      (draw-glyph b1 cw ch bits x y sc (fx+ i 1) r0 g0 b0))))
+
+;; Renders an ASCII string at (x, y) with pixel scale sc.
+(def- draw-text ((buf !u8-vec) (cw i64) (ch i64) (s str) (i i64) (x i64) (y i64) (sc i64)
+                 (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i (len s)) buf
+    (let ((bits (glyph-bits (byte s i))))
+      (draw-text (if (fx> bits 0) (draw-glyph buf cw ch bits x y sc 0 r0 g0 b0) buf)
+                 cw ch s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
+
+;; Computes one RGB pixel for the upright 112x160 portrait sunset scene.
+(def- scene-rgb ((ux i64) (uy i64)) -> i64
+  (let* ((dx (fx- ux 76))
+         (dy (fx- uy 44))
+         (sun? (fx<= (fx+ (fx* dx dx) (fx* dy dy)) 225))
+         (p1 (fx- 40 (abs-i (fx- ux 38))))
+         (p2 (fx- 28 (abs-i (fx- ux 84))))
+         (ridge (fx- 98 (fx+ (if (fx> p1 0) p1 0) (if (fx> p2 0) p2 0))))
+         (mtn? (and (fx>= uy ridge) (fx< uy 98)))
+         (adx (abs-i (fx- ux 56)))
+         (arrow? (and (fx>= uy 12) (fx<= uy 24) (fx<= adx (fx- uy 12)) (fx>= adx (fx- uy 17))))
+         (r0 (cond
+               (arrow? 56)
+               (sun? 255)
+               (mtn? 26)
+               ((fx< uy 98) (clamp-i (fx+ 26 (fx/ (fx* uy (fx* uy 210)) 9604)) 0 255))
+               (t (clamp-i (fx- 72 (fx/ (fx* (fx- uy 98) 36) 62)) 0 255))))
+         (g0 (cond
+               (arrow? 216)
+               (sun? 226)
+               (mtn? 40)
+               ((fx< uy 98) (clamp-i (fx+ 48 (fx/ (fx* uy 114) 98)) 0 255))
+               (t (clamp-i (fx- 92 (fx/ (fx* (fx- uy 98) 32) 62)) 0 255))))
+         (b0 (cond
+               (arrow? 252)
+               (sun? 120)
+               (mtn? 68)
+               ((fx< uy 98) (clamp-i (fx+ 118 (fx/ (fx* (fx- 98 uy) 48) 98)) 0 255))
+               (t (clamp-i (fx- 118 (fx/ (fx* (fx- uy 98) 34) 62)) 0 255)))))
+    (fx+ (fxshl r0 16) (fx+ (fxshl g0 8) b0))))
+
+;; Fills a 160x112 sideways-stored RGB8 buffer so EXIF-6 (Rotate 90 CW) restores upright 112x160.
+(def- fill-sideways-loop ((buf !u8-vec) (ux i64) (uy i64)) -> u8-vec
+  (cond
+    ((fx>= uy 160) buf)
+    ((fx>= ux 112) (fill-sideways-loop buf 0 (fx+ uy 1)))
+    (t
+     (let* ((rgb (scene-rgb ux uy))
+            (r0 (fxand (fxshr rgb 16) 255))
+            (g0 (fxand (fxshr rgb 8) 255))
+            (b0 (fxand rgb 255))
+            (sx uy)
+            (sy (fx- 111 ux))
+            (idx (fx* (fx+ (fx* sy 160) sx) 3))
+            ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0)))
+       (fill-sideways-loop b1 (fx+ ux 1) uy)))))
+
+;; Builds a minimal 26-byte little-endian TIFF IFD0 orientation payload.
+(def- make-exif-tiff ((ori i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 26))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 73) 73))
+         ((s2 !strbuf) (ic/push-u16le s1 42))
+         ((s3 !strbuf) (ic/push-u16le (ic/push-u16le s2 8) 0))
+         ((s4 !strbuf) (ic/push-u16le s3 1))
+         ((s5 !strbuf) (ic/push-u16le (ic/push-u16le s4 274) 3))
+         ((s6 !strbuf) (ic/push-u16le (ic/push-u16le s5 1) 0))
+         ((s7 !strbuf) (ic/push-u16le (ic/push-u16le s6 ori) 0))
+         ((s8 !strbuf) (ic/push-u16le (ic/push-u16le s7 0) 0)))
+    (strbuf-to-str s8)))
+
+;; Injects an APP1 Exif segment right after JPEG SOI (FF D8).
+(def- inject-jpeg-exif ((jpeg str) (ori i64)) -> str
+  (let* ((tiff (make-exif-tiff ori))
+         (seg-len (fx+ 8 (len tiff)))
+         ((sb !strbuf) (strbuf-new (fx+ (len jpeg) (fx+ seg-len 2))))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 255) 216))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 255) 225))
+         ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s2 (fxshr seg-len 8)) (fxand seg-len 255)))
+         ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! s3 "Exif") 0) 0))
+         ((s5 !strbuf) (strbuf-push-str! s4 tiff)))
+    (strbuf-to-str (strbuf-push-str! s5 (sub jpeg 2 (len jpeg))))))
+
+;; Blits a packed RGB8 or RGBA8 Frame centered inside viewport (vx, vy, vw, vh) using nearest integer scale.
+(def- blit-frame-loop ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (fw i64) (fh i64) (fch i64)
+                       (ox i64) (oy i64) (dw i64) (dh i64) (x i64) (y i64)) -> !u8-vec
+  (cond
+    ((fx>= y dh) dst)
+    ((fx>= x dw) (blit-frame-loop dst cw ch src fw fh fch ox oy dw dh 0 (fx+ y 1)))
+    (t
+     (let* ((sx (fx/ (fx* x fw) dw))
+            (sy (fx/ (fx* y fh) dh))
+            (si (fx* (fx+ (fx* sy fw) sx) fch))
+            (r0 (u8-vec-ref src si))
+            (g0 (u8-vec-ref src (fx+ si 1)))
+            (b0 (u8-vec-ref src (fx+ si 2))))
+       (blit-frame-loop (put-px dst cw ch (fx+ ox x) (fx+ oy y) r0 g0 b0)
+                        cw ch src fw fh fch ox oy dw dh (fx+ x 1) y)))))
+
+;; Blits a Frame into viewport (vx, vy, vw, vh) maintaining aspect ratio.
+(def- blit-frame-fit ((dst !u8-vec) (cw i64) (ch i64) (fr mf/Frame)
+                      (vx i64) (vy i64) (vw i64) (vh i64)) -> !u8-vec
+  (let* ((fw (mf/frame-width fr))
+         (fh (mf/frame-height fr))
+         (fch (mf/format-packed-channels (mf/frame-format fr)))
+         (src (mf/frame-buffer fr 0))
+         (fit-w? (fx>= (fx* fw vh) (fx* fh vw)))
+         (dw (if fit-w? vw (fx/ (fx* fw vh) fh)))
+         (dh (if fit-w? (fx/ (fx* fh vw) fw) vh))
+         (ox (fx+ vx (fx/ (fx- vw dw) 2)))
+         (oy (fx+ vy (fx/ (fx- vh dh) 2)))
+         ((b1 !u8-vec) (draw-box dst cw ch (fx- ox 1) (fx- oy 1) (fx+ dw 2) (fx+ dh 2) 56 189 248)))
+    (blit-frame-loop b1 cw ch src fw fh fch ox oy dw dh 0 0)))
+
+;; Draws a labeled progress bar inside the right-hand telemetry panel.
+(def- draw-bar ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (w i64)
+                (label str) (val-str str) (pct i64) (active? bool)
+                (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((fill-w (fx/ (fx* (clamp-i pct 2 100) w) 100))
+         (lr (if active? 240 170))
+         (lg (if active? 248 188))
+         (lb (if active? 255 220))
+         ((b1 !u8-vec) (draw-text buf cw ch label 0 x y 1 lr lg lb))
+         ((b2 !u8-vec) (draw-text b1 cw ch val-str 0 (fx+ x (fx- w (fx* (len val-str) 4))) y 1 r0 g0 b0))
+         ((b3 !u8-vec) (fill-rect b2 cw ch x (fx+ y 9) (fx+ x w) (fx+ y 21) 18 26 46))
+         ((b4 !u8-vec) (fill-rect b3 cw ch x (fx+ y 9) (fx+ x fill-w) (fx+ y 21) r0 g0 b0)))
+    (draw-box b4 cw ch x (fx+ y 9) w 12 (if active? 226 42) (if active? 238 58) (if active? 255 96))))
+
+;; Draws the 4-stage pipeline pill strip at the bottom of the 640x400 canvas.
+(def- draw-stage-strip ((buf !u8-vec) (cw i64) (ch i64) (stage i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf cw ch 14 358 158 386
+                                  (if (fx= stage 1) 14 18) (if (fx= stage 1) 66 26) (if (fx= stage 1) 102 46)))
+         ((b2 !u8-vec) (draw-box b1 cw ch 14 358 144 28
+                                 (if (fx= stage 1) 56 38) (if (fx= stage 1) 189 52) (if (fx= stage 1) 248 86)))
+         ((b3 !u8-vec) (draw-text b2 cw ch "1. EXIF-6 RAW" 0 28 369 1 230 238 252))
+         ((b4 !u8-vec) (fill-rect b3 cw ch 168 358 312 386
+                                  (if (fx= stage 2) 14 18) (if (fx= stage 2) 66 26) (if (fx= stage 2) 102 46)))
+         ((b5 !u8-vec) (draw-box b4 cw ch 168 358 144 28
+                                 (if (fx= stage 2) 52 38) (if (fx= stage 2) 211 52) (if (fx= stage 2) 153 86)))
+         ((b6 !u8-vec) (draw-text b5 cw ch "2. D4 ORIENT" 0 184 369 1 230 238 252))
+         ((b7 !u8-vec) (fill-rect b6 cw ch 322 358 466 386
+                                  (if (fx= stage 3) 14 18) (if (fx= stage 3) 66 26) (if (fx= stage 3) 102 46)))
+         ((b8 !u8-vec) (draw-box b7 cw ch 322 358 144 28
+                                 (if (fx= stage 3) 129 38) (if (fx= stage 3) 140 52) (if (fx= stage 3) 248 86)))
+         ((b9 !u8-vec) (draw-text b8 cw ch "3. 3D LUT GRADE" 0 334 369 1 230 238 252))
+         ((b10 !u8-vec) (fill-rect b9 cw ch 476 358 626 386
+                                   (if (fx= stage 4) 14 18) (if (fx= stage 4) 66 26) (if (fx= stage 4) 102 46)))
+         ((b11 !u8-vec) (draw-box b10 cw ch 476 358 150 28
+                                  (if (fx= stage 4) 251 38) (if (fx= stage 4) 191 52) (if (fx= stage 4) 36 86))))
+    (draw-text b11 cw ch "4. RE-ENCODE" 0 498 369 1 230 238 252)))
+
+;; Renders the shared 640x400 dark studio frame chrome and left viewport.
+(def- render-base-frame ((fr mf/Frame) (stage i64) (badge str) (line1 str) (line2 str)
+                         (b-jpg i64) (b-vp8 i64) (b-vp8l i64) (b-png i64) (hl-fmt i64)) -> img/Image
+  (let* ((cw 640) (ch 400)
+         (max-b (if (fx> b-png 1) b-png 1))
+         ((b0 !u8-vec) (fill-rect (u8-vec-make (fx* cw (fx* ch 3)) 0) cw ch 0 0 cw ch 11 16 32))
+         ((b1 !u8-vec) (fill-rect b0 cw ch 0 0 cw 44 17 25 51))
+         ((b2 !u8-vec) (fill-rect b1 cw ch 0 43 cw 45 56 189 248))
+         ((b3 !u8-vec) (draw-text b2 cw ch "ALIEN MOBILE MEDIA STUDIO" 0 14 10 2 230 238 252))
+         ((b4 !u8-vec) (draw-text b3 cw ch "PURE ALIEN CODECS + ZERO-IMPORT WASM32 + 59 LEAN4" 0 14 30 1 56 189 248))
+         ((b5 !u8-vec) (fill-rect b4 cw ch 14 56 324 344 14 21 38))
+         ((b6 !u8-vec) (draw-box b5 cw ch 14 56 310 288 38 52 86))
+         ((b7 !u8-vec) (draw-text b6 cw ch badge 0 24 66 1 52 211 153))
+         ((b8 !u8-vec) (blit-frame-fit b7 cw ch fr 30 86 278 242))
+         ((b9 !u8-vec) (fill-rect b8 cw ch 338 56 626 344 14 21 38))
+         ((b10 !u8-vec) (draw-box b9 cw ch 338 56 288 288 38 52 86))
+         ((b11 !u8-vec) (draw-text b10 cw ch "LIVE PIPELINE TELEMETRY" 0 350 66 1 56 189 248))
+         ((b12 !u8-vec) (draw-text b11 cw ch line1 0 350 86 1 230 238 252))
+         ((b13 !u8-vec) (draw-text b12 cw ch line2 0 350 102 1 148 163 184))
+         ((b14 !u8-vec) (draw-text b13 cw ch (cat "DIMS: " (str (mf/frame-width fr)) " X " (str (mf/frame-height fr)))
+                                   0 350 120 1 52 211 153))
+         ((b15 !u8-vec) (fill-rect b14 cw ch 350 138 614 139 38 52 86))
+         ((b16 !u8-vec) (draw-text b15 cw ch "LIVE RE-ENCODE OUTPUT BYTES" 0 350 148 1 251 191 36))
+         ((b17 !u8-vec) (draw-bar b16 cw ch 350 168 262 "JPEG Q80" (cat (str b-jpg) " B")
+                                  (fx/ (fx* b-jpg 100) max-b) (fx= hl-fmt 1) 56 189 248))
+         ((b18 !u8-vec) (draw-bar b17 cw ch 350 202 262 "WEBP VP8 Q80" (cat (str b-vp8) " B")
+                                  (fx/ (fx* b-vp8 100) max-b) (fx= hl-fmt 2) 52 211 153))
+         ((b19 !u8-vec) (draw-bar b18 cw ch 350 236 262 "WEBP VP8L" (cat (str b-vp8l) " B")
+                                  (fx/ (fx* b-vp8l 100) max-b) (fx= hl-fmt 3) 129 140 248))
+         ((b20 !u8-vec) (draw-bar b19 cw ch 350 270 262 "PNG LOSSLESS" (cat (str b-png) " B")
+                                  100 (fx= hl-fmt 4) 251 191 36))
+         ((b21 !u8-vec) (draw-text b20 cw ch "ZERO-IMPORT WASM32 + C11 + SWIFT + JNI" 0 350 318 1 148 163 184))
+         ((b22 !u8-vec) (draw-stage-strip b21 cw ch stage)))
+    (unwrap (img/image-make cw ch 3 8 b22) "render-base-frame")))
+
+;; Converts a packed RGB8 Frame into an img/Image for codec encoding.
+(def- frame->image ((fr mf/Frame)) -> img/Image
+  (unwrap (img/image-make (mf/frame-width fr) (mf/frame-height fr) 3 8 (mf/frame-buffer fr 0))
+          "frame->image"))
+
+;; Runs one camera preset (0..5) on a packed RGB8 Frame via real media_pipeline.
+(def- grade-frame ((src mf/Frame) (preset-id i64) (lut mlut/Lut3D)
+                   (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> mf/Frame
+  (if (fx= preset-id 0)
+    src
+    (let ((spec (if (fx= preset-id 5)
+                  (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                (res/Some lut)
+                                (list (mfilt/FilterContrast 282) (mfilt/FilterVignette 90 96 256))
+                                (mp/NoResize))
+                  (let* ((pname (cond
+                                  ((fx= preset-id 1) "warm-film")
+                                  ((fx= preset-id 2) "mono")
+                                  ((fx= preset-id 3) "vivid")
+                                  (t "vignette")))
+                         (stages (unwrap (mp/preset-stages pname 42) "preset-stages")))
+                    (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                  (res/None) stages (mp/NoResize))))))
+      (unwrap (mp/pipeline-run src spec flim plim) "pipeline-run"))))
+
+;; Builds all 18 live-rendered showcase frames and delays from real codec outputs.
+(def- build-showcase-frames () -> (pair (list img/Image) (list i64))
+  (let* ((flim (mf/frame-default-limits))
+         (plim (mf/pipeline-default-limits))
+         (mlim (md/media-default-limits))
+         (side-buf (fill-sideways-loop (u8-vec-make (fx* 160 (fx* 112 3)) 0) 0 0))
+         (side-img (unwrap (img/image-make 160 112 3 8 side-buf) "side-img"))
+         (raw-jpg (unwrap (jenc/jpeg-encode side-img 88) "seed-jpeg"))
+         (exif-jpg (inject-jpeg-exif raw-jpg 6))
+         (ori (unwrap (mex/exif-jpeg-orientation exif-jpg) "exif-ori"))
+         (dec-raw (unwrap (md/decode-image-raster-limits-only-opts exif-jpg mlim 'none t) "decode-raw"))
+         (dec-ori (unwrap (md/decode-image-raster-limits-only-opts exif-jpg mlim 'all t) "decode-ori"))
+         (f-raw (md/decodedmedia-frame dec-raw))
+         (f-ori (md/decodedmedia-frame dec-ori))
+         (lut (mlut/lut-g5-reference-33))
+         (f-p0 (grade-frame f-ori 0 lut flim plim))
+         (f-p1 (grade-frame f-ori 1 lut flim plim))
+         (f-p2 (grade-frame f-ori 2 lut flim plim))
+         (f-p3 (grade-frame f-ori 3 lut flim plim))
+         (f-p4 (grade-frame f-ori 4 lut flim plim))
+         (f-p5 (grade-frame f-ori 5 lut flim plim))
+         (cin-img (frame->image f-p5))
+         (enc-jpg (unwrap (jenc/jpeg-encode cin-img 80) "enc-jpg"))
+         (enc-vp8 (unwrap (vp8e/webp-encode-vp8 cin-img 80) "enc-vp8"))
+         (enc-vp8l (unwrap (wenc/encode cin-img t (ic/codec-default-limits)) "enc-vp8l"))
+         (enc-png (unwrap (png/png-encode cin-img) "enc-png"))
+         (rt-jpg (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-jpg mlim 'all t) "rt-jpg")))
+         (rt-vp8 (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-vp8 mlim 'all t) "rt-vp8")))
+         (rt-vp8l (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-vp8l mlim 'all t) "rt-vp8l")))
+         (rt-png (md/decodedmedia-frame (unwrap (md/decode-image-raster-limits-only-opts enc-png mlim 'all t) "rt-png")))
+         (bj (len enc-jpg)) (bv (len enc-vp8)) (bl (len enc-vp8l)) (bp (len enc-png))
+         (s-ori (cat "DETECTED EXIF ORIENTATION: " (str ori) " (90 CW)"))
+         (im0 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "AUTO-ORIENT: OFF (STORED SIDEWAYS)" bj bv bl bp 0))
+         (im1 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "READING APP1 TIFF IFD0 TAG 0X0112" bj bv bl bp 0))
+         (im2 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "LOSSLESS D4 TRANSFORM READY" bj bv bl bp 0))
+         (im3 (render-base-frame f-raw 1 "STAGE 1: RAW EXIF-6 JPEG DECODE" s-ori "SNAPPING TO UPRIGHT PORTRAIT..." bj bv bl bp 0))
+         (im4 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "AUTO-ORIENT: ON (BIJECTIVE D4 SWAP)" bj bv bl bp 0))
+         (im5 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "160X112 -> 112X160 ZERO-LOSS ROTATE" bj bv bl bp 0))
+         (im6 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "PROVEN BIJECTION IN LEAN 4 (P15)" bj bv bl bp 0))
+         (im7 (render-base-frame f-ori 2 "STAGE 2: EXIF D4 AUTO-ORIENT" s-ori "ENTERING LIVE CAMERA PIPELINE..." bj bv bl bp 0))
+         (im8 (render-base-frame f-p0 3 "STAGE 3: PRESET 0 - ORIGINAL" "PIPELINE: PURE-ALIEN GRADE" "PRESET: ORIGINAL (IDENTITY)" bj bv bl bp 0))
+         (im9 (render-base-frame f-p1 3 "STAGE 3: PRESET 1 - WARM FILM" "PIPELINE: MATRIX + CONTRAST + GRAIN" "PRESET: WARM FILM" bj bv bl bp 0))
+         (im10 (render-base-frame f-p2 3 "STAGE 3: PRESET 2 - CRISP MONO" "PIPELINE: DESAT + CONTRAST + VIG" "PRESET: CRISP MONO" bj bv bl bp 0))
+         (im11 (render-base-frame f-p3 3 "STAGE 3: PRESET 3 - VIVID" "PIPELINE: SAT + CONTRAST + BRIGHT" "PRESET: VIVID" bj bv bl bp 0))
+         (im12 (render-base-frame f-p4 3 "STAGE 3: PRESET 4 - VIGNETTE" "PIPELINE: RADIAL VIGNETTE" "PRESET: VIGNETTE" bj bv bl bp 0))
+         (im13 (render-base-frame f-p5 3 "STAGE 3: PRESET 5 - 3D LUT CINEMA" "PIPELINE: 33X33X33 TETRAHEDRAL LUT" "PRESET: 3D LUT CINEMA" bj bv bl bp 0))
+         (im14 (render-base-frame rt-jpg 4 "STAGE 4: LIVE JPEG Q80 RE-ENCODE" "ENCODER: BASELINE JPEG (RFC 1091)" (cat "OUTPUT: " (str bj) " BYTES (ROUND-TRIP OK)") bj bv bl bp 1))
+         (im15 (render-base-frame rt-vp8 4 "STAGE 4: LIVE WEBP VP8 Q80" "ENCODER: WEBP LOSSY VP8 (RFC 6386)" (cat "OUTPUT: " (str bv) " BYTES (ROUND-TRIP OK)") bj bv bl bp 2))
+         (im16 (render-base-frame rt-vp8l 4 "STAGE 4: LIVE WEBP VP8L LOSSLESS" "ENCODER: WEBP VP8L (RFC 9649)" (cat "OUTPUT: " (str bl) " BYTES (ROUND-TRIP OK)") bj bv bl bp 3))
+         (im17 (render-base-frame rt-png 4 "STAGE 4: LIVE PNG LOSSLESS" "ENCODER: PNG DEFLATE + PAETH" (cat "OUTPUT: " (str bp) " BYTES (ROUND-TRIP OK)") bj bv bl bp 4)))
+    (cons (list im0 im1 im2 im3 im4 im5 im6 im7 im8 im9 im10 im11 im12 im13 im14 im15 im16 im17)
+          (list 35 35 35 35 40 40 40 40 50 55 55 55 55 65 70 70 70 85))))
+
+;; Counts Graphic Control Extension frames (21 F9 04) in a GIF89a byte string.
+(def- count-gif-frames ((data str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 2) n) acc)
+    ((and (fx= (byte data i) 33) (fx= (byte data (fx+ i 1)) 249) (fx= (byte data (fx+ i 2)) 4))
+     (count-gif-frames data (fx+ i 3) n (fx+ acc 1)))
+    (t (count-gif-frames data (fx+ i 1) n acc))))
+
+;; Reads little-endian u16 from str at offset off.
+(def- read-u16le ((s str) (off i64)) -> i64
+  (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+;; Verifies GIF89a header, exact 640x400 dimensions, frame count, and 1.5 MiB cap.
+(def- verify-gif-bytes ((bytes str) (expected-frames i64)) -> bool
+  (let* ((n (len bytes))
+         (hdr-ok (and (fx> n 32) (fx<= n 1572864) (string-eq-at bytes 0 "GIF89a")))
+         (w (if hdr-ok (read-u16le bytes 6) 0))
+         (h (if hdr-ok (read-u16le bytes 8) 0))
+         (fc (if hdr-ok (count-gif-frames bytes 0 n 0) 0)))
+    (and hdr-ok (fx= w 640) (fx= h 400) (fx= fc expected-frames))))
+
+;; Checks whether CLI arguments contain --check.
+(def- has-check-p ((args (list str))) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--check") t)
+    (t (has-check-p (cdr args)))))
+
+;; Main entrypoint: generates or --check validates docs/assets/alien-media-showcase.gif.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((chk (has-check-p (cdr (sys-argv))))
+         (out-path "docs/assets/alien-media-showcase.gif")
+         (fd (build-showcase-frames))
+         (bytes (unwrap (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits)) "gif-encode")))
+    (cond
+      ((not (verify-gif-bytes bytes 18))
+       (error (cat "render_showcase_gif: generated GIF failed structural gate (" (str (len bytes)) " B)")))
+      (chk
+       (if (and (sh/file-p out-path)
+                (let ((disk (read-file out-path)))
+                  (and (verify-gif-bytes disk 18) (equal disk bytes))))
+         (progn
+           (print (cat "[PASS] media showcase GIF --check: fresh (" (str (len bytes)) " B, 18 frames, 640x400)"))
+           0)
+         (error (cat "render_showcase_gif --check: stale, invalid, or missing " out-path))))
+      (t
+       (progn
+         (write-file out-path bytes)
+         (print (cat "[PASS] media showcase GIF: wrote " out-path " (" (str (len bytes)) " B, 18 frames, 640x400)"))
+         0)))))
