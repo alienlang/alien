@@ -329,6 +329,7 @@ static void run_alien(const char *wdir) {
     cfg.process_budget_bytes = UINT64_C(128) * 1024u * 1024u;
     AdmShell *sh = NULL;
     if (adm_shell_create_direct(&cfg, &sh) != ADM_OK) die("adm_shell_create_direct");
+    if (adm_shell_set_mmap_enabled(sh, true) != ADM_OK) die("adm_shell_set_mmap_enabled");
     uint8_t det_cls = adm_store_detect_class(adm_shell_store(sh));
     uint8_t run_cls = (det_cls >= ADM_DUR_CLASS_TERM) ? det_cls : ADM_DUR_CLASS_TERM;
     adm_shell_store(sh)->faults.override_class = (int)run_cls;
