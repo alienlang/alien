@@ -9994,6 +9994,28 @@ inline AlVal al_unquote(AlVal x) { return x; }
                       int64_t{8},
                       sexp(al_sym("+"), al_sym("cnt"), int64_t{1})
                     ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(
+                        al_sym("=="),
+                        al_sym("cnt"),
+                        sexp(al_sym("if"), sexp(al_sym("=="), al_sym("b"), int64_t{0}), int64_t{1}, int64_t{0})
+                      ),
+                      sexp(
+                        al_sym("xadd"),
+                        al_sym("i64"),
+                        sexp(
+                          al_sym("i64->ptr"),
+                          sexp(
+                            al_sym("+"),
+                            sexp(al_sym("sym-addr"), "acr_nur_bkt_act"),
+                            sexp(al_sym("shl"), al_sym("b"), int64_t{3})
+                          )
+                        ),
+                        int64_t{0},
+                        int64_t{1}
+                      )
+                    ),
                     sexp(al_sym("ret"))
                   )
                 )
@@ -11396,6 +11418,11 @@ inline AlVal al_unquote(AlVal x) { return x; }
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_cap_trim_ns")),
               int64_t{0}
             )
+          ),
+          sexp(
+            al_sym("ms"),
+            al_sym("i64"),
+            sexp(al_sym("call"), "rt_acr_mag_slot", int64_t{127520})
           )
         ),
         sexp(
@@ -11404,6 +11431,32 @@ inline AlVal al_unquote(AlVal x) { return x; }
             al_sym("or"),
             sexp(al_sym("=="), al_sym("ts"), int64_t{0}),
             sexp(al_sym("<="), al_sym("pcap"), int64_t{16})
+          ),
+          sexp(al_sym("ret"), int64_t{0})
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(
+              al_sym("<="),
+              sexp(
+                al_sym("load-acq"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_cap_cnt")),
+                int64_t{0}
+              ),
+              int64_t{4}
+            ),
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("=="), al_sym("ms"), int64_t{0}),
+              sexp(
+                al_sym("<="),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("ms")), int64_t{8}),
+                int64_t{4}
+              )
+            )
           ),
           sexp(al_sym("ret"), int64_t{0})
         ),
