@@ -158,20 +158,72 @@
   ;; Longest pointer the diff builds (a container whose member pointers would be longer is replaced whole).
   (def- ptr-cap () -> i64 16777216)
 
+  ;; Explicit continuation frames for iterative structural diff (O(1) call stack on Wasm32 up to diff-depth).
+  (data DiffFrame
+    (DfEnter (a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64))
+    (DfObj (ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal) (ks (list str))
+           (toks (list str)) (plen i64) (depth i64) (shared i64) (base-acc (list jp/JPatchOp)))
+    (DfArr (xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (ma i64) (mb i64)
+           (toks (list str)) (plen i64) (depth i64)))
+
   ;; Diffs a into b at the location whose pointer tokens are toks (innermost first, plen bytes as a pointer), pushing
-  ;; ops newest first.
+  ;; ops newest first using an explicit heap stack so deep nesting never overflows the Wasm32 stack.
   (def- sdiff ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (match a
-      ((jp/JObj ma)
-       (match b
-         ((jp/JObj mb) (if (fx> depth (diff-depth)) (replace-op a b toks acc) (obj-diff ma mb b toks plen depth acc)))
-         (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
-      ((jp/JArr xa)
-       (match b
-         ((jp/JArr xb)
-          (if (or (fx> depth (diff-depth)) (fx> (fx+ plen 24) (ptr-cap))) (replace-op a b toks acc) (arr-diff xa xb toks plen depth acc)))
-         (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
-      (_ (replace-op a b toks acc))))
+    (sdiff-loop (list (DfEnter a b toks plen depth)) acc))
+
+  ;; Single self-tail-recursive work loop draining DiffFrame continuations into acc.
+  (def- sdiff-loop ((stk (list DiffFrame)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (null stk)
+      acc
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((DfEnter a b toks plen depth)
+           (match a
+             ((jp/JObj ma)
+              (match b
+                ((jp/JObj mb)
+                 (if (fx> depth (diff-depth))
+                   (sdiff-loop rest (replace-op a b toks acc))
+                   (sdiff-loop (cons (DfObj ma mb b (map-keys mb) toks plen depth 0 acc) rest) acc)))
+                (_ (sdiff-loop rest (cons (jp/PReplace (ptr-of toks) b) acc)))))
+             ((jp/JArr xa)
+              (match b
+                ((jp/JArr xb)
+                 (if (or (fx> depth (diff-depth)) (fx> (fx+ plen 24) (ptr-cap)))
+                   (sdiff-loop rest (replace-op a b toks acc))
+                   (let* ((na (len xa)) (nb (len xb)) (lo (if (fx< na nb) na nb))
+                          (p (prefix xa xb 0 lo)) (sf (suffix xa xb 0 (fx- lo p) na nb))
+                          (ma (fx- (fx- na p) sf)) (mb (fx- (fx- nb p) sf))
+                          (m (if (fx< ma mb) ma mb)))
+                     (sdiff-loop (cons (DfArr xa xb p 0 m ma mb toks plen depth) rest) acc))))
+                (_ (sdiff-loop rest (cons (jp/PReplace (ptr-of toks) b) acc)))))
+             (_ (sdiff-loop rest (replace-op a b toks acc)))))
+          ((DfObj ma mb b ks toks plen depth shared base-acc)
+           (if (null ks)
+             (if (fx= shared (len ma))
+               (sdiff-loop rest acc)
+               (bind ((acc3 (list jp/JPatchOp)) (ok2 bool)) (removed mb (map-keys ma) toks plen acc)
+                 (sdiff-loop rest (if ok2 acc3 (cons (jp/PReplace (ptr-of toks) b) base-acc)))))
+             (let* ((k (car ks))
+                    (kl (fx+ plen (fx+ 1 (esc-len k))))
+                    (x (member-of ma k)))
+               (cond
+                 ((fx> kl (ptr-cap)) (sdiff-loop rest (cons (jp/PReplace (ptr-of toks) b) base-acc)))
+                 ((null x)
+                  (sdiff-loop (cons (DfObj ma mb b (cdr ks) toks plen depth shared base-acc) rest)
+                              (cons (jp/PAdd (ptr-of (cons k toks)) (get mb k)) acc)))
+                 (t
+                  (sdiff-loop (cons (DfEnter x (get mb k) (cons k toks) kl (fx+ depth 1))
+                                    (cons (DfObj ma mb b (cdr ks) toks plen depth (fx+ shared 1) base-acc) rest))
+                              acc))))))
+          ((DfArr xa xb p i m ma mb toks plen depth)
+           (if (fx>= i m)
+             (sdiff-loop rest (if (fx> mb ma) (adds xb p m mb toks acc) (removes p (fx- ma 1) m toks acc)))
+             (let ((tok (str (fx+ p i))))
+               (sdiff-loop (cons (DfEnter (at xa (fx+ p i)) (at xb (fx+ p i)) (cons tok toks)
+                                          (fx+ plen (fx+ 1 (len tok))) (fx+ depth 1))
+                                 (cons (DfArr xa xb p (fx+ i 1) m ma mb toks plen depth) rest))
+                           acc))))))))
 
   ;; A replace by b unless a is identical to it.
   (def- replace-op ((a jp/JVal) (b jp/JVal) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -218,35 +270,9 @@
           ((ident-at? (get ma (car ks)) y depth) (obj-ident? ma mb (cdr ks) depth))
           (t nil)))))
 
-  ;; Members of b in sorted order are diffed when shared and added otherwise; members of a missing from b are then
-  ;; removed (their keys are only listed when fewer members were shared than a has). A member pointer past ptr-cap
-  ;; replaces the whole object instead.
-  (def- obj-diff ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal) (toks (list str)) (plen i64) (depth i64)
-                  (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (bind ((acc2 (list jp/JPatchOp)) (shared i64) (ok bool)) (mem-diff ma mb (map-keys mb) toks plen depth acc 0)
-      (cond
-        ((not ok) (cons (jp/PReplace (ptr-of toks) b) acc))
-        ((fx= shared (len ma)) acc2)
-        (t
-         (bind ((acc3 (list jp/JPatchOp)) (ok2 bool)) (removed mb (map-keys ma) toks plen acc2)
-           (if ok2 acc3 (cons (jp/PReplace (ptr-of toks) b) acc)))))))
-
   ;; The member k of m, or nil (one lookup; member values are never nil).
   (def- member-of ((m (map str jp/JVal)) (k str)) -> (? jp/JVal)
     (get m k))
-
-  ;; Diffs or adds the members ks of mb: (values ops shared-count fits).
-  (def- mem-diff ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (ks (list str)) (toks (list str)) (plen i64) (depth i64)
-                  (acc (list jp/JPatchOp)) (shared i64)) -> (values (list jp/JPatchOp) i64 bool)
-    (if (null ks)
-      (values acc shared t)
-      (let* ((k (car ks))
-             (kl (fx+ plen (fx+ 1 (esc-len k))))
-             (x (member-of ma k)))
-        (cond
-          ((fx> kl (ptr-cap)) (values acc shared nil))
-          ((null x) (mem-diff ma mb (cdr ks) toks plen depth (cons (jp/PAdd (ptr-of (cons k toks)) (get mb k)) acc) shared))
-          (t (mem-diff ma mb (cdr ks) toks plen depth (sdiff x (get mb k) (cons k toks) kl (fx+ depth 1) acc) (fx+ shared 1)))))))
 
   ;; Removes the keys ks absent from mb: (values ops fits).
   (def- removed ((mb (map str jp/JVal)) (ks (list str)) (toks (list str)) (plen i64) (acc (list jp/JPatchOp)))
@@ -257,21 +283,6 @@
       ((fx> (fx+ plen (fx+ 1 (esc-len (car ks)))) (ptr-cap)) (values acc nil))
       (t (removed mb (cdr ks) toks plen (cons (jp/PRemove (ptr-of (cons (car ks) toks))) acc)))))
 
-  ;; Arrays keep their identical prefix and suffix; the middles are diffed pairwise, then the longer middle's tail is
-  ;; added (in increasing index order) or the shorter's excess removed (from the highest index down).
-  (def- arr-diff ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp)))
-    -> (list jp/JPatchOp)
-    (let* ((na (len xa))
-           (nb (len xb))
-           (lo (if (fx< na nb) na nb))
-           (p (prefix xa xb 0 lo))
-           (sf (suffix xa xb 0 (fx- lo p) na nb))
-           (ma (fx- (fx- na p) sf))
-           (mb (fx- (fx- nb p) sf))
-           (m (if (fx< ma mb) ma mb))
-           (acc1 (pairs xa xb p 0 m toks plen depth acc)))
-      (if (fx> mb ma) (adds xb p m mb toks acc1) (removes p (fx- ma 1) m toks acc1))))
-
   ;; Length of the identical prefix of xa and xb (at most n).
   (def- prefix ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ident? (at xa i) (at xb i))) (prefix xa xb (fx+ i 1) n) i))
@@ -281,15 +292,6 @@
     (if (and (fx< j limit) (ident? (at xa (fx- (fx- na 1) j)) (at xb (fx- (fx- nb 1) j))))
       (suffix xa xb (fx+ j 1) limit na nb)
       j))
-
-  ;; Diffs positions p+i for i < m.
-  (def- pairs ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (toks (list str)) (plen i64) (depth i64)
-               (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (if (fx>= i m)
-      acc
-      (let ((tok (str (fx+ p i))))
-        (pairs xa xb p (fx+ i 1) m toks plen depth
-               (sdiff (at xa (fx+ p i)) (at xb (fx+ p i)) (cons tok toks) (fx+ plen (fx+ 1 (len tok))) (fx+ depth 1) acc)))))
 
   ;; Adds xb[p+j] at p+j for j in [j, mb).
   (def- adds ((xb (vec jp/JVal)) (p i64) (j i64) (mb i64) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -388,38 +390,56 @@
           ((jp/JNull) (cons t rest))
           (_ (obj-vals m (cdr ks) d (cons (cons v d) rest)))))))
 
-  ;; Merge diff of one value pair at object nesting depth: object pairs diff by member, an object replacing anything
-  ;; else must be free of null members, and any other b replaces a verbatim. A patch object can sit at depths 0..1023,
-  ;; the levels json-merge-patch accepts.
-  (def- merge-diff-at ((a jp/JVal) (b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
-    (match b
-      ((jp/JObj bm)
-       (cond
-         ((fx>= depth 1024) (res/Err (depth-msg)))
-         (t
-          (match a
-            ((jp/JObj am) (merge-diff-members am bm (map-keys am) (map-keys bm) (map) depth))
-            (_ (whole-obj b depth))))))
-      (_ (res/Ok b))))
+  ;; Continuation frame for iterative RFC 7396 merge diff (O(1) stack on Wasm32 up to 1024 levels).
+  (struct MdFrame (am (map str jp/JVal)) (bm (map str jp/JVal)) (bks (list str))
+          (acc (map str jp/JVal)) (key str) (depth i64))
 
-  ;; Builds the member patch: deleted names of a (absent from b) become null, then changed or new names of b recurse.
-  ;; A member that b sets to null (and a lacks or holds otherwise) cannot be written, since null deletes.
-  (def- merge-diff-members ((am (map str jp/JVal)) (bm (map str jp/JVal)) (aks (list str)) (bks (list str))
-                            (acc (map str jp/JVal)) (depth i64)) -> (res/Result jp/JVal str)
+  ;; Marks keys of am absent from bm as JNull in acc.
+  (def- md-deleted ((bm (map str jp/JVal)) (aks (list str)) (acc (map str jp/JVal))) -> (map str jp/JVal)
+    (if (null aks)
+      acc
+      (md-deleted bm (cdr aks) (if (has bm (car aks)) acc (put acc (car aks) (jp/JNull))))))
+
+  ;; Iterative merge diff: object pairs diff by member, an object replacing anything else must be free of null
+  ;; members, and any other b replaces a verbatim. A patch object can sit at depths 0..1023.
+  (def- merge-diff-at ((a jp/JVal) (b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
+    (md-loop 0 a b depth (jp/JNull) (map) (map) nil (map) nil))
+
+  ;; Single self-tail-recursive state machine (phase 0 enter, 1 scan bks, 2 return val to parent frame).
+  (def- md-loop ((phase i64) (a jp/JVal) (b jp/JVal) (depth i64) (val jp/JVal)
+                 (am (map str jp/JVal)) (bm (map str jp/JVal)) (bks (list str))
+                 (acc (map str jp/JVal)) (stk (list MdFrame))) -> (res/Result jp/JVal str)
     (cond
-      ((pairp aks)
-       (merge-diff-members am bm (cdr aks) bks (if (has bm (car aks)) acc (put acc (car aks) (jp/JNull))) depth))
-      ((null bks) (res/Ok (jp/JObj acc)))
+      ((fx= phase 0)
+       (match b
+         ((jp/JObj bm1)
+          (if (fx>= depth 1024)
+            (res/Err (depth-msg))
+            (match a
+              ((jp/JObj am1)
+               (md-loop 1 a b depth val am1 bm1 (map-keys bm1) (md-deleted bm1 (map-keys am1) (map)) stk))
+              (_
+               (match (whole-obj b depth)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok v) (md-loop 2 a b depth v am bm bks acc stk)))))))
+         (_ (md-loop 2 a b depth b am bm bks acc stk))))
+      ((fx= phase 1)
+       (if (null bks)
+         (md-loop 2 a b depth (jp/JObj acc) am bm nil acc stk)
+         (let* ((k (car bks)) (bv (get bm k)))
+           (cond
+             ((and (has am k) (jp/jval-identical? (get am k) bv))
+              (md-loop 1 a b depth val am bm (cdr bks) acc stk))
+             ((match bv ((jp/JNull) t) (_ nil)) (res/Err (null-msg)))
+             (t
+              (md-loop 0 (if (has am k) (get am k) (jp/JNull)) bv (fx+ depth 1) val am bm nil acc
+                       (cons (make-mdframe am bm (cdr bks) acc k depth) stk)))))))
       (t
-       (let* ((k (car bks))
-              (bv (get bm k)))
-         (cond
-           ((and (has am k) (jp/jval-identical? (get am k) bv)) (merge-diff-members am bm nil (cdr bks) acc depth))
-           ((match bv ((jp/JNull) t) (_ nil)) (res/Err (null-msg)))
-           (t
-            (match (merge-diff-at (if (has am k) (get am k) (jp/JNull)) bv (fx+ depth 1))
-              ((res/Err e) (res/Err e))
-              ((res/Ok pv) (merge-diff-members am bm nil (cdr bks) (put acc k pv) depth)))))))))
+       (if (null stk)
+         (res/Ok val)
+         (let ((f (car stk)))
+           (md-loop 1 a b (mdframe-depth f) val (mdframe-am f) (mdframe-bm f) (mdframe-bks f)
+                    (put (mdframe-acc f) (mdframe-key f) val) (cdr stk)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; JSON value utilities shared by jsonschema and jmespath
