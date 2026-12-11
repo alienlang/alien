@@ -477,6 +477,7 @@
     "import fs from 'node:fs';\n"
     "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
     "const mod = new WebAssembly.Module(fs.readFileSync(\"" (mf/json-escape wasm-path) "\"));\n"
+    "assert(fs.statSync(\"" (mf/json-escape wasm-path) "\").size <= 143360, 'audio_export.wasm size ratchet <= 140 KB');\n"
     "assert(WebAssembly.Module.imports(mod).length === 0, 'audio_export.wasm must have 0 imports');\n"
     "const inst = new WebAssembly.Instance(mod, {});\n"
     "const ex = inst.exports;\n"
@@ -530,7 +531,7 @@
              (wo (sh/path-join tdir "export_ext.wav"))
              (fo (sh/path-join tdir "export_ext.flac"))
              (rc (sh/exec-in-dir root nil
-                   (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O2"
+                   (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O1"
                          "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" (sh/path-join root "lib")
                          "--file" (sh/path-join root "examples/audio_rt/studio/audio_export_wasm.aln")
                          "--out-obj" wp)
@@ -552,12 +553,72 @@
           0)))
     (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)))
 
+;; Emit the Node.js verification harness for `examples/audio_rt/studio/opus_audition_wasm.aln`.
+(def- opus-audition-node-src ((wasm-path str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const raw = fs.readFileSync(\"" (mf/json-escape wasm-path) "\");\n"
+    "assert(raw.length <= 307200, 'opus_audition.wasm size ratchet <= 300 KB, got ' + raw.length);\n"
+    "const mod = new WebAssembly.Module(raw);\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'opus_audition.wasm must have 0 imports');\n"
+    "const { exports: ex } = new WebAssembly.Instance(mod, {});\n"
+    "assert(ex.opus_audition_init(0n, 64000n) === -1n, 'reject channels=0');\n"
+    "assert(ex.opus_audition_init(3n, 64000n) === -1n, 'reject channels=3');\n"
+    "assert(ex.opus_audition_init(2n, 1000n) === -1n, 'reject bitrate<6000');\n"
+    "assert(ex.opus_audition_init(2n, 600000n) === -1n, 'reject bitrate>510000');\n"
+    "for (const [ch, fsam] of [[1, 480], [2, 960]]) {\n"
+    "  assert(ex.opus_audition_init(BigInt(ch), 64000n) === 0n, 'init ok ch=' + ch);\n"
+    "  const stride = ch * fsam;\n"
+    "  const inPtr = ex.alien_wasm_alloc(stride * 2);\n"
+    "  const outPtr = ex.alien_wasm_alloc(stride * 2);\n"
+    "  assert(ex.opus_audition_frame(0, outPtr, BigInt(fsam)) === -1n, 'reject null in');\n"
+    "  assert(ex.opus_audition_frame(inPtr, outPtr, 100n) === -2n, 'reject bad frame size');\n"
+    "  let totPkt = 0, lastRms = 0;\n"
+    "  for (let f = 0; f < 6; f++) {\n"
+    "    const dv = new DataView(ex.memory.buffer);\n"
+    "    for (let i = 0; i < fsam; i++) {\n"
+    "      const t = (f * fsam + i) / 48000;\n"
+    "      const s0 = Math.round(16000 * Math.sin(2 * Math.PI * 440 * t));\n"
+    "      dv.setInt16(inPtr + (i * ch) * 2, s0, true);\n"
+    "      if (ch === 2) dv.setInt16(inPtr + (i * ch + 1) * 2, Math.round(16000 * Math.sin(2 * Math.PI * 660 * t)), true);\n"
+    "    }\n"
+    "    const nb = Number(ex.opus_audition_frame(inPtr, outPtr, BigInt(fsam)));\n"
+    "    assert(nb > 10 && nb <= 1276, 'valid RFC 6716 packet bytes: ' + nb);\n"
+    "    totPkt += nb;\n"
+    "    const outV = new Int16Array(ex.memory.buffer, outPtr, stride);\n"
+    "    let ss = 0;\n"
+    "    for (let i = 0; i < stride; i++) { assert(Number.isFinite(outV[i]), 'finite pcm'); ss += outV[i] * outV[i]; }\n"
+    "    lastRms = Math.sqrt(ss / stride);\n"
+    "  }\n"
+    "  assert(totPkt > 200 && lastRms > 5000, 'CELT round-trip non-silent ch=' + ch + ' rms=' + lastRms);\n"
+    "  ex.alien_wasm_free(outPtr); ex.alien_wasm_free(inPtr);\n"
+    "}\n"
+    "console.log('[OK] opus_audition_wasm: 0-import Wasm32 CELT-FB mono+stereo round-trip & <=300KB ratchet verified');\n"))
+
+;; Verify the built `opus_audition.wasm` in `sdir` live in Node.js.
+(def- test-opus-audition-wasm ((tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)
+      (let* ((wp (sh/path-join sdir "opus_audition.wasm"))
+             (hp (sh/path-join tdir "opus_audition_verify.mjs"))
+             (_w (write-file hp (opus-audition-node-src wp)))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "opus_audition_wasm harness failed:\n" on "\n" en))
+        0))
+    (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)))
+
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sdir (sh/path-join tdir "studio_pages")))
     (test-studio-build-and-publish root tdir sdir)
     (test-studio-adversarial-controls root tdir sdir)
     (test-studio-node-and-browser root tdir sdir)
+    (test-opus-audition-wasm tdir sdir)
     (test-audio-export-wasm root tdir)
     (test-emit-kernel root tdir)
     (print "[PASS] studio_test: ALL Studio build/publish/Wasm12/CSP/CLI/x64 gates PASSED")
