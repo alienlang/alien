@@ -282,7 +282,8 @@
   ;; Parse `grid-column` / `grid-row` (`start / end`, `start / span N`, `span N`, or `start`) -> (start . span).
   ;; Negative lines or `span N / end` degrade deterministically to auto-flow (0 . span).
   (def v16-parse-grid-span ((raw str)) -> (pair i64 i64)
-    (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
+    (let* ((s (bytes-ascii-downcase (trim raw)))
+           (n (len s)))
       (if (fx= n 0)
         (cons 0 1)
         (let ((sl (find-b s 0 n 47)))
@@ -290,23 +291,26 @@
             (if (and (fx>= n 5) (equal (sub s 0 5) "span "))
               (cons 0 (iclamp (parse-sint (sub s 5 n) 1) 1 64))
               (let ((st (parse-sint s 0))) (if (fx<= st 0) (cons 0 1) (cons (iclamp st 1 256) 1))))
-            (let* ((lhs (trim (sub s 0 sl))) (rhs (trim (sub s (fx+ sl 1) n))))
+            (let* ((lhs (trim (sub s 0 sl)))
+                   (rhs (trim (sub s (fx+ sl 1) n))))
               (if (and (fx>= (len lhs) 5) (equal (sub lhs 0 5) "span "))
                 (cons 0 (iclamp (parse-sint (sub lhs 5 (len lhs)) 1) 1 64))
                 (let ((st (parse-sint lhs 0)))
-                  (if (fx<= st 0)
-                    (cons 0 1)
-                    (if (and (fx>= (len rhs) 5) (equal (sub rhs 0 5) "span "))
-                      (cons st (iclamp (parse-sint (sub rhs 5 (len rhs)) 1) 1 64))
-                      (let ((en (parse-sint rhs 0)))
-                        (if (fx<= en st) (cons 0 1) (cons st (iclamp (fx- en st) 1 64))))))))))))))
+                  (cond
+                    ((fx<= st 0) (cons 0 1))
+                    ((and (fx>= (len rhs) 5) (equal (sub rhs 0 5) "span "))
+                     (cons st (iclamp (parse-sint (sub rhs 5 (len rhs)) 1) 1 64)))
+                    (t
+                     (let ((en (parse-sint rhs 0)))
+                       (if (fx<= en st) (cons 0 1) (cons st (iclamp (fx- en st) 1 64))))))))))))))
 
   ;; Check whether rectangle [c0, c0+cs) x [r0, r0+rs) is completely free in occupancy map `occ` (key = r*cols+c).
   (def- occ-rect-free? ((occ (map i64 bool)) (cols i64) (r i64) (r1 i64) (c0 i64) (c1 i64)) -> bool
-    (if (fx>= r r1) t
-      (if (occ-row-free? occ (fx* r cols) c0 c1)
-        (occ-rect-free? occ cols (fx+ r 1) r1 c0 c1)
-        nil)))
+    (cond
+      ((fx>= r r1) t)
+      ((occ-row-free? occ (fx* r cols) c0 c1)
+       (occ-rect-free? occ cols (fx+ r 1) r1 c0 c1))
+      (t nil)))
 
   (def- occ-row-free? ((occ (map i64 bool)) (roff i64) (c i64) (c1 i64)) -> bool
     (cond ((fx>= c c1) t)
@@ -336,7 +340,8 @@
              (c0-1 (griditemreq-c0 it)) (cs0 (iclamp (griditemreq-cspan it) 1 cols))
              (r0-1 (griditemreq-r0 it)) (rs0 (iclamp (griditemreq-rspan it) 1 rows)))
         (if (and (fx> c0-1 0) (fx> r0-1 0))
-          (let ((ok (and (fx= (vs/sec-css-grid-v16-ok cols rows 1 c0-1 cs0 r0-1 rs0 gap depth) 1)
+          (let ((ok (and (fx<= c0-1 1000) (fx<= r0-1 1000)
+                         (fx= (vs/sec-css-grid-v16-ok cols rows 1 c0-1 cs0 r0-1 rs0 gap depth) 1)
                          (occ-rect-free? occ cols (fx- r0-1 1) (fx+ (fx- r0-1 1) rs0) (fx- c0-1 1) (fx+ (fx- c0-1 1) cs0)))))
             (if ok
               (let ((o1 (occ-mark-rect occ cols (fx- r0-1 1) (fx+ (fx- r0-1 1) rs0) (fx- c0-1 1) (fx+ (fx- c0-1 1) cs0))))
@@ -400,8 +405,9 @@
             (build-grid-cells (cdr ps) cws rhs cgap rgap
               (cons (make-gridv16cell c r cs rs x y w h t) acc)))))))
 
+  ;; Upper bound on rows needed to place items: the last explicit row plus every item's row span.
   (def- grid-items-row-bound ((items (list GridItemReq)) (cols i64) (exp-max i64) (sum-rs i64)) -> i64
-    (if (null items) (imax exp-max sum-rs)
+    (if (null items) (fx+ exp-max sum-rs)
       (let* ((it (car items)) (r0 (griditemreq-r0 it)) (rs (iclamp (griditemreq-rspan it) 1 64))
              (ex1 (if (fx> r0 0) (imax exp-max (fx+ (fx- r0 1) rs)) exp-max)))
         (grid-items-row-bound (cdr items) cols ex1 (fx+ sum-rs rs)))))
@@ -423,7 +429,7 @@
            (rp (if (fx> (len (trim row-tpl)) 0) (v16-parse-grid-tracks row-tpl (imax 1 (fx* max-rows 40)) rgap) (cons (vec) nil)))
            (exp-rows (len (car rp)))
            (place-rows (iclamp (imax exp-rows (imax 1 (grid-items-row-bound items cols exp-rows 0))) 1 max-rows))
-           (placed (if (fx> depth 4)
+           (placed (if (or (fx> depth 4) (fx< depth 0))
                      (cons nil (map))
                      (grid-place-go items (map) cols place-rows (imax cgap rgap) depth 0 nil)))
            (rows (iclamp (max-placed-row (car placed) (imax 1 exp-rows)) 1 max-rows))
@@ -524,19 +530,20 @@
                        (rr (var-nested-go vv 0 (len vv) vars (put vis nm t) (fx+ depth 1) st1 rem (strbuf-new 32)))
                        (rv (car rr))
                        (st-rem (cdr rr)))
-                  (if (not (null rv))
-                    (let ((rem2 (fx- rem (len rv))))
-                      (if (fx< rem2 0) (cons nil st-rem)
-                        (var-nested-go s (fx+ rp 1) n vars vis depth st-rem rem2 (strbuf-push-str! sb rv))))
+                  (cond
+                    ((not (null rv))
+                     (let ((rem2 (fx- rem (len rv))))
+                       (if (fx< rem2 0) (cons nil st-rem)
+                         (var-nested-go s (fx+ rp 1) n vars vis depth st-rem rem2 (strbuf-push-str! sb rv)))))
                     ;; Cycle / invalid inner var -> thread ACTUAL remaining steps `st-rem` into fallback (prevents exponential restore!).
-                    (if (and has-fb (fx> st-rem 0))
-                      (let* ((fr (var-nested-go fb 0 (len fb) vars vis (fx+ depth 1) st-rem rem (strbuf-new 32)))
-                             (fv (car fr)))
-                        (if (null fv) (cons nil (cdr fr))
-                          (let ((rem3 (fx- rem (len fv))))
-                            (if (fx< rem3 0) (cons nil (cdr fr))
-                              (var-nested-go s (fx+ rp 1) n vars vis depth (cdr fr) rem3 (strbuf-push-str! sb fv))))))
-                      (cons nil st-rem)))))
+                    ((and has-fb (fx> st-rem 0))
+                     (let* ((fr (var-nested-go fb 0 (len fb) vars vis (fx+ depth 1) st-rem rem (strbuf-new 32)))
+                            (fv (car fr)))
+                       (if (null fv) (cons nil (cdr fr))
+                         (let ((rem3 (fx- rem (len fv))))
+                           (if (fx< rem3 0) (cons nil (cdr fr))
+                             (var-nested-go s (fx+ rp 1) n vars vis depth (cdr fr) rem3 (strbuf-push-str! sb fv)))))))
+                    (t (cons nil st-rem)))))
                (has-fb
                 (let* ((fr (var-nested-go fb 0 (len fb) vars vis (fx+ depth 1) st1 rem (strbuf-new 32)))
                        (fv (car fr)))
