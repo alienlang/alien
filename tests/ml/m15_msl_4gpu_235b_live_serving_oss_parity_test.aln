@@ -63,7 +63,7 @@
 ;; 1. Pure-Host Qwen3 Tokenizer, T=512 Bucket Split & Scheduler Verification
 ;; ---------------------------------------------------------------------------
 
-;; Verifies Qwen3 single-digit BPE splitting, ChatML encoding, tmax validation, and T=2048 buckets.
+;; Verifies Qwen3 single-digit BPE, ChatML, exact-bucket tmax (L-B), pf-mode (L-E), and T=2048 buckets.
 (def- test-host-qwen3 () -> bool (!io !try)
   (let* ((base (l3t/l3tok-make-synthetic 300))
          (qtok (put (put (put (put (put base 'single-digit t) 'add-bos nil) 'qwen-chat t)
@@ -74,20 +74,25 @@
          (seg (list (list 0 0 (iota 10 400 nil) t)))
          (sp (tp4/tp4-split-segs seg 256))
          (bad-hi (xa-try (lambda () (tp4/tp4-validate-tmax! 2049))))
-         (bad-lo (xa-try (lambda () (tp4/tp4-validate-tmax! 0)))))
+         (bad-mid (xa-try (lambda () (tp4/tp4-validate-tmax! 100))))
+         (bad-lo (xa-try (lambda () (tp4/tp4-validate-tmax! 0))))
+         (bad-pm (xa-try (lambda () (srv/tp4-parse-pf-mode "invalid-mode")))))
     (check "Qwen3 single-digit encodes '2026' as 4 digit tokens" (fx= (length enc) 4))
     (check "Qwen3 ChatML starts with <|im_start|>" (fx= (car chat) 298))
-    (check "buckets up to 512 include 48, 96, 160, 192, 256, 384, and 512"
-           (equal bs (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512)))
-    (check "buckets up to 2048 include 1536 and 2048"
-           (equal (tp4/tp4-buckets 2048) (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)))
-    (check "tmax=2049 rejected" (eq (at bad-hi 0) 'err))
-    (check "tmax=0 rejected" (eq (at bad-lo 0) 'err))
+    (check "buckets up to 512 include 48, 80, 96, 112, 160, 192, 256, 384, and 512"
+           (equal bs (list 1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512)))
+    (check "buckets up to 2048 include 80, 112, 1536, and 2048"
+           (equal (tp4/tp4-buckets 2048) (list 1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)))
+    (check "L-B: tmax=2049 rejected" (eq (at bad-hi 0) 'err))
+    (check "L-B: non-bucket tmax=100 rejected" (eq (at bad-mid 0) 'err))
+    (check "L-B: tmax=0 rejected" (eq (at bad-lo 0) 'err))
+    (check "L-E: unknown --pf-mode rejected" (eq (at bad-pm 0) 'err))
+    (check "L-E: valid fcfs parsed" (eq (srv/tp4-parse-pf-mode "fcfs") 'fcfs))
     (check "bucket-of 400 == 512" (fx= (tp4/tp4-bucket-of bs 400) 512))
     (check "mb=2 split half 0 has 256 tokens" (fx= (length (nth 2 (car (car sp)))) 256))
     (check "mb=2 split half 1 has 144 tokens" (fx= (length (nth 2 (car (cdr sp)))) 144))
     (check "mb=2 split half 1 starts at pos 256" (fx= (nth 1 (car (cdr sp))) 256))
-    (print "  [PASS] Pure-host Qwen3 single-digit BPE + ChatML + tmax<=2048 + T=2048 buckets OK")
+    (print "  [PASS] Pure-host Qwen3 single-digit BPE + ChatML + exact-bucket tmax (L-B) + pf-mode (L-E) + T=2048 OK")
     t))
 
 ;; Verifies sorted row reuse + lockstep equalization + zero-leak KV accounting.
@@ -574,13 +579,34 @@
       (check "235B T=2048 DMA prefill bucket matches chunked 16/16 tokens bit-exact" (equal ref2k got2k))
       t)))
 
+;; Builds n replicated pure-decode segments on rows [r..end) sharing identical (pos, tok).
+(def- rep-dec-segs-q3 ((r i64) (end i64) (pos i64) (tok i64) (acc (list any))) -> (list any)
+  (if (fx>= r end) (reverse acc)
+    (rep-dec-segs-q3 (fx+ r 1) end pos tok (cons (list r pos (list tok) t) acc))))
+
+;; Sets block-table rows [r..end) to identical block list bs.
+(def- set-rows-same-q3! ((ss (list rt/RtSession)) (e any) (r i64) (end i64) (bs (list i64))) -> bool (!io !net !try)
+  (if (fx>= r end) t
+    (progn (tp4/tp4-set-row! ss e r bs) (set-rows-same-q3! ss e (fx+ r 1) end bs))))
+
+;; Verifies 235B pure-W4A16 + router-GEMV dec-graph T=24 (hb=12) matches T=1 decode bit-exact.
+(def- check-235b-dec-w4-parity! ((ss (list rt/RtSession)) (e any) (plen i64) (r0 i64) (ref-tok1 i64))
+  -> bool (!io !net !try)
+  (set-rows-same-q3! ss e 6 30 (iota 0 24 nil))
+  (let* ((segs (rep-dec-segs-q3 6 30 plen r0 nil))
+         (outs (q3tp4/q3tp4-step! ss e segs)))
+    (check "235B dec-W4 T=24 returns 24 tokens" (fx= (length outs) 24))
+    (check "235B dec-W4 T=24 row0 matches T=1 bit-exact" (fx= (nth 0 outs) ref-tok1))
+    (check "235B dec-W4 T=24 row23 matches T=1 bit-exact" (fx= (nth 23 outs) ref-tok1))
+    t))
+
 ;; Verifies exact token-for-token greedy parity on real 4xA100 Qwen3-235B MoE between unchunked
-;; prefill and multi-chunk misaligned prefill interleaved with active decode ticks (T=48, T=64, T=2048).
+;; prefill and multi-chunk misaligned prefill interleaved with active decode ticks (T=24 dec-W4, T=48/64/2048).
 (def- run-235b-chunked-parity! ((ss (list rt/RtSession)) (ckpt str)) -> bool (!io !fs-ro !net !try)
   (if (not (sh/file-p (cat ckpt "/config.json")))
     (progn (print (cat "  [SKIP] 235B chunked-prefill model parity: checkpoint absent at " ckpt)) t)
     (let* ((md (q3tp4/q3tp4-load-gptq! ss ckpt))
-           (e (q3tp4/q3tp4-engine-new! ss md (map 'max-seqs 16 'max-ctx 2048 'tmax 2048 'rmax 16
+           (e (q3tp4/q3tp4-engine-new! ss md (map 'max-seqs 32 'max-ctx 2048 'tmax 2048 'rmax 32
                                                   'nblocks 384 'dense-prefill t 'graphs t)))
            (tr (l3t/l3tok-load-hf (cat ckpt "/tokenizer.json")))
            (tok (if (eq (car tr) 'ok) (cdr tr) (error "235B tokenizer load failed")))
@@ -624,9 +650,10 @@
         (check "235B chunked B (T=48 mixed + interleaved decode) matches unchunked 16/16 tokens bit-exact"
                (equal ref-toks chk-toks-b))
         (check-235b-2k-bucket-parity! ss e tok body 2 p2b t2b)
+        (check-235b-dec-w4-parity! ss e plen r0 (nth 1 ref-toks))
         (q3tp4/q3tp4-engine-free! ss e)
         (q3tp4/q3tp4-model-free! ss md)
-        (print "  [PASS] Live 4xA100 235B MoE chunked-prefill (T=48/64/2048) 16/16 exact greedy parity OK")
+        (print "  [PASS] Live 4xA100 235B MoE chunked-prefill (T=24 dec-W4, T=48/64/2048 DMA) 16/16 exact parity OK")
         t))))
 
 ;; Runs live 4-GPU 235B MoE serving kernel parity & mixed-length KV churn + chunked-prefill checks.
