@@ -3,25 +3,25 @@
   "app": "AlienPic 2.2 10,000-Photo Journal (240 Unique Alien Photos + 12 Portraits: 120 Hz Scroll + Live 2.4x Pinch + Heart + Light->Dark AMDP Hot Reload)",
   "alien": {
     "compile_ambc_ms": 0.06,
-    "device_apply_ms": 8.33,
-    "edit_to_patch_ms": 8.42,
-    "poll_roundtrip_ms": 8.42,
+    "device_apply_ms": 5.50,
+    "edit_to_patch_ms": 5.58,
+    "poll_roundtrip_ms": 5.58,
     "scroll_frames": 128,
-    "scroll_p50_us": 108.5,
-    "scroll_max_us": 12723.7,
+    "scroll_p50_us": 208.6,
+    "scroll_max_us": 2723.2,
     "gesture_frames": 194,
-    "gesture_p50_us": 34.0,
-    "gesture_max_us": 1836.9,
+    "gesture_p50_us": 24.3,
+    "gesture_max_us": 242.8,
     "ambc_bytes": 29603,
     "state_preserved": true,
-    "tcp_push_ms": 0.03,
+    "tcp_push_ms": 0.02,
     "amdp_delta_bytes": 176
   },
   "swiftui": {
-    "swiftc_warm_ms": 1364.7,
-    "simctl_install_ms": 502.2,
-    "cold_launch_ms": 549.6,
-    "total_ms": 2416.5,
+    "swiftc_warm_ms": 765.2,
+    "simctl_install_ms": 296.9,
+    "cold_launch_ms": 419.4,
+    "total_ms": 1481.6,
     "state_preserved": false
   }
 }

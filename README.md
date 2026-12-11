@@ -51,7 +51,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.034 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (245x/30x under 120 Hz), <strong>287x-4,613x</strong> faster live edits, <strong>450</strong> public Lean proofs.
+      • <strong>0.024 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (343x/30x under 120 Hz), <strong>266x-4,613x</strong> faster live edits, <strong>450</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -388,9 +388,9 @@ def loss_and_grads(params, x, target):
 - **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
   - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
   - **19.4 MiB** peak RAM (**60.6%** less than SwiftUI `49.2 MiB`)
-  - **0.034 ms** gesture p50 (**245x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
-  - **0.11 ms** 10K scroll frame time (`108.5 us` p50)
-  - **8.4 ms** live stateful edits (**287x** faster than `2.42 s` warm SwiftUI rebuild + install + launch, preserving zoom and likes)
+  - **0.024 ms** gesture p50 (`24.3 us`, `0.24 ms` max, **343x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
+  - **0.21 ms** 10K scroll frame time (`208.6 us` p50, `2.72 ms` max = **0.00%** 120 Hz jank)
+  - **5.58 ms** live stateful edits (**266x** faster than `1.48 s` warm SwiftUI rebuild + install + launch, preserving zoom and likes)
 - **Android 15 (`AlienPic` 10K-photo app on SDK 35, vs Android SDK):**
   - **203 ms** cold start (**3.64x** faster than native Android `738 ms`)
   - **56.1 MiB** peak RAM (**37.9%** less than native Android `90.3 MiB`)

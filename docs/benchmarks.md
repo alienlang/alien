@@ -916,9 +916,9 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite:**
-  - **1-line `AMDP v1` live push:** **8.42 ms** iOS (`176 B` delta vs `2.42 s` warm SwiftUI rebuild+install+launch / `1.36 s` warm `swiftc`, **287x**) / **1.28 ms** Android (`104 B` delta vs `5.91 s` Android SDK rebuild+install+launch, **4,613x**).
-  - **10K scroll (p50):** **108.5 us** iOS / **452.5 us** Android.
-  - **Touch-to-frame (p50):** **34.0 us** iOS / **277.0 us** Android.
+  - **1-line `AMDP v1` live push:** **5.58 ms** iOS (`176 B` delta vs `1.48 s` warm SwiftUI rebuild+install+launch / `0.77 s` warm `swiftc`, **266x**) / **1.28 ms** Android (`104 B` delta vs `5.91 s` Android SDK rebuild+install+launch, **4,613x**).
+  - **10K scroll (p50 / max):** **208.6 us** p50 / **2.72 ms** max iOS (**0.00%** 120 Hz jank) / **452.5 us** p50 Android.
+  - **Touch-to-frame (p50 / max):** **24.3 us** p50 / **242.8 us** max iOS / **277.0 us** p50 Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
   - **Direct ARM64 AOT & Web/PWA footprint:** **9.17 us** min / **9.67 us** p50 pinch on Apple Silicon M4 Pro (**1.13x** p50 vs Clang `-O2` `10.88 us`), **1.46 us** min / **1.58 us** p50 `w3_lazy10k` (**1.06x** p50 vs Clang `-O2` `1.67 us`), **63.99–64.16 KiB** (`65,525 B` Clang 22 / `65,700 B` Clang 21 gz9) cold Web/PWA shell (`29.84 KiB` Clang 22 / `30.01 KiB` Clang 21 AOT-only core, `71.18 KiB` lazy AlienDB Mobile Wasm), and **450** public (**473** total) Init-only Lean 4 proofs.
   - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).

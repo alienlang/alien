@@ -154,6 +154,25 @@ static BOOL checkVisibility(void) {
   return YES;
 }
 
+static BOOL checkDevHudAndDynamicType(AMUIKitViewController *vc) {
+  (void)vc;
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
+  [vc showDevErrorHud:@"compile error 1"];
+  UIView *hud = vc.view.subviews.lastObject;
+  CHECK([hud isKindOfClass:[UILabel class]]);
+  [hud removeFromSuperview];
+  CHECK(hud.superview == nil);
+  [vc showDevErrorHud:@"compile error 2"];
+  CHECK(hud.superview == vc.view);
+  [vc clearDevErrorHud];
+  CHECK(hud.superview == nil);
+#endif
+  [NSNotificationCenter.defaultCenter
+      postNotificationName:UIContentSizeCategoryDidChangeNotification
+                    object:nil];
+  return YES;
+}
+
 BOOL am_uikit_projection_checks(void) {
   AMUIKitViewController *vc = [[AMUIKitViewController alloc]
       initWithPolicyMask:AM_CAP_NONE slabConfig:&AM_SLAB_COMPACT];
@@ -164,5 +183,6 @@ BOOL am_uikit_projection_checks(void) {
          checkList(vc, ops) && ops.reset_all(ctx) == AM_OK &&
          checkOrder(vc, ops) && ops.reset_all(ctx) == AM_OK &&
          checkBody(vc, ops, AM_PRES_SHEET) && ops.reset_all(ctx) == AM_OK &&
-         checkBody(vc, ops, AM_PRES_ALERT);
+         checkBody(vc, ops, AM_PRES_ALERT) && ops.reset_all(ctx) == AM_OK &&
+         checkDevHudAndDynamicType(vc);
 }
