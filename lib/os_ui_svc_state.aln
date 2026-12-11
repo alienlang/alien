@@ -345,7 +345,7 @@
       "ui_consent_request" "ui_consent_poll" "ui_result_read" "ui_tile_export"
       "ui_consent_complete" "ui_media_place" "ui_media_recv" "ui_media_close"
       "ui_audio_play" "ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request"
-      "ui_decode_reply" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_grant_mint"
+      "ui_decode_reply" "ui_self_info" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_grant_mint"
       "fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
       "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close"
       "clock_now" "sched_yield"))

@@ -312,10 +312,10 @@
       (let* ((e (car spec)) (r (caps/os-ui-caps-mint ct (get rm (car e)) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 (car (cdr e)) 2 0)))
         (if (res/err-p r) (res/Err (res/err-err r)) (mint-roots-loop (caps/uicapminted-table (res/ok-val r)) rm lv (cdr spec))))))
 
-  ;; Safely mint DESKTOP-ROOT caps for demo apps 3, 5, 6, 11 at unlock.
+  ;; Safely mint DESKTOP-ROOT caps for demo apps 3, 4, 5, 6, 11 at unlock.
   (def- mint-demo-roots ((st svc/UiKernelState)) -> (res/Result svc/UiKernelState str)
     (let* ((lv (caps/make-uicaplive (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st) 0))
-           (r (mint-roots-loop (svc/uikernelstate-caps st) (svc/uikernelstate-rows st) lv '((3 1) (5 1) (6 1) (11 0)))))
+           (r (mint-roots-loop (svc/uikernelstate-caps st) (svc/uikernelstate-rows st) lv '((3 1) (4 1) (5 1) (6 1) (11 0)))))
       (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (kst-set st 0 (res/ok-val r))))))
 
   ;; Bind endpoints from table ((ep dom quota) ...).
@@ -328,13 +328,13 @@
   (def- bump-resets-loop ((sv uisvc/UiServiceState) (eps (list str))) -> uisvc/UiServiceState
     (if (null eps) sv (bump-resets-loop (uisvc/os-ui-service-bump-reset-gen sv (car eps)) (cdr eps))))
 
-  ;; Bump reset_gen across all 5 app endpoints.
+  ;; Bump reset_gen across all 6 app endpoints.
   (def- bump-all-app-resets ((sv uisvc/UiServiceState)) -> uisvc/UiServiceState
-    (bump-resets-loop sv '("alien-files" "alien-browser" "alien-pic" "sec-inspector" "ui-decode")))
+    (bump-resets-loop sv '("alien-files" "alien-term" "alien-browser" "alien-pic" "sec-inspector" "ui-decode")))
 
   ;; Map domain id to human-readable app title.
   (def- dom-label ((dom i64)) -> str
-    (cond ((fx= dom 3) "AlienFiles") ((fx= dom 5) "AlienBrowser") ((fx= dom 6) "AlienPic")
+    (cond ((fx= dom 3) "AlienFiles") ((fx= dom 4) "AlienTerm") ((fx= dom 5) "AlienBrowser") ((fx= dom 6) "AlienPic")
           ((fx= dom 11) "Inspector") ((fx= dom 14) "AlienOS") ((fx= dom 100) "Tab-0 SUB") (t "App")))
 
   ;; Map domain id to single-char trust mark.
@@ -360,19 +360,22 @@
     (let* ((x (fx/ (fx- cw 496) 2)) (y (fx/ (fx- ch 112) 2)))
       (vec (if (fx< x 8) 8 x) (if (fx< y 64) 64 y))))
 
-  ;; Render the 4 TCB Launcher tiles onto framebuffer fb.
-  (def- render-tiles-loop ((fb paint/UiFramebuffer) (x i64) (y0 i64) (ks (list i64))
+  ;; Render the 5 TCB Launcher tiles onto framebuffer fb (wrapping tile 5 onto row 2 when viewport width < 640).
+  (def- render-tiles-loop ((fb paint/UiFramebuffer) (x0 i64) (x i64) (y0 i64) (cw i64) (ks (list i64))
                            (surfs (map i64 disp/Surface)) (specs (list any))) -> paint/UiFramebuffer
     (if (null specs) fb
       (let* ((sp (car specs))
-             (f1 (paint/os-paint-render-launcher-tile fb x y0 (nth 0 sp) "" (nth 1 sp) (dom-running-p ks surfs (nth 2 sp)))))
-        (render-tiles-loop f1 (fx+ x 128) y0 ks surfs (cdr specs)))))
+             (wrap? (and (fx> x x0) (fx> (fx+ x 112) (fx- cw 4))))
+             (tx (if wrap? x0 x)) (ty (if wrap? (fx+ y0 120) y0))
+             (f1 (paint/os-paint-render-launcher-tile fb tx ty (nth 0 sp) "" (nth 1 sp) (dom-running-p ks surfs (nth 2 sp)))))
+        (render-tiles-loop f1 x0 (fx+ tx 128) ty cw ks surfs (cdr specs)))))
 
   ;; Build overlay card specification [strip-kind title body ok-label cancel-label].
   (def- tcb-overlay-spec ((ov-mode str) (cam-live bool) (target-ref i64)) -> (vec str)
     (cond
       ((equal ov-mode "launcher") (vec "Launcher" "" "" "" ""))
       ((equal ov-mode "consent_cam") (vec "Consent" "TCB Camera Consent" "Allow AlienPic live camera?" "Allow" "Deny"))
+      ((equal ov-mode "consent_mic") (vec "Consent" "TCB Mic Consent" "Allow AlienPic live microphone?" "Allow" "Deny"))
       ((equal ov-mode "consent_photo") (vec "Consent" "TCB Photo Picker" "Grant sunrise.png to AlienPic?" "Allow" "Deny"))
       ((equal ov-mode "consent_revoke") (vec "Consent" "TCB Revoke Grant" (cat "Revoke grant ref #" (str target-ref) "?") "Revoke" "Cancel"))
       ((equal ov-mode "sak_menu")
@@ -388,7 +391,7 @@
                      (ov-sp (vec str)) (cam bool) (mic bool)) -> disp/UiStrip
     (let* ((foc (svc/uikernelstate-focus kst)) (fdom (svc/kernelfocusrecord-dom foc))
            (fvec (vec fdom (svc/kernelfocusrecord-gen foc) (svc/kernelfocusrecord-surface foc) (svc/kernelfocusrecord-focus-epoch foc)))
-           (slots (list (mk-strip-slot 0 cam "AlienPic") (mk-strip-slot 1 mic "MicFixture")
+           (slots (list (mk-strip-slot 0 cam "AlienPic") (mk-strip-slot 1 mic "AlienPic")
                         (mk-strip-slot 2 nil "") (mk-strip-slot 3 nil ""))))
       (if (or tcb-only ov-act)
         (disp/os-display-strip-secure
@@ -439,8 +442,8 @@
                (is-lnch (and ov-act (equal ov-mode "launcher")))
                (fb1 (if is-lnch
                       (let ((org (launcher-origin cw ch)))
-                        (render-tiles-loop fb0 (vec-ref org 0) (vec-ref org 1) sks surfs
-                          '(("AlienFiles" t 3) ("AlienPic" nil 6) ("Inspector" nil 11) ("AlienBrowser" nil 5))))
+                        (render-tiles-loop fb0 (vec-ref org 0) (vec-ref org 0) (vec-ref org 1) cw sks surfs
+                          '(("AlienFiles" t 3) ("AlienPic" nil 6) ("Inspector" nil 11) ("AlienBrowser" nil 5) ("AlienTerm" nil 4))))
                       fb0))
                (ver1 (if is-lnch (paint/os-paint-strip-verify fb1 (disp/uiscene-strip-h sc) st-strip "12:00")
                        (paint/uisealedframe-strip-verified sf)))
@@ -502,11 +505,13 @@
                                "slot_id" (svc/uiinspectorgrant-slot-id gr) "kind" "file_slot")))))))
 
   ;; Build launcher tile hit-test geometry list matching render-tiles-loop.
-  (def- launcher-tiles-json ((x i64) (y0 i64) (specs (list any)) (acc (vec any))) -> (vec any)
+  (def- launcher-tiles-json ((x0 i64) (x i64) (y0 i64) (cw i64) (specs (list any)) (acc (vec any))) -> (vec any)
     (if (null specs) acc
-      (let ((sp (car specs)))
-        (launcher-tiles-json (fx+ x 128) y0 (cdr specs)
-          (vec-push acc (map "id" (car sp) "label" (car (cdr sp)) "x" x "y" y0 "w" 112 "h" 112))))))
+      (let* ((sp (car specs))
+             (wrap? (and (fx> x x0) (fx> (fx+ x 112) (fx- cw 4))))
+             (tx (if wrap? x0 x)) (ty (if wrap? (fx+ y0 120) y0)))
+        (launcher-tiles-json x0 (fx+ tx 128) ty cw (cdr specs)
+          (vec-push acc (map "id" (car sp) "label" (car (cdr sp)) "x" tx "y" ty "w" 112 "h" 112))))))
 
   ;; Handle host_windows: redact windows/grants/photo/overlay when fenced.
   (def- do-host-windows ((g any) (kst svc/UiKernelState)) -> (pair any i64)
@@ -531,9 +536,10 @@
                             "overlay_rect" (map "x" ox "y" oy "w" ow "h" oh
                                                 "ok_x" (fx+ ox 16) "ok_y" (fx- (fx+ oy oh) 40) "ok_w" 120 "ok_h" 28
                                                 "cancel_x" (fx- (fx+ ox ow) 136) "cancel_y" (fx- (fx+ oy oh) 40) "cancel_w" 120 "cancel_h" 28)
-                            "launcher_tiles" (launcher-tiles-json (vec-ref org 0) (vec-ref org 1)
+                            "launcher_tiles" (launcher-tiles-json (vec-ref org 0) (vec-ref org 0) (vec-ref org 1) cw
                                                '(("alien-files" "AlienFiles") ("alien-pic" "AlienPic")
-                                                 ("sec-inspector" "Inspector") ("alien-browser" "AlienBrowser")) (vec))
+                                                 ("sec-inspector" "Inspector") ("alien-browser" "AlienBrowser")
+                                                 ("alien-term" "AlienTerm")) (vec))
                             "cam_live" cam "mic_live" mic "spk_chimes" (jm-i64 g "spk_chimes" 0)
                             "photo_granted" (jm-str g "photo_granted" "") "grants" gs1))))))
 
@@ -749,7 +755,7 @@
     (let* ((mode (jm-str m "mode" "none")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (jm-i64 m "now_ms" cur-now)))
       (cond
         ((not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms now-ms) 1)) (host-err g "ERR_ARG" "non-monotonic now_ms"))
-        ((null (member mode '("none" "launcher" "consent_cam" "consent_photo" "consent_revoke" "sak_menu")))
+        ((null (member mode '("none" "launcher" "consent_cam" "consent_mic" "consent_photo" "consent_revoke" "sak_menu")))
          (host-err g "ERR_ARG" "unknown overlay mode"))
         (t
          (let* ((st1 (svcio/os-ui-svc-set-time kst now-ms now-ms)) (is-none (equal mode "none"))
@@ -765,7 +771,8 @@
   ;; Revoke all media permits, clear demo cam toggle, update svc on g and recompose with extra fields.
   (def- stop-cam-and-reply ((g0 any) (sv uisvc/UiServiceState) (st1 svc/UiKernelState) (extra any))
       -> (pair any i64)
-    (let* ((st2 (kst-set st1 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media st1))))
+    (let* ((st1b (car (v2/os-ui-v2-media-slot-report st1 "off" (med/SENSOR-CAMERA))))
+           (st2 (kst-set st1b 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media st1b))))
            (cam2 (eff-ind st2 (med/SENSOR-CAMERA) nil))
            (g1 (put (put (g-set-kst g0 sv st2) "cam_live" nil) "req_inds" (indicator-names cam2 (g-mic g0 st2)))))
       (recompose-and-reply g1 st2 t (put (put extra "permit_revoked" t) "cam_live" cam2))))
@@ -776,8 +783,17 @@
     (cond
       ((equal ovm "launcher") (recompose-and-reply g0 st1 t (map "decision" "launch" "launch_app" item)))
       ((equal ovm "consent_cam")
-       (let ((g1 (put (put g0 "cam_live" t) "req_inds" (indicator-names t (g-mic g0 st1)))))
-         (recompose-and-reply g1 st1 t (map "decision" "allowed" "cam_live" t))))
+       (let ((mr (v2/os-ui-v2-mint-sensor-permit st1 6 (med/SENSOR-CAMERA))))
+         (if (res/err-p mr) (host-err g0 "ERR_STATE" (res/err-err mr))
+           (let* ((st2 (car (res/ok-val mr))) (sid (cdr (res/ok-val mr)))
+                  (g1 (put (put (g-set-kst g0 sv st2) "cam_live" t) "req_inds" (indicator-names t (g-mic g0 st2)))))
+             (recompose-and-reply g1 st2 t (map "decision" "allowed" "cam_live" t "sess_id" sid))))))
+      ((equal ovm "consent_mic")
+       (let ((mr (v2/os-ui-v2-mint-sensor-permit st1 6 (med/SENSOR-MIC))))
+         (if (res/err-p mr) (host-err g0 "ERR_STATE" (res/err-err mr))
+           (let* ((st2 (car (res/ok-val mr))) (sid (cdr (res/ok-val mr)))
+                  (g1 (put (put (g-set-kst g0 sv st2) "mic_live" t) "req_inds" (indicator-names (g-cam g0 st2) t))))
+             (recompose-and-reply g1 st2 t (map "decision" "allowed" "mic_live" t "sess_id" sid))))))
       ((equal ovm "consent_photo")
        (let ((photo (if (fx> (len item) 0) item "sunrise.png")))
          (recompose-and-reply (put g0 "photo_granted" photo) st1 t (map "decision" "allowed" "photo_granted" photo))))
@@ -1061,6 +1077,18 @@
                                                              (jm-i64 m "obj_id" 7) (jm-i64 m "sink" 16))))
              (host-json (g-set-kst g sv st1) (map "ok" t)))))
         ((equal op "host_windows") (do-host-windows g kst))
+        ((equal op "host_media_permit_snapshot")
+         (host-json g (v2/os-ui-v2-media-permit-snapshot kst (jm-i64 m "sensor" 0) framed (jm-bool m "view_qualified" nil))))
+        ((equal op "host_media_slot_report")
+         (let* ((sensor (jm-i64 m "sensor" 0)) (kind (jm-str m "kind" ""))
+                (pr (v2/os-ui-v2-media-slot-report kst kind sensor))
+                (st1 (car pr)) (resm (cdr pr))
+                (g1 (cond
+                      ((and (equal kind "off") (fx= sensor (med/SENSOR-CAMERA))) (put (g-set-kst g sv st1) "cam_live" nil))
+                      ((and (equal kind "off") (fx= sensor (med/SENSOR-MIC))) (put (g-set-kst g sv st1) "mic_live" nil))
+                      ((equal kind "quarantine") (put (put (g-set-kst g sv st1) "cam_live" nil) "mic_live" nil))
+                      (t (g-set-kst g sv st1)))))
+           (host-json g1 resm)))
         ((fenced-p g (kst-sa kst)) (host-err g "ERR_STATE" "requires unlocked non-framed non-quarantined session"))
         ((equal op "host_wm_focus") (do-host-wm-focus g sv kst m))
         ((equal op "host_wm_move") (do-host-wm-move g sv kst m))
@@ -1771,7 +1799,7 @@
                     (sa0 (kst-sa st0)) (sa1 (if framed (con/os-consent-latch-framed-ro sa0) sa0))
                     (st1 (kst-with-sa st0 sa1))
                     (sv6 (bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1))
-                           '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
+                           '(("host" 999 100) ("alien-files" 3 32) ("alien-term" 4 32) ("alien-browser" 5 32)
                              ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
                     (cam-b (fx= (ssm/os-ui-ssm-boot-preserve-ind alr-i prev-cam (if (eff-ind st1 (med/SENSOR-CAMERA) nil) 1 0)) 1))
                     (mic-b (fx= (ssm/os-ui-ssm-boot-preserve-ind alr-i prev-mic (if (eff-ind st1 (med/SENSOR-MIC) nil) 1 0)) 1))
