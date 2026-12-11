@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 209 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -505,6 +505,14 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
@@ -6189,6 +6197,58 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return m;
   } else {
     return xa_air_wproof_sl_keys(al_tail(sl), al_put(m, al_head(al_head(sl)), true));
+  }
+}
+
+/// Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+// local
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_air_wproof_tw_extra_shape(auto ks, auto tw, auto sfs_m, AlMap acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    return xa_air_wproof_tw_extra_shape(
+      al_tail(ks),
+      tw,
+      sfs_m,
+      al_if(((!(al_has(sfs_m, k))) && al_truthy(xa_air_wproof_any_shape_p(al_get(tw, k)))), [&]() { return al_put(acc, k, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+// local
+[[nodiscard]] AlVal xa_air_wproof_sl_add_sh_loop(auto fns, auto fm, auto nm, auto tsh, auto sl_m, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto k = xa_air_fn_name(fn);
+    if (al_has(sl_m, k)) {
+      return xa_air_wproof_sl_add_sh_loop(al_tail(fns), fm, nm, tsh, sl_m, acc);
+    } else {
+      const auto blks = xa_air_fn_blocks(fn);
+      const auto role = xa_air_wproof_role_blks(blks, int64_t{0}, al_len(blks), fm, tsh, true, int64_t{0});
+      return xa_air_wproof_sl_add_sh_loop(
+        al_tail(fns),
+        fm,
+        nm,
+        tsh,
+        sl_m,
+        al_if(((!((role & int64_t{4}) == int64_t{0})) && (!((role & int64_t{8}) == int64_t{0}))), [&]() { return al_cons(al_cons(k, xa_air_wproof_fn_sites(fn, fm, nm)), acc); }, [&]() { return acc; })
+      );
+    }
+  }
+}
+
+/// Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+[[nodiscard]] AlVal xa_air_wproof_sl_add_extra_shape(auto fns, auto fm, auto nm, auto tw, auto sfs_m, auto sl) {
+  const auto tsh = xa_air_wproof_tw_extra_shape(al_map_keys(tw), tw, sfs_m, {});
+  if (al_len(tsh) == int64_t{0}) {
+    return sl;
+  } else {
+    return xa_air_wproof_sl_add_sh_loop(fns, fm, nm, tsh, xa_air_wproof_sl_keys(sl, {}), sl);
   }
 }
 

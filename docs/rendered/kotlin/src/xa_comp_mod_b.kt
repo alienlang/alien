@@ -13,10 +13,13 @@ private fun xaParPackStr(s: Any?, pos: Any?, cacc: Any?, revIdx: Any?, pkFwd: An
     }
 }
 
-// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+// Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 fun xaParPackCacc(cacc: Any?, revIdx: Any?, pkFwd: Any?, relsFwd: Any?): Any? {
     when {
-        (revIdx == 0L && pkFwd == null && relsFwd == null) -> {
+        (revIdx == 0L &&
+            pkFwd == null &&
+            relsFwd == null &&
+            !(i64VecMake(0L, 0L) == i64VecMake(0L, 0L))) -> {
             val total = xaParCountCacc(cacc, 0L)
             if (total == 0L) {
                 return listOf(0L, i64VecMake(0L, 0L), null)

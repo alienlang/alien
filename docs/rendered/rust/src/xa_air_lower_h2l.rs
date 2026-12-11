@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4157,6 +4157,54 @@ pub fn xa_air_wproof_sl_keys(sl: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val>
         m
     } else {
         xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), true))
+    }
+}
+
+/// Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+// local
+// !unique: acc: !map, -> !map
+fn xa_air_wproof_tw_extra_shape(ks: Val, tw: Val, sfs_m: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xa_air_wproof_tw_extra_shape(tail(ks), tw, sfs_m, if ((!sfs_m.contains_key(k)) && al_truthy(&(xa_air_wproof_any_shape_p(tw.get(k))))) {
+            map_put(acc, k, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+// local
+fn xa_air_wproof_sl_add_sh_loop(fns: Val, fm: Val, nm: Val, tsh: Val, sl_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let k = xa_air_fn_name(fn_);
+        if sl_m.contains_key(k) {
+            xa_air_wproof_sl_add_sh_loop(tail(fns), fm, nm, tsh, sl_m, acc)
+        } else {
+            let blks = xa_air_fn_blocks(fn_);
+            let role = xa_air_wproof_role_blks(blks, 0, blks.len(), fm, tsh, true, 0);
+            xa_air_wproof_sl_add_sh_loop(tail(fns), fm, nm, tsh, sl_m, if ((!((role & 4) == 0)) && (!((role & 8) == 0))) {
+                cons(cons(k, xa_air_wproof_fn_sites(fn_, fm, nm)), acc)
+            } else {
+                acc
+            })
+        }
+    }
+}
+
+/// Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+pub fn xa_air_wproof_sl_add_extra_shape(fns: Val, fm: Val, nm: Val, tw: Val, sfs_m: Val, sl: Val) -> Val {
+    let tsh = xa_air_wproof_tw_extra_shape(map_keys(tw), tw, sfs_m, HashMap::new());
+    if (tsh.len() == 0) {
+        sl
+    } else {
+        xa_air_wproof_sl_add_sh_loop(fns, fm, nm, tsh, xa_air_wproof_sl_keys(sl, HashMap::new()), sl)
     }
 }
 

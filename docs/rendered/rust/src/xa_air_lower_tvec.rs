@@ -2221,10 +2221,15 @@ fn xa_air_wproof_retarget_fn_opt(ss: Val, tw: Val, gefs: Val, cps: Val, subst: V
             } else {
                 sfs0
             };
-            let have0 = xa_air_wproof_facts_union(sfs, w3);
+            let sfs1 = if (gefs.is_none() && al_truthy(&(xa_air_wproof_any_shape_p(efs)))) {
+                xa_air_wproof_facts_union(sfs, xa_air_wproof_shape_up(efs, sfs, None))
+            } else {
+                sfs
+            };
+            let have0 = xa_air_wproof_facts_union(sfs1, w3);
             let have = xa_air_wproof_facts_union(have0, xa_air_wproof_shape_up(efs, have0, None));
             xa_air_wproof_retarget_fn_opt(tail(ss), tw, gefs, cps, subst, fi, fn_, if al_truthy(&(xa_air_wproof_facts_sub_p(efs, have))) {
-                map_put(acc, xa_air_wproof_site_key(s[0], s[1]), vec![xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, sfs, None)])
+                map_put(acc, xa_air_wproof_site_key(s[0], s[1]), vec![xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, sfs1, None)])
             } else {
                 acc
             })
@@ -2693,7 +2698,7 @@ fn xa_air_wproof_certify_core(fns: Val, data_kinds: Val, keep_fin: Val) -> Val {
                 let fns1 = xa_air_wproof_merge_final(fns, fin_m2, None);
                 let wr = xa_air_wproof_w3_rounds_inc(sl_w, xa_air_wproof_sl_keys(sl_w, HashMap::new()), fin_m2, data_kinds, tw0, 4, nm);
                 let tw = head(wr);
-                let sl = tail(wr);
+                let sl = xa_air_wproof_sl_add_extra_shape(fns1, fin_m2, nm, tw, sfs_m, tail(wr));
                 let sm = xa_air_wproof_all_sites(sl, fin_m2, tw, HashMap::new());
                 let live = xa_air_wproof_live(map_keys(fin_m2), sm, HashMap::new());
                 if (live.len() == 0) {

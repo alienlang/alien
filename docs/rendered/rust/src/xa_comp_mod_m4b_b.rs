@@ -1398,7 +1398,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
     let data_kinds = tail(wcr);
     let kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data);
-    let ptw = if prof.is_none() {
+    let ptw = if (al_truthy(&(xa_cmod_o2_p(cmod0))) && prof.is_none()) {
         xa_air_pwf_ptw_par_prep(head(wcr), data_kinds, mod_data, fn_lbl_map0)
     } else {
         vec![head(wcr), None, None]

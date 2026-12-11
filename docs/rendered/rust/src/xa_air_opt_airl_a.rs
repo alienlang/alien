@@ -2179,7 +2179,7 @@ fn xa_air_pwf_ptw_val_param_p(ps: Val) -> Val {
     }
 }
 
-/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 // local
 fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
     let nm = xa_air_fn_name(fn_);
@@ -2193,8 +2193,12 @@ fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
                     if (!(al_truthy(&(xa_air_v_has_attr_p(at, "acr-preempt"))))) {
                         if (!(al_truthy(&(xa_air_v_has_attr_p(at, "wproof-calls"))))) {
                             if (!(al_truthy(&(xa_air_v_has_attr_p(at, "ffi-export"))))) {
-                                if (!((nl >= 5) && al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))) {
-                                    xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
+                                if (!al_truthy(&(xa_air_ptw_forbid_attr_p(fn_)))) {
+                                    if (!((nl >= 5) && al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))) {
+                                        xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
@@ -2477,7 +2481,7 @@ pub fn xa_air_pwf_ptw_tag(lfns: Val, acc: Val) -> Val {
 }
 
 /// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 /// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0: Val) -> Val {
     let sc = xa_air_pwf_ptw_scan_all(hfuncs, HashMap::new(), HashMap::new(), None);
@@ -2503,7 +2507,7 @@ pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0
                     xa_air_opt_par_strip_idx(tail(m), None)
                 }
             };
-            let mid = xa_air_ptw_mod_pass(pre, mod_data);
+            let mid = xa_air_ptw_mod_pass_safe(pre, mod_data);
             if al_eq(mid, pre) {
                 vec![hfuncs, None, None]
             } else {

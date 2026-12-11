@@ -2335,7 +2335,8 @@ private fun xaAirWproofRetargetFnOpt(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, 
                     sfs0
                 }
             }
-            val have0 = xaAirWproofFactsUnion(sfs, w3)
+            val sfs1 = if (gefs == null && xaAirWproofAnyShapeP(efs) != null) xaAirWproofFactsUnion(sfs, xaAirWproofShapeUp(efs, sfs, null)) else sfs
+            val have0 = xaAirWproofFactsUnion(sfs1, w3)
             val have = xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, null))
             return xaAirWproofRetargetFnOpt(
                 ss.second,
@@ -2345,7 +2346,7 @@ private fun xaAirWproofRetargetFnOpt(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, 
                 subst,
                 fi,
                 fn,
-                if (xaAirWproofFactsSubP(efs, have) != null) (acc + (xaAirWproofSiteKey(s[0], s[1]) to listOf(xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs, null)))) else acc
+                if (xaAirWproofFactsSubP(efs, have) != null) (acc + (xaAirWproofSiteKey(s[0], s[1]) to listOf(xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs1, null)))) else acc
             )
         }
     }
@@ -2844,7 +2845,7 @@ private fun xaAirWproofCertifyCore(fns: Any?, dataKinds: Any?, keepFin: Any?): A
                 val fns1 = xaAirWproofMergeFinal(fns, finM2, null)
                 val wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, emptyMap()), finM2, dataKinds, tw0, 4L, nm)
                 val tw = wr.first
-                val sl = wr.second
+                val sl = xaAirWproofSlAddExtraShape(fns1, finM2, nm, tw, sfsM, wr.second)
                 val sm = xaAirWproofAllSites(sl, finM2, tw, emptyMap())
                 val live = xaAirWproofLive(mapKeys(finM2), sm, emptyMap())
                 if (live.size == 0L) {

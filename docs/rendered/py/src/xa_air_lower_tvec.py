@@ -1838,10 +1838,15 @@ def xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, fn, acc):
                     (not al_truthy(xa_air_wproof_has_raw_shape_p(sfs0))))
                 else sfs0
             )
-            have0 = xa_air_wproof_facts_union(sfs, w3)
+            sfs1 = (
+                xa_air_wproof_facts_union(sfs, xa_air_wproof_shape_up(efs, sfs, None))
+                if ((gefs is None) and al_truthy(xa_air_wproof_any_shape_p(efs)))
+                else sfs
+            )
+            have0 = xa_air_wproof_facts_union(sfs1, w3)
             have = xa_air_wproof_facts_union(have0, xa_air_wproof_shape_up(efs, have0, None))
             return xa_air_wproof_retarget_fn_opt(tail(ss), tw, gefs, cps, subst, fi, fn, (
-                map_put(acc, xa_air_wproof_site_key(s[0], s[1]), [xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, sfs, None)])
+                map_put(acc, xa_air_wproof_site_key(s[0], s[1]), [xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, sfs1, None)])
                 if al_truthy(xa_air_wproof_facts_sub_p(efs, have))
                 else acc
             ))
@@ -2243,7 +2248,7 @@ def xa_air_wproof_certify_core(fns, data_kinds, keep_fin):
                 fns1 = xa_air_wproof_merge_final(fns, fin_m2, None)
                 wr = xa_air_wproof_w3_rounds_inc(sl_w, xa_air_wproof_sl_keys(sl_w, {}), fin_m2, data_kinds, tw0, 4, nm)
                 tw = head(wr)
-                sl = tail(wr)
+                sl = xa_air_wproof_sl_add_extra_shape(fns1, fin_m2, nm, tw, sfs_m, tail(wr))
                 sm = xa_air_wproof_all_sites(sl, fin_m2, tw, {})
                 live = xa_air_wproof_live(map_keys(fin_m2), sm, {})
                 if al_num_eq(al_len(live), 0):

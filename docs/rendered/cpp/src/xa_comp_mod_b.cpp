@@ -550,9 +550,12 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+/// Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 [[nodiscard]] AlVal xa_par_pack_cacc(auto cacc, auto rev_idx, auto pk_fwd, auto rels_fwd) {
-  if ((rev_idx == int64_t{0}) && al_is_null(pk_fwd) && al_is_null(rels_fwd)) {
+  if ((rev_idx == int64_t{0}) &&
+    al_is_null(pk_fwd) &&
+    al_is_null(rels_fwd) &&
+    (!(al_eq(al_i64_vec_make(int64_t{0}, int64_t{0}), al_i64_vec_make(int64_t{0}, int64_t{0}))))) {
     const auto total = xa_par_count_cacc(cacc, int64_t{0});
     if (total == int64_t{0}) {
       return al_list(int64_t{0}, al_i64_vec_make(int64_t{0}, int64_t{0}), nullptr);

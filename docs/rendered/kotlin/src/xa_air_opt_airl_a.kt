@@ -3173,7 +3173,7 @@ private fun xaAirPwfPtwValParamP(ps: Any?): Any? {
     }
 }
 
-// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 private fun xaAirPwfPtwEligP(fn: Any?): Any? {
     val nm = xaAirFnName(fn)
     val nl = nm.size
@@ -3186,6 +3186,7 @@ private fun xaAirPwfPtwEligP(fn: Any?): Any? {
         !(xaAirVHasAttrP(at, "acr-preempt") != null) &&
         !(xaAirVHasAttrP(at, "wproof-calls") != null) &&
         !(xaAirVHasAttrP(at, "ffi-export") != null) &&
+        !(xaAirPtwForbidAttrP(fn) != null) &&
         !(nl >= 5L && stringEqAt(nm, nl - 5L, "__pwf") != null) &&
         xaAirPwfPtwValParamP(xaAirBlkParams(bs[0])) != null)
 }
@@ -3459,7 +3460,7 @@ fun xaAirPwfPtwTag(lfns: Any?, acc: Any?): Any? {
 }
 
 // Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 // retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 fun xaAirPwfPtwParPrep(hfuncs: Any?, dataKinds: Any?, modData: Any?, flm0: Any?): Any? {
     val sc = xaAirPwfPtwScanAll(hfuncs, emptyMap(), emptyMap(), null)
@@ -3485,7 +3486,7 @@ fun xaAirPwfPtwParPrep(hfuncs: Any?, dataKinds: Any?, modData: Any?, flm0: Any?)
                     xaAirOptParStripIdx(m.second, null)
                 }
             }
-            val mid = xaAirPtwModPass(pre, modData)
+            val mid = xaAirPtwModPassSafe(pre, modData)
             if (mid == pre) {
                 return listOf(hfuncs, null, null)
             } else {

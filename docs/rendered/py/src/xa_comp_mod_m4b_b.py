@@ -1336,7 +1336,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data)
     ptw = (
         xa_air_pwf_ptw_par_prep(head(wcr), data_kinds, mod_data, fn_lbl_map0)
-        if (prof is None)
+        if (al_truthy(xa_cmod_o2_p(cmod0)) and (prof is None))
         else [head(wcr), None, None]
     )
     reg_fns = (hfuncs if (nth(2, ptw) is None) else xa_append_fast(hfuncs, nth(2, ptw)))

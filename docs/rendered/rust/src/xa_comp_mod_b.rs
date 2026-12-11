@@ -34,9 +34,12 @@ fn xa_par_pack_str(s: Val, pos: Val, cacc: Val, rev_idx: Val, pk_fwd: Val, rels_
     }
 }
 
-/// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+/// Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
-    if ((rev_idx == 0) && pk_fwd.is_none() && rels_fwd.is_none()) {
+    if ((rev_idx == 0) &&
+        pk_fwd.is_none() &&
+        rels_fwd.is_none() &&
+        (!(al_eq(vec![0; (0) as usize], vec![0; (0) as usize])))) {
         let total = xa_par_count_cacc(cacc, 0);
         if (total == 0) {
             vec![0, vec![0; (0) as usize], None]
