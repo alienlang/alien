@@ -258,7 +258,7 @@ export class DesktopV2Shell {
     if (!wire.ok) return { ok: false, stage: 'wire', code: wire.code, detail: wire.detail };
     const stg = this.stageWireBytes(wire.manifestBytes, wire.wasmBytes, report);
     if (!stg || !stg.ok) return { ok: false, stage: 'stage', code: stg?.code || 'ERR_PERM', res: stg };
-    if (opts.skipPresent !== true && !this._dom) {
+    if (opts.skipPresent !== true && (typeof opts.confirmFn === 'function' || !this._dom)) {
       const pr = this.storePresent();
       if (!pr || !pr.ok) return { ok: false, stage: 'present', code: pr?.code || 'ERR_STATE', res: pr };
     }

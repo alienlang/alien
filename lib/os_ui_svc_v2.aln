@@ -125,35 +125,48 @@
            (dn0 (s/uikernelstate-dom-names st))
            (dn1 (if (and (fx> (len aid) 0) (has dn0 aid) (fx= (get dn0 aid) dom)) (del dn0 aid) dn0)))
       (st-set-ep st rows1 doms1 ct1 dn1)))
-  ;; True iff toks contains any unused pending launch token for app_id aid.
-  (def- has-pending-tok-p ((toks (map str any)) (ks (list str)) (aid str)) -> bool
+  ;; True iff toks contains any unused, still-live launch token for app_id aid matching (boot, fg, rev).
+  (def- has-pending-tok-p ((toks (map str any)) (ks (list str)) (aid str) (boot i64) (fg i64) (rev i64)) -> bool
     (if (null ks) nil
       (let ((tk (get toks (car ks))))
-        (if (and (equal (rs tk "app_id") aid) (null (get tk "used"))) t
-          (has-pending-tok-p toks (cdr ks) aid)))))
-  ;; Clear updating (dom=0) or live (dom>0, matching live_ep_gen when gen>0) across store rows.
+        (if (and (equal (rs tk "app_id") aid) (null (get tk "used"))
+                 (fx= (ri tk "boot_id") boot) (fx= (ri tk "session_fence_gen") fg) (fx= (ri tk "reg_rev") rev))
+          t
+          (has-pending-tok-p toks (cdr ks) aid boot fg rev)))))
+  ;; Retire all live store endpoints (dom >= 64) and their capability handles on lock/SAK/quarantine/watchdog fence.
+  (def- retire-all-store-eps ((st s/UiKernelState) (rows (map str any)) (ks (list str))) -> s/UiKernelState
+    (if (null ks) st
+      (let* ((aid (car ks)) (r (get rows aid)) (rdom (ri r "dom")))
+        (retire-all-store-eps (if (fx>= rdom 64) (retire-store-ep st rdom 0 aid) st) rows (cdr ks)))))
+  ;; Clear live+updating (dom<0), updating only (dom=0), or live on matching (dom, gen) (dom>0) across store rows.
   (def- map-rows ((rows (map str any)) (ks (list str)) (dom i64) (gen i64)) -> (map str any)
     (if (null ks) rows
       (let* ((k (car ks)) (r (get rows k))
              (r1 (cond
+                   ((fx< dom 0) (put (put (put r "live" nil) "updating" nil) "updating_op_id" 0))
                    ((fx= dom 0) (put (put r "updating" nil) "updating_op_id" 0))
                    ((and (fx= (ri r "dom") dom) (or (fx<= gen 0) (fx= (ri r "live_ep_gen") gen))) (put r "live" nil))
                    (t r))))
         (map-rows (put rows k r1) (cdr ks) dom gen))))
-  ;; Retire all launch tokens belonging to app_id aid or domain dom.
+  ;; Retire all launch tokens belonging to app_id aid or domain dom (or ALL tokens when aid=="" and dom<0).
   (def- retire-toks ((toks (map str any)) (ks (list str)) (aid str) (dom i64)) -> (map str any)
     (if (null ks) toks
       (let* ((k (car ks)) (tk (get toks k))
-             (hit (or (equal (rs tk "app_id") aid) (and (fx> dom 0) (fx= (ri tk "dom") dom)))))
+             (hit (or (and (equal aid "") (fx< dom 0))
+                      (equal (rs tk "app_id") aid)
+                      (and (fx> dom 0) (fx= (ri tk "dom") dom)))))
         (retire-toks (if hit (put toks k (put tk "used" t)) toks) (cdr ks) aid dom))))
-  ;; V2-CLIP-WIPE + Store staging/chunk & pointer-queue teardown on lock/SAK/quarantine/framed/reboot.
+  ;; V2-CLIP-WIPE + Store endpoint/cap/token/staging teardown & pointer-queue reset on lock/SAK/quarantine/framed/reboot.
   ;; Keeps ptr_next_seq strictly monotonic across fences and retires WM contacts via os-wm-bump-ptr-fence.
   (def os-ui-v2-clip-wipe ((st s/UiKernelState)) -> s/UiKernelState
-    (let* ((cl (get-clip st)) (ss (get-store st)) (rs (get ss "rows")) (pq (get-ptrq st))
+    (let* ((cl (get-clip st)) (ss (get-store st)) (rs (get ss "rows")) (tks (get ss "toks")) (pq (get-ptrq st))
            (cl1 (map "loc" (map) "hg" (get cl "hg") "seq" (fx+ (ri cl "seq") 1) "pr" (map "unc" 1) "gr" (map "used" 1)))
-           (ss1 (put (put (put (put (put ss "ss" 0) "stg" (map)) "chk_m" "") "chk_w" "") "rows" (map-rows rs (map-keys rs) 0 0)))
+           (ss1 (put (put (put (put (put (put ss "ss" 0) "stg" (map)) "chk_m" "") "chk_w" "")
+                          "rows" (map-rows rs (map-keys rs) -1 0))
+                     "toks" (retire-toks tks (map-keys tks) "" -1)))
            (pq1 (map "nseq" (ri pq "nseq") "q" nil))
-           (st-w (s/st-set-wm st (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st))))
+           (st-ep (retire-all-store-eps st rs (map-keys rs)))
+           (st-w (s/st-set-wm st-ep (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st-ep))))
            (fc0 (s/uikernelstate-fs-catalog st-w)))
       (s/st-set-fs st-w (put (put (put fc0 "v2_clip" cl1) "v2_store" ss1) "v2_ptr_q" pq1))))
   ;; Silent authoritative endpoint-exit invalidation: matches exact (dom, gen) on local slot, shared clipboard,
@@ -445,10 +458,14 @@
         ((not (or (fx= did 1) (fx= did 2) (fx= did 14))) (s/comm-err st "ERR_PERM"))
         ((equal op "ui_clip_paste_prompt")
          (let ((dd (if (and (fx>= (vec-len args) 1) (fixnump (vec-ref args 0)) (fx> (vec-ref args 0) 0)) (vec-ref args 0) (s/kernelfocusrecord-dom foc)))
-               (dg (if (and (fx>= (vec-len args) 2) (fixnump (vec-ref args 1)) (fx> (vec-ref args 1) 0)) (vec-ref args 1) (s/kernelfocusrecord-gen foc))))
+               (dg (if (and (fx>= (vec-len args) 2) (fixnump (vec-ref args 1)) (fx> (vec-ref args 1) 0)) (vec-ref args 1) (s/kernelfocusrecord-gen foc)))
+               (rows (s/uikernelstate-rows st)) (doms (s/uikernelstate-domains st)))
            (cond
              ((not (live-p st)) (s/comm-err st "ERR_STATE"))
-             ((not (v2sm/os-ui-v2-clip-eligible-dom-p 3 dd)) (s/comm-err st "ERR_PERM"))
+             ((not (and (has rows dd) (has doms dd)
+                        (v2sm/os-ui-v2-clip-eligible-dom-p (prof/uidomrow-holder (get rows dd)) dd)
+                        (fx= (acc/domainstate-gen (get doms dd)) dg)))
+              (s/comm-err st "ERR_PERM"))
              (t (let* ((w1 (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st))) (occ (ri cl "occ")) (sq (ri cl "seq")) (sd (ri cl "sd"))
                        (adg (shx (cat "AOSCLIP|" (str sq) "|" (str sd) "|" (str dd) "|" (rs cl "dg"))))
                        (rad (if (fx= occ 1) (con/os-consent-admit-sys (s/uikernelstate-ledger st) (con/CONSENT-SYSTEM-ACTION) 14 sq adg
@@ -517,17 +534,48 @@
       (let* ((k (car ks)) (r (get rows k)))
         (if (and (not (equal k self-id)) (fx= (ri r "state") 2) (equal (prof/os-ui-prof-skeleton (rs r "display_name")) skel))
           t (skel-hit-s rows (cdr ks) self-id skel)))))
-  ;; Verify AOSA1 binary header and bind app_id, app_svn, min_os_svn, tier_mask, sig_policy, trust_class, dom_sinks_cap.
-  (def- aosa1-iso-if-ok ((mw str) (aid str) (svn i64) (mos i64) (tm i64) (sp i64) (tc i64) (dsc i64)) -> i64
+  ;; True iff n bytes of s starting at off are all zero.
+  (def- zero-bytes-p ((s str) (off i64) (rem i64)) -> bool
+    (cond ((fx<= rem 0) t) ((not (fx= (byte s off) 0)) nil) (t (zero-bytes-p s (fx+ off 1) (fx- rem 1)))))
+  ;; Verify AOSA1 binary tail (1 ENT-WASM32 entry, zero res/fs/net/ipc/ks, 1 UiRequest + display_name matching rep, exact EOF).
+  (def- aosa1-tail-ok ((mw str) (al i64) (n i64) (anm str) (rep (map str any))) -> bool
+    (if (or (fx< n (fx+ 119 al)) (not (fx= (bytes-u16-at mw (fx+ 74 al)) 1)) (not (fx= (byte mw (fx+ 76 al)) 4)))
+      nil
+      (let* ((sl (bytes-u16-at mw (fx+ 117 al))) (p (fx+ (fx+ 119 al) sl)))
+        (if (or (fx> (fx+ p 26) n)
+                (not (fx= (bytes-u16-at mw p) 0)) (not (fx= (bytes-u16-at mw (fx+ p 2)) 0))
+                (not (fx= (bytes-u16-at mw (fx+ p 4)) 0)) (not (fx= (bytes-u16-at mw (fx+ p 6)) 0))
+                (not (fx= (bytes-u16-at mw (fx+ p 8)) 0)) (not (fx= (byte mw (fx+ p 10)) 1)))
+          nil
+          (let* ((u (fx+ p 11)) (udl (bytes-u16-at mw (fx+ u 13))) (d (fx+ (fx+ u 47) udl)))
+            (and (fx<= (fx+ d 2) n)
+                 (fx= (byte mw (fx+ u 1)) (ri rep "holder_req"))
+                 (fx= (byte mw (fx+ u 3)) (s/m-i64 rep "consent_mask" 1))
+                 (fx= (byte mw (fx+ u 4)) (s/m-i64 rep "media_mask" 1))
+                 (fx= (byte mw (fx+ u 5)) (s/m-i64 rep "cam_sinks" 1))
+                 (fx= (byte mw (fx+ u 6)) (s/m-i64 rep "mic_sinks" 1))
+                 (fx= (bytes-u16-at mw (fx+ u 7)) (ri rep "max_surfaces"))
+                 (fx= (bytes-u32-at mw (fx+ u 9)) (ri rep "max_frame_bytes"))
+                 (equal (sub mw (fx+ u 15) (fx+ (fx+ u 15) udl)) anm)
+                 (let ((mdl (bytes-u16-at mw d)))
+                   (and (fx= (fx+ (fx+ d 2) mdl) n)
+                        (equal (sub mw (fx+ d 2) n) anm)))))))))
+  ;; Verify complete AOSA1 binary manifest and bind all header, pubkey, entry, ceiling, and display_name fields to rep.
+  (def- aosa1-iso-if-ok ((mw str) (aid str) (anm str) (rep (map str any))) -> i64
     (let ((n (len mw)))
       (if (fx< n 10) -1
         (let ((al (bytes-u16-at mw 8)))
           (if (and (equal (sub mw 0 5) "AOSA1") (fx= (byte mw 5) 0) (fx= (bytes-u16-at mw 6) 1)
-                   (fx> al 0) (fx<= (fx+ 72 al) n)
+                   (fx> al 0) (fx<= (fx+ 74 al) n)
                    (equal (sub mw 10 (fx+ 10 al)) aid)
-                   (fx= (bytes-u32-at mw (fx+ 22 al)) svn) (fx= (bytes-u32-at mw (fx+ 26 al)) mos)
-                   (fx= (byte mw (fx+ 34 al)) tm) (fx= (byte mw (fx+ 35 al)) sp)
-                   (fx= (byte mw (fx+ 68 al)) tc) (fx= (byte mw (fx+ 71 al)) dsc))
+                   (fx= (bytes-u32-at mw (fx+ 22 al)) (ri rep "app_svn"))
+                   (fx= (bytes-u32-at mw (fx+ 26 al)) (ri rep "min_os_svn"))
+                   (fx= (byte mw (fx+ 34 al)) (ri rep "tier_mask"))
+                   (fx= (byte mw (fx+ 35 al)) (ri rep "sig_policy"))
+                   (zero-bytes-p mw (fx+ 36 al) 32)
+                   (fx= (byte mw (fx+ 68 al)) (ri rep "trust_class"))
+                   (fx= (byte mw (fx+ 71 al)) (ri rep "dom_sinks_cap"))
+                   (aosa1-tail-ok mw al n anm rep))
             (byte mw (fx+ 69 al)) -1)))))
   ;; Evaluate Root 14 (os-ba-launch-ok) for a store registry row using persisted digest, pinned anchor, and isolation.
   (def- launch-ok-p ((st s/UiKernelState) (r (map str any)) (reg-st i64)) -> bool
@@ -572,8 +620,7 @@
                     (rows (get ss "rows")) (hr (has rows aid)) (old (if hr (get rows aid) (map))) (rst (if hr (ri old "state") 0))
                     (upd (and hr (fx= rst 2))) (ol (and upd (not (null (get old "live")))))
                     (hwm (ri ss "hwm")) (cand (fx+ hwm 1)) (rdom (if upd (ri old "dom") cand))
-                    (iso (aosa1-iso-if-ok mw aid (ri rep "app_svn") (ri rep "min_os_svn") (ri rep "tier_mask")
-                           (ri rep "sig_policy") (ri rep "trust_class") (ri rep "dom_sinks_cap")))
+                    (iso (aosa1-iso-if-ok mw aid anm rep))
                     (pin-ok (and (fx= (ri rep "anchor_id_ok") 1) (equal (rs rep "anchor_key_id") (PINNED-STORE-ANCHOR-ID))
                                  (or (not (has rep "fixture_pin_ok")) (fx= (ri rep "fixture_pin_ok") 1))))
                     (pubp (s/m-i64 rep "pub_present" 1)))
@@ -734,21 +781,23 @@
         ((and (fx>= (vec-len args) 1) (stringp (vec-ref args 0)) (has rows (vec-ref args 0)))
          (let* ((aid (vec-ref args 0)) (r (get rows aid)) (rst (if (not (null (get r "updating"))) 0 (ri r "state"))))
            (if (or (not (null (get r "live"))) (not (null (get r "updating")))
-                   (has-pending-tok-p toks (map-keys toks) aid) (not (launch-ok-p st r rst)))
+                   (has-pending-tok-p toks (map-keys toks) aid (s/uikernelstate-boot-id st) fg (ri ss "rev"))
+                   (not (launch-ok-p st r rst)))
              (s/comm-err st "ERR_STATE")
              (let* ((epg (ri ss "nep")) (tid (ri ss "ntk"))
                     (tok (mk-tok st tid fg (ri ss "rev") (ri r "dom") aid epg (rs r "wasm_sha256")))
-                    (ss1 (put (put (put ss "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "toks" (put toks (str tid) tok))))
+                    (tks0 (retire-toks toks (map-keys toks) aid (ri r "dom")))
+                    (ss1 (put (put (put ss "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "toks" (put tks0 (str tid) tok))))
                (s/ok-out (put-fs st "v2_store" ss1) (map "relaunch" t "dom" (ri r "dom") "launch_token" tok))))))
         (t (s/comm-err st "ERR_PERM")))))
-  ;; Dispatch one V2 WM 2.0, Capability Clipboard, or AlienStore operation.
+  ;; Dispatch one V2 WM 2.0, Capability Clipboard, or AlienStore operation (strict TCB auth on all non-clip-rw ops).
   (def os-ui-v2-dispatch ((st s/UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (cond
+      ((or (equal op "ui_clip_write") (equal op "ui_clip_read")) (op-clip-rw st did gen op args))
+      ((not (or (fx= did 1) (fx= did 2) (fx= did 14))) (s/comm-err st "ERR_PERM"))
       ((or (equal op "ui_wm_snap") (equal op "ui_wm_work_area")) (op-wm-geom st op args))
       ((or (equal op "ui_ptr_ingress") (equal op "ui_ptr_dispatch") (equal op "ui_ptr_drain")) (op-wm-ptr st op args))
-      ((or (equal op "ui_clip_write") (equal op "ui_clip_read")) (op-clip-rw st did gen op args))
       ((or (equal op "ui_clip_paste_prompt") (equal op "ui_clip_paste_present") (equal op "ui_clip_grant_mint")) (op-clip-tcb st did op args))
-      ((not (or (fx= did 1) (fx= did 2) (fx= did 14))) (s/comm-err st "ERR_PERM"))
       ((equal op "ui_store_chunk") (op-store-chunk st args))
       ((equal op "ui_store_stage") (op-store-stage st args))
       ((or (equal op "ui_store_present") (equal op "ui_store_consent_decide") (equal op "ui_store_commit")) (op-store-decide-commit st op args))
