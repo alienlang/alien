@@ -1,4 +1,4 @@
-;;; Eleven bounded reproductions for the stiff solver numerical review.
+;;; Twelve bounded reproductions for the stiff solver numerical review.
 (import result :as r)
 (import macros)
 (import stiff_core :as s)
@@ -260,8 +260,38 @@
     (and (jac-near? big 0 0.0 1.0e-300) (jac-near? big 1 1.0 1.0e-3) (jac-near? root 0 0.0 1.0e-300)
          (jac-near? root 1 1.0 1.0e-3) (jac-near? edge 1 1.0 1.0e-3))))
 
+;; Huge derivative only at the exact start point (0, 0) and slope b elsewhere, isolating Radau's error-estimate retry.
+(def- spike-start-rhs ((a f64) (b f64)) -> s/Rhs
+  (lambda ((time f64) (y f64-vec)) -> f64-vec
+    (f64-vec-make 1 (if (and (f64= time 0.0) (f64= (f64-vec-ref y 0) 0.0)) a b))))
+
+;; Exact zero scalar Jacobian for the discontinuous-start retry reproducer.
+(def- zero-jac ((_time f64) (_y f64-vec)) -> f64-vec (f64-vec-make 1 0.0))
+
+;; Verifies an exact accepted/rejected step count and final state lane on a Radau retry run.
+(def- exact-radau? ((out (r/Result s/StiffRun str)) (time f64) (value f64) (acc i64) (rej i64)) -> bool
+  (match out
+    ((r/Err _) nil)
+    ((r/Ok v) (and (f64= (at v 0) time) (f64= (f64-vec-ref (at v 1) 0) value) (= (at v 2) acc) (= (at v 3) rej)))))
+
+;; When the error vector is finite but its scaled RMS norm overflows to +Inf, Radau must still execute its
+;; Hairer-Wanner retry rather than conflating a finite vector with a finite norm.
+(def review-radau-retry () -> bool
+  (let ((lim (s/stiff-default-limits)) (z (f64-vec-make 1 0.0)) (id (no-mass)))
+    (r/result-unwrap-or
+      (let-result ((o (s/stiff-options 1.0e-6 1.0e-6 1.0e-3 0.0 1.0))
+                   (tiny (s/stiff-options 1.0e-300 4.9406564584124654e-324 1.0e-3 0.0 1.0))
+                   (slim (s/stiff-limits 1024 2000)))
+        (let ((r1 (rad/stiff-radau-jac (spike-start-rhs 1.0e306 1.0) zero-jac 0.0 0.01 z id o lim))
+              (r2 (rad/stiff-radau-jac (spike-start-rhs 1.0e307 1.0) zero-jac 0.0 0.01 z id o lim))
+              (r3 (rad/stiff-radau-jac (spike-start-rhs 1.0e12 1.0e-300) zero-jac 0.0 0.01 z id tiny slim)))
+          (r/Ok (and (exact-radau? r1 0.01 0.01 3 0)
+                  (exact-radau? r2 0.01 0.01 3 0)
+                  (match r3 ((r/Err e) (equal e "radau: step underflow")) ((r/Ok _) nil)))))) nil)))
+
 ;; Every reproduction runs separately as well, so an old raise cannot mask later failures.
 (def main () -> str
   (if (and (review-lu) (review-scale) (review-step) (review-zeros) (review-clock) (review-probe) (review-initial-event)
-           (review-hidden-column) (review-wide-probe) (review-overflow-quotient) (review-color-fallback))
+           (review-hidden-column) (review-wide-probe) (review-overflow-quotient) (review-color-fallback)
+           (review-radau-retry))
     "STIFF_DAE_REVIEW_OK ALL_TESTS_PASSED" "FAIL stiff DAE review"))
