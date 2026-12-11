@@ -34,7 +34,7 @@
     qso-init-ctx qso-rekey-initial! qso-discard-hs-keys! qso-ku-retire-prev! qso-scrub-keys! qso-slots-live-p
     qso-seal-initial qso-open-initial qso-seal-hs qso-open-hs
     qso-seal-1rtt qso-open-1rtt-cur qso-open-1rtt-prev qso-open-1rtt-cand
-    qso-ku-commit-rx-and-respond-tx! qso-ku-advance-tx!
+    qso-ku-commit-rx-and-respond-tx! qso-ku-commit-port-epoch! qso-ku-advance-tx! qso-ku-advance-tx-port!
     qso-hp-mask qso-verify-retry-tag qso-compute-retry-tag
     qso-tls-step
     ;; Deterministic RFC 9001 server peer fixture for zero-I/O end-to-end & KeyUpdate tests
@@ -553,6 +553,33 @@
                  (qsocandtoken-next-phase tok)
                  (if rot-tx (fxxor (qsoctx-cur-tx-phase cr) 1) (qsoctx-cur-tx-phase cr))
                  t nil new-sl (cat "QPRV:" (str old-rx))))))))
+
+  ;; Trusted QuicCryptoPort adapter bridge for os_net_quic_v1 Q8-verified peer Key Update: validates all
+  ;; epoch/phase/session/gen/trigger-pn invariants BEFORE mutating or discarding any retained QHSF Handshake
+  ;; SecretSlot (zero stale-slot side effects on error; callers must still authenticate via qso-open-1rtt-cand).
+  (def qso-ku-commit-port-epoch! ((cr QsoCtx) (sid i64) (gen i64) (prev-ep i64) (next-ep i64)
+                                  (next-phase i64) (trig-pn i64) (valid bool)) -> (r/Result QsoCtx str)
+    (cond
+      ((not (app-1rtt-ready-p cr)) (r/Err "ERR_STATE"))
+      ((or (not valid) (fx< trig-pn 0)
+           (not (fx= sid (qsoctx-session-id cr)))
+           (not (fx= gen (qsoctx-gen cr)))
+           (not (fx= prev-ep (qsoctx-rx-ku-epoch cr)))
+           (not (fx= next-ep (fx+ (qsoctx-rx-ku-epoch cr) 1)))
+           (not (fx= next-phase (fxxor (qsoctx-cur-rx-phase cr) 1))))
+       (r/Err "ERR_PROTO"))
+      (t
+       (let ((c-clean (qso-discard-hs-keys! cr)))
+         (qso-ku-commit-rx-and-respond-tx! c-clean
+           (make-qsocandtoken sid gen prev-ep next-ep next-phase trig-pn t))))))
+
+  ;; Trusted QuicCryptoPort adapter bridge for os_net_quic_v1 Q8-confirmed local TX Key Update:
+  ;; validates 1-RTT readiness and tx_ku_epoch == rx_ku_epoch BEFORE discarding any retained QHSF slot.
+  (def qso-ku-advance-tx-port! ((cr QsoCtx)) -> (r/Result QsoCtx str)
+    (if (or (not (app-1rtt-ready-p cr))
+            (not (fx= (qsoctx-tx-ku-epoch cr) (qsoctx-rx-ku-epoch cr))))
+      (r/Err "ERR_STATE")
+      (qso-ku-advance-tx! (qso-discard-hs-keys! cr))))
 
   ;; Locally initiate a 1-RTT TX Key Update (RFC 9001 Section 6.2): requires handshake confirmed
   ;; (hs keys discarded) and tx_ku_epoch == rx_ku_epoch (no unconfirmed local update in flight).
