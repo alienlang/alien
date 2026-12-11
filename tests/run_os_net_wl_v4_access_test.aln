@@ -479,6 +479,75 @@
                   "AOSWL1 v2 self-contained buf encoder + validator matches immutable codec and rejects hostile mutations" ok)))
     ok))
 
+;; Construct a list of n dummy WlInitOp records for overflow regression testing.
+(def- mk-init-ops ((n i64) (acc (list wlp1/WlInitOp))) -> (list wlp1/WlInitOp)
+  (if (fx<= n 0)
+    acc
+    (mk-init-ops (fx- n 1) (cons (wlp1/make-wlinitop n 1) acc))))
+
+;; BugSwarm R390 regression tests: oversized firmware init-ops and multi-table (> 520 B) policies
+;; must fail closed with out[510..512) == 0 without trapping or overwriting out[508..510).
+(def- test-aoswl1-v2-buf-r390-overflow () -> bool !io
+  (let* ((ok t)
+         (pfo (wlp2/os-wl-demo-policy-v2-failover))
+         (b0 (wlp2/wlpolicyv2-base pfo))
+         (r0 (car (wlp1/wlpolicy-radios b0)))
+         (fw0 (car (wlp1/wlpolicy-fws b0)))
+         (w0 (car (wlp1/wlpolicy-wlans b0)))
+         (ww0 (car (wlp1/wlpolicy-wwans b0)))
+         ;; Case 1: nf = 1 with 100 init-ops (500 B of ops alone -> > 520 B total)
+         (fw-100 (wlp1/make-wlfwrow (wlp1/wlfwrow-radio-id fw0) (wlp1/wlfwrow-fw-id fw0)
+                                    (wlp1/wlfwrow-fw-mode fw0) (wlp1/wlfwrow-max-bytes fw0)
+                                    (wlp1/wlfwrow-sha256 fw0) (mk-init-ops 100 nil)))
+         (b-100 (wlp1/make-wlpolicy 1 1 (list r0) (list fw-100) nil nil nil nil))
+         (p-100 (wlp2/make-wlpolicyv2 b-100 0 1 0 0 0 0 (list (wlp2/make-wlradioext 0 0)) nil nil))
+         ((buf1 !u8-vec) (u8-vec-set-u16 (u8-vec-make 520 0) 508 42405))
+         ((out1 !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-100 buf1))
+         (ok (chk (and (fx= (u8-vec-u16-at out1 510) 0) (fx= (u8-vec-u16-at out1 508) 42405))
+                  "R390 nf=1 with 100 init-ops returns out[510]==0 without overwriting out[508]" ok))
+         ;; Case 2: nr = 4, nf = 2, nw = 4 (32 B SSIDs), nww = 2 (63 B APNs) (> 520 B total)
+         (ssid32 (rep-bytes 32 65 (strbuf-new 32)))
+         (apn63 (rep-bytes 63 97 (strbuf-new 63)))
+         (w32 (wlp1/make-wlanprofrow 1 1 1 1 0 ssid32))
+         (ww63 (wlp1/make-wwanapnrow 1 2 2 1 0 310 260 3 apn63 1048576))
+         (b-big (wlp1/make-wlpolicy 9 1 (list r0 r0 r0 r0) (list fw0 fw0)
+                                    (list w32 w32 w32 w32) nil nil (list ww63 ww63)))
+         (p-big (wlp2/make-wlpolicyv2 b-big 4 1 1 2 10 20
+                                      (list (wlp2/make-wlradioext 0 0) (wlp2/make-wlradioext 1 0)
+                                            (wlp2/make-wlradioext 2 0) (wlp2/make-wlradioext 3 0))
+                                      nil
+                                      (list (wlp2/make-wlanprofext 0 0 0 0) (wlp2/make-wlanprofext 1 0 0 0)
+                                            (wlp2/make-wlanprofext 2 0 0 0) (wlp2/make-wlanprofext 3 0 0 0))))
+         ((buf2 !u8-vec) (u8-vec-set-u16 (u8-vec-make 520 0) 508 42405))
+         ((out2 !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-big buf2))
+         (ok (chk (and (fx= (u8-vec-u16-at out2 510) 0) (fx= (u8-vec-u16-at out2 508) 42405))
+                  "R390 nr=4,nf=2,nw=4(32B),nww=2(63B) returns out[510]==0 without trap or cursor clobber" ok))
+         ;; Case 3 (Opus M1/M2 & Sol M9): hostile scalar widths (rfkill=256, dev-class=65557, v4-flags=260,
+         ;; default non-canonical v2, and zero fw_id at off+4) must fail closed with 0 and NEVER trap!
+         (b-rfk256 (wlp1/make-wlpolicy 1 256 (list r0) nil nil nil nil nil))
+         (p-rfk256 (wlp2/make-wlpolicyv2 b-rfk256 4 1 1 2 10 20 (list (wlp2/make-wlradioext 0 0)) nil nil))
+         (r-badcls (wlp1/make-wlradiorow 1 65557 101 201 42 43 135 2 32))
+         (p-badcls (wlp2/make-wlpolicyv2 (wlp1/make-wlpolicy 1 1 (list r-badcls) nil nil nil nil nil)
+                                         4 1 1 2 10 20 (list (wlp2/make-wlradioext 0 0)) nil nil))
+         (p-badv4f (wlp2/make-wlpolicyv2 b0 260 1 1 2 10 20 (wlp2/wlpolicyv2-radio-exts pfo) nil (wlp2/wlpolicyv2-wlan-exts pfo)))
+         (p-defv2 (wlp2/os-wl-policy-v2-from-v1 (wlp1/make-wlpolicy 1 1 (list r0) nil nil nil nil nil)))
+         ((o-rfk !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-rfk256 (u8-vec-make 520 0)))
+         ((o-cls !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-badcls (u8-vec-make 520 0)))
+         ((o-v4f !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-badv4f (u8-vec-make 520 0)))
+         ((o-def !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-defv2 (u8-vec-make 520 0)))
+         ((o-good !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! pfo (u8-vec-make 520 0)))
+         (glen (u8-vec-u16-at o-good 510))
+         ;; Zero out fw_id at off+4 (radios end at 13+66=79, nf at 79..81, fw row at 81, fw_id at 85)
+         ((o-fw0 !u8-vec) (u8-vec-set-u32 (u8-vec-copy (u8-vec-make glen 0) 0 o-good 0 glen) 85 0))
+         (ok (chk (and (fx= (u8-vec-u16-at o-rfk 510) 0)
+                       (fx= (u8-vec-u16-at o-cls 510) 0)
+                       (fx= (u8-vec-u16-at o-v4f 510) 0)
+                       (fx= (u8-vec-u16-at o-def 510) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf o-fw0 glen) 0)
+                       (fx> (len (wlp1/wlanprofrow-ssid w0)) 0) (fx> (len (wlp1/wwanapnrow-apn ww0)) 0))
+                  "R390+M1/M2/M9 hostile rfkill=256, dev-class=65557, v4-flags=260, default v2 & fw_id=0 fail closed" ok)))
+    ok))
+
 ;; CLI entrypoint for Wave awl-v4-0 verification gate.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (sys-argv))
@@ -490,6 +559,7 @@
          (ok (and (test-aosn1-v7) ok))
          (ok (and (test-aoswl1-v2-and-joint-gate) ok))
          (ok (and (test-aoswl1-v2-buf-parity) ok))
+         (ok (and (test-aoswl1-v2-buf-r390-overflow) ok))
          (ok (if req-lean
                (and (test-lean-v4) ok)
                (progn (print "[SKIP] os_net_wl_v4_access Lean 4 proof check: pass --require-lean to enable") ok))))

@@ -1615,6 +1615,8 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_e2e_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \

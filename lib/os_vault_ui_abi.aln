@@ -19,6 +19,7 @@
     VLT-KIND-OS-UNLOCK-ROTATE VLT-KIND-OS-VOLUME VLT-KIND-OS-WIFI VLT-KIND-OS-SSH VLT-KIND-OS-RECOVERY
     VLT-KIND-APP-LOGIN VLT-KIND-APP-TOKEN
     VLT-KIND-SITE-PASSWORD VLT-KIND-SITE-PASSKEY VLT-KIND-SITE-TOTP VLT-KIND-SITE-API-KEY
+    VLT-KIND-OS-BLE-BOND
     ;; Operation bits, auth modes, decisions, scopes & consent targets
     VLT-OP-CREATE VLT-OP-UPDATE-META VLT-OP-UPDATE-SENSITIVE VLT-OP-DELETE
     VLT-OP-REVEAL VLT-OP-SIGN VLT-OP-ROTATE
@@ -29,6 +30,7 @@
     ;; Domains (Section 6.1)
     VLT-DOM-KERNEL VLT-DOM-FILES VLT-DOM-BROWSER VLT-DOM-INSPECTOR VLT-DOM-ALIEN-AI
     VLT-DOM-DISPLAY VLT-DOM-MEDIA VLT-DOM-UI-DECODE VLT-DOM-VAULTD VLT-DOM-ALIEN-KEY VLT-DOM-WLAND
+    VLT-DOM-BLED
     ;; Health & audit event constants
     VLT-HEALTH-OK VLT-HEALTH-WEAK VLT-HEALTH-REUSED VLT-HEALTH-OLD
     VLT-AUDIT-MINTED VLT-AUDIT-RESERVED VLT-AUDIT-PUBLISHED VLT-AUDIT-CANCELLED
@@ -63,7 +65,8 @@
     vaultauditsummary-seq vaultauditsummary-now-ms vaultauditsummary-event-kind
     vaultauditsummary-agent-dom vaultauditsummary-entry-id vaultauditsummary-lease-id
     vaultauditsummary-target-display vaultauditsummary-outcome-tag
-    vlt-cat-tag vlt-kind-tag vlt-auth-mode-tag vlt-audit-tag)
+    vlt-cat-tag vlt-kind-tag vlt-auth-mode-tag vlt-audit-tag
+    vlt-kind-ble-bond-p vlt-kind-revealable-p vlt-kind-exportable-p vlt-kind-delegable-p)
 
   ;; Maximum positive 52-bit authority identifier (ACC_MAX_ID).
   (def VLT-MAX-ID () -> i64 4503599627370495)
@@ -116,6 +119,8 @@
   (def VLT-KIND-SITE-PASSKEY () -> i64 9)
   (def VLT-KIND-SITE-TOTP () -> i64 10)
   (def VLT-KIND-SITE-API-KEY () -> i64 11)
+  ;; PREREQ-BLE-BOND: persistent BLE bond credential kind (non-revealable, non-exportable, non-delegable).
+  (def VLT-KIND-OS-BLE-BOND () -> i64 12)
 
   ;; Operation bits (Section 6.1).
   (def VLT-OP-CREATE () -> i64 1)
@@ -157,6 +162,8 @@
   (def VLT-DOM-VAULTD () -> i64 18)
   (def VLT-DOM-ALIEN-KEY () -> i64 19)
   (def VLT-DOM-WLAND () -> i64 43)
+  ;; Trusted BLE HCI/GATT/LESC broker domain ID (aligned with os_net_wl_abi/DOM-BLED).
+  (def VLT-DOM-BLED () -> i64 45)
 
   ;; Health flags bitmask on VaultEntrySummary.
   (def VLT-HEALTH-OK () -> i64 0)
@@ -291,7 +298,24 @@
       ((fx= k 9) "Passkey")
       ((fx= k 10) "TOTP 2FA")
       ((fx= k 11) "API Key")
+      ((fx= k 12) "BLE Bond")
       (t "Unknown")))
+
+  ;; True iff credential kind k is the PREREQ-BLE-BOND persistent BLE bond kind (12).
+  (def vlt-kind-ble-bond-p ((k i64)) -> bool
+    (fx= k (VLT-KIND-OS-BLE-BOND)))
+
+  ;; True iff credential kind k is eligible for VLT-OP-REVEAL (forbids OS secrets, Passkeys, and BLE bonds).
+  (def vlt-kind-revealable-p ((k i64)) -> bool
+    (or (fx= k 5) (fx= k 6) (fx= k 7) (fx= k 8) (fx= k 10) (fx= k 11)))
+
+  ;; True iff credential kind k is eligible for generic vault export (forbids all OS kinds, Passkeys, and BLE bonds).
+  (def vlt-kind-exportable-p ((k i64)) -> bool
+    (or (fx= k 6) (fx= k 7) (fx= k 8) (fx= k 10) (fx= k 11)))
+
+  ;; True iff credential kind k is eligible for blind agent delegation (forbids all OS kinds and BLE bonds).
+  (def vlt-kind-delegable-p ((k i64)) -> bool
+    (or (fx= k 6) (fx= k 7) (fx= k 8) (fx= k 9) (fx= k 10) (fx= k 11)))
 
   ;; Short human-readable label for a blind auth mode code.
   (def vlt-auth-mode-tag ((m i64)) -> str
