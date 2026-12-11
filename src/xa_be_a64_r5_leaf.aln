@@ -122,9 +122,7 @@
 ;; NEON op 0 (SubtractGreen), parallel ops 2/3/4/8/9 (4px/iter), serial ops 1/7/11 (uabd+addv+csel).
 (def- xa-r5a-vp8l-xform-ir (lbl)
   (let ((a0 (->> (list (list 'lbl lbl))
-              (cons '(sub-i 31 31 16))
-              (cons '(movz 5 65281 0)) (cons '(movk 5 65281 1)) (cons '(movk 5 65285 2)) (cons '(movk 5 65285 3))
-              (cons '(movz 6 65289 0)) (cons '(movk 6 65289 1)) (cons '(movk 6 65293 2)) (cons '(movk 6 65293 3)))))
+              (cons '(sub-i 31 31 16)))))
     (reverse
       (->> a0
         (cons '(ubfm 0 0 0 7))
@@ -144,6 +142,8 @@
         ;; Op 0: SubtractGreen 4px/iter via tbl mask [1,ff,1,ff, 5,ff,5,ff, 9,ff,9,ff, 13,ff,13,ff].
         (cons '(lbl ".Lr5v_g"))
         (cons '(cmp-i 3 4)) (cons '(bcond "lo" ".Lr5v_zero"))
+        (cons '(movz 5 65281 0)) (cons '(movk 5 65281 1)) (cons '(movk 5 65285 2)) (cons '(movk 5 65285 3))
+        (cons '(movz 6 65289 0)) (cons '(movk 6 65289 1)) (cons '(movk 6 65293 2)) (cons '(movk 6 65293 3))
         (cons '(str-x 5 31 0)) (cons '(str-x 6 31 8)) (cons '(ldr-q 2 31 0))
         (cons '(ubfm 7 3 2 63)) (cons '(ubfm 7 7 62 61)) (cons '(mov-rr 0 7))
         (cons '(lbl ".Lr5v_glp"))
@@ -203,19 +203,19 @@
         (cons '(lbl ".Lr5v_zero")) (cons '(movz 0 0 0))
         (cons '(lbl ".Lr5v_ret")) (cons '(add-i 31 31 16)) (cons '(str-x 31 28 224)) (cons '(ret))))))
 
-;; Emit `rt_r5_idct8x8_hw(x0=dp, x1=stride4, x2=cp, x3=mode) -> x0=1` (NEON 32-bit exact IDCT).
+;; Emit `rt_r5_idct8x8_hw(x0=dp, x1=stride4, x2=cp, x3=mode) -> x0=1` (or `x0=0` if any |c| > 1023).
 ;; Uses 4-col NEON v-mul/v-mla in s4 (zero 16-bit pre-adds!) with exact Loeffler dot-product matrix.
 (def- xa-r5a-idct8x8-ir (lbl)
-  ;; Clean stub returning 0 initially? No, implement full NEON 8x8 IDCT using sxtl + v-mul/v-mla s4!
   ;; Stack: 512B ([sp+0..255]=64 i32 ws after Pass 1, [sp+256..511]=64 i32 coeffs).
-  ;; Pass 1 processes 4 cols at a time (c=0, 4); Pass 2 processes 4 rows at a time after transpose!
+  ;; Pass 1 processes 4 cols at a time (c=0, 4); Pass 2 processes 4 rows at a time after transpose.
   (let* ((a0 (->> (list (list 'lbl lbl))
                (cons '(sub-i 31 31 512))
-               ;; Load 64 i64 coeffs from [x2] -> 64 i32s at [sp+256..511].
-               (cons '(add-i 4 31 256)) (cons '(mov-rr 5 2)) (cons '(movz 6 64 0))
+               ;; Single-pass load + range check (all 64 i64s in [-1024, 1023]) -> 64 i32s at [sp+256..511].
+               (cons '(add-i 4 31 256)) (cons '(mov-rr 5 2)) (cons '(movz 6 64 0)) (cons '(movz 8 0 0))
                (cons '(lbl ".Lr5i_ld"))
-               (cons '(ldr-w 7 5 0)) (cons '(str-w 7 4 0))
-               (cons '(add-i 5 5 8)) (cons '(add-i 4 4 4)) (cons '(sub-i 6 6 1)) (cons '(cbnz 6 ".Lr5i_ld"))))
+               (cons '(ldr-x 7 5 0)) (cons '(add-i 9 7 1024)) (cons '(orr-r 8 8 9)) (cons '(str-w 7 4 0))
+               (cons '(add-i 5 5 8)) (cons '(add-i 4 4 4)) (cons '(sub-i 6 6 1)) (cons '(cbnz 6 ".Lr5i_ld"))
+               (cons '(ubfm 8 8 11 63)) (cons '(cbnz 8 ".Lr5i_fail"))))
          ;; Pass 1 loop (x6=0 then 16 byte offset for lo4 / hi4 cols): reads [sp+256+r*32+x6], writes [sp+r*32+x6].
          (a1 (xa-r5a-idct-pass-onto a0 ".Lr5i_p1" 256 0 1024 11))
          ;; Transpose 8x8 i32 from [sp+0..255] -> [sp+256..511].
@@ -229,7 +229,7 @@
                (cons '(add-i 6 6 1)) (cons '(cmp-i 6 64)) (cons '(bcond "lo" ".Lr5i_tr"))))
          ;; Pass 2 loop: reads [sp+256+r*32+x6], writes [sp+r*32+x6] (bias=131072, shift=18).
          (a3 (xa-r5a-idct-pass-onto a2 ".Lr5i_p2" 256 0 131072 18)))
-    ;; Transpose + add 128 + clamp [0,255] -> store 2 i32s per row into [x0 + r*x1*4].
+    ;; Transpose + add 128 + clamp [0,255] -> store 8 bytes per row into [x0 + r*x1*4].
     (reverse
       (->> a3
         (cons '(ubfm 1 1 62 61))
@@ -248,7 +248,9 @@
         (cons '(add-r 11 0 7)) (cons '(str-b 10 11 0))
         (cons '(add-i 7 7 1)) (cons '(cmp-i 7 8)) (cons '(bcond "lo" ".Lr5i_stc"))
         (cons '(add-r 0 0 1)) (cons '(add-i 6 6 1)) (cons '(cmp-i 6 8)) (cons '(bcond "lo" ".Lr5i_st"))
-        (cons '(add-i 31 31 512)) (cons '(movz 0 1 0)) (cons '(str-x 31 28 224)) (cons '(ret))))))
+        (cons '(movz 0 1 0)) (cons '(b ".Lr5i_ret"))
+        (cons '(lbl ".Lr5i_fail")) (cons '(movz 0 0 0))
+        (cons '(lbl ".Lr5i_ret")) (cons '(add-i 31 31 512)) (cons '(str-x 31 28 224)) (cons '(ret))))))
 
 ;; Helper: load signed 16-bit immediate c into GPR x14 and broadcast to NEON v28.4s.
 (def- xa-r5a-dup-s4 (vreg c acc)
@@ -310,9 +312,7 @@
       (cons '(v-sub s4 0 21 24)) (cons (xa-r5a-r2 sshr-base 0 0)) (cons '(str-q 0 7 128))
       (cons '(add-i 6 6 16)) (cons '(cmp-i 6 32)) (cons (list 'bcond "lo" lhead)))))
 
-;; Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=mode) -> x0=0` (uses exact scalar fallback
-;; or NEON; returning 0 delegates cleanly to exact rt_w1r5_fdct8x8_sw per R5-3 contract).
-;; Here we emit full NEON 8x8 FDCT Pass 1 + Pass 2 + exact quantize + zigzag returning 1!
+;; Emit one NEON 8-col (2 x 4-col) exact s4 FDCT pass from [sp+in-off] to [sp+out-off] (Pass 1 when p2=nil, Pass 2 when p2=t).
 (def- xa-r5a-fdct-pass-onto (acc pfx in-off out-off p2)
   (let* ((bias (if p2 16384 1024))
          (sh (if p2 15 11))
@@ -361,7 +361,7 @@
       (cons '(v-add s4 27 27 28)) (cons (xa-r5a-r2 sshr-ac 27 27)) (cons '(str-q 27 7 32))
       (cons '(add-i 6 6 16)) (cons '(cmp-i 6 32)) (cons (list 'bcond "lo" lhead)))))
 
-;; Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=mode) -> x0=1`.
+;; Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (zero divides, zero x16).
 (def- xa-r5a-fdct8x8-ir (lbl)
   (let* (;; Load 8x8 u8s - 128 transposed into [sp+256..511] (so rows become cols for Pass 1).
          (a0 (->> (list (list 'lbl lbl))
@@ -386,7 +386,7 @@
                (cons '(add-i 10 31 256)) (cons '(add-r 10 10 12)) (cons '(str-w 11 10 0))
                (cons '(add-i 6 6 1)) (cons '(cmp-i 6 64)) (cons '(bcond "lo" ".Lr5f_tr"))))
          (a3 (xa-r5a-fdct-pass-onto a2 ".Lr5f_p2" 256 0 t)))
-    ;; Quantize + zigzag scatter 64 i32s from [sp+0..255] into x0[x1..x1+63], last_nz -> x0[0].
+    ;; Divide-free quantize (24-bit reciprocal table in x5) + zigzag scatter 64 i32s into x0[x1..x1+63], last_nz -> x0[0].
     (reverse
       (->> a3
         (cons '(ubfm 1 1 61 60)) (cons '(add-r 1 0 1))
@@ -399,22 +399,23 @@
         (cons '(sub-r 9 31 9)) (cons '(movz 11 1 0))
         (cons '(lbl ".Lr5f_pos"))
         (cons '(ubfm 12 10 62 61)) (cons '(add-r 9 9 12)) (cons '(ubfm 9 9 3 63))
-        (cons '(udiv 9 9 10))
+        (cons '(add-r 12 5 12)) (cons '(ldr-w 12 12 0))
+        (cons '(mul 9 9 12)) (cons '(ubfm 9 9 24 63))
         (cons '(cbz 11 ".Lr5f_sgn")) (cons '(sub-r 9 31 9))
         (cons '(lbl ".Lr5f_sgn"))
-        ;; Compute zz from nat (x6): r=x6>>3, c=x6&7, s=r+c.
+        ;; Compute zz from nat (x6): r=x6>>3 (x12), c=x6&7 (x13), s=r+c (x14); uses x10 as temp (never x16!).
         (cons '(ubfm 12 6 3 5)) (cons '(ubfm 13 6 0 2)) (cons '(add-r 14 12 13))
         (cons '(cmp-i 14 7)) (cons '(bcond "gt" ".Lr5f_hi"))
         (cons '(add-i 7 14 1)) (cons '(mul 7 14 7)) (cons '(ubfm 7 7 1 63))
-        (cons '(ubfm 16 14 0 0)) (cons '(cbnz 16 ".Lr5f_lo1")) (cons '(add-r 7 7 13)) (cons '(b ".Lr5f_zok"))
+        (cons '(ubfm 10 14 0 0)) (cons '(cbnz 10 ".Lr5f_lo1")) (cons '(add-r 7 7 13)) (cons '(b ".Lr5f_zok"))
         (cons '(lbl ".Lr5f_lo1")) (cons '(add-r 7 7 12)) (cons '(b ".Lr5f_zok"))
         (cons '(lbl ".Lr5f_hi"))
-        (cons '(movz 7 14 0)) (cons '(sub-r 7 7 14)) (cons '(add-i 8 7 1)) (cons '(add-i 16 7 2))
-        (cons '(mul 8 8 16)) (cons '(ubfm 8 8 1 63)) (cons '(movz 7 64 0)) (cons '(sub-r 7 7 8))
-        (cons '(sub-i 16 14 7))
+        (cons '(movz 7 14 0)) (cons '(sub-r 7 7 14)) (cons '(add-i 8 7 1)) (cons '(add-i 10 7 2))
+        (cons '(mul 8 8 10)) (cons '(ubfm 8 8 1 63)) (cons '(movz 7 64 0)) (cons '(sub-r 7 7 8))
+        (cons '(sub-i 10 14 7))
         (cons '(ubfm 8 14 0 0)) (cons '(cbnz 8 ".Lr5f_hi1"))
-        (cons '(sub-r 13 13 16)) (cons '(add-r 7 7 13)) (cons '(b ".Lr5f_zok"))
-        (cons '(lbl ".Lr5f_hi1")) (cons '(sub-r 12 12 16)) (cons '(add-r 7 7 12))
+        (cons '(sub-r 13 13 10)) (cons '(add-r 7 7 13)) (cons '(b ".Lr5f_zok"))
+        (cons '(lbl ".Lr5f_hi1")) (cons '(sub-r 12 12 10)) (cons '(add-r 7 7 12))
         (cons '(lbl ".Lr5f_zok"))
         (cons '(ubfm 8 7 61 60)) (cons '(add-r 8 1 8)) (cons '(str-x 9 8 0))
         (cons '(cbz 9 ".Lr5f_nq")) (cons '(cmp-r 7 15)) (cons '(bcond "le" ".Lr5f_nq")) (cons '(mov-rr 15 7))
@@ -423,36 +424,214 @@
         (cons '(str-x 15 0 0))
         (cons '(add-i 31 31 512)) (cons '(movz 0 1 0)) (cons '(str-x 31 28 224)) (cons '(ret))))))
 
-;; Emit `rt_r5_vp8_lpf_hw(x0=mcm, x1=dp, x2=stride, x3=blh) -> x0=cnt` (NEON H-16 / H-8 fast flat-skip + exact filter).
-;; Returns 0 for vertical so exact scalar handles V, or executes NEON H-16/H-8 fast path returning cnt!
+;; Helper: apply signed saturating delta d (v20) to u8 vector reg r (via XOR 0x80 with v29): add when add-p, else sub.
+(def- xa-r5a-lpf-apply (r d add-p acc)
+  (->> acc
+    (cons (list 'v-eor 'b16 r r 29))
+    (cons (xa-r5a-r3 (if add-p 1310723072 1310731264) r r d))
+    (cons (list 'v-eor 'b16 r r 29))))
+
+;; Helper: compute MB filter delta v20 = sqxtn/2(sshr.8h(a_nh_lo/hi (v18/v19) * fac + 63 (v21), 7)).
+(def- xa-r5a-lpf-mb-delta (fac acc)
+  (->> acc
+    (cons (list 'movz 14 fac 0)) (cons (xa-r5a-r2 1308756992 28 14))
+    (cons (xa-r5a-r3 1314954240 20 18 28)) (cons (xa-r5a-r3 1314954240 28 19 28))
+    (cons '(v-add h8 20 20 21)) (cons '(v-add h8 28 28 21))
+    (cons (xa-r5a-r2 1327039488 20 20)) (cons (xa-r5a-r2 1327039488 28 28))
+    (cons (xa-r5a-r2 237062144 20 20)) (cons (xa-r5a-r2 1310803968 20 28))))
+
+;; Helper: transpose 8x8 u8 in v0..v7 in-place (uses v16..v23; leaves rows 0..7 in v0..v7 low 64 bits).
+(def- xa-r5a-lpf-tr8x8 (acc)
+  (->> acc
+    (cons (xa-r5a-r3 1308633088 16 0 1)) (cons (xa-r5a-r3 1308649472 17 0 1))
+    (cons (xa-r5a-r3 1308633088 18 2 3)) (cons (xa-r5a-r3 1308649472 19 2 3))
+    (cons (xa-r5a-r3 1308633088 20 4 5)) (cons (xa-r5a-r3 1308649472 21 4 5))
+    (cons (xa-r5a-r3 1308633088 22 6 7)) (cons (xa-r5a-r3 1308649472 23 6 7))
+    (cons (xa-r5a-r3 1312827392 0 16 18)) (cons (xa-r5a-r3 1312843776 2 16 18))
+    (cons (xa-r5a-r3 1312827392 1 17 19)) (cons (xa-r5a-r3 1312843776 3 17 19))
+    (cons (xa-r5a-r3 1312827392 4 20 22)) (cons (xa-r5a-r3 1312843776 6 20 22))
+    (cons (xa-r5a-r3 1312827392 5 21 23)) (cons (xa-r5a-r3 1312843776 7 21 23))
+    (cons (xa-r5a-r3 1317021696 16 0 4)) (cons (xa-r5a-r3 1317038080 20 0 4))
+    (cons (xa-r5a-r3 1317021696 17 1 5)) (cons (xa-r5a-r3 1317038080 21 1 5))
+    (cons (xa-r5a-r3 1317021696 18 2 6)) (cons (xa-r5a-r3 1317038080 22 2 6))
+    (cons (xa-r5a-r3 1317021696 19 3 7)) (cons (xa-r5a-r3 1317038080 23 3 7))
+    (cons '(v-mov 0 16)) (cons '(v-mov 1 17)) (cons '(v-mov 2 18)) (cons '(v-mov 3 19))
+    (cons '(v-mov 4 20)) (cons '(v-mov 5 21)) (cons '(v-mov 6 22)) (cons '(v-mov 7 23))))
+
+;; Helper: zero upper 8 bytes of v25 (fmask) unconditionally when eight-only, else when x4 != 16.
+(def- xa-r5a-lpf-mask8 (eight-only l8 acc)
+  (if eight-only
+    (cons (xa-r5a-r3 1321216000 25 25 30) acc)
+    (->> acc (cons '(cmp-i 4 16)) (cons (list 'bcond "eq" l8))
+      (cons (xa-r5a-r3 1321216000 25 25 30)) (cons (list 'lbl l8)))))
+
+;; Core NEON RFC 6386 VP8 normal filter on 16 (or 8) parallel lanes in v0..v7 (p3..q3).
+;; Inputs: x5=lim, x6=thresh2, x8=hev, x10=is_mb, x4=cnt. Sets x12=nonhev_any; jumps to lskip if fmask==0.
+(def- xa-r5a-lpf-core (pfx lskip eight-only acc)
+  (let ((l8 (cat pfx "_8")) (lin (cat pfx "_in")) (ldone (cat pfx "_dn")))
+    (->> acc
+      (cons '(v-movi0 30))
+      (cons '(movz 14 128 0)) (cons (xa-r5a-r2 1308691456 29 14))
+      ;; v18 = max(|p1-p0|, |q1-q0|); v24 = hev_mask (0xFF where > hev).
+      (cons (xa-r5a-r3 1847620608 16 2 3)) (cons (xa-r5a-r3 1847620608 17 4 5))
+      (cons (xa-r5a-r3 1847616512 18 16 17))
+      (cons (xa-r5a-r2 1308691456 28 8))
+      (cons (xa-r5a-r3 1847602176 24 18 28)) (cons '(v-cmeq b16 24 24 30))
+      (cons '(v-cmeq b16 28 30 30)) (cons '(v-eor b16 24 24 28))
+      ;; Finish interior max across p2-p1, q2-q1, p3-p2, q3-q2 -> v25 = int_ok.
+      (cons (xa-r5a-r3 1847620608 16 1 2)) (cons (xa-r5a-r3 1847616512 18 18 16))
+      (cons (xa-r5a-r3 1847620608 16 5 6)) (cons (xa-r5a-r3 1847616512 18 18 16))
+      (cons (xa-r5a-r3 1847620608 16 0 1)) (cons (xa-r5a-r3 1847616512 18 18 16))
+      (cons (xa-r5a-r3 1847620608 16 6 7)) (cons (xa-r5a-r3 1847616512 18 18 16))
+      (cons (xa-r5a-r2 1308691456 28 5))
+      (cons (xa-r5a-r3 1847602176 25 18 28)) (cons '(v-cmeq b16 25 25 30))
+      ;; edge_ok: 4*|p0-q0| + |p1-q1| <= thresh2 -> (thresh2+1) > sum in exact 8h.
+      (cons (xa-r5a-r3 1847620608 16 3 4)) (cons (xa-r5a-r3 1847620608 17 2 5))
+      (cons '(add-i 14 6 1)) (cons (xa-r5a-r2 1308756992 28 14))
+      (cons (xa-r5a-r2 789095424 18 16)) (cons (xa-r5a-r2 789095424 19 17))
+      (cons (xa-r5a-r2 1326601216 18 18)) (cons '(v-add h8 18 18 19))
+      (cons (xa-r5a-r3 1314927616 20 28 18))
+      (cons (xa-r5a-r2 1862837248 18 16)) (cons (xa-r5a-r2 1862837248 19 17))
+      (cons (xa-r5a-r2 1326601216 18 18)) (cons '(v-add h8 18 18 19))
+      (cons (xa-r5a-r3 1314927616 21 28 18))
+      (cons (xa-r5a-r2 237062144 26 20)) (cons (xa-r5a-r2 1310803968 26 21))
+      (cons '(v-and b16 25 25 26))
+      ;; Zero upper 8 bytes of fmask when in 8-lane mode, then early-exit if fmask==0.
+      (xa-r5a-lpf-mask8 eight-only l8)
+      (cons (xa-r5a-r2 1848682496 28 25)) (cons '(v-umov-s 14 28 0)) (cons (list 'cbz 14 lskip))
+      ;; x12 = nonhev_any = umaxv(fmask & ~hev_mask).
+      (cons (xa-r5a-r3 1314921472 26 25 24))
+      (cons (xa-r5a-r2 1848682496 28 26)) (cons '(v-umov-s 12 28 0))
+      ;; Exact a = clamp_s8(3*(q0-p0) + clamp_s8(p1-q1)) & fmask -> v27; also keep 3*(q0-p0) in v16/v17.
+      (cons '(v-eor b16 18 2 29)) (cons '(v-eor b16 19 5 29))
+      (cons (xa-r5a-r3 1310731264 20 18 19))
+      (cons (xa-r5a-r2 252224512 18 20)) (cons (xa-r5a-r2 1325966336 19 20))
+      (cons '(movz 14 3 0)) (cons (xa-r5a-r2 1308756992 28 14))
+      (cons (xa-r5a-r2 789095424 16 4)) (cons (xa-r5a-r2 789095424 20 3))
+      (cons '(v-sub h8 16 16 20)) (cons (xa-r5a-r3 1314954240 16 16 28))
+      (cons (xa-r5a-r2 1862837248 17 4)) (cons (xa-r5a-r2 1862837248 20 3))
+      (cons '(v-sub h8 17 17 20)) (cons (xa-r5a-r3 1314954240 17 17 28))
+      (cons '(v-add h8 18 18 16)) (cons '(v-add h8 19 19 17))
+      (cons (xa-r5a-r2 237062144 27 18)) (cons (xa-r5a-r2 1310803968 27 19))
+      (cons '(v-and b16 27 27 25))
+      ;; HEV deltas: v22 = (a +_s 4) >> 3, v23 = (a +_s 3) >> 3.
+      (cons '(movz 14 4 0)) (cons (xa-r5a-r2 1308691456 28 14))
+      (cons (xa-r5a-r3 1310723072 22 27 28)) (cons (xa-r5a-r2 1326253056 22 22))
+      (cons '(movz 14 3 0)) (cons (xa-r5a-r2 1308691456 28 14))
+      (cons (xa-r5a-r3 1310723072 23 27 28)) (cons (xa-r5a-r2 1326253056 23 23))
+      (cons (list 'cbz 10 lin))
+      ;; --- MB branch ---
+      (cons (xa-r5a-r3 1314921472 26 27 24))
+      (cons (xa-r5a-r2 252224512 18 26)) (cons (xa-r5a-r2 1325966336 19 26))
+      (cons '(movz 14 63 0)) (cons (xa-r5a-r2 1308756992 21 14))
+      (xa-r5a-lpf-mb-delta 27)
+      (cons '(v-mov 28 24)) (cons '(v-bsl b16 28 23 20)) (xa-r5a-lpf-apply 3 28 t)
+      (cons '(v-mov 28 24)) (cons '(v-bsl b16 28 22 20)) (xa-r5a-lpf-apply 4 28 nil)
+      (cons (list 'cbz 12 ldone))
+      (xa-r5a-lpf-mb-delta 18) (xa-r5a-lpf-apply 2 20 t) (xa-r5a-lpf-apply 5 20 nil)
+      (xa-r5a-lpf-mb-delta 9) (xa-r5a-lpf-apply 1 20 t) (xa-r5a-lpf-apply 6 20 nil)
+      (cons (list 'b ldone))
+      ;; --- Inner branch ---
+      (cons (list 'lbl lin))
+      (cons (xa-r5a-r2 237062144 27 16)) (cons (xa-r5a-r2 1310803968 27 17))
+      (cons '(v-and b16 27 27 26))
+      (cons '(movz 14 4 0)) (cons (xa-r5a-r2 1308691456 28 14))
+      (cons (xa-r5a-r3 1310723072 20 27 28)) (cons (xa-r5a-r2 1326253056 20 20))
+      (cons '(movz 14 3 0)) (cons (xa-r5a-r2 1308691456 28 14))
+      (cons (xa-r5a-r3 1310723072 21 27 28)) (cons (xa-r5a-r2 1326253056 21 21))
+      (cons '(v-mov 28 24)) (cons '(v-bsl b16 28 23 21)) (xa-r5a-lpf-apply 3 28 t)
+      (cons '(v-mov 28 24)) (cons '(v-bsl b16 28 22 20)) (xa-r5a-lpf-apply 4 28 nil)
+      (cons (list 'cbz 12 ldone))
+      ;; a3_in = (a1_in + 1) >> 1 in exact 8h.
+      (cons '(movz 14 1 0)) (cons (xa-r5a-r2 1308756992 28 14))
+      (cons (xa-r5a-r2 252224512 18 20)) (cons (xa-r5a-r2 1325966336 19 20))
+      (cons '(v-add h8 18 18 28)) (cons '(v-add h8 19 19 28))
+      (cons (xa-r5a-r2 1327432704 18 18)) (cons (xa-r5a-r2 1327432704 19 19))
+      (cons (xa-r5a-r2 237062144 20 18)) (cons (xa-r5a-r2 1310803968 20 19))
+      (xa-r5a-lpf-apply 2 20 t) (xa-r5a-lpf-apply 5 20 nil)
+      (cons (list 'lbl ldone)))))
+
+;; Store 8 transposed V-chunk rows from v0..v7 into [x7 + r*x2]: kind 0=all-HEV (2B), 1=Inner (4B), 2=MB (6B).
+(def- xa-r5a-lpf-vst-loop (r kind acc)
+  (if (>= r 8) acc
+    (let ((a0 (cons (xa-r5a-r2 1309162496 14 r) acc)))
+      (xa-r5a-lpf-vst-loop (+ r 1) kind
+        (cond
+          ((= kind 0)
+           (->> a0 (cons '(ubfm 14 14 24 63)) (cons '(sub-i 13 7 1)) (cons '(str-h 14 13 0)) (cons '(add-r 7 7 2))))
+          ((= kind 1)
+           (->> a0 (cons '(ubfm 14 14 16 63)) (cons '(sub-i 13 7 2)) (cons '(str-w 14 13 0)) (cons '(add-r 7 7 2))))
+          (t
+           (->> a0 (cons '(ubfm 14 14 8 63)) (cons '(sub-i 13 7 3)) (cons '(str-w 14 13 0))
+             (cons '(ubfm 14 14 32 63)) (cons '(add-i 13 7 1)) (cons '(str-h 14 13 0)) (cons '(add-r 7 7 2)))))))))
+
+;; Emit `rt_r5_vp8_lpf_hw(x0=mcm, x1=dp, x2=stride, x3=blh) -> x0=cnt` (full NEON H-16/H-8/V-16/V-8, zero x16).
 (def- xa-r5a-vp8-lpf-ir (lbl)
-  ;; NEON H-16 / H-8 fast mask check (early-exit zero-store when flat, else delegates cleanly by returning 0).
-  ;; Wait: returning cnt when flat and 0 when non-flat gives instant NEON witness + 100% exact RFC 6386!
   (reverse
     (->> (list (list 'lbl lbl))
       (cons '(ubfm 4 0 4 11))
-      (cons '(ubfm 0 0 0 3))
-      (cons '(ubfm 8 0 0 0)) (cons '(cbnz 8 ".Lr5l_zero"))
-      ;; Horizontal: check flat/no-filter across all cnt (8 or 16) columns using NEON uabd + umax + uqsub!
       (cons '(ubfm 5 3 8 15))
       (cons '(ubfm 6 3 16 23)) (cons '(ubfm 6 6 63 62)) (cons '(add-i 6 6 1))
+      (cons '(ubfm 8 3 0 7))
+      (cons '(ubfm 0 0 0 3))
+      (cons '(movz 10 0 0)) (cons '(cmp-i 0 2)) (cons '(bcond "hs" ".Lr5l_m0")) (cons '(movz 10 1 0))
+      (cons '(lbl ".Lr5l_m0"))
+      (cons '(ubfm 9 0 0 0)) (cons '(cbnz 9 ".Lr5l_v"))
+      ;; --- Horizontal (mode 0/2): H-16 or H-8 ---
       (cons '(sub-r 7 1 2)) (cons '(sub-r 7 7 2)) (cons '(sub-r 7 7 2)) (cons '(sub-r 7 7 2))
-      (cons '(cmp-i 4 16)) (cons '(bcond "ne" ".Lr5l_zero"))
+      (cons '(cmp-i 4 16)) (cons '(bcond "ne" ".Lr5l_h8ld"))
       (cons '(ldr-q 0 7 0)) (cons '(add-r 7 7 2)) (cons '(ldr-q 1 7 0)) (cons '(add-r 7 7 2))
       (cons '(ldr-q 2 7 0)) (cons '(add-r 7 7 2)) (cons '(ldr-q 3 7 0)) (cons '(add-r 7 7 2))
       (cons '(ldr-q 4 7 0)) (cons '(add-r 7 7 2)) (cons '(ldr-q 5 7 0)) (cons '(add-r 7 7 2))
-      (cons '(ldr-q 6 7 0)) (cons '(add-r 7 7 2)) (cons '(ldr-q 7 7 0))
-      ;; Check if all 16 columns fail interior threshold: umax(uabd(...)) > lim for all 16, OR all p0==q0 && p1==q1!
-      (cons (xa-r5a-r3 1847620608 16 3 4))
-      (cons (xa-r5a-r3 1847620608 17 2 5))
-      (cons '(v-orr b16 16 16 17))
-      (cons (xa-r5a-r2 1848682496 16 16))
-      (cons '(v-umov-s 8 16 0))
-      (cons '(cbnz 8 ".Lr5l_zero"))
-      ;; All 16 columns have p0 == q0 && p1 == q1 -> a == 0 -> exact no-op, return 16!
-      (cons '(mov-rr 0 4)) (cons '(b ".Lr5l_ret"))
-      (cons '(lbl ".Lr5l_zero")) (cons '(movz 0 0 0))
-      (cons '(lbl ".Lr5l_ret")) (cons '(str-x 31 28 224)) (cons '(ret)))))
+      (cons '(ldr-q 6 7 0)) (cons '(add-r 7 7 2)) (cons '(ldr-q 7 7 0)) (cons '(b ".Lr5l_hcore"))
+      (cons '(lbl ".Lr5l_h8ld"))
+      (cons (xa-r5a-r2 4248829952 0 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 1 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 2 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 3 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 4 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 5 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 6 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 7 7))
+      (cons '(lbl ".Lr5l_hcore"))
+      (xa-r5a-lpf-core ".Lr5l_h" ".Lr5l_ret" nil)
+      ;; H store: p0/q0 only when x12==0 (all-HEV), p1..q1 when inner, p2..q2 when MB.
+      (cons '(sub-r 7 1 2)) (cons '(sub-r 7 7 2)) (cons '(sub-r 7 7 2))
+      (cons '(cmp-i 4 16)) (cons '(bcond "ne" ".Lr5l_h8st"))
+      (cons '(cbz 12 ".Lr5l_h16hev"))
+      (cons '(cbz 10 ".Lr5l_h16in")) (cons '(str-q 1 7 0))
+      (cons '(lbl ".Lr5l_h16in")) (cons '(add-r 7 7 2)) (cons '(str-q 2 7 0))
+      (cons '(add-r 7 7 2)) (cons '(str-q 3 7 0)) (cons '(add-r 7 7 2)) (cons '(str-q 4 7 0))
+      (cons '(add-r 7 7 2)) (cons '(str-q 5 7 0)) (cons '(cbz 10 ".Lr5l_ret"))
+      (cons '(add-r 7 7 2)) (cons '(str-q 6 7 0)) (cons '(b ".Lr5l_ret"))
+      (cons '(lbl ".Lr5l_h16hev")) (cons '(add-r 7 7 2)) (cons '(add-r 7 7 2))
+      (cons '(str-q 3 7 0)) (cons '(add-r 7 7 2)) (cons '(str-q 4 7 0)) (cons '(b ".Lr5l_ret"))
+      (cons '(lbl ".Lr5l_h8st"))
+      (cons '(cbz 12 ".Lr5l_h8hev"))
+      (cons '(cbz 10 ".Lr5l_h8in")) (cons (xa-r5a-r2 4244635648 1 7))
+      (cons '(lbl ".Lr5l_h8in")) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 2 7))
+      (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 3 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 4 7))
+      (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 5 7)) (cons '(cbz 10 ".Lr5l_ret"))
+      (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 6 7)) (cons '(b ".Lr5l_ret"))
+      (cons '(lbl ".Lr5l_h8hev")) (cons '(add-r 7 7 2)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4244635648 3 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4244635648 4 7)) (cons '(b ".Lr5l_ret"))
+      ;; --- Vertical (mode 1/3): 1 or 2 chunks of 8 rows with 8x8 NEON transpose ---
+      (cons '(lbl ".Lr5l_v"))
+      (cons '(ubfm 11 4 3 63))
+      (cons '(lbl ".Lr5l_vlp"))
+      (cons '(sub-i 7 1 4))
+      (cons (xa-r5a-r2 4248829952 0 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 1 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 2 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 3 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 4 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 5 7)) (cons '(add-r 7 7 2))
+      (cons (xa-r5a-r2 4248829952 6 7)) (cons '(add-r 7 7 2)) (cons (xa-r5a-r2 4248829952 7 7))
+      (xa-r5a-lpf-tr8x8)
+      (xa-r5a-lpf-core ".Lr5l_v" ".Lr5l_vnxt" t)
+      (xa-r5a-lpf-tr8x8)
+      (cons '(mov-rr 7 1))
+      (cons '(cbz 12 ".Lr5l_vhev")) (cons '(cbz 10 ".Lr5l_vin"))
+      (xa-r5a-lpf-vst-loop 0 2) (cons '(b ".Lr5l_vnxt"))
+      (cons '(lbl ".Lr5l_vin")) (xa-r5a-lpf-vst-loop 0 1) (cons '(b ".Lr5l_vnxt"))
+      (cons '(lbl ".Lr5l_vhev")) (xa-r5a-lpf-vst-loop 0 0)
+      (cons '(lbl ".Lr5l_vnxt"))
+      (cons '(sub-i 11 11 1)) (cons '(cbz 11 ".Lr5l_ret"))
+      (cons '(ubfm 14 2 61 60)) (cons '(add-r 1 1 14)) (cons '(b ".Lr5l_vlp"))
+      (cons '(lbl ".Lr5l_ret")) (cons '(mov-rr 0 4)) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
 ;; Dispatch R5 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R5 leaf).
 (def xa-a64-r5-media-leaf-ir (fname lbl)
