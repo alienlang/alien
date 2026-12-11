@@ -1362,7 +1362,7 @@
               (print-err (cat "[FAIL] verify-aliennet: " rel " -> " (at r 1) (at r 2)))
               (verify-lean-mods ar ld rv root lean-bin (cdr mods) nil))))))))
 
-;; The seventeen AlienNet Lean modules every --require-lean run must verify (v1 + v2 + v3 Waves 1..3).
+;; The nineteen AlienNet Lean modules every --require-lean run must verify (v1 + v2 + v3 Waves 1..4).
 (def- aliennet-lean-files () -> (list str)
   (list "OsNetAccessExtracted.lean" "OsNetAccessSafety.lean" "OsNetAccessObligations.lean"
         "AlienOsNetCert.lean" "OsNetAccessBridge.lean"
@@ -1371,7 +1371,8 @@
         "OsNetTcpSrvExtracted.lean" "OsNetTcpSrvSafety.lean"
         "OsNetTlsNativeExtracted.lean" "OsNetTlsNativeSafety.lean"
         "OsNetQuicExtracted.lean" "OsNetQuicSafety.lean"
-        "OsNetH3Extracted.lean" "OsNetH3Safety.lean"))
+        "OsNetH3Extracted.lean" "OsNetH3Safety.lean"
+        "OsNetBrowserTabExtracted.lean" "OsNetBrowserTabSafety.lean"))
 
 ;; Live negative check: run_verify.aln --verify-acr-file must reject a same-name/wrong-statement
 ;; OsNetAccessBridge.lean (Section 3.4 N17 proposition pinning).

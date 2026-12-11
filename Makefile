@@ -1588,6 +1588,8 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_quic_v1_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_h2_doh_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wasm_tab_v2_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln --require-lean
 
 # Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, HW-HAL link/Roughtime, native TLS 1.3 / T1-TLS, and freestanding leaves.
@@ -1628,6 +1630,8 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_quic_v1_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_h2_doh_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wasm_tab_v2_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 

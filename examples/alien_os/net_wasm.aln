@@ -25,6 +25,11 @@
 (import os_net_core :as core)
 (import os_net_wasm_port :as wp)
 (import os_net_wasm :as nw)
+(import os_sys :as y)
+(import os_ref_ipc :as ripc)
+(import browser.os_browser :as ob)
+(import browser.net_tab :as nt)
+(import browser.net_svc :as bsvc)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared T3-Wasm Boot & JSON/Memory Marshalling Helpers (Section 8.2)
@@ -49,13 +54,78 @@
       ((fx< out-cap n) (fx- -1000 n))
       (t (progn (ffi-write-bytes out-ptr n s) n)))))
 
-;; Write output bytes/JSON and commit ls1 only when write-out succeeds (rc >= 0),
-;; so neither resize retries (rc <= -1000) nor invalid buffers (rc = -1) mutate state.
+;; Combined GC-rooted guest state keeping legacy WasmLiveState strictly isolated from V2 WasmV2Table
+;; and its backing BrowserNetSvcState single commit owner.
+(struct NetWasmGuestState
+  (live nw/WasmLiveState)
+  (v2 (? nw/WasmV2Table))
+  (svc (? bsvc/BrowserNetSvcState))
+  (v2-tids (map str i64)))
+
+;; Return the current GC-rooted NetWasmGuestState, or nil if not yet booted.
+(def- get-guest-state () -> (? NetWasmGuestState) !ffi
+  (let ((st (ffi-state-get)))
+    (if (null st) nil st)))
+
+;; Return the current legacy WasmLiveState, or nil if not yet booted.
+(def- get-live-state () -> (? nw/WasmLiveState) !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs) nil (netwasmgueststate-live gs))))
+
+;; Return the current isolated V2 WasmV2Table, or nil if not yet initialized.
+(def- get-v2-state () -> (? nw/WasmV2Table) !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs) nil (netwasmgueststate-v2 gs))))
+
+;; Update only the legacy WasmLiveState slot, leaving V2 WasmV2Table and BrowserNetSvcState untouched.
+(def- set-live-state ((ls nw/WasmLiveState)) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (progn
+      (ffi-state-set
+        (make-netwasmgueststate
+          ls
+          (if (null gs) nil (netwasmgueststate-v2 gs))
+          (if (null gs) nil (netwasmgueststate-svc gs))
+          (if (null gs) (map) (netwasmgueststate-v2-tids gs))))
+      0)))
+
+;; Update only the isolated V2 WasmV2Table slot, leaving legacy WasmLiveState and svc untouched.
+(def- set-v2-state ((v2 nw/WasmV2Table)) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs) -5
+      (progn
+        (ffi-state-set
+          (make-netwasmgueststate
+            (netwasmgueststate-live gs) v2
+            (netwasmgueststate-svc gs) (netwasmgueststate-v2-tids gs)))
+        0))))
+
+;; Update V2 WasmV2Table, BrowserNetSvcState, and v2-tids atomically.
+(def- set-v2-full ((v2 nw/WasmV2Table) (svc (? bsvc/BrowserNetSvcState))
+                   (tids (map str i64))) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs) -5
+      (progn
+        (ffi-state-set (make-netwasmgueststate (netwasmgueststate-live gs) v2 svc tids))
+        0))))
+
+;; Write output bytes/JSON and commit ls1 only when write-out succeeds (rc >= 0).
 (def- commit-and-write ((ls1 nw/WasmLiveState) (s str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((rc (write-out s out-ptr out-cap))) (if (fx>= rc 0) (progn (set-live-state ls1) rc) rc)))
+
+;; Write output JSON and commit v2 only when write-out succeeds (preserving custody on ERR_SIZE).
+(def- commit-v2-and-write ((v2 nw/WasmV2Table) (s str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((rc (write-out s out-ptr out-cap))) (if (fx>= rc 0) (progn (set-v2-state v2) rc) rc)))
+
+;; Write output JSON and commit (v2, svc, tids) atomically only when write-out succeeds.
+(def- commit-v2-full-and-write ((v2 nw/WasmV2Table) (svc (? bsvc/BrowserNetSvcState))
+                                (tids (map str i64)) (s str) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((rc (write-out s out-ptr out-cap)))
-    (if (fx>= rc 0)
-      (progn (ffi-state-set ls1) rc)
-      rc)))
+    (if (fx>= rc 0) (progn (set-v2-full v2 svc tids) rc) rc)))
+
+;; Return ERR_PERM JSON when a legacy raw export targets an isolated V2 bridge or handle ID.
+(def- legacy-v2-denied ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (write-out "{\"ok\":false,\"res\":\"NetErrCall\",\"code\":\"ERR_PERM\"}" out-ptr out-cap))
 
 ;; Read bounded string bytes from host linear memory; returns "" for zero length, nil on invalid ptr/len.
 (def- read-in ((ptr any) (n i64) (max-n i64)) -> (? str) !ffi
@@ -126,11 +196,6 @@
        ",\"quarantined\":" (jbool (abi/netoutcome-quarantined out))
        "}"))
 
-;; Return the current GC-rooted WasmLiveState, or nil if not yet booted.
-(def- get-live-state () -> (? nw/WasmLiveState) !ffi
-  (let ((st (ffi-state-get)))
-    (if (null st) nil st)))
-
 ;; Look up bridge-id matching (handle, handle-gen) that has abort-requested set.
 (def- find-aborted-bridge ((ks (list i64)) (bm (map i64 nw/BridgeRecord))
                            (handle i64) (handle-gen i64)) -> i64
@@ -169,7 +234,7 @@
                 ((res/Err _) -3)
                 ((res/Ok port)
                  (progn
-                   (ffi-state-set (nw/os-net-wasm-live-new port byob-ok))
+                   (ffi-state-set (make-netwasmgueststate (nw/os-net-wasm-live-new port byob-ok) nil nil (map)))
                    0)))))))))))
 
 ;; Advance monotonic boot-relative clock now_ms on the booted WasmLiveState.
@@ -181,7 +246,7 @@
       (let ((cur-now (cs/netbrokerstate-now-ms (wp/wasmportstate-broker (nw/wasmlivestate-port ls)))))
         (if (fx< now-ms cur-now)
           -1
-          (progn (ffi-state-set (nw/os-net-wasm-live-with-now ls now-ms)) 0))))))
+          (progn (set-live-state (nw/os-net-wasm-live-with-now ls now-ms)) 0))))))
 
 ;; Return 1 iff bridge-id exists, is BRIDGE-ACTIVE, and neither broker nor WasmFsState is quarantined.
 (def net-wasm-bridge-active ((bridge-id i64)) -> i64 !ffi
@@ -252,88 +317,101 @@
                               out-ptr out-cap)))))))
 
 ;; B9 head-begin callback: begins incremental packed response head with HTTP status.
+;; Rejects V2 isolated bridge IDs fail-closed ERR_PERM.
 (def net-wasm-b9-head-begin ((bridge-id i64) (status i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let ((r (nw/os-net-wasm-live-b9-head-begin ls bridge-id status)))
-        (commit-and-write (nw/livestepresult-state r)
-                          (fmt-outcome-json (nw/livestepresult-outcome r))
-                          out-ptr out-cap)))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) (legacy-v2-denied out-ptr out-cap))
+      (t
+       (let ((r (nw/os-net-wasm-live-b9-head-begin ls bridge-id status)))
+         (commit-and-write (nw/livestepresult-state r)
+                           (fmt-outcome-json (nw/livestepresult-outcome r))
+                           out-ptr out-cap))))))
 
 ;; B9 head-field callback: appends one header (name, val) to incremental packed head buffer.
 (def net-wasm-b9-head-field ((bridge-id i64) (name-ptr any) (name-len i64)
                              (val-ptr any) (val-len i64)
                              (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let ((name (read-in name-ptr name-len 65536))
-            (val (read-in val-ptr val-len 65536)))
-        (if (or (null name) (null val))
-          -1
-          (let ((r (nw/os-net-wasm-live-b9-head-field ls bridge-id name val)))
-            (commit-and-write (nw/livestepresult-state r)
-                              (fmt-outcome-json (nw/livestepresult-outcome r))
-                              out-ptr out-cap)))))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) (legacy-v2-denied out-ptr out-cap))
+      (t
+       (let ((name (read-in name-ptr name-len 65536))
+             (val (read-in val-ptr val-len 65536)))
+         (if (or (null name) (null val))
+           -1
+           (let ((r (nw/os-net-wasm-live-b9-head-field ls bridge-id name val)))
+             (commit-and-write (nw/livestepresult-state r)
+                               (fmt-outcome-json (nw/livestepresult-outcome r))
+                               out-ptr out-cap))))))))
 
 ;; B9 head-commit callback: commits packed head (-1 content-len when delivered length unknown).
 (def net-wasm-b9-head-commit ((bridge-id i64) (content-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let ((r (nw/os-net-wasm-live-b9-head-commit ls bridge-id content-len)))
-        (commit-and-write (nw/livestepresult-state r)
-                          (fmt-outcome-json (nw/livestepresult-outcome r))
-                          out-ptr out-cap)))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) (legacy-v2-denied out-ptr out-cap))
+      (t
+       (let ((r (nw/os-net-wasm-live-b9-head-commit ls bridge-id content-len)))
+         (commit-and-write (nw/livestepresult-state r)
+                           (fmt-outcome-json (nw/livestepresult-outcome r))
+                           out-ptr out-cap))))))
 
 ;; B9 BYOB pull planner: reserves next view size (1..65536 = view bytes, 0 = backpressure wait,
-;; -2 = bridge aborting/dead/quarantined, -5 = not booted).
+;; -2 = bridge aborting/dead/quarantined, -5 = not booted, -9 = V2 bridge isolated).
 (def net-wasm-b9-byob-plan ((bridge-id i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let* ((pr (nw/os-net-wasm-live-b9-byob-plan ls bridge-id))
-             (ls1 (car pr))
-             (v (cdr pr)))
-        (ffi-state-set ls1)
-        (if (fx> v 0)
-          v
-          (let* ((p (nw/wasmlivestate-port ls1))
-                 (q (or (core/net-quarantined-p (wp/wasmportstate-broker p))
-                        (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p))))
-                 (bm (nw/wasmlivestate-bridges ls1)))
-            (if (or q
-                    (not (has bm bridge-id))
-                    (not (fx= (nw/bridgerecord-state (get bm bridge-id)) (nw/BRIDGE-ACTIVE))))
-              -2
-              0)))))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) -9)
+      (t
+       (let* ((pr (nw/os-net-wasm-live-b9-byob-plan ls bridge-id))
+              (ls1 (car pr))
+              (v (cdr pr)))
+         (set-live-state ls1)
+         (if (fx> v 0)
+           v
+           (let* ((p (nw/wasmlivestate-port ls1))
+                  (q (or (core/net-quarantined-p (wp/wasmportstate-broker p))
+                         (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p))))
+                  (bm (nw/wasmlivestate-bridges ls1)))
+             (if (or q
+                     (not (has bm bridge-id))
+                     (not (fx= (nw/bridgerecord-state (get bm bridge-id)) (nw/BRIDGE-ACTIVE))))
+               -2
+               0))))))))
 
 ;; B9 BYOB chunk delivery: publishes raw chunk bytes into broker buffer pool (done=1 on EOF).
 (def net-wasm-b9-byob-chunk ((bridge-id i64) (data-ptr any) (data-len i64)
                              (done i64) (byob-err i64)
                              (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let ((chunk (read-in data-ptr data-len 65536)))
-        (if (null chunk)
-          -1
-          (let ((r (nw/os-net-wasm-live-b9-byob-chunk
-                     ls bridge-id chunk (not (fx= done 0)) (not (fx= byob-err 0)))))
-            (commit-and-write (nw/livestepresult-state r)
-                              (fmt-outcome-json (nw/livestepresult-outcome r))
-                              out-ptr out-cap)))))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) (legacy-v2-denied out-ptr out-cap))
+      (t
+       (let ((chunk (read-in data-ptr data-len 65536)))
+         (if (null chunk)
+           -1
+           (let ((r (nw/os-net-wasm-live-b9-byob-chunk
+                      ls bridge-id chunk (not (fx= done 0)) (not (fx= byob-err 0)))))
+             (commit-and-write (nw/livestepresult-state r)
+                               (fmt-outcome-json (nw/livestepresult-outcome r))
+                               out-ptr out-cap))))))))
 
 ;; B9 Fetch rejection callback: maps rejected Fetch promise to NetErrIndeterminate("fetch_rejected").
 (def net-wasm-b9-fetch-rejected ((bridge-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (let ((r (nw/os-net-wasm-live-b9-fetch-rejected ls bridge-id)))
-        (commit-and-write (nw/livestepresult-state r)
-                          (fmt-outcome-json (nw/livestepresult-outcome r))
-                          out-ptr out-cap)))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) (legacy-v2-denied out-ptr out-cap))
+      (t
+       (let ((r (nw/os-net-wasm-live-b9-fetch-rejected ls bridge-id)))
+         (commit-and-write (nw/livestepresult-state r)
+                           (fmt-outcome-json (nw/livestepresult-outcome r))
+                           out-ptr out-cap))))))
 
 ;; Poll one owned handle, returning outcome JSON.
 (def net-wasm-poll ((dom-id i64) (dom-gen i64) (handle i64) (handle-gen i64)
@@ -364,12 +442,12 @@
              (bs (nw/livestepresult-bytes r))
              (q (core/net-quarantined-p (wp/wasmportstate-broker (nw/wasmlivestate-port ls1)))))
         (cond
-          (q (progn (ffi-state-set ls1) -7))
+          (q (progn (set-live-state ls1) -7))
           ((not (outcome-ok-p out)) -7)
           ((and (fx= (len bs) 0) (equal (abi/netoutcome-code out) "eof"))
-           (progn (ffi-state-set ls1) -8))
+           (progn (set-live-state ls1) -8))
           ((fx= (len bs) 0)
-           (progn (ffi-state-set ls1) 0))
+           (progn (set-live-state ls1) 0))
           (t (commit-and-write ls1 bs out-ptr out-cap)))))))
 
 ;; Close one owned handle; returns JSON including abortBridgeId only when this close removed handle.
@@ -397,18 +475,22 @@
           out-ptr out-cap)))))
 
 ;; Transition an active bridge to ABORTING (holding credits until net-wasm-settle).
+;; Rejects V2 isolated bridge IDs with -9 (ERR_PERM).
 (def net-wasm-abort ((bridge-id i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (progn (ffi-state-set (nw/os-net-wasm-live-abort ls bridge-id)) 0))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) -9)
+      (t (progn (set-live-state (nw/os-net-wasm-live-abort ls bridge-id)) 0)))))
 
 ;; Settle and retire a completed or aborted bridge, releasing all held credits and deleting record.
+;; Rejects V2 isolated bridge IDs with -9 (ERR_PERM).
 (def net-wasm-settle ((bridge-id i64)) -> i64 !ffi
   (let ((ls (get-live-state)))
-    (if (null ls)
-      -5
-      (progn (ffi-state-set (nw/os-net-wasm-live-settle ls bridge-id)) 0))))
+    (cond
+      ((null ls) -5)
+      ((wp/os-net-wasm-v2-handle-p bridge-id) -9)
+      (t (progn (set-live-state (nw/os-net-wasm-live-settle ls bridge-id)) 0)))))
 
 ;; Permanently latch cross-subsystem quarantine on NetBroker and WasmFsState, aborting all bridges.
 ;; Latches BEFORE touching caller linear memory so even an OOB Wasm pointer trap leaves quarantine
@@ -418,10 +500,10 @@
     (if (null ls)
       -5
       (progn
-        (ffi-state-set (nw/os-net-wasm-live-quarantine-latch ls "quarantine_invalid_reason"))
+        (set-live-state (nw/os-net-wasm-live-quarantine-latch ls "quarantine_invalid_reason"))
         (let ((raw (read-in reason-ptr reason-len 256)))
           (if (not (null raw))
-            (ffi-state-set (nw/os-net-wasm-live-quarantine-latch ls raw))
+            (set-live-state (nw/os-net-wasm-live-quarantine-latch ls raw))
             nil))
         0))))
 
@@ -443,6 +525,281 @@
                ",\"opRecords\":" (str (nw/livedomcredits-op-records c))
                ",\"quarantined\":" (jbool q) "}")
           out-ptr out-cap)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Wave anet-v3-4 Isolated V2 TabFetchTable & IPC Commit Entrypoints (v3 §6.1)
+;; ---------------------------------------------------------------------------
+
+;; Format a V2 ticket state summary as JSON without exposing internal table pointers.
+(def- fmt-v2-ticket-json ((tkt nw/WasmV2Ticket)) -> str
+  (cat "{\"ok\":true,\"bridgeId\":" (str (nw/wasmv2ticket-bridge-id tkt))
+       ",\"dispatchId\":" (str (nw/wasmv2ticket-dispatch-id tkt))
+       ",\"navHi28\":" (str (nw/wasmv2ticket-nav-hi28 tkt))
+       ",\"navLo28\":" (str (nw/wasmv2ticket-nav-lo28 tkt))
+       ",\"state\":" (str (nw/wasmv2ticket-state tkt))
+       ",\"exitKind\":" (str (nw/wasmv2ticket-exit-kind tkt)) "}"))
+
+;; Format a V2 error response JSON.
+(def- fmt-v2-err-json ((code str)) -> str
+  (cat "{\"ok\":false,\"code\":" (jstr code) "}"))
+
+;; Build canonical V2 receipt map key matching os_net_wasm.
+(def- v2-rcpt-key ((as str) (ag i64) (ts str) (tg i64) (did i64)) -> str
+  (cat as "#" (str ag) "#" ts "#" (str tg) "#" (str did)))
+
+;; Locate a live RECV capability slot owned by `dom` on channel `chan-obj` in kst.
+(def- find-recv-slot ((kst (map str any)) (dom str) (chan-obj str) (dom-gen i64)) -> str
+  (map-fold (lambda ((best str) (cid str) (c (map str any))) -> str
+              (if (and (equal best "")
+                       (equal (get c "owner") dom)
+                       (equal (get c "obj") chan-obj)
+                       (fx= (get c "owner_gen") dom-gen)
+                       (eq (get c "active") t)
+                       (not (fx= (fxand (get c "rights") 16) 0)))
+                cid best))
+            "" (get-or kst "caps" (map))))
+
+;; Execute a real BrowserNetSvc / ipc-ticket-event-gate provenance handshake probe on init
+;; (never trusting caller-supplied flags) and reclaim the probe event from the channel.
+(def- verify-v2-ipc-prov-handshake ((boot-id i64)) -> (pair (? bsvc/BrowserNetSvcState) bool)
+  (match (bsvc/net-svc-boot boot-id "wasm-v2-browser-live-seed-32byte" (nt/BACKEND-BROWSER-LIVE))
+    ((res/Err _) (cons nil nil))
+    ((res/Ok svc0)
+     (let ((tgen (bsvc/net-svc-live-principal-gen svc0 "tab-0")))
+       (match (bsvc/net-svc-ipc-send-ticket-event-prov
+                svc0 "net" "ch-tab-0-net-in" "tab-0" tgen "v2-init-probe")
+         ((res/Err _) (cons svc0 nil))
+         ((res/Ok svc1)
+          (let* ((bs1 (bsvc/browsernetsvcstate-bs svc1))
+                 (kst1 (ob/browserosstate-kst bs1))
+                 (rslot (find-recv-slot kst1 "tab-0" "ch-tab-0-net-in" tgen)))
+            (if (equal rslot "")
+              (cons svc1 t)
+              (let* ((p (y/make-principal (get-or kst1 "boot_id" boot-id) "tab-0" tgen))
+                     (rv (ripc/ipc-recv-ticket-event kst1 p (vec rslot)))
+                     (kst2 (at rv 0))
+                     (bs2 (ob/make-browserosstate
+                            kst2 (ob/browserosstate-policies bs1) (ob/browserosstate-inflight bs1)
+                            (ob/browserosstate-retired bs1) (ob/browserosstate-next-nav-id bs1)
+                            (ob/browserosstate-next-gesture-id bs1) (ob/browserosstate-token-seed bs1)
+                            (ob/browserosstate-clip-grants bs1) (ob/browserosstate-storage-used bs1))))
+                (cons (bsvc/net-svc-with-bs svc1 bs2) t))))))))))
+
+;; Initialize the isolated V2 TabFetchTable once (cannot be mutated by legacy raw exports).
+;; Ignores caller-supplied _ipc-prov-ok and derives ipc-prov-verified strictly from a real
+;; BrowserNetSvc / ipc-ticket-event-gate provenance handshake.
+(def net-wasm-v2-init ((host-ptr any) (host-len i64)
+                       (allow-host i64) (_ipc-prov-ok i64)) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (cond
+      ((null gs) -5)
+      ((not (null (netwasmgueststate-v2 gs))) -4)
+      (t
+       (let ((horig (read-in host-ptr host-len 512)))
+         (if (null horig)
+           -1
+           (let* ((ls (netwasmgueststate-live gs))
+                  (bid (cs/netbrokerstate-boot-id (wp/wasmportstate-broker (nw/wasmlivestate-port ls))))
+                  (pr (verify-v2-ipc-prov-handshake bid))
+                  (svc (car pr))
+                  (prov-ok (cdr pr))
+                  (v2 (nw/os-net-wasm-v2-table-new horig (not (fx= allow-host 0)) prov-ok)))
+             (set-v2-full v2 svc (map)))))))))
+
+;; Split string s on ASCII LF (10) into a list of fields (for compact <=16-arg export-c marshalling).
+(def- split-lf-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((nl (bytes-find-byte s i 10)))
+    (if (fx< nl 0)
+      (reverse (cons (sub s i n) acc))
+      (split-lf-loop s (fx+ nl 1) n (cons (sub s i nl) acc)))))
+
+;; Parse optional LF-separated "Name: Value" request header lines into (list (pair str str)).
+(def- parse-hdr-lines ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (col (bytes-find-byte ln 0 58)))
+      (if (fx<= col 0)
+        (parse-hdr-lines (cdr lines) acc)
+        (parse-hdr-lines (cdr lines)
+          (cons (cons (sub ln 0 col) (sub ln (fx+ col 1) (len ln))) acc))))))
+
+;; Register a host-authenticated tab binding (auth_slot, auth_gen, tab_slot, tab_gen, tab_origin, nav_token)
+;; so subsequent net_wasm_v2_admit calls cannot spoof tab_origin, generations, or nav_token.
+;; meta-ptr carries 4 LF-separated fields: auth_slot, tab_slot, tab_origin, nav_token_str.
+(def net-wasm-v2-register-tab ((auth-gen i64) (tab-gen i64) (meta-ptr any) (meta-len i64)
+                               (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((v2 (get-v2-state)))
+    (if (null v2)
+      -5
+      (let ((meta (read-in meta-ptr meta-len 2048)))
+        (if (null meta)
+          -1
+          (let ((fs (split-lf-loop meta 0 (len meta) nil)))
+            (if (not (fx= (length fs) 4))
+              -1
+              (let* ((as (car fs)) (fs1 (cdr fs))
+                     (ts (car fs1)) (fs2 (cdr fs1))
+                     (torig (car fs2)) (navs (car (cdr fs2))))
+                (match (nw/os-net-wasm-v2-register-tab v2 as auth-gen ts tab-gen torig navs)
+                  ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                  ((res/Ok v2n)
+                   (commit-v2-and-write v2n "{\"ok\":true,\"code\":\"registered\"}" out-ptr out-cap)))))))))))
+
+;; Admit one host-bound V2 TabFetchTicket (host-authenticated tab binding + monotonic dispatch_id +
+;; default-deny host_origin + real-header no-preflight + split-limb nav_token + BrowserNetSvc ticket).
+;; meta-ptr carries 6 LF-separated fields: auth_slot, tab_slot, dispatch_id_str, nav_token_str,
+;; tab_origin, method, optionally followed by "Name: Value" request header lines.
+(def net-wasm-v2-admit ((auth-gen i64) (tab-gen i64) (meta-ptr any) (meta-len i64)
+                        (url-ptr any) (url-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs)
+      -5
+      (let ((v2 (netwasmgueststate-v2 gs)))
+        (if (null v2)
+          -5
+          (let* ((svc (netwasmgueststate-svc gs))
+                 (tids (netwasmgueststate-v2-tids gs))
+                 (meta (read-in meta-ptr meta-len 4096))
+                 (raw-url (read-in url-ptr url-len 8192)))
+            (if (or (null meta) (null raw-url))
+              -1
+              (let ((fs (split-lf-loop meta 0 (len meta) nil)))
+                (if (fx< (length fs) 6)
+                  -1
+                  (let* ((as (car fs)) (fs1 (cdr fs))
+                         (ts (car fs1)) (fs2 (cdr fs1))
+                         (dids (car fs2)) (fs3 (cdr fs2))
+                         (navs (car fs3)) (fs4 (cdr fs3))
+                         (torig (car fs4)) (fs5 (cdr fs4))
+                         (meth (car fs5))
+                         (hdrs (parse-hdr-lines (cdr fs5) nil)))
+                    (match (nw/os-net-wasm-v2-admit
+                             v2 as auth-gen ts tab-gen dids navs torig raw-url meth hdrs)
+                      ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                      ((res/Ok pr)
+                       (let* ((v2n (car pr))
+                              (tkt (cdr pr))
+                              (rk (v2-rcpt-key as auth-gen ts tab-gen (nw/wasmv2ticket-dispatch-id tkt))))
+                         (if (null svc)
+                           (commit-v2-and-write v2n (fmt-v2-ticket-json tkt) out-ptr out-cap)
+                           (let* ((reg (bsvc/net-svc-wasm-register-ticket
+                                         svc ts tab-gen navs (nw/wasmv2ticket-tab-origin tkt)
+                                         (nw/wasmv2ticket-dispatch-id tkt)
+                                         (nw/wasmv2ticket-target-url tkt) meth))
+                                  (svc1 (car reg))
+                                  (tid (cdr reg)))
+                             (commit-v2-full-and-write
+                               v2n svc1 (put tids rk tid) (fmt-v2-ticket-json tkt) out-ptr out-cap))))))))))))))))
+
+;; Transition a V2 ticket through Exit 3/4 (timed-out=1 -> non-consuming TIMED-OUT; 0 -> RETIRED).
+(def net-wasm-v2-close-retire ((as-ptr any) (as-len i64) (auth-gen i64)
+                               (ts-ptr any) (ts-len i64) (tab-gen i64)
+                               (dispatch-id i64) (exit-kind i64) (timed-out i64)
+                               (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((v2 (get-v2-state)))
+    (if (null v2)
+      -5
+      (let ((as (read-in as-ptr as-len 128))
+            (ts (read-in ts-ptr ts-len 128)))
+        (if (or (null as) (null ts))
+          -1
+          (match (nw/os-net-wasm-v2-close-retire
+                   v2 as auth-gen ts tab-gen dispatch-id exit-kind (not (fx= timed-out 0)))
+            ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+            ((res/Ok v2n)
+             (commit-v2-and-write v2n "{\"ok\":true,\"code\":\"ok\"}" out-ptr out-cap))))))))
+
+;; Non-consuming V2 receipt poll (short out-cap returns -1000 - needed without mutating custody).
+(def net-wasm-v2-poll-ticket ((as-ptr any) (as-len i64) (auth-gen i64)
+                              (ts-ptr any) (ts-len i64) (tab-gen i64)
+                              (dispatch-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((v2 (get-v2-state)))
+    (if (null v2)
+      -5
+      (let ((as (read-in as-ptr as-len 128))
+            (ts (read-in ts-ptr ts-len 128)))
+        (if (or (null as) (null ts))
+          -1
+          (match (nw/os-net-wasm-v2-poll-ticket v2 as auth-gen ts tab-gen dispatch-id)
+            ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+            ((res/Ok tkt) (write-out (fmt-v2-ticket-json tkt) out-ptr out-cap))))))))
+
+;; One-use V2 receipt ack (refuses ACTIVE & TIMED-OUT with ERR_STATE; short out-cap preserves custody).
+(def net-wasm-v2-ack-ticket ((as-ptr any) (as-len i64) (auth-gen i64)
+                             (ts-ptr any) (ts-len i64) (tab-gen i64)
+                             (dispatch-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((v2 (get-v2-state)))
+    (if (null v2)
+      -5
+      (let ((as (read-in as-ptr as-len 128))
+            (ts (read-in ts-ptr ts-len 128)))
+        (if (or (null as) (null ts))
+          -1
+          (match (nw/os-net-wasm-v2-ack-ticket v2 as auth-gen ts tab-gen dispatch-id)
+            ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+            ((res/Ok v2n)
+             (commit-v2-and-write v2n "{\"ok\":true,\"code\":\"consumed\"}" out-ptr out-cap))))))))
+
+;; Reclaim all V2 tickets & receipts for (tab_slot, tab_gen) on navigation teardown.
+(def net-wasm-v2-teardown-gen ((ts-ptr any) (ts-len i64) (tab-gen i64)) -> i64 !ffi
+  (let ((v2 (get-v2-state)))
+    (if (null v2)
+      -5
+      (let ((ts (read-in ts-ptr ts-len 128)))
+        (if (null ts)
+          -1
+          (set-v2-state (nw/os-net-wasm-v2-teardown-gen v2 ts tab-gen)))))))
+
+;; Guest-exported JS -> Wasm single-commit-owner delivery callback:
+;; invokes REAL bsvc/net-svc-wasm-deliver-gen-prov with the response body and atomically moves
+;; the V2 ticket ACTIVE -> RETIRED (rejecting any second delivery with ERR_STATE).
+(def wasm-ipc-deliver-gen-prov ((as-ptr any) (as-len i64) (auth-gen i64)
+                                (ts-ptr any) (ts-len i64) (tab-gen i64)
+                                (dispatch-id i64) (status i64) (acao-exposed i64)
+                                (acao-ptr any) (acao-len i64)
+                                (body-ptr any) (body-len i64)
+                                (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((gs (get-guest-state)))
+    (if (null gs)
+      -5
+      (let ((v2 (netwasmgueststate-v2 gs)))
+        (if (null v2)
+          -5
+          (let* ((svc (netwasmgueststate-svc gs))
+                 (tids (netwasmgueststate-v2-tids gs))
+                 (as (read-in as-ptr as-len 128))
+                 (ts (read-in ts-ptr ts-len 128))
+                 (acao (read-in acao-ptr acao-len 512))
+                 (body (read-in body-ptr body-len 2097152)))
+            (if (or (null as) (null ts) (null acao) (null body))
+              -1
+              (let* ((rk (v2-rcpt-key as auth-gen ts tab-gen dispatch-id))
+                     (tid (get-or tids rk 0)))
+                (if (or (null svc) (fx<= tid 0))
+                  (write-out (fmt-v2-err-json "ERR_STALE") out-ptr out-cap)
+                  (match (nw/os-net-wasm-v2-poll-ticket v2 as auth-gen ts tab-gen dispatch-id)
+                    ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                    ((res/Ok tkt)
+                     (if (not (fx= (nw/wasmv2ticket-state tkt) (nw/WASM-V2-RCPT-ACTIVE)))
+                       (write-out (fmt-v2-err-json "ERR_STATE") out-ptr out-cap)
+                       (let ((caller (bsvc/make-authtabcaller as auth-gen))
+                             (tab-eq-host (equal (nw/wasmv2ticket-tab-origin tkt)
+                                                 (nw/wasmv2table-host-origin v2))))
+                         (match (bsvc/net-svc-wasm-deliver-gen-prov
+                                  svc caller tid status tab-eq-host
+                                  (not (fx= acao-exposed 0)) acao nil body)
+                           ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                           ((res/Ok svc1)
+                            (match (nw/os-net-wasm-v2-deliver-gen-prov
+                                     v2 as auth-gen ts tab-gen dispatch-id
+                                     status (not (fx= acao-exposed 0)) acao
+                                     (lambda ((_t nw/WasmV2Ticket)) -> (res/Result bool str) (res/Ok t)))
+                              ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                              ((res/Ok v2n)
+                               (commit-v2-full-and-write
+                                 v2n svc1 tids "{\"ok\":true,\"code\":\"delivered\"}"
+                                 out-ptr out-cap))))))))))))))))))
 
 (export-c "net_wasm_boot" net-wasm-boot
   ((boot-id i64) (now-ms i64) (byob-supported i64)) -> i64)
@@ -478,3 +835,21 @@
 (export-c "net_wasm_quarantine" net-wasm-quarantine ((reason-ptr c-ptr) (reason-len i64)) -> i64)
 (export-c "net_wasm_stats" net-wasm-stats
   ((dom-id i64) (dom-gen i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_init" net-wasm-v2-init ((host-ptr c-ptr) (host-len i64) (allow-host i64) (_ipc-prov-ok i64)) -> i64)
+(export-c "net_wasm_v2_register_tab" net-wasm-v2-register-tab
+  ((auth-gen i64) (tab-gen i64) (meta-ptr c-ptr) (meta-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_admit" net-wasm-v2-admit
+  ((auth-gen i64) (tab-gen i64) (meta-ptr c-ptr) (meta-len i64)
+   (url-ptr c-ptr) (url-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_close_retire" net-wasm-v2-close-retire
+  ((as-ptr c-ptr) (as-len i64) (auth-gen i64) (ts-ptr c-ptr) (ts-len i64) (tab-gen i64)
+   (dispatch-id i64) (exit-kind i64) (timed-out i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_poll_ticket" net-wasm-v2-poll-ticket
+  ((as-ptr c-ptr) (as-len i64) (auth-gen i64) (ts-ptr c-ptr) (ts-len i64) (tab-gen i64) (dispatch-id i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_ack_ticket" net-wasm-v2-ack-ticket
+  ((as-ptr c-ptr) (as-len i64) (auth-gen i64) (ts-ptr c-ptr) (ts-len i64) (tab-gen i64) (dispatch-id i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "net_wasm_v2_teardown_gen" net-wasm-v2-teardown-gen ((ts-ptr c-ptr) (ts-len i64) (tab-gen i64)) -> i64)
+(export-c "wasm_ipc_deliver_gen_prov" wasm-ipc-deliver-gen-prov
+  ((as-ptr c-ptr) (as-len i64) (auth-gen i64) (ts-ptr c-ptr) (ts-len i64) (tab-gen i64)
+   (dispatch-id i64) (status i64) (acao-exposed i64) (acao-ptr c-ptr) (acao-len i64)
+   (body-ptr c-ptr) (body-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)

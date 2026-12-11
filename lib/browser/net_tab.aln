@@ -28,7 +28,7 @@
     tabpolicyview-tab-slot tabpolicyview-live tabpolicyview-tab-gen tabpolicyview-nav-token
     tabpolicyview-origin-str tabpolicyview-origin tabpolicyview-cap-mask
     tabpolicyview-net-origins tabpolicyview-img-origins tabpolicyview-embed-origins
-    tabpolicyview-browser-verdict
+    tabpolicyview-browser-verdict tabpolicyview-host-origin-str
     TabFetchTicket make-tabfetchticket tabfetchticket-p
     tabfetchticket-ticket-id tabfetchticket-boot-id tabfetchticket-tab-slot tabfetchticket-tab-gen
     tabfetchticket-nav-token-str tabfetchticket-origin-str tabfetchticket-resource-kind
@@ -58,13 +58,14 @@
     ;; URL/CORS delegation helpers for browser.net_svc (keeps net_svc exact imports minimal)
     tab-default-url-policy tab-dev-url-policy tab-origin-to-str tab-origin-same-p
     tab-parse-url-host tab-parse-url-origin tab-cred-omit tab-cred-same-origin tab-cred-include
-    ;; 56-bit nav_token canonical decimal helpers
-    nav-token-parse-str nav-token-to-str
+    ;; 56-bit nav_token canonical decimal & split-limb helpers
+    nav-token-parse-str nav-token-to-str parse-nav-token-limbs nav-token-to-limbs
     ;; Error mapping (Appendix A.5)
     map-browser-err-to-abi map-url-err-caller map-url-err-peer-location
-    ;; Header scrub, wire synthesis & CORS response filtering
+    ;; Header scrub, wire synthesis, CORS response filtering & actual-host_origin no-preflight guard
     tab-header-restricted-p tab-check-caller-headers tab-build-wire-headers
-    tab-cors-check-response tab-filter-response-headers tab-extract-single-location
+    tab-cors-check-response tab-check-response-status-and-acao tab-check-wasm-nopreflight
+    tab-filter-response-headers tab-extract-single-location
     ;; 24+4072 B IPC record framing
     tab-encode-ipc-frame tab-decode-ipc-frame tab-chunk-ipc-frames
     ;; TabFetchTable lifecycle, admission, K13 redirect continuation & reconciliation
@@ -80,6 +81,7 @@
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.cors :as cors)
+  (import browser.net_tab_access :as acc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -156,7 +158,8 @@
     (net-origins (list str))
     (img-origins (list str))
     (embed-origins (list str))
-    (browser-verdict str))
+    (browser-verdict str)
+    (host-origin-str str))
 
   ;; Opaque per-tab fetch ticket stored in net_svc's authoritative TabFetchTable.
   (struct TabFetchTicket
@@ -307,6 +310,19 @@
       (res/Err "ERR_ARG")
       (res/Ok (str tok))))
 
+  ;; Split a positive 56-bit nav_token into exact (hi28 . lo28) limbs, or (-1 . -1) out of range.
+  (def nav-token-to-limbs ((tok i64)) -> (pair i64 i64)
+    (if (or (fx< tok 1) (fx> tok (NAV-TOKEN-MAX)))
+      (cons -1 -1)
+      (cons (fx/ tok 268435456) (fxmod tok 268435456))))
+
+  ;; Parse canonical unsigned base-10 ASCII nav_token_str into split (hi28 . lo28) limbs for
+  ;; browser.net_tab_access/tab-acc-token-ok, returning (-1 . -1) on any malformed/zero/overflow input.
+  (def parse-nav-token-limbs ((s str)) -> (pair i64 i64)
+    (match (nav-token-parse-str s)
+      ((res/Err _) (cons -1 -1))
+      ((res/Ok val) (nav-token-to-limbs val))))
+
   ;; ---------------------------------------------------------------------------
   ;; 5. Error Mapping (Appendix A.5)
   ;; ---------------------------------------------------------------------------
@@ -386,11 +402,12 @@
   (def- safe-strip-allow-hdr-p ((lc str)) -> bool
     (or (equal lc "accept") (equal lc "accept-language") (equal lc "content-language")))
 
-  ;; Validate caller headers universally across all resource kinds; rejects restricted headers with ERR_ARG.
+  ;; Validate caller headers universally across all resource kinds via browser.net_tab_access.
   (def tab-check-caller-headers ((headers (list (pair str str)))) -> (res/Result bool str)
     (cond
       ((null headers) (res/Ok t))
-      ((tab-header-restricted-p (car (car headers))) (res/Err "ERR_ARG"))
+      ((not (acc/tab-acc-hdr-allowed-ok (if (tab-header-restricted-p (car (car headers))) 1 0)))
+       (res/Err "ERR_ARG"))
       (t (tab-check-caller-headers (cdr headers)))))
 
   ;; Filter caller headers for wire transmission (applying broker-owned scrub and sticky cross-origin strip).
@@ -442,6 +459,70 @@
       (match (cors/cors-check-response creq hmap)
         ((res/Ok ok) (res/Ok ok))
         ((res/Err _) (res/Err "ERR_RIGHTS")))))
+
+  ;; Classify HTTP method into browser.net_tab_access method code ({GET=1, HEAD=2, POST=3, OTHER=4}).
+  (def- classify-nopreflight-method ((method str)) -> i64
+    (cond
+      ((equal method "GET") (acc/TAB-ACC-METHOD-GET))
+      ((equal method "HEAD") (acc/TAB-ACC-METHOD-HEAD))
+      ((equal method "POST") (acc/TAB-ACC-METHOD-POST))
+      (t (acc/TAB-ACC-METHOD-OTHER))))
+
+  ;; Scan request headers against exact browser/cors.aln 4-header safelist, computing
+  ;; #(all-safe? max-single-bytes agg-bytes).
+  (def- scan-safelisted-hdrs ((hs (list (pair str str))) (max-one i64) (agg i64)) -> (vec i64)
+    (if (null hs)
+      (vec 1 max-one agg)
+      (let* ((k (car (car hs)))
+             (v (cdr (car hs)))
+             (tv (trim-ows v))
+             (vl (len tv)))
+        (if (not (cors/cors-is-safelisted-header? k v))
+          (vec 0 (if (fx> vl max-one) vl max-one) (fx+ agg vl))
+          (scan-safelisted-hdrs (cdr hs) (if (fx> vl max-one) vl max-one) (fx+ agg vl))))))
+
+  ;; Actual-host_origin no-preflight guard delegating scalar decision to browser.net_tab_access.
+  ;; Enforces {GET, HEAD, POST} (rejecting PUT/DELETE), exact browser/cors.aln 4-header safelist,
+  ;; <= 128 B single-header cap, and <= 1,024 B aggregate cap when origin(target) != host_origin.
+  (def tab-check-wasm-nopreflight ((target-eq-host bool) (method str)
+                                   (headers (list (pair str str)))) -> (res/Result bool str)
+    (let* ((mc (classify-nopreflight-method method))
+           (sc (scan-safelisted-hdrs headers 0 0))
+           (ok (acc/browser-tab-nopreflight-ok
+                 (if target-eq-host 1 0) mc (at sc 0) (at sc 1) (at sc 2))))
+      (if ok (res/Ok t) (res/Err "ERR_PERM"))))
+
+  ;; True iff any header in resp-hdrs is Set-Cookie or Set-Cookie2 (case-insensitive).
+  (def- has-set-cookie-p ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) nil)
+      ((let ((lc (bytes-ascii-downcase (trim-ows (car (car hs))))))
+         (or (equal lc "set-cookie") (equal lc "set-cookie2")))
+       t)
+      (t (has-set-cookie-p (cdr hs)))))
+
+  ;; Fail-closed response status & ACAO readability check for browser-live (delegates to BT2).
+  ;; Distinguishes redirect 3xx (301/302/303/307/308) from non-redirect 3xx (304), rejecting ALL 3xx
+  ;; fail-closed, requiring Set-Cookie stripping, and failing closed when ACAO is unreadable and
+  ;; tab_origin != host_origin.
+  (def tab-check-response-status-and-acao ((status i64) (tab-eq-host bool) (acao-exposed bool)
+                                           (acao-val str) (tab-origin-str str) (creds-mode i64)
+                                           (resp-hdrs (list (pair str str)))) -> (res/Result bool str)
+    (let* ((cls3 (acc/browser-tab-status-3xx-class status))
+           (is-redir (if (fx= cls3 1) 1 0))
+           (ta (trim-ows acao-val))
+           (is-star (if (equal ta "*") 1 0))
+           (matches (if (or (equal ta "*") (and (not (equal ta "")) (equal ta tab-origin-str))) 1 0))
+           (cred-inc (if (fx= creds-mode (cors/CRED-INCLUDE)) 1 0))
+           (sc-strip (if (has-set-cookie-p resp-hdrs) 0 1))
+           (ok (acc/browser-tab-cors-read-ok
+                 status is-redir (if tab-eq-host 1 0) (if acao-exposed 1 0)
+                 matches cred-inc is-star sc-strip)))
+      (cond
+        ((fx= cls3 1) (res/Err "ERR_NET_PROTO"))
+        ((fx= cls3 2) (res/Err "ERR_PERM"))
+        ((not ok) (res/Err "ERR_PERM"))
+        (t (res/Ok t)))))
 
   ;; Trim ASCII space/tab from both ends of s.
   (def- trim-ows-lo ((s str) (i i64) (n i64)) -> i64
@@ -902,6 +983,8 @@
       (cond
         ((not (equal verdict "OK"))
          (res/Err (map-browser-err-to-abi verdict)))
+        ((not (acc/tab-acc-kind-cap-ok res-kind cm (if tab-initiated 1 0)))
+         (if (or (fx< res-kind 0) (fx> res-kind 3)) (res/Err "ERR_ARG") (res/Err "ERR_RIGHTS")))
         ((fx= res-kind (RES-FETCH-XHR))
          (check-subresource-cors eff-orig t-orig method headers fetch-mode creds-mode))
         ((fx= res-kind (RES-IMG))
@@ -913,7 +996,6 @@
            (t (res/Ok t))))
         ((fx= res-kind (RES-EMBED))
          (cond
-           ((fx= (fxand cm (lim/CAP-EMBED)) 0) (res/Err "ERR_RIGHTS"))
            ((not (str-mem-p (u/origin-to-str t-orig) (tabpolicyview-embed-origins pv)))
             (res/Err "ERR_RIGHTS"))
            (t
@@ -923,9 +1005,7 @@
                (check-subresource-cors eff-orig t-orig method headers fetch-mode creds-mode))))))
         ((fx= res-kind (RES-DOC-NAV))
          ;; RES-DOC-NAV NEVER invokes cors-check-request (Section 6.2 step 1).
-         (if (and tab-initiated (fx= (fxand cm (lim/CAP-EXTERNAL-NAV)) 0))
-           (res/Err "ERR_RIGHTS")
-           (res/Ok t)))
+         (res/Ok t))
         (t (res/Err "ERR_ARG")))))
 
   ;; Compute min(a, b) for i64 values.
@@ -952,57 +1032,86 @@
                  (MAX-TAB-INFLIGHT-PER-SLOT)))
        (res/Err "ERR_LIMIT"))
       (t
-       (match (nav-token-parse-str nav-token-str)
-         ((res/Err e) (res/Err e))
-         ((res/Ok parsed-tok)
-          (if (not (fx= parsed-tok (tabpolicyview-nav-token pv)))
-            (res/Err "ERR_STALE")
+       (let ((got-limbs (parse-nav-token-limbs nav-token-str))
+             (exp-limbs (nav-token-to-limbs (tabpolicyview-nav-token pv))))
+         (cond
+           ((fx< (car got-limbs) 0) (res/Err "ERR_ARG"))
+           ((not (acc/browser-tab-nav-token-limbs-ok
+                   (car got-limbs) (cdr got-limbs) (car exp-limbs) (cdr exp-limbs)))
+            (res/Err "ERR_STALE"))
+           (t
             (match (tab-check-caller-headers headers)
               ((res/Err e) (res/Err e))
               ((res/Ok _)
                (match (u/sec-url-parse target-url upol)
                  ((res/Err ue) (res/Err (map-url-err-caller ue)))
                  ((res/Ok su)
-                  (let ((eff-orig (tabpolicyview-origin pv)))
-                    (match (check-resource-admission pv resource-kind su method headers
-                                                     fetch-mode creds-mode eff-orig
-                                                     tab-initiated upol)
-                      ((res/Err ae) (res/Err ae))
-                      ((res/Ok _)
-                       (let* ((tid (tabfetchtable-next-ticket-id tbl))
-                              (did (tabfetchtable-next-dispatch-id tbl))
-                              (slot (tabpolicyview-tab-slot pv))
-                              (mhops (min-i64 (MAX-TAB-REDIRECTS)
-                                              (if (fx< grant-max-redirects 0) 0 grant-max-redirects)))
-                              (wire-hdrs (tab-build-wire-headers headers eff-orig nil creds-mode
-                                                                 (u/safeurl-origin su) resource-kind nil))
-                              (canon-url (u/safeurl-canonical su))
-                              (tkt (make-tabfetchticket
-                                     tid (tabfetchtable-boot-id tbl) slot (tabpolicyview-tab-gen pv)
-                                     nav-token-str (tabpolicyview-origin-str pv) resource-kind
-                                     tab-initiated cap-slot cap-slot-epoch grant-durable
-                                     grant-max-redirects did t nil canon-url method headers body
-                                     (fx> (len body) 0) nil 0 mhops nil fetch-mode creds-mode
-                                     eff-orig nil (TERM-ACTIVE) "" (CAUSE-PRE-DISPATCH-LOCAL)
-                                     nil nil 0 0 nil t))
-                              (ps0 (tabfetchtable-inflight-per-slot tbl))
-                              (tbl1 (make-tabfetchtable
-                                      (tabfetchtable-boot-id tbl) (fx+ tid 1) (fx+ did 1)
-                                      (put (tabfetchtable-tickets tbl) tid tkt)
-                                      (fx+ (tabfetchtable-inflight-total tbl) 1)
-                                      (put ps0 slot (fx+ (get-or ps0 slot 0) 1))
-                                      (tabfetchtable-completed-dispatches tbl)))
-                              (req (cli/net-req-request-v2 cap-slot cap-slot-epoch did canon-url
-                                                           method wire-hdrs body 0 t)))
-                         (res/Ok (make-tabbeginresult tbl1 tid req))))))))))))))))
+                  (let* ((eff-orig (tabpolicyview-origin pv))
+                         (t-orig-str (u/origin-to-str (u/safeurl-origin su)))
+                         (host-orig (tabpolicyview-host-origin-str pv))
+                         (target-eq-host (if (and (fx> (len host-orig) 0) (equal t-orig-str host-orig)) 1 0))
+                         (host-granted (if (and (fx= target-eq-host 1)
+                                                (cond
+                                                  ((fx= resource-kind (RES-FETCH-XHR))
+                                                   (str-mem-p host-orig (tabpolicyview-net-origins pv)))
+                                                  ((fx= resource-kind (RES-IMG))
+                                                   (str-mem-p host-orig (tabpolicyview-img-origins pv)))
+                                                  ((fx= resource-kind (RES-EMBED))
+                                                   (str-mem-p host-orig (tabpolicyview-embed-origins pv)))
+                                                  (t nil)))
+                                         1 0))
+                         (scheme-https (if (equal (u/safeurl-scheme su) "https") 1 0))
+                         (admit-ok (acc/browser-tab-admit-ok
+                                     (if (tabpolicyview-live pv) 1 0) scheme-https
+                                     target-eq-host host-granted
+                                     fetch-mode resource-kind (tabpolicyview-cap-mask pv)
+                                     (if tab-initiated 1 0) 0)))
+                    (if (not admit-ok)
+                      (res/Err (cond
+                                 ((or (fx< fetch-mode 0) (fx> fetch-mode 3)
+                                      (fx< resource-kind 0) (fx> resource-kind 3))
+                                  "ERR_ARG")
+                                 ((and (fx= target-eq-host 1) (fx= host-granted 0)) "ERR_PERM")
+                                 (t "ERR_RIGHTS")))
+                      (match (check-resource-admission pv resource-kind su method headers
+                                                       fetch-mode creds-mode eff-orig
+                                                       tab-initiated upol)
+                        ((res/Err ae) (res/Err ae))
+                        ((res/Ok _)
+                         (let* ((tid (tabfetchtable-next-ticket-id tbl))
+                                (did (tabfetchtable-next-dispatch-id tbl))
+                                (slot (tabpolicyview-tab-slot pv))
+                                (mhops (min-i64 (MAX-TAB-REDIRECTS)
+                                                (if (fx< grant-max-redirects 0) 0 grant-max-redirects)))
+                                (wire-hdrs (tab-build-wire-headers headers eff-orig nil creds-mode
+                                                                   (u/safeurl-origin su) resource-kind nil))
+                                (canon-url (u/safeurl-canonical su))
+                                (tkt (make-tabfetchticket
+                                       tid (tabfetchtable-boot-id tbl) slot (tabpolicyview-tab-gen pv)
+                                       nav-token-str (tabpolicyview-origin-str pv) resource-kind
+                                       tab-initiated cap-slot cap-slot-epoch grant-durable
+                                       grant-max-redirects did t nil canon-url method headers body
+                                       (fx> (len body) 0) nil 0 mhops nil fetch-mode creds-mode
+                                       eff-orig nil (TERM-ACTIVE) "" (CAUSE-PRE-DISPATCH-LOCAL)
+                                       nil nil 0 0 nil t))
+                                (ps0 (tabfetchtable-inflight-per-slot tbl))
+                                (tbl1 (make-tabfetchtable
+                                        (tabfetchtable-boot-id tbl) (fx+ tid 1) (fx+ did 1)
+                                        (put (tabfetchtable-tickets tbl) tid tkt)
+                                        (fx+ (tabfetchtable-inflight-total tbl) 1)
+                                        (put ps0 slot (fx+ (get-or ps0 slot 0) 1))
+                                        (tabfetchtable-completed-dispatches tbl)))
+                                (req (cli/net-req-request-v2 cap-slot cap-slot-epoch did canon-url
+                                                             method wire-hdrs body 0 t)))
+                           (res/Ok (make-tabbeginresult tbl1 tid req)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 10. Complete K13 Redirect Continuation (Section 6.2 Step 2)
   ;; ---------------------------------------------------------------------------
 
-  ;; True when HTTP status code is a followable redirect (301/302/303/307/308).
+  ;; True when HTTP status code is a followable redirect (301/302/303/307/308), via browser.net_tab_access.
   (def- followable-status-p ((st i64)) -> bool
-    (or (fx= st 301) (fx= st 302) (fx= st 303) (fx= st 307) (fx= st 308)))
+    (fx= (acc/browser-tab-status-3xx-class st) (acc/TAB-ACC-STATUS-REDIRECT-3XX)))
 
   ;; Collect all Location header values from resp-hdrs (case-insensitive).
   (def- collect-locations ((hs (list (pair str str))) (acc (list str))) -> (list str)
@@ -1051,7 +1160,10 @@
       ((res/Ok prev-su)
        (let* ((xorig (not (u/origin-same? (u/safeurl-origin prev-su) (u/safeurl-origin next-su))))
               (strip1 (or xorig (tabfetchticket-cross-origin-stripped tkt)))
-              (taint1 (or xorig (tabfetchticket-tainted-null tkt))))
+              (prev-t (if (tabfetchticket-tainted-null tkt) 1 0))
+              (xo-i (if xorig 1 0))
+              (taint-i (acc/tab-acc-redirect-taint prev-t xo-i))
+              (taint1 (and (acc/browser-tab-redirect-taint-ok prev-t xo-i taint-i) (fx= taint-i 1))))
          (match (k13-convert-method status (tabfetchticket-method tkt) (tabfetchticket-body tkt)
                                     (tabfetchticket-has-body tkt) xorig
                                     (tabfetchticket-cross-origin-stripped tkt))
@@ -1105,14 +1217,14 @@
                                did canon-url m1 wire-hdrs b1 0 t)))
                    (TabRedirectContinue tbl1 tkt1 req)))))))))))
 
-  ;; True iff ticket's nav-token-str matches pv's live nav-token.
+  ;; True iff ticket's nav-token-str matches pv's live nav-token via split-limb tab-acc-token-ok.
   (def- ticket-pv-match-p ((tkt TabFetchTicket) (pv TabPolicyView)) -> bool
-    (and (tabpolicyview-live pv)
-         (equal (tabpolicyview-tab-slot pv) (tabfetchticket-tab-slot tkt))
-         (fx= (tabpolicyview-tab-gen pv) (tabfetchticket-tab-gen tkt))
-         (match (nav-token-parse-str (tabfetchticket-nav-token-str tkt))
-           ((res/Err _) nil)
-           ((res/Ok tok) (fx= tok (tabpolicyview-nav-token pv))))))
+    (let ((gl (parse-nav-token-limbs (tabfetchticket-nav-token-str tkt)))
+          (el (nav-token-to-limbs (tabpolicyview-nav-token pv))))
+      (and (tabpolicyview-live pv)
+           (equal (tabpolicyview-tab-slot pv) (tabfetchticket-tab-slot tkt))
+           (fx= (tabpolicyview-tab-gen pv) (tabfetchticket-tab-gen tkt))
+           (acc/tab-acc-token-ok (car gl) (cdr gl) (car el) (cdr el)))))
 
   ;; Execute complete K13 redirect continuation on qualifying host/mock backends under redirect_limit = 0.
   ;; Requires prior hop CloseRetired consumed, broker-code == "redirect_candidate_drained", durable grant,
@@ -1173,16 +1285,15 @@
   ;; 11. Self-Reconciling TabFetchTable (os-net-tab-reconcile, Section 6.3)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff ticket tkt still matches the live TabPolicyView for its slot.
+  ;; True iff ticket tkt still matches the live TabPolicyView for its slot via tab-acc-token-ok.
   (def- ticket-matches-live-p ((tkt TabFetchTicket) (views (map str TabPolicyView))) -> bool
     (let ((pv (get-or views (tabfetchticket-tab-slot tkt) nil)))
       (if (or (null pv) (not (tabpolicyview-live pv)))
         nil
-        (match (nav-token-parse-str (tabfetchticket-nav-token-str tkt))
-          ((res/Err _) nil)
-          ((res/Ok tok)
-           (and (fx= (tabfetchticket-tab-gen tkt) (tabpolicyview-tab-gen pv))
-                (fx= tok (tabpolicyview-nav-token pv))))))))
+        (let ((gl (parse-nav-token-limbs (tabfetchticket-nav-token-str tkt)))
+              (el (nav-token-to-limbs (tabpolicyview-nav-token pv))))
+          (and (fx= (tabfetchticket-tab-gen tkt) (tabpolicyview-tab-gen pv))
+               (acc/tab-acc-token-ok (car gl) (cdr gl) (car el) (cdr el)))))))
 
   ;; Reconcile all tickets against live TabPolicyView snapshots, cancelling mismatches and emitting
   ;; NetReqCloseRetire for bound handles while keeping tombstones pinned until CloseRetired/NoHandleFinal.
