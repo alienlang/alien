@@ -403,13 +403,47 @@
   (def- canon-in? ((x f64) (lo f64) (hi f64)) -> bool
     (and (gcore/ag-f64-canonical? x) (not (f64< x lo)) (not (f64> x hi))))
 
-  ;; Serializes complete self-contained Void Sentinel 3D state (216 B, v2) including rng and active params.
+  ;; Counts matching bolt tuple entries capped at `cap` (G-P12 max bolts = 28).
+  (def- count-bolts ((xs (list f64)) (ys (list f64)) (zs (list f64)) (ks (list i64)) (cap i64) (acc i64)) -> i64
+    (if (or (null xs) (null ys) (null zs) (null ks) (fx>= acc cap))
+      acc
+      (count-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) cap (fx+ acc 1))))
+
+  ;; Appends up to `rem` bolts (28 B each: 3 canonical f64 coords + u32 kind) into snapshot buffer.
+  (def- push-bolts ((sb !strbuf) (xs (list f64)) (ys (list f64)) (zs (list f64)) (ks (list i64)) (rem i64)) -> !strbuf
+    (if (or (fx<= rem 0) (null xs) (null ys) (null zs) (null ks))
+      sb
+      (let* (((sb !strbuf) (push-clean-f64 (push-clean-f64 (push-clean-f64 sb (car xs)) (car ys)) (car zs)))
+             ((sb !strbuf) (strbuf-push-u32! sb (car ks))))
+        (push-bolts sb (cdr xs) (cdr ys) (cdr zs) (cdr ks) (fx- rem 1)))))
+
+  (struct BoltDecodeRes
+    (bx (list f64)) (by (list f64)) (bz (list f64)) (bkind (list i64)))
+
+  ;; Decodes and validates `rem` bolts starting at `off` (28 B each), rejecting non-canonical floats or invalid kinds.
+  (def- read-bolts ((buf str) (off i64) (rem i64)
+                    (ox (list f64)) (oy (list f64)) (oz (list f64)) (ok (list i64))) -> (r/Option BoltDecodeRes)
+    (if (fx<= rem 0)
+      (r/Some (make-boltdecoderes (reverse ox) (reverse oy) (reverse oz) (reverse ok)))
+      (let ((x (bytes-f64-at buf off))
+            (y (bytes-f64-at buf (fx+ off 8)))
+            (z (bytes-f64-at buf (fx+ off 16)))
+            (k (bytes-u32-at buf (fx+ off 24))))
+        (if (and (canon-in? x -20.0 20.0) (canon-in? y -20.0 20.0)
+                 (canon-in? z 0.0 32.0) (or (fx= k 1) (fx= k 2)))
+          (read-bolts buf (fx+ off 28) (fx- rem 1) (cons x ox) (cons y oy) (cons z oz) (cons k ok))
+          (r/None)))))
+
+  ;; Serializes complete self-contained Void Sentinel 3D state (252 + 28*n B, v3) including rng, params, burst & bolts.
   (def vs-snapshot ((st VoidSentinelState)) -> str
     (let* ((sh (voidsentinelstate-sh-hp st))
            (pa (voidsentinelstate-params st))
-           ((sb !strbuf) (strbuf-new 256))
+           (bxs (voidsentinelstate-bx st)) (bys (voidsentinelstate-by st))
+           (bzs (voidsentinelstate-bz st)) (bks (voidsentinelstate-bkind st))
+           (nb (count-bolts bxs bys bzs bks (d3g/g12-max-bolts) 0))
+           ((sb !strbuf) (strbuf-new (fx+ 252 (fx* nb 28))))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
-             1414743873) 2) (voidsentinelstate-tick st)) (voidsentinelstate-score st)))
+             1414743873) 3) (voidsentinelstate-tick st)) (voidsentinelstate-score st)))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
              (voidsentinelstate-tier st)) (voidsentinelstate-lives st)) (voidsentinelstate-combo st)) (voidsentinelstate-mut-gen st)))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
@@ -426,52 +460,69 @@
              (voidsentinelstate-boss-x st)) (voidsentinelstate-boss-y st)) (voidsentinelstate-boss-z st))
              (voidsentinelstate-boss-yaw st)) (voidsentinelstate-shield-ang st)))
            ((sb !strbuf) (push-clean-f64 (push-clean-f64 (push-clean-f64 (push-clean-f64 (push-clean-f64 sb
-             (f64-vec-ref pa 0)) (f64-vec-ref pa 1)) (f64-vec-ref pa 2)) (f64-vec-ref pa 3)) (f64-vec-ref pa 4))))
+             (f64-vec-ref pa 0)) (f64-vec-ref pa 1)) (f64-vec-ref pa 2)) (f64-vec-ref pa 3)) (f64-vec-ref pa 4)))
+           ((sb !strbuf) (push-clean-f64 (push-clean-f64 (push-clean-f64 (push-clean-f64 sb
+             (voidsentinelstate-burst-x st)) (voidsentinelstate-burst-y st))
+             (voidsentinelstate-burst-z st)) (voidsentinelstate-burst-age st)))
+           ((sb !strbuf) (strbuf-push-u32! sb nb))
+           ((sb !strbuf) (push-bolts sb bxs bys bzs bks nb)))
       (strbuf-to-str sb)))
 
-  ;; Validates and restores a complete 216-byte Void Sentinel 3D snapshot fail-closed (independent of `old`).
+  ;; Validates and restores a complete v3 Void Sentinel 3D snapshot fail-closed (independent of `old`).
   (def vs-restore ((old VoidSentinelState) (buf str)) -> (r/Result VoidSentinelState i64)
-    (if (or (not (fx= (len buf) 216))
+    (if (or (fx< (len buf) 252)
             (not (fx= (bytes-u32-at buf 0) 1414743873))
-            (not (fx= (bytes-u32-at buf 4) 2)))
+            (not (fx= (bytes-u32-at buf 4) 3)))
       (r/Err (gcore/ag-err-bad-input))
-      (let* ((tick (bytes-u32-at buf 8)) (score (bytes-u32-at buf 12))
-             (tier (bytes-u32-at buf 16)) (lives (bytes-u32-at buf 20))
-             (combo (bytes-u32-at buf 24)) (mgen (bytes-u32-at buf 28))
-             (bhp (bytes-u32-at buf 32)) (bmax (bytes-u32-at buf 36))
-             (vw (bytes-u32-at buf 40)) (vh (bytes-u32-at buf 44))
-             (seed (bytes-u32-at buf 48)) (cseq (bytes-u32-at buf 52))
-             (fcd (bytes-u32-at buf 56)) (scd (bytes-u32-at buf 60))
-             (rng (bytes-u32-at buf 64)) (hfl (bytes-u32-at buf 68))
-             (hagov (bytes-u32-at buf 72)) (sfx (bytes-u32-at buf 76))
-             (s0 (bytes-u32-at buf 80)) (s1 (bytes-u32-at buf 84))
-             (s2 (bytes-u32-at buf 88)) (s3 (bytes-u32-at buf 92))
-             (px (bytes-f64-at buf 96)) (py (bytes-f64-at buf 104))
-             (vx (bytes-f64-at buf 112)) (vy (bytes-f64-at buf 120)) (bank (bytes-f64-at buf 128))
-             (bx (bytes-f64-at buf 136)) (by (bytes-f64-at buf 144)) (bz (bytes-f64-at buf 152))
-             (byaw (bytes-f64-at buf 160)) (sang (bytes-f64-at buf 168))
-             (p0 (bytes-f64-at buf 176)) (p1 (bytes-f64-at buf 184))
-             (p2 (bytes-f64-at buf 192)) (p3 (bytes-f64-at buf 200)) (p4 (bytes-f64-at buf 208))
-             (ints-ok (and (fx>= vw 240) (fx<= vw 1920) (fx>= vh 320) (fx<= vh 1920)
-                           (fx>= tier 1) (fx<= tier 100) (fx>= lives 1) (fx<= lives 5)
-                           (fx>= combo 1) (fx<= combo 12) (fx>= bmax 56) (fx<= bmax 1640)
-                           (fx>= bhp 1) (fx<= bhp bmax) (fx<= hfl 6) (fx<= hagov 1) (fx<= sfx 16)
-                           (fx<= s0 64) (fx<= s1 64) (fx<= s2 64) (fx<= s3 64)
-                           (fx<= fcd 64) (fx<= scd 128)))
-             (flts-ok (and (canon-in? px -3.5 3.5) (canon-in? py -2.0 2.0)
-                           (canon-in? vx -50.0 50.0) (canon-in? vy -50.0 50.0) (canon-in? bank -1.0 1.0)
-                           (canon-in? bx -10.0 10.0) (canon-in? by -10.0 10.0) (canon-in? bz 1.0 64.0)
-                           (gcore/ag-f64-canonical? byaw) (gcore/ag-f64-canonical? sang)
-                           (canon-in? p0 0.3 3.5) (canon-in? p1 0.5 3.0) (canon-in? p2 0.4 2.5)
-                           (canon-in? p3 0.6 2.4) (canon-in? p4 0.5 4.0))))
-        (if (not (and ints-ok flts-ok))
+      (let* ((nb (bytes-u32-at buf 248))
+             (expect-len (fx+ 252 (fx* nb 28))))
+        (if (or (fx> nb (d3g/g12-max-bolts)) (not (fx= (len buf) expect-len)))
           (r/Err (gcore/ag-err-bad-input))
-          (let ((pa (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (default-params) 0 p0) 1 p1) 2 p2) 3 p3) 4 p4)))
-            (r/Ok (make-voidsentinelstate seed rng vw vh tick cseq
-                    score tier lives combo mgen hagov
-                    bhp bmax fcd scd hfl
-                    px py vx vy bank bx by bz byaw sang (list s0 s1 s2 s3)
-                    nil nil nil nil 0.0 0.0 15.0 99.0 sfx pa)))))))
+          (let* ((tick (bytes-u32-at buf 8)) (score (bytes-u32-at buf 12))
+                 (tier (bytes-u32-at buf 16)) (lives (bytes-u32-at buf 20))
+                 (combo (bytes-u32-at buf 24)) (mgen (bytes-u32-at buf 28))
+                 (bhp (bytes-u32-at buf 32)) (bmax (bytes-u32-at buf 36))
+                 (vw (bytes-u32-at buf 40)) (vh (bytes-u32-at buf 44))
+                 (seed (bytes-u32-at buf 48)) (cseq (bytes-u32-at buf 52))
+                 (fcd (bytes-u32-at buf 56)) (scd (bytes-u32-at buf 60))
+                 (rng (bytes-u32-at buf 64)) (hfl (bytes-u32-at buf 68))
+                 (hagov (bytes-u32-at buf 72)) (sfx (bytes-u32-at buf 76))
+                 (s0 (bytes-u32-at buf 80)) (s1 (bytes-u32-at buf 84))
+                 (s2 (bytes-u32-at buf 88)) (s3 (bytes-u32-at buf 92))
+                 (px (bytes-f64-at buf 96)) (py (bytes-f64-at buf 104))
+                 (vx (bytes-f64-at buf 112)) (vy (bytes-f64-at buf 120)) (bank (bytes-f64-at buf 128))
+                 (bx (bytes-f64-at buf 136)) (by (bytes-f64-at buf 144)) (bz (bytes-f64-at buf 152))
+                 (byaw (bytes-f64-at buf 160)) (sang (bytes-f64-at buf 168))
+                 (p0 (bytes-f64-at buf 176)) (p1 (bytes-f64-at buf 184))
+                 (p2 (bytes-f64-at buf 192)) (p3 (bytes-f64-at buf 200)) (p4 (bytes-f64-at buf 208))
+                 (bux (bytes-f64-at buf 216)) (buy (bytes-f64-at buf 224))
+                 (buz (bytes-f64-at buf 232)) (bage (bytes-f64-at buf 240))
+                 (ints-ok (and (fx>= vw 240) (fx<= vw 1920) (fx>= vh 320) (fx<= vh 1920)
+                               (fx>= tier 1) (fx<= tier 100) (fx>= lives 1) (fx<= lives 5)
+                               (fx>= combo 1) (fx<= combo 12) (fx>= bmax 56) (fx<= bmax 1640)
+                               (fx>= bhp 1) (fx<= bhp bmax) (fx<= hfl 6) (fx<= hagov 1) (fx<= sfx 16)
+                               (fx<= s0 64) (fx<= s1 64) (fx<= s2 64) (fx<= s3 64)
+                               (fx<= fcd 64) (fx<= scd 128)))
+                 (flts-ok (and (canon-in? px -3.5 3.5) (canon-in? py -2.0 2.0)
+                               (canon-in? vx -50.0 50.0) (canon-in? vy -50.0 50.0) (canon-in? bank -1.0 1.0)
+                               (canon-in? bx -10.0 10.0) (canon-in? by -10.0 10.0) (canon-in? bz 1.0 64.0)
+                               (gcore/ag-f64-canonical? byaw) (gcore/ag-f64-canonical? sang)
+                               (canon-in? p0 0.3 3.5) (canon-in? p1 0.5 3.0) (canon-in? p2 0.4 2.5)
+                               (canon-in? p3 0.6 2.4) (canon-in? p4 0.5 4.0)
+                               (canon-in? bux -20.0 20.0) (canon-in? buy -20.0 20.0)
+                               (canon-in? buz 0.0 64.0) (canon-in? bage 0.0 100.0))))
+            (if (not (and ints-ok flts-ok))
+              (r/Err (gcore/ag-err-bad-input))
+              (match (read-bolts buf 252 nb nil nil nil nil)
+                ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                ((r/Some bd)
+                 (let ((pa (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (default-params) 0 p0) 1 p1) 2 p2) 3 p3) 4 p4)))
+                   (r/Ok (make-voidsentinelstate seed rng vw vh tick cseq
+                           score tier lives combo mgen hagov
+                           bhp bmax fcd scd hfl
+                           px py vx vy bank bx by bz byaw sang (list s0 s1 s2 s3)
+                           (boltdecoderes-bx bd) (boltdecoderes-by bd) (boltdecoderes-bz bd) (boltdecoderes-bkind bd)
+                           bux buy buz bage sfx pa)))))))))))
 
   (def vs-telemetry ((st VoidSentinelState)) -> str
     (let* (((sb !strbuf) (strbuf-new 512))
