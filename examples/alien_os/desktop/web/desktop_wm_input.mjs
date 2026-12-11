@@ -98,17 +98,6 @@ export function computeMaximizeGeom(viewW, viewH) {
   return clampWindowBounds(0, MIN_WIN_Y, limW, limH - MIN_WIN_Y, limW, limH);
 }
 
-// Authoritative V2 TCB snap-tiling geometry (matching lib/os_wm.aln os-wm-snap-rect).
-export function computeSnapGeom(side, viewW, viewH) {
-  const limW = Math.max(MIN_WIN_W, Math.min(MAX_DESKTOP_W, Math.floor(viewW || MAX_DESKTOP_W)));
-  const limH = Math.max(MIN_WIN_Y + MIN_WIN_H, Math.min(MAX_DESKTOP_H, Math.floor(viewH || MAX_DESKTOP_H)));
-  const workH = limH - MIN_WIN_Y;
-  if (limW < 652 || workH < 128) return { x: 0, y: MIN_WIN_Y, w: limW, h: workH };
-  const halfW = Math.floor(limW / 2);
-  if (side === 'right') return { x: halfW + 2, y: MIN_WIN_Y + 4, w: limW - (halfW + 6), h: workH - 8 };
-  return { x: 4, y: MIN_WIN_Y + 4, w: halfW - 6, h: workH - 8 };
-}
-
 // Default initial placement per flagship app for desktop wide and mobile narrow viewports.
 export function defaultWinGeom(ep, curW, curH) {
   const wide = curW >= 960;
@@ -169,6 +158,7 @@ export function restoreWindowForShim(shim, sid) {
 }
 
 export function snapWindowForShim(shim, sid, side = 'left') {
+  shim.tickHost();
   const ws = shim.getWindows();
   const win = ws?.ok ? (ws.windows || []).find((w) => w.sid === sid && w.kind === 0) : null;
   if (!win) return { ok: false, code: 'ERR_ARG' };

@@ -1229,8 +1229,10 @@ async function testAdversarialAuditRegressions() {
     assert.deepEqual(wmMv.indicators, ['camera'], 'Fix 2: WM move recompose must NEVER drop active/lingering broker indicator');
     const stopDuringLinger = shim.stopCamera();
     assert.deepEqual(stopDuringLinger.indicators, ['camera'], 'Fix 2: broker linger keeps camera indicator until linger expires');
-    // Advance clock past 3000 ms linger window -> broker indicator cleanly clears!
-    k.execHostCtrl({ op: 'host_tick', now_ms: tSensor + 3500, wall_ms: tSensor + 3500 });
+    // Advance clock past 3000 ms linger window in <=900 ms ticks (petting watchdog) -> broker indicator cleanly clears!
+    for (let step = 900; step <= 3600; step += 900) {
+      k.execHostCtrl({ op: 'host_tick', now_ms: tSensor + step, wall_ms: tSensor + step });
+    }
     const afterLinger = shim.focusWindow(fWin.sid);
     assert.deepEqual(afterLinger.indicators, [], 'Fix 2: camera indicator clears once broker linger expires');
 
@@ -2759,7 +2761,7 @@ async function testWave3ModularAppsUxAndPages() {
   assert.ok(!/https?:\/\//i.test(idxHtml), 'index.html must contain zero external http/https URLs');
 
   const k = await loadKernel();
-  const shim = new DesktopHostShim(k, { framedRo: false });
+  let shim = new DesktopHostShim(k, { framedRo: false });
   shim.bootDesktop(1280, 800, 1000);
   assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
 
@@ -3062,6 +3064,10 @@ async function testWave3ModularAppsUxAndPages() {
   }
 
   // 11c. AlienPic camera snapshot (requires consent) -> gallery persistence -> PHOTO-PICK -> verified PNG export.
+  shim.destroy();
+  shim = new DesktopHostShim(await loadKernel(), { framedRo: false });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
   assert.equal((await shim.captureCameraSnapshot()).ok, false, 'snapshot without camera consent must fail');
   const camOv = shim.openOverlay('consent_cam', 0);
   assert.equal(shim.actOnOverlay('allow', '', camOv.overlay_presented_ms + 450).cam_live, true);
@@ -3136,6 +3142,7 @@ async function testWave3ModularAppsUxAndPages() {
   assert.equal(tOn.visible, true);
   assert.ok(tOn.fps > 0 && tOn.wasmMemMiB > 0 && tOn.activeWindows >= 1 && tOn.aosd1Short === EXPECTED_AOSD1.slice(0, 12));
   assert.equal(shim.toggleTelemetryHud().visible, false);
+  shim.destroy();
 
   const runner = path.join(REPO_ROOT, 'build', 'alien-run');
   const pubScript = path.join(REPO_ROOT, 'examples', 'alien_os', 'desktop', 'publish_pages.aln');
@@ -3883,7 +3890,7 @@ async function testWaveV21BShellWmClipStore() {
   const rt2 = shim.v2Shell.routePointer(t2[0], fWin.sid, 1);
   assert.equal(rt1.ok, true); assert.equal(rt2.ok, true);
   assert.equal(rt2.ingress.events[0].held_seqs.length, 1, 'touch MOVE with button=-1 must preserve held_seqs');
-  assert.equal(shim.v2Shell.drainPointerQueue(100).ok, true);
+  assert.equal(shim.v2Shell.drainPointerQueue().ok, true);
 
   // Sub-minimum viewport bumps ptr_fence_gen ONLY (never session_fence_gen), then restores!
   const waSmall = shim.v2Shell.applyWorkArea(200, 100, 0);
@@ -3894,34 +3901,43 @@ async function testWaveV21BShellWmClipStore() {
   assert.equal(waBack.ok, true); assert.equal(waBack.viewport_suspended, false);
   assert.equal(waBack.session_fence_gen, sfgBefore, 'work_area sub-min must never bump session_fence_gen');
 
-  // 2. Capability Clipboard: copy -> TCB Paste consent -> cross-domain read & SINK-SHARE=16 attenuation -> replay ERR_STALE -> SAK wipe.
+  // 2. Capability Clipboard: refuse host_ctrl impersonation; zero-oracle prompt; Root 18 burn; uniform ERR_STALE!
+  const impW = k.execHostCtrl({ op: 'ui_clip_write', dom: 3, args: ['spoof', 1, 0] });
+  assert.equal(impW.ok, false); assert.equal(impW.code, 'ERR_PERM');
   shim.focusWindow(fWin.sid);
   const g3 = k.execHostCtrl({ op: 'host_mint_gesture', dom: 3, gen: 1, sid: fWin.sid });
   assert.equal(g3.ok, true);
-  const cw3 = shim.v2Shell.clipWrite(3, 1, 'hello-v2-clip', g3.gesture, fWin.surface_handle || 0);
-  assert.equal(cw3.ok, true);
+  const cw3 = shim.v2Shell.clipWrite('alien-files', 'hello-v2-clip', g3.gesture, fWin.surface_handle || 0);
+  assert.equal(cw3.ok, true); assert.equal(cw3.clip_seq, undefined, 'ui_clip_write must never leak clip_seq');
   shim.focusWindow(pWin.sid);
-  const crUncons = shim.v2Shell.clipRead(6, 1, 1);
-  assert.equal(crUncons.ok, false); assert.equal(crUncons.code, 'ERR_PERM');
+  const crUncons = shim.v2Shell.clipRead('alien-pic', 1);
+  assert.equal(crUncons.ok, false); assert.equal(crUncons.code, 'ERR_STALE', 'mode-1 failure must return uniform ERR_STALE');
   const pr6 = shim.v2Shell.clipPastePrompt(6, 1);
-  assert.equal(pr6.ok, true); assert.equal(pr6.uniform, true); assert.equal(pr6.unconfirmable, false);
-  const mn6 = shim.v2Shell.clipGrantMint(1, 1, 1);
+  assert.equal(pr6.ok, true); assert.equal(pr6.overlay_opened, true);
+  assert.equal(pr6.unconfirmable, undefined, 'paste prompt must not leak unconfirmable');
+  assert.equal(pr6.consent_id, undefined, 'paste prompt must not leak consent_id');
+  assert.equal(pr6.action_digest, undefined, 'paste prompt must not leak action_digest');
+  const mn6 = shim.v2Shell.clipGrantMint(true);
   assert.equal(mn6.ok, true); assert.equal(mn6.event, 'EV-CLIP-GRANT-READY');
-  const cr6 = shim.v2Shell.clipRead(6, 1, 1);
+  const cr6 = shim.v2Shell.clipRead('alien-pic', 1);
   assert.equal(cr6.ok, true); assert.equal(cr6.payload, 'hello-v2-clip');
+  assert.equal(cr6.clip_seq, undefined, 'ui_clip_read must never leak clip_seq');
   assert.equal(cr6.merged_sinks & 2, 2); assert.equal(cr6.merged_sinks & 16, 0, 'cross-domain paste must attenuate SINK-SHARE=16');
-  const cr6Rep = shim.v2Shell.clipRead(6, 1, 1);
+  const cr6Rep = shim.v2Shell.clipRead('alien-pic', 1);
   assert.equal(cr6Rep.ok, false); assert.equal(cr6Rep.code, 'ERR_STALE');
 
-  // 3. host_tick watchdog gap pet (no false lock across 6x250ms ticks) vs real >1000ms stall lock!
+  // 3. host_tick watchdog gap pet (no false lock across 6x250ms ticks) vs real >1000ms stall FULL lock fence!
   for (let t = 1350; t <= 2600; t += 250) {
     const tk = k.execHostCtrl({ op: 'host_tick', now_ms: t, wall_ms: t });
     assert.equal(tk.ok, true); assert.equal(tk.watchdog_gap, false, `host_tick at ${t}ms must pet watchdog`);
+    assert.equal(tk.lock_state, 1, `host_tick at ${t}ms must stay unlocked`);
   }
   const tkStall = k.execHostCtrl({ op: 'host_tick', now_ms: 4000, wall_ms: 4000 });
   assert.equal(tkStall.ok, true); assert.equal(tkStall.watchdog_gap, true, '>1000ms stall must fire watchdog gap fence');
+  assert.equal(tkStall.locked, true, '>1000ms stall must commit FULL lock fence');
+  assert.equal(tkStall.lock_state, 3, '>1000ms stall must transition UNLOCKED -> LOCKING(3)');
 
-  // 4. Lazy AlienStore: hybrid-signed alien_calc.aospkg2 verify -> stage -> consent -> commit -> TC1 Worker compute -> tamper reject -> uninstall!
+  // 4. Lazy AlienStore: default-deny consent, real ABI rejection, explicit confirmFn + TC1 Worker, tamper & uninstall!
   const k2 = await loadKernel();
   const shim2 = new DesktopHostShim(k2, { manifest });
   shim2.bootDesktop(1280, 800, 1000);
@@ -3930,8 +3946,18 @@ async function testWaveV21BShellWmClipStore() {
   const pkgBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_calc.aospkg2'));
   const ancJson = fs.readFileSync(path.join(DIST_DIR, 'store_anchor.json'), 'utf8');
   let verifierLoads = 0;
+  // Default (no confirmFn) MUST DENY fail-closed (zero auto-confirm!) and cleanly retire stage!
+  const denyRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
+    loadWasmBytes: async () => { verifierLoads++; return pvBytes; },
+  });
+  assert.equal(denyRes.ok, false); assert.equal(denyRes.stage, 'consent', 'missing confirmFn must default to DENY');
+  // Pre-instantiation ABI rejection for non-TC1 Wasm (minimal empty wasm module missing alien_lib_init/worker_step)!
+  const badAbi = validateWorkerWasmSchema(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), { requireStoreAbi: true, maxPages: 64 });
+  assert.equal(badAbi.ok, false);
+  let terminated = false;
   const instRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
     loadWasmBytes: async () => { verifierLoads++; return pvBytes; },
+    confirmFn: async () => true,
     launchWorker: async (wasmBytes, tok) => {
       const abi = validateWorkerWasmSchema(wasmBytes, { requireStoreAbi: true, maxPages: 64 });
       assert.equal(abi.ok, true, `AlienCalc TC1 store ABI check failed: ${abi.detail || ''}`);
@@ -3942,23 +3968,27 @@ async function testWaveV21BShellWmClipStore() {
       assert.equal(Number(instance.exports.alien_lib_init()), 0);
       const calcOut = instance.exports.worker_step(400n, 260n);
       assert.ok(typeof calcOut === 'bigint', 'AlienCalc worker_step must return i64');
-      return { ok: true, token_id: tok.token_id, calcOut: Number(calcOut) };
+      return { ok: true, token_id: tok.token_id, calcOut: Number(calcOut), worker: { terminate: () => { terminated = true; } } };
     },
   });
   assert.equal(instRes.ok, true, `AlienStore install failed: ${JSON.stringify(instRes)}`);
   assert.equal(verifierLoads, 1, 'alien_pkg_verify.wasm must lazy-load exactly once');
-  assert.equal(instRes.committed.dom, 64);
+  assert.equal(instRes.committed.dom, 65, 'denied stage reserved dom=64; next install allocates dom=65 (Root 15 monotonic)');
   assert.equal(instRes.published.published, true);
+  // Duplicate relaunch while live must be refused!
+  const dupRel = shim2.v2Shell.relaunchStoreApp('org.alien.calc');
+  assert.equal(dupRel.ok, false); assert.equal(dupRel.code, 'ERR_STATE');
 
   // Tamper 1 bit in alien_calc.aospkg2 -> rejected fail-closed!
   const badPkg = new Uint8Array(pkgBytes);
   badPkg[badPkg.length - 20] ^= 0x01;
-  const badRes = await shim2.v2Shell.installPackageBytes(badPkg, ancJson);
+  const badRes = await shim2.v2Shell.installPackageBytes(badPkg, ancJson, { confirmFn: async () => true });
   assert.equal(badRes.ok, false, '1-bit tampered AOSPKG2 must be rejected');
 
-  // Uninstall retires row without reusing dom_hwm=64!
+  // Uninstall terminates registered worker & retires row without reusing dom_hwm=65!
   const unRes = shim2.v2Shell.uninstallStoreApp('org.alien.calc');
-  assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 64);
+  assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 65);
+  assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker');
 
   shim.destroy();
   shim2.destroy();
