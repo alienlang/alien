@@ -633,10 +633,11 @@
                        (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat exif-c exif-c)) lim))
                        (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat xmp-c xmp-c)) lim)))
                   "png-duplicate-meta-reject" e5))
-         ;; Extract scratch preflight: 3*cap + 262144 exact vs 1-under
+         ;; Extract scratch preflight: zlen + 3*cap + 262144 exact vs 1-under
          (p-small (png-insert-after-ihdr base-png iccp-c))
          (cap-s 1024)
-         (wm-ext (fx+ (fx* 3 cap-s) 262144))
+         (zlen-s (fx- (len iccp-c) 17))
+         (wm-ext (fx+ zlen-s (fx+ (fx* 3 cap-s) 262144)))
          (lim-ext-ok (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 wm-ext 2147483648))
          (lim-ext-no (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 (fx- wm-ext 1) 2147483648))
          (e7 (chk (and (not (is-err? (mm/media-extract-meta p-small lim-ext-ok)))
