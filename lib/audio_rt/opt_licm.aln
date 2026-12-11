@@ -325,10 +325,12 @@
           ((ir/SOut _ e) (expr-rns e acc))
           ((ir/SDelayWrite ln v) (expr-rns v (if (null (member ln acc)) (cons ln acc) acc)))))))
 
-  ;; Collect regions referenced by any step OTHER than `self-si`, plus `delay-rns` (excluded from promotion).
+  ;; Collect regions referenced by any OTHER `SKFrame` step (`SKBlock`/`SKControl` run in Phase 2 after segment flush).
   (def- other-step-rns ((sts (list ir/Step)) (si i64) (self-si i64) (acc (list str))) -> (list str)
     (if (null sts) acc
-      (let ((acc1 (if (fx= si self-si) acc (stmts-rns (ir/step-body (car sts)) acc))))
+      (let* ((st (car sts))
+             (acc1 (if (or (fx= si self-si) (not (equal (ir/step-kind st) (ir/SKFrame))))
+                     acc (stmts-rns (ir/step-body st) acc))))
         (other-step-rns (cdr sts) (fx+ si 1) self-si acc1))))
 
   ;; Regions ineligible for segment `KState` promotion inside step `self-si` (shared across steps or delay lines).
