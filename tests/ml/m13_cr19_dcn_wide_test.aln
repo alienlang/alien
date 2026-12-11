@@ -621,6 +621,8 @@
       "  uint64_t la=16384,lb=16384,lbi=128,lx0=16384,lr=16384,lo=16384;"
       "  uint32_t M=128,N=128,K=128; unsigned gx=4,gy=1,gz=1,bx=128;"
       "  if(mode==1) bx=64; else if(mode==2) gx=5; else if(mode==3) la=16383; else if(mode==4) lo=16383; else if(mode==5) gy=2;"
+      "  else if(mode==6) da=0; else if(mode==7) db=0; else if(mode==8) dbi=0; else if(mode==9) dx0=0;"
+      "  else if(mode==10) dres=0; else if(mode==11) dout=0; else if(mode==12) da+=2;"
       "  void *args[15]={&da,&la,&db,&lb,&dbi,&lbi,&dx0,&lx0,&dres,&lr,&dout,&lo,&M,&N,&K};"
       "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,args,NULL); CUresult src=p_cuCtxSynchronize();"
       "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
@@ -641,6 +643,8 @@
       "  CUdeviceptr d0,d1,d2,d3; p_cuMemAlloc(&d0,512*4+16); p_cuMemAlloc(&d1,512*4+16); p_cuMemAlloc(&d2,512*4+16); p_cuMemAlloc(&d3,512*4+16);"
       "  uint64_t l0=512,l1=512,l2=512,l3=512; uint32_t D=512; unsigned gx=1,gy=1,gz=1,bx=128;"
       "  if(mode==1) bx=64; else if(mode==2) gx=2; else if(mode==3) l0=511; else if(mode==4) l3=511;"
+      "  else if(mode==5) d0=0; else if(mode==6) d0+=2; else if(mode==7) D=0;"
+      "  else if(mode==8) d1=0; else if(mode==9) d2=0; else if(mode==10) d3=0;"
       "  void *a4[9]={&d0,&l0,&d1,&l1,&d2,&l2,&d3,&l3,&D}; void *a1[3]={&d0,&l0,&D};"
       "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,nb==4?a4:a1,NULL); CUresult src=p_cuCtxSynchronize();"
       "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
@@ -736,15 +740,15 @@
       "    err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_bf16_nk_bf32\",0,0);"
       "    for(int m=0;m<=8;m++) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",1,m);"
       "    for(int m=0;m<=6;m++) if(m!=5) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog\",0,m);"
-      "    for(int m=0;m<=5;m++) err |= exec_f32_trap_child(argv[0],dir,m);"
-      "    for(int m=0;m<=4;m++) err |= exec_zdb_trap_child(argv[0],dir,4,m);"
-      "    for(int m=0;m<=3;m++) err |= exec_zdb_trap_child(argv[0],dir,1,m);"
+      "    for(int m=0;m<=12;m++) err |= exec_f32_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=10;m++) err |= exec_zdb_trap_child(argv[0],dir,4,m);"
+      "    for(int m=0;m<=7;m++) if(m!=4) err |= exec_zdb_trap_child(argv[0],dir,1,m);"
       "    for(int m=0;m<=10;m++) err |= exec_dw_trap_child(argv[0],dir,m);"
       "    for(int m=0;m<=5;m++) err |= exec_dw_red_trap_child(argv[0],dir,m);"
       "    for(int m=0;m<=7;m++) err |= exec_dw4_trap_child(argv[0],dir,m);"
       "    for(int m=0;m<=4;m++) err |= exec_dw_red4_trap_child(argv[0],dir,m);"
       "  }"
-      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep + bwd_dw/dw4 + zero_db + f32_fwd parity + guard bands + fallback + %s)\\n\", san?\"sanitize\":\"65x 719 traps + 12x OK controls\");"
+      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep + bwd_dw/dw4 + zero_db + f32_fwd parity + guard bands + fallback + %s)\\n\", san?\"sanitize\":\"81x 719 traps + 12x OK controls\");"
       "  return err;"
       "}")
     "\n"))
@@ -1371,7 +1375,7 @@
               (taken (and (has preds pnm) (get preds pnm))))
          (cond
            ((equal act "trap") (if taken (list 'trap) (cons 'cont (cons regs preds))))
-           ((s/starts-with act "bra L_tc_scalar") (cons 'done taken))
+           ((or (s/starts-with act "bra L_tc_scalar") (s/starts-with act "bra L_z_sc")) (cons 'done taken))
            (t (cons 'cont (cons regs preds))))))
       (t
        (let* ((sp (string-find st " " 0))
@@ -1386,6 +1390,8 @@
             (cons 'cont (cons (put regs (at ops 0) (fx+ (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((equal op "shr.u32")
             (cons 'cont (cons (put regs (at ops 0) (fxshr (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((or (equal op "shl.b32") (equal op "shl.b64"))
+            (cons 'cont (cons (put regs (at ops 0) (fxshl (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((equal op "mul.wide.u32")
             (cons 'cont (cons (put regs (at ops 0) (fx* (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((or (equal op "and.b32") (equal op "and.b64"))
@@ -1476,13 +1482,58 @@
     (verify-kernel-guards! (w/dcn-tc-wide-bwd-dx-prep-name dt tb t) (w/dcn-tc-wide-bwd-dx-prep-ptx dt tb t) bp-g bl-g)
     (verify-kernel-guards! (w/dcn-tc-wide-bwd-dx-prep-name dt tb nil) (w/dcn-tc-wide-bwd-dx-prep-ptx dt tb nil) bp-n bl-n)))
 
-;; Runs GPU-free guard-prologue PTX evaluation across all 24 wide kernels (16 fwd/train + 8 bwd_dx_prep).
+;; Verifies NULL-pointer, short-len, alignment, dim, grid, and vec/scalar guards on all 3 aux kernels.
+(def- verify-aux-guards! () -> bool
+  (let* ((rp4 (put (base-guard-regs) "%nctaid.x" 4))
+         (bp (base-guard-params))
+         (f32-nm (w/dcn-f32-fused-fwd-name))
+         (f32-ptx (w/dcn-f32-fused-fwd-ptx))
+         (f32-ptrs (list "p_a" "p_b" "p_bias" "p_x0" "p_res" "p_out"))
+         (f32-lens (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len"))
+         (rp1 (put (base-guard-regs) "%nctaid.x" 1))
+         (zp (put (put (put (put (put (put (put (put (put (map) "p_d" 512) "p0" 4096) "p0_len" 512)
+                                           "p1" 8192) "p1_len" 512) "p2" 12288) "p2_len" 512) "p3" 16384) "p3_len" 512))
+         (z4-nm (w/dcn-tc-wide-zero-db-name))
+         (z4-ptx (w/dcn-tc-wide-zero-db-ptx))
+         (z1-nm (w/dcn-tc-wide-zero-db1-name))
+         (z1-ptx (w/dcn-tc-wide-zero-db1-ptx)))
+    ;; f32_fused_fwd_nk
+    (check (cat f32-nm ": valid -> vec") (eq (eval-wide-guards f32-ptx bp rp4) 'vec))
+    (check (cat f32-nm ": +4B p_a -> scalar") (eq (eval-wide-guards f32-ptx (put bp "p_a" 4100) rp4) 'scalar))
+    (check (cat f32-nm ": +2B p_a -> trap") (eq (eval-wide-guards f32-ptx (put bp "p_a" 4098) rp4) 'trap))
+    (check (cat f32-nm ": bad ntid.x -> trap") (eq (eval-wide-guards f32-ptx bp (put rp4 "%ntid.x" 64)) 'trap))
+    (check (cat f32-nm ": bad nctaid.x -> trap") (eq (eval-wide-guards f32-ptx bp (put rp4 "%nctaid.x" 5)) 'trap))
+    (check (cat f32-nm ": M=0 -> trap") (eq (eval-wide-guards f32-ptx (put bp "p_m" 0) rp4) 'trap))
+    (check-null-ptrs! f32-nm f32-ptx bp rp4 f32-ptrs)
+    (check-short-lens! f32-nm f32-ptx bp rp4 f32-lens)
+    ;; zero_db4
+    (check (cat z4-nm ": valid -> vec") (eq (eval-wide-guards z4-ptx zp rp1) 'vec))
+    (check (cat z4-nm ": +4B p0 -> scalar") (eq (eval-wide-guards z4-ptx (put zp "p0" 4100) rp1) 'scalar))
+    (check (cat z4-nm ": +2B p0 -> trap") (eq (eval-wide-guards z4-ptx (put zp "p0" 4098) rp1) 'trap))
+    (check (cat z4-nm ": bad ntid.x -> trap") (eq (eval-wide-guards z4-ptx zp (put rp1 "%ntid.x" 64)) 'trap))
+    (check (cat z4-nm ": bad nctaid.x -> trap") (eq (eval-wide-guards z4-ptx zp (put rp1 "%nctaid.x" 2)) 'trap))
+    (check (cat z4-nm ": p_d=0 -> trap") (eq (eval-wide-guards z4-ptx (put zp "p_d" 0) rp1) 'trap))
+    (check-null-ptrs! z4-nm z4-ptx zp rp1 (list "p0" "p1" "p2" "p3"))
+    (check-short-lens! z4-nm z4-ptx zp rp1 (list "p0_len" "p1_len" "p2_len" "p3_len"))
+    ;; zero_db1
+    (check (cat z1-nm ": valid -> vec") (eq (eval-wide-guards z1-ptx zp rp1) 'vec))
+    (check (cat z1-nm ": +4B p0 -> scalar") (eq (eval-wide-guards z1-ptx (put zp "p0" 4100) rp1) 'scalar))
+    (check (cat z1-nm ": +2B p0 -> trap") (eq (eval-wide-guards z1-ptx (put zp "p0" 4098) rp1) 'trap))
+    (check (cat z1-nm ": bad ntid.x -> trap") (eq (eval-wide-guards z1-ptx zp (put rp1 "%ntid.x" 64)) 'trap))
+    (check (cat z1-nm ": bad nctaid.x -> trap") (eq (eval-wide-guards z1-ptx zp (put rp1 "%nctaid.x" 2)) 'trap))
+    (check (cat z1-nm ": p_d=0 -> trap") (eq (eval-wide-guards z1-ptx (put zp "p_d" 0) rp1) 'trap))
+    (check-null-ptrs! z1-nm z1-ptx zp rp1 (list "p0"))
+    (check-short-lens! z1-nm z1-ptx zp rp1 (list "p0_len"))
+    t))
+
+;; Runs GPU-free guard-prologue PTX evaluation across all 27 wide+aux kernels (16 fwd/train + 8 bwd_dx_prep + 3 aux).
 (def- gate-guard-eval! () -> bool !io
   (guard-eval-dt-tb! 'bf16 t)
   (guard-eval-dt-tb! 'bf16 nil)
   (guard-eval-dt-tb! 'f16 t)
   (guard-eval-dt-tb! 'f16 nil)
-  (print "[OK] cr19_guard_eval (24/24 wide kernels: vec/scalar + every NULL ptr + short len + dim/grid traps)")
+  (verify-aux-guards!)
+  (print "[OK] cr19_guard_eval (27/27 wide+aux kernels: vec/scalar + every NULL ptr + short len + align + dim/grid traps)")
   t)
 
 ;; Main test entrypoint with sh/with-temp-dir cleanup.

@@ -61,7 +61,7 @@
   (import ml.cuda_mmoe_ple_packed :only
     (ceil-div check-dt! check-arch! dt-vec-w dt-esz
      ins map-ins cat-lines for-n rg
-     decl-params head load-params
+     decl-params head load-params nonnull-params
      ptr-align-chk guard
      addr ld-elem st-elem unpack2 pack2 shfl-sum8 shfl-sum32 shfl-max32))
 
@@ -384,6 +384,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (gc-softmax-stage dt)
           (map-ins (list "mad.lo.u32 %r14, %r2, 256, %r3"
                          (cat "and.b32 %r15, %r81, " (str vmask))
@@ -490,6 +491,7 @@
           (head (mmoe-mt-loss-bwd-name lk dt) (decl-params ps) 256 32)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r3, %tid.x"
                      "mad.lo.u32 %r4, %r1, 256, %r3"
                      "mul.lo.u32 %r5, %r80, %r81"
@@ -553,6 +555,7 @@
           (head (mmoe-mt-loss-final-name) (decl-params ps) 256 32)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r3, %tid.x" "mov.f32 %f0, 0f00000000" "mov.u32 %r4, %r3"))
           (list "Lmf_lp:" (ins "setp.ge.u32 %p0, %r4, %r80") (ins "@%p0 bra Lmf_red"))
           (addr "%rd32" "%rd1" "%r4" 4)
@@ -730,6 +733,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %ctaid.y" "mov.u32 %r3, %tid.x"
                          "div.u32 %r4, %r1, %r86" "rem.u32 %r5, %r1, %r86"
                          "mad.lo.u32 %r14, %r2, 256, %r3"
@@ -810,6 +814,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r3, %tid.x"
                      "div.u32 %r4, %r1, %r82" "rem.u32 %r5, %r1, %r82"
                      "mad.lo.u32 %r6, %r5, %r80, %r4" "mul.lo.u32 %r6, %r6, %r81"
@@ -948,6 +953,7 @@
           (head name (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
                          "mad.lo.u32 %r3, %r1, 256, %r2"
                          (cat "and.b32 %r4, %r80, " (str vmask))
