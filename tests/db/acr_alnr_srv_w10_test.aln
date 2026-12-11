@@ -173,6 +173,10 @@
           (and served (res/err-p bad)
             (equal good (res/Ok (rpc/alnr-frame 2 45 (cat (bytes-byte 0) (sub b 4 (len b))))))))))))
 
+;; Repeat string s n times into a single large payload buffer.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
 ;; Check shutdown flush + WAL reopen separately from checkpointing.
 (def- run-live ((dir str)) -> bool (!fs !fs-ro !io !actors !try)
   (let* ((s (start dir)) (p (rpc/alnrserver-port s)) (c (connect p))
@@ -185,7 +189,17 @@
          (_stats (check "telemetry counts transactions, groups, clients and tier"
                    (and (fx= (len stats) 40) (fx>= (bytes-u32-at stats 0) 160)
                         (fx> (bytes-u32-at stats 8) 0) (fx>= (bytes-u32-at stats 16) 1) (fx= (bytes-u32-at stats 24) 2))))
-         (_big (check "oversized frame rejected" (oversized p))) (_alive (call c 1 17 "" 0))
+         (_big (check "oversized frame rejected" (oversized p)))
+         (_large-ok
+           (let* ((big-req (repeat-str "0123456789abcdef" 32768 nil))
+                  (_req-ok (call c 1 18 big-req 2))
+                  (rng-body (cat (rpc/alnr-del-body 4 0) (rpc/alnr-i61 1000) (bytes-u32 200)))
+                  (one (entry 5 rng-body))
+                  (pipe-req (cat (bytes-u32 64) (repeat-str one 64 nil)))
+                  (pipe-rep (call c 12 19 pipe-req 0)))
+             (check "large >500 KiB ALNR request and reply frames complete cleanly across partial writes"
+               (and (fx= (len big-req) 524288) (fx> (len pipe-rep) 300000) (fx= (bytes-u32-at pipe-rep 0) 64)))))
+         (_alive (call c 1 17 "" 0))
          (_close (net/acr-tcp-close c)) (_stop (check "clean stop" (rpc/alnr-srv-stop s)))
          (again (start dir)) (c2 (connect (rpc/alnrserver-port again)))
          (_verify (check "acknowledged WAL survives reopen" (conserved c2 160)))

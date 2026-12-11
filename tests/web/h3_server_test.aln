@@ -94,6 +94,16 @@
     (check "transfer-encoding rejected" (is-err (h3s/h3-validate-fields (list (cons "transfer-encoding" "chunked")) t)))
     (check "upgrade rejected" (is-err (h3s/h3-validate-fields (list (cons "upgrade" "h2c")) t)))
     (check "te chunked rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "chunked")) t)))
+    (check "te uppercase TRAILERS rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "TRAILERS")) t)))
+    (check "duplicate te trailers rejected"
+      (is-err (h3s/h3-validate-fields (list (cons "te" "trailers") (cons "te" "trailers")) t)))
+    (check "invalid :method space rejected" (is-err (h3s/h3-validate-fields (list (cons ":method" "G ET")) t)))
+    (check "empty :method rejected" (is-err (h3s/h3-validate-fields (list (cons ":method" "")) t)))
+    (check "invalid :scheme rejected" (is-err (h3s/h3-validate-fields (list (cons ":scheme" "1http")) t)))
+    (check "invalid :authority userinfo rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":authority" "user@a.test")) t)))
+    (check "invalid :authority slash rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":authority" "a.test/x")) t)))
     (check "CRLF injection rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\r\nset-cookie: a=1")) t)))
     (check "bare LF rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\nx")) t)))
     (check "NUL rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" (cat "ok" (bytes-byte 0)))) t)))
@@ -104,7 +114,7 @@
     (check "unknown pseudo rejected" (is-err (h3s/h3-validate-fields (list (cons ":protocol" "x")) t)))
     (check ":status in request rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "200")) t)))
     (check ":path in response rejected" (is-err (h3s/h3-validate-fields (list (cons ":path" "/")) nil)))
-    26))
+    33))
 
 ;; Final status mapping, host allowlist and configuration bounds.
 (def- test-status-host-cfg () -> i64
@@ -225,7 +235,17 @@
       (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3") (cons "content-length" "3")) "abc") nil) 400))
     (check "w4 alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
     (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
-    13))
+    (let ((dflt (h3s/h3-default-cfg)))
+      (check "w4 empty method rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "" "a.test" nil "") nil) 400))
+      (check "w4 bad method token rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "G ET" "a.test" nil "") nil) 400))
+      (check "w4 authority userinfo rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "u@a.test" nil "") nil) 400))
+      (check "w4 authority path rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test/x" nil "") nil) 400))
+      (check "w4 authority ctl rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test\r\nx: 1" nil "") nil) 400))
+      (check "w4 duplicate te rejected 400"
+        (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test" (list (cons "te" "trailers") (cons "te" "trailers")) "") nil) 400))
+      (check "w4 uppercase te rejected 400"
+        (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test" (list (cons "te" "TRAILERS")) "") nil) 400)))
+    20))
 
 ;; Static QPACK HEADERS for a POST request or its 200 response.
 (def- message-head ((response bool)) -> str

@@ -96,7 +96,9 @@
              (let* ((n (rd-u32 b p)) (s (fx+ p 4)))
                (if (fx> (fx+ s n) (len b)) (error "AQL pushdown: short string")
                  (cons (fx+ s n) (if (fx= tag 3) (dbt/DbText (sub b s (fx+ s n))) (dbt/DbBytes (sub b s (fx+ s n))))))))
-            ((fx= tag 4) (cons (fx+ p 1) (dbt/DbBool (fx= (rd-u8 b p) 1))))
+            ((fx= tag 4)
+             (let ((bv (rd-u8 b p)))
+               (if (or (fx= bv 0) (fx= bv 1)) (cons (fx+ p 1) (dbt/DbBool (fx= bv 1))) (error "AQL pushdown: bad bool"))))
             (t (error "AQL pushdown: bad value tag")))))
 
   ;; ---------------------------------------------------------------------------
@@ -236,10 +238,14 @@
               (_ (error "AQL pushdown: SUM over a non-numeric value"))))
       (_ (error "AQL pushdown: SUM over a non-numeric value"))))
 
+  ;; Checked signed 61-bit addition for aggregate row and value counts.
+  (def- count-add ((a i64) (b i64)) -> i64
+    (match (dbt/db-i64-add a b) ((res/Ok n) n) ((res/Err _) (error "AQL pushdown: aggregate overflow"))))
+
   ;; Merge two partials of the same group (MIN / MAX ignore the side that counted no values).
   (def daq-part-merge ((a DaqPart) (b DaqPart)) -> DaqPart
     (let ((ea (fx= (daqpart-count a) 0)) (eb (fx= (daqpart-count b) 0)))
-      (make-daqpart (daqpart-key a) (fx+ (daqpart-rows a) (daqpart-rows b)) (fx+ (daqpart-count a) (daqpart-count b))
+      (make-daqpart (daqpart-key a) (count-add (daqpart-rows a) (daqpart-rows b)) (count-add (daqpart-count a) (daqpart-count b))
         (sum-add (daqpart-sum a) (daqpart-sum b))
         (cond (ea (daqpart-min b)) (eb (daqpart-min a)) ((fx<= (aq/aql-val-cmp (daqpart-min a) (daqpart-min b)) 0) (daqpart-min a)) (t (daqpart-min b)))
         (cond (ea (daqpart-max b)) (eb (daqpart-max a)) ((fx>= (aq/aql-val-cmp (daqpart-max a) (daqpart-max b)) 0) (daqpart-max a)) (t (daqpart-max b))))))
@@ -248,7 +254,9 @@
   ;; prefixed by the group key when grouped.
   (def daq-part-row ((p DaqPart) (grouped bool)) -> (vec dbt/DbVal)
     (let* ((c (daqpart-count p))
-           (avg (match (daqpart-sum p) ((dbt/DbInt n) (dbt/DbReal (f64/ (f64 n) (f64 c)))) ((dbt/DbReal r) (dbt/DbReal (f64/ r (f64 c)))) (_ (dbt/DbNull)))))
+           (avg (if (fx<= c 0)
+                  (dbt/DbNull)
+                  (match (daqpart-sum p) ((dbt/DbInt n) (dbt/DbReal (f64/ (f64 n) (f64 c)))) ((dbt/DbReal r) (dbt/DbReal (f64/ r (f64 c)))) (_ (dbt/DbNull))))))
       (if grouped (vec (daqpart-key p) (dbt/DbInt (daqpart-rows p)) (dbt/DbInt c) (daqpart-sum p) (daqpart-min p) (daqpart-max p) avg)
         (vec (dbt/DbInt (daqpart-rows p)) (dbt/DbInt c) (daqpart-sum p) (daqpart-min p) (daqpart-max p) avg))))
 
@@ -261,12 +269,18 @@
   (def daq-dec-parts ((r str)) -> (list DaqPart)
     (if (or (fx< (len r) 5) (not (fx= (byte r 0) 0))) (error "AQL pushdown: bad aggregate reply") (dec-parts-at r 5 (bytes-u32-at r 1) nil)))
 
-  ;; Decode n partials at off (raising when malformed).
+  ;; True when v is DbNull.
+  (def- dbnull-p ((v dbt/DbVal)) -> bool
+    (match v (dbt/DbNull t) (_ nil)))
+
+  ;; Decode n partials at off (raising when malformed or counts/sum are inconsistent).
   (def- dec-parts-at ((r str) (off i64) (n i64) (acc (list DaqPart))) -> (list DaqPart)
     (if (fx= n 0) (if (fx= off (len r)) (reverse acc) (error "AQL pushdown: trailing agg bytes"))
       (let* ((k (daq-dec-val r off)) (rows (rd-i61 r (car k))) (cnt (rd-i61 r (fx+ (car k) 8))) (s (daq-dec-val r (fx+ (car k) 16)))
              (mn (daq-dec-val r (car s))) (mx (daq-dec-val r (car mn))))
-        (dec-parts-at r (car mx) (fx- n 1) (cons (make-daqpart (cdr k) rows cnt (cdr s) (cdr mn) (cdr mx)) acc)))))
+        (if (or (fx< rows 0) (fx< cnt 0) (fx> cnt rows) (and (fx= cnt 0) (not (dbnull-p (cdr s)))))
+          (error "AQL pushdown: invalid partial counts")
+          (dec-parts-at r (car mx) (fx- n 1) (cons (make-daqpart (cdr k) rows cnt (cdr s) (cdr mn) (cdr mx)) acc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Shard Evaluators
@@ -281,7 +295,9 @@
   (def- (fold-owned a) ((snap st/DbSnap) (owned (fn (i64) bool)) (p aq/AqlPred) (from i64) (hi i64) (f (fn (a (vec dbt/DbVal)) a)) (acc a)) -> a
     (if (fx> from hi) acc
       (let* ((chunk (st/db-pk-range snap 1 from hi 512)) (acc2 (fold-chunk chunk owned p f acc)))
-        (if (fx< (len chunk) 512) acc2 (fold-owned snap owned p (fx+ 1 (dbt/dbrow-pk (last-row chunk))) hi f acc2)))))
+        (if (fx< (len chunk) 512) acc2
+          (let ((last-pk (dbt/dbrow-pk (last-row chunk))))
+            (if (fx>= last-pk hi) acc2 (fold-owned snap owned p (fx+ 1 last-pk) hi f acc2)))))))
 
   ;; Fold f over the matching rows of one chunk.
   (def- (fold-chunk a) ((rows (list dbt/DbRow)) (owned (fn (i64) bool)) (p aq/AqlPred) (f (fn (a (vec dbt/DbVal)) a)) (acc a)) -> a
@@ -296,7 +312,8 @@
       (let* ((chunk (st/db-pk-range snap 1 from hi 512)) (r (take-rows chunk owned p limit acc)))
         (cond ((fx>= (car r) 0) r)
               ((fx< (len chunk) 512) (cons -1 (cdr r)))
-              (t (scan-rows snap owned p (fx+ 1 (dbt/dbrow-pk (last-row chunk))) hi limit (cdr r)))))))
+              (t (let ((last-pk (dbt/dbrow-pk (last-row chunk))))
+                   (if (fx>= last-pk hi) (cons -1 (cdr r)) (scan-rows snap owned p (fx+ 1 last-pk) hi limit (cdr r)))))))))
 
   ;; Take matching rows of a chunk until limit rows are held; (pk of the first matching row left out or -1 . rows).
   (def- take-rows ((rows (list dbt/DbRow)) (owned (fn (i64) bool)) (p aq/AqlPred) (limit i64) (acc (list dbt/DbRow))) -> (pair i64 (list dbt/DbRow))
@@ -415,7 +432,9 @@
   (def- (walk a) ((snap st/DbSnap) (tid i64) (from i64) (hi i64) (f (fn (a dbt/DbRow) (? a))) (acc a)) -> (pair i64 a)
     (if (fx> from hi) (cons -1 acc)
       (let* ((chunk (st/db-pk-range snap tid from hi 512)) (r (walk-chunk chunk f acc)))
-        (cond ((fx>= (car r) 0) r) ((fx< (len chunk) 512) r) (t (walk snap tid (fx+ 1 (dbt/dbrow-pk (last-row chunk))) hi f (cdr r)))))))
+        (cond ((fx>= (car r) 0) r) ((fx< (len chunk) 512) r)
+              (t (let ((last-pk (dbt/dbrow-pk (last-row chunk))))
+                   (if (fx>= last-pk hi) r (walk snap tid (fx+ 1 last-pk) hi f (cdr r)))))))))
 
   ;; Feed the rows of one chunk to f.
   (def- (walk-chunk a) ((rows (list dbt/DbRow)) (f (fn (a dbt/DbRow) (? a))) (acc a)) -> (pair i64 a)
