@@ -832,39 +832,39 @@
     (write-file (sh/path-join td "t0.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_boot_access :as ba)\n"
            "(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as ctl)\n(import os_init :as ini)\n"
-           "(def xa-cli-main () -> i64 (if (and (ba/os-ba-slot-bootable 2 3 1) (fx= (len (bc/bpk-zero32)) 32)) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (ba/os-ba-slot-bootable 2 3 1) (fx= (len (bc/bpk-zero32)) 32) (not (null ini/init-sup-new))) 0 1))\n"))
     (write-file (sh/path-join td "t1.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_boot_access :as ba)\n"
            "(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as ctl)\n"
            "(import os_init :as ini)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (pkg/PKG-DOM-RUNNABLE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (pkg/PKG-DOM-RUNNABLE) 2) (not (null pkg/pkg-hydrate-and-publish-meas))) 0 1))\n"))
     (write-file (sh/path-join td "t1u.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_core_t1 :as nt1)\n"
            "(import os_net_l2l3 :as l23)\n(import os_boot_access :as ba)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (pkg/PKG-DOM-RUNNABLE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (pkg/PKG-DOM-RUNNABLE) 2) (not (null nt1/net-t1-open))) 0 1))\n"))
     (write-file (sh/path-join td "t2h.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_host_loop :as nhl)\n(import os_fs_core :as fc)\n"
            "(import os_boot_access :as ba)\n(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (sg/BPK-KIND-RELEASE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (fx> (nhl/HOST-LOOP-DEFAULT-TIMEOUT-MS) 0) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
     (write-file (sh/path-join td "t2n.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_core :as fc)\n"
            "(import os_boot_access :as ba)\n(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (sg/BPK-KIND-RELEASE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
     (write-file (sh/path-join td "t2t.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_crypto :as fcr)\n"
            "(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n(import os_keystore :as ks)\n(import os_keystore_tpm :as kt)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (sg/BPK-KIND-RELEASE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null kt/tpm-rt-init))) 0 1))\n"))
     (write-file (sh/path-join td "t3hw.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_crypto :as fcr)\n"
            "(import os_ui_svc :as uis)\n(import os_ui_hw :as uih)\n(import os_boot_sig :as sg)\n"
            "(import os_init_pkg :as pkg)\n(import os_keystore :as ks)\n(import os_keystore_tpm :as kt)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (sg/BPK-KIND-RELEASE) 2) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (fx>= (uis/OS-PROFILE-DESKTOP) 0) (not (null uis/make-uioutcome))) 0 1))\n"))
     (write-file (sh/path-join td "s1.aln")
       (cat "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n"
-           "(def xa-cli-main () -> i64 (if (fx= (s1/S1-EXIT-HANDOFF) 0) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (s1/S1-EXIT-HANDOFF) 0) (not (null s1/stage1-boot)) (not (null ts1/tpm-s1-provision))) 0 1))\n"))
     (write-file (sh/path-join td "s1_tree.aln")
       (cat "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n"
-           "(def s1-entry () -> i64 (let ((_ s1/stage1-boot) (_2 ts1/tpm-s1-provision)) 1))\n"
+           "(def s1-entry () -> i64 (if (and (not (null s1/stage1-boot)) (not (null ts1/tpm-s1-provision))) 1 0))\n"
            "(export-c \"s1_entry\" s1-entry () -> i64)\n"))
     t))
 
