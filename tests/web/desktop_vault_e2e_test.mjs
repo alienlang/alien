@@ -214,6 +214,7 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext/hash
   vRoll.anchorSha256 = '0'.repeat(64);
   const badAnc = await vRoll.unlockVault('AlienKey-Demo-2026!', { prodKdf: false });
   assert.equal(badAnc.ok, false, 'mismatched pinned anchor_sha256 must fail closed on unlock');
+  await vRoll.onLockFence();
 });
 
 await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing (1280x800 & 390x844)', async () => {
@@ -257,6 +258,51 @@ await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All
   } finally {
     try { fs.unlinkSync(tmp); } catch (_) {}
   }
+});
+
+// 7. Track D: Lazy zero-import vaultd_v2.wasm (0 cold fetch, SHA-256 tamper block & all 3 live v2 Wasm32 demos!).
+await test('7. Lazy 0-import vaultd_v2.wasm (<= 256 KiB gz9, 0 cold fetch, tamper reject & live RK1/HW-UV1/Sync-Relay demos)', async () => {
+  const v2Spec = manifest.vaultd_v2;
+  assert.ok(v2Spec && v2Spec.file === 'vaultd_v2.wasm' && v2Spec.lazy === true, 'manifest missing lazy vaultd_v2');
+  assert.ok(v2Spec.gzip_bytes > 0 && v2Spec.gzip_bytes <= 262144, `vaultd_v2.wasm gz9 ${v2Spec.gzip_bytes} > 256 KiB`);
+  const v2Path = path.join(DIST_DIR, 'vaultd_v2.wasm');
+  const v2Buf = fs.readFileSync(v2Path);
+  assert.equal(crypto.createHash('sha256').update(v2Buf).digest('hex'), v2Spec.cid, 'vaultd_v2.wasm SHA-256 mismatch');
+  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(v2Buf)).length, 0, 'vaultd_v2.wasm must have 0 imports');
+
+  let v2Fetches = 0;
+  const fetchDual = async (url) => {
+    if (url.includes('vaultd_v2.wasm')) { v2Fetches++; return { ok: true, status: 200, arrayBuffer: async () => v2Buf.buffer.slice(v2Buf.byteOffset, v2Buf.byteOffset + v2Buf.byteLength) }; }
+    const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
+    return { ok: true, status: 200, arrayBuffer: async () => v1Buf.buffer.slice(v1Buf.byteOffset, v1Buf.byteOffset + v1Buf.byteLength) };
+  };
+  const v = new AlienVaultBridge({ manifest, fetchFn: fetchDual, bootId: 7 });
+  const u7 = await v.unlockVault('AlienKey-Demo-2026!', { freshDemo: true, prodKdf: false });
+  assert.equal(u7.ok, true, `v2 test unlock failed: ${u7.error}`);
+  assert.equal(v2Fetches, 0, 'v1 unlock must perform ZERO vaultd_v2.wasm fetches');
+
+  const r1 = await v.runV2Lab('rk1');
+  assert.equal(r1.ok, true, `rk1 failed: ${r1.error}`);
+  const r2 = await v.runV2Lab('hw_uv1');
+  assert.equal(r2.ok, true, `hw_uv1 failed: ${r2.error}`);
+  const r3 = await v.runV2Lab('sync_relay');
+  assert.equal(r3.ok, true, `sync_relay failed: ${r3.error}`);
+  assert.equal(v2Fetches, 1, 'vaultd_v2.wasm must be fetched exactly once and cached');
+  await v.onLockFence();
+  assert.equal(r1.ok, true); assert.equal(r1.typo_blocked, true); assert.equal(r1.cat_os_blocked, true); assert.equal(r1.delegable_zero, true);
+  assert.equal(r2.ok, true); assert.equal(r2.header_tag_verified, true); assert.equal(r2.passkey_flags, 5); assert.equal(r2.uv_copy_replay_blocked, true);
+  assert.equal(r3.ok, true); assert.equal(r3.relay_zero_plaintext, true); assert.equal(r3.converged, true); assert.equal(r3.x25519_revoke_blocked, true);
+
+  // Tampered vaultd_v2.wasm MUST fail SHA-256 check closed!
+  const badBuf = Buffer.from(v2Buf); badBuf[badBuf.length - 1] ^= 0xff;
+  const vBad = new AlienVaultBridge({
+    manifest,
+    fetchFn: async () => ({ ok: true, status: 200, arrayBuffer: async () => badBuf.buffer.slice(badBuf.byteOffset, badBuf.byteOffset + badBuf.byteLength) }),
+    bootId: 8,
+  });
+  let badErr = '';
+  try { await vBad.ensureV2Loaded(); } catch (e) { badErr = String(e.message || e); }
+  assert.ok(badErr.includes('SHA-256 mismatch'), `expected SHA-256 tamper rejection, got: ${badErr}`);
 });
 
 console.log(`[PASS] desktop_vault_e2e_test: ${passed}/${passed} checks passed`);
