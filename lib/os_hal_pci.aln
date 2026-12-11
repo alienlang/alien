@@ -435,7 +435,7 @@
               (pref (fx= (fxand orig-lo 8) 8)))
          (cond
            ((and (not (fx= btype 0)) (not is-64)) (res/Err "ERR_CORRUPT"))
-           ((and is-64 (fx> idx 4)) (res/Err "ERR_CORRUPT"))
+           ((and is-64 (or (fx> idx 4) (not (fx= (fxand mask-hi 4293918720) 4293918720)))) (res/Err "ERR_CORRUPT"))
            ((and is-64 (fx> orig-hi 1048575)) (res/Err "ERR_ARG"))
            (t
             (let* ((base-lo (fxand orig-lo 4294967280))
