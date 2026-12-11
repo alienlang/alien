@@ -38,6 +38,8 @@
 (import browser.webauthn_v18 :as wa18)
 (import browser.webauthn_v18_autofill :as wa18af)
 (import os_vault_tls13 :as vt13)
+(import os_vault_ssh :as vssh)
+(import os_vault_pq_sync :as pqs)
 (import os_vault_sync :as vsy)
 (import os_vault_sync_relay :as vrl)
 (import acr_tls_crypto :as tc)
@@ -622,19 +624,118 @@
                           (res/ok-p dec-fr)
                           (fx= (vsy/vaultsyncframe-dev-seq (res/ok-val dec-fr)) 1))
                   "Track 2 Live TLS 1.3 Sync Relay: double-encrypted X25519MLKEM768 TLS 1.3 + AOSVLTSYNC1 round-trip OK"))
+         ;; 3b) Track M2: Double-encrypted PQ Hybrid `AOSVLTSYNC2` wire frame over live pinned `X25519MLKEM768` TLS 1.3
+         ;; + encrypted `AOSVLT2` `AOSPQST1` state snapshot persistence!
+         (pquuid "0123456789abcdef")
+         (pqrcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000))
+         (pka (res/ok-val (pqs/vlt-pq-device-keygen pquuid "t13-pq-A-0000001" 96 rng)))
+         (pkb (res/ok-val (pqs/vlt-pq-device-keygen pquuid "t13-pq-B-0000002" 96 rng)))
+         (psa0 (res/ok-val (pqs/vlt-pq-genesis pquuid pka pqrcpt 1000 rng)))
+         (pp1 (res/ok-val (pqs/vlt-pq-propose-epoch psa0 (list (pqs/vaultpqdevicekeys-member pka) (pqs/vaultpqdevicekeys-member pkb)) t pqrcpt 2000 rng)))
+         (pv1 (res/ok-val (pqs/vlt-pq-cast-vote psa0 (car pp1) rng)))
+         (psa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car pv1) (car pp1) (list (cdr pv1)) pqrcpt 2100)))
+         (psb1 (res/ok-val (pqs/vlt-pq-join-from-cert pkb (car pp1) 0 (pqs/vaultpqstate-ckpt-digest psa1))))
+         (pqdf (res/ok-val (pqs/vlt-pq-seal-data-frame psa1 1 2200 1 "pq-tls-u1" "PQ-Over-TLS13-Secret!" rng)))
+         (pqwire (res/ok-val (pqs/vlt-pq-encode-data-frame (cdr pqdf))))
+         (pq-tls-seal (res/ok-val (vt13/vlt-tls13-seal-raw-relay-packet (car r-seal) pqwire)))
+         (pq-tls-rec (cdr pq-tls-seal))
+         (pq-tls-inner (t13-peer-open cipher c-ap 2 pq-tls-rec))
+         (pq-pkt (if (null pq-tls-inner) "" (sub pq-tls-inner 0 (fx- (len pq-tls-inner) 1))))
+         (pq-dec (res/ok-val (pqs/vlt-pq-decode-data-frame pq-pkt)))
+         (pq-open (res/ok-val (pqs/vlt-pq-open-data-frame psb1 pq-dec)))
+         ;; Persist AOSPQST1 PQ state digest + epoch summary inside encrypted AOSVLT2 v2_ext_ct & verify round-trip!
+         (pq-ext-blob (pqs/vlt-pq-encode-state-ext psa1))
+         (pq-ext-sha (cr/sha256 pq-ext-blob))
+         (pq-ext-sum (vs2/make-vaultv2extsummary (pqs/vaultpqstate-min-sync-epoch psa1) t t nil
+                       (pqs/vaultpqstate-sender-msg-count psa1) 2200 (len (pqs/vaultpqstate-tombstones psa1)) pq-ext-sha))
+         (vmk-pq (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "pq-v2-store-vmk"))))
+         (v2-pq-img (res/ok-val (vs2/vlt-v2-seal-image vmk-pq pquuid 5 (vs2/make-vaultv2meta nil nil nil)
+                                  "v1-blob" pq-ext-sum rng)))
+         (v2-pq-op (res/ok-val (vs2/vlt-v2-open-image vmk-pq v2-pq-img)))
+         (pq-ext-dec (res/ok-val (pqs/vlt-pq-decode-state-ext pq-ext-blob)))
+         (_wpq (cs/gcm-siv256-slot-key-wipe! vmk-pq))
+         (t3b (chk t3 (and (fx< (string-find pq-tls-rec "PQ-Over-TLS13-Secret!" 0) 0)
+                           (fx< (string-find pq-pkt "PQ-Over-TLS13-Secret!" 0) 0)
+                           (equal (cdr pq-open) "PQ-Over-TLS13-Secret!")
+                           (res/err-p (pqs/vlt-pq-open-data-frame (car pq-open) pq-dec))
+                           (cr/ct-eq (vs2/vaultv2extsummary-sync-digest (cdr v2-pq-op)) pq-ext-sha)
+                           (fx= (car (cdr (car pq-ext-dec))) 1))
+                   "Track M2 PQ-over-TLS13 + AOSVLT2 AOSPQST1 Persistence: double-encrypted wire, replay block & encrypted store OK"))
          ;; 4) Zero-GC-residue SecretSlot concat/slice/live-p & post-wipe stale-ctx refusal!
-         (ts-final (car r-seal))
+         (ts-final (car pq-tls-seal))
          (sess-live-before (vs/vlt-store-session-slot-live-p (req-sess b2)))
          (s-wiped (vs/vlt-store-lock-wipe! (req-sess b2)))
          (sess-live-after (vs/vlt-store-session-slot-live-p s-wiped))
          (tls-scrubbed (vt13/vlt-tls13-scrub! ts-final))
          (stale-refused (res/err-p (vt13/vlt-tls13-seal-app ts-final "STALE-AFTER-WIPE")))
-         (t4 (chk t3 (and (vt13/vlt-tls13-secret-slot-stage-and-wipe "Authorization: Bearer " sec-val "\r\n")
-                          sess-live-before (not sess-live-after)
-                          tls-scrubbed (not (vt13/vlt-tls13-session-slot-live-p ts-final))
-                          stale-refused)
+         (t4 (chk t3b (and (vt13/vlt-tls13-secret-slot-stage-and-wipe "Authorization: Bearer " sec-val "\r\n")
+                           sess-live-before (not sess-live-after)
+                           tls-scrubbed (not (vt13/vlt-tls13-session-slot-live-p ts-final))
+                           stale-refused)
                   "Track 2 SecretSlot Hygiene: concat/slice/live-p, VMK wipe, TLS scrub & stale-ctx refusal verified")))
     t4))
+
+;; 9. Track M2: Blind SSH Agent (`lib/os_vault_ssh.aln`: Ed25519 + ML-DSA-65, Root 15) & Standalone CLI (`tools/alienkey.aln`)!
+(def- run-ssh-and-cli-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rng (mk-rng "av-m2-ssh"))
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "SshPass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         ;; Ed25519 + Post-Quantum ML-DSA-65 SSH keygen (zero private-key leak) + blind sign + Root 15/host enforcement!
+         (k-ed (res/ok-val (vssh/vlt-ssh-key-create (car ir) (cdr ir) "Prod-SSH" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
+         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed)) (cdr k-ed) "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
+         (info-ed (car (car k-ed))) (info-pq (car (car k-pq))) (sess (cdr k-pq))
+         (chal "ssh-userauth-challenge-32-bytes!!")
+         (sig-ed (res/ok-val (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
+         (sig-pq (res/ok-val (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-pq)
+                               "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal 2000 t 5000 rng)))
+         ;; Negative: AI agent dom=13, wrong host, missing receipt, invalid purpose MUST ALL FAIL!
+         (agent-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 13 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
+         (host-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "evil.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
+         (norcpt-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                  "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 nil 5000 rng)))
+         (purp-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "prod.example.com" "raw-arbitrary" chal 2000 t 5000 rng)))
+         (_ws (vs/vlt-store-lock-wipe! sess))
+         (t1 (chk t0 (and (equal (vssh/vaultsshblindsig-alg-name sig-ed) "ssh-ed25519")
+                          (equal (vssh/vaultsshblindsig-alg-name sig-pq) "ssh-mldsa65")
+                          (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-ED25519) (vssh/vaultsshkeyinfo-pubkey-raw info-ed)
+                            "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal (vssh/vaultsshblindsig-sig-raw sig-ed))
+                          (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-MLDSA65) (vssh/vaultsshkeyinfo-pubkey-raw info-pq)
+                            "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal (vssh/vaultsshblindsig-sig-raw sig-pq))
+                          agent-blk host-blk norcpt-blk purp-blk)
+                  "Track M2 Blind SSH Agent (`os_vault_ssh`: Ed25519 + ML-DSA-65, Root 15, host pin & zero privkey leak) OK"))
+         ;; Standalone Headless CLI (`tools/alienkey.aln`) live end-to-end test in private temp dir!
+         (t2 (sh/with-temp-dir "vlt_cli_e2e_"
+               (lambda ((td str)) -> (pair i64 i64)
+                 (let* ((vd (sh/path-join td "vault"))
+                        (rd (sh/path-join td "restored"))
+                        (bkf (sh/path-join td "vault.aosvltbk1"))
+                        (sh-script (cat "set -eu\n"
+                          "export ALIENKEY_PASS='CliMaster#2026!'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln init '" vd "' --test-kdf\n"
+                          "ALIENKEY_SECRET='SiteSecret#99!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' GitHub alice https://github.com --cat site\n"
+                          "ALIENKEY_SECRET='WifiPsk#88!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' HomeWiFi '' os://wifi/home --cat os\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln list '" vd "' | grep -q 'GitHub'\n"
+                          "GOT=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" vd "' 1)\n"
+                          "test \"$GOT\" = 'SiteSecret#99!'\n"
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln get '" vd "' 2 >/dev/null 2>&1; then exit 91; fi\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln gen 24 | grep -qE '.{24}'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln health '" vd "' | grep -q 'total=2'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-keygen '" vd "' ProdSSH prod.example.com | grep -q 'ssh-ed25519'\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-sign '" vd "' 3 prod.example.com ssh-userauth '0123456789abcdef-chal' | grep -q 'sig_hex='\n"
+                          "RK1=$(./build/alien-run --lib-dir lib tools/alienkey.aln backup '" vd "' '" bkf "' | sed -n 's/^RK1=//p')\n"
+                          "ALIENKEY_RK1=\"$RK1\" ./build/alien-run --lib-dir lib tools/alienkey.aln restore '" bkf "' '" rd "' --test-kdf\n"
+                          "./build/alien-run --lib-dir lib tools/alienkey.aln audit '" rd "' | grep -q 'PASS'\n"
+                          "GOT2=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
+                          "test \"$GOT2\" = 'SiteSecret#99!'\n"))
+                        (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
+                   (chk t1 (fx= (at rr 0) 0)
+                        (cat "Track M2 Headless CLI (`tools/alienkey.aln`: init/add/list/get/Root8-block/gen/health/ssh/backup/restore/audit) OK"
+                             (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
+    t2))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
@@ -647,8 +748,9 @@
          (t7 (run-browser-v18-tests t6))
          (t7b (run-browser-v18-live-adapter-tests t7))
          (t8 (run-tls13-and-secretslot-tests t7b))
-         (pass (car t8))
-         (fail (cdr t8)))
+         (t9 (run-ssh-and-cli-tests t8))
+         (pass (car t9))
+         (fail (cdr t9)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_integrations_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
