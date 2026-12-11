@@ -776,15 +776,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         const auto srm = al_get(fx, "slot-res");
         const auto sk = al_if(al_is_null(srm), [&]() { return nullptr; }, [&]() { return al_get(srm, a1); });
         if (!al_is_null(sk)) {
+          const auto rm = al_get(fx, "rslot-m");
+          const auto rf = al_if(al_is_null(rm), [&]() { return nullptr; }, [&]() { return al_get(rm, sk); });
           return al_cons(xa_be_wasm_conv(
             int64_t{126},
             want,
-            xa_obj_wasm_mem(
-              int64_t{41},
-              int64_t{3},
-              al_fx_mul(int64_t{8}, sk),
-              xa_obj_wasm_local_get(al_get(fx, "tsb"), acc)
-            )
+            [&]() -> AlVal {
+              if (!al_is_null(rf)) {
+                return xa_obj_wasm_call(rf, acc);
+              } else {
+                return xa_obj_wasm_mem(
+                  int64_t{41},
+                  int64_t{3},
+                  al_fx_mul(int64_t{8}, sk),
+                  xa_obj_wasm_local_get(al_get(fx, "tsb"), acc)
+                );
+              }
+            }()
           ), mc);
         } else {
           return al_cons(xa_be_wasm_conv(
@@ -858,12 +866,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto srm = al_get(fx, "slot-res");
   const auto sk = al_if(al_is_null(srm), [&]() { return nullptr; }, [&]() { return al_get(srm, name); });
   if (!al_is_null(sk)) {
-    const auto ta = al_get(fx, "ta");
-    [[maybe_unused]] const auto _x_th_1 = xa_be_wasm_conv(from, int64_t{126}, acc);
-    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_set(ta, _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_local_get(ta, _x_th_3);
-    return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, al_fx_mul(int64_t{8}, sk), _x_th_4);
+    const auto wm = al_get(fx, "wslot-m");
+    const auto wf = al_if(al_is_null(wm), [&]() { return nullptr; }, [&]() { return al_get(wm, sk); });
+    const auto a0 = xa_be_wasm_conv(from, int64_t{126}, acc);
+    if (!al_is_null(wf)) {
+      return xa_obj_wasm_call(wf, a0);
+    } else {
+      const auto ta = al_get(fx, "ta");
+      [[maybe_unused]] const auto _x_th_1 = a0;
+      [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_set(ta, _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_local_get(ta, _x_th_3);
+      return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, al_fx_mul(int64_t{8}, sk), _x_th_4);
+    }
   } else {
     return xa_obj_wasm_local_set(
       xa_be_wasm_loc(name, fx),
@@ -1253,14 +1268,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return xa_be_wasm_spill(al_tail(names), fx, acc);
     } else {
       const auto k = al_get(al_get(fx, "slots"), nm);
+      const auto wm = al_get(fx, "wslot-m");
+      const auto wf = al_if(al_is_null(wm), [&]() { return nullptr; }, [&]() { return al_get(wm, k); });
       return xa_be_wasm_spill(
         al_tail(names),
         fx,
         [&]() -> AlVal {
-          [[maybe_unused]] const auto _x_th_1 = acc;
-          [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_1);
-          [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), _x_th_2);
-          return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, al_fx_mul(int64_t{8}, k), _x_th_3);
+          if (!al_is_null(wf)) {
+            return xa_obj_wasm_call(wf, xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), acc));
+          } else {
+            [[maybe_unused]] const auto _x_th_1 = acc;
+            [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_1);
+            [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), _x_th_2);
+            return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, al_fx_mul(int64_t{8}, k), _x_th_3);
+          }
         }()
       );
     }
@@ -1278,14 +1299,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return xa_be_wasm_reload(al_tail(names), fx, acc);
     } else {
       const auto k = al_get(al_get(fx, "slots"), nm);
+      const auto rm = al_get(fx, "rslot-m");
+      const auto rf = al_if(al_is_null(rm), [&]() { return nullptr; }, [&]() { return al_get(rm, k); });
       return xa_be_wasm_reload(
         al_tail(names),
         fx,
         [&]() -> AlVal {
-          [[maybe_unused]] const auto _x_th_1 = acc;
-          [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_1);
-          [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_mem(int64_t{41}, int64_t{3}, al_fx_mul(int64_t{8}, k), _x_th_2);
-          return xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), _x_th_3);
+          if (!al_is_null(rf)) {
+            return xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), xa_obj_wasm_call(rf, acc));
+          } else {
+            [[maybe_unused]] const auto _x_th_1 = acc;
+            [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_get(al_get(fx, "tsb"), _x_th_1);
+            [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_mem(int64_t{41}, int64_t{3}, al_fx_mul(int64_t{8}, k), _x_th_2);
+            return xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), _x_th_3);
+          }
         }()
       );
     }

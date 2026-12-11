@@ -721,20 +721,28 @@ func xaAirOptLoopLenOpndP(n any, lp any, fx any, d int64) any {
 			(d == 0),
 			func() any {
 				return alAnd(
-					alEqual(nop, "l.shl"),
+					(xaListLen(nargs) == 2),
 					func() any {
 						return alAnd(
-							(xaListLen(nargs) == 2),
+							xaAirOptLicmVarP(nth(0, nargs)),
 							func() any {
 								return alAnd(
-									xaAirOptLicmVarP(nth(0, nargs)),
+									alOr(
+										(alEqual(nop, "l.shl") && alEqual(xaAirOptLoopImm(nth(1, nargs)), 3)),
+										func() any {
+											return alAnd(
+												alEqual(nop, "l.sub"),
+												func() any {
+													return func() any {
+														k := xaAirOptLoopImm(nth(1, nargs))
+														return (numberp(k) && (k >= 1) && (k <= 15))
+													}()
+												},
+											)
+										},
+									),
 									func() any {
-										return alAnd(
-											alEqual(xaAirOptLoopImm(nth(1, nargs)), 3),
-											func() any {
-												return xaAirOptLoopLenOpndP(nth(0, nargs), lp, fx, 1)
-											},
-										)
+										return xaAirOptLoopLenOpndP(nth(0, nargs), lp, fx, 1)
 									},
 								)
 							},
@@ -2237,20 +2245,29 @@ func xaAirOptLoopCheck(b any, lp any, iv any, fx any) any {
 			return nil
 		}
 	}()
-	ca := func() any {
-		if ((!(c == nil)) &&
-			alEqual(xaAirOptLoopDblk(nth(1, c), fx), b) &&
-			alEqual(xaAirOptLoopDefOp(c, fx), "l.ult")) {
-			return xaAirOptLoopDefArgs(c, fx)
+	cop := func() any { if ((!(c == nil)) && alEqual(xaAirOptLoopDblk(nth(1, c), fx), b)) { return xaAirOptLoopDefOp(c, fx) }; return "" }()
+	ca := func() any { if (alEqual(cop, "l.ult") || alEqual(cop, "l.ule")) { return xaAirOptLoopDefArgs(c, fx) }; return nil }()
+	n := func() any { if pairp(ca) { return nth(1, ca) }; return nil }()
+	k0 := func() any { if (alEqual(cop, "l.ule") && pairp(ca)) { return xaAirOptLoopImm(nth(0, ca)) }; return nil }()
+	sp := func() any {
+		if (!pairp(ca)) {
+			return nil
+		} else if alEqual(cop, "l.ult") {
+			return xaAirOptLoopIdx(nth(0, ca), lp, iv, fx)
+		} else if (numberp(k0) && (k0 >= 1) && (k0 <= 15)) {
+			return []any{[]any{0, nil, nil, alWrap((k0 - 1))}, alSym("u"), nil}
 		} else {
 			return nil
 		}
 	}()
-	n := func() any { if pairp(ca) { return nth(1, ca) }; return nil }()
-	sp := func() any { if pairp(ca) { return xaAirOptLoopIdx(nth(0, ca), lp, iv, fx) }; return nil }()
 	if ((!(sp == nil)) &&
 		alTruthy(xaAirOptLicmVarP(n)) &&
-		alTruthy(xaAirOptLoopLenOpndP(n, lp, fx, 0)) &&
+		alTruthy(xaAirOptLoopLenOpndP(
+			n,
+			lp,
+			fx,
+			func() any { if alEqual(cop, "l.ule") { return 1 }; return 0 }(),
+		)) &&
 		((!(nth(0, alHead(sp)) == 0)) || pairp(nth(2, alHead(sp))) || (nth(3, alHead(sp)) >= 0)) &&
 		alTruthy(xaAirOptLoopInvP(n, lp, fx))) {
 		return []any{b, nth(1, c), n, sp}
@@ -2587,8 +2604,9 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 	c := alVecRef(iv, 5)
 	b0 := xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
 	ml := xaAirOptLoopMat(alVecRef(iv, 4), lp, fx, am, alTail(b0), 0)
+	mt := func() any { if (xaListLen(cks) >= 4) { return 3 }; return 8 }()
 	le := func() any { if (ml == nil) { return nil }; return xaAirOptLoopLeff(iv, alHead(ml), []any{nil, nil, alTail(ml)}, fx, nil) }()
-	if ((le == nil) || alTruthy(xaAirOptLoopShortTripP(alHead(le), iv, fx, c))) {
+	if ((le == nil) || alTruthy(xaAirOptLoopShortTripP(alHead(le), iv, fx, c, mt))) {
 		return nil
 	} else {
 		lim := alHead(le)
@@ -2598,7 +2616,7 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 			"lv_sm",
 			"b1",
 			"l.lt",
-			[]any{alHead(tc), []any{alSym("imm-i"), alWrap((8 * c))}},
+			[]any{alHead(tc), []any{alSym("imm-i"), alWrap((mt * c))}},
 			fx,
 		)
 		k := xaListLen(alVecRef(alVecRef(alTail(sm), 2), 0))

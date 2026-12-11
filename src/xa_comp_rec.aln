@@ -2408,6 +2408,48 @@
              (pm (cdr (xa-air-ptw-join-edges es exits (xa-air-blk-params b0) est (map) nil t (vec-ref rec 9)))))
         (eq (get pm pname) sk)))))
 
+;; Inside a `<fn>__pwf` twin's `lv-wdisp` loop-versioning dispatch block, fold `l.tc.load sandbox` to `0` and
+;; `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits V) 5))` to `1` when `V` is proven writable at block entry (`b-st`).
+(def- xa-air-ptw-elide-wdisp-insts (insts i n b-st bits-m ob-m acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-pwf-op ins))
+           (args (xa-air-inst-args ins))
+           (dst (xa-air-pwf-dst ins))
+           (bits-m1 (if (and (equal op "l.val.bits") (pairp args) (not (null dst)) (not (null (xa-air-pwf-var (car args)))))
+                      (put bits-m dst (xa-air-pwf-var (car args)))
+                      bits-m))
+           (ob-m1 (if (and (equal op "l.sub") (fx= (xa-list-len args) 2) (not (null dst))
+                           (equal (nth 1 args) (list 'imm-i 5)) (not (null (xa-air-pwf-var (car args))))
+                           (has bits-m1 (xa-air-pwf-var (car args))))
+                    (put ob-m dst (get bits-m1 (xa-air-pwf-var (car args))))
+                    ob-m))
+           (nins
+             (cond
+               ((and (equal op "l.tc.load") (fx= (xa-list-len args) 2) (equal (nth 1 args) (list 'imm-sym "sandbox")) (not (null dst)))
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "l.add" (list (list 'imm-i 0) (list 'imm-i 0)) nil nil nil))
+               ((and (equal op "call.rt") (fx= (xa-list-len args) 2) (equal (xa-air-v-callee-name args) "rt_w1d_vec_writable")
+                     (not (null dst)) (not (null (xa-air-pwf-var (nth 1 args))))
+                     (let ((vn (get ob-m1 (xa-air-pwf-var (nth 1 args)))))
+                       (and (not (null vn)) (has b-st vn))))
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "l.add" (list (list 'imm-i 1) (list 'imm-i 0)) nil nil nil))
+               (t ins))))
+      (xa-air-ptw-elide-wdisp-insts insts (fx+ i 1) n b-st bits-m1 ob-m1 (cons nins acc)))))
+
+;; Apply `xa-air-ptw-elide-wdisp-insts` to every `lv-wdisp` block of a `<fn>__pwf` twin.
+(def- xa-air-ptw-elide-lv-wdisp (blocks i nb nst acc)
+  (if (fx>= i nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks i))
+           (b-st (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wdisp") (get nst (xa-air-blk-name blk)) nil))
+           (nblk (if (null b-st) blk
+                   (let ((insts (xa-air-blk-insts blk)))
+                     (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       (xa-air-ptw-elide-wdisp-insts insts 0 (xa-air-v-ninsts insts) b-st (map) (map) nil)
+                       (xa-air-blk-term blk) (xa-air-blk-attrs blk))))))
+      (xa-air-ptw-elide-lv-wdisp blocks (fx+ i 1) nb nst (cons nblk acc)))))
+
 (def- xa-air-ptw-build-twin (rec twins conv retp)
   (let* ((fn (vec-ref rec 0))
          (pidx (vec-ref rec 1))
@@ -2435,8 +2477,9 @@
          (tfn1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn tfn0 bv3)))
          (nst (if (car vr) (xa-air-ptw-name-exits blocks0 0 nb (nth 2 vr) (map)) (map)))
          (b1 (xa-air-fn-blocks tfn1))
-         (uses1 (xa-air-pwf-uses b1 0 (vec-len b1) (map)))
-         (b2 (xa-air-ptw-inline-cold-blks b1 0 (vec-len b1) (vec-ref rec 3) nst uses1 nil nil))
+         (b1b (xa-air-ptw-elide-lv-wdisp b1 0 (vec-len b1) nst nil))
+         (uses1 (xa-air-pwf-uses b1b 0 (vec-len b1b) (map)))
+         (b2 (xa-air-ptw-inline-cold-blks b1b 0 (vec-len b1b) (vec-ref rec 3) nst uses1 nil nil))
          (tfn2 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn tfn1 b2))))
     (xa-air-opt-l-cfg-dce (xa-air-opt-bw-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-core (xa-air-opt-l-cfg-dce tfn2)))))))
 
@@ -2509,8 +2552,142 @@
           (cons (xa-air-ptw-wrap-orig r) acc)
           (cons (xa-air-ptw-build-twin r twins conv retp) extra))))))
 
+;; Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+(def- xa-air-brs-taken-insts (insts (i i64) (n i64) taken)
+  (if (fx>= i n) taken
+    (let ((ds (xa-air-inst-dsts (xa-air-v-inst-at insts i))))
+      (xa-air-brs-taken-insts insts (fx+ i 1) n
+        (if (pairp ds) (xa-air-brs-taken-params ds taken) taken)))))
+
+;; Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+(def- xa-air-brs-taken-blks (blocks (i i64) (nb i64) taken)
+  (if (fx>= i nb) taken
+    (let* ((blk (vec-ref blocks i))
+           (t1 (xa-air-brs-taken-params (xa-air-blk-params blk) taken))
+           (insts (xa-air-blk-insts blk)))
+      (xa-air-brs-taken-blks blocks (fx+ i 1) nb (xa-air-brs-taken-insts insts 0 (xa-air-v-ninsts insts) t1)))))
+
+;; Insert block parameter names into `taken`.
+(def- xa-air-brs-taken-params (ps taken)
+  (if (null ps) taken
+    (xa-air-brs-taken-params (cdr ps) (put taken (xa-air-v-dst-name (car ps)) t))))
+
+;; Build a map from block name to block vector for `blocks[i..nb-1]`.
+(def- xa-air-brs-blk-map (blocks (i i64) (nb i64) m)
+  (if (fx>= i nb) m
+    (let ((blk (vec-ref blocks i)))
+      (xa-air-brs-blk-map blocks (fx+ i 1) nb (put m (xa-air-blk-name blk) blk)))))
+
+;; Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+(def- xa-air-brs-fresh ((k i64) taken)
+  (let ((nm (cat "brc_" (number-to-string k))))
+    (if (has taken nm)
+      (xa-air-brs-fresh (fx+ k 1) taken)
+      (list nm (fx+ k 1) (put taken nm t)))))
+
+;; Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+(def- xa-air-brs-match (cond-op tps targs fargs (ndiff i64) (k i64) taken sels rargs)
+  (cond
+    ((and (null tps) (null targs) (null fargs))
+     (list (reverse sels) (reverse rargs) k taken))
+    ((or (null tps) (null targs) (null fargs)) nil)
+    ((equal (car targs) (car fargs))
+     (xa-air-brs-match cond-op (cdr tps) (cdr targs) (cdr fargs) ndiff k taken sels (cons (car targs) rargs)))
+    ((fx>= ndiff 2) nil)
+    (t
+     (let* ((p (car tps))
+            (ty (xa-air-opt-licm-opstr (nth 1 p)))
+            (no-facts (or (fx< (xa-list-len p) 3) (null (nth 2 p))))
+            (ta (car targs))
+            (fa (car fargs)))
+       (if (and no-facts (or (equal ty "val") (equal ty "i64"))
+                (xa-air-opt-licm-var-p ta) (xa-air-opt-licm-var-p fa))
+         (let* ((fr (xa-air-brs-fresh k taken))
+                (nm (nth 0 fr))
+                (ins (xa-air-mk-inst (list (list nm ty)) "l.select" (list cond-op ta fa) nil nil nil)))
+           (xa-air-brs-match cond-op (cdr tps) (cdr targs) (cdr fargs) (fx+ ndiff 1)
+             (nth 1 fr) (nth 2 fr) (cons ins sels) (cons (list 'var nm) rargs)))
+         nil)))))
+
+;; Append a small list of `l.select` instructions onto `insts` (vector).
+(def- xa-air-brs-append-insts (insts extra)
+  (if (null extra) insts
+    (let* ((n (xa-air-v-ninsts insts))
+           (lst (xa-air-brs-insts-to-list insts 0 n nil)))
+      (xa-air-list-to-vec (xa-append-fast lst extra)))))
+
+;; Convert instruction vector `insts[i..n-1]` into a list.
+(def- xa-air-brs-insts-to-list (insts (i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc)
+    (xa-air-brs-insts-to-list insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
+
+;; Rewrite same-target `(br c (T a...) (T b...))` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (T r...))`.
+(def- xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) bmap (k i64) taken acc changed)
+  (if (fx>= i nb)
+    (cons changed (xa-air-list-to-vec (reverse acc)))
+    (let* ((blk (vec-ref blocks i))
+           (term (xa-air-blk-term blk))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (same-br
+             (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
+                  (fx= (xa-list-len targs) 3) (xa-air-opt-licm-var-p (nth 0 targs))
+                  (pairp (nth 1 targs)) (eq (car (nth 1 targs)) 'blk-ref)
+                  (pairp (nth 2 targs)) (eq (car (nth 2 targs)) 'blk-ref)
+                  (equal (nth 1 (nth 1 targs)) (nth 1 (nth 2 targs)))
+                  (not (equal (nth 1 (nth 1 targs)) (xa-air-blk-name blk)))))
+           (tblk (if same-br (get bmap (nth 1 (nth 1 targs))) nil))
+           (m (if (null tblk) nil
+                (xa-air-brs-match (nth 0 targs) (xa-air-blk-params tblk)
+                  (nth 2 (nth 1 targs)) (nth 2 (nth 2 targs)) 0 k taken nil nil))))
+      (if (null m)
+        (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap k taken (cons blk acc) changed)
+        (let* ((ninsts (xa-air-brs-append-insts (xa-air-blk-insts blk) (nth 0 m)))
+               (nterm (xa-air-opt-loop-jump (list 'blk-ref (nth 1 (nth 1 targs)) (nth 1 m))))
+               (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       ninsts nterm (xa-air-blk-attrs blk))))
+          (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
+
+;; Same-target `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+(def xa-air-opt-br-select-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks))
+         (bmap (xa-air-brs-blk-map blocks 0 nb (map)))
+         (taken (xa-air-brs-taken-blks blocks 0 nb (xa-air-brs-taken-params (xa-air-fn-params fn) (map))))
+         (res (xa-air-brs-rewrite-blks blocks 0 nb bmap 0 taken nil nil)))
+    (if (car res)
+      (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (cdr res)))
+      fn)))
+
+;; Re-optimize newly created `__pwf` twins after writable-check elision so LICM, Loop BCE, and BW coalescing fire.
+(def- xa-air-opt-l-pwf-reopt (fn)
+  (let* ((nm (xa-air-fn-name fn))
+         (nl (string-length nm)))
+    (if (and (fx> nl 5) (equal (substring nm (fx- nl 5) nl) "__pwf") (xa-air-opt-loop-enabled-p fn))
+      (let* ((f0 (xa-air-opt-l-fn-core (xa-air-opt-br-select-fn fn)))
+             (f1 (xa-air-opt-licm-fn f0))
+             (f2 (xa-air-opt-bw-fn (xa-air-opt-loop-fn f1))))
+        (xa-air-opt-l-o2-post (xa-air-opt-br-select-fn f2)))
+      fn)))
+
+;; True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`.
+(def xa-air-opt-bw-ule-dom-p (vr (k i64) (b i64) cx (n i64))
+  (let* ((p (get (vec-ref cx 5) b))
+         (tm (if (or (null p) (fx= p b)) nil (xa-air-blk-term (xa-air-opt-bw-blk p cx))))
+         (as (if (null tm) nil (xa-air-term-args tm))))
+    (cond
+      ((or (null tm) (fx<= n 0)) nil)
+      ((and (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br") (fx= (xa-list-len as) 3)
+            (equal (xa-air-opt-bw-rid (nth 1 as) cx) b) (not (equal (xa-air-opt-bw-rid (nth 2 as) cx) b))
+            (equal (get (vec-ref cx 3) b) (list p)) (equal (xa-air-opt-loop-def-op (nth 0 as) cx) "l.ule")
+            (let* ((ca (xa-air-opt-loop-def-args (nth 0 as) cx))
+                   (k2 (if (fx= (xa-list-len ca) 2) (xa-air-opt-loop-imm (nth 0 ca)) nil)))
+              (and (numberp k2) (fx>= k2 k) (xa-air-opt-licm-var-p (nth 1 ca))
+                   (equal (xa-air-opt-bw-count (nth 1 ca) p cx) vr))))
+       t)
+      (t (xa-air-opt-bw-ule-dom-p vr k p cx (fx- n 1))))))
+
 (def xa-air-opt-l-fn-post (fn)
-  (xa-air-wproof-l-check (xa-air-opt-lv-id-tramp-fn (xa-air-opt-pwf-fn fn))))
+  (xa-air-wproof-l-check (xa-air-opt-br-select-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn fn))))))
 
 (def xa-air-opt-l-fns-pre-loop (fns acc)
   (if (null fns) (reverse acc)
@@ -2544,8 +2721,8 @@
      (nth 1 (car fs)))
     (t (xa-air-opt-loop-range-lo (cdr fs)))))
 
-;; True when constant loop limit `lim` minus known IV lower bound is statically `< 8 * c` (versioned loop is dead).
-(def xa-air-opt-loop-short-trip-p (lim iv fx (c i64))
+;; True when constant loop limit `lim` minus known IV lower bound is statically `< mt * c` (versioned loop is dead).
+(def xa-air-opt-loop-short-trip-p (lim iv fx (c i64) (mt i64))
   (let ((lv (xa-air-opt-loop-imm lim)))
     (if (null lv)
       nil
@@ -2557,7 +2734,7 @@
                  ((null lo0) nil)
                  (pval (* lo0 8))
                  (t lo0))))
-        (and (not (null lo)) (< (- lv lo) (fx* 8 c)))))))
+        (and (not (null lo)) (< (- lv lo) (fx* mt c)))))))
 
 ;; Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 (def xa-air-ptw-mod-pass (fns mod-data)

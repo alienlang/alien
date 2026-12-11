@@ -1727,25 +1727,20 @@
            (valtbl (xa-air-fn-valtbl fn))
            (nrets (xa-list-len (xa-air-fn-rets fn)))
            (pure-p (equal (xa-air-fn-caps fn) 0))
-           (max-insts
-             (cond
-               (pure-p (if (fx> nrets 1) 64 720))
-               ((fx> nrets 1) 160)
-               (t 180))))
+           (compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
+           (max-insts (cond (compact-p 10) (pure-p (if (fx> nrets 1) 64 720)) ((fx> nrets 1) 160) (t 180))))
       (cond
         ((fx= nb 1)
-         (let* ((blk0 (vec-ref blocks 0))
-                (insts (xa-air-blk-insts blk0))
-                (term (xa-air-blk-term blk0))
+         (let* ((blk0 (vec-ref blocks 0)) (insts (xa-air-blk-insts blk0)) (term (xa-air-blk-term blk0))
                 (dk1 (xa-air-opt-sroa-inl-kinds fn data-kinds)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
-                (fx<= (vec-len insts) (if pure-p 20 40))
+                (fx<= (vec-len insts) (if compact-p 10 (if pure-p 20 40)))
                 (xa-air-opt-h-inline-term-ok-p term nrets dk1 nil (xa-air-fn-name fn))
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk1 nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (if pure-p (fx<= nb (if (fx> nrets 1) 12 360)) (fx<= nb (if (fx> nrets 1) 28 36))))
+              (if compact-p (fx<= nb 3) (if pure-p (fx<= nb (if (fx> nrets 1) 12 360)) (fx<= nb (if (fx> nrets 1) 28 36)))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -2829,24 +2824,24 @@
 ;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 ;; sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
 ;; inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+;; True when any function in `fns` carries the `wasm-compact` attribute.
+(def- xa-air-opt-h-any-compact-p (fns)
+  (cond ((null fns) nil) ((xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "wasm-compact") t) (t (xa-air-opt-h-any-compact-p (cdr fns)))))
+
+;; Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
 (def xa-air-opt-h-inline-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
+           (compact-p (xa-air-opt-h-any-compact-p funcs))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-ipa-plist-mod
-                    (xa-air-opt-h-mv-stamp-fns-dk
-                      (xa-air-w13b-promote-mod
-                        (xa-air-ipa-ret-sroa
-                          (xa-air-opt-h-inline-leaf-loops-fns
-                            (xa-air-opt-h-inline-local-fns
-                              (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
-                              data-kinds)
-                            data-kinds)
-                          data-kinds)
-                        data-kinds)
-                      data-kinds)
-                    data-kinds)))
+           (nfuns (if compact-p
+                    (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                    (xa-air-ipa-plist-mod
+                      (xa-air-opt-h-mv-stamp-fns-dk (xa-air-w13b-promote-mod (xa-air-ipa-ret-sroa
+                        (xa-air-opt-h-inline-leaf-loops-fns (xa-air-opt-h-inline-local-fns
+                          (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds) data-kinds)
+                        data-kinds) data-kinds) data-kinds) data-kinds))))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))

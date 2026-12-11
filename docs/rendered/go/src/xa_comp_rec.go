@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5139,6 +5139,104 @@ func xaAirPtwB0KindOkP(rec any, exits any) any {
 	}
 }
 
+// Inside a `<fn>__pwf` twin's `lv-wdisp` loop-versioning dispatch block, fold `l.tc.load sandbox` to `0` and
+// `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits V) 5))` to `1` when `V` is proven writable at block entry (`b-st`).
+// local
+func xaAirPtwElideWdispInsts(insts any, i any, n any, bSt any, bitsM any, obM any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirPwfOp(ins)
+		args := xaAirInstArgs(ins)
+		dst := xaAirPwfDst(ins)
+		bitsM1 := func() any {
+			if (alEqual(op, "l.val.bits") &&
+				pairp(args) &&
+				(!(dst == nil)) &&
+				(!(xaAirPwfVar(alHead(args)) == nil))) {
+				return alPut(bitsM, dst, xaAirPwfVar(alHead(args)))
+			} else {
+				return bitsM
+			}
+		}()
+		obM1 := func() any {
+			if (alEqual(op, "l.sub") &&
+				(xaListLen(args) == 2) &&
+				(!(dst == nil)) &&
+				alEqual(nth(1, args), []any{alSym("imm-i"), 5}) &&
+				(!(xaAirPwfVar(alHead(args)) == nil)) &&
+				alHas(bitsM1, xaAirPwfVar(alHead(args)))) {
+				return alPut(obM, dst, alGet(bitsM1, xaAirPwfVar(alHead(args))))
+			} else {
+				return obM
+			}
+		}()
+		nins := func() any {
+			if (alEqual(op, "l.tc.load") &&
+				(xaListLen(args) == 2) &&
+				alEqual(nth(1, args), []any{alSym("imm-sym"), "sandbox"}) &&
+				(!(dst == nil))) {
+				return xaAirMkInst(
+					xaAirInstDsts(ins),
+					"l.add",
+					[]any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 0}},
+					nil,
+					nil,
+					nil,
+				)
+			} else if (alEqual(op, "call.rt") &&
+				(xaListLen(args) == 2) &&
+				alEqual(xaAirVCalleeName(args), "rt_w1d_vec_writable") &&
+				(!(dst == nil)) &&
+				(!(xaAirPwfVar(nth(1, args)) == nil)) &&
+				alTruthy(func() any {
+					vn := alGet(obM1, xaAirPwfVar(nth(1, args)))
+					return ((!(vn == nil)) && alHas(bSt, vn))
+				}())) {
+				return xaAirMkInst(
+					xaAirInstDsts(ins),
+					"l.add",
+					[]any{[]any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 0}},
+					nil,
+					nil,
+					nil,
+				)
+			} else {
+				return ins
+			}
+		}()
+		return xaAirPtwElideWdispInsts(insts, alWrap((i + 1)), n, bSt, bitsM1, obM1, alCons(nins, acc))
+	}
+}
+
+// Apply `xa-air-ptw-elide-wdisp-insts` to every `lv-wdisp` block of a `<fn>__pwf` twin.
+// local
+func xaAirPtwElideLvWdisp(blocks any, i any, nb any, nst any, acc any) any {
+	if (i >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, i)
+		bSt := func() any { if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wdisp")) { return alGet(nst, xaAirBlkName(blk)) }; return nil }()
+		nblk := func() any {
+			if (bSt == nil) {
+				return blk
+			} else {
+				insts := xaAirBlkInsts(blk)
+				return xaAirMkBlk(
+					xaAirBlkId(blk),
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					xaAirPtwElideWdispInsts(insts, 0, xaAirVNinsts(insts), bSt, map[any]any{}, map[any]any{}, nil),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			}
+		}()
+		return xaAirPtwElideLvWdisp(blocks, alWrap((i + 1)), nb, nst, alCons(nblk, acc))
+	}
+}
+
 // local
 func xaAirPtwBuildTwin(rec any, twins any, conv any, retp any) any {
 	fn := alVecRef(rec, 0)
@@ -5184,8 +5282,9 @@ func xaAirPtwBuildTwin(rec any, twins any, conv any, retp any) any {
 	tfn1 := xaAirOptLCfgDce(xaAirOptRebuildFn(tfn0, bv3))
 	nst := func() any { if alTruthy(alHead(vr)) { return xaAirPtwNameExits(blocks0, 0, nb, nth(2, vr), map[any]any{}) }; return map[any]any{} }()
 	b1 := xaAirFnBlocks(tfn1)
-	uses1 := xaAirPwfUses(b1, 0, alLen(b1), map[any]any{})
-	b2 := xaAirPtwInlineColdBlks(b1, 0, alLen(b1), alVecRef(rec, 3), nst, uses1, nil, nil)
+	b1b := xaAirPtwElideLvWdisp(b1, 0, alLen(b1), nst, nil)
+	uses1 := xaAirPwfUses(b1b, 0, alLen(b1b), map[any]any{})
+	b2 := xaAirPtwInlineColdBlks(b1b, 0, alLen(b1b), alVecRef(rec, 3), nst, uses1, nil, nil)
 	tfn2 := xaAirOptLFnCore(xaAirOptRebuildFn(tfn1, b2))
 	return xaAirOptLCfgDce(xaAirOptBwFn(xaAirOptLicmFn(xaAirOptLFnCore(xaAirOptLCfgDce(tfn2)))))
 }
@@ -5444,8 +5543,297 @@ func xaAirPtwApplyFns(fns any, twins any, conv any, retp any, acc any, extra any
 	}
 }
 
+// Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+// local
+func xaAirBrsTakenInsts(insts any, i int64, n int64, taken any) any {
+	if (i >= n) {
+		return taken
+	} else {
+		ds := xaAirInstDsts(xaAirVInstAt(insts, i))
+		return xaAirBrsTakenInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if pairp(ds) { return xaAirBrsTakenParams(ds, taken) }; return taken }(),
+		)
+	}
+}
+
+// Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+// local
+func xaAirBrsTakenBlks(blocks any, i int64, nb int64, taken any) any {
+	if (i >= nb) {
+		return taken
+	} else {
+		blk := alVecRef(blocks, i)
+		t1 := xaAirBrsTakenParams(xaAirBlkParams(blk), taken)
+		insts := xaAirBlkInsts(blk)
+		return xaAirBrsTakenBlks(
+			blocks,
+			alWrap((i + 1)),
+			nb,
+			xaAirBrsTakenInsts(insts, 0, xaAirVNinsts(insts), t1),
+		)
+	}
+}
+
+// Insert block parameter names into `taken`.
+// local
+func xaAirBrsTakenParams(ps any, taken any) any {
+	if (ps == nil) {
+		return taken
+	} else {
+		return xaAirBrsTakenParams(alTail(ps), alPut(taken, xaAirVDstName(alHead(ps)), true))
+	}
+}
+
+// Build a map from block name to block vector for `blocks[i..nb-1]`.
+// local
+func xaAirBrsBlkMap(blocks any, i int64, nb int64, m any) any {
+	if (i >= nb) {
+		return m
+	} else {
+		blk := alVecRef(blocks, i)
+		return xaAirBrsBlkMap(blocks, alWrap((i + 1)), nb, alPut(m, xaAirBlkName(blk), blk))
+	}
+}
+
+// Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+// local
+func xaAirBrsFresh(k int64, taken any) any {
+	nm := alCat("brc_", alStr(k))
+	if alHas(taken, nm) {
+		return xaAirBrsFresh(alWrap((k + 1)), taken)
+	} else {
+		return []any{nm, alWrap((k + 1)), alPut(taken, nm, true)}
+	}
+}
+
+// Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+// local
+func xaAirBrsMatch(condOp any, tps any, targs any, fargs any, ndiff int64, k int64, taken any, sels any, rargs any) any {
+	if ((tps == nil) && (targs == nil) && (fargs == nil)) {
+		return []any{reverse(sels), reverse(rargs), k, taken}
+	} else if ((tps == nil) || (targs == nil) || (fargs == nil)) {
+		return nil
+	} else if alEqual(alHead(targs), alHead(fargs)) {
+		return xaAirBrsMatch(
+			condOp,
+			alTail(tps),
+			alTail(targs),
+			alTail(fargs),
+			ndiff,
+			k,
+			taken,
+			sels,
+			alCons(alHead(targs), rargs),
+		)
+	} else if (ndiff >= 2) {
+		return nil
+	} else {
+		p := alHead(tps)
+		ty := xaAirOptLicmOpstr(nth(1, p))
+		noFacts := ((xaListLen(p) < 3) || (nth(2, p) == nil))
+		ta := alHead(targs)
+		fa := alHead(fargs)
+		if (alTruthy(noFacts) &&
+			(alEqual(ty, "val") || alEqual(ty, "i64")) &&
+			alTruthy(xaAirOptLicmVarP(ta)) &&
+			alTruthy(xaAirOptLicmVarP(fa))) {
+			fr := xaAirBrsFresh(k, taken)
+			nm := nth(0, fr)
+			ins := xaAirMkInst([]any{[]any{nm, ty}}, "l.select", []any{condOp, ta, fa}, nil, nil, nil)
+			return xaAirBrsMatch(
+				condOp,
+				alTail(tps),
+				alTail(targs),
+				alTail(fargs),
+				alWrap((ndiff + 1)),
+				nth(1, fr),
+				nth(2, fr),
+				alCons(ins, sels),
+				alCons([]any{alSym("var"), nm}, rargs),
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Append a small list of `l.select` instructions onto `insts` (vector).
+// local
+func xaAirBrsAppendInsts(insts any, extra any) any {
+	if (extra == nil) {
+		return insts
+	} else {
+		n := xaAirVNinsts(insts)
+		lst := xaAirBrsInstsToList(insts, 0, n, nil)
+		return xaAirListToVec(xaAppendFast(lst, extra))
+	}
+}
+
+// Convert instruction vector `insts[i..n-1]` into a list.
+// local
+func xaAirBrsInstsToList(insts any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaAirBrsInstsToList(insts, alWrap((i + 1)), n, alCons(xaAirVInstAt(insts, i), acc))
+	}
+}
+
+// Rewrite same-target `(br c (T a...) (T b...))` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (T r...))`.
+// local
+func xaAirBrsRewriteBlks(blocks any, i int64, nb int64, bmap any, k int64, taken any, acc any, changed any) any {
+	if (i >= nb) {
+		return alCons(changed, xaAirListToVec(reverse(acc)))
+	} else {
+		blk := alVecRef(blocks, i)
+		term := xaAirBlkTerm(blk)
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		sameBr := alAnd(
+			(!(term == nil)),
+			func() any {
+				return alAnd(
+					alEqual(xaAirOptLicmOpstr(xaAirTermOp(term)), "br"),
+					func() any {
+						return alAnd(
+							(xaListLen(targs) == 3),
+							func() any {
+								return alAnd(
+									xaAirOptLicmVarP(nth(0, targs)),
+									func() any {
+										return (pairp(nth(1, targs)) &&
+											alEq(alHead(nth(1, targs)), alSym("blk-ref")) &&
+											pairp(nth(2, targs)) &&
+											alEq(alHead(nth(2, targs)), alSym("blk-ref")) &&
+											alEqual(nth(1, nth(1, targs)), nth(1, nth(2, targs))) &&
+											(!(alEqual(nth(1, nth(1, targs)), xaAirBlkName(blk)))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		tblk := func() any { if alTruthy(sameBr) { return alGet(bmap, nth(1, nth(1, targs))) }; return nil }()
+		m := func() any {
+			if (tblk == nil) {
+				return nil
+			} else {
+				return xaAirBrsMatch(
+					nth(0, targs),
+					xaAirBlkParams(tblk),
+					nth(2, nth(1, targs)),
+					nth(2, nth(2, targs)),
+					0,
+					k,
+					taken,
+					nil,
+					nil,
+				)
+			}
+		}()
+		if (m == nil) {
+			return xaAirBrsRewriteBlks(blocks, alWrap((i + 1)), nb, bmap, k, taken, alCons(blk, acc), changed)
+		} else {
+			ninsts := xaAirBrsAppendInsts(xaAirBlkInsts(blk), nth(0, m))
+			nterm := xaAirOptLoopJump([]any{alSym("blk-ref"), nth(1, nth(1, targs)), nth(1, m)})
+			nblk := xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				ninsts,
+				nterm,
+				xaAirBlkAttrs(blk),
+			)
+			return xaAirBrsRewriteBlks(
+				blocks,
+				alWrap((i + 1)),
+				nb,
+				bmap,
+				nth(2, m),
+				nth(3, m),
+				alCons(nblk, acc),
+				true,
+			)
+		}
+	}
+}
+
+// Same-target `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+func xaAirOptBrSelectFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	bmap := xaAirBrsBlkMap(blocks, 0, nb, map[any]any{})
+	taken := xaAirBrsTakenBlks(blocks, 0, nb, xaAirBrsTakenParams(xaAirFnParams(fn), map[any]any{}))
+	res := xaAirBrsRewriteBlks(blocks, 0, nb, bmap, 0, taken, nil, nil)
+	if alTruthy(alHead(res)) {
+		return xaAirOptLCfgDce(xaAirOptRebuildFn(fn, alTail(res)))
+	} else {
+		return fn
+	}
+}
+
+// Re-optimize newly created `__pwf` twins after writable-check elision so LICM, Loop BCE, and BW coalescing fire.
+// local
+func xaAirOptLPwfReopt(fn any) any {
+	nm := xaAirFnName(fn)
+	nl := alLen(nm)
+	if ((nl > 5) &&
+		alEqual(alSub(nm, alWrap((nl - 5)), nl), "__pwf") &&
+		alTruthy(xaAirOptLoopEnabledP(fn))) {
+		f0 := xaAirOptLFnCore(xaAirOptBrSelectFn(fn))
+		f1 := xaAirOptLicmFn(f0)
+		f2 := xaAirOptBwFn(xaAirOptLoopFn(f1))
+		return xaAirOptLO2Post(xaAirOptBrSelectFn(f2))
+	} else {
+		return fn
+	}
+}
+
+// True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`.
+func xaAirOptBwUleDomP(vr any, k int64, b int64, cx any, n int64) any {
+	p := alGet(alVecRef(cx, 5), b)
+	tm := func() any { if ((p == nil) || (p == b)) { return nil }; return xaAirBlkTerm(xaAirOptBwBlk(p, cx)) }()
+	as := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+	if ((tm == nil) || (n <= 0)) {
+		return nil
+	} else if (alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+		(xaListLen(as) == 3) &&
+		alEqual(xaAirOptBwRid(nth(1, as), cx), b) &&
+		(!(alEqual(xaAirOptBwRid(nth(2, as), cx), b))) &&
+		alEqual(alGet(alVecRef(cx, 3), b), []any{p}) &&
+		alEqual(xaAirOptLoopDefOp(nth(0, as), cx), "l.ule") &&
+		alTruthy(func() any {
+			ca := xaAirOptLoopDefArgs(nth(0, as), cx)
+			k2 := func() any { if (xaListLen(ca) == 2) { return xaAirOptLoopImm(nth(0, ca)) }; return nil }()
+			return alAnd(
+				numberp(k2),
+				func() any {
+					return alAnd(
+						(k2 >= k),
+						func() any {
+							return alAnd(
+								xaAirOptLicmVarP(nth(1, ca)),
+								func() any {
+									return alEqual(xaAirOptBwCount(nth(1, ca), p, cx), vr)
+								},
+							)
+						},
+					)
+				},
+			)
+		}())) {
+		return true
+	} else {
+		return xaAirOptBwUleDomP(vr, k, p, cx, alWrap((n - 1)))
+	}
+}
+
 func xaAirOptLFnPost(fn any) any {
-	return xaAirWproofLCheck(xaAirOptLvIdTrampFn(xaAirOptPwfFn(fn)))
+	return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFn(fn)))))
 }
 
 func xaAirOptLFnsPreLoop(fns any, acc any) any {
@@ -5499,8 +5887,8 @@ func xaAirOptLoopRangeLo(fs any) any {
 	}
 }
 
-// True when constant loop limit `lim` minus known IV lower bound is statically `< 8 * c` (versioned loop is dead).
-func xaAirOptLoopShortTripP(lim any, iv any, fx_2 any, c int64) any {
+// True when constant loop limit `lim` minus known IV lower bound is statically `< mt * c` (versioned loop is dead).
+func xaAirOptLoopShortTripP(lim any, iv any, fx_2 any, c int64, mt int64) any {
 	lv := xaAirOptLoopImm(lim)
 	if (lv == nil) {
 		return nil
@@ -5517,7 +5905,7 @@ func xaAirOptLoopShortTripP(lim any, iv any, fx_2 any, c int64) any {
 				return lo0
 			}
 		}()
-		return ((!(lo == nil)) && ((lv - lo) < alWrap((8 * c))))
+		return ((!(lo == nil)) && ((lv - lo) < alWrap((mt * c))))
 	}
 }
 
