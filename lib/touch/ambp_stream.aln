@@ -141,18 +141,21 @@
     (LineNone)
     (LineHit (entry AotLineEntry)))
 
-  ;; O(log N) binary-search lookup over a sorted list of AotLineEntry (modeled via exact linear/upper-bound index).
+  ;; Exact upper-bound lookup over any list of AotLineEntry (matches Lean 4 w26LookupLine and C on sorted maps).
   (def- aot-lookup-loop ((entries (list AotLineEntry)) (fn-id i64) (pc i64)
                          (best AotLineHit)) -> AotLineHit
     (if (null entries)
       best
-      (let ((e (car entries)))
-        (if (or (< (aotlineentry-fn-id e) fn-id)
-                (and (= (aotlineentry-fn-id e) fn-id)
-                     (<= (aotlineentry-pc-offset e) pc)))
-          (aot-lookup-loop (cdr entries) fn-id pc
-                           (if (= (aotlineentry-fn-id e) fn-id) (LineHit e) best))
-          best))))
+      (let* ((e (car entries))
+             (next-best (if (and (= (aotlineentry-fn-id e) fn-id)
+                                 (<= (aotlineentry-pc-offset e) pc))
+                          (match best
+                            ((LineNone) (LineHit e))
+                            ((LineHit b) (if (<= (aotlineentry-pc-offset b) (aotlineentry-pc-offset e))
+                                           (LineHit e)
+                                           best)))
+                          best)))
+        (aot-lookup-loop (cdr entries) fn-id pc next-best))))
 
   (def aot-lookup-line ((entries (list AotLineEntry)) (fn-id i64) (pc i64)) -> AotLineHit
     (aot-lookup-loop entries fn-id pc (LineNone))))

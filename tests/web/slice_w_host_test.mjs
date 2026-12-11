@@ -342,6 +342,13 @@ test("protocol: profile admission matrix (hole 10, 11..14, 15..18, bindable 18)"
   ok(P.effAdmitted(2, 6) && !P.effAdmitted(1, 6));
   ok(P.propValid(2, 23, 16) && !P.propValid(2, 23, 15) && !P.propValid(2, 23, 4097) && !P.propValid(1, 23, 256));
   ok(P.propValid(2, 26, -5760) && !P.propValid(2, 26, 5761) && !P.propValid(2, 28, 4) && !P.propValid(2, 29, 3));
+  for (const [id, hi] of [[19, 256], [20, 1], [21, 2], [22, 7]]) {
+    ok(!P.propValid(0, id, 0) && P.propValid(1, id, 0) && P.propValid(1, id, hi) && !P.propValid(1, id, -1) && !P.propValid(1, id, hi + 1), `wave3 prop ${id}`);
+    ok(P.propValid(2, id, 0) && P.propValid(2, id, hi) && !P.propValid(2, id, -1) && !P.propValid(2, id, hi + 1), `ui_v1 prop ${id}`);
+  }
+  for (const [id, hi] of [[30, 4], [31, 4], [32, 1]]) {
+    ok(!P.propValid(1, id, 0) && P.propValid(2, id, 0) && P.propValid(2, id, hi) && !P.propValid(2, id, -1) && !P.propValid(2, id, hi + 1), `form prop ${id}`);
+  }
   ok(P.propIsStr(2, 109) && !P.propIsStr(1, 108) && P.propIsStr(1, 107));
 });
 test("protocol: AMEV batch header + record framing", () => {
