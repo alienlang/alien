@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Exhaustive typed match separating a length-indexed vector from a disjoint scalar member.
+(def- exhaust-f64v ((u (or (f64-vec 4) str))) -> i64
+  (match u
+    ((: s str) (len s))
+    ((: v (f64-vec 4)) (len v))))
+
+;; Exhaustive typed match separating a length-indexed plain vector from a disjoint scalar member.
+(def- exhaust-vec2 ((u (or (vec i64 2) str))) -> i64
+  (match u
+    ((: s str) (len s))
+    ((: v (vec i64 2)) (+ (vec-ref v 0) (vec-ref v 1)))))
+
+;; Exercises both length-indexed union matches.
+(def main () -> (list i64)
+  (list (exhaust-f64v (f64-vec-make 4 1.0))
+    (exhaust-f64v "abc")
+    (exhaust-vec2 (vec 10 20))
+    (exhaust-vec2 "xy")))

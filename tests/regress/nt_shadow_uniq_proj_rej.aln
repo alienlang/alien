@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k
+;; Shadowing a newtype field accessor locally must not borrow-project an affine newtype owner.
+(newtype Buf (!vec i64))
+
+;; Unwraps an affine buffer newtype to its underlying unique vector.
+(def- unwrap-buf ((b Buf)) -> (!vec i64)
+  (buf-val b))
+
+;; Peeks element 0 of a borrowed buffer newtype.
+(def- peek-buf ((b &Buf)) -> i64
+  (vec-ref (buf-val b) 0))
+
+;; Attempts to alias an affine newtype through a locally shadowed accessor name before FBIP mutation.
+(def main () -> (list i64)
+  (let* (((b Buf) (make-buf (vec 10 20)))
+         (buf-val (lambda (x) (vec x)))
+         (stolen (vec-ref (buf-val b) 0))
+         (before (peek-buf stolen))
+         ((u !vec) (unwrap-buf b))
+         ((u2 !vec) (vec-set u 0 999))
+         (after (peek-buf stolen)))
+    (list before after (vec-ref u2 0))))
