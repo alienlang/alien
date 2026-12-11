@@ -1912,8 +1912,10 @@
                            (if (and (equal (str (xa-air-inst-op hi1)) "l.val.bits")
                                     (pairp (xa-air-inst-dsts hi1)) (pairp (xa-air-inst-args hi1))
                                     (eq (xa-air-v-op-tag (car (xa-air-inst-args hi1))) 'var))
-                             (cons (xa-air-v-dst-name (car (xa-air-inst-dsts hi1)))
-                                   (xa-air-lv-fs-pidx hps (xa-air-v-op-arg1 (car (xa-air-inst-args hi1))) 0))
+                             (let ((pidx (xa-air-lv-fs-pidx hps (xa-air-v-op-arg1 (car (xa-air-inst-args hi1))) 0)))
+                               (if (numberp pidx)
+                                 (cons (xa-air-v-dst-name (car (xa-air-inst-dsts hi1))) pidx)
+                                 (cons (xa-air-v-dst-name (car (xa-air-inst-dsts hi1))) (car (xa-air-inst-args hi1)))))
                              nil))
                          (cons nil nil)))
              (la (xa-air-inst-args hi-last))
@@ -2021,6 +2023,15 @@
            (pd (if (null fs) (list nm (xa-air-v-param-type p)) (list nm (xa-air-v-param-type p) fs))))
       (xa-air-lv-fs-clone-ps (cdr hps) pfx (fx+ i 1) (cons pd pacc) (cons (list 'var nm) vacc)))))
 
+;; Check whether two AIR block-param lists share exact arity and parameter types.
+(def- xa-air-lv-fs-ptys-match-p (ps1 ps2)
+  (cond
+    ((and (null ps1) (null ps2)) t)
+    ((or (null ps1) (null ps2)) nil)
+    ((equal (xa-air-v-param-type (car ps1)) (xa-air-v-param-type (car ps2)))
+     (xa-air-lv-fs-ptys-match-p (cdr ps1) (cdr ps2)))
+    (t nil)))
+
 ;; Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`.
 (def- xa-air-lv-fs-apply (fn spec)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
@@ -2030,14 +2041,18 @@
          (hblk (vec-ref blocks hbi)) (hnm (xa-air-blk-name hblk)) (hps (xa-air-blk-params hblk))
          (binsts (xa-air-blk-insts (vec-ref blocks bbi)))
          (pblk (vec-ref blocks pbi)) (ptm (xa-air-blk-term pblk))
-         ;; If `pre` is a `br` whose fallback arm targets the unchecked-free scalar loop `slow` with identical arity,
-         ;; route the 0..1-element tail there so `body_0_lf0` needs no second hoisted guard on exit.
+         ;; If `pre` is a `br` whose fallback arm targets the unchecked-free scalar loop `slow` with identical edge args
+         ;; and matching loop-header parameter types, route the 0..1-element tail there.
          (tail-nm (if (and dir-ret (equal (str (xa-air-term-op ptm)) "br") (fx= (xa-list-len (xa-air-term-args ptm)) 3))
                     (let* ((ta1 (nth 1 (xa-air-term-args ptm))) (ta2 (nth 2 (xa-air-term-args ptm)))
                            (alt (if (equal (xa-air-v-op-arg1 ta1) hnm) ta2 ta1))
                            (anm (if (eq (xa-air-v-op-tag alt) 'blk-ref) (xa-air-v-op-arg1 alt) nil))
-                           (abi (if (null anm) nil (get (xa-air-fn-blkidx fn) anm))))
-                      (if (and (not (null abi)) (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks abi))) (xa-list-len hps)))
+                           (abi (if (null anm) nil (get (xa-air-fn-blkidx fn) anm)))
+                           (ablk (if (null abi) nil (vec-ref blocks abi))))
+                      (if (and (not (null ablk))
+                               (xa-air-v-has-attr-p (xa-air-blk-attrs ablk) "loop-header")
+                               (equal (xa-air-v-op-arg2 ta1) (xa-air-v-op-arg2 ta2))
+                               (xa-air-lv-fs-ptys-match-p (xa-air-blk-params ablk) hps))
                         anm hnm))
                     hnm))
          (pfx (xa-air-opt-ll-pick-pfx 0 (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))
@@ -2046,10 +2061,13 @@
          (pp (xa-air-lv-fs-clone-ps hps (cat pfx "pp") 0 nil nil))
          (vp (xa-air-lv-fs-clone-ps hps (cat pfx "vp") 0 nil nil))
          (lim-b-nm (cat pfx "lb")) (lim2-nm (cat pfx "l2"))
-         (pre-i0 (if (numberp lim-pidx)
-                   (list (xa-air-mk-inst (list (list lim-b-nm "i64")) "l.val.bits" (list (nth lim-pidx (cdr pp))) nil nil nil))
-                   nil))
-         (lim-src (if (numberp lim-pidx) (list 'var lim-b-nm) lim-op))
+         (pre-i0 (cond
+                   ((numberp lim-pidx)
+                    (list (xa-air-mk-inst (list (list lim-b-nm "i64")) "l.val.bits" (list (nth lim-pidx (cdr pp))) nil nil nil)))
+                   ((pairp lim-pidx)
+                    (list (xa-air-mk-inst (list (list lim-b-nm "i64")) "l.val.bits" (list lim-pidx) nil nil nil)))
+                   (t nil)))
+         (lim-src (if (not (null lim-pidx)) (list 'var lim-b-nm) lim-op))
          (pre-i1 (cons (xa-air-mk-inst (list (list lim2-nm "i64")) "l.sub" (list lim-src (list 'imm-i 8)) nil nil nil) pre-i0))
          (bc (xa-air-lv-fs-emit-bcasts (nth 0 sc) pfx 0 pre-i1 (map)))
          (pre-blk (xa-air-mk-blk -1 pre-nm (car pp) (xa-air-list-to-vec (reverse (car bc)))

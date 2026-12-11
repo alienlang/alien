@@ -342,11 +342,29 @@
          (zc-check (cat tag " live C host (PROT_NONE, NULL/empty/NUL/non-UTF-8/>64KiB/16MiB/H1/M2/M3/pthreads/shutdown)")
            (s/contains (zc-run (list limit "60" exe)) "ZC_X64_ALL_OK")))))))
 
+;; Unit-probe `xa-ffi-cstr-clone-one` fallthrough `r11` liveness, frameless call guard, and Win64 `c-bytes` export compilation.
+(def- zc-check-clone-guards ((dir str) (comp str) (alien str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bad-fall (s/trim (zc-run (list comp "--call" "xa-ffi-cstr-clone-one" "--args"
+                             "(\"f\" ((0 \"f\") (38 2 7 14) (4 11 800) (38 0 6 14) (0 \"L1\") (23 0 11) (21)) () t nil \"xa_cz_f_0\" \".Lcz_b_f_0_\")"))))
+         (ok-fall (s/trim (zc-run (list comp "--call" "xa-ffi-cstr-clone-one" "--args"
+                            "(\"f\" ((0 \"f\") (38 2 7 14) (4 11 800) (38 0 6 14) (0 \"L1\") (4 11 0) (23 0 11) (21)) () t nil \"xa_cz_f_0\" \".Lcz_b_f_0_\")"))))
+         (bad-call (s/trim (zc-run (list comp "--call" "xa-ffi-cstr-clone-one" "--args"
+                             "(\"f\" ((0 \"f\") (9 \"rt_b_string_find\") (11 0 8) (21)) () t nil \"xa_cz_f_0\" \".Lcz_b_f_0_\")"))))
+         (cb-src (cat dir "/zc_win64_cbytes.aln"))
+         (cb-obj (cat dir "/zc_win64_cbytes.obj")))
+    (zc-check "clone rejects non-hoisted byte load when r11 is live across block fallthrough" (equal bad-fall "nil"))
+    (zc-check "clone accepts non-hoisted byte load when r11 is overwritten in fallthrough block" (not (equal ok-fall "nil")))
+    (zc-check "clone rejects frameless non-tail call (preserves 16B stack alignment)" (equal bad-call "nil"))
+    (write-file cb-src "(export-c \"c_w64_cb\" w64-cb ((a i32) (buf c-bytes) (b i32) (buf2 c-bytes)) -> i32)\n(def w64-cb ((a i64) (s str) (b i64) (s2 str)) -> i64 (fx+ (fx+ a b) (fx+ (len s) (len s2))))\n")
+    (zc-run (list alien "--file" cb-src "--target" "x86-64-pc-windows-msvc" "--out-obj" cb-obj "--lib" "--strict-types" "--strict-c-abi" "--caps" "none" "-O2"))
+    (zc-check "Win64 x86-64-pc-windows-msvc --lib c-bytes export compiles cleanly" (sh/file-p cb-obj))))
+
 ;; Entrypoint executing all x86-64, GC64K, IR-verify, DWARF `-g`, and AArch64 `qemu-aarch64` checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
          (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
          (babs (sh/abs-path build))
+         (comp (cat babs "/alien-compiler"))
          (alien (cat babs "/alien"))
          (irv (cat babs "/alien-ir-verify"))
          (dir (sh/mktemp-dir "export-c-zerocopy-cstr"))
@@ -359,6 +377,7 @@
          (limit (sh/which "timeout")))
     (print "=== Zero-Copy Borrowed c-str TC-Free Leaf Regression Suite ===")
     (write-file src (zc-lib-src))
+    (zc-check-clone-guards dir comp alien)
     (zc-run-x64-variant dir "x64-O2" alien src '("-O2"))
     (zc-run-x64-variant dir "x64-O1" alien src '("-O1"))
     (zc-run-x64-variant dir "x64-GC64K" alien src '("-O2" "--gc-size" "65536"))
