@@ -228,7 +228,7 @@
         ((not (f64= ax ax)) ax)
         ((not (dsp-finite-p ax)) 0.0)
         ((not (f64> ax 700.0)) (f64* (i0-series (f64* 0.25 (f64* ax ax)) 1 1.0 1.0) (mp/exp (f64- 0.0 ax))))
-        (t (f64/ (i0-asymp (f64/ 1.0 (f64* 8.0 ax)) 1 1.0 1.0) (f64sqrt (f64* (dsp-two-pi) ax)))))))
+        (t (f64/ (i0-asymp (f64/ 0.125 ax) 1 1.0 1.0) (f64* (f64sqrt (dsp-two-pi)) (f64sqrt ax)))))))
 
   ;; I0(x) from the exact series for |x| <= 700, e^|x| * i0e(|x|) up to its overflow at |x| ~ 713.99 (then +inf).
   (def dsp-bessel-i0 ((x f64)) -> f64

@@ -523,12 +523,19 @@
          (pm-ov (ok (vi/mat-prony-model 100.0 200.0 (fvec 0.5) (fvec 1e-18) (hy/mat-default-limits))))
          (v-ov (ok (vi/mat-visco-step pm-ov (ok (vi/mat-visco-state-zero pm-ov)) (fvec 0.01 0.0 0.0 0.0 0.0 0.0) 1e291)))
          (e-ov (near (vi/viscostepresult-dissipation v-ov) 0.0 1e-15 "LOW dt/tau=+Inf diss"))
-         (dp-err (err? (pl/mat-drucker-prager-from-mc 1e-310 1.5707963267948965 'inner))))
+         (dp-err (err? (pl/mat-drucker-prager-from-mc 1e-310 1.5707963267948965 'inner)))
+         ;; Subnormal mat-sym3-eigen and tiny-stress von Mises q + Lode angle regressions.
+         (sub-eig (ok (hy/mat-sym3-eigen (fvec 1.0e-315 0.0 0.0 0.0 0.0 0.0))))
+         (e-sub (near (f64/ (f64-vec-ref (car sub-eig) 0) 1.0e-315) 1.0 1e-9 "subnormal sym3-eigen"))
+         (tiny-inv (ok (pl/mat-stress-invariants (fvec 2.0e-200 -1.0e-200 -1.0e-200 0.0 0.0 0.0))))
+         (e-tq (near (f64/ (pl/stressinvariants-q tiny-inv) 3.0e-200) 1.0 1e-12 "tiny stress q"))
+         (e-tl (near (pl/stressinvariants-lode tiny-inv) -0.5235987755982988 1e-12 "tiny stress lode")))
     (if (not (and m1b-err m2c-err m4-err m4-big-err dp-err))
       (error "Review regression Err check failed")
       (cat "REVIEW_REGRESS_OK h1=" (str (maxf e-h1a (maxf e-h1b e-h1c)))
            " m1=" (str e-m1a) " m2=" (str (maxf e-m2a e-m2b))
-           " denc=" (str e-denc) " m3=" (str (maxf e-m3a e-m3b)) " ov=" (str e-ov)))))
+           " denc=" (str e-denc) " m3=" (str (maxf e-m3a e-m3b)) " ov=" (str e-ov)
+           " sub=" (str (maxf e-sub (maxf e-tq e-tl)))))))
 
 ;; Execute all three constitutive oracle suites plus review regressions for cross-target SHA-256 parity.
 (def main () -> str

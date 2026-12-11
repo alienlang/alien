@@ -235,7 +235,7 @@
         (if (or (fx>= p0 p1) (not (fx= (i32-vec-ref ui (fx- p1 1)) j)) (not (col-above-diag-p ui p0 (fx- p1 1) j)))
           nil
           (let ((dv (f64-vec-ref ux (fx- p1 1))))
-            (if (or (f64= dv 0.0) (not (finite-m (f64/ 1.0 dv))))
+            (if (or (f64= dv 0.0) (not (finite-m dv)))
               nil
               (upper-diag-ok up ui ux (fx+ j 1) n)))))))
 
@@ -1051,7 +1051,7 @@
                (need-u (fx+ unz0 cnt-u)))
           (cond
             ((or (f64= apiv 0.0) (not (f64> apiv (f64* 1.0e-15 cmax)))
-                 (not (finite-m (f64/ 1.0 piv))))
+                 (not (finite-m piv)))
              (res/Err "sparse_direct: matrix is singular in LU"))
             ((fx> (fx+ need-l need-u) max-fac)
              (res/Err "sparse_direct: LU factor nnz exceeds limit"))
