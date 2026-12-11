@@ -7,6 +7,9 @@
 (import crypto :as c)
 (import crypto_hpke :as hpke)
 (import crypto_aes_ct :as aesct)
+(import crypto_safe :as cs)
+(import argon2 :as a2)
+(import noise :as ns)
 (import x509_crypto :as xc)
 (import acr_tls_crypto :as tc)
 (import result :as r)
@@ -1023,16 +1026,174 @@
 (def- kdf-tests ((tl Tally)) -> Tally
   (->> tl (run-hmac (hmac-cases)) (run-hkdf (hkdf-cases)) (run-pbkdf2 (pbkdf2-cases)) (kdf-limits)))
 
+;; ---------------------------------------------------------------------------
+;; 8. Official RFC 8452 (AES-256-GCM-SIV), RFC 9106 (Argon2id/2i/2d),
+;;    RFC 9180 (HPKE), Noise Rev 34 & ECDSA P-384 DER Malleability Edges
+;; ---------------------------------------------------------------------------
+
+;; RFC 8452 Appendix C.2 AES-256-GCM-SIV KATs, nonce-reuse determinism, single-bit tamper & length guards.
+(def- rfc8452-siv-tests ((tl Tally)) -> Tally
+  (let* ((k1 (hx "0100000000000000000000000000000000000000000000000000000000000000"))
+         (n1 (hx "030000000000000000000000"))
+         (sk (match (cs/gcm-siv256-key k1) ((r/Ok k) k) ((r/Err e) (error e))))
+         (pt1 (hx "0100000000000000"))
+         (exp1 (hx "c2ef328e5c71c83b843122130f7364b761e0b97427e3df28"))
+         (ct1 (need (cs/aes256-gcm-siv-seal sk n1 "" pt1)))
+         (ct1b (need (cs/aes256-gcm-siv-seal sk n1 "" pt1)))
+         (aad2 (hx "01"))
+         (pt2 (hx "020000000000000000000000"))
+         (exp2 (hx "163d6f9cc1b346cd453a2e4cc1a4a19ae800941ccdc57cc8413c277f")))
+    (->> tl
+      (ck "RFC 8452 C.2 AES-256-GCM-SIV 8B seal KAT" (equal ct1 exp1))
+      (ck "RFC 8452 C.2 AES-256-GCM-SIV 8B open KAT" (ok-eq (cs/aes256-gcm-siv-open sk n1 "" ct1) pt1))
+      (ck "RFC 8452 C.2 nonce-reuse determinism" (equal ct1 ct1b))
+      (ck "RFC 8452 C.2 AAD + 12B pt KAT" (ok-eq (cs/aes256-gcm-siv-seal sk n1 aad2 pt2) exp2))
+      (ck "RFC 8452 C.2 AAD mismatch rejected" (rejected (cs/aes256-gcm-siv-open sk n1 (hx "02") exp2)))
+      (ck "RFC 8452 C.2 tag bit-flip rejected" (rejected (cs/aes256-gcm-siv-open sk n1 "" (flip ct1 23 1))))
+      (ck "RFC 8452 C.2 ct bit-flip rejected" (rejected (cs/aes256-gcm-siv-open sk n1 "" (flip ct1 0 1))))
+      (ck "RFC 8452 C.2 short ct (<16B) rejected" (rejected (cs/aes256-gcm-siv-open sk n1 "" (sub ct1 0 15))))
+      (ck "RFC 8452 C.2 11B nonce rejected" (rejected (cs/aes256-gcm-siv-seal sk (z 11) "" pt1)))
+      (ck "RFC 8452 C.2 13B nonce rejected" (rejected (cs/aes256-gcm-siv-seal sk (z 13) "" pt1))))))
+
+;; RFC 9106 Sections 5.1-5.3 official Argon2d / Argon2i / Argon2id vectors (pinned against OpenSSL 3.5.9) & bounds.
+(def- rfc9106-argon2-tests ((tl Tally)) -> Tally
+  (let* ((pw (rep 32 1)) (salt (rep 16 2)) (sec (rep 8 3)) (ad (rep 12 4))
+         (lim (a2/argon2-default-limits))
+         (p-id (a2/argon2-params 'argon2id 32 3 4 32))
+         (p-i (a2/argon2-params 'argon2i 32 3 4 32))
+         (p-d (a2/argon2-params 'argon2d 32 3 4 32))
+         (p-bad-m (a2/argon2-params 'argon2id 4 3 4 32))
+         (p-bad-t (a2/argon2-params 'argon2id 32 0 4 32))
+         (p-bad-l (a2/argon2-params 'argon2id 32 3 0 32)))
+    (->> tl
+      (ck "RFC 9106 5.3 Argon2id KAT"
+        (ok-eq (a2/argon2-hash-raw p-id pw salt sec ad lim)
+               (hx "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")))
+      (ck "RFC 9106 5.2 Argon2i KAT"
+        (ok-eq (a2/argon2-hash-raw p-i pw salt sec ad lim)
+               (hx "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8")))
+      (ck "RFC 9106 5.1 Argon2d KAT"
+        (ok-eq (a2/argon2-hash-raw p-d pw salt sec ad lim)
+               (hx "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb")))
+      (ck "RFC 9106 m_cost < 8*lanes rejected" (rejected (a2/argon2-hash-raw p-bad-m pw salt sec ad lim)))
+      (ck "RFC 9106 t_cost = 0 rejected" (rejected (a2/argon2-hash-raw p-bad-t pw salt sec ad lim)))
+      (ck "RFC 9106 lanes = 0 rejected" (rejected (a2/argon2-hash-raw p-bad-l pw salt sec ad lim))))))
+
+;; RFC 9180 Appendix A.1.1 HPKE DHKEM(X25519) + AES-128-GCM official vector, sequence ceiling & tamper checks.
+(def- rfc9180-hpke-tests ((tl Tally)) -> Tally
+  (let* ((st (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
+         (ikm-e (hx "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234"))
+         (ikm-r (hx "6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037"))
+         (info (hx "4f6465206f6e2061204772656369616e2055726e"))
+         (aad (hx "436f756e742d30"))
+         (pt (hx "4265617574792069732074727574682c20747275746820626561757479"))
+         (kpr (match (hpke/hpke-derive-keypair (hpke/hpke-kem-x25519-sha256) ikm-r) ((r/Ok k) k) ((r/Err e) (error e))))
+         (su (match (hpke/hpke-setup-base-s st (hpke/hpkekp-pk kpr) info ikm-e) ((r/Ok s) s) ((r/Err e) (error e))))
+         (cs0 (hpke/hpkesetup-ctx su))
+         (cr0 (match (hpke/hpke-setup-base-r st (hpke/hpkesetup-enc su) (hpke/hpkekp-sk kpr) info)
+                ((r/Ok c0) c0) ((r/Err e) (error e))))
+         (cs-lim (match (hpke/hpke-ctx-with-max-seq cs0 1) ((r/Ok c1) c1) ((r/Err e) (error e))))
+         (s0 (match (hpke/hpke-ctx-seal cs-lim aad pt) ((r/Ok p) p) ((r/Err e) (error e))))
+         (r0 (match (hpke/hpke-ctx-open cr0 aad (cdr s0)) ((r/Ok p) p) ((r/Err e) (error e))))
+         (ovf-err (match (hpke/hpke-ctx-seal (car s0) aad pt) ((r/Ok _) nil) ((r/Err _) t)))
+         (tamp-err (match (hpke/hpke-ctx-open cr0 aad (flip (cdr s0) 0 1)) ((r/Ok _) nil) ((r/Err _) t))))
+    (->> tl
+      (ck "RFC 9180 A.1.1 enc KAT"
+        (equal (hpke/hpkesetup-enc su) (hx "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431")))
+      (ck "RFC 9180 A.1.1 exporter_secret KAT"
+        (equal (hpke/hpkectx-exporter-secret cs0) (hx "45ff1c2e220db587171952c0592d5f5ebe103f1561a2614e38f2ffd47e99e3f8")))
+      (ck "RFC 9180 A.1.1 ct[0] KAT"
+        (equal (cdr s0) (hx "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a")))
+      (ck "RFC 9180 A.1.1 open[0] round-trip" (equal (cdr r0) pt))
+      (ck "RFC 9180 A.1.1 seq >= max_seq rejected" ovf-err)
+      (ck "RFC 9180 A.1.1 tampered ct rejected" tamp-err))))
+
+;; Noise Rev 34 XX/IK handshake, rekey, nonce 2^64-1 exhaustion, oversize (>65535B) & low-order DH rejection.
+(def- noise-rev34-tests ((tl Tally)) -> Tally
+  (let* ((si (match (ns/noise-keypair-from-priv (pat 32 201)) ((r/Ok k) k) ((r/Err e) (error e))))
+         (sr (match (ns/noise-keypair-from-priv (pat 32 202)) ((r/Ok k) k) ((r/Err e) (error e))))
+         (ei (pat 32 203)) (er (pat 32 204))
+         (hi0 (match (ns/noise-handshake-init "Noise_XX_25519_ChaChaPoly_SHA256" t "p" si nil) ((r/Ok h) h) ((r/Err e) (error e))))
+         (hr0 (match (ns/noise-handshake-init "Noise_XX_25519_ChaChaPoly_SHA256" nil "p" sr nil) ((r/Ok h) h) ((r/Err e) (error e))))
+         (w1 (match (ns/noise-write-message hi0 "m1" ei) ((r/Ok w) w) ((r/Err e) (error e))))
+         (r1 (match (ns/noise-read-message hr0 (ns/handshakewriteresult-message w1)) ((r/Ok rr) rr) ((r/Err e) (error e))))
+         (w2 (match (ns/noise-write-message (ns/handshakereadresult-state r1) "m2" er) ((r/Ok w) w) ((r/Err e) (error e))))
+         (r2 (match (ns/noise-read-message (ns/handshakewriteresult-state w1) (ns/handshakewriteresult-message w2)) ((r/Ok rr) rr) ((r/Err e) (error e))))
+         (w3 (match (ns/noise-write-message (ns/handshakereadresult-state r2) "m3" nil) ((r/Ok w) w) ((r/Err e) (error e))))
+         (r3 (match (ns/noise-read-message (ns/handshakewriteresult-state w2) (ns/handshakewriteresult-message w3)) ((r/Ok rr) rr) ((r/Err e) (error e))))
+         (ti0-opt (ns/handshakewriteresult-transport w3))
+         (tr0-opt (ns/handshakereadresult-transport r3))
+         (ti0 (if (null ti0-opt) (error "missing initiator transport") ti0-opt))
+         (tr0 (if (null tr0-opt) (error "missing responder transport") tr0-opt))
+         (ok-hs (equal (ns/transportstate-handshake-hash ti0) (ns/transportstate-handshake-hash tr0)))
+         (ti1 (match (ns/noise-rekey-send ti0) ((r/Ok t1) t1) ((r/Err e) (error e))))
+         (tr1 (match (ns/noise-rekey-recv tr0) ((r/Ok t1) t1) ((r/Err e) (error e))))
+         (enc (match (ns/noise-encrypt-transport ti1 "hello-noise") ((r/Ok x) x) ((r/Err e) (error e))))
+         (dec (match (ns/noise-decrypt-transport tr1 (ns/transportstepresult-data enc)) ((r/Ok x) x) ((r/Err e) (error e))))
+         ;; Exhausted nonce 2^64-1 must fail closed
+         (cs-max (match (ns/cipher-init (pat 32 205))
+                   ((r/Ok cs0) (match (ns/cipher-set-nonce cs0 4294967295 4294967295) ((r/Ok c1) c1) ((r/Err e) (error e))))
+                   ((r/Err e) (error e))))
+         (exh-rej (match (ns/cipher-encrypt-with-ad cs-max "" "x") ((r/Ok _) nil) ((r/Err _) t)))
+         ;; Low-order all-zero ephemeral pubkey must fail DH
+         (low-dh-rej (match (ns/noise-read-message hr0 (z 32))
+                       ((r/Err _) t)
+                       ((r/Ok rr1) (match (ns/noise-write-message (ns/handshakereadresult-state rr1) "x" er)
+                                     ((r/Ok _) nil) ((r/Err _) t)))))
+         ;; Oversize transport plaintext (>65519 B) rejected
+         (big-rej (match (ns/noise-encrypt-transport ti0 (z 65520)) ((r/Ok _) nil) ((r/Err _) t))))
+    (->> tl
+      (ck "Noise XX handshake hash parity" ok-hs)
+      (ck "Noise XX rekey + transport round-trip" (equal (ns/transportstepresult-data dec) "hello-noise"))
+      (ck "Noise Rev 34 nonce 2^64-1 exhaustion rejected" exh-rej)
+      (ck "Noise Rev 34 low-order all-zero ephemeral DH rejected" low-dh-rej)
+      (ck "Noise Rev 34 >65519 B plaintext rejected" big-rej))))
+
+;; Extra Wycheproof edge cases: X25519 non-canonical u >= p, Ed25519 S >= L, and ECDSA DER leading-zero / negative / trailing-byte malleability.
+(def- wycheproof-extra-edges ((tl Tally)) -> Tally
+  (let* ((sk (pat 32 210))
+         ;; u = 2^255 - 19 (p itself, reduces to 0 -> low-order all-zero output -> rejected)
+         (u-eq-p (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         ;; u = 2^255 - 18 (p + 1, reduces to 1 -> order-4 point -> rejected)
+         (u-eq-p1 (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         ;; Ed25519 non-canonical S = L (curve order) must fail
+         (ed-pk (need (c/ed25519-public-key sk)))
+         (ed-sig-L (cat (z 32) (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")))
+         ;; ECDSA DER malleability vectors
+         (der-neg-r (hx "3006020180020101"))
+         (der-lz-r (hx "300702020001020101"))
+         (der-zero-r (hx "3006020100020101"))
+         (der-trail (hx "300602010102010100"))
+         (p256-pk (need (xc/p256-public-key sk)))
+         (der-zero-r-ver (match (xc/ecdsa-sig-decode-der der-zero-r)
+                           ((r/Err _) t)
+                           ((r/Ok rs) (match (xc/ecdsa-verify-curve 'p256 p256-pk 'sha256 "msg" (car rs) (cdr rs))
+                                        ((r/Err _) t) ((r/Ok b) (not b))))))
+         (der-indef (hx "30800201010201010000")))
+    (->> tl
+      (ck "X25519 non-canonical u=p rejected" (rejected (c/x25519 sk u-eq-p)))
+      (ck "X25519 non-canonical u=p+1 rejected" (rejected (c/x25519 sk u-eq-p1)))
+      (ck "Ed25519 non-canonical S=L rejected" (not (c/ed25519-verify ed-pk "msg" ed-sig-L)))
+      (ck "ECDSA DER negative r rejected" (match (xc/ecdsa-sig-decode-der der-neg-r) ((r/Ok _) nil) ((r/Err _) t)))
+      (ck "ECDSA DER non-minimal leading-zero r rejected" (match (xc/ecdsa-sig-decode-der der-lz-r) ((r/Ok _) nil) ((r/Err _) t)))
+      (ck "ECDSA DER zero r rejected by verify" der-zero-r-ver)
+      (ck "ECDSA DER trailing garbage rejected" (match (xc/ecdsa-sig-decode-der der-trail) ((r/Ok _) nil) ((r/Err _) t)))
+      (ck "ECDSA DER indefinite length rejected" (match (xc/ecdsa-sig-decode-der der-indef) ((r/Ok _) nil) ((r/Err _) t))))))
+
+;; All extended RFC & Wycheproof classes.
+(def- rfc-ext-tests ((tl Tally)) -> Tally
+  (->> tl (rfc8452-siv-tests) (rfc9106-argon2-tests) (rfc9180-hpke-tests) (noise-rev34-tests) (wycheproof-extra-edges)))
+
 ;; Join failure labels with "; ".
 (def- join-fails ((xs (list str)) (acc str)) -> str
   (if (null xs) acc (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
 
-;; Run every class; report ALL_TESTS_PASSED with the assertion count only when all of at least 250 Wycheproof-derived
+;; Run every class; report ALL_TESTS_PASSED with the assertion count only when all of at least 975 Wycheproof/RFC
 ;; assertions passed, otherwise FAIL with the failed labels.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 nil) (aead-tests) (x25519-tests) (ed25519-tests) (ecdsa-tests) (rsa-tests) (kdf-tests))))
+  (let ((tl (->> (make-tally 0 nil) (aead-tests) (x25519-tests) (ed25519-tests) (ecdsa-tests) (rsa-tests) (kdf-tests) (rfc-ext-tests))))
     (cond
       ((not (null (tally-fails tl)))
        (cat "FAIL " (str (len (tally-fails tl))) " of " (str (tally-n tl)) ": " (join-fails (reverse (tally-fails tl)) "")))
-      ((fx< (tally-n tl) 250) (cat "FAIL only " (str (tally-n tl)) " assertions ran"))
+      ((fx< (tally-n tl) 975) (cat "FAIL only " (str (tally-n tl)) " assertions ran"))
       (t (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")))))
