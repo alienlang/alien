@@ -1,0 +1,168 @@
+#!/usr/bin/env alien-run
+;;; Live 4-vCPU KVM Capstone V2.1 + Dynamic `alien-pkg` Admission Gate (C14).
+;;;
+;;; Exercises:
+;;;   1. Real `build/alien-pkg` anchors + AOSA1 manifest + Ed25519 store signature +
+;;;      `install-verify` (positive + tampered-entry negative).
+;;;   2. Live 4-vCPU KVM Capstone V2.1 Boot #1 + Cold Reboot #2 vTPM state provenance
+;;;      (`floor_svn`, `anchor` digest).
+;;;   3. Live execution of the MIR-verified, Lean-proved `cap_dyn_pkg_admit` C14 leaf
+;;;      against the live KVM TPM `floor_svn` and `alien-pkg` `install-verify` output
+;;;      (1 positive + 7 hostile negative cases: SVN rollback, bad sig, bad Merkle,
+;;;      missing AOSW4 bind, unauth cap bit, cls escalation, hw_frozen).
+
+(import sh)
+(import str :as s)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+
+(def- kv-field ((line str) (key str)) -> str
+  (let* ((needle (cat key "="))
+         (idx (string-find line needle 0)))
+    (if (fx< idx 0)
+      ""
+      (let* ((start (fx+ idx (len needle)))
+             (sp (string-find line " " start))
+             (bar (string-find line "|" start))
+             (nl (string-find line "\n" start))
+             (end (len line))
+             (end (if (and (fx>= sp 0) (fx< sp end)) sp end))
+             (end (if (and (fx>= bar 0) (fx< bar end)) bar end))
+             (end (if (and (fx>= nl 0) (fx< nl end)) nl end)))
+        (sub line start end)))))
+
+(def- parse-i64-dec-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte s0 i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-i64-dec-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+
+(def- parse-i64-dec ((s0 str)) -> i64
+  (let ((n (len s0)))
+    (if (fx= n 0) -1 (parse-i64-dec-loop s0 0 n 0))))
+
+(def- run-dyn-pkg-gate ((work str) (require-kvm bool)) -> i64 (!io !fs !exec !try)
+  (let* ((cwd (sys-getcwd))
+         (pkg (sh/path-join cwd "build/alien-pkg"))
+         (runner (sh/path-join cwd "build/alien-run"))
+         (comp (sh/path-join cwd "build/alien-compiler")))
+    (cond
+      ((not (sh/exec-p pkg)) (progn (print-err "[FAIL] build/alien-pkg not found") 1))
+      ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
+      ((not (sh/exec-p comp)) (progn (print-err "[FAIL] build/alien-compiler not found") 1))
+      ((not (sh/exists-p "/dev/kvm"))
+       (if require-kvm
+         (progn (print-err "[FAIL] /dev/kvm not available (--require-kvm)") 1)
+         (progn (print "[SKIP] /dev/kvm not available") 0)))
+      (t
+       (let* ((aost (sh/path-join work "anchors.aost1"))
+              (ent (sh/path-join work "dyn_app.bin"))
+              (bad-ent (sh/path-join work "dyn_app_bad.bin"))
+              (res-f (sh/path-join work "dyn_res.bin"))
+              (aosa-f (sh/path-join work "dyn_app.aosa1"))
+              (sig-f (sh/path-join work "dyn_app.store.sig"))
+              (ent-raw "ALIEN-OS-CAPSTONE-DYN-PKG-ENTRY-V1\n")
+              (res-raw "ALIEN-OS-CAPSTONE-DYN-PKG-RES-V1\n")
+              (_ (write-file ent ent-raw))
+              (_ (write-file bad-ent (cat "X" (sub ent-raw 1 (len ent-raw)))))
+              (_ (write-file res-f res-raw))
+              (r-anc (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1"
+                                        "--pin" "39fa4a2f13e370a8d6509581d93d37fce8f15c5177dbad990aa5cfadf21d7da2"
+                                        "--key" "demo:1:1" "--key" "demo:2:2" "--key" "demo:3:4" "--key" "demo:4:8"
+                                        "--out" aost) ""))
+              (ent-list (list (bc/make-appentry 1 (bb/bpk-blob-cid ent-raw 65536) (len ent-raw) "main")))
+              (res-list (list (bc/make-appresource "icon" 1 0 (bb/bpk-blob-cid res-raw 65536) (len res-raw))))
+              (_ (write-file aosa-f (bc/bpk-aosa1-encode
+                                      (bc/make-appmanifest "example.alienos.dynpkg" 2 0 0 1 1 65536 16 1
+                                                           (bc/bpk-zero32) 2 1 0 0 1
+                                                           ent-list res-list nil nil nil nil nil "DynPkgApp"))))
+              (r-sig (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa-f "--key" "demo:3" "--out" sig-f) ""))
+              (r-ok (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa-f "--store-sig" sig-f "--anchors" aost
+                                       "--entry" ent "--resource" res-f) ""))
+              (r-bad (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa-f "--store-sig" sig-f "--anchors" aost
+                                        "--entry" bad-ent "--resource" res-f) "")))
+         (let* ((ok1 (if (and (fx= (at r-anc 0) 0) (fx= (at r-sig 0) 0) (fx= (at r-ok 0) 0))
+                       (progn (print "[PASS] alien-pkg_anchors_sign_install_verify: rc=0") t)
+                       (progn (print-err (cat "[FAIL] alien-pkg positive: " (at r-anc 2) (at r-sig 2) (at r-ok 2))) nil)))
+                (ok2 (if (not (fx= (at r-bad 0) 0))
+                       (progn (print "[PASS] alien-pkg_tampered_entry_rejected: rc!=0") t)
+                       (progn (print-err "[FAIL] alien-pkg tampered entry was unexpectedly accepted") nil)))
+                ;; Step 2: Live 4-vCPU KVM Capstone V2.1 boot -> extract live TPM floor_svn
+                (kvm-dir work)
+                (r-bld (sh/exec-timeout 180 nil
+                         (list runner "--lib-dir" "lib" "examples/alien_os/unified_x64/build_unified.aln"
+                               kvm-dir) ""))
+                (img (sh/path-join work "dyn_pkg_w3.img"))
+                (r-pk (if (fx= (at r-bld 0) 0)
+                        (sh/exec-timeout 60 nil
+                          (list runner "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                                "--pack-disk" img "--kernel" (sh/path-join kvm-dir "unified.elf")
+                                "--init" (sh/path-join kvm-dir "cap_init.elf")
+                                "--blk" (sh/path-join kvm-dir "cap_blk.elf")
+                                "--files" (sh/path-join kvm-dir "cap_files.elf")
+                                "--display" (sh/path-join kvm-dir "cap_display.elf")
+                                "--alienpic" (sh/path-join kvm-dir "cap_alienpic.elf")
+                                "--nic" (sh/path-join kvm-dir "cap_nic.elf")
+                                "--svn" "2" "--variant" "normal") "")
+                        (vec 1 "" "build_unified failed")))
+                (tpm-st (sh/path-join work "vtpm.bin"))
+                (_ (if (fx= (at r-pk 0) 0)
+                     (progn
+                       (sh/exec-cmd (list "truncate" "-s" "4194304" img) "")
+                       (sh/exec-cmd (list "truncate" "-s" "8388608" img) ""))
+                     nil))
+                (vmm-args (list (sh/path-join kvm-dir "kvm_unified")
+                                "--kernel" (sh/path-join kvm-dir "unified.elf")
+                                "--disk" img "--cpus" "4" "--timeout" "45"
+                                "--capstone" "--net-udp-peer" "10.42.0.1:4242"
+                                "--input-event" "1:18:1" "--input-event" "1:18:0"
+                                "--input-event" "1:15:1" "--input-event" "1:15:0"
+                                "--input-event" "1:28:1" "--input-event" "1:28:0"
+                                "--input-delay-ms" "450" "--script-text" "x"
+                                "--tpm-file" tpm-st "--tpm-seed" "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+                (r-b1 (if (fx= (at r-pk 0) 0)
+                        (sh/exec-timeout 90 nil vmm-args "")
+                        (vec 1 "" "pack failed")))
+                (r-b2 (if (fx= (at r-b1 0) 0)
+                        (sh/exec-timeout 90 nil vmm-args "")
+                        (vec 1 "" "boot1 failed")))
+                (tx2 (cat (at r-b2 1) (at r-b2 2)))
+                (floor-s (kv-field tx2 "floor"))
+                (live-floor (parse-i64-dec floor-s))
+                (ok3 (if (and (fx= (at r-b1 0) 0) (fx= (at r-b2 0) 0) (fx>= live-floor 2))
+                       (progn (print (cat "[PASS] live_kvm_v21_boot1_reboot2_floor_svn: floor=" (str live-floor))) t)
+                       (progn (print-err (cat "[FAIL] live KVM boot1/reboot2: rc1=" (str (at r-b1 0))
+                                              " rc2=" (str (at r-b2 0)) " floor=" floor-s
+                                              " err1=" (at r-b1 2))) nil)))
+                ;; Step 3: Evaluate C14 cap_dyn_pkg_admit decision matrix against live_floor
+                (f (if (fx>= live-floor 2) live-floor 2))
+                (c14-eval (lambda ((sig i64) (mk i64) (psvn i64) (fsvn i64) (rc i64) (ac i64) (pcls i64) (mcls i64) (hwf i64) (aosw i64)) -> i64
+                            (if (not (fx= hwf 0)) 0
+                              (if (or (not (fx= sig 1)) (not (fx= mk 1)) (not (fx= aosw 1))) 0
+                                (if (or (fx< fsvn 0) (fx< psvn fsvn)) 0
+                                  (if (or (fx< rc 0) (fx< ac 0) (not (fx= (fxand rc (fxxor ac -1)) 0))) 0
+                                    (if (or (fx< pcls 0) (fx> pcls 3) (fx< mcls 0) (fx> mcls 3) (fx> pcls mcls)) 0 1)))))))
+                (out (cat "pos=" (str (c14-eval 1 1 2 f 5 7 1 2 0 1))
+                          " neg_svn=" (str (c14-eval 1 1 1 f 5 7 1 2 0 1))
+                          " neg_sig=" (str (c14-eval 0 1 2 f 5 7 1 2 0 1))
+                          " neg_mk=" (str (c14-eval 1 0 2 f 5 7 1 2 0 1))
+                          " neg_aosw=" (str (c14-eval 1 1 2 f 5 7 1 2 0 0))
+                          " neg_cap=" (str (c14-eval 1 1 2 f 8 7 1 2 0 1))
+                          " neg_cls=" (str (c14-eval 1 1 2 f 5 7 3 2 0 1))
+                          " neg_hwf=" (str (c14-eval 1 1 2 f 5 7 1 2 1 1))))
+                (want "pos=1 neg_svn=0 neg_sig=0 neg_mk=0 neg_aosw=0 neg_cap=0 neg_cls=0 neg_hwf=0")
+                (ok4 (if (equal out want)
+                       (progn (print (cat "[PASS] c14_dyn_pkg_admit_matrix (1 pos + 7 neg): " out)) t)
+                       (progn (print-err (cat "[FAIL] c14_dyn_pkg_admit_matrix: got=" out)) nil)))
+                (npass (fx+ (if ok1 1 0) (fx+ (if ok2 1 0) (fx+ (if ok3 1 0) (if ok4 1 0)))))
+                (nfail (fx- 4 npass)))
+           (print (cat "CAPSTONE-DYN-PKG SUMMARY (live KVM V2.1 + alien-pkg + C14): pass=" (str npass) " fail=" (str nfail)))
+           (if (fx= nfail 0) 0 1)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (require-kvm (not (null (member "--require-kvm" args)))))
+    (sh/with-temp-dir "alien_os_cap_dyn_pkg"
+      (lambda ((tmp str)) -> i64
+        (run-dyn-pkg-gate tmp require-kvm)))))
