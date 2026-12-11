@@ -1,0 +1,951 @@
+{
+  "schema_version": 2,
+  "spec": "docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 8",
+  "suite1_packet_and_loopback": [
+    {
+      "exercised_features": [
+        "ipv4_ipv6",
+        "tcp_srv_rfc5961",
+        "live_authority_cut",
+        "os_net_access"
+      ],
+      "id": "alien_os_net_dualstack_ring",
+      "included_artifacts": [
+        "lib/os_net_native_dualstack.aln",
+        "lib/os_net_tcp_srv.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "seg1220": {
+          "iters": 2000,
+          "mib_per_sec": 2180.859,
+          "ok_iters": 2000,
+          "ops_per_sec": 1874423.029,
+          "p50_us": 0.391,
+          "p95_us": 0.661,
+          "p99_us": 0.761
+        },
+        "seg64": {
+          "iters": 2000,
+          "mib_per_sec": 106.682,
+          "ok_iters": 2000,
+          "ops_per_sec": 1747880.476,
+          "p50_us": 0.391,
+          "p95_us": 0.691,
+          "p99_us": 0.862
+        }
+      },
+      "role": "ranked-userspace",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "sink_net_loopback_8",
+        "8_scalar_os_acc_hwm_recv",
+        "rank5_to_8_cut"
+      ],
+      "id": "alien_os_net_loopback",
+      "included_artifacts": [
+        "lib/os_net_loopback.aln",
+        "lib/os_net_native_dualstack.aln"
+      ],
+      "io_boundary": "in-broker-loopback",
+      "metrics": {
+        "seg1220": {
+          "iters": 2000,
+          "mib_per_sec": 2175.222,
+          "ok_iters": 2000,
+          "ops_per_sec": 1869578.223,
+          "p50_us": 0.391,
+          "p95_us": 0.661,
+          "p99_us": 0.741
+        },
+        "seg64": {
+          "iters": 2000,
+          "mib_per_sec": 108.499,
+          "ok_iters": 2000,
+          "ops_per_sec": 1777646.627,
+          "p50_us": 0.4,
+          "p95_us": 0.671,
+          "p99_us": 0.781
+        }
+      },
+      "role": "standalone-loopback",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "linux_ipv6_loopback_tcp",
+        "gcc_O3_march_native"
+      ],
+      "id": "c_loopback_v6",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_loopback_v6.c"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "seg1220": {
+          "mib_per_sec": 287.441,
+          "ops_per_sec": 123526.1,
+          "p50_us": 7.021,
+          "p95_us": 10.948,
+          "p99_us": 20.802
+        },
+        "seg64": {
+          "mib_per_sec": 15.17,
+          "ops_per_sec": 124273.2,
+          "p50_us": 6.78,
+          "p95_us": 11.418,
+          "p99_us": 23.806
+        },
+        "stripped_bytes": 15248
+      },
+      "role": "standalone-process-only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "ipv4_ipv6",
+        "tcp_in_process_netif"
+      ],
+      "id": "c_lwip_ring",
+      "included_artifacts": [
+        "lwIP"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/lwip",
+          "$HOME/.local/opt/os_net/lwip",
+          "bench/os_net/vendor/lwip"
+        ],
+        "reason": "lwIP not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-userspace",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "ipv4_ipv6",
+        "tcp_loopback_device"
+      ],
+      "id": "rust_smoltcp_ring",
+      "included_artifacts": [
+        "smoltcp"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/smoltcp",
+          "$HOME/.local/opt/os_net/smoltcp",
+          "bench/os_net/vendor/smoltcp"
+        ],
+        "reason": "smoltcp not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-userspace",
+      "status": "unavailable"
+    }
+  ],
+  "suite2_http_codecs": [
+    {
+      "exercised_features": [
+        "http1_12hdr_req_resp",
+        "preparsed_url",
+        "rfc9110_strict"
+      ],
+      "id": "alien_os_net_http1_codec",
+      "included_artifacts": [
+        "lib/os_net_http1_codec.aln"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "iters": 2000,
+        "ok_iters": 2000,
+        "ops_per_sec": 167958.139,
+        "p50_us": 4.707,
+        "p95_us": 8.844,
+        "p99_us": 17.277
+      },
+      "role": "ranked-codec",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "http1_12hdr_req_resp",
+        "preparsed_url",
+        "go_ldflags_s_w"
+      ],
+      "id": "go_net_http",
+      "included_artifacts": [
+        "bench/os_net/baselines/go_http_bench.go"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "ops_per_sec": 72660.4,
+        "p50_us": 11.287,
+        "p95_us": 22.834,
+        "p99_us": 53.862,
+        "stripped_bytes": 4002055
+      },
+      "role": "ranked-codec",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "h2_hpack_12hdr",
+        "h2_16k_data_frame",
+        "rfc9113_strict"
+      ],
+      "id": "alien_os_net_h2",
+      "included_artifacts": [
+        "lib/os_net_h2.aln"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "iters": 2000,
+        "mib_per_sec": 3604.75,
+        "ok_iters": 2000,
+        "ops_per_sec": 230704.03,
+        "p50_us": 3.746,
+        "p95_us": 5.989,
+        "p99_us": 13.191
+      },
+      "role": "standalone-codec",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "h3_static_qpack_non_huffman",
+        "h3_16k_data_frame",
+        "rfc9114_strict"
+      ],
+      "id": "alien_os_net_h3",
+      "included_artifacts": [
+        "lib/os_net_h3.aln"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "iters": 2000,
+        "mib_per_sec": 752.29,
+        "ok_iters": 2000,
+        "ops_per_sec": 48146.568,
+        "p50_us": 19.239,
+        "p95_us": 28.573,
+        "p99_us": 41.062
+      },
+      "role": "standalone-codec",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "http1_12hdr"
+      ],
+      "id": "c_llhttp",
+      "included_artifacts": [
+        "llhttp"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/llhttp",
+          "$HOME/.local/opt/os_net/llhttp",
+          "bench/os_net/vendor/llhttp"
+        ],
+        "reason": "llhttp not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "http1_12hdr"
+      ],
+      "id": "rust_httparse",
+      "included_artifacts": [
+        "httparse"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/httparse",
+          "$HOME/.local/opt/os_net/httparse",
+          "bench/os_net/vendor/httparse"
+        ],
+        "reason": "httparse not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "h2_hpack_12hdr",
+        "h2_16k_data"
+      ],
+      "id": "c_nghttp2",
+      "included_artifacts": [
+        "nghttp2"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/nghttp2",
+          "$HOME/.local/opt/os_net/nghttp2",
+          "bench/os_net/vendor/nghttp2"
+        ],
+        "reason": "nghttp2 not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "h2_hpack_12hdr",
+        "h2_16k_data"
+      ],
+      "id": "rust_h2",
+      "included_artifacts": [
+        "h2"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/rust-h2",
+          "$HOME/.local/opt/os_net/rust-h2",
+          "bench/os_net/vendor/rust-h2"
+        ],
+        "reason": "h2 not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "h2_hpack_12hdr",
+        "h2_16k_data"
+      ],
+      "id": "go_x_net_http2",
+      "included_artifacts": [
+        "golang.org/x/net/http2"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/x-net-http2",
+          "$HOME/.local/opt/os_net/x-net-http2",
+          "bench/os_net/vendor/x-net-http2"
+        ],
+        "reason": "x/net/http2 not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "h3_static_qpack"
+      ],
+      "id": "c_ls_qpack",
+      "included_artifacts": [
+        "ls-qpack"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/ls-qpack",
+          "$HOME/.local/opt/os_net/ls-qpack",
+          "bench/os_net/vendor/ls-qpack"
+        ],
+        "reason": "ls-qpack not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "h3_static_qpack",
+        "h3_16k_data"
+      ],
+      "id": "rust_h3",
+      "included_artifacts": [
+        "h3"
+      ],
+      "io_boundary": "in-memory-codec",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/rust-h3",
+          "$HOME/.local/opt/os_net/rust-h3",
+          "bench/os_net/vendor/rust-h3"
+        ],
+        "reason": "h3 not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-codec",
+      "status": "unavailable"
+    }
+  ],
+  "suite3_tls13_bio": [
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "x25519mlkem768_hybrid_pqc",
+        "client_only_pin_verified",
+        "tls_sans_io_port_v2_live_p"
+      ],
+      "id": "alien_os_net_tls_native_handshake",
+      "included_artifacts": [
+        "lib/os_net_tls_native.aln",
+        "lib/acr_tls_sansio.aln"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "iters": 1000,
+        "kex": "X25519MLKEM768",
+        "ok_iters": 1000,
+        "ops_per_sec": 2611.853,
+        "p50_ms": 0.3647,
+        "p50_us": 364.742,
+        "p95_ms": 0.5141,
+        "p95_us": 514.058,
+        "p99_ms": 0.5569,
+        "p99_us": 556.884,
+        "qualification_gate": "tls-sans-io-port-v2-live-p",
+        "scope": "client_only_pin_verified"
+      },
+      "role": "standalone-tls-handshake",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "16k_unidirectional_seal_only",
+        "tls_v2_seal_tx_checked",
+        "wrapper_noop_aead_attribution"
+      ],
+      "id": "alien_os_net_tls_native_record_16k_seal",
+      "included_artifacts": [
+        "lib/os_net_tls_native.aln",
+        "lib/acr_tls_sansio.aln"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "iters": 2000,
+        "mib_per_sec": 1456.979,
+        "ok_iters": 2000,
+        "ops_per_sec": 93246.679,
+        "p50_us": 9.524,
+        "p95_us": 16.485,
+        "p99_us": 41.133,
+        "wrapper_only_noop_aead": {
+          "iters": 2000,
+          "mib_per_sec": 165979.732,
+          "ok_iters": 2000,
+          "ops_per_sec": 10622702.841,
+          "p50_us": 0.06,
+          "p95_us": 0.061,
+          "p99_us": 0.061
+        }
+      },
+      "role": "ranked-tls-record-seal",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "client_server_pair",
+        "x509_ed25519_verify",
+        "x25519_and_x25519mlkem768",
+        "gcc_O3_march_native"
+      ],
+      "id": "c_openssl3_bio_handshake",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_openssl_bio.c"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "handshake_x25519": {
+          "iters": 1000,
+          "ops_per_sec": 1387.0,
+          "p50_ms": 0.7233,
+          "p50_us": 723.335,
+          "p95_ms": 0.8074,
+          "p95_us": 807.353,
+          "p99_ms": 0.8871,
+          "p99_us": 887.094,
+          "warmup": 200
+        },
+        "handshake_x25519mlkem768": {
+          "iters": 1000,
+          "ops_per_sec": 1029.3,
+          "p50_ms": 0.9632,
+          "p50_us": 963.248,
+          "p95_ms": 1.1036,
+          "p95_us": 1103.562,
+          "p99_ms": 1.2186,
+          "p99_us": 1218.585,
+          "supported": true,
+          "warmup": 200
+        },
+        "scope": "client_server_pair",
+        "stripped_bytes": 23576
+      },
+      "role": "standalone-tls-handshake",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "16k_unidirectional_seal_only",
+        "bio_drain_outside_timer",
+        "gcc_O3_march_native"
+      ],
+      "id": "c_openssl3_bio_record_16k_seal_only",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_openssl_bio.c"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "iters": 2000,
+        "mib_per_sec": 4870.49,
+        "ops_per_sec": 311711.5,
+        "p50_us": 2.845,
+        "p95_us": 3.676,
+        "p99_us": 3.926,
+        "warmup": 200
+      },
+      "role": "ranked-tls-record-seal",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "16k_bidirectional_write_read",
+        "gcc_O3_march_native"
+      ],
+      "id": "c_openssl3_bio_record_16k_write_read",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_openssl_bio.c"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "iters": 2000,
+        "mib_per_sec": 2446.03,
+        "ops_per_sec": 156545.9,
+        "p50_us": 5.59,
+        "p95_us": 7.241,
+        "p99_us": 16.736,
+        "warmup": 200
+      },
+      "role": "standalone-tls-record-rw",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm"
+      ],
+      "id": "c_mbedtls_bio",
+      "included_artifacts": [
+        "mbedTLS"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/mbedtls",
+          "$HOME/.local/opt/os_net/mbedtls",
+          "bench/os_net/vendor/mbedtls"
+        ],
+        "reason": "mbedTLS not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-tls-live",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "tls13_aes128gcm",
+        "x25519mlkem768"
+      ],
+      "id": "rust_rustls_bio",
+      "included_artifacts": [
+        "rustls"
+      ],
+      "io_boundary": "in-memory-bio",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/rustls",
+          "$HOME/.local/opt/os_net/rustls",
+          "bench/os_net/vendor/rustls"
+        ],
+        "reason": "rustls not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-tls-live",
+      "status": "unavailable"
+    }
+  ],
+  "suite4_memory_and_size": [
+    {
+      "exercised_features": [
+        "l2_l3",
+        "tcp_client",
+        "tls13_pin_live_acr_tls_sansio",
+        "qualified_via_tls_sans_io_port_v2_live_p"
+      ],
+      "id": "T1-TLS-Live",
+      "included_artifacts": [
+        "examples/alien_os/embedded/embedded_net_t1_tls_live.aln",
+        "lib/acr_tls_sansio.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 1296,
+        "pss_kb": 9464,
+        "qualification_note": "Qualified via tls-sans-io-port-v2-live-p (acr_tls_sansio passing tls-sans-io-port-self-test-p; distinct from legacy v1 tls-sans-io-port-live-p)",
+        "rss_kb": 9464,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 9668048,
+        "unstripped_bytes": 9668048
+      },
+      "role": "ranked-userspace-pin-tls",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "l2_l3",
+        "tcp_client",
+        "tls_native_stub_no_crypto"
+      ],
+      "id": "T1-TLS",
+      "included_artifacts": [
+        "examples/alien_os/embedded/embedded_net_t1_tls.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 268,
+        "pss_kb": 4916,
+        "rss_kb": 4916,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 6906112,
+        "unstripped_bytes": 6906112
+      },
+      "role": "stub_overhead_only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "l2_l3",
+        "tcp_client",
+        "tls13_ca",
+        "roughtime_whole_interval"
+      ],
+      "id": "T1-TLS-CA",
+      "included_artifacts": [
+        "examples/alien_os/embedded/embedded_net_t1_tls_ca.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 1256,
+        "pss_kb": 9544,
+        "rss_kb": 9544,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 9973648,
+        "unstripped_bytes": 9973648
+      },
+      "role": "standalone-userspace-ca-interval",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "ipv4_gw",
+        "ipv6_ndp",
+        "tcp_client_server",
+        "loopback_sink8"
+      ],
+      "id": "T2-native-dualstack",
+      "included_artifacts": [
+        "examples/alien_os/net/net_t2_native_dualstack.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 188,
+        "pss_kb": 5088,
+        "rss_kb": 5092,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 6305040,
+        "unstripped_bytes": 6305040
+      },
+      "role": "ranked-userspace-plain",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "ipv4_ipv6",
+        "tls13_ca_live",
+        "h1_h2",
+        "os_net_timed_os_time_no_doh_ws"
+      ],
+      "id": "T2-native-tls-http",
+      "included_artifacts": [
+        "T2-native-tls-http"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "reason": "Dedicated T2-native-tls-http profile without DoH/WS not yet split from net_t2_native_tls.aln"
+      },
+      "role": "ranked-userspace-tls-http",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "ipv4_ipv6",
+        "tls13_ca_live",
+        "h1_h2",
+        "doh_dot",
+        "ws_alnr"
+      ],
+      "id": "T2-native-tls",
+      "included_artifacts": [
+        "examples/alien_os/net/net_t2_native_tls.aln"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 736,
+        "pss_kb": 9992,
+        "rss_kb": 9992,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 11444192,
+        "unstripped_bytes": 11444192
+      },
+      "role": "standalone-userspace-full",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "host_tls_http_broker",
+        "os_net_access",
+        "boot_selftest_exit"
+      ],
+      "id": "T2-host-v2",
+      "included_artifacts": [
+        "examples/alien_os/net/net_t2_host.aln"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "exit_code": 0,
+        "gc_anon_rw_kb": 264,
+        "pss_kb": 8872,
+        "rss_kb": 8872,
+        "smaps_probe_status": "ok",
+        "status": "ok",
+        "strip_noop": true,
+        "stripped_bytes": 11899968,
+        "unstripped_bytes": 11899968,
+        "workload_state": "boot_selftest_exit"
+      },
+      "role": "standalone-process-only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "go_net_http_client_codec",
+        "no_tls_no_sockets"
+      ],
+      "id": "go_net_http_proc",
+      "included_artifacts": [
+        "bench/os_net/baselines/go_http_bench.go"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "anon_rw_kb": 176,
+        "pss_kb": 9366,
+        "rss_kb": 10980,
+        "smaps_probe_status": "ok",
+        "stripped_bytes": 4002055,
+        "workload_state": "post_benchmark_exit"
+      },
+      "role": "standalone-process-only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "openssl3_libssl_libcrypto"
+      ],
+      "id": "c_openssl3_bio_proc",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_openssl_bio.c"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "anon_rw_kb": 56,
+        "pss_kb": 5057,
+        "rss_kb": 8628,
+        "smaps_probe_status": "ok",
+        "stripped_bytes": 23576,
+        "workload_state": "post_benchmark_exit"
+      },
+      "role": "standalone-process-only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "linux_ipv6_socket"
+      ],
+      "id": "c_loopback_v6_proc",
+      "included_artifacts": [
+        "bench/os_net/baselines/c_loopback_v6.c"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "anon_rw_kb": 52,
+        "pss_kb": 184,
+        "rss_kb": 1940,
+        "smaps_probe_status": "ok",
+        "stripped_bytes": 15248,
+        "workload_state": "post_benchmark_exit"
+      },
+      "role": "standalone-process-only",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "wasm32_strip_compact_no_eh",
+        "web_net_bridge_mjs"
+      ],
+      "id": "T3-Wasm-prod",
+      "included_artifacts": [
+        "examples/alien_os/net_wasm.aln",
+        "examples/alien_os/web_net_bridge.mjs"
+      ],
+      "io_boundary": "wasm-fetch-bridge",
+      "metrics": {
+        "bridge_gzip_bytes": 11572,
+        "bridge_raw_bytes": 48665,
+        "bundle_total_gzip_bytes": 214466,
+        "bundle_total_raw_bytes": 613113,
+        "wasm_gzip_bytes": 202894,
+        "wasm_raw_bytes": 564448
+      },
+      "role": "standalone-wasm-bundle",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "wasm32_strip_compact_no_eh",
+        "tab_fetch_ticket_v2",
+        "web_net_bridge_mjs"
+      ],
+      "id": "T3-Wasm-browser-v2",
+      "included_artifacts": [
+        "examples/alien_os/net_wasm_browser_v2.aln",
+        "examples/alien_os/web_net_bridge.mjs"
+      ],
+      "io_boundary": "wasm-fetch-bridge",
+      "metrics": {
+        "bridge_gzip_bytes": 11572,
+        "bridge_raw_bytes": 48665,
+        "bundle_total_gzip_bytes": 202747,
+        "bundle_total_raw_bytes": 589493,
+        "wasm_gzip_bytes": 191175,
+        "wasm_raw_bytes": 540828
+      },
+      "role": "standalone-wasm-bundle",
+      "status": "ok"
+    },
+    {
+      "exercised_features": [
+        "tcp_ip",
+        "tls13_pin_only"
+      ],
+      "id": "c_lwip_mbedtls_pin",
+      "included_artifacts": [
+        "lwIP",
+        "mbedTLS"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/lwip",
+          "$HOME/.local/opt/os_net/lwip",
+          "bench/os_net/vendor/lwip"
+        ],
+        "reason": "lwIP+mbedTLS not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-userspace",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "tcp_ip",
+        "tls13_pin_only"
+      ],
+      "id": "rust_smoltcp_rustls_pin",
+      "included_artifacts": [
+        "smoltcp",
+        "rustls"
+      ],
+      "io_boundary": "userspace-ring",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/smoltcp",
+          "$HOME/.local/opt/os_net/smoltcp",
+          "bench/os_net/vendor/smoltcp"
+        ],
+        "reason": "smoltcp+rustls not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "ranked-userspace",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "http_tls_client"
+      ],
+      "id": "c_libcurl_openssl",
+      "included_artifacts": [
+        "libcurl",
+        "OpenSSL"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/libcurl",
+          "$HOME/.local/opt/os_net/libcurl",
+          "bench/os_net/vendor/libcurl"
+        ],
+        "reason": "libcurl+OpenSSL not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "standalone-process-only",
+      "status": "unavailable"
+    },
+    {
+      "exercised_features": [
+        "http_tls_client"
+      ],
+      "id": "rust_reqwest_rustls",
+      "included_artifacts": [
+        "reqwest",
+        "rustls"
+      ],
+      "io_boundary": "os-kernel-socket",
+      "metrics": {
+        "probed_paths": [
+          "$HOME/.local/opt/reqwest",
+          "$HOME/.local/opt/os_net/reqwest",
+          "bench/os_net/vendor/reqwest"
+        ],
+        "reason": "reqwest+rustls not found (see tools/scripts/setup-deps.sh)"
+      },
+      "role": "standalone-process-only",
+      "status": "unavailable"
+    }
+  ]
+}
