@@ -51,7 +51,8 @@
 (def- valid-facts ((alpn str) (kex-hyb bool) (update-owed bool)) -> tls/TlsPeerFacts
   (tls/make-tlspeerfacts
     13 "leaf-pk-v1" "leaf-pk-v1" (list "gw.lan") nil
-    t t t kex-hyb alpn nil 1000 9000000 2 2048 update-owed 0 100))
+    t t t kex-hyb alpn nil 1000 9000000 2 2048 update-owed 0 100
+    (list (cons 1000 9000000) (cons 500 10000000))))
 
 ;; Build a TlsSansIoConfig with given tls-mode, kex-policy, and tx-record-limit.
 (def- mk-cfg ((tmode i64) (kex i64) (tx-lim i64)) -> tls/TlsSansIoConfig
@@ -166,8 +167,8 @@
                        (fx= (tls/tlstakeoutcome-record-class tk2) (tls/TLS-CLS-APP))
                        (fx= (tls/tlstakeoutcome-status tk2) (tls/TLS-TAKE-OK)))
                   "TakeCiphertext separates CLS-SESSION-CTL KeyUpdate from CLS-APP" ok))
-         ;; KeyUpdate triggered by tx_record_limit = 1 with update_owed = nil (M7).
-         (est2 (res/ok-val (establish-stub-tls (mk-cfg 3 0 1) 3 (prof/PROFILE-T1-TLS)
+         ;; KeyUpdate triggered proactively by tx_record_limit = 2 with update_owed = nil (M7 / F6).
+         (est2 (res/ok-val (establish-stub-tls (mk-cfg 3 0 2) 3 (prof/PROFILE-T1-TLS)
                                                (valid-facts "http/1.1" t nil) 0 ft)))
          (w-a (res/ok-val (tls/tls-sans-io-write-plaintext (car est2) "rec1" 4)))
          (t-a (tls/tls-sans-io-take-ciphertext (tls/tlswriteoutcome-state w-a) sp1 1024))
@@ -178,7 +179,7 @@
                        (fx= (tls/tlstakeoutcome-record-class t-b1) (tls/TLS-CLS-SESSION-CTL))
                        (fx= (tls/tlstakeoutcome-record-class t-b2) (tls/TLS-CLS-APP))
                        (fx= (tls/tlssansiostate-key-updates-sent (tls/tlstakeoutcome-state t-b2)) 1))
-                  "tx_record_limit=1 triggers automatic KeyUpdate even with update_owed=nil (M7)" ok)))
+                  "tx_record_limit=2 triggers proactive KeyUpdate at seq=1 < 2 even with update_owed=nil (M7/F6)" ok)))
     ok))
 
 ;; Test 2: Split ClientHello/Finished, delayed Ready cut, handshake vs post-Ready entropy (L4, M7, ANET4-L1),

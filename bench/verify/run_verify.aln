@@ -3641,6 +3641,9 @@
     (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/OsNetTcpSrvExtracted.lean" "lib/os_net_tcp_srv_access.aln"
          (rv-os-net-tcp-srv-access-roots))
     (vec "OsNetTcpSrvSafety" 'proof "bench/verify/os/OsNetTcpSrvSafety.lean" nil nil)
+    (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/OsNetTlsNativeExtracted.lean" "lib/os_net_tls_access.aln"
+         (rv-os-net-tls-access-roots))
+    (vec "OsNetTlsNativeSafety" 'proof "bench/verify/os/OsNetTlsNativeSafety.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
@@ -3898,6 +3901,16 @@
        "os-net-tcp-srv-cookie-promote-ok,os-net-tcp-srv-accept-ok,os-net-tcp-srv-tx-ok,os-net-tcp-srv-rx-pub-ok,"
        "os-net-tcp-srv-seg-ok,os-net-loopback-event-class-ok,os-net-loopback-join-ok,os-net-tcp-srv-mss-clamp,"
        "os-net-tcp-srv-mss-tw-ok"))
+
+;; alien-lean roots of OsNetTlsNativeExtracted: all 20 pure functions of the zero-import AlienNet v3 native TLS 1.3 kernel
+;; lib/os_net_tls_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-tls-access-roots ()
+  (cat "os-net-tls-flag-p,os-net-tls-state-ok,os-net-tls-terminal-p,os-net-tls-state-step,"
+       "os-net-tls-ready-ok,os-net-tls-ready-cut-ok,os-net-tls-app-tx-ok,os-net-tls-app-rx-ok,"
+       "os-net-tls-close-classify,os-net-tls-close-ok,os-net-tls-seq-ok,os-net-tls-seq-limit-ok,"
+       "os-net-tls-chain-time-ok,os-net-tls-cert-interval-ok,os-net-tls-ku-order-ok,"
+       "os-net-tls-tx-drain-ok,os-net-tls-tx-homogeneous-ok,os-net-tls-scrub-ok,"
+       "os-net-tls-abort-scrub-ok,os-net-tls-alert-post-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
 ;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
@@ -9521,6 +9534,8 @@
     ((equal label "OsNetIpv6Safety.lean") (list "Init" "AlienPrelude" "OsNetIpv6Extracted"))
     ((equal label "OsNetTcpSrvExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetTcpSrvSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpSrvExtracted"))
+    ((equal label "OsNetTlsNativeExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetTlsNativeSafety.lean") (list "Init" "AlienPrelude" "OsNetTlsNativeExtracted"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
@@ -10662,6 +10677,20 @@
              "NS7a_loopback_zone_sink_and_event_partition"
              "NS7b_loopback_join_hwm_recv_confinement"
              "NS8_mss_floor_and_time_wait_non_overflow")))
+    ((equal label "OsNetTlsNativeSafety.lean")
+     (rv-prefix-names "OsNetTlsNativeSafety."
+       (list "TL1_zero_plaintext_tx_rx_before_ready_or_after_scrub"
+             "TL2a_close_classify_auth_eof_vs_truncation"
+             "TL2b_close_ok_requires_auth_close_notify_in_active_state"
+             "TL3_aead_seq_limit_per_suite_bounds"
+             "TL4a_chain_time_whole_interval_and_trust_quality"
+             "TL4b_cert_chain_all_intervals_sound"
+             "TL5a_ready_and_pre_drain_cut_soundness"
+             "TL5b_key_update_backpressure_seal_commit_order"
+             "TL5c_tx_drain_class_homogeneous_partition"
+             "TL6_state_step_monotonic_and_no_terminal_resurrection"
+             "TL7_mandatory_key_scrub_and_zero_wire_alert_on_abort"
+             "TL8_alert_post_requires_orderly_close_auth_cut")))
     ((equal label "OsNetWlSafety.lean")
      (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
     ((equal label "OsNetWlObligations.lean")

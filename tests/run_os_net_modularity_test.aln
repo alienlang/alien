@@ -100,7 +100,7 @@
      "examples/alien_os/embedded/embedded_net_t1_tls.aln"
      "tests/fixtures/os_net_closures/t1_tls.txt"
      ("os_net_virtio" "os_net_native_loop" "os_net_ipv6*" "os_net_tcp_srv*" "os_net_dns" "dns" "os_net_flow*"
-      "os_net_timed" "os_time" "os_net_loopback" "os_net_ws*" "os_net_alnr*" "os_net_h3"
+      "os_net_t1_tls_ca_loop" "os_net_timed" "os_time" "os_net_loopback" "os_net_ws*" "os_net_alnr*" "os_net_h3"
       "os_net_quic_host" "os_net_host_*" "acr_*" "os_net_wasm*" "os_net_mock"
       "os_net_tls_native_stub"
       "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
@@ -170,12 +170,37 @@
      "tests/fixtures/os_net_closures/t3_hw_wireless.txt"
      ("os_net_wpan*" "os_net_virtio" "os_net_native_loop" "os_net_host_*"
       "os_net_tls_host" "os_net_wasm*" "os_net_mock" "acr_*" "web.*" "web/*"
-      "browser*" "touch*" "raster*"))))
+      "browser*" "touch*" "raster*"))
+    ("T1-TLS-Live"
+     "examples/alien_os/embedded/embedded_net_t1_tls_live.aln"
+     "tests/fixtures/os_net_closures/t1_tls_live.txt"
+     ("os_net_t1_tls_ca_loop" "os_net_timed" "os_time" "os_net_tcp_srv*" "os_net_ipv6*"
+      "os_net_quic*" "os_net_h2" "os_net_h3*" "os_net_dns*" "dns" "os_net_virtio"
+      "os_net_host_*" "os_net_tls_host" "os_net_wasm*" "os_net_mock" "os_net_tls_native_stub"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*"))
+    ("T1-TLS-CA"
+     "examples/alien_os/embedded/embedded_net_t1_tls_ca.aln"
+     "tests/fixtures/os_net_closures/t1_tls_ca.txt"
+     ("os_net_tcp_srv*" "os_net_ipv6*" "os_net_quic*" "os_net_h2" "os_net_h3*"
+      "os_net_dns*" "dns" "os_net_virtio" "os_net_host_*" "os_net_tls_host"
+      "os_net_wasm*" "os_net_mock" "os_net_tls_native_stub"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*"))
+    ("T2-native-tls"
+     "examples/alien_os/net/net_t2_native_tls.aln"
+     "tests/fixtures/os_net_closures/t2_native_tls.txt"
+     ("os_net_tls_host" "os_net_host_*" "os_net_entropy_host" "os_net_wasm*" "os_net_mock"
+      "os_net_flow" "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))))
 
 ;; All pure AlienNet modules that must compile with --caps none --strict-types and never reach os_sys.
 (def- net-pure-modules () -> (list str)
   (list "os_net_access" "os_net_tcp_access" "os_net_tcp" "os_net_tcp_srv_access" "os_net_tcp_srv"
-        "os_net_tls_native" "os_net_tls_native_stub" "os_net_timed" "os_net_url"
+        "os_net_tls_access" "os_net_tls_native" "os_net_tls_native_stub" "os_net_timed" "os_net_url"
         "os_net_abi" "os_net_profiles" "os_net_profiles_v5" "os_net_profiles_v6" "os_net_dns"
         "os_net_ipv6_access" "os_net_ipv6_route" "os_net_ipv6"
         "os_net_wl_access" "os_net_wl_abi" "os_net_wl_profiles" "os_net_wpa3"
@@ -210,9 +235,11 @@
     ("os_net_tcp" ("os_net_abi" "os_net_access" "os_net_tcp_access" "os_net_l2l3" "result"))
     ("os_net_tcp_srv_access" ())
     ("os_net_tcp_srv" ("os_net_abi" "os_net_access" "os_net_tcp_access" "os_net_tcp_srv_access" "os_net_tcp" "os_net_l2l3" "result"))
-    ("os_net_tls_native" ("os_net_abi" "os_net_access" "os_net_tcp" "os_dev_access" "result"))
+    ("os_net_tls_access" ())
+    ("os_net_tls_native" ("os_net_abi" "os_net_access" "os_net_tls_access" "os_net_tcp" "os_dev_access" "result"))
     ("os_net_tls_native_stub" ("os_net_tls_native" "result"))
     ("os_net_t1_tls_loop" ("os_net_abi" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_pipe" "os_net_core_route" "os_net_tcp" "os_net_tls_native" "os_net_http1_codec" "os_net_hal_link" "os_net_entropy_hal" "result"))
+    ("os_net_t1_tls_ca_loop" ("os_net_abi" "os_net_profiles" "os_net_core_state" "os_net_core_v2" "os_net_core_pipe" "os_net_tcp" "os_net_tls_native" "os_net_t1_tls_loop" "os_net_timed" "os_time" "os_net_hal_link" "os_net_entropy_hal" "result"))
     ("os_net_freestanding" ())
     ("os_net_timed" ("os_net_abi" "crypto" "result"))
     ("os_net_hal_link" ("os_sys" "os_net_abi" "os_access" "os_hal_types" "os_hal_core" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_native_core" "os_fs_store" "os_fs_core" "result"))
@@ -758,10 +785,11 @@
     (let ((r (dag-dfs root (car stems) nil done)))
       (if (at r 0) nil (check-os-net-dag root (cdr stems) (at r 1))))))
 
-;; Verify a T1-family profile closure equals pre-v3 baseline plus ONLY {os_net_core_state_v3, os_net_profiles_v6}.
-(def- check-t1-leaf-delta ((root str) (pname str) (root-rel str) (base-mods (list str))) -> (list (pair str bool)) (!io !fs-ro)
+;; Verify a T1-family profile closure equals pre-v3 baseline plus ONLY extra-leaves (exact leaf delta).
+(def- check-t1-leaf-delta ((root str) (pname str) (root-rel str) (base-mods (list str))
+                           (extra-leaves (list str)) (label str)) -> (list (pair str bool)) (!io !fs-ro)
   (let* ((cl (file-import-closure root (sh/path-join root root-rel)))
-         (want (s/sort-strings (append base-mods (list "os_net_core_state_v3" "os_net_profiles_v6"))))
+         (want (s/sort-strings (append base-mods extra-leaves)))
          (exact-delta (equal cl want))
          (no-time (not (mem-str "os_time" cl)))
          (no-lb (not (mem-str "os_net_loopback" cl)))
@@ -770,13 +798,15 @@
       (print-err (cat "[DIFF] " pname " T1 leaf-delta mismatch: got=" (str (length cl)) " want=" (str (length want))))
       nil)
     (list
-      (ck (cat pname ": exact 2-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3)") exact-delta)
+      (ck (cat pname ": " label) exact-delta)
       (ck (cat pname ": zero os_time, os_net_loopback, crypto*, acr_*") (and no-time no-lb no-crypto)))))
 
-;; Run Check 7: mechanical DAG-acyclicity check & T1/T1-HAL/T1-TLS exact 2-module leaf delta.
+;; Run Check 7: mechanical DAG-acyclicity check & T1/T1-HAL/T1-TLS exact v3 leaf delta.
 (def- run-check7-dag-and-t1-delta ((root str)) -> (list (pair str bool)) (!io !fs-ro)
   (let* ((stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib")) nil))
          (dag-ok (check-os-net-dag root stems nil))
+         (v3-w0-leaves (list "os_net_core_state_v3" "os_net_profiles_v6"))
+         (v3-w2-tls-leaves (list "os_net_core_state_v3" "os_net_profiles_v6" "os_net_tls_access"))
          (t1-base (list "os_access" "os_access_profiles" "os_fs_core" "os_fs_log" "os_fs_sim" "os_fs_store" "os_fs_wire"
                         "os_net_abi" "os_net_access" "os_net_core" "os_net_core_ifc" "os_net_core_state"
                         "os_net_core_t1" "os_net_l2l3" "os_net_profiles" "os_net_profiles_v5" "os_net_url"
@@ -796,9 +826,15 @@
                             "os_net_t1_tls_loop" "os_net_tcp" "os_net_tcp_access" "os_net_tls_native"
                             "os_net_url" "os_sys" "result" "str")))
     (cons (ck "all lib/os_net_*.aln modules form a strict acyclic DAG" dag-ok)
-          (append (check-t1-leaf-delta root "T1" "examples/alien_os/embedded/embedded_net_udp.aln" t1-base)
-                  (append (check-t1-leaf-delta root "T1-HAL" "examples/alien_os/embedded/embedded_net_hal_udp.aln" t1-hal-base)
-                          (check-t1-leaf-delta root "T1-TLS" "examples/alien_os/embedded/embedded_net_t1_tls.aln" t1-tls-base))))))
+          (append (check-t1-leaf-delta root "T1" "examples/alien_os/embedded/embedded_net_udp.aln"
+                                       t1-base v3-w0-leaves
+                                       "exact 2-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3)")
+                  (append (check-t1-leaf-delta root "T1-HAL" "examples/alien_os/embedded/embedded_net_hal_udp.aln"
+                                               t1-hal-base v3-w0-leaves
+                                               "exact 2-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3)")
+                          (check-t1-leaf-delta root "T1-TLS" "examples/alien_os/embedded/embedded_net_t1_tls.aln"
+                                               t1-tls-base v3-w2-tls-leaves
+                                               "exact 3-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3, +os_net_tls_access)"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint
