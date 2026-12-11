@@ -409,6 +409,12 @@ int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t
     return run_par(m, matmul_items(c.wt.rows, c.wt.layout), matmul_worker, &c);
 }
 
+/* Compact hot helper for 4-wide 0-ULP SiLU (up == NULL) and SwiGLU (up != NULL) rows. */
+__attribute__((noinline))
+static int exec_silu_swiglu_row(const float *gate, const float *up, float *dst, uint32_t n) {
+    return ampk_silu_swiglu_row_f32(gate, up, dst, n);
+}
+
 /* Ops 7, 8, 9, 10, 11, 17: ADD, MUL, SILU, SWIGLU, GELU, POS_EMBED. */
 AMPK_COLD_OP
 int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
@@ -426,16 +432,23 @@ int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *
         }
         return AMPK_OK;
     }
-    if (op == AMPK_OP_SILU || op == AMPK_OP_GELU) {
+    if (op == AMPK_OP_SILU) {
+        for (uint32_t r = 0; r < n; r++) {
+            const float *x = (const float *)(const void *)view_buf_row(m, v[0], r);
+            float *d = (float *)(void *)view_buf_row(m, v[1], r);
+            int rc = exec_silu_swiglu_row(x, NULL, d, i0);
+            if (rc != AMPK_OK) return rc;
+        }
+        return AMPK_OK;
+    }
+    if (op == AMPK_OP_GELU) {
         for (uint32_t r = 0; r < n; r++) {
             const float *x = (const float *)(const void *)view_buf_row(m, v[0], r);
             float *d = (float *)(void *)view_buf_row(m, v[1], r);
             for (uint32_t j = 0; j < i0; j++) {
                 float xv = x[j];
                 if (!ampk_is_finite(xv)) return AMPK_ERR_NONFINITE;
-                if (op == AMPK_OP_SILU) {
-                    d[j] = ampk_silu_f32(xv);
-                } else if (i1 == 1u) {
+                if (i1 == 1u) {
                     float inner = 0.7978845608f * (xv + 0.044715f * ((xv * xv) * xv));
                     if (!ampk_is_finite(inner)) return AMPK_ERR_NONFINITE;
                     d[j] = 0.5f * xv * (1.0f + ampk_tanh_f32(inner));
@@ -461,24 +474,18 @@ int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *
             const float *up = in + i0;
             uint8_t *dst = view_buf_row(m, v[1], r);
             if (!quant32 && !quant256) {
-                float *y = (float *)(void *)dst;
-                for (uint32_t j = 0; j < i0; j++) {
-                    if (!ampk_is_finite(gate[j]) || !ampk_is_finite(up[j])) return AMPK_ERR_NONFINITE;
-                    y[j] = ampk_silu_f32(gate[j]) * up[j];
-                }
+                int rc = exec_silu_swiglu_row(gate, up, (float *)(void *)dst, i0);
+                if (rc != AMPK_OK) return rc;
             } else {
                 uint32_t bsz = quant32 ? 32u : 256u;
                 uint32_t obytes = quant32 ? AMPK_A8_32_BYTES : AMPK_A8_256_BYTES;
                 uint32_t nb = i0 / bsz;
                 for (uint32_t blk = 0; blk < nb; blk++) {
                     float tmp[256];
-                    for (uint32_t j = 0; j < bsz; j++) {
-                        uint32_t idx = bsz * blk + j;
-                        if (!ampk_is_finite(gate[idx]) || !ampk_is_finite(up[idx])) return AMPK_ERR_NONFINITE;
-                        tmp[j] = ampk_silu_f32(gate[idx]) * up[idx];
-                    }
+                    int rc = exec_silu_swiglu_row(gate + bsz * blk, up + bsz * blk, tmp, bsz);
+                    if (rc != AMPK_OK) return rc;
                     uint8_t *out_p = dst + (uint64_t)blk * obytes;
-                    int rc = quant32 ? m->tier->quant_a8_32(tmp, 32u, out_p) : m->tier->quant_a8_256(tmp, 256u, out_p);
+                    rc = quant32 ? m->tier->quant_a8_32(tmp, 32u, out_p) : m->tier->quant_a8_256(tmp, 256u, out_p);
                     if (rc != AMPK_OK) return rc;
                 }
             }
@@ -502,24 +509,10 @@ int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *
 
 /* Rotate one head vector `src` of length `hd` into `dst` (may alias `src`) using RoPE mode
  * AMPK_ROPE_NORMAL (1: interleaved pairs) or AMPK_ROPE_NEOX (2: half-split). */
+__attribute__((noinline))
 static void rope_head(const float *src, float *dst, const float *cos_r, const float *sin_r,
                       uint32_t hd, uint32_t mode) {
-    uint32_t half = hd / 2u;
-    if (mode == AMPK_ROPE_NORMAL) {
-        for (uint32_t j = 0; j < half; j++) {
-            float x0 = src[2u * j], x1 = src[2u * j + 1u];
-            float c = cos_r[j], s = sin_r[j];
-            dst[2u * j] = x0 * c - x1 * s;
-            dst[2u * j + 1u] = x0 * s + x1 * c;
-        }
-    } else {
-        for (uint32_t j = 0; j < half; j++) {
-            float x0 = src[j], x1 = src[j + half];
-            float c = cos_r[j], s = sin_r[j];
-            dst[j] = x0 * c - x1 * s;
-            dst[j + half] = x0 * s + x1 * c;
-        }
-    }
+    ampk_rope_head_f32(src, dst, cos_r, sin_r, hd, mode);
 }
 
 /* Op 18: ROPE (in-place over n_heads heads of head_dim). */
@@ -541,18 +534,17 @@ static int exec_rope(const ampk_model *m, const uint32_t *v, uint32_t n_heads, u
 }
 
 /* Write one KV head row `src` (length hd) into Region 3 or ENCODER_KV at `dst` in F16 or Q8_0
- * (Section 5.7 check point 4). */
+ * (Section 5.7 check point 4). Note on error-path partial writes: when kv_fmt == AMPK_DT_F16
+ * encounters a non-finite or overflow element, ampk_store_f16_row may have written valid prefix
+ * elements/4-lane blocks to the uncommitted row at `dst` before returning AMPK_ERR_NONFINITE;
+ * this is unobservable because STEP poisons the model with committed_pos unchanged (Section 7.2)
+ * and Whisper audio_encode invalidates encoder_kv via fail_audio_encode_reset. */
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt) {
+    if (kv_fmt == AMPK_DT_F16) {
+        return ampk_store_f16_row(src, dst, hd);
+    }
     for (uint32_t j = 0; j < hd; j++) {
         if (!ampk_is_finite(src[j])) return AMPK_ERR_NONFINITE;
-    }
-    if (kv_fmt == AMPK_DT_F16) {
-        for (uint32_t j = 0; j < hd; j++) {
-            uint16_t h = ampk_f32_to_f16(src[j]);
-            if ((h & 0x7C00u) == 0x7C00u) return AMPK_ERR_NONFINITE;
-            ampk_store_u16(dst + 2u * j, h);
-        }
-        return AMPK_OK;
     }
     uint8_t a8[8u * AMPK_A8_32_BYTES]; /* hd <= 256 => at most 8 blocks */
     int rc = m->tier->quant_a8_32(src, hd, a8);
