@@ -469,24 +469,33 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 - **`examples/alienpic/playground/web/{index.html,playground.css,playground_engine.mjs,playground_wh_client.mjs,playground_app.mjs}`:**
   - **Action:** EDIT
   - **Purpose & Size Cap:** Wire all subsystems through `osHost` & `playground_wasm_rt.mjs`, stage-then-publish atomic IDB WAL+media, `db_incarnation`, quote-aware AlienQL lexer, `forceCrashAndRespawn`, VFS CAS sync, Trusted Types CSP, `<= 640px` mobile-responsive layout, and AlienOS workspace switcher
+- **`examples/alienpic/playground/web/playground_share.mjs`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** Zero-server, CSP/Trusted-Types-safe `#pg1=`/`#pg1z=` shareable workspace permalink codec (`<= 16 KiB` decoded cap, streaming zip-bomb rejection, allowlisted schema, read-only hydration on load)
+- **`examples/alienpic/playground/native_oracle.aln`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** Pure-Alien Native vs Wasm32 differential oracle verifying bit-exact AlienDW Wave 9 execution parity across all 5 `WAREHOUSE_PRESETS`
+- **`bench/verify/playground/PlaygroundGuardProofs.lean`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** 17 Init-only, zero-`sorry` Lean 4.36.0 safety proofs covering `wh_guard`, AlienOS fail-closed trap recovery, and Wasm32 linear-memory bounds/disjointness
 - **`tests/web/alienpic_playground_e2e_test.mjs`:**
   - **Action:** EDIT
-  - **Purpose & Size Cap:** Keep Groups 1-13 passing + **Group 14**, **Group 15**, and **Group 16** (uniform Wasm32 pointer-bounds/overlap/resize-cap/trap recovery & Trusted Types, verified on both Node v24 and Bun 1.3.11)
+  - **Purpose & Size Cap:** Keep Groups 1-16 passing + **Group 17** (500-case deterministic PRNG fuzz across AlienDB/AlienDW/ALNM1, Native-vs-Wasm32 differential oracle, and `#pg1=`/`#pg1z=` share permalink roundtrip/zip-bomb tests, verified on both Node v24 and Bun 1.3.11)
 - **`bench/playground/{run_bench.mjs,results.json}`:**
   - **Action:** NEW
-  - **Purpose & Size Cap:** Reproducible Wasm32 size, initial RAM, and latency benchmark suite across Node v24 and Bun 1.3.11 plus real iOS 27.0 Mobile Safari validation metadata
+  - **Purpose & Size Cap:** Reproducible Wasm32 size, initial RAM, and latency benchmark suite across Node v24 and Bun 1.3.11
 - **`README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md`:**
   - **Action:** EDIT
   - **Purpose & Size Cap:** Document AlienOS-hosted Playground architecture & live URL
 
 ### 6.2 Byte Budget
-- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with `-O1 --wasm-strip --wasm-min-pages 16`): **`387.0 KiB` raw / `141.1 KiB` gz9** (0 imports), loaded in parallel with `alienpic_backend.wasm` (`329.0 KiB` gz9) and `alien_touch_compiler.wasm` (`166.1 KiB` gz9). Total 7-Wasm-module bundle is **`1.73 MiB` gz9** (`4.75 MiB` raw; `37.75 MiB` initial linear RAM).
-- `alienpic_warehouse.wasm` (`622.1 KiB` gz9), `alienpic_ml.wasm` (`243.7 KiB` gz9), `alienpic_llm.wasm` (`213.6 KiB` gz9), 50K packs, and `q8` LLM remain strictly lazy on-demand.
+- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with `-O1 --verify-ir --wasm-compact --wasm-strip --wasm-min-pages 16 --wasm-stack-size 512`): **`331.5 KiB` raw / `125.3 KiB` gz9** (`1.0 MiB` init RAM, 0 imports), loaded in parallel with `alienpic_backend.wasm` (`267.5 KiB` gz9, `1.0 MiB` RAM) and `alien_touch_compiler.wasm` (`124.2 KiB` gz9, `1.0 MiB` RAM). Total 7-Wasm-module bundle is **`1.66 MiB` gz9** (`4.67 MiB` raw; `19.81 MiB` total / `3.31 MiB` eager cold-boot initial linear RAM).
+- `alienpic_warehouse.wasm` (`640.6 KiB` gz9), `alienpic_ml.wasm` (`260.8 KiB` gz9), `alienpic_llm.wasm` (`225.6 KiB` gz9) compile with `-O1 --verify-ir --wasm-strip --wasm-min-pages 16 --wasm-stack-size 256` and remain strictly lazy on-demand alongside 50K packs and the `q8` LLM.
 
 ### 6.3 Mandatory Verification Gates
 1. **Legacy AlienOS golden compatibility**: `./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln` and `./build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln` -> **PASS** (legacy stateless `os_boot_json`/`os_step_json` golden output + resize-retry untouched, PLUS new `os_kernel_wasm` stateful tests).
-2. **Bundle build & fail-closed post-build Wasm32 gate**: `ALIEN_NO_MACRO_CACHE=1 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground` -> **PASS** (enforces local `build/alien`, canonical sections, 0 imports across all 7 binaries, stripped metadata, 0 internal provenance substrings, and `alien_os.wasm` exporting ONLY `os_k_*` and NOT `os_step_json`/`os_boot_json`).
-3. **16-Group E2E Suite** (`/usr/bin/node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground` AND `bun tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground`):
+2. **Bundle build & fail-closed post-build Wasm32 gate**: `ALIEN_NO_MACRO_CACHE=1 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground` -> **PASS** (enforces `--verify-ir --warn=non-exhaustive`, local `build/alien`, canonical sections, 0 imports across all 7 binaries, stripped metadata, 0 host/compiler provenance substrings, and `alien_os.wasm` exporting ONLY `os_k_*` and NOT `os_step_json`/`os_boot_json`).
+3. **17-Group E2E Suite & Lean 4.36.0 Proofs** (`/usr/bin/node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground`, `bun tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground`, and `lean bench/verify/playground/PlaygroundGuardProofs.lean`):
    - **Groups 1–13**: All existing Playground v2 assertions PASS unchanged.
    - **Group 14 (AlienOS Kernel Governance, VFS & AI One-Shot Security)**:
      - Verifies `os_k_exec` rejects unbooted calls (`ERR_NOT_BOOTED`), duplicate-key JSON smuggling, non-monotonic `req_id`, and `framed_ro` downgrade (`*k-framed-ro-locked*` + `HOST_FRAMED_RO`); verifies pre-commit negative return leaves state untouched and `os_k_read(req_id)` is pure read-only retryable.
