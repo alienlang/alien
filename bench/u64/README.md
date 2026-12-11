@@ -1,14 +1,18 @@
-# Native Unboxed 64-Bit Wrapping Arithmetic (`u64` ALU) Benchmarks
+# Native Unboxed 64-Bit Wrapping Arithmetic (`u64` ALU) Benchmarks and Verification Suite
 
-Reproducible benchmark suite comparing Alien BEFORE (exact 61-bit fixnum split-limb emulation), Alien AFTER (native unboxed `u64` ALU), GCC C++20 `-O3`, and Clang C++20 `-O3` on six 64-bit workloads with bit-exact checksum verification.
+Reproducible benchmark, cross-target parity (x86-64, AArch64, Wasm32, `alien-eval`), exact-integer oracle, Lean 4 formal proof, and fail-closed OSS hygiene suite for Native Unboxed `u64` ALU.
 
 ## Files
 
 - `bench/u64/u64_bench.aln`: Alien BEFORE (`fx` split-limb) and AFTER (`u64` unboxed) implementations, built-in `bytes-xxh64`, and the two-accumulator `(list lo hi)` exit-materialization loop.
 - `bench/u64/u64_bench.cpp`: Work-equivalent C++20 reference (`-std=c++20 -O3`, `std::rotl`, `unsigned __int128`).
-- `bench/u64/run.sh`: Interleaved ABBA benchmark runner with CPU pinning (`taskset`), warmup, raw sample recording, median/IQR statistics, host/toolchain metadata capture, and bit-exact checksum checks.
-- `bench/u64/results.json`: Captured output from `bench/u64/run.sh`.
+- `bench/u64/run.sh`: Forward/reverse interleaved benchmark runner (`A,B,C` / `C,B,A`; `A,B,C,D` / `D,C,B,A` for `xxh64`) with CPU pinning (`taskset`), 1 warmup, `0.001 ms`-precision sample recording, median/IQR statistics computed directly from the stored samples, host/toolchain metadata capture, and bit-exact checksum checks. `BEFORE` runs separately (default `3` trials because split-limb takes `~2.8 s/trial`; set `U64_BENCH_BEFORE_TRIALS=7` for matched-N).
+- `bench/u64/results.json`: Captured output from `bench/u64/run.sh` with all summaries reproducible to `0.000 ms` from `samples_ms`.
+- `bench/u64/u64_wasm_values.aln`: Pure (`--caps none`, zero `!try`) Wasm32-safe value parity corpus covering all 25 `u64` builtins, interop, loops, `eq` identity, GC raw pointer-pattern stress, and `apply`.
+- `bench/u64/wasm32_parity.mjs`: Node ESM runner checking exact value parity across x86-64 (`-O1`, `-O2`), AArch64 (`-O2`, when `qemu-aarch64` is installed), `alien-eval`, and Wasm32 (`-O1`, `-O2`), native Wasm32 `i64.rotl` (`0x42 0x1f 0x89`) emission, standalone `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, and 7 trap fixtures with exact normalized diagnostic parity.
+- `bench/u64/oracle_check.py`: Independent Python 3 arbitrary-precision exact-integer oracle checking `tests/regress/u64_alu_test.expected`, live `bench/u64/u64_wasm_values.aln` execution, and all stored summaries in `bench/u64/results.json`.
 - `bench/u64/u64_alu_proofs.aln` & `bench/u64/U64AluProofs.lean`: Extracted `u64` functions and 16 kernel-checked Lean 4 theorems (`0 sorry`, `0 sorryAx`).
+- `bench/u64/check_hygiene.sh`: Fail-closed OSS provenance and hygiene gate running `sync-doc-links.aln --check`, `check-test-hygiene.aln`, commit metadata/diff/template/fixture structural scans, and optional `OSS_HYGIENE_DENYLIST` pattern file checks; prints `IP_HITS=<N>` and exits nonzero when `N != 0`.
 
 ## Algorithm Provenance
 
@@ -21,6 +25,9 @@ Reproducible benchmark suite comparing Alien BEFORE (exact 61-bit fixnum split-l
 ## How to Run
 
 ```bash
-chmod +x bench/u64/run.sh
-U64_BENCH_TRIALS=7 U64_BENCH_CORE=0 ./bench/u64/run.sh
+chmod +x bench/u64/run.sh bench/u64/wasm32_parity.mjs bench/u64/oracle_check.py bench/u64/check_hygiene.sh
+node bench/u64/wasm32_parity.mjs
+python3 bench/u64/oracle_check.py
+./bench/u64/check_hygiene.sh origin/main
+U64_BENCH_TRIALS=7 U64_BENCH_BEFORE_TRIALS=3 U64_BENCH_CORE=0 ./bench/u64/run.sh
 ```

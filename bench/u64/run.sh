@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reproducible OSS Wave 3 u64 ALU benchmark runner.
-# Runs matched ABBA interleaved trials with warmup, CPU pinning (taskset),
+# Runs forward/reverse interleaved trials (A,B,C / C,B,A) with warmup, CPU pinning (taskset),
 # bit-exact checksum verification across Alien BEFORE/AFTER and GCC/Clang C++20 -O3,
-# and writes raw samples, medians, IQRs, and host/toolchain metadata to bench/u64/results.json.
+# and writes 0.001 ms samples, medians, IQRs, and host/toolchain metadata to bench/u64/results.json.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,11 +36,12 @@ def run_cmd(cmd):
     return m.group(1), int(m.group(2)), float(m.group(3))
 
 def summarize(vals):
-    s = sorted(vals)
+    rounded = [round(v, 3) for v in vals]
+    s = sorted(rounded)
     med = statistics.median(s)
     q1 = statistics.quantiles(s, n=4)[0] if len(s) >= 4 else s[0]
     q3 = statistics.quantiles(s, n=4)[2] if len(s) >= 4 else s[-1]
-    return {"samples_ms": [round(v, 3) for v in vals], "median_ms": round(med, 3), "iqr_ms": round(q3 - q1, 3), "min_ms": round(s[0], 3), "max_ms": round(s[-1], 3)}
+    return {"samples_ms": rounded, "median_ms": round(med, 3), "iqr_ms": round(q3 - q1, 3), "min_ms": s[0], "max_ms": s[-1]}
 
 def sys_line(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -88,7 +89,7 @@ results = {
         "alien_flags": "-O2 --verify-ir",
         "trials": trials,
         "before_trials": btrials,
-        "order": "ABBA interleaved after 1 warmup",
+        "order": "forward/reverse interleaved (A,B,C / C,B,A; A,B,C,D / D,C,B,A for xxh64) after 1 warmup; BEFORE runs separately (default 3 trials; set U64_BENCH_BEFORE_TRIALS=7 for matched-N)",
     },
     "benchmarks": {},
 }
