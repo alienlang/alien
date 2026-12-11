@@ -298,7 +298,7 @@ export class DesktopHostShim {
   _onKernelFence(reason, gen) {
     this._liveRows = null; this._liveSpaces = null; this._fsArm = null;
     const lockFence = reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak' || reason === 'quarantine';
-    if (lockFence) { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); if (reason === 'watchdog_gap') this._stopMediaAndAudio(); }
+    if (lockFence) { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); this._stopMediaAndAudio(); }
     if ((this.fsMode === 'live' || reason === 'watchdog_gap') && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak')) this.locked = true;
     if (this.onUiFenceClear) this.onUiFenceClear(reason, gen);
     if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'kernel_lock' || reason === 'quarantine')) {
@@ -562,10 +562,10 @@ export class DesktopHostShim {
   handleVisibilityChange(visible) { this.v2Shell?.onVisibilityChange?.(Boolean(visible)); return this.halted ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this.kernel.execHostOp('ui_host_visibility', [Boolean(visible)], this._nextHostNowMs())); }
   getWindows() { return this.halted ? { ok: false, windows: [] } : this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_windows' })); }
   focusWindow(sid) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_focus', sid }))); }
-  moveWindow(sid, x, y) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: Math.round(x), y: Math.round(y) }))); }
+  moveWindow(sid, x, y) { if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' }; if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, code: 'ERR_ARG' }; return this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: Math.round(x), y: Math.round(y) }))); }
 
   resizeWindow(sid, w, h) {
-    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' }; if (!Number.isFinite(w) || !Number.isFinite(h)) return { ok: false, code: 'ERR_ARG' };
     return this._guardKernel(() => {
       this.tickHost();
       let foundEp = null, foundInfo = null;
@@ -618,8 +618,8 @@ export class DesktopHostShim {
     return photos.find((p) => p.id === this.picSelectedItemId) || (this.photoGranted ? photos.find((p) => p.name === this.photoGranted) : null) || photos[photos.length - 1];
   }
   selectPicGallery(idx) {
-    const photos = this.getPicGallery();
-    if (idx < 0 || idx >= photos.length) return { ok: false, code: 'ERR_ARG' };
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    const photos = this.getPicGallery(); if (!isSafeInt(idx) || idx < 0 || idx >= photos.length) return { ok: false, code: 'ERR_ARG' };
     this.picSelectedItemId = photos[idx].id; this._refreshAppFrame('alien-pic'); return { ok: true, item: photos[idx] };
   }
 

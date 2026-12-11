@@ -4340,6 +4340,19 @@ async function testWaveV23BFinal() {
   const snapPost = shimA.v2Shell.queryKernelPermitSnapshot(SENSOR_MIC);
   assert.equal(snapPost.permitValid, 0, 'lock fence off report must revoke kernel CapturePermit');
 
+  // Audit regressions: kernel_lock fence in live mode MUST invoke _stopMediaAndAudio(); selectPicGallery/moveWindow/resizeWindow reject NaN & locked state:
+  assert.deepEqual(shimA.selectPicGallery(Number.NaN), { ok: false, code: 'ERR_ARG' }, 'selectPicGallery(NaN) must fail closed ERR_ARG');
+  assert.deepEqual(shimA.moveWindow(1, Number.NaN, 10), { ok: false, code: 'ERR_ARG' }, 'moveWindow(NaN) must fail closed ERR_ARG');
+  assert.deepEqual(shimA.resizeWindow(1, Number.POSITIVE_INFINITY, 200), { ok: false, code: 'ERR_ARG' }, 'resizeWindow(Infinity) must fail closed ERR_ARG');
+  let stoppedOnKernelLock = 0;
+  const origStop = shimA._stopMediaAndAudio.bind(shimA);
+  shimA._stopMediaAndAudio = () => { stoppedOnKernelLock += 1; return origStop(); };
+  shimA.fsMode = 'live';
+  shimA._onKernelFence('kernel_lock', 999);
+  assert.ok(stoppedOnKernelLock >= 1, '_onKernelFence(kernel_lock) in live mode must stop active media and audio');
+  shimA.triggerSak();
+  assert.deepEqual(shimA.selectPicGallery(0), { ok: false, code: 'ERR_STATE' }, 'selectPicGallery must fail closed ERR_STATE while locked');
+
   shimA.destroy();
   shimB.destroy();
   console.log('[PASS] Group 14: Wave V2-3B-Final (8-row AOSD1, AlienTerm dom=4 + ui_self_info WO11 + 3/60s budget, real kernel CapturePermit + Root 15 + lazy ADSP tamper fallback, Audio Monitor, dom=6 MIC consent & host <1050 LOC) OK');

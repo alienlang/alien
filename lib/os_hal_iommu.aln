@@ -1029,9 +1029,10 @@
   ;; Compute real hardware byte footprint of the SMMUv3 stream table (linear: max(4096, 64 << sidsize);
   ;; 2-level L1: max(4096, 8 << (sidsize - SPLIT))).
   (def iommu-smmu-strtab-bytes ((sidsize i64) (two-lvl bool)) -> i64
-    (let ((raw (if two-lvl
-                 (fxshl 8 (fx- sidsize (SMMU-DEFAULT-SPLIT)))
-                 (fxshl 64 sidsize))))
+    (let* ((ss (cond ((fx< sidsize 0) 0) ((fx> sidsize 32) 32) (t sidsize)))
+           (raw (if two-lvl
+                  (if (fx<= ss (SMMU-DEFAULT-SPLIT)) 8 (fxshl 8 (fx- ss (SMMU-DEFAULT-SPLIT))))
+                  (fxshl 64 ss))))
       (if (fx> raw 4096) raw 4096)))
 
   ;; Emit SMMUv3 64-bit register write.
@@ -1332,7 +1333,9 @@
                   (or (fx<= frame-owner 0) (fx<= frame-holder 0) (fx= frame-owner frame-holder))))
          (res/Err "ERR_RIGHTS"))
         ((and (fx= frame-kind 2) (iommuunit-bounce-mode u)) (res/Err "ERR_STATE"))
-        ((or (fx< phys 4096) (not (fx= (fxand phys 4095) 0)) (fx<= len 0)
+        ((or (fx< iova 4096) (fx> iova max-a) (not (fx= (fxand iova 4095) 0))
+             (fx< phys 4096) (fx> phys max-a) (not (fx= (fxand phys 4095) 0))
+             (fx<= len 0) (not (fx= (fxand len 4095) 0))
              (fx> len (fx- (fx+ max-a 1) iova)) (fx> len (fx- (fx+ max-a 1) phys)))
          (res/Err "ERR_ARG"))
         ((or (not (disjoint-all-p phys len (iommuunit-table-ranges u)))
