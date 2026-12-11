@@ -600,11 +600,102 @@
   (def hist-tokens-single! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec)) -> i32-vec
     (hist-s1-loop! tok-a tok-b i ntok h 0))
 
+  ;; Returns t when every alpha code entry in at0[i..256) has length 0 (single-symbol opaque alpha).
+  (def- at0-all-zero? ((at0 i32-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 256) t)
+      ((not (fx= (i32-vec-ref at0 i) 0)) nil)
+      (t (at0-all-zero? at0 (fx+ i 1)))))
+
+  ;; Single-group token emitter specialized for 0-bit constant alpha (self-contained leaf loop, zero at0 lookups).
+  (def- emit-tok-s1-noa ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
+                         (gt i32-vec) (rt i32-vec) (bt i32-vec) (dt i32-vec) (i i64)) -> str
+    (if (fx>= i ntok)
+      (finish-bits-sb out wr cap bb nb)
+      (let ((tb (i32-vec-ref tok-b i)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (ge (i32-vec-ref gt (fxand (fxshr px 8) 255)))
+                  (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
+                  (be (i32-vec-ref bt (fxand px 255)))
+                  (gl (fxand ge 15))
+                  (rl (fxand re 15))
+                  (bl (fxand be 15))
+                  (grl (fx+ gl rl))
+                  (tot (fx+ grl bl)))
+             (if (and (fx<= (fx+ wr 16) cap) (fx<= (fx+ nb tot) 60))
+               (let* ((grb (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl) (fxshl (fxshr be 4) grl))))
+                      (w1 (fxor bb (fxshl grb nb)))
+                      (n1 (fx+ nb tot)))
+                 (if (fx>= n1 32)
+                   (emit-tok-s1-noa (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                    (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt dt (fx+ i 1))
+                   (emit-tok-s1-noa out wr cap w1 n1 tok-a tok-b ntok gt rt bt dt (fx+ i 1))))
+               (let* ((w0 (fxor bb (fxshl (fxshr ge 4) nb))) (n0 (fx+ nb gl)) (f0 (fx>= n0 32)))
+                 (if (and f0 (fx> (fx+ wr 4) cap))
+                   ""
+                   (let* (((o0 !strbuf) (if f0 (strbuf-push-u32! out (fxand w0 4294967295)) out))
+                          (wr0 (if f0 (fx+ wr 4) wr)) (b0 (if f0 (fxshr w0 32) w0)) (m0 (if f0 (fx- n0 32) n0))
+                          (w1 (fxor b0 (fxshl (fxshr re 4) m0))) (n1 (fx+ m0 rl)) (f1 (fx>= n1 32)))
+                     (if (and f1 (fx> (fx+ wr0 4) cap))
+                       ""
+                       (let* (((o1 !strbuf) (if f1 (strbuf-push-u32! o0 (fxand w1 4294967295)) o0))
+                              (wr1 (if f1 (fx+ wr0 4) wr0)) (b1 (if f1 (fxshr w1 32) w1)) (m1 (if f1 (fx- n1 32) n1))
+                              (w2 (fxor b1 (fxshl (fxshr be 4) m1))) (n2 (fx+ m1 bl)))
+                         (if (fx>= n2 32)
+                           (if (fx> (fx+ wr1 4) cap)
+                             ""
+                             (emit-tok-s1-noa (strbuf-push-u32! o1 (fxand w2 4294967295)) (fx+ wr1 4) cap
+                                              (fxshr w2 32) (fx- n2 32) tok-a tok-b ntok gt rt bt dt (fx+ i 1)))
+                           (emit-tok-s1-noa o1 wr1 cap w2 n2 tok-a tok-b ntok gt rt bt dt (fx+ i 1)))))))))))
+          ((fx< tb 0)
+           (let* ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb))))
+                  (w1 (fxor bb (fxshl (fxshr ge 4) nb)))
+                  (n1 (fx+ nb (fxand ge 15))))
+             (if (fx>= n1 32)
+               (if (fx> (fx+ wr 4) cap)
+                 ""
+                 (emit-tok-s1-noa (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                  (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt dt (fx+ i 1)))
+               (emit-tok-s1-noa out wr cap w1 n1 tok-a tok-b ntok gt rt bt dt (fx+ i 1)))))
+          (t
+           (let* ((lp (prefix-encode tb)) (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
+                  (gl (fxand ge 15)) (leb (fxand (fxshr lp 19) 31)) (lev (fxand lp 524287))
+                  (w1 (fxor bb (fxshl (fxor (fxshr ge 4) (fxshl lev gl)) nb)))
+                  (n1 (fx+ nb (fx+ gl leb))) (f1 (fx>= n1 32)))
+             (if (and f1 (fx> (fx+ wr 4) cap))
+               ""
+               (let* (((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
+                      (wr1 (if f1 (fx+ wr 4) wr)) (b1 (if f1 (fxshr w1 32) w1)) (m1 (if f1 (fx- n1 32) n1))
+                      (dp (prefix-encode (i32-vec-ref tok-a i))) (de (i32-vec-ref dt (fxshr dp 24)))
+                      (dl (fxand de 15)) (deb (fxand (fxshr dp 19) 31)) (dev (fxand dp 524287))
+                      (w2 (fxor b1 (fxshl (fxshr de 4) m1))) (n2 (fx+ m1 dl)) (f2 (fx>= n2 32)))
+                 (if (and f2 (fx> (fx+ wr1 4) cap))
+                   ""
+                   (let* (((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
+                          (wr2 (if f2 (fx+ wr1 4) wr1)) (b2 (if f2 (fxshr w2 32) w2)) (m2 (if f2 (fx- n2 32) n2))
+                          (w3 (fxor b2 (fxshl dev m2))) (n3 (fx+ m2 deb)))
+                     (if (fx>= n3 32)
+                       (if (fx> (fx+ wr2 4) cap)
+                         ""
+                         (emit-tok-s1-noa (strbuf-push-u32! o2 (fxand w3 4294967295)) (fx+ wr2 4) cap
+                                          (fxshr w3 32) (fx- n3 32) tok-a tok-b ntok gt rt bt dt (fx+ i 1)))
+                       (emit-tok-s1-noa o2 wr2 cap w3 n3 tok-a tok-b ntok gt rt bt dt (fx+ i 1)))))))))))))
+
   ;; Tight self-tail-recursive single-group token emitter streaming directly into !strbuf.
+  ;; Refines code tables to i32-vec for LUT BCE and dispatches opaque constant-alpha streams to emit-tok-s1-noa.
   (def emit-tokens-single-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                               (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> str
-    (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok
-                 (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc) (groupcodes-d gc) i))
+    (let ((gt (groupcodes-g gc)) (rt (groupcodes-r gc)) (bt (groupcodes-b gc))
+          (at0 (groupcodes-a gc)) (dt (groupcodes-d gc)))
+      (if (and (fx>= (i32-vec-len gt) 256) (fx>= (i32-vec-len rt) 256)
+               (fx>= (i32-vec-len bt) 256) (fx>= (i32-vec-len at0) 256) (fx>= (i32-vec-len dt) 40))
+        (if (at0-all-zero? at0 0)
+          (emit-tok-s1-noa out wr cap bb nb tok-a tok-b ntok gt rt bt dt i)
+          (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok gt rt bt at0 dt i))
+        "")))
 
   ;; Stage-2 bounded bit-buffer emitter for single-group tokens: appends (v3, k3 <= 15) and (v4, k4 <= 18),
   ;; flushing 32 bits after each field so peak buffered bits <= 31 + 18 = 49 < 60 (never overflows 61-bit fixnum).
