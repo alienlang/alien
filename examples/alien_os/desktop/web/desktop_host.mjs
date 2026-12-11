@@ -63,6 +63,7 @@ export function createViewportSyncCoalescer(onSync, rafFn = (cb) => requestAnima
 
 const APP_META = {
   'alien-files': { dom: 3, workerKey: 'alien_files', label: 'AlienFiles' },
+  'alien-term': { dom: 4, workerKey: 'alien_term', label: 'AlienTerm' },
   'alien-browser': { dom: 5, workerKey: 'alien_browser', label: 'AlienBrowser' },
   'alien-pic': { dom: 6, workerKey: 'alien_pic', label: 'AlienPic' },
   'sec-inspector': { dom: 11, workerKey: 'sec_inspector', label: 'Inspector' },
@@ -111,7 +112,7 @@ export class DesktopHostShim {
     this.pendingHandoffKind = 'none'; this._lastViewQualified = null; this._handoffRetryCount = 0;
     this._lastDpr = 0; this._scheduleViewportSync = typeof opts.scheduleViewportSync === 'function' ? opts.scheduleViewportSync : null;
     this.telemetryVisible = false; this.telemetryFps = 60; this._frameStampMs = 0;
-    this.appReqIds = { 'alien-files': 1, 'alien-browser': 1, 'alien-pic': 1, 'sec-inspector': 1 };
+    this.appReqIds = { 'alien-files': 1, 'alien-term': 1, 'alien-browser': 1, 'alien-pic': 1, 'sec-inspector': 1 };
     this.onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : null;
     this.onCameraChange = typeof opts.onCameraChange === 'function' ? opts.onCameraChange : null;
     this.onTelemetryChange = typeof opts.onTelemetryChange === 'function' ? opts.onTelemetryChange : null;
@@ -558,7 +559,7 @@ export class DesktopHostShim {
       return r;
     });
   }
-  handleVisibilityChange(visible) { return this.halted ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this.kernel.execHostOp('ui_host_visibility', [Boolean(visible)], this._nextHostNowMs())); }
+  handleVisibilityChange(visible) { this.v2Shell?.onVisibilityChange?.(Boolean(visible)); return this.halted ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this.kernel.execHostOp('ui_host_visibility', [Boolean(visible)], this._nextHostNowMs())); }
   getWindows() { return this.halted ? { ok: false, windows: [] } : this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_windows' })); }
   focusWindow(sid) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_focus', sid }))); }
   moveWindow(sid, x, y) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: Math.round(x), y: Math.round(y) }))); }
@@ -740,7 +741,7 @@ export class DesktopHostShim {
   launchApp(appName) {
     if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
-      const ep = appName === 'alien-pic' ? 'alien-pic' : (appName === 'alien-browser' ? 'alien-browser' : (appName === 'sec-inspector' ? 'sec-inspector' : 'alien-files'));
+      const ep = (APP_META[appName] && appName !== 'ui-decode') ? appName : 'alien-files';
       const existing = this.appWindows.get(ep);
       if (existing) {
         if (this.getWindows()?.windows?.some((w) => w.sid === existing.sid)) {
