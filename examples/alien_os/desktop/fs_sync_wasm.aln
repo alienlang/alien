@@ -1,0 +1,124 @@
+;;; examples/alien_os/desktop/fs_sync_wasm.aln -- Thin !ffi Wasm32 C-ABI wrapper for
+;;; the lazy-loaded 2-node AOSYNC1 Authenticated Merkle Sync sandbox (alien_fs_sync.wasm).
+;;;
+;;; Zero Wasm imports, 1 defined memory (32..512 pages), exact 6 exports:
+;;;   memory, fs_sync_req_ptr, fs_sync_cmd, fs_sync_resp_ptr, fs_sync_resp_len, fs_sync_reset.
+;;; Single guest-side atomic publication point: ffi-state-set commits (next-state, resp_ptr, resp_len)
+;;; ONLY AFTER JSON serialization, max_resp_bytes check, and response buffer write succeed.
+;;; Specification: docs/ALIEN-OS-DESKTOP-FS-SYNC-V2-DESIGN.md Section 2.1.
+
+(import os_ui_json_lite :as json)
+(import os_fs_sync_demo :as demo)
+
+;; Request buffer ceiling (16 KiB) and default response buffer ceiling (256 KiB).
+(def- MAX-REQ-BYTES () -> i64 16384)
+(def- MAX-RESP-BYTES () -> i64 262144)
+
+;; Loop writing n zero bytes into sb.
+(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))
+
+;; Build an n-byte zero string for clearing linear-memory request/response slices on reset.
+(def- zero-bytes ((n i64)) -> str (zero-bytes-loop (strbuf-new n) 0 n))
+
+;; Read current guest state map or create an empty map with fresh SyncDemoState.
+(def- get-state-map () -> (map str any) !ffi
+  (let ((g (ffi-state-get)))
+    (if (mapp g) g
+      (map "demo" (demo/os-fs-sync-demo-empty)
+           "req_ptr" 0 "req_cap" 0
+           "resp_ptr" 0 "resp_cap" 0 "resp_len" 0))))
+
+;; Validate optional caller-negotiated max_resp_bytes in [1, 262144] (returns -1 if malformed).
+(def- parse-max-resp ((m (map str any))) -> i64
+  (if (not (has m "max_resp_bytes")) (MAX-RESP-BYTES)
+    (let ((v (get m "max_resp_bytes")))
+      (if (and (fixnump v) (fx>= v 1) (fx<= v (MAX-RESP-BYTES))) v -1))))
+
+;; Allocate or reuse the 16 KiB linear-memory request buffer and return its byte offset (-1 bad len, -4 OOM).
+(def fs-sync-req-ptr ((need-bytes i64)) -> i64 !ffi
+  (if (or (fx< need-bytes 1) (fx> need-bytes (MAX-REQ-BYTES)))
+    -1
+    (let* ((g (get-state-map))
+           (rp (get-or g "req_ptr" 0))
+           (rc (get-or g "req_cap" 0)))
+      (if (and (fx> rp 0) (fx>= rc need-bytes))
+        rp
+        (let ((nb (ffi-alloc-buf (MAX-REQ-BYTES))))
+          (if (fx<= nb 0)
+            -4
+            (progn
+              (if (and (fx> rp 0) (fx> rc 0)) (ffi-free-buf rp rc) nil)
+              (ffi-state-set (put (put g "req_ptr" nb) "req_cap" (MAX-REQ-BYTES)))
+              nb)))))))
+
+;; Execute one JSON command of req-len bytes already written at req_ptr.
+;; Returns response byte length (>= 0), or -1 (ERR_ARG), -3 (ERR_SIZE), -4 (ERR_NOMEM).
+(def fs-sync-cmd ((req-len i64)) -> i64 !ffi
+  (let* ((g0 (get-state-map))
+         (g (put g0 "resp_len" 0))
+         (_clear (ffi-state-set g))
+         (rp (get-or g "req_ptr" 0))
+         (rc (get-or g "req_cap" 0)))
+    (if (or (fx<= rp 0) (fx< req-len 1) (fx> req-len rc) (fx> req-len (MAX-REQ-BYTES)))
+      -1
+      (let* ((raw (ffi-read-str rp req-len))
+             (pr (json/parse-unique-capped raw 12)))
+        (if (or (not (car pr)) (not (mapp (cdr pr))))
+          -1
+          (let* ((req-m (cdr pr))
+                 (eff-max (parse-max-resp req-m)))
+            (if (fx< eff-max 1)
+              -1
+              (let* ((cur-demo (get g "demo"))
+                     (res-p (demo/os-fs-sync-demo-cmd cur-demo req-m))
+                     (next-demo (car res-p))
+                     (reply-js (json/stringify (cdr res-p)))
+                     (n (len reply-js)))
+                (if (fx> n eff-max)
+                  -3
+                  (let* ((ob (get-or g "resp_ptr" 0))
+                         (oc (get-or g "resp_cap" 0))
+                         (need (if (fx> n 0) n 1)))
+                    (if (and (fx> ob 0) (fx<= need oc))
+                      (progn
+                        (if (fx> n 0) (ffi-write-bytes ob oc reply-js) 0)
+                        (ffi-state-set (put (put g "demo" next-demo) "resp_len" n))
+                        n)
+                      (let* ((ncap (fx* (fx/ (fx+ need 4095) 4096) 4096))
+                             (nb (ffi-alloc-buf ncap)))
+                        (if (fx<= nb 0)
+                          -4
+                          (progn
+                            (if (fx> n 0) (ffi-write-bytes nb ncap reply-js) 0)
+                            (if (and (fx> ob 0) (fx> oc 0)) (ffi-free-buf ob oc) nil)
+                            (ffi-state-set (put (put (put (put g "demo" next-demo) "resp_ptr" nb) "resp_cap" ncap) "resp_len" n))
+                            n))))))))))))))
+
+;; Return linear-memory byte offset of the last successful response buffer (0 when idle/error).
+(def fs-sync-resp-ptr () -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (if (and (mapp g) (fx> (get-or g "resp_len" 0) 0)) (get-or g "resp_ptr" 0) 0)))
+
+;; Return byte length of the last successful response (0 on error or after reset).
+(def fs-sync-resp-len () -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (if (mapp g) (get-or g "resp_len" 0) 0)))
+
+;; Overwrite active request/response slices with 0x00 and drop guest references for GC reclaim.
+(def fs-sync-reset () -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (if (mapp g)
+      (let ((rp (get-or g "req_ptr" 0)) (rc (get-or g "req_cap" 0))
+            (bp (get-or g "resp_ptr" 0)) (bc (get-or g "resp_cap" 0)))
+        (if (and (fx> rp 0) (fx> rc 0)) (progn (ffi-write-bytes rp rc (zero-bytes rc)) (ffi-free-buf rp rc)) nil)
+        (if (and (fx> bp 0) (fx> bc 0)) (progn (ffi-write-bytes bp bc (zero-bytes bc)) (ffi-free-buf bp bc)) nil))
+      nil)
+    (ffi-state-set nil)
+    0))
+
+(export-c "fs_sync_req_ptr" fs-sync-req-ptr ((need-bytes i64)) -> i64)
+(export-c "fs_sync_cmd" fs-sync-cmd ((req-len i64)) -> i64)
+(export-c "fs_sync_resp_ptr" fs-sync-resp-ptr () -> i64)
+(export-c "fs_sync_resp_len" fs-sync-resp-len () -> i64)
+(export-c "fs_sync_reset" fs-sync-reset () -> i64)
