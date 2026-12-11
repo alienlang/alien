@@ -682,6 +682,7 @@ export class AlienMediaWasm {
     let usePtr = this._outPtr;
     let useCap = this._outCap;
     let tmpPtr = 0;
+    let tmpCap = 0;
     try {
       let rc = Number(
         this._callGuarded((e) =>
@@ -707,6 +708,7 @@ export class AlienMediaWasm {
           if (!tmpPtr) {
             throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate decodeRegion buffer');
           }
+          tmpCap = needBytes;
           usePtr = tmpPtr;
           useCap = needBytes;
           rc = Number(
@@ -755,7 +757,7 @@ export class AlienMediaWasm {
       };
     } finally {
       if (tmpPtr && this._exports && !this._trapped) {
-        this._exports.alien_wasm_free(tmpPtr);
+        this._exports.alien_wasm_free(tmpPtr, tmpCap);
       }
     }
   }
@@ -782,6 +784,7 @@ export class AlienMediaWasm {
     let usePtr = this._outPtr;
     let useCap = this._outCap;
     let tmpPtr = 0;
+    let tmpCap = 0;
     try {
       let rc = Number(
         this._callGuarded((e) =>
@@ -797,6 +800,7 @@ export class AlienMediaWasm {
           if (!tmpPtr) {
             throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate extractMeta buffer');
           }
+          tmpCap = totalNeed;
           usePtr = tmpPtr;
           useCap = totalNeed;
           rc = Number(
@@ -827,7 +831,7 @@ export class AlienMediaWasm {
       return { icc, exif, xmp };
     } finally {
       if (tmpPtr && this._exports && !this._trapped) {
-        this._exports.alien_wasm_free(tmpPtr);
+        this._exports.alien_wasm_free(tmpPtr, tmpCap);
       }
     }
   }
@@ -840,11 +844,11 @@ export class AlienMediaWasm {
     this._exports = null;
     if (e && !this._trapped) {
       try {
-        e.alien_wasm_free(this._errPtr);
-        e.alien_wasm_free(this._metaPtr);
-        e.alien_wasm_free(this._limPtr);
-        e.alien_wasm_free(this._outPtr);
-        e.alien_wasm_free(this._inPtr);
+        e.alien_wasm_free(this._errPtr, 512);
+        e.alien_wasm_free(this._metaPtr, 32);
+        e.alien_wasm_free(this._limPtr, 56);
+        e.alien_wasm_free(this._outPtr, this._outCap);
+        e.alien_wasm_free(this._inPtr, this._inCap);
         e.alien_lib_shutdown();
       } catch {
         // Best-effort cleanup on dispose.
