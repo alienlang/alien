@@ -213,9 +213,9 @@
   (def- emit-jstr ((x str) (out !strbuf)) -> !strbuf
     (let ((n (len x)))
       (cond
-        ((fx= n 0) (strbuf-push-u16! out 8738))
+        ((fx= n 0) (if (fx> 2 (fx- 67108864 (strbuf-len out))) (emit-fail out 5) (strbuf-push-u16! out 8738)))
         ((fx= (bytes-find-json-special x 0 n) n)
-         (if (and (fx> n 65536) (fx> (fx+ n 2) (fx- 67108864 (strbuf-len out))))
+         (if (fx> (fx+ n 2) (fx- 67108864 (strbuf-len out)))
            (emit-fail out 5)
            (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) x) 34)))
         (t
@@ -1686,11 +1686,19 @@
          nil))
       (_ nil)))
 
-  ;; Direct scalar less-than on JVal without Option wrapping.
+  ;; Direct scalar less-than on JVal without Option wrapping; integers beyond 2^53 use exact int-f64-cmp.
   (def- val-less? ((x JVal) (y JVal)) -> bool
     (match x
-      ((JInt a) (match y ((JInt b) (fx< a b)) ((JFloat b) (f64< (f64 a) b)) (_ (fx= (num-cmp x y) -1))))
-      ((JFloat a) (match y ((JFloat b) (f64< a b)) ((JInt b) (f64< a (f64 b))) (_ (fx= (num-cmp x y) -1))))
+      ((JInt a)
+       (match y
+         ((JInt b) (fx< a b))
+         ((JFloat b) (if (and (fx>= a -9007199254740992) (fx<= a 9007199254740992)) (f64< (f64 a) b) (fx= (lex/int-f64-cmp a b) -1)))
+         (_ (fx= (num-cmp x y) -1))))
+      ((JFloat a)
+       (match y
+         ((JFloat b) (f64< a b))
+         ((JInt b) (if (and (fx>= b -9007199254740992) (fx<= b 9007199254740992)) (f64< a (f64 b)) (fx= (lex/int-f64-cmp b a) 1)))
+         (_ (fx= (num-cmp x y) -1))))
       ((JStr p) (match y ((JStr q) (fx< (text/str-cmp p q) 0)) (_ nil)))
       (_ (fx= (num-cmp x y) -1))))
 
