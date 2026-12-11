@@ -938,8 +938,8 @@
                (u8-vec-set out 120 0)
                (let* ((pw (fxand (fxshr ki 3) 1))
                       (ekd (fxand (fxshr ki 12) 1))
-                      ;; Reject desc_ver!=0 (0..2), kidx!=0 (4..5), err(10), req(11), smk(13), resv(14..15) = 0xE437 = 58423
-                      (bad-bits (fxand ki 58423))
+                      ;; Reject desc_ver!=0 (0..2), kidx!=0 (4..5), err(10), req(11), smk(13), resv(14..15) = 0xEC37 = 60471
+                      (bad-bits (fxand ki 60471))
                       (ekd-ok (or (fx= ekd 0) (and (fx>= kd-len 24) (fx= (fxand kd-len 7) 0))))
                       (klen-ok (if (fx= pw 1) (fx= key-len 16) (fx= key-len 0))))
                  (if (or (not ekd-ok) (not klen-ok) (not (fx= bad-bits 0)))

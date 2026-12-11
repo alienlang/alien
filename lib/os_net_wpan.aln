@@ -1122,7 +1122,8 @@
            (dtag (fxor (fxshl (fxand (fxshr w0 16) 255) 8) (fxshr w0 24)))
            (dtag-sz (fxor dtag (fxshl dsize 16)))
            (si (tbl-buf-free4 tbl)))
-      (if (or (fx>= (tbl-buf-find4 tbl dtag-sz meta) 0) (fx< flen 45) (fx< si 0))
+      (if (or (fx>= (tbl-buf-find4 tbl dtag-sz meta) 0) (fx< flen 45) (fx< si 0)
+              (fx> now-ms (fx- 4503599627370495 (WPAN-6LO-SLOT-TTL-MS))))
         (u8-vec-set-u16 tbl 5632 65535)
         (let* ((i0 (u8-vec-ref fpack (fx+ foff 4)))
                (i1 (u8-vec-ref fpack (fx+ foff 5)))
@@ -1163,7 +1164,7 @@
     (if (fx< (u8-vec-len tbl) (WPAN-TBL-BUF-BYTES))
       tbl
       (let ((fp-len (u8-vec-len fpack)))
-        (if (or (fx< (u8-vec-len meta) 32) (fx< now-ms 0)
+        (if (or (fx< (u8-vec-len meta) 32) (fx< now-ms 0) (fx> now-ms 4503599627370495)
                 (fx< foff 0) (fx< flen 4) (fx> foff fp-len) (fx> flen (fx- fp-len foff)))
           (u8-vec-set-u16 tbl 5632 65535)
           (let* (((tbl !u8-vec) (tbl-buf-sweep4 tbl now-ms))
