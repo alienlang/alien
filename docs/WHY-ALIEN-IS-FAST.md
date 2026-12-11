@@ -265,7 +265,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
   - A100-40GB 43-cell RecSys suite: up to **12.59x** faster (all 43 cells faster in raw latency, 0 PyTorch wins).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0: **3.98x-6.03x** faster cold start, **1.14x-1.54x** higher throughput, and **30-46% less VRAM**.
-  - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.38x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
+  - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
   - 192-vCPU Genoa CPU: up to **1.95x** faster continuous-batch Llama-3 than PyTorch and **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` at half the RAM.
 
 ### AlienDW (Columnar Lakehouse; [`ALIEN-DW-GUIDE.md`](ALIEN-DW-GUIDE.md))
@@ -290,8 +290,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - `ALNR` v1 TCP `fsync` (16 clients): **14,323 TPS** (**1.59x-1.71x** PostgreSQL 17).
   - `embed_lite_wasm`: **82.75 KiB** gz (**176x** faster 50k PK batch than `sql.js`).
 - **AlienDB Mobile:**
-  - Zero-copy `ADRS v2` `RowSegView`/`SearchSegView` over POSIX `mmap` + `ext-bytes`: constant **O(1) 924 KiB** dirty anon RAM across 10k-100k rows (**23.9x** lower than heap-backed).
-  - 100k warm reopen: **15.36 ms** (**9.34x** faster than heap-backed).
+  - Zero-copy `ADRS v2` `RowSegView`/`SearchSegView` over POSIX `mmap` + `ext-bytes`: constant **O(1) 936 KiB** dirty anon RAM across 10k-100k rows (**23.6x** lower than heap-backed).
+  - 100k warm reopen: **6.79 ms** full-CRC32C (**10.48x** faster than heap-backed) and **2.70 ms** with `ADMS v2` 64 KiB block-CRC lazy reopen (**5.9 MiB** VmHWM).
   - Unboxed CSR `CompactSeg` prefix + MaxScore BM25: **35x-18,799x** faster than SQLite3 FTS5 on 100k keystrokes.
   - Direct C-API durable POSIX OLTP vs SQLite3 WAL: PK read **0.66** vs `3.42 us` (**5.18x**), 50-row range **10.11** vs `22.54 us` (**2.23x**), and 1k-row batch commit **6.92** vs `15.13 ms` (**2.19x**).
   - Persistent `ADMH-v1` HNSW: **17.4x-18.7x** faster reopen than rebuild; zero-copy `mmap` `VectorSegView` reopens in **4.96 ms** (**20.1x** faster than heap) at **2,448 KiB** anon RAM (**33.9x** lower).
@@ -431,7 +431,7 @@ A rigorous performance survey must also state where Alien does not yet win or de
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and lazy-paging opens:**
   - Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
   - Dynamically linked C (`64.9 KB`) is smaller than static zero-libc `mini_alien` (`362.9 KB`).
-  - Lazy-paging SQLite3 opens faster (`0.68-5.40 ms` / `3.6 MiB` VmHWM) than AlienDB Mobile's full-CRC32C verified `mmap` reopen (`15.36 ms` warm / `14.6 MiB` VmHWM).
+  - Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.70 ms` warm / `5.9 MiB` VmHWM) and full-CRC32C `mmap` reopen (`6.79 ms` warm / `15.0 MiB` VmHWM).
   - Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`.
 - **Closed-source GPU libraries and separate-compilation boundaries:**
   - Standalone Blackwell `sm_103` cuDNN `9.12` FlashAttention-4 (`0.68x-0.78x`) and large `> 512 KB` NCCL collectives (`0.96x-1.06x`) represent vendor-library ceilings.
