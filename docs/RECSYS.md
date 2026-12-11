@@ -110,7 +110,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     - Round-to-even (`rt_rne_i32`) `q8_0`/`q4_g32` symmetric quantization and affine unsigned TBE quantization bounds, zero-scale fail-closed safety, and INT4 nibble pack/unpack bijectivity (`21` theorems).
     - Fisher-Yates epoch shuffle permutation soundness, `seek!` mid-epoch checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`21` theorems).
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
-  - Together with the rest of `bench/verify/ml/*.lean` (`366` hand-modeled ML Lean proofs), Alien-ML carries **`575` Lean 4 `0 sorry` theorems** (`209` extracted + `366` hand-modeled).
+  - Across all five `bench/verify/ml/*.lean` files (`391` hand-modeled ML Lean proofs), Alien-ML carries **`600` Lean 4 `0 sorry` theorems** (`209` extracted + `391` hand-modeled).
 - **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/m32_recsys_security_fuzz_test.aln`](../tests/ml/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/m32_recsys_binary_size_test.aln`](../tests/ml/m32_recsys_binary_size_test.aln)):**
@@ -152,7 +152,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Verification Suite
 
 ```bash
-# Lean 4 RecSys & ML proof corpus (5 files / 299 theorems, 0 sorry)
+# Lean 4 RecSys & ML proof corpus (5 files / 391 theorems, 0 sorry)
 ./build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
 
 # Adversarial codec, bundle & dataloader security fuzzing (118 checks)
