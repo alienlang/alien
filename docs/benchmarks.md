@@ -1489,6 +1489,8 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ## 9. Additional A/B Harnesses
 
+- **Live Multi-Pillar Wasm32 Playground ([`bench/playground/results.json`](../bench/playground/results.json), [Live Playground](https://alienlang.github.io/alien/playground/)):** 7 zero-import Wasm32 binaries totaling **1.73 MiB** gz9 (`4.75 MiB` raw; eager cold shell **785.5 KiB** gz9, `alien_os.wasm` **141.1 KiB** gz9), 16/16 Node v24 + Bun 1.3.11 E2E pass, and iOS 27.0 Mobile Safari / Apple WebKit zero-error verification.
+
 - **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 14.4 / Clang 21.1 `-O3`, 7 interleaved quiet-host trials on AMD EPYC Genoa, exact checksum & Wasm32 parity; [`results.json`](../bench/u64/results.json), [Design](ALIEN-U64-DESIGN.md)):**
   - `128-bit mul-accumulate` (100M iters): **#1** at **43.51 ms** (**24.21x** vs pre-`u64`, **1.39x** faster than GCC `-O3` `60.63 ms` and faster than Clang `-O3` `43.86 ms`).
   - `xxHash64` (64 MiB): **#1** / DRAM parity at **4.08 ms** builtin / **4.09 ms** pure (**42.92x** vs pre-`u64`; GCC `4.09 ms`, Clang `4.11 ms`).
