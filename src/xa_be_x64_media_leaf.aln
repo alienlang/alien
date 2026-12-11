@@ -443,7 +443,7 @@
     ((equal fname "rt_r4_macc_u8_hw") (xa-r4x-macc-u8-ir))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4x-resample-h-ir))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4x-resample-v16-ir))
-    (t nil)))
+    (t (xa-x64-r5-media-leaf-ir fname))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Hardware IEEE CRC-32 Leaf: Short-Buffer PCLMULQDQ + 256-bit AVX2 VPCLMULQDQ

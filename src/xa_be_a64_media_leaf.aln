@@ -281,4 +281,4 @@
     ((equal fname "rt_r4_macc_u8_hw") (xa-r4a-macc-u8-ir lbl))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl))
-    (t nil)))
+    (t (xa-a64-r5-media-leaf-ir fname lbl))))
