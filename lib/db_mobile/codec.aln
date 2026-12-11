@@ -1270,67 +1270,91 @@
   (def- count-chunk-live ((cv (vec (? dbt/DbRow))) (i i64) (cnt i64)) -> i64
     (if (fx>= i 64) cnt (count-chunk-live cv (fx+ i 1) (if (null (vec-ref cv i)) cnt (fx+ cnt 1)))))
 
-  ;; Flush each dirty chunk id in cids ONCE: evict empty chunks from both maps, pack dense chunks (>= 8 live rows,
-  ;; >= 8 dirty touches, <= 64 KiB) in a single pass, and update exact chunk-heap-bytes & superseded bytes.
+  ;; Update one dirty chunk cid with touched slot indices slots, returning (chunks, pchunks, chb, sup).
+  (def- flush-one-cid ((cid i64) (slots (list i64)) (delta (map i64 dbt/DbRow))
+                       (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk))
+                       (chb i64) (sup i64)) -> (values (map i64 (vec (? dbt/DbRow))) (map i64 PackedChunk) i64 i64)
+    (let* ((base (fxshl cid 6))
+           (old-cv (get-or chunks cid nil))
+           (old-pc (get-or pchunks cid nil))
+           (old-b (fx+ (if (null old-cv) 0 (CHUNK-VEC-BYTES))
+                       (if (null old-pc) 0 (packed-chunk-bytes old-pc)))))
+      (cond
+        ((not (null old-cv))
+         (let ((cv1 (apply-slots-to-chunk delta base slots (chunk-copy-mut! old-cv)))
+               (sup1 (add-u60 sup old-b)))
+           (if (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS))
+             (bind (cnt pc1) (pack-chunk-single-pass cv1)
+               (cond
+                 ((fx= cnt 0)
+                  (values (del chunks cid) (if (null old-pc) pchunks (del pchunks cid)) (fx- chb old-b) sup1))
+                 ((not (null pc1))
+                  (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
+                    (values (put chunks cid cv1) (put pchunks cid pc1) (add-u60 (fx- chb old-b) new-b) sup1)))
+                 (t
+                  (values (put chunks cid cv1) (if (null old-pc) pchunks (del pchunks cid))
+                          (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))
+             (let ((cnt (count-chunk-live cv1 0 0)))
+               (if (fx= cnt 0)
+                 (values (del chunks cid) (if (null old-pc) pchunks (del pchunks cid)) (fx- chb old-b) sup1)
+                 (values (put chunks cid cv1) (if (null old-pc) pchunks (del pchunks cid))
+                         (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))))
+        ((not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
+         (values chunks pchunks chb sup))
+        (t
+         (let ((cv1 (fill-chunk-from-delta delta base 0 (vec-make 64 nil))))
+           (bind (cnt pc1) (pack-chunk-single-pass cv1)
+             (cond
+               ((fx< cnt (CHUNK-PACK-MIN-ROWS)) (values chunks pchunks chb sup))
+               ((not (null pc1))
+                (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
+                  (values (put chunks cid cv1) (put pchunks cid pc1) (add-u60 chb new-b) sup)))
+               (t (values (put chunks cid cv1) pchunks (add-u60 chb (CHUNK-VEC-BYTES)) sup)))))))))
+
+  ;; Flush each dirty chunk id in cids ONCE using HAMT dirty map (non-monotone fallback; tail-rec).
   (def- flush-dirty-cids ((cids (list i64)) (dirty (map i64 (list i64))) (delta (map i64 dbt/DbRow))
                          (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk))
                          (chb i64) (sup i64)) -> (values (map i64 (vec (? dbt/DbRow))) (map i64 PackedChunk) i64 i64)
     (if (or (null cids) (fx< chb 0) (fx< sup 0))
       (values chunks pchunks chb sup)
-      (let* ((cid (car cids))
-             (slots (get dirty cid))
-             (base (fxshl cid 6))
-             (old-cv (get-or chunks cid nil))
-             (old-pc (get-or pchunks cid nil))
-             (old-b (fx+ (if (null old-cv) 0 (CHUNK-VEC-BYTES))
-                         (if (null old-pc) 0 (packed-chunk-bytes old-pc)))))
-        (cond
-          ((not (null old-cv))
-           (let ((cv1 (apply-slots-to-chunk delta base slots (chunk-copy-mut! old-cv)))
-                 (sup1 (add-u60 sup old-b)))
-             (if (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS))
-               (bind (cnt pc1) (pack-chunk-single-pass cv1)
-                 (cond
-                   ((fx= cnt 0)
-                    (flush-dirty-cids (cdr cids) dirty delta (del chunks cid)
-                                      (if (null old-pc) pchunks (del pchunks cid)) (fx- chb old-b) sup1))
-                   ((not (null pc1))
-                    (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
-                      (flush-dirty-cids (cdr cids) dirty delta (put chunks cid cv1) (put pchunks cid pc1)
-                                        (add-u60 (fx- chb old-b) new-b) sup1)))
-                   (t
-                    (flush-dirty-cids (cdr cids) dirty delta (put chunks cid cv1)
-                                      (if (null old-pc) pchunks (del pchunks cid))
-                                      (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))
-               (let ((cnt (count-chunk-live cv1 0 0)))
-                 (if (fx= cnt 0)
-                   (flush-dirty-cids (cdr cids) dirty delta (del chunks cid)
-                                     (if (null old-pc) pchunks (del pchunks cid)) (fx- chb old-b) sup1)
-                   (flush-dirty-cids (cdr cids) dirty delta (put chunks cid cv1)
-                                     (if (null old-pc) pchunks (del pchunks cid))
-                                     (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))))
-          ((not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
-           (flush-dirty-cids (cdr cids) dirty delta chunks pchunks chb sup))
-          (t
-           (let ((cv1 (fill-chunk-from-delta delta base 0 (vec-make 64 nil))))
-             (bind (cnt pc1) (pack-chunk-single-pass cv1)
-               (cond
-                 ((fx< cnt (CHUNK-PACK-MIN-ROWS))
-                  (flush-dirty-cids (cdr cids) dirty delta chunks pchunks chb sup))
-                 ((not (null pc1))
-                  (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
-                    (flush-dirty-cids (cdr cids) dirty delta (put chunks cid cv1) (put pchunks cid pc1)
-                                      (add-u60 chb new-b) sup)))
-                 (t
-                  (flush-dirty-cids (cdr cids) dirty delta (put chunks cid cv1) pchunks
-                                    (add-u60 chb (CHUNK-VEC-BYTES)) sup))))))))))
+      (bind (c1 p1 b1 s1) (flush-one-cid (car cids) (get dirty (car cids)) delta chunks pchunks chb sup)
+        (flush-dirty-cids (cdr cids) dirty delta c1 p1 b1 s1))))
 
-  ;; Single shared end-of-batch chunk flush helper: groups touched PKs by chunk, updates each touched chunk at most
-  ;; once, evicts empty chunks, packs qualifying dense chunks, and returns updated maps + exact heap/superseded bytes.
+  ;; Flush pre-grouped (cid . slots) list directly without HAMT lookups (100% tail-recursive).
+  (def- flush-dirty-pairs ((prs (list (pair i64 (list i64)))) (delta (map i64 dbt/DbRow))
+                          (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk))
+                          (chb i64) (sup i64)) -> (values (map i64 (vec (? dbt/DbRow))) (map i64 PackedChunk) i64 i64)
+    (if (or (null prs) (fx< chb 0) (fx< sup 0))
+      (values chunks pchunks chb sup)
+      (let ((pr (car prs)))
+        (bind (c1 p1 b1 s1) (flush-one-cid (car pr) (cdr pr) delta chunks pchunks chb sup)
+          (flush-dirty-pairs (cdr prs) delta c1 p1 b1 s1)))))
+
+  ;; Fast zero-HAMT grouping for strictly descending touched PKs (returns nil if non-monotone for HAMT fallback).
+  (def- split-mono-desc-cids ((pks (list i64)) (prev-pk i64) (cur-cid i64) (cur-slots (list i64))
+                              (acc (list (pair i64 (list i64))))) -> (? (list (pair i64 (list i64))))
+    (if (null pks)
+      (cons (cons cur-cid cur-slots) acc)
+      (let ((pk (car pks)))
+        (if (or (fx< pk 0) (fx>= pk prev-pk))
+          nil
+          (let ((cid (fxshr pk 6)) (slot (fxand pk 63)))
+            (if (fx= cid cur-cid)
+              (split-mono-desc-cids (cdr pks) pk cur-cid (cons slot cur-slots) acc)
+              (split-mono-desc-cids (cdr pks) pk cid (list slot) (cons (cons cur-cid cur-slots) acc))))))))
+
+  ;; Single shared end-of-batch chunk flush helper: uses zero-HAMT linear grouping on monotone-PK batches and
+  ;; falls back to group-pks-by-cid on arbitrary PK orders; updates each touched chunk at most once.
   (def flush-dirty-chunks ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
                            (pchunks (map i64 PackedChunk)) (chb i64) (touched (list i64)))
       -> (values (map i64 (vec (? dbt/DbRow))) (map i64 PackedChunk) i64 i64)
     (if (null touched)
       (values chunks pchunks chb 0)
-      (let ((dirty (group-pks-by-cid touched (map))))
-        (flush-dirty-cids (map-keys dirty) dirty delta chunks pchunks chb 0)))))
+      (let* ((pk0 (car touched))
+             (mono (if (fx< pk0 0)
+                     nil
+                     (split-mono-desc-cids (cdr touched) pk0 (fxshr pk0 6) (list (fxand pk0 63)) nil))))
+        (if (not (null mono))
+          (flush-dirty-pairs mono delta chunks pchunks chb 0)
+          (let ((dirty (group-pks-by-cid touched (map))))
+            (flush-dirty-cids (map-keys dirty) dirty delta chunks pchunks chb 0)))))))
