@@ -253,7 +253,7 @@
       ((fx= cid (BLE-CID-SIGNALING)) 64)
       (t 0)))
 
-  ;; True iff op is a client-expected ATT response opcode (including ATT_ERROR_RSP 0x01).
+  ;; True iff op is a client-expected ATT response opcode (including ATT_ERROR_RSP 0x01 and 0x0F/0x21).
   (def- att-rsp-opcode-p ((op i64)) -> bool
     (or (fx= op (ATT-OP-ERROR-RSP))
         (fx= op (ATT-OP-EXCHANGE-MTU-RSP))
@@ -262,10 +262,12 @@
         (fx= op (ATT-OP-READ-BY-TYPE-RSP))
         (fx= op (ATT-OP-READ-RSP))
         (fx= op (ATT-OP-READ-BLOB-RSP))
+        (fx= op 15)
         (fx= op (ATT-OP-READ-BY-GROUP-TYPE-RSP))
         (fx= op (ATT-OP-WRITE-RSP))
         (fx= op (ATT-OP-PREPARE-WRITE-RSP))
-        (fx= op (ATT-OP-EXECUTE-WRITE-RSP))))
+        (fx= op (ATT-OP-EXECUTE-WRITE-RSP))
+        (fx= op 33)))
 
   ;; Replace ctrl and reasm in BleHciState while keeping all other fields unchanged.
   (def- with-ctrl-reasm ((st BleHciState) (ctrl BleConnCtrl) (r BleReasmBuf)) -> BleHciState
@@ -568,8 +570,7 @@
                       (bleconnctrl-hci-handle c) (bleconnctrl-conn-gen c)
                       nil (bleconnctrl-odd-enc-armed-once c)
                       (bleconnctrl-expected-odd-epoch c)
-                      (bleconnctrl-partial-evt-enc-pending c)
-                      (bleconnctrl-partial-evt-odd-epoch c)
+                      nil 0
                       (bleconnctrl-att-req-pending c) (bleconnctrl-live-att-req-gen c)
                       (bleconnctrl-pending-att-opcode c) (bleconnctrl-partial-frame-req-gen c)
                       (bleconnctrl-next-sdu-seq-att c) (bleconnctrl-next-sdu-seq-sig c)
@@ -789,30 +790,34 @@
       -> (pair BleHciState (res/Result (? BleSduOut) str))
     (let ((r (blehcistate-reasm st))
           (c (blehcistate-ctrl st)))
-      (if (not (blereasmbuf-active r))
-        (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: orphan_continuation_fenced"))
-        (let* ((new-buf (cat (blereasmbuf-buf r) frag))
-               (new-len (len new-buf))
-               (exp-len (blereasmbuf-expected-len r))
-               (cid (blereasmbuf-cid r)))
-          (cond
-            ((fx> new-len exp-len)
-             (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: sdu_len_overflow_fenced")))
-            ((fx< new-len exp-len)
-             (let ((new-r (make-blereasmbuf
-                            t cid exp-len new-buf (blereasmbuf-att-req-gen r)
-                            (blereasmbuf-sec-gen r) (blereasmbuf-conn-gen r)
-                            (blereasmbuf-partial-frame-req-gen r)))
-                   (new-c (ctrl-after-partial-first c nil)))
-               (cons (with-ctrl-reasm st new-c new-r) (res/Ok nil))))
-            ((and (fx= cid (BLE-CID-ATT)) (fx> (blereasmbuf-att-req-gen r) 0)
-                  (fx= (byte new-buf 0) (ATT-OP-ERROR-RSP))
-                  (or (not (fx= new-len 5))
-                      (not (fx= (byte new-buf 1) (bleconnctrl-pending-att-opcode c)))))
-             (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: att_error_rsp_op_mismatch_fenced")))
-            (t
-             (emit-complete-sdu st cid (blereasmbuf-conn-gen r) (blereasmbuf-sec-gen r)
-                                (blereasmbuf-att-req-gen r) new-buf)))))))
+      (cond
+        ((not (blereasmbuf-active r))
+         (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: orphan_continuation_fenced")))
+        ((fx= (len frag) 0)
+         (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: empty_continuation_fenced")))
+        (t
+         (let* ((new-buf (cat (blereasmbuf-buf r) frag))
+                (new-len (len new-buf))
+                (exp-len (blereasmbuf-expected-len r))
+                (cid (blereasmbuf-cid r)))
+           (cond
+             ((fx> new-len exp-len)
+              (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: sdu_len_overflow_fenced")))
+             ((fx< new-len exp-len)
+              (let ((new-r (make-blereasmbuf
+                             t cid exp-len new-buf (blereasmbuf-att-req-gen r)
+                             (blereasmbuf-sec-gen r) (blereasmbuf-conn-gen r)
+                             (blereasmbuf-partial-frame-req-gen r)))
+                    (new-c (ctrl-after-partial-first c nil)))
+                (cons (with-ctrl-reasm st new-c new-r) (res/Ok nil))))
+             ((and (fx= cid (BLE-CID-ATT)) (fx> (blereasmbuf-att-req-gen r) 0)
+                   (fx= (byte new-buf 0) (ATT-OP-ERROR-RSP))
+                   (or (not (fx= new-len 5))
+                       (not (fx= (byte new-buf 1) (bleconnctrl-pending-att-opcode c)))))
+              (cons (ensure-fenced st) (res/Err "ERR_NET_PROTO: att_error_rsp_op_mismatch_fenced")))
+             (t
+              (emit-complete-sdu st cid (blereasmbuf-conn-gen r) (blereasmbuf-sec-gen r)
+                                 (blereasmbuf-att-req-gen r) new-buf))))))))
 
   ;; Handle a PB = 0b00 / 0b10 first fragment with L2CAP/CID/security/ATT checks, fencing on every error.
   (def- intake-first-frag ((st BleHciState) (frag str))
@@ -990,8 +995,12 @@
         ((not (fx= (len prand3) 3))
          (res/Err "ERR_SIZE: rpa_prand_must_be_3_bytes"))
         ((or (not (wla/os-wl-valid-ts-p now-ms))
-             (fx< (abi/keyslotid-slot-id irk-slot) 0)
-             (fx< (abi/keyslotid-slot-id out-slot) 0))
+             (fx< now-ms 1)
+             (not (wla/os-wl-valid-id-p (abi/keyslotid-slot-id irk-slot)))
+             (not (wla/os-wl-valid-id-p (abi/keyslotid-gen irk-slot)))
+             (not (wla/os-wl-valid-id-p (abi/keyslotid-slot-id out-slot)))
+             (not (wla/os-wl-valid-id-p (abi/keyslotid-gen out-slot)))
+             (fx= (abi/keyslotid-slot-id irk-slot) (abi/keyslotid-slot-id out-slot)))
          (res/Err "ERR_ARG: invalid_rpa_args"))
         ((fx< now-ms last-rot)
          (res/Err "ERR_STALE: rpa_clock_regression"))

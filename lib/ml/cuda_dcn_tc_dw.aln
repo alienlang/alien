@@ -1,0 +1,802 @@
+;;; lib/ml/cuda_dcn_tc_dw.aln -- CR20-W1 Split-K Deterministic 64x128x64 TC Backward dW Engine.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits sm_80/sm_90 mma.sync.aligned.m16n8k16
+;;; TensorCore kernels (bf16 & f16, FP32 accumulation) with 3-stage 72 KiB dynamic XOR-swizzled
+;;; SMEM, 128 threads (2x2 warps, 32x64 warp tile = 64 f32 accumulators, <= 128 regs/thread),
+;;; ping-pong ldmatrix.x4.trans B fragments, and parallel deterministic Split-K reductions:
+;;;   * dcn-tc-wide-bwd-dw-ptx(-for):      Split-K partial producer (1 layer; writes ws when S > 1, C when S == 1)
+;;;   * dcn-tc-wide-bwd-dw4-ptx(-for):     batched 4-layer Split-K partial producer (grid.z = 4)
+;;;   * dcn-tc-wide-bwd-dw-red-ptx(-for):  256-CTA parallel deterministic Split-K reduction (1 layer)
+;;;   * dcn-tc-wide-bwd-dw-red4-ptx(-for): batched 4-layer deterministic Split-K reduction (grid.y = 4)
+;;; Launch safety: traps fail-closed (CUDA 719) before any global access or barrier on bad %ntid,
+;;; bad %nctaid, insufficient dynamic SMEM, dimensions outside [1, 2^30-1], undersized p_*_len
+;;; buffers (exact 64-bit mul.wide.u32), sub-element misalignment, or intra-layer and cross-layer
+;;; output/workspace/input aliasing (all c_i/c_j, ws_i/ws_j, c_j/ws_i, c_j/a_i, c_j/b_i, ws_j/a_i, ws_j/b_i pairs).
+
+(module ml.cuda_dcn_tc_dw
+  (export dcn-tc-wide-bwd-dw-eligible-p dcn-tc-wide-bwd-dw-splits
+          dcn-tc-wide-bwd-dw-grid-x dcn-tc-wide-bwd-dw-grid-y dcn-tc-wide-bwd-dw-block
+          dcn-tc-wide-bwd-dw-smem-bytes dcn-tc-wide-bwd-dw-ws-elems dcn-tc-wide-bwd-dw-red-grid-x
+          dcn-tc-wide-bwd-dw-name dcn-tc-wide-bwd-dw-ptx-for dcn-tc-wide-bwd-dw-ptx
+          dcn-tc-wide-bwd-dw4-name dcn-tc-wide-bwd-dw4-ptx-for dcn-tc-wide-bwd-dw4-ptx
+          dcn-tc-wide-bwd-dw-red-name dcn-tc-wide-bwd-dw-red-ptx-for dcn-tc-wide-bwd-dw-red-ptx
+          dcn-tc-wide-bwd-dw-red4-name dcn-tc-wide-bwd-dw-red4-ptx-for dcn-tc-wide-bwd-dw-red4-ptx)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validation, Launch Geometry & PTX Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ceiling integer division for positive integers.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; True when a * b fits in a signed 32-bit element index with byte-offset headroom.
+  (def- index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx> a 0) (fx> b 0) (fx<= a 1073741823) (fx<= b 1073741823)
+         (fx<= a (fx/ 1073741823 b))))
+
+  ;; Fails closed on unsupported compute dtype.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (or (eq dt 'bf16) (eq dt 'f16)) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Fails closed on unsupported PTX arch target.
+  (def- check-arch! ((who str) (arch str)) -> bool
+    (if (and (stringp arch) (or (equal arch "sm_80") (equal arch "sm_90"))) t
+      (error (cat who ": unsupported PTX target " arch))))
+
+  ;; Formats one indented PTX instruction line.
+  (def- ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Reversed-prepend helper for O(n) list flattening.
+  (def- rev-prepend ((ys (list str)) (acc (list str))) -> (list str)
+    (if (null ys) acc (rev-prepend (cdr ys) (cons (car ys) acc))))
+
+  ;; Tail-recursive list-of-lines flattener.
+  (def- cat-lines-go ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (cat-lines-go (cdr xs) (rev-prepend (car xs) acc))))
+
+  ;; Flattens a list of PTX line lists into one line list.
+  (def- cat-lines ((xs (list (list str)))) -> (list str)
+    (cat-lines-go xs nil))
+
+  ;; Emits gen(i) for i = start..end-1 and flattens the resulting lines.
+  (def- for-range ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i n) (cat-lines (reverse acc))
+      (for-range (fx+ i 1) n gen (cons (gen i) acc))))
+
+  ;; Named register helpers.
+  (def- rg ((i i64)) -> str (cat "%r" (str i)))
+  (def- fg ((i i64)) -> str (cat "%f" (str i)))
+
+  ;; Wraps entry line lists into a complete sm_80 or sm_90 PTX 8.0 module.
+  (def- dw-ptx-module ((entries (list (list str))) (arch str)) -> str
+    (let ((_a (check-arch! "dw-ptx-module" arch)))
+      (string-join (append (list ".version 8.0" (cat ".target " arch) ".address_size 64" "") (cat-lines entries)) "\n")))
+
+  ;; Converts one 16-bit half in hsrc (bf16 or f16) into an f32 register dst.
+  (def- half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "cvt.u32.u16 %r72, " hsrc)) (ins "shl.b32 %r72, %r72, 16") (ins (cat "mov.b32 " dst ", %r72")))
+      (list (ins (cat "cvt.f32.f16 " dst ", " hsrc)))))
+
+  ;; Converts f32 register src to one 16-bit half in hdst.
+  (def- f32-to-half ((dt sym) (hdst str) (src str)) -> str
+    (ins (cat (if (eq dt 'bf16) "cvt.rn.bf16.f32 " "cvt.rn.f16.f32 ") hdst ", " src)))
+
+  ;; Packs f32 registers f0 (lo) and f1 (hi) into dst-b32 as bf16x2 or f16x2.
+  (def- pack2-from-f32 ((dt sym) (dst-b32 str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "cvt.rn.bf16x2.f32 " dst-b32 ", " f1 ", " f0)))
+      (list (ins (cat "cvt.rn.f16x2.f32 " dst-b32 ", " f1 ", " f0)))))
+
+  ;; Emits ldmatrix.sync.aligned.m8n8.x4(.trans).shared.b16 into r0..r0+3.
+  (def- emit-ldm4 ((tr bool) (r0 i64) (adr str) (off i64)) -> str
+    (ins (cat (if tr "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {"
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {")
+              (rg r0) ", " (rg (fx+ r0 1)) ", " (rg (fx+ r0 2)) ", " (rg (fx+ r0 3))
+              "}, [" adr (if (fx= off 0) "" (cat "+" (str off))) "]")))
+
+  ;; Emits mma.sync.aligned.m16n8k16.row.col.f32.<dt>.<dt>.f32 on c0..c0+3, a0..a0+3, b0..b0+1.
+  (def- emit-mma ((dt sym) (c0 i64) (a0 i64) (b0 i64)) -> str
+    (let ((op (if (eq dt 'bf16) "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {"
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {")))
+      (ins (cat op (fg c0) ", " (fg (fx+ c0 1)) ", " (fg (fx+ c0 2)) ", " (fg (fx+ c0 3)) "}, {"
+                (rg a0) ", " (rg (fx+ a0 1)) ", " (rg (fx+ a0 2)) ", " (rg (fx+ a0 3)) "}, {"
+                (rg b0) ", " (rg (fx+ b0 1)) "}, {"
+                (fg c0) ", " (fg (fx+ c0 1)) ", " (fg (fx+ c0 2)) ", " (fg (fx+ c0 3)) "}"))))
+
+  ;; Emits dim range guard: traps unless 1 <= reg <= 1073741823.
+  (def- guard-dim ((reg str) (pt str) (ps str)) -> (list str)
+    (list (ins (cat "setp.eq.u32 " pt ", " reg ", 0")) (ins (cat "setp.gt.u32 " ps ", " reg ", 1073741823"))
+          (ins (cat "or.pred " pt ", " pt ", " ps)) (ins (cat "@ " pt " trap"))))
+
+  ;; Emits 64-bit buffer length guard: traps if [pname] < need-rd.
+  (def- guard-len ((pname str) (need-rd str) (pt str) (tmp-rd str)) -> (list str)
+    (list (ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (ins (cat "setp.lt.u64 " pt ", " tmp-rd ", " need-rd))
+          (ins (cat "@ " pt " trap"))))
+
+  ;; Emits pointer natural-alignment guard: traps if ([pname] & mask) != 0.
+  (def- guard-align ((pname str) (mask i64) (pt str) (tmp-rd str)) -> (list str)
+    (list (ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (ins (cat "and.b64 " tmp-rd ", " tmp-rd ", " (str mask)))
+          (ins (cat "setp.ne.u64 " pt ", " tmp-rd ", 0"))
+          (ins (cat "@ " pt " trap"))))
+
+  ;; Bitwise-ORs pointer parameters into acc-rd to test 16B fast-path alignment.
+  (def- or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
+    (if (null pnames) nil
+      (append
+       (if first (list (ins (cat "ld.param.u64 " acc-rd ", [" (car pnames) "]")))
+         (list (ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+               (ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))))
+       (or-ptrs (cdr pnames) acc-rd tmp-rd nil))))
+
+  ;; Traps if byte intervals [p1, p1 + len1) and [p2, p2 + len2) overlap or wrap 64-bit address space.
+  (def- dw-guard-disjoint ((p1 str) (n1 str) (p2 str) (n2 str)) -> (list str)
+    (list (ins (cat "ld.param.u64 %rd20, [" p1 "]")) (ins (cat "ld.param.u64 %rd22, [" p2 "]"))
+          (ins (cat "add.u64 %rd24, %rd20, " n1)) (ins "setp.lt.u64 %p0, %rd24, %rd20")
+          (ins (cat "add.u64 %rd25, %rd22, " n2)) (ins "setp.lt.u64 %p1, %rd25, %rd22")
+          (ins "or.pred %p0, %p0, %p1") (ins "setp.lt.u64 %p1, %rd20, %rd25")
+          (ins "setp.lt.u64 %p2, %rd22, %rd24") (ins "and.pred %p1, %p1, %p2")
+          (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public Geometry & Naming API
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when (m, n, k) is eligible for the 64x128x64 Split-K TC backward dW kernel (small M,N / tall K).
+  (def dcn-tc-wide-bwd-dw-eligible-p ((m i64) (n i64) (k i64)) -> bool
+    (and (fx>= m 64) (fx>= n 64) (fx>= k 256) (fx>= k (fx* 2 m))
+         (fx= (fxmod m 8) 0) (fx= (fxmod n 8) 0)
+         (index-ok-p k m) (index-ok-p k n) (index-ok-p m n)
+         (fx<= (fx* (ceil-div m 64) (ceil-div n 128)) 64)))
+
+  ;; Split-K factor S in [1, 16] targeting ~96 CTAs across 108 A100 SMs (S=3 for 512x512 -> 3 MiB ws).
+  (def dcn-tc-wide-bwd-dw-splits ((m i64) (n i64) (k i64)) -> i64
+    (let* ((tiles (fx* (ceil-div m 64) (ceil-div n 128)))
+           (kt (ceil-div k 64))
+           (max-s (fx/ kt 4)))
+      (if (or (fx<= tiles 0) (fx>= tiles 96) (fx<= max-s 1))
+        1
+        (let* ((want (ceil-div 96 tiles))
+               (s1 (if (fx< want max-s) want max-s)))
+          (cond ((fx> s1 16) 16) ((fx< s1 1) 1) (t s1))))))
+
+  ;; Grid X for Split-K dW (ceil(M/64) * ceil(N/128) output tiles).
+  (def dcn-tc-wide-bwd-dw-grid-x ((m i64) (n i64)) -> i64
+    (fx* (ceil-div m 64) (ceil-div n 128)))
+
+  ;; Grid Y for Split-K dW (Split-K factor S; planner supplies identical S to bwd_dw and bwd_dw_red/red4).
+  (def dcn-tc-wide-bwd-dw-grid-y ((m i64) (n i64) (k i64)) -> i64
+    (dcn-tc-wide-bwd-dw-splits m n k))
+
+  ;; Block thread count for Split-K dW and parallel red (128 threads = 2x2 warps, 32x64 warp tile).
+  (def dcn-tc-wide-bwd-dw-block () -> i64 128)
+
+  ;; Dynamic SMEM bytes required for 3-stage 64x128x64 Split-K dW (72 KiB).
+  (def dcn-tc-wide-bwd-dw-smem-bytes () -> i64 73728)
+
+  ;; Required f32 workspace element count (tiles * S * 8192; min 1 when S == 1).
+  (def dcn-tc-wide-bwd-dw-ws-elems ((m i64) (n i64) (k i64)) -> i64
+    (let ((s (dcn-tc-wide-bwd-dw-splits m n k)))
+      (if (fx<= s 1) 1 (fx* (fx* (dcn-tc-wide-bwd-dw-grid-x m n) s) 8192))))
+
+  ;; Grid X for parallel deterministic Split-K reduction (8 CTAs per 64x128 tile -> 256 CTAs for 512x512).
+  (def dcn-tc-wide-bwd-dw-red-grid-x ((m i64) (n i64)) -> i64
+    (fx* (dcn-tc-wide-bwd-dw-grid-x m n) 8))
+
+  ;; Kernel entry name for 2-kernel Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw-name ((dt sym)) -> str
+    (let ((_1 (check-dt! "dcn-tc-wide-bwd-dw-name" dt)))
+      (cat "alien_dcn_tc_wide_bwd_dw_" (str dt))))
+
+  ;; Kernel entry name for batched 4-layer Split-K TC backward dW (grid.z = 4).
+  (def dcn-tc-wide-bwd-dw4-name ((dt sym)) -> str
+    (let ((_1 (check-dt! "dcn-tc-wide-bwd-dw4-name" dt)))
+      (cat "alien_dcn_tc_wide_bwd_dw4_" (str dt))))
+
+  ;; Kernel entry name for single-layer parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red-name ((dt sym)) -> str
+    (let ((_1 (check-dt! "dcn-tc-wide-bwd-dw-red-name" dt)))
+      (cat "alien_dcn_tc_wide_bwd_dw_red_" (str dt))))
+
+  ;; Kernel entry name for batched 4-layer parallel deterministic Split-K dW reduction (grid.y = 4).
+  (def dcn-tc-wide-bwd-dw-red4-name ((dt sym)) -> str
+    (let ((_1 (check-dt! "dcn-tc-wide-bwd-dw-red4-name" dt)))
+      (cat "alien_dcn_tc_wide_bwd_dw_red4_" (str dt))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Split-K 64x128x64 (128-Thread 2x2-Warp) TC Backward dW Kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits kernel header and fail-closed launch/dim/length/alignment/non-aliasing guards for Split-K dW.
+  (def- dw-head-guards ((name str)) -> (list str)
+    (cat-lines
+     (list
+      (list ".extern .shared .align 128 .b8 smem[];"
+            (cat ".visible .entry " name "(")
+            "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_b, .param .u64 p_b_len,"
+            "  .param .u64 p_c, .param .u64 p_c_len, .param .u64 p_ws, .param .u64 p_ws_len,"
+            "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"
+            ".maxntid 128, 1, 1" "{"
+            "  .reg .pred %p<16>; .reg .b16 %h<4>; .reg .b32 %r<96>; .reg .b64 %rd<28>; .reg .f32 %f<72>;"
+            (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128")
+            (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %dynamic_smem_size") (ins "setp.lt.u32 %p1, %r0, 73728") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r7, %nctaid.y") (ins "setp.eq.u32 %p1, %r7, 0") (ins "or.pred %p0, %p0, %p1")
+            (ins "setp.gt.u32 %p1, %r7, 16") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]"))
+      (guard-dim "%r1" "%p0" "%p1") (guard-dim "%r2" "%p0" "%p1") (guard-dim "%r3" "%p0" "%p1")
+      (list (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6")
+            (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
+            (ins "mul.wide.u32 %rd16, %r5, %r6") (ins "mov.u32 %r0, %nctaid.x")
+            (ins "cvt.u64.u32 %rd17, %r0") (ins "setp.ne.u64 %p0, %rd17, %rd16") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd17, %r3, %r1") (ins "setp.gt.u64 %p0, %rd17, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd18, %r3, %r2") (ins "setp.gt.u64 %p0, %rd18, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd19, %r1, %r2") (ins "setp.gt.u64 %p0, %rd19, 1073741823") (ins "@%p0 trap"))
+      (guard-len "p_a_len" "%rd17" "%p0" "%rd26") (guard-len "p_b_len" "%rd18" "%p0" "%rd26")
+      (guard-len "p_c_len" "%rd19" "%p0" "%rd26") (or-ptrs (list "p_a" "p_b" "p_c") "%rd26" "%rd27" t)
+      (list (ins "and.b64 %rd27, %rd26, 1") (ins "setp.ne.u64 %p0, %rd27, 0") (ins "@%p0 trap")
+            (ins "and.b64 %rd27, %rd26, 15") (ins "setp.ne.u64 %p15, %rd27, 0")
+            (ins "or.b32 %r0, %r1, %r2") (ins "and.b32 %r0, %r0, 7")
+            (ins "setp.ne.u32 %p1, %r0, 0") (ins "or.pred %p15, %p15, %p1")
+            (ins "shl.b64 %rd17, %rd17, 1") (ins "shl.b64 %rd18, %rd18, 1") (ins "shl.b64 %rd19, %rd19, 1"))
+      (dw-guard-disjoint "p_c" "%rd19" "p_a" "%rd17") (dw-guard-disjoint "p_c" "%rd19" "p_b" "%rd18")
+      (list (ins "setp.le.u32 %p0, %r7, 1") (ins "@%p0 bra L_dw_gdone")
+            (ins "setp.gt.u64 %p0, %rd16, 8192") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd26, %r7") (ins "mul.lo.u64 %rd26, %rd16, %rd26") (ins "shl.b64 %rd26, %rd26, 13"))
+      (guard-len "p_ws_len" "%rd26" "%p0" "%rd27") (guard-align "p_ws" 15 "%p0" "%rd27")
+      (list (ins "shl.b64 %rd26, %rd26, 2"))
+      (dw-guard-disjoint "p_ws" "%rd26" "p_a" "%rd17") (dw-guard-disjoint "p_ws" "%rd26" "p_b" "%rd18")
+      (dw-guard-disjoint "p_ws" "%rd26" "p_c" "%rd19") (list "L_dw_gdone:"))))
+
+  ;; Accumulates overlap/wrap of [r1, r1 + n1) against all 4 params into pacc (skipping self-reg == j when non-empty).
+  (def- dw-disjoint-vs4-or ((r1 str) (n1 str) (ps (list str)) (n2 str) (pacc str) (self-reg str)) -> (list str)
+    (for-range 0 4
+      (lambda ((j i64))
+        (append
+         (list (ins (cat "ld.param.u64 %rd22, [" (at ps j) "]"))
+               (ins (cat "add.u64 %rd24, " r1 ", " n1)) (ins (cat "setp.lt.u64 %p0, %rd24, " r1))
+               (ins (cat "add.u64 %rd25, %rd22, " n2)) (ins "setp.lt.u64 %p1, %rd25, %rd22")
+               (ins "or.pred %p0, %p0, %p1") (ins (cat "setp.lt.u64 %p1, " r1 ", %rd25"))
+               (ins "setp.lt.u64 %p2, %rd22, %rd24") (ins "and.pred %p1, %p1, %p2"))
+         (if (equal self-reg "")
+           (list (ins "or.pred %p0, %p0, %p1") (ins (cat "or.pred " pacc ", " pacc ", %p0")))
+           (list (ins (cat "setp.ne.u32 %p2, " self-reg ", " (str j)))
+                 (ins "and.pred %p1, %p1, %p2") (ins "or.pred %p0, %p0, %p1")
+                 (ins (cat "or.pred " pacc ", " pacc ", %p0"))))))
+      nil))
+
+  ;; Emits batched 4-layer header, %ctaid.z pointer selection, and fail-closed guards (leaves %rd1..%rd4 set).
+  (def- dw4-head-guards ((name str)) -> (list str)
+    (cat-lines
+     (list
+      (list ".extern .shared .align 128 .b8 smem[];"
+            (cat ".visible .entry " name "(")
+            "  .param .u64 p_a0, .param .u64 p_a0_len, .param .u64 p_a1, .param .u64 p_a1_len,"
+            "  .param .u64 p_a2, .param .u64 p_a2_len, .param .u64 p_a3, .param .u64 p_a3_len,"
+            "  .param .u64 p_b0, .param .u64 p_b0_len, .param .u64 p_b1, .param .u64 p_b1_len,"
+            "  .param .u64 p_b2, .param .u64 p_b2_len, .param .u64 p_b3, .param .u64 p_b3_len,"
+            "  .param .u64 p_c0, .param .u64 p_c0_len, .param .u64 p_c1, .param .u64 p_c1_len,"
+            "  .param .u64 p_c2, .param .u64 p_c2_len, .param .u64 p_c3, .param .u64 p_c3_len,"
+            "  .param .u64 p_ws0, .param .u64 p_ws0_len, .param .u64 p_ws1, .param .u64 p_ws1_len,"
+            "  .param .u64 p_ws2, .param .u64 p_ws2_len, .param .u64 p_ws3, .param .u64 p_ws3_len,"
+            "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"
+            ".maxntid 128, 1, 1" "{"
+            "  .reg .pred %p<16>; .reg .b16 %h<4>; .reg .b32 %r<96>; .reg .b64 %rd<28>; .reg .f32 %f<72>;"
+            (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128")
+            (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p1, %r0, 4") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %dynamic_smem_size") (ins "setp.lt.u32 %p1, %r0, 73728") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r7, %nctaid.y") (ins "setp.eq.u32 %p1, %r7, 0") (ins "or.pred %p0, %p0, %p1")
+            (ins "setp.gt.u32 %p1, %r7, 16") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]"))
+      (guard-dim "%r1" "%p0" "%p1") (guard-dim "%r2" "%p0" "%p1") (guard-dim "%r3" "%p0" "%p1")
+      (list (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6")
+            (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
+            (ins "mul.wide.u32 %rd16, %r5, %r6") (ins "mov.u32 %r0, %nctaid.x")
+            (ins "cvt.u64.u32 %rd17, %r0") (ins "setp.ne.u64 %p0, %rd17, %rd16") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd17, %r3, %r1") (ins "setp.gt.u64 %p0, %rd17, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd18, %r3, %r2") (ins "setp.gt.u64 %p0, %rd18, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd19, %r1, %r2") (ins "setp.gt.u64 %p0, %rd19, 1073741823") (ins "@%p0 trap")
+            (ins "mov.u32 %r0, %ctaid.z")
+            (ins "setp.eq.u32 %p0, %r0, 0") (ins "@%p0 bra L_dw4_0")
+            (ins "setp.eq.u32 %p0, %r0, 1") (ins "@%p0 bra L_dw4_1")
+            (ins "setp.eq.u32 %p0, %r0, 2") (ins "@%p0 bra L_dw4_2")
+            (ins "ld.param.u64 %rd1, [p_a3]") (ins "ld.param.u64 %rd20, [p_a3_len]")
+            (ins "ld.param.u64 %rd2, [p_b3]") (ins "ld.param.u64 %rd21, [p_b3_len]")
+            (ins "ld.param.u64 %rd3, [p_c3]") (ins "ld.param.u64 %rd22, [p_c3_len]")
+            (ins "ld.param.u64 %rd4, [p_ws3]") (ins "ld.param.u64 %rd23, [p_ws3_len]") (ins "bra L_dw4_chk")
+            "L_dw4_0:" (ins "ld.param.u64 %rd1, [p_a0]") (ins "ld.param.u64 %rd20, [p_a0_len]")
+            (ins "ld.param.u64 %rd2, [p_b0]") (ins "ld.param.u64 %rd21, [p_b0_len]")
+            (ins "ld.param.u64 %rd3, [p_c0]") (ins "ld.param.u64 %rd22, [p_c0_len]")
+            (ins "ld.param.u64 %rd4, [p_ws0]") (ins "ld.param.u64 %rd23, [p_ws0_len]") (ins "bra L_dw4_chk")
+            "L_dw4_1:" (ins "ld.param.u64 %rd1, [p_a1]") (ins "ld.param.u64 %rd20, [p_a1_len]")
+            (ins "ld.param.u64 %rd2, [p_b1]") (ins "ld.param.u64 %rd21, [p_b1_len]")
+            (ins "ld.param.u64 %rd3, [p_c1]") (ins "ld.param.u64 %rd22, [p_c1_len]")
+            (ins "ld.param.u64 %rd4, [p_ws1]") (ins "ld.param.u64 %rd23, [p_ws1_len]") (ins "bra L_dw4_chk")
+            "L_dw4_2:" (ins "ld.param.u64 %rd1, [p_a2]") (ins "ld.param.u64 %rd20, [p_a2_len]")
+            (ins "ld.param.u64 %rd2, [p_b2]") (ins "ld.param.u64 %rd21, [p_b2_len]")
+            (ins "ld.param.u64 %rd3, [p_c2]") (ins "ld.param.u64 %rd22, [p_c2_len]")
+            (ins "ld.param.u64 %rd4, [p_ws2]") (ins "ld.param.u64 %rd23, [p_ws2_len]")
+            "L_dw4_chk:"
+            (ins "setp.lt.u64 %p0, %rd20, %rd17") (ins "setp.lt.u64 %p1, %rd21, %rd18") (ins "or.pred %p0, %p0, %p1")
+            (ins "setp.lt.u64 %p1, %rd22, %rd19") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "or.b64 %rd26, %rd1, %rd2") (ins "or.b64 %rd26, %rd26, %rd3")
+            (ins "and.b64 %rd27, %rd26, 1") (ins "setp.ne.u64 %p0, %rd27, 0") (ins "@%p0 trap")
+            (ins "and.b64 %rd27, %rd26, 15") (ins "setp.ne.u64 %p15, %rd27, 0")
+            (ins "or.b32 %r0, %r1, %r2") (ins "and.b32 %r0, %r0, 7")
+            (ins "setp.ne.u32 %p1, %r0, 0") (ins "or.pred %p15, %p15, %p1")
+            (ins "shl.b64 %rd17, %rd17, 1") (ins "shl.b64 %rd18, %rd18, 1") (ins "shl.b64 %rd19, %rd19, 1")
+            (ins "mov.u32 %r0, %ctaid.z") (ins "setp.ne.u32 %p14, %r0, %r0"))
+      (dw-disjoint-vs4-or "%rd3" "%rd19" '("p_c0" "p_c1" "p_c2" "p_c3") "%rd19" "%p14" "%r0")
+      (dw-disjoint-vs4-or "%rd3" "%rd19" '("p_a0" "p_a1" "p_a2" "p_a3") "%rd17" "%p14" "")
+      (dw-disjoint-vs4-or "%rd3" "%rd19" '("p_b0" "p_b1" "p_b2" "p_b3") "%rd18" "%p14" "")
+      (list (ins "@%p14 trap") (ins "setp.le.u32 %p0, %r7, 1") (ins "@%p0 bra L_dw_gdone")
+            (ins "setp.gt.u64 %p0, %rd16, 8192") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd26, %r7") (ins "mul.lo.u64 %rd26, %rd16, %rd26") (ins "shl.b64 %rd26, %rd26, 13")
+            (ins "setp.lt.u64 %p0, %rd23, %rd26") (ins "and.b64 %rd27, %rd4, 15")
+            (ins "setp.ne.u64 %p1, %rd27, 0") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "shl.b64 %rd26, %rd26, 2"))
+      (dw-disjoint-vs4-or "%rd4" "%rd26" '("p_ws0" "p_ws1" "p_ws2" "p_ws3") "%rd26" "%p14" "%r0")
+      (dw-disjoint-vs4-or "%rd4" "%rd26" '("p_a0" "p_a1" "p_a2" "p_a3") "%rd17" "%p14" "")
+      (dw-disjoint-vs4-or "%rd4" "%rd26" '("p_b0" "p_b1" "p_b2" "p_b3") "%rd18" "%p14" "")
+      (dw-disjoint-vs4-or "%rd4" "%rd26" '("p_c0" "p_c1" "p_c2" "p_c3") "%rd19" "%p14" "")
+      (list (ins "@%p14 trap") "L_dw_gdone:"))))
+
+  ;; Sets up 64x128x64 CTA origin (m0, n0), Split-K range (kt_start, kt_count), cp.async and ldmatrix bases.
+  (def- dw-setup ((load-ptrs-p bool)) -> (list str)
+    (append
+     (if load-ptrs-p
+       (list (ins "ld.param.u64 %rd1, [p_a]") (ins "ld.param.u64 %rd2, [p_b]")
+             (ins "ld.param.u64 %rd3, [p_c]") (ins "ld.param.u64 %rd4, [p_ws]"))
+       nil)
+     (list (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+           (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
+           (ins "mov.u32 %r4, %tid.x") (ins "mov.u32 %r8, %ctaid.x") (ins "mov.u32 %r9, %ctaid.y")
+           (ins "div.u32 %r10, %r8, %r6") (ins "rem.u32 %r11, %r8, %r6")
+           (ins "shl.b32 %r10, %r10, 6") (ins "shl.b32 %r11, %r11, 7") (ins "@%p15 bra L_dw_scalar")
+           (ins "add.u32 %r16, %r3, 63") (ins "shr.u32 %r16, %r16, 6")
+           (ins "div.u32 %r50, %r16, %r7") (ins "rem.u32 %r51, %r16, %r7")
+           (ins "min.u32 %r52, %r9, %r51") (ins "mad.lo.u32 %r12, %r9, %r50, %r52")
+           (ins "setp.lt.u32 %p0, %r9, %r51") (ins "selp.u32 %r52, 1, 0, %p0") (ins "add.u32 %r13, %r50, %r52")
+           (ins "mov.u32 %r34, smem")
+           (ins "shr.u32 %r17, %r4, 3") (ins "and.b32 %r18, %r4, 7") (ins "shl.b32 %r19, %r18, 3")
+           (ins "add.u32 %r50, %r10, %r19") (ins "setp.lt.u32 %p3, %r50, %r1")
+           (ins "cvt.u64.u32 %rd12, %r1") (ins "shl.b64 %rd12, %rd12, 5")
+           (ins "shl.b32 %r52, %r12, 6") (ins "add.u32 %r52, %r52, %r17")
+           (ins "mul.wide.u32 %rd10, %r52, %r1") (ins "cvt.u64.u32 %rd20, %r50")
+           (ins "add.u64 %rd10, %rd10, %rd20") (ins "shl.b64 %rd10, %rd10, 1") (ins "add.u64 %rd10, %rd1, %rd10")
+           (ins "and.b32 %r53, %r17, 7") (ins "xor.b32 %r53, %r18, %r53") (ins "shl.b32 %r53, %r53, 4")
+           (ins "shl.b32 %r20, %r17, 7") (ins "add.u32 %r20, %r20, %r53") (ins "add.u32 %r20, %r20, %r34")
+           (ins "shr.u32 %r28, %r4, 4") (ins "and.b32 %r29, %r4, 15") (ins "shl.b32 %r30, %r29, 3")
+           (ins "add.u32 %r51, %r11, %r30") (ins "setp.lt.u32 %p4, %r51, %r2")
+           (ins "cvt.u64.u32 %rd14, %r2") (ins "shl.b64 %rd14, %rd14, 4")
+           (ins "shl.b32 %r52, %r12, 6") (ins "add.u32 %r52, %r52, %r28")
+           (ins "mul.wide.u32 %rd11, %r52, %r2") (ins "cvt.u64.u32 %rd20, %r51")
+           (ins "add.u64 %rd11, %rd11, %rd20") (ins "shl.b64 %rd11, %rd11, 1") (ins "add.u64 %rd11, %rd2, %rd11")
+           (ins "and.b32 %r53, %r28, 7") (ins "xor.b32 %r53, %r29, %r53") (ins "shl.b32 %r53, %r53, 4")
+           (ins "shl.b32 %r21, %r28, 8") (ins "add.u32 %r21, %r21, %r53")
+           (ins "add.u32 %r21, %r21, 24576") (ins "add.u32 %r21, %r21, %r34")
+           (ins "shr.u32 %r50, %r4, 5") (ins "and.b32 %r51, %r4, 31")
+           (ins "shr.u32 %r52, %r50, 1") (ins "shl.b32 %r52, %r52, 2")
+           (ins "and.b32 %r53, %r50, 1") (ins "shl.b32 %r53, %r53, 3")
+           (ins "and.b32 %r54, %r51, 7") (ins "shr.u32 %r55, %r51, 4") (ins "shl.b32 %r55, %r55, 3")
+           (ins "add.u32 %r54, %r54, %r55") (ins "shr.u32 %r55, %r51, 3") (ins "and.b32 %r55, %r55, 1")
+           (ins "add.u32 %r56, %r52, %r55") (ins "and.b32 %r57, %r54, 7")
+           (ins "xor.b32 %r58, %r56, %r57") (ins "shl.b32 %r58, %r58, 4")
+           (ins "shl.b32 %r22, %r54, 7") (ins "add.u32 %r22, %r22, %r58") (ins "add.u32 %r22, %r22, %r34")
+           (ins "add.u32 %r56, %r56, 2") (ins "xor.b32 %r58, %r56, %r57") (ins "shl.b32 %r58, %r58, 4")
+           (ins "shl.b32 %r23, %r54, 7") (ins "add.u32 %r23, %r23, %r58") (ins "add.u32 %r23, %r23, %r34")
+           (ins "and.b32 %r54, %r51, 15") (ins "shr.u32 %r55, %r51, 4")
+           (ins "add.u32 %r56, %r53, %r55") (ins "and.b32 %r57, %r54, 7"))
+     (for-range 0 4
+       (lambda ((np i64))
+         (let ((dst (rg (fx+ 24 np))))
+           (list (ins (cat "add.u32 %r58, %r56, " (str (fx* np 2))))
+                 (ins "xor.b32 %r58, %r58, %r57") (ins "shl.b32 %r58, %r58, 4")
+                 (ins (cat "shl.b32 " dst ", %r54, 8")) (ins (cat "add.u32 " dst ", " dst ", %r58"))
+                 (ins (cat "add.u32 " dst ", " dst ", 24576")) (ins (cat "add.u32 " dst ", " dst ", %r34")))))
+       nil)))
+
+  ;; Emits 4 unpredicated cp.async.cg loads for part in {0=A(0..3), 1=B(0..3), 2=B(4..7)+commit_group}.
+  (def- dw-cp-part ((stg i64) (part i64)) -> (list str)
+    (let* ((a-p (fx= part 0)) (base (fx* stg (if a-p 8192 16384))) (r0 (if (fx= part 2) 4 0))
+           (sreg (if a-p "%r20" "%r21")) (greg (if a-p "%rd10" "%rd11")) (st (if a-p "%rd12" "%rd14")))
+      (append
+       (for-range r0 (fx+ r0 4)
+         (lambda ((r i64))
+           (list (ins (cat "cp.async.cg.shared.global [" sreg "+" (str (fx+ base (fx* r 2048))) "], [" greg "], 16"))
+                 (ins (cat "add.u64 " greg ", " greg ", " st))))
+         nil)
+       (if (fx= part 2) (list (ins "cp.async.commit_group")) nil))))
+
+  ;; Emits 12 cp.async.cg loads (4 for A, 8 for B, BK=64) into stage stg; predicated and base-clamped when tail-p.
+  (def- dw-cp-stage ((stg i64) (tail-p bool) (kreg str)) -> (list str)
+    (if (not tail-p)
+      (append (dw-cp-part stg 0) (dw-cp-part stg 1) (dw-cp-part stg 2))
+      (append
+       (list (ins (cat "shl.b32 %r50, " kreg ", 6")))
+       (for-range 0 2
+         (lambda ((ab i64))
+           (let ((p (if (fx= ab 0) "%p3" "%p4")) (sr (if (fx= ab 0) "%r20" "%r21"))
+                 (gr (if (fx= ab 0) "%rd10" "%rd11")) (br (if (fx= ab 0) "%rd1" "%rd2"))
+                 (st (if (fx= ab 0) "%rd12" "%rd14")) (kr (if (fx= ab 0) "%r17" "%r28"))
+                 (nr (if (fx= ab 0) 4 8)) (step (if (fx= ab 0) 16 8))
+                 (base (fx* stg (if (fx= ab 0) 8192 16384))))
+             (append
+              (list (ins (cat "add.u32 %r51, %r50, " kr)))
+              (for-range 0 nr
+                (lambda ((r i64))
+                  (list (ins (cat "add.u32 %r53, %r51, " (str (fx* r step)))) (ins "setp.lt.u32 %p5, %r53, %r3")
+                        (ins (cat "and.pred %p0, " p ", %p5")) (ins "selp.u32 %r52, 16, 0, %p0")
+                        (ins (cat "selp.u64 %rd20, " gr ", " br ", %p0"))
+                        (ins (cat "cp.async.cg.shared.global [" sr "+" (str (fx+ base (fx* r 2048))) "], [%rd20], 16, %r52"))
+                        (ins (cat "add.u64 " gr ", " gr ", " st))))
+                nil))))
+         nil))))
+
+  ;; Emits one k16 sub-step ki (0..3) of stage stg with ping-pong B ldmatrix.x4.trans + 16 mma.m16n8k16.
+  (def- dw-compute-ki ((dt sym) (stg i64) (ki i64)) -> (list str)
+    (let ((aoff (fx+ (fx* stg 8192) (fx* ki 2048))) (boff (fx+ (fx* stg 16384) (fx* ki 4096))))
+      (append
+       (list (emit-ldm4 t 64 "%r22" aoff) (emit-ldm4 t 68 "%r23" aoff) (emit-ldm4 t 72 "%r24" boff))
+       (for-range 0 4
+         (lambda ((np i64))
+           (let* ((cb (if (fx= (fxand np 1) 0) 72 76)) (nb (if (fx= (fxand np 1) 0) 76 72))
+                  (c0 (fx* np 8)) (c1 (fx+ 32 c0)))
+             (append
+              (if (fx< np 3) (list (emit-ldm4 t nb (rg (fx+ 25 np)) boff)) nil)
+              (list (emit-mma dt c0 64 cb) (emit-mma dt (fx+ c0 4) 64 (fx+ cb 2))
+                    (emit-mma dt c1 68 cb) (emit-mma dt (fx+ c1 4) 68 (fx+ cb 2))))))
+         nil))))
+
+  ;; Emits all 4 k16 sub-steps (ki=0..3) of stage stg.
+  (def- dw-compute-stage ((dt sym) (stg i64)) -> (list str)
+    (for-range 0 4 (lambda ((ki i64)) (dw-compute-ki dt stg ki)) nil))
+
+  ;; Emits 3-stage 72 KiB dynamic-SMEM mainloop for 64x128x64 Split-K dW (3-way interleaved cp.async).
+  (def- dw-mainloop ((dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (for-range 0 64 (lambda ((i i64)) (list (ins (cat "mov.f32 " (fg i) ", 0f00000000")))) nil)
+      (list (ins "setp.eq.u32 %p0, %r13, 0") (ins "@%p0 bra L_dw_epilogue")
+            (ins "add.u32 %r50, %r10, 64") (ins "setp.le.u32 %p0, %r50, %r1")
+            (ins "add.u32 %r51, %r11, 128") (ins "setp.le.u32 %p1, %r51, %r2") (ins "and.pred %p0, %p0, %p1")
+            (ins "shr.u32 %r52, %r3, 6") (ins "add.u32 %r53, %r12, %r13") (ins "min.u32 %r53, %r53, %r52")
+            (ins "setp.gt.u32 %p1, %r53, %r12") (ins "sub.u32 %r54, %r53, %r12") (ins "selp.u32 %r54, %r54, 0, %p1")
+            (ins "setp.ge.u32 %p1, %r54, 5") (ins "and.pred %p0, %p0, %p1")
+            (ins "sub.u32 %r55, %r54, 2") (ins "div.u32 %r55, %r55, 3") (ins "mul.lo.u32 %r55, %r55, 3")
+            (ins "selp.u32 %r14, %r55, 0, %p0") (ins "@!%p0 bra L_dw_pre_t"))
+      (dw-cp-stage 0 nil "") (dw-cp-stage 1 nil "") (list (ins "bra L_dw_pre_go") "L_dw_pre_t:")
+      (list (ins "mov.u32 %r58, %r12"))
+      (dw-cp-stage 0 t "%r58") (list (ins "cp.async.commit_group") (ins "setp.lt.u32 %p0, 1, %r13")
+                                     (ins "@!%p0 bra L_dw_pre1_sk") (ins "add.u32 %r58, %r12, 1"))
+      (dw-cp-stage 1 t "%r58")
+      (list "L_dw_pre1_sk:" (ins "cp.async.commit_group") "L_dw_pre_go:"
+            (ins "cp.async.wait_group 1") (ins "bar.sync 0") (ins "mov.u32 %r15, 0")
+            (ins "setp.eq.u32 %p0, %r14, 0") (ins "@%p0 bra L_dw_ktail") "L_dw_kfast:")
+      (for-range 0 3
+        (lambda ((stg i64))
+          (let ((ws (fxmod (fx+ stg 2) 3)))
+            (append (dw-cp-part ws 0) (dw-compute-ki dt stg 0)
+                    (dw-cp-part ws 1) (dw-compute-ki dt stg 1)
+                    (dw-cp-part ws 2) (dw-compute-ki dt stg 2)
+                    (dw-compute-ki dt stg 3) (list (ins "cp.async.wait_group 1") (ins "bar.sync 0")))))
+        nil)
+      (list (ins "add.u32 %r15, %r15, 3") (ins "setp.lt.u32 %p0, %r15, %r14") (ins "@%p0 bra L_dw_kfast") "L_dw_ktail:")
+      (for-range 0 3
+        (lambda ((stg i64))
+          (let ((lbl (cat "L_dw_ts_" (str stg))))
+            (append (list (ins "setp.ge.u32 %p0, %r15, %r13") (ins "@%p0 bra L_dw_kdone")
+                          (ins "add.u32 %r58, %r15, 2") (ins "setp.lt.u32 %p0, %r58, %r13")
+                          (ins (cat "@!%p0 bra " lbl)) (ins "add.u32 %r58, %r12, %r58"))
+                    (dw-cp-stage (fxmod (fx+ stg 2) 3) t "%r58")
+                    (list (cat lbl ":") (ins "cp.async.commit_group"))
+                    (dw-compute-stage dt stg)
+                    (list (ins "cp.async.wait_group 1") (ins "bar.sync 0") (ins "add.u32 %r15, %r15, 1")))))
+        nil)
+      (list (ins "bra L_dw_ktail") "L_dw_kdone:" (ins "cp.async.wait_group 0") (ins "bar.sync 0")))))
+
+  ;; Emits Split-K partial store (.cg L2-direct to ws when S > 1) or direct 32x b32 C store (when S == 1).
+  (def- dw-epilogue ((dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (list "L_dw_epilogue:" (ins "setp.eq.u32 %p0, %r7, 1") (ins "@%p0 bra L_dw_store_c")
+            (ins "mul.wide.u32 %rd20, %r8, %r7") (ins "cvt.u64.u32 %rd21, %r9") (ins "add.u64 %rd20, %rd20, %rd21")
+            (ins "shl.b64 %rd20, %rd20, 15") (ins "cvt.u64.u32 %rd21, %r4") (ins "shl.b64 %rd21, %rd21, 4")
+            (ins "add.u64 %rd20, %rd20, %rd21") (ins "add.u64 %rd20, %rd4, %rd20"))
+      (for-range 0 16
+        (lambda ((g i64))
+          (let ((f0 (fx* g 4)))
+            (list (ins (cat "st.global.cg.v4.f32 [%rd20+" (str (fx* g 2048)) "], {"
+                            (fg f0) ", " (fg (fx+ f0 1)) ", " (fg (fx+ f0 2)) ", " (fg (fx+ f0 3)) "}")))))
+        nil)
+      (list (ins "ret") "L_dw_store_c:"
+            (ins "shr.u32 %r50, %r4, 5") (ins "and.b32 %r51, %r4, 31")
+            (ins "shr.u32 %r52, %r50, 1") (ins "shl.b32 %r52, %r52, 5")
+            (ins "and.b32 %r53, %r50, 1") (ins "shl.b32 %r53, %r53, 6")
+            (ins "shr.u32 %r54, %r51, 2") (ins "add.u32 %r52, %r52, %r54") (ins "add.u32 %r52, %r10, %r52")
+            (ins "and.b32 %r55, %r51, 3") (ins "shl.b32 %r55, %r55, 1")
+            (ins "add.u32 %r53, %r53, %r55") (ins "add.u32 %r53, %r11, %r53")
+            (ins "cvt.u64.u32 %rd22, %r2") (ins "shl.b64 %rd22, %rd22, 1"))
+      (for-range 0 2
+        (lambda ((mi i64))
+          (append
+           (list (ins (cat "add.u32 %r56, %r52, " (str (fx* mi 16)))) (ins "setp.lt.u32 %p5, %r56, %r1")
+                 (ins "add.u32 %r57, %r56, 8") (ins "setp.lt.u32 %p6, %r57, %r1")
+                 (ins "mul.wide.u32 %rd20, %r56, %r2") (ins "cvt.u64.u32 %rd21, %r53")
+                 (ins "add.u64 %rd20, %rd20, %rd21") (ins "shl.b64 %rd20, %rd20, 1") (ins "add.u64 %rd20, %rd3, %rd20")
+                 (ins "shl.b64 %rd23, %rd22, 3") (ins "add.u64 %rd21, %rd20, %rd23"))
+           (for-range 0 8
+             (lambda ((ni i64))
+               (let ((cb (fx+ (fx* mi 32) (fx* ni 4))) (boff (fx* ni 16)))
+                 (append
+                  (list (ins (cat "add.u32 %r58, %r53, " (str (fx* ni 8)))) (ins "setp.lt.u32 %p0, %r58, %r2")
+                        (ins "and.pred %p1, %p5, %p0") (ins "and.pred %p2, %p6, %p0"))
+                  (pack2-from-f32 dt "%r59" (fg cb) (fg (fx+ cb 1)))
+                  (pack2-from-f32 dt "%r60" (fg (fx+ cb 2)) (fg (fx+ cb 3)))
+                  (list (ins (cat "@%p1 st.global.b32 [%rd20+" (str boff) "], %r59"))
+                        (ins (cat "@%p2 st.global.b32 [%rd21+" (str boff) "], %r60"))))))
+             nil)))
+        nil)
+      (list (ins "ret")))))
+
+  ;; Emits scalar FP32 fallback for unaligned (+2B) or non-8-aligned M/N (writes C for S==1, ws for S>1).
+  (def- dw-scalar-fallback ((dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (list "L_dw_scalar:"
+            (ins "cvt.u64.u32 %rd12, %r1") (ins "shl.b64 %rd12, %rd12, 1")
+            (ins "cvt.u64.u32 %rd14, %r2") (ins "shl.b64 %rd14, %rd14, 1")
+            (ins "setp.gt.u32 %p13, %r7, 1") (ins "setp.ne.u32 %p0, %r9, 0") (ins "@!%p0 bra L_dw_sc_s0")
+            (ins "@!%p13 ret")
+            (ins "mul.wide.u32 %rd20, %r8, %r7") (ins "cvt.u64.u32 %rd21, %r9") (ins "add.u64 %rd20, %rd20, %rd21")
+            (ins "shl.b64 %rd20, %rd20, 15") (ins "cvt.u64.u32 %rd21, %r4") (ins "shl.b64 %rd21, %rd21, 4")
+            (ins "add.u64 %rd20, %rd20, %rd21") (ins "add.u64 %rd20, %rd4, %rd20") (ins "mov.f32 %f64, 0f00000000"))
+      (for-range 0 16
+        (lambda ((g i64))
+          (list (ins (cat "st.global.cg.v4.f32 [%rd20+" (str (fx* g 2048)) "], {%f64, %f64, %f64, %f64}"))))
+        nil)
+      (list (ins "ret") "L_dw_sc_s0:"
+            (ins "shr.u32 %r50, %r4, 5") (ins "and.b32 %r51, %r4, 31")
+            (ins "shr.u32 %r52, %r50, 1") (ins "shl.b32 %r52, %r52, 5")
+            (ins "and.b32 %r53, %r50, 1") (ins "shl.b32 %r53, %r53, 6")
+            (ins "shr.u32 %r54, %r51, 2") (ins "add.u32 %r52, %r52, %r54") (ins "add.u32 %r52, %r10, %r52")
+            (ins "and.b32 %r55, %r51, 3") (ins "shl.b32 %r55, %r55, 1")
+            (ins "add.u32 %r53, %r53, %r55") (ins "add.u32 %r53, %r11, %r53")
+            (ins "mul.wide.u32 %rd26, %r8, %r7") (ins "shl.b64 %rd26, %rd26, 15")
+            (ins "cvt.u64.u32 %rd21, %r4") (ins "shl.b64 %rd21, %rd21, 4")
+            (ins "add.u64 %rd26, %rd26, %rd21") (ins "add.u64 %rd26, %rd4, %rd26") (ins "mov.u32 %r60, 0")
+            "L_dw_sc_e:" (ins "setp.ge.u32 %p10, %r60, 64") (ins "@%p10 bra L_dw_sc_done")
+            (ins "shr.u32 %r61, %r60, 5") (ins "shl.b32 %r61, %r61, 4")
+            (ins "and.b32 %r62, %r60, 2") (ins "shl.b32 %r62, %r62, 2")
+            (ins "add.u32 %r61, %r61, %r62") (ins "add.u32 %r61, %r52, %r61")
+            (ins "shr.u32 %r62, %r60, 2") (ins "and.b32 %r62, %r62, 7") (ins "shl.b32 %r62, %r62, 3")
+            (ins "and.b32 %r64, %r60, 1") (ins "add.u32 %r62, %r62, %r64") (ins "add.u32 %r62, %r53, %r62")
+            (ins "mov.f32 %f68, 0f00000000") (ins "setp.lt.u32 %p11, %r61, %r1") (ins "setp.lt.u32 %p12, %r62, %r2")
+            (ins "and.pred %p11, %p11, %p12") (ins "@!%p11 bra L_dw_sc_st")
+            (ins "cvt.u64.u32 %rd10, %r61") (ins "shl.b64 %rd10, %rd10, 1") (ins "add.u64 %rd10, %rd1, %rd10")
+            (ins "cvt.u64.u32 %rd11, %r62") (ins "shl.b64 %rd11, %rd11, 1") (ins "add.u64 %rd11, %rd2, %rd11")
+            (ins "mov.u32 %r63, 0")
+            "L_dw_sc_k:" (ins "setp.ge.u32 %p12, %r63, %r3") (ins "@%p12 bra L_dw_sc_st")
+            (ins "ld.global.u16 %h0, [%rd10]") (ins "ld.global.u16 %h1, [%rd11]"))
+      (half-to-f32 dt "%f69" "%h0") (half-to-f32 dt "%f70" "%h1")
+      (list (ins "fma.rn.f32 %f68, %f69, %f70, %f68")
+            (ins "add.u64 %rd10, %rd10, %rd12") (ins "add.u64 %rd11, %rd11, %rd14")
+            (ins "add.u32 %r63, %r63, 1") (ins "bra L_dw_sc_k")
+            "L_dw_sc_st:" (ins "@!%p13 bra L_dw_sc_c")
+            (ins "shr.u32 %r64, %r60, 2") (ins "shl.b32 %r64, %r64, 11")
+            (ins "and.b32 %r65, %r60, 3") (ins "shl.b32 %r65, %r65, 2")
+            (ins "add.u32 %r64, %r64, %r65") (ins "cvt.u64.u32 %rd20, %r64")
+            (ins "add.u64 %rd20, %rd26, %rd20") (ins "st.global.f32 [%rd20], %f68") (ins "bra L_dw_sc_nxt")
+            "L_dw_sc_c:" (ins "@!%p11 bra L_dw_sc_nxt") (f32-to-half dt "%h0" "%f68")
+            (ins "mul.wide.u32 %rd20, %r61, %r2") (ins "cvt.u64.u32 %rd21, %r62")
+            (ins "add.u64 %rd20, %rd20, %rd21") (ins "shl.b64 %rd20, %rd20, 1")
+            (ins "add.u64 %rd20, %rd3, %rd20") (ins "st.global.u16 [%rd20], %h0")
+            "L_dw_sc_nxt:" (ins "add.u32 %r60, %r60, 1") (ins "bra L_dw_sc_e") "L_dw_sc_done:" (ins "ret")))))
+
+  ;; Emits complete Split-K TC backward dW kernel entry.
+  (def- dw-entry ((name str) (dt sym)) -> (list str)
+    (cat-lines (list (dw-head-guards name) (dw-setup t) (dw-mainloop dt)
+                     (dw-epilogue dt) (dw-scalar-fallback dt) (list "}"))))
+
+  ;; Emits complete batched 4-layer Split-K TC backward dW kernel entry (grid.z = 4).
+  (def- dw4-entry ((name str) (dt sym)) -> (list str)
+    (cat-lines (list (dw4-head-guards name) (dw-setup nil) (dw-mainloop dt)
+                     (dw-epilogue dt) (dw-scalar-fallback dt) (list "}"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel Deterministic Split-K Reduction Kernels (1-Layer & Batched 4-Layer)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 64x128 tile row/col base + warp/lane coords for dw_red/dw_red4 (sets r14..r21).
+  (def- dw-red-coords () -> (list str)
+    (list (ins "div.u32 %r14, %r9, %r6") (ins "rem.u32 %r15, %r9, %r6")
+          (ins "shl.b32 %r14, %r14, 6") (ins "shl.b32 %r15, %r15, 7")
+          (ins "shr.u32 %r16, %r4, 5") (ins "and.b32 %r17, %r4, 31")
+          (ins "shr.u32 %r18, %r16, 1") (ins "shl.b32 %r18, %r18, 5")
+          (ins "and.b32 %r19, %r16, 1") (ins "shr.u32 %r20, %r17, 2") (ins "add.u32 %r18, %r18, %r20")
+          (ins "and.b32 %r21, %r17, 3") (ins "shl.b32 %r21, %r21, 1")))
+
+  ;; Emits the shared reduction body (ld.global.ca from L2-resident %rd1=ws, writes %rd2=c; expects %r1=M, %r2=N, %r3=S, %r6=gn).
+  (def- dw-red-body ((dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (list (ins "and.b64 %rd27, %rd2, 3") (ins "setp.ne.u64 %p9, %rd27, 0")
+            (ins "and.b32 %r0, %r2, 1") (ins "setp.ne.u32 %p1, %r0, 0") (ins "or.pred %p9, %p9, %p1")
+            (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+            (ins "mov.u32 %r4, %tid.x") (ins "mov.u32 %r8, %ctaid.x")
+            (ins "shr.u32 %r9, %r8, 3") (ins "and.b32 %r10, %r8, 7")
+            (ins "mul.wide.u32 %rd10, %r9, %r3") (ins "shl.b64 %rd10, %rd10, 15")
+            (ins "shl.b32 %r11, %r10, 11") (ins "shl.b32 %r12, %r4, 4") (ins "add.u32 %r11, %r11, %r12")
+            (ins "cvt.u64.u32 %rd11, %r11") (ins "add.u64 %rd10, %rd10, %rd11") (ins "add.u64 %rd10, %rd1, %rd10")
+            (ins "ld.global.ca.v4.f32 {%f0, %f1, %f2, %f3}, [%rd10]")
+            (ins "ld.global.ca.v4.f32 {%f4, %f5, %f6, %f7}, [%rd10+16384]")
+            (ins "setp.ne.u32 %p0, %r3, 3") (ins "@%p0 bra L_red_gen")
+            (ins "ld.global.ca.v4.f32 {%f8, %f9, %f10, %f11}, [%rd10+32768]")
+            (ins "ld.global.ca.v4.f32 {%f12, %f13, %f14, %f15}, [%rd10+49152]")
+            (ins "ld.global.ca.v4.f32 {%f16, %f17, %f18, %f19}, [%rd10+65536]")
+            (ins "ld.global.ca.v4.f32 {%f20, %f21, %f22, %f23}, [%rd10+81920]"))
+      (for-range 0 8 (lambda ((i i64)) (list (ins (cat "add.f32 " (fg i) ", " (fg i) ", " (fg (fx+ i 8)))))) nil)
+      (for-range 0 8 (lambda ((i i64)) (list (ins (cat "add.f32 " (fg i) ", " (fg i) ", " (fg (fx+ i 16)))))) nil)
+      (list (ins "bra L_red_st") "L_red_gen:" (ins "mov.u32 %r13, 1") "L_red_lp:"
+            (ins "setp.ge.u32 %p0, %r13, %r3") (ins "@%p0 bra L_red_st") (ins "add.u64 %rd10, %rd10, 32768")
+            (ins "ld.global.ca.v4.f32 {%f8, %f9, %f10, %f11}, [%rd10]")
+            (ins "ld.global.ca.v4.f32 {%f12, %f13, %f14, %f15}, [%rd10+16384]"))
+      (for-range 0 8 (lambda ((i i64)) (list (ins (cat "add.f32 " (fg i) ", " (fg i) ", " (fg (fx+ i 8)))))) nil)
+      (list (ins "add.u32 %r13, %r13, 1") (ins "bra L_red_lp") "L_red_st:")
+      (dw-red-coords)
+      (list (ins "add.u32 %r18, %r14, %r18") (ins "shl.b32 %r19, %r19, 6")
+            (ins "shl.b32 %r22, %r10, 3") (ins "add.u32 %r19, %r19, %r22")
+            (ins "add.u32 %r19, %r19, %r21") (ins "add.u32 %r19, %r15, %r19")
+            (ins "cvt.u64.u32 %rd12, %r2") (ins "shl.b64 %rd12, %rd12, 4")
+            (ins "setp.lt.u32 %p2, %r19, %r2") (ins "@%p9 bra L_red_sc"))
+      (for-range 0 2
+        (lambda ((mi i64))
+          (let ((fb (fx* mi 4)) (ro (fx* mi 16)))
+            (append
+             (list (ins (cat "add.u32 %r23, %r18, " (str ro))) (ins "setp.lt.u32 %p3, %r23, %r1")
+                   (ins "and.pred %p3, %p3, %p2") (ins "add.u32 %r24, %r23, 8")
+                   (ins "setp.lt.u32 %p4, %r24, %r1") (ins "and.pred %p4, %p4, %p2")
+                   (ins "mul.wide.u32 %rd14, %r23, %r2") (ins "cvt.u64.u32 %rd15, %r19")
+                   (ins "add.u64 %rd14, %rd14, %rd15") (ins "shl.b64 %rd14, %rd14, 1")
+                   (ins "add.u64 %rd14, %rd2, %rd14") (ins "add.u64 %rd15, %rd14, %rd12"))
+             (pack2-from-f32 dt "%r25" (fg fb) (fg (fx+ fb 1)))
+             (pack2-from-f32 dt "%r26" (fg (fx+ fb 2)) (fg (fx+ fb 3)))
+             (list (ins "@%p3 st.global.b32 [%rd14], %r25") (ins "@%p4 st.global.b32 [%rd15], %r26")))))
+        nil)
+      (list (ins "ret") "L_red_sc:" (ins "add.u32 %r27, %r19, 1") (ins "setp.lt.u32 %p5, %r27, %r2"))
+      (for-range 0 2
+        (lambda ((mi i64))
+          (let ((fb (fx* mi 4)) (ro (fx* mi 16)))
+            (list (ins (cat "add.u32 %r23, %r18, " (str ro))) (ins "setp.lt.u32 %p3, %r23, %r1")
+                  (ins "add.u32 %r24, %r23, 8") (ins "setp.lt.u32 %p4, %r24, %r1")
+                  (ins "mul.wide.u32 %rd14, %r23, %r2") (ins "cvt.u64.u32 %rd15, %r19")
+                  (ins "add.u64 %rd14, %rd14, %rd15") (ins "shl.b64 %rd14, %rd14, 1")
+                  (ins "add.u64 %rd14, %rd2, %rd14") (ins "add.u64 %rd15, %rd14, %rd12")
+                  (ins "and.pred %p6, %p3, %p2") (f32-to-half dt "%h0" (fg fb)) (ins "@%p6 st.global.u16 [%rd14], %h0")
+                  (ins "and.pred %p6, %p3, %p5") (f32-to-half dt "%h1" (fg (fx+ fb 1))) (ins "@%p6 st.global.u16 [%rd14+2], %h1")
+                  (ins "and.pred %p6, %p4, %p2") (f32-to-half dt "%h2" (fg (fx+ fb 2))) (ins "@%p6 st.global.u16 [%rd15], %h2")
+                  (ins "and.pred %p6, %p4, %p5") (f32-to-half dt "%h3" (fg (fx+ fb 3))) (ins "@%p6 st.global.u16 [%rd15+2], %h3"))))
+        nil)
+      (list (ins "ret") "}"))))
+
+  ;; Emits 256-CTA single-layer parallel deterministic Split-K reduction entry.
+  (def- dw-red-entry ((name str) (dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (list (cat ".visible .entry " name "(")
+            "  .param .u64 p_ws, .param .u64 p_ws_len, .param .u64 p_c, .param .u64 p_c_len,"
+            "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_s)"
+            ".maxntid 128, 1, 1" "{"
+            "  .reg .pred %p<12>; .reg .b16 %h<4>; .reg .b32 %r<32>; .reg .b64 %rd<28>; .reg .f32 %f<24>;"
+            (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128")
+            (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "@%p0 trap") (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_s]"))
+      (guard-dim "%r1" "%p0" "%p1") (guard-dim "%r2" "%p0" "%p1")
+      (list (ins "setp.eq.u32 %p0, %r3, 0") (ins "setp.gt.u32 %p1, %r3, 16") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6") (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
+            (ins "mul.wide.u32 %rd16, %r5, %r6") (ins "setp.gt.u64 %p0, %rd16, 8192") (ins "@%p0 trap")
+            (ins "shl.b64 %rd17, %rd16, 3") (ins "mov.u32 %r0, %nctaid.x") (ins "cvt.u64.u32 %rd18, %r0")
+            (ins "setp.ne.u64 %p0, %rd18, %rd17") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd19, %r1, %r2") (ins "setp.gt.u64 %p0, %rd19, 1073741823") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd26, %r3") (ins "mul.lo.u64 %rd26, %rd16, %rd26") (ins "shl.b64 %rd26, %rd26, 13"))
+      (guard-len "p_ws_len" "%rd26" "%p0" "%rd27") (guard-len "p_c_len" "%rd19" "%p0" "%rd27")
+      (guard-align "p_ws" 15 "%p0" "%rd27") (guard-align "p_c" 1 "%p0" "%rd27")
+      (list (ins "shl.b64 %rd26, %rd26, 2") (ins "shl.b64 %rd19, %rd19, 1"))
+      (dw-guard-disjoint "p_c" "%rd19" "p_ws" "%rd26")
+      (list (ins "ld.param.u64 %rd1, [p_ws]") (ins "ld.param.u64 %rd2, [p_c]"))
+      (dw-red-body dt))))
+
+  ;; Emits batched 4-layer parallel deterministic Split-K reduction entry (grid.y = 4 selects ws_i -> c_i).
+  (def- dw-red4-entry ((name str) (dt sym)) -> (list str)
+    (cat-lines
+     (list
+      (list (cat ".visible .entry " name "(")
+            "  .param .u64 p_ws0, .param .u64 p_ws0_len, .param .u64 p_ws1, .param .u64 p_ws1_len,"
+            "  .param .u64 p_ws2, .param .u64 p_ws2_len, .param .u64 p_ws3, .param .u64 p_ws3_len,"
+            "  .param .u64 p_c0, .param .u64 p_c0_len, .param .u64 p_c1, .param .u64 p_c1_len,"
+            "  .param .u64 p_c2, .param .u64 p_c2_len, .param .u64 p_c3, .param .u64 p_c3_len,"
+            "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_s)"
+            ".maxntid 128, 1, 1" "{"
+            "  .reg .pred %p<12>; .reg .b16 %h<4>; .reg .b32 %r<32>; .reg .b64 %rd<28>; .reg .f32 %f<24>;"
+            (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128")
+            (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.y") (ins "setp.ne.u32 %p1, %r0, 4") (ins "or.pred %p0, %p0, %p1")
+            (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+            (ins "@%p0 trap") (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_s]"))
+      (guard-dim "%r1" "%p0" "%p1") (guard-dim "%r2" "%p0" "%p1")
+      (list (ins "setp.eq.u32 %p0, %r3, 0") (ins "setp.gt.u32 %p1, %r3, 16") (ins "or.pred %p0, %p0, %p1") (ins "@%p0 trap")
+            (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6") (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
+            (ins "mul.wide.u32 %rd16, %r5, %r6") (ins "setp.gt.u64 %p0, %rd16, 8192") (ins "@%p0 trap")
+            (ins "shl.b64 %rd17, %rd16, 3") (ins "mov.u32 %r0, %nctaid.x") (ins "cvt.u64.u32 %rd18, %r0")
+            (ins "setp.ne.u64 %p0, %rd18, %rd17") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd19, %r1, %r2") (ins "setp.gt.u64 %p0, %rd19, 1073741823") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd26, %r3") (ins "mul.lo.u64 %rd26, %rd16, %rd26") (ins "shl.b64 %rd26, %rd26, 13")
+            (ins "mov.u32 %r7, %ctaid.y")
+            (ins "setp.eq.u32 %p0, %r7, 0") (ins "@%p0 bra L_r4_0")
+            (ins "setp.eq.u32 %p0, %r7, 1") (ins "@%p0 bra L_r4_1")
+            (ins "setp.eq.u32 %p0, %r7, 2") (ins "@%p0 bra L_r4_2")
+            (ins "ld.param.u64 %rd1, [p_ws3]") (ins "ld.param.u64 %rd20, [p_ws3_len]")
+            (ins "ld.param.u64 %rd2, [p_c3]") (ins "ld.param.u64 %rd22, [p_c3_len]") (ins "bra L_r4_chk")
+            "L_r4_0:" (ins "ld.param.u64 %rd1, [p_ws0]") (ins "ld.param.u64 %rd20, [p_ws0_len]")
+            (ins "ld.param.u64 %rd2, [p_c0]") (ins "ld.param.u64 %rd22, [p_c0_len]") (ins "bra L_r4_chk")
+            "L_r4_1:" (ins "ld.param.u64 %rd1, [p_ws1]") (ins "ld.param.u64 %rd20, [p_ws1_len]")
+            (ins "ld.param.u64 %rd2, [p_c1]") (ins "ld.param.u64 %rd22, [p_c1_len]") (ins "bra L_r4_chk")
+            "L_r4_2:" (ins "ld.param.u64 %rd1, [p_ws2]") (ins "ld.param.u64 %rd20, [p_ws2_len]")
+            (ins "ld.param.u64 %rd2, [p_c2]") (ins "ld.param.u64 %rd22, [p_c2_len]")
+            "L_r4_chk:"
+            (ins "setp.lt.u64 %p0, %rd20, %rd26") (ins "setp.lt.u64 %p1, %rd22, %rd19") (ins "or.pred %p0, %p0, %p1")
+            (ins "and.b64 %rd24, %rd1, 15") (ins "setp.ne.u64 %p1, %rd24, 0") (ins "or.pred %p0, %p0, %p1")
+            (ins "and.b64 %rd24, %rd2, 1") (ins "setp.ne.u64 %p1, %rd24, 0") (ins "or.pred %p0, %p0, %p1")
+            (ins "shl.b64 %rd26, %rd26, 2") (ins "shl.b64 %rd19, %rd19, 1")
+            (ins "mov.pred %p10, %p0"))
+      (dw-disjoint-vs4-or "%rd2" "%rd19" '("p_c0" "p_c1" "p_c2" "p_c3") "%rd19" "%p10" "%r7")
+      (dw-disjoint-vs4-or "%rd2" "%rd19" '("p_ws0" "p_ws1" "p_ws2" "p_ws3") "%rd26" "%p10" "")
+      (list (ins "@%p10 trap"))
+      (dw-red-body dt))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public PTX Entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generates full PTX module for 2-kernel Split-K TC backward dW for target arch.
+  (def dcn-tc-wide-bwd-dw-ptx-for ((arch str) (dt sym)) -> str
+    (dw-ptx-module (list (dw-entry (dcn-tc-wide-bwd-dw-name dt) dt)) arch))
+
+  ;; Generates sm_80 PTX module for 2-kernel Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw-ptx ((dt sym)) -> str
+    (dcn-tc-wide-bwd-dw-ptx-for "sm_80" dt))
+
+  ;; Generates full PTX module for batched 4-layer Split-K TC backward dW for target arch.
+  (def dcn-tc-wide-bwd-dw4-ptx-for ((arch str) (dt sym)) -> str
+    (dw-ptx-module (list (dw4-entry (dcn-tc-wide-bwd-dw4-name dt) dt)) arch))
+
+  ;; Generates sm_80 PTX module for batched 4-layer Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw4-ptx ((dt sym)) -> str
+    (dcn-tc-wide-bwd-dw4-ptx-for "sm_80" dt))
+
+  ;; Generates full PTX module for single-layer parallel deterministic Split-K dW reduction for target arch.
+  (def dcn-tc-wide-bwd-dw-red-ptx-for ((arch str) (dt sym)) -> str
+    (dw-ptx-module (list (dw-red-entry (dcn-tc-wide-bwd-dw-red-name dt) dt)) arch))
+
+  ;; Generates sm_80 PTX module for single-layer parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red-ptx ((dt sym)) -> str
+    (dcn-tc-wide-bwd-dw-red-ptx-for "sm_80" dt))
+
+  ;; Generates full PTX module for batched 4-layer parallel deterministic Split-K dW reduction for target arch.
+  (def dcn-tc-wide-bwd-dw-red4-ptx-for ((arch str) (dt sym)) -> str
+    (dw-ptx-module (list (dw-red4-entry (dcn-tc-wide-bwd-dw-red4-name dt) dt)) arch))
+
+  ;; Generates sm_80 PTX module for batched 4-layer parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red4-ptx ((dt sym)) -> str
+    (dcn-tc-wide-bwd-dw-red4-ptx-for "sm_80" dt)))

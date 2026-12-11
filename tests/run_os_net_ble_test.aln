@@ -971,10 +971,260 @@
     ok))
 
 ;; ---------------------------------------------------------------------------
-;; 8. Entrypoint
+;; 8. Section 7 -- Deep Security & Correctness Regression Pins (Suites 17-21)
 ;; ---------------------------------------------------------------------------
 
-;; Run all 16 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
+;; Verify ble_drv slice-state, identity, CID, and ceiling enforcement on SDU mint/take/URB/repost.
+(def- test-ble-drv-hardening-regress () -> bool !io
+  (let* ((ok t)
+         (d-rev (res/ok-val (bdrv/ble-drv-new 1 2 1)))
+         (c-ok (mk-rx-comp 2 1 2 4 0 1 "ok"))
+         (c-xradio (wlabi/make-wlrxcompletion 9 2 1 2 0 0 0 0 0 1 2 4 0 1 0 0 0 "x"))
+         (c-coc (mk-rx-comp 2 1 2 64 0 0 "coc"))
+         (c-badcg (mk-rx-comp 2 0 2 4 0 0 "cg0"))
+         (c-bigseq (mk-rx-comp 2 1 2 4 (fx+ (wlabi/WL-ACC-MAX-ID) 1) 0 "big"))
+         (d-gr (bdrv/ble-drv-grant-rx-slice d-rev))
+         (d-paused (car (bdrv/ble-drv-pause-and-drain-bulk-in d-gr)))
+         (ok (chk (err-has-p (bdrv/ble-drv-mint-sdu-handle d-rev c-ok) "ERR_STATE")
+                  "ble_drv mint-sdu-handle rejected while bus-revoked" ok))
+         (ok (chk (err-has-p (bdrv/ble-drv-mint-sdu-handle d-paused c-ok) "ERR_STATE")
+                  "ble_drv mint-sdu-handle rejected while bulk-in-refill-paused" ok))
+         (ok (chk (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr c-xradio) "ERR_STALE")
+                  "ble_drv mint-sdu-handle rejects cross-boot/radio completion" ok))
+         (ok (chk (and (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr c-coc) "ERR_ARG")
+                       (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr c-badcg) "ERR_ARG")
+                       (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr c-bigseq) "ERR_ARG"))
+                  "ble_drv mint-sdu-handle rejects CoC CID, conn-gen=0 & sdu-seq overflow" ok))
+         (ok (chk (err-has-p (bdrv/ble-drv-take-sdu d-rev 1 1 4 0) "ERR_STATE")
+                  "ble_drv take-sdu rejected while bus-revoked" ok))
+         (ok (chk (fx= (bdrv/bledrvstate-pending-pre-enc-urbs (bdrv/ble-drv-record-pre-enc-urb d-rev)) 0)
+                  "ble_drv record-pre-enc-urb ignores URBs while bus-revoked" ok))
+         (ok (chk (err-has-p (bdrv/ble-drv-repost-rx d-gr 0 (fx+ (wlabi/WL-ACC-MAX-ID) 1)) "ERR_ARG")
+                  "ble_drv repost-rx rejects gen exceeding WL-ACC-MAX-ID" ok)))
+    ok))
+
+;; Verify ble_hci 0x0F/0x21 fencing, empty continuation fencing, RPA slot/ts checks & cmd-status cleanup.
+(def- test-ble-hci-hardening-regress () -> bool !io
+  (let* ((ok t)
+         (h-enc (bled/bledradiostate-hci (mk-encrypted-radio nil)))
+         (p-0f (hci/ble-hci-intake-acl-frag h-enc (hci/BLE-PB-FIRST-FLUSH)
+                                            (mk-l2cap 4 (cat (bytes-byte 15) "AB"))))
+         (p-21 (hci/ble-hci-intake-acl-frag h-enc (hci/BLE-PB-FIRST-FLUSH)
+                                            (mk-l2cap 4 (cat (bytes-byte 33) "AB"))))
+         (ok (chk (and (err-has-p (cdr p-0f) "unsolicited_att_rsp_fenced") (hci-both-fenced-p (car p-0f))
+                       (err-has-p (cdr p-21) "unsolicited_att_rsp_fenced") (hci-both-fenced-p (car p-21)))
+                  "ble_hci fences unsolicited 0x0F & 0x21 ATT responses" ok))
+         (part1 (mk-l2cap-hdr 6 4 (cat (bytes-byte (hci/ATT-OP-HANDLE-VALUE-NTF)) (u16-le 23))))
+         (h-mid (car (hci/ble-hci-intake-acl-frag h-enc (hci/BLE-PB-FIRST-FLUSH) part1)))
+         (p-empty (hci/ble-hci-intake-acl-frag h-mid (hci/BLE-PB-CONT) ""))
+         (ok (chk (and (err-has-p (cdr p-empty) "empty_continuation_fenced")
+                       (hci-both-fenced-p (car p-empty)))
+                  "ble_hci fences empty 0-byte PB=0b01 continuation" ok))
+         (h0 (hci/ble-hci-state-new 4 t t))
+         (good-p (cat (bytes-byte 18) (bytes-byte 52) (bytes-byte 86)))
+         (irk (wlabi/make-keyslotid 1 1))
+         (out (wlabi/make-keyslotid 2 1))
+         (ok (chk (and (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 0 irk out) "ERR_ARG")
+                       (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 1000
+                                    (wlabi/make-keyslotid 0 1) out) "ERR_ARG")
+                       (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 1000
+                                    (wlabi/make-keyslotid 1 0) out) "ERR_ARG")
+                       (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 1000 irk irk) "ERR_ARG"))
+                  "ble_hci RPA rejects now-ms=0, invalid KeySlotId & aliased slots" ok))
+         (h-u1 (car (hci/ble-hci-rearm-handle h0 64)))
+         (h-u2 (res/ok-val (hci/ble-hci-arm-enable-encryption h-u1)))
+         (h-u3 (hci/ble-hci-uart-latch-evt-byte0 h-u2 4))
+         (h-u4 (hci/ble-hci-on-enable-enc-cmd-status h-u3 12))
+         (ok (chk (and (not (hci/bleconnctrl-partial-evt-enc-pending (hci/blehcistate-ctrl h-u4)))
+                       (fx= (hci/bleconnctrl-partial-evt-odd-epoch (hci/blehcistate-ctrl h-u4)) 0))
+                  "ble_hci non-zero enable-enc cmd-status clears UART H4 event latch" ok)))
+    ok))
+
+;; Verify GATT Step 5 0x1801 isolation, ATT_MTU read-rsp cap, timeout invalidation, Lane C & MTU clamp.
+(def- test-ble-gatt-hardening-regress () -> bool !io
+  (let* ((ok t)
+         (g0 (res/ok-val (gatt/gatt-state-new 1 1 247 12 15 1048576)))
+         (h16 (mk-bytes 16 187 (strbuf-new 16)))
+         (g1 (res/ok-val (gatt/gatt-rc-step1-pre-hash g0 h16)))
+         (g2 (car (res/ok-val (gatt/gatt-rc-step2-verify-ctrl-handles g1 10 20 11 12 15))))
+         (g3 (res/ok-val (gatt/gatt-rc-step3-ctrl-written g2)))
+         (g4 (res/ok-val (gatt/gatt-rc-step4-verify-post-ctrl g3 h16 1 2)))
+         (ok (chk (and (err-has-p (gatt/gatt-rc-step5-record-discovery g4
+                                    (list (gatt/make-gattdiscoveredsvc 10 20 6157 "")) nil) "ERR_ARG")
+                       (err-has-p (gatt/gatt-rc-step5-record-discovery g4
+                                    (list (gatt/make-gattdiscoveredsvc 21 30 (gatt/UUID-GATT-SVC) "")) nil)
+                                  "ERR_ARG")
+                       (err-has-p (gatt/gatt-rc-step5-record-discovery g4
+                                    (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+                                    (list (gatt/make-gattdiscoveredchar 14 15 0 8 11049 ""))) "ERR_ARG")
+                       (err-has-p (gatt/gatt-rc-step5-record-discovery g4
+                                    (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+                                    (list (gatt/make-gattdiscoveredchar 23 22 0 2 10807 ""))) "ERR_ARG"))
+                  "GATT RC Step 5 rejects 0x1801 overlap, CSF/CCCD char handles & inverted handles" ok))
+         (g5 (res/ok-val (gatt/gatt-rc-step5-record-discovery g4
+                           (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+                           (list (gatt/make-gattdiscoveredchar 22 23 24 2 10807 "")))))
+         (g6 (res/ok-val (gatt/gatt-rc-step6-verify-final-hash g5 h16)))
+         (g-rd (car (res/ok-val (gatt/gatt-build-read-req g6 23))))
+         (big-rsp (cat (bytes-byte (hci/ATT-OP-READ-RSP)) (mk-bytes 30 65 (strbuf-new 30))))
+         (ok (chk (err-has-p (cdr (gatt/gatt-on-att-response g-rd big-rsp)) "gatt_read_rsp_exceeds_mtu")
+                  "GATT rejects ATT_READ_RSP exceeding negotiated ATT_MTU" ok))
+         (g-to (gatt/gatt-on-timeout g6))
+         (ok (chk (and (not (gatt/gattclientstate-db-verified g-to))
+                       (fx= (gatt/gattclientstate-rc-step g-to) (gatt/RC-STEP-INIT))
+                       (null (gatt/gattclientstate-services g-to))
+                       (null (gatt/gattclientstate-chars g-to)))
+                  "gatt-on-timeout clears db-verified, resets rc-step & discards cached handles" ok))
+         (sc-ind (cat (bytes-byte (hci/ATT-OP-HANDLE-VALUE-IND)) (u16-le 11) (u16-le 21) (u16-le 30)))
+         (ok (chk (and (err-has-p (gatt/gatt-lane-c-on-peer-att g6 sc-ind)
+                                  "gatt_service_changed_must_disconnect_no_cfm")
+                       (err-has-p (gatt/gatt-lane-c-on-peer-att g-to
+                                    (cat (bytes-byte (hci/ATT-OP-READ-REQ)) (u16-le 23))) "ERR_STATE")
+                       (err-has-p (gatt/gatt-lane-c-on-peer-att g6
+                                    (cat (bytes-byte (hci/ATT-OP-WRITE-REQ)) (u16-le 23)
+                                         (mk-bytes 30 65 (strbuf-new 30)))) "ERR_SIZE"))
+                  "gatt-lane-c-on-peer-att refuses Service Changed CFM, fenced state & >MTU PDU" ok))
+         (m100 (car (res/ok-val (gatt/gatt-build-mtu-req g6 100))))
+         (g-m (res/ok-val (gatt/gatt-on-mtu-rsp m100 (cat (bytes-byte 3) (u16-le 247)) 247)))
+         (ok (chk (fx= (gatt/gattclientstate-mtu g-m) 100)
+                  "gatt-on-mtu-rsp clamps negotiated MTU to client-advertised client-mtu" ok)))
+    ok))
+
+;; Verify LESC 2-byte Pairing Failed, RFU AuthReq, reflected addr, single-bind, peer IOcapB & consent checks.
+(def- test-ble-lesc-hardening-regress () -> bool !io
+  (let* ((ok t)
+         (own-a (mk-bytes 6 17 (strbuf-new 6)))
+         (peer-a (mk-bytes 6 34 (strbuf-new 6)))
+         (ok (chk (err-has-p (lesc/ble-lesc-parse-pairing-rsp (cat (bytes-byte 5) (bytes-byte 3)))
+                             "ERR_NET_PROTO")
+                  "LESC parse-pairing-rsp recognizes 2-byte SMP Pairing Failed as ERR_NET_PROTO" ok))
+         (ok (chk (err-has-p (lesc/ble-lesc-validate-pairing-params
+                               (lesc/make-blepairingparams 1 0 76 16 0 0) 1) "ERR_NET_PROTO")
+                  "LESC rejects reserved RFU AuthReq bits (0x40/0x80)" ok))
+         (ok (chk (err-has-p (lesc/ble-lesc-session-new 1 2 1 1 own-a 1 own-a (mk-lesc-slots)) "ERR_ARG")
+                  "LESC rejects reflected own/peer BLE address" ok))
+         (s0 (res/ok-val (lesc/ble-lesc-session-new 1 2 1 1 own-a 1 peer-a (mk-lesc-slots))))
+         (s1 (car (res/ok-val (lesc/ble-lesc-start-pairing s0 1))))
+         ;; Peer responds with KeyboardDisplay (0x04)
+         (rsp-kd (cat (bytes-byte 2) (bytes-byte 4) (bytes-byte 0) (bytes-byte 12)
+                      (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
+         (s2 (res/ok-val (lesc/ble-lesc-on-pairing-rsp s1 rsp-kd 1)))
+         (s3 (car (res/ok-val (lesc/ble-lesc-on-public-key s2 (mk-bytes 32 51 (strbuf-new 32))
+                                (mk-bytes 32 68 (strbuf-new 32))
+                                (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                                     (mk-bytes 32 102 (strbuf-new 32)))))))
+         (cb (mk-bytes 16 119 (strbuf-new 16)))
+         (s4 (res/ok-val (lesc/ble-lesc-on-confirm s3 (cat (bytes-byte 3) cb))))
+         (s5 (car (res/ok-val (lesc/ble-lesc-on-random s4 (mk-bytes 16 153 (strbuf-new 16))
+                                (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16)))))))
+         (s5b (res/ok-val (lesc/ble-lesc-bind-crypto-f4-g2 s5 cb 123456)))
+         (ok (chk (err-has-p (lesc/ble-lesc-bind-crypto-f4-g2 s5b cb 123456) "ERR_STATE")
+                  "LESC bind-crypto-f4-g2 rejects overwriting already-bound Cb" ok))
+         (bad-dom (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WLAND) 1 1 2 1 1 2 60000
+                    (mk-bytes 32 199 (strbuf-new 32))))
+         (zero-dig (wlabi/make-wlconsentreservation 1 (wlabi/DOM-BLED) 1 1 2 1 1 2 60000
+                     (mk-bytes 32 0 (strbuf-new 32))))
+         (ok (chk (and (err-has-p (lesc/ble-lesc-verify-confirm-and-consent s5b bad-dom 1000) "ERR_PERM")
+                       (err-has-p (lesc/ble-lesc-verify-confirm-and-consent s5b zero-dig 1000) "ERR_ARG")
+                       (err-has-p (lesc/ble-lesc-verify-confirm-and-consent s5b (mk-consent 1 2 60000) 0)
+                                  "ERR_ARG"))
+                  "LESC rejects DOM-WLAND consent, all-zero digest & now-ms=0" ok))
+         (f6-pr (res/ok-val (lesc/ble-lesc-verify-confirm-and-consent s5b (mk-consent 1 2 60000) 1000)))
+         (eb-op (car (cdr (cdr f6-pr))))
+         (eb-uses-kd (match eb-op
+                       ((wlabi/WlOpAes128Cmac _ msg _) (fx= (byte msg 50) 4))
+                       (_ nil)))
+         (ok (chk eb-uses-kd "LESC f6 Eb uses peer actual KeyboardDisplay (0x04) IOcapB" ok))
+         (eb (mk-bytes 16 136 (strbuf-new 16)))
+         (s6b (res/ok-val (lesc/ble-lesc-bind-crypto-f6 (car f6-pr) eb)))
+         (ok (chk (err-has-p (lesc/ble-lesc-bind-crypto-f6 s6b eb) "ERR_STATE")
+                  "LESC bind-crypto-f6 rejects overwriting already-bound Eb" ok))
+         ;; Broker LESC verify-confirm-and-consent rejects stale attach-gen or rf-power-epoch
+         (r0 (res/ok-val (bled/bled-open-connection
+                           (mk-active-radio (wlp/WL-QUAL-HCI-HANDLE-DRAIN) nil)
+                           64 12 15 247 1048576)))
+         (r1 (car (res/ok-val (bled/bled-lesc-start r0 1 own-a 1 peer-a (mk-lesc-slots) 1))))
+         (r2 (res/ok-val (bled/bled-lesc-on-pairing-rsp r1 rsp-kd 1)))
+         (r3 (car (res/ok-val (bled/bled-lesc-on-public-key r2 (mk-bytes 32 51 (strbuf-new 32))
+                                (mk-bytes 32 68 (strbuf-new 32))
+                                (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                                     (mk-bytes 32 102 (strbuf-new 32)))))))
+         (r4 (res/ok-val (bled/bled-lesc-on-confirm r3 (cat (bytes-byte 3) cb))))
+         (r5 (car (res/ok-val (bled/bled-lesc-on-random r4 (mk-bytes 16 153 (strbuf-new 16))
+                                (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16)))))))
+         (r6 (res/ok-val (bled/bled-lesc-bind-crypto-f4-g2 r5 cb 123456)))
+         (bad-att (wlabi/make-wlconsentreservation 1 (wlabi/DOM-BLED) 1 1 2 9 1 2 60000
+                    (mk-bytes 32 199 (strbuf-new 32))))
+         (bad-rf (wlabi/make-wlconsentreservation 1 (wlabi/DOM-BLED) 1 1 2 1 1 9 60000
+                   (mk-bytes 32 199 (strbuf-new 32))))
+         (ok (chk (and (err-has-p (bled/bled-lesc-verify-confirm-and-consent r6 bad-att 1000) "ERR_PERM")
+                       (err-has-p (bled/bled-lesc-verify-confirm-and-consent r6 bad-rf 1000) "ERR_PERM"))
+                  "bled-lesc-verify-confirm-and-consent rejects stale attach-gen & rf-power-epoch" ok)))
+    ok))
+
+;; Verify bled SDU/fencing, ATT rsp checks, ticket bindings, finalize-terminal GATT fence & broker monotonicity.
+(def- test-bled-hardening-regress () -> bool !io
+  (let* ((ok t)
+         (r-act (mk-active-radio (wlp/WL-QUAL-HCI-HANDLE-DRAIN) nil))
+         (ok (chk (err-has-p (cdr (bled/bled-consume-sdu r-act (mk-rx-comp 2 0 0 6 0 0 "smp"))) "ERR_STATE")
+                  "bled-consume-sdu rejects CID 6 SMP on unconnected radio" ok))
+         (r-v (mk-verified-radio))
+         ;; Stale conn-gen does not fence live connection; bad SMP len fences
+         (stale-pr (bled/bled-consume-sdu r-v (mk-rx-comp 2 99 2 4 5 0 "x")))
+         (ok (chk (and (err-has-p (cdr stale-pr) "ERR_STALE")
+                       (not (hci-both-fenced-p (bled/bledradiostate-hci (car stale-pr)))))
+                  "bled-consume-sdu rejects stale conn-gen without fencing live connection" ok))
+         (smp-big (bled/bled-consume-sdu r-v (mk-rx-comp 2 1 2 6 0 0 (mk-bytes 66 1 (strbuf-new 66)))))
+         (ok (chk (and (err-has-p (cdr smp-big) "ERR_SIZE")
+                       (hci-both-fenced-p (bled/bledradiostate-hci (car smp-big))))
+                  "bled-consume-sdu rejects >65B SMP SDU and fences" ok))
+         ;; Wrong-opcode ATT response when gatt op-pending=nil fences
+         (r-arm (res/ok-val (bled/bled-arm-att-request r-v (hci/ATT-OP-READ-REQ))))
+         (wr-rsp (bled/bled-consume-sdu r-arm (mk-rx-comp 2 1 2 4 0 1 (bytes-byte (hci/ATT-OP-WRITE-RSP)))))
+         (ok (chk (and (err-has-p (cdr wr-rsp) "ERR_NET_PROTO")
+                       (hci-both-fenced-p (bled/bledradiostate-hci (car wr-rsp))))
+                  "bled-consume-sdu rejects wrong-opcode ATT response and fences" ok))
+         ;; Subscribe refuses 0x1801 control handles
+         (ok (chk (and (err-has-p (bled/bled-gatt-subscribe-handle r-v 11) "ERR_RIGHTS")
+                       (err-has-p (bled/bled-gatt-subscribe-handle r-v 12) "ERR_RIGHTS")
+                       (err-has-p (bled/bled-gatt-subscribe-handle r-v 15) "ERR_RIGHTS"))
+                  "bled-gatt-subscribe-handle refuses 0x1801 control handles" ok))
+         ;; Post fragment rejects forged Lane A / zero-digest ticket
+         (rd-pdu (cat (bytes-byte (hci/ATT-OP-READ-REQ)) (u16-le 23)))
+         (sealed (res/ok-val (bled/bled-seal-att-op r-v 1 1 60000 1000 5 1 rd-pdu 27)))
+         (bad-tkt (wlabi/make-wltxticket 1 2 1 2 1 1 (hci/BLE-LANE-A-PRE-ENC) 0 0 (hci/BLE-CID-SMP)
+                    0 1 0 1 2 0 0 0 nil (mk-bytes 32 7 (strbuf-new 32))))
+         (zero-tkt (wlabi/make-wltxticket 1 2 1 2 1 1 (hci/BLE-LANE-B-APP-ATT) 0 0 (hci/BLE-CID-ATT)
+                     1 1 0 1 2 0 0 0 nil (mk-bytes 32 0 (strbuf-new 32))))
+         (ok (chk (and (err-has-p (cdr (bled/bled-post-att-fragment (car sealed) bad-tkt nil)) "ERR_STALE")
+                       (err-has-p (cdr (bled/bled-post-att-fragment (car sealed) zero-tkt nil)) "ERR_STALE"))
+                  "bled-post-att-fragment rejects Lane A / SMP / zero-digest ticket" ok))
+         ;; Direct bled-finalize-terminal without rfkill-terminal fences GATT too
+         (r-ft (bled/bled-finalize-terminal r-v t))
+         (g-ft (unwrap-gatt (bled/bledradiostate-gatt r-ft)))
+         (ok (chk (and (fx= (bled/bledradiostate-term-commit-word r-ft) (bled/BLED-TERM-FAILED-CONTAINMENT))
+                       (gatt/gattclientstate-fenced g-ft)
+                       (not (gatt/gattclientstate-db-verified g-ft)))
+                  "bled-finalize-terminal fences GATT and clears db-verified on forced containment" ok))
+         ;; Broker register-radio boot-id check & put-radio cap-slot-epoch rollback check
+         (br0 (bled/bled-broker-new 1 8))
+         (ok (chk (err-has-p (bled/bled-broker-register-radio br0 (bled/bled-radio-new 99 2 1 145 4 nil))
+                             "ERR_PERM")
+                  "bled-broker-register-radio rejects cross-boot radio" ok))
+         (r-c1 (res/ok-val (bled/bled-register-cap-slot r-act 1 1)))
+         (r-c2 (res/ok-val (bled/bled-register-cap-slot r-c1 1 2)))
+         (r-rb (res/ok-val (bled/bled-register-cap-slot
+                             (res/ok-val (bled/bled-register-cap-slot r-c1 2 1)) 3 1)))
+         (br1 (res/ok-val (bled/bled-broker-register-radio br0 r-c2)))
+         (ok (chk (err-has-p (bled/bled-broker-put-radio br1 r-rb) "ERR_STATE")
+                  "bled-broker-put-radio rejects cap-slot-epoch rollback" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all 21 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
 (def xa-cli-main () -> i64 !io
   (let* ((p1 (test-ble-drv-rx-and-tx))
          (p2 (test-ble-drv-sdu-handles-and-gap))
@@ -992,7 +1242,13 @@
          (p14 (test-h6-m2-l2-att-sealed-op))
          (p15 (test-m5-exhaustion-and-m6-two-phase-rfkill))
          (p16 (test-h3-broker-put-monotonicity))
-         (all-ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16)))
+         (p17 (test-ble-drv-hardening-regress))
+         (p18 (test-ble-hci-hardening-regress))
+         (p19 (test-ble-gatt-hardening-regress))
+         (p20 (test-ble-lesc-hardening-regress))
+         (p21 (test-bled-hardening-regress))
+         (all-ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16
+                      p17 p18 p19 p20 p21)))
     (if all-ok
-      (progn (print "[PASS] run_os_net_ble_test: all 16 BLE 5.x adversarial test suites passed") 0)
+      (progn (print "[PASS] run_os_net_ble_test: all 21 BLE 5.x adversarial test suites passed") 0)
       (progn (print-err "[FAIL] run_os_net_ble_test: one or more BLE 5.x test suites failed") 1))))

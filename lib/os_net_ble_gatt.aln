@@ -150,7 +150,7 @@
     (csf-bit0-verified bool) (cccd-ind-verified bool)
     (services (list GattDiscoveredSvc)) (chars (list GattDiscoveredChar))
     (op-pending bool) (pending-opcode i64) (pending-handle i64)
-    (bytes-used i64) (byte-quota i64))
+    (bytes-used i64) (byte-quota i64) (req-mtu i64))
 
   ;; Deterministic HCI ACL fragment carrying L2CAP payload bytes and PB flag (0 first, 1 cont).
   (struct GattAclFrag
@@ -197,27 +197,50 @@
            ((sb !strbuf) (strbuf-push-byte! sb err-code)))
       (strbuf-to-str sb)))
 
-  ;; Validate every discovered service entry has a well-ordered 16-bit handle range.
-  (def- valid-svcs-p ((xs (list GattDiscoveredSvc))) -> bool
+  ;; True iff handle h targets a protected 0x1801 Generic Attribute control handle or range.
+  (def- ctrl-handle-overlap-p ((h i64) (st GattClientState)) -> bool
+    (let ((lo (gattclientstate-gatt-svc-start-h st))
+          (hi (gattclientstate-gatt-svc-end-h st))
+          (sc (gattclientstate-svc-changed-val-h st)))
+      (or (fx= h (gattclientstate-grant-svc-changed-cccd-h st))
+          (fx= h (gattclientstate-grant-csf-h st))
+          (and (fx> sc 0) (fx= h sc))
+          (and (fx> lo 0) (fx>= h lo) (fx<= h hi)))))
+
+  ;; Validate every discovered service has a valid range disjoint from the 0x1801 control service.
+  (def- valid-svcs-p ((xs (list GattDiscoveredSvc)) (st GattClientState)) -> bool
     (if (null xs)
       t
-      (let ((s (car xs)))
-        (if (and (valid-handle-p (gattdiscoveredsvc-start-h s))
-                 (valid-handle-p (gattdiscoveredsvc-end-h s))
-                 (fx<= (gattdiscoveredsvc-start-h s) (gattdiscoveredsvc-end-h s)))
-          (valid-svcs-p (cdr xs))
+      (let* ((s (car xs))
+             (lo (gattdiscoveredsvc-start-h s))
+             (hi (gattdiscoveredsvc-end-h s))
+             (g-lo (gattclientstate-gatt-svc-start-h st))
+             (g-hi (gattclientstate-gatt-svc-end-h st))
+             (overlaps-gatt (and (fx> g-lo 0) (not (or (fx< hi g-lo) (fx> lo g-hi))))))
+        (if (and (valid-handle-p lo)
+                 (valid-handle-p hi)
+                 (fx<= lo hi)
+                 (not (fx= (gattdiscoveredsvc-uuid16 s) (UUID-GATT-SVC)))
+                 (not overlaps-gatt))
+          (valid-svcs-p (cdr xs) st)
           nil))))
 
-  ;; Validate every discovered characteristic has valid declaration, value, and optional CCCD handles.
-  (def- valid-chars-p ((xs (list GattDiscoveredChar))) -> bool
+  ;; Validate every discovered characteristic has strictly ordered handles disjoint from 0x1801 controls.
+  (def- valid-chars-p ((xs (list GattDiscoveredChar)) (st GattClientState)) -> bool
     (if (null xs)
       t
       (let* ((c (car xs))
+             (dh (gattdiscoveredchar-decl-h c))
+             (vh (gattdiscoveredchar-val-h c))
              (cccd (gattdiscoveredchar-cccd-h c)))
-        (if (and (valid-handle-p (gattdiscoveredchar-decl-h c))
-                 (valid-handle-p (gattdiscoveredchar-val-h c))
-                 (or (fx= cccd 0) (valid-handle-p cccd)))
-          (valid-chars-p (cdr xs))
+        (if (and (valid-handle-p dh)
+                 (valid-handle-p vh)
+                 (fx< dh vh)
+                 (or (fx= cccd 0) (and (valid-handle-p cccd) (fx> cccd vh)))
+                 (not (ctrl-handle-overlap-p dh st))
+                 (not (ctrl-handle-overlap-p vh st))
+                 (or (fx= cccd 0) (not (ctrl-handle-overlap-p cccd st))))
+          (valid-chars-p (cdr xs) st)
           nil))))
 
   ;; Return the maximum permitted L2CAP SDU length for fixed BLE CIDs, or 0 if unsupported.
@@ -241,7 +264,8 @@
       (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
       (gattclientstate-final-hash st) (gattclientstate-csf-bit0-verified st)
       (gattclientstate-cccd-ind-verified st) (gattclientstate-services st)
-      (gattclientstate-chars st) pend op h used (gattclientstate-byte-quota st)))
+      (gattclientstate-chars st) pend op h used (gattclientstate-byte-quota st)
+      (gattclientstate-req-mtu st)))
 
   ;; Invalidate cached handles, set db-gen to next-db, clear db-verified/op-pending, and fence for disconnect.
   (def- fence-invalidate-db ((st GattClientState) (next-db i64)) -> GattClientState
@@ -251,7 +275,8 @@
       (RC-STEP-INIT) nil t t
       (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
       0 0 0 "" "" "" nil nil nil nil nil 0 0
-      (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)))
+      (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)
+      (gattclientstate-req-mtu st)))
 
   ;; --- 4. Client State Initialization & 6-Step Robust-Caching Bootstrap (Lane B-Boot) ---
 
@@ -274,7 +299,8 @@
        (res/Ok
          (make-gattclientstate
            conn-gen db-gen (GATT-MTU-MIN) nil (RC-STEP-INIT) nil nil nil
-           grant-cccd-h grant-csf-h 0 0 0 "" "" "" nil nil nil nil nil 0 0 0 byte-quota)))))
+           grant-cccd-h grant-csf-h 0 0 0 "" "" "" nil nil nil nil nil 0 0 0 byte-quota
+           (GATT-MTU-MIN))))))
 
   ;; Step 1: record the 16-byte pre-control Database Hash (0x2B2A) read by UUID before any write.
   (def gatt-rc-step1-pre-hash ((st GattClientState) (hash16 str)) -> (res/Result GattClientState str)
@@ -297,7 +323,7 @@
            nil nil (gattclientstate-services st) (gattclientstate-chars st)
            (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st))))))
+           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
 
   ;; Step 2: verify discovered 0x1801 control handles and record Service Changed value handle before emitting writes.
   (def gatt-rc-step2-verify-ctrl-handles ((st GattClientState) (svc-start i64) (svc-end i64)
@@ -342,7 +368,7 @@
                            nil nil (gattclientstate-services st) (gattclientstate-chars st)
                            (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
                            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-                           (gattclientstate-byte-quota st))))
+                           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))
            (res/Ok (cons next-st (list csf-pdu cccd-pdu))))))))
 
   ;; Step 3: record confirmed completion of the CSF and Service Changed CCCD writes.
@@ -365,7 +391,7 @@
            (gattclientstate-services st) (gattclientstate-chars st)
            (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st))))))
+           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
 
   ;; Step 4: verify post-control Database Hash equality, CSF bit 0 = 1, and Service Changed CCCD = 0x0002.
   (def gatt-rc-step4-verify-post-ctrl ((st GattClientState) (post-hash16 str)
@@ -394,7 +420,7 @@
            t t (gattclientstate-services st) (gattclientstate-chars st)
            (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st))))))
+           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
 
   ;; Step 5: record bounded UUID-filtered services (<= 32) and characteristics (<= 128) while db-verified stays nil.
   (def gatt-rc-step5-record-discovery ((st GattClientState) (svcs (list GattDiscoveredSvc))
@@ -407,7 +433,7 @@
       ((or (fx> (len svcs) (GATT-MAX-SERVICES))
            (fx> (len chars) (GATT-MAX-CHARS)))
        (res/Err "ERR_LIMIT: gatt_discovery_pool_exceeded"))
-      ((or (not (valid-svcs-p svcs)) (not (valid-chars-p chars)))
+      ((or (not (valid-svcs-p svcs st)) (not (valid-chars-p chars st)))
        (res/Err "ERR_ARG: gatt_discovery_invalid_handles"))
       (t
        (res/Ok
@@ -423,7 +449,7 @@
            (gattclientstate-csf-bit0-verified st) (gattclientstate-cccd-ind-verified st)
            svcs chars (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st))))))
+           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
 
   ;; Step 6: verify final post-discovery Database Hash matches pre-control hash before setting db-verified.
   (def gatt-rc-step6-verify-final-hash ((st GattClientState) (final-hash16 str))
@@ -450,7 +476,7 @@
            (gattclientstate-services st) (gattclientstate-chars st)
            (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
            (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st))))))
+           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
 
   ;; --- 5. Once-Per-conn_gen MTU Exchange ---
 
@@ -482,10 +508,11 @@
                          (gattclientstate-cccd-ind-verified st)
                          (gattclientstate-services st) (gattclientstate-chars st)
                          t (ATT-OP-MTU-REQ) 0
-                         (gattclientstate-bytes-used st) (gattclientstate-byte-quota st))))
+                         (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)
+                         client-mtu)))
          (res/Ok (cons next-st pdu))))))
 
-  ;; Validate a correlated 3-byte ATT_EXCHANGE_MTU_RSP, rejecting unsolicited responses, and clear op-pending.
+  ;; Validate a correlated 3-byte ATT_EXCHANGE_MTU_RSP bounded by min(peer, client-mtu, max-mtu).
   (def gatt-on-mtu-rsp ((st GattClientState) (rsp str) (max-mtu i64))
       -> (res/Result GattClientState str)
     (cond
@@ -500,7 +527,9 @@
       (t
        (let* ((peer-mtu (read-u16-le rsp 1))
               (clamped-peer (if (fx< peer-mtu (GATT-MTU-MIN)) (GATT-MTU-MIN) peer-mtu))
-              (neg-mtu (if (fx< clamped-peer max-mtu) clamped-peer max-mtu)))
+              (req-mtu (gattclientstate-req-mtu st))
+              (eff-max (if (and (valid-mtu-p req-mtu) (fx< req-mtu max-mtu)) req-mtu max-mtu))
+              (neg-mtu (if (fx< clamped-peer eff-max) clamped-peer eff-max)))
          (res/Ok
            (make-gattclientstate
              (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
@@ -515,7 +544,8 @@
              (gattclientstate-csf-bit0-verified st) (gattclientstate-cccd-ind-verified st)
              (gattclientstate-services st) (gattclientstate-chars st)
              nil 0 0
-             (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)))))))
+             (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)
+             req-mtu))))))
 
   ;; --- 6. Confirmed ATT Requests & Deterministic L2CAP/ACL Fragmentation ---
 
@@ -609,18 +639,22 @@
 
   ;; --- 7. Responses, DB Out Of Sync (0x12), Timeout, Service Changed & Lane C ---
 
-  ;; Handle a read or read-blob response PDU, verifying opcode match and debiting byte quota.
+  ;; Handle a read or read-blob response PDU, verifying opcode match, ATT_MTU bound, and byte quota.
   (def- handle-read-rsp ((st GattClientState) (pdu str) (expected-req i64))
       -> (pair GattClientState (res/Result str str))
-    (if (not (fx= (gattclientstate-pending-opcode st) expected-req))
-      (cons st (res/Err "ERR_NET_PROTO: gatt_rsp_opcode_mismatch"))
-      (let* ((val (sub pdu 1 (len pdu)))
-             (vlen (len val))
-             (used (gattclientstate-bytes-used st))
-             (quota (gattclientstate-byte-quota st)))
-        (if (fx> vlen (fx- quota used))
-          (cons st (res/Err "ERR_QUOTA: gatt_read_quota_exceeded"))
-          (cons (state-set-pending st nil 0 0 (fx+ used vlen)) (res/Ok val))))))
+    (cond
+      ((not (fx= (gattclientstate-pending-opcode st) expected-req))
+       (cons st (res/Err "ERR_NET_PROTO: gatt_rsp_opcode_mismatch")))
+      ((fx> (len pdu) (gattclientstate-mtu st))
+       (cons st (res/Err "ERR_SIZE: gatt_read_rsp_exceeds_mtu")))
+      (t
+       (let* ((val (sub pdu 1 (len pdu)))
+              (vlen (len val))
+              (used (gattclientstate-bytes-used st))
+              (quota (gattclientstate-byte-quota st)))
+         (if (fx> vlen (fx- quota used))
+           (cons st (res/Err "ERR_QUOTA: gatt_read_quota_exceeded"))
+           (cons (state-set-pending st nil 0 0 (fx+ used vlen)) (res/Ok val)))))))
 
   ;; Process an ATT response or error PDU, always committing fenced db-gen+1 state on 0x12 DB Out Of Sync.
   (def gatt-on-att-response ((st GattClientState) (pdu str))
@@ -667,22 +701,9 @@
                      (res/Ok "")))))
            (t (cons st (res/Err "ERR_NET_PROTO: gatt_unexpected_att_rsp_opcode"))))))))
 
-  ;; Fence the connection and require disconnect immediately upon any ATT transaction timeout.
+  ;; Invalidate cached handles, clear db-verified, fence, and require disconnect on ATT timeout.
   (def gatt-on-timeout ((st GattClientState)) -> GattClientState
-    (make-gattclientstate
-      (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
-      (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
-      (gattclientstate-rc-step st) (gattclientstate-db-verified st)
-      t t
-      (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
-      (gattclientstate-svc-changed-val-h st)
-      (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
-      (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
-      (gattclientstate-final-hash st)
-      (gattclientstate-csf-bit0-verified st) (gattclientstate-cccd-ind-verified st)
-      (gattclientstate-services st) (gattclientstate-chars st)
-      nil 0 0
-      (gattclientstate-bytes-used st) (gattclientstate-byte-quota st)))
+    (fence-invalidate-db st (gattclientstate-db-gen st)))
 
   ;; Invalidate all cached handles, bump db-gen, and force disconnect on any Service Changed indication.
   (def gatt-on-service-changed-ind ((st GattClientState) (pdu str)) -> GattClientState
@@ -691,36 +712,40 @@
            (next-db (if (fx< cur-db (wabi/WL-ACC-MAX-ID)) (fx+ cur-db 1) (wabi/WL-ACC-MAX-ID))))
       (fence-invalidate-db st next-db)))
 
-  ;; Emit closed broker-only Lane C ATT replies, refusing unclassified indications before db-verified.
+  ;; Emit closed broker-only Lane C ATT replies, refusing fenced state, oversized PDUs, and Service Changed CFM.
   (def gatt-lane-c-on-peer-att ((st GattClientState) (pdu str)) -> (res/Result str str)
-    (if (fx< (len pdu) 1)
-      (res/Err "ERR_SIZE: gatt_lane_c_empty_att_pdu")
-      (let ((op (byte pdu 0)))
-        (cond
-          ((fx= op (ATT-OP-MTU-REQ))
-           (if (not (fx= (len pdu) 3))
-             (res/Err "ERR_CORRUPT: gatt_peer_mtu_req_bad_len")
-             (res/Ok (encode-error-rsp-pdu (ATT-OP-MTU-REQ) 0 (ATT-ERR-REQ-NOT-SUPPORTED)))))
-          ((fx= op (ATT-OP-HANDLE-VALUE-IND))
-           (if (fx< (len pdu) 3)
-             (res/Err "ERR_CORRUPT: gatt_ind_bad_len")
-             (let ((h (read-u16-le pdu 1))
-                   (sc-h (gattclientstate-svc-changed-val-h st)))
-               (cond
-                 ((not (valid-handle-p h))
-                  (res/Err "ERR_CORRUPT: gatt_ind_invalid_handle"))
-                 ((and (not (gattclientstate-db-verified st))
-                       (or (fx<= sc-h 0) (not (fx= h sc-h))))
-                  (res/Err "ERR_STATE: gatt_unclassified_ind_before_db_verified"))
-                 (t
-                  (let* (((sb !strbuf) (strbuf-new 1))
-                         ((sb !strbuf) (strbuf-push-byte! sb (ATT-OP-HANDLE-VALUE-CFM))))
-                    (res/Ok (strbuf-to-str sb))))))))
-          ((or (fx= op 4) (fx= op 6) (fx= op (ATT-OP-READ-BY-TYPE-REQ))
-               (fx= op (ATT-OP-READ-REQ)) (fx= op (ATT-OP-READ-BLOB-REQ))
-               (fx= op (ATT-OP-READ-BY-GROUP-REQ)) (fx= op (ATT-OP-WRITE-REQ)))
-           (res/Ok (encode-error-rsp-pdu op 0 (ATT-ERR-REQ-NOT-SUPPORTED))))
-          (t (res/Err "ERR_NET_PROTO: gatt_lane_c_unsupported_att_op"))))))
+    (cond
+      ((not (live-state-p st)) (res/Err "ERR_STATE: gatt_client_fenced"))
+      ((fx< (len pdu) 1) (res/Err "ERR_SIZE: gatt_lane_c_empty_att_pdu"))
+      ((fx> (len pdu) (gattclientstate-mtu st))
+       (res/Err "ERR_SIZE: gatt_lane_c_pdu_exceeds_mtu"))
+      (t
+       (let ((op (byte pdu 0)))
+         (cond
+           ((fx= op (ATT-OP-MTU-REQ))
+            (if (not (fx= (len pdu) 3))
+              (res/Err "ERR_CORRUPT: gatt_peer_mtu_req_bad_len")
+              (res/Ok (encode-error-rsp-pdu (ATT-OP-MTU-REQ) 0 (ATT-ERR-REQ-NOT-SUPPORTED)))))
+           ((fx= op (ATT-OP-HANDLE-VALUE-IND))
+            (if (fx< (len pdu) 3)
+              (res/Err "ERR_CORRUPT: gatt_ind_bad_len")
+              (let ((h (read-u16-le pdu 1)))
+                (cond
+                  ((not (valid-handle-p h))
+                   (res/Err "ERR_CORRUPT: gatt_ind_invalid_handle"))
+                  ((ctrl-handle-overlap-p h st)
+                   (res/Err "ERR_STATE: gatt_service_changed_must_disconnect_no_cfm"))
+                  ((not (gattclientstate-db-verified st))
+                   (res/Err "ERR_STATE: gatt_unclassified_ind_before_db_verified"))
+                  (t
+                   (let* (((sb !strbuf) (strbuf-new 1))
+                          ((sb !strbuf) (strbuf-push-byte! sb (ATT-OP-HANDLE-VALUE-CFM))))
+                     (res/Ok (strbuf-to-str sb))))))))
+           ((or (fx= op 4) (fx= op 6) (fx= op (ATT-OP-READ-BY-TYPE-REQ))
+                (fx= op (ATT-OP-READ-REQ)) (fx= op (ATT-OP-READ-BLOB-REQ))
+                (fx= op (ATT-OP-READ-BY-GROUP-REQ)) (fx= op (ATT-OP-WRITE-REQ)))
+            (res/Ok (encode-error-rsp-pdu op 0 (ATT-ERR-REQ-NOT-SUPPORTED))))
+           (t (res/Err "ERR_NET_PROTO: gatt_lane_c_unsupported_att_op")))))))
 
   ;; Emit closed broker-only Lane C L2CAP Signaling replies, ignoring 0x01/0x13 responses to prevent loops.
   (def gatt-lane-c-on-l2cap-sig ((pdu str)) -> (res/Result str str)
