@@ -156,7 +156,9 @@
   (struct NoteAcc
     (notes (list ElfNote))
     (cnt i64)
+    (steps i64)
     (seen (map i64 bool))
+    (spans (map str bool))
     (pool w/StrPool))
 
   ;; Internal holder for DT_STRTAB / DT_STRSZ discovered from PT_DYNAMIC.
@@ -731,16 +733,24 @@
                 (rem3 (if mat-h (fx- rem2 (fx* descsz 2)) rem2))
                 (p2 (w/make-strpool (w/strpool-cache p1) rem3))
                 (nt (make-elfnote nm ntype desc-off descsz dbytes dhex)))
-           (r/Ok (make-noteacc (cons nt (noteacc-notes na)) (fx+ (noteacc-cnt na) 1)
-                   (put (noteacc-seen na) p t) p2)))))))
+           (r/Ok (make-noteacc (cons nt (noteacc-notes na)) (fx+ (noteacc-cnt na) 1) (fx+ (noteacc-steps na) 1)
+                   (put (noteacc-seen na) p t) (noteacc-spans na) p2)))))))
 
-  ;; Parse consecutive ELF notes within [p, end), skipping already-seen note offsets so duplicate headers cost O(1).
-  (def- parse-note-span ((s str) (p i64) (end i64) (align i64) (be bool) (max-str i64) (cap i64) (na NoteAcc))
+  ;; Compute total scanned-note step budget from max note count cap (defeats overlapping-suffix note DoS).
+  (def- note-step-cap ((cap i64)) -> i64
+    (if (fx> cap 536870911)
+      cap
+      (let ((s2 (fx* cap 2)))
+        (if (fx< s2 64) 64 s2))))
+
+  ;; Parse consecutive ELF notes within [p, end), bounding both materialized notes and total duplicate-offset re-scans.
+  (def- parse-note-span ((s str) (p i64) (end i64) (align i64) (be bool) (max-str i64) (cap i64) (step-cap i64) (na NoteAcc))
     -> (r/Result NoteAcc str)
     (cond
       ((fx>= p end) (r/Ok na))
       ((not (w/fits? p 12 end)) (r/Err "elf: truncated note header"))
       ((fx>= (noteacc-cnt na) cap) (r/Err "elf: note count exceeds limit"))
+      ((fx>= (noteacc-steps na) step-cap) (r/Err "elf: note scan exceeds limit"))
       (t
        (let* ((namesz (w/u32-at s p be))
               (descsz (w/u32-at s (fx+ p 4) be))
@@ -762,10 +772,23 @@
                           ((fx>= dp-4 0) (fx+ desc-off dp-4))
                           (t desc-end))))
                  (if (has (noteacc-seen na) p)
-                   (parse-note-span s next-p end align be max-str cap na)
+                   (parse-note-span s next-p end align be max-str cap step-cap
+                     (make-noteacc (noteacc-notes na) (noteacc-cnt na) (fx+ (noteacc-steps na) 1)
+                       (noteacc-seen na) (noteacc-spans na) (noteacc-pool na)))
                    (match (build-one-note s p name-off namesz desc-off descsz ntype max-str na)
                      ((r/Err e) (r/Err e))
-                     ((r/Ok na2) (parse-note-span s next-p end align be max-str cap na2))))))))))))
+                     ((r/Ok na2) (parse-note-span s next-p end align be max-str cap step-cap na2))))))))))))
+
+  ;; Parse notes from one (off, sz, align) span if not already scanned verbatim.
+  (def- parse-note-span-dedup ((s str) (off i64) (sz i64) (al i64) (be bool) (lim w/BinfmtLimits) (na NoteAcc))
+    -> (r/Result NoteAcc str)
+    (let ((skey (cat (str off) ":" (str sz) ":" (str al))))
+      (if (has (noteacc-spans na) skey)
+        (r/Ok na)
+        (let* ((cap (w/binfmtlimits-max-imports lim))
+               (na1 (make-noteacc (noteacc-notes na) (noteacc-cnt na) (noteacc-steps na)
+                      (noteacc-seen na) (put (noteacc-spans na) skey t) (noteacc-pool na))))
+          (parse-note-span s off (fx+ off sz) al be (w/binfmtlimits-max-str-len lim) cap (note-step-cap cap) na1)))))
 
   ;; Parse notes from all SHT_NOTE (type 7) sections with deduplication across overlapping/duplicate sections.
   (def- parse-shdr-notes ((s str) (shdrs (vec ElfShdr)) (be bool) (lim w/BinfmtLimits) (i i64) (na NoteAcc))
@@ -779,8 +802,7 @@
                  (al (if (= (elfshdr-addralign sh) 8) 8 4)))
             (if (fx< sz 0)
               (r/Err "elf: note section has invalid size")
-              (match (parse-note-span s off (fx+ off sz) al be (w/binfmtlimits-max-str-len lim)
-                       (w/binfmtlimits-max-imports lim) na)
+              (match (parse-note-span-dedup s off sz al be lim na)
                 ((r/Err e) (r/Err e))
                 ((r/Ok na2) (parse-shdr-notes s shdrs be lim (fx+ i 1) na2)))))
           (parse-shdr-notes s shdrs be lim (fx+ i 1) na)))))
@@ -795,8 +817,7 @@
           (let* ((off (elfphdr-offset ph))
                  (sz (elfphdr-filesz ph))
                  (al (if (= (elfphdr-align ph) 8) 8 4)))
-            (match (parse-note-span s off (fx+ off sz) al be (w/binfmtlimits-max-str-len lim)
-                     (w/binfmtlimits-max-imports lim) na)
+            (match (parse-note-span-dedup s off sz al be lim na)
               ((r/Err e) (r/Err e))
               ((r/Ok na2) (parse-phdr-notes s phdrs be lim (fx+ i 1) na2))))
           (parse-phdr-notes s phdrs be lim (fx+ i 1) na)))))
@@ -811,7 +832,7 @@
   ;; Parse all notes from SHT_NOTE (preferred) or PT_NOTE fallback under pool.
   (def- parse-notes ((s str) (phdrs (vec ElfPhdr)) (shdrs (vec ElfShdr)) (be bool)
                      (lim w/BinfmtLimits) (pool w/StrPool)) -> (r/Result (vec ElfNote) str)
-    (let ((na0 (make-noteacc nil 0 (map) (w/strpool-reset-cache pool))))
+    (let ((na0 (make-noteacc nil 0 0 (map) (map) (w/strpool-reset-cache pool))))
       (if (has-note-shdr? shdrs 0)
         (parse-shdr-notes s shdrs be lim 0 na0)
         (parse-phdr-notes s phdrs be lim 0 na0))))

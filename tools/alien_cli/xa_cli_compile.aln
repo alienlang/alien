@@ -1527,47 +1527,47 @@
   (let ((lst (xac-try-lstat path)))
     (and (not (null lst)) (fx= (fxand (nth 2 lst) 61440) 40960))))
 
-;; Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-;; `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+;; Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 (def- xac-finish-apple-dsym ((opts xac-Opts) (dsymutil str) (dest str) (staged-obj str) (tmp-dir str)
                              (emit-ok bool) (will-run bool) (tmp-link bool) (bname str) (lerr str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((dsym-out (cat dest ".dSYM"))
-         (staged-dsym (cat dsym-out ".tmp." (str (sys-time-ns)))))
+         (staged-dsym (xac-path-join tmp-dir "out.dSYM"))
+         (dest-arg (if (and (fx> (len dest) 0) (fx= (at dest 0) 45)) (cat "./" dest) dest)))
     (if (xac-apple-symlink-p dsym-out)
       (progn
         (xac-safe-unlink staged-obj)
         (xac-rm-temp-dir tmp-dir)
         (xac-safe-unlink dest)
         (xac-err-opts opts "compile" (cat "refusing symlinked dSYM output: " dsym-out) 1 t0))
-      (let* ((dex (sys-exec (list dsymutil dest "-o" staged-dsym) ""))
+      (let* ((dex (sys-exec (list dsymutil dest-arg "-o" staged-dsym) ""))
              (drc (nth 0 dex))
              (dout (nth 1 dex))
              (derr (nth 2 dex)))
         (xac-safe-unlink staged-obj)
-        (xac-rm-temp-dir tmp-dir)
         (cond
           ((not (fx= drc 0))
-           (xac-rm-temp-dir staged-dsym)
+           (xac-rm-temp-dir tmp-dir)
            (xac-safe-unlink dest)
            (xac-emit-build-fail opts dout derr drc "dsymutil failed" t0))
           ((null (xac-try-stat staged-dsym))
-           (xac-rm-temp-dir staged-dsym)
+           (xac-rm-temp-dir tmp-dir)
            (xac-safe-unlink dest)
            (xac-err-opts opts "compile" (cat "dsymutil did not produce expected bundle: " dsym-out) 1 t0))
           ((xac-apple-symlink-p dsym-out)
-           (xac-rm-temp-dir staged-dsym)
+           (xac-rm-temp-dir tmp-dir)
            (xac-safe-unlink dest)
            (xac-err-opts opts "compile" (cat "refusing symlinked dSYM output: " dsym-out) 1 t0))
           (t
            (if (not (null (xac-try-lstat dsym-out))) (xac-rm-temp-dir dsym-out) nil)
-           (if (not (sys-rename staged-dsym dsym-out))
-             (progn
-               (xac-rm-temp-dir staged-dsym)
-               (xac-safe-unlink dest)
-               (xac-err-opts opts "compile" (cat "could not publish dSYM bundle: " dsym-out) 1 t0))
-             (progn
-               (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
-               (if will-run (xac-run-built opts dest tmp-link bname t0) 0)))))))))
+           (let ((pub-ok (sys-rename staged-dsym dsym-out)))
+             (xac-rm-temp-dir tmp-dir)
+             (if (not pub-ok)
+               (progn
+                 (xac-safe-unlink dest)
+                 (xac-err-opts opts "compile" (cat "could not publish dSYM bundle: " dsym-out) 1 t0))
+               (progn
+                 (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
+                 (if will-run (xac-run-built opts dest tmp-link bname t0) 0))))))))))
 
 ;; `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
 ;; Linux temporary ELF), prints no build line, and its executable is unlinked after the run.

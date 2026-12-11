@@ -1365,7 +1365,7 @@
         (cons (bytes-u32 flags)
           (xal-rev-append (xal-u32-lens-rev secs8 nil) (cons (bytes-u32 ute-u32) secs8)))))))
 
-;; Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+;; Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 (def xal-btbl-field-end ((bin str) (pos i64) (n i64) (clen i64) (need i64)) -> i64
   (let ((p1 (fx+ pos 4)))
     (if (fx> p1 n)
@@ -1376,8 +1376,10 @@
            (let ((p2 (fx+ p1 4)))
              (if (fx> p2 n)
                -1
-               (let ((end (fx+ p2 (bytes-u32-at bin p1))))
-                 (if (fx<= end n) end -1)))))
+               (let ((slen (bytes-u32-at bin p1)))
+                 (if (or (fx> slen 268435456) (fx> slen (fx- n p2)))
+                   -1
+                   (fx+ p2 slen))))))
           ((fx<= (fx+ off need) clen) p1)
           (t -1))))))
 
@@ -1455,16 +1457,59 @@
          nil
          (xal-validate-defs-bin bin (fx+ (fx+ pos 8) slen) end max-off))))))
 
-;; Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
-(def- xal-validate-syms-bin ((bin str) (pos i64) (end i64)) -> bool
+;; Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed.
+(def- xal-count-syms-bin ((bin str) (pos i64) (end i64) (cnt i64)) -> i64
+  (cond
+    ((fx>= pos end) (if (fx= pos end) cnt -1))
+    ((fx> (fx+ pos 4) end) -1)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         -1
+         (xal-count-syms-bin bin (fx+ (fx+ pos 4) slen) end (fx+ cnt 1)))))))
+
+;; Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds.
+(def- xal-validate-exports-bin ((bin str) (pos i64) (end i64) (clen i64)) -> bool
   (cond
     ((fx>= pos end) (fx= pos end))
     ((fx> (fx+ pos 4) end) nil)
     (t
-     (let ((slen (bytes-u32-at bin pos)))
-       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+     (let ((fnlen (bytes-u32-at bin pos)))
+       (if (or (fx> fnlen 268435456) (fx> fnlen (fx- end (fx+ pos 4))))
          nil
-         (xal-validate-syms-bin bin (fx+ (fx+ pos 4) slen) end))))))
+         (let* ((p1 (fx+ (fx+ pos 4) fnlen))
+                (p2 (xal-btbl-field-end bin p1 end clen 16)))
+           (if (fx< p2 0)
+             nil
+             (let ((p3 (xal-btbl-field-end bin p2 end clen 8)))
+               (and (fx>= p3 0)
+                    (fx<= (fx+ p3 4) end)
+                    (xal-validate-exports-bin bin (fx+ p3 4) end clen))))))))))
+
+;; Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index.
+(def- xal-validate-rels-bin ((bin str) (pos i64) (end i64) (sec-lens (vec i64)) (nsyms i64) (is-text bool) (is-a64 bool)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 8) end) nil)
+    (t
+     (let* ((raw-off (bytes-u32-at bin pos))
+            (tc (bytes-u32-at bin (fx+ pos 4)))
+            (site-ok
+              (cond
+                ((and is-text is-a64)
+                 (let* ((kind (fxshr raw-off 29))
+                        (off (fxand raw-off 536870911))
+                        (sz (if (fx>= kind 2) 8 4)))
+                   (and (fx<= kind 3)
+                        (or (fx= kind 3) (fx= (fxand off 3) 0))
+                        (fx<= (fx+ off sz) (at sec-lens 0)))))
+                (is-text (fx<= (fx+ raw-off 4) (at sec-lens 0)))
+                (t (fx<= (fx+ raw-off 8) (at sec-lens 3)))))
+            (tgt-ok
+              (if (fx>= tc 2147483648)
+                (fx<= (fxand tc 536870911) (at sec-lens (fxand (fxshr tc 29) 3)))
+                (fx< tc nsyms))))
+       (and site-ok tgt-ok (xal-validate-rels-bin bin (fx+ pos 8) end sec-lens nsyms is-text is-a64))))))
 
 ;; Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
 (def- xal-validate-u64-tbl-bin ((bin str) (pos i64) (end i64)) -> bool
@@ -1499,7 +1544,9 @@
              (l-tr (fx- (at pv 11) (at pv 10)))
              (l-cr (fx- (at pv 12) (at pv 11)))
              (ute-raw (bytes-u32-at raw (fx- hdr 4)))
-             (ute (if (fx= ute-raw 4294967295) nil ute-raw)))
+             (ute (if (fx= ute-raw 4294967295) nil ute-raw))
+             (nsyms (xal-count-syms-bin raw (at pv 12) (at pv 13) 0))
+             (sec-lens (vec l-tb l-gb l-mb l-cb)))
         (cond
           ((not (fx= (fxand flags -32) 0))
            (error "Malformed XAO7 flags"))
@@ -1513,11 +1560,14 @@
           ((and (not (null ute))
                 (or (fx< ute 0) (fx> ute l-tb) (and is-a64 (not (fx= (fxand ute 3) 0)))))
            (error "Malformed XAO7 user_text_end"))
-          ((not (and (xal-validate-defs-bin raw (at pv 6) (at pv 7) l-tb)
+          ((not (and (fx>= nsyms 0)
+                     (xal-validate-defs-bin raw (at pv 6) (at pv 7) l-tb)
                      (xal-validate-defs-bin raw (at pv 7) (at pv 8) l-gb)
                      (xal-validate-defs-bin raw (at pv 8) (at pv 9) l-mb)
                      (xal-validate-defs-bin raw (at pv 9) (at pv 10) l-cb)
-                     (xal-validate-syms-bin raw (at pv 12) (at pv 13))
+                     (xal-validate-rels-bin raw (at pv 10) (at pv 11) sec-lens nsyms t is-a64)
+                     (xal-validate-rels-bin raw (at pv 11) (at pv 12) sec-lens nsyms nil is-a64)
+                     (xal-validate-exports-bin raw (at pv 13) (at pv 14) l-cb)
                      (xal-validate-defs-bin raw (at pv 14) (at pv 15) -1)
                      (xal-validate-u64-tbl-bin raw (at pv 15) (at pv 16))
                      (xal-validate-u64-tbl-bin raw (at pv 16) (at pv 17))
@@ -2214,7 +2264,7 @@
         (t (xal-macho-find-symtab bs (fx+ off csz) (fx- rem 1) n))))))
 
 ;; Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
-(def- xal-macho-collect-ext-syms ((bs str) (symoff i64) (i i64) (nsyms i64) (stroff i64) (strsize i64) (n i64) (acc xal-StrList)) -> xal-StrList
+(def- xal-macho-collect-ext-syms ((bs str) (symoff i64) (i i64) (nsyms i64) (stroff i64) (strlim i64) (n i64) (acc xal-StrList)) -> xal-StrList
   (if (fx>= i nsyms)
     acc
     (let ((eoff (fx+ symoff (fx* i 16))))
@@ -2222,48 +2272,38 @@
         acc
         (let ((strx (xal-u32-le bs eoff))
               (ntype (at bs (fx+ eoff 4))))
-          (if (and (fx= ntype 15) (fx> strx 0) (fx< strx strsize) (fx< (fx+ stroff strx) n))
+          (if (and (fx= ntype 15) (fx> strx 0) (fx< (fx+ stroff strx) strlim))
             (let* ((s0 (fx+ stroff strx))
-                   (lim (if (fx< (fx+ stroff strsize) n) (fx+ stroff strsize) n))
-                   (nul (bytes-find-byte bs s0 0))
-                   (s1 (if (and (fx>= nul s0) (fx<= nul lim)) nul lim))
+                   (nul (bytes-find-byte-in bs s0 strlim 0))
+                   (s1 (if (fx>= nul s0) nul strlim))
                    (nm (sub bs s0 s1)))
-              (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strsize n
+              (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strlim n
                 (if (fx> (len nm) 0) (cons nm acc) acc)))
-            (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strsize n acc)))))))
+            (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strlim n acc)))))))
 
-;; Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
-(def- xal-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-  (cond
-    ((and (fx>= i na) (fx>= i nb)) nil)
-    ((fx>= i na) t)
-    ((fx>= i nb) nil)
-    ((fx< (at a i) (at b i)) t)
-    ((fx> (at a i) (at b i)) nil)
-    (t (xal-str-lt-loop a b (fx+ i 1) na nb))))
+;; Tail-recursively deduplicate adjacent repeats from an already-sorted string list.
+(def- xal-dedup-sorted-strs ((xs xal-StrList) (prev any) (acc xal-StrList)) -> xal-StrList
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (if (and (stringp prev) (equal x prev))
+        (xal-dedup-sorted-strs (cdr xs) prev acc)
+        (xal-dedup-sorted-strs (cdr xs) x (cons x acc))))))
 
-;; Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
-(def- xal-str-insert-sorted ((x str) (xs xal-StrList)) -> xal-StrList
-  (cond
-    ((null xs) (list x))
-    ((equal x (car xs)) xs)
-    ((xal-str-lt-loop x (car xs) 0 (len x) (len (car xs))) (cons x xs))
-    (t (cons (car xs) (xal-str-insert-sorted x (cdr xs))))))
-
-;; Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
-(def- xal-str-sort-loop ((xs xal-StrList) (acc xal-StrList)) -> xal-StrList
-  (if (null xs) acc (xal-str-sort-loop (cdr xs) (xal-str-insert-sorted (car xs) acc))))
-
-;; Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+;; Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N).
 (def- xal-macho-ext-syms ((bs str)) -> xal-StrList
   (let* ((n (len bs))
          (ncmds (if (fx>= n 32) (xal-u32-le bs 16) 0))
          (st (xal-macho-find-symtab bs 32 ncmds n)))
     (if (null st)
       nil
-      (xal-str-sort-loop
-        (xal-macho-collect-ext-syms bs (at st 0) 0 (at st 1) (at st 2) (at st 3) n nil)
-        nil))))
+      (let* ((stroff (at st 2))
+             (strsize (at st 3))
+             (strlim (if (or (fx< stroff 0) (fx> stroff n)) n
+                       (let ((e (fx+ stroff strsize))) (if (fx< e n) e n)))))
+        (xal-dedup-sorted-strs
+          (xal-sort-str-list (xal-macho-collect-ext-syms bs (at st 0) 0 (at st 1) stroff strlim n nil))
+          nil nil)))))
 
 ;; Right-pad ASCII string `s` with spaces to exact width `w` for deterministic BSD `ar` headers.
 (def- xal-ar-pad-right ((s str) (w i64)) -> str
@@ -2640,7 +2680,9 @@
                                  (values nil nil nil "Invalid Mach-O arm64 object emitted"))
                           (let* ((dig (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" bs)))
                                  (tmp-sha (cat sha-path ".tmp." tmp-tag))
-                                 (pub-ok (and (bytes-write-file dig tmp-sha 384)
+                                 (ch-ok (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-obj) "")) 0))
+                                 (pub-ok (and ch-ok
+                                              (bytes-write-file dig tmp-sha 384)
                                               (sys-rename tmp-obj obj-path)
                                               (sys-rename tmp-sha sha-path))))
                             (if pub-ok
@@ -2811,6 +2853,38 @@
                (t (xal-rm-empty-stage staging)))
              err)))))))
 
+;; Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`.
+(def- xal-darwin-link-plain ((out-path str) (obj-path str) (stage-info any)) -> any (!io !fs !exec !try)
+  (let ((base (xal-path-basename out-path)))
+    (cond
+      ((or (equal base "") (equal base ".") (equal base ".."))
+       (cat "Invalid Darwin output path: " out-path))
+      ((xal-lstat-symlink-p out-path)
+       (cat "Refusing symlinked Darwin output: " out-path))
+      (t
+       (let* ((have-stage (and stage-info (eq (at stage-info 0) 'stage)))
+              (st-res (if have-stage
+                        (cons (at stage-info 1) nil)
+                        (bind (d e) (xal-output-staging out-path) (cons d e))))
+              (staging (car st-res))
+              (serr (cdr st-res)))
+         (if serr
+           serr
+           (let* ((odir (xal-path-dirname staging))
+                  (staged-exe (xal-path-join staging base))
+                  (out-dst (xal-path-join odir base))
+                  (lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" staged-exe) ""))
+                  (err (cond
+                         ((not (fx= (car lx) 0)) (cat "clang arm64 link failed: " (nth 2 lx)))
+                         ((xal-lstat-symlink-p out-dst) (cat "Refusing symlinked Darwin output: " out-dst))
+                         ((not (sys-rename staged-exe out-dst)) (cat "Cannot publish Darwin executable: " out-dst))
+                         (t nil))))
+             (cond
+               (err (xal-rm-temp-dir staging))
+               (have-stage nil)
+               (t (xal-rm-empty-stage staging)))
+             err)))))))
+
 ;; Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 ;; Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 ;; Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -2864,8 +2938,7 @@
                                        ((and use-darwin-ld dbg-p)
                                         (xal-darwin-link-dbg out-path obj-bytes stage-info))
                                        (use-darwin-ld
-                                        (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
-                                          (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx)))))
+                                        (xal-darwin-link-plain out-path obj-path stage-info))
                                        (t
                                         (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
                                                (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit dbg-p)))
