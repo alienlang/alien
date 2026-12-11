@@ -1058,11 +1058,13 @@
      t)
     (t (xa-air-pwf-entry-loop-p blocks (fx+ b 1) nb ename))))
 
-;; True when some `blk-ref` operand of `ops` names the block `bname`.
+;; True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`.
 (def xa-air-pwf-names-blk-p (ops bname)
   (cond
     ((null ops) nil)
     ((and (pairp (car ops)) (eq (xa-air-v-op-tag (car ops)) 'blk-ref) (equal (xa-air-v-op-arg1 (car ops)) bname)) t)
+    ((and (pairp (car ops)) (eq (xa-air-v-op-tag (car ops)) 'sw-arm) (pairp (cdr (car ops))) (pairp (cdr (cdr (car ops))))
+          (pairp (nth 2 (car ops))) (eq (xa-air-v-op-tag (nth 2 (car ops))) 'blk-ref) (equal (xa-air-v-op-arg1 (nth 2 (car ops))) bname)) t)
     (t (xa-air-pwf-names-blk-p (cdr ops) bname))))
 
 ;; `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
