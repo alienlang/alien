@@ -2959,9 +2959,9 @@ fn xa_air_ptw_prop_kinds(cands: Val, rounds: Val) -> Val {
     }
 }
 
-/// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
+/// Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
 // local
-fn xa_air_ptw_callees_in_p(cs: Val, cands: Val, ro_fns: Val) -> Val {
+fn xa_air_ptw_callees_in_p(cs: Val, cands: Val, ro_fns: Val, ext_tc: Val) -> Val {
     if cs.is_none() {
         true
     } else {
@@ -2969,9 +2969,9 @@ fn xa_air_ptw_callees_in_p(cs: Val, cands: Val, ro_fns: Val) -> Val {
         let tag = head(c);
         let cn = head(tail(c));
         if al_eq(tag, sym("tc")) {
-            xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
-        } else if (cands.contains_key(cn) || ro_fns.contains_key(cn)) {
-            xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
+            xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
+        } else if ((cands.contains_key(cn) && (!ext_tc.contains_key(cn))) || ro_fns.contains_key(cn)) {
+            xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
         } else {
             None
         }
@@ -2979,16 +2979,16 @@ fn xa_air_ptw_callees_in_p(cs: Val, cands: Val, ro_fns: Val) -> Val {
 }
 
 // local
-fn xa_air_ptw_prune_callees(ks: Val, cands: Val, ro_fns: Val, chg: Val) -> Val {
+fn xa_air_ptw_prune_callees(ks: Val, cands: Val, ro_fns: Val, ext_tc: Val, chg: Val) -> Val {
     if ks.is_none() {
         cons(cands, chg)
     } else {
         let nm = head(ks);
         let r = cands.get(nm);
-        if ((!r[3].is_none()) && al_truthy(&(xa_air_ptw_callees_in_p(r[5], cands, ro_fns)))) {
-            xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, chg)
+        if ((!r[3].is_none()) && al_truthy(&(xa_air_ptw_callees_in_p(r[5], cands, ro_fns, ext_tc)))) {
+            xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, ext_tc, chg)
         } else {
-            xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, true)
+            xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, ext_tc, true)
         }
     }
 }
@@ -3274,7 +3274,8 @@ fn xa_air_ptw_gfp_pair(cands: Val, ro_fns: Val, retp: Val, rounds: Val) -> Val {
     } else if (rounds <= 0) {
         cons(HashMap::new(), HashMap::new())
     } else {
-        let p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, None);
+        let ext_tc = xa_air_ptw_ext_tc_set(cands, ro_fns, HashMap::new(), 16);
+        let p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, ext_tc, None);
         let c1 = head(p0);
         let st = xa_air_ptw_gfp_step(map_keys(c1), c1, ro_fns, retp, c1, retp, tail(p0));
         if al_truthy(&(nth(2, st))) {

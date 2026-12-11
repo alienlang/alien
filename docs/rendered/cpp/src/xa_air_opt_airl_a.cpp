@@ -6699,7 +6699,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto dom_st = [&]() -> AlVal {
         if (b == int64_t{0}) {
-          return al_put(AlMap{}, p0nm, true);
+          if (al_eq(al_get(bmap, "0:0"), al_sym("bad"))) {
+            return AlMap{};
+          } else {
+            return al_put(AlMap{}, p0nm, true);
+          }
         } else {
           const auto d = al_get(idom, b);
           if (al_is_null(d)) {

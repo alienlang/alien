@@ -4997,7 +4997,11 @@ private fun xaAirIpaLrLpresPass(rpo: Any?, idom: Any?, blks: Any?, blkidx: Any?,
         } else {
             val domSt = run {
                 if (b == 0L) {
-                    (emptyMap() + (p0nm to true))
+                    if (bmap["0:0"] == "bad") {
+                        emptyMap()
+                    } else {
+                        (emptyMap() + (p0nm to true))
+                    }
                 } else {
                     val d = idom[b]
                     if (d == null) {
