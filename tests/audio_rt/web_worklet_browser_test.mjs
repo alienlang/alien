@@ -807,7 +807,7 @@ async function verifyStudioSelfCheck(srvStd, srvIso) {
   if (!rMan.ok) throw new Error(`Studio studio_manifest.json HTTP ${rMan.status}`);
   const man = await rMan.json();
   const keys = Object.keys(man.modules || {});
-  if (keys.length !== 12) throw new Error(`Studio expected 12 modules, got ${keys.length}`);
+  if (keys.length !== 19) throw new Error(`Studio expected 19 modules, got ${keys.length}`);
   for (const k of keys) {
     const ent = man.modules[k];
     const [rm, ru, rs] = await Promise.all([
@@ -823,7 +823,17 @@ async function verifyStudioSelfCheck(srvStd, srvIso) {
       throw new Error(`Studio module ${k} invalid wasm magic`);
     }
   }
-  console.log("[OK] [BROWSER] local Studio server verified (index.html, CSP, 12 wasm32 modules)");
+  const wkeys = Object.keys(man.worker_modules || {});
+  if (wkeys.length !== 2) throw new Error(`Studio expected 2 worker_modules, got ${wkeys.length}`);
+  for (const wk of wkeys) {
+    const rw = await fetch(`http://127.0.0.1:${srvStd.port}/${wk}`);
+    if (!rw.ok) throw new Error(`Studio worker module ${wk} HTTP fetch failed`);
+    const wb = new Uint8Array(await rw.arrayBuffer());
+    if (wb[0] !== 0 || wb[1] !== 97 || wb[2] !== 115 || wb[3] !== 109) {
+      throw new Error(`Studio worker module ${wk} invalid wasm magic`);
+    }
+  }
+  console.log("[OK] [BROWSER] local Studio server verified (index.html, CSP, 19 audited + 2 worker wasm32 modules)");
 }
 
 async function main() {

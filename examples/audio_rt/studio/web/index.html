@@ -13,7 +13,7 @@
       <div class="brand-badge">ALIEN AUDIO_RT</div>
       <div>
         <h1>AlienAudio DSP Studio</h1>
-        <p class="subtitle">12 Direct <code>wasm32</code> SIMD128 AudioWorklets | Zero Clang | Zero Audio-Thread GC | Formally Verified</p>
+        <p class="subtitle">19 Direct <code>wasm32</code> SIMD128 AudioWorklets + 2 Worker Wasm (Opus &amp; WAV/FLAC) | Zero Clang | Zero Audio-Thread GC</p>
       </div>
     </div>
     <div class="controls-bar">
@@ -31,9 +31,9 @@
     </div>
     <div class="metric"><span class="k">Sample Rate</span><strong id="m-sr">48,000 Hz</strong></div>
     <div class="metric"><span class="k">Worklet Quanta</span><strong id="m-cpu">0 quanta</strong></div>
-    <div class="metric"><span class="k">Live Wasm32</span><strong id="m-rtf">0 / 12</strong></div>
+    <div class="metric"><span class="k">Live Wasm32</span><strong id="m-rtf">0 / 19</strong></div>
     <div class="metric"><span class="k">Audio-Thread GC</span><strong id="m-gc" class="ok">0 collections</strong></div>
-    <div class="metric"><span class="k">Convolver .wasm</span><strong id="m-conv-sz">14.4 KB</strong></div>
+    <div class="metric"><span class="k">Convolver .wasm</span><strong id="m-conv-sz">13.3 KB</strong></div>
   </section>
 
   <main class="grid">
@@ -50,14 +50,45 @@
 
     <section class="card card-wide">
       <div class="card-head">
-        <h2>W3 64-Voice Polyphonic Synthesizer <span class="badge" id="b-synth">--</span></h2>
+        <h2>Modular Poly Synth Rack (W3 Synth64 / FM4 / Wavetable) <span class="badge" id="b-synth">--</span></h2>
         <div class="inline-ctrls">
+          <button class="btn btn-sm src-btn active" data-src="synth64" type="button">W3 Synth64</button>
+          <button class="btn btn-sm src-btn" data-src="fm4_synth" type="button">FM4 Synth</button>
+          <button class="btn btn-sm src-btn" data-src="wt_synth" type="button">Wavetable 8F</button>
           <label>Master <input id="p-master" type="range" min="0" max="1" step="0.01" value="0.72"></label>
           <label>Cutoff <input id="p-cutoff" type="range" min="180" max="12000" step="10" value="3200"></label>
           <label>Release <input id="p-release" type="range" min="0.05" max="1.8" step="0.05" value="0.35"></label>
+          <label>WT Morph <input id="p-wt-morph" type="range" min="0" max="7" step="0.05" value="2.0"></label>
         </div>
       </div>
       <div id="keyboard" class="keyboard" role="group" aria-label="Polyphonic synthesizer keyboard"></div>
+      <div class="seq-bar">
+        <button id="btn-seq" class="btn btn-sm" type="button" disabled>16-Step Seq: OFF</button>
+        <label class="inline-range">BPM <input id="p-bpm" type="range" min="70" max="165" step="1" value="118"> <span id="val-bpm">118</span></label>
+        <button id="btn-export-wav" class="btn btn-sm" type="button">Export WAV</button>
+        <button id="btn-export-flac" class="btn btn-sm" type="button">Export FLAC</button>
+        <span id="export-status" class="sub-note">Pure-Alien Worker WAV/FLAC bounce</span>
+      </div>
+      <div id="sequencer" class="seq-grid" role="group" aria-label="16-step pattern sequencer"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Analog &amp; Granular FX (ZDF Ladder, 31-Tap Tape, Cloud, Shimmer) <span class="badge" id="b-p3fx">--</span></h2>
+        <div class="inline-ctrls">
+          <button id="btn-bypass-ladder" class="btn btn-sm" type="button">Ladder: Bypass</button>
+          <button id="btn-bypass-tape" class="btn btn-sm" type="button">Tape: Bypass</button>
+          <button id="btn-bypass-gran" class="btn btn-sm" type="button">Gran: Bypass</button>
+          <button id="btn-bypass-shimmer" class="btn btn-sm" type="button">Shimmer: Bypass</button>
+        </div>
+      </div>
+      <div class="fx-stack">
+        <label>ZDF Ladder Cutoff (<span id="val-zdf-cut">2400</span> Hz) <input id="p-zdf-cut" type="range" min="80" max="14000" step="20" value="2400"></label>
+        <label>ZDF Ladder Reso (<span id="val-zdf-res">1.80</span>) <input id="p-zdf-res" type="range" min="0" max="3.8" step="0.05" value="1.80"></label>
+        <label>31-Tap Tape Drive (<span id="val-tape-drv">2.2</span>) <input id="p-tape-drv" type="range" min="0.5" max="6.0" step="0.1" value="2.2"></label>
+        <label>Granular Mix (<span id="val-gran-mix">35</span>%) <input id="p-gran-mix" type="range" min="0" max="1" step="0.02" value="0.35"></label>
+        <label>Shimmer Delay Wet (<span id="val-shim-wet">30</span>%) <input id="p-shim-wet" type="range" min="0" max="1" step="0.02" value="0.30"></label>
+      </div>
     </section>
 
     <section class="card">
@@ -124,10 +155,11 @@
 
     <section class="card card-wide">
       <div class="card-head">
-        <h2>Voice &amp; Neural DSP Lab (W7 VAD, W8 NS, W9 AEC, RNN-VAD) <span class="badge" id="b-voice">--</span></h2>
+        <h2>Voice, Neural Denoise (W8b RNNoise) &amp; RFC 6716 Opus Lab <span class="badge" id="b-voice">--</span></h2>
         <div class="inline-ctrls">
           <button id="btn-voice-run" class="btn btn-sm" type="button" disabled>Voice Test: OFF</button>
           <button id="btn-voice-mon" class="btn btn-sm" type="button" disabled>Monitor: OFF</button>
+          <button id="btn-neural-ns" class="btn btn-sm active" type="button">Neural Denoise: ON</button>
         </div>
       </div>
       <div class="fx-stack">
@@ -136,6 +168,14 @@
           <label class="check-label"><input id="t-aec" type="checkbox" checked> W9 Dual-Filter AEC</label>
           <label class="check-label"><input id="t-vad" type="checkbox" checked> W7 &amp; Neural RNN-VAD</label>
           <label class="inline-range">NS Level <input id="p-ns-level" type="range" min="0" max="3" step="1" value="2"></label>
+        </div>
+        <div class="ir-row">
+          <span>RFC 6716 Opus Audition (Worker Wasm):</span>
+          <button class="btn btn-sm opus-btn" data-bps="16000" type="button">16 kbps</button>
+          <button class="btn btn-sm opus-btn" data-bps="32000" type="button">32 kbps</button>
+          <button class="btn btn-sm opus-btn active" data-bps="64000" type="button">64 kbps</button>
+          <button class="btn btn-sm opus-btn" data-bps="128000" type="button">128 kbps</button>
+          <span id="opus-status" class="sub-note">Tap bitrate to round-trip live CELT stereo</span>
         </div>
         <div class="meter-row"><span>Neural RNN-VAD</span><div class="bar"><div id="bar-vad" class="fill"></div></div><span id="val-vad">0%</span></div>
         <div class="meter-row"><span>W7 VAD Gate</span><div class="bar"><div id="bar-w7vad" class="fill fill-warm"></div></div><span id="val-w7vad">0%</span></div>
@@ -147,7 +187,7 @@
   </main>
 
   <footer class="footer">
-    <span>Built directly from pure Alien <code>audio_rt</code> IR to 12 audited <code>wasm32</code> SIMD128 modules (zero LLVM, zero Clang, zero npm deps).</span>
+    <span>Built directly from pure Alien <code>audio_rt</code> IR to 19 audited <code>wasm32</code> SIMD128 modules + 2 Worker Wasm codecs (zero LLVM, zero Clang, zero npm deps).</span>
     <span><a href="../">Alien Home</a> | <a href="../desktop/">AlienOS Desktop</a> | <a href="../games/">AlienGames</a></span>
   </footer>
 

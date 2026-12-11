@@ -18,14 +18,20 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "audio_rt publish_pages: " msg))))
 
-;; Exact required 12 audited Studio module keys.
+;; Exact required 19 audited Studio module keys.
 (def- required-modules () -> (list str)
   (list "synth64" "biquad8" "freeverb" "convolver_1s" "ns_48k" "vad_48k"
-        "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"))
+        "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"
+        "w8b_neural_ns" "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
 
-;; Exact required 6 static web assets.
+;; Exact required 2 pure-Alien Web Worker utility Wasm modules.
+(def- required-worker-modules () -> (list str)
+  (list "opus_audition.wasm" "audio_export.wasm"))
+
+;; Exact required 7 static web assets.
 (def- required-assets () -> (list str)
-  (list "index.html" "studio.css" "studio_app.mjs" "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
+  (list "index.html" "studio.css" "studio_app.mjs" "studio_worker.mjs"
+        "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
 
 ;; True when every byte of `s` at index `>= i` is a lowercase hexadecimal digit (`0-9`, `a-f`).
 (def- lower-hex-loop ((src str) (i i64) (n i64)) -> bool
@@ -461,7 +467,20 @@
       (verify-text-offline raw k)
       (verify-assets out-dir (cdr ks) assets (cons k acc)))))
 
-;; Verify all 12 Wasm modules, distinct Wasm digests, and per-module manifests; return expected filenames.
+;; Verify the 2 pure-Alien Web Worker utility Wasm modules, returning `(list expected-filename)`.
+(def- verify-worker-modules ((out-dir str) (ks (list str)) (wmods any) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (ent (get wmods k))
+           (exp-b (json/get-int ent "bytes" -1))
+           (exp-s (json/get-str ent "sha256" ""))
+           (ev (json/get-str ent "evidence_class" "")))
+      (need (equal ev "pure_alien_wasm32_worker") (cat "unexpected worker evidence_class for " k))
+      (verify-wasm-file out-dir k exp-b exp-s)
+      (verify-worker-modules out-dir (cdr ks) wmods (cons k acc)))))
+
+;; Verify all 19 Wasm modules, distinct Wasm digests, and per-module manifests; return expected filenames.
 (def- verify-modules ((out-dir str) (ks (list str)) (mods any)
                       (seen-shas (map str str)) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null ks)
@@ -539,21 +558,27 @@
            (_sc (need (equal (json/get-str doc "schema" "") "alien.audio_rt.studio.v1")
                       "unexpected studio_manifest.json schema"))
            (mods (get doc "modules"))
+           (wmods (get doc "worker_modules"))
            (assets (get doc "assets"))
-           (_tm (need (and (mapp mods) (mapp assets)) "studio_manifest.json missing modules or assets object"))
+           (_tm (need (and (mapp mods) (mapp wmods) (mapp assets))
+                      "studio_manifest.json missing modules, worker_modules, or assets object"))
            (mkeys (map-keys mods))
+           (wkeys (map-keys wmods))
            (akeys (map-keys assets))
            (_mk (need (str-set-eq-p mkeys (required-modules))
-                      "studio_manifest.json modules key set must match the exact 12 required modules"))
+                      "studio_manifest.json modules key set must match the exact 19 required modules"))
+           (_wk (need (str-set-eq-p wkeys (required-worker-modules))
+                      "studio_manifest.json worker_modules key set must match the exact 2 required worker Wasm modules"))
            (_ak (need (str-set-eq-p akeys (required-assets))
-                      "studio_manifest.json assets key set must match the exact 6 required web assets"))
+                      "studio_manifest.json assets key set must match the exact 7 required web assets"))
            (mod-files (verify-modules out-dir mkeys mods (map) nil))
+           (wmod-files (verify-worker-modules out-dir wkeys wmods nil))
            (asset-files (verify-assets out-dir akeys assets nil))
-           (expected-files (cons "studio_manifest.json" (append mod-files asset-files)))
+           (expected-files (cons "studio_manifest.json" (append mod-files (append wmod-files asset-files))))
            (actual-files (filter-dot-entries (sys-readdir out-dir) nil)))
       (verify-dir-inventory out-dir actual-files expected-files)
-      (print (cat "[PASS] audio_rt publish_pages: verified 12 distinct wasm32 SIMD128 modules (24 binaries) + "
-                  "6 strict-CSP offline assets + exact 43-file inventory in " out-dir))
+      (print (cat "[PASS] audio_rt publish_pages: verified 19 distinct audited wasm32 SIMD128 modules (38 binaries) + "
+                  "2 Worker utility Wasm + 7 strict-CSP offline assets + exact 67-file inventory in " out-dir))
       0)))
 
 ;; CLI entry point.
