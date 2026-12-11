@@ -1848,27 +1848,83 @@
       (xav-eq-wl (cons 0 roots) nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map addr
         (xav-eq-seed-roots roots (put (map) 0 (xav-eqi-identity))) (fx+ 1000 (fx* 64 nb))))))
 
-;; rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
-;; (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
-;; same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
-;; Nil otherwise.
+;; Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
+;; scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
+(def- xav-fx-slot-skip-p ((ins list) (tr i64)) -> bool
+  (case (car ins)
+    ((1 2 4 14 15 16 38 40 42 44 56 120 135 143 148 163 187 245 246 247)
+     (let ((d (nth 1 ins)))
+       (and (numberp d) (not (fx= d tr)) (not (fx= d 5)))))
+    (else nil)))
+
+;; Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+;; instructions that write neither `tr` nor `rbp`.
+(def- xav-fx-guard-slot-scan ((imap xai-inst-vec) (s i64) (j i64) (tr i64))
+  (if (fx< j s)
+    nil
+    (let* ((ins (at imap j))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 2) (fx= (nth 1 ins) tr) (fx= (nth 2 ins) 5))
+         (let ((off (nth 3 ins)))
+           (if (and (numberp off) (fx= (fxand off 7) 0) (fx<= off -16)) off nil)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 3 ins) tr))
+         (let ((off (nth 2 ins)))
+           (if (and (numberp off) (fx= (fxand off 7) 0) (fx<= off -16)) off nil)))
+        ((xav-fx-slot-skip-p ins tr)
+         (xav-fx-guard-slot-scan imap s (fx- j 1) tr))
+        (t nil)))))
+
+;; Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
+;; returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
+(def- xav-fx-guard-pre-jcc ((imap xai-inst-vec) (s i64) (i0 i64)) -> (values i64 i64)
+  (let ((k1 (fx- i0 1)))
+    (if (fx>= (fx- i0 3) s)
+      (let ((a (at imap k1))
+            (b (at imap (fx- i0 2))))
+        (if (and (fx= (car a) 141) (numberp (nth 1 a)) (fx>= (nth 1 a) 0) (fx< (nth 1 a) 16)
+                 (fx= (car b) 140) (equal (nth 2 b) (nth 1 a)))
+          (values (fx- i0 3) (xav-bitm (nth 1 a)))
+          (values k1 0)))
+      (values k1 0))))
+
+;; rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
+;; [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
+;; on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
+;; value, so raw or uninitialized words stay raw). Nil otherwise.
 (def xav-fx-guard-slot ((imap xai-inst-vec) (s i64) (e i64))
   (let ((i0 (fx- e 1)))
     (if (fx< (fx- i0 2) s)
       nil
-      (let* ((ins1 (at imap (fx- i0 1)))
-             (ins2 (at imap (fx- i0 2)))
-             (op2 (car ins2))
-             (tr (if (and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7)) (nth 1 ins1) -1))
-             (off (cond
-                    ((or (fx< tr 0) (fx= tr 5)) nil)
-                    ((and (fx= op2 2) (fx= (nth 1 ins2) tr) (fx= (nth 2 ins2) 5)) (nth 3 ins2))
-                    ((and (fx= op2 3) (fx= (nth 1 ins2) 5) (fx= (nth 3 ins2) tr)) (nth 2 ins2))
-                    (t nil))))
-        (if (and (numberp off) (fx= (fxand off 7) 0) (fx<= off -16)) off nil)))))
+      (bind (k kill-m) (xav-fx-guard-pre-jcc imap s i0)
+        (if (fx<= k s)
+          nil
+          (let* ((ins1 (at imap k))
+                 (tr (if (and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7)) (nth 1 ins1) -1)))
+            (if (or (fx< tr 0) (fx= tr 5) (not (fx= (fxand kill-m (xav-bitm tr)) 0)))
+              nil
+              (xav-fx-guard-slot-scan imap s (fx- k 1) tr))))))))
+
+;; Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
+;; `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
+(def- xav-fx-guard-mask ((imap xai-inst-vec) (s i64) (k i64) (reg i64) (kill-m i64) eq0) -> i64
+  (let ((km (fxand (fxxor 65535 kill-m) 65535)))
+    (if (and (fx>= (fx- k 1) s)
+             (let ((p (at imap (fx- k 1))))
+               (and (fx= (car p) 25) (fx= (nth 1 p) reg))))
+      (let* ((p (at imap (fx- k 1)))
+             (r2 (nth 2 p))
+             (vids (xav-vid-sim-loop imap s (fx- k 1) (xav-eq-to-vids eq0 0 (map)) 16))
+             (v1 (get-or vids reg reg))
+             (v2 (get-or vids r2 r2)))
+        (fxand (xav-vid-match-mask-loop vids v1 v2 0 0) km))
+      (let* ((vids (xav-vid-sim-loop imap s k (xav-eq-to-vids eq0 0 (map)) 16))
+             (v1 (get-or vids reg reg)))
+        (fxand (xav-vid-match-mask-loop vids v1 v1 0 0) km)))))
 
 ;; Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
-;; Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+;; Handles `(5|6 "ne"|"e" tgt)` preceded by optional flag-preserving `(140 cc f) (141 f)` and either
+;; `[or tr r2] (13 tr 7)`, `[or tmp r2] (31 tmp 7)`, or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
 ;; Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
 ;; simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
 (def xav-fx-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
@@ -1897,43 +1953,23 @@
                      (t -1))))))
         (if (fx< fx-blk 0)
           (values -1 0)
-          (let ((ins1 (at imap (fx- i0 1))))
-            (cond
-              ;; Pattern A: [(25 tr r2)] (13 tr 7) (5|6 "ne"|"e" tgt)
-              ((and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7))
-               (let ((tr (nth 1 ins1)))
-                 (if (and (fx>= (fx- i0 2) s)
-                          (let ((ins2 (at imap (fx- i0 2))))
-                            (and (fx= (car ins2) 25) (fx= (nth 1 ins2) tr))))
-                   (let* ((ins2 (at imap (fx- i0 2)))
-                          (r2 (nth 2 ins2))
-                          (vids (xav-vid-sim-loop imap s (fx- i0 2) (xav-eq-to-vids eq0 0 (map)) 16))
-                          (v1 (get-or vids tr tr))
-                          (v2 (get-or vids r2 r2)))
-                     (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
-                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 1) (xav-eq-to-vids eq0 0 (map)) 16))
-                          (v1 (get-or vids tr tr)))
-                     (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
-              ;; Pattern B: [(25 tmp r2)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5|6 "ne"|"e" tgt)
-              ((and (fx>= i0 (fx+ s 2))
-                    (or (and (fx= (car ins1) 28) (fx= (nth 1 ins1) (nth 2 ins1)))
-                        (and (fx= (car ins1) 10) (fx= (nth 2 ins1) 0)))
-                    (let ((ins2 (at imap (fx- i0 2))))
-                      (and (fx= (car ins2) 31) (fx= (nth 1 ins2) (nth 1 ins1)) (fx= (nth 2 ins2) 7))))
-               (let ((tmp (nth 1 (at imap (fx- i0 2)))))
-                 (if (and (fx>= (fx- i0 3) s)
-                          (let ((ins3 (at imap (fx- i0 3))))
-                            (and (fx= (car ins3) 25) (fx= (nth 1 ins3) tmp))))
-                   (let* ((ins3 (at imap (fx- i0 3)))
-                          (r2 (nth 2 ins3))
-                          (vids (xav-vid-sim-loop imap s (fx- i0 3) (xav-eq-to-vids eq0 0 (map)) 16))
-                          (v1 (get-or vids tmp tmp))
-                          (v2 (get-or vids r2 r2)))
-                     (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
-                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 2) (xav-eq-to-vids eq0 0 (map)) 16))
-                          (v1 (get-or vids tmp tmp)))
-                     (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
-              (t (values -1 0)))))))))
+          (bind (k kill-m) (xav-fx-guard-pre-jcc imap s i0)
+            (let ((ins1 (at imap k)))
+              (cond
+                ;; Pattern A: [(25 tr r2)] (13 tr 7) [(140 cc f) (141 f)] (5|6 "ne"|"e" tgt)
+                ((and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7))
+                 (values fx-blk (xav-fx-guard-mask imap s k (nth 1 ins1) kill-m eq0)))
+                ;; Pattern B1: [(25 tmp r2)] (31 tmp 7) [(140 cc f) (141 f)] (5|6 "ne"|"e" tgt)
+                ((and (fx= (car ins1) 31) (fx= (nth 2 ins1) 7))
+                 (values fx-blk (xav-fx-guard-mask imap s k (nth 1 ins1) kill-m eq0)))
+                ;; Pattern B2: [(25 tmp r2)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) [(140 cc f) (141 f)] (5|6 "ne"|"e" tgt)
+                ((and (fx>= k (fx+ s 1))
+                      (or (and (fx= (car ins1) 28) (fx= (nth 1 ins1) (nth 2 ins1)))
+                          (and (fx= (car ins1) 10) (fx= (nth 2 ins1) 0)))
+                      (let ((ins2 (at imap (fx- k 1))))
+                        (and (fx= (car ins2) 31) (fx= (nth 1 ins2) (nth 1 ins1)) (fx= (nth 2 ins2) 7))))
+                 (values fx-blk (xav-fx-guard-mask imap s (fx- k 1) (nth 1 (at imap (fx- k 1))) kill-m eq0)))
+                (t (values -1 0))))))))))
 
 ;; Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
 ;; guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
