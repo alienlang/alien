@@ -1157,7 +1157,10 @@ fun xaBeWasmValP(name: Any?, valtbl: Any?): Any? {
 
 // Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 fun xaBeWasmRtNogcP(nm: Any?): Any? {
-    return ((nm.size >= 8L && sub(nm, 0L, 8L) == "rt_wasm_" && !(nm == "rt_wasm_retguard")) ||
+    return ((nm.size >= 8L &&
+            sub(nm, 0L, 8L) == "rt_wasm_" &&
+            !(nm == "rt_wasm_retguard") &&
+            !(nm == "rt_wasm_f64_from_num")) ||
         nm == "rt_rem_slot" ||
         xaBeA64RtNogcP(nm) != null)
 }
