@@ -1809,6 +1809,12 @@
     "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n"
     "(def len-alval-str ((s str)) -> i64\n"
     "  (let ((z (dyn-id s))) (len z)))\n"
+    "(def len-alval-vec () -> i64\n"
+    "  (let ((z (dyn-id (vec 1 2 3)))) (len z)))\n"
+    "(def len-alval-map () -> i64\n"
+    "  (let ((z (dyn-id (map \"a\" 1 \"b\" 2)))) (len z)))\n"
+    "(def equal-nan-f () -> bool\n"
+    "  (let ((n (f64/ 0.0 0.0))) (equal n n)))\n"
     "(def ret-mv-single () -> i64 (values 77 88))\n"
     "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
     "(def hide-val (x) x)\n"
@@ -1854,6 +1860,7 @@
     "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n"
     "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n"
     "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
+    "  ok &= (len_alval_vec() == 3 && len_alval_map() == 2 && !equal_nan_f());\n"
     "  ok &= (ret_mv_single() == 77);\n"
     "  ok &= (!check_tup_not_int());\n"
     "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n"
@@ -1893,6 +1900,59 @@
                   (cat "dos=" (xar-st-m-tf dos-ok) " txt=" (xar-st-m-tf txt-ok)
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
                        " ge=" g-err " ce=" c-err))))))))))
+
+;; Verify live py/js/go parity for nil-length, IEEE NaN self-equality in scalars and shared containers,
+;; and Go AlPair length and structural equality over slice-bearing pairs.
+(def xar-st-audit-len-nan (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(def sem-len-nan ()\n"
+                "  (let* ((n (f64/ 0.0 0.0))\n"
+                "         (xs (list n)))\n"
+                "    (list (len nil) (len (list 1 2)) (equal n n) (equal xs xs))))\n"))
+         (go-src (cat
+                   "(def go-pair-chk () -> i64\n"
+                   "  (let ((p (cons 1 (cons 2 nil)))\n"
+                   "        (q1 (cons (list 1 2) nil))\n"
+                   "        (q2 (cons (list 1 2) nil)))\n"
+                   "    (if (equal q1 q2) (+ (len p) 10) (len p))))\n"))
+         (p1 (xar-parse-lisp src))
+         (p2 (xar-parse-lisp go-src)))
+    (if (or (null (car p1)) (null (car p2)))
+      (xar-st-report "audit-len-nan" nil "parse error")
+      (xar-st-m-render (cdr p1) ((py "py") (js "js"))
+        (let* ((go-out (xar-st-m-rgo go-src (cdr p2) nil))
+               (pyb (xar-which-cached "python3" td))
+               (nodeb (xar-which-cached "node" td))
+               (gob (xar-which-cached "go" td)))
+          (bind (py-ok py-det)
+            (xar-exec-expect "python3" pyb (list pyb "-")
+              (cat py "\nprint(sem_len_nan())\n")
+              "[0, 2, None, None]" "audit-len-nan py" (cat td "/aln_py"))
+            (bind (js-ok js-det)
+              (xar-exec-expect "node" nodeb (list nodeb "-")
+                (cat js "\nconsole.log(semLenNan().map(String).join(\",\"));\n")
+                "0,2,null,null" "audit-len-nan js" (cat td "/aln_js"))
+              (let ((go-txt (xar-has-all go-out "case AlPair:" "alEqual(x.Head, y.Head)")))
+                (bind (go-ok go-det)
+                  (if (or (null gob) (fx= (len gob) 0))
+                    (values t "SKIP go")
+                    (let* ((gp (xar-path-join td "aln_go.go"))
+                           (dp (xar-path-join td "aln_go_main.go"))
+                           (pos (string-find go-out "package alien\n" 0))
+                           (view (if (fx>= pos 0)
+                                   (cat (sub go-out 0 pos) "package main\n" (sub go-out (fx+ pos 14) (len go-out)))
+                                   go-out)))
+                      (write-file gp view)
+                      (write-file dp "package main\nimport \"fmt\"\nfunc main() { fmt.Println(goPairChk()) }\n")
+                      (bind (gok gdet) (xar-exec-expect "go" gob (list gob "run" gp dp) "" "12" "audit-len-nan go" (cat td "/aln_g"))
+                        (xar-safe-unlink gp)
+                        (xar-safe-unlink dp)
+                        (values gok gdet))))
+                  (let ((ok (and py-ok js-ok go-txt go-ok)))
+                    (xar-st-report "audit-len-nan" ok
+                      (if ok
+                        (cat "py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok" (xar-live-skip-note py-det js-det))
+                        (cat "py=" py-det " js=" js-det " go_txt=" (xar-st-m-tf go-txt) " go=" go-det)))))))))))))
 
 ;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 ;; declarations and their `!io` applications, plus all six length-indexed vector annotations.

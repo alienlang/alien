@@ -937,11 +937,38 @@
          (check "r169b first q/h listed" (has-text got (funcall at "qb.aln" 34)))
          (check "r169b second q/h listed" (has-text got (funcall at "qb.aln" 42))))))
 
+;; Framing regressions: leading-zero Content-Length within the 32 MiB cap, immediate O(1)-memory HsSkip transition
+;; into mode 4 on partial rejected bodies, and framer-wanted resetting header byte counts across leading blank lines.
+(def- test-audit-framing-edge () -> bool
+  (let* ((ok (lsp/frame-encode "ok"))
+         (lz-step (lsp/framer-next (lsp/framer-feed (lsp/framer-new) "Content-Length: 0000000002\r\n\r\n{}")))
+         (lz0-step (lsp/framer-next (lsp/framer-feed (lsp/framer-new) "Content-Length: 0000000000\r\n\r\n")))
+         (lz-big (lsp/framer-next (lsp/framer-feed (lsp/framer-new) "Content-Length: 00000000033554433\r\n\r\n")))
+         (skip-hdr "Content-Length: 33554432\r\nContent-Type: text/plain; charset=latin1\r\n\r\n12345")
+         (skip-step (lsp/framer-next (lsp/framer-feed (lsp/framer-new) skip-hdr)))
+         (skip-bad (match skip-step ((lsp/FBad m _) (has-text m "charset=latin1")) (_ nil)))
+         (skip-pend (match skip-step ((lsp/FBad _ fr) (lsp/framer-pending fr)) (_ -1)))
+         (skip-want (match skip-step ((lsp/FBad _ fr) (lsp/framer-wanted fr)) (_ -1)))
+         (blanks (string-join (make-list-of 4500 "\r\n") ""))
+         (bl-fr (lsp/framer-feed (lsp/framer-new) (cat blanks "Content-Length: 100\r\n\r\nabc"))))
+    (and
+      (check-eq "leading-zero CL 0000000002 decodes" "{}" (match lz-step ((lsp/FMsg b _) b) (_ "ERR")))
+      (check-eq "leading-zero CL 0000000000 decodes empty" "" (match lz0-step ((lsp/FMsg b _) b) (_ "ERR")))
+      (check "leading-zero CL above cap still rejected" (match lz-big ((lsp/FBad m _) (has-text m "33554432")) (_ nil)))
+      (check "partial HsSkip reports FBad immediately" skip-bad)
+      (check-int "partial HsSkip drops buffer immediately (0 pending)" 0 skip-pend)
+      (check-int "partial HsSkip tracks remaining skip bytes" 33554427 skip-want)
+      (check-eq "partial HsSkip chunked stream recovers next frame"
+                (format-sexp (list "BAD unsupported Content-Type charset: text/plain; charset=latin1" "ok"))
+                (format-sexp (frames-split "Content-Length: 10\r\nContent-Type: text/plain; charset=latin1\r\n\r\n12345" "67890" ok)))
+      (check-int "framer-wanted ignores >8 KiB leading blank lines" 97 (lsp/framer-wanted bl-fr)))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
+           (test-audit-framing-edge)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
