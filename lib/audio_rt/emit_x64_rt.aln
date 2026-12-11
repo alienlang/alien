@@ -679,7 +679,8 @@
              (b17 (enc/x-jmp (enc/x-alu-ri b16 0 0 (enc/RCX) 1) l-wl))
              ;; Partial-bank: `nm > 0 && nm % bus == 0`, strictly increasing aligned units
              (b18 (enc/x-jcc (enc/x-test-rr (enc/buf-def-lbl b17 l-part) 0 (enc/R8) (enc/R8)) (enc/CC-E) l-bad))
-             (b19 (enc/x-div (enc/x-alu-rr (enc/x-mov-rr b18 0 (enc/RAX) (enc/R8)) 6 0 (enc/RDX) (enc/RDX)) (enc/RDI)))
+             (b19 (enc/x-div (enc/x-jcc (enc/x-test-rr (enc/x-alu-rr (enc/x-mov-rr b18 0 (enc/RAX) (enc/R8)) 6 0 (enc/RDX) (enc/RDX))
+                                                       0 (enc/RDI) (enc/RDI)) (enc/CC-E) l-bad) (enc/RDI)))
              (b20 (enc/x-jcc (enc/x-test-rr b19 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
              ;; Save `prev_end = -1` (i64) at `[rsp+cslot+16]`, `j = 0` at `[rsp+cslot+24]`
              (b21 (enc/x-mov-mr (enc/x-mov-ri32 b20 1 (enc/RAX) -1) 1 (enc/RSP) (fx+ cslot 16) (enc/RAX)))
@@ -693,7 +694,8 @@
                                 0 (enc/R9) (enc/RAX) 4))
              (b28 (enc/x-jcc (enc/x-alu-rr b27 7 0 (enc/R9) (enc/RSI)) (enc/CC-AE) l-bad))
              (b29 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b28 1 (enc/RAX) (enc/RSP) (fx+ cslot 16)) 7 1 (enc/R9) (enc/RAX)) (enc/CC-LE) l-bad))
-             (b30 (enc/x-div (enc/x-alu-rr (enc/x-mov-rr b29 0 (enc/RAX) (enc/R9)) 6 0 (enc/RDX) (enc/RDX)) (enc/RDI)))
+             (b30 (enc/x-div (enc/x-jcc (enc/x-test-rr (enc/x-alu-rr (enc/x-mov-rr b29 0 (enc/RAX) (enc/R9)) 6 0 (enc/RDX) (enc/RDX))
+                                                       0 (enc/RDI) (enc/RDI)) (enc/CC-E) l-bad) (enc/RDI)))
              (b31 (enc/x-jcc (enc/x-test-rr b30 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
              (b32 (enc/x-jcc (enc/x-alu-rr (enc/x-alu-rr (enc/x-mov-rr b31 1 (enc/RAX) (enc/R9)) 0 1 (enc/RAX) (enc/RDI))
                                            7 1 (enc/RAX) (enc/RSI)) (enc/CC-A) l-bad))

@@ -1755,43 +1755,43 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(secret-slot-len h)`
   - **Cap:** `pure`
   - **Description:** Return the byte length (`1..96`) of live `SecretSlot` handle `h` (traps if wiped or invalid).
-- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L406)):
+- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L458)):
   - **Signature:** `(secret-slot-wipe! h)`
   - **Cap:** `pure`
   - **Description:** Scrub `SecretSlot` `h` via a DSE-immune `store-rel` + `fence` wipe and bump its generation counter, returning `t` if wiped or `nil` if already wiped/invalid.
-- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L594):**
+- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L646):**
   - **Signature:** `(secret-slot-aead-seal alg h nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** Seal `pt` using the key stored in `SecretSlot` `h` (supporting AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and AES-256-GCM-SIV; AES-GCM uses the lazily mapped `MADV_DONTDUMP`/`MADV_WIPEONFORK` expanded key/GHASH cache) without copying the key onto the GC heap.
-- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L616):**
+- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L668):**
   - **Signature:** `(secret-slot-aead-open alg h nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Open `ct-tag` using the key stored in `SecretSlot` `h` without copying the key onto the GC heap, returning plaintext or `nil` on authentication failure.
-- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L695):**
+- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L747):**
   - **Signature:** `(secret-slot-aead-seal-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD seal of `src[0..src-len)` into `dst[0..src-len+16)` (mutating uniquely owned `!u8-vec` `dst` with zero heap allocation or copying shared `u8-vec` `dst`), safe for `src == dst`.
-- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L705):**
+- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L757):**
   - **Signature:** `(secret-slot-aead-open-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD open of `src[0..src-len)` into `dst[0..src-len-16)`, returning `dst` (bindable via `((res (? !u8-vec)) ...)` to preserve linear ownership) on valid tag or zeroing `dst[0..src-len-16)` via a DSE-immune wipe and returning `nil` on authentication failure.
-- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L718):**
+- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L770):**
   - **Signature:** `(secret-slot-hmac-into alg h msg)`
   - **Cap:** `pure`
   - **Description:** Compute HMAC over `msg` keyed by `SecretSlot` `h` and write the output directly into a fresh `SecretSlot` handle (zero GC key or MAC copy).
-- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L737):**
+- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L789):**
   - **Signature:** `(secret-slot-hkdf-expand alg prk-h info out-len)`
   - **Cap:** `pure`
   - **Description:** Derive `1..96` bytes via HKDF-Expand from PRK `SecretSlot` `prk-h` directly into a fresh `SecretSlot` handle (zero GC copy).
-- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L773):**
+- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L825):**
   - **Signature:** `(secret-slot-hkdf-iv12 alg prk-h info)`
   - **Cap:** `pure`
   - **Description:** Derive a 12-byte non-secret IV string via HKDF-Expand from PRK `SecretSlot` `prk-h` without exposing `prk-h` to the GC heap.
-- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L796):**
+- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L848):**
   - **Signature:** `(secret-slot-aes128-ecb h blk16)`
   - **Cap:** `pure`
   - **Description:** Encrypt one 16-byte block (QUIC header protection) directly from `SecretSlot` `h` without copying the key onto the GC heap.
-- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L825):**
+- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L877):**
   - **Signature:** `(secret-slot-ct-eq h1 h2)`
   - **Cap:** `pure`
   - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.

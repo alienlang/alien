@@ -1065,7 +1065,7 @@ fun xavA64CdStpPreP(ins: List<Any?>): Boolean {
 
 // Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 // for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: String, idx: Long, inPat: Boolean): String {
+fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: String, idx: Long, inPat: Boolean, rawMvP: Boolean): String {
     val op = ins.first
     when (op) {
         "movz", "mov-rr", "add-i", "sub-i", "cmp-i", "cmp-r", "ldur-x", "ldr-x", "ldp-off", "lbl", "bl", "blr", "tst-bm", "and-bm", "cset", "movk", "ubfm", "sbfm" -> {
@@ -1164,6 +1164,9 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                                     when {
                                         (!(base == 28L) && elo < 232L && ehi > 216L) -> {
                                             return fnName + "@" + idx.toString() + ": forbidden MV count/marker store through non-x28 TC copy [x28 + " + elo.toString() + "]"
+                                        }
+                                        (rawMvP && !(base == 28L) && elo < 264L && ehi > 216L) -> {
+                                            return fnName + "@" + idx.toString() + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " + elo.toString() + "]"
                                         }
                                         (elo < 232L && ehi > 216L && !(op == "str-x" || op == "stur-x")) -> {
                                             return fnName + "@" + idx.toString() + ": forbidden non-qword-GPR store to MV count/marker [x28 + " + elo.toString() + "]"

@@ -781,6 +781,34 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     assert.equal(trapBadRc.disposed, true);
   }
 
+  // R581: encode and cameraGrade poison on positive statuses other than 1; TRAPPED/SHUTDOWN statuses poison too.
+  for (const [prof, fnName, retVal, callFn] of [
+    [1, 'amm_wasm_encode', 2n, (s) => s.encode(new Uint8Array([1, 2, 3, 4]), 1, 1, AMM_PIX_RGBA8, AMM_FMT_PNG, 75)],
+    [1, 'amm_wasm_camera_grade', 2n, (s) => s.cameraGrade(new Uint8Array(6), 2, 2, 2, 2, 2, 2, 0, 1)],
+    [0, 'amm_wasm_decode', -8n, (s) => s.decode(pngFixture)],
+    [0, 'amm_wasm_decode', -9n, (s) => s.decode(pngFixture)],
+    [0, 'amm_wasm_exif_orient', -8n, (s) => s.exifOrientation(jpegOri6)],
+  ]) {
+    const sdkR581 = new AlienMediaWasm(prof === 1 ? fullBytes : decodeBytes, { expectedProfile: prof });
+    sdkR581._exports = { ...sdkR581._exports, [fnName]: () => retVal };
+    assert.throws(
+      () => callFn(sdkR581),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+    );
+    assert.equal(sdkR581.trapped, true);
+    assert.equal(sdkR581.disposed, true);
+  }
+  {
+    const sdkR581 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+    sdkR581._exports = { ...sdkR581._exports, amm_wasm_decode: () => -3n };
+    assert.throws(
+      () => sdkR581.decode(pngFixture),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_LIMIT_EXCEEDED,
+    );
+    assert.equal(sdkR581.trapped, false);
+    sdkR581.dispose();
+  }
+
   fullSdk.dispose();
 }
 

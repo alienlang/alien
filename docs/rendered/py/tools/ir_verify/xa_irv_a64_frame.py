@@ -991,7 +991,7 @@ def xav_a64_cd_stp_pre_p(ins: list[Any]) -> bool:
 
 # Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 # for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: str, idx: int, in_pat: bool) -> str:
+def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: str, idx: int, in_pat: bool, raw_mv_p: bool) -> str:
     op = head(ins)
     __xar_case_k = op
     if al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("blr")) or al_equal(__xar_case_k, sym("tst-bm")) or al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")):
@@ -1061,6 +1061,8 @@ def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: 
                     ehi = al_wrap((boff + hi))
                     if ((not al_num_eq(base, 28)) and (elo < 232) and (ehi > 216)):
                         return (fn_name + "@" + str(idx) + ": forbidden MV count/marker store through non-x28 TC copy [x28 + " + str(elo) + "]")
+                    elif (al_truthy(raw_mv_p) and (not al_num_eq(base, 28)) and (elo < 264) and (ehi > 216)):
+                        return (fn_name + "@" + str(idx) + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " + str(elo) + "]")
                     elif ((elo < 232) and (ehi > 216) and (not (al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))))):
                         return (fn_name + "@" + str(idx) + ": forbidden non-qword-GPR store to MV count/marker [x28 + " + str(elo) + "]")
                     elif (not al_truthy(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))):

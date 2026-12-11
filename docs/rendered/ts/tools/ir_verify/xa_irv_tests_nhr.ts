@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 23 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3110,27 +3110,547 @@ function xavPolNegL1L2Cases(): readonly unknown[] {
         "xfn_l1n7@7: unauthorized write to nursery pointer r12"
       ]
     ], null),
-    [
+    append(
       [
-        "l2-neg-x64-unpriv-air-in",
-        null,
-        xavPolAirBoundDump("xfn_l2n1", [[0n, "xfn_l2n1"], [227n], [4n, 0n, 7n], [21n]]),
-        "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+        [
+          "l2-neg-x64-unpriv-air-in",
+          null,
+          xavPolAirBoundDump("xfn_l2n1", [[0n, "xfn_l2n1"], [227n], [4n, 0n, 7n], [21n]]),
+          "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+        ],
+        [
+          "l2-neg-x64-unpriv-air-wrmsr",
+          null,
+          xavPolAirBoundDump("xfn_l2n2", [[0n, "xfn_l2n2"], [234n], [4n, 0n, 7n], [21n]]),
+          "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
+        ],
+        [
+          "l2-neg-x64-unpriv-air-hlt-dead",
+          null,
+          xavPolAirBoundDump("xfn_l2n3", [[0n, "xfn_l2n3"], [4n, 0n, 7n], [21n], [237n]]),
+          "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+        ],
+        [
+          "t2-neg-x64-raw-mv-tail-rt",
+          null,
+          [
+            sym("xa-air-mir-dump-v2"),
+            "m4b",
+            null,
+            [
+              sym("air-module"),
+              "m",
+              [
+                sym("func"),
+                "f_bad_mv",
+                [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                sym("->"),
+                [sym("val"), sym("val")],
+                [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                [sym("block"), sym("entry"), null, [sym("ret"), sym("x"), sym("y")]]
+              ],
+              [
+                sym("func"),
+                "caller",
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [
+                  sym("block"),
+                  sym("entry"),
+                  null,
+                  [
+                    sym("="),
+                    [[sym("r0"), sym("val")], [sym("r1"), sym("val")]],
+                    [sym("call"), [sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                    [
+                      sym("attr"),
+                      sym("abi"),
+                      [[sym("raw-mv")], [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val"), sym("val")]]
+                    ]
+                  ],
+                  [sym("ret"), sym("r1")]
+                ]
+              ]
+            ],
+            [
+              [
+                "xfn_f_bad_mv",
+                0n,
+                0n,
+                0n,
+                [[0n, "xfn_f_bad_mv"], [7n, "rt_add2"]],
+                null,
+                [
+                  sym("ev"),
+                  1n,
+                  [sym("air-fn"), "f_bad_mv"],
+                  [
+                    sym("tier2-v1"),
+                    [
+                      sym("sig"),
+                      [sym("params"), sym("val"), sym("val")],
+                      [sym("rets"), sym("val"), sym("val")],
+                      [sym("raw-mv")]
+                    ],
+                    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                    0n,
+                    0n,
+                    [sym("entry-copy"), 0n, 0n],
+                    [sym("calls")]
+                  ]
+                ]
+              ],
+              [
+                "xfn_caller",
+                0n,
+                0n,
+                0n,
+                [
+                  [0n, "xfn_caller"],
+                  [18n, 5n],
+                  [1n, 5n, 4n],
+                  [20n, 0n],
+                  [12n, 4n, 8n],
+                  [9n, "xfn_f_bad_mv"],
+                  [1n, 0n, 2n],
+                  [1n, 4n, 5n],
+                  [19n, 5n],
+                  [21n]
+                ],
+                null,
+                [
+                  sym("ev"),
+                  1n,
+                  [sym("air-fn"), "caller"],
+                  [
+                    sym("tier2-v1"),
+                    [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                    0n,
+                    0n,
+                    [sym("entry-copy"), 0n, 0n],
+                    [sym("calls")]
+                  ]
+                ]
+              ]
+            ]
+          ],
+          "xfn_caller@9: call-clobbered register passed in rax to <return>"
+        ],
+        [
+          "t2-neg-x64-raw-mv-tail-op8",
+          null,
+          [
+            sym("xa-air-mir-dump-v2"),
+            "m4b",
+            null,
+            [
+              sym("air-module"),
+              "m",
+              [
+                sym("func"),
+                "f_sv",
+                [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("block"), sym("entry"), null, [sym("ret"), sym("x")]]
+              ],
+              [
+                sym("func"),
+                "f_bad_mv",
+                [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                sym("->"),
+                [sym("val"), sym("val")],
+                [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                [sym("block"), sym("entry"), null, [sym("ret"), sym("x"), sym("y")]]
+              ],
+              [
+                sym("func"),
+                "caller",
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [
+                  sym("block"),
+                  sym("entry"),
+                  null,
+                  [
+                    sym("="),
+                    [[sym("r0"), sym("val")], [sym("r1"), sym("val")]],
+                    [sym("call"), [sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                    [
+                      sym("attr"),
+                      sym("abi"),
+                      [[sym("raw-mv")], [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val"), sym("val")]]
+                    ]
+                  ],
+                  [sym("ret"), sym("r1")]
+                ]
+              ]
+            ],
+            [
+              [
+                "xfn_f_sv",
+                0n,
+                0n,
+                0n,
+                [
+                  [0n, "xfn_f_sv"],
+                  [18n, 5n],
+                  [1n, 5n, 4n],
+                  [20n, 0n],
+                  [12n, 4n, 8n],
+                  [9n, "rt_add2"],
+                  [1n, 4n, 5n],
+                  [19n, 5n],
+                  [21n]
+                ],
+                null,
+                [
+                  sym("ev"),
+                  1n,
+                  [sym("air-fn"), "f_sv"],
+                  [
+                    sym("tier2-v1"),
+                    [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                    0n,
+                    0n,
+                    [sym("entry-copy"), 0n, 0n],
+                    [sym("calls")]
+                  ]
+                ]
+              ],
+              [
+                "xfn_f_bad_mv",
+                0n,
+                0n,
+                0n,
+                [[0n, "xfn_f_bad_mv"], [8n, "xfn_f_sv"]],
+                null,
+                [
+                  sym("ev"),
+                  1n,
+                  [sym("air-fn"), "f_bad_mv"],
+                  [
+                    sym("tier2-v1"),
+                    [
+                      sym("sig"),
+                      [sym("params"), sym("val"), sym("val")],
+                      [sym("rets"), sym("val"), sym("val")],
+                      [sym("raw-mv")]
+                    ],
+                    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                    0n,
+                    0n,
+                    [sym("entry-copy"), 0n, 0n],
+                    [sym("calls")]
+                  ]
+                ]
+              ],
+              [
+                "xfn_caller",
+                0n,
+                0n,
+                0n,
+                [
+                  [0n, "xfn_caller"],
+                  [18n, 5n],
+                  [1n, 5n, 4n],
+                  [20n, 0n],
+                  [12n, 4n, 8n],
+                  [9n, "xfn_f_bad_mv"],
+                  [1n, 0n, 2n],
+                  [1n, 4n, 5n],
+                  [19n, 5n],
+                  [21n]
+                ],
+                null,
+                [
+                  sym("ev"),
+                  1n,
+                  [sym("air-fn"), "caller"],
+                  [
+                    sym("tier2-v1"),
+                    [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                    0n,
+                    0n,
+                    [sym("entry-copy"), 0n, 0n],
+                    [sym("calls")]
+                  ]
+                ]
+              ]
+            ]
+          ],
+          "xfn_caller@9: call-clobbered register passed in rax to <return>"
+        ]
       ],
-      [
-        "l2-neg-x64-unpriv-air-wrmsr",
-        null,
-        xavPolAirBoundDump("xfn_l2n2", [[0n, "xfn_l2n2"], [234n], [4n, 0n, 7n], [21n]]),
-        "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
-      ],
-      [
-        "l2-neg-x64-unpriv-air-hlt-dead",
-        null,
-        xavPolAirBoundDump("xfn_l2n3", [[0n, "xfn_l2n3"], [4n, 0n, 7n], [21n], [237n]]),
-        "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
-      ]
-    ]
+      xavPolNegT2RmvCases()
+    )
   );
+}
+
+/** Tier-2 x86-64 raw-mv indirect tail-jump (T05) and copied gs:[0] TC mv-count/mv-roots write negatives. */
+// local
+function xavPolNegT2RmvCases(): readonly unknown[] {
+  return [
+    [
+      "t2-neg-x64-raw-mv-tail-op60",
+      null,
+      [
+        sym("xa-air-mir-dump-v2"),
+        "m4b",
+        null,
+        [
+          sym("air-module"),
+          "m",
+          [
+            sym("func"),
+            "f_bad_mv",
+            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+            sym("->"),
+            [sym("val"), sym("val")],
+            [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+            [sym("block"), sym("entry"), null, [sym("ret"), sym("x"), sym("y")]]
+          ],
+          [
+            sym("func"),
+            "sv",
+            [[sym("a"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("block"), sym("entry"), null, [sym("ret"), sym("a")]]
+          ],
+          [
+            sym("func"),
+            "caller",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+              sym("block"),
+              sym("entry"),
+              null,
+              [
+                sym("="),
+                [[sym("r0"), sym("val")], [sym("r1"), sym("val")]],
+                [sym("call"), [sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                [
+                  sym("attr"),
+                  sym("abi"),
+                  [[sym("raw-mv")], [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val"), sym("val")]]
+                ]
+              ],
+              [sym("ret"), sym("r1")]
+            ]
+          ]
+        ],
+        [
+          [
+            "xfn_f_bad_mv",
+            0n,
+            0n,
+            0n,
+            [[0n, "xfn_f_bad_mv"], [4n, 10n, 7n], [15n, 11n, "xfn_sv"], [60n, 11n]],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [sym("air-fn"), "f_bad_mv"],
+              [
+                sym("tier2-v1"),
+                [
+                  sym("sig"),
+                  [sym("params"), sym("val"), sym("val")],
+                  [sym("rets"), sym("val"), sym("val")],
+                  [sym("raw-mv")]
+                ],
+                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ],
+          [
+            "xfn_sv",
+            0n,
+            0n,
+            0n,
+            [[0n, "xfn_sv"], [1n, 0n, 7n], [21n]],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [sym("air-fn"), "sv"],
+              [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ],
+          [
+            "xfn_caller",
+            0n,
+            0n,
+            0n,
+            [
+              [0n, "xfn_caller"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [9n, "xfn_f_bad_mv"],
+              [1n, 0n, 2n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [sym("air-fn"), "caller"],
+              [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "xfn_caller@9: call-clobbered register passed in rax to <return>"
+    ],
+    [
+      "t2-neg-x64-raw-mv-tc216-gs0-copy",
+      null,
+      [
+        sym("xa-air-mir-dump-v2"),
+        "m4b",
+        null,
+        [
+          sym("air-module"),
+          "m",
+          [
+            sym("func"),
+            "xfn_mv",
+            [[sym("a"), sym("val")]],
+            sym("->"),
+            [sym("val"), sym("val")],
+            [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+            [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
+          ]
+        ],
+        [
+          [
+            "xfn_mv",
+            0n,
+            16n,
+            true,
+            [
+              [0n, "xfn_mv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [70n, 1n, 0n],
+              [3n, 1n, 216n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+    ],
+    [
+      "t2-neg-x64-raw-mv-tc240-gs0-copy",
+      null,
+      [
+        sym("xa-air-mir-dump-v2"),
+        "m4b",
+        null,
+        [
+          sym("air-module"),
+          "m",
+          [
+            sym("func"),
+            "xfn_mv",
+            [[sym("a"), sym("val")]],
+            sym("->"),
+            [sym("val"), sym("val")],
+            [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+            [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
+          ]
+        ],
+        [
+          [
+            "xfn_mv",
+            0n,
+            16n,
+            true,
+            [
+              [0n, "xfn_mv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [70n, 1n, 0n],
+              [3n, 1n, 240n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+    ]
+  ];
 }
 
 /**

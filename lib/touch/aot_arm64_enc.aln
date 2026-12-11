@@ -14,7 +14,7 @@
           ins-lsl3 ins-asr3 ins-lsr3 ins-lsr4 ins-lsl5 ins-asr5 ins-lsr5 ins-lsl-imm ins-lsr-imm ins-asr61
           ins-asr-imm ins-sub-asr63 ins-lsrv-w
           ins-mul ins-smulh ins-sdiv ins-udiv ins-msub ins-negs
-          ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
+          ins-cmp-reg ins-cmp-imm ins-cmn-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
           ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrh ins-ldrb ins-strb
           ins-ldrb-post1 ins-strb-post1
           ins-ldr-x-post8 ins-str-x-post8 ins-ldr-x-reg-lsl3
@@ -227,6 +227,11 @@
   ;; CMP Xn, #imm12 (SUBS XZR, Xn, #imm12).
   (def ins-cmp-imm ((rn i64) (imm12 i64)) -> i64
     (fxor 4043309087 (fxor (fxshl (fxand imm12 4095) 10) (fxshl rn 5))))
+
+  ;; CMN Xn, #imm12 (ADDS XZR, Xn, #imm12) for signed comparison against -imm12.
+  ;; Caller must pass a GPR rn != 31 (rn=31 encodes SP) and signed/EQ/NE cc only (not unsigned C-flag cc).
+  (def ins-cmn-imm ((rn i64) (imm12 i64)) -> i64
+    (fxor 2969567263 (fxor (fxshl (fxand imm12 4095) 10) (fxshl rn 5))))
 
   ;; CMP Xn, Xm, ASR #63 (SUBS XZR, Xn, Xm, ASR #63) for 64-bit SMULH sign check.
   (def ins-cmp-asr63 ((rn i64) (rm i64)) -> i64
