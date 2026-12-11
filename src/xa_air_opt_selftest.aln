@@ -2966,7 +2966,8 @@
                (cons "cert-parse" (null (car (xa-air-parse-str (xa-air-wproof-st-src "s" "ok bad"
                                              "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n" "      (ret k))")))))
                (cons "bounds" (xa-air-wproof-st-bounds-p))
-               (cons "peer-drop" (xa-air-wproof-st-peer-drop-p)))))
+               (cons "peer-drop" (xa-air-wproof-st-peer-drop-p))
+               (cons "ipa-partner" (xa-air-wproof-ipa-st-p)))))
     (xa-air-wproof-st-fails cs nil)))
 
 ;; Labels of the failing `(label . ok)` cases of `cs`.
