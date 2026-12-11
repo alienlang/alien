@@ -19,7 +19,9 @@
           HttpRespEx make-httprespex httprespex-p httprespex-status httprespex-version httprespex-header-list
           httprespex-head-bytes httprespex-body httprespex-keep-alive
           HttpReadEx make-httpreadex httpreadex-p httpreadex-tag httpreadex-why httpreadex-resp httpreadex-rest
-          httpreadex-src read-http-response-ex tls-read-http-response-ex)
+          httpreadex-src read-http-response-ex tls-read-http-response-ex
+          HttpPoolIdle pool-expire-entries pool-idle-count pool-expire-idle pool-exchange pool-pop-live
+          pool-headers-safe-p)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_parse)
@@ -449,4 +451,62 @@
                  (not (and has-te (equal ver "HTTP/1.0")))
                  (match (dlres-src br) ((DlTls c) (fx= (len (tls/acr-tls-read-ahead c)) 0)) (_ t))
                  (http-should-keep-alive-p ver hm)))
-          (dlres-rest br) (dlres-src br))))))
+          (dlres-rest br) (dlres-src br)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Client Connection Pool Helpers (used by lib/acr_http.aln pool actor)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Each origin has a bounded list of truly idle sockets with monotonic expiries.
+  (type HttpPoolIdle (map str (list (pair i64 i64))))
+
+  ;; Closes expired entries without probing TCP or waiting for network activity.
+  (def pool-expire-entries ((entries (list (pair i64 i64))) (now i64) (stop bool)) -> (list (pair i64 i64)) !io
+    (cond
+      ((null entries) nil)
+      ((or stop (fx<= (cdr (car entries)) now))
+       (progn
+         (net/acr-tcp-close (car (car entries)))
+         (pool-expire-entries (cdr entries) now stop)))
+      (t (cons (car entries) (pool-expire-entries (cdr entries) now stop)))))
+
+  ;; Counts sockets rather than origins for the public idle statistic.
+  (def pool-idle-count ((idle HttpPoolIdle) (keys (list str))) -> i64
+    (if (null keys) 0
+      (fx+ (len (get idle (car keys))) (pool-idle-count idle (cdr keys)))))
+
+  ;; Releases expired sockets during a sweep, or all sockets on graceful stop.
+  (def pool-expire-idle ((idle HttpPoolIdle) (keys (list str)) (now-ns i64) (stop bool)) -> HttpPoolIdle !io
+    (if (null keys) idle
+      (let* ((key (car keys))
+             (entries (pool-expire-entries (get idle key) now-ns stop)))
+        (pool-expire-idle (if (null entries) (del idle key) (put idle key entries))
+          (cdr keys) now-ns stop))))
+
+  ;; Reports write completion separately so stale-cache failures are not counted as hits.
+  (def pool-exchange ((fd i64) (wire str) (method str) (timeout-ms i64))
+                     -> (tuple (? HttpClientResp) bool bool) !io
+    (if-some (nw (net/acr-tcp-write-opt fd wire timeout-ms))
+      (if (fx= nw (len wire))
+        (let ((result (read-http-response-loop fd "" method timeout-ms 16)))
+          (vec (car result) (cdr result) t))
+        (vec nil nil nil))
+      (vec nil nil nil)))
+
+  ;; Pops the first non-expired idle socket for an origin, closing any expired entries found.
+  (def pool-pop-live ((entries (list (pair i64 i64))) (now i64)) -> (pair (? i64) (list (pair i64 i64))) !io
+    (cond
+      ((null entries) (cons nil nil))
+      ((fx<= (cdr (car entries)) now)
+       (progn
+         (net/acr-tcp-close (car (car entries)))
+         (pool-pop-live (cdr entries) now)))
+      (t (cons (car (car entries)) (cdr entries)))))
+
+  ;; Rejects caller-controlled framing and connection headers, including case aliases and lists.
+  (def (pool-headers-safe-p k u) ((headers (map k u)) (keys (list k))) -> bool
+    (if (null keys) t
+      (let ((name (http-ascii-lower (http-trim-ows (str (car keys))))))
+        (and (not (or (equal name "transfer-encoding") (equal name "content-length")
+                      (equal name "connection")))
+             (pool-headers-safe-p headers (cdr keys)))))))
