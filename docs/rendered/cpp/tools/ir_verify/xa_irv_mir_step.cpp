@@ -1155,7 +1155,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 // local
-[[nodiscard]] std::string xav_amir_step_regs_err(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, XaiStrIntMap l2b, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be) {
+[[nodiscard]] std::string xav_amir_step_regs_err(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, XaiStrIntMap l2b, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be, bool raw_mv_p) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto framed = xav_flag_pm(al_at_c<2>(st), int64_t{1});
@@ -1175,6 +1175,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_truthy(is_wr) &&
     (!(al_equal(xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b)), "")))) {
     return xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b));
+  } else if (raw_mv_p &&
+    al_truthy(fpm_ne) &&
+    al_truthy(is_bd) &&
+    al_truthy(is_wr) &&
+    al_truthy([&]() -> AlVal {
+      const auto tcbp = xav_fpm_tc_prov(fpm, base);
+      return (al_is_pair(tcbp) &&
+        al_eq(al_head(tcbp), al_sym("tcb")) &&
+        al_is_int(al_tail(tcbp)) &&
+        al_is_int(disp) &&
+        (disp >= int64_t{-1000000000}) &&
+        (disp <= int64_t{1000000000}) &&
+        (al_fx_add(al_tail(tcbp), disp) < int64_t{264}) &&
+        (al_fx_add(al_fx_add(al_tail(tcbp), disp), width) > int64_t{216}));
+    }())) {
+    return "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]";
   } else if (al_truthy(fpm_ne) &&
     al_truthy(is_sib_wr) &&
     ((!(al_is_null(xav_fpm_tc_prov(fpm, base)))) ||
@@ -1630,7 +1646,21 @@ inline std::string al_read_file(const std::string&) { return {}; }
         (op == int64_t{150})))) {
       return "";
     } else {
-      return xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be);
+      return xav_amir_step_regs_err(
+        ins,
+        prev_ins,
+        st,
+        l2b,
+        mkind,
+        base,
+        disp,
+        width,
+        be,
+        [&]() -> AlVal {
+          const auto rm = xav_rt_tbl(rt_tbls, int64_t{16}, nullptr);
+          return ((!al_is_null(rm)) && al_has(rm, fn_name));
+        }()
+      );
     }
   }();
   const auto nhr_rerr = [&]() -> AlVal {
@@ -5302,7 +5332,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 /// maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 /// (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-/// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+/// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 /// second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 /// the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 /// frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
@@ -5327,7 +5357,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     AlMap{},
     fuel,
     eq_m,
-    al_if(al_truthy(xav_rt_tbl(rt_tbls, int64_t{16}, nullptr)), [&]() { return (need | int64_t{8}); }, [&]() { return need; }),
+    al_if(al_truthy(xav_rt_tbl(rt_tbls, int64_t{17}, nullptr)), [&]() { return (need | int64_t{8}); }, [&]() { return need; }),
     {}
   );
   if (al_truthy(ok)) {
@@ -5837,7 +5867,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
               env_ext,
               mir_ipra,
               dump_no_tc,
-              xav_t2_in_bytes_map(al_nth(int64_t{4}, form), lmod, AlMap{})
+              xav_t2_in_bytes_map(al_nth(int64_t{4}, form), lmod, AlMap{}),
+              xav_t2_raw_mv_set(al_nth(int64_t{4}, form), lmod)
             );
             const auto [ok_m, msg_m, m_fns, m_insts] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
               if (al_is_null(mir_fns)) {
@@ -5887,7 +5918,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 /// (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-/// stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+/// stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 /// accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 // local
 [[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, std::vector<AlVal> tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg) {

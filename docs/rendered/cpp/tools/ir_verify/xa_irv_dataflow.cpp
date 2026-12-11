@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5090,6 +5090,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (imms < immr) &&
       (al_fx_add(al_fx_sub(int64_t{64}, immr), al_fx_add(imms, int64_t{1})) <= int64_t{31})) {
       return al_fx_add(al_shl(al_fx_sub(al_shl(int64_t{1}, al_fx_add(imms, int64_t{1})), int64_t{1}), al_fx_sub(int64_t{64}, immr)), int64_t{1});
+    } else if (sub > int64_t{0}) {
+      return sub0;
     } else {
       return int64_t{0};
     }
@@ -5137,6 +5139,148 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else {
     return int64_t{0};
+  }
+}
+
+/// Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+/// alignment bitmask stored under key `100` via bitwise `and`.
+[[nodiscard]] XaiIntIntMap xav_a64_hp_pre_merge(XaiIntIntMap a, XaiIntIntMap b) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((al_len(a) == int64_t{0}) || (al_len(b) == int64_t{0})) {
+    return AlMap{};
+  } else {
+    const auto a8 = (al_map_get_or(a, int64_t{100}, int64_t{0}) & al_map_get_or(b, int64_t{100}, int64_t{0}));
+    const auto m0 = al_map_fold([=](XaiIntIntMap acc, int64_t k, int64_t v) -> XaiIntIntMap {
+      if ((k < int64_t{31}) && al_has(b, k) && (v == al_get(b, k))) {
+        return al_put(acc, k, v);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, a);
+    if (a8 == int64_t{0}) {
+      return m0;
+    } else {
+      return al_put(m0, int64_t{100}, a8);
+    }
+  }
+}
+
+/// Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+/// non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+[[nodiscard]] XaiIntIntMap xav_a64_hp_pre_step(std::vector<AlVal> ins, XaiIntIntMap hp_pre, XaiIntIntMap consts, XaiIntIntMap ubnds, int64_t um, int64_t wmask) {
+  if (!((wmask & (xav_bit(int64_t{27}) | xav_bit(int64_t{26}))) == int64_t{0})) {
+    return AlMap{};
+  } else {
+    const auto op = al_head(ins);
+    const auto hp0 = [&]() -> AlVal {
+      if (al_len(hp_pre) == int64_t{0}) {
+        return hp_pre;
+      } else {
+        return al_map_fold([=](XaiIntIntMap acc, int64_t k, [[maybe_unused]] auto _v) -> XaiIntIntMap {
+          if ((k < int64_t{31}) && (!((wmask & xav_bit(k)) == int64_t{0}))) {
+            return al_del(acc, k);
+          } else {
+            return acc;
+          }
+        }, hp_pre, hp_pre);
+      }
+    }();
+    const auto a8_in = al_map_get_or(hp_pre, int64_t{100}, int64_t{0});
+    const auto a8_0 = (a8_in & (wmask ^ int64_t{2147483647}));
+    const auto rd = al_if((al_is_pair(al_tail(ins)) && al_truthy(fixnump(xav_i1(ins)))), [&]() { return xav_i1(ins); }, [&]() { return int64_t{-1}; });
+    const auto a8_gen = [&]() -> AlVal {
+      if ((rd < int64_t{0}) || (rd >= int64_t{31})) {
+        return int64_t{0};
+      } else if (al_eq(op, al_sym("and-bm")) &&
+        al_equal(xav_i3(ins), int64_t{61}) &&
+        al_equal(xav_i4(ins), int64_t{60})) {
+        return xav_bit(rd);
+      } else if (al_eq(op, al_sym("ubfm")) &&
+        al_truthy(fixnump(xav_i3(ins))) &&
+        al_truthy(fixnump(xav_i4(ins))) &&
+        (xav_i3(ins) >= int64_t{33}) &&
+        (xav_i3(ins) <= int64_t{61}) &&
+        (xav_i3(ins) == al_fx_add(xav_i4(ins), int64_t{1}))) {
+        return xav_bit(rd);
+      } else if (al_eq(op, al_sym("mov-rr")) &&
+        al_truthy(fixnump(xav_i2(ins))) &&
+        (xav_i2(ins) < int64_t{31}) &&
+        (!((a8_in & xav_bit(xav_i2(ins))) == int64_t{0}))) {
+        return xav_bit(rd);
+      } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("sub-i"))) &&
+        al_truthy(fixnump(xav_i2(ins))) &&
+        (xav_i2(ins) < int64_t{31}) &&
+        (!((a8_in & xav_bit(xav_i2(ins))) == int64_t{0})) &&
+        ((xav_i3(ins) & int64_t{7}) == int64_t{0})) {
+        return xav_bit(rd);
+      } else if ((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))) &&
+        al_truthy(fixnump(xav_i2(ins))) &&
+        (xav_i2(ins) < int64_t{31}) &&
+        (!((a8_in & xav_bit(xav_i2(ins))) == int64_t{0}))) {
+        return xav_bit(rd);
+      } else {
+        return int64_t{0};
+      }
+    }();
+    const auto a8_1 = (a8_0 | a8_gen);
+    const auto hp1 = [&]() -> AlVal {
+      if (!(a8_1 == int64_t{0})) {
+        return al_put(hp0, int64_t{100}, a8_1);
+      } else if (al_has(hp0, int64_t{100})) {
+        return al_del(hp0, int64_t{100});
+      } else {
+        return hp0;
+      }
+    }();
+    if ((rd < int64_t{0}) || (rd >= int64_t{31})) {
+      return hp1;
+    } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
+      (xav_i2(ins) == int64_t{27})) {
+      const auto d = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
+      if ((d > int64_t{0}) && ((d & int64_t{7}) == int64_t{0}) && (d <= int64_t{1073741824})) {
+        return al_put(hp1, rd, d);
+      } else {
+        return hp1;
+      }
+    } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
+      (xav_i2(ins) < int64_t{31}) &&
+      al_has(hp_pre, xav_i2(ins))) {
+      const auto b = al_get(hp_pre, xav_i2(ins));
+      const auto d = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
+      if ((b > int64_t{0}) &&
+        ((b & int64_t{7}) == int64_t{0}) &&
+        (d > int64_t{0}) &&
+        ((d & int64_t{7}) == int64_t{0}) &&
+        (al_fx_add(b, d) <= int64_t{1073741824})) {
+        return al_put(hp1, rd, al_fx_add(b, d));
+      } else {
+        return hp1;
+      }
+    } else if ((al_eq(op, al_sym("add-r")) || al_eq(op, al_sym("add-ext"))) &&
+      (xav_i2(ins) == int64_t{27})) {
+      const auto rm = xav_i3(ins);
+      if (al_has(consts, rm)) {
+        const auto c = al_get(consts, rm);
+        if ((c > int64_t{0}) && (c <= int64_t{1073741824}) && ((c & int64_t{7}) == int64_t{0})) {
+          return al_put(hp1, rd, c);
+        } else {
+          return hp1;
+        }
+      } else if ((rm < int64_t{31}) &&
+        (!((um & xav_bit(rm)) == int64_t{0})) &&
+        (!((a8_in & xav_bit(rm)) == int64_t{0})) &&
+        al_truthy([&]() -> AlVal {
+          const auto u = (al_get(ubnds, rm) & int64_t{2147483647});
+          return ((u > int64_t{0}) && (u <= int64_t{1073741824}));
+        }())) {
+        return al_put(hp1, rd, int64_t{-1});
+      } else {
+        return hp1;
+      }
+    } else {
+      return hp1;
+    }
   }
 }
 

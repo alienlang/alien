@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3356,6 +3356,8 @@ pub fn xav_a64_ubnd_alu_val(op: Symbol, ins: Vec<Val>, sub0: i64) -> i64 {
             (imms < immr) &&
             (al_wrap((al_wrap((64 - immr)) + al_wrap((imms + 1)))) <= 31)) {
             al_wrap((al_wrap((al_wrap((al_wrap((1 << (al_wrap((imms + 1)) & 63))) - 1)) << (al_wrap((64 - immr)) & 63))) + 1))
+        } else if (sub > 0) {
+            sub0
         } else {
             0
         }
@@ -3394,6 +3396,114 @@ pub fn xav_a64_ubnd_alu_val(op: Symbol, ins: Vec<Val>, sub0: i64) -> i64 {
         }
     } else {
         0
+    }
+}
+
+/// Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+/// alignment bitmask stored under key `100` via bitwise `and`.
+pub fn xav_a64_hp_pre_merge(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap {
+    if al_eq(a, b) {
+        a
+    } else if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
+    } else {
+        let a8 = (al_map_get_or(a, 100, 0) & al_map_get_or(b, 100, 0));
+        let m0 = al_map_fold((|acc: XaiIntIntMap, k: i64, v: i64| -> XaiIntIntMap {
+            if ((k < 31) && b.contains_key(k) && (v == b.get(k))) {
+                map_put(acc, k, v)
+            } else {
+                acc
+            }
+        }), HashMap::new(), a);
+        if (a8 == 0) {
+            m0
+        } else {
+            map_put(m0, 100, a8)
+        }
+    }
+}
+
+/// Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+/// non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+pub fn xav_a64_hp_pre_step(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap, ubnds: XaiIntIntMap, um: i64, wmask: i64) -> XaiIntIntMap {
+    if (!((wmask & (xav_bit(27) | xav_bit(26))) == 0)) {
+        HashMap::new()
+    } else {
+        let op = head(ins);
+        let hp0 = if (hp_pre.len() == 0) {
+            hp_pre
+        } else {
+            al_map_fold((|acc: XaiIntIntMap, k: i64, _v| -> XaiIntIntMap {
+                if ((k < 31) && (!((wmask & xav_bit(k)) == 0))) {
+                    map_del(acc, k)
+                } else {
+                    acc
+                }
+            }), hp_pre, hp_pre)
+        };
+        let a8_in = al_map_get_or(hp_pre, 100, 0);
+        let a8_0 = (a8_in & (wmask ^ 2147483647));
+        let rd = (if (pairp(tail(ins)) && al_truthy(&(fixnump(xav_i1(ins))))) { xav_i1(ins) } else { -1 });
+        let a8_gen = (if ((rd < 0) || (rd >= 31)) { 0 } else { (if (al_eq(op, sym("and-bm")) && (xav_i3(ins) == 61) && (xav_i4(ins) == 60)) { xav_bit(rd) } else { (if (al_eq(op, sym("ubfm")) &&
+            al_truthy(&(fixnump(xav_i3(ins)))) &&
+            al_truthy(&(fixnump(xav_i4(ins)))) &&
+            (xav_i3(ins) >= 33) &&
+            (xav_i3(ins) <= 61) &&
+            (xav_i3(ins) == al_wrap((xav_i4(ins) + 1)))) { xav_bit(rd) } else { (if (al_eq(op, sym("mov-rr")) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            (xav_i2(ins) < 31) &&
+            (!((a8_in & xav_bit(xav_i2(ins))) == 0))) { xav_bit(rd) } else { (if ((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            (xav_i2(ins) < 31) &&
+            (!((a8_in & xav_bit(xav_i2(ins))) == 0)) &&
+            ((xav_i3(ins) & 7) == 0)) { xav_bit(rd) } else { (if ((al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            (xav_i2(ins) < 31) &&
+            (!((a8_in & xav_bit(xav_i2(ins))) == 0))) { xav_bit(rd) } else { 0 }) }) }) }) }) });
+        let a8_1 = (a8_0 | a8_gen);
+        let hp1 = (if (!(a8_1 == 0)) { map_put(hp0, 100, a8_1) } else { (if hp0.contains_key(100) { map_del(hp0, 100) } else { hp0 }) });
+        if ((rd < 0) || (rd >= 31)) {
+            hp1
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && (xav_i2(ins) == 27)) {
+            let d = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
+            if ((d > 0) && ((d & 7) == 0) && (d <= 1073741824)) {
+                map_put(hp1, rd, d)
+            } else {
+                hp1
+            }
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+            (xav_i2(ins) < 31) &&
+            hp_pre.contains_key(xav_i2(ins))) {
+            let b = hp_pre.get(xav_i2(ins));
+            let d = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
+            if ((b > 0) && ((b & 7) == 0) && (d > 0) && ((d & 7) == 0) && (al_wrap((b + d)) <= 1073741824)) {
+                map_put(hp1, rd, al_wrap((b + d)))
+            } else {
+                hp1
+            }
+        } else if ((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) && (xav_i2(ins) == 27)) {
+            let rm = xav_i3(ins);
+            if consts.contains_key(rm) {
+                let c = consts.get(rm);
+                if ((c > 0) && (c <= 1073741824) && ((c & 7) == 0)) {
+                    map_put(hp1, rd, c)
+                } else {
+                    hp1
+                }
+            } else if ((rm < 31) &&
+                (!((um & xav_bit(rm)) == 0)) &&
+                (!((a8_in & xav_bit(rm)) == 0)) &&
+                al_truthy(&({
+                    let u = (ubnds.get(rm) & 2147483647);
+                    ((u > 0) && (u <= 1073741824))
+                }))) {
+                map_put(hp1, rd, -1)
+            } else {
+                hp1
+            }
+        } else {
+            hp1
+        }
     }
 }
 

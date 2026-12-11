@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -888,51 +888,31 @@ function xavT2CheckNoStrayInLoads(arch, fnName, imap, i, n, s0, e0, mIn) {
   } else {
     const ins = al_vec_ref(imap, i);
     const hi = al_wrap((16n + al_wrap((8n * mIn))));
-    const hit = (
-      al_equal(arch, "a64")
-        ? (
-          pairp(ins)
-            ? (
-              (al_eq(head(ins), sym("ldr-d")) || al_eq(head(ins), sym("ldr-x")))
-                ? (
-                  (xavListLen(ins) >= 4n)
-                    ? (
-                      al_equal(nth(2n, ins), 29n)
-                        ? (
-                          al_truthy(fixnump(nth(3n, ins)))
-                            ? (al_bool((nth(3n, ins) >= 16n)) && al_bool((nth(3n, ins) < hi)))
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : (
-          pairp(ins)
-            ? (
-              (al_equal(head(ins), 2n) || al_equal(head(ins), 95n))
-                ? (
-                  (xavListLen(ins) >= 4n)
-                    ? (
-                      al_equal(nth(2n, ins), 5n)
-                        ? (
-                          al_truthy(fixnump(nth(3n, ins)))
-                            ? (al_bool((nth(3n, ins) >= 16n)) && al_bool((nth(3n, ins) < hi)))
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-    );
+    const hit = ((!pairp(ins)) ? null : (al_equal(arch, "a64") ? (() => {
+      const op = head(ins);
+      const w = xavA64LoadWidth(op);
+      const di = xavA64DynIndex(ins);
+      if (((w > 0n) && (di < 0n))) {
+        const b = (
+          (al_eq(op, sym("ldp-off")) ||
+            al_eq(op, sym("ldp-post")) ||
+            al_eq(op, sym("ldp-d-off")) ||
+            al_eq(op, sym("ldp-q-off")))
+            ? xavI3(ins)
+            : xavI2(ins)
+        );
+        const lo = xavA64LoadOff(ins);
+        return (al_equal(b, 29n) && (al_bool((lo < hi)) && al_bool((al_wrap((lo + w)) > 16n))));
+      } else {
+        return null;
+      }
+    })() : (() => {
+      const [mk, base, disp, w] = xavAmirMemInfo(ins);
+      return (
+        (al_bool((mk === 1n)) || al_bool((mk === 2n))) &&
+        (al_bool((base === 5n)) && (al_bool((disp < hi)) && al_bool((al_wrap((disp + w)) > 16n))))
+      );
+    })()));
     if (al_truthy(hit)) {
       return [null, (fnName + "@" + al_str(i) + ": Tier-2 incoming slot read outside entry-copy window")];
     } else {
@@ -1018,20 +998,50 @@ function xavT2BarInstP(arch, ins) {
             (
               al_eq(op, sym("cbnz")) ||
               (
-                al_eq(op, sym("bl")) ||
+                al_eq(op, sym("tbz")) ||
                 (
-                  al_eq(op, sym("blr")) ||
+                  al_eq(op, sym("tbnz")) ||
                   (
-                    al_eq(op, sym("ret")) ||
+                    al_eq(op, sym("bl")) ||
                     (
+                      al_eq(op, sym("blr")) ||
                       (
-                        al_eq(op, sym("sub-i")) ||
+                        al_eq(op, sym("br")) ||
                         (
-                          al_eq(op, sym("add-i")) ||
-                          (al_eq(op, sym("sub-r")) || (al_eq(op, sym("add-r")) || al_eq(op, sym("mov-rr"))))
+                          al_eq(op, sym("ret")) ||
+                          (
+                            al_eq(op, sym("brk")) ||
+                            (
+                              al_eq(op, sym("stp-pre")) ||
+                              (
+                                al_eq(op, sym("ldp-post")) ||
+                                (
+                                  (
+                                    al_eq(op, sym("sub-i")) ||
+                                    (
+                                      al_eq(op, sym("add-i")) ||
+                                      (
+                                        al_eq(op, sym("sub-i12")) ||
+                                        (
+                                          al_eq(op, sym("add-i12")) ||
+                                          (
+                                            al_eq(op, sym("sub-r")) ||
+                                            (
+                                              al_eq(op, sym("add-r")) ||
+                                              (al_eq(op, sym("sub-ext")) || (al_eq(op, sym("add-ext")) || al_eq(op, sym("mov-rr"))))
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  ) &&
+                                  (pairp(tail(ins)) && al_equal(nth(1n, ins), 31n))
+                                )
+                              )
+                            )
+                          )
                         )
-                      ) &&
-                      (pairp(tail(ins)) && al_equal(nth(1n, ins), 31n))
+                      )
                     )
                   )
                 )
@@ -1044,35 +1054,56 @@ function xavT2BarInstP(arch, ins) {
   } else {
     const op = head(ins);
     return (
-      al_equal(op, 0n) ||
-      (
-        al_equal(op, 5n) ||
-        (
-          al_equal(op, 7n) ||
-          (
-            al_equal(op, 9n) ||
-            (
-              al_equal(op, 18n) ||
-              (
-                al_equal(op, 19n) ||
-                (
-                  al_equal(op, 21n) ||
-                  (
-                    al_equal(op, 59n) ||
-                    (
-                      al_equal(op, 60n) ||
-                      (
-                        (al_equal(op, 1n) || (al_equal(op, 11n) || (al_equal(op, 12n) || al_equal(op, 14n)))) &&
-                        (pairp(tail(ins)) && al_equal(nth(1n, ins), 4n))
-                      )
+      al_equal(op, 0n)
+        ? true
+        : (
+          al_equal(op, 5n)
+            ? true
+            : (
+              al_equal(op, 6n)
+                ? true
+                : (
+                  al_equal(op, 7n)
+                    ? true
+                    : (
+                      al_equal(op, 8n)
+                        ? true
+                        : (
+                          al_equal(op, 9n)
+                            ? true
+                            : (
+                              al_equal(op, 18n)
+                                ? true
+                                : (
+                                  al_equal(op, 19n)
+                                    ? true
+                                    : (
+                                      al_equal(op, 20n)
+                                        ? true
+                                        : (
+                                          al_equal(op, 21n)
+                                            ? true
+                                            : (
+                                              al_equal(op, 59n)
+                                                ? true
+                                                : (
+                                                  al_equal(op, 60n)
+                                                    ? true
+                                                    : (() => {
+                                                      const [_rm, wm, _xr, _xw] = xavAmirRwMasks(ins);
+                                                      return al_bool((!((wm & 16n) === 0n)));
+                                                    })()
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
                     )
-                  )
                 )
-              )
             )
-          )
         )
-      )
     );
   }
 }
@@ -3975,7 +4006,7 @@ function xavT2CheckCallsLoop(arch, fnName, recs, acs, imap, n, outBytes, pset, s
 }
 
 /**
- * Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+ * Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
  * AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
  */
 // local
@@ -3992,70 +4023,20 @@ function xavT2CheckNoStrayOutStores(arch, fnName, imap, i, n, outBytes, used) {
       al_equal(arch, "a64") &&
       (al_equal(ins, [sym("str-x"), 16n, 31n, 0n]) && al_equal(prev, [sym("sub-i"), 31n, 31n, 16n]))
     );
-    const hit = (al_truthy(a64TmpSpill) ? null : (al_equal(arch, "a64") ? al_or(
-      (
-        pairp(ins)
-          ? (
-            (al_eq(head(ins), sym("str-d")) || al_eq(head(ins), sym("str-x")))
-              ? (
-                (xavListLen(ins) >= 4n)
-                  ? (
-                    al_equal(nth(2n, ins), 31n)
-                      ? (
-                        al_truthy(fixnump(nth(3n, ins)))
-                          ? (al_bool((nth(3n, ins) >= 0n)) && al_bool((nth(3n, ins) < outBytes)))
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
+    const hit = ((al_truthy(a64TmpSpill) || (!pairp(ins))) ? null : (al_equal(arch, "a64") ? (() => {
+      const [isSt, base, lo, hi] = xavT2A64StoreSpan(ins);
+      return (
+        al_truthy(isSt)
+          ? (al_bool((base === 31n)) && (al_bool((lo < outBytes)) && al_bool((hi > 0n))))
           : null
-      ),
-      () => (
-        pairp(ins)
-          ? (
-            (al_eq(head(ins), sym("stp-d-off")) || al_eq(head(ins), sym("stp-off")))
-              ? (
-                (xavListLen(ins) >= 5n)
-                  ? (
-                    al_equal(nth(3n, ins), 31n)
-                      ? (
-                        al_truthy(fixnump(nth(4n, ins)))
-                          ? (al_bool((nth(4n, ins) >= 0n)) && al_bool((al_wrap((nth(4n, ins) * 8n)) < outBytes)))
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-    ) : (
-      pairp(ins)
-        ? (
-          (al_equal(head(ins), 3n) || al_equal(head(ins), 96n))
-            ? (
-              (xavListLen(ins) >= 4n)
-                ? (
-                  al_equal(nth(1n, ins), 4n)
-                    ? (
-                      al_truthy(fixnump(nth(2n, ins)))
-                        ? (al_bool((nth(2n, ins) >= 0n)) && al_bool((nth(2n, ins) < outBytes)))
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
-    )));
+      );
+    })() : (() => {
+      const [mk, base, disp, w] = xavAmirMemInfo(ins);
+      return (
+        (al_bool((mk === 3n)) || (al_bool((mk === 4n)) || al_bool((mk === 5n)))) &&
+        (al_bool((base === 4n)) && (al_bool((disp < outBytes)) && al_bool((al_wrap((disp + w)) > 0n))))
+      );
+    })()));
     if (al_truthy(hit)) {
       return [null, (fnName + "@" + al_str(i) + ": stray store into Tier-2 outgoing stack area")];
     } else {
@@ -4103,49 +4084,31 @@ function xavT2CheckRawMvNoTcLoop(arch, fnName, imap, i, n, hasCall) {
     return [true, "OK"];
   } else {
     const ins = al_vec_ref(imap, i);
-    const hit = (al_equal(arch, "a64") ? ((pairp(ins) &&
-      al_eq(head(ins), sym("str-x")) &&
-      (xavListLen(ins) >= 4n) &&
-      al_equal(nth(2n, ins), 28n) &&
-      al_truthy(fixnump(nth(3n, ins)))) ? (() => {
-      const off = nth(3n, ins);
-      if (((off === 216n) || ((off >= 232n) && (off < 264n)))) {
-        return true;
-      } else if ((off === 224n)) {
-        return (al_bool((!(al_equal(nth(1n, ins), 31n)))) || al_bool((!al_truthy(hasCall))));
+    const hit = ((!pairp(ins)) ? null : (al_equal(arch, "a64") ? (() => {
+      const [isSt, base, lo, hi] = xavT2A64StoreSpan(ins);
+      if ((al_truthy(isSt) && (base === 28n) && (lo < 264n) && (hi > 216n))) {
+        return al_bool((!(al_truthy(hasCall) &&
+          (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+          al_equal(nth(1n, ins), 31n) &&
+          (lo === 224n))));
       } else {
         return null;
       }
-    })() : ((pairp(ins) &&
-      al_eq(head(ins), sym("stp-off")) &&
-      (xavListLen(ins) >= 5n) &&
-      al_equal(nth(3n, ins), 28n) &&
-      al_truthy(fixnump(nth(4n, ins))) &&
-      (al_wrap((nth(4n, ins) * 8n)) >= 216n) &&
-      (al_wrap((nth(4n, ins) * 8n)) < 264n)) ? true : null)) : ((pairp(ins) &&
-      al_equal(head(ins), 71n) &&
+    })() : ((al_equal(head(ins), 71n) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))) &&
-      (nth(1n, ins) >= 216n) &&
-      (nth(1n, ins) < 264n)) ? (() => {
+      (nth(1n, ins) < 264n) &&
+      (al_wrap((nth(1n, ins) + 8n)) > 216n)) ? (() => {
       const off = nth(1n, ins);
       const reg = nth(2n, ins);
       const prev = ((i > 0n) ? al_vec_ref(imap, al_wrap((i - 1n))) : null);
       const zeroClr = (al_truthy(hasCall) ? (al_bool((off === 224n)) && al_equal(prev, [163n, reg, reg])) : null);
       return al_bool((!al_truthy(zeroClr)));
-    })() : ((pairp(ins) &&
-      al_equal(head(ins), 150n) &&
+    })() : ((al_equal(head(ins), 150n) &&
       (xavListLen(ins) >= 3n) &&
-      al_truthy(fixnump(nth(1n, ins)))) ? (() => {
-      const off = nth(1n, ins);
-      if (((off === 216n) || ((off >= 232n) && (off < 264n)))) {
-        return true;
-      } else if ((off === 224n)) {
-        return (al_bool((!(al_equal(nth(2n, ins), 0n)))) || al_bool((!al_truthy(hasCall))));
-      } else {
-        return null;
-      }
-    })() : null)));
+      al_truthy(fixnump(nth(1n, ins))) &&
+      (nth(1n, ins) < 264n) &&
+      (al_wrap((nth(1n, ins) + 8n)) > 216n)) ? al_bool((!(al_truthy(hasCall) && (nth(1n, ins) === 224n) && al_equal(nth(2n, ins), 0n)))) : null))));
     if (al_truthy(hit)) {
       return [null, (fnName + "@" + al_str(i) + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)")];
     } else {
@@ -4696,35 +4659,59 @@ function xavT2MergeMvmin(ks, cand, mvmin) {
   }
 }
 
-/** Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`). */
+/**
+ * Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+ * target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
+ */
 // local
-function xavT2X64TailEdges(insts, fset, acc) {
-  if ((!pairp(insts))) {
+/** @param {bigint} i @param {bigint} n */
+function xavT2X64TailEdges(imap, i, n, l2b, fset, acc) {
+  if ((i >= n)) {
     return acc;
   } else {
-    const ins = head(insts);
+    const ins = al_vec_ref(imap, i);
     const op = (pairp(ins) ? head(ins) : -1n);
-    if ((al_equal(op, 7n) && pairp(tail(ins)) && stringp(nth(1n, ins)) && fset.has(nth(1n, ins)))) {
-      return xavT2X64TailEdges(tail(insts), fset, cons(nth(1n, ins), acc));
+    if ((al_equal(op, 5n) || al_equal(op, 6n) || al_equal(op, 7n) || al_equal(op, 8n))) {
+      const tgt = ((al_equal(op, 5n) || al_equal(op, 6n)) ? ((xavListLen(ins) >= 3n) ? nth(2n, ins) : null) : (pairp(tail(ins)) ? nth(1n, ins) : null));
+      if (((tgt === null) || l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
+        return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, acc);
+      } else if ((stringp(tgt) && fset.has(tgt))) {
+        return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, cons(tgt, acc));
+      } else {
+        return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, cons(sym("indirect"), acc));
+      }
     } else if (al_equal(op, 60n)) {
-      return xavT2X64TailEdges(tail(insts), fset, cons(sym("indirect"), acc));
+      const [_jl, tlbl] = xavAmirJtblLoadSite(imap, 0n, al_wrap((i - 1n)), xavI1(ins), 3n);
+      if ((tlbl === null)) {
+        return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, cons(sym("indirect"), acc));
+      } else {
+        return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, acc);
+      }
     } else {
-      return xavT2X64TailEdges(tail(insts), fset, acc);
+      return xavT2X64TailEdges(imap, al_wrap((i + 1n)), n, l2b, fset, acc);
     }
   }
 }
 
-/** Collect `(fn-name . targets)` tail-edge list across `fents`. */
+/** Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`. */
 // local
-function xavT2CollectTailEdges(fents, fset, acc) {
+function xavT2CollectTailEdges(fents, fset, icache, acc) {
   if ((!pairp(fents))) {
     return acc;
   } else {
     const fe = head(fents);
     const fnName = ((pairp(fe) && stringp(nth(0n, fe))) ? nth(0n, fe) : null);
-    const insts = ((pairp(fe) && (xavListLen(fe) >= 5n)) ? nth(4n, fe) : null);
-    const ts = ((stringp(fnName) && pairp(insts)) ? xavT2X64TailEdges(insts, fset, null) : null);
-    return xavT2CollectTailEdges(tail(fents), fset, ((ts === null) ? acc : cons(cons(fnName, ts), acc)));
+    const idxRes = (
+      (stringp(fnName) && (!(icache === null)) && icache.has(fnName))
+        ? (icache.get(fnName) ?? null)
+        : null
+    );
+    const ts = (
+      (idxRes === null)
+        ? (stringp(fnName) ? [sym("indirect")] : null)
+        : xavT2X64TailEdges(nth(1n, idxRes), 0n, nth(0n, idxRes), nth(4n, idxRes), fset, null)
+    );
+    return xavT2CollectTailEdges(tail(fents), fset, icache, ((ts === null) ? acc : cons(cons(fnName, ts), acc)));
   }
 }
 
@@ -4805,7 +4792,7 @@ function xavT2SeedRawMvMvmin(fents, lmod, mvmin, icache) {
       const cand1 = xavT2MvminCfgFix(meta, cand0, mvmin, icache, al_wrap((2n + al_len(cand0))));
       const m1 = xavT2MergeMvmin(mapKeys(cand1), cand1, mvmin);
       const fset = xavT2FnNameSet(fents, new Map());
-      const edges = xavT2CollectTailEdges(fents, fset, null);
+      const edges = xavT2CollectTailEdges(fents, fset, icache, null);
       if ((edges === null)) {
         return m1;
       } else {
@@ -4868,6 +4855,39 @@ function xavTier2VerifyLoop(arch, fents, posAfns, fmap, seenAfns, v2P, hasLmod, 
         }
       }
     }
+  }
+}
+
+/** Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent). */
+// local
+/** @param {XaiStrSet} acc @returns {XaiStrSet} */
+function xavT2RawMvSetLoop(fents, posAfns, fmap, acc) {
+  if ((!pairp(fents))) {
+    return acc;
+  } else {
+    const fe = head(fents);
+    const pafn = (pairp(posAfns) ? head(posAfns) : null);
+    const nextP = (pairp(posAfns) ? tail(posAfns) : null);
+    const fnName = ((pairp(fe) && stringp(nth(0n, fe))) ? nth(0n, fe) : null);
+    if ((!stringp(fnName))) {
+      return xavT2RawMvSetLoop(tail(fents), nextP, fmap, acc);
+    } else {
+      const [ok, _msg, afn] = xavT2BindOneAirFn(fe, fnName, fmap, pafn, true);
+      const parts = ((al_truthy(ok) && (!(afn === null))) ? xavT2AirFnParts(afn) : null);
+      const conv = ((parts === null) ? "legacy" : xavT2AirConv(nth(2n, parts)));
+      return xavT2RawMvSetLoop(tail(fents), nextP, fmap, (al_truthy(xavT2ConvHasP(conv, "raw-mv")) ? mapPut(acc, fnName, true) : acc));
+    }
+  }
+}
+
+/** Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent). */
+/** @returns {XaiStrSet} */
+function xavT2RawMvSet(fents, lmod) {
+  const afns = ((lmod === null) ? null : xavT2LmodFuncs(lmod));
+  if (((afns === null) || (!pairp(fents)))) {
+    return new Map();
+  } else {
+    return xavT2RawMvSetLoop(fents, ((xavListLen(fents) === xavListLen(afns)) ? afns : null), xavT2AirFnMap(afns, new Map()), new Map());
   }
 }
 
