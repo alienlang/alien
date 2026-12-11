@@ -63,7 +63,7 @@
 
   <script type="module">
     import {
-      AlienGameHost, FramePacer, encodeAgmpShareUrl, decodeAgmpFromLocation
+      AlienGameHost, FramePacer, encodeAgmpShareUrl, decodeAgmpFromLocation, pollGamepadMask
     } from '../assets/alien_game_host.mjs';
     import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
 
@@ -205,7 +205,7 @@
       const sharedSrc = decodeAgmpFromLocation(window.location.search);
       if (sharedSrc) { agmpDrawer.hidden = false; agmpCode.value = sharedSrc; compileLive(sharedSrc).catch(() => {}); }
 
-      let lastTs = performance.now(), badgeAcc = 0;
+      let lastTs = performance.now(), badgeAcc = 0, prevPadMask = 0;
       async function frame(now) {
         try {
           const dtMs = pacer.tick(now) || Math.min(100, Math.max(0, now - lastTs));
@@ -213,7 +213,10 @@
           if (badgeAcc >= 500) { fpsPill.textContent = pacer.formatBadge(); badgeAcc = 0; }
           const dtUs = Math.round(dtMs * 1000);
           const ovr = pendingAgov; pendingAgov = null;
-          const f = await host.stepAndRender({ keysDown, keysPressed, ptrX, ptrY, ptrFlags: ptrDown ? 1 : 0, vw: 360, vh: 640, touches: [] }, dtUs, ovr);
+          const padMask = pollGamepadMask();
+          const padEdge = padMask & ~prevPadMask;
+          prevPadMask = padMask;
+          const f = await host.stepAndRender({ keysDown: keysDown | padMask, keysPressed: keysPressed | padEdge, ptrX, ptrY, ptrFlags: ptrDown ? 1 : 0, vw: 360, vh: 640, touches: [] }, dtUs, ovr);
           if (f) { host.render(f); if (!audio.muted) audio.dispatchAgdl(f); }
           keysPressed = 0;
           if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) {
