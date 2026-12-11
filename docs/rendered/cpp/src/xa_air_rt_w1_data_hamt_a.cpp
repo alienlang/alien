@@ -6880,6 +6880,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           al_sym("let*"),
           sexp(
             sexp(
+              al_sym("bm"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("rw")), int64_t{3})
+            ),
+            sexp(
               al_sym("seed"),
               al_sym("i64"),
               sexp(
@@ -7147,20 +7152,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             )
           ),
           sexp(
-            al_sym("let*"),
-            sexp(
-              sexp(al_sym("cur_w"), al_sym("i64"), al_sym("rw")),
-              sexp(
-                al_sym("bm"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                  int64_t{3}
-                )
-              )
-            ),
+            al_sym("let"),
+            sexp(sexp(al_sym("cur_w"), al_sym("i64"), al_sym("rw"))),
             sexp(
               al_sym("if"),
               sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),
@@ -7775,6 +7768,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           al_sym("let*"),
           sexp(
             sexp(
+              al_sym("bm"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("rw")), int64_t{3})
+            ),
+            sexp(
               al_sym("seed"),
               al_sym("i64"),
               sexp(
@@ -8042,20 +8040,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             )
           ),
           sexp(
-            al_sym("let*"),
-            sexp(
-              sexp(al_sym("cur_w"), al_sym("i64"), al_sym("rw")),
-              sexp(
-                al_sym("bm"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("cur_w")),
-                  int64_t{3}
-                )
-              )
-            ),
+            al_sym("let"),
+            sexp(sexp(al_sym("cur_w"), al_sym("i64"), al_sym("rw"))),
             sexp(
               al_sym("if"),
               sexp(al_sym("=="), sexp(al_sym("trunc"), al_sym("i32"), al_sym("bm")), int64_t{-1}),

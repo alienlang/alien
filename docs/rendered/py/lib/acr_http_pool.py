@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 109 fns, 17 structs | 70 effectful]
+# [Alien pure view (python) | 110 fns, 17 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -298,6 +298,22 @@ def acr_http_pool__strip_host_headers(hdrs: dict[str, str], ks: list[str], acc: 
             if al_equal(hp.http_ascii_lower(hp.http_trim_ows(k)), "host")
             else map_put(acc, k, hdrs.get(k))
         ))
+
+# Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+# caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+# local
+def acr_http_pool__pool_h1_headers_safe_p(headers: dict[str, str], keys: list[str]) -> bool:
+    if (keys is None):
+        return True
+    else:
+        name = hp.http_ascii_lower(hp.http_trim_ows(head(keys)))
+        return (
+            acr_http_pool__pool_h1_headers_safe_p(headers, tail(keys))
+            if (not (al_equal(name, "transfer-encoding") or
+                al_equal(name, "content-length") or
+                al_equal(name, "connection")))
+            else None
+        )
 
 # Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
 # for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
@@ -1010,12 +1026,14 @@ def acr_http_pool__coord_checkout_h1(st: AcrHttpPool__PoolSt, origin: str, reply
                 return head(g)
             else:
                 return acr_http_pool__abandon_h1(head(g), origin, reply_to, tok, None)
-        else:
+        elif al_truthy(acr_http_pool____acr_rt_pid_alive(reply_to)):
             o1 = acr_http_pool__originst_with_waiters(
                 o,
                 append(acr_http_pool__originst_waiters(o), [cons(reply_to, tok)])
             )
             return acr_http_pool__poolst_with_origins(st0, map_put(acr_http_pool__poolst_origins(st0), origin, o1))
+        else:
+            return st0
 
 # Handle an H2 (h2c or h2 over TLS) checkout request for origin, sharing non-draining slots up to max-streams.
 # local
@@ -1032,24 +1050,27 @@ def acr_http_pool__coord_checkout_h2(st: AcrHttpPool__PoolSt, origin: str, reply
         live_cnt = acr_http_pool__h2_live_slot_count(acr_http_pool__originst_h2_slots(o), 0)
         acq = acr_http_pool__h2_acquire_slot(acr_http_pool__originst_h2_slots(o), max_s, now, None)
         slot = head(acq)
-        if (not (slot is None)):
-            st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
-                acr_http_pool__poolst_with_reuses(
-                    acr_http_pool__poolst_with_origins(
-                        st0,
-                        map_put(acr_http_pool__poolst_origins(st0), origin, acr_http_pool__originst_with_h2_slots(o, tail(acq)))
-                    ),
-                    al_wrap((acr_http_pool__poolst_reuses(st0) + 1))
-                ),
-                al_wrap((acr_http_pool__poolst_h2_streams_muxed(st0) + 1))
-            ), reply_to, tok, AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slot_id(slot)))
-            acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Use(
+        if (not al_truthy(acr_http_pool____acr_rt_pid_alive(reply_to))):
+            return st0
+        elif (not (slot is None)):
+            if al_truthy(acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Use(
                 tok,
                 acr_http_pool__h2slot_id(slot),
                 acr_http_pool__h2slot_client(slot),
                 True
-            ))
-            return st1
+            ))):
+                return acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
+                    acr_http_pool__poolst_with_reuses(
+                        acr_http_pool__poolst_with_origins(
+                            st0,
+                            map_put(acr_http_pool__poolst_origins(st0), origin, acr_http_pool__originst_with_h2_slots(o, tail(acq)))
+                        ),
+                        al_wrap((acr_http_pool__poolst_reuses(st0) + 1))
+                    ),
+                    al_wrap((acr_http_pool__poolst_h2_streams_muxed(st0) + 1))
+                ), reply_to, tok, AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slot_id(slot)))
+            else:
+                return st0
         elif (al_num_eq(live_cnt, 0) and (acr_http_pool__originst_h2_connecting(o) > 0)):
             o1 = acr_http_pool__originst_with_h2_waiters(
                 o,
@@ -1057,13 +1078,14 @@ def acr_http_pool__coord_checkout_h2(st: AcrHttpPool__PoolSt, origin: str, reply
             )
             return acr_http_pool__poolst_with_origins(st0, map_put(acr_http_pool__poolst_origins(st0), origin, o1))
         elif (al_wrap((live_cnt + acr_http_pool__originst_h2_connecting(o))) < max_c):
-            o1 = acr_http_pool__originst_with_h2_connecting(
-                o,
-                al_wrap((acr_http_pool__originst_h2_connecting(o) + 1))
-            )
-            st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_origins(st0, map_put(acr_http_pool__poolst_origins(st0), origin, o1)), reply_to, tok, AcrHttpPool__LeaseH2Conn(origin))
-            acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Connect(tok, acr_http_pool__originst_ticket(o)))
-            return st1
+            if al_truthy(acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Connect(tok, acr_http_pool__originst_ticket(o)))):
+                o1 = acr_http_pool__originst_with_h2_connecting(
+                    o,
+                    al_wrap((acr_http_pool__originst_h2_connecting(o) + 1))
+                )
+                return acr_http_pool__track_lease(acr_http_pool__poolst_with_origins(st0, map_put(acr_http_pool__poolst_origins(st0), origin, o1)), reply_to, tok, AcrHttpPool__LeaseH2Conn(origin))
+            else:
+                return st0
         else:
             o1 = acr_http_pool__originst_with_h2_waiters(
                 o,
@@ -1085,27 +1107,32 @@ def acr_http_pool__h2_wake_waiters(st: AcrHttpPool__PoolSt, origin: str, o: AcrH
         live_cnt = acr_http_pool__h2_live_slot_count(acr_http_pool__originst_h2_slots(o), 0)
         acq = acr_http_pool__h2_acquire_slot(acr_http_pool__originst_h2_slots(o), max_s, now, None)
         slot = head(acq)
-        if (not (slot is None)):
-            o1 = acr_http_pool__originst_with_h2_waiters(
-                acr_http_pool__originst_with_h2_slots(o, tail(acq)),
-                tail(ws)
-            )
-            st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
-                acr_http_pool__poolst_with_reuses(st, al_wrap((acr_http_pool__poolst_reuses(st) + 1))),
-                al_wrap((acr_http_pool__poolst_h2_streams_muxed(st) + 1))
-            ), head(w), tail(w), AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slot_id(slot)))
-            acr_http_pool__safe_send(head(w), AcrHttpPool__CheckoutH2Use(
+        if (not al_truthy(acr_http_pool____acr_rt_pid_alive(head(w)))):
+            return acr_http_pool__h2_wake_waiters(st, origin, acr_http_pool__originst_with_h2_waiters(o, tail(ws)), now)
+        elif (not (slot is None)):
+            if al_truthy(acr_http_pool__safe_send(head(w), AcrHttpPool__CheckoutH2Use(
                 tail(w),
                 acr_http_pool__h2slot_id(slot),
                 acr_http_pool__h2slot_client(slot),
                 True
-            ))
-            return acr_http_pool__h2_wake_waiters(st1, origin, o1, now)
+            ))):
+                o1 = acr_http_pool__originst_with_h2_waiters(
+                    acr_http_pool__originst_with_h2_slots(o, tail(acq)),
+                    tail(ws)
+                )
+                st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
+                    acr_http_pool__poolst_with_reuses(st, al_wrap((acr_http_pool__poolst_reuses(st) + 1))),
+                    al_wrap((acr_http_pool__poolst_h2_streams_muxed(st) + 1))
+                ), head(w), tail(w), AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slot_id(slot)))
+                return acr_http_pool__h2_wake_waiters(st1, origin, o1, now)
+            else:
+                return acr_http_pool__h2_wake_waiters(st, origin, acr_http_pool__originst_with_h2_waiters(o, tail(ws)), now)
         elif (al_num_eq(acr_http_pool__originst_h2_connecting(o), 0) and (live_cnt < max_c)):
-            o1 = acr_http_pool__originst_with_h2_connecting(acr_http_pool__originst_with_h2_waiters(o, tail(ws)), 1)
-            st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_origins(st, map_put(acr_http_pool__poolst_origins(st), origin, o1)), head(w), tail(w), AcrHttpPool__LeaseH2Conn(origin))
-            acr_http_pool__safe_send(head(w), AcrHttpPool__CheckoutH2Connect(tail(w), acr_http_pool__originst_ticket(o)))
-            return st1
+            if al_truthy(acr_http_pool__safe_send(head(w), AcrHttpPool__CheckoutH2Connect(tail(w), acr_http_pool__originst_ticket(o)))):
+                o1 = acr_http_pool__originst_with_h2_connecting(acr_http_pool__originst_with_h2_waiters(o, tail(ws)), 1)
+                return acr_http_pool__track_lease(acr_http_pool__poolst_with_origins(st, map_put(acr_http_pool__poolst_origins(st), origin, o1)), head(w), tail(w), AcrHttpPool__LeaseH2Conn(origin))
+            else:
+                return acr_http_pool__h2_wake_waiters(st, origin, acr_http_pool__originst_with_h2_waiters(o, tail(ws)), now)
         else:
             return acr_http_pool__poolst_with_origins(st, map_put(acr_http_pool__poolst_origins(st), origin, o))
 
@@ -1267,26 +1294,35 @@ def acr_http_pool__coord_h2_register(st: AcrHttpPool__PoolSt, origin: str, clien
             return acr_http_pool__h2_wake_waiters(st0, origin, o1, now)
         else:
             sid = acr_http_pool__poolst_next_h2_id(st0)
-            slot = acr_http_pool__make_h2slot(sid, client, 1, now, None)
+            delivered = (
+                acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Use(reg_tok, sid, client, None))
+                if al_truthy(acr_http_pool____acr_rt_pid_alive(reply_to))
+                else None
+            )
+            slot = acr_http_pool__make_h2slot(sid, client, (1 if al_truthy(delivered) else 0), now, None)
             o2 = acr_http_pool__originst_with_h2_slots(o1, cons(slot, acr_http_pool__originst_h2_slots(o1)))
-            st1 = acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
-                acr_http_pool__poolst_with_h2_conns_opened(
-                    acr_http_pool__poolst_with_psk_resumptions(
-                        acr_http_pool__poolst_with_connects(
-                            acr_http_pool__poolst_with_next_h2_id(st0, al_wrap((sid + 1))),
-                            al_wrap((acr_http_pool__poolst_connects(st0) + 1))
-                        ),
-                        (
-                            al_wrap((acr_http_pool__poolst_psk_resumptions(st0) + 1))
-                            if al_truthy(resumed)
-                            else acr_http_pool__poolst_psk_resumptions(st0)
-                        )
+            st_base = acr_http_pool__poolst_with_h2_conns_opened(
+                acr_http_pool__poolst_with_psk_resumptions(
+                    acr_http_pool__poolst_with_connects(
+                        acr_http_pool__poolst_with_next_h2_id(st0, al_wrap((sid + 1))),
+                        al_wrap((acr_http_pool__poolst_connects(st0) + 1))
                     ),
-                    al_wrap((acr_http_pool__poolst_h2_conns_opened(st0) + 1))
+                    (
+                        al_wrap((acr_http_pool__poolst_psk_resumptions(st0) + 1))
+                        if al_truthy(resumed)
+                        else acr_http_pool__poolst_psk_resumptions(st0)
+                    )
                 ),
-                al_wrap((acr_http_pool__poolst_h2_streams_muxed(st0) + 1))
-            ), reply_to, reg_tok, AcrHttpPool__LeaseH2Stream(origin, sid))
-            acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutH2Use(reg_tok, sid, client, None))
+                al_wrap((acr_http_pool__poolst_h2_conns_opened(st0) + 1))
+            )
+            st1 = (
+                acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
+                    st_base,
+                    al_wrap((acr_http_pool__poolst_h2_streams_muxed(st_base) + 1))
+                ), reply_to, reg_tok, AcrHttpPool__LeaseH2Stream(origin, sid))
+                if al_truthy(delivered)
+                else st_base
+            )
             return acr_http_pool__h2_wake_waiters(st1, origin, o2, now)
 
 # Update, drain, or evict an H2Slot when one multiplexed stream finishes.
@@ -2027,8 +2063,12 @@ def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool
                 tkt1 = al_at(cr, 2)
                 tok2 = acr_http_pool__next_tok(pool)
                 r_ms = acr_http_pool__ms_left(deadline_ns)
-                if ((tok2 < 0) or
-                    (not al_truthy(acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2))))):
+                if (tok2 < 0):
+                    if (not (cli is None)):
+                        acr_http_pool__close_h2_async(cli)
+                    acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Register(origin, None, None, "", me, tok, 0))
+                    return None
+                elif (not al_truthy(acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2)))):
                     if (not (cli is None)):
                         acr_http_pool__close_h2_async(cli)
                     return None
@@ -2036,7 +2076,7 @@ def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool
                     reg = (
                         lambda __xar_msg:
                             (
-                                AcrHttpPool__CheckoutDenied(tok2, "register timeout")
+                                (acr_http_pool__safe_send(coord, AcrHttpPool__PoolWaitCancel(origin, True, me, tok2)), acr_http_pool__drain_cancel_h2(coord, origin, me, tok2), AcrHttpPool__CheckoutDenied(tok2, "register timeout"))[-1]
                                 if (__xar_msg is None)
                                 else (
                                     lambda __xar_m:
@@ -2180,9 +2220,15 @@ def acr_http_pool__pool_dispatch(pool: AcrHttpPool__HttpPool, scheme: str, origi
         (port > 0))):
         return None
     elif al_equal(scheme, "http"):
-        return acr_http_pool__exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
+        if al_truthy(acr_http_pool__pool_h1_headers_safe_p(headers, map_keys(headers))):
+            return acr_http_pool__exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
+        else:
+            return None
     elif al_equal(scheme, "https"):
-        return acr_http_pool__exec_h1(pool, origin, True, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
+        if al_truthy(acr_http_pool__pool_h1_headers_safe_p(headers, map_keys(headers))):
+            return acr_http_pool__exec_h1(pool, origin, True, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
+        else:
+            return None
     elif al_equal(scheme, "h2c"):
         return acr_http_pool__exec_h2(pool, origin, None, host, auth, port, method, req_path, headers, body, deadline_ns, cap, topts, True)
     elif al_equal(scheme, "h2"):
@@ -2662,7 +2708,8 @@ def acr_http_pool__http_pool_request_pinned_ex(pool: AcrHttpPool__HttpPool, sche
         return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_SCHEME"))
     elif (not (al_truthy(hp.http_token_range_p(method, 0, al_len(method))) and
         (not al_equal(method, "CONNECT")) and
-        al_truthy(hp.wire_atom_p(req_path)))):
+        al_truthy(hp.wire_atom_p(req_path)) and
+        al_truthy(acr_http_pool__pool_h1_headers_safe_p(headers, map_keys(headers))))):
         return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_REQUEST"))
     elif ((mh < 64) or (mh > 1048576) or (mb0 < 0) or (mb0 > 1073741824) or (mb > 1073741824)):
         return res.err(AcrHttpPool__PoolErrInvalid("ERR_POOL_LIMIT"))

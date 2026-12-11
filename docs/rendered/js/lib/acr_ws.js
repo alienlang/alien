@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 23 structs | 75 effectful]
+// [Alien pure view (js) | 105 fns, 23 structs | 80 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -525,6 +525,21 @@ function acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, deadlineNs) {
   return null;
 }
 
+/**
+ * Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+ * registration-free local actor liveness check (no monitor allocation per send/recv).
+ */
+// local
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_ws____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return pidp(p);
+  }
+}
+
 /** Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous). */
 // local
 /** @caps !actors @returns {boolean} */
@@ -541,26 +556,73 @@ function acr_ws__wsFlushWriteAcks() {
   }
 }
 
-/** Synchronously request writer actor to transmit one frame, returning t on success. */
+/**
+ * Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+ * crashed writer returns nil promptly instead of stalling for 30 s.
+ */
+// local
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} sliceMs @param {bigint} remMs @caps !actors @returns {boolean} */
+function acr_ws__wsAwaitWriteAck(writer, sliceMs, remMs) {
+  if ((remMs <= 0n)) {
+    return null;
+  } else {
+    const w = ((remMs < sliceMs) ? remMs : sliceMs);
+    const st = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return sym("wait");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+          const from = __xar_m.from;
+          const ok = __xar_m.ok;
+          if (al_equal(from, writer)) {
+            if (al_truthy(ok)) {
+              return sym("ok");
+            } else {
+              return sym("fail");
+            }
+          }
+        }
+        return null;
+      }
+    })();
+    if (al_eq(st, sym("ok"))) {
+      return true;
+    } else if (al_eq(st, sym("fail"))) {
+      return null;
+    } else if (al_truthy(acr_ws____acr_rt_pid_alive(writer))) {
+      return acr_ws__wsAwaitWriteAck(writer, ((sliceMs < 500n) ? al_wrap((sliceMs * 2n)) : 500n), al_wrap((remMs - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+          const from = __xar_m.from;
+          const ok = __xar_m.ok;
+          if (al_equal(from, writer)) {
+            return ok;
+          }
+        }
+        return null;
+      }
+    }
+  }
+}
+
+/** Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead). */
 // local
 /** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
 function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
   acr_ws__wsFlushWriteAcks();
-  const me = self();
-  send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload));
-  const __xar_msg = recvTimeout(30000n); // recv-match
-  if (__xar_msg === null) {
+  if ((!al_truthy(acr_ws____acr_rt_pid_alive(writer)))) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
-      const from = __xar_m.from;
-      const ok = __xar_m.ok;
-      if (al_equal(from, writer)) {
-        return ok;
-      }
-    }
-    return null;
+    const me = self();
+    send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload));
+    return acr_ws__wsAwaitWriteAck(writer, 50n, 30000n);
   }
 }
 
@@ -1055,10 +1117,10 @@ function acr_ws__ws101Wire(accept) {
   return [sym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n"];
 }
 
-/** The client Upgrade request for host:port at req-path with key ws-key. */
+/** The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals). */
 // macro
 function acr_ws__wsClientReqWire(reqPath, host, port, wsKey) {
-  return [sym("cat"), "GET ", reqPath, " HTTP/1.1\r\n", "Host: ", host, ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"];
+  return [sym("let"), [[sym("host-hdr#"), [sym("if"), [sym("and"), [sym("fx>"), [sym("len"), host], 0n], [sym("fx>="), [sym("bytes-find-byte"), host, 0n, 58n], 0n], [sym("not"), [sym("fx="), [sym("byte"), host, 0n], 91n]]], [sym("cat"), "[", host, "]"], host]]], [sym("cat"), "GET ", reqPath, " HTTP/1.1\r\n", "Host: ", sym("host-hdr#"), ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]];
 }
 
 /**
@@ -1265,31 +1327,33 @@ function acr_ws__wsAbandonReader(reader) {
   return acr_ws__wsFlushReadAnswers();
 }
 
-/**
- * Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
- * Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
- * timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
- */
-/** @param {AcrWs__WsConn} conn @param {bigint} timeoutMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
-function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
-  const me = self();
-  const reader = acr_ws__wsconnReader(conn);
-  acr_ws__wsFlushReadAnswers();
-  send(reader, AcrWs__WsReadMsg(me, timeoutMs));
-  if (((timeoutMs < 0n) || (timeoutMs > 1000000000000n))) {
-    const __xar_msg = recv(); // recv-match
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReadAns")) {
-      const from = __xar_msg.from;
-      const msg = __xar_msg.msg;
-      if (al_equal(from, reader)) {
-        return msg;
-      }
-    }
-    return null;
-  } else {
-    const __xar_msg = recvTimeout(al_wrap((timeoutMs + 5000n))); // recv-match
+/** Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs. */
+// local
+/** @param {Pid<AcrWs__WsReaderCmd>} reader @param {bigint} sliceMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__wsAwaitReadInf(reader, sliceMs) {
+  const got = (() => {
+    const __xar_msg = recvTimeout(sliceMs); // recv-match
     if (__xar_msg === null) {
-      acr_ws__wsAbandonReader(reader);
+      return cons(null, null);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+        const from = __xar_m.from;
+        const msg = __xar_m.msg;
+        if (al_equal(from, reader)) {
+          return cons(true, msg);
+        }
+      }
+      return null;
+    }
+  })();
+  if (al_truthy(head(got))) {
+    return tail(got);
+  } else if (al_truthy(acr_ws____acr_rt_pid_alive(reader))) {
+    return acr_ws__wsAwaitReadInf(reader, ((sliceMs < 500n) ? al_wrap((sliceMs * 2n)) : 1000n));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
       return null;
     } else {
       const __xar_m = __xar_msg[1];
@@ -1301,6 +1365,79 @@ function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
         }
       }
       return null;
+    }
+  }
+}
+
+/** Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss. */
+// local
+/** @param {Pid<AcrWs__WsReaderCmd>} reader @param {bigint} sliceMs @param {bigint} remMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__wsAwaitReadBounded(reader, sliceMs, remMs) {
+  if ((remMs <= 0n)) {
+    acr_ws__wsAbandonReader(reader);
+    return null;
+  } else {
+    const w = ((remMs < sliceMs) ? remMs : sliceMs);
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return cons(null, null);
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+          const from = __xar_m.from;
+          const msg = __xar_m.msg;
+          if (al_equal(from, reader)) {
+            return cons(true, msg);
+          }
+        }
+        return null;
+      }
+    })();
+    if (al_truthy(head(got))) {
+      return tail(got);
+    } else if ((al_wrap((remMs - w)) <= 0n)) {
+      acr_ws__wsAbandonReader(reader);
+      return null;
+    } else if (al_truthy(acr_ws____acr_rt_pid_alive(reader))) {
+      return acr_ws__wsAwaitReadBounded(reader, ((sliceMs < 500n) ? al_wrap((sliceMs * 2n)) : 1000n), al_wrap((remMs - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+          const from = __xar_m.from;
+          const msg = __xar_m.msg;
+          if (al_equal(from, reader)) {
+            return msg;
+          }
+        }
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+ * Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+ * other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
+ */
+/** @param {AcrWs__WsConn} conn @param {bigint} timeoutMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
+  const me = self();
+  const reader = acr_ws__wsconnReader(conn);
+  acr_ws__wsFlushReadAnswers();
+  if ((!al_truthy(acr_ws____acr_rt_pid_alive(reader)))) {
+    return null;
+  } else {
+    send(reader, AcrWs__WsReadMsg(me, timeoutMs));
+    if (((timeoutMs < 0n) || (timeoutMs > 1000000000000n))) {
+      return acr_ws__wsAwaitReadInf(reader, 50n);
+    } else {
+      return acr_ws__wsAwaitReadBounded(reader, 50n, al_wrap((timeoutMs + 5000n)));
     }
   }
 }
@@ -2211,18 +2348,23 @@ function acr_ws__wssRdCloseFrame(writer, payload) {
   }
 }
 
+/** True when a non-negative WSS deadline has elapsed. */
+// local
+/** @param {bigint} deadlineNs @caps !io @returns {boolean} */
+function acr_ws__wssDeadlineExpiredP(deadlineNs) {
+  return (al_bool((deadlineNs >= 0n)) && al_bool((acr_ws__wssMsLeft(deadlineNs) === 0n)));
+}
+
 /**
- * Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
- * chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
- * returned with a nil message.
+ * Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+ * pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+ * writer acknowledgement; on timeout the state is returned with a nil message.
  */
 // local
 /** @param {AcrWs__WssRd} st @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {bigint} deadlineNs @caps (!io !actors) @returns {AcrWs__WssRdOut} */
 function acr_ws__wssRdWait(st, isClient, maxFrameBytes, writer, pump, deadlineNs) {
   const ms = ((deadlineNs < 0n) ? -1n : acr_ws__wssMsLeft(deadlineNs));
-  if ((ms === 0n)) {
-    return acr_ws__makeWssrdout(st, null);
-  } else if ((ms < 0n)) {
+  if ((ms < 0n)) {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderPumpData")) {
       const chunk = __xar_msg.chunk;
@@ -2281,11 +2423,20 @@ function acr_ws__wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBy
   const off1 = al_wrap((acr_ws__wssrdOff(st) + used));
   const plen = al_len(payload);
   if ((opcode === 9n)) {
-    return acr_ws__wssRdNext(acr_ws__wssRdQueuePong(acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount), writer, payload), isClient, maxFrameBytes, writer, pump, deadlineNs);
+    const st1 = acr_ws__wssRdQueuePong(acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount), writer, payload);
+    if (al_truthy(acr_ws__wssDeadlineExpiredP(deadlineNs))) {
+      return acr_ws__makeWssrdout(st1, null);
+    } else {
+      return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
   } else if ((opcode === 10n)) {
     const st1 = acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount);
     if ((fragOp > 0n)) {
-      return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+      if (al_truthy(acr_ws__wssDeadlineExpiredP(deadlineNs))) {
+        return acr_ws__makeWssrdout(st1, null);
+      } else {
+        return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
     } else {
       return acr_ws__makeWssrdout(st1, acr_ws__makeWsmessage(sym("pong"), payload, 0n));
     }
@@ -2309,7 +2460,12 @@ function acr_ws__wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBy
         );
       }
     } else {
-      return acr_ws__wssRdNext(acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, al_wrap((fragLen + plen)), ((plen === 0n) ? parts : cons(payload, parts)), al_wrap((fcount + 1n))), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      const st1 = acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, al_wrap((fragLen + plen)), ((plen === 0n) ? parts : cons(payload, parts)), al_wrap((fcount + 1n)));
+      if (al_truthy(acr_ws__wssDeadlineExpiredP(deadlineNs))) {
+        return acr_ws__makeWssrdout(st1, null);
+      } else {
+        return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
     }
   } else if ((fragOp > 0n)) {
     return acr_ws__wssRdFail(writer, 1002n, "data frame interleaved in fragmented message");
@@ -2323,7 +2479,12 @@ function acr_ws__wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBy
       );
     }
   } else {
-    return acr_ws__wssRdNext(acr_ws__wssRdWith(st, buf, off1, 2n, opcode, plen, ((plen === 0n) ? null : [payload]), 1n), isClient, maxFrameBytes, writer, pump, deadlineNs);
+    const st1 = acr_ws__wssRdWith(st, buf, off1, 2n, opcode, plen, ((plen === 0n) ? null : [payload]), 1n);
+    if (al_truthy(acr_ws__wssDeadlineExpiredP(deadlineNs))) {
+      return acr_ws__makeWssrdout(st1, null);
+    } else {
+      return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
   }
 }
 

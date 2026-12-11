@@ -1341,27 +1341,21 @@ object AcrNet {
                     val nscount = dnsReadU16(pkt, 8L)
                     val arcount = dnsReadU16(pkt, 10L)
                     val aoff = run {
-                        when {
-                            qdcount == 0L -> {
-                                12L
-                            }
-                            qdcount == 1L -> {
-                                val qend = dnsMatchQname(pkt, 12L, plen, expectedQname, 0L, expectedQname.length)
-                                if (qend < 0L || (qend + 4L) > plen) {
-                                    -1L
+                        if (qdcount == 1L) {
+                            val qend = dnsMatchQname(pkt, 12L, plen, expectedQname, 0L, expectedQname.length)
+                            if (qend < 0L || (qend + 4L) > plen) {
+                                -1L
+                            } else {
+                                val qtype = dnsReadU16(pkt, qend)
+                                val qclass = dnsReadU16(pkt, qend + 2L)
+                                if (qclass == 1L && (wantQtype == 0L || qtype == wantQtype)) {
+                                    qend + 4L
                                 } else {
-                                    val qtype = dnsReadU16(pkt, qend)
-                                    val qclass = dnsReadU16(pkt, qend + 2L)
-                                    if (qclass == 1L && (wantQtype == 0L || qtype == wantQtype)) {
-                                        qend + 4L
-                                    } else {
-                                        -1L
-                                    }
+                                    -1L
                                 }
                             }
-                            else -> {
-                                -1L
-                            }
+                        } else {
+                            -1L
                         }
                     }
                     val totalRrs = ancount + (nscount + arcount)

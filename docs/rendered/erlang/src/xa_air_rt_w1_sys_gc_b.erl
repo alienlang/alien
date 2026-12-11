@@ -308,7 +308,7 @@ xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_pair_scan() ->
     ].
 
 %% Generic (hdr != 6152) branch of `rt_w1s_gc_scan_minor_loop`: fast-checks strings (16) and HAMT nodes (232) without
-%% variable shifts, then scans container slots cleanly with chdr == 6152 fast-copy and 1-register 32B vector streaming.
+%% variable shifts, then scans container slots with zero stack spills.
 % local
 xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_generic_scan() ->
     [
@@ -368,86 +368,7 @@ xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_generic_scan() ->
                             [
                                 'let*',
                                 [[op, ptr, ['i64->ptr', ['and', ov, -8]]], [chdr, i64, [load, i64, op, 0]]],
-                                [
-                                    'if',
-                                    ['!=', chdr, 6152],
-                                    [
-                                        'if',
-                                        ['!=', ['and', chdr, 1], 0],
-                                        [store, i64, ['i64->ptr', sb], 0, ['or', ['-', chdr, 1], tg]],
-                                        [
-                                            progn,
-                                            [store, i64, to_p, 0, chdr],
-                                            [
-                                                'let',
-                                                [[ctot, i64, [shr, chdr, 8]]],
-                                                [
-                                                    'if',
-                                                    ['u>=', ctot, 56],
-                                                    [
-                                                        'let',
-                                                        [[off, i64, ['-', ctot, 32]]],
-                                                        [
-                                                            while,
-                                                            ['>', off, 8],
-                                                            [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                            [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], op, ['+', off, 16]]],
-                                                            ['set!', off, ['-', off, 32]]
-                                                        ],
-                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
-                                                    ],
-                                                    [
-                                                        'if',
-                                                        ['==', ctot, 24],
-                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                        [
-                                                            'if',
-                                                            ['==', ctot, 32],
-                                                            [
-                                                                progn,
-                                                                [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
-                                                            ],
-                                                            [
-                                                                'if',
-                                                                ['==', ctot, 40],
-                                                                [
-                                                                    progn,
-                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                    [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
-                                                                ],
-                                                                [
-                                                                    'if',
-                                                                    ['==', ctot, 48],
-                                                                    [
-                                                                        progn,
-                                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
-                                                                        [store, i64, to_p, 40, [load, i64, op, 40]]
-                                                                    ],
-                                                                    ['if', ['==', ctot, 16], [store, i64, to_p, 8, [load, i64, op, 8]]]
-                                                                ]
-                                                            ]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
-                                                [store, i64, ['i64->ptr', sb], 0, ['or', ['ptr->i64', to_p], tg]],
-                                                ['set!', to_p, ['ptr+', to_p, ctot]]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        'let',
-                                        [[np, i64, ['ptr->i64', to_p]]],
-                                        [store, i64, to_p, 0, 6152],
-                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                        [store, i64, op, 0, ['or', np, 1]],
-                                        [store, i64, ['i64->ptr', sb], 0, ['or', np, tg]],
-                                        ['set!', to_p, ['ptr+', to_p, 24]]
-                                    ]
-                                ]
+                                xa_air_rt_w1s_gc_copy_slot(op, chdr, tg, sb, 0, nil)
                             ]
                         ]
                     ]
@@ -1856,10 +1777,31 @@ xa_air_rt_w1s_gc_arena_routines_b_part_01() ->
         [attrs, noguard],
         [
             'let',
-            [[scan, i64, scan_s], [to_p, i64, to_p_in], [tmp, ptr, [alloca, 8]]],
+            [
+                [scan, i64, scan_s],
+                [to_p, i64, to_p_in],
+                [tc, i64, ['tc-load', base]],
+                [scan_i, i64, 0],
+                [tmp, ptr, [alloca, 8]]
+            ],
             [
                 while,
                 ['==', 1, 1],
+                [
+                    'let',
+                    [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]]],
+                    ['if', ['==', tab, 0], [tailcall, "rt_w1s_gc_scan_major_loop", scan, to_p, ns, nsz, os, osz]],
+                    [
+                        'let',
+                        [[len, i64, [load, i64, ['i64->ptr', tab], 8]], [ep, ptr, ['i64->ptr', ['+', tab, 16]]]],
+                        [
+                            while,
+                            ['and', ['<', scan_i, len], ['!=', ['and', [loadx, i64, ep, scan_i, 8, 0], 1], 0]],
+                            ['set!', scan_i, ['+', scan_i, 1]]
+                        ],
+                        ['if', ['>=', scan_i, len], [tailcall, "rt_w1s_gc_scan_major_loop", scan, to_p, ns, nsz, os, osz]]
+                    ]
+                ],
                 [
                     'let-mv',
                     [[tp, i64], [pause, i64]],
