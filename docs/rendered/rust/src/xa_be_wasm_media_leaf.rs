@@ -7077,7 +7077,7 @@ pub fn xa_be_wasm_emit_slot_op(ins: Val, op: Val, d0: Val, fx: Val, mc: Val, acc
             }
         ),
         "l.fix.word"(
-            if (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none()) {
+            if al_truthy(&(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))) {
                 xa_be_wasm_move(ins, fx, mc, acc)
             } else {
                 {

@@ -2294,7 +2294,10 @@ def xa_be_wasm_tree_scan_insts(insts, i, n, bi, ep, ust, dst):
             )(xa_air_v_dst_name(head(ds)))
             if (pairp(ds) and
                 (tail(ds) is None) and
-                al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(head(ds)))))
+                al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(head(ds)))) and
+                (not (al_equal(op, "l.fix.word") and
+                    (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None)) and
+                    (not al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))))))
             else dst
         )
         return xa_be_wasm_tree_scan_insts(insts, al_wrap((i + 1)), n, bi, ep1, ust1, dst1)

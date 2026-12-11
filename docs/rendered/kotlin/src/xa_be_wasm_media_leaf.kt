@@ -6477,7 +6477,7 @@ fun xaBeWasmEmitSlotOp(ins: Any?, op: Any?, d0: Any?, fx_2: Any?, mc: Any?, acc:
         ),
         "l.fix.word"(
             run {
-                if ((xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != null) {
+                if (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null) {
                     xaBeWasmMove(ins, fx_2, mc, acc)
                 } else {
                     val r = xaBeWasmOp(args.first, 126L, null, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc))
