@@ -310,7 +310,7 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
 
 - **8-byte SWAR zero-byte scanning ([`bench/alien_os/alienhal_s2_leaves.aln`](../bench/alien_os/alienhal_s2_leaves.aln)):** `fdt_walk_64k_s2` peels two 8-byte `load-u64` SWAR zero-byte probes (`(w - 0x0101..01) & ~w & 0x8080..80` + `(shr (ctz m) 3)`) before falling into its loop, beating fair SWAR C11 `-O3` on 64 KiB Device Tree parsing.
 - **Zero-spill bitwise-fold validation ([`bench/alien_os/alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)):** `os_acc_fs_allowed_s2` checks 43 packed `u64` provenance/lease/capability fields by folding XOR/range bits into one accumulator inside small `let` scopes (`<= 4` live registers, zero stack spills).
-- **Zero-SIMD constant-time bare-metal cryptography (`examples/alien_os/unified_x64/`):** Freestanding Stage-1 `cap_aes256_gcm_siv` and `cap_mldsa65_verify` (20 `--strict-unpriv` leaves) compile with zero SSE/AVX/x87/AMX instructions so Ring-0 boot kernels never touch FPU state.
+- **Zero-SIMD constant-time bare-metal cryptography ([`tools/crypto/mldsa65_leaf.aln`](../tools/crypto/mldsa65_leaf.aln)):** Freestanding Stage-1 `cap_mldsa65_verify` (20 `--strict-unpriv` leaves linked into `examples/alien_os/unified_x64/`) compiles with zero SSE/AVX/x87/AMX instructions so Ring-0 boot kernels never touch FPU state.
 
 ### Checked-In Benchmarks vs C11 `-O3` (`AMD EPYC Genoa`, x86-64)
 
@@ -360,7 +360,7 @@ Every unprivileged Typed Alien-S systems module is checked mechanically by `buil
 
 - Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls.
 - Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
-- Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,055 x86-64 and 632 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
+- Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 858 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
 - For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.
 
 Verified leaf & fuzz coverage across the repository:
@@ -374,8 +374,8 @@ Verified leaf & fuzz coverage across the repository:
   - K1 Ring-0 syscall microkernel ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** leaves.
   - K4 1,000-domain density KVM ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** leaves.
   - SMP + VirtIO-Net guest ([`ALIEN-OS-SMP-NET.md`](ALIEN-OS-SMP-NET.md)): **45/45** leaves.
-  - Boot image & Stage-1 KVM ([`ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md), [`stage1_kvm_leaves.aln`](../examples/alien_os/boot_stage1/stage1_kvm_leaves.aln), [`ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)): **33/33** kernel + **3/3** user leaves, plus Stage-1 TPM 2.0 CRB MMIO leaves (`149,616 B` / `~146 KiB` fixture peak RAM).
-  - Hardware Desktop compositor (`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`): **6/6** compositor/strip leaves on x86-64 and AArch64.
+  - Boot image & Stage-1 KVM ([`ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md), [`stage1_kvm_leaves.aln`](../examples/alien_os/boot_stage1/stage1_kvm_leaves.aln), [`ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)): **33/33** kernel + **3/3** user leaves, plus **13/13** freestanding Stage-1 TPM 2.0 CRB MMIO leaves (`149,616 B` / `~146 KiB` fixture peak RAM).
+  - Hardware Desktop compositor (`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`): **11/11** leaves (`5` decision + `6` compositor/strip) on x86-64 and AArch64.
   - Unified Capstone & AArch64 HAL ([`a64_hal_leaves.aln`](../examples/alien_os/unified_a64/a64_hal_leaves.aln), [`ALIEN-OS-HW-HAL-DESIGN.md`](ALIEN-OS-HW-HAL-DESIGN.md)): **60/60** unprivileged + **6/6** privileged x86-64 leaves, **20/20** freestanding `cap_mldsa65_verify` PQ leaves, and **13** AArch64 GICv3/VirtIO-MMIO HAL leaves (`8` `--strict-unpriv` + `5` privileged D4a).
 
 ### Open Roadmap
