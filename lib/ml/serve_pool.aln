@@ -366,13 +366,14 @@
                       (cons wid (reloadtxn-staged-ok tx)) (reloadtxn-failed-msg tx)
                       (reloadtxn-committed-ok tx))))
 
-  ;; Records a staging failure message from any worker (first error wins).
+  ;; Records a staging failure message from any worker (first error wins; empty message fails closed).
   (def reload-record-stage-err ((tx ReloadTxn) (msg str)) -> ReloadTxn
-    (let ((cur (reloadtxn-failed-msg tx)))
+    (let ((cur (reloadtxn-failed-msg tx))
+          (eff (if (fx> (len msg) 0) msg "stage error")))
       (make-reloadtxn (reloadtxn-id tx) (reloadtxn-phase tx) (reloadtxn-bundle-dir tx)
                       (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
                       (reloadtxn-staged-ok tx)
-                      (if (fx> (len cur) 0) cur msg)
+                      (if (fx> (len cur) 0) cur eff)
                       (reloadtxn-committed-ok tx))))
 
   ;; Returns t iff the transaction is in 'staging with non-empty expected workers, zero errors, and all staged.
@@ -404,9 +405,10 @@
                         (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
                         nil))))
 
-  ;; Records a commit acknowledgement from an expected worker while in the 'committing phase.
+  ;; Records a commit acknowledgement from an expected worker while in the 'committing phase with zero errors.
   (def reload-record-commit-ok ((tx ReloadTxn) (wid i64)) -> ReloadTxn
     (if (or (not (eq (reloadtxn-phase tx) 'committing))
+            (fx> (len (reloadtxn-failed-msg tx)) 0)
             (not (mem-i64-p wid (reloadtxn-expected-ids tx)))
             (mem-i64-p wid (reloadtxn-committed-ok tx)))
       tx

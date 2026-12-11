@@ -40,7 +40,7 @@
     shutdown-scheduler! select-shm-mode cleanup-init-workers!
     init-daemons-loop! spawn-worker-actors-loop
     pvec-fill-i64 pvec-fill-str inflight-init
-    resolve-engine resolve-recommend!)
+    resolve-engine safe-manifest-rel-path-p resolve-recommend!)
 
   ;; ---------------------------------------------------------------------------
   ;; Daemon process management (#230: exact PIDs, reap-once, session-dir cleanup)
@@ -1310,12 +1310,14 @@
   (def inflight-init ((n i64) (acc (pvec (list QueuedReq)))) -> (pvec (list QueuedReq))
     (if (fx<= n 0) acc (inflight-init (fx- n 1) (pvec-push acc nil))))
 
-  ;; Resolves the engine symbol from --engine / --quant, or (err . msg).
+  ;; Resolves the engine symbol from --engine / --quant / --backend, or (err . msg).
   (def resolve-engine ((engine-s str) (quant-s str) (backend str)) -> (pair sym any)
     (let ((e (cond ((equal engine-s "legacy") 'legacy) ((equal engine-s "fused") 'fused) (t nil)))
           (q (cond ((equal quant-s "none") 'none) ((equal quant-s "bf16") 'bf16) ((equal quant-s "int8") 'int8)
                    ((equal quant-s "int4") 'int4) (t nil))))
       (cond
+        ((not (or (equal backend "cpu") (equal backend "cuda")))
+         (cons 'err "--backend must be cpu or cuda"))
         ((null e) (cons 'err "--engine must be legacy or fused"))
         ((null q) (cons 'err "--quant must be none, bf16, int8, or int4"))
         ((and (equal backend "cuda") (not (eq q 'none)))
@@ -1323,6 +1325,20 @@
         ((equal backend "cuda") (cons 'ok 'legacy))
         ((not (eq q 'none)) (cons 'ok q))
         (t (cons 'ok e)))))
+
+  ;; Returns t iff segs contains a ".." path segment.
+  (def- has-dotdot-seg-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((equal (car segs) "..") t)
+      (t (has-dotdot-seg-p (cdr segs)))))
+
+  ;; Returns t iff a manifest-sourced relative ann_index path is free of traversal or absolute escapes.
+  (def safe-manifest-rel-path-p ((p str)) -> bool
+    (and (fx> (len p) 0)
+         (not (strx/starts-with p "/"))
+         (not (strx/contains p "\\"))
+         (not (has-dotdot-seg-p (strx/split-char p 47)))))
 
   ;; Reads the bundle manifest "recommend" block (if any) for the /v1/recommend stage.
   (def- manifest-recommend-block! ((bundle-dir str)) -> any (!fs-ro !try)
@@ -1333,9 +1349,8 @@
           (if (and (eq (car jr) 'ok) (mapp (cdr jr))) (map-get-or (cdr jr) "recommend" nil) nil)))))
 
   ;; Resolves the optional recommend configuration: (ok . nil) when disabled, (ok . RecommendCfg), or (err . msg).
-  ;; A relative manifest ann_index path is resolved against the bundle directory.
-  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64))
-    -> (pair sym any) (!fs-ro !exec !try)
+  ;; A relative manifest ann_index path is resolved against the bundle directory and rejects path traversal.
+  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64)) -> (pair sym any) (!fs-ro !exec !try)
     (let ((blk (manifest-recommend-block! bundle-dir)))
       (if (and (null blk) (fx= (len ann-cli) 0))
         (cons 'ok nil)
@@ -1347,8 +1362,10 @@
           (if (eq (car rc) 'err)
             rc
             (let* ((cfg (cdr rc))
-                   (p (rs/recommendcfg-ann-index cfg))
-                   (abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
-              (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg) (rs/recommendcfg-k-max cfg)
-                                              (rs/recommendcfg-spec cfg) (rs/recommendcfg-fp-sparse-slots cfg)))))))))
-)
+                   (p (rs/recommendcfg-ann-index cfg)))
+              (if (and (fx= (len ann-cli) 0) (not (safe-manifest-rel-path-p p)))
+                (cons 'err "recommend.ann_index in manifest must be a safe relative path without '..'")
+                (let ((abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
+                  (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg)
+                                                  (rs/recommendcfg-k-max cfg) (rs/recommendcfg-spec cfg)
+                                                  (rs/recommendcfg-fp-sparse-slots cfg))))))))))))
