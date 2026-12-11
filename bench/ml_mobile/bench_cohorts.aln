@@ -522,31 +522,34 @@
           (put m2 "exec_artifact_quant_pins" (bj/JObj eq1)))
         m2)))
 
-  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection from intact replay_bundle_file.
+  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection directly from (bc, bm).
   ;; Uses the exact Step 1 quality-dispatcher modality rule (whisper/vision only on whisper_*/vision_embed or
-  ;; memory metrics with static-bound whisper/metric_family) so decode/prefill/ttft never drop LLM pins (BP-33/36/40).
-  (def- claim-scoped-pins-jcs-sha ((bf str) (files (map str str))
-                                   (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
+  ;; memory metrics with static-bound whisper/metric_family) so decode/prefill/ttft never drop LLM pins (BP-33/36/40/43).
+  (def- claim-scoped-pins-sha-from ((bc bj/JObjMap) (bm bj/JObjMap)
+                                    (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
     (let* ((mdl (obj-or-empty ra "model"))
            (src (bj/obj-str mdl "source_sha256" "")))
       (if (fx= (len src) 0)
         ""
-        (match (validate-bundle-snapshot bf files)
-          ((res/Err _) "")
-          ((res/Ok bctx)
-           (let* ((bc (car (car bctx)))
-                  (bm (cdr (car bctx)))
-                  (is-mem (mem-metric? metric))
-                  (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
-                                (and is-mem (res/some-p (bj/obj-obj ra "whisper")))))
-                  (is-vis (and (not is-whisp)
-                               (or (equal metric "vision_embed")
-                                   (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
-                  (mslice (claim-models-slice bm ra rc src is-whisp is-vis))
-                  (m-fp32 (obj-or-empty mslice "fp32_ref_pins"))
-                  (cslice (claim-corpus-slice bc src is-whisp is-vis m-fp32))
-                  (pair-obj (put (put (map) "corpus" (bj/JObj cslice)) "models" (bj/JObj mslice))))
-             (bj/jcs-sha256-or (bj/JObj pair-obj) "")))))))
+        (let* ((is-mem (mem-metric? metric))
+               (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
+                             (and is-mem (res/some-p (bj/obj-obj ra "whisper")))))
+               (is-vis (and (not is-whisp)
+                            (or (equal metric "vision_embed")
+                                (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
+               (mslice (claim-models-slice bm ra rc src is-whisp is-vis))
+               (m-fp32 (obj-or-empty mslice "fp32_ref_pins"))
+               (cslice (claim-corpus-slice bc src is-whisp is-vis m-fp32))
+               (pair-obj (put (put (map) "corpus" (bj/JObj cslice)) "models" (bj/JObj mslice))))
+          (bj/jcs-sha256-or (bj/JObj pair-obj) "")))))
+
+  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection from intact replay_bundle_file.
+  (def- claim-scoped-pins-jcs-sha ((bf str) (files (map str str))
+                                   (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
+    (match (validate-bundle-snapshot bf files)
+      ((res/Err _) "")
+      ((res/Ok bctx)
+       (claim-scoped-pins-sha-from (car (car bctx)) (cdr (car bctx)) ra rc metric))))
 
   ;; Compute P_prev(X): max registration_seq of a "pass" cohort P on key K with P.seq < max-seq that was NOT
   ;; already repair_invalidated before x-reg-idx AND whose claim-scoped (corpus, models) pins JCS-equal X's (BP-33/BP-36).
@@ -1301,25 +1304,33 @@
 
   ;; ---- Latest-Cohort Dominance, Exact K \ {schedule} Decode Join, & Domain 2 Projection ----
 
-  ;; True iff cohort c is a stale-pins PASS (excluded from X_latest and K \ {schedule} decode join;
-  ;; stale fails and incompletes still dominate so reverting pins cannot hide a newer failure! BP-37/BP-39/BP-41).
-  (def- stale-pass-p ((c CohortState)) -> bool
-    (and (cohortstate-stale-pins c) (equal (cohortstate-status c) "pass")))
+  ;; True iff cohort c is a claim-scoped stale-pins PASS (excluded from X_latest and K \ {schedule} decode join
+  ;; ONLY when its claim-scoped (corpus, models) digest differs from live pins, so toggling an unrelated pin can
+  ;; never hide a newer smaller-ratio PASS to cherry-pick an older larger win; stale fails, incompletes, and
+  ;; repair_invalidated cohorts still dominate! BP-37/BP-39/BP-41/BP-43).
+  (def- stale-pass-p ((c CohortState) (corpus bj/JObjMap) (models bj/JObjMap)) -> bool
+    (and (cohortstate-stale-pins c)
+         (equal (cohortstate-status c) "pass")
+         (let ((c-sha (cohortstate-pins-sha c))
+               (live-sha (claim-scoped-pins-sha-from corpus models (cohortstate-reg-a c)
+                                                     (cohortstate-reg-c c) (cohortstate-metric c))))
+           (and (fx> (len c-sha) 0) (fx> (len live-sha) 0) (not (equal c-sha live-sha))))))
 
-  ;; Find latest non-void, non-stale-pass cohort on key ckey (highest registration_seq, BP-37/BP-39).
+  ;; Find latest non-void, non-claim-stale-pass cohort on key ckey (highest registration_seq, BP-37/BP-39/BP-43).
   (def- latest-nonvoid-for-k ((cohorts (map str CohortState)) (ids (list str)) (ckey str)
+                              (corpus bj/JObjMap) (models bj/JObjMap)
                               (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
       best
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey c) ckey)
                  (not (equal (cohortstate-status c) "void_pre_warmup"))
-                 (not (stale-pass-p c)))
+                 (not (stale-pass-p c corpus models)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
-            (latest-nonvoid-for-k cohorts (cdr ids) ckey (if take-it (res/Some c) best)))
-          (latest-nonvoid-for-k cohorts (cdr ids) ckey best)))))
+            (latest-nonvoid-for-k cohorts (cdr ids) ckey corpus models (if take-it (res/Some c) best)))
+          (latest-nonvoid-for-k cohorts (cdr ids) ckey corpus models best)))))
 
   ;; Index results_<platform>.json rows by row_id.
   (def- index-rows-by-id ((rows bj/JArrVec) (i i64) (n i64) (acc (map str bj/JObjMap))) -> (map str bj/JObjMap)
@@ -1452,7 +1463,7 @@
   (def- cohort-cond123? ((c CohortState) (cohorts (map str CohortState)) (order (list str))
                          (rows bj/JArrVec) (rows-by-id (map str bj/JObjMap)) (files (map str str))
                          (corpus bj/JObjMap) (models bj/JObjMap)) -> bool
-    (match (latest-nonvoid-for-k cohorts order (cohortstate-ckey c) (res/None))
+    (match (latest-nonvoid-for-k cohorts order (cohortstate-ckey c) corpus models (res/None))
       ((res/None) nil)
       ((res/Some lat)
        (and (equal (cm-id (cohortstate-cid lat) (cohortstate-metric lat))
@@ -1462,16 +1473,17 @@
             (bundle-matches-live-pins? c files corpus models)
             (check-cohort-rows-present-and-fresh? c (cohortstate-planned-order c) rows rows-by-id files corpus models)))))
 
-  ;; True iff any non-void, non-stale-pass cohort on (ckey-base, sched) exists in cohorts (BP-39/BP-41).
-  (def- has-nonvoid-for-base-sched? ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)) -> bool
+  ;; True iff any non-void, non-claim-stale-pass cohort on (ckey-base, sched) exists in cohorts (BP-39/BP-41/BP-43).
+  (def- has-nonvoid-for-base-sched? ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)
+                                     (corpus bj/JObjMap) (models bj/JObjMap)) -> bool
     (if (null ids)
       nil
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
                  (not (equal (cohortstate-status c) "void_pre_warmup"))
-                 (not (stale-pass-p c)))
+                 (not (stale-pass-p c corpus models)))
           t
-          (has-nonvoid-for-base-sched? cohorts (cdr ids) ckb sched)))))
+          (has-nonvoid-for-base-sched? cohorts (cdr ids) ckb sched corpus models)))))
 
   ;; True iff any measured paired row in results.rows[] has schedule == "pipelined", arm == c-arm, and exact base key ckb.
   (def- results-has-pipelined-row? ((rows bj/JArrVec) (i i64) (n i64) (rows-by-id (map str bj/JObjMap))
@@ -1499,25 +1511,26 @@
   (def- base-sched-cond123? ((cohorts (map str CohortState)) (order (list str)) (ckb str) (sched str)
                              (rows bj/JArrVec) (rows-by-id (map str bj/JObjMap)) (files (map str str))
                              (corpus bj/JObjMap) (models bj/JObjMap)) -> bool
-    (let ((lat (find-latest-base-sched cohorts order ckb sched (res/None))))
+    (let ((lat (find-latest-base-sched cohorts order ckb sched corpus models (res/None))))
       (match lat
         ((res/None) nil)
         ((res/Some lc) (cohort-cond123? lc cohorts order rows rows-by-id files corpus models)))))
 
-  ;; Find latest non-void, non-stale-pass cohort matching (ckey-base, schedule) (BP-37/BP-39/BP-41).
+  ;; Find latest non-void, non-claim-stale-pass cohort matching (ckey-base, schedule) (BP-37/BP-39/BP-41/BP-43).
   (def- find-latest-base-sched ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)
+                                (corpus bj/JObjMap) (models bj/JObjMap)
                                 (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
       best
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
                  (not (equal (cohortstate-status c) "void_pre_warmup"))
-                 (not (stale-pass-p c)))
+                 (not (stale-pass-p c corpus models)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
-            (find-latest-base-sched cohorts (cdr ids) ckb sched (if take-it (res/Some c) best)))
-          (find-latest-base-sched cohorts (cdr ids) ckb sched best)))))
+            (find-latest-base-sched cohorts (cdr ids) ckb sched corpus models (if take-it (res/Some c) best)))
+          (find-latest-base-sched cohorts (cdr ids) ckb sched corpus models best)))))
 
   ;; Compute Condition (1)-(4) active_headline for cohort c (including exact K \ {schedule} decode join!).
   (def- compute-active-headline ((c CohortState) (cohorts (map str CohortState)) (order (list str))
@@ -1530,7 +1543,7 @@
        (let* ((ckb (cohortstate-ckey-base c))
               (carm (cohortstate-c-arm c))
               (need-pipe (or (equal carm "mlx-lm") (equal carm "mlx-swift")
-                             (has-nonvoid-for-base-sched? cohorts order ckb "pipelined")
+                             (has-nonvoid-for-base-sched? cohorts order ckb "pipelined" corpus models)
                              (results-has-pipelined-row? rows 0 (len rows) rows-by-id ckb carm "decode")))
               (nl-ok (base-sched-cond123? cohorts order ckb "no-lookahead" rows rows-by-id files corpus models))
               (pl-ok (if need-pipe
