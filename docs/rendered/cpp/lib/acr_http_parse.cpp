@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 134 fns, 4 structs | 37 effectful]
+// [Alien pure view (cpp) | 147 fns, 4 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -490,6 +490,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -565,7 +574,7 @@ inline auto al_get_if(const U& x) {
 
 namespace acr_http_parse {
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl, httprespheaders, status-no-body-p, status-interim-p, valid-http-status, headers-closes-conn-p, hdrs-closes-conn-p, canonical-content-type-line, format-simple-response, format-http-response-parts, stream-head-wire, strip-framing-loop, copy-str-headers
 
 // namespace net = acr_net  (import acr_net)
 // namespace tls = acr_tls  (import acr_tls)
@@ -659,6 +668,9 @@ using TcpReq = std::tuple<AlSym, std::string, std::optional<HttpParseReq>, std::
 
 /// Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
 using DeltaMemo = std::tuple<std::string, std::string, int64_t, int64_t, std::string>;
+
+/// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+using HttpRespHeaders = std::unordered_map<std::string, std::optional<AlVal /* std::string | std::vector<std::string> */>>;
 
 struct DlRes;
 [[nodiscard]] DlRes delim_dl_loop(DlSrc s, std::vector<std::string> parts, int64_t total, std::string tail, std::string delim, int64_t cap, int64_t dl);
@@ -3476,6 +3488,316 @@ template <typename V = AlVal>
     }
   }
   return {};
+}
+
+/// Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+[[nodiscard]] bool status_no_body_p(int64_t status) {
+  return (((status >= int64_t{100}) && (status < int64_t{200})) ||
+    (status == int64_t{204}) ||
+    (status == int64_t{304}));
+}
+
+/// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+[[nodiscard]] bool status_interim_p(int64_t status) {
+  return ((status >= int64_t{100}) && (status < int64_t{200}));
+}
+
+/// Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+[[nodiscard]] int64_t valid_http_status(int64_t status) {
+  if ((status >= int64_t{100}) && (status <= int64_t{999})) {
+    return status;
+  } else {
+    return int64_t{200};
+  }
+}
+
+/// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+// local
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] bool headers_close_loop(std::unordered_map<K, U> hdrs, std::vector<K> keys) {
+  if (al_list_empty(keys)) {
+    return false;
+  } else {
+    const auto k0 = al_head(keys);
+    const auto name = trim_ows(al_str(k0));
+    if ((al_len(name) == int64_t{10}) &&
+      eq_ci_slice_p(name, int64_t{0}, int64_t{10}, "connection") &&
+      header_has_token_ci_p(sanitize_hdr_str(al_str(al_get(hdrs, k0))), "close")) {
+      return true;
+    } else {
+      return headers_close_loop(hdrs, al_tail(keys));
+    }
+  }
+}
+
+/// Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] bool headers_closes_conn_p(std::unordered_map<K, U> hdrs) {
+  return headers_close_loop(hdrs, al_map_keys(hdrs));
+}
+
+/// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
+[[nodiscard]] bool hdrs_closes_conn_p(HttpRespHeaders hdrs) {
+  return ((al_len(hdrs) > int64_t{0}) &&
+    (!((al_len(hdrs) == int64_t{1}) && al_has(hdrs, "content-type"))) &&
+    headers_closes_conn_p(hdrs));
+}
+
+/// Returns a complete wire line for either built-in media type without converting or sanitizing it.
+template <typename U = AlVal>
+[[nodiscard]] std::optional<std::string> canonical_content_type_line(U ct) {
+  if (al_equal(ct, "application/json; charset=utf-8")) {
+    return "content-type: application/json; charset=utf-8\r\n";
+  } else if (al_equal(ct, "text/plain; charset=utf-8")) {
+    return "content-type: text/plain; charset=utf-8\r\n";
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Small responses can reuse decimal length strings instead of allocating a conversion per write.
+// local
+[[nodiscard]] std::string body_length_text(int64_t size) {
+  if (size < int64_t{100}) {
+    return al_at(std::vector<AlVal>{
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "20",
+      "21",
+      "22",
+      "23",
+      "24",
+      "25",
+      "26",
+      "27",
+      "28",
+      "29",
+      "30",
+      "31",
+      "32",
+      "33",
+      "34",
+      "35",
+      "36",
+      "37",
+      "38",
+      "39",
+      "40",
+      "41",
+      "42",
+      "43",
+      "44",
+      "45",
+      "46",
+      "47",
+      "48",
+      "49",
+      "50",
+      "51",
+      "52",
+      "53",
+      "54",
+      "55",
+      "56",
+      "57",
+      "58",
+      "59",
+      "60",
+      "61",
+      "62",
+      "63",
+      "64",
+      "65",
+      "66",
+      "67",
+      "68",
+      "69",
+      "70",
+      "71",
+      "72",
+      "73",
+      "74",
+      "75",
+      "76",
+      "77",
+      "78",
+      "79",
+      "80",
+      "81",
+      "82",
+      "83",
+      "84",
+      "85",
+      "86",
+      "87",
+      "88",
+      "89",
+      "90",
+      "91",
+      "92",
+      "93",
+      "94",
+      "95",
+      "96",
+      "97",
+      "98",
+      "99",
+    }, size);
+  } else {
+    return al_str(size);
+  }
+}
+
+/// Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+[[nodiscard]] std::string format_simple_response(std::string status_line, std::string type_line, std::string conn_line, std::string body, int64_t body_size, bool no_body) {
+  if (no_body) {
+    return al_cat(status_line, type_line, conn_line);
+  } else {
+    return al_cat(status_line, type_line, "content-length: ", body_length_text(body_size), "\r\n", conn_line, body);
+  }
+}
+
+/// Serializes a complete non-chunked HTTP/1.1 response into a single wire string.
+[[nodiscard]] std::string format_http_response_parts(int64_t status0, HttpRespHeaders hdrs, std::string body0, bool keep_alive, bool head_p) {
+  const auto status = valid_http_status(status0);
+  const auto no_body = status_no_body_p(status);
+  const auto body = al_if((head_p || al_truthy(no_body)), [&]() { return ""; }, [&]() { return body0; });
+  const auto status_line = format_status_line(status);
+  const auto hlen = al_len(hdrs);
+  const auto conn_hdr = (keep_alive ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
+  if (hlen == int64_t{0}) {
+    return format_simple_response(
+      status_line,
+      "",
+      conn_hdr,
+      body,
+      al_len(body0),
+      al_truthy(no_body)
+    );
+  } else if ((hlen == int64_t{1}) && al_has(hdrs, "content-type")) {
+    const auto ct = al_get(hdrs, "content-type");
+    return format_simple_response(
+      status_line,
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_xar_t18_tmp529 = canonical_content_type_line(ct);
+        if (al_is_null(_x_xar_t18_tmp529)) {
+          return al_cat("content-type: ", sanitize_hdr_str(al_str(ct)), "\r\n");
+        } else {
+          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp529);
+          return line;
+        }
+      }(),
+      conn_hdr,
+      body,
+      al_len(body0),
+      al_truthy(no_body)
+    );
+  } else {
+    const auto keep_cl = al_or(
+      al_and(head_p, [&]() -> AlVal { return (!al_truthy(no_body)); }),
+      [&]() -> AlVal {
+        return (status == int64_t{304});
+      }
+    );
+    const auto ft = format_headers_tracked(
+      hdrs,
+      al_map_keys(hdrs),
+      std::vector<std::string>{status_line},
+      false,
+      false,
+      false,
+      false,
+      (!al_truthy(keep_cl)),
+      true
+    );
+    const auto h1 = al_at_c<0>(ft);
+    const auto has_cl = al_at_c<1>(ft);
+    const auto has_conn = al_at_c<2>(ft);
+    const auto has_te = al_at_c<3>(ft);
+    const auto h2 = al_if((al_truthy(no_body) || al_truthy(has_cl) || al_truthy(has_te)), [&]() { return h1; }, [&]() { return al_cons(al_cat("content-length: ", al_str(al_len(body0)), "\r\n"), h1); });
+    const auto h3 = al_if(al_truthy(has_conn), [&]() { return h2; }, [&]() { return al_cons((keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2); });
+    const auto parts = al_if((al_len(body) > int64_t{0}), [&]() { return al_cons(body, al_cons("\r\n", h3)); }, [&]() { return al_cons("\r\n", h3); });
+    return al_bytes_concat(al_reverse(parts));
+  }
+}
+
+/// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] std::unordered_map<K, U> strip_framing_loop(std::unordered_map<K, U> hdrs, std::vector<K> keys) {
+  if (al_list_empty(keys)) {
+    return hdrs;
+  } else {
+    const auto k0 = al_head(keys);
+    const auto name = trim_ows(al_str(k0));
+    const auto n = al_len(name);
+    const auto drop = al_or(
+      ((n == int64_t{14}) && eq_ci_slice_p(name, int64_t{0}, int64_t{14}, "content-length")),
+      [&]() -> AlVal {
+        return al_or(
+          ((n == int64_t{17}) && eq_ci_slice_p(name, int64_t{0}, int64_t{17}, "transfer-encoding")),
+          [&]() -> AlVal {
+            return ((n == int64_t{10}) && eq_ci_slice_p(name, int64_t{0}, int64_t{10}, "connection"));
+          }
+        );
+      }
+    );
+    return strip_framing_loop(
+      al_if(al_truthy(drop), [&]() { return al_del(hdrs, k0); }, [&]() { return hdrs; }),
+      al_tail(keys)
+    );
+  }
+}
+
+/// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] std::unordered_map<std::string, std::string> copy_str_headers(std::unordered_map<K, U> hdrs, std::vector<K> keys, std::unordered_map<std::string, std::string> acc) {
+  if (al_list_empty(keys)) {
+    return acc;
+  } else {
+    const auto k0 = al_head(keys);
+    return copy_str_headers(hdrs, al_tail(keys), al_put(acc, al_str(k0), al_str(al_get(hdrs, k0))));
+  }
+}
+
+/// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+template <typename K = AlVal, typename U = AlVal>
+[[nodiscard]] std::string stream_head_wire(int64_t status, std::unordered_map<K, U> hdrs, bool no_body, bool raw, bool ka_eff) {
+  const auto status_line = format_status_line(status);
+  const auto hdrs_out = al_if(raw, [&]() { return strip_framing_loop(hdrs, al_map_keys(hdrs)); }, [&]() { return hdrs; });
+  const auto ft = format_headers_tracked(
+    hdrs_out,
+    al_map_keys(hdrs_out),
+    std::vector<std::string>{status_line},
+    false,
+    false,
+    false,
+    false,
+    true,
+    true
+  );
+  const auto h1 = al_at_c<0>(ft);
+  const auto has_conn = al_at_c<2>(ft);
+  const auto h2 = al_if((no_body || raw), [&]() { return h1; }, [&]() { return al_cons("transfer-encoding: chunked\r\n", h1); });
+  const auto h3 = al_if(al_truthy(has_conn), [&]() { return h2; }, [&]() { return al_cons((ka_eff ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2); });
+  return al_bytes_concat(al_reverse(al_cons("\r\n", h3)));
 }
 
 }  // namespace acr_http_parse
