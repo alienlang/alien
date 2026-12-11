@@ -1409,7 +1409,159 @@ static void test_swap_rack_functional_and_xfade(void) {
   CHECK(adsp_swap_rack_commit_warm(&rack, 0u) == ADSP_ERR_ARG, "commit_warm rejected after free_standby");
   CHECK(adsp_swap_rack_prepare(&rack, &vt_b, 48000u) == ADSP_OK, "re-prepare after free_standby succeeds");
 
-  adsp_swap_rack_destroy(&rack);
+  CHECK(adsp_swap_rack_destroy(&rack) == ADSP_OK, "destroy functional rack returns ADSP_OK");
+}
+
+static int32_t swap_wrap_process_fail(void *slab, const float *const *in, float *const *out, uint32_t frames) {
+  (void)slab; (void)in; (void)out; (void)frames;
+  return ADSP_ERR_UNSTABLE;
+}
+
+static int32_t swap_wrap_init_err(void *slab, uint32_t sample_rate) {
+  (void)slab; (void)sample_rate;
+  return ADSP_ERR_UNSTABLE;
+}
+
+static int32_t swap_wrap_inplace_1x(void *slab, const float *const *in, float *const *out, uint32_t frames) {
+  (void)slab;
+  for (uint32_t f = 0u; f < frames; f++) {
+    float x0 = in[0][f], x1 = in[1][f];
+    out[0][f] = 1.0f * x0;
+    out[1][f] = 1.0f * x1;
+  }
+  return ADSP_OK;
+}
+
+static int32_t swap_wrap_inplace_3x(void *slab, const float *const *in, float *const *out, uint32_t frames) {
+  (void)slab;
+  for (uint32_t f = 0u; f < frames; f++) {
+    float x0 = in[0][f], x1 = in[1][f];
+    out[0][f] = 3.0f * x0;
+    out[1][f] = 3.0f * x1;
+  }
+  return ADSP_OK;
+}
+
+static uint32_t g_fanout_a_hits = 0u;
+static uint32_t g_fanout_b_hits = 0u;
+
+static int32_t swap_wrap_push_a(void *slab, const struct adsp_event *evs, uint32_t n) {
+  g_fanout_a_hits += n;
+  return adsp_w1_gain_mix_ring_push_n(slab, evs, n);
+}
+
+static int32_t swap_wrap_push_b(void *slab, const struct adsp_event *evs, uint32_t n) {
+  g_fanout_b_hits += n;
+  return adsp_w1_gain_mix_ring_push_n(slab, evs, n);
+}
+
+static void test_swap_rack_audit_regressions(void) {
+  struct adsp_kernel_vtable vt_base = ADSP_KERNEL_VTABLE(adsp_w1_gain_mix);
+  struct adsp_kernel_vtable vt_a = vt_base;
+  struct adsp_kernel_vtable vt_b = vt_base;
+  struct adsp_kernel_vtable vt_fail = vt_base;
+  struct adsp_kernel_vtable vt_bad_init = vt_base;
+  vt_a.process = swap_wrap_process_kA;
+  vt_b.process = swap_wrap_process_kB;
+  vt_fail.process = swap_wrap_process_fail;
+  vt_bad_init.init = swap_wrap_init_err;
+
+  struct adsp_swap_rack rack;
+  CHECK(adsp_swap_rack_destroy(NULL) == ADSP_ERR_ARG, "destroy(NULL) returns ADSP_ERR_ARG");
+  CHECK(adsp_swap_rack_init(&rack, &vt_a, 48000u, 64u) == ADSP_OK, "audit reg rack init");
+  CHECK(adsp_swap_rack_active_latency(&rack) == vt_a.latency_frames(), "active_latency matches active vtable");
+
+  /* M4: mismatched sample rate rejected with ADSP_ERR_RATE; L4: init error propagated verbatim. */
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_b, 44100u) == ADSP_ERR_RATE, "prepare rejects mismatched sample_rate with ADSP_ERR_RATE");
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_bad_init, 48000u) == ADSP_ERR_UNSTABLE, "L4: prepare propagates init error code");
+
+  /* L1: oversized xfade_frames rejected fail-closed; H2: abort() cancels PENDING cleanly. */
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_b, 48000u) == ADSP_OK, "prepare kB for L1/abort");
+  CHECK(adsp_swap_rack_commit(&rack, 48000u * 10u + 1u) == ADSP_ERR_ARG, "L1: commit rejects xfade > 10s");
+  CHECK(adsp_swap_rack_commit(&rack, UINT32_MAX) == ADSP_ERR_ARG, "L1: commit rejects UINT32_MAX xfade");
+  CHECK(adsp_swap_rack_abort(&rack) == ADSP_ERR_FULL, "abort rejected when IDLE");
+  CHECK(adsp_swap_rack_commit(&rack, 48000u * 10u) == ADSP_OK, "L1: commit accepts exact 10s ceiling");
+  CHECK(adsp_swap_rack_abort(&rack) == ADSP_OK, "H2: abort transitions PENDING -> IDLE");
+  CHECK(adsp_swap_rack_state(&rack) == ADSP_SWAP_IDLE, "state is IDLE after abort");
+  CHECK(adsp_swap_rack_commit_warm(&rack, 48000u * 10u + 1u) == ADSP_ERR_ARG, "L1: commit_warm rejects xfade > 10s");
+
+  float in0[64], in1[64], out0[64], out1[64];
+  for (uint32_t i = 0u; i < 64u; i++) { in0[i] = 0.5f; in1[i] = -0.5f; }
+  const float *ins[4] = { in0, in1, in0, in1 };
+  float *outs[2] = { out0, out1 };
+
+  /* H2a: failing NEW kernel during crossfade keeps OLD output, stays on slot 0, transitions to DONE! */
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_fail, 48000u) == ADSP_OK, "prepare failing new kernel");
+  CHECK(adsp_swap_rack_commit(&rack, 32u) == ADSP_OK, "commit failing new kernel");
+  CHECK(adsp_swap_rack_process(&rack, ins, outs, 16u) == ADSP_OK, "H2a: process succeeds with old kernel audio");
+  CHECK(fabsf(out0[0] - 1.0f) < 1e-6f && fabsf(out1[15] - (-1.0f)) < 1e-6f, "H2a: output is valid old kernel audio");
+  CHECK(adsp_swap_rack_active_idx(&rack) == 0u, "H2a: active_idx rolled back to 0");
+  CHECK(adsp_swap_rack_state(&rack) == ADSP_SWAP_DONE, "H2a: state transitioned cleanly to DONE (not stuck)");
+  CHECK(__atomic_load_n(&rack.swap_errors, __ATOMIC_RELAXED) == 1u, "H2a: swap_errors == 1");
+  CHECK(adsp_swap_rack_poll_reclaim(&rack) == 1, "H2a: control thread reclaims cleanly");
+
+  /* H2b: failing OLD kernel during crossfade promotes NEW output, flips active_idx, transitions to DONE! */
+  CHECK(adsp_swap_rack_destroy(&rack) == ADSP_OK, "destroy before H2b");
+  CHECK(adsp_swap_rack_init(&rack, &vt_fail, 48000u, 64u) == ADSP_OK, "init rack with failing old kernel");
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_b, 48000u) == ADSP_OK, "prepare healthy new kernel");
+  CHECK(adsp_swap_rack_commit(&rack, 32u) == ADSP_OK, "commit healthy new kernel");
+  CHECK(adsp_swap_rack_process(&rack, ins, outs, 16u) == ADSP_OK, "H2b: process succeeds with new kernel audio");
+  CHECK(fabsf(out0[0] - 3.0f) < 1e-6f && fabsf(out1[15] - 5.0f) < 1e-6f, "H2b: output is valid new kernel audio");
+  CHECK(adsp_swap_rack_active_idx(&rack) == 1u, "H2b: active_idx promoted to 1");
+  CHECK(adsp_swap_rack_state(&rack) == ADSP_SWAP_DONE, "H2b: state transitioned cleanly to DONE");
+  CHECK(__atomic_load_n(&rack.swap_errors, __ATOMIC_RELAXED) == 1u, "H2b: swap_errors == 1");
+  CHECK(adsp_swap_rack_destroy(&rack) == ADSP_OK, "destroy after H2b");
+
+  /* M2: in-place buffer aliasing (ins[c] == outs[c]) during crossfade! */
+  struct adsp_kernel_vtable vt_ip1 = vt_base;
+  struct adsp_kernel_vtable vt_ip3 = vt_base;
+  vt_ip1.process = swap_wrap_inplace_1x;
+  vt_ip3.process = swap_wrap_inplace_3x;
+  CHECK(adsp_swap_rack_init(&rack, &vt_ip1, 48000u, 64u) == ADSP_OK, "M2: init in-place rack");
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_ip3, 48000u) == ADSP_OK, "M2: prepare 3x in-place kernel");
+  CHECK(adsp_swap_rack_commit(&rack, 16u) == ADSP_OK, "M2: commit xfade=16");
+  float ip0[32], ip1[32];
+  for (uint32_t i = 0u; i < 32u; i++) { ip0[i] = 2.0f; ip1[i] = -2.0f; }
+  const float *ip_ins[4] = { ip0, ip1, ip0, ip1 };
+  float *ip_outs[2] = { ip0, ip1 };
+  CHECK(adsp_swap_rack_process(&rack, ip_ins, ip_outs, 32u) == ADSP_OK, "M2: in-place crossfade process");
+  int ip_ok = 1;
+  float inv_d = 1.0f / 17.0f;
+  for (uint32_t f = 0u; f < 16u; f++) {
+    float t = (float)(f + 1u) * inv_d;
+    float wn = t * t * (3.0f - 2.0f * t);
+    float exp0 = ((1.0f - wn) * 1.0f + wn * 3.0f) * 2.0f;
+    float exp1 = ((1.0f - wn) * 1.0f + wn * 3.0f) * (-2.0f);
+    if (fabsf(ip0[f] - exp0) > 1e-5f || fabsf(ip1[f] - exp1) > 1e-5f) ip_ok = 0;
+  }
+  for (uint32_t f = 16u; f < 32u; f++) {
+    if (fabsf(ip0[f] - 6.0f) > 1e-5f || fabsf(ip1[f] - (-6.0f)) > 1e-5f) ip_ok = 0;
+  }
+  CHECK(ip_ok, "M2: in-place ins==outs crossfade matches exact smoothstep blend without corruption");
+  CHECK(adsp_swap_rack_destroy(&rack) == ADSP_OK, "destroy after M2");
+
+  /* M1: event fan-out to BOTH slots during PENDING and CROSSFADING! */
+  struct adsp_kernel_vtable vt_fa = vt_a;
+  struct adsp_kernel_vtable vt_fb = vt_b;
+  vt_fa.ring_push_n = swap_wrap_push_a;
+  vt_fb.ring_push_n = swap_wrap_push_b;
+  g_fanout_a_hits = 0u;
+  g_fanout_b_hits = 0u;
+  CHECK(adsp_swap_rack_init(&rack, &vt_fa, 48000u, 64u) == ADSP_OK, "M1: init fan-out rack");
+  CHECK(adsp_swap_rack_prepare(&rack, &vt_fb, 48000u) == ADSP_OK, "M1: prepare fan-out standby");
+  struct adsp_event ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.kind = ADSP_EV_PARAM; ev.flags = ADSP_EV_FLAG_SINGLE; ev.target = 0u; ev.when = 0u; ev.value = 0.5;
+  CHECK(adsp_swap_rack_push_events(&rack, &ev, 1u) == ADSP_OK, "M1: push while IDLE");
+  CHECK(g_fanout_a_hits == 1u && g_fanout_b_hits == 0u, "M1: IDLE pushes only to active slot");
+  CHECK(adsp_swap_rack_commit(&rack, 32u) == ADSP_OK, "M1: commit PENDING");
+  CHECK(adsp_swap_rack_push_events(&rack, &ev, 1u) == ADSP_OK, "M1: push while PENDING");
+  CHECK(g_fanout_a_hits == 2u && g_fanout_b_hits == 1u, "M1: PENDING fans out to both slots");
+  CHECK(adsp_swap_rack_process(&rack, ins, outs, 16u) == ADSP_OK, "M1: advance to CROSSFADING");
+  CHECK(adsp_swap_rack_state(&rack) == ADSP_SWAP_CROSSFADING, "M1: state is CROSSFADING");
+  CHECK(adsp_swap_rack_push_events(&rack, &ev, 1u) == ADSP_OK, "M1: push while CROSSFADING");
+  CHECK(g_fanout_a_hits == 3u && g_fanout_b_hits == 2u, "M1: CROSSFADING fans out to both slots");
+  CHECK(adsp_swap_rack_destroy(&rack) == ADSP_OK, "destroy after M1");
 }
 
 static void test_swap_rack_negative_controls(void) {
@@ -1624,6 +1776,7 @@ int main(void) {
   test_duplex_hardening_regressions();
   test_duplex_hardening_pins();
   test_swap_rack_functional_and_xfade();
+  test_swap_rack_audit_regressions();
   test_swap_rack_negative_controls();
   test_swap_rack_warm_pingpong_bench();
   test_swap_rack_tsan_stress();
