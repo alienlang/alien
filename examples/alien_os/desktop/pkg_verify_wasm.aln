@@ -34,9 +34,16 @@
   (ok bool)
   (err str)
   (seen-mask i64)
+  (last-sec i64)
   (type-tags (vec i64))
   (fn-tidxs (vec i64))
+  (nimp i64)
+  (ndef-fns i64)
+  (code-cnt i64)
   (fn-mask i64)
+  (pe-tidx i64)
+  (pr-tidx i64)
+  (pw-tidx i64)
   (mem-cnt i64)
   (mem-min i64)
   (mem-max i64)
@@ -89,13 +96,19 @@
   (if (not (fx= (fxmod (len h) 2) 0)) (res/Err "odd hex length")
     (hex-decode-loop h 0 (len h) nil)))
 
-;; Minimal JSON string quoting with control-character escaping.
+;; Encode a single byte as a JSON \u00XX unicode escape.
+(def- json-u00xx ((c i64)) -> str
+  (cat "\\u00"
+       (bytes-byte (hex-ch (fxand (fxshr c 4) 15)))
+       (bytes-byte (hex-ch (fxand c 15)))))
+
+;; Minimal JSON string quoting escaping quotes, backslashes, control bytes (< 0x20), and non-ASCII (>= 0x7f).
 (def- qstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
     (let ((c (byte s i)))
       (cond ((fx= c 34) (qstr-loop s (fx+ i 1) n (cons "\\\"" acc)))
             ((fx= c 92) (qstr-loop s (fx+ i 1) n (cons "\\\\" acc)))
-            ((fx< c 32) (qstr-loop s (fx+ i 1) n (cons " " acc)))
+            ((or (fx< c 32) (fx>= c 127)) (qstr-loop s (fx+ i 1) n (cons (json-u00xx c) acc)))
             (t (qstr-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
 
 ;; Quote string s as a JSON string literal.
@@ -114,11 +127,31 @@
 
 ;; Mark WasmScan failed with error message e.
 (def- scan-fail ((st WasmScan) (e str)) -> WasmScan
-  (make-wasmscan nil e (wasmscan-seen-mask st) (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                 (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                 (wasmscan-mem-max st) (wasmscan-init-idx st) (wasmscan-step-idx st)))
+  (make-wasmscan nil e (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                 (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                 (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                 (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
+                 (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                 (wasmscan-init-idx st) (wasmscan-step-idx st)))
 
-;; Parse Section 1 (Type) entries and tag ()->i32 as 1 and (i64,i64)->i64 as 2.
+;; Update seen-mask and last-sec on WasmScan.
+(def- scan-set-sec ((st WasmScan) (nmask i64) (lsec i64)) -> WasmScan
+  (make-wasmscan t "" nmask lsec (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                 (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                 (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
+                 (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                 (wasmscan-init-idx st) (wasmscan-step-idx st)))
+
+;; Classify a Wasm functype: 1 for ()->i32, 2 for (i64,i64)->i64, 3 for (i64)->i64, 0 otherwise.
+(def- functype-tag ((b str) (p0 i64) (pcnt i64) (p2 i64) (rcnt i64)) -> i64
+  (cond
+    ((and (fx= pcnt 0) (fx= rcnt 1) (fx= (byte b p2) 127)) 1)
+    ((and (fx= pcnt 2) (fx= (byte b p0) 126) (fx= (byte b (fx+ p0 1)) 126)
+          (fx= rcnt 1) (fx= (byte b p2) 126)) 2)
+    ((and (fx= pcnt 1) (fx= (byte b p0) 126) (fx= rcnt 1) (fx= (byte b p2) 126)) 3)
+    (t 0)))
+
+;; Parse Section 1 (Type) entries and tag ()->i32 as 1, (i64,i64)->i64 as 2, and (i64)->i64 as 3.
 (def- parse-type-entries ((b str) (p i64) (end i64) (rem i64) (tags (vec i64))) -> (res/Result (pair (vec i64) i64) str)
   (cond
     ((fx= rem 0) (res/Ok (cons tags p)))
@@ -132,11 +165,7 @@
                 (nr (leb-u32 b p1 end 0 0)) (rcnt (at nr 0)) (p2 (at nr 1)))
            (if (or (fx< rcnt 0) (fx> (fx+ p2 rcnt) end))
              (res/Err "wasm type section truncated results")
-             (let ((tag (cond
-                          ((and (fx= pcnt 0) (fx= rcnt 1) (fx= (byte b p2) 127)) 1)
-                          ((and (fx= pcnt 2) (fx= (byte b p0) 126) (fx= (byte b (fx+ p0 1)) 126)
-                                (fx= rcnt 1) (fx= (byte b p2) 126)) 2)
-                          (t 0))))
+             (let ((tag (functype-tag b p0 pcnt p2 rcnt)))
                (parse-type-entries b (fx+ p2 rcnt) end (fx- rem 1) (vec-push tags tag))))))))))
 
 ;; Parse Section 1 (Type) body and verify exact section end.
@@ -147,9 +176,12 @@
         ((res/Err e) (scan-fail st e))
         ((res/Ok pr)
          (if (not (fx= (cdr pr) end)) (scan-fail st "wasm type section trailing bytes")
-           (make-wasmscan t "" (wasmscan-seen-mask st) (car pr) (wasmscan-fn-tidxs st)
-                          (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                          (wasmscan-mem-max st) (wasmscan-init-idx st) (wasmscan-step-idx st))))))))
+           (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                          (car pr) (wasmscan-fn-tidxs st)
+                          (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                          (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
+                          (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                          (wasmscan-init-idx st) (wasmscan-step-idx st))))))))
 
 ;; Map allowed TC1 env.* function import name to its unique bit (1, 2, 4), or 0 if disallowed.
 (def- port-import-bit ((nm str)) -> i64
@@ -157,6 +189,18 @@
         ((equal nm "port_read") 2)
         ((equal nm "port_wait") 4)
         (t 0)))
+
+;; Record a validated TC1 env.port_* function import and its type index on WasmScan.
+(def- scan-add-port-imp ((st WasmScan) (bit i64) (tidx i64)) -> WasmScan
+  (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                 (wasmscan-type-tags st) (vec-push (wasmscan-fn-tidxs st) tidx)
+                 (fx+ (wasmscan-nimp st) 1) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                 (fxor (wasmscan-fn-mask st) bit)
+                 (if (fx= bit 1) tidx (wasmscan-pe-tidx st))
+                 (if (fx= bit 2) tidx (wasmscan-pr-tidx st))
+                 (if (fx= bit 4) tidx (wasmscan-pw-tidx st))
+                 (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                 (wasmscan-init-idx st) (wasmscan-step-idx st)))
 
 ;; Parse Section 2 (Import) entries enforcing env.{memory, port_exec, port_read, port_wait} only.
 (def- parse-imp-entries ((b str) (p i64) (end i64) (rem i64) (st WasmScan)) -> WasmScan
@@ -178,11 +222,7 @@
                      ((not (fx= (fxand (wasmscan-fn-mask st) bit) 0)) (scan-fail st "duplicate port import"))
                      ((fx< (at ti 0) 0) (scan-fail st "wasm import bad typeidx"))
                      (t (parse-imp-entries b (at ti 1) end (fx- rem 1)
-                          (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-type-tags st)
-                                         (vec-push (wasmscan-fn-tidxs st) (at ti 0))
-                                         (fxor (wasmscan-fn-mask st) bit)
-                                         (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
-                                         (wasmscan-init-idx st) (wasmscan-step-idx st)))))))
+                          (scan-add-port-imp st bit (at ti 0)))))))
                 ((fx= kind 2)
                  (cond
                    ((not (equal fld-nm "memory")) (scan-fail st "forbidden memory import name"))
@@ -192,9 +232,11 @@
                              (mxr (leb-u32 b (at mnr 1) end 0 0)) (mmax (at mxr 0)))
                         (if (or (fx< mmin 0) (fx< mmax 0)) (scan-fail st "wasm import bad memory limits")
                           (parse-imp-entries b (at mxr 1) end (fx- rem 1)
-                            (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-type-tags st)
-                                           (wasmscan-fn-tidxs st) (wasmscan-fn-mask st)
-                                           (fx+ (wasmscan-mem-cnt st) 1) mmin mmax
+                            (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                                           (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                                           (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                                           (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
+                                           (wasmscan-pw-tidx st) (fx+ (wasmscan-mem-cnt st) 1) mmin mmax
                                            (wasmscan-init-idx st) (wasmscan-step-idx st))))))))
                 (t (scan-fail st "forbidden wasm import kind"))))))))))
 
@@ -219,9 +261,33 @@
         ((res/Err e) (scan-fail st e))
         ((res/Ok pr)
          (if (not (fx= (cdr pr) end)) (scan-fail st "wasm function section trailing bytes")
-           (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-type-tags st) (car pr)
-                          (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                          (wasmscan-mem-max st) (wasmscan-init-idx st) (wasmscan-step-idx st))))))))
+           (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                          (wasmscan-type-tags st) (car pr)
+                          (wasmscan-nimp st) n (wasmscan-code-cnt st)
+                          (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
+                          (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                          (wasmscan-init-idx st) (wasmscan-step-idx st))))))))
+
+;; Parse Section 4 (Table) entries enforcing funcref (0x70) and bounded limits (max <= 4096).
+(def- parse-table-entries ((b str) (p i64) (end i64) (rem i64) (st WasmScan)) -> WasmScan
+  (cond
+    ((or (not (wasmscan-ok st)) (fx= rem 0))
+     (if (and (wasmscan-ok st) (not (fx= p end))) (scan-fail st "wasm table section trailing bytes") st))
+    ((fx>= (fx+ p 1) end) (scan-fail st "wasm table section truncated"))
+    ((not (fx= (byte b p) 112)) (scan-fail st "wasm table reftype must be funcref (0x70)"))
+    ((not (fx= (byte b (fx+ p 1)) 1)) (scan-fail st "wasm table limits must have bounded max (flags=0x01)"))
+    (t
+     (let* ((mnr (leb-u32 b (fx+ p 2) end 0 0)) (tmin (at mnr 0))
+            (mxr (leb-u32 b (at mnr 1) end 0 0)) (tmax (at mxr 0)))
+       (if (or (fx< tmin 0) (fx< tmax tmin) (fx> tmax 4096))
+         (scan-fail st "wasm table limits exceed 4096 cap")
+         (parse-table-entries b (at mxr 1) end (fx- rem 1) st))))))
+
+;; Parse Section 4 (Table) header and delegate to entry parser.
+(def- parse-table-sec ((b str) (start i64) (end i64) (st WasmScan)) -> WasmScan
+  (let* ((cnt (leb-u32 b start end 0 0)) (n (at cnt 0)) (p (at cnt 1)))
+    (if (or (fx< n 0) (fx> n 1)) (scan-fail st "wasm table section count must be <= 1")
+      (parse-table-entries b p end n st))))
 
 ;; Parse Section 7 (Export) entries verifying alien_lib_init and worker_step are FUNC (kind=0) exports.
 (def- parse-exp-entries ((b str) (p i64) (end i64) (rem i64) (st WasmScan)) -> WasmScan
@@ -238,16 +304,22 @@
                ((not (fx= kind 0)) (scan-fail st "alien_lib_init export must be FUNC (kind=0)"))
                ((fx>= (wasmscan-init-idx st) 0) (scan-fail st "duplicate alien_lib_init export"))
                (t (parse-exp-entries b nxt end (fx- rem 1)
-                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                                   (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
+                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                                   (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                                   (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                                   (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
+                                   (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
                                    (wasmscan-mem-max st) idx (wasmscan-step-idx st))))))
             ((equal nm "worker_step")
              (cond
                ((not (fx= kind 0)) (scan-fail st "worker_step export must be FUNC (kind=0)"))
                ((fx>= (wasmscan-step-idx st) 0) (scan-fail st "duplicate worker_step export"))
                (t (parse-exp-entries b nxt end (fx- rem 1)
-                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                                   (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
+                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                                   (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                                   (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                                   (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
+                                   (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
                                    (wasmscan-mem-max st) (wasmscan-init-idx st) idx)))))
             (t (parse-exp-entries b nxt end (fx- rem 1) st))))))))
 
@@ -257,28 +329,55 @@
     (if (fx< n 0) (scan-fail st "wasm export section bad count")
       (parse-exp-entries b p end n st))))
 
-;; Scan all Wasm sections sequentially from byte offset pos.
+;; Walk Section 10 (Code) body sizes to verify framing and exact section end.
+(def- parse-code-bodies ((b str) (p i64) (end i64) (rem i64)) -> (res/Result i64 str)
+  (if (fx= rem 0)
+    (if (fx= p end) (res/Ok p) (res/Err "wasm code section trailing bytes"))
+    (let* ((sr (leb-u32 b p end 0 0)) (bsz (at sr 0)) (bp (at sr 1)))
+      (if (or (fx< bsz 0) (fx> bsz (fx- end bp)))
+        (res/Err "wasm code section truncated body")
+        (parse-code-bodies b (fx+ bp bsz) end (fx- rem 1))))))
+
+;; Parse Section 10 (Code) count and record code-cnt on WasmScan.
+(def- parse-code-sec ((b str) (start i64) (end i64) (st WasmScan)) -> WasmScan
+  (let* ((cnt (leb-u32 b start end 0 0)) (n (at cnt 0)) (p (at cnt 1)))
+    (if (fx< n 0) (scan-fail st "wasm code section bad count")
+      (match (parse-code-bodies b p end n)
+        ((res/Err e) (scan-fail st e))
+        ((res/Ok _end)
+         (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                        (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                        (wasmscan-nimp st) (wasmscan-ndef-fns st) n
+                        (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
+                        (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
+                        (wasmscan-init-idx st) (wasmscan-step-idx st)))))))
+
+;; Scan all Wasm sections sequentially from byte offset pos enforcing Wasm 1.0 section order 1..11.
 (def- scan-sections ((b str) (pos i64) (n i64) (st WasmScan)) -> WasmScan
   (if (or (not (wasmscan-ok st)) (fx>= pos n)) st
     (let ((id (byte b pos)))
       (cond
-        ((fx> id 13) (scan-fail st "invalid wasm section id"))
+        ((fx> id 11) (scan-fail st "invalid wasm section id"))
         ((and (not (fx= id 0)) (not (fx= (fxand (wasmscan-seen-mask st) (fxshl 1 id)) 0)))
          (scan-fail st "duplicate wasm section id"))
+        ((and (not (fx= id 0)) (fx<= id (wasmscan-last-sec st)))
+         (scan-fail st "out-of-order wasm section"))
         (t
          (let* ((szr (leb-u32 b (fx+ pos 1) n 0 0)) (sz (at szr 0)) (bstart (at szr 1))
                 (bend (fx+ bstart sz)))
-           (if (or (fx< sz 0) (fx> bend n)) (scan-fail st "truncated wasm section")
+           (if (or (fx< sz 0) (fx> sz (fx- n bstart))) (scan-fail st "truncated wasm section")
              (let* ((nmask (if (fx= id 0) (wasmscan-seen-mask st) (fxor (wasmscan-seen-mask st) (fxshl 1 id))))
-                    (st1 (make-wasmscan t "" nmask (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                                        (wasmscan-fn-mask st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                                        (wasmscan-mem-max st) (wasmscan-init-idx st) (wasmscan-step-idx st)))
+                    (lsec (if (fx= id 0) (wasmscan-last-sec st) id))
+                    (st1 (scan-set-sec st nmask lsec))
                     (st2 (cond
                            ((fx= id 5) (scan-fail st1 "defined memory Section 5 forbidden in TC1"))
+                           ((fx= id 8) (scan-fail st1 "start Section 8 forbidden in TC1"))
                            ((fx= id 1) (parse-type-sec b bstart bend st1))
                            ((fx= id 2) (parse-imp-sec b bstart bend st1))
                            ((fx= id 3) (parse-fn-sec b bstart bend st1))
+                           ((fx= id 4) (parse-table-sec b bstart bend st1))
                            ((fx= id 7) (parse-exp-sec b bstart bend st1))
+                           ((fx= id 10) (parse-code-sec b bstart bend st1))
                            (t st1))))
                (scan-sections b bend n st2)))))))))
 
@@ -296,22 +395,32 @@
             (not (fx= (byte b 4) 1)) (not (fx= (byte b 5) 0))
             (not (fx= (byte b 6) 0)) (not (fx= (byte b 7) 0)))
       (res/Err "invalid wasm 1.0 magic/version")
-      (let* ((st0 (make-wasmscan t "" 0 (vec) (vec) 0 0 0 0 -1 -1))
+      (let* ((st0 (make-wasmscan t "" 0 0 (vec) (vec) 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1))
              (st (scan-sections b 8 n st0))
              (tags (wasmscan-type-tags st)) (fidxs (wasmscan-fn-tidxs st))
-             (iidx (wasmscan-init-idx st)) (sidx (wasmscan-step-idx st)))
+             (nimp (wasmscan-nimp st)) (iidx (wasmscan-init-idx st)) (sidx (wasmscan-step-idx st)))
         (cond
           ((not (wasmscan-ok st)) (res/Err (wasmscan-err st)))
           ((not (fx= (wasmscan-mem-cnt st) 1)) (res/Err "TC1 requires exactly 1 env.memory import"))
           ((or (fx< (wasmscan-mem-min st) 1) (fx< (wasmscan-mem-max st) (wasmscan-mem-min st))
                (fx> (wasmscan-mem-max st) 64))
            (res/Err "TC1 env.memory page limits exceed 64 pages"))
-          ((not (fx= (wasmscan-fn-mask st) 7))
+          ((or (not (fx= (wasmscan-fn-mask st) 7)) (not (fx= nimp 3)))
            (res/Err "TC1 requires env.{port_exec,port_read,port_wait} imports"))
           ((not (fn-tidxs-valid-p fidxs (vec-len tags) 0)) (res/Err "wasm function typeidx out of range"))
+          ((not (fx= (at tags (wasmscan-pe-tidx st)) 2))
+           (res/Err "env.port_exec must have signature (i64, i64) -> i64"))
+          ((not (fx= (at tags (wasmscan-pr-tidx st)) 3))
+           (res/Err "env.port_read must have signature (i64) -> i64"))
+          ((not (fx= (at tags (wasmscan-pw-tidx st)) 3))
+           (res/Err "env.port_wait must have signature (i64) -> i64"))
+          ((not (fx= (wasmscan-code-cnt st) (wasmscan-ndef-fns st)))
+           (res/Err "wasm code section count mismatch with function section"))
           ((or (fx< iidx 0) (fx>= iidx (vec-len fidxs))) (res/Err "missing alien_lib_init FUNC export"))
+          ((fx< iidx nimp) (res/Err "alien_lib_init export must be a defined function"))
           ((not (fx= (at tags (at fidxs iidx)) 1)) (res/Err "alien_lib_init must have signature () -> i32"))
           ((or (fx< sidx 0) (fx>= sidx (vec-len fidxs))) (res/Err "missing worker_step FUNC export"))
+          ((fx< sidx nimp) (res/Err "worker_step export must be a defined function"))
           ((not (fx= (at tags (at fidxs sidx)) 2)) (res/Err "worker_step must have signature (i64, i64) -> i64"))
           (t (res/Ok t)))))))
 
@@ -329,12 +438,14 @@
     (if (or (not (car pr)) (not (mapp (cdr pr))))
       (res/Err "invalid store anchor JSON")
       (let* ((m (cdr pr))
+             (fmt (jm-str m "format" ""))
              (role (jm-i64 m "role" 0))
              (thr (jm-i64 m "thr_store" 0))
              (kid-hex (jm-str m "key_id" ""))
              (ed-hex (jm-str m "ed25519_pk_hex" ""))
              (ml-hex (jm-str m "mldsa65_pk_hex" "")))
         (cond
+          ((not (equal fmt "alien-os-store-anchor-v1")) (res/Err "anchor format must be alien-os-store-anchor-v1"))
           ((not (fx= role (sg/BPK-ROLE-STORE))) (res/Err "anchor role must be BPK-ROLE-STORE (4)"))
           ((fx< thr 1) (res/Err "anchor thr_store must be >= 1"))
           ((not (fx= (len kid-hex) 64)) (res/Err "anchor key_id must be 64 hex chars"))
@@ -518,8 +629,10 @@
   (let ((st (ffi-state-get)))
     (if (not (pvstate-p st)) -1
       (let ((ibuf (pvstate-in-buf st)) (icap (pvstate-in-cap st)))
-        (if (or (fx< pkg-off 0) (fx< pkg-len 0) (fx> (fx+ pkg-off pkg-len) icap)
-                (fx< anchor-off 0) (fx< anchor-len 0) (fx> (fx+ anchor-off anchor-len) icap))
+        (if (or (fx< pkg-off 0) (fx> pkg-off icap)
+                (fx< pkg-len 0) (fx> pkg-len (fx- icap pkg-off)) (fx> pkg-len 2097152)
+                (fx< anchor-off 0) (fx> anchor-off icap)
+                (fx< anchor-len 0) (fx> anchor-len (fx- icap anchor-off)) (fx> anchor-len 65536))
           (store-report! st nil (format-empty-report "ERR_ARG" "scratch buffer slice out of bounds" 0 0 ""))
           (let* ((pkg-b (ffi-read-str (fx+ ibuf pkg-off) pkg-len))
                  (anc-s (ffi-read-str (fx+ ibuf anchor-off) anchor-len))
