@@ -47,9 +47,10 @@
   ;; Keeps the validated integer chain and its worst-case Horner height across all bisection points.
   (struct Prepared (source (list p/Poly)) (rows (list (list int))) (degree i64) (height i64) (bits i64))
 
-  ;; Bit length of an already-bounded magnitude, promoting only when the proven fixnum test fails.
+  ;; Bit length of an already-bounded magnitude, using hardware clz for fixnums and 60-bit steps above.
   (def- length-bits ((x int) (n i64)) -> i64
-    (cond ((= x 0) n) ((fixnump x) (length-bits (fxshr x 1) (fx+ n 1)))
+    (cond ((= x 0) n)
+          ((fixnump x) (let ((z (i64-clz x))) (fx+ n (fx- 64 (if (fixnump z) (fx+ z 0) 0)))))
           (t (length-bits (/ x 1152921504606846976) (fx+ n 60)))))
 
   ;; Converts low-first canonical coefficients to high-first numerators. Nonconstant chain rows are integral.
@@ -110,64 +111,23 @@
       (if (fx<= bound (prepared-bits c)) (r/Ok (integer-sample c n d))
         (sample-checked l (prepared-source c) x))))
 
-  ;; Static layout of the flattened chain: ends[r] is one past row r's last high-first coefficient, depths[i] is how
-  ;; far coefficient i sits below its row's leading term, and gain[k] = 2^k lifts depth k by one binary exponent.
-  (struct Flat (ends i64-vec) (depths i64-vec) (gain (vec int)))
-
-  ;; Records one past the last flat index of each high-first row, in chain order.
-  (def- row-ends ((rows (list (list int))) (r i64) (i i64) (out !i64-vec)) -> i64-vec
-    (if (null rows) out
-      (let ((j (fx+ i (length (car rows))))) (row-ends (cdr rows) (fx+ r 1) j (put out r j)))))
-
-  ;; Writes the depth below the leading term for each coefficient of one row.
-  (def- depth-row ((xs (list int)) (k i64) (i i64) (out !i64-vec)) -> !i64-vec
-    (if (null xs) out (depth-row (cdr xs) (fx+ k 1) (fx+ i 1) (put out i k))))
-
-  ;; Collects the depth of every flat coefficient, row by row.
-  (def- row-depths ((rows (list (list int))) (i i64) (out !i64-vec)) -> i64-vec
-    (if (null rows) out (row-depths (cdr rows) (fx+ i (length (car rows))) (depth-row (car rows) 0 i out))))
-
-  ;; Builds the flattened layout of a trusted chain with n rows and size coefficients in total.
-  (def- flat-layout ((c Prepared) (n i64) (size i64)) -> Flat
-    (let ((rows (prepared-rows c)))
-      (make-flat (row-ends rows 0 0 (i64-vec-make n 0)) (row-depths rows 0 (i64-vec-make size 0))
-                 (powers 2 (prepared-degree c) 0 1 (vec-make (fx+ (prepared-degree c) 1) 0)))))
-
   ;; Scales the coefficient k places below the leading term of a degree-d row by unit^(d-k) scale^k: the row in the
   ;; frame u = x 2^e / unit at the endpoint exponent e (scale = 2^e).
   (def- scale-row ((xs (list int)) (pw (vec int)) (gw (vec int)) (d i64) (k i64) (i i64) (out (!vec int))) -> (!vec int)
     (if (null xs) out
       (scale-row (cdr xs) pw gw d (fx+ k 1) (fx+ i 1) (put out i (* (* (car xs) (at gw (fx- d k))) (at pw k))))))
 
-  ;; Writes every scaled row into one flat vector, in chain order.
-  (def- scale-rows ((rows (list (list int))) (pw (vec int)) (gw (vec int)) (i i64) (out (!vec int))) -> (!vec int)
-    (if (null rows) out
-      (let ((n (length (car rows)))) (scale-rows (cdr rows) pw gw (fx+ i n) (scale-row (car rows) pw gw (fx- n 1) 0 i out)))))
+  ;; Moves the single square-free polynomial s0 from binary exponent e to e + 1 in place: depth i gains 2^i.
+  (def- lift-s0 ((q (!vec int)) (gain (vec int)) (i i64)) -> (!vec int)
+    (if (fx= i (len q)) q (lift-s0 (put q i (* (at q i) (at gain i))) gain (fx+ i 1))))
 
-  ;; Moves every scaled coefficient from binary exponent e to e + 1 in place: depth k gains the fixnum factor 2^k,
-  ;; so a bisection step needs neither fresh denominator powers nor a multi-limb coefficient product.
-  (def- lift ((q (!vec int)) (f Flat) (i i64)) -> (!vec int)
-    (if (fx= i (len q)) q
-      (let ((k (i64-vec-ref (flat-depths f) i)))
-        (lift (if (fx= k 0) q (put q i (* (at q i) (at (flat-gain f) k)))) f (fx+ i 1)))))
-
-  ;; Folds one scaled row at the dyadic numerator m: the exact value 2^(e deg) s(m / 2^e).
+  ;; Folds one scaled row at the dyadic numerator m: the exact value 2^(e deg) s0(m / 2^e).
   (def- flat-horner ((q (&vec int)) (i i64) (end i64) (m int) (acc int)) -> int
     (if (fx= i end) acc (flat-horner q (fx+ i 1) end m (+ (* acc m) (at q i)))))
 
-  ;; Signs one scaled row occupying [start, end).
-  (def- flat-sign ((q (&vec int)) (start i64) (end i64) (m int)) -> i64
-    (let ((x (flat-horner q (fx+ start 1) end m (at q start)))) (cond ((< x 0) -1) ((> x 0) 1) (t 0))))
-
-  ;; Counts variations over the remaining scaled rows exactly like integer-sample-tail.
-  (def- flat-tail ((q (&vec int)) (f Flat) (r i64) (m int) (prev i64) (v i64) (root bool)) -> Sample
-    (if (fx= r (len (flat-ends f))) (cons v root)
-      (let ((s (flat-sign q (i64-vec-ref (flat-ends f) (fx- r 1)) (i64-vec-ref (flat-ends f) r) m)))
-        (flat-tail q f (fx+ r 1) m (if (fx= s 0) prev s) (fx+ v (change prev s)) root))))
-
-  ;; The sample of the scaled chain at m / 2^e, the same value integer-sample computes from the source rows.
-  (def- flat-sample ((q (&vec int)) (f Flat) (m int)) -> Sample
-    (let ((s (flat-sign q 0 (i64-vec-ref (flat-ends f) 0) m))) (flat-tail q f 1 m s 0 (fx= s 0))))
+  ;; Signs the single scaled square-free polynomial s0 occupying [0, end).
+  (def- flat-sign ((q (&vec int)) (end i64) (m int)) -> i64
+    (let ((x (flat-horner q 1 end m (at q 0)))) (cond ((< x 0) -1) ((> x 0) 1) (t 0))))
 
   ;; Evaluates the signs at a formal infinity using degree parity and leading signs.
   (def- infinite ((seq (list p/Poly)) (negative bool) (prev i64) (n i64)) -> i64
@@ -279,38 +239,38 @@
                    (if (fx> order 0) (r/Err "cas: reversed Sturm interval")
                      (refine-closed (checked l) (prepare seq (at policy 4)) (checked lo) (checked hi) order bits (at policy 3)))))))))
 
-  ;; The exponent k of a positive power of two 2^k, or -1 for any other denominator.
+  ;; The exponent k of a positive power of two 2^k, or -1 for any other denominator (O(1) hardware ctz for fixnums).
   (def- pow2-exponent ((d int)) -> i64
-    (let ((k (fx- (length-bits d 0) 1))) (if (and (fx>= k 0) (= d (fence-power k))) k -1)))
+    (if (and (fixnump d) (fx> d 0))
+      (if (fx= (fxand d (fx- d 1)) 0) (let ((z (i64-ctz d))) (if (fixnump z) (fx+ z 0) 0)) -1)
+      (let ((k (fx- (length-bits d 0) 1))) (if (and (fx>= k 0) (= d (fence-power k))) k -1))))
 
   ;; Builds a canonical endpoint from an exact dyadic numerator and its power-of-two scale.
   (def- dyadic-point ((x int) (scale int)) -> (r/Result p/Rat str) (q/rat-make x scale))
 
-  ;; Bisects lo = unit x/scale, hi = unit (x+w)/scale with scale = 2^e: each midpoint unit (2x+w)/(2 scale) is exact,
-  ;; so no rational sum, quotient or gcd runs per step. q holds the chain in the frame of unit, pre-scaled to exponent
-  ;; e, and is lifted in place once per step. done records whether the width target fits the step budget.
-  (def- dyadic-narrow ((q (!vec int)) (f Flat) (unit int) (x int) (w int) (scale int) (a Sample) (b Sample) (left i64)
+  ;; Bisects lo = unit x/scale, hi = unit (x+w)/scale with scale = 2^e over ONLY the square-free polynomial s0:
+  ;; refine-closed already proved via the full Sturm chain that (lo, hi) has exactly one simple root and neither
+  ;; endpoint vanishes, so s0 changes sign across the unique root and nowhere else in [lo, hi].
+  (def- dyadic-narrow ((q (!vec int)) (gain (vec int)) (unit int) (x int) (w int) (scale int) (slo i64) (left i64)
                        (done bool)) -> (r/Result Interval str)
     (if (fx= left 0)
       (if done (ok-let ((u (dyadic-point (* unit x) scale)) (v (dyadic-point (* unit (+ x w)) scale))) (r/Ok (cons u v)))
         (r/Err "cas: Sturm bisection step limit"))
-      (let* ((m (+ (* 2 x) w)) (s2 (* 2 scale)) ((q1 (!vec int)) (lift q f 0)) (s (flat-sample q1 f m)))
-        (cond ((cdr s) (ok-let ((v (dyadic-point (* unit m) s2))) (r/Ok (cons v v))))
-              ((fx= (open-count a s) 1) (dyadic-narrow q1 f unit (* 2 x) w s2 a s (fx- left 1) done))
-              (t (dyadic-narrow q1 f unit m w s2 s b (fx- left 1) done))))))
+      (let* ((m (+ (* 2 x) w)) (s2 (* 2 scale)) ((q1 (!vec int)) (lift-s0 q gain 1)) (sm (flat-sign q1 (len q1) m)))
+        (cond ((fx= sm 0) (ok-let ((v (dyadic-point (* unit m) s2))) (r/Ok (cons v v))))
+              ((not (fx= sm slo)) (dyadic-narrow q1 gain unit (* 2 x) w s2 slo (fx- left 1) done))
+              (t (dyadic-narrow q1 gain unit m w s2 slo (fx- left 1) done))))))
 
-  ;; Flattens the trusted chain at the endpoint exponent (scale = 2^e) in the frame unit = gcd(x, w), where the
-  ;; interval is [x/unit, (x+w)/unit] and every bisection numerator stays small: a bisection grid whose cells are
-  ;; integer multiples of their width (as isolate produces) needs only fixnum Horner multipliers for ~55 steps.
-  (def- dyadic-start ((c Prepared) (x int) (w int) (scale int) (a Sample) (b Sample) (run i64) (done bool)) -> (r/Result Interval str)
-    (let* ((rows (prepared-rows c)) (size (chain-size rows 0)) (k (prepared-degree c)) (unit (q/igcd x w))
-           (pw (powers scale k 0 1 (vec-make (fx+ k 1) 0))) (gw (powers unit k 0 1 (vec-make (fx+ k 1) 0))))
-      (dyadic-narrow (scale-rows rows pw gw 0 (vec-make size 0)) (flat-layout c (length rows) size) unit (/ x unit) (/ w unit)
-                     scale a b run done)))
-
-  ;; Counts the coefficients of all rows.
-  (def- chain-size ((rows (list (list int))) (n i64)) -> i64
-    (if (null rows) n (chain-size (cdr rows) (fx+ n (length (car rows))))))
+  ;; Scales only the square-free head s0 at the endpoint exponent in the frame unit = gcd(x, w), evaluates s0's sign
+  ;; at lo once, and bisects using single-polynomial Horner steps.
+  (def- dyadic-start ((c Prepared) (x int) (w int) (scale int) (run i64) (done bool)) -> (r/Result Interval str)
+    (let* ((s0 (car (prepared-rows c))) (d (prepared-degree c)) (unit (q/igcd x w))
+           (pw (powers scale d 0 1 (vec-make (fx+ d 1) 0))) (gw (powers unit d 0 1 (vec-make (fx+ d 1) 0)))
+           (gain (powers 2 d 0 1 (vec-make (fx+ d 1) 0)))
+           (x0 (/ x unit)) (w0 (/ w unit))
+           ((q0 (!vec int)) (scale-row s0 pw gw d 0 0 (vec-make (fx+ d 1) 0)))
+           (slo (flat-sign q0 (fx+ d 1) x0)))
+      (dyadic-narrow q0 gain unit x0 w0 scale slo run done)))
 
   ;; Takes the dyadic loop only when it provably matches the rational one: after `run` bisections every endpoint,
   ;; midpoint and cross product of the checked rational path stays below half the policy width, and every sample
@@ -326,7 +286,7 @@
                (k (fx+ (length-bits (+ top scale) 0) (fx+ run 2))))
           (if (and (fx<= k (fx- (fx/ (prepared-bits seq) 2) 3))
                    (fx<= (fx+ (prepared-height seq) (fx* k (prepared-degree seq))) (prepared-bits seq)))
-            (dyadic-start seq x w scale a b run (fx<= want steps))
+            (dyadic-start seq x w scale run (fx<= want steps))
             (narrow l seq lo hi a b target steps))))))
 
   ;; Counts with both endpoints included before returning a point or starting bisection.

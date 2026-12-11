@@ -61,9 +61,9 @@
   ;; d/dv of e (canonical result).
   (def- d ((lim x/CasLimits) (e x/Expr) (v str)) -> x/Expr (d-chain lim e v nil))
 
-  ;; The elements of xs that depend on v, and those that do not.
-  (def- split-dep ((xs (list x/Expr)) (v str) (dep (list x/Expr)) (free (list x/Expr))) -> (pair (list x/Expr) (list x/Expr))
-    (cond ((null xs) (cons (reverse dep) (reverse free)))
+  ;; The elements of xs that depend on v, and those that do not (zero pair allocation).
+  (def- split-dep ((xs (list x/Expr)) (v str) (dep (list x/Expr)) (free (list x/Expr))) -> (values (list x/Expr) (list x/Expr))
+    (cond ((null xs) (values (reverse dep) (reverse free)))
           ((x/free-of (car xs) v) (split-dep (cdr xs) v dep (cons (car xs) free)))
           (t (split-dep (cdr xs) v (cons (car xs) dep) free))))
 
@@ -79,11 +79,11 @@
       (match e
         ((x/EVar _s) (chain-done lim acc (x/e-one)))
         ((x/EAdd ts _n _dd)
-         (let ((sp (split-dep ts v nil nil)))
-           (if (null (cdr (car sp))) (d-chain lim (car (car sp)) v acc) (chain-done lim acc (x/mk-add lim (map-diff lim ts v nil))))))
+         (mv-let (dep _free) (split-dep ts v nil nil)
+           (if (null (cdr dep)) (d-chain lim (car dep) v acc) (chain-done lim acc (x/mk-add lim (map-diff lim ts v nil))))))
         ((x/EMul fs _n _dd)
-         (let ((sp (split-dep fs v nil nil)))
-           (if (null (cdr (car sp))) (d-chain lim (car (car sp)) v (append (cdr sp) acc))
+         (mv-let (dep free) (split-dep fs v nil nil)
+           (if (null (cdr dep)) (d-chain lim (car dep) v (append free acc))
              (chain-done lim acc (x/mk-add lim (product-terms lim nil fs v nil))))))
         ((x/EPow b ex _n _dd)
          (if (x/free-of ex v) (d-chain lim b v (cons ex (cons (x/mk-pow lim b (x/mk-sub lim ex (x/e-one))) acc)))
@@ -420,10 +420,25 @@
   ;; Decimal evaluation
   ;; ---------------------------------------------------------------------------
 
-  ;; The decimal value of e at ctx's precision (sin, cos and tan by fixed-point series at extra precision).
+  ;; True when e contains any trig application (sin/cos/tan), so pi-fixed is precomputed once per eval-dec.
+  (def- has-trig-list? ((xs (list x/Expr))) -> bool
+    (and (pairp xs) (or (has-trig? (car xs)) (has-trig-list? (cdr xs)))))
+
+  ;; Checks whether an expression contains sin, cos or tan.
+  (def- has-trig? ((e x/Expr)) -> bool
+    (match e
+      ((x/EFun f a _n _d) (or (equal f "sin") (equal f "cos") (equal f "tan") (has-trig? a)))
+      ((x/EAdd ts _n _d) (has-trig-list? ts))
+      ((x/EMul fs _n _d) (has-trig-list? fs))
+      ((x/EPow b ex _n _d) (or (has-trig? b) (has-trig? ex)))
+      (_ nil)))
+
+  ;; The decimal value of e at ctx's precision (precomputes pi once for trig trees instead of per trig node).
   (def eval-dec ((ctx dc/DecCtx) (e x/Expr) (env (list (pair str dc/Dec)))) -> (r/Result dc/Dec str)
-    (let ((w (dc/ctx-work ctx (fx+ (dc/decctx-prec ctx) 12) (dc/RHalfEven) nil)))
-      (ok-let ((v (evd w env e))) (dc/dec-plus ctx v))))
+    (let* ((w (dc/ctx-work ctx (fx+ (dc/decctx-prec ctx) 12) (dc/RHalfEven) nil))
+           (p0 (fx+ (dc/decctx-prec w) 10))
+           (pi0 (if (has-trig? e) (pi-fixed p0) 0)))
+      (ok-let ((v (evd w env e p0 pi0))) (dc/dec-plus ctx v))))
 
   ;; The decimal bound to v.
   (def- lookup-dec ((env (list (pair str dc/Dec))) (v str)) -> (r/Result dc/Dec str)
@@ -431,29 +446,34 @@
           (t (lookup-dec (cdr env) v))))
 
   ;; Folds dec-add or dec-mul over values.
-  (def- fold-dec ((w dc/DecCtx) (env (list (pair str dc/Dec))) (xs (list x/Expr)) (mul bool) (acc dc/Dec)) -> (r/Result dc/Dec str)
+  (def- fold-dec ((w dc/DecCtx) (env (list (pair str dc/Dec))) (xs (list x/Expr)) (mul bool) (acc dc/Dec)
+                  (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
     (if (null xs) (r/Ok acc)
-      (ok-let ((y (evd w env (car xs))) (z (if mul (dc/dec-mul w acc y) (dc/dec-add w acc y)))) (fold-dec w env (cdr xs) mul z))))
+      (ok-let ((y (evd w env (car xs) p0 pi0)) (z (if mul (dc/dec-mul w acc y) (dc/dec-add w acc y))))
+        (fold-dec w env (cdr xs) mul z p0 pi0))))
 
-  ;; Decimal evaluation at the working context.
-  (def- evd ((w dc/DecCtx) (env (list (pair str dc/Dec))) (e x/Expr)) -> (r/Result dc/Dec str)
+  ;; Decimal evaluation at the working context (skips redundant /1 division on integer constants).
+  (def- evd ((w dc/DecCtx) (env (list (pair str dc/Dec))) (e x/Expr) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
     (match e
-      ((x/ENum c) (ok-let ((n (dc/dec-from-int w (q/rat-num c))) (dd (dc/dec-from-int w (q/rat-den c)))) (dc/dec-div w n dd)))
+      ((x/ENum c)
+       (if (and (q/rat-is-int c) (< (q/rat-num c) 10000000000000) (> (q/rat-num c) -10000000000000))
+         (dc/dec-from-int w (q/rat-num c))
+         (ok-let ((n (dc/dec-from-int w (q/rat-num c))) (dd (dc/dec-from-int w (q/rat-den c)))) (dc/dec-div w n dd))))
       ((x/EVar s) (lookup-dec env s))
-      ((x/EAdd ts _n _d) (fold-dec w env ts nil (dc/dec-zero)))
-      ((x/EMul fs _n _d) (fold-dec w env fs t (dc/dec-one)))
+      ((x/EAdd ts _n _d) (fold-dec w env ts nil (dc/dec-zero) p0 pi0))
+      ((x/EMul fs _n _d) (fold-dec w env fs t (dc/dec-one) p0 pi0))
       ((x/EPow b ex _n _d)
-       (ok-let ((bv (evd w env b)))
+       (ok-let ((bv (evd w env b p0 pi0)))
          (if (and (x/num-p ex) (= (q/rat-num (x/rat-of ex)) 1) (= (q/rat-den (x/rat-of ex)) 2)) (dm/dec-sqrt w bv)
-           (ok-let ((xv (evd w env ex))) (dm/dec-pow w bv xv)))))
-      ((x/EFun f a _n _d) (ok-let ((av (evd w env a))) (fun-dec w f av)))
+           (ok-let ((xv (evd w env ex p0 pi0))) (dm/dec-pow w bv xv)))))
+      ((x/EFun f a _n _d) (ok-let ((av (evd w env a p0 pi0))) (fun-dec w f av p0 pi0)))
       ((x/EBad m) (r/Err m))))
 
   ;; An elementary function in decimal.
-  (def- fun-dec ((w dc/DecCtx) (f str) (y dc/Dec)) -> (r/Result dc/Dec str)
+  (def- fun-dec ((w dc/DecCtx) (f str) (y dc/Dec) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
     (cond ((equal f "exp") (dm/dec-exp w y)) ((equal f "ln") (dm/dec-ln w y)) ((equal f "abs") (r/Ok (dc/dec-copy-abs y)))
-          ((equal f "sin") (trig-dec w y 0)) ((equal f "cos") (trig-dec w y 1))
-          ((equal f "tan") (ok-let ((s (trig-dec w y 0)) (c (trig-dec w y 1))) (dc/dec-div w s c)))
+          ((equal f "sin") (trig-dec w y 0 p0 pi0)) ((equal f "cos") (trig-dec w y 1 p0 pi0))
+          ((equal f "tan") (ok-let ((s (trig-dec w y 0 p0 pi0)) (c (trig-dec w y 1 p0 pi0))) (dc/dec-div w s c)))
           (t (r/Err (cat "cas: unknown function " f)))))
 
   ;; pi * 10^p as a fixed-point integer (Machin: pi = 16 atan(1/5) - 4 atan(1/239)), with 10 guard digits.
@@ -468,16 +488,16 @@
   (def- atan-loop ((pw int) (m2 int) (k int) (acc int) (sign int)) -> int
     (if (= pw 0) acc (atan-loop (/ pw m2) m2 (+ k 2) (+ acc (* sign (/ pw k))) (- 0 sign))))
 
-  ;; sin (kind 0) or cos (kind 1) of y by fixed-point Taylor series after reduction modulo 2 pi; below 10^-(prec+2)
-  ;; sin y = y and cos y = 1 to the working precision, so no power of ten grows with a tiny argument.
-  (def- trig-dec ((w dc/DecCtx) (y dc/Dec) (kind i64)) -> (r/Result dc/Dec str)
+  ;; sin (kind 0) or cos (kind 1) of y by fixed-point Taylor series after reduction modulo 2 pi; reuses cached pi0
+  ;; when pp == p0 instead of recomputing Machin's formula on every trig node.
+  (def- trig-dec ((w dc/DecCtx) (y dc/Dec) (kind i64) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
     (let* ((p (fx+ (dc/decctx-prec w) 10)) (adj (dc/dec-adjusted y)))
       (cond
         ((> adj 1000) (r/Err "cas: limit: trigonometric argument too large"))
         ((or (dc/dec-zero-p y) (< adj (- -2 (dc/decctx-prec w)))) (if (fx= kind 0) (r/Ok y) (r/Ok (dc/dec-one))))
         (t
         (let* ((pp (fx+ p (if (> adj 0) (fixi adj) 0)))
-               (one (dc/pow10 pp)) (two-pi (* 2 (pi-fixed pp)))
+               (one (dc/pow10 pp)) (two-pi (* 2 (if (and (fx= pp p0) (not (= pi0 0))) pi0 (pi-fixed pp))))
                (ex (dc/dec-ex y)) (cy (if (fx= (dc/dec-sign y) 1) (- 0 (dc/dec-coef y)) (dc/dec-coef y)))
                (xf (if (>= (+ ex pp) 0) (* cy (dc/pow10 (fixi (+ ex pp)))) (/ cy (dc/pow10 (fixi (- 0 (+ ex pp)))))))
                (red (- xf (* two-pi (/ (+ xf (/ two-pi 2)) two-pi))))
