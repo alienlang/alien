@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 143 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1924,6 +1924,181 @@ function xaEmitDataFnclosLive(names, mod, liveM, acc) {
 /** Select pooling only for native AOT finalization; code and labels have all been collected at this point. */
 function xaBuildUserDataPooled(mod) {
   return xaBuildUserDataOpts(mod, true, true);
+}
+
+/** Filter a list of function names to those present in `kept-fns`, preserving order. */
+// local
+function xaFilterKeptFnames(names, keptFns, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    return xaFilterKeptFnames(tail(names), keptFns, (((keptFns.get(nm) ?? null) === null) ? acc : cons(nm, acc)));
+  }
+}
+
+/** Build a map of emitted `xen_<fid>` labels for all function names in `names`. */
+// local
+function xaBuildXenSet(names, mod, m) {
+  if ((names === null)) {
+    return m;
+  } else {
+    const frec = tail(xaSbGet(head(names), xaCmodXcmfuns(mod)));
+    const elbl = xaObjSym("xen_", head(frec), mod);
+    return xaBuildXenSet(tail(names), mod, xaSbPut(elbl, true, m));
+  }
+}
+
+/** Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`. */
+// local
+function xaEmitDataLamBtblLive(items, mod, xenSet, acc) {
+  if ((items === null)) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) && al_equal(head(it), 0n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
+      const clbl = nth(1n, it);
+      if (al_equal(clbl, "xa_bt_top_bar_mark")) {
+        return xaAsm(
+          acc,
+          quadData(1n),
+          quadData(0n),
+          quadLabel("xa_bt_top_bar"),
+          xaEmitDataLamBtblLive(tail(items), mod, xenSet)
+        );
+      } else {
+        const fid = xaParseLamBtblFid(clbl, xaCmodXcmobjpfx(mod));
+        if ((fid === null)) {
+          return xaEmitDataLamBtblLive(tail(items), mod, xenSet, acc);
+        } else {
+          const elbl = xaObjSym("xen_", fid, mod);
+          if ((!(al_truthy(xaSbHasP(elbl, xenSet))))) {
+            return xaEmitDataLamBtblLive(tail(items), mod, xenSet, acc);
+          } else {
+            return xaAsm(
+              acc,
+              quadLabel(elbl),
+              quadLabel(clbl),
+              quadData(0n),
+              xaEmitDataLamBtblLive(tail(items), mod, xenSet)
+            );
+          }
+        }
+      }
+    } else {
+      return xaEmitDataLamBtblLive(tail(items), mod, xenSet, acc);
+    }
+  }
+}
+
+/**
+ * Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
+ * from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
+ */
+// local
+function xaFilterXcmdataBcloFwd(xs, keptFlbls, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const e0 = head(xs);
+    const r1 = tail(xs);
+    const r2 = (pairp(r1) ? tail(r1) : null);
+    const r3 = (pairp(r2) ? tail(r2) : null);
+    const r4 = (pairp(r3) ? tail(r3) : null);
+    const r5 = (pairp(r4) ? tail(r4) : null);
+    const r6 = (pairp(r5) ? tail(r5) : null);
+    const dropP = (
+      pairp(r6) &&
+      (
+        pairp(e0) &&
+        (
+          al_equal(head(e0), 50n) &&
+          (
+            pairp(head(r1)) &&
+            (
+              al_equal(head(head(r1)), 0n) &&
+              (
+                pairp(head(r2)) &&
+                (
+                  al_equal(head(head(r2)), 46n) &&
+                  (
+                    al_equal(nth(1n, head(r2)), 10272n) &&
+                    (
+                      pairp(head(r3)) &&
+                      (
+                        al_equal(head(head(r3)), 47n) &&
+                        (stringp(nth(1n, head(r3))) && al_bool((!(al_truthy(xaSbHasP(nth(1n, head(r3)), keptFlbls))))))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    if (al_truthy(dropP)) {
+      return xaFilterXcmdataBcloFwd(tail(r6), keptFlbls, acc);
+    } else {
+      return xaFilterXcmdataBcloFwd(r1, keptFlbls, cons(e0, acc));
+    }
+  }
+}
+
+/** Filter reversed `xcmdata` to drop dead lambda closure records whose target `flbl` is absent from `kept-flbls`. */
+function xaFilterXcmdataLive(xcmdata, keptFlbls) {
+  if ((keptFlbls === null)) {
+    return xcmdata;
+  } else {
+    return xaFilterXcmdataBcloFwd(reverse(xcmdata), keptFlbls, null);
+  }
+}
+
+/**
+ * Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
+ * while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+ */
+function xaBuildUserDataShakenFns(mod, liveM, keptFns, keptFlbls) {
+  const xdat = xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls);
+  const mod2 = ((keptFlbls === null) ? mod : xaCmodUpd(mod, _data, xdat));
+  if (((liveM === null) || (!(al_truthy(xaSbHasP("xa_exports_table", liveM)))))) {
+    return xaBuildUserDataShaken(mod2, liveM);
+  } else if ((keptFns === null)) {
+    return xaBuildUserDataOpts(mod2, true, true);
+  } else {
+    const keptOrd = xaFilterKeptFnames(xaCmodXcmfunord(mod2), keptFns, null);
+    const keptExps = xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, null);
+    const xenSet = xaBuildXenSet(keptOrd, mod2, new Map());
+    const rbigs = reverse(xaCmodXcmbigord(mod2));
+    const rsyms = reverse(xaCmodXcmsymord(mod2));
+    const d0 = xaAsm(null, label("xa_user_globals_start"));
+    const d1 = xaAsm(d0, label("xa_const_globals_start"));
+    const d2 = xaEmitDataBigslots(rbigs, mod2, d1);
+    const d3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod2)), mod2, d2);
+    const d4 = xaEmitDataSymslots(rsyms, mod2, d3);
+    const d4b = xaAsm(d4, label("xa_const_globals_end"));
+    const d4c = xaAsm(d4b, label("xa_mut_globals_start"));
+    const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod2)), mod2, d4c);
+    const d4e = xaAsm(d4d, label("xa_mut_globals_end"));
+    const d5 = xaAsm(d4e, label("xa_user_globals_end"));
+    const d6 = xaEmitDataSymstrs(rsyms, mod2, d5);
+    const d7 = xaEmitDataBigstrs(rbigs, mod2, d6);
+    const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod2)), mod2, d7);
+    const d8b = xaRevPrepend(xaAirPoolRawData(xdat), d8);
+    const d9 = xaEmitDataFnclos(keptOrd, mod2, d8b);
+    const d10 = xaAsm(d9, label("xa_exports_table"));
+    const d11 = xaEmitDataExportsBody(keptExps, mod2, d10);
+    const d12 = (() => {
+      const __th_1 = d11;
+      const __th_2 = xaEmitExportsBtblTermOnto(__th_1);
+      const __th_3 = xaEmitDataExportsBody(keptOrd, mod2, __th_2);
+      const __th_4 = xaEmitDataLamBtblLive(xdat, mod2, xenSet, __th_3);
+      return xaEmitExportsTermOnto(__th_4);
+    })();
+    const d13 = (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod2, d12) : d12);
+    return reverse(d13);
+  }
 }
 
 /** Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced. */

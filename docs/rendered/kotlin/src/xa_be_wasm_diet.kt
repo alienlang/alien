@@ -4686,6 +4686,55 @@ private fun xaBeWasmDietCompactFbipBeamRoutines(): Any? {
         ),
         listOf(
             "routine",
+            "rt_fbip_ext_bytes_f32_beam_search",
+            listOf(listOf("q", "val"), listOf("eb", "val"), listOf("meta", "val"), listOf("s", "val")),
+            "->",
+            listOf("val"),
+            listOf(
+                "if",
+                listOf("==", listOf("call", "rt_w1d_eb_beam_chk", "q", "eb", "meta", "s"), 0L),
+                listOf("ret", listOf(null))
+            ),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "c",
+                        "val",
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("call", "rt_w1d_f64v_inplace", "s"), 0L),
+                            "s",
+                            listOf("call", "rt_w1d_f64v_copy", "s")
+                        )
+                    )
+                ),
+                listOf(
+                    "let-mv",
+                    listOf(listOf("base", "i64"), listOf("_blen", "i64")),
+                    listOf("call", "rt_ext_bytes_resolve", "eb"),
+                    listOf(
+                        "if",
+                        listOf(
+                            "==",
+                            listOf(
+                                "call",
+                                "rt_w1d_eb_beam_run",
+                                listOf("val->i64", "q"),
+                                "base",
+                                listOf("val->i64", "meta"),
+                                listOf("val->i64", "c")
+                            ),
+                            0L
+                        ),
+                        listOf("ret", listOf(null))
+                    )
+                ),
+                listOf("ret", "c")
+            )
+        ),
+        listOf(
+            "routine",
             "rt_fbip_f32_vec_rng_select",
             listOf(
                 listOf("g", "val"),

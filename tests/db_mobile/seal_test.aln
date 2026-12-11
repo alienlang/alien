@@ -687,7 +687,80 @@
          ;; LOW-4: open-sync-msg rejects pt_len > ADME-MAX-SYNC-PT-BYTES before allocation
          (fx= (err-code (sl/open-sync-msg kr 1 oversize-sync)) 9))))
 
-;; Run all 10 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Group 11: Online ADME v1 DEK rotation (`seal-rekey-segment` + `seal-rekey-manifest`) & Wasm32 Option 6B wipe.
+(def- g11-rekey-and-wasm6b () -> bool
+  (let* ((be6a (skw/seal-backend-wasm))
+         (be6b (skw/seal-backend-wasm-6b))
+         (did (seq-bytes 16 32))
+         (dek1 (seq-bytes 48 32))
+         (dek2 (seq-bytes 200 32))
+         (kr1 (match (sl/seal-keyring-new be6a 1 did dek1 0 nil) ((res/Ok r) r) ((res/Err _) (error "kr1"))))
+         (kr2 (match (sl/seal-keyring-new be6a 1 did dek2 0 nil) ((res/Ok r) r) ((res/Err _) (error "kr2"))))
+         (kr-dup (match (sl/seal-keyring-new be6a 1 did dek1 0 nil) ((res/Ok r) r) ((res/Err _) (error "kr-dup"))))
+         (kr-bad-did (match (sl/seal-keyring-new be6a 1 (seq-bytes 77 32) dek2 0 nil) ((res/Ok r) r) ((res/Err _) (error "kr-bd"))))
+         (pt "online-rekey-segment-payload-0123456789")
+         (seg1 (match (sl/seal-segment kr1 2 "seg-1-0.adms" (seq-bytes 11 24) 65536 pt)
+                 ((res/Ok o) o) ((res/Err _) (error "seg1"))))
+         (kr1b (sl/sealout-ring seg1))
+         (env1 (sl/sealout-bytes seg1))
+         ;; Reject identical DEK (SealKeySeparationViolation = 2) and db-id mismatch (SealBadDbId = 6).
+         (rej-dup (fx= (err-code (sl/seal-rekey-segment kr1b kr-dup 2 "seg-1-0.adms" env1 (seq-bytes 22 24))) 2))
+         (rej-did (fx= (err-code (sl/seal-rekey-segment kr1b kr-bad-did 2 "seg-1-0.adms" env1 (seq-bytes 22 24))) 6))
+         ;; Valid segment rekey under new DEK opens under kr2 and fails auth under old kr1b!
+         (rseg (sl/seal-rekey-segment kr1b kr2 2 "seg-1-0.adms" env1 (seq-bytes 22 24)))
+         (seg2-ok
+           (match rseg
+             ((res/Err _) nil)
+             ((res/Ok o2)
+              (let ((kr2b (sl/sealout-ring o2))
+                    (env2 (sl/sealout-bytes o2)))
+                (and (equal (ok-str (sl/open-segment kr2b 2 "seg-1-0.adms" env2)) pt)
+                     (fx= (err-code (sl/open-segment kr1b 2 "seg-1-0.adms" env2)) 7))))))
+         ;; Valid manifest + active-log rekey targets alternate slot (1 - 0 = 1), increments gen (5 -> 6),
+         ;; enforces min-gen = 6 rollback floor, and rejects old slot 0 under new min-gen.
+         (old-m (sl/make-sealedmanifest 5 1 2 16777216 did (seq-bytes 31 24) (seq-bytes 41 32) 1 100 100 3
+                                        (list (sg/make-structentry 1 1 1 t))
+                                        (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                                        (list (sl/make-sealedlogentry 3 "log-3.adml" (seq-bytes 51 24) 1 0))))
+         (old-slot-b (ok-out (sl/seal-manifest kr1b old-m)))
+         (new-segs (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 654321 0 0 0)))
+         (rman (sl/seal-rekey-manifest kr1b kr2 0 old-m (seq-bytes 61 24) new-segs 4 "log-4.adml" (seq-bytes 71 24)))
+         ;; Reject non-monotonic log seq on manifest rekey BEFORE wiping kr1b (SealBadHeader = 14).
+         (rej-lseq (fx= (err-code (sl/seal-rekey-manifest kr1b kr2 0 old-m (seq-bytes 81 24) new-segs 3 "log-3.adml" (seq-bytes 91 24))) 14))
+         ;; Reject uncheckpointed WAL (`cut-lsn < durable-frontier`) on manifest rekey (SealBadHeader = 14).
+         (unckpt-m (sl/make-sealedmanifest 5 1 2 16777216 did (seq-bytes 31 24) (seq-bytes 41 32) 1 100 105 3
+                                           (list (sg/make-structentry 1 1 1 t))
+                                           (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                                           (list (sl/make-sealedlogentry 3 "log-3.adml" (seq-bytes 51 24) 1 0))))
+         (rej-unckpt (fx= (err-code (sl/seal-rekey-manifest kr1b kr2 0 unckpt-m (seq-bytes 82 24) new-segs 4 "log-4.adml" (seq-bytes 92 24))) 14))
+         (man-ok
+           (match rman
+             ((res/Err _) nil)
+             ((res/Ok rr)
+              (let* ((kr2c (sl/rekeyresult-new-ring rr))
+                     (new-slot-b (sl/rekeyresult-manifest-bytes rr))
+                     (new-lhdr (sl/rekeyresult-log-hdr-bytes rr))
+                     (_w1 (sl/seal-keyring-wipe! kr1b)))
+                (and (fx= (sl/rekeyresult-target-slot rr) 1)
+                     (fx= (sl/rekeyresult-new-gen rr) 6)
+                     (fx= (sl/rekeyresult-min-gen rr) 6)
+                     ;; Selecting between old slot 0 (old DEK) and new slot 1 (new DEK, gen 6, min-gen 6) picks slot 1!
+                     (match (sl/seal-select-and-open-manifest kr2c old-slot-b new-slot-b 6)
+                       ((res/Ok sp) (and (fx= (sl/sealedslotpick-slot sp) 1)
+                                         (fx= (sl/sealedmanifest-generation (sl/sealedslotpick-manifest sp)) 6)))
+                       ((res/Err _) nil))
+                     ;; Rollback to old slot 0 under min-gen 6 fails closed!
+                     (not (fx= (err-code (sl/open-manifest kr2c old-slot-b 6)) 0))
+                     ;; Rotated log header opens cleanly under kr2c with seq=4, first-lsn=101.
+                     (match (sl/open-log-header kr2c new-lhdr)
+                       ((res/Ok lh) (and (fx= (sl/sealedlogheader-log-seq lh) 4)
+                                         (fx= (sl/sealedlogheader-first-lsn lh) 101)))
+                       ((res/Err _) nil)))))))
+         ;; Option 6B explicit SecretSlot zeroization self-test across all 4 ADME v1 object classes + wipe!
+         (ok-6b (fx= (sl/seal-self-test be6b) 0)))
+    (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-unckpt ok-6b)))
+
+;; Run all 11 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -700,4 +773,5 @@
     ((not (g8-rfc-vectors)) 8)
     ((not (g9-seg-edges-and-adms)) 9)
     ((not (g10-edge-log-salt-sync)) 10)
+    ((not (g11-rekey-and-wasm6b)) 11)
     (t 0)))

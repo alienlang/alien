@@ -2617,7 +2617,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] AlVal xa_obj_finish_x64_tmpl(auto cmod0, auto top_fn, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto ra_tgt, auto bclo_tbl, auto bclo_refs0, auto has_ffi, auto cmod2, auto u_irs, auto exp_ir, auto cb_ir, auto sa_p, auto cb_enter_ir, auto entry_ir, auto extra_roots, auto u_refs0, auto obj_alts, auto link_mode) {
+[[nodiscard]] AlVal xa_obj_finish_x64_tmpl(auto cmod0, auto top_fn, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto ra_tgt, auto bclo_tbl, auto bclo_refs0, auto has_ffi, auto cmod2, auto u_irs, auto exp_ir, auto cb_ir, auto sa_p, auto cb_enter_ir, auto entry_ir, auto extra_roots, auto u_refs0, auto obj_alts, auto link_mode, auto kept_fns, auto kept_flbls) {
   [[maybe_unused]] const auto _chk_chain = [&]() -> AlVal {
     if (al_equal(xa_air_rt_target_chain("x86-64"), al_cons("static", xa_air_rt_target_chain("x86-64-linux")))) {
       return nullptr;
@@ -2649,7 +2649,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(nullptr, modf));
   const auto tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, AlMap{});
   const auto code_refs = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), tmpl_refs);
+    [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(
+      xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
+      tmpl_refs
+    );
     [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
@@ -2659,7 +2662,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
     return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
   }();
-  const auto udata0 = xa_build_user_data_shaken(modf, code_refs);
+  const auto udata0 = xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls);
   const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()); }, [&]() { return udata0; });
   const auto pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs);
   const auto tramp_base = xa_obj_x64_tramps_shaken(
@@ -2765,13 +2768,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto android_p = al_and((!al_is_null(tgt_desc)), [&]() -> AlVal { return xa_tgt_android_p(tgt_desc); });
   const auto ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc);
   const auto bclo_tbl = xa_air_rt_bclo_table();
-  const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
-  const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
+  const auto bclo_pre = xa_air_rt_collect_bclo_refs(lmod, cmod0);
   const auto cbs = xa_ffi_collect_callbacks(cmod0);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
-  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
+  const auto coff_p = al_and((!al_is_null(tgt_desc)), [&]() -> AlVal { return xa_tgt_coff_p(tgt_desc); });
+  const auto shake_p = ((!al_truthy(uses_jit_p)) &&
+    (!al_truthy(coff_p)) &&
+    (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
+    al_is_null(xa_cmod_xcmprof(cmod0)));
+  const auto shk_pr = al_if(al_truthy(shake_p), [&]() { return xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs); }, [&]() { return al_list(lmod, nullptr, nullptr); });
+  const auto lmod1 = al_nth(int64_t{0}, shk_pr);
+  const auto kept_fns = al_nth(int64_t{1}, shk_pr);
+  const auto kept_flbls = al_nth(int64_t{2}, shk_pr);
+  const auto bclo_refs0 = al_if(al_truthy(shake_p), [&]() { return xa_air_rt_collect_bclo_refs(lmod1, cmod0); }, [&]() { return bclo_pre; });
+  const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
   const auto ur = xa_obj_x64_compile_fns_td_ir(
-    xa_air_mod_funcs(lmod),
+    xa_air_mod_funcs(lmod1),
     fn_lbl_map,
     data_map,
     cmod0,
@@ -2788,7 +2801,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     tgt_desc,
     fn_lbl_map,
     lib_p,
-    xa_air_mod_funcs(lmod),
+    xa_air_mod_funcs(lmod1),
     u_irs
   );
   const auto cb_ir = xa_be_x64_emit_callback_tramps(
@@ -2821,17 +2834,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto eb_roots = al_if((al_truthy(lib_p) && al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; });
-  const auto qs_p = al_and(
-    (!al_is_null(tgt_desc)),
-    [&]() -> AlVal {
-      return al_and(
-        xa_tgt_coff_p(tgt_desc),
-        [&]() -> AlVal {
-          return (!al_truthy(xa_cmod_sandbox_p(cmod2)));
-        }
-      );
-    }
-  );
+  const auto qs_p = al_and(coff_p, [&]() -> AlVal { return (!al_truthy(xa_cmod_sandbox_p(cmod2))); });
   const auto extra_roots = xa_append_fast(
     eb_roots,
     xa_obj_rt_roots_for_opts_qs(
@@ -2845,7 +2848,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       bclo_flbls
     )
   );
-  const auto u_refs0 = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), nullptr); });
+  const auto u_refs0 = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod1), nullptr); });
   const auto ffi_fl = al_if(al_truthy(uses_jit_p), [&]() { return al_cons(true, true); }, [&]() { return xa_obj_ffi_ty_flags(exps, exts, cbs); });
   const auto obj_alts = [&]() -> AlVal {
     if (al_truthy(uses_jit_p)) {
@@ -2890,10 +2893,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       extra_roots,
       u_refs0,
       obj_alts,
-      link_mode
+      link_mode,
+      kept_fns,
+      kept_flbls
     );
   } else {
-    const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, nullptr, link_mode);
+    const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, nullptr, link_mode);
     const auto rt_mod = al_head(rt_pr);
     const auto rt_lbl_map = al_tail(rt_pr);
     const auto bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0));
@@ -2915,7 +2920,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto init_ir = al_nth(int64_t{1}, ipr);
     const auto qs_data = al_nth(int64_t{2}, ipr);
     const auto bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(nullptr, modf));
-    const auto udata0 = xa_air_m4b_user_data_qs(modf, qs_data);
+    const auto code_refs_nt = [&]() -> AlVal {
+      if (al_is_null(qs_data) && (!al_is_null(kept_fns))) {
+        [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(
+          xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
+          AlMap{}
+        );
+        [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
+        [[maybe_unused]] const auto _x_th_6 = xa_obj_x64_collect_ref_lbls(init_ir, _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, _x_th_6);
+        [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
+        return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto udata0 = al_if((!al_is_null(code_refs_nt)), [&]() { return xa_build_user_data_shaken_fns(modf, code_refs_nt, kept_fns, kept_flbls); }, [&]() { return xa_air_m4b_user_data_qs(modf, qs_data); });
     const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()); }, [&]() { return udata0; });
     const auto pre_refs = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(udata, AlMap{});
@@ -3289,25 +3312,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_obj_a64_build_ir(auto cmod0, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto minos, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto check_p) {
   const auto apple_p = xa_tgt_apple_p(tgt_desc);
   const auto bclo_tbl = xa_air_rt_bclo_table();
-  const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
-  const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
+  const auto bclo_pre = xa_air_rt_collect_bclo_refs(lmod, cmod0);
   const auto cbs = xa_ffi_collect_callbacks(cmod0);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
-  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
+  const auto shake_p = ((!al_truthy(uses_jit_p)) &&
+    (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
+    al_is_null(xa_cmod_xcmprof(cmod0)));
+  const auto shk_pr = al_if(al_truthy(shake_p), [&]() { return xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs); }, [&]() { return al_list(lmod, nullptr, nullptr); });
+  const auto lmod1 = al_nth(int64_t{0}, shk_pr);
+  const auto kept_fns = al_nth(int64_t{1}, shk_pr);
+  const auto kept_flbls = al_nth(int64_t{2}, shk_pr);
+  const auto bclo_refs0 = al_if(al_truthy(shake_p), [&]() { return xa_air_rt_collect_bclo_refs(lmod1, cmod0); }, [&]() { return bclo_pre; });
+  const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
   const auto ra_tgt = xa_air_ra_target_a64();
   const auto ur = xa_obj_a64_compile_fns_nhr(
-    xa_air_mod_funcs(lmod),
+    xa_air_mod_funcs(lmod1),
     fn_lbl_map,
     data_map,
     cmod0,
     ra_tgt,
-    xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod0),
+    xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod1), cmod0),
     check_p,
     nullptr
   );
   const auto cmod2 = al_head(ur);
   const auto u_irs = al_tail(ur);
-  const auto exp_idx = al_if((al_truthy(lib_p) && al_is_pair(exps)), [&]() { return xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, AlMap{}); }, [&]() { return nullptr; });
+  const auto exp_idx = al_if((al_truthy(lib_p) && al_is_pair(exps)), [&]() { return xa_be_a64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, AlMap{}); }, [&]() { return nullptr; });
   const auto exp_ir = xa_obj_a64_emit_tramps_indexed(
     exps,
     lib_pfx,
@@ -3372,7 +3403,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       )
     )
   );
-  const auto u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), nullptr);
+  const auto u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod1), nullptr);
   const auto ffi_fl = al_if(al_truthy(uses_jit_p), [&]() { return al_cons(true, true); }, [&]() { return xa_obj_ffi_ty_flags(exps, exts, cbs); });
   const auto obj_alts = [&]() -> AlVal {
     if (al_truthy(uses_jit_p)) {
@@ -3435,7 +3466,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_truthy(uses_jit_p)) {
       return nullptr;
     } else {
-      [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), t_refs);
+      [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(
+        xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
+        t_refs
+      );
       [[maybe_unused]] const auto _x_th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, _x_th_3);
@@ -3443,7 +3477,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_5);
     }
   }();
-  const auto udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_shaken(modf, code_refs), nullptr);
+  const auto udata0 = xa_be_a64_x86data_to_a64_loop(
+    xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls),
+    nullptr
+  );
   const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()); }, [&]() { return udata0; });
   const auto pre_refs = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_obj_a64_collect_ref_lbls(udata, code_refs); });
   const auto shani_p = al_or(

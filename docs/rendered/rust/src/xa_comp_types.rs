@@ -1828,6 +1828,22 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     } else {
                         1
                     }
+                } else if ((argc == 5) && (hn == "ext-bytes-f32-certify-slab")) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 4) && (hn == "ext-bytes-f32-beam-search")) {
+                    if (idx == 0) {
+                        "f32-vec"
+                    } else if (idx == 1) {
+                        "ext-bytes"
+                    } else if (idx == 2) {
+                        "i64-vec"
+                    } else {
+                        "f64-vec"
+                    }
                 } else {
                     0
                 }

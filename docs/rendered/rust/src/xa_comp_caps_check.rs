@@ -899,6 +899,8 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 9) && (hn == "ext-bytes-f32-dot-batch")) {
         8
+    } else if ((argc == 4) && (hn == "ext-bytes-f32-beam-search")) {
+        3
     } else if ((argc == 9) && (hn == "u8-vec-png-unfilter-row")) {
         2
     } else if (((argc == 8) && (hn == "u8-vec-byte-op")) ||

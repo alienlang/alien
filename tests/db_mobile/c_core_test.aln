@@ -181,7 +181,11 @@
                        (run-c-unit root wd cc "posix_fault_test"
                                    "tests/db_mobile/posix_fault_test.c" (list "-DADM_TEST_FAULT_INJECT"))
                        r1))
-                 (r3 (if (fx= r2 0) (run-integration root wd cc) r2)))
+                 (r2b (if (fx= r2 0)
+                        (run-c-unit root wd cc "c_hostile_fuzz_test"
+                                    "tests/db_mobile/c_hostile_fuzz_test.c" nil)
+                        r2))
+                 (r3 (if (fx= r2b 0) (run-integration root wd cc) r2b)))
             (sh/rm-rf wd)
             (print r3)
             r3))))))

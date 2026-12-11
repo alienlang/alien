@@ -655,6 +655,8 @@
     ((equal name "ext-bytes-f32-dot-at") (list 4 "rt_ext_bytes_f32_dot_at" "rt_clo_ext_bytes_f32_dot_at"))
     ((equal name "ext-bytes-f32-l2-at") (list 4 "rt_ext_bytes_f32_l2_at" "rt_clo_ext_bytes_f32_l2_at"))
     ((equal name "ext-bytes-f32-dot-batch") (list 9 "rt_b_ext_bytes_f32_dot_batch" "rt_clo_ext_bytes_f32_dot_batch"))
+    ((equal name "ext-bytes-f32-certify-slab") (list 5 "rt_b_ext_bytes_f32_certify_slab" "rt_clo_ext_bytes_f32_certify_slab"))
+    ((equal name "ext-bytes-f32-beam-search") (list 4 "rt_b_ext_bytes_f32_beam_search" "rt_clo_ext_bytes_f32_beam_search"))
     (t nil)))
 
 ;; Builtin table partition (`fx*`): tagged fixnum arithmetic, comparisons, and bitwise ops.
@@ -2529,7 +2531,7 @@
 (def xa-typ-builtin-ret-bool (hname argc)
   (cond
     ((and (equal argc 3) (xa-str-in hname "bytes-span-eq" "ffi-span-eq" "ext-bytes-eq-str-at")) "bool")
-    ((and (equal argc 5) (equal hname "ffi-memeq")) "bool")
+    ((and (equal argc 5) (xa-str-in hname "ffi-memeq" "ext-bytes-f32-certify-slab")) "bool")
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "integerp" "fixnump" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
@@ -2590,7 +2592,7 @@
                    (and (equal argc 7) (xa-str-in hname "f32-vec-dot-rows" "f64-beam-merge"))
                    (and (equal argc 10) (xa-str-in hname "f32-beam-step" "f32-beam-search"))
                    (and (equal argc 6) (xa-str-in hname "u8-vec-hamming-rows" "u8-vec-adc-rows"))
-                   (and (equal argc 4) (equal hname "f64-beam-reset"))
+                   (and (equal argc 4) (xa-str-in hname "f64-beam-reset" "ext-bytes-f32-beam-search"))
                    (and (equal argc 2) (equal hname "f64-beam-pop"))
                    (and (equal argc 3) (equal hname "f64-beam-sort")))
                "f64-vec")

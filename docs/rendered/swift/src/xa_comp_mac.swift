@@ -1012,6 +1012,10 @@ func xaBuiltinInfoE(_ name: Any?) -> Any? {
         return [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
     } else if name == "ext-bytes-f32-dot-batch" {
         return [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
+    } else if name == "ext-bytes-f32-certify-slab" {
+        return [5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"]
+    } else if name == "ext-bytes-f32-beam-search" {
+        return [4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"]
     } else {
         return nil
     }
@@ -4157,7 +4161,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
 func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
     if (argc == 3 && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != nil) {
         return "bool"
-    } else if (argc == 5 && hname == "ffi-memeq") {
+    } else if (argc == 5 && xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab") != nil) {
         return "bool"
     } else if argc == 1 {
         if xaStrIn(
@@ -4328,7 +4332,7 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                 (argc == 7 && xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge") != nil) ||
                 (argc == 10 && xaStrIn(hname, "f32-beam-step", "f32-beam-search") != nil) ||
                 (argc == 6 && xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows") != nil) ||
-                (argc == 4 && hname == "f64-beam-reset") ||
+                (argc == 4 && xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search") != nil) ||
                 (argc == 2 && hname == "f64-beam-pop") ||
                 (argc == 3 && hname == "f64-beam-sort")) {
                 return "f64-vec"

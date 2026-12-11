@@ -3047,6 +3047,10 @@ def xa_air_l_rt_builtin_eb(hn):
         return [4, 4, "rt_ext_bytes_f32_l2_at", None]
     elif al_equal(hn, "ext-bytes-f32-dot-batch"):
         return [9, 9, "rt_b_ext_bytes_f32_dot_batch", None]
+    elif al_equal(hn, "ext-bytes-f32-certify-slab"):
+        return [5, 5, "rt_b_ext_bytes_f32_certify_slab", None]
+    elif al_equal(hn, "ext-bytes-f32-beam-search"):
+        return [4, 4, "rt_b_ext_bytes_f32_beam_search", None]
     else:
         return None
 

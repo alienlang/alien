@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1051,6 +1051,60 @@ fn xa_be_wasm_filter_air_fns(fns: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
+/// Collect callback Alien target names from `cbs` into root list `acc`.
+// local
+fn xa_be_wasm_cb_targets(cbs: Val, acc: Val) -> Val {
+    if cbs.is_none() {
+        acc
+    } else {
+        xa_be_wasm_cb_targets(tail(cbs), cons(nth(1, head(cbs)), acc))
+    }
+}
+
+/// Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`.
+// local
+fn xa_obj_kept_flbls(kept: Val, flm: Val, m: Val) -> Val {
+    if kept.is_none() {
+        m
+    } else {
+        let nm = xa_air_fn_name(head(kept));
+        let h = flm.get(nm);
+        xa_obj_kept_flbls(tail(kept), flm, (if (pairp(h) && stringp(nth(0, h))) { map_put(m, nth(0, h), true) } else { m }))
+    }
+}
+
+/// Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+/// targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+pub fn xa_obj_shake_user_lmod_pair(lmod: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, lib_p: Val, exps: Val, cbs: Val) -> Val {
+    let ufns = xa_air_mod_funcs(lmod);
+    let idx = xa_be_wasm_index_fns(ufns, HashMap::new(), HashMap::new());
+    let fn_m = head(idx);
+    let ufn_set = tail(idx);
+    let lbl_rev = xa_be_wasm_ufn_lbl_rev(fn_lbl_map, map_keys(fn_lbl_map), HashMap::new());
+    let r0 = xa_be_wasm_cb_targets(cbs, xa_be_wasm_exp_targets(exps, None));
+    let r1 = (if (stringp(top_fn) && (!ufn_set.get(top_fn).is_none())) { cons(top_fn, r0) } else { r0 });
+    let r2 = if al_truthy(&(lib_p)) {
+        r1
+    } else {
+        {
+            let ra = (if (!ufn_set.get("xa-cli-main").is_none()) { cons("xa-cli-main", r1) } else { r1 });
+            if (!ufn_set.get("main").is_none()) {
+                cons("main", ra)
+            } else {
+                ra
+            }
+        }
+    };
+    let seen = xa_be_wasm_ufn_reach(r2, HashMap::new(), fn_m, ufn_set, lbl_rev);
+    let kept = xa_be_wasm_filter_air_fns(ufns, seen, None);
+    let kflbls = xa_obj_kept_flbls(kept, fn_lbl_map, HashMap::new());
+    vec![
+        xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), kept, xa_air_mod_attrs(lmod)),
+        seen,
+        kflbls
+    ]
+}
+
 /// Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
 /// runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
 pub fn xa_be_wasm_shake_user_lmod(lmod: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, lib_p: Val, exps: Val) -> Val {
@@ -1200,7 +1254,8 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             m4
         };
         let m6 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "f64_vec"))) ||
-                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")))) {
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch"))) ||
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")))) {
             map_put(m5, "has-f64v", true)
         } else {
             m5
@@ -1211,7 +1266,8 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
         } else {
             m6
         };
-        let m8 = if al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec"))) {
+        let m8 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec"))) ||
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")))) {
             map_put(m7, "has-i64v", true)
         } else {
             m7

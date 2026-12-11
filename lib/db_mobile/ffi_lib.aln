@@ -318,6 +318,7 @@
                               (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))
 
   ;; Direct R1 PK range scan with stateful VerifiedCache / quarantine commit on cold miss or corruption latch.
+  ;; Clean read-only scans (new-s == nil) execute inside `with-arena` for zero GC churn; cold misses commit on heap.
   (def (r1-adm-range-pk-v2 s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
                                (range-fn (fn (s i64 i64 i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
@@ -337,19 +338,35 @@
                   ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
                   ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
                   (t
-                   (let* ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim))
-                          (crc (r1-commit-direct-state h (car pr0))))
-                     (if (not (fx= crc 0))
-                       crc
-                       (match (cdr pr0)
-                         ((res/Err ecode) ecode)
-                         ((res/Ok body)
-                          (let ((rlen (len body)))
-                            (cond
-                              ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
-                              ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
-                              ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
-                              (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))
+                   (let ((fast-rc
+                           (with-arena
+                             (let ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim)))
+                               (if (not (null (car pr0)))
+                                 -999999999
+                                 (match (cdr pr0)
+                                   ((res/Err ecode) ecode)
+                                   ((res/Ok body)
+                                    (let ((rlen (len body)))
+                                      (cond
+                                        ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                                        ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                                        ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                                        (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))
+                     (if (not (fx= fast-rc -999999999))
+                       fast-rc
+                       (let* ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim))
+                              (crc (r1-commit-direct-state h (car pr0))))
+                         (if (not (fx= crc 0))
+                           crc
+                           (match (cdr pr0)
+                             ((res/Err ecode) ecode)
+                             ((res/Ok body)
+                              (let ((rlen (len body)))
+                                (cond
+                                  ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                                  ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                                  ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                                  (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))))
 
   ;; Close and free per-thread R1 handle h (live-idle or poisoned); returns 0 on success or ABI error -1/-4/-8.
   (def (r1-adm-close s) ((h int)) -> i64 !ffi
