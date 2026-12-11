@@ -1249,12 +1249,13 @@
                           (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                      (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
 
-  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, then SP or the end),
-  ;; or -1 when the line is malformed.
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, optional SP +
+  ;; CTL-free reason phrase), or -1 when the line is malformed.
   (def- resp-status-code ((raw str) (eol i64)) -> i64
     (if (or (fx< eol 12)
             (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
-            (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
+            (and (fx> eol 12) (not (fx= (byte raw 12) 32)))
+            (and (fx> eol 13) (not (wt/valid-header-val-p (sub raw 13 eol)))))
       -1
       (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
         (if (null st) -1 st))))
@@ -1265,8 +1266,8 @@
       (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
 
   ;; Read upstream response heads from pre and fd until a final one, skipping interim 1xx responses (RFC 9110 15.2:
-  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; returns the
-  ;; final head buffer and the index of its blank line.
+  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; enforces strict
+  ;; CRLF framing (no bare CR/LF/NUL) and validates skipped 1xx interim headers.
   (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
     (let* ((n (len pre))
            (hit (string-find pre "\r\n\r\n" 0))
@@ -1281,12 +1282,18 @@
         ((res/Ok hp)
          (let ((raw (car hp))
                (hend (cdr hp)))
-           ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
-           (if (and (fx>= hend 12) (fx= (byte raw 9) 49)
-                    (let ((st (resp-status-code raw (string-find raw "\r\n" 0))))
-                      (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
-             (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)
-             hr))))))
+           (if (not (hp/http-head-framing-ok-p (sub raw 0 hend)))
+             (res/Err 502)
+             ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
+             (let ((eol (if (and (fx>= hend 12) (fx= (byte raw 9) 49)) (string-find raw "\r\n" 0) -1)))
+               (if (and (fx>= eol 12)
+                        (let ((st (resp-status-code raw eol)))
+                          (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
+                 (match (parse-resp-hdrs raw (fx+ eol 2) hend 0 nil nil 0 nil)
+                   ((res/Err st) (res/Err st))
+                   ((res/Ok _)
+                    (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)))
+                 hr))))))))
 
   ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
   (def- parse-resp-hdrs ((raw str) (pos i64) (hend i64) (cnt i64) (acc (list (pair str str)))
