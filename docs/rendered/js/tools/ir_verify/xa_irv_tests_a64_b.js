@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 41 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5170,6 +5170,187 @@ function xavA64NegR181bCases() {
 }
 
 /**
+ * Negative AArch64 fixtures: inter-procedural live-in argument-mask leaks across `bl` and tail `b`,
+ * call-clobbered dead argument leaks into user callees, and `raw-mv` `ret` returning a call-clobbered dead `x1`.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegM8InterprocCases() {
+  const calleeX1 = ["xfn_m8_c1", 0n, 0n, null, [[sym("lbl"), "xfn_m8_c1"], [sym("mov-rr"), 0n, 1n], [sym("ret")]]];
+  const calleeX2 = ["xfn_m8_c2", 0n, 0n, null, [[sym("lbl"), "xfn_m8_c2"], [sym("mov-rr"), 0n, 2n], [sym("ret")]]];
+  const clob = ["xfn_m8_w", 0n, 0n, null, [[sym("lbl"), "xfn_m8_w"], [sym("movz"), 0n, 8n, 0n], [sym("ret")]]];
+  return [
+    [
+      "a64-neg-m8-interproc-bl-ptr",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_m8_01",
+            0n,
+            16n,
+            null,
+            [
+              [sym("lbl"), "xfn_m8_01"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 0n, 8n, 0n],
+              [sym("mov-rr"), 1n, 29n],
+              [sym("bl"), "xfn_m8_c1"],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          calleeX1
+        ]
+      ],
+      "frame/stack/TC pointer passed in x1 to xfn_m8_c1"
+    ],
+    [
+      "a64-neg-m8-interproc-tail-b-ptr",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_m8_02",
+            0n,
+            0n,
+            null,
+            [
+              [sym("lbl"), "xfn_m8_02"],
+              [sym("movz"), 0n, 8n, 0n],
+              [sym("mov-rr"), 2n, 28n],
+              [sym("b"), "xfn_m8_c2"]
+            ]
+          ],
+          calleeX2
+        ]
+      ],
+      "frame/stack/TC pointer passed in x2 to xfn_m8_c2"
+    ],
+    [
+      "a64-neg-m8-interproc-bl-cd",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_m8_03",
+            0n,
+            16n,
+            null,
+            [
+              [sym("lbl"), "xfn_m8_03"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 0n, 8n, 0n],
+              [sym("bl"), "xfn_m8_w"],
+              [sym("mov-rr"), 1n, 3n],
+              [sym("bl"), "xfn_m8_c1"],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          clob,
+          calleeX1
+        ]
+      ],
+      "call-clobbered dead register passed in x1 to xfn_m8_c1"
+    ],
+    [
+      "a64-neg-m8-raw-mv-ret-cd",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-o2",
+        null,
+        [
+          sym("air-module"),
+          sym("module"),
+          [sym("attrs"), sym("target-independent")],
+          [
+            sym("func"),
+            sym("rmv_leak"),
+            null,
+            sym("->"),
+            [sym("val"), sym("val")],
+            [sym("attrs"), sym("raw-mv"), sym("closed-world")],
+            [
+              sym("block"),
+              sym("entry"),
+              null,
+              [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("i"), 1n]]],
+              [sym("="), [sym("v1"), sym("val")], [sym("h.const"), [sym("i"), 2n]]],
+              [sym("ret"), sym("v0"), sym("v1")]
+            ]
+          ],
+          [
+            sym("func"),
+            sym("helper"),
+            null,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("loop-opt")],
+            [
+              sym("block"),
+              sym("entry"),
+              null,
+              [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("i"), 1n]]],
+              [sym("ret"), sym("v0")]
+            ]
+          ]
+        ],
+        [
+          [
+            "xfn_m8_04",
+            0n,
+            16n,
+            null,
+            [
+              [sym("lbl"), "xfn_m8_04"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("bl"), "xfn_m8_w"],
+              [sym("movz"), 0n, 8n, 0n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ],
+            null,
+            [
+              sym("ev"),
+              1n,
+              [sym("air-fn"), "rmv_leak"],
+              [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                [sym("layout")],
+                0n,
+                0n,
+                [sym("entry-copy"), 0n, 0n],
+                [sym("calls")]
+              ]
+            ]
+          ],
+          clob
+        ]
+      ],
+      "ret returns a call-clobbered dead register in x1"
+    ]
+  ];
+}
+
+/**
  * Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
  */
@@ -5278,7 +5459,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                                                                                       xavA64NegR191hCasesA(),
                                                                                                       append(
                                                                                                         xavA64NegR191hCasesB(),
-                                                                                                        append(xavA64NegR191hCasesC(), append(xavA64NegR191iCases(), xavA64NegCspCases()))
+                                                                                                        append(
+                                                                                                          xavA64NegR191hCasesC(),
+                                                                                                          append(xavA64NegR191iCases(), append(xavA64NegM8InterprocCases(), xavA64NegCspCases()))
+                                                                                                        )
                                                                                                       )
                                                                                                     )
                                                                                                   )

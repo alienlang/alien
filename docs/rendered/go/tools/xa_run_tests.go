@@ -4082,6 +4082,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"m8-irv-parity-wasm",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"m8t1",
+				xrtAlnScript(repo, "tests/compiler/m8_irv_parity_wasm_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"o2-licm-loopsroa-soundness",
 			"",
 			[]any{

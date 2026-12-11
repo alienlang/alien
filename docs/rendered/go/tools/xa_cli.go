@@ -1343,7 +1343,7 @@ func xacActiveNonCompileFlag(opts XacOpts) any {
 	}
 }
 
-// Reject modes that do not compile user code through a verified native backend.
+// Reject modes that do not compile user code through a verified backend.
 // local
 func xacVerifyIrConflictErr(opts XacOpts) any {
 	if alTruthy(alGet(opts, "verify-ir")) {
@@ -1356,12 +1356,7 @@ func xacVerifyIrConflictErr(opts XacOpts) any {
 						return alOr(
 							func() any { if alTruthy(alGet(opts, "assemble")) { return "--assemble" }; return nil }(),
 							func() any {
-								return alOr(
-									func() any { if alTruthy(alGet(opts, "acr")) { return "--acr" }; return nil }(),
-									func() any {
-										return func() any { if alTruthy(xacWasmTargetP(opts)) { return "--target wasm32" }; return nil }()
-									},
-								)
+								return func() any { if alTruthy(alGet(opts, "acr")) { return "--acr" }; return nil }()
 							},
 						)
 					},

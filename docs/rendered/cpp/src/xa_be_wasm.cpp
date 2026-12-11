@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 260 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 261 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7088,10 +7088,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] AlVal xa_be_wasm_compile_mod_opts(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p) {
+[[nodiscard]] AlVal xa_be_wasm_compile_mod_opts_v(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p, auto check_p) {
   const auto ffi_priv_p = al_and(
     al_is_pair(exts),
     [&]() -> AlVal {
@@ -7343,7 +7343,31 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_get(mc6, "dbg-vmaps")
     ))
   );
-  return xa_obj_wasm_emit(spec);
+  const auto out_bytes = xa_obj_wasm_emit(spec);
+  if (al_truthy(check_p)) {
+    (void)(xa_be_wasm_verify_ir_mod(ufns, out_bytes, mc6));
+  }
+  return out_bytes;
+}
+
+/// Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xa_be_wasm_compile_mod_opts(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p) {
+  return xa_be_wasm_compile_mod_opts_v(
+    cmod,
+    lmod,
+    top_fn,
+    fn_lbl_map,
+    data_map,
+    lib_p,
+    lib_pfx,
+    exps,
+    exts,
+    tgt_desc,
+    nursery_bytes,
+    shake_p,
+    nullptr
+  );
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.

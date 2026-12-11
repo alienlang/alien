@@ -2844,7 +2844,7 @@ function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, s
   } else if (al_equal(isa, "aarch64")) {
     return xaObjFinishA64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, minos, sdk, nth(5n, prep), nth(6n, prep), td, nurseryBytes, checkP);
   } else if (al_equal(isa, "wasm32")) {
-    return xaBeWasmCompileModOpts(
+    return xaBeWasmCompileModOptsV(
       nth(0n, prep),
       nth(1n, prep),
       nth(2n, prep),
@@ -2856,7 +2856,8 @@ function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, s
       nth(6n, prep),
       td,
       nurseryBytes,
-      shk
+      shk,
+      checkP
     );
   } else {
     throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa)));
@@ -2900,11 +2901,6 @@ function xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
       : true
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const _vchk = (
-    (al_truthy(checkP) && al_truthy(xaTgtWasmP(td)))
-      ? (() => { throw new Error("--verify-ir is not supported for Wasm"); })()
-      : true
-  );
   const prep = xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract);
   const ffi = (al_truthy(hasHdr) ? cons(nth(5n, prep), nth(6n, prep)) : null);
   const _verify = (al_truthy(checkP) ? xaAirM4bVerifyUser(nth(1n, prep)) : true);
