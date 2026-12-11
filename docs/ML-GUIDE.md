@@ -1607,7 +1607,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Alien-ML pairs runtime test suites with **end-to-end machine-checked verification**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### Lean 4 `0 sorry` Proof Corpus (466 Theorems)
+### Lean 4 `0 sorry` Proof Corpus (508 Theorems)
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
@@ -1620,7 +1620,7 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`257` theorems, `0 sorry`, `0 sorryAx`)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`299` theorems, `0 sorry`, `0 sorryAx`)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
@@ -2272,6 +2272,8 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
 ## Module Map & Further Reading
 
 - **Full Architecture & Design Spec**: [`docs/ML.md`](ML.md)
+- **Recommendation Systems Guide (DLRM, DCN-V2, Bilinear-FM, MMoE/PLE, HSTU, GBDT & Serving)**: [`docs/RECSYS.md`](RECSYS.md)
+- **CPU ANN Retrieval Engine**: [`docs/ML-ANN.md`](ML-ANN.md)
 - **Inference & Closed-Loop RLVR Design Spec**: [`docs/ML-INFER.md`](ML-INFER.md)
 - **Guide Examples**: [`examples/ml/guide/`](../examples/ml/guide/) (`guide_01_minigpt.aln` .. `guide_06_cuda_gpu.aln`)
 - **End-to-End Showcases**:
@@ -2303,7 +2305,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
     - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local model directory to its family, weight format, exact shard set and bytes, minimum TP degree and matching serving engine, failing closed with `res/Err` (tested by [`tests/ml/m15_model_detect_and_size_test.aln`](../tests/ml/m15_model_detect_and_size_test.aln), which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt` header, embedded-PTX and binary size ratchet).
   - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (34)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
-    - RecSys serving & training: `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_quant_serve.aln`, `recsys_serve_pool.aln`, `recsys_sharded_4gpu.aln`, `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`, `recsys_emb_cache.aln`.
+    - RecSys serving & training: `init.aln`, `ple_cpu.aln`, `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_cli.aln`, `recsys_serve_http.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_quant_serve.aln`, `recsys_serve_pool.aln`, `recsys_sharded_4gpu.aln`, `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`, `recsys_emb_cache.aln`.
     - TBE & HSTU: `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`.
   - **Distributed training, online RL & collectives (9)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`, `tp4_70b_grpo.aln`, `tp4_70b_grpo_model.aln`, `tp4_70b_grpo_rollout.aln`, `recsys_overlap_sched.aln`, `recsys_sharded_overlap.aln`.
 
