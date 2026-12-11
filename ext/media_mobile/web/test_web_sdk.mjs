@@ -1003,6 +1003,34 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     }
   }
 
+  // Adversarial trap during size-discovery alien_wasm_alloc in decodeRegion & extractMeta must permanently poison instance.
+  for (const op of ['decodeRegion', 'extractMeta']) {
+    const mTrap = new AlienMediaWasm(fullBytes, { expectedProfile: 1, inCap: 65536, outCap: 16 });
+    const origExports = mTrap._exports;
+    mTrap._exports = {
+      ...origExports,
+      alien_wasm_alloc: () => {
+        throw new WebAssembly.RuntimeError('simulated alloc trap');
+      },
+    };
+    try {
+      assert.throws(
+        () => (op === 'decodeRegion' ? mTrap.decodeRegion(jpegOri6, 0, 0, 8, 4) : mTrap.extractMeta(jpegOri6)),
+        (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+        `${op} alloc trap must throw AlienMediaError(AMM_ERR_TRAPPED)`,
+      );
+      mTrap._exports = origExports;
+      assert.throws(
+        () => mTrap.probe(jpegOri6),
+        (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+        `${op} alloc trap must permanently poison instance`,
+      );
+    } finally {
+      mTrap._exports = origExports;
+      mTrap.dispose();
+    }
+  }
+
   // Live OOB trap (0n sentinel) on all 3 Wave 12 exports
   const oobPtr = e.memory.buffer.byteLength - 1;
   assert.equal(e.amm_wasm_probe(oobPtr, 2n, meta8Ptr), 0n);
