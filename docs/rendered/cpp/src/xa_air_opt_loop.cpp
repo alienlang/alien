@@ -311,8 +311,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -437,7 +436,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2887,9 +2891,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// shifted left by 3); else nil.
 [[nodiscard]] AlVal xa_air_opt_loop_idx(auto i, auto lp, auto iv, auto fx) {
   const auto l = xa_air_opt_loop_lin(i, al_sym("u"), lp, iv, fx, int64_t{0});
+  const auto su = al_if(al_truthy(al_at_c<2>(iv)), [&]() { return xa_air_opt_loop_idx_sar_u(i, iv, fx); }, [&]() { return nullptr; });
   const auto sa = xa_air_opt_loop_def_args(i, fx);
   if (!al_is_null(l)) {
     return al_list(l, al_sym("u"), nullptr);
+  } else if (!al_is_null(su)) {
+    return al_list(su, al_sym("u"), nullptr);
   } else if (!al_truthy(al_at_c<2>(iv))) {
     return nullptr;
   } else if (al_equal(xa_air_opt_loop_def_op(i, fx), "l.sar") &&
@@ -3357,7 +3364,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   }();
-  if (al_is_null(le)) {
+  if (al_is_null(le) || al_truthy(xa_air_opt_loop_short_trip_p(al_head(le), iv, fx, c))) {
     return nullptr;
   } else {
     const auto lim = al_head(le);
@@ -4100,11 +4107,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(rtn, "rt_fbip_i32_vec_set") ||
       al_equal(rtn, "rt_fbip_f32_vec_set") ||
       al_equal(rtn, "rt_fbip_u8_vec_set") ||
+      al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+      al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+      al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
       al_equal(rtn, "rt_b_i64_vec_set") ||
       al_equal(rtn, "rt_b_f64_vec_set") ||
       al_equal(rtn, "rt_b_i32_vec_set") ||
       al_equal(rtn, "rt_b_f32_vec_set") ||
-      al_equal(rtn, "rt_b_u8_vec_set")));
+      al_equal(rtn, "rt_b_u8_vec_set") ||
+      al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+      al_equal(rtn, "rt_b_u8_vec_set_u32") ||
+      al_equal(rtn, "rt_b_u8_vec_set_u56")));
 }
 
 /// Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto
