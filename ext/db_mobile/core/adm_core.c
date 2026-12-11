@@ -215,8 +215,9 @@ struct AdmDbHandle {
         char name[64];
         int64_t slot_tok;
     } mapped_segs[ADM_MAX_SEG_META];
-    uint32_t mapped_seg_count;
+    _Atomic uint32_t mapped_seg_count;
     _Atomic bool ckpt_cancel_req;
+    _Atomic uint32_t ckpt_phase; /* 0 = idle, 1 = cancellable, 2 = publishing */
 };
 
 typedef int64_t (*AdmExtCallFn)(AdmShell *sh, void *arg);
@@ -237,7 +238,7 @@ struct AdmShell {
     /* R1 direct per-thread handle ops (used when native engine is linked instead of serve_loop). */
     bool use_r1_direct;
     bool direct_caller_mode;
-    bool mmap_enabled;
+    _Atomic bool mmap_enabled;
     pthread_t owner_tid;
     int64_t (*r1_open)(void);
     int64_t (*r1_step)(int64_t h, void *req_ptr, int64_t req_len);
@@ -1044,7 +1045,7 @@ static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
     arg.flags = ADM_EXT_BYTES_REVOKE_QUAR;
     int64_t rc = 0;
     int32_t cst = shell_call_ext(db->shell, ext_cb_force_revoke_tag, &arg, &rc);
-    db->mapped_seg_count = 0u;
+    atomic_store_explicit(&db->mapped_seg_count, 0u, memory_order_release);
     if (cst != ADM_OK || rc != 0) {
         unmap_quarantine_mark(db->store_h.enc_name, db->store_h.ed_id);
         adm_store_mark_unmap_quarantine(&db->shell->store, db->store_h.enc_name, db->store_h.ed_id);
@@ -1163,10 +1164,12 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
 
 /* Record a mapped segment token on db->mapped_segs; fails closed (returns false) if 448-entry cap is full (Opus L20). */
 static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot_tok) {
-    if (db == NULL || name == NULL || slot_tok <= 0 || db->mapped_seg_count >= ADM_MAX_SEG_META) {
+    uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
+    if (db == NULL || name == NULL || slot_tok <= 0 || cur_n >= ADM_MAX_SEG_META) {
         return false;
     }
-    uint32_t idx = db->mapped_seg_count++;
+    uint32_t idx = cur_n;
+    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     snprintf(db->mapped_segs[idx].name, sizeof(db->mapped_segs[idx].name), "%s", name);
     db->mapped_segs[idx].slot_tok = slot_tok;
     return true;
@@ -1175,10 +1178,11 @@ static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot
 /* Revoke and remove one mapped segment by name BEFORE unlinkat (S6 invariant).
  * Requires cst == ADM_OK && rrc == 0 before removing entry or permitting unlink (Opus M10; Sol #3). */
 static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
-    if (db == NULL || name == NULL || db->mapped_seg_count == 0u) {
+    uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
+    if (db == NULL || name == NULL || cur_n == 0u) {
         return ADM_OK;
     }
-    for (uint32_t i = 0u; i < db->mapped_seg_count; i++) {
+    for (uint32_t i = 0u; i < cur_n; i++) {
         if (strcmp(db->mapped_segs[i].name, name) == 0) {
             ExtRevokeOneArg rarg;
             rarg.slot_tok = db->mapped_segs[i].slot_tok;
@@ -1193,8 +1197,8 @@ static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
                 }
                 return ADM_ERR_UNMAP_FAILED;
             }
-            db->mapped_segs[i] = db->mapped_segs[db->mapped_seg_count - 1u];
-            db->mapped_seg_count--;
+            db->mapped_segs[i] = db->mapped_segs[cur_n - 1u];
+            atomic_store_explicit(&db->mapped_seg_count, cur_n - 1u, memory_order_release);
             return ADM_OK;
         }
     }
@@ -1702,7 +1706,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         sh->ops = *ops;
         sh->use_r1_direct = false;
         sh->direct_caller_mode = false;
-        sh->mmap_enabled = false;
+        atomic_init(&sh->mmap_enabled, false);
     } else {
 #ifndef ADM_NO_NATIVE_ENGINE
         sh->ops.lib_init = alien_lib_init;
@@ -1722,7 +1726,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         sh->r1_close = adm_close_r1;
         sh->use_r1_direct = true;
         sh->direct_caller_mode = direct_caller;
-        sh->mmap_enabled = true;
+        atomic_init(&sh->mmap_enabled, true);
         sh->owner_tid = pthread_self();
 #else
         (void)direct_caller;
@@ -2057,22 +2061,22 @@ int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled) {
         return ADM_ERR_BAD_ARG;
     }
     /* Legacy adm_serve_loop strictly stays at mmap_enabled = false (Design section 1.2). */
-    shell->mmap_enabled = (shell->use_r1_direct && enabled);
+    atomic_store_explicit(&shell->mmap_enabled, (shell->use_r1_direct && enabled), memory_order_release);
     return ADM_OK;
 }
 
 bool adm_shell_mmap_enabled(const AdmShell *shell) {
-    return (shell != NULL) ? shell->mmap_enabled : false;
+    return (shell != NULL) ? atomic_load_explicit(&shell->mmap_enabled, memory_order_acquire) : false;
 }
 
 void adm_db_request_ckpt_cancel(AdmDbHandle *h) {
-    if (h != NULL) {
+    if (h != NULL && atomic_load_explicit(&h->ckpt_phase, memory_order_acquire) != 2u) {
         atomic_store_explicit(&h->ckpt_cancel_req, true, memory_order_release);
     }
 }
 
 uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h) {
-    return (h != NULL) ? h->mapped_seg_count : 0u;
+    return (h != NULL) ? atomic_load_explicit(&h->mapped_seg_count, memory_order_acquire) : 0u;
 }
 
 static int32_t map_seal_err(int64_t rc) {
@@ -2662,7 +2666,9 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     db->slot_reserved = true;
     db->reserved_bytes = stage1;
     db->db_incarnation_tag = atomic_fetch_add_explicit(&g_next_db_incarnation, 1u, memory_order_relaxed) + 1u;
+    atomic_init(&db->mapped_seg_count, 0u);
     atomic_init(&db->ckpt_cancel_req, false);
+    atomic_init(&db->ckpt_phase, 0u);
     if (shell->use_r1_direct && seal_cfg == NULL) {
         /* 0 (or -1) = follow shell default, 1 = force on, 2 = force off (Opus M17; Sol #23). */
         if (open_opts != NULL && open_opts->mmap_override == 2) {
@@ -2670,7 +2676,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         } else if (open_opts != NULL && open_opts->mmap_override == 1) {
             db->mmap_active = true;
         } else {
-            db->mmap_active = shell->mmap_enabled;
+            db->mmap_active = atomic_load_explicit(&shell->mmap_enabled, memory_order_acquire);
         }
     } else {
         db->mmap_active = false;
@@ -3116,7 +3122,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         }
         /* Fast zero-copy POSIX mmap path for immutable plaintext ADRS/ADMF segments in R1 direct mode. */
         if (fk == 0 && db->mmap_active && !db->sealed &&
-            db->mapped_seg_count < ADM_MAX_SEG_META &&
+            atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) < ADM_MAX_SEG_META &&
             (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH) &&
             fsz >= ADM_ADMS_MIN_BYTES && fsz <= ADM_ADMS_MAX_FILE_BYTES) {
             ExtMapAttachArg marg;
@@ -4942,7 +4948,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
          * if replacement backing cannot be admitted! */
         if (st == ADM_OK && h->mmap_active && written_seg_len >= ADM_ADMS_MIN_BYTES &&
             written_seg_len <= ADM_ADMS_MAX_FILE_BYTES) {
-            if (h->mapped_seg_count >= ADM_MAX_SEG_META) {
+            if (atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) >= ADM_MAX_SEG_META) {
                 st = ADM_ERR_CAPACITY_EXCEEDED;
             } else {
                 ExtMapAttachArg marg;
@@ -5010,7 +5016,9 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     }
 
     /* Final pre-manifest cancel check immediately before writing manifest slot (Sol #15). */
+    atomic_store_explicit(&h->ckpt_phase, 2u, memory_order_release);
     if (atomic_exchange_explicit(&h->ckpt_cancel_req, false, memory_order_acq_rel)) {
+        atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
         free(man_copy);
         abuf_free(&body);
         abandon_checkpoint_locked(h, seg_name, (reg_name_n > 0u) ? reg_name : NULL, false);
@@ -5021,6 +5029,8 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     /* Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
      * Any pending mapping is already tracked in h->mapped_segs and will be force-revoked on close/drain. */
     st = (int32_t)adm_store_handle_write_manifest_slot(&h->store_h, (int)tslot, man_copy, man_bytes_n);
+    atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
+    atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
     free(man_copy);
     if (st != ADM_OK) {
         body.len = 0u;

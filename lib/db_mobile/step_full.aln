@@ -120,30 +120,36 @@
                                  (put (fullstate-vec-tids st) sid tid) (fullstate-inc-seq st))
                  body)))))
 
-  ;; Reopen an `ADMH` v1 snapshot into a registered `VecSidecar` (empty snapshots restore as 0-shard sidecars).
-  (def- reopen-vec-admh ((st FullState) (sid i64) (tid i64) (mb i64) (raw str)) -> FullStepOut
+  ;; Reopen an `ADMH` v1 snapshot into a registered `VecSidecar` (derives tid from header when omitted; rejects mismatch).
+  (def- reopen-vec-admh ((st FullState) (sid i64) (has-tid bool) (req-tid i64) (mb i64) (raw str)) -> FullStepOut
     (match (vseg/admv-peek-header raw)
       ((res/Err ve) (vec-err-out st ve))
       ((res/Ok hdr)
-       (if (fx= (vseg/admvheader-n-nodes hdr) 0)
-         (match (vseg/admv-decode raw)
-           ((res/Err ve) (vec-err-out st ve))
-           ((res/Ok _)
-            (match (vc/vec-sidecar-new (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr) mb)
+       (let* ((htid (vseg/admvheader-tid hdr))
+              (tid (if has-tid req-tid htid)))
+         (cond
+           ((or (fx< tid 1) (and has-tid (not (fx= req-tid htid))))
+            (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header"))
+           ((fx= (vseg/admvheader-n-nodes hdr) 0)
+            (match (vseg/admv-decode raw)
               ((res/Err ve) (vec-err-out st ve))
-              ((res/Ok vs1)
-               (register-vec-sidecar st sid tid vs1
-                                     (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0))))))))
-         (match (vseg/admv-decode-to-shard raw 1)
-           ((res/Err ve) (vec-err-out st ve))
-           ((res/Ok pr)
-            (match (vc/vec-sidecar-from-shards (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr)
-                                               mb (list (car pr)) (cdr pr))
+              ((res/Ok _)
+               (match (vc/vec-sidecar-new (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr) mb)
+                 ((res/Err ve) (vec-err-out st ve))
+                 ((res/Ok vs1)
+                  (register-vec-sidecar st sid tid vs1
+                                        (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0)))))))))
+           (t
+            (match (vseg/admv-decode-to-shard raw 1)
               ((res/Err ve) (vec-err-out st ve))
-              ((res/Ok vs1)
-               (register-vec-sidecar st sid tid vs1
-                                     (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
-                                                   (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))
+              ((res/Ok pr)
+               (match (vc/vec-sidecar-from-shards (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr)
+                                                  mb (list (car pr)) (cdr pr))
+                 ((res/Err ve) (vec-err-out st ve))
+                 ((res/Ok vs1)
+                  (register-vec-sidecar st sid tid vs1
+                                        (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                                      (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))))
 
   ;; Handle vector OP-MAINTAIN actions 20..27 (requires READY & writable handle):
   ;; 20=register [20, sid, metric, dim, max-bytes, tid?]; 21=put [21, sid, pk, [f64...], tok-a, tok-b];
@@ -252,15 +258,16 @@
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState))
                      "adms: vec-reopen requires ready, writable, quiescent handle")
-           (let ((sid (sc/mv-as-int (vec-ref xs 1)))
-                 (mb (sc/mv-as-int (vec-ref xs 2)))
-                 (raw (sc/mv-as-bytes (vec-ref xs 3)))
-                 (tid (if (fx= (vec-len xs) 5) (sc/mv-as-int (vec-ref xs 4)) 1)))
+           (let* ((sid (sc/mv-as-int (vec-ref xs 1)))
+                  (mb (sc/mv-as-int (vec-ref xs 2)))
+                  (raw (sc/mv-as-bytes (vec-ref xs 3)))
+                  (has-tid (fx= (vec-len xs) 5))
+                  (tid (if has-tid (sc/mv-as-int (vec-ref xs 4)) 1)))
              (cond
                ((or (null sid) (null mb) (null raw) (null tid) (fx< sid 1) (fx< tid 1))
                 (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
                ((and (fx>= (len raw) 4) (equal (sub raw 0 4) (vseg/ADMH-MAGIC)))
-                (reopen-vec-admh st sid tid mb raw))
+                (reopen-vec-admh st sid has-tid tid mb raw))
                (t
                 (match (vc/vec-seg-decode raw)
                   ((res/Err ve) (vec-err-out st ve))
