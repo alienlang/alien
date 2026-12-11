@@ -28,10 +28,11 @@ extern "C" {
 #define ADSP_AU_EVENT_IMMEDIATE      INT64_MIN
 
 /* Bounded traversal ceilings (Phase 3 Design §4.3). */
-#define ADSP_AU_MAX_EVENTS_PER_CALL  256u
-#define ADSP_AU_MAX_SUFFIX_SCAN      2048u
-#define ADSP_AU_NOTE_OFF_DRAIN_CAP   16u
-#define ADSP_AU_MAX_CHANS            32u
+#define ADSP_AU_MAX_EVENTS_PER_CALL   256u
+#define ADSP_AU_MAX_SUFFIX_SCAN       2048u
+#define ADSP_AU_MAX_SUFFIX_NOTE_OFFS  64u
+#define ADSP_AU_NOTE_OFF_DRAIN_CAP    16u
+#define ADSP_AU_MAX_CHANS             32u
 
 /* Portable AudioBuffer mirror matching Apple's AudioBuffer layout. */
 struct adsp_au_buffer {
@@ -131,6 +132,18 @@ static inline int adsp_add_i64_u32_checked(int64_t a, uint32_t b, int64_t *out) 
 /* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design §4.3). */
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t);
 
+/* Pure C real-time AUv3 render helper for a caller that ALREADY holds `ctx->gate`
+ * (eliminates TOCTOU ctx-swap UAF between `pullInputBlock` and render on Apple hosts)
+ * with explicit `suffix_overflow` propagation for bounded Note-Off pre-filtering. */
+int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad,
+                               struct adsp_auv3_active_ctx *ctx,
+                               int64_t base_sample_time,
+                               uint32_t frame_count,
+                               const struct adsp_au_render_event *event_head,
+                               int suffix_overflow,
+                               const struct adsp_au_buffer_list *in_opt,
+                               struct adsp_au_buffer_list *output_data);
+
 /* Pure C real-time AUv3 render helper (zero ObjC, zero ARC/Swift, zero heap, zero locks, zero __atomic_* libcalls).
  * `in_opt` may be NULL for 0-input instruments; `output_data->buffers[c].data == NULL` assigns preallocated scratch. */
 int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
@@ -140,8 +153,8 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
                            const struct adsp_au_buffer_list *in_opt,
                            struct adsp_au_buffer_list *output_data);
 
-/* Same as adsp_auv3_render_c(), invoked with `ctx->gate` already admitted so the caller (e.g. AUv3 pullInputBlock
- * trampoline) holds one continuous gate span across input pull and render with zero TOCTOU/UAF window. */
+/* Same as adsp_auv3_render_ctx_c(..., suffix_overflow=0, ...), invoked with `ctx->gate` already admitted so the caller
+ * (e.g. AUv3 pullInputBlock trampoline) holds one continuous gate span across input pull and render with zero TOCTOU/UAF window. */
 int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
                                   struct adsp_auv3_active_ctx *ctx,
                                   int64_t base_sample_time,
