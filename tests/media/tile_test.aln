@@ -1,0 +1,808 @@
+;;; tests/media/tile_test.aln -- Comprehensive verification suite for Wave 12 Part C (media_tile & media_tile_geom).
+;;; Covers ROI bit-exactness, 48MP low-RAM crops, vertical halo (4:2:0, 4:4:0, subsampled RGB), DRI/SOF1/DHT-before-SOF,
+;;; work-budget adversarial floods, validate-tail, media-decode-strips, and full media-probe matrix.
+
+(import result :as res)
+(import image :as img)
+(import png :as png)
+(import png_decode :as pngd)
+(import jpeg :as jpg)
+(import jpeg_enc :as jenc)
+(import deflate :as defl)
+(import media_frame :as mf)
+(import media_image :as mimg)
+(import media_tile_geom :as mtg)
+(import media_tile :as mt)
+
+;; ---------------------------------------------------------------------------
+;; Small test assertion and binary construction helpers
+;; ---------------------------------------------------------------------------
+
+;; Fails the test immediately with diagnostic message if cond-val is false.
+(def- check ((cond-val bool) (msg str)) -> i64 (!io)
+  (if cond-val
+    0
+    (progn
+      (print (cat "FAIL: " msg))
+      (error msg))))
+
+;; Fails unless r is Err.
+(def- (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+  (match r
+    ((res/Err _) 0)
+    ((res/Ok _) (check nil (cat msg " (expected Err, got Ok)")))))
+
+;; Unwraps Ok or fails with msg + error text.
+(def- (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (progn (check nil (cat msg ": " e)) (error e)))))
+
+;; Big-endian 16-bit string.
+(def- u16be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Big-endian 32-bit string.
+(def- u32be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Little-endian 16-bit string.
+(def- u16le ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+;; Little-endian 24-bit string.
+(def- u24le ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255)))))
+
+;; Little-endian 32-bit string.
+(def- u32le ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+
+;; Tail-recursive helper pushing byte b n times into !strbuf.
+(def- repeat-byte-go ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (repeat-byte-go b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+;; Repeats byte b n times into a flat string.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-go b 0 n (strbuf-new (if (fx> n 0) n 1))))
+
+;; Tail-recursive helper building a list of n copies of s.
+(def- repeat-str-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat acc) (repeat-str-go s (fx+ i 1) n (cons s acc))))
+
+;; Repeats string s n times into a flat string.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-str-go s 0 n nil))
+
+;; Computes one CRC-32 entry.
+(def- crc32-step ((c i64) (b i64)) -> i64
+  (if (fx>= b 8) c (crc32-step (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ b 1))))
+
+;; Tail-recursive CRC-32 accumulator over s[i..n).
+(def- crc32-str-go ((s str) (i i64) (n i64) (c i64)) -> i64
+  (if (fx>= i n)
+    (fxxor c 4294967295)
+    (crc32-str-go s (fx+ i 1) n (fxxor (fxshr c 8) (crc32-step (fxand (fxxor c (byte s i)) 255) 0)))))
+
+;; Computes IEEE CRC-32 over string s.
+(def- crc32-str ((s str)) -> i64
+  (crc32-str-go s 0 (len s) 4294967295))
+
+;; Wraps a PNG chunk with length, 4-byte type, payload, and CRC-32.
+(def- png-chunk ((ctype str) (payload str)) -> str
+  (let ((body (cat ctype payload)))
+    (cat (u32be (len payload)) body (u32be (crc32-str body)))))
+
+;; Standard 8-byte PNG signature.
+(def- png-sig () -> str
+  (bytes-concat (list (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10))))
+
+;; Builds a PNG from IHDR fields and raw chunk list (excluding signature and IEND).
+(def- make-raw-png ((w i64) (h i64) (bd i64) (ct i64) (im i64) (extra-chunks (list str))) -> str
+  (let ((ihdr (png-chunk "IHDR" (cat (u32be w) (u32be h) (bytes-byte bd) (bytes-byte ct)
+                                     (bytes-byte 0) (bytes-byte 0) (bytes-byte im)))))
+    (bytes-concat (cons (png-sig) (cons ihdr (append extra-chunks (list (png-chunk "IEND" ""))))))))
+
+;; Builds a minimal little-endian TIFF payload with IFD0 orientation tag 0x0112 = ori.
+(def- make-exif-tiff ((ori i64)) -> str
+  (cat "II" (u16le 42) (u32le 8) (u16le 1) (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0) (u32le 0)))
+
+;; Builds a JPEG marker segment FF mk + length + payload.
+(def- jpg-seg ((mk i64) (payload str)) -> str
+  (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload))
+
+;; Copies ROI rows 0..rh-1 from full frame buffer buf into dst.
+(def- oracle-slice-rows ((buf u8-vec) (rs i64) (bpp i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                         (y i64) (d !u8-vec)) -> u8-vec
+  (if (fx>= y rh)
+    d
+    (let ((soff (fx+ (fx* (fx+ ry y) rs) (fx* rx bpp)))
+          (doff (fx* y (fx* rw bpp))))
+      (oracle-slice-rows buf rs bpp rx ry rw rh (fx+ y 1) (u8-vec-copy d doff buf soff (fx* rw bpp))))))
+
+;; Chunk-aware ROI slice from full-frame img/Image converted to mf/Frame (oracle for bit-exactness).
+(def- oracle-slice-image ((im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)) -> mf/Frame (!io)
+  (let* ((full-fr (unwrap-ok (mimg/image-to-frame im (mf/frame-default-limits)) "oracle image-to-frame"))
+         (pl (mf/frame-plane full-fr 0))
+         (buf (mf/frame-buffer full-fr 0))
+         (bpp (mf/plane-pixel-stride pl))
+         (rs (mf/plane-row-stride pl))
+         (out-nb (fx* (fx* rw rh) bpp))
+         (dst (oracle-slice-rows buf rs bpp rx ry rw rh 0 (u8-vec-make out-nb 0))))
+    (unwrap-ok (mf/frame-make-packed rw rh (mf/frame-format full-fr) dst
+                                     (mf/frame-limits rw rh (fx* rw rh) out-nb))
+               "oracle frame-make-packed")))
+
+;; Verifies media-decode-region matches full-frame oracle byte-for-byte.
+(def- verify-roi-vs-image ((data str) (im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)
+                           (lim mt/TileLimits) (label str)) -> i64 (!io)
+  (let ((got (unwrap-ok (mt/media-decode-region data rx ry rw rh lim) (cat label " region")))
+        (want (oracle-slice-image im rx ry rw rh)))
+    (check (mf/frame-equal? got want) (cat label " pixel mismatch"))))
+
+;; Fills one row y of deterministic pattern image into affine dst.
+(def- fill-pattern-row ((w i64) (ch i64) (y i64) (x i64) (d !u8-vec)) -> !u8-vec
+  (if (fx>= x w)
+    d
+    (let* ((band (if (fx< y 16) 10 230))
+           (off (fx* (fx+ (fx* y w) x) ch))
+           (r (fxand (fx+ (fx+ band (fx* x 7)) (fx* y 13)) 255))
+           (g (fxand (fx+ (fx- 255 band) (fx* x 11)) 255))
+           (b (fxand (fx+ (fx* x 5) (fx* y 19)) 255)))
+      (cond
+        ((fx= ch 1) (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set d off r)))
+        ((fx= ch 3)
+         (let* (((a1 !u8-vec) (u8-vec-set d off r))
+                ((a2 !u8-vec) (u8-vec-set a1 (fx+ off 1) g)))
+           (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set a2 (fx+ off 2) b))))
+        (t (let* (((a1 !u8-vec) (u8-vec-set d off r))
+                  ((a2 !u8-vec) (u8-vec-set a1 (fx+ off 1) g))
+                  ((a3 !u8-vec) (u8-vec-set a2 (fx+ off 2) b)))
+             (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set a3 (fx+ off 3) (fxand (fx+ (fx+ x y) 128) 255)))))))))
+
+;; Fills all rows 0..h-1 of deterministic pattern image into dst.
+(def- fill-pattern-img ((w i64) (h i64) (ch i64) (y i64) (d !u8-vec)) -> u8-vec
+  (if (fx>= y h) d (fill-pattern-img w h ch (fx+ y 1) (fill-pattern-row w ch y 0 d))))
+
+;; Generates a deterministic patterned RGB8/Gray8/RGBA8 Image with sharp row transitions at y=15/16.
+(def- make-pattern-image ((w i64) (h i64) (ch i64)) -> img/Image (!io)
+  (let* ((nb (fx* (fx* w h) ch))
+         (buf (fill-pattern-img w h ch 0 (u8-vec-make nb 0)))
+         (cs (cond ((fx= ch 1) 'gray) ((fx= ch 3) 'rgb) (t 'rgba))))
+    (unwrap-ok (img/image-make-cs w h ch 8 cs buf) "make-pattern-image")))
+
+;; ---------------------------------------------------------------------------
+;; Minimal synthetic JPEG builder for custom subsampling, SOF1, RGB, DRI, 48MP
+;; ---------------------------------------------------------------------------
+
+;; Minimal 1-bit Huffman table: code 0 (len 1) -> sym 0, code 10 (len 2) -> sym 1, code 110 (len 3) -> sym 2.
+(def- tiny-dht-payload ((tc i64) (th i64)) -> str
+  (cat (bytes-byte (fxor (fxshl tc 4) th))
+       (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (repeat-byte 0 13)
+       (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)))
+
+;; Builds a 64-entry all-16 DQT payload for table id tq.
+(def- flat-dqt ((tq i64) (qval i64)) -> str
+  (cat (bytes-byte tq) (repeat-byte qval 64)))
+
+;; Serializes SOF component descriptors into a flat string.
+(def- enc-sof-comps ((cs (list (vec i64))) (acc (list str))) -> str
+  (if (null cs)
+    (bytes-concat (reverse acc))
+    (let ((c (car cs)))
+      (enc-sof-comps (cdr cs)
+                     (cons (cat (bytes-byte (vec-ref c 0))
+                                (bytes-byte (fxor (fxshl (vec-ref c 1) 4) (vec-ref c 2)))
+                                (bytes-byte (vec-ref c 3)))
+                           acc)))))
+
+;; Serializes SOS component selectors (table 0/0) into a flat string.
+(def- enc-sos-comps ((cs (list (vec i64))) (acc (list str))) -> str
+  (if (null cs)
+    (bytes-concat (reverse acc))
+    (enc-sos-comps (cdr cs) (cons (cat (bytes-byte (vec-ref (car cs) 0)) (bytes-byte 0)) acc))))
+
+;; Builds a complete minimal JPEG with custom SOF marker, comps ((id h v qt)...), DRI, Adobe APP14, and entropy bytes.
+(def- build-custom-jpeg ((sof-mk i64) (w i64) (h i64) (comps (list (vec i64)))
+                         (dri i64) (dht-before-sof bool) (adobe-tf i64) (entropy str)
+                         (trailing str)) -> str
+  (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+         (dht (jpg-seg 196 (cat (tiny-dht-payload 0 0) (tiny-dht-payload 1 0))))
+         (nf (length comps))
+         (sof-comps (enc-sof-comps comps nil))
+         (sof (jpg-seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) sof-comps)))
+         (dri-seg (if (fx> dri 0) (jpg-seg 221 (u16be dri)) ""))
+         (app14 (if (fx>= adobe-tf 0)
+                  (jpg-seg 238 (cat "Adobe" (u16be 100) (u16be 0) (u16be 0) (bytes-byte adobe-tf)))
+                  ""))
+         (sos-comps (enc-sos-comps comps nil))
+         (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+    (cat (bytes-byte 255) (bytes-byte 216)
+         app14 dqt
+         (if dht-before-sof (cat dht sof) (cat sof dht))
+         dri-seg sos entropy trailing)))
+
+;; Tail-recursive bit packer for stuffed JPEG entropy bytes.
+(def- pack-jpeg-bits-go ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
+  (if (null bs)
+    (if (fx> cnt 0)
+      (let* ((b (fxor (fxshl cur (fx- 8 cnt)) (fx- (fxshl 1 (fx- 8 cnt)) 1)))
+             ((sb1 !strbuf) (strbuf-push-byte! sb b))
+             ((sb2 !strbuf) (if (fx= b 255) (strbuf-push-byte! sb1 0) sb1)))
+        (strbuf-to-str sb2))
+      (strbuf-to-str sb))
+    (let ((cur1 (fxor (fxshl cur 1) (car bs))) (cnt1 (fx+ cnt 1)))
+      (if (fx= cnt1 8)
+        (let* (((sb1 !strbuf) (strbuf-push-byte! sb cur1))
+               ((sb2 !strbuf) (if (fx= cur1 255) (strbuf-push-byte! sb1 0) sb1)))
+          (pack-jpeg-bits-go (cdr bs) 0 0 sb2))
+        (pack-jpeg-bits-go (cdr bs) cur1 cnt1 sb)))))
+
+;; Encodes a sequence of bits (MSB-first) into stuffed JPEG entropy bytes (padding trailing bits with 1s).
+(def- pack-jpeg-bits ((bits (list i64))) -> str
+  (pack-jpeg-bits-go bits 0 0 (strbuf-new 256)))
+
+;; Emits bits for a DC-only block with diff in {-3, -2, -1, 0, 1, 2, 3} under tiny-dht-payload.
+(def- dc-only-bits ((diff i64)) -> (list i64)
+  (cond
+    ((fx= diff 0) (list 0 0))
+    ((fx= diff 1) (list 1 0 1 0))
+    ((fx= diff -1) (list 1 0 0 0))
+    ((fx= diff 2) (list 1 1 0 1 0 0))
+    ((fx= diff 3) (list 1 1 0 1 1 0))
+    ((fx= diff -2) (list 1 1 0 0 1 0))
+    (t (list 1 1 0 0 0 0))))
+
+;; Appends blks-per-mcu DC-only blocks to reversed bit list acc (first block gets diff, rest 0).
+(def- append-mcu-bits ((b i64) (blks i64) (diff i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b blks)
+    acc
+    (append-mcu-bits (fx+ b 1) blks diff (append (reverse (dc-only-bits (if (fx= b 0) diff 0))) acc))))
+
+;; Tail-recursive entropy builder for sharp MCU-row-0 vs MCU-row-1 boundary test.
+(def- sharp-ent-go ((m i64) (tot i64) (mcu-cols i64) (blks i64) (dri i64) (rleft i64) (ridx i64)
+                    (bits (list i64)) (segs (list str))) -> str
+  (if (fx>= m tot)
+    (bytes-concat (reverse (cons (pack-jpeg-bits (reverse bits)) segs)))
+    (let* ((my (fx/ m mcu-cols))
+           (mx (fxmod m mcu-cols))
+           (diff (cond ((and (fx= my 0) (fx= mx 0)) 3)
+                       ((and (fx= my 1) (fx= mx 0)) -3)
+                       (t 0)))
+           (mbits (append-mcu-bits 0 blks diff bits))
+           (nm (fx+ m 1)))
+      (if (and (fx> dri 0) (fx= rleft 1) (fx< nm tot))
+        (let ((chunk (cat (pack-jpeg-bits (reverse mbits)) (bytes-byte 255) (bytes-byte (fx+ 208 (fxand ridx 7))))))
+          (sharp-ent-go nm tot mcu-cols blks dri dri (fxand (fx+ ridx 1) 7) nil (cons chunk segs)))
+        (sharp-ent-go nm tot mcu-cols blks dri (if (fx> dri 0) (fx- rleft 1) 0) ridx mbits segs)))))
+
+;; Generates entropy bytes for a custom JPEG where MCU row 0 has DC +3 and MCU row 1 has DC -3 (sharp boundary!).
+(def- make-sharp-boundary-entropy ((mcu-cols i64) (mcu-rows i64) (blks-per-mcu i64) (dri i64)) -> str
+  (sharp-ent-go 0 (fx* mcu-cols mcu-rows) mcu-cols blks-per-mcu dri dri 0 nil nil))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 1: media_tile_geom pure predicates & 61-bit boundary probes
+;; ---------------------------------------------------------------------------
+
+;; Tests all 6 pure media_tile_geom predicates including boundary and overflow probes.
+(def- test-geom () -> i64 (!io)
+  (check (mtg/roi-valid? 8000 6000 0 0 512 512) "roi-valid basic")
+  (check (mtg/roi-valid? 32768 32768 32767 32767 1 1) "roi-valid max corner")
+  (check (not (mtg/roi-valid? 8000 6000 7489 0 512 512)) "roi-valid rx+rw > iw")
+  (check (not (mtg/roi-valid? 8000 6000 -1 0 1 1)) "roi-valid neg rx")
+  (check (not (mtg/roi-valid? 32769 10 0 0 1 1)) "roi-valid iw > 32768")
+  (check (not (mtg/roi-valid? 100 100 0 0 0 10)) "roi-valid rw=0")
+  (check (mtg/roi-admit? 512 512 4 16777216 16777216) "roi-admit 512x512 RGBA")
+  (check (not (mtg/roi-admit? 512 512 2 16777216 16777216)) "roi-admit bpp=2 rejected")
+  (check (not (mtg/roi-admit? 2048 2048 4 16777216 16777215)) "roi-admit 1 byte under")
+  (check (mtg/roi-pixel-offset-ok? 512 512 3 511 511) "roi-pixel-offset max")
+  (check (not (mtg/roi-pixel-offset-ok? 512 512 3 512 0)) "roi-pixel-offset x==rw")
+  (check (fx= (mtg/strip-height-for 100 0 7) 7) "strip-height normal")
+  (check (fx= (mtg/strip-height-for 100 98 7) 2) "strip-height tail")
+  (check (mtg/tile-png-work-mem-ok? 8000 1 1 16777216) "png-work-mem 48MP")
+  (check (not (mtg/tile-png-work-mem-ok? 8000 1 16385 16777216)) "png-work-mem >16384 spans")
+  (check (mtg/tile-jpeg-work-mem-ok? 8000 2 16777216) "jpeg-work-mem 48MP")
+  (check (not (mtg/tile-jpeg-work-mem-ok? 8000 2 (fx- (mt/tile-jpeg-scratch-bytes 8000 2) 1))) "jpeg-work-mem 1 under")
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test Group 2: PNG & JPEG ROI bit-exactness (incl. vertical halo, DRI, SOF1, RGB, 4:1:1)
+;; ---------------------------------------------------------------------------
+
+;; Builds filtered raw scanline bytes for a 21x19 Palette8 test image.
+(def- make-pal-rows-x ((y i64) (x i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= x 21) sb (make-pal-rows-x y (fx+ x 1) (strbuf-push-byte! sb (fxand (fx+ x y) 3)))))
+
+;; Builds all 19 filtered scanlines for the Palette8 test image.
+(def- make-pal-rows ((y i64) (sb !strbuf)) -> str
+  (if (fx>= y 19)
+    (strbuf-to-str sb)
+    (make-pal-rows (fx+ y 1) (make-pal-rows-x y 0 (strbuf-push-byte! sb 0)))))
+
+;; Tests PNG ROI bit-exactness across Gray8, RGB8, RGBA8, Palette8 (w/ and w/o tRNS), and odd dims.
+(def- test-png-roi-parity () -> i64 (!io)
+  (let ((lim (mt/tile-default-limits)))
+    ;; Gray8, RGB8, RGBA8 odd dimensions 37x35
+    (let* ((ig (make-pattern-image 37 35 1))
+           (pg (unwrap-ok (png/png-encode ig) "enc gray8"))
+           (ir (make-pattern-image 37 35 3))
+           (pr (unwrap-ok (png/png-encode ir) "enc rgb8"))
+           (ia (make-pattern-image 37 35 4))
+           (pa (unwrap-ok (png/png-encode ia) "enc rgba8")))
+      (verify-roi-vs-image pg ig 0 0 11 9 lim "png-gray-tl")
+      (verify-roi-vs-image pg ig 13 15 1 1 lim "png-gray-1x1")
+      (verify-roi-vs-image pr ir 10 12 19 17 lim "png-rgb-mid")
+      (verify-roi-vs-image pr ir 30 28 7 7 lim "png-rgb-br")
+      (verify-roi-vs-image pa ia 5 7 25 23 lim "png-rgba-mid"))
+    ;; Palette8 with and without tRNS
+    (let* ((plte (cat (bytes-byte 200) (bytes-byte 10) (bytes-byte 20)
+                      (bytes-byte 30) (bytes-byte 210) (bytes-byte 40)
+                      (bytes-byte 50) (bytes-byte 60) (bytes-byte 220)
+                      (bytes-byte 240) (bytes-byte 250) (bytes-byte 15)))
+           (trns (cat (bytes-byte 255) (bytes-byte 128) (bytes-byte 64)))
+           (raw-rows (make-pal-rows 0 (strbuf-new 512)))
+           (z (defl/zlib-compress-level raw-rows 1))
+           (p-no-t (make-raw-png 21 19 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "IDAT" z))))
+           (p-trns (make-raw-png 21 19 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "tRNS" trns) (png-chunk "IDAT" z))))
+           (im-no-t (unwrap-ok (pngd/png-decode-image p-no-t) "dec pal8"))
+           (im-trns (unwrap-ok (pngd/png-decode-image p-trns) "dec pal8+trns")))
+      (verify-roi-vs-image p-no-t im-no-t 3 4 15 11 lim "png-pal8")
+      (verify-roi-vs-image p-trns im-trns 2 5 17 13 lim "png-pal8-trns")))
+  0)
+
+;; Tests JPEG ROI bit-exactness across 4:2:0, 4:4:0, subsampled RGB (R=1x1,G=1x2,B=1x2), DRI, SOF1, Gray8 h2v2, RGB, 4:1:1.
+(def- test-jpeg-roi-parity () -> i64 (!io)
+  (let ((lim (mt/tile-default-limits))
+        (jopts (jpg/jpeg-default-opts)))
+    ;; 1. Standard encoded 4:2:0 JPEG with odd dims 45x43 + sharp row jump at y=15/16
+    (let* ((im (make-pattern-image 45 43 3))
+           (jb (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 90 'y420 nil 0 4194304)) "enc 420"))
+           (dec (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb jopts) "dec 420"))))
+      (verify-roi-vs-image jb dec 0 0 17 17 lim "jpg-420-tl")
+      (verify-roi-vs-image jb dec 10 15 1 1 lim "jpg-420-ry15")
+      (verify-roi-vs-image jb dec 10 16 1 1 lim "jpg-420-ry16")
+      (verify-roi-vs-image jb dec 12 14 21 19 lim "jpg-420-mid")
+      (verify-roi-vs-image jb dec 35 33 10 10 lim "jpg-420-br"))
+    ;; 2. DRI == mcu_w (exact row-boundary restart) AND DRI not dividing mcu_w
+    (let* ((im (make-pattern-image 80 48 3))
+           (jb-eq (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 85 'y420 nil 5 4194304)) "enc dri=mcu_w"))
+           (dec-eq (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-eq jopts) "dec dri=mcu_w")))
+           (jb-nd (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 85 'y420 nil 3 4194304)) "enc dri=3"))
+           (dec-nd (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-nd jopts) "dec dri=3"))))
+      (verify-roi-vs-image jb-eq dec-eq 8 15 40 18 lim "jpg-dri-eq")
+      (verify-roi-vs-image jb-nd dec-nd 8 15 40 18 lim "jpg-dri-nd"))
+    ;; 3. 4:4:0 YCbCr (v0=2, v1=1, v2=1) at ry=15 and ry=16
+    (let* ((ent (make-sharp-boundary-entropy 4 3 4 0))
+           (jb (build-custom-jpeg 192 32 48 (list (vec 1 1 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                  0 nil -1 ent (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb jopts) "dec 440"))))
+      (verify-roi-vs-image jb dec 5 15 1 1 lim "jpg-440-ry15")
+      (verify-roi-vs-image jb dec 5 16 1 1 lim "jpg-440-ry16")
+      (verify-roi-vs-image jb dec 3 12 20 20 lim "jpg-440-mid"))
+    ;; 4. Subsampled RGB (R=1x1, G=1x2, B=1x2, Adobe transform=0) at ry=15 and ry=16!
+    (let* ((ent (make-sharp-boundary-entropy 4 3 5 0))
+           (jb (build-custom-jpeg 192 32 48 (list (vec 82 1 1 0) (vec 71 1 2 0) (vec 66 1 2 0))
+                                  0 nil 0 ent (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb jopts) "dec sub-rgb"))))
+      (verify-roi-vs-image jb dec 7 15 1 1 lim "jpg-subrgb-ry15")
+      (verify-roi-vs-image jb dec 7 16 1 1 lim "jpg-subrgb-ry16")
+      (verify-roi-vs-image jb dec 2 10 24 24 lim "jpg-subrgb-mid"))
+    ;; 5. DHT-before-SOF + SOF1 (Extended Sequential) + RGB 'R','G','B' IDs + 4:1:1 + Gray8 h=2,v=2
+    (let* ((ent1 (make-sharp-boundary-entropy 2 2 6 0))
+           (jb-sof1 (build-custom-jpeg 193 32 32 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                       0 t -1 ent1 (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec-sof1 (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-sof1 jopts) "dec sof1")))
+           (ent-rgb (make-sharp-boundary-entropy 3 3 3 0))
+           (jb-rgb (build-custom-jpeg 192 24 24 (list (vec 82 1 1 0) (vec 71 1 1 0) (vec 66 1 1 0))
+                                      0 nil -1 ent-rgb (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec-rgb (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-rgb jopts) "dec rgb-ids")))
+           (ent-411 (make-sharp-boundary-entropy 2 3 6 0))
+           (jb-411 (build-custom-jpeg 192 64 24 (list (vec 1 4 1 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                      0 nil -1 ent-411 (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec-411 (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-411 jopts) "dec 411")))
+           (ent-g22 (make-sharp-boundary-entropy 3 3 1 0))
+           (jb-g22 (build-custom-jpeg 192 24 24 (list (vec 1 2 2 0))
+                                      0 nil -1 ent-g22 (cat (bytes-byte 255) (bytes-byte 217))))
+           (dec-g22 (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode-opts jb-g22 jopts) "dec g22"))))
+      (verify-roi-vs-image jb-sof1 dec-sof1 4 4 20 20 lim "jpg-sof1-dht-before-sof")
+      (verify-roi-vs-image jb-rgb dec-rgb 2 2 16 16 lim "jpg-rgb-ids")
+      (verify-roi-vs-image jb-411 dec-411 10 4 30 16 lim "jpg-411")
+      (verify-roi-vs-image jb-g22 dec-g22 3 5 15 13 lim "jpg-gray-h2v2")))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test Group 3: Real 48MP (8000x6000) Low-RAM 512x512 Crop + 16,384-Span IDAT
+;; ---------------------------------------------------------------------------
+
+;; Computes Adler-32 over n zero bytes in O(1) time (all-zero filtered PNG rows!).
+(def- adler32-zeros ((n i64)) -> i64
+  (let* ((s1 1)
+         (s2 (fxmod n 65521)))
+    (fxor (fxshl s2 16) s1)))
+
+;; Flushes remaining bits in fixed-Huffman zero-zlib stream and appends Adler-32.
+(def- zero-zlib-flush ((n i64) (b i64) (c i64) (sb !strbuf)) -> str
+  (if (fx<= c 0)
+    (cat (strbuf-to-str sb) (u32be (adler32-zeros n)))
+    (zero-zlib-flush n (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+;; Drains full bytes from (b, c) into sb and continues zero-zlib-go.
+(def- zero-zlib-drain ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+  (if (fx< c 8)
+    (zero-zlib-go n rem b c sb)
+    (zero-zlib-drain n rem (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+;; Emits fixed-Huffman distance-1 len-258 matches / literal-0 bytes for rem remaining zeros.
+(def- zero-zlib-go ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+  (cond
+    ((fx<= rem 0) (zero-zlib-flush n b (fx+ c 7) sb))
+    ((fx>= rem 258) (zero-zlib-drain n (fx- rem 258) (fxor b (fxshl 163 c)) (fx+ c 13) sb))
+    (t (zero-zlib-drain n (fx- rem 1) (fxor b (fxshl 12 c)) (fx+ c 8) sb))))
+
+;; Emits a minimal valid fixed-Huffman zlib stream decompressing to n zero bytes (uses distance-1 len-258 matches).
+(def- make-zero-zlib ((n i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 65536))
+         ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb0 120) 156)))
+    (zero-zlib-go n (fx- n 1) (fxor 3 (fxshl 12 3)) 11 sb1)))
+
+;; Prepends k copies of chunk s onto acc.
+(def- prepend-n ((s str) (k i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0) acc (prepend-n s (fx- k 1) (cons s acc))))
+
+;; Tests 48MP (8000x6000) 512x512 crop for BOTH Baseline JPEG and PNG under 16 MiB scratch + near-cap/1-under + 16,384 IDATs.
+(def- test-48mp-and-scratch-caps () -> i64 (!io)
+  (let ((lim16 (mt/tile-default-limits)))
+    ;; 1. 48MP (8000x6000) Baseline 4:2:0 JPEG: 500x375 = 187,500 MCUs, 6 blocks/MCU, 12 zero bits/MCU = 281,250 B!
+    (let* ((ent48 (repeat-byte 0 281250))
+           (jpg48 (build-custom-jpeg 192 8000 6000 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                     0 nil -1 ent48 (cat (bytes-byte 255) (bytes-byte 217))))
+           (fr (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim16) "48MP JPEG 512x512"))
+           (exact-cap (mt/tile-jpeg-scratch-bytes 8000 2))
+           (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+           (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+      (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                  (eq (mf/frame-format fr) 'rgb8)) "48MP JPEG dims/fmt")
+      (check (fx<= exact-cap 16777216) "48MP JPEG scratch <= 16 MiB")
+      (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim-exact) "48MP JPEG exact cap")
+      (check-err (mt/media-decode-region jpg48 3744 2744 512 512 lim-under) "48MP JPEG 1-under cap"))
+    ;; 2. 48MP (8000x6000) Gray8 PNG: 6000 * 8001 = 48,006,000 filtered zero bytes!
+    (let* ((z48 (make-zero-zlib 48006000))
+           (png48 (make-raw-png 8000 6000 8 0 0 (list (png-chunk "IDAT" z48))))
+           (fr (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim16) "48MP PNG 512x512"))
+           (exact-cap (mt/tile-png-scratch-bytes 8000 1 1))
+           (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+           (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+      (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                  (eq (mf/frame-format fr) 'gray8)) "48MP PNG dims/fmt")
+      (check (fx= (u8-vec-ref (mf/frame-buffer fr 0) 0) 0) "48MP PNG pixel 0")
+      (check (fx<= exact-cap 16777216) "48MP PNG scratch <= 16 MiB")
+      (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim-exact) "48MP PNG exact cap")
+      (check-err (mt/media-decode-region png48 3744 2744 512 512 lim-under) "48MP PNG 1-under cap"))
+    ;; 3. 16,384-span fragmented IDAT near-cap acceptance, 1-under refusal, and 16,385-span refusal
+    (let* ((z1 (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 42)) 1))
+           (empty-idat (png-chunk "IDAT" ""))
+           (idats-16384 (cons (png-chunk "IDAT" z1) (prepend-n empty-idat 16383 nil)))
+           (p-16384 (make-raw-png 1 1 8 0 0 idats-16384))
+           (p-16385 (make-raw-png 1 1 8 0 0 (cons empty-idat idats-16384)))
+           (sc-cap (mt/tile-png-scratch-bytes 1 1 16384))
+           (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 sc-cap 536870912 nil))
+           (lim-bad (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- sc-cap 1) 536870912 nil)))
+      (unwrap-ok (mt/media-decode-region p-16384 0 0 1 1 lim-ok) "16384 IDAT exact cap")
+      (check-err (mt/media-decode-region p-16384 0 0 1 1 lim-bad) "16384 IDAT 1-under cap")
+      (check-err (mt/media-decode-region p-16385 0 0 1 1 lim16) "16385 IDAT rejected")))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test Group 4: Adversarial Work-Budget Refusals & validate-tail Tests
+;; ---------------------------------------------------------------------------
+
+;; Emits one non-final empty dynamic DEFLATE block (bfinal=0, btype=10, HLIT=257, HDIST=1, HCLEN=4, lit256 len=1, EOB=0).
+(def- empty-dyn-block-bits () -> (list i64)
+  (list 0 0 1                         ;; bfinal=0, btype=10 (LSB-first: 0, 1)
+        0 0 0 0 0                     ;; hlit=0 (257)
+        0 0 0 0 0                     ;; hdist=0 (1)
+        0 1 1 1                       ;; hclen=14 (18 clens, LSB-first: 0,1,1,1)
+        0 0 0  0 0 0  1 0 0           ;; cl[16]=0, cl[17]=0, cl[18]=1
+        0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[0,8,7,9]=0
+        0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[6,10,5,11]=0
+        0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[4,12,3,13]=0
+        0 0 0  0 0 0  1 0 0           ;; cl[2]=0, cl[14]=0, cl[1]=1
+        0                             ;; lit 0 len = 1 (sym 1 = code 0)
+        1  1 1 1 1 1 1 1              ;; sym 18 (code 1) + 127 (138 zeros: lits 1..138)
+        1  0 1 0 1 0 1 1              ;; sym 18 (code 1) + 106 (117 zeros: lits 139..255)
+        0                             ;; lit 256 len = 1 (sym 1 = code 0)
+        0                             ;; dist 0 len = 1 (sym 1 = code 0)
+        1))                           ;; EOB (lit 256 = code 1)
+
+;; Packs LSB-first bit list into a zlib stream prefixed with k empty dynamic blocks + final 1-byte stored block.
+(def- pack-lsb-bits ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
+  (if (null bs)
+    (let (((sb1 !strbuf) (if (fx> cnt 0) (strbuf-push-byte! sb cur) sb)))
+      (strbuf-to-str sb1))
+    (let ((cur1 (fxor cur (fxshl (car bs) cnt))) (cnt1 (fx+ cnt 1)))
+      (if (fx= cnt1 8)
+        (pack-lsb-bits (cdr bs) 0 0 (strbuf-push-byte! sb cur1))
+        (pack-lsb-bits (cdr bs) cur1 cnt1 sb)))))
+
+;; Repeats a bit list k times.
+(def- repeat-bits ((unit (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (repeat-bits unit (fx- k 1) (append unit acc))))
+
+;; Builds a valid 1x1 Gray8 PNG whose zlib stream starts with k empty dynamic DEFLATE blocks.
+(def- make-empty-dyn-png ((k i64)) -> str
+  (let* ((dyn-bits (repeat-bits (empty-dyn-block-bits) k nil))
+         ;; Final fixed block emitting 2 zero bytes (0x00 filter, 0x00 pixel) + EOB
+         (fin-bits (list 1 1 0                          ;; bfinal=1, btype=01
+                         0 0 1 1 0 0 0 0                ;; lit 0 (rev of 0x30 = 0x0C: 0,0,1,1,0,0,0,0)
+                         0 0 1 1 0 0 0 0                ;; lit 0
+                         0 0 0 0 0 0 0))                ;; EOB
+         (body (pack-lsb-bits (append dyn-bits fin-bits) 0 0 (strbuf-new 1024)))
+         (z (cat (bytes-byte 120) (bytes-byte 156) body (u32be (adler32-zeros 2)))))
+    (make-raw-png 1 1 8 0 0 (list (png-chunk "IDAT" z)))))
+
+;; Tests JPEG DHT-flood, header 0xFF-fill flood, in-scan 0xFF-fill-before-RSTm, PNG empty-block & wide-row work refusals.
+(def- test-adversarial-work () -> i64 (!io)
+  ;; 1. JPEG DHT-flood (> 64 DHT tables)
+  (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+         (one-dht (jpg-seg 196 (tiny-dht-payload 0 0)))
+         (dhts-65 (repeat-str one-dht 65))
+         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-byte 1) (bytes-byte 1) (bytes-byte 17) (bytes-byte 0))))
+         (sos (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (jb-flood (cat (bytes-byte 255) (bytes-byte 216) dqt dhts-65 sof sos (bytes-byte 0) (bytes-byte 255) (bytes-byte 217))))
+    (check-err (mt/media-decode-region jb-flood 0 0 8 8 (mt/tile-default-limits)) "DHT flood >64 rejected"))
+  ;; 2. JPEG header 0xFF-fill-flood under tight work budget
+  (let* ((ff-fill (repeat-byte 255 4000))
+         (jb-ff (cat (bytes-byte 255) (bytes-byte 216) ff-fill (bytes-byte 217)))
+         (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 1000 nil)))
+    (check-err (mt/media-decode-region jb-ff 0 0 1 1 lim-tight) "header 0xFF fill flood rejected"))
+  ;; 3. JPEG in-scan 0xFF-fill-before-RST0 under tight work budget
+  (let* ((ent-ff (cat (bytes-byte 0) (repeat-byte 255 5000) (bytes-byte 208) (bytes-byte 0)))
+         (jb-rst-ff (build-custom-jpeg 192 16 8 (list (vec 1 1 1 0)) 1 nil -1 ent-ff
+                                       (cat (bytes-byte 255) (bytes-byte 217))))
+         (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 50000 nil))
+         (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 6500 nil)))
+    (unwrap-ok (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-ok) "in-scan 0xFF before RST0 passes with budget")
+    (check-err (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-tight) "in-scan 0xFF before RST0 rejected when tight"))
+  ;; 4. PNG upfront block reserve refusal when max-work < 67*2048 + header
+  (let* ((p1 (unwrap-ok (png/png-encode (make-pattern-image 8 8 1)) "enc 8x8"))
+         (lim-low (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 100000 nil)))
+    (check-err (mt/media-decode-region p1 0 0 4 4 lim-low) "PNG upfront block reserve rejected"))
+  ;; 5. PNG wide-row row-work refusal (row_bytes = 8000, tight rem_work right after block reserve)
+  (let* ((z1 (make-zero-zlib 8001))
+         (pw (make-raw-png 8000 1 8 0 0 (list (png-chunk "IDAT" z1))))
+         ;; Header=33 + IDAT=12 + IEND=12 = 57; block-reserve = 67*2048 = 137216;
+         ;; inflate step consumes ~len(z1) + 8001 bytes; row unfilter needs +8000 more!
+         (lim-no-row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 146000 nil))
+         (lim-with-row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 200000 nil)))
+    (check-err (mt/media-decode-region pw 0 0 16 1 lim-no-row) "PNG wide-row row-work refused")
+    (unwrap-ok (mt/media-decode-region pw 0 0 16 1 lim-with-row) "PNG wide-row passes with budget"))
+  ;; 6. PNG empty-dynamic-block flood: 2 empty blocks pass, 65 empty blocks refused by empty-limit=64
+  (let ((p-2dyn (make-empty-dyn-png 2))
+        (p-65dyn (make-empty-dyn-png 65)))
+    (unwrap-ok (mt/media-decode-region p-2dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 2 empty dynamic blocks pass")
+    (check-err (mt/media-decode-region p-65dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 65 empty dynamic blocks refused"))
+  ;; 7. JPEG halo work accounting: ry=15 requires bottom halo MCU row mr=1 (more work than ry=0)
+  (let* ((ent (make-sharp-boundary-entropy 4 2 6 0))
+         (jb (build-custom-jpeg 192 64 32 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                0 nil -1 ent (cat (bytes-byte 255) (bytes-byte 217))))
+         ;; Header ~5200 work + 1 MCU row (4*400=1600) + 1 rendered row (192) ~= 7000; 2 MCU rows needs +1600 more!
+         (lim-1row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 7400 nil)))
+    (unwrap-ok (mt/media-decode-region jb 0 0 1 1 lim-1row) "JPEG ry=0 fits in 1-MCU-row budget")
+    (check-err (mt/media-decode-region jb 0 15 1 1 lim-1row) "JPEG ry=15 needs bottom halo MCU row mr=1"))
+  0)
+
+;; Tests validate-tail=false vs validate-tail=true on PNG (bad tail filter/palette/Adler) and JPEG (SOS+SOS, EOI prefetch, trunc).
+(def- test-validate-tail () -> i64 (!io)
+  (let ((lim-fast (mt/tile-default-limits))
+        (lim-val (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
+    ;; 1. PNG: valid zlib, row 0 valid, row 1 has invalid filter byte 99
+    (let* ((raw-bad-ft (cat (bytes-byte 0) (bytes-byte 10) (bytes-byte 20)
+                            (bytes-byte 99) (bytes-byte 30) (bytes-byte 40)))
+           (p-bad-ft (make-raw-png 2 2 8 0 0 (list (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-ft 1))))))
+      (unwrap-ok (mt/media-decode-region p-bad-ft 0 0 2 1 lim-fast) "PNG bad tail filter ignored in fast mode")
+      (check-err (mt/media-decode-region p-bad-ft 0 0 2 1 lim-val) "PNG bad tail filter caught in validate-tail"))
+    ;; 2. PNG: valid zlib, row 0 valid palette index 0, row 1 has invalid palette index 5 (>= plte-n=2)
+    (let* ((plte (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30)
+                      (bytes-byte 40) (bytes-byte 50) (bytes-byte 60)))
+           (raw-bad-pal (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                             (bytes-byte 0) (bytes-byte 0) (bytes-byte 5)))
+           (p-bad-pal (make-raw-png 2 2 8 3 0 (list (png-chunk "PLTE" plte)
+                                                    (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-pal 1))))))
+      (unwrap-ok (mt/media-decode-region p-bad-pal 0 0 2 1 lim-fast) "PNG bad tail pal ignored in fast mode")
+      (check-err (mt/media-decode-region p-bad-pal 0 0 2 1 lim-val) "PNG bad tail pal caught in validate-tail"))
+    ;; 3. PNG: corrupt Adler-32 in zlib tail
+    (let* ((z-good (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 0) (bytes-byte 8)) 1))
+           (z-bad (cat (sub z-good 0 (fx- (len z-good) 1)) (bytes-byte (fxxor (byte z-good (fx- (len z-good) 1)) 255))))
+           (p-bad-ad (make-raw-png 1 2 8 0 0 (list (png-chunk "IDAT" z-bad)))))
+      (unwrap-ok (mt/media-decode-region p-bad-ad 0 0 1 1 lim-fast) "PNG bad Adler ignored in fast mode")
+      (check-err (mt/media-decode-region p-bad-ad 0 0 1 1 lim-val) "PNG bad Adler caught in validate-tail"))
+    ;; 4. JPEG: SOS(Y,Cb,Cr) + second SOS(Y) + EOI
+    (let* ((ent (make-sharp-boundary-entropy 1 1 3 0))
+           (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+           (jb-2sos (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                       0 nil -1 ent (cat sos2 (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))))
+      (unwrap-ok (mt/media-decode-region jb-2sos 0 0 8 8 lim-fast) "JPEG 2nd SOS ignored in fast mode")
+      (check-err (mt/media-decode-region jb-2sos 0 0 8 8 lim-val) "JPEG 2nd SOS rejected in validate-tail"))
+    ;; 5. JPEG: EOI-prefetch lookahead during final MCU bits (1-byte entropy directly before FF D9)
+    (let* ((jb-eoi (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0)) 0 nil -1
+                                      (bytes-byte 0) (cat (bytes-byte 255) (bytes-byte 217)))))
+      (unwrap-ok (mt/media-decode-region jb-eoi 0 0 8 8 lim-val) "JPEG EOI prefetch pending-mk handoff"))
+    ;; 6. JPEG: truncated post-ROI entropy (only 1 MCU row present in 2-MCU-row image)
+    (let* ((jb-trunc (build-custom-jpeg 192 8 16 (list (vec 1 1 1 0)) 0 nil -1 (bytes-byte 0) "")))
+      (unwrap-ok (mt/media-decode-region jb-trunc 0 0 8 8 lim-fast) "JPEG truncated tail ignored in fast mode")
+      (check-err (mt/media-decode-region jb-trunc 0 0 8 8 lim-val) "JPEG truncated tail caught in validate-tail")))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test Group 5: media-decode-strips (strip-h = 1, 7, 256 + admission refusal)
+;; ---------------------------------------------------------------------------
+
+;; Concatenates a list of u8-vec strips into dst starting at off.
+(def- concat-u8-list ((xs (list u8-vec)) (off i64) (d !u8-vec)) -> u8-vec
+  (if (null xs)
+    d
+    (let* ((c (car xs)) (n (u8-vec-len c)))
+      (concat-u8-list (cdr xs) (fx+ off n) (u8-vec-copy d off c 0 n)))))
+
+;; Folds strips into a concatenated u8-vec verifying sequential y-offsets and strip heights.
+(def- run-strips-check ((data str) (im img/Image) (strip-h i64) (label str)) -> i64 (!io)
+  (let* ((full (unwrap-ok (mimg/image-to-frame im (mf/frame-default-limits)) "strips oracle"))
+         (w (mf/frame-width full)) (h (mf/frame-height full))
+         (bpp (mf/plane-pixel-stride (mf/frame-plane full 0)))
+         (lim (mt/tile-default-limits))
+         (res-pair (unwrap-ok (mt/media-decode-strips data strip-h lim (cons 0 nil)
+                                (lambda ((acc (pair i64 (list u8-vec))) (sy i64) (fr mf/Frame)) -> (pair i64 (list u8-vec))
+                                  (if (not (fx= sy (car acc)))
+                                    (error (cat label ": bad strip y"))
+                                    (cons (fx+ sy (mf/frame-height fr)) (cons (mf/frame-buffer fr 0) (cdr acc))))))
+                              (cat label " strips")))
+         (tot-h (car res-pair))
+         (chunks (reverse (cdr res-pair)))
+         (cat-buf (concat-u8-list chunks 0 (u8-vec-make (fx* (fx* w h) bpp) 0))))
+    (check (fx= tot-h h) (cat label " total height"))
+    (let ((rebuilt (unwrap-ok (mf/frame-make-packed w h (mf/frame-format full) cat-buf
+                                                    (mf/frame-limits w h (fx* w h) (u8-vec-len cat-buf)))
+                              (cat label " rebuild"))))
+      (check (mf/frame-equal? rebuilt full) (cat label " strip concat mismatch")))))
+
+;; Tests media-decode-strips with strip-h = 1, 7, 256 on PNG & JPEG + strip-admission refusal.
+(def- test-decode-strips () -> i64 (!io)
+  (let* ((im (make-pattern-image 41 37 3))
+         (pbytes (unwrap-ok (png/png-encode im) "strips enc png"))
+         (jbytes (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 90 'y420 nil 0 4194304)) "strips enc jpg"))
+         (jdec (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode jbytes) "strips dec jpg"))))
+    (run-strips-check pbytes im 1 "png-strip-1")
+    (run-strips-check pbytes im 7 "png-strip-7")
+    (run-strips-check pbytes im 256 "png-strip-256")
+    (run-strips-check jbytes jdec 1 "jpg-strip-1")
+    (run-strips-check jbytes jdec 7 "jpg-strip-7")
+    (run-strips-check jbytes jdec 256 "jpg-strip-256")
+    ;; Strip-admission refusal when iw * strip-h * bpp > max-roi-bytes
+    (let ((lim-tiny (mt/make-tilelimits 67108864 32768 32768 16777216 500 16777216 536870912 nil)))
+      (check-err (mt/media-decode-strips pbytes 7 lim-tiny 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                 "PNG strip admission refusal")
+      (check-err (mt/media-decode-strips jbytes 7 lim-tiny 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                 "JPEG strip admission refusal"))
+    ;; Invalid strip-h = 0 and 1025
+    (check-err (mt/media-decode-strips pbytes 0 (mt/tile-default-limits) 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+               "strip-h=0 rejected")
+    (check-err (mt/media-decode-strips pbytes 1025 (mt/tile-default-limits) 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+               "strip-h=1025 rejected"))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test Group 6: Full media-probe Matrix & Unsupported Streaming Refusals
+;; ---------------------------------------------------------------------------
+
+;; Verifies MediaProbe fields against expected values.
+(def- expect-probe ((data str) (fmt sym) (w i64) (h i64) (ch i64) (bd i64)
+                    (interl bool) (prog bool) (ori i64) (label str)) -> i64 (!io)
+  (let ((p (unwrap-ok (mt/media-probe data (mt/tile-default-limits)) (cat "probe " label))))
+    (check (and (eq (mt/mediaprobe-format p) fmt)
+                (fx= (mt/mediaprobe-width p) w) (fx= (mt/mediaprobe-height p) h)
+                (fx= (mt/mediaprobe-channels p) ch) (fx= (mt/mediaprobe-bit-depth p) bd)
+                (eq (mt/mediaprobe-interlaced p) interl) (eq (mt/mediaprobe-progressive p) prog)
+                (fx= (mt/mediaprobe-orientation p) ori))
+           (cat "probe mismatch: " label))))
+
+;; Tests media-probe across PNG/JPEG/WebP/GIF/BMP variants and streaming refusals.
+(def- test-probe-and-refusals () -> i64 (!io)
+  (let ((lim (mt/tile-default-limits))
+        (z0 (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 0)) 1)))
+    ;; PNG probe variants: gray+tRNS, RGB+tRNS, 1-bit gray, 4-bit gray, indexed w/ and w/o tRNS, Adam7, eXIf orient=6
+    (let* ((p-gt (make-raw-png 4 3 8 0 0 (list (png-chunk "tRNS" (u16be 0)) (png-chunk "IDAT" z0))))
+           (p-rt (make-raw-png 4 3 8 2 0 (list (png-chunk "tRNS" (cat (u16be 0) (u16be 0) (u16be 0))) (png-chunk "IDAT" z0))))
+           (p-1b (make-raw-png 8 2 1 0 0 (list (png-chunk "IDAT" z0))))
+           (p-4b (make-raw-png 4 2 4 0 0 (list (png-chunk "IDAT" z0))))
+           (plte (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3)))
+           (p-i0 (make-raw-png 2 2 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "IDAT" z0))))
+           (p-i1 (make-raw-png 2 2 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "tRNS" (bytes-byte 128)) (png-chunk "IDAT" z0))))
+           (p-a7 (make-raw-png 4 4 8 6 1 (list (png-chunk "eXIf" (make-exif-tiff 6)) (png-chunk "IDAT" z0))))
+           (p-ga (make-raw-png 2 2 8 4 0 (list (png-chunk "IDAT" z0))))
+           (p-16 (make-raw-png 2 2 16 2 0 (list (png-chunk "IDAT" z0)))))
+      (expect-probe p-gt 'png 4 3 2 8 nil nil 1 "png-gray-trns")
+      (expect-probe p-rt 'png 4 3 4 8 nil nil 1 "png-rgb-trns")
+      (expect-probe p-1b 'png 8 2 1 1 nil nil 1 "png-1bit")
+      (expect-probe p-4b 'png 4 2 1 4 nil nil 1 "png-4bit")
+      (expect-probe p-i0 'png 2 2 3 8 nil nil 1 "png-idx")
+      (expect-probe p-i1 'png 2 2 4 8 nil nil 1 "png-idx-trns")
+      (expect-probe p-a7 'png 4 4 4 8 t nil 6 "png-adam7-exif6")
+      ;; Streaming PNG refusals: Adam7, 16-bit, GrayAlpha, non-palette tRNS
+      (check-err (mt/media-decode-region p-a7 0 0 2 2 lim) "refuse Adam7 PNG")
+      (check-err (mt/media-decode-region p-16 0 0 2 2 lim) "refuse 16-bit PNG")
+      (check-err (mt/media-decode-region p-ga 0 0 2 2 lim) "refuse GrayAlpha PNG")
+      (check-err (mt/media-decode-region p-gt 0 0 2 2 lim) "refuse gray+tRNS PNG")
+      (check-err (mt/media-decode-region p-rt 0 0 2 2 lim) "refuse RGB+tRNS PNG"))
+    ;; JPEG probe variants: SOF2 progressive (Ok), 4-comp CMYK (Ok), 12-bit (Err), EXIF orient=6
+    (let* ((app1 (jpg-seg 225 (cat "Exif" (bytes-byte 0) (bytes-byte 0) (make-exif-tiff 6))))
+           (sof2 (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 24) (bytes-byte 3)
+                                   (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                   (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                   (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+           (j-sof2 (cat (bytes-byte 255) (bytes-byte 216) app1 sof2 (bytes-byte 255) (bytes-byte 217)))
+           (j-cmyk (build-custom-jpeg 192 16 16 (list (vec 1 1 1 0) (vec 2 1 1 0) (vec 3 1 1 0) (vec 4 1 1 0))
+                                      0 nil 0 (bytes-byte 0) (cat (bytes-byte 255) (bytes-byte 217))))
+           (j-12b (cat (bytes-byte 255) (bytes-byte 216)
+                       (jpg-seg 193 (cat (bytes-byte 12) (u16be 8) (u16be 8) (bytes-byte 1)
+                                         (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)))
+                       (bytes-byte 255) (bytes-byte 217)))
+           ;; Multi-scan SOF0 (Nf=3, Ns=1)
+           (j-ms (cat (bytes-byte 255) (bytes-byte 216)
+                      (jpg-seg 219 (flat-dqt 0 8))
+                      (jpg-seg 196 (cat (tiny-dht-payload 0 0) (tiny-dht-payload 1 0)))
+                      (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-byte 3)
+                                        (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                        (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                        (bytes-byte 3) (bytes-byte 17) (bytes-byte 0)))
+                      (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))
+                      (bytes-byte 0) (bytes-byte 255) (bytes-byte 217))))
+      (expect-probe j-sof2 'jpeg 24 16 3 8 nil t 6 "jpg-sof2-exif6")
+      (expect-probe j-cmyk 'jpeg 16 16 4 8 nil nil 1 "jpg-cmyk")
+      (check-err (mt/media-probe j-12b lim) "probe 12-bit JPEG rejected")
+      ;; Streaming JPEG refusals: SOF2, CMYK, multi-scan Ns<Nf, OOB ROI
+      (check-err (mt/media-decode-region j-sof2 0 0 8 8 lim) "refuse SOF2 streaming")
+      (check-err (mt/media-decode-region j-cmyk 0 0 8 8 lim) "refuse CMYK streaming")
+      (check-err (mt/media-decode-region j-ms 0 0 8 8 lim) "refuse multi-scan Ns<Nf streaming"))
+    ;; WebP probe variants: VP8 , VP8L opaque/alpha, VP8X anim + EXIF orient=6
+    (let* ((vp8-pl (cat (bytes-byte 16) (bytes-byte 0) (bytes-byte 0) (bytes-byte 157) (bytes-byte 1) (bytes-byte 42)
+                        (u16le 320) (u16le 240)))
+           (w-vp8 (cat "RIFF" (u32le (fx+ 12 (len vp8-pl))) "WEBP" "VP8 " (u32le (len vp8-pl)) vp8-pl))
+           (vp8l-bits-op (fxor (fx- 100 1) (fxshl (fx- 80 1) 14)))
+           (vp8l-bits-al (fxor vp8l-bits-op (fxshl 1 28)))
+           (w-vp8l-op (cat "RIFF" (u32le 18) "WEBP" "VP8L" (u32le 5) (bytes-byte 47) (u32le vp8l-bits-op) (bytes-byte 0)))
+           (w-vp8l-al (cat "RIFF" (u32le 18) "WEBP" "VP8L" (u32le 5) (bytes-byte 47) (u32le vp8l-bits-al) (bytes-byte 0)))
+           (ex (make-exif-tiff 6))
+           (vp8x-pl (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (u24le 63) (u24le 47)))
+           (w-anim (cat "RIFF" (u32le (fx+ 4 (fx+ 18 (fx+ 8 (len ex))))) "WEBP"
+                        "VP8X" (u32le 10) vp8x-pl
+                        "EXIF" (u32le (len ex)) ex)))
+      (expect-probe w-vp8 'webp-vp8 320 240 3 8 nil nil 1 "webp-vp8")
+      (expect-probe w-vp8l-op 'webp-ll 100 80 3 8 nil nil 1 "webp-vp8l-opaque")
+      (expect-probe w-vp8l-al 'webp-ll 100 80 4 8 nil nil 1 "webp-vp8l-alpha")
+      (expect-probe w-anim 'webp-anim 64 48 4 8 nil nil 6 "webp-anim-exif6"))
+    ;; GIF & 24-bit/32-bit BMP probes
+    (let* ((g89 (cat "GIF89a" (u16le 50) (u16le 40) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+           (bmp24 (cat "BM" (u32le 54) (u32le 0) (u32le 54) (u32le 40) (u32le 12) (u32le 9)
+                       (u16le 1) (u16le 24) (repeat-byte 0 24)))
+           (bmp32 (cat "BM" (u32le 54) (u32le 0) (u32le 54) (u32le 40) (u32le 12) (u32le 9)
+                       (u16le 1) (u16le 32) (repeat-byte 0 24))))
+      (expect-probe g89 'gif 50 40 4 8 nil nil 1 "gif89a")
+      (expect-probe bmp24 'bmp 12 9 3 8 nil nil 1 "bmp24")
+      (expect-probe bmp32 'bmp 12 9 4 8 nil nil 1 "bmp32")))
+  0)
+
+;; Entrypoint executing all Wave 12 Part C tests and printing MEDIA_TILE_OK.
+(def main () -> i64 (!io)
+  (test-geom)
+  (test-png-roi-parity)
+  (test-jpeg-roi-parity)
+  (test-48mp-and-scratch-caps)
+  (test-adversarial-work)
+  (test-validate-tail)
+  (test-decode-strips)
+  (test-probe-and-refusals)
+  (print "MEDIA_TILE_OK")
+  0)

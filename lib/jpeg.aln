@@ -19,6 +19,16 @@
           jpegopts-with-limits jpegopts-with-apply-orientation
           JpegDecoded jpegdecoded-p jpegdecoded-image jpegdecoded-orientation
           jpegdecoded-progressive jpegdecoded-subsampling jpegdecoded-adobe-transform
+          JpegHeader jpegheader-p
+          jpegheader-progressive jpegheader-w jpegheader-h jpegheader-ncomp
+          jpegheader-comp-id jpegheader-comp-h jpegheader-comp-v jpegheader-comp-qt
+          jpegheader-comp-bw jpegheader-comp-bh jpegheader-comp-cw jpegheader-comp-ch
+          jpegheader-comp-cbw jpegheader-comp-cbh jpegheader-max-h jpegheader-max-v
+          jpegheader-mcu-cols jpegheader-mcu-rows jpegheader-dri
+          jpegheader-saw-jfif jpegheader-saw-adobe jpegheader-adobe-transform jpegheader-orientation
+          jpegheader-qts jpegheader-dc-tabs jpegheader-ac-tabs
+          jpegheader-ns jpegheader-sc-idx jpegheader-sc-td jpegheader-sc-ta jpegheader-sos-pos
+          jpeg-parse-header resolve-colorspace classify-subsampling
           jpeg-decode jpeg-decode-opts jpeg-decode-image jpeg-decode-image-opts)
 
   (import result :as res)
@@ -40,6 +50,40 @@
     (progressive bool)
     (subsampling sym)
     (adobe-transform i64))
+
+  ;; Public projection of parsed JPEG header + first SOS scan metadata (zero full-frame plane allocation).
+  (struct JpegHeader
+    (progressive bool)
+    (w i64)
+    (h i64)
+    (ncomp i64)
+    (comp-id i64-vec)
+    (comp-h i64-vec)
+    (comp-v i64-vec)
+    (comp-qt i64-vec)
+    (comp-bw i64-vec)
+    (comp-bh i64-vec)
+    (comp-cw i64-vec)
+    (comp-ch i64-vec)
+    (comp-cbw i64-vec)
+    (comp-cbh i64-vec)
+    (max-h i64)
+    (max-v i64)
+    (mcu-cols i64)
+    (mcu-rows i64)
+    (dri i64)
+    (saw-jfif bool)
+    (saw-adobe bool)
+    (adobe-transform i64)
+    (orientation i64)
+    (qts (vec i64-vec))
+    (dc-tabs (vec i64-vec))
+    (ac-tabs (vec i64-vec))
+    (ns i64)
+    (sc-idx i64-vec)
+    (sc-td i64-vec)
+    (sc-ta i64-vec)
+    (sos-pos i64))
 
   ;; Default JPEG options: default ImageLimits (16384x16384, 256 MP, 1 GiB) and orientation reporting without rotation.
   (def jpeg-default-opts () -> JpegOpts
@@ -730,37 +774,42 @@
                    (t (marker-loop data n end 0 st0 lim c0 c1 c2 c3))))))))))
 
   ;; Determines JPEG color transform symbol ('gray, 'ycbcr, 'rgb, 'cmyk, 'ycck) matching libjpeg jdcolor.c rules.
-  ;; For 4 components with Adobe APP14, transform 0 is CMYK and any non-zero transform (1 or 2) is YCCK.
-  (def- resolve-colorspace ((st JpegSt)) -> sym
-    (let ((nf (jpegst-ncomp st))
-          (ids (jpegst-comp-id st)))
-      (cond
-        ((fx= nf 1) 'gray)
-        ((fx= nf 3)
-         (cond
-           ((jpegst-saw-jfif st) 'ycbcr)
-           ((jpegst-saw-adobe st) (if (fx= (jpegst-adobe-transform st) 0) 'rgb 'ycbcr))
-           ((and (fx= (i64-vec-ref ids 0) 82) (fx= (i64-vec-ref ids 1) 71) (fx= (i64-vec-ref ids 2) 66)) 'rgb)
-           (t 'ycbcr)))
-        (t (if (and (jpegst-saw-adobe st) (not (fx= (jpegst-adobe-transform st) 0))) 'ycck 'cmyk)))))
+  (def- resolve-colorspace-fields ((nf i64) (ids i64-vec) (saw-jfif bool) (saw-adobe bool)
+                                   (adobe-transform i64)) -> sym
+    (cond
+      ((fx= nf 1) 'gray)
+      ((fx= nf 3)
+       (cond
+         (saw-jfif 'ycbcr)
+         (saw-adobe (if (fx= adobe-transform 0) 'rgb 'ycbcr))
+         ((and (fx= (i64-vec-ref ids 0) 82) (fx= (i64-vec-ref ids 1) 71) (fx= (i64-vec-ref ids 2) 66)) 'rgb)
+         (t 'ycbcr)))
+      (t (if (and saw-adobe (not (fx= adobe-transform 0))) 'ycck 'cmyk))))
 
-  ;; Classifies JPEG chroma subsampling for metadata reporting.
-  (def- classify-subsampling ((st JpegSt)) -> sym
-    (let ((nf (jpegst-ncomp st))
-          (hs (jpegst-comp-h st))
-          (vs (jpegst-comp-v st)))
-      (if (fx= nf 1)
-        'gray
-        (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0))
-              (h1 (i64-vec-ref hs 1)) (v1 (i64-vec-ref vs 1))
-              (h2 (i64-vec-ref hs 2)) (v2 (i64-vec-ref vs 2)))
-          (cond
-            ((and (fx= h0 h1) (fx= h0 h2) (fx= v0 v1) (fx= v0 v2)) 's444)
-            ((and (fx= h0 2) (fx= v0 1) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's422)
-            ((and (fx= h0 2) (fx= v0 2) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's420)
-            ((and (fx= h0 1) (fx= v0 2) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's440)
-            ((and (fx= h0 4) (fx= v0 1) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's411)
-            (t 'other))))))
+  ;; Determines JPEG color transform symbol from a public JpegHeader.
+  (def resolve-colorspace ((hdr JpegHeader)) -> sym
+    (resolve-colorspace-fields (jpegheader-ncomp hdr) (jpegheader-comp-id hdr)
+                               (jpegheader-saw-jfif hdr) (jpegheader-saw-adobe hdr)
+                               (jpegheader-adobe-transform hdr)))
+
+  ;; Classifies JPEG chroma subsampling for metadata reporting from component count and sampling factors.
+  (def- classify-subsampling-fields ((nf i64) (hs i64-vec) (vs i64-vec)) -> sym
+    (if (fx= nf 1)
+      'gray
+      (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0))
+            (h1 (i64-vec-ref hs 1)) (v1 (i64-vec-ref vs 1))
+            (h2 (i64-vec-ref hs 2)) (v2 (i64-vec-ref vs 2)))
+        (cond
+          ((and (fx= h0 h1) (fx= h0 h2) (fx= v0 v1) (fx= v0 v2)) 's444)
+          ((and (fx= h0 2) (fx= v0 1) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's422)
+          ((and (fx= h0 2) (fx= v0 2) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's420)
+          ((and (fx= h0 1) (fx= v0 2) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's440)
+          ((and (fx= h0 4) (fx= v0 1) (fx= h1 1) (fx= v1 1) (fx= h2 1) (fx= v2 1)) 's411)
+          (t 'other)))))
+
+  ;; Classifies JPEG chroma subsampling from a public JpegHeader.
+  (def classify-subsampling ((hdr JpegHeader)) -> sym
+    (classify-subsampling-fields (jpegheader-ncomp hdr) (jpegheader-comp-h hdr) (jpegheader-comp-v hdr)))
 
   ;; Resolves final per-component quantization tables for progressive IDCT: uses each component's latched DQT from its
   ;; first scan (L2), falling back to the final active DQT if a component never appeared in any scan.
@@ -803,7 +852,8 @@
     (let* ((w (jpegst-w st))
            (h (jpegst-h st))
            (nf (jpegst-ncomp st))
-           (cs (resolve-colorspace st))
+           (cs (resolve-colorspace-fields nf (jpegst-comp-id st) (jpegst-saw-jfif st)
+                                          (jpegst-saw-adobe st) (jpegst-adobe-transform st)))
            (img-cs (cond ((fx= nf 1) 'gray) ((fx= nf 3) 'rgb) (t 'cmyk)))
            (geom (build-geom st 0 (i64-vec-make 20 1)))
            (sto-res
@@ -831,12 +881,201 @@
                     ((res/Err e) (res/Err (jpeg-err e)))
                     ((res/Ok _)
                      (res/Ok (make-jpegdecoded (img/image-apply-orientation im0 ori) ori (jpegst-progressive st)
-                                               (classify-subsampling st) (jpegst-adobe-transform st)))))
+                                               (classify-subsampling-fields nf (jpegst-comp-h st) (jpegst-comp-v st))
+                                               (jpegst-adobe-transform st)))))
                   (let ((im1 (if (and (jpegopts-apply-orientation opts) (fx> ori 1))
                                (img/image-apply-orientation im0 ori)
                                im0)))
                     (res/Ok (make-jpegdecoded im1 ori (jpegst-progressive st)
-                                              (classify-subsampling st) (jpegst-adobe-transform st)))))))))))))
+                                              (classify-subsampling-fields nf (jpegst-comp-h st) (jpegst-comp-v st))
+                                              (jpegst-adobe-transform st)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded streaming header parser (no full-frame raster admission)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Skips repeated 0xFF fill bytes in a header while charging every scanned byte against rem-work.
+  (def- hdr-skip-ff ((data str) (n i64) (pos i64) (rem-work i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= pos n) (values -1 pos rem-work))
+      ((fx< rem-work 1) (values -3 pos 0))
+      (t (let ((b (byte data pos))
+               (rw1 (fx- rem-work 1)))
+           (cond
+             ((fx= b 255) (hdr-skip-ff data n (fx+ pos 1) rw1))
+             ((fx= b 0) (values -2 pos rw1))
+             (t (values b (fx+ pos 1) rw1)))))))
+
+  ;; Reads the next header marker starting at pos while charging every scanned byte against rem-work.
+  (def- hdr-next-marker ((data str) (n i64) (pos i64) (rem-work i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= pos n) (values -1 pos rem-work))
+      ((fx< rem-work 1) (values -3 pos 0))
+      ((fx= (byte data pos) 255) (hdr-skip-ff data n (fx+ pos 1) (fx- rem-work 1)))
+      (t (values -2 pos (fx- rem-work 1)))))
+
+  ;; Parses DHT tables in [pos .. end), charging 2336 + seg-len per table definition and capping total tables at 64.
+  (def- hdr-parse-dht ((data str) (pos i64) (end i64) (seg-len i64) (st JpegSt)
+                       (rem-work i64) (dht-cnt i64)) -> (res/Result (tuple JpegSt i64 i64) str)
+    (if (fx>= pos end)
+      (res/Ok (vec st rem-work dht-cnt))
+      (let* ((tc-th (byte data pos))
+             (tc (fxshr tc-th 4))
+             (th (fxand tc-th 15))
+             (cost (fx+ 2336 seg-len)))
+        (cond
+          ((fx>= dht-cnt 64) (res/Err "jpeg: too many DHT tables in header"))
+          ((fx< rem-work cost) (res/Err "jpeg: work budget exceeded"))
+          ((fx> tc 1) (res/Err "jpeg: invalid DHT table class"))
+          ((fx> th 3) (res/Err "jpeg: Huffman table index out of range"))
+          (t (match (jh/build-huff-table data (fx+ pos 1) end tc)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (let ((st1 (if (fx= tc 0)
+                             (jpegst-with-dc-def (jpegst-with-dc-tabs st (vec-set (jpegst-dc-tabs st) th (cdr pr)))
+                                                 (i64-vec-set (jpegst-dc-def st) th 1))
+                             (jpegst-with-ac-def (jpegst-with-ac-tabs st (vec-set (jpegst-ac-tabs st) th (cdr pr)))
+                                                 (i64-vec-set (jpegst-ac-def st) th 1)))))
+                  (hdr-parse-dht data (car pr) end seg-len st1 (fx- rem-work cost) (fx+ dht-cnt 1))))))))))
+
+  ;; Parses SOF0/SOF1 frame header without full-frame raster/plane admission, enforcing max-w and max-h.
+  (def- hdr-parse-sof ((data str) (off i64) (end i64) (st JpegSt)
+                       (max-w i64) (max-h i64)) -> (res/Result JpegSt str)
+    (cond
+      ((jpegst-has-sof st) (res/Err "jpeg: duplicate SOF frame header"))
+      ((fx< (fx- end off) 6) (res/Err "jpeg: truncated SOF header"))
+      (t (let ((prec (byte data off))
+               (h (be16 data (fx+ off 1)))
+               (w (be16 data (fx+ off 3)))
+               (nf (byte data (fx+ off 5))))
+           (cond
+             ((not (fx= prec 8)) (res/Err "jpeg: unsupported sample precision (only 8-bit supported)"))
+             ((or (fx= w 0) (fx= h 0)) (res/Err "jpeg: zero dimension or DNL height unsupported"))
+             ((or (fx> w max-w) (fx> h max-h)) (res/Err "jpeg: image dimensions exceed limit"))
+             ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (res/Err "jpeg: unsupported component count"))
+             ((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err "jpeg: invalid SOF segment length"))
+             (t (match (parse-sof-comps data (fx+ off 6) 0 nf (i64-vec-make 4 0) (i64-vec-make 4 0)
+                                        (i64-vec-make 4 0) (i64-vec-make 4 0) 1 1)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok c6)
+                   (let* ((ids (sofcomps-ids c6)) (hs (sofcomps-hs c6)) (vs (sofcomps-vs c6))
+                          (qts (sofcomps-qts c6)) (mh (sofcomps-mh c6)) (mv (sofcomps-mv c6))
+                          (mcols (ceil-div w (fxshl mh 3))) (mrows (ceil-div h (fxshl mv 3)))
+                          (g6 (fill-frame-geom 0 nf w h hs vs mh mv mcols mrows
+                                               (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)
+                                               (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0))))
+                     (res/Ok (make-jpegst t nil w h nf ids hs vs qts
+                                          (framegeom-bw g6) (framegeom-bh g6) (framegeom-cw g6)
+                                          (framegeom-ch g6) (framegeom-cbw g6) (framegeom-cbh g6)
+                                          mh mv mcols mrows (jpegst-dri st)
+                                          (jpegst-saw-jfif st) (jpegst-saw-adobe st)
+                                          (jpegst-adobe-transform st) (jpegst-orientation st)
+                                          (jpegst-seen-exif-app1 st) (jpegst-pre-sos-segs st)
+                                          (jpegst-qts st) (jpegst-qt-def st)
+                                          (jpegst-dc-tabs st) (jpegst-dc-def st)
+                                          (jpegst-ac-tabs st) (jpegst-ac-def st)
+                                          0 (jpegst-planes st) (jpegst-coefs st)
+                                          (jpegst-coef-bits st) (jpegst-latched-qts st)
+                                          (jpegst-qt-latched st))))))))))))
+
+  ;; Validates first baseline SOS segment and projects JpegSt + SOS selectors into JpegHeader.
+  (def- hdr-handle-sos ((data str) (off i64) (end i64) (st JpegSt) (rem-work i64)) -> (res/Result (pair JpegHeader i64) str)
+    (cond
+      ((not (jpegst-has-sof st)) (res/Err "jpeg: SOS before SOF frame header"))
+      ((fx< (fx- end off) 6) (res/Err "jpeg: truncated SOS header"))
+      (t (let ((ns (byte data off)))
+           (cond
+             ((or (fx< ns 1) (fx> ns (jpegst-ncomp st)) (fx> ns 4)) (res/Err "jpeg: invalid SOS component count"))
+             ((not (fx= (fx- end off) (fx+ 4 (fx* 2 ns)))) (res/Err "jpeg: invalid SOS segment length"))
+             (t (let* ((sp (fx+ (fx+ off 1) (fx* 2 ns)))
+                       (ss (byte data sp)) (se (byte data (fx+ sp 1))) (ahal (byte data (fx+ sp 2)))
+                       (ah (fxshr ahal 4)) (al (fxand ahal 15)))
+                  (if (not (mg/jpeg-scan-spec-ok nil ns ss se ah al 1))
+                    (res/Err "jpeg: invalid spectral selection for baseline scan")
+                    (match (parse-sos-comps data (fx+ off 1) 0 ns st t t nil ss se ah al
+                                            (i64-vec-make ns 0) (i64-vec-make ns 0) (i64-vec-make ns 0) 0)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok sc3)
+                       (res/Ok (cons (make-jpegheader
+                                       nil (jpegst-w st) (jpegst-h st) (jpegst-ncomp st)
+                                       (jpegst-comp-id st) (jpegst-comp-h st) (jpegst-comp-v st)
+                                       (jpegst-comp-qt st) (jpegst-comp-bw st) (jpegst-comp-bh st)
+                                       (jpegst-comp-cw st) (jpegst-comp-ch st) (jpegst-comp-cbw st)
+                                       (jpegst-comp-cbh st) (jpegst-max-h st) (jpegst-max-v st)
+                                       (jpegst-mcu-cols st) (jpegst-mcu-rows st) (jpegst-dri st)
+                                       (jpegst-saw-jfif st) (jpegst-saw-adobe st)
+                                       (jpegst-adobe-transform st) (jpegst-orientation st)
+                                       (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st)
+                                       ns (soscomps-idx sc3) (soscomps-td sc3) (soscomps-ta sc3) end)
+                                     rem-work))))))))))))
+
+  ;; Walks pre-SOS JPEG markers with bounded byte/DHT work and zero full-frame raster allocation.
+  (def- hdr-marker-loop ((data str) (n i64) (pos i64) (st JpegSt) (max-w i64) (max-h i64)
+                         (rem-work i64) (dht-cnt i64)) -> (res/Result (pair JpegHeader i64) str)
+    (bind ((mk i64) (p1 i64) (rw1 i64)) (hdr-next-marker data n pos rem-work)
+      (cond
+        ((fx= mk -3) (res/Err "jpeg: work budget exceeded"))
+        ((fx= mk -1) (res/Err "jpeg: unexpected end of stream"))
+        ((fx= mk -2) (res/Err "jpeg: expected marker prefix 0xFF"))
+        ((fx= mk 217) (res/Err "jpeg: EOI before any image scan"))
+        ((fx= mk 216) (res/Err "jpeg: unexpected duplicate SOI marker"))
+        ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+         (hdr-marker-loop data n p1 st max-w max-h rw1 dht-cnt))
+        ((fx= mk 194) (res/Err "jpeg: progressive JPEG unsupported in streaming mode"))
+        ((or (fx= mk 195) (fx= mk 199) (fx= mk 203) (fx= mk 207))
+         (res/Err "jpeg: lossless JPEG is not supported"))
+        ((or (fx= mk 201) (fx= mk 202) (fx= mk 204))
+         (res/Err "jpeg: arithmetic-coded JPEG is not supported"))
+        ((or (fx= mk 197) (fx= mk 198) (fx= mk 205) (fx= mk 206) (fx= mk 222))
+         (res/Err "jpeg: differential/hierarchical JPEG is not supported"))
+        ((fx> (fx+ p1 2) n) (res/Err "jpeg: truncated marker segment length"))
+        ((fx< rw1 2) (res/Err "jpeg: work budget exceeded"))
+        (t (let ((seg-len (be16 data p1)))
+             (cond
+               ((or (fx< seg-len 2) (fx> (fx+ p1 seg-len) n))
+                (res/Err "jpeg: invalid or truncated marker segment"))
+               ((fx< rw1 seg-len) (res/Err "jpeg: work budget exceeded"))
+               (t (let ((off (fx+ p1 2))
+                        (end (fx+ p1 seg-len))
+                        (rw2 (fx- rw1 seg-len))
+                        (st0 (if (not (fx= mk 218))
+                               (jpegst-with-pre-sos-segs st (fx+ (jpegst-pre-sos-segs st) 1))
+                               st)))
+                    (cond
+                      ((or (fx= mk 192) (fx= mk 193))
+                       (match (hdr-parse-sof data off end st0 max-w max-h)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok st1) (hdr-marker-loop data n end st1 max-w max-h rw2 dht-cnt))))
+                      ((fx= mk 219)
+                       (match (parse-dqt data off end st0)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok st1) (hdr-marker-loop data n end st1 max-w max-h rw2 dht-cnt))))
+                      ((fx= mk 196)
+                       (match (hdr-parse-dht data off end seg-len st0 rw2 dht-cnt)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok r) (hdr-marker-loop data n end (vec-ref r 0) max-w max-h
+                                                      (vec-ref r 1) (vec-ref r 2)))))
+                      ((fx= mk 221)
+                       (if (not (fx= seg-len 4))
+                         (res/Err "jpeg: invalid DRI segment length")
+                         (hdr-marker-loop data n end (jpegst-with-dri st0 (be16 data off))
+                                          max-w max-h rw2 dht-cnt)))
+                      ((fx= mk 218) (hdr-handle-sos data off end st0 rw2))
+                      ((and (fx>= mk 224) (fx<= mk 239))
+                       (hdr-marker-loop data n end (parse-app mk data off end st0) max-w max-h rw2 dht-cnt))
+                      (t (hdr-marker-loop data n end st0 max-w max-h rw2 dht-cnt)))))))))))
+
+  ;; Parses baseline/sequential JPEG headers up to the first SOS without full-frame raster admission.
+  ;; Pre-admits 393,216 B table scratch before DHT allocation and charges every scanned byte + 2336+seg-len per DHT.
+  (def jpeg-parse-header ((data str) (max-w i64) (max-h i64) (max-work-bytes i64)
+                          (max-work i64)) -> (res/Result (pair JpegHeader i64) str)
+    (let ((n (len data)))
+      (cond
+        ((fx< max-work-bytes 393216) (res/Err "jpeg: working memory budget exceeded"))
+        ((fx< max-work 2) (res/Err "jpeg: work budget exceeded"))
+        ((or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+         (res/Err "jpeg: missing SOI signature"))
+        (t (hdr-marker-loop data n 2 (init-st) max-w max-h (fx- max-work 2) 0)))))
 
   ;; Decodes JPEG bytes under explicit JpegOpts, returning JpegDecoded (Image + EXIF orientation + metadata).
   (def jpeg-decode-opts ((data str) (opts JpegOpts)) -> (res/Result JpegDecoded str)
