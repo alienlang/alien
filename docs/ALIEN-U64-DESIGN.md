@@ -1,6 +1,6 @@
 # Native Unboxed 64-Bit Wrapping Arithmetic (`u64` / `i64` ALU) Design
 
-Status: draft v2, under design review (incorporates Round 1 adversarial design and implementation audit fixes).
+Status: draft v3, under design review (incorporates Round 1 and Round 2 adversarial design and implementation audit fixes).
 
 ## 1. Motivation and Root Cause
 
@@ -23,7 +23,7 @@ We evaluated two architectures for exposing unboxed 64-bit wrapping arithmetic t
   - **Language value model**: every `u64` operation accepts exact integers (`int`: fixnum or BigInt) reduced modulo `2^64` and returns a canonical exact integer in `[0, 2^64 - 1]` (a tag-0 fixnum when `< 2^60`, or a canonical 2-limb positive BigInt when `>= 2^60`).
   - **Zero new heap kinds, zero new AIR opcodes**: GC, `equal`, `=`, `str`, `format-sexp`, `parse-lisp`, `map`, `vec`, `alien-eval`, and `alien-lean` require no new heap tag or value tag; 64-bit integer literals (`11400714819323198485`, `13787848793156543929`, etc.) already parse and type-check as `int` (`i64 <: int` seamlessly accepts loop counters and fixnum constants without casts).
   - **Raw `i64` vreg propagation**: AIR-H to AIR-L keeps `u64` results, 64-bit integer constants, `bytes-u64-at`, `bytes-i64-at`, `i64-vec-ref`, `f64->bits`, `let`/`if` joins, and loop-carried accumulators in raw untraced `i64` SSA virtual registers, materializing a `val` only when a value truly escapes to a polymorphic `val` context (mirroring `f64` box elision in `src/xa_air_lower_h2l_flow.aln`).
-  - **Cumulative AIR growth (vs baseline `aaba77f8`)**: `+0` AIR-H opcodes, `+0` AIR-L opcodes (`207 -> 207`, `+0.00%`); `+188` net LOC across `src/xa_air*.aln` excluding generated templates (`+0.11%`); `+1,239` net LOC in `src/xa_comp_word.aln` (Pass A/B unboxing and inline lowering); combined AIR plus H-to-L lowering growth is `+1,427` net LOC (`+0.83%`), well inside the `<= +20%` cumulative AIR growth budget (full mechanical breakdown in §6.3).
+  - **Cumulative AIR growth (vs baseline `aaba77f8`)**: `+0` AIR-H opcodes, `+0` AIR-L opcodes (`207 -> 207`, `+0.00%`); `+188` net LOC across `src/xa_air*.aln` excluding generated templates (`+0.11%` of `168,304` baseline LOC); `+1,239` net LOC in `src/xa_comp_word.aln` (Pass A/B unboxing and inline lowering); combined AIR plus H-to-L lowering growth is `+1,427` net LOC (`+0.84%` of `169,488` baseline LOC), well inside the `<= +20%` cumulative AIR growth budget (full mechanical breakdown in §6.3).
 - **Option B (Rejected): New Boxed Heap Kind (`u64` tag-5 subtag) and Distinct Scalar Type**
   - Requires a new heap subtag in `xa-air-kind-info`, GC/equality/formatting/serialization/reader support, new typechecker and trait rules across 30+ compiler and tool modules (including 10 `alien-render` targets), explicit casts between `u64` and `i64`/`int`, and new literal suffixes.
   - Yields zero extra runtime speed inside loops compared to Option A because both lower to identical raw `i64` SSA vregs in AIR-L.
@@ -137,16 +137,22 @@ Mirrors `xa-air-h2l-fp-select` over two cold H2L state slots (`12: u64-unbox-map
   - **Fail-closed verifier unit tests**: `air-mir-neg-u64-unbox-raw-root` (rejects raw return of `rt_w1d_val_to_low_u64` stored in a GC-root slot across `rt_b_cons`), `air-mir-neg-u64-raw-to-val-arg` (rejects passing raw `i64` back into `rt_w1d_val_to_low_u64`), plus Tier-B `--strict-unpriv` positive fixtures (`v1-pos-strict-u64-helpers` on x86-64, `a64-pos-strict-u64-helpers` on AArch64).
   - **Named Wave 1 gate**: `build/alien-ir-verify --self-test` (`12,880` AIR fns, `6,476` MIR fns, `919,669` MIR insts, `1,057/1,057` neg rejected, `33,777/33,777` ELF-vs-GAS exact) AND standalone `build/alien-ir-verify --file tests/regress/u64_alu_test.aln` on BOTH x86-64 and `--target aarch64-linux` (plus `--strict-unpriv` on pure `u64` modules).
 
-### 5.2 Independent Cross-Target Parity Suite (`tests/regress/u64_alu_test.aln`)
+### 5.2 Independent Cross-Target Parity Suite (`tests/regress/u64_alu_test.aln`, Wasm32 Runner, and Python Oracle)
 
-Committed permanent regression suite [`tests/regress/u64_alu_test.aln`](../tests/regress/u64_alu_test.aln) + [`.expected`](../tests/regress/u64_alu_test.expected) (`modes=o1,o2,gc64k,eval,a64,notc`), verified against an independent Python exact-integer oracle across x86-64 (`-O1`, `-O2`, `--gc-size 65536`, `--no-typecheck`), AArch64 (`-O1`, `-O2`, `GC64K`, `--no-typecheck` under `qemu-aarch64`), `alien-eval`, and Wasm32 (`node` WASI):
+Three committed, reproducible verification artifacts cover every target and semantic edge case:
 
-- All 25 builtins across `0`, `+/-1`, `2^60`, `2^63`, `2^64`, negative, and multi-limb boundaries; constant and dynamic shift/rotate counts (`0, 1, 4, 31, 33, 63, 64, 65, -1, -64, 2^64+1`).
-- Non-integer errors in both operand positions and wrapped-to-zero `div0` (`0`, `2^64`, `-2^64`) on all targets including Wasm32.
-- Domain-check traps: `(bits->f64 (u64->i64 x))` for `x in {2^63, 2^63+1, 2^64-1}`, negative `bytes-i64-at` -> `bits->f64`, negative `i64-vec-ref` -> `bits->f64`, and uncast `u64 >= 2^63` -> `i64-vec-set` (verified on x86-64, AArch64, Wasm32, and `alien-eval`).
-- Pass A/B adversarial invariants: 0/1/10-iteration loops, `(list lo hi)` exit materialization, unchanged pass-through `int` parameter (`passthru-loop`), all 7 `eq`-identity shapes (`eq-same-exit`, 0-iter `eq`, `eq-one-prod-loop`, cross-block `eq-two-blks-loop`, `eq-static-big`, `eq-nonelide`, `eq-ret-and-box`), and `exit-trap-order`.
-- GC pointer-pattern survival (`gc-raw-ptr-loop`): raw 64-bit words ending in tags `1..6` carried across 4,000 allocating iterations under `--gc-size 65536` on x86-64 and AArch64.
-- Widening `mul+umulh` fusion (`mul128-loop`) and first-class `apply` closures.
+- **Native & evaluator regression suite ([`tests/regress/u64_alu_test.aln`](../tests/regress/u64_alu_test.aln) + [`.expected`](../tests/regress/u64_alu_test.expected), `modes=o1,o2,gc64k,eval,a64,notc`)**:
+  - Covers all 25 builtins across `0`, `+/-1`, `2^60`, `2^63`, `2^64`, negative, and multi-limb boundaries; constant and dynamic shift/rotate counts (`0, 1, 4, 31, 33, 63, 64, 65, -1, -64, 2^64+1`).
+  - Checks exact normalized diagnostic substrings (`err-has`) via `xa-try` across all 6 modes for non-integer errors in both operand positions (`Expected integer`), wrapped-to-zero `div0` (`0`, `2^64`, `-2^64` -> `Division by zero`), domain-check traps (`(bits->f64 (u64->i64 x))` for `x in {2^63, 2^63+1, 2^64-1}`, negative `bytes-i64-at` -> `bits->f64`, negative `i64-vec-ref` -> `bits->f64` -> `bits->f64 expects an integer from 0 to 18446744073709551615`; uncast `u64 >= 2^63` -> `i64-vec-set` -> `Expected integer`), and `exit-trap-order` (`Expected pair`).
+  - Covers Pass A/B adversarial invariants: 0/1/10-iteration loops, `(list lo hi)` exit materialization, unchanged pass-through `int` parameter (`passthru-loop`), all 7 `eq`-identity shapes (`eq-same-exit`, 0-iter `eq`, `eq-one-prod-loop`, cross-block `eq-two-blks-loop`, `eq-static-big`, `eq-nonelide`, `eq-ret-and-box`), GC pointer-pattern survival (`gc-raw-ptr-loop` across 4,000 allocating iterations under `--gc-size 65536`), widening `mul+umulh` fusion (`mul128-loop`), and first-class `apply` closures.
+- **Wasm32 companion value corpus, trap suite, and multi-target runner ([`bench/u64/u64_wasm_values.aln`](../bench/u64/u64_wasm_values.aln) + [`bench/u64/wasm32_parity.mjs`](../bench/u64/wasm32_parity.mjs))**:
+  - Command: `node bench/u64/wasm32_parity.mjs`.
+  - Compiles the pure (`--caps none`, zero `!try`) value corpus across x86-64 (`-O1`, `-O2`), AArch64 (`-O2` under `qemu-aarch64`), `alien-eval`, and `wasm32-wasi` (`-O1`, `-O2`), asserting exact byte-for-byte stdout equality across all targets.
+  - Verifies native Wasm32 `i64.const 31; i64.rotl` (`0x42 0x1f 0x89`) emission (`6` sites) in the `-O2` binary and runs standalone `build/alien-ir-verify --strict-unpriv --file bench/u64/u64_wasm_values.aln` on both x86-64 and `--target aarch64-linux`.
+  - Compiles and executes 7 separate exported trap fixtures (`b2f_u64_to_i64`, `b2f_bytes_i64`, `b2f_ivec_ref`, `iset_uncast_u64`, `div0_wrapped`, `rem0_wrapped`, `non_int_arg`) across x86-64 `-O2`, `alien-eval`, and `wasm32-wasi` (`-O1`, `-O2`), asserting nonzero exit status and exact normalized diagnostic text on every target.
+- **Independent Python exact-integer oracle ([`bench/u64/oracle_check.py`](../bench/u64/oracle_check.py))**:
+  - Command: `python3 bench/u64/oracle_check.py`.
+  - Independently computes every `tests/regress/u64_alu_test.expected` value and all 61 op + 5 interop + loop outputs of `bench/u64/u64_wasm_values.aln` using Python arbitrary-precision integers and IEEE-754 `struct`, asserting exact equality against both `.expected` and live `build/alien-eval` output, and recomputing every `bench/u64/results.json` summary (`median_ms`, `iqr_ms`, `min_ms`, `max_ms`) directly from `samples_ms` with zero rounding drift.
 
 ### 5.3 Formal Semantics and Kernel-Checked Lean 4 Proofs (`bench/u64/U64AluProofs.lean`)
 
@@ -167,7 +173,7 @@ All sources, runner, and raw samples are committed under [`bench/u64/`](../bench
 - **Environment & methodology (recorded in `bench/u64/results.json`)**:
   - **Host CPU & OS**: `AMD EPYC-Genoa Processor` (`166` logical CPUs), Linux `6.16.1`, `x86_64`, pinned via `taskset -c 0` (shared host loadavg at capture start `66.66 / 73.51 / 90.46`; medians and IQRs reported honestly, and no hardware-cycle ceiling is claimed from loaded wall-clock ratios).
   - **Toolchains & flags**: Alien `-O2 --verify-ir`; `g++ (GCC) 11.5.0 20240719` (`-std=c++20 -O3`); `clang version 22.1.3` (`-std=c++20 -O3`).
-  - **Protocol**: 1 warmup followed by `7` ABBA-interleaved trials for Alien AFTER / GCC / Clang (`3` trials for the slower Alien BEFORE baseline).
+  - **Protocol**: 1 warmup followed by `7` forward/reverse interleaved trials (`A,B,C` on even trials, `C,B,A` on odd trials; `A,B,C,D` / `D,C,B,A` with `bytes-xxh64`) for Alien AFTER / GCC / Clang. The slower Alien BEFORE split-limb baseline (`~2.8 s/trial`) runs separately for `3` trials by default (configurable via `U64_BENCH_BEFORE_TRIALS=7` for matched-N). Samples are stored at `0.001 ms` precision and all medians, IQRs, and min/max values in `results.json` are computed directly from the stored `samples_ms` array (verified to `0.000 ms` by `bench/u64/oracle_check.py`).
 - **Measured x86-64 medians (IQR in parentheses) from `bench/u64/results.json`**:
   - **SplitMix64 (100M iters, checksum `10968872745848912399`)**:
     - Alien BEFORE (`fx` split-limb): `2,789.0 ms` (IQR `194.9 ms`)
@@ -182,7 +188,7 @@ All sources, runner, and raw samples are committed under [`bench/u64/`](../bench
   - **MurmurHash64A (64 MiB, checksum `15994865092042818308`)**:
     - Alien BEFORE (`fx` split-limb): `307.8 ms` (IQR `59.9 ms`)
     - Alien AFTER (`u64` unboxed): `13.94 ms` (IQR `3.59 ms`, `22.1x` vs BEFORE)
-    - GCC C++20 `-O3`: `14.15 ms` (IQR `2.21 ms`, ratio `0.985x`)
+    - GCC C++20 `-O3`: `14.15 ms` (IQR `2.207 ms`, ratio `0.985x`)
     - Clang C++20 `-O3`: `12.95 ms` (IQR `2.37 ms`, ratio `1.076x`)
   - **Pure-Alien xxHash64 (64 MiB, 4-lane stripe + `u64-rotl`, checksum `6828803363734479548`)**:
     - Alien BEFORE (`fx` split-limb): `315.5 ms` (IQR `28.9 ms`)
@@ -210,19 +216,20 @@ All sources, runner, and raw samples are committed under [`bench/u64/`](../bench
 
 ### 6.3 Cumulative AIR Growth and Binary Size Audit (Baseline `aaba77f8`)
 
-Measured mechanically via `git diff --numstat origin/main` (baseline `aaba77f8`):
+Measured mechanically against baseline `aaba77f8` via `git diff --numstat aaba77f8` and `git show aaba77f8:<file> | wc -l` (percentages are `net / baseline`):
 
 - **AIR opcodes (`src/xa_air.aln`)**: `+0 / -0` (`207 -> 207`, `+0.00%`).
-- **`src/xa_air*.aln` (excl. generated templates)**: `+284 / -96`, net `+188` LOC out of `168,492` LOC (`+0.11%`).
-- **`src/xa_comp_word.aln` (Pass A/B unboxing + inline `u64` lowering)**: `+1,327 / -88`, net `+1,239` LOC.
-- **Combined AIR + H-to-L `u64` lowering (`src/xa_air*.aln` + `src/xa_comp_word.aln`)**: net `+1,427` LOC out of `170,915` LOC (`+0.83%`, well within the `<= +20%` cumulative AIR budget).
+- **`src/xa_air*.aln` (excl. generated templates)**: baseline `168,304` -> resulting `168,492` LOC (`+284 / -96`, net `+188` LOC, `+0.11%` of baseline).
+- **`src/xa_comp_word.aln` (Pass A/B unboxing + inline `u64` lowering)**: baseline `1,184` -> resulting `2,423` LOC (`+1,327 / -88`, net `+1,239` LOC).
+- **Combined AIR + H-to-L `u64` lowering (`src/xa_air*.aln` + `src/xa_comp_word.aln`)**: baseline `169,488` -> resulting `170,915` LOC (net `+1,427` LOC, `+0.84%` of baseline, well within the `<= +20%` cumulative AIR budget).
 - **All hand-authored `src/` (excl. `xa_compiler_all.aln` and generated templates)**: `+1,654 / -191`, net `+1,463` LOC.
-- **All hand-authored `tools/` (`ir_verify`, `eval`, `lean`)**: `+226 / -10`, net `+216` LOC.
-- **Total hand-authored `src/` + `tools/`**: net `+1,679` LOC.
+- **All hand-authored `tools/` (`ir_verify`, `eval`, `lean`)**: `+230 / -11`, net `+219` LOC.
+- **Total hand-authored `src/` + `tools/`**: `+1,884 / -202`, net `+1,682` LOC.
 - **Generated x86-64 template shard delta (`src/xa_air_rt_x64_tmpl_data.aln`)**: `+2,269 B` across all 25 runtime fallbacks (`1` of `7` shards changed; `1,257,667 B` total).
 - **Binary size delta (minimal `(fx+ 1 2)` baseline vs active `u64` loop at `-O2`)**:
   - Non-`u64` programs: `+0 B` (tree-shaken out completely).
   - Active `u64` loop: x86-64 `90,232 B -> 106,912 B` (`+16.3 KiB`, includes BigInt boxing/formatting runtime); AArch64 `75,464 B -> 89,296 B` (`+13.5 KiB`); Wasm32 `--wasm-strip` `34,075 B -> 36,539 B` (`+2.4 KiB`).
+- **Reproducing ledger command**: `git diff --numstat aaba77f8 -- src/ tools/ ':!src/xa_compiler_all.aln' ':!src/xa_air_rt_x64_tmpl_data.aln'`.
 
 ## 7. Implementation Wave Plan, Process, and Mandatory OSS IP Hygiene Gate
 
@@ -232,11 +239,13 @@ Per [`docs/DESIGN-REVIEW.md`](DESIGN-REVIEW.md#2-the-panel-and-the-gate), the sp
   - Land all 25 pure `u64` builtins, Alien-S v2 runtime fallbacks (`src/xa_air_rt_w1_data.aln` + `make templates`), Pass A gated entry peel + Pass B unboxing / `ev-bad` / `eq`-closure + domain-checked producer elision (`src/xa_comp_word.aln`, `src/xa_air_lower_*.aln`), `xa-air-opt-l-hoist-imm64-fn` extension (`src/xa_air_opt_loop_bw.aln`), Wasm32 `i64.rotl` peephole (`src/xa_be_wasm_vec.aln`), standalone `alien-ir-verify` Tier-A/Tier-B allowlists + fail-closed R1 negative tests (`tools/ir_verify/`), `alien-eval` (`tools/eval/xa_eval_word.aln`), Lean 4 `UInt64` prelude (`tools/lean/xa_lean_prelude_bytes.aln`), regression corpus (`tests/regress/u64_alu_test.{aln,expected}`), Lean 4 proof suite (`bench/u64/u64_alu_proofs.aln` + `U64AluProofs.lean`), reproducible benchmarks (`bench/u64/`), and `docs/api-reference.md` updates.
   - **Mandatory merge-blocking gates for every wave**:
     - Stage-2 == Stage-3 fixed point (`make -B assemble && make NO_CACHE=1 build/alien-compiler`) and `make templates-check`.
-    - `./build/alien-test --only 0` (size ratchet, Stage-0 tail-rec lint, tests/regress headers) and regression parity (`o1,o2,gc64k,eval,a64,notc`) plus Wasm32 parity/trap suite.
-    - `./build/alien-ir-verify --self-test` AND standalone `./build/alien-ir-verify --file tests/regress/u64_alu_test.aln` on both x86-64 and `--target aarch64-linux` (plus `--strict-unpriv` on pure `u64` modules).
+    - `./build/alien-test --only 0` (size ratchet, Stage-0 tail-rec lint, `tests/regress` headers) and `./build/alien-test --only 2` plus regression parity (`tests/regress/u64_alu_test.{aln,expected}`, `o1,o2,gc64k,eval,a64,notc`).
+    - Wasm32 companion value/trap/bytecode parity and strict-unpriv IR verify: `node bench/u64/wasm32_parity.mjs`.
+    - Independent Python exact-integer oracle and benchmark summary consistency check: `python3 bench/u64/oracle_check.py`.
+    - `./build/alien-ir-verify --self-test` AND standalone `./build/alien-ir-verify --file tests/regress/u64_alu_test.aln` on both x86-64 and `--target aarch64-linux` (plus `--strict-unpriv` on `bench/u64/u64_wasm_values.aln`) AND `./build/alien-run tests/multi_target/irv_regress_test.aln`.
     - `./build/alien-lean --self-test` and live Lean 4 check of `bench/u64/U64AluProofs.lean` (`0 sorry`, `0 sorryAx`).
-    - `./tools/scripts/sync-doc-links.aln --check` (`0` errors, `0` drift) and `./build/alien --fmt-check` on all new/modified `.aln` files.
-    - **Mandatory fail-closed OSS provenance and hygiene gate (`IP_HITS=0`)**: before every wave commit/merge, run `./tools/scripts/sync-doc-links.aln --check` (enforcing zero home-path leaks and doc hygiene), `./tools/scripts/check-test-hygiene.aln`, and a strict diff/fixture provenance scan across `git diff origin/main`, all test and benchmark fixtures (`bench/u64/results.json` kernel strings sanitized to upstream `major.minor.patch`), generated templates, and docs confirming zero proprietary identifiers, private hostnames, internal kernel tags, or local user paths (`IP_HITS=0`), with public-domain or permissive license provenance recorded for every imported benchmark vector (`bench/u64/README.md`).
+    - `./build/alien --file <f> --fmt-check` on all new/modified `.aln` files.
+    - **Mandatory fail-closed OSS provenance and hygiene gate (`IP_HITS=0`)**: `./bench/u64/check_hygiene.sh origin/main`. This executable script runs `./tools/scripts/sync-doc-links.aln --check`, `./tools/scripts/check-test-hygiene.aln`, and a fail-closed scanner over commit metadata (`HEAD` author/committer/message), the full diff (`git diff origin/main..HEAD` including generated templates), untracked files under `bench/u64/` and `tests/regress/`, `bench/u64/results.json` upstream kernel format (`^[0-9]+\.[0-9]+\.[0-9]+$`), `bench/u64/README.md` algorithm provenance entries, local/absolute user paths, private hostnames/TLDs/RFC-1918 IPs, strict public URL/email domain allowlist, and optional external `OSS_HYGIENE_DENYLIST` patterns; it prints `IP_HITS=<N>` and exits nonzero whenever `N != 0`.
 - **Wave 2 (Closing the Remaining `1.09x`-`2.32x` Gaps and Loop-Invariant Seeds)**:
   - **Carry-add (`adc`) fusion**: fuse `(u64+ lo plo)` + `(u64-add-carry lo plo)` + `(u64+ hi c)` into x86-64 `add + adc` / AArch64 `adds + adc` (targeting C++20 `-O3` parity on 100M `mul128`).
   - **Loop-invariant `u64` operand hoisting**: avoid re-unboxing loop-invariant `val` parameters (`z`) inside peeled loops when only consumed by mod-`2^64` ops, and skip redundant self-passed parameter guards on public `def` self-tail back-edges.
