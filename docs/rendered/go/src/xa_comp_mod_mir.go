@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2797,6 +2797,12 @@ func xaCompileAirA64ToElfFull(forms any, capsStr any, shk any, pure any, o2 any)
 // !caps: (!jit !io !try)
 func xaCompileAirA64ToElfPacked(forms any) any {
 	return xaBeA64CompileElfPacked(forms)
+}
+
+// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed AArch64 ELF64 binary with actor stash ops admitted.
+// !caps: (!jit !io !try)
+func xaCompileAirA64ToElfEval(forms any) any {
+	return xaBeA64CompileElfEval(forms)
 }
 
 // Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.
