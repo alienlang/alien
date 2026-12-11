@@ -242,7 +242,8 @@
                     (half (fx+ (fx/ (fx* (poly-deg a) n) 2) 1)) (hw (words (f64->int (f64/ dn 2.0)))))
                (cond ((or (f64> dn mx) (f64> dd mx)) (r/Err "cas: limit: polynomial coefficients would exceed the digit limit"))
                      ((> (* 3 (* (* half half) (* hw hw))) (budget)) (r/Err "cas: limit: polynomial power needs too much arithmetic"))
-                     (t (r/Ok (ints-to-poly (int-pow v n) (q/rat-num (match (q/rat-pow (q/rat-limits 1000000) (q/rat-from-int (car ia)) n) ((r/Ok c) c) ((r/Err _e) (q/rat-one))))))))))))
+                     (t (ok-let ((dp (q/rat-pow (q/rat-limits (x/caslimits-max-digits lim)) (q/rat-from-int (car ia)) n)))
+                          (r/Ok (ints-to-poly (int-pow v n) (q/rat-num dp))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Division
@@ -330,8 +331,8 @@
              (dv (fx+ (q/idigits (q/rat-num v)) (q/idigits (q/rat-den v)))))
         (cond ((> (+ k (* n dv)) (+ (x/caslimits-max-digits lim) k)) (r/Err "cas: limit: polynomial value would exceed the digit limit"))
               ((> (eval-cost n k dv) (budget)) (r/Err "cas: limit: polynomial evaluation needs too much arithmetic"))
-              (t (q/rat-make (hom-eval (cdr iv) (q/rat-num v) (q/rat-den v))
-                             (* (car iv) (q/rat-num (match (q/rat-pow (q/rat-limits 1000000) (q/rat-from-int (q/rat-den v)) n) ((r/Ok c) c) ((r/Err _e) (q/rat-one)))))))))))
+              (t (ok-let ((dp (q/rat-pow (q/rat-limits (x/caslimits-max-digits lim)) (q/rat-from-int (q/rat-den v)) n)))
+                   (q/rat-make (hom-eval (cdr iv) (q/rat-num v) (q/rat-den v)) (* (car iv) (q/rat-num dp)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Square-free factorization (Yun)
