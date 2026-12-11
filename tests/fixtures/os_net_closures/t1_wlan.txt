@@ -6,6 +6,8 @@ crypto_hash
 crypto_p256
 crypto_scalar25519
 crypto_secret
+crypto_wl
+crypto_wl_ecc
 http1
 http1_lex
 os_access
