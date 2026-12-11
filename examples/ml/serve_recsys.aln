@@ -9,12 +9,11 @@
 ;;; Run:
 ;;;   /tmp/serve_recsys --port 8080 --bundle /path/to/bundle --workers 4 --engine fused --quant int8
 
-(import acr_http :as http)
+(import ml.recsys_http1_plain :as http)
 (import str :as strx)
-(import cli :as cli)
-(import sh :as sh)
+(import ml.recsys_serve_fs :as sh)
 (import ml.bin_codec :as bc)
-(import ml.recsys_serve :as rs)
+(import ml.recsys_serve_core :as rs)
 (import ml.serve_pool :as sp)
 (import ml.serve_quant :as sq)
 (import ml.featprep :as fp)
@@ -511,7 +510,7 @@
                               (spawn (lambda () (rsh/health-timer-loop coord health-interval-ms)) nil)
                               nil))
                  (router (rsh/make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim))
-                 (srv (http/acr-http-start port router
+                 (srv (http/http1-start port router
                         (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-body-bytes 4194304))))
             (if (null srv)
               (progn
@@ -519,12 +518,12 @@
                 (rsc/shutdown-scheduler! coord main-pid shutdown-timeout-ms)
                 (print-err (cat "serve_recsys: failed to bind port " (str port)))
                 1)
-              (let* ((bound-port (http/acr-http-port srv))
+              (let* ((bound-port (http/http1-port srv))
                      (pf (rsc/write-port-file! port-file bound-port)))
                 (if (eq (car pf) 'err)
                   (progn
                     (stop-aux-actors! timer-pid rv-pid rreg)
-                    (http/acr-http-stop srv)
+                    (http/http1-stop srv)
                     (rsc/shutdown-scheduler! coord main-pid shutdown-timeout-ms)
                     (print-err (cat "serve_recsys: " (str (cdr pf))))
                     1)
@@ -539,22 +538,22 @@
                                 " recommend=" (if (null rv-pid) "off" "on")))
                     (recv-match ((list 'shutdown-now) 'ok))
                     (stop-aux-actors! timer-pid rv-pid rreg)
-                    (http/acr-http-stop srv)
+                    (http/http1-stop srv)
                     (rsc/shutdown-scheduler! coord main-pid shutdown-timeout-ms)))))))))))
 
 ;; Starts the ACR HTTP/1.1 RecSys serving v2.5 server and blocks until graceful shutdown.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
   (let* ((specs (rsc/cli-specs))
-         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
-    (if (not (cli/ok-p parsed))
+         (parsed (rsc/parse-cli-args (cdr (sys-argv)) specs)))
+    (if (not (eq (car parsed) 'ok))
       (progn
         (print-err (cat "serve_recsys: " (str (cdr parsed))))
-        (print-err (cli/format-usage "serve_recsys" "Production ACR HTTP/1.1 RecSys serving server v2.5" specs))
+        (print-err (rsc/format-cli-usage "serve_recsys" "Production ACR HTTP/1.1 RecSys serving server v2.5" specs))
         1)
       (let ((opts (cdr parsed)))
         (if (get opts "help")
           (progn
-            (print (cli/format-usage "serve_recsys" "Production ACR HTTP/1.1 RecSys serving server v2.5" specs))
+            (print (rsc/format-cli-usage "serve_recsys" "Production ACR HTTP/1.1 RecSys serving server v2.5" specs))
             0)
           (let ((eng-r (validate-cli-opts opts)))
             (if (eq (car eng-r) 'err)
