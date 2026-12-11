@@ -1,0 +1,130 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Comprehensive IEEE 802.3 CRC-32 parity regression covering short PCLMULQDQ (16..63 B),
+;; unaligned tails, 4-way SSE64 (64..127 B), and 256-bit AVX2 VPCLMULQDQ (>= 128 B).
+
+;; Compute one 8-bit IEEE 802.3 (0xEDB88320) CRC-32 table entry via bit-by-bit shifts.
+(def- ref-crc-bits ((c i64) (k i64)) -> i64
+  (if (fx>= k 8) c
+    (ref-crc-bits (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ k 1))))
+
+;; Build the 256-entry IEEE 802.3 T0 lookup table for fast scalar reference verification.
+(def- mk-crc-tab ((t0 !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 256) t0
+    (mk-crc-tab (i64-vec-set t0 i (ref-crc-bits i 0)) (fx+ i 1))))
+
+;; Scalar table-driven IEEE CRC-32 loop over string bytes `s[i .. end)`.
+(def- ref-crc-loop ((t0 i64-vec) (s str) (i i64) (end i64) (crc i64)) -> i64
+  (if (fx>= i end) (fxxor crc 4294967295)
+    (let ((idx (fxand (fxxor crc (byte s i)) 255)))
+      (ref-crc-loop t0 s (fx+ i 1) end (fxxor (fxshr crc 8) (i64-vec-ref t0 idx))))))
+
+;; Pure scalar IEEE 802.3 CRC-32 reference matching (crc32-ieee-str seed s off n).
+(def- ref-crc ((t0 i64-vec) (seed i64) (s str) (off i64) (n i64)) -> i64
+  (let ((s32 (fxand seed 4294967295)))
+    (if (fx= n 0) s32 (ref-crc-loop t0 s off (fx+ off n) (fxxor s32 4294967295)))))
+
+;; Fill a u8-vec with deterministic non-repeating bytes covering all 256 byte values.
+(def- fill-pattern ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let ((b (fxand (fxxor (fx+ (fx* i 73) 19) (fxshr i 5)) 255)))
+      (fill-pattern (u8-vec-set v i b) (fx+ i 1) n))))
+
+;; Fill a u8-vec with every byte value 0..255 (or reversed 255..0 when rev = 1).
+(def- fill-all256 ((v !u8-vec) (i i64) (rev i64)) -> !u8-vec
+  (if (fx>= i 256) v
+    (let ((b (if (fx= rev 0) i (fx- 255 i))))
+      (fill-all256 (u8-vec-set v i b) (fx+ i 1) rev))))
+
+;; Verify both crc32-ieee-str and crc32-ieee-u8-vec match scalar reference at one slice.
+(def- chk-one ((t0 i64-vec) (seed i64) (s str) (v u8-vec) (off i64) (n i64)) -> i64
+  (let* ((r (ref-crc t0 seed s off n))
+         (cs (crc32-ieee-str seed s off n))
+         (cv (crc32-ieee-u8-vec seed v off n)))
+    (if (and (fx= cs r) (fx= cv r)) 1 0)))
+
+;; Verify every length from lo..hi inclusive at offset 0 with seed.
+(def- chk-range ((t0 i64-vec) (seed i64) (s str) (v u8-vec) (n i64) (hi i64)) -> i64
+  (cond
+    ((fx> n hi) 1)
+    ((fx= (chk-one t0 seed s v 0 n) 1) (chk-range t0 seed s v (fx+ n 1) hi))
+    (t 0)))
+
+;; Verify a list of lengths against scalar reference for one seed and offset.
+(def- chk-lens ((t0 i64-vec) (seed i64) (s str) (v u8-vec) (off i64) (lens (list i64))) -> i64
+  (cond
+    ((null lens) 1)
+    ((fx= (chk-one t0 seed s v off (car lens)) 1)
+     (chk-lens t0 seed s v off (cdr lens)))
+    (t 0)))
+
+;; Verify all seeds in `seeds` across all lengths in `lens`.
+(def- chk-seeds ((t0 i64-vec) (s str) (v u8-vec) (seeds (list i64)) (lens (list i64))) -> i64
+  (cond
+    ((null seeds) 1)
+    ((fx= (chk-lens t0 (car seeds) s v 0 lens) 1)
+     (chk-seeds t0 s v (cdr seeds) lens))
+    (t 0)))
+
+;; Verify unaligned offsets 0..33 across every short, SSE64, and VPCLMULQDQ length tier.
+(def- chk-unaligned ((t0 i64-vec) (s str) (v u8-vec) (off i64) (lens (list i64))) -> i64
+  (if (fx> off 33) 1
+    (let ((seed (fx+ 305419896 (fx* off 131071))))
+      (if (fx= (chk-lens t0 seed s v off lens) 1)
+        (chk-unaligned t0 s v (fx+ off 1) lens)
+        0))))
+
+;; Verify streaming split associativity across split points hitting every tier boundary.
+(def- chk-splits ((t0 i64-vec) (seed i64) (s str) (off i64) (total i64) (pts (list i64))) -> i64
+  (if (null pts) 1
+    (let* ((k (car pts))
+           (full (crc32-ieee-str seed s off total))
+           (c1 (crc32-ieee-str seed s off k))
+           (c2 (crc32-ieee-str c1 s (fx+ off k) (fx- total k)))
+           (ref (ref-crc t0 seed s off total)))
+      (if (and (fx= full ref) (fx= c2 ref))
+        (chk-splits t0 seed s off total (cdr pts))
+        0))))
+
+;; Verify single-byte and all-256-byte-value buffers across short and wide paths.
+(def- chk-byte-values ((t0 i64-vec)) -> i64
+  (let* ((v-asc (fill-all256 (u8-vec-make 256 0) 0 0))
+         (s-asc (bytes-from-tvec v-asc 0 256))
+         (v-rev (fill-all256 (u8-vec-make 256 0) 0 1))
+         (s-rev (bytes-from-tvec v-rev 0 256))
+         (v-z (u8-vec-make 512 0))
+         (s-z (bytes-from-tvec v-z 0 512))
+         (v-ff (u8-vec-make 512 255))
+         (s-ff (bytes-from-tvec v-ff 0 512))
+         (lens '(0 1 15 16 17 31 32 33 47 48 58 63 64 65 127 128 129 255 256)))
+    (if (and (fx= (chk-lens t0 0 s-asc v-asc 0 lens) 1)
+             (fx= (chk-lens t0 3735928559 s-rev v-rev 0 lens) 1)
+             (fx= (chk-lens t0 0 s-z v-z 0 '(16 32 58 64 128 256 512)) 1)
+             (fx= (chk-lens t0 4294967295 s-ff v-ff 0 '(16 32 58 64 128 256 512)) 1)
+             (fx= (chk-range t0 0 s-asc v-asc 0 256) 1))
+      1
+      0)))
+
+;; Run the full IEEE CRC-32 short-PCLMULQDQ + VPCLMULQDQ verification matrix; returns 1 on pass.
+(def main () -> i64
+  (let* ((t0 (mk-crc-tab (i64-vec-make 256 0) 0))
+         (v64k (fill-pattern (u8-vec-make 65536 0) 0 65536))
+         (s64k (bytes-from-tvec v64k 0 65536))
+         (std-ok (if (and (fx= (crc32-ieee-str 0 "123456789" 0 9) 3421780262)
+                          (fx= (ref-crc t0 0 "123456789" 0 9) 3421780262))
+                   1
+                   0))
+         (r0-512 (chk-range t0 0 s64k v64k 0 512))
+         (r-seed (chk-range t0 305419896 s64k v64k 0 512))
+         (r-big (chk-lens t0 0 s64k v64k 0 '(1024 4096 65536)))
+         (r-big-s (chk-lens t0 3735928559 s64k v64k 0 '(1024 4096 65536)))
+         (seeds '(0 1 305419896 2147483648 3735928559 4294967295 -1 4294967296 4294967297 -4294967297))
+         (tier-lens '(0 1 15 16 17 31 32 33 47 48 49 58 63 64 65 95 127 128 129 191 255 256 257 384 512 1024 4096))
+         (r-seeds (chk-seeds t0 s64k v64k seeds tier-lens))
+         (u-lens '(0 1 15 16 17 31 32 33 47 48 58 63 64 65 127 128 129 255 256 257 513 1024))
+         (r-unalign (chk-unaligned t0 s64k v64k 0 u-lens))
+         (r-splits (chk-splits t0 305419896 s64k 7 519 '(0 1 15 16 17 31 32 47 48 58 63 64 127 128 129 255 256 384 519)))
+         (r-bytes (chk-byte-values t0)))
+    (if (and (fx= std-ok 1) (fx= r0-512 1) (fx= r-seed 1) (fx= r-big 1) (fx= r-big-s 1)
+             (fx= r-seeds 1) (fx= r-unalign 1) (fx= r-splits 1) (fx= r-bytes 1))
+      1
+      0)))
