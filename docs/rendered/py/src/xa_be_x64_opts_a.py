@@ -1733,6 +1733,11 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
             )(nth(1, ins0), nth(2, ins0)))) else ins0))))
         op = head(ins)
         if (al_truthy(xa_be_x64_lv_dead_def_p(ins, live)) or
+            (al_num_eq(op, 3) and
+                (not (local_slot_m is None)) and
+                al_num_eq(nth(1, ins), 5) and
+                (nth(2, ins) in local_slot_m) and
+                al_truthy(xa_be_x64_lv_local_slot_dead_p(out, nth(2, ins)))) or
             (al_num_eq(op, 145) and
                 al_num_eq(nth(2, ins), nth(3, ins)) and
                 al_truthy((

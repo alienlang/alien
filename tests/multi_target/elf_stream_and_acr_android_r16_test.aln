@@ -197,7 +197,7 @@
          (unit-bin (sh/path-join tdir "r16_elf_unit_bin"))
          (s40-x64 (sh/path-join tdir "synth_40m_x64.o"))
          (s40-a64 (sh/path-join tdir "synth_40m_a64.o"))
-         (dws-stubs "(def xa-dws-ir-marked-p (_insts) nil)\n(def xa-dws-peep (insts _o2) insts)\n")
+         (dws-stubs "(def xa-dws-ir-marked-p (_insts) nil)\n(def xa-dws-peep (insts _o2) insts)\n(def xa-rt-crc32c-fast-onto (acc) acc)\n")
          (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/xa_obj_elf.aln")))
          (_w (write-file unit-src

@@ -3612,11 +3612,7 @@ pub fn xa_gtyp_quote_cont_elem(fr: Val, rem: Val, val: Val, dyn_: Val) -> Val {
     let todo = nth(5, fr);
     let nrm = nth(6, fr);
     let was_het = (acc == "__het__");
-    let sval = if (al_eq(acc, sym("init")) || al_truthy(&(was_het)) || val.is_none()) {
-        None
-    } else {
-        xa_gtyp_strip_vec_tp(val)
-    };
+    let sval = (if (al_eq(acc, sym("init")) || al_truthy(&(was_het)) || val.is_none()) { None } else { (if stringp(val) { val } else { xa_gtyp_strip_vec_tp(val) }) });
     if ((!sval.is_none()) && (sval == acc)) {
         let hr = if (al_eq(hds, sym("bad")) || al_truthy(&(xa_gtyp_or_member_p(val, hds)))) {
             cons(hds, hn)
@@ -3626,14 +3622,18 @@ pub fn xa_gtyp_quote_cont_elem(fr: Val, rem: Val, val: Val, dyn_: Val) -> Val {
         xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn_, nrm)
     } else {
         let subst = head(dyn_);
-        let d2 = (if al_truthy(&(was_het)) { None } else { xa_gtyp_quote_wd(val, subst) });
+        let d2 = (if al_truthy(&(was_het)) { None } else { (if stringp(val) { val } else { xa_gtyp_quote_wd(val, subst) }) });
         if ((!al_truthy(&(was_het))) &&
             (!(al_eq(acc, sym("init")))) &&
             (!acc.is_none()) &&
             (!(acc == "__err__")) &&
             (d2 == acc) &&
             ((pairp(nrm) && al_eq(head(nrm), subst)) || (xa_gtyp_quote_wd(acc, subst) == acc))) {
-            let hr = xa_gtyp_quote_add_hds_raw(val, subst, hds, hn);
+            let hr = if al_eq(hds, sym("bad")) {
+                cons(sym("bad"), hn)
+            } else {
+                xa_gtyp_quote_add_hds_raw(val, subst, hds, hn)
+            };
             xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn_, vec![subst])
         } else {
             xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn_, if al_truthy(&(was_het)) {
@@ -3652,20 +3652,16 @@ pub fn xa_gtyp_quote_join_elem(acc: Val, hasany: Val, hds: Val, hn: Val, todo: V
     let nacc = nth(0, jr);
     let nhasany = nth(1, jr);
     let dyn1 = nth(2, jr);
-    let hr = if (nacc == "__het__") {
-        {
-            let h0 = if (al_truthy(&(was_het)) ||
-                    al_eq(hds, sym("bad")) ||
-                    al_truthy(&(xa_gtyp_quote_close_hds(hds, head(dyn1))))) {
-                hds
-            } else {
-                sym("bad")
-            };
-            xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
-        }
-    } else {
-        xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
-    };
+    let hr = (if (nacc == "__het__") { {
+        let h0 = if (al_truthy(&(was_het)) ||
+                al_eq(hds, sym("bad")) ||
+                al_truthy(&(xa_gtyp_quote_close_hds(hds, head(dyn1))))) {
+            hds
+        } else {
+            sym("bad")
+        };
+        xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
+    } } else { (if al_eq(hds, sym("bad")) { cons(sym("bad"), hn) } else { xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn) }) });
     let nhds = head(hr);
     let nhn = tail(hr);
     if ((nacc == "__het__") && al_eq(nhds, sym("bad"))) {

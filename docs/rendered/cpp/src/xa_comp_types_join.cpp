@@ -4881,13 +4881,29 @@ inline std::string al_string_downcase(std::string s) {
   const auto todo = al_nth(int64_t{5}, fr);
   const auto nrm = al_nth(int64_t{6}, fr);
   const auto was_het = al_equal(acc, "__het__");
-  const auto sval = al_if((al_eq(acc, al_sym("init")) || al_truthy(was_het) || al_is_null(val)), [&]() { return nullptr; }, [&]() { return xa_gtyp_strip_vec_tp(val); });
+  const auto sval = [&]() -> AlVal {
+    if (al_eq(acc, al_sym("init")) || al_truthy(was_het) || al_is_null(val)) {
+      return nullptr;
+    } else if (al_is_str(val)) {
+      return val;
+    } else {
+      return xa_gtyp_strip_vec_tp(val);
+    }
+  }();
   if ((!al_is_null(sval)) && al_equal(sval, acc)) {
     const auto hr = al_if((al_eq(hds, al_sym("bad")) || al_truthy(xa_gtyp_or_member_p(val, hds))), [&]() { return al_cons(hds, hn); }, [&]() { return xa_gtyp_quote_add_hds_raw(val, al_head(dyn), hds, hn); });
     return xa_gtyp_quote_elem_next(acc, hasany, al_head(hr), al_tail(hr), todo, rem, dyn, nrm);
   } else {
     const auto subst = al_head(dyn);
-    const auto d2 = al_if(al_truthy(was_het), [&]() { return nullptr; }, [&]() { return xa_gtyp_quote_wd(val, subst); });
+    const auto d2 = [&]() -> AlVal {
+      if (al_truthy(was_het)) {
+        return nullptr;
+      } else if (al_is_str(val)) {
+        return val;
+      } else {
+        return xa_gtyp_quote_wd(val, subst);
+      }
+    }();
     if ((!al_truthy(was_het)) &&
       (!(al_eq(acc, al_sym("init")))) &&
       (!al_is_null(acc)) &&
@@ -4895,7 +4911,7 @@ inline std::string al_string_downcase(std::string s) {
       al_equal(d2, acc) &&
       ((al_is_pair(nrm) && al_eq(al_head(nrm), subst)) ||
         al_equal(xa_gtyp_quote_wd(acc, subst), acc))) {
-      const auto hr = xa_gtyp_quote_add_hds_raw(val, subst, hds, hn);
+      const auto hr = al_if(al_eq(hds, al_sym("bad")), [&]() { return al_cons(al_sym("bad"), hn); }, [&]() { return xa_gtyp_quote_add_hds_raw(val, subst, hds, hn); });
       return xa_gtyp_quote_elem_next(
         acc,
         hasany,
@@ -4941,6 +4957,8 @@ inline std::string al_string_downcase(std::string s) {
         }
       }();
       return xa_gtyp_quote_add_hds(val, al_head(dyn1), h0, hn);
+    } else if (al_eq(hds, al_sym("bad"))) {
+      return al_cons(al_sym("bad"), hn);
     } else {
       return xa_gtyp_quote_add_hds_raw(val, al_head(dyn1), hds, hn);
     }

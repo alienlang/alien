@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 50 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -150,6 +150,17 @@ template <> struct std::hash<AlVal> {
   }
 };
 
+template <typename T> inline bool al_is_null(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
+  else if constexpr (std::is_same_v<D, bool>) return !x;
+  else if constexpr (requires { x.is_null(); }) return x.is_null();
+  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);
+  else if constexpr (requires { x.has_value(); }) return !x.has_value();
+  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -473,22 +484,28 @@ namespace acr_ets_wheel {
   }
 }
 
-/// Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow.
+/// Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
 // local
 [[nodiscard]] int64_t bucket_for(int64_t cur, int64_t exp_) {
-  const auto d = al_fx_sub(exp_, cur);
-  if (d < int64_t{32}) {
-    return (exp_ & int64_t{31});
-  } else if (d < int64_t{1024}) {
-    return al_fx_add(int64_t{32}, (al_shr(exp_, int64_t{5}) & int64_t{31}));
-  } else if (d < int64_t{32768}) {
-    return al_fx_add(int64_t{64}, (al_shr(exp_, int64_t{10}) & int64_t{31}));
-  } else if (d < int64_t{1048576}) {
-    return al_fx_add(int64_t{96}, (al_shr(exp_, int64_t{15}) & int64_t{31}));
-  } else if (d < int64_t{33554432}) {
-    return al_fx_add(int64_t{128}, (al_shr(exp_, int64_t{20}) & int64_t{31}));
-  } else {
+  if (exp_ <= cur) {
+    return (al_fx_add(cur, int64_t{1}) & int64_t{31});
+  } else if ((cur < int64_t{0}) && (exp_ > al_fx_add(int64_t{1152921504606846975LL}, cur))) {
     return w_bkt_ovf();
+  } else {
+    const auto d = al_fx_sub(exp_, cur);
+    if (d < int64_t{32}) {
+      return (exp_ & int64_t{31});
+    } else if (d < int64_t{1024}) {
+      return al_fx_add(int64_t{32}, (al_shr(exp_, int64_t{5}) & int64_t{31}));
+    } else if (d < int64_t{32768}) {
+      return al_fx_add(int64_t{64}, (al_shr(exp_, int64_t{10}) & int64_t{31}));
+    } else if (d < int64_t{1048576}) {
+      return al_fx_add(int64_t{96}, (al_shr(exp_, int64_t{15}) & int64_t{31}));
+    } else if (d < int64_t{33554432}) {
+      return al_fx_add(int64_t{128}, (al_shr(exp_, int64_t{20}) & int64_t{31}));
+    } else {
+      return w_bkt_ovf();
+    }
   }
 }
 
@@ -601,15 +618,35 @@ namespace acr_ets_wheel {
   return al_vec_set(al_vec_set(al_vec_set(w, al_fx_add(nb, int64_t{2}), fh), al_fx_add(nb, int64_t{3}), pack_meta(w_bkt_none(), int64_t{-1})), w_off_free(), nid);
 }
 
-/// Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0.
+/// Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
+// local
+// !unique: w: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> wheel_unlink_exp(std::vector<int64_t> w, int64_t nid) {
+  const auto nb = node_base(nid);
+  const auto prev = al_vec_ref(w, al_fx_add(nb, int64_t{1}));
+  const auto nxt = al_vec_ref(w, al_fx_add(nb, int64_t{2}));
+  const auto meta = al_vec_ref(w, al_fx_add(nb, int64_t{3}));
+  const auto ec = al_vec_ref(w, w_off_exp_cnt());
+  const std::vector<int64_t> w1 = al_if((prev >= int64_t{0}), [&]() { return al_vec_set(w, al_fx_add(node_base(prev), int64_t{2}), nxt); }, [&]() { return al_vec_set(w, w_off_exp_head(), nxt); }); // !unique
+  const std::vector<int64_t> w2 = al_if((nxt >= int64_t{0}), [&]() { return al_vec_set(w1, al_fx_add(node_base(nxt), int64_t{1}), prev); }, [&]() { return w1; }); // !unique
+  return al_vec_set(al_vec_set(w2, w_off_exp_cnt(), al_if((ec > int64_t{0}), [&]() { return al_fx_sub(ec, int64_t{1}); }, [&]() { return int64_t{0}; })), al_fx_add(nb, int64_t{3}), pack_meta(w_bkt_none(), meta_ht(meta)));
+}
+
+/// Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
 // !unique: w: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> wheel_schedule(std::vector<int64_t> w, int64_t old_nid, int64_t ht, int64_t exp_) {
   const auto cur = al_vec_ref(w, w_off_cur());
   const auto bkt = bucket_for(cur, exp_);
-  if (old_nid >= int64_t{0}) {
+  const auto obkt = al_if((old_nid >= int64_t{0}), [&]() { return meta_bkt(al_vec_ref(w, al_fx_add(node_base(old_nid), int64_t{3}))); }, [&]() { return w_bkt_none(); });
+  if (obkt < int64_t{161}) {
     const std::vector<int64_t> w1 = wheel_unlink(w, old_nid); // !unique
     const std::vector<int64_t> w2 = wheel_link(w1, old_nid, bkt, ht, exp_); // !unique
     return al_vec_set(w2, w_off_ret0(), old_nid);
+  } else if (obkt == w_bkt_exp()) {
+    const std::vector<int64_t> w1 = wheel_unlink_exp(w, old_nid); // !unique
+    const std::vector<int64_t> w2 = wheel_link(w1, old_nid, bkt, ht, exp_); // !unique
+    const auto live = al_vec_ref(w2, w_off_live());
+    return al_vec_set(al_vec_set(w2, w_off_live(), al_fx_add(live, int64_t{1})), w_off_ret0(), old_nid);
   } else {
     const std::vector<int64_t> w1 = wheel_alloc_node(w); // !unique
     const auto nid = al_vec_ref(w1, w_off_ret0());
@@ -619,16 +656,23 @@ namespace acr_ets_wheel {
   }
 }
 
-/// Cancel an active TTL node in O(1) and return it to the freelist.
+/// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
 // !unique: w: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> wheel_cancel(std::vector<int64_t> w, int64_t nid) {
   if (nid < int64_t{0}) {
     return w;
   } else {
-    const std::vector<int64_t> w1 = wheel_unlink(w, nid); // !unique
-    const std::vector<int64_t> w2 = wheel_free_node(w1, nid); // !unique
-    const auto live = al_vec_ref(w2, w_off_live());
-    return al_vec_set(w2, w_off_live(), al_if((live > int64_t{0}), [&]() { return al_fx_sub(live, int64_t{1}); }, [&]() { return int64_t{0}; }));
+    const auto bkt = meta_bkt(al_vec_ref(w, al_fx_add(node_base(nid), int64_t{3})));
+    if (bkt == w_bkt_none()) {
+      return w;
+    } else if (bkt == w_bkt_exp()) {
+      return wheel_free_node(wheel_unlink_exp(w, nid), nid);
+    } else {
+      const std::vector<int64_t> w1 = wheel_unlink(w, nid); // !unique
+      const std::vector<int64_t> w2 = wheel_free_node(w1, nid); // !unique
+      const auto live = al_vec_ref(w2, w_off_live());
+      return al_vec_set(w2, w_off_live(), al_if((live > int64_t{0}), [&]() { return al_fx_sub(live, int64_t{1}); }, [&]() { return int64_t{0}; }));
+    }
   }
 }
 
@@ -644,7 +688,7 @@ namespace acr_ets_wheel {
   }
 }
 
-/// Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now.
+/// Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
 // local
 // !unique: w: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> drain_chain(std::vector<int64_t> w, int64_t nid, int64_t now) {
@@ -660,7 +704,8 @@ namespace acr_ets_wheel {
       const auto ec = al_vec_ref(w, w_off_exp_cnt());
       const auto live = al_vec_ref(w, w_off_live());
       const std::vector<int64_t> w1 = al_vec_set(al_vec_set(al_vec_set(w, al_fx_add(nb, int64_t{1}), int64_t{-1}), al_fx_add(nb, int64_t{2}), eh), al_fx_add(nb, int64_t{3}), pack_meta(w_bkt_exp(), ht)); // !unique
-      const std::vector<int64_t> w2 = al_vec_set(al_vec_set(al_vec_set(w1, w_off_exp_head(), nid), w_off_exp_cnt(), al_fx_add(ec, int64_t{1})), w_off_live(), al_if((live > int64_t{0}), [&]() { return al_fx_sub(live, int64_t{1}); }, [&]() { return int64_t{0}; })); // !unique
+      const std::vector<int64_t> w1b = al_if((eh >= int64_t{0}), [&]() { return al_vec_set(w1, al_fx_add(node_base(eh), int64_t{1}), nid); }, [&]() { return w1; }); // !unique
+      const std::vector<int64_t> w2 = al_vec_set(al_vec_set(al_vec_set(w1b, w_off_exp_head(), nid), w_off_exp_cnt(), al_fx_add(ec, int64_t{1})), w_off_live(), al_if((live > int64_t{0}), [&]() { return al_fx_sub(live, int64_t{1}); }, [&]() { return int64_t{0}; })); // !unique
       return drain_chain(w2, nxt, now);
     } else {
       const auto bkt = bucket_for(now, exp_);
@@ -696,15 +741,15 @@ namespace acr_ets_wheel {
   const auto shift = al_fx_mul(lvl, int64_t{5});
   const auto c_lo = al_shr(cur, shift);
   const auto c_hi = al_shr(now, shift);
-  const auto step = al_fx_sub(c_hi, c_lo);
-  if (step <= int64_t{0}) {
+  if (c_hi <= c_lo) {
     return w;
   } else {
     const auto bm = al_vec_ref(w, al_fx_add(w_off_bm0(), lvl));
     if (bm == int64_t{0}) {
       return w;
     } else {
-      const auto todo = al_if((step >= int64_t{32}), [&]() { return bm; }, [&]() { return (bm & range_mask32((al_fx_add(c_lo, int64_t{1}) & int64_t{31}), (c_hi & int64_t{31}))); });
+      const auto ovf = ((c_lo < int64_t{0}) && (c_hi > al_fx_add(int64_t{1152921504606846975LL}, c_lo)));
+      const auto todo = al_if((al_truthy(ovf) || (al_fx_sub(c_hi, c_lo) >= int64_t{32})), [&]() { return bm; }, [&]() { return (bm & range_mask32((al_fx_add(c_lo, int64_t{1}) & int64_t{31}), (c_hi & int64_t{31}))); });
       return sweep_mask(w, lvl, todo, now);
     }
   }
@@ -757,7 +802,8 @@ namespace acr_ets_wheel {
     const auto nxt = al_vec_ref(w, al_fx_add(nb, int64_t{2}));
     const auto ht = meta_ht(al_vec_ref(w, al_fx_add(nb, int64_t{3})));
     const auto ec = al_vec_ref(w, w_off_exp_cnt());
-    const std::vector<int64_t> w1 = al_vec_set(al_vec_set(w, w_off_exp_head(), nxt), w_off_exp_cnt(), al_if((ec > int64_t{0}), [&]() { return al_fx_sub(ec, int64_t{1}); }, [&]() { return int64_t{0}; })); // !unique
+    const std::vector<int64_t> w0 = al_if((nxt >= int64_t{0}), [&]() { return al_vec_set(w, al_fx_add(node_base(nxt), int64_t{1}), int64_t{-1}); }, [&]() { return w; }); // !unique
+    const std::vector<int64_t> w1 = al_vec_set(al_vec_set(w0, w_off_exp_head(), nxt), w_off_exp_cnt(), al_if((ec > int64_t{0}), [&]() { return al_fx_sub(ec, int64_t{1}); }, [&]() { return int64_t{0}; })); // !unique
     const std::vector<int64_t> w2 = wheel_free_node(w1, eh); // !unique
     return al_vec_set(al_vec_set(w2, w_off_ret0(), ht), w_off_ret1(), eh);
   }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2403,16 +2403,23 @@ def xa_air_l_apply_retcnt_defs(defs, fn_ret_map, exact_m, fn_sigs, acc):
     else:
         d = head(defs)
         fname = nth(0, d)
-        params = nth(1, d)
         rc = xa_sb_get_val(fname, fn_ret_map)
-        caps = nth(3, d)
-        fbip = (nth(10, d) if (xa_list_len(d) > 10) else None)
-        nd = xa_append_fast(
-            [fname, params, rc, caps, nth(4, d), nth(5, d), nth(6, d), nth(7, d), nth(8, d), nth(9, d), fbip],
-            xa_air_l_def_tail(d, 11)
+        ex = xa_sb_get_val(fname, exact_m)
+        old_sig = xa_sb_get_val(fname, fn_sigs)
+        same = (
+            al_bool(al_num_eq(rc, nth(2, d))) and
+            (
+                al_bool((ex is None)) and
+                (
+                    pairp(old_sig) and
+                    (al_bool((xa_list_len(old_sig) >= 5)) and al_bool((nth(4, old_sig) is None)))
+                )
+            )
         )
-        nsigs = xa_sb_put(fname, [xa_list_len(params), rc, caps, nth(7, d), xa_sb_get_val(fname, exact_m)], fn_sigs)
-        return xa_air_l_apply_retcnt_defs(tail(defs), fn_ret_map, exact_m, nsigs, cons(nd, acc))
+        if al_truthy(same):
+            return xa_air_l_apply_retcnt_defs(tail(defs), fn_ret_map, exact_m, fn_sigs, cons(d, acc))
+        else:
+            return xa_air_l_apply_retcnt_upd(d, fname, rc, ex, tail(defs), fn_ret_map, exact_m, fn_sigs, acc)
 
 # Optional trailing fields of a def record from index `k` on (`kst` at 11, struct guard info at 12), or nil.
 def xa_air_l_def_tail(d, k):
@@ -4371,4 +4378,21 @@ def xa_air_l_ret_guards_covered_p(caller, callee):
         return xa_air_l_ret_guards_covered_p(tail(caller), tail(callee))
     else:
         return None
+
+# Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed.
+# local
+def xa_air_l_apply_retcnt_upd(d, fname, rc, ex, rest, fn_ret_map, exact_m, fn_sigs, acc):
+    params = nth(1, d)
+    caps = nth(3, d)
+    fbip = (nth(10, d) if (xa_list_len(d) > 10) else None)
+    nd = (
+        d
+        if al_num_eq(rc, nth(2, d))
+        else xa_append_fast(
+            [fname, params, rc, caps, nth(4, d), nth(5, d), nth(6, d), nth(7, d), nth(8, d), nth(9, d), fbip],
+            xa_air_l_def_tail(d, 11)
+        )
+    )
+    nsigs = xa_sb_put(fname, [xa_list_len(params), rc, caps, nth(7, d), ex], fn_sigs)
+    return xa_air_l_apply_retcnt_defs(rest, fn_ret_map, exact_m, nsigs, cons(nd, acc))
 

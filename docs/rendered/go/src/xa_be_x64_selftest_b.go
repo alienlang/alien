@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -492,11 +492,11 @@ func xaBeX64EmitEbLifecycleWrappers(pfx any) any {
 	}
 }
 
-// Emit the 5 C-ABI library lifecycle wrappers plus R2 ext-bytes wrappers, rt_lib_enter, and rt_lib_run_init_on_tc.
-func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
+// Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
+func xaBeX64EmitLibLifecycleWrappersOpt(libPfx any, ebP any) any {
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	return xaAppendFast(
-		xaBeX64EmitEbLifecycleWrappers(pfx),
+		func() any { if alTruthy(ebP) { return xaBeX64EmitEbLifecycleWrappers(pfx) }; return nil }(),
 		[]any{
 			[]any{0, alCat(pfx, "alien_abi_version")},
 			[]any{4, 0, 1},
@@ -642,6 +642,11 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 			[]any{21},
 		},
 	)
+}
+
+// Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
+	return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, true)
 }
 
 // Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
@@ -1226,6 +1231,26 @@ func xaBeX64TrampMarshalArgsSysv(params any, idx any, gi any, fi any, so any, ou
 				cSym,
 				__th_4,
 			)
+		} else if alEqual(fty, "c-bytes") {
+			lenInStk := (ngi >= 6)
+			lenOff := func() any { if alTruthy(lenInStk) { return alWrap((208 + nso)) }; return alWrap((ngi * 8)) }()
+			ngi2 := func() any { if alTruthy(lenInStk) { return ngi }; return alWrap((ngi + 1)) }()
+			nso2 := func() any { if alTruthy(lenInStk) { return alWrap((nso + 8)) }; return nso }()
+			__th_1 := a0
+			__th_2 := alCons([]any{2, 7, 10, srcOff}, __th_1)
+			__th_3 := alCons([]any{2, 6, 10, lenOff}, __th_2)
+			__th_4 := alCons([]any{9, "rt_ffi_cbytes_to_val"}, __th_3)
+			__th_5 := alCons([]any{3, 5, gcOff, 0}, __th_4)
+			return xaBeX64TrampMarshalArgsSysv(
+				alTail(params),
+				alWrap((idx + 1)),
+				ngi2,
+				nfi,
+				nso2,
+				outerOff,
+				cSym,
+				__th_5,
+			)
 		} else {
 			panic(alCat("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: ", fty))
 		}
@@ -1588,9 +1613,73 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 	return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, 0)
 }
 
-// Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
-// else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
-func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, acc any) any {
+// Save 15 TC offsets into `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_save` helper.
+// local
+func xaBeX64TrampSaveTcPtr(offs any, idx any, acc any) any {
+	if (offs == nil) {
+		return alCons([]any{21}, acc)
+	} else {
+		__th_1 := acc
+		__th_2 := alCons([]any{70, 11, alHead(offs)}, __th_1)
+		__th_3 := alCons([]any{3, 7, alWrap((0 - alWrap((idx * 8)))), 11}, __th_2)
+		return xaBeX64TrampSaveTcPtr(alTail(offs), alWrap((idx + 1)), __th_3)
+	}
+}
+
+// Restore 15 TC offsets from `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_rest` helper.
+// local
+func xaBeX64TrampRestTcPtr(offs any, idx any, acc any) any {
+	if (offs == nil) {
+		return alCons([]any{21}, acc)
+	} else {
+		__th_1 := acc
+		__th_2 := alCons([]any{2, 11, 7, alWrap((0 - alWrap((idx * 8))))}, __th_1)
+		__th_3 := alCons([]any{71, alHead(offs), 11}, __th_2)
+		return xaBeX64TrampRestTcPtr(alTail(offs), alWrap((idx + 1)), __th_3)
+	}
+}
+
+// Emit once-per-object shared SysV export-c TC save/restore (and `gs:` restore) leaf helpers.
+func xaBeX64TrampSharedHelpers(tcR15P any) any {
+	tcOffs := []any{208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064}
+	a1 := xaBeX64TrampSaveTcPtr(tcOffs, 0, []any{[]any{0, "__xa_x64_tramp_tc_save"}})
+	a2 := xaBeX64TrampRestTcPtr(tcOffs, 0, alCons([]any{0, "__xa_x64_tramp_tc_rest"}, a1))
+	a3 := func() any {
+		if alTruthy(tcR15P) {
+			return a2
+		} else {
+			return alCons([]any{21}, xaBeX64TrampEmitGsRestore(
+				".Ltramp_sh_gsp",
+				".Ltramp_sh_gsd",
+				alCons([]any{0, "__xa_x64_tramp_gs_rest"}, a2),
+			))
+		}
+	}()
+	return reverse(a3)
+}
+
+// Emit inline or outlined 15-slot TC save onto reversed IR accumulator `acc`.
+// local
+func xaBeX64TrampSaveTcOpt(tcOffs any, baseOff any, outP any, acc any) any {
+	if alTruthy(outP) {
+		return alCons([]any{9, "__xa_x64_tramp_tc_save"}, alCons([]any{14, 7, 5, baseOff}, acc))
+	} else {
+		return xaBeX64TrampSaveTc(tcOffs, 0, baseOff, acc)
+	}
+}
+
+// Emit inline or outlined 15-slot TC restore onto reversed IR accumulator `acc`.
+// local
+func xaBeX64TrampRestTcOpt(tcOffs any, baseOff any, outP any, acc any) any {
+	if alTruthy(outP) {
+		return alCons([]any{9, "__xa_x64_tramp_tc_rest"}, alCons([]any{14, 7, 5, baseOff}, acc))
+	} else {
+		return xaBeX64TrampRestoreTc(tcOffs, 0, baseOff, acc)
+	}
+}
+
+// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+func xaBeX64TrampSysvEntryOntoOpt(cSym any, tcOffs any, baseOff any, tcR15P any, outP any, acc any) any {
 	lCatchR := alCat(".Ltramp_catr_", cSym)
 	if alTruthy(tcR15P) {
 		__th_1 := func() any {
@@ -1599,7 +1688,7 @@ func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, ac
 			__th_3 := alCons([]any{11, 11, 1}, __th_2)
 			return alCons([]any{71, 70040, 11}, __th_3)
 		}()
-		__th_2 := xaBeX64TrampSaveTc(tcOffs, 0, baseOff, __th_1)
+		__th_2 := xaBeX64TrampSaveTcOpt(tcOffs, baseOff, outP, __th_1)
 		__th_3 := alCons([]any{150, 63392, 0}, __th_2)
 		__th_4 := alCons([]any{150, 320, 3}, __th_3)
 		__th_5 := alCons([]any{150, 200, 0}, __th_4)
@@ -1654,7 +1743,7 @@ func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, ac
 			__th_26 := alCons([]any{11, 11, 1}, __th_25)
 			return alCons([]any{71, 70040, 11}, __th_26)
 		}()
-		aR1 := xaBeX64TrampSaveTc(tcOffs, 0, baseOff, aR0)
+		aR1 := xaBeX64TrampSaveTcOpt(tcOffs, baseOff, outP, aR0)
 		aR2 := func() any {
 			__th_1 := aR1
 			__th_2 := alCons([]any{150, 63392, 0}, __th_1)
@@ -1673,9 +1762,13 @@ func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, ac
 	}
 }
 
-// Emit SysV FFI v2 normal-return TC restoration with inline TC[70064] cleanup-unwind guards and
-// rt_lib_err_active accounting, leaving outer_c_rsp loaded in r10.
-func xaBeX64TrampSysvExitOnto(cSym any, tcOffs any, baseOff any, outerOff any, nparams any, tcR15P any, acc any) any {
+// Self-contained wrapper for `xa-be-x64-tramp-sysv-entry-onto-opt`.
+func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, acc any) any {
+	return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, nil, acc)
+}
+
+// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+func xaBeX64TrampSysvExitOntoOpt(cSym any, tcOffs any, baseOff any, outerOff any, nparams any, tcR15P any, outP any, acc any) any {
 	lClnR := alCat(".Ltramp_clnr_", cSym)
 	if alTruthy(tcR15P) {
 		__th_1 := func() any {
@@ -1687,7 +1780,7 @@ func xaBeX64TrampSysvExitOnto(cSym any, tcOffs any, baseOff any, outerOff any, n
 			__th_6 := alCons([]any{9, "rt_ffi_cleanup_unwind"}, __th_5)
 			return alCons([]any{0, lClnR}, __th_6)
 		}()
-		__th_2 := xaBeX64TrampRestoreTc(tcOffs, 0, baseOff, __th_1)
+		__th_2 := xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
 		__th_3 := alCons([]any{150, 70048, 0}, __th_2)
 		__th_4 := alCons([]any{71, 70016, 12}, __th_3)
 		__th_5 := alCons([]any{71, 70024, 13}, __th_4)
@@ -1739,7 +1832,7 @@ func xaBeX64TrampSysvExitOnto(cSym any, tcOffs any, baseOff any, outerOff any, n
 			__th_20 := alCons([]any{9, "rt_ffi_cleanup_unwind"}, __th_19)
 			return alCons([]any{0, lClnR}, __th_20)
 		}()
-		__th_2 := xaBeX64TrampRestoreTc(tcOffs, 0, baseOff, __th_1)
+		__th_2 := xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
 		__th_3 := xaBeX64TrampClearErrOnto(alCat(".Ltramp_cexr_", cSym), __th_2)
 		__th_4 := alCons([]any{71, 70016, 12}, __th_3)
 		__th_5 := alCons([]any{71, 70024, 13}, __th_4)
@@ -1751,9 +1844,13 @@ func xaBeX64TrampSysvExitOnto(cSym any, tcOffs any, baseOff any, outerOff any, n
 	}
 }
 
-// Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
-// leaving outer_c_rsp loaded in r10 at l-epi-er.
-func xaBeX64TrampSysvCatchOnto(cSym any, tcOffs any, baseOff any, outerOff any, tcR15P any, acc any) any {
+// Self-contained wrapper for `xa-be-x64-tramp-sysv-exit-onto-opt`.
+func xaBeX64TrampSysvExitOnto(cSym any, tcOffs any, baseOff any, outerOff any, nparams any, tcR15P any, acc any) any {
+	return xaBeX64TrampSysvExitOntoOpt(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, nil, acc)
+}
+
+// Emit SysV FFI v2 nogc catch handler(s) with optional outlined TC-restore helper (`out-p`).
+func xaBeX64TrampSysvCatchOntoOpt(cSym any, tcOffs any, baseOff any, outerOff any, tcR15P any, outP any, acc any) any {
 	lCatchF := alCat(".Ltramp_catf_", cSym)
 	lCatchR := alCat(".Ltramp_catr_", cSym)
 	lEpiEr := alCat(".Ltramp_eper_", cSym)
@@ -1809,7 +1906,7 @@ func xaBeX64TrampSysvCatchOnto(cSym any, tcOffs any, baseOff any, outerOff any, 
 		__th_7 := alCons([]any{2, 7, 5, alWrap((baseOff - 112))}, __th_6)
 		return alCons([]any{9, "rt_ffi_cleanup_unwind"}, __th_7)
 	}()
-	__th_2 := xaBeX64TrampRestoreTc(tcOffs, 0, baseOff, __th_1)
+	__th_2 := xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
 	__th_3 := alCons([]any{150, 70048, 1}, __th_2)
 	__th_4 := alCons([]any{71, 70016, 12}, __th_3)
 	__th_5 := alCons([]any{71, 70024, 13}, __th_4)
@@ -1820,10 +1917,13 @@ func xaBeX64TrampSysvCatchOnto(cSym any, tcOffs any, baseOff any, outerOff any, 
 	return alCons([]any{0, lEpiEr}, __th_9)
 }
 
-// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
-// and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
-// non-reentrant fast path on gs:.
-func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy any, tcR15P any, onErr any) any {
+// Self-contained wrapper for `xa-be-x64-tramp-sysv-catch-onto-opt`.
+func xaBeX64TrampSysvCatchOnto(cSym any, tcOffs any, baseOff any, outerOff any, tcR15P any, acc any) any {
+	return xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, nil, acc)
+}
+
+// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
+func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy any, tcR15P any, onErr any, outP any) any {
 	nparams := xaListLen(params)
 	argCnts := xaBeX64CountParamTys(params, 0, 0)
 	ngpr := alHead(argCnts)
@@ -1893,7 +1993,7 @@ func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy a
 		return alCons([]any{3, 5, outerOff, 10}, __th_6)
 	}()
 	a2 := xaBeX64TrampNilSlots(0, mSlots, a1)
-	a4 := xaBeX64TrampSysvEntryOnto(cSym, tcOffs, baseOff, tcR15P, a2)
+	a4 := xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, outP, a2)
 	a5 := xaBeX64TrampMarshalArgsSysv(params, 0, 0, 0, 0, outerOff, cSym, a4)
 	a6 := xaBeX64TrampLoadAlienArgs(0, nparams, a5)
 	a7 := func() any {
@@ -1902,8 +2002,16 @@ func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy a
 		return alCons([]any{3, 5, -16, 0}, __th_2)
 	}()
 	a8 := xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7)
-	a11 := xaBeX64TrampSysvExitOnto(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, a8)
-	a12 := func() any { if alTruthy(tcR15P) { return a11 }; return xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11) }()
+	a11 := xaBeX64TrampSysvExitOntoOpt(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, outP, a8)
+	a12 := func() any {
+		if alTruthy(tcR15P) {
+			return a11
+		} else if alTruthy(outP) {
+			return alCons([]any{9, "__xa_x64_tramp_gs_rest"}, a11)
+		} else {
+			return xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11)
+		}
+	}()
 	a13 := func() any {
 		if alEqual(retTy, "void") {
 			return a12
@@ -1927,8 +2035,16 @@ func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy a
 		__th_9 := alCons([]any{19, 3}, __th_8)
 		return alCons([]any{21}, __th_9)
 	}()
-	a17 := xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, a14)
-	a18 := func() any { if alTruthy(tcR15P) { return a17 }; return xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17) }()
+	a17 := xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, outP, a14)
+	a18 := func() any {
+		if alTruthy(tcR15P) {
+			return a17
+		} else if alTruthy(outP) {
+			return alCons([]any{9, "__xa_x64_tramp_gs_rest"}, a17)
+		} else {
+			return xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17)
+		}
+	}()
 	a19 := xaBeX64TrampErrRetOnto(retTy, onErr, a18)
 	a20 := func() any {
 		__th_1 := a19
@@ -1957,12 +2073,17 @@ func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy a
 	return reverse(a23)
 }
 
+// Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel.
+func xaBeX64EmitExportCTrampSysvV2Err(cSym any, alienFn any, params any, retTy any, tcR15P any, onErr any) any {
+	return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, tcR15P, onErr, nil)
+}
+
 // Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
 func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any, tcR15P any) any {
 	return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, 0)
 }
 
-// Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
+// Count GPR and FP parameters in an export-c parameter list (`c-bytes` consumes 2 GPR slots), returning (cons ng nf).
 func xaBeX64CountParamTys(params any, ng any, nf any) any {
 	if (params == nil) {
 		return alCons(ng, nf)
@@ -1970,14 +2091,16 @@ func xaBeX64CountParamTys(params any, ng any, nf any) any {
 		fty := xaBeX64ParamFty(alHead(params))
 		if (alEqual(fty, "f64") || alEqual(fty, "f32")) {
 			return xaBeX64CountParamTys(alTail(params), ng, alWrap((nf + 1)))
+		} else if alEqual(fty, "c-bytes") {
+			return xaBeX64CountParamTys(alTail(params), alWrap((ng + 2)), nf)
 		} else {
 			return xaBeX64CountParamTys(alTail(params), alWrap((ng + 1)), nf)
 		}
 	}
 }
 
-// Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64).
-func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) any {
+// Emit x86-64 export-c trampoline IR with optional shared-helper outlining (`out-p`).
+func xaBeX64EmitExportCTrampLblTdOpt(exportDecl any, libPfx any, flbl any, td any, outP any) any {
 	cSym := xaFfiExpCSym(exportDecl)
 	alienFn := func() any { if stringp(flbl) { return flbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
 	params := xaFfiExpParams(exportDecl)
@@ -1988,10 +2111,15 @@ func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) 
 	if alTruthy(win64P) {
 		return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr)
 	} else if alTruthy(tcR15P) {
-		return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr)
+		return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, true, onErr, outP)
 	} else {
-		return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, nil, onErr)
+		return xaBeX64EmitExportCTrampSysvV2Opt(cSym, alienFn, params, retTy, nil, onErr, outP)
 	}
+}
+
+// Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64).
+func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) any {
+	return xaBeX64EmitExportCTrampLblTdOpt(exportDecl, libPfx, flbl, td, nil)
 }
 
 // Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
@@ -2638,15 +2766,58 @@ func xaBeX64StDssNhrKept(hdr any) any {
 
 // Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 // makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 func xaBeX64DssNhrSelftest() any {
+	emgIr := []any{
+		[]any{0, "f_emg"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 2},
+		[]any{12, 4, 48},
+		[]any{3, 5, -48, 1},
+		[]any{1, 1, 7},
+		[]any{3, 5, -40, 1},
+		[]any{2, 1, 5, -48},
+		[]any{3, 5, -48, 1},
+		[]any{1, 1, 6},
+		[]any{3, 5, -32, 1},
+		[]any{2, 1, 5, -48},
+		[]any{14, 6, 5, -24},
+		[]any{4, 7, 1},
+		[]any{9, "rt_b_string_append"},
+		[]any{0, 9},
+		[]any{96, 5, -48, 0},
+		[]any{95, 0, 5, -48},
+		[]any{2, 0, 5, -40},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	emgOut := xaBeX64LivenessOptR3(emgIr, nil, nil, nil, -1000000000, nil)
+	dssGcLea := xaBeX64DssScanEx(
+		[]any{[]any{14, 6, 5, -24}, []any{3, 5, -48, 1}, []any{21}},
+		-24,
+		-1000000000,
+		map[any]any{},
+	)
+	dssRawLea := xaBeX64DssScanEx(
+		[]any{[]any{14, 6, 5, -48}, []any{3, 5, -48, 1}, []any{21}},
+		-24,
+		-1000000000,
+		map[any]any{},
+	)
 	if (alEqual(xaBeX64StDssNhrKept(1515870806), []any{true, true, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870800), []any{true, nil, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870726), []any{nil, true, nil}) &&
-		alEqual(xaBeX64StDssNhrKept(0), []any{nil, nil, nil})) {
+		alEqual(xaBeX64StDssNhrKept(0), []any{nil, nil, nil}) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{3, 5, -48, 1})))) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{2, 1, 5, -48})))) &&
+		(!(alEq(dssGcLea, alSym("bail")))) &&
+		alEq(dssRawLea, alSym("bail"))) {
 		return true
 	} else {
-		panic("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+		panic("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
 	}
 }
 

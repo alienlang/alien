@@ -3803,11 +3803,7 @@ function xaGtypQuoteContElem(fr, rem, val, dyn) {
   const todo = nth(5n, fr);
   const nrm = nth(6n, fr);
   const wasHet = al_equal(acc, "__het__");
-  const sval = (
-    (al_eq(acc, sym("init")) || al_truthy(wasHet) || (val === null))
-      ? null
-      : xaGtypStripVecTp(val)
-  );
+  const sval = ((al_eq(acc, sym("init")) || al_truthy(wasHet) || (val === null)) ? null : (stringp(val) ? val : xaGtypStripVecTp(val)));
   if (((!(sval === null)) && al_equal(sval, acc))) {
     const hr = (
       (al_eq(hds, sym("bad")) || al_truthy(xaGtypOrMemberP(val, hds)))
@@ -3817,14 +3813,14 @@ function xaGtypQuoteContElem(fr, rem, val, dyn) {
     return xaGtypQuoteElemNext(acc, hasany, head(hr), tail(hr), todo, rem, dyn, nrm);
   } else {
     const subst = head(dyn);
-    const d2 = (al_truthy(wasHet) ? null : xaGtypQuoteWd(val, subst));
+    const d2 = (al_truthy(wasHet) ? null : (stringp(val) ? val : xaGtypQuoteWd(val, subst)));
     if (((!al_truthy(wasHet)) &&
       (!(al_eq(acc, sym("init")))) &&
       (!(acc === null)) &&
       (!(al_equal(acc, "__err__"))) &&
       al_equal(d2, acc) &&
       ((pairp(nrm) && al_eq(head(nrm), subst)) || al_equal(xaGtypQuoteWd(acc, subst), acc)))) {
-      const hr = xaGtypQuoteAddHdsRaw(val, subst, hds, hn);
+      const hr = (al_eq(hds, sym("bad")) ? cons(sym("bad"), hn) : xaGtypQuoteAddHdsRaw(val, subst, hds, hn));
       return xaGtypQuoteElemNext(acc, hasany, head(hr), tail(hr), todo, rem, dyn, [subst]);
     } else {
       return xaGtypQuoteJoinElem(acc, hasany, hds, hn, todo, rem, val, dyn, (al_truthy(wasHet) ? ["__het__", hasany, dyn] : xaGtypQuoteJoin1(acc, hasany, d2, dyn)));
@@ -3841,18 +3837,14 @@ function xaGtypQuoteJoinElem(acc, hasany, hds, hn, todo, rem, val, dyn, jr) {
   const nacc = nth(0n, jr);
   const nhasany = nth(1n, jr);
   const dyn1 = nth(2n, jr);
-  const hr = (
-    al_equal(nacc, "__het__")
-      ? (() => {
-        const h0 = (
-          (al_truthy(wasHet) || al_eq(hds, sym("bad")) || al_truthy(xaGtypQuoteCloseHds(hds, head(dyn1))))
-            ? hds
-            : sym("bad")
-        );
-        return xaGtypQuoteAddHds(val, head(dyn1), h0, hn);
-      })()
-      : xaGtypQuoteAddHdsRaw(val, head(dyn1), hds, hn)
-  );
+  const hr = (al_equal(nacc, "__het__") ? (() => {
+    const h0 = (
+      (al_truthy(wasHet) || al_eq(hds, sym("bad")) || al_truthy(xaGtypQuoteCloseHds(hds, head(dyn1))))
+        ? hds
+        : sym("bad")
+    );
+    return xaGtypQuoteAddHds(val, head(dyn1), h0, hn);
+  })() : (al_eq(hds, sym("bad")) ? cons(sym("bad"), hn) : xaGtypQuoteAddHdsRaw(val, head(dyn1), hds, hn)));
   const nhds = head(hr);
   const nhn = tail(hr);
   if ((al_equal(nacc, "__het__") && al_eq(nhds, sym("bad")))) {

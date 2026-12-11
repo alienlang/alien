@@ -176,15 +176,103 @@
     (list (list "mov.u32 %r92, %nctaid.y" "setp.eq.u32 %p29, %r92, 0")
           (list "mov.u32 %r92, %nctaid.y" "setp.gt.u32 %p29, %r92, 65535")))
 
+  ;; Emits centered PLE scalar math on explicit registers: out = clamp_NaN((x - lo) * inv_w, 0, 1) - 0.5.
+  (def- ple-clamp-center-r ((x str) (lo str) (iw str) (out str)) -> (list str)
+    (mr/map-ins
+      (list (cat "sub.rn.f32 " out ", " x ", " lo)
+            (cat "mul.rn.f32 " out ", " out ", " iw)
+            (cat "max.NaN.f32 " out ", " out ", 0f00000000")
+            (cat "min.NaN.f32 " out ", " out ", 0f3F800000")
+            (cat "sub.rn.f32 " out ", " out ", 0f3F000000"))))
+
   ;; Emits centered PLE scalar math: %f3 = clamp_NaN((%f0 - %f1) * %f2, 0.0, 1.0) - 0.5.
   ;; %f0 = x, %f1 = lo, %f2 = inv_w -> %f3 = output (preserves NaN via max.NaN / min.NaN).
   (def- ple-clamp-center () -> (list str)
-    (mr/map-ins
-      (list "sub.rn.f32 %f3, %f0, %f1"
-            "mul.rn.f32 %f3, %f3, %f2"
-            "max.NaN.f32 %f3, %f3, 0f00000000"
-            "min.NaN.f32 %f3, %f3, 0f3F800000"
-            "sub.rn.f32 %f3, %f3, 0f3F000000")))
+    (ple-clamp-center-r "%f0" "%f1" "%f2" "%f3"))
+
+  ;; 128-bit vectorized PLE forward fast path (4 f32 or 8 bf16/f16 per thread, coalesced v4 store).
+  (def- ple-fwd-vec-path ((dt sym)) -> (list str)
+    (let ((is-f32 (eq dt 'f32)))
+      (mr/cat-lines
+        (list
+          (if is-f32
+            '("  and.b32 %r90, %r82, 3;" "  setp.ne.u32 %p10, %r90, 0;")
+            '("  and.b32 %r90, %r82, 7;" "  setp.ne.u32 %p10, %r90, 0;"))
+          '("  or.b64 %rd30, %rd2, %rd3;" "  or.b64 %rd30, %rd30, %rd4;" "  or.b64 %rd30, %rd30, %rd5;"
+            "  and.b64 %rd30, %rd30, 15;" "  setp.ne.u64 %p11, %rd30, 0;" "  or.pred %p10, %p10, %p11;"
+            "  mov.u32 %r90, %nctaid.x;" "  mov.u32 %r91, %nctaid.y;"
+            "  mul.wide.u32 %rd30, %r90, %r91;" "  setp.gt.u64 %p11, %rd30, 16777215;"
+            "  or.pred %p10, %p10, %p11;" "  @%p10 bra L_PF_SCALAR;")
+          (cons (if is-f32 "  shr.u32 %r8, %r82, 2;" "  shr.u32 %r8, %r82, 3;")
+                '("  mul.lo.u32 %r9, %r80, %r8;"
+                  "  mov.u32 %r1, %ctaid.y;" "  mov.u32 %r2, %nctaid.x;"
+                  "  mov.u32 %r3, %ctaid.x;" "  mad.lo.u32 %r4, %r1, %r2, %r3;"
+                  "  mov.u32 %r5, %tid.x;" "  mad.lo.u32 %r7, %r4, 256, %r5;"
+                  "  mov.u32 %r6, %nctaid.y;" "  mul.lo.u32 %r6, %r6, %r2;" "  shl.b32 %r6, %r6, 8;"
+                  "L_PFV_LP:"
+                  "  setp.ge.u32 %p1, %r7, %r9;" "  @%p1 bra L_PF_DONE;"
+                  "  div.u32 %r5, %r7, %r8;" "  rem.u32 %r3, %r7, %r8;"
+                  "  mul.lo.u32 %r10, %r5, %r81;"))
+          (if is-f32
+            (mr/cat-lines
+              (list
+                (mr/addr "%rd30" "%rd2" "%r3" 16)
+                '("  ld.global.nc.v4.u32 {%r11, %r12, %r13, %r14}, [%rd30];"
+                  "  setp.ge.u32 %p2, %r11, %r81;"
+                  "  setp.ge.u32 %p3, %r12, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r13, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r14, %r81; or.pred %p2, %p2, %p3;"
+                  "  @%p2 trap;")
+                (mr/addr "%rd30" "%rd3" "%r3" 16)
+                '("  ld.global.nc.v4.f32 {%f10, %f11, %f12, %f13}, [%rd30];")
+                (mr/addr "%rd30" "%rd4" "%r3" 16)
+                '("  ld.global.nc.v4.f32 {%f18, %f19, %f20, %f21}, [%rd30];")
+                (mr/for-n 4 (lambda ((i i64))
+                  (mr/cat-lines
+                    (list (list (cat "  add.u32 %r19, %r10, %r" (str (fx+ 11 i)) ";"))
+                          (mr/ld-elem dt "%f0" "%rd1" "%r19")
+                          (ple-clamp-center-r "%f0" (cat "%f" (str (fx+ 10 i)))
+                                              (cat "%f" (str (fx+ 18 i))) (cat "%f" (str (fx+ 26 i))))))))
+                (mr/addr "%rd31" "%rd5" "%r7" 16)
+                '("  st.global.v4.f32 [%rd31], {%f26, %f27, %f28, %f29};")))
+            (mr/cat-lines
+              (list
+                '("  shl.b32 %r4, %r3, 1;")
+                (mr/addr "%rd30" "%rd2" "%r4" 16)
+                '("  ld.global.nc.v4.u32 {%r11, %r12, %r13, %r14}, [%rd30];"
+                  "  ld.global.nc.v4.u32 {%r15, %r16, %r17, %r18}, [%rd30+16];"
+                  "  setp.ge.u32 %p2, %r11, %r81;"
+                  "  setp.ge.u32 %p3, %r12, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r13, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r14, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r15, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r16, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r17, %r81; or.pred %p2, %p2, %p3;"
+                  "  setp.ge.u32 %p3, %r18, %r81; or.pred %p2, %p2, %p3;"
+                  "  @%p2 trap;")
+                (mr/addr "%rd30" "%rd3" "%r4" 16)
+                '("  ld.global.nc.v4.f32 {%f10, %f11, %f12, %f13}, [%rd30];"
+                  "  ld.global.nc.v4.f32 {%f14, %f15, %f16, %f17}, [%rd30+16];")
+                (mr/addr "%rd30" "%rd4" "%r4" 16)
+                '("  ld.global.nc.v4.f32 {%f18, %f19, %f20, %f21}, [%rd30];"
+                  "  ld.global.nc.v4.f32 {%f22, %f23, %f24, %f25}, [%rd30+16];")
+                (mr/for-n 4 (lambda ((p i64))
+                  (let ((i0 (fx* p 2)) (i1 (fx+ (fx* p 2) 1)))
+                    (mr/cat-lines
+                      (list (list (cat "  add.u32 %r19, %r10, %r" (str (fx+ 11 i0)) ";"))
+                            (mr/ld-elem dt "%f0" "%rd1" "%r19")
+                            (ple-clamp-center-r "%f0" (cat "%f" (str (fx+ 10 i0)))
+                                                (cat "%f" (str (fx+ 18 i0))) "%f4")
+                            (list (cat "  add.u32 %r19, %r10, %r" (str (fx+ 11 i1)) ";"))
+                            (mr/ld-elem dt "%f0" "%rd1" "%r19")
+                            (ple-clamp-center-r "%f0" (cat "%f" (str (fx+ 10 i1)))
+                                                (cat "%f" (str (fx+ 18 i1))) "%f5")
+                            (mr/pack2 dt (cat "%r" (str (fx+ 20 p))) "%f4" "%f5"))))))
+                (mr/addr "%rd31" "%rd5" "%r7" 16)
+                '("  st.global.v4.b32 [%rd31], {%r20, %r21, %r22, %r23};"))))
+          '("  add.u32 %r7, %r7, %r6;" "  setp.lt.u32 %p3, %r7, %r6;"
+            "  @%p3 bra L_PF_DONE;" "  bra L_PFV_LP;"
+            "L_PF_SCALAR:")))))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1: ple_fwd_{f32,bf16,f16} -- Coalesced centered PLE forward
@@ -223,7 +311,8 @@
         (list (mr/head (ple-fwd-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
               (ple-guard needs extra)
-              ;; j = ctaid.x * 256 + tid.x; exit if j >= D_ple
+              (ple-fwd-vec-path dt)
+              ;; Scalar fallback: j = ctaid.x * 256 + tid.x; exit if j >= D_ple
               (mr/map-ins (list "mov.u32 %r1, %ctaid.x"
                                 "mov.u32 %r2, %tid.x"
                                 "mad.lo.u32 %r3, %r1, 256, %r2"

@@ -865,7 +865,7 @@
            ((or (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub")
                 (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
                 (equal rtn "rt_b_f64_fma") (equal rtn "rt_b_f32_fma")
-                (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64"))
+                (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_i64"))
             "f64")
            ((or (equal rtn "rt_b_make_map") (equal rtn "rt_b_map_put")
                 (equal rtn "rt_fbip_map_put") (equal rtn "rt_b_map_from_pairs")
@@ -2253,26 +2253,35 @@
   (if (or (fx>= i n) (fx= mask (if has-st 15 3)))
     mask
     (let* ((ins (vec-ref insts i))
-           (op0 (xa-air-inst-op ins))
+           (isv (vecp ins))
+           (op0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
            (op (if (stringp op0) op0 (str op0)))
-           (args (xa-air-inst-args ins))
-           (is-dir (or (equal op "call") (equal op "call.u")))
-           (cn (if is-dir (xa-air-v-callee-name args) nil))
-           (is-clo (equal op "call.clo"))
-           (m1 (if (or (not (fx= (fxand mask 1) 0)) is-clo (and (stringp cn) (xa-sb-has-p cn names)))
-                 (fxor mask 1) mask))
-           (m2 (if (or (not (fx= (fxand m1 2) 0))
-                       (equal op "h.num.eq") (equal op "h.vec.new")
-                       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                            (xa-air-wproof-make-rt-p (str (xa-air-v-op-arg1 (car args))))))
-                 (fxor m1 2) m1))
-           (m3 (if (and has-st (fx= (fxand m2 4) 0)
-                        (or (equal op "l.tag") (equal op "h.is") (equal op "l.eq") (equal op "h.fx.eq")
-                            (equal op "h.eq") (equal op "h.vec.new")))
-                 (fxor m2 4) m2))
-           (m4 (if (and has-st (fx= (fxand m3 8) 0) (or is-clo (and (stringp cn) (has sfs-m cn))))
-                 (fxor m3 8) m3)))
-      (xa-air-wproof-role-insts insts (fx+ i 1) n names sfs-m has-st m4))))
+           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0)))
+      (cond
+        ((fx= c0 99)
+         (let* ((args (if isv (vec-ref ins 3) (xa-air-inst-args ins)))
+                (is-dir (or (equal op "call") (equal op "call.u")))
+                (is-clo (and (not is-dir) (equal op "call.clo")))
+                (cn (if is-dir (xa-air-v-callee-name args) nil))
+                (m1 (if (or (not (fx= (fxand mask 1) 0)) is-clo (and (stringp cn) (xa-sb-has-p cn names)))
+                      (fxor mask 1) mask))
+                (m2 (if (and (fx= (fxand m1 2) 0) (not is-dir) (not is-clo) (equal op "call.rt")
+                             (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                             (xa-air-wproof-make-rt-p (str (xa-air-v-op-arg1 (car args)))))
+                      (fxor m1 2) m1))
+                (m4 (if (and has-st (fx= (fxand m2 8) 0) (or is-clo (and (stringp cn) (has sfs-m cn))))
+                      (fxor m2 8) m2)))
+           (xa-air-wproof-role-insts insts (fx+ i 1) n names sfs-m has-st m4)))
+        ((fx= c0 104)
+         (let* ((m2 (if (and (fx= (fxand mask 2) 0) (or (equal op "h.num.eq") (equal op "h.vec.new")))
+                      (fxor mask 2) mask))
+                (m3 (if (and has-st (fx= (fxand m2 4) 0)
+                             (or (equal op "h.is") (equal op "h.fx.eq") (equal op "h.eq") (equal op "h.vec.new")))
+                      (fxor m2 4) m2)))
+           (xa-air-wproof-role-insts insts (fx+ i 1) n names sfs-m has-st m3)))
+        ((and has-st (fx= c0 108) (fx= (fxand mask 4) 0) (or (equal op "l.tag") (equal op "l.eq")))
+         (xa-air-wproof-role-insts insts (fx+ i 1) n names sfs-m has-st (fxor mask 4)))
+        (t (xa-air-wproof-role-insts insts (fx+ i 1) n names sfs-m has-st mask))))))
 
 ;; Role bitmask over blocks `b..nb-1` for Stage-A selective finalization.
 (def- xa-air-wproof-role-blks (blocks (b i64) (nb i64) names sfs-m has-st (mask i64)) -> i64
@@ -2386,6 +2395,52 @@
 ;; Build `(name -> t)` set of callers already present in site list `sl`.
 (def xa-air-wproof-sl-keys (sl (m !map)) -> !map
   (if (null sl) m (xa-air-wproof-sl-keys (cdr sl) (put m (car (car sl)) t))))
+
+;; Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+;; `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+(def- xa-air-wproof-lpt-pack (fns (nw i64) (i i64) (bi i64) (bv i64) dk (loads !i64-vec) (bkts !vec))
+  (cond
+    ((null fns) (xa-air-wproof-lpt-wrap bkts 0 nw dk nil))
+    ((fx< i nw)
+     (let ((v (i64-vec-ref loads i)))
+       (if (fx< v bv)
+         (xa-air-wproof-lpt-pack fns nw (fx+ i 1) i v dk loads bkts)
+         (xa-air-wproof-lpt-pack fns nw (fx+ i 1) bi bv dk loads bkts))))
+    (t
+     (let* ((fn (car fns))
+            (w (fx+ (vec-len (xa-air-fn-blocks fn)) 1))
+            ((loads1 !i64-vec) (i64-vec-set loads bi (fx+ (i64-vec-ref loads bi) w)))
+            ((bkts1 !vec) (vec-set bkts bi (cons fn (vec-ref bkts bi))))
+            (rest (cdr fns)))
+       (if (null rest)
+         (xa-air-wproof-lpt-wrap bkts1 0 nw dk nil)
+         (xa-air-wproof-lpt-pack rest nw 1 0 (i64-vec-ref loads1 0) dk loads1 bkts1))))))
+
+;; Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+(def- xa-air-wproof-lpt-wrap (bkts (i i64) (nw i64) dk acc)
+  (if (fx>= i nw)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((b (vec-ref bkts i)))
+      (xa-air-wproof-lpt-wrap bkts (fx+ i 1) nw dk (if (null b) acc (cons (cons b dk) acc))))))
+
+;; Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+(def- xa-air-wproof-merge-map-res (res (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-wproof-merge-map-res res (fx+ i 1) n (xa-air-wproof-fn-map-add (vec-ref res i) acc))))
+
+;; Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+(def xa-air-wproof-final-h-map (fns dk acc)
+  (let ((n (xa-list-len fns)))
+    (if (fx< n 24)
+      (xa-air-wproof-fn-map-add (xa-air-wproof-final-loop fns dk nil) acc)
+      (let* ((nw (if (fx>= n 128) 16 8))
+             (tasks (xa-air-wproof-lpt-pack fns nw 1 0 0 dk (i64-vec-make nw 0)
+                      (if (fx= nw 16)
+                        (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil)
+                        (vec nil nil nil nil nil nil nil nil))))
+             (res (pmap-vec xa-air-wproof-final-chunk tasks)))
+        (xa-air-wproof-merge-map-res res 0 (vec-len res) acc)))))
 
 ;; Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
 (def- xa-air-wproof-tw-extra-shape (ks tw sfs-m (acc !map)) -> !map

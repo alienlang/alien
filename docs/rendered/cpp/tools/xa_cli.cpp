@@ -1388,6 +1388,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else {
       return "--profile";
     }
+  } else if (al_truthy(al_get(opts, "opt-size"))) {
+    return "-Os";
   } else if (al_truthy(al_get(opts, "o2"))) {
     return "-O2";
   } else if (al_truthy(xac_non_x64_target_p(opts))) {

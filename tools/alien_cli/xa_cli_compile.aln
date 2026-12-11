@@ -563,6 +563,20 @@
                                 (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
                                 0)))))))))))))))))
 
+;; Return the effective optimization flag (`-O1`, `-O2`, or `-Os`) from CLI options `opts`.
+(def- xac-opt-flag ((opts xac-Opts)) -> str
+  (cond
+    ((get opts "opt-size") "-Os")
+    ((get opts "o2") "-O2")
+    (t "-O1")))
+
+;; Return the S-expression encoding of the optimization level (`size`, `t`, or `nil`) for compiler `--args`.
+(def- xac-o2-sexp ((opts xac-Opts)) -> str
+  (cond
+    ((get opts "opt-size") "size")
+    ((get opts "o2") "t")
+    (t "nil")))
+
 ;; Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 ;; `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 (def xac-air-full-prof-args ((opts xac-Opts)) -> str
@@ -572,7 +586,7 @@
          (if (get opts "no-shake") "nil " "t ")
          (if (get opts "profile") "t " "nil ")
          "t "
-         (if (get opts "o2") "t " "nil ")
+         (xac-o2-sexp opts) " "
          (if (get opts "check-contracts") "t " "nil ")
          trace-enc ")")))
 
@@ -793,13 +807,14 @@
   (let ((caps (get opts "caps")))
     (or (and (not (null caps)) (not (equal caps "all")))
         (not (null (get opts "check-contracts")))
-        (not (null (get opts "debug-spec"))))))
+        (not (null (get opts "debug-spec")))
+        (not (null (get opts "opt-size"))))))
 
 ;; Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
 ;; `xac-debug-spec` source description or nil.
 (def xac-acr-opts-args ((opts xac-Opts)) -> str
   (let ((spec (get opts "debug-spec")))
-    (cat "(" (if (get opts "o2") "t " "nil ") (if (get opts "acr-coop") "nil " "t ")
+    (cat "(" (xac-o2-sexp opts) " " (if (get opts "acr-coop") "nil " "t ")
          (if (get opts "acr-rt-qos") "t " "nil ") (xac-lisp-str (map-get-or opts "caps" "all")) " "
          (if (get opts "check-contracts") "t " "nil ") (if (null spec) "nil" spec) ")")))
 
@@ -818,6 +833,7 @@
                          (not (null (get opts "caps")))
                          (not (null (get opts "check-contracts")))
                          (not (null (get opts "trace")))
+                         (not (null (get opts "opt-size")))
                          (get opts "no-shake")))
            (in-flags (xac-input-flags opts))
            (tail0 (list "--out-elf" bin-path))
@@ -1315,7 +1331,7 @@
          (r2d (if (not (null dp-f)) (cons dp-f r2d0) r2d0))
          (fpc (get opts "fp-contract"))
          (r2e (if (null fpc) r2d (cons (cat "--fp-contract=" fpc) r2d)))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2e))
+         (r3 (cons (xac-opt-flag opts) r2e))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -1335,7 +1351,7 @@
          (r4 (xac-push-opt-kv r3 "--minos" (get opts "minos")))
          (r5 (xac-push-opt-kv r4 "--sdk-version" (get opts "sdk-version")))
          (r5a (xac-push-opt-kv r5 "--gc-size" (get opts "gc-size")))
-         (r6 (cons (if (get opts "o2") "-O2" "-O1") r5a))
+         (r6 (cons (xac-opt-flag opts) r5a))
          (r7 (xac-push-opt-kv r6 "--caps" (get opts "caps")))
          (r8 (cond
                ((get opts "no-typecheck") (cons "--no-typecheck" r7))

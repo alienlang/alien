@@ -3,6 +3,7 @@
 
 (import touch.proto_ids :as p)
 (import touch.fe :as fe)
+(import touch.fe_sexpr :as sx)
 (import touch.fe_emit :as fem)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
@@ -753,8 +754,85 @@
                          (+ (check "w22b-adt-ctor-shadows-pred-ord2" (fe/fe-err? bad-adt-ctor2))
                             (check "w22b-make-effect-3arg-keeps-arg0" eff3-keeps-e0)))))))))))
 
+;; Repeat string s n times (used for exact fe_sexpr nesting depth=128/129 boundary pins).
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Canonical debug printer for SExpr (for direct One-Reader parity check vs parse-lisp).
+(def- sexpr-dbg ((e sx/SExpr)) -> str
+  (match e
+    ((sx/SNil) "nil")
+    ((sx/SBool b) (if b "t" "false"))
+    ((sx/SInt n) (str n))
+    ((sx/SBigInt r) (cat "BIG:" r))
+    ((sx/SFloat r) (cat "FLT:" r))
+    ((sx/SStr s) (cat "\"" s "\""))
+    ((sx/SSym s) (cat "SYM:" s))
+    ((sx/SDotted) "DOTTED")
+    ((sx/SList xs) (cat "(" (sexprs-dbg xs t "") ")"))
+    ((sx/SVec xs) (cat "#(" (sexprs-dbg xs t "") ")"))))
+
+(def- sexprs-dbg ((xs (list sx/SExpr)) (first bool) (acc str)) -> str
+  (if (null xs) acc
+    (sexprs-dbg (cdr xs) nil (cat acc (if first "" " ") (sexpr-dbg (car xs))))))
+
+;; Compare direct sx/parse-source-forms against builtin parse-lisp lifted via sexpr-dbg on non-float One-Reader inputs.
+(def- lisp-to-dbg ((x any)) -> str
+  (cond
+    ((null x) "nil")
+    ((eq x t) "t")
+    ((eq x 'false) "false")
+    ((fixnump x) (str x))
+    ((stringp x) (cat "\"" x "\""))
+    ((symbolp x) (cat "SYM:" (str x)))
+    ((vecp x) (cat "#(" (lisp-vec-dbg x 0 (len x) "") ")"))
+    ((pairp x) (cat "(" (lisp-list-dbg x t "") ")"))
+    (t "OTHER")))
+
+(def- lisp-list-dbg ((xs any) (first bool) (acc str)) -> str
+  (if (null xs) acc
+    (lisp-list-dbg (cdr xs) nil (cat acc (if first "" " ") (lisp-to-dbg (car xs))))))
+
+(def- lisp-vec-dbg ((v any) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (lisp-vec-dbg v (fx+ i 1) n (cat acc (if (fx= i 0) "" " ") (lisp-to-dbg (at v i))))))
+
+(def- check-one-reader-parity ((src str)) -> bool
+  (match (sx/parse-source-forms src)
+    ((res/Err _) nil)
+    ((res/Ok xs)
+     (match (res/parse-lisp-result src)
+       ((res/Err _) nil)
+       ((res/Ok raw) (equal (sexprs-dbg xs t "") (lisp-list-dbg raw t "")))))))
+
+;; Direct One-Reader fe_sexpr regression pins (proper-list dotted tails, |t|/|false|/|nil|, depth=128/129, parse-lisp parity).
+(def- test-sexpr-direct-pins () -> i64 !io
+  (let* ((d128 (cat (rep-str "(" 128 "") (rep-str ")" 128 "")))
+         (d129 (cat (rep-str "(" 129 "") (rep-str ")" 129 "")))
+         (r128 (sx/parse-source-forms d128))
+         (r129 (sx/parse-source-forms d129))
+         (rdot1 (sx/parse-source-forms "(a . nil)"))
+         (rdot2 (sx/parse-source-forms "(a . (b c))"))
+         (rdot3 (sx/parse-source-forms "(a . b)"))
+         (rpipe (sx/parse-source-forms "(|t| |false| |nil|)"))
+         (p-src (cat ";; comment line\n(Foo Bar |Baz| |t| |false| |nil| +5 -5 0 42 \"a\\nb\\t\\\"\\\\\" 'q #(1 2 ()) (x . nil) (x . (y z)))\n")))
+    (+ (check "fe-sexpr-depth-128-ok" (match r128 ((res/Ok _) t) (_ nil)))
+       (+ (check "fe-sexpr-depth-129-err" (match r129 ((res/Err _) t) (_ nil)))
+          (+ (check "fe-sexpr-dotted-nil-proper"
+               (match rdot1 ((res/Ok (cons (sx/SList (cons (sx/SSym "a") nil)) nil)) t) (_ nil)))
+             (+ (check "fe-sexpr-dotted-list-proper"
+                  (match rdot2 ((res/Ok (cons (sx/SList (cons (sx/SSym "a") (cons (sx/SSym "b") (cons (sx/SSym "c") nil)))) nil)) t) (_ nil)))
+                (+ (check "fe-sexpr-dotted-improper"
+                     (match rdot3 ((res/Ok (cons (sx/SDotted) nil)) t) (_ nil)))
+                   (+ (check "fe-sexpr-pipe-bool-nil"
+                        (match rpipe ((res/Ok (cons (sx/SList (cons (sx/SBool t) (cons (sx/SBool nil) (cons (sx/SSym "nil") nil)))) nil)) t) (_ nil)))
+                      (check "fe-sexpr-parse-lisp-parity" (check-one-reader-parity p-src))))))))))
+
 ;; Keep generated AMBC and temporary driver files in the caller's scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let ((args (cdr (sys-argv))))
-    (if (= (len args) 1) (test-fe-bc (car args))
+    (if (= (len args) 1)
+      (let ((f1 (test-fe-bc (car args)))
+            (f2 (test-sexpr-direct-pins)))
+        (if (and (= f1 0) (= f2 0)) 0 1))
       (progn (print "usage: test_wave2a_fe_bc.aln SCRATCH_DIR") 2))))

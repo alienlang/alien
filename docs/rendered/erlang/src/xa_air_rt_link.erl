@@ -167,17 +167,11 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th54 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th53),
     xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th54).
 
-%% True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+%% True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
 xa_air_rt_target_x64_sysv_p(Target) ->
-    case is_list(Target) of
-        true ->
-            case al_truthy(string_eq_at(Target, 0, "x86-64")) of
-                true ->
-                    (not al_truthy(xa_air_rt_target_windows_p(Target)));
-                false -> nil
-            end;
-        false -> nil
-    end.
+    Ch = xa_air_rt_target_chain(Target),
+    ((not al_null(xa_air_rt_in_list_p("x86-64", Ch))) andalso
+        al_null(xa_air_rt_in_list_p("windows", Ch))).
 
 %% True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
 %% AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
@@ -2411,6 +2405,8 @@ xa_air_rt_no_flt_elf_alts() ->
         ["rt_b_f64_div" | "rt_lib_stop_threads_nopar"],
         ["rt_b_f64_to_int" | "rt_lib_stop_threads_nopar"],
         ["rt_b_f64" | "rt_lib_stop_threads_nopar"],
+        ["rt_b_f64_i64" | "rt_lib_stop_threads_nopar"],
+        ["rt_f64_from_i64_u" | "rt_lib_stop_threads_nopar"],
         ["rt_f64_parse_str" | "rt_lib_stop_threads_nopar"],
         ["rt_f64_box" | "rt_lib_stop_threads_nopar"],
         ["rt_w1d_cmp_f64" | "rt_lib_stop_threads_nopar"],

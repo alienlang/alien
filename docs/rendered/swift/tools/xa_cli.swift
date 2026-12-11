@@ -847,6 +847,8 @@ func xacDaemonDroppedFlag(_ opts: XacOpts, _ mode: String) -> Any {
         } else {
             return "--profile"
         }
+    } else if opts["opt-size"] != nil {
+        return "-Os"
     } else if opts["o2"] != nil {
         return "-O2"
     } else if xacNonX64TargetP(opts) != nil {

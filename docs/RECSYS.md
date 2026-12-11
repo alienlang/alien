@@ -110,7 +110,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     - Round-to-even (`rt_rne_i32`) `q8_0`/`q4_g32` symmetric quantization and affine unsigned TBE quantization bounds, zero-scale fail-closed safety, and INT4 nibble pack/unpack bijectivity (`21` theorems).
     - Fisher-Yates epoch shuffle permutation soundness, `seek!` mid-epoch checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`21` theorems).
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
-  - Together with the rest of `bench/verify/ml/*.lean` (`366` hand-modeled ML Lean proofs), Alien-ML carries **`575` Lean 4 `0 sorry` theorems** (`209` extracted + `366` hand-modeled).
+  - Across all five `bench/verify/ml/*.lean` files (`391` hand-modeled ML Lean proofs), Alien-ML carries **`600` Lean 4 `0 sorry` theorems** (`209` extracted + `391` hand-modeled).
 - **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/m32_recsys_security_fuzz_test.aln`](../tests/ml/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/m32_recsys_binary_size_test.aln`](../tests/ml/m32_recsys_binary_size_test.aln)):**
@@ -139,7 +139,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - **29 Alien wins, 14 ties, 0 PyTorch wins** (`3.0%` tie rule; `43/43` faster in raw latency, `43/43` numerical parity PASS vs best-of-6 PyTorch `torch.compile + CUDAGraph`), including `10/10` Interleaved DLRM/HSTU infer & HSTU train (`1.13x-1.42x`), fused `B=4096` DLRM (`1.15x-2.78x`), Jagged HSTU (`1.10x-1.22x`), and sparse-Adagrad DLRM training (`8.69x-12.59x`).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
-  - **6 wins, 1 tie, 0 PyTorch wins** (`7/7` faster in raw latency): DCN-V2 `D=1024` fwd **136.1 us** (**1.30x** CG), train **393.0 us** (**1.09x** CG), SiLU train **444.2 us** (**1.31x** CG), `D=2048, R=256` train **722.9 us** (**1.31x** CG); Bilinear-FM `BF16` fwd **38.4 us** (**1.02x** CG, tie within 3% rule, **2.31x** eager), `BF16` train **137.4 us** (**1.24x** CG), `FP32` train **313.5 us** (**1.11x** CG).
+  - **0 PyTorch wins across all 7 cells**: DCN-V2 `D=1024` fwd **108.6 us** (**1.64x** CG), train **368.4 us** (**1.17x** CG), SiLU train **372.2 us** (**1.57x** CG), `D=2048, R=256` train **657.3 us** (**1.44x** CG); Bilinear-FM `BF16` fwd **27.2 us** (**1.46x** CG, **3.18x** eager), `BF16` train **95.0 us** (**1.80x** CG), `FP32` train **253.9 us** (**1.37x** CG).
 - **GPU GBDT, Multi-Task Loss & 4-GPU Sharded HSTU+TBE:**
   - GPU GBDT: **3.05x-218.22x** faster training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, multi-task `T=4/8`) and **11.60x-73.60x** faster 100-tree inference ([oblivious](../bench/ml/results_a100_gbdt_oblivious.json), [leaf-wise](../bench/ml/results_a100_gbdt_hist_leafwise.json), [multi-task](../bench/ml/results_a100_gbdt_multitask.json)).
   - Multi-task fused BCE & Focal loss+grad: **2.00x-3.35x** faster than PyTorch CG (**14.61x-31.44x** vs eager; [`results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json)).
@@ -152,7 +152,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Verification Suite
 
 ```bash
-# Lean 4 RecSys & ML proof corpus (5 files / 299 theorems, 0 sorry)
+# Lean 4 RecSys & ML proof corpus (5 files / 391 theorems, 0 sorry)
 ./build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
 
 # Adversarial codec, bundle & dataloader security fuzzing (118 checks)

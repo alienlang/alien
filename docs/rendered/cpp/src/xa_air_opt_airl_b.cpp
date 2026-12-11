@@ -6425,7 +6425,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return f1;
     }
   }();
-  return xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))));
+  if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
+    return xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2))));
+  } else {
+    return xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))));
+  }
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {
@@ -6569,7 +6573,22 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     sc_blkidx,
     al_if((al_truthy(al_tail(tr1)) || al_truthy(al_tail(fd))), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{3}, gv); })
   );
-  const auto dr = xa_air_opt_dce_after_prune(pr, al_or(has_hnd, [&]() -> AlVal { return has_hcase; }));
+  const auto dr0 = xa_air_opt_dce_after_prune(pr, al_or(has_hnd, [&]() -> AlVal { return has_hcase; }));
+  const auto tr2 = [&]() -> AlVal {
+    if (al_truthy(al_tail(dr0)) &&
+      (al_truthy(al_tail(tr)) || al_truthy(al_tail(tr0)) || al_truthy(al_tail(tr1)))) {
+      return xa_air_opt_l_jump_thread_core_opt(al_head(dr0), has_hcase);
+    } else {
+      return al_cons(al_head(dr0), nullptr);
+    }
+  }();
+  const auto pr2 = al_if(al_truthy(al_tail(tr2)), [&]() { return xa_air_opt_prune_unreachable_with_rpo(al_head(tr2), al_nth(int64_t{1}, pr), nullptr); }, [&]() { return al_list(al_head(dr0), al_nth(int64_t{1}, pr), nullptr); });
+  const auto dr = al_cons(al_nth(int64_t{0}, pr2), al_or(
+    al_tail(dr0),
+    [&]() -> AlVal {
+      return al_or(al_tail(tr2), [&]() -> AlVal { return al_nth(int64_t{2}, pr2); });
+    }
+  ));
   const auto pc = [&]() -> AlVal {
     if (al_truthy(o2_p) &&
       al_truthy(al_nth(int64_t{2}, gv)) &&
@@ -6577,14 +6596,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_truthy(xa_air_opt_l_can_cascade_p(al_head(dr), int64_t{1}, al_len(al_head(dr))))) {
       return xa_air_opt_l_post_dce_cascade(
         al_head(dr),
-        al_nth(int64_t{1}, pr),
+        al_nth(int64_t{1}, pr2),
         nullptr,
         has_hnd,
         has_hcase,
         int64_t{2}
       );
     } else {
-      return al_list(al_head(dr), al_nth(int64_t{1}, pr), nullptr);
+      return al_list(al_head(dr), al_nth(int64_t{1}, pr2), nullptr);
     }
   }();
   const auto cr = xa_air_opt_l_coalesce_blks(

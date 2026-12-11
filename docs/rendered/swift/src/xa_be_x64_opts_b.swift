@@ -27,7 +27,7 @@ func xaBeX64MvUserCallP(_ tgt: Any?) -> Any? {
             xaBeX64PeepRtSvP(tgt) != nil ||
             ({
                 switch tgt {
-                case "rt_cmp_i", "rt_alloc", "rt_alloc_clo", "rt_f64_box", "rt_f64_box_slow", "rt_f64_unbox", "rt_i64_to_val", "rt_u64_to_val", "rt_val_to_i64", "rt_rem_slot", "rt_b_map_has", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_vec_set", "rt_b_vec_len", "rt_b_append", "rt_b_assoc", "rt_b_member":
+                case "rt_cmp_i", "rt_alloc", "rt_alloc_clo", "rt_f64_box", "rt_f64_box_slow", "rt_f64_unbox", "rt_f64_from_i64_u", "rt_i64_to_val", "rt_u64_to_val", "rt_val_to_i64", "rt_rem_slot", "rt_b_map_has", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_vec_set", "rt_b_vec_len", "rt_b_append", "rt_b_assoc", "rt_b_member":
                     return true
                 default:
                     return nil
@@ -4959,7 +4959,17 @@ func xaBeX64CompactRawFrame(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP: A
     let fname = xaAirFnName(airFn)
     let isRtFn = (stringp(fname) && Int64(fname.count) >= 3 && stringEqAt(fname, 0, "rt_") != nil)
     let singleRetP = (noguardP != nil && xaBeX64SingleRetFnP(airFn) != nil)
-    let ir1 = (singleRetP != nil ? xaBeX64PostPeepRawOpts(ir0, (noTcP != nil && !(isRtFn != nil)), true) : ir0)
+    let ir1 = ({
+        if singleRetP != nil {
+            return xaBeX64PostPeepRawOpts(
+                ir0,
+                (noTcP != nil && !(isRtFn != nil) && !(xaAirVHasAttrP(xaAirFnAttrs(airFn), "opt-size") != nil)),
+                true
+            )
+        } else {
+            return ir0
+        }
+    }())
     let res = ({
         if (ir1 == nil ||
             hasFpGetP != nil ||

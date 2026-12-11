@@ -5424,7 +5424,19 @@ def xa_be_wasm_scfg_emit_guarded_loop(blks, bi, le, lend, nlbl, stgts, inlif, is
     )
     fx_fast0 = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast)
     fx_fast = (map_put(fx_fast0, "b32-map", bm1) if (not (bm1 is None)) else fx_fast0)
-    rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, nth(2, hb), nth(1, hb), iv_sym)
+    simd_m = (
+        xa_be_wasm_f64x2_match_dist(blks, bi, le, iv_sym, bm1, fx_fast)
+        if (al_truthy(can_b32) and
+            (not al_truthy(xa_be_wasm_o(mc, "no-simd"))) and
+            (not al_truthy(xa_be_wasm_o(mc, "compact"))))
+        else None
+    )
+    pre_r = (
+        cons(nth(1, hb), nth(2, hb))
+        if (simd_m is None)
+        else xa_be_wasm_emit_f64x2_dist_preloop(simd_m, fx_fast, nth(2, hb), nth(1, hb))
+    )
+    rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, tail(pre_r), head(pre_r), iv_sym)
     rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)), None)
     a_end = xa_obj_wasm_end(head(rs))
     cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end)
@@ -6716,8 +6728,38 @@ def xa_be_wasm_vlh_guard_specs(specs, iv_op, fx, mc, acc):
         return xa_be_wasm_vlh_guard_specs(tail(specs), iv_op, fx, tail(r2), a2)
 
 # Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+# Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+# `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 def xa_be_wasm_vmem_addr_unck(base, off, max_mo, fx, mc, acc):
-    if al_eq(xa_air_v_op_tag(off), sym("imm-i")):
+    bm = fx.get("b32-map")
+    bl = (
+        bm.get(str(xa_air_v_op_arg1(base)))
+        if ((not (bm is None)) and al_eq(xa_air_v_op_tag(base), sym("var")))
+        else None
+    )
+    sp = fx.get("mchk-span")
+    aff = (None if (sp is None) else sp.get("aff"))
+    ap = (
+        aff.get(str(xa_air_v_op_arg1(off)))
+        if ((not (aff is None)) and al_eq(xa_air_v_op_tag(off), sym("var")))
+        else None
+    )
+    il = (
+        bm.get(head(ap))
+        if ((not (bm is None)) and (not (ap is None)) and (tail(ap) >= 0) and (tail(ap) <= max_mo))
+        else None
+    )
+    if (not (il is None)):
+        r0 = (
+            cons(xa_obj_wasm_local_get(bl, acc), mc)
+            if (not (bl is None))
+            else (
+                lambda rb:
+                    cons(xa_obj_wasm_op(167, head(rb)), tail(rb))
+            )(xa_be_wasm_op(base, 126, None, fx, mc, acc))
+        )
+        return [xa_obj_wasm_op(106, xa_obj_wasm_local_get(il, head(r0))), tail(r0), tail(ap)]
+    elif al_eq(xa_air_v_op_tag(off), sym("imm-i")):
         k = xa_air_v_op_arg1(off)
         r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc)
         if ((k >= 0) and (k <= max_mo)):
@@ -6746,11 +6788,10 @@ def xa_be_wasm_emit_vmem(ins, bi, ii, store_p, fx, mc, acc):
         al_bool((not (skip is None))) and
         al_bool((not (skip.get(al_wrap((al_wrap((bi * 4294967296)) + ii))) is None)))
     )
-    r0 = (
-        xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc)
-        if al_truthy(unck)
-        else xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc)
-    )
+    r0 = (xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) if al_truthy(unck) else ((
+        lambda ri:
+            [head(ri), tail(ri), xa_be_wasm_moff(nth(2, args))]
+    )(xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc)) if al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)) else xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc)))
     if al_truthy(store_p):
         r1 = xa_be_wasm_op(nth(3, args), 123, None, fx, nth(1, r0), head(r0))
         return cons(xa_be_wasm_store_ty_o("vec", nth(2, r0), head(r1)), tail(r1))

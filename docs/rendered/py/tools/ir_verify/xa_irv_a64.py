@@ -4520,7 +4520,11 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                         if (not al_truthy(ok_t2)):
                             return (None, ("[" + mode + " A64-MIR-T2] " + msg_t2), al_wrap((nf_h + nf_l)), mf, mi)
                         else:
-                            return (True, "OK", al_wrap((nf_h + nf_l)), mf, mi)
+                            ok_gc, msg_gc = xav_a64_gc_r14_verify_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set())
+                            if (not al_truthy(ok_gc)):
+                                return (None, ("[" + mode + " A64-MIR-GC] " + msg_gc), al_wrap((nf_h + nf_l)), mf, mi)
+                            else:
+                                return (True, "OK", al_wrap((nf_h + nf_l)), mf, mi)
 
 # Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 # !caps: (!fs-ro !try)

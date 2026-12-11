@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -829,8 +829,9 @@ func xaBeX64DssNhrMark(h any, usedM any) any {
 }
 
 // Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
-// xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
-func xaBeX64DssScan(xs any, usedM any) any {
+// xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+// `[safe-slot-min, gc-floor)` escapes.
+func xaBeX64DssScanEx(xs any, gcFloor any, safeSlotMin any, usedM any) any {
 	if (xs == nil) {
 		return usedM
 	} else {
@@ -839,7 +840,7 @@ func xaBeX64DssScan(xs any, usedM any) any {
 		__xar_case_k := op
 		switch __xar_case_k {
 		case 20:
-			return xaBeX64DssScan(alTail(xs), xaBeX64DssNhrMark(nth(1, ins), usedM))
+			return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, xaBeX64DssNhrMark(nth(1, ins), usedM))
 		case 2, 38, 135, 143, 245:
 			if (nth(2, ins) == 5) {
 				off := nth(3, ins)
@@ -847,112 +848,124 @@ func xaBeX64DssScan(xs any, usedM any) any {
 					if (!((off & 7) == 0)) {
 						return alSym("bail")
 					} else {
-						return xaBeX64DssScan(
+						return xaBeX64DssScanEx(
 							alTail(xs),
+							gcFloor,
+							safeSlotMin,
 							func() any { if alHas(usedM, off) { return usedM }; return alPut(usedM, off, true) }(),
 						)
 					}
 				} else {
-					return xaBeX64DssScan(alTail(xs), usedM)
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 95, 114:
 			if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) {
 				if (!((nth(3, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), alPut(usedM, nth(3, ins), true))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, alPut(usedM, nth(3, ins), true))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 81, 97, 111, 126, 134, 171:
 			if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) {
 				if (!((nth(3, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), xaBeX64DssMarkSpan(nth(3, ins), 16, usedM))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(3, ins), 16, usedM))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 106, 121, 127:
 			if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) {
 				if (!((nth(3, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), xaBeX64DssMarkSpan(nth(3, ins), 32, usedM))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(3, ins), 32, usedM))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 98, 151:
 			if ((nth(1, ins) == 5) && (nth(2, ins) < 0)) {
 				if (!((nth(2, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), xaBeX64DssMarkSpan(nth(2, ins), 16, usedM))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(2, ins), 16, usedM))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 107, 122, 128:
 			if ((nth(1, ins) == 5) && (nth(2, ins) < 0)) {
 				if (!((nth(2, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), xaBeX64DssMarkSpan(nth(2, ins), 32, usedM))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(2, ins), 32, usedM))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 39, 136, 144, 96, 115:
 			if ((nth(1, ins) == 5) && (nth(2, ins) < 0)) {
 				if (!((nth(2, ins) & 7) == 0)) {
 					return alSym("bail")
 				} else {
-					return xaBeX64DssScan(alTail(xs), alPut(usedM, nth(2, ins), true))
+					return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, alPut(usedM, nth(2, ins), true))
 				}
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
-		case 14, 148:
-			if ((nth(2, ins) == 5) &&
-				(func() any { if (op == 14) { return nth(3, ins) }; return nth(5, ins) }() < 0)) {
+		case 14:
+			if ((nth(2, ins) == 5) && (nth(3, ins) < gcFloor) && (nth(3, ins) >= safeSlotMin)) {
 				return alSym("bail")
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
+			}
+		case 148:
+			if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+				return alSym("bail")
+			} else {
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 40, 42, 44, 187, 196, 197, 120, 246, 247:
 			if (nth(2, ins) == 5) {
 				return alSym("bail")
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 41, 43, 45, 188, 190, 248, 72, 73, 74:
 			if (nth(1, ins) == 5) {
 				return alSym("bail")
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 210:
 			if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
 				return alSym("bail")
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		case 211:
 			if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
 				return alSym("bail")
 			} else {
-				return xaBeX64DssScan(alTail(xs), usedM)
+				return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 			}
 		default:
-			return xaBeX64DssScan(alTail(xs), usedM)
+			return xaBeX64DssScanEx(alTail(xs), gcFloor, safeSlotMin, usedM)
 		}
 	}
+}
+
+// Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`).
+func xaBeX64DssScan(xs any, usedM any) any {
+	return xaBeX64DssScanEx(xs, 0, -1000000000, usedM)
 }
 
 // Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read.
@@ -984,7 +997,7 @@ func xaBeX64DeadSlotStores(ir any, fr any, safeSlotMin any, hasFpGetP any) any {
 		(alWrap((0 - xaBeX64FrTotBytes(fr))) >= gcFloor)) {
 		return ir
 	} else {
-		usedM := xaBeX64DssScan(ir, map[any]any{})
+		usedM := xaBeX64DssScanEx(ir, gcFloor, safeSlotMin, map[any]any{})
 		if (alEq(usedM, alSym("bail")) ||
 			(!(alTruthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM))))) {
 			return ir
@@ -3357,8 +3370,35 @@ func xaBeX64DclSibLoadP(ins any, r any) any {
 	)
 }
 
+// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+func xaBeX64DclErrTgtOkP(tgt any) any {
+	return alOr(
+		xaBeX64PeepLocalLblP(tgt),
+		func() any {
+			return alAnd(
+				stringp(tgt),
+				func() any {
+					return alAnd(
+						(alLen(tgt) >= 4),
+						func() any {
+							return alAnd(
+								stringEqAt(tgt, 0, "rt_"),
+								func() any {
+									return ((!(alEqual(tgt, "rt_tail_guard"))) && (!(alEqual(tgt, "rt_tail_guard_chk"))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM any) any {
 	if (xs == nil) {
@@ -3391,7 +3431,8 @@ func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM
 				alHas(seenM, tgt) &&
 				alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
 				pairp(r1) &&
-				(alHead(alHead(r1)) == 7)) {
+				(alHead(alHead(r1)) == 7) &&
+				alTruthy(xaBeX64DclErrTgtOkP(alHead(alTail(alHead(r1)))))) {
 				return xaBeX64DclScan(
 					alTail(r1),
 					coldFirst,
@@ -3418,6 +3459,7 @@ func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM
 				(!(s == 4)) &&
 				(!(s == 5)) &&
 				alTruthy(xaBeX64PeepLocalLblP(lbl)) &&
+				(!(alEqual(alHead(r1), coldFirst))) &&
 				(!(alEqual(lbl, coldFirst))) &&
 				alTruthy(xaBeX64DclSibLoadP(ld, r))) {
 				return xaBeX64DclScan(
@@ -3460,7 +3502,7 @@ func xaBeX64DclKeep(ks any, badM any, cjmpM any, candM any, keepM any) any {
 }
 
 // Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 func xaBeX64DclRw(xs any, keepM any, acc any) any {
 	if (xs == nil) {
@@ -3489,6 +3531,10 @@ func xaBeX64DclRw(xs any, keepM any, acc any) any {
 				keepM,
 				alCons([]any{7, alTail(ent)}, alCons(alHead(ent), alCons(inv, acc))),
 			)
+		} else if (op == 6) {
+			return xaBeX64DclRw(r1, keepM, alCons([]any{5, nth(1, ins), nth(2, ins)}, acc))
+		} else if (op == 8) {
+			return xaBeX64DclRw(r1, keepM, alCons([]any{7, alHead(alTail(ins))}, acc))
 		} else {
 			return xaBeX64DclRw(r1, keepM, alCons(ins, acc))
 		}
@@ -3576,7 +3622,9 @@ func xaBeX64LvMarkBadLoop(cur any, hi any, badM any) any {
 }
 
 // Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
-// Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+// Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+// unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+// without poisoning GPR emergency-scratch elimination on that slot.
 // local
 func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM any) any {
 	if (xs == nil) {
@@ -3600,7 +3648,7 @@ func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM a
 			if ((off <= -1) && (off >= -15)) {
 				return nil
 			} else if ((off < gcLo) && (off >= safeMin) && ((off & 7) == 0) && (!(alHas(badM, off)))) {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alPut(defdM, off, true), readM, badM)
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, alPut(defdM, off, alSym("gpr")), readM, badM)
 			} else {
 				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
 			}
@@ -3609,14 +3657,40 @@ func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM a
 			if ((off < gcLo) &&
 				(off >= safeMin) &&
 				((off & 7) == 0) &&
-				alHas(defdM, off) &&
+				alEq(alGet(defdM, off), alSym("gpr")) &&
 				(!(alHas(badM, off)))) {
 				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), alPut(readM, off, true), badM)
 			} else {
 				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8, badM))
 			}
-		} else if (((op == 14) && (nth(2, ins) == 5)) ||
-			((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5)))) {
+		} else if ((op == 96) && (nth(1, ins) == 5)) {
+			off := nth(2, ins)
+			if ((off <= -1) && (off >= -15)) {
+				return nil
+			} else if ((off < gcLo) && (off >= safeMin) && ((off & 7) == 0) && (!(alHas(badM, off)))) {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, alPut(defdM, off, alSym("xmm")), readM, badM)
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+			}
+		} else if ((op == 95) && (nth(2, ins) == 5)) {
+			off := nth(3, ins)
+			if ((off < gcLo) &&
+				(off >= safeMin) &&
+				((off & 7) == 0) &&
+				alEq(alGet(defdM, off), alSym("xmm")) &&
+				(!(alHas(badM, off)))) {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, badM)
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+			}
+		} else if ((op == 14) && (nth(2, ins) == 5)) {
+			off := nth(3, ins)
+			if ((off >= gcLo) || (off < safeMin)) {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			} else {
+				return nil
+			}
+		} else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
 			return nil
 		} else if (alEqual(ins, []any{18, 5}) ||
 			alEqual(ins, []any{19, 5}) ||
@@ -3633,7 +3707,6 @@ func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM a
 				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
 			}
 		} else if (((op == 81) ||
-				(op == 95) ||
 				(op == 97) ||
 				(op == 106) ||
 				(op == 111) ||
@@ -3645,13 +3718,7 @@ func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM a
 				(op == 171)) &&
 			(nth(2, ins) == 5)) {
 			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3, ins), 32, badM))
-		} else if (((op == 96) ||
-				(op == 98) ||
-				(op == 107) ||
-				(op == 115) ||
-				(op == 122) ||
-				(op == 128) ||
-				(op == 151)) &&
+		} else if (((op == 98) || (op == 107) || (op == 115) || (op == 122) || (op == 128) || (op == 151)) &&
 			(nth(1, ins) == 5)) {
 			off := nth(2, ins)
 			if ((off <= -1) && (off >= -39)) {
@@ -3685,6 +3752,33 @@ func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM a
 			return nil
 		} else {
 			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+		}
+	}
+}
+
+// True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end.
+func xaBeX64LvLocalSlotDeadP(xs any, off any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		x := alHead(xs)
+		op := alHead(x)
+		if (((op == 2) || (op == 95)) && (nth(2, x) == 5) && (nth(3, x) == off)) {
+			return nil
+		} else if (((op == 3) || (op == 96)) && (nth(1, x) == 5) && (nth(2, x) == off)) {
+			return true
+		} else if ((op == 0) ||
+			(op == 5) ||
+			(op == 6) ||
+			(op == 7) ||
+			(op == 8) ||
+			(op == 9) ||
+			(op == 21) ||
+			(op == 59) ||
+			(op == 60)) {
+			return true
+		} else {
+			return xaBeX64LvLocalSlotDeadP(alTail(xs), off)
 		}
 	}
 }

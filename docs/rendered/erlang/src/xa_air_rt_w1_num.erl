@@ -1912,8 +1912,70 @@ xa_air_rt_w1n_flt_part_2() ->
                         [ret, x]
                     ]
                 ],
-                ['if', ['==', tg, 6], ['let', [[f, f64, [call, "rt_f64_unbox", x]]], [tailcall, "rt_f64_box", f]]],
+                [
+                    'if',
+                    ['==', tg, 6],
+                    ['let', [[f, f64, [call, "rt_w1d_big_to_f64", x]]], [tailcall, "rt_f64_box", f]]
+                ],
                 ['if', ['==', tg, 2], [tailcall, "rt_f64_parse_str", x]],
+                ['call-void', "rt_err_not_num"],
+                [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_f64_from_i64_u",
+            [[x, val]],
+            '->',
+            [f64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                ['if', ['==', tg, 0], [ret, ['i64->f64', [sar, w, 3]]]],
+                ['if', ['==', tg, 6], [tailcall, "rt_w1d_big_to_f64", x]],
+                [
+                    'if',
+                    ['==', tg, 5],
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
+                        [ret, [load, f64, ['i64->ptr', ['-', w, 5]], 8]]
+                    ]
+                ],
+                ['call-void', "rt_err_not_num"],
+                [ret, ['bits->f64', 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_f64_i64",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                ['if', ['==', tg, 0], [tailcall, "rt_f64_box", ['i64->f64', [sar, w, 3]]]],
+                [
+                    'if',
+                    ['==', tg, 6],
+                    ['let', [[f, f64, [call, "rt_w1d_big_to_f64", x]]], [tailcall, "rt_f64_box", f]]
+                ],
+                [
+                    'if',
+                    ['==', tg, 5],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
+                            [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                        ],
+                        [ret, x]
+                    ]
+                ],
                 ['call-void', "rt_err_not_num"],
                 [ret, [nil]]
             ]
