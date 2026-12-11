@@ -114,7 +114,7 @@
   ;; Strict SVG attribute/style scanner: rejects <script, <foreignobject, on* handlers, &# entity obfuscation,
   ;; url(/import in styles, and requires EVERY href/xlink:href/src value to begin with '#' (internal fragment only).
   (def- svg-skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (or (= (byte s i) 32) (= (byte s i) 9) (= (byte s i) 10) (= (byte s i) 13)))
+    (if (and (< i n) (or (= (byte s i) 32) (= (byte s i) 9) (= (byte s i) 10) (= (byte s i) 12) (= (byte s i) 13)))
       (svg-skip-ws s (+ i 1) n)
       i))
 
@@ -134,7 +134,7 @@
              (is-src (and (<= (+ i 3) n) (equal (sub lo i (+ i 3)) "src")))
              (prev-ok (or (= i 0)
                           (let ((pb (byte lo (- i 1))))
-                            (or (= pb 32) (= pb 9) (= pb 10) (= pb 13) (= pb 58) (= pb 34) (= pb 39) (= pb 47))))))
+                            (or (= pb 32) (= pb 9) (= pb 10) (= pb 12) (= pb 13) (= pb 58) (= pb 34) (= pb 39) (= pb 47))))))
         (cond
           ((and prev-ok is-href)
            (let ((eqi (svg-skip-ws lo (+ i 4) n)))
@@ -164,13 +164,28 @@
           (contains-sub? lo "wss://" 0 hl 6)
           (contains-sub? lo "aml://" 0 hl 6)
           (contains-sub? lo "javascript:" 0 hl 11)
+          (contains-sub? lo "vbscript:" 0 hl 9)
+          (contains-sub? lo "blob:" 0 hl 5)
+          (contains-sub? lo "filesystem:" 0 hl 11)
           (contains-sub? lo "@import" 0 hl 7)
           (contains-sub? lo "url(" 0 hl 4)
           (contains-sub? lo "data:" 0 hl 5)
           (contains-sub? lo "file:" 0 hl 5)
           (contains-sub? lo "&#" 0 hl 2)
+          (contains-sub? lo "\\" 0 hl 1)
+          (contains-sub? lo "<!doctype" 0 hl 9)
+          (contains-sub? lo "<!entity" 0 hl 8)
+          (contains-sub? lo "<![cdata[" 0 hl 9)
           (contains-sub? lo "<script" 0 hl 7)
+          (contains-sub? lo ":script" 0 hl 7)
           (contains-sub? lo "<foreignobject" 0 hl 14)
+          (contains-sub? lo ":foreignobject" 0 hl 14)
+          (contains-sub? lo "<iframe" 0 hl 7)
+          (contains-sub? lo "<object" 0 hl 7)
+          (contains-sub? lo "<embed" 0 hl 6)
+          (contains-sub? lo "<animate" 0 hl 8)
+          (contains-sub? lo "<set" 0 hl 4)
+          (contains-sub? lo "<handler" 0 hl 8)
           (svg-scan-hrefs? lo 0 hl))))
 
   ;; Check whether any finding has severity >= SEV-ERROR.
