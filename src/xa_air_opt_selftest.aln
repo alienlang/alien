@@ -2927,7 +2927,27 @@
                 (equal (xa-be-x64-drop-dead-blks
                          (list '(0 "fn") '(4 0 1) '(21) '(0 70000) '(4 0 7) '(21)) (put (map) 70000 t))
                        (list '(0 "fn") '(4 0 1) '(21) '(0 70000) '(4 0 7) '(21)))
-                "x64-ddb-ref0-kept"))
+                "x64-ddb-ref0-kept")
+              ;; -O2 inter-pass fold + single-pred block-param elimination collapses a 3-hop typed chain (c->m->l) to 0 calls & passes AIR verifier,
+              ;; while preserving unique params and h.case fan-in blocks soundly.
+              (xa-air-opt-licm-st-check
+                (let* ((p (xa-air-parse-str
+                            (cat "(air-module o2fold "
+                                 "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) "
+                                 "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) "
+                                 "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) "
+                                 "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) "
+                                 "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) "
+                                 "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) "
+                                 "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) "
+                                 "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) "
+                                 "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))")))
+                       (hm (if (null (car p)) nil (cdr p)))
+                       (fs (if (null hm) nil (xa-air-opt-h-inline-local-fns (xa-air-mod-funcs hm) (map))))
+                       (fc (if (null fs) nil (xa-air-opt-st-find-fn-loop fs "c")))
+                       (vr (if (null fs) nil (xa-air-verify-mod (xa-air-mk-mod "o2fold" nil fs nil)))))
+                  (and (not (null fc)) (not (null vr)) (car vr) (fx= (xa-air-opt-st-count-callee fc "m") 0) (fx= (xa-air-opt-st-count-callee fc "l") 0)))
+                "o2-interpass-fold-3hop-verified"))
             (xa-air-opt-st-srng-binop-checks))
           (append (xa-air-opt-su-selftest) (xa-air-opt-kd-selftest)))))))
 

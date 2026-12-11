@@ -237,7 +237,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **60.5k ops/s** ML-KEM-768 encap (**2.54x** OpenSSL, **4.73x** Go).
   - ML-DSA-65 verify: **16.5k ops/s** (**3.46x** OpenSSL, **3.83x** Go).
   - BMI2 (`mulx`) + ADX (`adcx`/`adox`) ECC field leaves: **53.3k ops/s** Ed25519 sign (**2.53x** OpenSSL) and **1.02x-1.22x** P-256 & X25519.
-  - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **2.48x** faster than OpenSSL 3.5.9 in AlienKey (`15.57` vs `38.65 ms`) and **70.85 ms** Wasm32 unlock on Node 24.
+  - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **2.84x** faster than OpenSSL 3.5.9 in AlienKey (`12.28` vs `34.82 ms`, part of **9/9 #1** across AlienKey) and **68.66 ms** Wasm32 unlock on Node 24.
 - **Scorecard & audit scope ([`bench/crypto/results.json`](../bench/crypto/results.json), [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)):**
   - Strictly faster than OpenSSL 3.5.9 across all 16 core workloads (**1.01x-3.46x**).
   - Faster than or at parity with Go 1.27.3 across all 15 Go-supported workloads (leading 14/15 up to **4.73x**; SHA-256 parity at **1,423** vs `1,428 MB/s`).

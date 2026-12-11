@@ -13,7 +13,7 @@ export const STORAGE_KEY_SLOT0 = 'alienkey.vault.slot0.v2';
 export const STORAGE_KEY_SLOT1 = 'alienkey.vault.slot1.v2';
 export const STORAGE_KEY_ANCHOR = 'alienkey.vault.anchor.v2';
 export const ARM_DELAY_MS = 400;
-const MAX_CALL_CAP = 262144;
+const MAX_CALL_CAP = 1048576;
 const MAX_IN_BYTES = 1048576;
 
 export function monoNowMs() {
@@ -76,14 +76,24 @@ export function createInProcVaultExec(wasmModule) {
   let lastNow = 0;
   let dead = false;
   // Anchored monotonic clock: immune to wall-clock rollback!
-  const nextNow = () => {
+  const nextNow = (advanceMs = 0) => {
     const n = baseEpochMs + Math.max(0, Math.floor(monoNowMs() - baseMonoMs));
-    lastNow = n > lastNow ? n : (lastNow + 1);
+    const adv = Number.isFinite(advanceMs) && advanceMs > 0 ? Math.floor(advanceMs) : 0;
+    const cand = Math.max(n, lastNow + adv);
+    lastNow = cand > lastNow ? cand : (lastNow + 1);
     return BigInt(lastNow);
   };
   const zeroFree = (p, len) => {
     try { if (len > 0 && p > 0 && e.memory) new Uint8Array(e.memory.buffer, p, len).fill(0); } catch (_) {}
     try { if (p > 0 && typeof e.alien_wasm_free === 'function') e.alien_wasm_free(p); } catch (_) {}
+  };
+  const allocBytes = (u8) => {
+    if (u8.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: binary input exceeds 1 MiB cap');
+    const allocLen = u8.length || 1;
+    const p = Number(e.alien_wasm_alloc(allocLen));
+    if (p <= 0) throw new Error('ERR_NOMEM: vaultd alloc failed');
+    if (u8.length > 0) new Uint8Array(e.memory.buffer, p, u8.length).set(u8);
+    return { p, len: u8.length, allocLen };
   };
   const allocStr = (s) => {
     const str = String(s || '');
@@ -108,7 +118,10 @@ export function createInProcVaultExec(wasmModule) {
     let slice = null;
     try {
       const r = Number(fn(p, c));
-      if (!Number.isSafeInteger(r) || r < 0 || r > c) {
+      if (Number.isSafeInteger(r) && r < 0) {
+        throw new Error(`ERR_LIMIT: vaultd output buffer cap (${c} B) exceeded (need ${-r - 1} B)`);
+      }
+      if (!Number.isSafeInteger(r) || r > c) {
         throw new Error(`ERR_STATE: vaultd wasm rc=${r}`);
       }
       slice = new Uint8Array(e.memory.buffer, p, r).slice();
@@ -137,7 +150,7 @@ export function createInProcVaultExec(wasmModule) {
     }
     if (dead) return { ok: false, error: 'ERR_STATE: vaultd wiped' };
     const prod = BigInt(msg.prodKdf ? 1 : 0);
-    const now = nextNow();
+    const now = nextNow(msg._testAdvanceMs || 0);
     try {
       if (msg.op === 'INIT_DEMO') {
         return withA([msg.pass, msg.seedHex], ([ap, as]) =>
@@ -148,8 +161,18 @@ export function createInProcVaultExec(wasmModule) {
           callJson((op, oc) => e.vlt_wasm_unlock_list(
             ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
       }
+      if (msg.op === 'BEGIN_CONSENT') {
+        const scopePack = BigInt(safeIntArg(msg.agentDom, 0) & 65535)
+          | (BigInt(safeIntArg(msg.authMode, 0) & 255) << 16n)
+          | (BigInt(safeIntArg(msg.maxTier, 0) & 255) << 24n);
+        return callJson((op, oc) => e.vlt_wasm_begin_consent(
+          BigInt(safeIntArg(msg.entryId)), BigInt(safeIntArg(msg.actMask)), scopePack, now, op, BigInt(oc)), 4096);
+      }
       if (msg.op === 'ISSUE_REVEAL_RECEIPT') {
-        return callJson((op, oc) => e.vlt_wasm_issue_reveal_receipt(BigInt(safeIntArg(msg.entryId)), now, op, BigInt(oc)), 4096);
+        return withA([msg.consentToken || ''], ([at]) =>
+          callJson((op, oc) => e.vlt_wasm_issue_reveal_receipt(
+            BigInt(safeIntArg(msg.entryId)), BigInt(safeIntArg(msg.consentId, 0)),
+            at.p, BigInt(at.len), now, op, BigInt(oc)), 4096));
       }
       if (msg.op === 'REVEAL_OR_TOTP') {
         const cdom = safeIntArg(msg.callerDom, 0);
@@ -158,9 +181,11 @@ export function createInProcVaultExec(wasmModule) {
       }
       if (msg.op === 'MINT_LEASE') {
         const adom = safeIntArg(msg.agentDom, 0);
-        return callJson((op, oc) => e.vlt_wasm_mint_lease(
-          BigInt(adom), BigInt(safeIntArg(msg.entryId)), BigInt(safeIntArg(msg.authMode)),
-          BigInt(safeIntArg(msg.scopeTier, 1)), now, op, BigInt(oc)), 4096);
+        return withA([msg.consentToken || ''], ([at]) =>
+          callJson((op, oc) => e.vlt_wasm_mint_lease(
+            BigInt(adom), BigInt(safeIntArg(msg.entryId)), BigInt(safeIntArg(msg.authMode)),
+            BigInt(safeIntArg(msg.scopeTier, 1)), BigInt(safeIntArg(msg.consentId, 0)),
+            at.p, BigInt(at.len), now, op, BigInt(oc)), 4096));
       }
       if (msg.op === 'REVOKE_LEASE') {
         return callJson((op, oc) => e.vlt_wasm_revoke_lease(BigInt(safeIntArg(msg.leaseId)), op, BigInt(oc)), 4096);
@@ -185,21 +210,6 @@ export function createInProcVaultExec(wasmModule) {
             BigInt(safeIntArg(msg.entryId)), al.p, BigInt(al.len), au.p, BigInt(au.len),
             ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
       }
-      if (msg.op === 'IMPORT_ENTRY') {
-        const range = (v, d, mx) => { const n = safeIntArg(v, d); if (n > mx) throw new Error('ERR_ARG: import metadata out of range'); return BigInt(n); };
-        const mb = range(msg.catId, 3, 15)
-          | (range(msg.kind, 8, 15) << 4n)
-          | (range(msg.totpAlg, 0, 15) << 8n)
-          | (range(msg.totpPeriod, 0, 255) << 12n)
-          | (range(msg.totpDigits, 0, 15) << 20n)
-          | (range(msg.methodMask, 0, 255) << 24n)
-          | (range(msg.headerKind, 0, 15) << 32n)
-          | (BigInt(msg.secretIsHex ? 1 : 0) << 36n);
-        return withA([msg.label || '', msg.username || '', msg.target || '', msg.path || '', msg.secret || '', msg.seedHex], ([al, au, at, ap, as0, asd]) =>
-          callJson((op, oc) => e.vlt_wasm_import_entry(
-            mb, al.p, BigInt(al.len), au.p, BigInt(au.len), at.p, BigInt(at.len), ap.p, BigInt(ap.len),
-            as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
-      }
       if (msg.op === 'DELETE_ENTRY') {
         return withA([msg.seedHex], ([asd]) =>
           callJson((op, oc) => e.vlt_wasm_delete_entry(
@@ -218,10 +228,34 @@ export function createInProcVaultExec(wasmModule) {
           callJson((op, oc) => e.vlt_wasm_rotate_pass(
             ao.p, BigInt(ao.len), an.p, BigInt(an.len), asd.p, BigInt(asd.len), prod, op, BigInt(oc))));
       }
+      if (msg.op === 'IMPORT_ENTRY') {
+        const metaPack = BigInt(safeIntArg(msg.catId, 3) & 255)
+          | (BigInt(safeIntArg(msg.credKind, 8) & 255) << 8n)
+          | (BigInt(safeIntArg(msg.totpAlg, 0) & 255) << 16n)
+          | (BigInt(safeIntArg(msg.totpPer, 0) & 255) << 24n)
+          | (BigInt(safeIntArg(msg.totpDig, 0) & 255) << 32n);
+        const secU8 = msg.secretBytes instanceof Uint8Array ? msg.secretBytes : hexToBytes(msg.secretHex || '');
+        let hsSec = null;
+        try {
+          hsSec = allocBytes(secU8);
+          return withA([msg.label || '', msg.username || '', msg.url || '', msg.seedHex],
+            ([al, au, ar, asd]) => callJson((op, oc) => e.vlt_wasm_import_entry(
+              metaPack, al.p, BigInt(al.len), au.p, BigInt(au.len), ar.p, BigInt(ar.len),
+              hsSec.p, BigInt(hsSec.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
+        } finally {
+          if (hsSec) zeroFree(hsSec.p, hsSec.allocLen);
+          secU8.fill(0);
+        }
+      }
+      if (msg.op === 'EXPORT_PORTABLE_CSV') {
+        return callJson((op, oc) => e.vlt_wasm_export_portable_csv(op, BigInt(oc)));
+      }
       return { ok: false, error: `ERR_NOSYS: ${msg.op}` };
     } catch (err) {
       const em = String(err && err.message ? err.message : err);
-      if (em.startsWith('ERR_ARG:') || em.startsWith('ERR_SIZE:')) return { ok: false, error: em };
+      if (em.startsWith('ERR_ARG:') || em.startsWith('ERR_SIZE:') || em.startsWith('ERR_LIMIT:') || em.startsWith('ERR_FORMAT:')) {
+        return { ok: false, error: em };
+      }
       dispose();
       return { ok: false, error: `ERR_TRAP: ${em}` };
     }
@@ -230,13 +264,13 @@ export function createInProcVaultExec(wasmModule) {
 }
 
 // Disposable zero-import v2 / PQ Wasm executor (wipes ENTIRE linear memory after every single call!).
-export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
+export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}, allowSecrets = false) {
   const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
     : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
       : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
         : (demoKind === 'webauthn_ssh' ? 'vlt_v2_wasm_webauthn_ssh_demo'
           : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : ''))));
-  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export' || demoKind === 'backup_restore_file';
+  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export' || (allowSecrets && demoKind === 'backup_restore_file');
   if (!fnName && !isCustom) {
     return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
   }
@@ -275,17 +309,18 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
     if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
       const af = allocS(extra.importFormat || 'csv');
       const at = allocS(extra.importText || '');
-      const inc = BigInt(extra.includeSecrets ? 1 : 0);
+      const inc = BigInt(allowSecrets ? 1 : 0);
       n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), inc, op2, BigInt(outCap)));
     } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
-      if (!extra.backupPass || String(extra.backupPass).length < 1) {
-        return { ok: false, error: 'ERR_ARG: user backup passphrase required (no default passphrase)' };
+      const sealMode = extra.sealMode === 'rk1' ? 1 : 0;
+      if (sealMode === 0 && (!extra.backupPass || String(extra.backupPass).length < 8)) {
+        return { ok: false, error: 'ERR_ARG: backup passphrase must be >= 8 chars' };
       }
-      const ap = allocS(extra.backupPass);
+      const ap = allocS(sealMode === 1 ? '' : String(extra.backupPass || ''));
       const as = allocS(seedHex);
       const ac = allocS(extra.importText || '');
-      n2 = Number(ex.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
-    } else if (demoKind === 'backup_restore_file' && typeof ex.vlt_v2_wasm_backup_restore_file === 'function') {
+      n2 = Number(ex.vlt_v2_wasm_backup_export_restore(BigInt(sealMode), ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+    } else if (allowSecrets && demoKind === 'backup_restore_file' && typeof ex.vlt_v2_wasm_backup_restore_file === 'function') {
       if (!extra.backupKey || String(extra.backupKey).length < 1) {
         return { ok: false, error: 'ERR_ARG: passphrase or AOSVLT-RK1 key required to restore .aosvltbk1' };
       }
@@ -319,4 +354,45 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
     }
     wipeExportsFull(ex);
   }
+}
+
+// Node E2E in-process live import & live backup helpers (keeps desktop_vault_bridge.mjs compact & strictly zero-UI-plaintext!).
+export function runInProcLiveImport(inProc, v2Mod, format, textOrHex, backupKey) {
+  const kind = format === 'aosvltbk1' ? 'backup_restore_file' : 'import_user';
+  const parsed = runInProcV2Lab(v2Mod, kind, randomHex(32), {
+    importFormat: format, importText: textOrHex, backupHex: textOrHex, backupKey,
+  }, true);
+  if (!parsed?.ok) return parsed || { ok: false, error: 'ERR_FORMAT: import failed' };
+  let added = 0, skipped = 0, lastCommit = null;
+  const rows = Array.isArray(parsed.entries) ? parsed.entries : [];
+  try {
+    for (const row of rows) {
+      const secHex = typeof row?.secret_hex === 'string' ? row.secret_hex : '';
+      if (!row?.portable || !secHex || !row.target) { skipped++; continue; }
+      const ir = inProc.run({
+        op: 'IMPORT_ENTRY', catId: row.cat || 3, credKind: row.kind || 8,
+        totpAlg: row.totp_alg || 0, totpPer: row.totp_period || 0, totpDig: row.totp_digits || 0,
+        label: row.label || 'Imported', username: row.username || '', url: String(row.target || '') + String(row.path || ''),
+        secretHex: secHex, seedHex: randomHex(32),
+      });
+      row.secret_hex = '';
+      if (ir?.ok) { added++; lastCommit = ir; } else { skipped++; }
+    }
+  } finally { for (const row of rows) { if (row) { row.secret = ''; row.secret_hex = ''; } } }
+  return lastCommit ? {
+    ok: true, importedCount: added, skippedCount: skipped, totalParsed: rows.length,
+    vault_hex: lastCommit.vault_hex, anchor_sha256: lastCommit.anchor_sha256,
+    vault_gen: lastCommit.vault_gen, audit_head: lastCommit.audit_head, entries: lastCommit.entries,
+  } : { ok: false, error: 'ERR_ARG: no eligible portable entries imported' };
+}
+
+export function runInProcLiveExport(inProc, v2Mod, sealMode, backupPass) {
+  const expCsv = inProc.run({ op: 'EXPORT_PORTABLE_CSV' });
+  if (!expCsv?.ok || !expCsv.count || !expCsv.csv) {
+    return { ok: false, error: expCsv?.error || 'ERR_NOENT: no portable entries to export' };
+  }
+  const r = runInProcV2Lab(v2Mod, 'backup_export', randomHex(32), { sealMode, backupPass, importText: expCsv.csv }, true);
+  expCsv.csv = '';
+  if (r && r.ok) r.excluded_count = Number(expCsv.excluded_count || 0);
+  return r;
 }
