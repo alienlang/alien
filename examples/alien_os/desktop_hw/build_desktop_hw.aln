@@ -4,7 +4,7 @@
 ;;; Builds the zero-external-runtime-dependency Linux /dev/kvm VMM (desktop_hw_vmm) and freestanding
 ;;; x86-64 1280x800 VirtIO-GPU + VirtIO-Input + P8 keystore guest kernel (desktop_hw_guest.elf) into
 ;;; a private per-user directory (fresh mktemp -d 0700 by default, or validated OUT_DIR /
-;;; ALIEN_DESKTOP_HW_OUT), never touching build/. Attests the 7-row 1280x800 Appendix B.5 T3-HW AOSD1
+;;; ALIEN_DESKTOP_HW_OUT), never touching build/. Attests the 8-row 1280x800 Appendix B.5 T3-HW AOSD1
 ;;; profile vector and pins both vmm_sha256 and guest_sha256 in desktop_hw_manifest.sexp.
 ;;; Usage: build_desktop_hw.aln [--check-only] [OUT_DIR]
 

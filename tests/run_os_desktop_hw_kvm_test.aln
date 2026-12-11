@@ -186,7 +186,7 @@
          (ok (and (fx= (at rp 0) 0)
                   (has-sub (at rp 1) "[PASS] profile-vector:")
                   (res/ok-p v-hex)
-                  (equal (res/ok-val v-hex) "e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec")
+                  (equal (res/ok-val v-hex) "efcca1e9d2bfad7a680396050ed6674af732fe8db15ad8ae52a3abb9a0639a62")
                   cross-ok
                   (res/ok-p audit)
                   neg-ok)))
@@ -383,7 +383,7 @@
              (man (cat "(desktop-hw-manifest\n"
                        "  (version 3)\n"
                        "  (image_kind \"bare_metal_t3_hw_1280x800\")\n"
-                       "  (t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")\n"
+                       "  (t3_hw_profile_aosd1 \"efcca1e9d2bfad7a680396050ed6674af732fe8db15ad8ae52a3abb9a0639a62\")\n"
                        "  (vmm_sha256 \"" h-vmm "\")\n"
                        "  (guest_sha256 \"" h-gst "\")\n"
                        "  (artifacts\n"
@@ -408,7 +408,7 @@
       (let ((txt (read-file mp)))
         (and (has-sub txt "(image_kind \"bare_metal_t3_hw_1280x800\")")
              (has-sub txt "(virtio_gpu_mode 1280 800 760)")
-             (has-sub txt "(t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")")
+             (has-sub txt "(t3_hw_profile_aosd1 \"efcca1e9d2bfad7a680396050ed6674af732fe8db15ad8ae52a3abb9a0639a62\")")
              (has-sub txt (cat "(vmm_sha256 \"" (file-sha256-hex (cat work "/desktop_hw_vmm")) "\")"))
              (has-sub txt (cat "(guest_sha256 \"" (file-sha256-hex (cat work "/desktop_hw_guest.elf")) "\")")))))))
 
@@ -466,7 +466,7 @@
              (man (cat "(desktop-hw-manifest\n"
                        "  (version 3)\n"
                        "  (image_kind \"bare_metal_t3_hw_1280x800\")\n"
-                       "  (t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")\n"
+                       "  (t3_hw_profile_aosd1 \"efcca1e9d2bfad7a680396050ed6674af732fe8db15ad8ae52a3abb9a0639a62\")\n"
                        "  (vmm_sha256 \"" bad-vmm-h "\")\n"
                        "  (guest_sha256 \"" gst-h "\")\n"
                        "  (artifacts\n"
