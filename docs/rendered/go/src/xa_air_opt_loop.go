@@ -713,6 +713,7 @@ func xaAirOptLoopLenOpndP(n any, lp any, fx any, d int64) any {
 	} else if (ni == nil) {
 		return nil
 	} else if (alTruthy(xaAirOptLoopLenLoadP(nop, nargs, fx)) ||
+		alTruthy(xaAirOptLoopHoistedLenP(nth(1, n), nop, nargs, lp, fx)) ||
 		(!(xaAirOptLoopStableLenHp(nop, nargs, lp, fx, xaAirOptLoopIdentityAm(lp, fx)) == nil))) {
 		return true
 	} else {

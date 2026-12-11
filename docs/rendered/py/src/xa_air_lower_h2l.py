@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -37,18 +37,18 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+# State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 # Hot slots:
 #  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-#  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+#  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 # Cold slots:
 #  0: used-vals      1: used-blks       2: subst           3: cur-src
 #  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -56,8 +56,18 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 #  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 # 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 # 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+# 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+# 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+# 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 def xa_air_h2l_mk_st(used_vals, used_blks, subst):
-    return [0, None, None, 0, None, [used_vals, used_blks, subst, None, {}, {}, {}, {}, None, None, None, {}]]
+    return [
+        0,
+        None,
+        None,
+        0,
+        None,
+        [used_vals, used_blks, subst, None, {}, {}, {}, {}, None, None, None, {}, {}, {}, None]
+    ]
 
 # Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 def xa_air_h2l_st_vid(st):
@@ -156,7 +166,53 @@ def xa_air_h2l_st_set_src(st, src):
 # Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 def xa_air_h2l_st_set_kinds(st, kind_map, data_map):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10], c[11]])
+    return xa_air_h2l_st_with_cold(st, [
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        kind_map,
+        data_map,
+        c[6],
+        c[7],
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        c[13],
+        c[14]
+    ])
+
+# Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
+def xa_air_h2l_st_u64map(st):
+    return st[5][12]
+
+# Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
+def xa_air_h2l_st_set_u64map(st, u64map):
+    c = st[5]
+    if al_eq(c[12], u64map):
+        return st
+    else:
+        return xa_air_h2l_st_with_cold(st, vec_set(c, 12, u64map))
+
+# Read the precomputed set of u64 destinations whose `val` boxing can be elided.
+def xa_air_h2l_st_elideu64(st):
+    return st[5][13]
+
+# Install the precomputed set of u64 destinations whose `val` boxing can be elided.
+def xa_air_h2l_st_set_elideu64(st, m):
+    c = st[5]
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 13, m))
+
+# Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+def xa_air_h2l_st_o2_p(st):
+    return st[5][14]
+
+# Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+def xa_air_h2l_st_set_o2(st, o2_p):
+    c = st[5]
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 14, o2_p))
 
 # Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 def xa_air_h2l_st_set_f64map(st, f64map):
@@ -879,7 +935,23 @@ def xa_air_h2l_build_data_kinds(data, acc):
                         lambda pl_p:
                             (
                                 lambda acc1:
-                                    (xa_sb_put(("$s:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "string") and al_truthy(pl_p) and stringp(nth(2, d)) and (al_len(nth(2, d)) <= 32)) else (xa_sb_put(("$f:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "f64") and al_truthy(pl_p) and f64p(nth(2, d))) else acc1))
+                                    (xa_sb_put(("$s:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "string") and al_truthy(pl_p) and stringp(nth(2, d)) and (al_len(nth(2, d)) <= 32)) else (xa_sb_put(("$f:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "f64") and al_truthy(pl_p) and f64p(nth(2, d))) else ((
+                                        lambda nv:
+                                            (
+                                                lambda u64:
+                                                    (
+                                                        lambda i64v:
+                                                            (
+                                                                lambda acc2:
+                                                                    (
+                                                                        xa_sb_put(("$u:" + nth(0, d)), True, acc2)
+                                                                        if ((nv >= 0) and (nv < 18446744073709551616))
+                                                                        else acc2
+                                                                    )
+                                                            )(xa_sb_put(("$i:" + nth(0, d)), i64v, acc1))
+                                                    )(((u64 - 18446744073709551616) if (u64 >= 9223372036854775808) else u64))
+                                            )((nv % 18446744073709551616))
+                                    )(nth(2, d)) if (al_equal(k, "bigint") and al_truthy(pl_p) and numberp(nth(2, d)) and (f64p(nth(2, d)) is None)) else acc1)))
                             )(xa_sb_put(nth(0, d), k, acc))
                     )(pairp(tail(tail(d))))
             )(str(nth(1, d)))
@@ -962,9 +1034,16 @@ def xa_air_h2l_kind_may_be_p(known, target):
         elif al_equal(tk, "list"):
             return (al_equal(kk, "pair") or al_equal(kk, "nil"))
         elif al_equal(tk, "number"):
-            return (al_equal(kk, "fix") or (al_equal(kk, "bigint") or al_equal(kk, "f64")))
-        elif (al_equal(tk, "fix") or al_equal(tk, "bigint") or al_equal(tk, "f64")):
+            return (
+                al_equal(kk, "fix") or
+                (al_equal(kk, "bigint") or (al_equal(kk, "int") or al_equal(kk, "f64")))
+            )
+        elif (al_equal(tk, "fix") or al_equal(tk, "bigint")):
+            return (al_equal(kk, "number") or al_equal(kk, "int"))
+        elif al_equal(tk, "f64"):
             return al_equal(kk, "number")
+        elif al_equal(tk, "int"):
+            return (al_equal(kk, "fix") or (al_equal(kk, "bigint") or al_equal(kk, "number")))
         else:
             return None
 

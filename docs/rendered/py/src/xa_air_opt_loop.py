@@ -447,6 +447,7 @@ def xa_air_opt_loop_len_opnd_p(n, lp, fx, d: int):
     elif (ni is None):
         return None
     elif (al_truthy(xa_air_opt_loop_len_load_p(nop, nargs, fx)) or
+        al_truthy(xa_air_opt_loop_hoisted_len_p(nth(1, n), nop, nargs, lp, fx)) or
         (not (xa_air_opt_loop_stable_len_hp(nop, nargs, lp, fx, xa_air_opt_loop_identity_am(lp, fx)) is None))):
         return True
     else:

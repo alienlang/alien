@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3845,6 +3845,87 @@ function xaAirVsumTryHdrs(hdrs, fn, hm, predsM, rn, rpo, idom, blocks, blkidx, v
       return r;
     } else {
       return xaAirVsumTryHdrs(tail(hdrs), fn, hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl);
+    }
+  }
+}
+
+/**
+ * True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+ * or string (`off=6`).
+ */
+// local
+/** @param {bigint} off */
+function xaAirOptLoopPreKindP(vname, off, hps, pas, valtbl) {
+  if (((hps === null) || (pas === null))) {
+    return null;
+  } else if ((al_equal(head(pas), [sym("var"), vname]) &&
+    al_truthy((() => {
+      const f = xaAirOptLicmFactsOf(nth(0n, head(hps)), valtbl);
+      if ((off === 3n)) {
+        return xaAirOptLicmPvecKindP(f);
+      } else {
+        return xaAirOptLoopKindP(f, "string");
+      }
+    })()))) {
+    return true;
+  } else {
+    return xaAirOptLoopPreKindP(vname, off, tail(hps), tail(pas), valtbl);
+  }
+}
+
+/** True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`. */
+// local
+/** @param {bigint} db */
+function xaAirLicmDomPvecP(vname, db, blocks, blkidx, predsM, idom, valtbl) {
+  return al_or(
+    xaAirLicmDomGuardP(vname, -1n, 248n, db, blocks, blkidx, predsM, idom, valtbl, 32n),
+    () => al_or(
+      xaAirLicmDomGuardP(vname, -1n, 136n, db, blocks, blkidx, predsM, idom, valtbl, 32n),
+      () => al_or(
+        xaAirLicmDomGuardP(vname, -1n, 56n, db, blocks, blkidx, predsM, idom, valtbl, 32n),
+        () => al_or(
+          xaAirLicmDomGuardP(vname, -1n, 184n, db, blocks, blkidx, predsM, idom, valtbl, 32n),
+          () => xaAirLicmDomGuardP(vname, -1n, 88n, db, blocks, blkidx, predsM, idom, valtbl, 32n)
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+ * hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+ */
+function xaAirOptLoopHoistedLenP(vn, op, args, lp, fx_2) {
+  if ((!(al_equal(op, "l.load") &&
+    (xaListLen(args) === 3n) &&
+    pairp(nth(0n, args)) &&
+    al_eq(head(nth(0n, args)), sym("imm-type")) &&
+    al_equal(al_str(nth(1n, nth(0n, args))), "i64") &&
+    al_truthy(xaAirOptLicmVarP(nth(1n, args)))))) {
+    return null;
+  } else {
+    const off = xaAirOptLoopImm(nth(2n, args));
+    const vname = nth(1n, nth(1n, args));
+    const db = xaAirOptLoopDblk(vn, fx_2);
+    if ((!(numberp(db) && (al_equal(off, 3n) || al_equal(off, 6n))))) {
+      return null;
+    } else {
+      const blocks = al_vec_ref(fx_2, 0n);
+      const blkidx = al_vec_ref(fx_2, 1n);
+      const valtbl = al_vec_ref(fx_2, 2n);
+      const predsM = al_vec_ref(fx_2, 3n);
+      const idom = al_vec_ref(fx_2, 5n);
+      const hps = xaAirBlkParams(al_vec_ref(blocks, al_vec_ref(lp, 0n)));
+      const pas = al_vec_ref(lp, 7n);
+      return al_or(
+        (pairp(pas) ? xaAirOptLoopPreKindP(vname, off, hps, pas, valtbl) : null),
+        () => (
+          al_equal(off, 3n)
+            ? xaAirLicmDomPvecP(vname, db, blocks, blkidx, predsM, idom, valtbl)
+            : xaAirLicmDomGuardP(vname, 2n, -1n, db, blocks, blkidx, predsM, idom, valtbl, 32n)
+        )
+      );
     }
   }
 }

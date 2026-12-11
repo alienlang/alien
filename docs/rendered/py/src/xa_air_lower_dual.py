@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3391,4 +3391,69 @@ def xa_air_vsum_try_hdrs(hdrs, fn, hm, preds_m, rn, rpo, idom, blocks, blkidx, v
             return r
         else:
             return xa_air_vsum_try_hdrs(tail(hdrs), fn, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl)
+
+# True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+# or string (`off=6`).
+# local
+def xa_air_opt_loop_pre_kind_p(vname, off: int, hps, pas, valtbl):
+    if ((hps is None) or (pas is None)):
+        return None
+    elif (al_equal(head(pas), [sym("var"), vname]) and
+        al_truthy((
+            lambda f:
+                (xa_air_opt_licm_pvec_kind_p(f) if al_num_eq(off, 3) else xa_air_opt_loop_kind_p(f, "string"))
+        )(xa_air_opt_licm_facts_of(nth(0, head(hps)), valtbl)))):
+        return True
+    else:
+        return xa_air_opt_loop_pre_kind_p(vname, off, tail(hps), tail(pas), valtbl)
+
+# True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`.
+# local
+def xa_air_licm_dom_pvec_p(vname, db: int, blocks, blkidx, preds_m, idom, valtbl):
+    return al_or(
+        xa_air_licm_dom_guard_p(vname, -1, 248, db, blocks, blkidx, preds_m, idom, valtbl, 32),
+        lambda: al_or(
+            xa_air_licm_dom_guard_p(vname, -1, 136, db, blocks, blkidx, preds_m, idom, valtbl, 32),
+            lambda: al_or(
+                xa_air_licm_dom_guard_p(vname, -1, 56, db, blocks, blkidx, preds_m, idom, valtbl, 32),
+                lambda: al_or(
+                    xa_air_licm_dom_guard_p(vname, -1, 184, db, blocks, blkidx, preds_m, idom, valtbl, 32),
+                    lambda: xa_air_licm_dom_guard_p(vname, -1, 88, db, blocks, blkidx, preds_m, idom, valtbl, 32)
+                )
+            )
+        )
+    )
+
+# True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+# hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+def xa_air_opt_loop_hoisted_len_p(vn, op, args, lp, fx):
+    if (not (al_equal(op, "l.load") and
+        al_num_eq(xa_list_len(args), 3) and
+        pairp(nth(0, args)) and
+        al_eq(head(nth(0, args)), sym("imm-type")) and
+        al_equal(str(nth(1, nth(0, args))), "i64") and
+        al_truthy(xa_air_opt_licm_var_p(nth(1, args))))):
+        return None
+    else:
+        off = xa_air_opt_loop_imm(nth(2, args))
+        vname = nth(1, nth(1, args))
+        db = xa_air_opt_loop_dblk(vn, fx)
+        if (not (numberp(db) and (al_equal(off, 3) or al_equal(off, 6)))):
+            return None
+        else:
+            blocks = fx[0]
+            blkidx = fx[1]
+            valtbl = fx[2]
+            preds_m = fx[3]
+            idom = fx[5]
+            hps = xa_air_blk_params(al_vec_ref(blocks, lp[0]))
+            pas = lp[7]
+            return al_or(
+                (xa_air_opt_loop_pre_kind_p(vname, off, hps, pas, valtbl) if pairp(pas) else None),
+                lambda: (
+                    xa_air_licm_dom_pvec_p(vname, db, blocks, blkidx, preds_m, idom, valtbl)
+                    if al_equal(off, 3)
+                    else xa_air_licm_dom_guard_p(vname, 2, -1, db, blocks, blkidx, preds_m, idom, valtbl, 32)
+                )
+            )
 

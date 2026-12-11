@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -21,10 +21,10 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 /// Hot slots:
 ///  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 /// Cold slots:
 ///  0: used-vals      1: used-blks       2: subst           3: cur-src
 ///  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -32,6 +32,9 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 ///  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 /// 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 /// 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+/// 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+/// 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+/// 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 pub fn xa_air_h2l_mk_st(used_vals: Val, used_blks: Val, subst: Val) -> Val {
     vec![
         0,
@@ -51,7 +54,10 @@ pub fn xa_air_h2l_mk_st(used_vals: Val, used_blks: Val, subst: Val) -> Val {
             None,
             None,
             None,
-            HashMap::new()
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            None
         ]
     ]
 }
@@ -175,7 +181,60 @@ pub fn xa_air_h2l_st_set_src(st: Val, src: Val) -> Val {
 /// Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 pub fn xa_air_h2l_st_set_kinds(st: Val, kind_map: Val, data_map: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10], c[11]])
+    xa_air_h2l_st_with_cold(st, vec![
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        kind_map,
+        data_map,
+        c[6],
+        c[7],
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        c[13],
+        c[14]
+    ])
+}
+
+/// Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
+pub fn xa_air_h2l_st_u64map(st: Val) -> Val {
+    st[5][12]
+}
+
+/// Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
+pub fn xa_air_h2l_st_set_u64map(st: Val, u64map: Val) -> Val {
+    let c = st[5];
+    if al_eq(c[12], u64map) {
+        st
+    } else {
+        xa_air_h2l_st_with_cold(st, vec_set(c, 12, u64map))
+    }
+}
+
+/// Read the precomputed set of u64 destinations whose `val` boxing can be elided.
+pub fn xa_air_h2l_st_elideu64(st: Val) -> Val {
+    st[5][13]
+}
+
+/// Install the precomputed set of u64 destinations whose `val` boxing can be elided.
+pub fn xa_air_h2l_st_set_elideu64(st: Val, m: Val) -> Val {
+    let c = st[5];
+    xa_air_h2l_st_with_cold(st, vec_set(c, 13, m))
+}
+
+/// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+pub fn xa_air_h2l_st_o2_p(st: Val) -> Val {
+    st[5][14]
+}
+
+/// Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+pub fn xa_air_h2l_st_set_o2(st: Val, o2_p: Val) -> Val {
+    let c = st[5];
+    xa_air_h2l_st_with_cold(st, vec_set(c, 14, o2_p))
 }
 
 /// Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
@@ -1009,6 +1068,16 @@ pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
                     xa_sb_put(concat("$s:", nth(0, d)), nth(2, d), acc1)
                 } else if ((k == "f64") && al_truthy(&(pl_p)) && f64p(nth(2, d))) {
                     xa_sb_put(concat("$f:", nth(0, d)), nth(2, d), acc1)
+                } else if ((k == "bigint") && al_truthy(&(pl_p)) && numberp(nth(2, d)) && (f64p(nth(2, d))).is_none()) {
+                    let nv = nth(2, d);
+                    let u64 = al_mod(nv, 18446744073709551616i128);
+                    let i64v = (if (u64 >= 9223372036854775808i128) { (u64 - 18446744073709551616i128) } else { u64 });
+                    let acc2 = xa_sb_put(concat("$i:", nth(0, d)), i64v, acc1);
+                    if ((nv >= 0) && (nv < 18446744073709551616i128)) {
+                        xa_sb_put(concat("$u:", nth(0, d)), true, acc2)
+                    } else {
+                        acc2
+                    }
                 } else {
                     acc1
                 }
@@ -1105,9 +1174,13 @@ pub fn xa_air_h2l_kind_may_be_p(known: Val, target: Val) -> Val {
         } else if (tk == "list") {
             ((kk == "pair") || (kk == "nil"))
         } else if (tk == "number") {
-            ((kk == "fix") || ((kk == "bigint") || (kk == "f64")))
-        } else if ((tk == "fix") || (tk == "bigint") || (tk == "f64")) {
+            ((kk == "fix") || ((kk == "bigint") || ((kk == "int") || (kk == "f64"))))
+        } else if ((tk == "fix") || (tk == "bigint")) {
+            ((kk == "number") || (kk == "int"))
+        } else if (tk == "f64") {
             (kk == "number")
+        } else if (tk == "int") {
+            ((kk == "fix") || ((kk == "bigint") || (kk == "number")))
         } else {
             None
         }
