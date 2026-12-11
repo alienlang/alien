@@ -795,9 +795,11 @@ static void rt_dma_free(RtState *st, RtDmaChan *c) {
         c->rs_thr_started = false;
     }
     rt_dma_pool_destroy(&c->rs_pool);
-    /* Release any GPU streams parked on rs_go_up / rs_go_dn before synchronizing after an abrupt worker stop. */
+    /* Release any GPU streams parked on ag / rs_go_up / rs_go_dn before synchronizing after an abrupt worker stop. */
     if (c->map && c->rank >= 0 && c->rank < RT_DMA_MAX_W) {
         RtDmaCtl *ctl = rt_dma_ctl(c);
+        __atomic_store_n(&ctl->ag_up[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctl->ag_dn[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctl->rs_go_up[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctl->rs_go_dn[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
     }
@@ -891,8 +893,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
         rt_dist_abort_group(pg);
         strcpy(errcode, "ERR_OOM");
         snprintf(errbuf, errsz, "SHM DMA setup staging alloc failed");
+        uint64_t gen = c->gen;
         rt_dma_free(st, c);
         c->state = RT_DMA_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
 
@@ -1264,15 +1269,25 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     bool bf16 = (s_in->dtype == DT_BF16);
     size_t sh_b = s_out->nbytes;
     uint64_t nch = (sh_b + RT_DMA_RS_CHUNK - 1u) / RT_DMA_RS_CHUNK;
-    uint64_t g0 = c->rs_gseq + 1u;
-    c->rs_gseq += nch;
     /* Push job to background AVX-512 reducer BEFORE enqueueing GPU stream ops so rs_thr
      * pre-releases rs_go_up and stays deadlock-free even under compute-sanitizer initcheck
      * (which synchronizes cuMemcpyAsync calls synchronously on the calling thread). */
     pthread_mutex_lock(&c->rs_mu);
-    while (c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
+    while (!atomic_load_explicit(&c->rs_fault, memory_order_acquire) &&
+           !atomic_load_explicit(&c->rs_stop, memory_order_acquire) &&
+           c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
         pthread_cond_wait(&c->rs_space_cv, &c->rs_mu);
     }
+    if (atomic_load_explicit(&c->rs_fault, memory_order_acquire) ||
+        atomic_load_explicit(&c->rs_stop, memory_order_acquire)) {
+        pthread_mutex_unlock(&c->rs_mu);
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_DMA_RS_ASYNC: channel faulted while waiting for worker queue");
+        return false;
+    }
+    uint64_t g0 = c->rs_gseq + 1u;
+    c->rs_gseq += nch;
     RtDmaRsJob *j = &c->rs_q[c->rs_tail % RT_DMA_RS_MAX_JOBS];
     j->g0 = g0;
     j->n_chunks = nch;
@@ -1447,13 +1462,22 @@ static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     bool bf16 = (s_in->dtype == DT_BF16);
     size_t chsz = rt_dma_ar_chunk(bytes);
     uint64_t nch = (bytes + chsz - 1u) / chsz;
-    uint64_t g0 = c->rs_gseq + 1u;
-    c->rs_gseq += nch;
-
     pthread_mutex_lock(&c->rs_mu);
-    while (c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
+    while (!atomic_load_explicit(&c->rs_fault, memory_order_acquire) &&
+           !atomic_load_explicit(&c->rs_stop, memory_order_acquire) &&
+           c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
         pthread_cond_wait(&c->rs_space_cv, &c->rs_mu);
     }
+    if (atomic_load_explicit(&c->rs_fault, memory_order_acquire) ||
+        atomic_load_explicit(&c->rs_stop, memory_order_acquire)) {
+        pthread_mutex_unlock(&c->rs_mu);
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: channel faulted while waiting for worker queue");
+        return false;
+    }
+    uint64_t g0 = c->rs_gseq + 1u;
+    c->rs_gseq += nch;
     RtDmaRsJob *j = &c->rs_q[c->rs_tail % RT_DMA_RS_MAX_JOBS];
     j->g0 = g0;
     j->n_chunks = nch;
@@ -1647,6 +1671,29 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     return true;
 }
 
+/* Validates session, live process group ownership, generation, readiness, and fault state for SHM_CP_* verbs. */
+static RtDmaChan *rt_dma_get_cp_chan(RtState *st, int pg_id, const char *verb, RtDistGroup **pg_out,
+                                     char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_fsdp_check_session(st, errcode, errbuf, errsz)) return NULL;
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return NULL;
+    RtDmaChan *c = &g_dma[pg_id];
+    if (c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
+        c->gen != g_dist_close_gen[pg_id] || c->st != st) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "%s: channel not prepared", verb);
+        return NULL;
+    }
+    if (atomic_load_explicit(&c->cp_fault, memory_order_acquire)) {
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "%s: channel faulted on prior collective", verb);
+        return NULL;
+    }
+    if (pg_out) *pg_out = pg;
+    return c;
+}
+
 static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int done_eid,
                              int n, const uint64_t *hs, char *errcode, char *errbuf, size_t errsz) {
     if (slot < 0 || slot > 1 || n < 1 || n > 4) {
@@ -1656,12 +1703,8 @@ static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int
     }
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
-    RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_KV_PUT: channel not prepared");
-        return false;
-    }
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_KV_PUT", NULL, errcode, errbuf, errsz);
+    if (!c) return false;
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
 
@@ -1723,11 +1766,11 @@ static bool rt_dma_cp_kv_get(RtState *st, int pg_id, int src, int slot, int wait
     }
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
-    RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || src < 0 || src >= c->W ||
-        c->cp_kv_gen[slot] == 0) {
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_KV_GET", NULL, errcode, errbuf, errsz);
+    if (!c) return false;
+    if (src < 0 || src >= c->W || c->cp_kv_gen[slot] == 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_KV_GET: channel not prepared, bad src rank, or missing KV put");
+        snprintf(errbuf, errsz, "SHM_CP_KV_GET: bad src rank or missing KV put");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
@@ -1770,12 +1813,11 @@ static bool rt_dma_cp_kv_get(RtState *st, int pg_id, int src, int slot, int wait
 }
 
 static bool rt_dma_cp_kv_done(RtState *st, int pg_id, int slot, char *errcode, char *errbuf, size_t errsz) {
-    (void)st;
-    RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || slot < 0 || slot > 1 ||
-        c->cp_kv_gen[slot] == 0) {
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_KV_DONE", NULL, errcode, errbuf, errsz);
+    if (!c) return false;
+    if (slot < 0 || slot > 1 || c->cp_kv_gen[slot] == 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_KV_DONE: invalid channel, slot, or missing KV put");
+        snprintf(errbuf, errsz, "SHM_CP_KV_DONE: invalid slot or missing KV put");
         return false;
     }
     CUdeviceptr kv_dn_mine = c->dev + offsetof(RtDmaCtl, cp_kv_dn) + ((size_t)slot * 8u + (size_t)c->rank) * 8u;
@@ -1790,26 +1832,34 @@ static bool rt_dma_cp_kv_done(RtState *st, int pg_id, int slot, char *errcode, c
 
 static bool rt_dma_cp_dkv_start(RtState *st, int pg_id, int n_steps, size_t unit_elems,
                                 char *errcode, char *errbuf, size_t errsz) {
-    (void)st;
-    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
-    RtDmaChan *c = (pg && pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
+    RtDistGroup *pg = NULL;
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_DKV_START", &pg, errcode, errbuf, errsz);
+    if (!c) return false;
     size_t need_bytes = 0;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
-        atomic_load_explicit(&c->cp_fault, memory_order_acquire) ||
-        n_steps < 1 || n_steps >= c->W || unit_elems == 0 ||
+    if (!c->cp_thr_started || n_steps < 1 || n_steps >= c->W || unit_elems == 0 ||
         __builtin_mul_overflow(unit_elems, 4u * sizeof(float), &need_bytes) ||
         need_bytes > c->cp_dkv_stride) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "SHM_CP_DKV_START: invalid channel or shape");
         return false;
     }
+    pthread_mutex_lock(&c->cp_mu);
+    while (!atomic_load_explicit(&c->cp_fault, memory_order_acquire) &&
+           !atomic_load_explicit(&c->cp_stop, memory_order_acquire) &&
+           c->cp_tail - c->cp_head >= RT_DMA_CP_MAX_JOBS) {
+        pthread_cond_wait(&c->cp_space_cv, &c->cp_mu);
+    }
+    if (atomic_load_explicit(&c->cp_fault, memory_order_acquire) ||
+        atomic_load_explicit(&c->cp_stop, memory_order_acquire)) {
+        pthread_mutex_unlock(&c->cp_mu);
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_CP_DKV_START: channel faulted while waiting for worker queue");
+        return false;
+    }
     uint64_t next_gen = c->cp_dkv_job_gen + 1u;
     uint64_t base_seq = c->cp_dkv_seq;
     c->cp_dkv_job_gen = next_gen;
-    pthread_mutex_lock(&c->cp_mu);
-    while (c->cp_tail - c->cp_head >= RT_DMA_CP_MAX_JOBS) {
-        pthread_cond_wait(&c->cp_space_cv, &c->cp_mu);
-    }
     RtDmaCpJob *j = &c->cp_q[c->cp_tail % RT_DMA_CP_MAX_JOBS];
     j->gen = next_gen;
     j->n_steps = n_steps;
@@ -1832,12 +1882,12 @@ static bool rt_dma_cp_dkv_put(RtState *st, int pg_id, int dst, int step, int wai
     }
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
-    RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
-        dst < 0 || dst >= c->W || dst == c->rank || step < 1 || step >= c->W ||
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_DKV_PUT", NULL, errcode, errbuf, errsz);
+    if (!c) return false;
+    if (dst < 0 || dst >= c->W || dst == c->rank || step < 1 || step >= c->W ||
         (c->rank < dst && n != 4)) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: invalid channel/dst/step/count");
+        snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: invalid dst/step/count");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
@@ -1900,12 +1950,11 @@ static bool rt_dma_cp_dkv_get(RtState *st, int pg_id, int wait_eid, int done_eid
     }
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
-    RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
-        c->cp_dkv_job_gen == 0 ||
-        atomic_load_explicit(&c->cp_fault, memory_order_acquire)) {
+    RtDmaChan *c = rt_dma_get_cp_chan(st, pg_id, "SHM_CP_DKV_GET", NULL, errcode, errbuf, errsz);
+    if (!c) return false;
+    if (c->cp_dkv_job_gen == 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_DKV_GET: channel not prepared or missing DKV start");
+        snprintf(errbuf, errsz, "SHM_CP_DKV_GET: missing DKV start");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
@@ -2023,6 +2072,11 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id) || pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
             strcpy(errcode, "ERR_PARSE");
             snprintf(errbuf, errsz, "SHM_DMA_SYNC expects pg_id");
+            return -1;
+        }
+        if (g_dma[pg_id].st && g_dma[pg_id].st != st) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "SHM_DMA_SYNC: pg_id %d belongs to another session", pg_id);
             return -1;
         }
         if (!rt_dma_sync_chan(st, &g_dma[pg_id])) {

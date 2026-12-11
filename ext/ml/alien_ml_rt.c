@@ -1090,6 +1090,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_etbe_shutdown(st);
     rt_nccl_opt_shutdown(st);
     if (release_globals) rt_dma_cleanup_all(st);
+    if (release_globals) rt_hr_cleanup_all(st);
     if (release_globals) rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
     rt_jba_shutdown(st);

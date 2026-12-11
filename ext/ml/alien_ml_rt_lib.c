@@ -4851,8 +4851,10 @@ static void st_dma_cp_failed_prepare_and_teardown(void) {
         c->map = a; c->bytes = RT_DMA_CTL_BYTES; c->scratch = 0; c->stage = NULL;
         rt_dma_free(st, c); /* unmaps a; b still shows the page */
         st_check(bc->cp_dkv_rdy[0] == UINT64_MAX / 2u && bc->cp_dkv_dn[0][0] == UINT64_MAX / 2u &&
-                 bc->cp_dkv_dn[1][0] == UINT64_MAX / 2u && bc->rs_go_up[0] == UINT64_MAX / 2u &&
-                 bc->rs_go_dn[0] == UINT64_MAX / 2u, "rt_dma_free releases the CP and ReduceScatter wait semaphores");
+                 bc->cp_dkv_dn[1][0] == UINT64_MAX / 2u && bc->ag_up[0] == UINT64_MAX / 2u &&
+                 bc->ag_dn[0] == UINT64_MAX / 2u && bc->rs_go_up[0] == UINT64_MAX / 2u &&
+                 bc->rs_go_dn[0] == UINT64_MAX / 2u,
+                 "rt_dma_free releases the CP, AllGather, and ReduceScatter wait semaphores");
     } else if (a != MAP_FAILED) {
         munmap(a, RT_DMA_CTL_BYTES);
     }
@@ -4864,6 +4866,216 @@ static void st_dma_cp_failed_prepare_and_teardown(void) {
     g_nccl = saved_nccl;
     free(ctl_mem);
     free(dev);
+    free(st);
+}
+
+/* Host-reduce NUMA affinity, pool lifecycle/wakeup/join, and non-power-of-2 W=3,5,7 reduction parity. */
+static void st_hostred_numa_and_pool(void) {
+    /* 1. Atomic pre-pin capture & shift-overflow safety for node >= 64. */
+    long avail = rt_hr_capture_avail_cpus();
+    st_check(avail >= 1, "rt_hr_capture_avail_cpus returns >= 1");
+    rt_hr_numa_place(NULL, 0, -1);
+    rt_hr_numa_place(NULL, 0, 64);
+    rt_hr_numa_place(NULL, 0, 1024);
+
+    /* 2. rt_hr_numa_place preserves a tighter caller taskset affinity mask instead of widening it. */
+#if defined(__linux__)
+    cpu_set_t orig_set, pin_set, after_set;
+    CPU_ZERO(&orig_set);
+    if (sched_getaffinity(0, sizeof(orig_set), &orig_set) == 0 && CPU_COUNT(&orig_set) > 1) {
+        int first_cpu = -1;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &orig_set)) { first_cpu = c; break; }
+        }
+        if (first_cpu >= 0) {
+            CPU_ZERO(&pin_set);
+            CPU_SET(first_cpu, &pin_set);
+            if (sched_setaffinity(0, sizeof(pin_set), &pin_set) == 0) {
+                rt_hr_numa_place(NULL, 0, 0);
+                CPU_ZERO(&after_set);
+                int got_rc = sched_getaffinity(0, sizeof(after_set), &after_set);
+                (void)sched_setaffinity(0, sizeof(orig_set), &orig_set);
+                st_check(got_rc == 0 && CPU_COUNT(&after_set) == 1 && CPU_ISSET(first_cpu, &after_set),
+                         "rt_hr_numa_place preserves tighter caller affinity mask");
+            }
+        }
+    }
+#endif
+
+    /* 3. Pool start (including invalid env fallback), sleeping-worker wakeup, W=3,5,7 BF16/F32 parity, clean join. */
+    const char *old_env = getenv("ALIEN_ML_DIST_HOSTRED_THREADS");
+    char saved_env[64] = {0};
+    bool had_env = (old_env != NULL);
+    if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", old_env);
+    setenv("ALIEN_ML_DIST_HOSTRED_THREADS", "not_a_number", 1);
+    rt_hr_pool_destroy();
+    rt_hr_pool_start(4, 16);
+    st_check(g_hrp.started && g_hrp.n == 3, "rt_hr_pool_start ignores invalid env and sizes from avail_cpus");
+    rt_hr_pool_destroy();
+    st_check(!g_hrp.started && g_hrp.n == 0, "rt_hr_pool_destroy cleanly joins all worker threads");
+
+    setenv("ALIEN_ML_DIST_HOSTRED_THREADS", "2", 1);
+    rt_hr_pool_start(3, 12);
+    st_check(g_hrp.started && g_hrp.n == 2, "rt_hr_pool_start starts 2 joinable helpers");
+
+    /* Let helpers finish their 3 ms idle spin and sleep on g_hrp.cv, then invoke rt_hr_par_reduce directly. */
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 6000000L };
+    nanosleep(&ts, NULL);
+
+    const int ws[3] = {3, 5, 7};
+    const size_t n_elems = 8192;
+    for (int wi = 0; wi < 3; ++wi) {
+        int W = ws[wi];
+        size_t map_bytes = RT_HR_CTL + ((size_t)W + 1u) * RT_HR_DEPTH * RT_HR_MAX_CHUNK;
+        uint8_t *buf = (uint8_t *)calloc(1, map_bytes);
+        st_check(buf != NULL, "hostred test map alloc");
+        if (!buf) continue;
+        RtHrChan c;
+        memset(&c, 0, sizeof(c));
+        c.W = W;
+        c.map = buf;
+        /* BF16 mean test with subnormals, negative values, and NaN. */
+        for (int r = 0; r < W; ++r) {
+            uint16_t *src = (uint16_t *)(buf + rt_hr_slot_off(&c, r, 0));
+            for (size_t i = 0; i < n_elems; ++i) {
+                float v = (i == 7 && r == 1) ? (0.0f / 0.0f) :
+                          (i == 13) ? 1.0e-40f :
+                          (float)((int)(i % 37u) - 18) * 0.25f + (float)(r + 1) * 0.125f;
+                src[i] = rt_hr_f2bf(v);
+            }
+        }
+        float scale = 1.0f / (float)W;
+        rt_hr_par_reduce(&c, 0, true, scale, 0, n_elems);
+        const uint16_t *out_bf = (const uint16_t *)(buf + rt_hr_out_off(&c, 0));
+        bool bf_ok = true;
+        for (size_t i = 0; i < n_elems && bf_ok; ++i) {
+            float acc = 0.0f;
+            for (int r = 0; r < W; ++r) {
+                const uint16_t *src = (const uint16_t *)(buf + rt_hr_slot_off(&c, r, 0));
+                acc += rt_hr_bf2f(src[i]);
+            }
+            uint16_t want = rt_hr_f2bf(acc * scale);
+            if (out_bf[i] != want) bf_ok = false;
+        }
+        st_check(bf_ok, "rt_hr_par_reduce BF16 mean bit-exact across non-power-of-2 W=3,5,7 (including sleeping wakeup)");
+
+        /* F32 sum test. */
+        for (int r = 0; r < W; ++r) {
+            float *src = (float *)(buf + rt_hr_slot_off(&c, r, 1));
+            for (size_t i = 0; i < n_elems; ++i) src[i] = (float)(i & 63u) * 0.5f - (float)r;
+        }
+        rt_hr_par_reduce(&c, 1, false, 1.0f, 0, n_elems);
+        const float *out_f32 = (const float *)(buf + rt_hr_out_off(&c, 1));
+        bool f32_ok = true;
+        for (size_t i = 0; i < n_elems && f32_ok; ++i) {
+            float acc = 0.0f;
+            for (int r = 0; r < W; ++r) {
+                const float *src = (const float *)(buf + rt_hr_slot_off(&c, r, 1));
+                acc += src[i];
+            }
+            if (out_f32[i] != acc) f32_ok = false;
+        }
+        st_check(f32_ok, "rt_hr_par_reduce F32 sum bit-exact across non-power-of-2 W=3,5,7");
+        free(buf);
+    }
+
+    rt_hr_cleanup_all(NULL);
+    st_check(!g_hrp.started && g_hrp.n == 0, "rt_hr_cleanup_all joins hostred pool cleanly");
+    if (had_env) setenv("ALIEN_ML_DIST_HOSTRED_THREADS", saved_env, 1);
+    else unsetenv("ALIEN_ML_DIST_HOSTRED_THREADS");
+}
+
+/* SHM DMA reduction parity (W=3,5,7, partial/zero slices) + CP fault/ownership/stale-gen + SHM_DMA_SYNC guards. */
+static void st_dma_ar_and_cp_hardening(void) {
+    /* 1. rt_dma_pool_reduce across W=3,5,7 for n=0, n=7 (tail), and n=24576 (parallel AVX-512/AVX2/scalar). */
+    RtDmaPool pool;
+    rt_dma_pool_init(&pool, -1);
+    const int ws[3] = {3, 5, 7};
+    const size_t ns[3] = {0, 7, 24576};
+    for (int wi = 0; wi < 3; ++wi) {
+        int W = ws[wi];
+        for (int ni = 0; ni < 3; ++ni) {
+            size_t n = ns[ni];
+            uint16_t *srcs_bf[RT_DMA_MAX_W] = {0};
+            const uint8_t *ptrs_bf[RT_DMA_MAX_W] = {0};
+            uint16_t *dst_bf = (uint16_t *)calloc(n ? n : 1, sizeof(uint16_t));
+            for (int r = 0; r < W; ++r) {
+                srcs_bf[r] = (uint16_t *)calloc(n ? n : 1, sizeof(uint16_t));
+                for (size_t i = 0; i < n; ++i) {
+                    srcs_bf[r][i] = rt_hr_f2bf((float)((int)(i % 29u) - 14) * 0.25f + (float)r * 0.5f);
+                }
+                ptrs_bf[r] = (const uint8_t *)srcs_bf[r];
+            }
+            rt_dma_pool_reduce(&pool, ptrs_bf, W, (uint8_t *)dst_bf, n, true, 1.0f);
+            bool ok = true;
+            for (size_t i = 0; i < n && ok; ++i) {
+                float acc = 0.0f;
+                for (int r = 0; r < W; ++r) acc += rt_hr_bf2f(srcs_bf[r][i]);
+                if (dst_bf[i] != rt_hr_f2bf(acc)) ok = false;
+            }
+            st_check(ok, "rt_dma_pool_reduce BF16 sum exact for W=3,5,7 and n=0,7,24576");
+            for (int r = 0; r < W; ++r) free(srcs_bf[r]);
+            free(dst_bf);
+        }
+    }
+    rt_dma_pool_destroy(&pool);
+
+    /* 2. CP verb fault/stale-gen/aborted-group rejection + foreign-owner SHM_DMA_SYNC rejection. */
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    RtState *other = (RtState *)calloc(1, sizeof(RtState));
+    st_check(st && other, "dma_cp_hardening alloc");
+    if (!st || !other) { free(st); free(other); return; }
+    st->is_cuda = true; st->cu.loaded = true;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    const void *prev_owner = g_rt_reg_owner;
+    g_rt_reg_owner = st;
+    RtDistGroup saved_pg = g_dist_groups[0];
+    RtDmaChan saved_c = g_dma[0];
+
+    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+    g_dist_groups[0].active = true; g_dist_groups[0].is_nccl = true;
+    g_dist_groups[0].owner = st; g_dist_groups[0].world_size = 3; g_dist_groups[0].rank = 0;
+
+    memset(&g_dma[0], 0, sizeof(g_dma[0]));
+    g_dma[0].state = RT_DMA_READY; g_dma[0].cp_state = RT_DMA_READY;
+    g_dma[0].gen = g_dist_close_gen[0]; g_dma[0].st = st; g_dma[0].W = 3; g_dma[0].rank = 0;
+    g_dma[0].cp_kv_gen[0] = 1; g_dma[0].cp_dkv_job_gen = 1;
+    atomic_store(&g_dma[0].cp_fault, true);
+
+    char code[64] = {0}, err[256] = {0}, payload[64] = {0};
+    char *t_kv_done[] = {"V1", "1", "SHM_CP_KV_DONE", "0", "0"};
+    int rc1 = rt_dma_try_dispatch(st, "SHM_CP_KV_DONE", t_kv_done, 5, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc1 == -1 && strcmp(code, "ERR_DIST_TIMEOUT") == 0,
+             "SHM_CP_KV_DONE rejects faulted CP channel with ERR_DIST_TIMEOUT");
+
+    /* Aborted group rejection on SHM_CP_KV_DONE after fault cleared. */
+    atomic_store(&g_dma[0].cp_fault, false);
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc2 = rt_dma_try_dispatch(st, "SHM_CP_KV_DONE", t_kv_done, 5, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc2 == -1 && strcmp(code, "ERR_DIST_GROUP_ABORTED") == 0,
+             "SHM_CP_KV_DONE rejects aborted process group");
+
+    /* Stale generation rejection. */
+    g_dist_groups[0].aborted = false;
+    g_dma[0].gen = g_dist_close_gen[0] + 99u;
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc3 = rt_dma_try_dispatch(st, "SHM_CP_KV_DONE", t_kv_done, 5, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc3 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_CP_KV_DONE rejects stale channel generation");
+
+    /* Foreign-owner SHM_DMA_SYNC rejection. */
+    g_dma[0].gen = g_dist_close_gen[0];
+    g_dma[0].st = other;
+    char *t_sync[] = {"V1", "2", "SHM_DMA_SYNC", "0"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc4 = rt_dma_try_dispatch(st, "SHM_DMA_SYNC", t_sync, 4, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc4 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_DMA_SYNC rejects foreign session channel");
+
+    g_dma[0] = saved_c;
+    g_dist_groups[0] = saved_pg;
+    g_rt_reg_owner = prev_owner;
+    free(other);
     free(st);
 }
 
@@ -4887,6 +5099,8 @@ int main(int argc, char **argv) {
     st_dma_rl_guards();
     st_dma_cp_reprepare_keeps_waits();
     st_dma_cp_failed_prepare_and_teardown();
+    st_hostred_numa_and_pool();
+    st_dma_ar_and_cp_hardening();
     st_aba();
     st_session_id_limit();
     st_sigbus();
