@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -2009,5 +2013,385 @@ export function xaAirOptLSr(fn: unknown): unknown {
   } else {
     return xaAirOptRebuildFn(fn, head(sr));
   }
+}
+
+/** True when some entry block parameter of `ps` has type `"val"`. */
+// local
+function xaAirPwfPtwValParamP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if (al_equal(al_str(xaAirVParamType(head(ps))), "val")) {
+    return true;
+  } else {
+    return xaAirPwfPtwValParamP(tail(ps));
+  }
+}
+
+/** Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L). */
+// local
+function xaAirPwfPtwEligP(fn: unknown): unknown {
+  const nm = xaAirFnName(fn);
+  const nl = al_len(nm);
+  const at = xaAirFnAttrs(fn);
+  const bs = xaAirFnBlocks(fn);
+  return (
+    vecp(bs)
+      ? (
+        (al_len(bs) >= 1n)
+          ? (
+            al_truthy(xaAirVHasAttrP(at, "loop-opt"))
+              ? (
+                (!(al_truthy(xaAirVHasAttrP(at, "entry"))))
+                  ? (
+                    (!(al_truthy(xaAirVHasAttrP(at, "acr-preempt"))))
+                      ? (
+                        (!(al_truthy(xaAirVHasAttrP(at, "wproof-calls"))))
+                          ? (
+                            (!(al_truthy(xaAirVHasAttrP(at, "ffi-export"))))
+                              ? (
+                                (!((nl >= 5n) && al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf"))))
+                                  ? xaAirPwfPtwValParamP(xaAirBlkParams(al_vec_ref(bs, 0n)))
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets. */
+// local
+function xaAirPwfPtwScanInsts(insts: unknown, i: unknown, n: unknown, fb: unknown, cs: unknown): unknown {
+  if ((i >= n)) {
+    return cons(fb, cs);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    if (al_equal(op, "call.rt")) {
+      const k = xaAirPwfRtKind(xaAirVCalleeName(args));
+      return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, (al_truthy(fb) ? fb : (al_bool((!(k === null))) && al_bool((!(al_eq(k, sym("strbuf"))))))), cs);
+    } else if ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "h.clo.new"))) {
+      const cn = xaAirVCalleeName(args);
+      return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, fb, (stringp(cn) ? cons(cn, cs) : cs));
+    } else {
+      return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, fb, cs);
+    }
+  }
+}
+
+/** Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets. */
+// local
+function xaAirPwfPtwScanBlks(blks: unknown, b: unknown, nb: unknown, fb: unknown, cs: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(fb, cs);
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const ins = xaAirBlkInsts(blk);
+    const ir = xaAirPwfPtwScanInsts(ins, 0n, xaAirVNinsts(ins), fb, cs);
+    const term = xaAirBlkTerm(blk);
+    const cn = (
+      ((!(term === null)) && al_truthy(xaAirVCallOpP(al_str(xaAirTermOp(term)))))
+        ? xaAirVCalleeName(xaAirTermArgs(term))
+        : null
+    );
+    return xaAirPwfPtwScanBlks(blks, al_wrap((b + 1n)), nb, head(ir), (stringp(cn) ? cons(cn, tail(ir)) : tail(ir)));
+  }
+}
+
+/** Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`. */
+// local
+function xaAirPwfPtwAddRev(cs: unknown, caller: unknown, rev: unknown): unknown {
+  if ((cs === null)) {
+    return rev;
+  } else {
+    const c = head(cs);
+    const old = (rev.get(c) ?? null);
+    return xaAirPwfPtwAddRev(tail(cs), caller, mapPut(rev, c, cons(caller, ((old === null) ? null : old))));
+  }
+}
+
+/** Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts). */
+// local
+function xaAirPwfPtwScanAll(fns: unknown, allM: unknown, rev: unknown, seeds: unknown): unknown {
+  if ((fns === null)) {
+    return [allM, rev, seeds];
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const am = mapPut(allM, nm, true);
+    if ((!al_truthy(xaAirPwfPtwEligP(fn)))) {
+      return xaAirPwfPtwScanAll(tail(fns), am, rev, seeds);
+    } else {
+      const bs = xaAirFnBlocks(fn);
+      const sr = xaAirPwfPtwScanBlks(bs, 0n, al_len(bs), null, null);
+      return xaAirPwfPtwScanAll(tail(fns), am, xaAirPwfPtwAddRev(tail(sr), nm, rev), (al_truthy(head(sr)) ? cons(nm, seeds) : seeds));
+    }
+  }
+}
+
+/** Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`. */
+// local
+function xaAirPwfPtwBfs(wl: unknown, rev: unknown, allM: unknown, flm0: unknown, sel: unknown): unknown {
+  if ((wl === null)) {
+    return sel;
+  } else {
+    const x = head(wl);
+    const tw = (x + "__pwf");
+    if ((sel.has(x) || allM.has(tw) || (!(xaSbGet(tw, flm0) === null)))) {
+      return xaAirPwfPtwBfs(tail(wl), rev, allM, flm0, sel);
+    } else {
+      return xaAirPwfPtwBfs(xaRevPrepend((rev.get(x) ?? null), tail(wl)), rev, allM, flm0, mapPut(sel, x, true));
+    }
+  }
+}
+
+/** Partition `fns` into `(ptw-fns . rest-fns)` by membership in `sel`, preserving module order. */
+// local
+function xaAirPwfPtwPart(fns: unknown, sel: unknown, pacc: unknown, racc: unknown): unknown {
+  if ((fns === null)) {
+    return cons(reverse(pacc), reverse(racc));
+  } else {
+    const fn = head(fns);
+    if (sel.has(xaAirFnName(fn))) {
+      return xaAirPwfPtwPart(tail(fns), sel, cons(fn, pacc), racc);
+    } else {
+      return xaAirPwfPtwPart(tail(fns), sel, pacc, cons(fn, racc));
+    }
+  }
+}
+
+/** True when unique-param list `pu` names a packed-vector base type (or external `!any`). */
+// local
+function xaAirPwfPuPvecP(pu: unknown): unknown {
+  if ((!pairp(pu))) {
+    return null;
+  } else {
+    const x = head(pu);
+    if ((stringp(x) &&
+      (al_equal(x, "i64-vec") ||
+        al_equal(x, "f64-vec") ||
+        al_equal(x, "i32-vec") ||
+        al_equal(x, "f32-vec") ||
+        al_equal(x, "u8-vec") ||
+        al_equal(x, "!any")))) {
+      return true;
+    } else {
+      return xaAirPwfPuPvecP(tail(pu));
+    }
+  }
+}
+
+/** True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`. */
+// local
+function xaAirPwfUtblKsP(ks: unknown, utbl: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else {
+    const ent = xaSbGetVal(head(ks), utbl);
+    if ((pairp(ent) && al_truthy(xaAirPwfPuPvecP(head(ent))))) {
+      return true;
+    } else {
+      return xaAirPwfUtblKsP(tail(ks), utbl);
+    }
+  }
+}
+
+/** True when `utbl` declares at least one packed-vector `!`-parameter (fast-skips `!strbuf`/`!vec`/`!map`-only modules). */
+export function xaAirPwfUtblPvecP(utbl: unknown): unknown {
+  if ((!al_truthy(xaUqUtblNonemptyP(utbl)))) {
+    return null;
+  } else {
+    return xaAirPwfUtblKsP((al_truthy(xaSbHasP(" ?saw_fnmeta", utbl)) ? xaSbGetVal(" ?uq_pfns", utbl) : mapKeys(utbl)), utbl);
+  }
+}
+
+/** Map of newly emitted twin names in `fns` (names absent from `all-m`), plus `nm -> fn` lookup from `pre`. */
+// local
+function xaAirPwfPtwFnMap(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirPwfPtwFnMap(tail(fns), mapPut(acc, xaAirFnName(head(fns)), head(fns)));
+  }
+}
+
+/** Mark twin `nm` and every callee in `cs` that is also in `twm` as chained twins in `acc`. */
+// local
+function xaAirPwfPtwMarkCs(cs: unknown, nm: unknown, twm: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return acc;
+  } else {
+    const c = head(cs);
+    return xaAirPwfPtwMarkCs(tail(cs), nm, twm, (twm.has(c) ? mapPut(mapPut(acc, nm, true), c, true) : acc));
+  }
+}
+
+/** Keep only twins participating in a multi-callee/recursive twin call edge (drops standalone single-fn self-loops). */
+// local
+function xaAirPwfPtwChained(fns: unknown, twm: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    if ((!twm.has(nm))) {
+      return xaAirPwfPtwChained(tail(fns), twm, acc);
+    } else {
+      const bs = xaAirFnBlocks(fn);
+      const sr = xaAirPwfPtwScanBlks(bs, 0n, al_len(bs), null, null);
+      return xaAirPwfPtwChained(tail(fns), twm, xaAirPwfPtwMarkCs(tail(sr), nm, twm, acc));
+    }
+  }
+}
+
+/**
+ * Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
+ * kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
+ */
+// local
+function xaAirPwfPtwFilterMark(fns: unknown, allM: unknown, keep: unknown, prem: unknown, macc: unknown, tacc: unknown): unknown {
+  if ((fns === null)) {
+    return cons(reverse(macc), reverse(tacc));
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    if (allM.has(nm)) {
+      return xaAirPwfPtwFilterMark(tail(fns), allM, keep, prem, cons((keep.has((nm + "__pwf")) ? fn : (prem.get(nm) ?? null)), macc), tacc);
+    } else if ((!keep.has(nm))) {
+      return xaAirPwfPtwFilterMark(tail(fns), allM, keep, prem, macc, tacc);
+    } else {
+      const at = xaAirFnAttrs(fn);
+      const nl = al_len(nm);
+      const fn1 = (
+        ((xaAirVGetAttr(at, "ipa-owner") === null) &&
+          (nl > 5n) &&
+          al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf")))
+          ? xaAirMkFn(
+            nm,
+            xaAirFnParams(fn),
+            xaAirFnRets(fn),
+            xaAirFnEffects(fn),
+            xaAirFnCaps(fn),
+            xaAirFnBlocks(fn),
+            xaAirFnValtbl(fn),
+            xaAirFnValord(fn),
+            xaAirFnBlkidx(fn),
+            cons(["ipa-owner", al_sub(nm, 0n, al_wrap((nl - 5n)))], at)
+          )
+          : fn
+      );
+      return xaAirPwfPtwFilterMark(tail(fns), allM, keep, prem, cons(fn1, macc), cons(fn1, tacc));
+    }
+  }
+}
+
+/** Set of newly emitted twin names in `fns` (names absent from `all-m`). */
+// local
+function xaAirPwfPtwTwinSet(fns: unknown, allM: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const nm = xaAirFnName(head(fns));
+    return xaAirPwfPtwTwinSet(tail(fns), allM, (allM.has(nm) ? acc : mapPut(acc, nm, true)));
+  }
+}
+
+/** Wrap pre-lowered AIR-L functions `lfns` with `'ptw-l` tags so fused M4b workers run only `xa-air-opt-l-fn-post`. */
+export function xaAirPwfPtwTag(lfns: unknown, acc: unknown): unknown {
+  if ((lfns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirPwfPtwTag(tail(lfns), cons(cons(sym("ptw-l"), head(lfns)), acc));
+  }
+}
+
+/**
+ * Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
+ * only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+ * retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
+ */
+export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData: unknown, flm0: unknown): unknown {
+  const sc = xaAirPwfPtwScanAll(hfuncs, new Map(), new Map(), null);
+  const seeds = nth(2n, sc);
+  if ((seeds === null)) {
+    return [hfuncs, null, null];
+  } else {
+    const allM = nth(0n, sc);
+    const sel = xaAirPwfPtwBfs(seeds, nth(1n, sc), allM, flm0, new Map());
+    if ((al_len(sel) === 0n)) {
+      return [hfuncs, null, null];
+    } else {
+      const pt = xaAirPwfPtwPart(hfuncs, sel, null, null);
+      const pfns = head(pt);
+      const tg = xaAirOptParTagAll(pfns, 0n, null, 0n);
+      const pre = (
+        ((nth(1n, tg) < 16n) || (nth(2n, tg) < 200n))
+          ? xaAirOptHlFnsLoop(pfns, dataKinds, null, null)
+          : (() => {
+            const bks = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(nth(1n, tg), null));
+            const ts = xaAirOptParMkTasks(bks, cons(dataKinds, null), null);
+            const m = xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, ts));
+            return xaAirOptParStripIdx(tail(m), null);
+          })()
+      );
+      const mid = xaAirPtwModPass(pre, modData);
+      if (al_eq(mid, pre)) {
+        return [hfuncs, null, null];
+      } else {
+        const keep = xaAirPwfPtwChained(mid, xaAirPwfPtwTwinSet(mid, allM, new Map()), new Map());
+        if ((al_len(keep) === 0n)) {
+          return [hfuncs, null, null];
+        } else {
+          const mk = xaAirPwfPtwFilterMark(mid, allM, keep, xaAirPwfPtwFnMap(pre, new Map()), null, null);
+          return [tail(pt), head(mk), tail(mk)];
+        }
+      }
+    }
+  }
+}
+
+/** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
+export function xaQsMarkerP(hd: unknown): unknown {
+  return (
+    symbolp(hd)
+      ? (
+        (!(hd === null))
+          ? (() => {
+            const s = al_str(hd);
+            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
+ * `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt` and `xa-air-pwf-ptw-par-prep` both run.
+ */
+export function xaAirM4bWproofRoute(cmod: unknown, topFn: unknown, prof: unknown, chk: unknown): unknown {
+  const sr = xaAirLScanCmod(cmod, topFn, null);
+  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const hd = xaAirM4bLowerDefsPar(nth(1n, tail(sr)), sigs, topFn, xaAirLCmodPureCloP(cmod, true));
+  const hf = (
+    (al_truthy(xaCmodO2P(cmod)) &&
+      (!(al_truthy(xaAirM4bNoInlineP(cmod, prof)))) &&
+      (!al_truthy(xaAirWproofModuleProposalsP(cmod))))
+      ? xaAirOptHKnownCloLocal(head(hd))
+      : head(hd)
+  );
+  return xaAirM4bFinishHmodPar(cmod, topFn, prof, hf, tail(hd), chk);
 }
 

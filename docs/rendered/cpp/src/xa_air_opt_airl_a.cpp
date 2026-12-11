@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 80 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -322,6 +322,18 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -405,6 +417,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -442,12 +469,25 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
+inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_air_opt_l_sr_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, auto tag0_m, auto ci64_m, auto cb1_m, auto not_b1_m, auto def_m, auto subst, auto ext, auto tmp_id, auto acc, auto chg);
 [[nodiscard]] AlVal xa_air_opt_l_sr_high(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, auto tag0_m, auto ci64_m, auto cb1_m, auto not_b1_m, auto def_m, auto subst, auto ext1, auto tmp_id, auto acc, auto chg, auto acc_keep, auto nchg_keep, auto d0, auto dsts, auto op, auto opstr, auto c2, auto args, auto facts, auto isrc, auto attrs, auto ins, auto sub_chg, auto fit61_m, auto alloc_m, auto fstore1);
@@ -4352,5 +4392,476 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     return xa_air_opt_rebuild_fn(fn, al_head(sr));
   }
+}
+
+/// True when some entry block parameter of `ps` has type `"val"`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_val_param_p(auto ps) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else if (al_equal(al_str(xa_air_v_param_type(al_head(ps))), "val")) {
+    return true;
+  } else {
+    return xa_air_pwf_ptw_val_param_p(al_tail(ps));
+  }
+}
+
+/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_elig_p(auto fn) {
+  const auto nm = xa_air_fn_name(fn);
+  const auto nl = al_len(nm);
+  const auto at = xa_air_fn_attrs(fn);
+  const auto bs = xa_air_fn_blocks(fn);
+  return al_and(
+    al_is_vec(bs),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(bs) >= int64_t{1}),
+        [&]() -> AlVal {
+          return al_and(
+            xa_air_v_has_attr_p(at, "loop-opt"),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_truthy(xa_air_v_has_attr_p(at, "entry")))),
+                [&]() -> AlVal {
+                  return al_and(
+                    (!(al_truthy(xa_air_v_has_attr_p(at, "acr-preempt")))),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (!(al_truthy(xa_air_v_has_attr_p(at, "wproof-calls")))),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (!(al_truthy(xa_air_v_has_attr_p(at, "ffi-export")))),
+                            [&]() -> AlVal {
+                              return al_and(
+                                (!((nl >= int64_t{5}) && al_string_eq_at(nm, al_fx_sub(nl, int64_t{5}), "__pwf"))),
+                                [&]() -> AlVal {
+                                  return xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at_c<0>(bs)));
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_scan_insts(auto insts, auto i, auto n, auto fb, auto cs) {
+  if (i >= n) {
+    return al_cons(fb, cs);
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = xa_air_pwf_op(ins);
+    const auto args = xa_air_inst_args(ins);
+    if (al_equal(op, "call.rt")) {
+      const auto k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
+      return xa_air_pwf_ptw_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_or(fb, [&]() -> AlVal { return ((!al_is_null(k)) && (!(al_eq(k, al_sym("strbuf"))))); }),
+        cs
+      );
+    } else if (al_truthy(xa_air_v_call_op_p(op)) || al_equal(op, "h.clo.new")) {
+      const auto cn = xa_air_v_callee_name(args);
+      return xa_air_pwf_ptw_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        fb,
+        al_if(al_is_str(cn), [&]() { return al_cons(cn, cs); }, [&]() { return cs; })
+      );
+    } else {
+      return xa_air_pwf_ptw_scan_insts(insts, al_fx_add(i, int64_t{1}), n, fb, cs);
+    }
+  }
+}
+
+/// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_scan_blks(auto blks, auto b, auto nb, auto fb, auto cs) {
+  if (b >= nb) {
+    return al_cons(fb, cs);
+  } else {
+    const auto blk = al_vec_ref(blks, b);
+    const auto ins = xa_air_blk_insts(blk);
+    const auto ir = xa_air_pwf_ptw_scan_insts(ins, int64_t{0}, xa_air_v_ninsts(ins), fb, cs);
+    const auto term = xa_air_blk_term(blk);
+    const auto cn = al_if(((!al_is_null(term)) && al_truthy(xa_air_v_call_op_p(al_str(xa_air_term_op(term))))), [&]() { return xa_air_v_callee_name(xa_air_term_args(term)); }, [&]() { return nullptr; });
+    return xa_air_pwf_ptw_scan_blks(
+      blks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      al_head(ir),
+      al_if(al_is_str(cn), [&]() { return al_cons(cn, al_tail(ir)); }, [&]() { return al_tail(ir); })
+    );
+  }
+}
+
+/// Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_add_rev(auto cs, auto caller, auto rev) {
+  if (al_is_null(cs)) {
+    return rev;
+  } else {
+    const auto c = al_head(cs);
+    const auto old = al_get(rev, c);
+    return xa_air_pwf_ptw_add_rev(
+      al_tail(cs),
+      caller,
+      al_put(rev, c, al_cons(caller, al_if(al_is_null(old), [&]() { return nullptr; }, [&]() { return old; })))
+    );
+  }
+}
+
+/// Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_scan_all(auto fns, auto all_m, auto rev, auto seeds) {
+  if (al_is_null(fns)) {
+    return al_list(all_m, rev, seeds);
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    const auto am = al_put(all_m, nm, true);
+    if (!al_truthy(xa_air_pwf_ptw_elig_p(fn))) {
+      return xa_air_pwf_ptw_scan_all(al_tail(fns), am, rev, seeds);
+    } else {
+      const auto bs = xa_air_fn_blocks(fn);
+      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, al_len(bs), nullptr, nullptr);
+      return xa_air_pwf_ptw_scan_all(
+        al_tail(fns),
+        am,
+        xa_air_pwf_ptw_add_rev(al_tail(sr), nm, rev),
+        al_if(al_truthy(al_head(sr)), [&]() { return al_cons(nm, seeds); }, [&]() { return seeds; })
+      );
+    }
+  }
+}
+
+/// Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_bfs(auto wl, auto rev, auto all_m, auto flm0, auto sel) {
+  if (al_is_null(wl)) {
+    return sel;
+  } else {
+    const auto x = al_head(wl);
+    const auto tw = al_cat(x, "__pwf");
+    if (al_has(sel, x) || al_has(all_m, tw) || (!(al_is_null(xa_sb_get(tw, flm0))))) {
+      return xa_air_pwf_ptw_bfs(al_tail(wl), rev, all_m, flm0, sel);
+    } else {
+      return xa_air_pwf_ptw_bfs(
+        xa_rev_prepend(al_get(rev, x), al_tail(wl)),
+        rev,
+        all_m,
+        flm0,
+        al_put(sel, x, true)
+      );
+    }
+  }
+}
+
+/// Partition `fns` into `(ptw-fns . rest-fns)` by membership in `sel`, preserving module order.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_part(auto fns, auto sel, auto pacc, auto racc) {
+  if (al_is_null(fns)) {
+    return al_cons(al_reverse(pacc), al_reverse(racc));
+  } else {
+    const auto fn = al_head(fns);
+    if (al_has(sel, xa_air_fn_name(fn))) {
+      return xa_air_pwf_ptw_part(al_tail(fns), sel, al_cons(fn, pacc), racc);
+    } else {
+      return xa_air_pwf_ptw_part(al_tail(fns), sel, pacc, al_cons(fn, racc));
+    }
+  }
+}
+
+/// True when unique-param list `pu` names a packed-vector base type (or external `!any`).
+// local
+[[nodiscard]] AlVal xa_air_pwf_pu_pvec_p(auto pu) {
+  if (!al_is_pair(pu)) {
+    return nullptr;
+  } else {
+    const auto x = al_head(pu);
+    if (al_is_str(x) &&
+      (al_equal(x, "i64-vec") ||
+        al_equal(x, "f64-vec") ||
+        al_equal(x, "i32-vec") ||
+        al_equal(x, "f32-vec") ||
+        al_equal(x, "u8-vec") ||
+        al_equal(x, "!any"))) {
+      return true;
+    } else {
+      return xa_air_pwf_pu_pvec_p(al_tail(pu));
+    }
+  }
+}
+
+/// True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_utbl_ks_p(auto ks, auto utbl) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else {
+    const auto ent = xa_sb_get_val(al_head(ks), utbl);
+    if (al_is_pair(ent) && al_truthy(xa_air_pwf_pu_pvec_p(al_head(ent)))) {
+      return true;
+    } else {
+      return xa_air_pwf_utbl_ks_p(al_tail(ks), utbl);
+    }
+  }
+}
+
+/// True when `utbl` declares at least one packed-vector `!`-parameter (fast-skips `!strbuf`/`!vec`/`!map`-only modules).
+[[nodiscard]] AlVal xa_air_pwf_utbl_pvec_p(auto utbl) {
+  if (!al_truthy(xa_uq_utbl_nonempty_p(utbl))) {
+    return nullptr;
+  } else {
+    return xa_air_pwf_utbl_ks_p(
+      al_if(al_truthy(xa_sb_has_p(" ?saw_fnmeta", utbl)), [&]() { return xa_sb_get_val(" ?uq_pfns", utbl); }, [&]() { return al_map_keys(utbl); }),
+      utbl
+    );
+  }
+}
+
+/// Map of newly emitted twin names in `fns` (names absent from `all-m`), plus `nm -> fn` lookup from `pre`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_fn_map(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    return xa_air_pwf_ptw_fn_map(
+      al_tail(fns),
+      al_put(acc, xa_air_fn_name(al_head(fns)), al_head(fns))
+    );
+  }
+}
+
+/// Mark twin `nm` and every callee in `cs` that is also in `twm` as chained twins in `acc`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_mark_cs(auto cs, auto nm, auto twm, auto acc) {
+  if (al_is_null(cs)) {
+    return acc;
+  } else {
+    const auto c = al_head(cs);
+    return xa_air_pwf_ptw_mark_cs(
+      al_tail(cs),
+      nm,
+      twm,
+      al_if(al_has(twm, c), [&]() { return al_put(al_put(acc, nm, true), c, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Keep only twins participating in a multi-callee/recursive twin call edge (drops standalone single-fn self-loops).
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_chained(auto fns, auto twm, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    if (!(al_has(twm, nm))) {
+      return xa_air_pwf_ptw_chained(al_tail(fns), twm, acc);
+    } else {
+      const auto bs = xa_air_fn_blocks(fn);
+      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, al_len(bs), nullptr, nullptr);
+      return xa_air_pwf_ptw_chained(
+        al_tail(fns),
+        twm,
+        xa_air_pwf_ptw_mark_cs(al_tail(sr), nm, twm, acc)
+      );
+    }
+  }
+}
+
+/// Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
+/// kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_filter_mark(auto fns, auto all_m, auto keep, auto prem, auto macc, auto tacc) {
+  if (al_is_null(fns)) {
+    return al_cons(al_reverse(macc), al_reverse(tacc));
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    if (al_has(all_m, nm)) {
+      return xa_air_pwf_ptw_filter_mark(
+        al_tail(fns),
+        all_m,
+        keep,
+        prem,
+        al_cons(al_if(al_has(keep, al_cat(nm, "__pwf")), [&]() { return fn; }, [&]() { return al_get(prem, nm); }), macc),
+        tacc
+      );
+    } else if (!(al_has(keep, nm))) {
+      return xa_air_pwf_ptw_filter_mark(al_tail(fns), all_m, keep, prem, macc, tacc);
+    } else {
+      const auto at = xa_air_fn_attrs(fn);
+      const auto nl = al_len(nm);
+      const auto fn1 = [&]() -> AlVal {
+        if (al_is_null(xa_air_v_get_attr(at, "ipa-owner")) &&
+          (nl > int64_t{5}) &&
+          al_string_eq_at(nm, al_fx_sub(nl, int64_t{5}), "__pwf")) {
+          return xa_air_mk_fn(
+            nm,
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            xa_air_fn_blocks(fn),
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            al_cons(al_list("ipa-owner", al_sub(nm, int64_t{0}, al_fx_sub(nl, int64_t{5}))), at)
+          );
+        } else {
+          return fn;
+        }
+      }();
+      return xa_air_pwf_ptw_filter_mark(
+        al_tail(fns),
+        all_m,
+        keep,
+        prem,
+        al_cons(fn1, macc),
+        al_cons(fn1, tacc)
+      );
+    }
+  }
+}
+
+/// Set of newly emitted twin names in `fns` (names absent from `all-m`).
+// local
+[[nodiscard]] AlVal xa_air_pwf_ptw_twin_set(auto fns, auto all_m, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto nm = xa_air_fn_name(al_head(fns));
+    return xa_air_pwf_ptw_twin_set(
+      al_tail(fns),
+      all_m,
+      al_if(al_has(all_m, nm), [&]() { return acc; }, [&]() { return al_put(acc, nm, true); })
+    );
+  }
+}
+
+/// Wrap pre-lowered AIR-L functions `lfns` with `'ptw-l` tags so fused M4b workers run only `xa-air-opt-l-fn-post`.
+[[nodiscard]] AlVal xa_air_pwf_ptw_tag(auto lfns, auto acc) {
+  if (al_is_null(lfns)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_pwf_ptw_tag(al_tail(lfns), al_cons(al_cons(al_sym("ptw-l"), al_head(lfns)), acc));
+  }
+}
+
+/// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
+/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+/// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
+[[nodiscard]] AlVal xa_air_pwf_ptw_par_prep(auto hfuncs, auto data_kinds, auto mod_data, auto flm0) {
+  const auto sc = xa_air_pwf_ptw_scan_all(hfuncs, AlMap{}, AlMap{}, nullptr);
+  const auto seeds = al_nth(int64_t{2}, sc);
+  if (al_is_null(seeds)) {
+    return al_list(hfuncs, nullptr, nullptr);
+  } else {
+    const auto all_m = al_nth(int64_t{0}, sc);
+    const auto sel = xa_air_pwf_ptw_bfs(seeds, al_nth(int64_t{1}, sc), all_m, flm0, AlMap{});
+    if (al_len(sel) == int64_t{0}) {
+      return al_list(hfuncs, nullptr, nullptr);
+    } else {
+      const auto pt = xa_air_pwf_ptw_part(hfuncs, sel, nullptr, nullptr);
+      const auto pfns = al_head(pt);
+      const auto tg = xa_air_opt_par_tag_all(pfns, int64_t{0}, nullptr, int64_t{0});
+      const auto pre = [&]() -> AlVal {
+        if ((al_nth(int64_t{1}, tg) < int64_t{16}) || (al_nth(int64_t{2}, tg) < int64_t{200})) {
+          return xa_air_opt_hl_fns_loop(pfns, data_kinds, nullptr, nullptr);
+        } else {
+          const auto bks = xa_air_opt_par_lpt_buckets(
+            al_nth(int64_t{0}, tg),
+            xa_air_choose_nchunks(al_nth(int64_t{1}, tg), nullptr)
+          );
+          const auto ts = xa_air_opt_par_mk_tasks(bks, al_cons(data_kinds, nullptr), nullptr);
+          const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_hl_par_chunk, ts));
+          return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
+        }
+      }();
+      const auto mid = xa_air_ptw_mod_pass(pre, mod_data);
+      if (al_eq(mid, pre)) {
+        return al_list(hfuncs, nullptr, nullptr);
+      } else {
+        const auto keep = xa_air_pwf_ptw_chained(mid, xa_air_pwf_ptw_twin_set(mid, all_m, AlMap{}), AlMap{});
+        if (al_len(keep) == int64_t{0}) {
+          return al_list(hfuncs, nullptr, nullptr);
+        } else {
+          const auto mk = xa_air_pwf_ptw_filter_mark(
+            mid,
+            all_m,
+            keep,
+            xa_air_pwf_ptw_fn_map(pre, AlMap{}),
+            nullptr,
+            nullptr
+          );
+          return al_list(al_tail(pt), al_head(mk), al_tail(mk));
+        }
+      }
+    }
+  }
+}
+
+/// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+[[nodiscard]] AlVal xa_qs_marker_p(auto hd) {
+  return al_and(
+    al_is_sym(hd),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(hd)),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto s = al_str(hd);
+            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
+/// `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt` and `xa-air-pwf-ptw-par-prep` both run.
+[[nodiscard]] AlVal xa_air_m4b_wproof_route(auto cmod, auto top_fn, auto prof, auto chk) {
+  const auto sr = xa_air_l_scan_cmod(cmod, top_fn, nullptr);
+  const auto sigs = [&]() -> AlVal {
+    if (al_truthy(xa_air_err_p(sr))) {
+      throw std::runtime_error(al_str(al_tail(sr)));
+    } else {
+      return al_nth(int64_t{0}, al_tail(sr));
+    }
+  }();
+  const auto hd = xa_air_m4b_lower_defs_par(
+    al_nth(int64_t{1}, al_tail(sr)),
+    sigs,
+    top_fn,
+    xa_air_l_cmod_pure_clo_p(cmod, true)
+  );
+  const auto hf = [&]() -> AlVal {
+    if (al_truthy(xa_cmod_o2_p(cmod)) &&
+      (!(al_truthy(xa_air_m4b_no_inline_p(cmod, prof)))) &&
+      (!al_truthy(xa_air_wproof_module_proposals_p(cmod)))) {
+      return xa_air_opt_h_known_clo_local(al_head(hd));
+    } else {
+      return al_head(hd);
+    }
+  }();
+  return xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, hf, al_tail(hd), chk);
 }
 

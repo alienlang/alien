@@ -18,13 +18,6 @@
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 (def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
-;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-(def xa-qs-marker-p (hd)
-  (and (symbolp hd)
-       (not (null hd))
-       (let ((s (str hd)))
-         (or (equal s "__xa_vec_lit") (equal s "__xa_map_lit")))))
-
 ;; Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 ;; numbers, strings, symbols); -1 at the first vector or map literal or other value.
 (def xa-qs-cells-loop (stk n)
@@ -720,9 +713,10 @@
 (def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx acc)
   (if (null hfuncs)
     (list (reverse acc) jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
-           (afn3 (xa-air-opt-l-fn afn2))
+    (let* ((it (car hfuncs))
+           (afn3 (if (eq (car it) 'ptw-l)
+                   (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                   (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -767,9 +761,10 @@
                                         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
   (if (null hfuncs)
     (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
-           (afn3 (xa-air-opt-l-fn afn2))
+    (let* ((it (car hfuncs))
+           (afn3 (if (eq (car it) 'ptw-l)
+                   (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                   (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -1336,9 +1331,9 @@
     acc
     (xa-air-hfn-blks-weight blks (fx+ i 1) n (fx+ acc (fx+ 2 (vec-len (xa-air-blk-insts (at blks i))))))))
 
-;; Compute total AIR instruction weight for an already-lowered AIR-H function.
+;; Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 (def xa-air-hfn-weight (afn)
-  (let ((blks (xa-air-fn-blocks afn)))
+  (let ((blks (xa-air-fn-blocks (if (eq (car afn) 'ptw-l) (cdr afn) afn))))
     (xa-air-hfn-blks-weight blks 0 (vec-len blks) 1)))
 
 ;; Sum total AIR-H instruction counts across a list of lowered functions for O(n) inline size guarding.
@@ -1409,8 +1404,9 @@
   (if (null hfns)
     (reverse acc)
     (let* ((f (car hfns))
-           (w0 (get wmap (xa-air-fn-name f))))
-      (xa-air-weight-hfns-orig-loop (cdr hfns) wmap (cons (cons (if (null w0) (xa-air-hfn-weight f) w0) f) acc)))))
+           (af (if (eq (car f) 'ptw-l) (cdr f) f))
+           (w0 (get wmap (xa-air-fn-name af))))
+      (xa-air-weight-hfns-orig-loop (cdr hfns) wmap (cons (cons (if (null w0) (xa-air-hfn-weight af) w0) f) acc)))))
 
 ;; Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 (def xa-air-lpt-min-idx (loads i k best-i best-v)
@@ -2431,17 +2427,20 @@
 ;; running a pending deferred type check `chk` inside the codegen wave.
 (def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs mod-data chk)
   (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (fn-lbl-map1 (xa-air-reg-lifted-lams-loop hfuncs fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos hfuncs fn-lbl-map1 top-fn cmod0))
-         (fn-lbl-map (xa-be-x64-fpx-label-map fn-lbl-map1))
-         (data-map (xa-air-build-data-map-loop mod-data (map)))
          (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
+         (ptw (if (null prof) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
+         (reg-fns (if (null (nth 2 ptw)) hfuncs (xa-append-fast hfuncs (nth 2 ptw))))
+         (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))
+         (fn-lbl-map (xa-be-x64-fpx-label-map fn-lbl-map1))
+         (data-map (xa-air-build-data-map-loop mod-data (map)))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
-         (f-sp (xa-air-split-top-fn (car wcr) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
-         (u-hfns (car f-sp))
-         (top-hfns (cdr f-sp))
+         (f-sp (xa-air-split-top-fn (nth 0 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
+         (l-sp (if (null (nth 1 ptw)) (cons nil nil) (xa-air-split-top-fn (nth 1 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil)))
+         (u-hfns (if (null (car l-sp)) (car f-sp) (xa-append-fast (car f-sp) (xa-air-pwf-ptw-tag (car l-sp) nil))))
+         (top-hfns (if (null (cdr l-sp)) (cdr f-sp) (xa-append-fast (cdr f-sp) (xa-air-pwf-ptw-tag (cdr l-sp) nil))))
          (hjit (xa-air-m4b-hfuncs-jit-p hfuncs))
          (bclo-tbl (if hjit nil (xa-air-rt-bclo-table)))
          (cmod-bclos0 (if hjit nil (xa-air-m4b-cmod-bclos-tbl cmodp bclo-tbl)))
@@ -2668,7 +2667,9 @@
          (sb (xa-cmod-sandbox-p cmod0))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
          (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
-         (wp-p (and (null sb) (fx>= n-f0 64) (xa-air-wproof-module-proposals-p cmod0)))
+         (wp-p (and (null sb) (fx>= n-f0 64)
+                    (or (xa-air-wproof-module-proposals-p cmod0)
+                        (and (xa-cmod-o2-p cmod0) (null prof) (fx<= n-f0 2048) (xa-air-pwf-utbl-pvec-p (xa-cmod-utbl cmod0))))))
          (par-fused-p (and (null sb) (fx>= n-f0 64) (null wp-p))))
     (cond
       (par-fused-p
@@ -2764,14 +2765,6 @@
               (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
               (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
          (xa-air-m4b-finish-hmod cmod0 top-fn prof inline-p no-inl hmod))))))
-
-;; Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-;; chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
-  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
-         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
-         (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t))))
-    (xa-air-m4b-finish-hmod-par cmod top-fn prof (car hd) (cdr hd) chk)))
 
 ;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 (def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
