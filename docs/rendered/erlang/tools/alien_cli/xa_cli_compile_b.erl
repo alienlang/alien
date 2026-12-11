@@ -124,7 +124,8 @@ xac_mc_hashed_opt_keys() ->
         "wasm-import-memory",
         "wasm-embedded",
         "wasm-min-pages",
-        "wasm-max-pages"
+        "wasm-max-pages",
+        "wasm-stack-size"
     ].
 
 %% Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
@@ -1699,7 +1700,8 @@ xac_push_wasm_flags(Opts, Rev) ->
     R5 = xac_push_opt_flag(R4, "--wasm-strip", maps:get("wasm-strip", Opts, nil)),
     R6 = xac_push_opt_flag(R5, "--wasm-import-memory", maps:get("wasm-import-memory", Opts, nil)),
     R7 = xac_push_opt_kv(R6, "--wasm-min-pages", maps:get("wasm-min-pages", Opts, nil)),
-    xac_push_opt_kv(R7, "--wasm-max-pages", maps:get("wasm-max-pages", Opts, nil)).
+    R8 = xac_push_opt_kv(R7, "--wasm-max-pages", maps:get("wasm-max-pages", Opts, nil)),
+    xac_push_opt_kv(R8, "--wasm-stack-size", maps:get("wasm-stack-size", Opts, nil)).
 
 %% Alien semantics helpers
 

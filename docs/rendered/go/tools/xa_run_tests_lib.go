@@ -462,6 +462,7 @@ func xrtFmtCheckTestFilesA() []string {
 		"tests/compiler/p7_headroom_warn_unreach_test.aln",
 		"tests/compiler/m8_opt_diff_fuzz_test.aln",
 		"tests/compiler/m8_irv_parity_wasm_test.aln",
+		"tests/multi_target/m8_xao_wasm_stack_warn_test.aln",
 		"tests/run_alien_s_selftest.aln",
 		"tests/run_alien_s_num_selftest.aln",
 		"tests/run_alien_s_s2_mmio_test.aln",

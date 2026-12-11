@@ -775,7 +775,8 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                     )
                                 )
                                 val r1 = if (xacPosUintStr(workersS) != null) xacPushOptKv(r0, "--workers", workersS) else r0
-                                val r2 = if (xacA64TargetP(opts) != null) xacPushOptKv(r1, "--target", "aarch64-linux") else r1
+                                val xtgt = xacXaoLinkTarget(opts)
+                                val r2 = if (stringp(xtgt) && !(xtgt == "x86_64-linux")) xacPushOptKv(r1, "--target", xtgt) else r1
                                 val r3 = xacPushOptFlag(r2, "--verify-ir", opts["verify-ir"])
                                 val r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
                                 val r5 = xacPushOptFlag(r4, "--no-typecheck", opts["no-typecheck"])
@@ -836,7 +837,7 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                     }
                                     else -> {
                                         val gcszS = opts["gc-size"]
-                                        val pr = if (xacPosUintStr(gcszS) != null) xacPatchElfGcSize(binPath, gcszS) else Pair(true, "")
+                                        val pr = if (xacElfExeTargetP(opts) != null && xacPosUintStr(gcszS) != null) xacPatchElfGcSize(binPath, gcszS) else Pair(true, "")
                                         if (pr.first == null) {
                                             xacErrOpts(opts, "compile", pr.second, 1L, t0)
                                         } else {
@@ -965,10 +966,8 @@ fun xacDebugInfoErr(opts: XacOpts): Any? {
         (xacWindowsTargetP(opts) != null && (opts["link-exe"] != null || opts["link-shared"] != null)) -> {
             return "-g is not supported with " + (if (opts["link-shared"] != null) "--link-shared" else "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"
         }
-        ((opts["xao-cache"] != null || opts["auto-xao"] != null) &&
-            xacNonX64TargetP(opts) != null &&
-            !(xacA64TargetP(opts) != null)) -> {
-            return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
+        ((opts["xao-cache"] != null || opts["auto-xao"] != null) && !(xacXaoTargetP(opts) != null)) -> {
+            return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets"
         }
         else -> {
             return null

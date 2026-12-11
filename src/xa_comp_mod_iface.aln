@@ -2652,8 +2652,28 @@
     ((and (pairp (car xs)) (numberp (car (car xs))) (>= (car (car xs)) 0) (pairp (cdr (car xs)))) (xa-xif-abi-guards-p (cdr xs)))
     (t nil)))
 
+;; True when rep list `rs` contains at least one `f64` representation.
+(def xa-xif-abi-has-f64-p (rs)
+  (cond ((null rs) nil) ((equal (str (car rs)) "f64") t) (t (xa-xif-abi-has-f64-p (cdr rs)))))
+
+;; True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+(def xa-xif-abi-worker-kind-ok-p (k ps rs)
+  (let ((nrs (xa-list-len rs))
+        (nps (xa-list-len ps)))
+    (cond
+      ((or (equal k "raw-f64") (equal k "raw-f64+unchecked"))
+       (and (fx= nrs 1) (or (xa-xif-abi-has-f64-p ps) (xa-xif-abi-has-f64-p rs))))
+      ((equal k "unchecked") (fx= nrs 1))
+      ((or (equal k "raw-f64-v2") (equal k "raw-f64-v2+unchecked"))
+       (and (fx= nrs 1) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
+      ((or (equal k "raw-mv") (equal k "raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8)))
+      ((or (equal k "raw-f64-v2+raw-mv") (equal k "raw-f64-v2+raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
+      (t nil))))
+
 ;; True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-;; `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+;; `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 (def xa-xif-abi-entry-valid-p (m)
   (let ((ab (xa-xif-abi-field m "abi"))
         (pv (xa-xif-abi-field m "provider"))
@@ -2667,8 +2687,8 @@
     (and (xa-xif-abi-entry-p m) (xa-proper-list-p m) (stringp (nth 1 m)) (stringp (nth 2 m))
          (pairp ab) (equal (nth 1 ab) 1) (pairp pv) (stringp (nth 1 pv)) (fx> (len (nth 1 pv)) 0) (pairp tg) (stringp (nth 1 tg)) (pairp op) (stringp (nth 1 op))
          (pairp ob) (stringp (nth 1 ob)) (fx= (len (nth 1 ob)) 64)
-         (pairp wk) (let ((k (str (nth 1 wk)))) (or (equal k "raw-f64") (equal k "unchecked") (equal k "raw-f64+unchecked")))
          (pairp ps) (xa-xif-abi-reps-p (cdr ps)) (pairp rs) (xa-xif-abi-reps-p (cdr rs)) (pairp dg) (xa-xif-abi-guards-p (cdr dg))
+         (pairp wk) (xa-xif-abi-worker-kind-ok-p (str (nth 1 wk)) (cdr ps) (cdr rs))
          (equal (nth 2 m) (xa-xif-abi-entry-wsym m)))))
 
 ;; True for an interface item `(xif-meta (abi-entry ...))`.

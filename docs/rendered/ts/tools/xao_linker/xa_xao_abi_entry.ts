@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 53 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 55 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -982,10 +982,42 @@ export function xaXaoAeAlias(f: unknown): string {
   return ("__air_w_" + (xaXaoAeHex(d, 0n, 8n, null) + ("_" + nth(1n, f))));
 }
 
+/** True when rep list `rs` contains at least one `f64` representation. */
+// local
+function xaXaoAeHasF64P(rs: unknown): boolean {
+  if ((rs === null)) {
+    return null;
+  } else if (al_equal(al_str(head(rs)), "f64")) {
+    return true;
+  } else {
+    return xaXaoAeHasF64P(tail(rs));
+  }
+}
+
+/** True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param). */
+// local
+function xaXaoAeWorkerKindOkP(k: string, ps: unknown, rs: unknown): boolean {
+  const nrs = al_len(rs);
+  const nps = al_len(ps);
+  if ((al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked"))) {
+    return ((nrs === 1n) ? al_or(xaXaoAeHasF64P(ps), () => xaXaoAeHasF64P(rs)) : null);
+  } else if (al_equal(k, "unchecked")) {
+    return al_bool((nrs === 1n));
+  } else if ((al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked"))) {
+    return ((nrs === 1n) ? ((nps <= 32n) ? xaXaoAeHasF64P(ps) : null) : null);
+  } else if ((al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked"))) {
+    return (al_bool((nrs >= 2n)) && al_bool((nrs <= 8n)));
+  } else if ((al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked"))) {
+    return ((nrs >= 2n) ? ((nrs <= 8n) ? ((nps <= 32n) ? xaXaoAeHasF64P(ps) : null) : null) : null);
+  } else {
+    return null;
+  }
+}
+
 /**
  * True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
- * nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
- * dropped guards) and a worker symbol equal to the recomputed alias.
+ * nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+ * its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
  */
 export function xaXaoAbiEntryFormOkP(f: unknown): boolean {
   return (
@@ -1007,6 +1039,8 @@ export function xaXaoAbiEntryFormOkP(f: unknown): boolean {
                                 const ab = xaXaoAeField(fs, "abi");
                                 const ob = xaXaoAeField(fs, "obj");
                                 const wk = xaXaoAeField(fs, "worker-kind");
+                                const ps = tail(xaXaoAeField(fs, "params"));
+                                const rs = tail(xaXaoAeField(fs, "rets"));
                                 const k = ((pairp(wk) && pairp(tail(wk)) && symbolp(nth(1n, wk))) ? al_str(nth(1n, wk)) : "");
                                 return (
                                   al_truthy(xaXaoAeFieldsOkP(fs, new Map()))
@@ -1029,13 +1063,13 @@ export function xaXaoAbiEntryFormOkP(f: unknown): boolean {
                                                                     ? (
                                                                       al_truthy(xaXaoAeHex64P(nth(1n, ob)))
                                                                         ? (
-                                                                          (tail(tail(wk)) === null)
+                                                                          al_truthy(xaXaoAeRepsP(ps))
                                                                             ? (
-                                                                              (al_equal(k, "raw-f64") || al_equal(k, "unchecked") || al_equal(k, "raw-f64+unchecked"))
+                                                                              al_truthy(xaXaoAeRepsP(rs))
                                                                                 ? (
-                                                                                  al_truthy(xaXaoAeRepsP(tail(xaXaoAeField(fs, "params"))))
+                                                                                  (tail(tail(wk)) === null)
                                                                                     ? (
-                                                                                      al_truthy(xaXaoAeRepsP(tail(xaXaoAeField(fs, "rets"))))
+                                                                                      al_truthy(xaXaoAeWorkerKindOkP(k, ps, rs))
                                                                                         ? (
                                                                                           al_truthy(xaXaoAeGuardsP(tail(xaXaoAeField(fs, "dropped-guards"))))
                                                                                             ? al_equal(nth(2n, f), xaXaoAeAlias(f))

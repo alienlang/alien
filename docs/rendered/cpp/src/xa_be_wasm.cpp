@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 260 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -503,7 +503,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_bidx_loop(auto blks, auto i, auto n, auto m);
 [[nodiscard]] AlVal xa_be_wasm_blk_infos(auto blks, auto i, auto n, auto bidx, auto valtbl, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_names_to_idx(auto names, auto bidx, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_assign_names(auto names, auto m, auto k);
 [[nodiscard]] AlVal xa_be_wasm_kconst_uses_insts(auto insts, auto i, auto n, auto m);
 [[nodiscard]] AlVal xa_be_wasm_kconst_count(auto names, auto m);
 [[nodiscard]] AlVal xa_be_wasm_kconst_blks(auto blks, auto bi, auto nb, auto lvt, auto dm, auto uses, auto m);
@@ -550,9 +549,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return int64_t{135168};
 }
 
-/// One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+/// One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
 [[nodiscard]] AlVal xa_be_wasm_shadow_hi(auto mc) {
-  if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
+  const auto sk = xa_be_wasm_o(mc, "stack-kib");
+  if (al_is_int(sk)) {
+    return al_fx_add(xa_be_wasm_shadow_lo(), al_fx_mul(sk, int64_t{1024}));
+  } else if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
     return int64_t{331776};
   } else {
     return int64_t{1183744};
@@ -2696,28 +2698,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+/// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 [[nodiscard]] AlVal xa_be_wasm_assign_slots(auto keys, auto across, auto m, auto k) {
   if (al_is_null(keys)) {
     return al_cons(m, k);
   } else {
-    const auto r = xa_be_wasm_assign_names(al_get(across, al_head(keys)), m, k);
-    return xa_be_wasm_assign_slots(al_tail(keys), across, al_head(r), al_tail(r));
-  }
-}
-
-/// Assign slots to fresh names.
-[[nodiscard]] AlVal xa_be_wasm_assign_names(auto names, auto m, auto k) {
-  if (al_is_null(names)) {
-    return al_cons(m, k);
-  } else if (!(al_is_null(al_get(m, al_head(names))))) {
-    return xa_be_wasm_assign_names(al_tail(names), m, k);
-  } else {
-    return xa_be_wasm_assign_names(
-      al_tail(names),
-      al_put(m, al_head(names), k),
-      al_fx_add(k, int64_t{1})
-    );
+    const auto adj = xa_be_wasm_build_adj(keys, across, AlMap{});
+    return xa_be_wasm_color_loop(al_map_keys(adj), adj, m, k, k);
   }
 }
 
@@ -2927,20 +2914,32 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (xa_air_v_op_arg1(op_n) <= int64_t{536870912}));
 }
 
-/// Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-/// alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-/// instruction's destinations are redefined.
-[[nodiscard]] AlVal xa_be_wasm_ssync_step(auto ins, auto k, auto s, auto across) {
+/// Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+/// with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+/// and kills redefined destinations.
+[[nodiscard]] AlVal xa_be_wasm_ssync_step(auto ins, auto k, auto s, auto across, auto slots) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto xs = al_get(across, k);
+  const auto s0 = [&]() -> AlVal {
+    if (al_is_null(xs) || al_is_null(slots) || (al_len(s) == int64_t{0})) {
+      return s;
+    } else {
+      return xa_be_wasm_ssync_kill_clob(
+        al_map_keys(s),
+        s,
+        slots,
+        xa_be_wasm_ssync_owners(xs, slots, AlMap{})
+      );
+    }
+  }();
   const auto s1 = [&]() -> AlVal {
     if (al_equal(op, "h.arena.exit")) {
       return xa_be_wasm_set_add_list(xs, AlMap{});
     } else if (al_equal(op, "l.alloc") &&
       al_truthy(xa_be_wasm_alloc_imm_p(al_head(xa_air_inst_args(ins))))) {
-      return s;
+      return s0;
     } else {
-      return xa_be_wasm_set_add_list(xs, s);
+      return xa_be_wasm_set_add_list(xs, s0);
     }
   }();
   return xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(ins), nullptr), s1);
@@ -2948,7 +2947,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 /// each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-[[nodiscard]] AlVal xa_be_wasm_ssync_insts(auto insts, auto i, auto n, auto bi, auto s, auto across, auto skip) {
+[[nodiscard]] AlVal xa_be_wasm_ssync_insts(auto insts, auto i, auto n, auto bi, auto s, auto across, auto slots, auto skip) {
   if (i >= n) {
     return al_cons(s, skip);
   } else {
@@ -2960,8 +2959,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_fx_add(i, int64_t{1}),
       n,
       bi,
-      xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across),
+      xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across, slots),
       across,
+      slots,
       skip1
     );
   }
@@ -3028,7 +3028,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 /// Sets only shrink once known, so an unchanged size means an unchanged set.
-[[nodiscard]] AlVal xa_be_wasm_ssync_sweep(auto blks, auto i, auto n, auto preds, auto bparams, auto across, auto outs, auto changed) {
+[[nodiscard]] AlVal xa_be_wasm_ssync_sweep(auto blks, auto i, auto n, auto preds, auto bparams, auto across, auto slots, auto outs, auto changed) {
   if (i >= n) {
     return al_cons(changed, outs);
   } else {
@@ -3041,12 +3041,22 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         preds,
         bparams,
         across,
+        slots,
         outs,
         changed
       );
     } else {
       const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
-      const auto out = al_head(xa_be_wasm_ssync_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), i, s, across, nullptr));
+      const auto out = al_head(xa_be_wasm_ssync_insts(
+        insts,
+        int64_t{0},
+        xa_air_v_ninsts(insts),
+        i,
+        s,
+        across,
+        slots,
+        nullptr
+      ));
       const auto old = al_get(outs, i);
       const auto same = ((!al_is_null(old)) && (al_len(al_head(old)) == al_len(out)));
       return xa_be_wasm_ssync_sweep(
@@ -3056,6 +3066,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         preds,
         bparams,
         across,
+        slots,
         al_if(al_truthy(same), [&]() { return outs; }, [&]() { return al_put(outs, i, al_list(out)); }),
         al_or(changed, [&]() -> AlVal { return (!al_truthy(same)); })
       );
@@ -3064,17 +3075,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Iterate sweeps to the greatest fixed point.
-[[nodiscard]] AlVal xa_be_wasm_ssync_fix(auto blks, auto n, auto preds, auto bparams, auto across, auto outs) {
-  const auto r = xa_be_wasm_ssync_sweep(blks, int64_t{0}, n, preds, bparams, across, outs, nullptr);
+[[nodiscard]] AlVal xa_be_wasm_ssync_fix(auto blks, auto n, auto preds, auto bparams, auto across, auto slots, auto outs) {
+  const auto r = xa_be_wasm_ssync_sweep(
+    blks,
+    int64_t{0},
+    n,
+    preds,
+    bparams,
+    across,
+    slots,
+    outs,
+    nullptr
+  );
   if (al_truthy(al_head(r))) {
-    return xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, al_tail(r));
+    return xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, al_tail(r));
   } else {
     return al_tail(r);
   }
 }
 
 /// Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-[[nodiscard]] AlVal xa_be_wasm_ssync_record(auto blks, auto i, auto n, auto preds, auto bparams, auto across, auto outs, auto skip) {
+[[nodiscard]] AlVal xa_be_wasm_ssync_record(auto blks, auto i, auto n, auto preds, auto bparams, auto across, auto slots, auto outs, auto skip) {
   if (i >= n) {
     return skip;
   } else {
@@ -3086,13 +3107,23 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       preds,
       bparams,
       across,
+      slots,
       outs,
       [&]() -> AlVal {
         if (al_is_null(s)) {
           return skip;
         } else {
           const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
-          return al_tail(xa_be_wasm_ssync_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), i, s, across, skip));
+          return al_tail(xa_be_wasm_ssync_insts(
+            insts,
+            int64_t{0},
+            xa_air_v_ninsts(insts),
+            i,
+            s,
+            across,
+            slots,
+            skip
+          ));
         }
       }()
     );
@@ -3100,13 +3131,23 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-[[nodiscard]] AlVal xa_be_wasm_ssync_skip(auto blks, auto infos, auto n, auto across, auto bparams) {
+[[nodiscard]] AlVal xa_be_wasm_ssync_skip(auto blks, auto infos, auto n, auto across, auto bparams, auto slots) {
   if (al_len(across) == int64_t{0}) {
     return AlMap{};
   } else {
     const auto preds = xa_be_wasm_ssync_preds(infos, int64_t{0}, n, AlMap{});
-    const auto outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, AlMap{});
-    return xa_be_wasm_ssync_record(blks, int64_t{0}, n, preds, bparams, across, outs, AlMap{});
+    const auto outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, AlMap{});
+    return xa_be_wasm_ssync_record(
+      blks,
+      int64_t{0},
+      n,
+      preds,
+      bparams,
+      across,
+      slots,
+      outs,
+      AlMap{}
+    );
   }
 }
 

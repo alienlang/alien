@@ -4744,6 +4744,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "m8-xao-wasm-stack-warn",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "m8t3",
+        xrt_aln_script(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "o2-licm-loopsroa-soundness",
       "",
       std::vector<AlVal>{

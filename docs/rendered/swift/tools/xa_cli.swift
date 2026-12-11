@@ -780,7 +780,8 @@ func xacAcrConflictErr(_ opts: XacOpts) -> Any {
         return ("cli", "--acr cannot be combined with --sandbox or --safe-jit")
     } else if opts["fast"] != nil {
         return ("compile", "--acr cannot be combined with --fast")
-    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && xacA64TargetP(opts) != nil) {
+    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) &&
+        !(xacXaoLinkTarget(opts) == "x86_64-linux")) {
         return ("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
     } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && opts["acr-rt-qos"] != nil) {
         return ("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao")
@@ -929,6 +930,8 @@ private func xacFirstWasmFlag(_ opts: XacOpts) -> Any {
         return "--wasm-min-pages"
     } else if opts["wasm-max-pages"] != nil {
         return "--wasm-max-pages"
+    } else if opts["wasm-stack-size"] != nil {
+        return "--wasm-stack-size"
     } else {
         return nil
     }
@@ -1065,7 +1068,9 @@ func xacMtConflictErr(_ opts: XacOpts) -> Any {
         return ("cli", mtFlag + " cannot be combined with " + ncFlag)
     } else if (opts["assemble"] != nil && !xacHasActionAfterAssemble(opts) && mtFlag != nil) {
         return ("cli", mtFlag + " cannot be combined with --assemble")
-    } else if (!(xacElfExeTargetP(opts) != nil) && opts["bin"] != nil) {
+    } else if (!(xacElfExeTargetP(opts) != nil) &&
+        opts["bin"] != nil &&
+        !((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && xacXaoTargetP(opts) != nil)) {
         return ("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")
     } else if (wasm != nil && xacLinkMode(opts) != nil) {
         return ("compile", "--" + xacLinkMode(opts) + " is not supported on " + tgt + " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)")
@@ -1116,11 +1121,16 @@ func xacMtConflictErr(_ opts: XacOpts) -> Any {
             opts["lib"] != nil)) {
         return ("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
     } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) &&
-        (xacObjModeP(opts) != nil || !(xacElfExeTargetP(opts) != nil))) {
-        return ("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)")
+        (xacObjModeP(opts) != nil || !(xacXaoTargetP(opts) != nil))) {
+        return ("compile", "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)")
+    } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) &&
+        !(xacElfExeTargetP(opts) != nil) &&
+        opts["gc-size"] != nil) {
+        return ("compile", "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets")
     } else if (!(xacElfExeTargetP(opts) != nil) &&
         ncFlag == nil &&
         !(xacObjModeP(opts) != nil) &&
+        !((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && xacXaoTargetP(opts) != nil) &&
         (opts["file"] != nil || opts["manifest"] != nil)) {
         return ("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")
     } else {

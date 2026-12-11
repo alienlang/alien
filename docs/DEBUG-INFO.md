@@ -572,12 +572,14 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
       discardable `.debug_*` sections intact and archives it into a standard COFF `.lib` alongside
       `<out>.win64-link.json` (`"debug": true`, `lld-link /debug:dwarf`).
   - `alien --xao-cache -g` / `--auto-xao -g` routes Linux ELF64 (`x86_64-linux` including `--acr` and `--acr-coop`,
-    and `aarch64-linux`) builds through `alien-link` and rejects non-Linux targets with a clear diagnostic.
+    and `aarch64-linux`), Apple Silicon (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), and
+    Windows x64 COFF (`x86_64-pc-windows-msvc`) builds through `alien-link` and rejects Android/Wasm32 targets with a
+    clear diagnostic.
 - **Rejected with a clear message**: Linux cross-host Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g`
-  or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` / `--acr-coop` objects and
-  non-Linux `alien-link` targets (Apple Silicon and Win64), `alien --xao-cache` / `--auto-xao` with `-g` on non-Linux
-  targets, and `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`,
-  `--fmt`, `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is
-  skipped (a cold compile serves `-g`).
+  or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` / `--acr-coop` on Apple Silicon,
+  Android, or Windows targets (including `alien-link`), `alien --xao-cache` / `--auto-xao` with `-g` on Android or
+  Wasm32 targets, and `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`,
+  `--emit-air`, `--fmt`, `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast`
+  daemon is skipped (a cold compile serves `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
