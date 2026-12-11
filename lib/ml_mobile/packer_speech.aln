@@ -146,19 +146,21 @@
         (cons nil "Whisper tokenizer vocab out of range 256..262144")
         (tok4-loop tokens 0 vocab nil nil))))
 
-  ;; Token table and byte-blob loop for build-whisper-tokenizer.
+  ;; Token table and byte-blob loop for build-whisper-tokenizer (enforces 48 MiB cap before allocation).
   (def- tok4-loop ((ts (list str)) (off i64) (vocab i64) (t-acc (list str)) (b-acc (list str))) -> (pair bool str)
     (if (null ts)
       (let* ((hdr (bytes-concat (list (ad/le32 4) (ad/le32 vocab) (ad/le32 0) (ad/le32 0)
                                       (ad/le32 off) (ad/le32 0) (ad/le32 0) (ad/le32 0))))
              (sec (bytes-concat (list hdr (bytes-concat (reverse t-acc)) (bytes-concat (reverse b-acc))))))
         (if (fx> (len sec) 50331648) (cons nil "Whisper TOKENIZER section exceeds 48 MiB") (cons t sec)))
-      (let* ((s (car ts)) (sl (len s)))
-        (if (fx> sl 256)
-          (cons nil "Whisper token exceeds 256 bytes")
-          (tok4-loop (cdr ts) (fx+ off sl) vocab
-                     (cons (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 0))) t-acc)
-                     (cons s b-acc))))))
+      (let* ((s (car ts)) (sl (len s)) (noff (fx+ off sl)))
+        (cond
+          ((fx> sl 256) (cons nil "Whisper token exceeds 256 bytes"))
+          ((fx> (fx+ (fx+ 32 (fx* vocab 12)) noff) 50331648)
+           (cons nil "Whisper TOKENIZER section exceeds 48 MiB"))
+          (t (tok4-loop (cdr ts) noff vocab
+                        (cons (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 0))) t-acc)
+                        (cons s b-acc)))))))
 
   ;; Build Whisper META variable tail containing keys 3 and 5..16 matching ext/ml_mobile/ampk_speech_abi.h.
   (def build-whisper-meta-tail ((wm rs/WhisperMeta)) -> str
@@ -956,6 +958,10 @@
            (hd (if (fx> heads 0) (fx/ emb heads) 0))
            (aw0 (if (fx> audio-window 0) audio-window (let ((d (fx* 320 tsrc))) (if (fx> d 480000) 480000 d)))))
       (cond
+        ((and (not (fx= wmode 0)) (not (fx= wmode 1)))
+         (cons nil (cons "wmode must be 0 (Layout 0) or 1 (Layout 1)" nil)))
+        ((fx< audio-window 0)
+         (cons nil (cons "audio-window out of range 0..480000" nil)))
         ((fx> emb 1024)
          (cons nil (cons "Whisper embed exceeds AMPK v1 CONV1D 1024-channel cap (supported: tiny through medium)" nil)))
         ((or (not (fx= (fxmod emb heads) 0))

@@ -152,21 +152,26 @@
                   (t (fmt-ts-tok (fx- id (fx+ t0 6)))))))
         (fill-std-whisper-toks (fx+ id 1) n-vocab multi n-langs (cons s acc)))))
 
-  ;; Read n_tokens length-prefixed vocab strings sequentially from read-at.
-  (def- (read-vocab-loop !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64) (rem i64) (acc (list str)))
+  ;; Read n_tokens length-prefixed vocab strings sequentially from read-at, enforcing the 48 MiB tokenizer cap.
+  (def- (read-vocab-loop !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64) (rem i64)
+                              (tot i64) (max-blob i64) (acc (list str)))
     -> (pair bool (pair str (pair i64 (list str)))) !e
     (if (fx<= rem 0)
       (cons t (cons "" (cons off (reverse acc))))
       (let ((lr (read-exact read-at fsize off 4)))
         (if (not (car lr))
           (cons nil (cons "truncated ggml token length" (cons off nil)))
-          (let ((tlen (ad/u32 (cdr lr) 0)))
-            (if (fx> tlen 256)
-              (cons nil (cons "ggml token exceeds 256-byte limit" (cons off nil)))
-              (let ((sr (read-exact read-at fsize (fx+ off 4) tlen)))
-                (if (not (car sr))
-                  (cons nil (cons "truncated ggml token bytes" (cons off nil)))
-                  (read-vocab-loop read-at fsize (fx+ (fx+ off 4) tlen) (fx- rem 1) (cons (cdr sr) acc))))))))))
+          (let* ((tlen (ad/u32 (cdr lr) 0)) (ntot (fx+ tot tlen)))
+            (cond
+              ((fx> tlen 256)
+               (cons nil (cons "ggml token exceeds 256-byte limit" (cons off nil))))
+              ((fx> ntot max-blob)
+               (cons nil (cons "Whisper TOKENIZER section exceeds 48 MiB" (cons off nil))))
+              (t (let ((sr (read-exact read-at fsize (fx+ off 4) tlen)))
+                   (if (not (car sr))
+                     (cons nil (cons "truncated ggml token bytes" (cons off nil)))
+                     (read-vocab-loop read-at fsize (fx+ (fx+ off 4) tlen) (fx- rem 1)
+                                      ntot max-blob (cons (cdr sr) acc)))))))))))
 
   ;; Count exact occurrences of target in xs.
   (def- count-tok-occ ((xs (list str)) (target str) (acc i64)) -> i64
@@ -241,6 +246,7 @@
            (tr-s (find-tok-idx toks "<|transcribe|>" 0))
            (tl-s (find-tok-idx toks "<|translate|>" 0))
            (solm-s (find-tok-idx toks "<|startoflm|>" 0))
+           (nosp-s (find-tok-idx toks "<|nospeech|>" 0))
            (blank (if (fx> eot 0) (find-blank-idx toks eot 0) -1))
            (multi (if was-std (fx>= n-vocab 51865) (and (fx>= tr-s 0) (fx>= tl-s 0))))
            (tr (if multi tr-s 0))
@@ -269,9 +275,15 @@
              (not (fx= (count-tok-occ toks "<|0.00|>" 0) 1)))
          (cons nil (cons "Whisper vocab must contain each required control token exactly once" nil)))
         ((or (fx> (count-tok-occ toks "<|startoflm|>" 0) 1)
-             (and multi (or (not (fx= (count-tok-occ toks "<|transcribe|>" 0) 1))
-                            (not (fx= (count-tok-occ toks "<|translate|>" 0) 1)))))
+             (fx> (count-tok-occ toks "<|nospeech|>" 0) 1)
+             (fx> (count-tok-occ toks "<|transcribe|>" 0) 1)
+             (fx> (count-tok-occ toks "<|translate|>" 0) 1))
          (cons nil (cons "duplicate special control token in Whisper vocabulary" nil)))
+        ((or (and (fx>= solm-s 0) (not has-solm))
+             (and (fx>= nosp-s 0) (or (fx< nosp-s eot) (fx>= nosp-s fts)))
+             (and (or (fx>= tr-s 0) (fx>= tl-s 0))
+                  (or (fx< tr-s eot) (fx>= tr-s fts) (fx< tl-s eot) (fx>= tl-s fts))))
+         (cons nil (cons "misplaced or partial special control token in Whisper vocabulary" nil)))
         ((not (fx< (fx+ fts 50) n-vocab))
          (cons nil (cons "Whisper vocab has fewer than the 51 timestamp tokens max_initial_ts = 1.0 s needs" nil)))
         ((fx< blank 0)
@@ -297,13 +309,14 @@
         (if (fx<= d 0) (cons nil nil) (read-i32-dims s (fx+ off 4) (fx- rem 1) (cons d acc))))))
 
   ;; Stream tensor sequence [n_dims, name_len, ftype, dims[], name, raw_data]* until EOF (n_dims 0..4, 0 = scalar).
-  ;; Rejects unsupported types (including Q5_0, Q5_1) naming the tensor, duplicate names, and truncated payloads.
+  ;; Rejects unsupported types (including Q5_0, Q5_1) naming the tensor, duplicate names, >16384 tensors, and truncated payloads.
   (def- (read-tensors-eof !e) ((read-at (fn (i64 i64) str !e)) (fsize i64) (off i64)
-                               (seen (map str bool)) (acc (list GgmlTensor)))
+                               (cnt i64) (seen (map str bool)) (acc (list GgmlTensor)))
     -> (pair bool (pair str (list GgmlTensor))) !e
-    (if (fx= off fsize)
-      (cons t (cons "" (reverse acc)))
-      (let ((hr (read-exact read-at fsize off 12)))
+    (cond
+      ((fx= off fsize) (cons t (cons "" (reverse acc))))
+      ((fx>= cnt 16384) (cons nil (cons "ggml tensor count exceeds 16384 limit" nil)))
+      (t (let ((hr (read-exact read-at fsize off 12)))
         (if (not (car hr))
           (cons nil (cons "truncated ggml tensor header" nil))
           (let* ((h (cdr hr))
@@ -335,8 +348,8 @@
                                  (cons nil (cons (cat "invalid tensor geometry on ggml tensor '" (cat nm "'")) nil)))
                                 ((fx> nb (fx- fsize doff))
                                  (cons nil (cons (cat "truncated payload on ggml tensor '" (cat nm "'")) nil)))
-                                (t (read-tensors-eof read-at fsize (fx+ doff nb) (put seen nm t)
-                                                     (cons (make-ggmltensor nm (cdr dm) dt doff nb) acc)))))))))))))))))
+                                (t (read-tensors-eof read-at fsize (fx+ doff nb) (fx+ cnt 1) (put seen nm t)
+                                                     (cons (make-ggmltensor nm (cdr dm) dt doff nb) acc))))))))))))))))))
 
   ;; Parse Whisper ggml header (48 bytes) + mel filters + vocab + tensor directory via effect-polymorphic reader.
   (def (ggml-stream-whisper !e) ((read-at (fn (i64 i64) str !e)) (fsize i64))
@@ -393,7 +406,8 @@
                   (or (fx< nv 51864)
                       (not (if multi (fx= ntok 50257) (or (fx= ntok 50256) (fx= ntok 50257))))))
              (cons nil (cons "Whisper n_tokens < n_vocab requires the standard vocabulary (50256 or 50257 base tokens for n_vocab 51864, 50257 for n_vocab >= 51865)" nil)))
-            (t (let ((vr (read-vocab-loop read-at fsize (fx+ voff 4) ntok nil)))
+            (t (let* ((max-blob (fx- 50331648 (fx+ 32 (fx* nv 12))))
+                      (vr (read-vocab-loop read-at fsize (fx+ voff 4) ntok 0 max-blob nil)))
                  (if (not (car vr))
                    (cons nil (cons (car (cdr vr)) nil))
                    (let* ((was-std (fx< ntok nv))
@@ -418,7 +432,7 @@
       (if (not (car dm))
         (cons nil (cons (car (cdr dm)) nil))
         (let ((wm (cdr (cdr dm)))
-              (tr (read-tensors-eof read-at fsize toff (map) nil)))
+              (tr (read-tensors-eof read-at fsize toff 0 (map) nil)))
           (cond
             ((or (not (car tr)) (null wm))
              (cons nil (cons (car (cdr tr)) nil)))
@@ -530,7 +544,7 @@
              (let ((vh (read-vad-header read-at fsize)))
                (if (not (car vh))
                  (cons nil (cons (car (cdr vh)) nil))
-                 (let ((tr (read-tensors-eof read-at fsize (car (cdr (cdr vh))) (map) nil)))
+                 (let ((tr (read-tensors-eof read-at fsize (car (cdr (cdr vh))) 0 (map) nil)))
                    (cond
                      ((not (car tr)) (cons nil (cons (car (cdr tr)) nil)))
                      ((null (cdr (cdr tr))) (cons nil (cons "Silero VAD ggml contains zero tensors" nil)))
