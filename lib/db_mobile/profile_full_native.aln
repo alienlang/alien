@@ -56,7 +56,8 @@
     (cons (if (null nc)
             nil
             (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
-                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)))
+                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)
+                                  (fstep/fullstate-owner-inc-id st)))
           (cdr pr0))))
 
 ;; Stateful direct PK range scan callback bridging FullState to fast-range-body-vcache.
@@ -68,7 +69,8 @@
     (cons (if (null nc)
             nil
             (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
-                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)))
+                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)
+                                  (fstep/fullstate-owner-inc-id st)))
           (cdr pr0))))
 
 ;; Zero-GC read-only arena fast path for `OP-VECTOR-SEARCH` (returns `rlen > 0` on hit, or `-999` to fall back).
