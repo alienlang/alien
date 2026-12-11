@@ -32,7 +32,7 @@
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
 
   ;; Checks finiteness of lanes [i, n) with a single unboxed loop.
-  (def- scan-fin ((v f64-vec) (i i64) (n i64)) -> bool
+  (def- scan-fin ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (fin? (f64-vec-ref v i))) nil)
@@ -81,14 +81,14 @@
   (def- stg1 ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let ((x (f64+ (f64-vec-ref y i) (f64* (f64+ 0.0 (f64* (f64/ 1.0 5.0) (f64-vec-ref k0 i))) h))))
+      (let ((x (f64+ (f64-vec-ref y i) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref k0 i))) h))))
         (stg1 y k0 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
   ;; Stage 2 input y + (3/40 * k0 + 9/40 * k1) * h with fused finiteness check.
   (def- stg2 ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a (f64+ (f64+ 0.0 (f64* (f64/ 3.0 40.0) (f64-vec-ref k0 i))) (f64* (f64/ 9.0 40.0) (f64-vec-ref k1 i))))
+      (let* ((a (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref k0 i))) (f64* 0.225 (f64-vec-ref k1 i))))
              (x (f64+ (f64-vec-ref y i) (f64* a h))))
         (stg2 y k0 k1 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
@@ -97,8 +97,8 @@
       -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* (f64/ 44.0 45.0) (f64-vec-ref k0 i))) (f64* (f64/ -56.0 15.0) (f64-vec-ref k1 i))))
-             (a (f64+ a0 (f64* (f64/ 32.0 9.0) (f64-vec-ref k2 i))))
+      (let* ((a0 (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref k0 i))) (f64* -3.7333333333333334 (f64-vec-ref k1 i))))
+             (a (f64+ a0 (f64* 3.5555555555555554 (f64-vec-ref k2 i))))
              (x (f64+ (f64-vec-ref y i) (f64* a h))))
         (stg3 y k0 k1 k2 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
@@ -107,10 +107,10 @@
               (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* (f64/ 19372.0 6561.0) (f64-vec-ref k0 i)))
-                       (f64* (f64/ -25360.0 2187.0) (f64-vec-ref k1 i))))
-             (a1 (f64+ a0 (f64* (f64/ 64448.0 6561.0) (f64-vec-ref k2 i))))
-             (a (f64+ a1 (f64* (f64/ -212.0 729.0) (f64-vec-ref k3 i))))
+      (let* ((a0 (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref k0 i)))
+                       (f64* -11.595793324188385 (f64-vec-ref k1 i))))
+             (a1 (f64+ a0 (f64* 9.822892851699436 (f64-vec-ref k2 i))))
+             (a (f64+ a1 (f64* -0.2908093278463649 (f64-vec-ref k3 i))))
              (x (f64+ (f64-vec-ref y i) (f64* a h))))
         (stg4 y k0 k1 k2 k3 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
@@ -119,11 +119,11 @@
               (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* (f64/ 9017.0 3168.0) (f64-vec-ref k0 i)))
-                       (f64* (f64/ -355.0 33.0) (f64-vec-ref k1 i))))
-             (a1 (f64+ a0 (f64* (f64/ 46732.0 5247.0) (f64-vec-ref k2 i))))
-             (a2 (f64+ a1 (f64* (f64/ 49.0 176.0) (f64-vec-ref k3 i))))
-             (a (f64+ a2 (f64* (f64/ -5103.0 18656.0) (f64-vec-ref k4 i))))
+      (let* ((a0 (f64+ (f64+ 0.0 (f64* 2.8462752525252526 (f64-vec-ref k0 i)))
+                       (f64* -10.757575757575758 (f64-vec-ref k1 i))))
+             (a1 (f64+ a0 (f64* 8.906422717743473 (f64-vec-ref k2 i))))
+             (a2 (f64+ a1 (f64* 0.2784090909090909 (f64-vec-ref k3 i))))
+             (a (f64+ a2 (f64* -0.2735313036020583 (f64-vec-ref k4 i))))
              (x (f64+ (f64-vec-ref y i) (f64* a h))))
         (stg5 y k0 k1 k2 k3 k4 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
@@ -132,11 +132,11 @@
               (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* (f64/ 35.0 384.0) (f64-vec-ref k0 i)))
-                       (f64* (f64/ 500.0 1113.0) (f64-vec-ref k2 i))))
-             (a1 (f64+ a0 (f64* (f64/ 125.0 192.0) (f64-vec-ref k3 i))))
-             (a2 (f64+ a1 (f64* (f64/ -2187.0 6784.0) (f64-vec-ref k4 i))))
-             (a (f64+ a2 (f64* (f64/ 11.0 84.0) (f64-vec-ref k5 i))))
+      (let* ((a0 (f64+ (f64+ 0.0 (f64* 0.09114583333333333 (f64-vec-ref k0 i)))
+                       (f64* 0.44923629829290207 (f64-vec-ref k2 i))))
+             (a1 (f64+ a0 (f64* 0.6510416666666666 (f64-vec-ref k3 i))))
+             (a2 (f64+ a1 (f64* -0.322376179245283 (f64-vec-ref k4 i))))
+             (a (f64+ a2 (f64* 0.13095238095238096 (f64-vec-ref k5 i))))
              (x (f64+ (f64-vec-ref y i) (f64* a h))))
         (stg6 y k0 k2 k3 k4 k5 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
@@ -144,24 +144,24 @@
   (def- err-vec-loop ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                       (h f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
-      (let* ((e0 (f64+ (f64+ 0.0 (f64* (f64/ -71.0 57600.0) (f64-vec-ref k0 i)))
-                       (f64* (f64/ 71.0 16695.0) (f64-vec-ref k2 i))))
-             (e1 (f64+ e0 (f64* (f64/ -71.0 1920.0) (f64-vec-ref k3 i))))
-             (e2 (f64+ e1 (f64* (f64/ 17253.0 339200.0) (f64-vec-ref k4 i))))
-             (e3 (f64+ e2 (f64* (f64/ -22.0 525.0) (f64-vec-ref k5 i))))
-             (ev (f64* (f64+ e3 (f64* (f64/ 1.0 40.0) (f64-vec-ref k6 i))) h)))
+      (let* ((e0 (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref k0 i)))
+                       (f64* 0.0042527702905061394 (f64-vec-ref k2 i))))
+             (e1 (f64+ e0 (f64* -0.03697916666666667 (f64-vec-ref k3 i))))
+             (e2 (f64+ e1 (f64* 0.05086379716981132 (f64-vec-ref k4 i))))
+             (e3 (f64+ e2 (f64* -0.0419047619047619 (f64-vec-ref k5 i))))
+             (ev (f64* (f64+ e3 (f64* 0.025 (f64-vec-ref k6 i))) h)))
         (err-vec-loop k0 k2 k3 k4 k5 k6 h (f64-vec-set out i ev) (fx+ i 1) n))))
 
   ;; Fused sum of squared error ratios (e[i] / (atol + rtol * max(|y[i]|, |y1[i]|)))^2 with zero boxing and BCE.
   (def- err-sq-loop ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                      (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
-      (let* ((e0 (f64+ (f64+ 0.0 (f64* (f64/ -71.0 57600.0) (f64-vec-ref k0 i)))
-                       (f64* (f64/ 71.0 16695.0) (f64-vec-ref k2 i))))
-             (e1 (f64+ e0 (f64* (f64/ -71.0 1920.0) (f64-vec-ref k3 i))))
-             (e2 (f64+ e1 (f64* (f64/ 17253.0 339200.0) (f64-vec-ref k4 i))))
-             (e3 (f64+ e2 (f64* (f64/ -22.0 525.0) (f64-vec-ref k5 i))))
-             (ev (f64* (f64+ e3 (f64* (f64/ 1.0 40.0) (f64-vec-ref k6 i))) h))
+      (let* ((e0 (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref k0 i)))
+                       (f64* 0.0042527702905061394 (f64-vec-ref k2 i))))
+             (e1 (f64+ e0 (f64* -0.03697916666666667 (f64-vec-ref k3 i))))
+             (e2 (f64+ e1 (f64* 0.05086379716981132 (f64-vec-ref k4 i))))
+             (e3 (f64+ e2 (f64* -0.0419047619047619 (f64-vec-ref k5 i))))
+             (ev (f64* (f64+ e3 (f64* 0.025 (f64-vec-ref k6 i))) h))
              (yi (f64-vec-ref y i)) (ay (if (f64< yi 0.0) (f64- 0.0 yi) yi))
              (y1i (f64-vec-ref y1 i)) (ay1 (if (f64< y1i 0.0) (f64- 0.0 y1i) y1i))
              (mx (if (f64> ay ay1) ay ay1))
@@ -169,12 +169,12 @@
              (q (if (and (f64= ev 0.0) (f64= s 0.0)) 0.0 (f64/ ev s))))
         (err-sq-loop k0 k2 k3 k4 k5 k6 y y1 h rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
 
-  ;; Scaled RMS error norm from direct stage vectors (rescaled fallback only when ss leaves safe range).
+  ;; Scaled RMS error norm from direct stage vectors (precomputed sqrt_n from cfg avoids per-step (f64 n) + f64sqrt).
   (def- step-err ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
-                  (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (n i64)) -> f64
+                  (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (sqrt-n f64) (n i64)) -> f64
     (let ((ss (err-sq-loop k0 k2 k3 k4 k5 k6 y y1 h rtol atol 0 n 0.0)))
       (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
-        (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
+        (f64/ (f64sqrt ss) sqrt-n)
         (oc/err-norm (err-vec-loop k0 k2 k3 k4 k5 k6 h (f64-vec-make n 0.0) 0 n) y y1 rtol atol))))
 
   ;; Single-pass Shampine 4th-order dense output yold + h * (x*q0 + x^2*q1 + x^3*q2 + x^4*q3) directly from k0..k6.
@@ -185,51 +185,51 @@
       (let* ((v0 (f64-vec-ref k0 i)) (v2 (f64-vec-ref k2 i)) (v3 (f64-vec-ref k3 i))
              (v4 (f64-vec-ref k4 i)) (v5 (f64-vec-ref k5 i)) (v6 (f64-vec-ref k6 i))
              (q0 (f64+ (f64* 1.0 v0) 0.0))
-             (q1 (f64+ (f64* (f64/ 40617522.0 29380423.0) v6)
-                   (f64+ (f64* (f64/ -282668133.0 205662961.0) v5)
-                     (f64+ (f64* (f64/ 127303824393.0 49829197408.0) v4)
-                       (f64+ (f64* (f64/ -1754552775.0 470086768.0) v3)
-                         (f64+ (f64* (f64/ 131558114200.0 32700410799.0) v2)
-                           (f64+ (f64* (f64/ -8048581381.0 2820520608.0) v0) 0.0)))))))
-             (q2 (f64+ (f64* (f64/ -110615467.0 29380423.0) v6)
-                   (f64+ (f64* (f64/ 2019193451.0 616988883.0) v5)
-                     (f64+ (f64* (f64/ -318862633887.0 49829197408.0) v4)
-                       (f64+ (f64* (f64/ 14199869525.0 1410260304.0) v3)
-                         (f64+ (f64* (f64/ -68118460800.0 10900136933.0) v2)
-                           (f64+ (f64* (f64/ 8663915743.0 2820520608.0) v0) 0.0)))))))
-             (q3 (f64+ (f64* (f64/ 69997945.0 29380423.0) v6)
-                   (f64+ (f64* (f64/ -1453857185.0 822651844.0) v5)
-                     (f64+ (f64* (f64/ 701980252875.0 199316789632.0) v4)
-                       (f64+ (f64* (f64/ -10690763975.0 1880347072.0) v3)
-                         (f64+ (f64* (f64/ 87487479700.0 32700410799.0) v2)
-                           (f64+ (f64* (f64/ -12715105075.0 11282082432.0) v0) 0.0)))))))
+             (q1 (f64+ (f64* 1.3824689317781436 v6)
+                   (f64+ (f64* -1.3744241142186024 v5)
+                     (f64+ (f64* 2.5548038301849423 v4)
+                       (f64+ (f64* -3.7324019615885042 v3)
+                         (f64+ (f64* 4.023133379230305 v2)
+                           (f64+ (f64* -2.8535800653862835 v0) 0.0)))))))
+             (q2 (f64+ (f64* -3.764937863556287 v6)
+                   (f64+ (f64* 3.272657752246729 v5)
+                     (f64+ (f64* -6.399112377351017 v4)
+                       (f64+ (f64* 10.068970589843675 v3)
+                         (f64+ (f64* -6.249321565289 v2)
+                           (f64+ (f64* 3.0717434641059005 v0) 0.0)))))))
+             (q3 (f64+ (f64* 2.382468931778144 v6)
+                   (f64+ (f64* -1.7672812570757455 v5)
+                     (f64+ (f64* 3.5219323679207912 v4)
+                       (f64+ (f64* -5.685526961588504 v3)
+                         (f64+ (f64* 2.675424484351598 v2)
+                           (f64+ (f64* -1.1270175653862835 v0) 0.0)))))))
              (acc (f64+ (f64* x4 q3) (f64+ (f64* x3 q2) (f64+ (f64* x2 q1) (f64* q0 x)))))
              (val (f64+ (f64* h acc) (f64-vec-ref yold i))))
         (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-set out i val) (fx+ i 1) n))))
 
-  ;; Exact AVX2/FMA3 dense interpolant for n >= 4 over separate stage vectors (bit-exact with lincomb/axpy).
+  ;; Exact AVX2/FMA3 dense interpolant for n >= 4 using in-place !f64-vec accumulators (5 allocations instead of 26!).
   (def- dense-eval-axpy ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                          (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (n i64)) -> f64-vec
-    (let* ((q0 (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0)))
-           (q1 (f64-vec-axpy (f64/ 40617522.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ -282668133.0 205662961.0) k5
-                   (f64-vec-axpy (f64/ 127303824393.0 49829197408.0) k4
-                     (f64-vec-axpy (f64/ -1754552775.0 470086768.0) k3
-                       (f64-vec-axpy (f64/ 131558114200.0 32700410799.0) k2
-                         (f64-vec-axpy (f64/ -8048581381.0 2820520608.0) k0 (f64-vec-make n 0.0))))))))
-           (q2 (f64-vec-axpy (f64/ -110615467.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ 2019193451.0 616988883.0) k5
-                   (f64-vec-axpy (f64/ -318862633887.0 49829197408.0) k4
-                     (f64-vec-axpy (f64/ 14199869525.0 1410260304.0) k3
-                       (f64-vec-axpy (f64/ -68118460800.0 10900136933.0) k2
-                         (f64-vec-axpy (f64/ 8663915743.0 2820520608.0) k0 (f64-vec-make n 0.0))))))))
-           (q3 (f64-vec-axpy (f64/ 69997945.0 29380423.0) k6
-                 (f64-vec-axpy (f64/ -1453857185.0 822651844.0) k5
-                   (f64-vec-axpy (f64/ 701980252875.0 199316789632.0) k4
-                     (f64-vec-axpy (f64/ -10690763975.0 1880347072.0) k3
-                       (f64-vec-axpy (f64/ 87487479700.0 32700410799.0) k2
-                         (f64-vec-axpy (f64/ -12715105075.0 11282082432.0) k0 (f64-vec-make n 0.0))))))))
-           (acc (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
+    (let* (((q0 !f64-vec) (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0)))
+           ((q1 !f64-vec) (f64-vec-axpy 1.3824689317781436 k6
+                 (f64-vec-axpy -1.3744241142186024 k5
+                   (f64-vec-axpy 2.5548038301849423 k4
+                     (f64-vec-axpy -3.7324019615885042 k3
+                       (f64-vec-axpy 4.023133379230305 k2
+                         (f64-vec-axpy -2.8535800653862835 k0 (f64-vec-make n 0.0))))))))
+           ((q2 !f64-vec) (f64-vec-axpy -3.764937863556287 k6
+                 (f64-vec-axpy 3.272657752246729 k5
+                   (f64-vec-axpy -6.399112377351017 k4
+                     (f64-vec-axpy 10.068970589843675 k3
+                       (f64-vec-axpy -6.249321565289 k2
+                         (f64-vec-axpy 3.0717434641059005 k0 (f64-vec-make n 0.0))))))))
+           ((q3 !f64-vec) (f64-vec-axpy 2.382468931778144 k6
+                 (f64-vec-axpy -1.7672812570757455 k5
+                   (f64-vec-axpy 3.5219323679207912 k4
+                     (f64-vec-axpy -5.685526961588504 k3
+                       (f64-vec-axpy 2.675424484351598 k2
+                         (f64-vec-axpy -1.1270175653862835 k0 (f64-vec-make n 0.0))))))))
+           ((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
       (f64-vec-axpy h acc yold)))
 
   ;; Emits dense output rows and times for every t-eval lane from ti at or before tnew (direction dir).
@@ -324,43 +324,43 @@
                 (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1)) (y2 (f64-vec-ref y 2))
                 (k00 (f64-vec-ref k0 0)) (k01 (f64-vec-ref k0 1)) (k02 (f64-vec-ref k0 2)))
            (with-stg3 f k1 k10 k11 k12
-             (f64+ y0 (f64* (f64+ 0.0 (f64* (f64/ 1.0 5.0) k00)) h))
-             (f64+ y1 (f64* (f64+ 0.0 (f64* (f64/ 1.0 5.0) k01)) h))
-             (f64+ y2 (f64* (f64+ 0.0 (f64* (f64/ 1.0 5.0) k02)) h))
-             (f64+ tc (f64* (f64/ 1.0 5.0) h))
+             (f64+ y0 (f64* (f64+ 0.0 (f64* 0.2 k00)) h))
+             (f64+ y1 (f64* (f64+ 0.0 (f64* 0.2 k01)) h))
+             (f64+ y2 (f64* (f64+ 0.0 (f64* 0.2 k02)) h))
+             (f64+ tc (f64* 0.2 h))
              (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) nfev)
              (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
              (with-stg3 f k2 k20 k21 k22
-               (f64+ y0 (f64* (f64+ (f64+ 0.0 (f64* (f64/ 3.0 40.0) k00)) (f64* (f64/ 9.0 40.0) k10)) h))
-               (f64+ y1 (f64* (f64+ (f64+ 0.0 (f64* (f64/ 3.0 40.0) k01)) (f64* (f64/ 9.0 40.0) k11)) h))
-               (f64+ y2 (f64* (f64+ (f64+ 0.0 (f64* (f64/ 3.0 40.0) k02)) (f64* (f64/ 9.0 40.0) k12)) h))
-               (f64+ tc (f64* (f64/ 3.0 10.0) h))
+               (f64+ y0 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k00)) (f64* 0.225 k10)) h))
+               (f64+ y1 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k01)) (f64* 0.225 k11)) h))
+               (f64+ y2 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k02)) (f64* 0.225 k12)) h))
+               (f64+ tc (f64* 0.3 h))
                (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
                (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
                (with-stg3 f k3 k30 k31 k32
-                 (f64+ y0 (f64* (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 44.0 45.0) k00)) (f64* (f64/ -56.0 15.0) k10)) (f64* (f64/ 32.0 9.0) k20)) h))
-                 (f64+ y1 (f64* (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 44.0 45.0) k01)) (f64* (f64/ -56.0 15.0) k11)) (f64* (f64/ 32.0 9.0) k21)) h))
-                 (f64+ y2 (f64* (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 44.0 45.0) k02)) (f64* (f64/ -56.0 15.0) k12)) (f64* (f64/ 32.0 9.0) k22)) h))
-                 (f64+ tc (f64* (f64/ 4.0 5.0) h))
+                 (f64+ y0 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k00)) (f64* -3.7333333333333334 k10)) (f64* 3.5555555555555554 k20)) h))
+                 (f64+ y1 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k01)) (f64* -3.7333333333333334 k11)) (f64* 3.5555555555555554 k21)) h))
+                 (f64+ y2 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k02)) (f64* -3.7333333333333334 k12)) (f64* 3.5555555555555554 k22)) h))
+                 (f64+ tc (f64* 0.8 h))
                  (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
                  (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
                  (with-stg3 f k4 k40 k41 k42
-                   (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 19372.0 6561.0) k00)) (f64* (f64/ -25360.0 2187.0) k10)) (f64* (f64/ 64448.0 6561.0) k20)) (f64* (f64/ -212.0 729.0) k30)) h))
-                   (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 19372.0 6561.0) k01)) (f64* (f64/ -25360.0 2187.0) k11)) (f64* (f64/ 64448.0 6561.0) k21)) (f64* (f64/ -212.0 729.0) k31)) h))
-                   (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 19372.0 6561.0) k02)) (f64* (f64/ -25360.0 2187.0) k12)) (f64* (f64/ 64448.0 6561.0) k22)) (f64* (f64/ -212.0 729.0) k32)) h))
-                   (f64+ tc (f64* (f64/ 8.0 9.0) h))
+                   (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k00)) (f64* -11.595793324188385 k10)) (f64* 9.822892851699436 k20)) (f64* -0.2908093278463649 k30)) h))
+                   (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k01)) (f64* -11.595793324188385 k11)) (f64* 9.822892851699436 k21)) (f64* -0.2908093278463649 k31)) h))
+                   (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k02)) (f64* -11.595793324188385 k12)) (f64* 9.822892851699436 k22)) (f64* -0.2908093278463649 k32)) h))
+                   (f64+ tc (f64* 0.8888888888888888 h))
                    (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
                    (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
                    (with-stg3 f k5 k50 k51 k52
-                     (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 9017.0 3168.0) k00)) (f64* (f64/ -355.0 33.0) k10)) (f64* (f64/ 46732.0 5247.0) k20)) (f64* (f64/ 49.0 176.0) k30)) (f64* (f64/ -5103.0 18656.0) k40)) h))
-                     (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 9017.0 3168.0) k01)) (f64* (f64/ -355.0 33.0) k11)) (f64* (f64/ 46732.0 5247.0) k21)) (f64* (f64/ 49.0 176.0) k31)) (f64* (f64/ -5103.0 18656.0) k41)) h))
-                     (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 9017.0 3168.0) k02)) (f64* (f64/ -355.0 33.0) k12)) (f64* (f64/ 46732.0 5247.0) k22)) (f64* (f64/ 49.0 176.0) k32)) (f64* (f64/ -5103.0 18656.0) k42)) h))
+                     (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k00)) (f64* -10.757575757575758 k10)) (f64* 8.906422717743473 k20)) (f64* 0.2784090909090909 k30)) (f64* -0.2735313036020583 k40)) h))
+                     (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k01)) (f64* -10.757575757575758 k11)) (f64* 8.906422717743473 k21)) (f64* 0.2784090909090909 k31)) (f64* -0.2735313036020583 k41)) h))
+                     (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k02)) (f64* -10.757575757575758 k12)) (f64* 8.906422717743473 k22)) (f64* 0.2784090909090909 k32)) (f64* -0.2735313036020583 k42)) h))
                      t5
                      (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
                      (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
-                     (let* ((yn0 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 35.0 384.0) k00)) (f64* (f64/ 500.0 1113.0) k20)) (f64* (f64/ 125.0 192.0) k30)) (f64* (f64/ -2187.0 6784.0) k40)) (f64* (f64/ 11.0 84.0) k50)) h)))
-                            (yn1 (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 35.0 384.0) k01)) (f64* (f64/ 500.0 1113.0) k21)) (f64* (f64/ 125.0 192.0) k31)) (f64* (f64/ -2187.0 6784.0) k41)) (f64* (f64/ 11.0 84.0) k51)) h)))
-                            (yn2 (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 35.0 384.0) k02)) (f64* (f64/ 500.0 1113.0) k22)) (f64* (f64/ 125.0 192.0) k32)) (f64* (f64/ -2187.0 6784.0) k42)) (f64* (f64/ 11.0 84.0) k52)) h)))
+                     (let* ((yn0 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k00)) (f64* 0.44923629829290207 k20)) (f64* 0.6510416666666666 k30)) (f64* -0.322376179245283 k40)) (f64* 0.13095238095238096 k50)) h)))
+                            (yn1 (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k01)) (f64* 0.44923629829290207 k21)) (f64* 0.6510416666666666 k31)) (f64* -0.322376179245283 k41)) (f64* 0.13095238095238096 k51)) h)))
+                            (yn2 (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k02)) (f64* 0.44923629829290207 k22)) (f64* 0.6510416666666666 k32)) (f64* -0.322376179245283 k42)) (f64* 0.13095238095238096 k52)) h)))
                             (yn (pack3 yn0 yn1 yn2)))
                        (if (fx= (f64-vec-len yn) 0)
                          (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
@@ -370,9 +370,9 @@
                              (let ((k60 (f64-vec-ref k6 0)) (k61 (f64-vec-ref k6 1)) (k62 (f64-vec-ref k6 2)))
                                (if (not (f64= (f64+ (f64+ (f64- k60 k60) (f64- k61 k61)) (f64- k62 k62)) 0.0))
                                  (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))
-                                 (let* ((e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ -71.0 57600.0) k00)) (f64* (f64/ 71.0 16695.0) k20)) (f64* (f64/ -71.0 1920.0) k30)) (f64* (f64/ 17253.0 339200.0) k40)) (f64* (f64/ -22.0 525.0) k50)) (f64* (f64/ 1.0 40.0) k60)) h))
-                                        (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ -71.0 57600.0) k01)) (f64* (f64/ 71.0 16695.0) k21)) (f64* (f64/ -71.0 1920.0) k31)) (f64* (f64/ 17253.0 339200.0) k41)) (f64* (f64/ -22.0 525.0) k51)) (f64* (f64/ 1.0 40.0) k61)) h))
-                                        (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ -71.0 57600.0) k02)) (f64* (f64/ 71.0 16695.0) k22)) (f64* (f64/ -71.0 1920.0) k32)) (f64* (f64/ 17253.0 339200.0) k42)) (f64* (f64/ -22.0 525.0) k52)) (f64* (f64/ 1.0 40.0) k62)) h))
+                                 (let* ((e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k00)) (f64* 0.0042527702905061394 k20)) (f64* -0.03697916666666667 k30)) (f64* 0.05086379716981132 k40)) (f64* -0.0419047619047619 k50)) (f64* 0.025 k60)) h))
+                                        (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k01)) (f64* 0.0042527702905061394 k21)) (f64* -0.03697916666666667 k31)) (f64* 0.05086379716981132 k41)) (f64* -0.0419047619047619 k51)) (f64* 0.025 k61)) h))
+                                        (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k02)) (f64* 0.0042527702905061394 k22)) (f64* -0.03697916666666667 k32)) (f64* 0.05086379716981132 k42)) (f64* -0.0419047619047619 k52)) (f64* 0.025 k62)) h))
                                         (rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
                                         (s0 (f64+ atol (f64* (maxf (absf y0) (absf yn0)) rtol)))
                                         (s1 (f64+ atol (f64* (maxf (absf y1) (absf yn1)) rtol)))
@@ -382,7 +382,7 @@
                                         (q2 (if (and (f64= e2 0.0) (f64= s2 0.0)) 0.0 (f64/ e2 s2)))
                                         (ss (f64+ (f64+ (f64+ 0.0 (f64* q0 q0)) (f64* q1 q1)) (f64* q2 q2)))
                                         (err (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
-                                               (f64/ (f64sqrt ss) (f64sqrt 3.0))
+                                               (f64/ (f64sqrt ss) 1.7320508075688772)
                                                (oc/err-norm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 e0) 1 e1) 2 e2) y yn rtol atol)))
                                         (beta (f64-vec-ref cfg 5)))
                                    (if (f64< err 1.0)
@@ -419,10 +419,10 @@
              (with-stgn f n k2 (stg2 y k0 k1 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 3.0 10.0) h))
                (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
                (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
-               (with-stgn f n k3 (stg3 y k0 k1 k2 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 4.0 5.0) h))
+               (with-stgn f n k3 (stg3 y k0 k1 k2 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8 h))
                  (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
                  (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
-                 (with-stgn f n k4 (stg4 y k0 k1 k2 k3 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 8.0 9.0) h))
+                 (with-stgn f n k4 (stg4 y k0 k1 k2 k3 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8888888888888888 h))
                    (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
                    (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
                    (with-stgn f n k5 (stg5 y k0 k1 k2 k3 k4 h (f64-vec-make n 0.0) 0 n 0.0) t5
@@ -434,7 +434,7 @@
                          (let ((k6 (f t5 y1)))
                            (if (not (and (fx= (f64-vec-len k6) n) (vec-fin? k6 n)))
                              (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))
-                             (let* ((err (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3) n))
+                             (let* ((err (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3) (f64-vec-ref cfg 6) n))
                                     (beta (f64-vec-ref cfg 5)))
                                (if (f64< err 1.0)
                                  (let* ((fac0 (accept-factor err errold beta))
@@ -455,11 +455,11 @@
       (vec i rows ts)
       (emit-start te (fx+ i 1) t0 y0 (cons y0 rows) (cons t0 ts))))
 
-  ;; Packs invariant f64 integration options [t1 dir rtol atol max-step beta] into one flat f64-vec.
-  (def- make-cfg ((t1 f64) (dir f64) (opts oc/OdeOpts)) -> f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+  ;; Packs invariant f64 integration options [t1 dir rtol atol max-step beta sqrt-n] into one flat f64-vec.
+  (def- make-cfg ((t1 f64) (dir f64) (opts oc/OdeOpts) (n i64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 7 0.0)
       0 t1) 1 dir) 2 (oc/odeopts-rtol opts)) 3 (oc/odeopts-atol opts)) 4 (oc/odeopts-max-step opts))
-      5 (oc/odeopts-beta opts)))
+      5 (oc/odeopts-beta opts)) 6 (f64sqrt (f64 n))))
 
   ;; Integrates y' = f(t, y) from t0 to t1 (either direction) with adaptive Dormand-Prince RK45, returning the
   ;; states at t-eval (or at every accepted step when t-eval is empty); Err only for invalid arguments.
@@ -485,7 +485,7 @@
                  (match (car hs)
                    ((res/None) (res/Ok (pack-out out0 n 3 (fx+ 1 (cdr hs)) 0 0)))
                    ((res/Some h0)
-                    (let ((pb (vec f (make-cfg t1 dir opts) (oc/odeopts-max-steps opts) te te-len n))
+                    (let ((pb (vec f (make-cfg t1 dir opts n) (oc/odeopts-max-steps opts) te te-len n))
                           (h0f (f64+ h0 0.0)))
                       (res/Ok (if (fx= n 3)
                                 (rk-loop3 pb out0 t0 h0f 1.0e-4 nil y0 f0 0 0 (fx+ 1 (cdr hs)))

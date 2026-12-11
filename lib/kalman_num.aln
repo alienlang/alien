@@ -14,7 +14,7 @@
   (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
 
   ;; Scans lanes for NaN/Inf only when the AVX2 vector sum is non-finite.
-  (def- fin-scan ((a f64-vec) (i i64) (n i64)) -> bool
+  (def- fin-scan ((a &f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (fin? (f64-vec-ref a i))) nil)
@@ -25,13 +25,13 @@
     (if (fin? (f64-vec-sum a)) t (fin-scan a 0 (f64-vec-len a))))
 
   ;; Accumulates a unit-stride row product in a fixed left-to-right order.
-  (def- dot-unit ((a f64-vec) (b f64-vec) (ai i64) (bi i64) (k i64) (len i64) (acc f64)) -> f64
+  (def- dot-unit ((a &f64-vec) (b &f64-vec) (ai i64) (bi i64) (k i64) (len i64) (acc f64)) -> f64
     (if (fx>= k len) acc
       (dot-unit a b (fx+ ai 1) (fx+ bi 1) (fx+ k 1) len
         (f64+ acc (f64* (f64-vec-ref a ai) (f64-vec-ref b bi))))))
 
   ;; Accumulates a row/strided-column product in a fixed order on both backends.
-  (def- mul-dot ((a f64-vec) (b f64-vec) (i i64) (j i64) (end i64) (stride i64) (acc f64)) -> f64
+  (def- mul-dot ((a &f64-vec) (b &f64-vec) (i i64) (j i64) (end i64) (stride i64) (acc f64)) -> f64
     (if (fx>= i end) acc
       (mul-dot a b (fx+ i 1) (fx+ j stride) end stride
         (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j))))))
@@ -49,8 +49,14 @@
   (def (dot-n N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
     (dot-n-loop a b 0 0.0))
 
+  ;; Unit-stride matrix-vector product A * x (cols == 1 fast path for mm).
+  (def- mv-loop ((a &f64-vec) (b &f64-vec) (inner i64) (r-off i64) (i i64) (rows i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i rows) out
+      (mv-loop a b inner (fx+ r-off inner) (fx+ i 1) rows
+        (f64-vec-set out i (dot-unit a b r-off 0 0 inner 0.0)))))
+
   ;; Iterates row-major cells for A*B, avoiding intermediate transpose allocations.
-  (def- mm-loop ((a f64-vec) (b f64-vec) (inner i64) (cols i64) (r-off i64) (c i64)
+  (def- mm-loop ((a &f64-vec) (b &f64-vec) (inner i64) (cols i64) (r-off i64) (c i64)
                  (i i64) (total i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i total) out
       (let* ((d (mul-dot a b r-off c (fx+ r-off inner) cols 0.0)) (j (fx+ c 1))
@@ -60,7 +66,7 @@
           (mm-loop a b inner cols (fx+ r-off inner) 0 (fx+ i 1) total o1)))))
 
   ;; Iterates row-major cells for A*B^T with unit-stride inner dot products.
-  (def- mt-loop ((a f64-vec) (b f64-vec) (inner i64) (cols i64) (r-off i64) (c-off i64) (c i64)
+  (def- mt-loop ((a &f64-vec) (b &f64-vec) (inner i64) (cols i64) (r-off i64) (c-off i64) (c i64)
                  (i i64) (total i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i total) out
       (let* ((d (dot-unit a b r-off c-off 0 inner 0.0)) (j (fx+ c 1))
@@ -69,10 +75,12 @@
           (mt-loop a b inner cols r-off (fx+ c-off inner) j (fx+ i 1) total o1)
           (mt-loop a b inner cols (fx+ r-off inner) 0 0 (fx+ i 1) total o1)))))
 
-  ;; Computes A*B in prevalidated rectangular workspaces.
+  ;; Computes A*B in prevalidated rectangular workspaces (unit-stride fast path for matrix-vector cols == 1).
   (def mm ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
-    (let ((total (fx* rows cols)))
-      (mm-loop a b inner cols 0 0 0 total (f64-vec-make total 0.0))))
+    (if (fx= cols 1)
+      (mv-loop a b inner 0 0 rows (f64-vec-make rows 0.0))
+      (let ((total (fx* rows cols)))
+        (mm-loop a b inner cols 0 0 0 total (f64-vec-make total 0.0)))))
 
   ;; Computes A*B^T, with B stored in its original row-major shape.
   (def mt ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
