@@ -1,6 +1,35 @@
 /* AMUIKitHostChrome.h -- SF Symbols, image cache, semantic chrome & frame helpers.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
+static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
+  UIFont *f = nil;
+  if (vc.measureAttrCache) {
+    uint64_t k = ((uint64_t)(uint16_t)n.fontWeight << 32) | (uint32_t)n.fontSize;
+    NSDictionary<NSAttributedStringKey, id> *attrs = [vc.measureAttrCache objectForKey:@(k)];
+    if (!attrs) {
+      CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
+      f = [UIFont systemFontOfSize:size weight:weight(n.fontWeight)];
+      if (f) [vc.measureAttrCache setObject:@{NSFontAttributeName : f} forKey:@(k)];
+    } else {
+      f = attrs[NSFontAttributeName];
+    }
+  }
+  if (!f) {
+    CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
+    f = [UIFont systemFontOfSize:size weight:weight(n.fontWeight)];
+  }
+  if (n.kind == AM_VIEW_TEXT) {
+    UILabel *lbl = (UILabel *)n.view;
+    if (lbl.font != f) lbl.font = f;
+  } else if (n.kind == AM_VIEW_BUTTON) {
+    UILabel *tl = ((UIButton *)n.view).titleLabel;
+    if (tl.font != f) tl.font = f;
+  } else if (n.kind == AM_VIEW_TEXT_FIELD) {
+    UITextField *tf = (UITextField *)n.view;
+    if (tf.font != f) tf.font = f;
+  }
+}
+
 static NSString *sfSymbolForIcon(NSString *name) {
   static NSDictionary<NSString *, NSString *> *map = nil;
   if (!map) {
@@ -41,9 +70,81 @@ static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
   static NSCache<NSString *, UIImage *> *cache = nil;
   if (!cache) {
     cache = [NSCache new];
-    cache.countLimit = 64;
+    cache.countLimit = 256;
+    cache.totalCostLimit = 64 * 1024 * 1024;
   }
   return cache;
+}
+
+static dispatch_queue_t photoPrefetchQueue(void) {
+  static dispatch_queue_t q = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    q = dispatch_queue_create("com.alien.touch.photo_prefetch", attr);
+  });
+  return q;
+}
+
+/* Parse non-negative base-10 ASCII digits strictly; returns NO on empty or non-digit characters. */
+static BOOL parseStrictDecimalDigits(NSString *s, NSInteger *outVal) {
+  NSUInteger n = s.length;
+  if (n == 0 || n > 9) return NO;
+  NSInteger val = 0;
+  for (NSUInteger i = 0; i < n; ++i) {
+    unichar c = [s characterAtIndex:i];
+    if (c < '0' || c > '9') return NO;
+    val = val * 10 + (NSInteger)(c - '0');
+  }
+  *outVal = val;
+  return YES;
+}
+
+/* Pre-decode upcoming bundled photo_NNN assets off the main thread on image transitions/cache misses
+ * so 120 Hz LazyList scroll turns hit warm decoded bitmaps in photoAssetCache(). Coalesces repeated
+ * calls for the same base index and remembers only missing bundle keys so evicted valid photos can
+ * always be re-prefetched cleanly. */
+static void prefetchBundledPhotoSiblings(NSString *assetId) {
+  if (![assetId hasPrefix:@"photo_"]) return;
+  NSString *numStr = [assetId substringFromIndex:6];
+  NSInteger baseIdx = 0;
+  if (!parseStrictDecimalDigits(numStr, &baseIdx)) return;
+  static NSInteger lastPrefetchedBase = -1;
+  if (baseIdx == lastPrefetchedBase) return;
+  lastPrefetchedBase = baseIdx;
+  BOOL zeroPadded = (numStr.length >= 2 && [numStr characterAtIndex:0] == '0');
+  NSUInteger digits = numStr.length;
+  NSCache<NSString *, UIImage *> *cache = photoAssetCache();
+  static NSMutableSet<NSString *> *missingKeys = nil;
+  dispatch_async(photoPrefetchQueue(), ^{
+    if (!missingKeys) missingKeys = [NSMutableSet setWithCapacity:16];
+    for (NSInteger off = 1; off <= 3; ++off) {
+      NSInteger nxt = baseIdx + off;
+      NSString *key = zeroPadded
+          ? [NSString stringWithFormat:@"photo_%0*ld", (int)digits, (long)nxt]
+          : [NSString stringWithFormat:@"photo_%ld", (long)nxt];
+      if ([cache objectForKey:key] || [missingKeys containsObject:key]) continue;
+      NSString *bp = [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"];
+      if (!bp) bp = [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
+      if (!bp) {
+        if (missingKeys.count < 256) [missingKeys addObject:key];
+        continue;
+      }
+      UIImage *raw = [UIImage imageWithContentsOfFile:bp];
+      if (!raw) {
+        if (missingKeys.count < 256) [missingKeys addObject:key];
+        continue;
+      }
+      UIImage *ready = raw;
+      if (@available(iOS 15.0, *)) {
+        UIImage *prep = [raw imageByPreparingForDisplay];
+        if (prep) ready = prep;
+      }
+      NSUInteger cost = (NSUInteger)(ready.size.width * ready.size.height * ready.scale * ready.scale * 4.0);
+      [cache setObject:ready forKey:key cost:cost > 0 ? cost : 1];
+    }
+  });
 }
 
 static BOOL rgbaIsDark(int32_t x) {
