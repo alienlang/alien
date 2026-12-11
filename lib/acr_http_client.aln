@@ -105,7 +105,7 @@
               (cond
                 ((null headers0) (cons nil nil))
                 (is-interim
-                 (if (fx<= rem-1xx 0)
+                 (if (or has-te has-cl (fx<= rem-1xx 0))
                    (cons nil nil)
                    (read-http-response-cap fd rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
                 (no-body
@@ -206,7 +206,7 @@
              (cond
                ((null headers0) (vec 'err nil "" c1))
                (is-interim
-                (if (fx<= rem-1xx 0)
+                (if (or has-te has-cl (fx<= rem-1xx 0))
                   (vec 'err nil "" c1)
                   (tls-read-http-response-cap c1 rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
                (no-body
@@ -412,8 +412,11 @@
             ((or (not (eq (at sl 0) 'ok)) (null hm)) (make-httpreadex 'protocol "malformed response head" nil "" s1))
             ((fx= st 101) (make-httpreadex 'protocol "switching-protocols" nil "" s1))
             ((and (fx>= st 100) (fx< st 200))
-             (if (fx>= n 8) (make-httpreadex 'head-too-large "too many interim heads" nil "" s1)
-               (resp-ex-loop s1 (dlres-rest hr) method dl max-head max-body (fx+ used (fx+ (len blk) 4)) (fx+ n 1))))
+             (cond
+               ((or (has hm "transfer-encoding") (has hm "content-length"))
+                (make-httpreadex 'protocol "framing header in interim response" nil "" s1))
+               ((fx>= n 8) (make-httpreadex 'head-too-large "too many interim heads" nil "" s1))
+               (t (resp-ex-loop s1 (dlres-rest hr) method dl max-head max-body (fx+ used (fx+ (len blk) 4)) (fx+ n 1)))))
             (t (resp-ex-body s1 (dlres-rest hr) method dl max-body (at sl 1) st hm (raw-header-list blk hs (len blk) nil)
                  (fx+ (len blk) 4))))))))
 
