@@ -5,11 +5,11 @@
   "fp_profile": "unfused",
   "target": "wasm32",
   "abi_version": 1,
-  "layout_hash": "380851338373399795",
-  "layout_hash_hex": "05490e463ffa84f3",
+  "layout_hash": "665311854700006360",
+  "layout_hash_hex": "093ba99b5c400bd8",
   "wasm_pages": 2,
-  "slab_offset": 7808,
-  "slab_bytes": 81536,
+  "slab_offset": 7296,
+  "slab_bytes": 81664,
   "slab_align": 128,
   "channels_in": 1,
   "channels_out": 1,
@@ -23,14 +23,14 @@
   "param_count": 0,
   "table_count": 0,
   "bank_count": 0,
-  "work_budget": 4002680,
+  "work_budget": 894458,
   "work_ceiling": 134217728,
   "header_offsets": { "magic": 0, "init": 4, "hash": 8, "size": 16, "prod": 128, "cons": 256, "pos": 260 },
   "wasm_offsets": {
-    "mailbox": 89344,
-    "ring": 85376,
-    "io_in": [81536],
-    "io_out": [83456],
+    "mailbox": 88960,
+    "ring": 85040,
+    "io_in": [81200],
+    "io_out": [83120],
     "table_stage": [],
     "bank_stage": []
   },
@@ -38,8 +38,8 @@
   "banks": [],
   "event_kinds": { "param": 1, "param_group": 2, "bank": 3, "bank_coef": 4 },
   "artifacts": {
-    "wasm_unshared": { "file": "adsp_w7_rnn_vad_48k_unfused.unshared.wasm", "sha256": "1f9aaad9539b6ab38197a88e209675b2f43e71c64c86b862b2ed0b00392c13ab" },
-    "wasm_shared": { "file": "adsp_w7_rnn_vad_48k_unfused.shared.wasm", "sha256": "f36a04a946f2d3b55b3e3cfdb2c4d1b7473e72ee7f53eb690cd44aba4fa7435d" },
-    "certificate": { "file": "adsp_w7_rnn_vad_48k_unfused.cert.lean", "sha256": "c60e6bbed16fecf750e5012d1cadfc6728a616e83da179a6caa983cec8052451" }
+    "wasm_unshared": { "file": "adsp_w7_rnn_vad_48k_unfused.unshared.wasm", "sha256": "7cac40e6d4e4dfcf0766a1be450a7fbd3cdaea6437bd5b6efafe2530f910d039" },
+    "wasm_shared": { "file": "adsp_w7_rnn_vad_48k_unfused.shared.wasm", "sha256": "555ad9dda06a78c021eb12c652f5f5d4f5e38e91fc83849bf2bb939c655bc582" },
+    "certificate": { "file": "adsp_w7_rnn_vad_48k_unfused.cert.lean", "sha256": "34388f66769e5679985fee1b9cefcb866210e4a26720c032ec56ccc7289e5331" }
   }
 }

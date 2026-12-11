@@ -23,7 +23,7 @@
   "param_count": 43,
   "table_count": 0,
   "bank_count": 0,
-  "work_budget": 667432,
+  "work_budget": 326312,
   "work_ceiling": 4194304,
   "header_offsets": { "magic": 0, "init": 4, "hash": 8, "size": 16, "prod": 128, "cons": 256, "pos": 260 },
   "wasm_offsets": {
@@ -38,8 +38,8 @@
   "banks": [],
   "event_kinds": { "param": 1, "param_group": 2, "bank": 3, "bank_coef": 4 },
   "artifacts": {
-    "wasm_unshared": { "file": "adsp_fm4_synth_unfused.unshared.wasm", "sha256": "acd1ecb8b45a617b00a12d12446f1e6691d9af0bee97fe0dade17b718e620de8" },
-    "wasm_shared": { "file": "adsp_fm4_synth_unfused.shared.wasm", "sha256": "da52fca6ce206da47d9ee5e124b36a1aa07503ddeda98a886bd145af3127242b" },
-    "certificate": { "file": "adsp_fm4_synth_unfused.cert.lean", "sha256": "74595c21d0a1571c9f25a54d532fcfd222fc08400f2a7d0d605a340c9c67b849" }
+    "wasm_unshared": { "file": "adsp_fm4_synth_unfused.unshared.wasm", "sha256": "06f99a8476df560974f20ace8b201962f9caf69f273bd9e5d1a18b9fa427c336" },
+    "wasm_shared": { "file": "adsp_fm4_synth_unfused.shared.wasm", "sha256": "8a5c873f913a73b4fa5a97c5d2184831060e8db71c6975acc52070964125312f" },
+    "certificate": { "file": "adsp_fm4_synth_unfused.cert.lean", "sha256": "9ef05c1b902f9c9daf1c1eca91c136ce5a309a53be7fb7f2366d78cfe0fd6941" }
   }
 }
