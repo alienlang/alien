@@ -250,7 +250,13 @@ static void wasapi_drain_capture(struct adsp_wasapi_shim *sh, struct adsp_wasapi
           dst[ci - 1u] = valid_mark;
         }
       }
-      (void)adsp_fifo_push(&ctx->cap_fifo, ctx->cap_pack_buf, chunk);
+      uint32_t pushed = adsp_fifo_push(&ctx->cap_fifo, ctx->cap_pack_buf, chunk);
+      if (pushed < chunk) {
+        uint32_t lost = chunk - pushed;
+        adsp_stat_inc(&sh->stats.ts_discontinuities);
+        adsp_stat_add(&sh->stats.gap_frames_marked, lost);
+        ctx->last_discontinuity_frames += lost;
+      }
       off += chunk;
     }
     (void)sh->capture_client->lpVtbl->release_buffer(sh->capture_client, got_frames);

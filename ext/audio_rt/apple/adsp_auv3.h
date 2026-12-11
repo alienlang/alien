@@ -96,6 +96,9 @@ struct adsp_auv3_active_ctx {
   uint64_t voice_age[ADSP_MAX_VOICES];
   uint64_t age_counter;
 
+  /* Preallocated disjoint event translation scratch (zero 82 KiB stack allocation on audio thread). */
+  struct adsp_au_render_event ev_nodes[ADSP_AU_MAX_SUFFIX_SCAN + 1u];
+
   struct adsp_auv3_active_ctx *retired_next;
 };
 
