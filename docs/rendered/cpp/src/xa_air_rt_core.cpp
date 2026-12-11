@@ -9825,9 +9825,9 @@ inline AlVal al_unquote(AlVal x) { return x; }
           sexp(
             al_sym("tailcall"),
             "rt_w1d_eq_bytes_val",
-            sexp(al_sym("ptr->i64"), al_sym("pa")),
+            sexp(al_sym("ptr->i64"), al_sym("a")),
             al_sym("n"),
-            sexp(al_sym("ptr->i64"), al_sym("pb")),
+            sexp(al_sym("ptr->i64"), al_sym("b")),
             al_sym("n")
           )
         )
