@@ -97,7 +97,7 @@ FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover
 IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_b.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln a64_frame_b.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_neg_c.aln tests_policy.aln tests_nhr.aln tests_a64.aln tests_a64_b.aln tests_a64_csp.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
-CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln warn_unreach.aln daemon_jit.aln compile.aln compile_b.aln bundle.aln verify.aln) tools/xa_cli.aln
+CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln daemon_jit.aln compile.aln compile_b.aln bundle.aln verify.aln) tools/xa_cli.aln
 # self-test source shards, in concatenation order: core/helpers, phase 0 scaffolding, phases 1-8,
 # phases 9-13, phases 14-15, phases 16-17, phases 18+, then the tools/xa_self_test.aln CLI driver.
 SELF_TEST_MODULES := $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln t21c.aln t21a.aln) tools/xa_self_test.aln
