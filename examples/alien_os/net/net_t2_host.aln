@@ -22,7 +22,9 @@
 (import os_net_cert :as cert)
 (import os_net_core_state :as cs)
 (import os_net_core :as core)
+(import os_net_core_route :as rt)
 (import os_net_core_pipe :as pipe)
+(import os_net_ipv6_route :as v6rt)
 (import os_net_dns :as ndns)
 (import os_net_http1 :as h1)
 (import os_net_flow :as flow)
@@ -101,6 +103,46 @@
          (sig (repeat-byte-loop 0 0 64 (strbuf-new 64))))
     (der-tlv 48 (cat tbs sig-alg (der-tlv 3 (cat (bytes-byte 0) sig))))))
 
+;; Pure hosted IPv6 S0 normalization callback delegating to os_net_ipv6_route (no-scan on host).
+(def- host-v6-norm-cb ((ip6-bytes str)) -> i64
+  (match (v6rt/v6-route-norm-s0 ip6-bytes)
+    ((v6rt/V6NormV4 _v4) 4)
+    ((v6rt/V6NormV6 _v6) 6)
+    ((v6rt/V6NormDeny _r) -1)))
+
+;; Build a 16-byte raw IPv6 address from 8 big-endian 16-bit hextets for hosted no-scan checks.
+(def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)
+             (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+  (let* ((sb (strbuf-new 16))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h0 8)) (fxand h0 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h1 8)) (fxand h1 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h2 8)) (fxand h2 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h3 8)) (fxand h3 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h4 8)) (fxand h4 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h5 8)) (fxand h5 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h6 8)) (fxand h6 255)))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h7 8)) (fxand h7 255))))
+    (strbuf-to-str sb)))
+
+;; Verify hosted opt-in IPv6 S0 normalization (v6-route-norm-s0, explicit no-scan: scan-fn = nil).
+(def- verify-host-v6-opt-in ((ok bool)) -> bool !io
+  (let* ((mapped (mk-v6 0 0 0 0 0 65535 23992 55330))
+         (nat64 (mk-v6 100 65435 0 0 0 0 23992 55330))
+         (gua (mk-v6 9734 10240 544 1 0 0 0 1))
+         (z-map (rt/os-net-effective-zone-v6-v3 mapped nil (map) host-v6-norm-cb nil))
+         (z-nat (rt/os-net-effective-zone-v6-v3 nat64 nil (map) host-v6-norm-cb nil))
+         (z-gua (rt/os-net-effective-zone-v6-v3 gua nil (map) host-v6-norm-cb nil))
+         (z-off (rt/os-net-effective-zone-v6-v3 gua nil (map) nil nil))
+         (ok (chk (and (res/ok-p z-map) (fx= (res/ok-val z-map) 3))
+                  "hosted ::ffff:0:0/96 normalizes to IPv4 PUBLIC (3)" ok))
+         (ok (chk (and (res/err-p z-nat) (equal (res/err-err z-nat) "ERR_PERM"))
+                  "hosted NAT64 64:ff9b::/96 refused ERR_PERM" ok))
+         (ok (chk (and (res/ok-p z-gua) (fx= (res/ok-val z-gua) 3))
+                  "hosted native IPv6 classified with 0 interface scans" ok))
+         (ok (chk (and (res/err-p z-off) (equal (res/err-err z-off) "ERR_NOSYS"))
+                  "IPv6 input fails closed ERR_NOSYS when norm-fn is absent" ok)))
+    ok))
+
 ;; Pre-amendment T2 (host) self-verification entry point (Section 2.4, 13.2).
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -148,11 +190,12 @@
                      (ok (chk (and (fx= (fss/guardstate-acq-count g-before) (fss/guardstate-acq-count g-after))
                                    (fx= (fss/guardstate-rel-count g-before) (fss/guardstate-rel-count g-after)))
                               "pre-amendment flow refusal mutates zero AlienFS guards" ok))
-                     ;; Exercise core closure sanity (DoH query build + CSPRNG seed draw).
+                     ;; Exercise core closure sanity (DoH query build + CSPRNG seed draw + opt-in v6).
                      (dq (ndns/os-net-dns-build-doh-query "upload.alienos.example"))
                      (seed-r (ent/os-net-entropy-host-tls-seed))
                      (ok (chk (and (res/ok-p dq) (res/ok-p seed-r) (fx= (len (res/ok-val seed-r)) 32))
-                              "DoH query builder and 32 B entropy seed operational" ok)))
+                              "DoH query builder and 32 B entropy seed operational" ok))
+                     (ok (verify-host-v6-opt-in ok)))
                 (if ok
                   (progn (print "[PASS] net_t2_host: AOSN1 boot, AOSCA1 check, pre-amendment ERR_NOSYS") 0)
                   1)))))))))
