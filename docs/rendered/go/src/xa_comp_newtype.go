@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2757,43 +2771,71 @@ func xaNtAffineAccName(hn any, ns any, st any) any {
 	}
 }
 
-// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-func xaNtProjStepP(a any, st any) any {
-	return (pairp(a) &&
-		symbolp(alHead(a)) &&
-		(!(alHead(a) == nil)) &&
-		pairp(alTail(a)) &&
-		(alTail(alTail(a)) == nil) &&
-		(!(xaNtAffineAccName(alStr(alHead(a)), xaSbGetVal(" ?nt_names", st), st) == nil)))
+// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+// its head is not lexically shadowed in `vars`.
+func xaNtProjStepP(a any, st any, vars any) any {
+	return alAnd(
+		pairp(a),
+		func() any {
+			return alAnd(
+				symbolp(alHead(a)),
+				func() any {
+					return alAnd(
+						(!(alHead(a) == nil)),
+						func() any {
+							return alAnd(
+								pairp(alTail(a)),
+								func() any {
+									return alAnd(
+										(alTail(alTail(a)) == nil),
+										func() any {
+											return func() any {
+												s := alStr(alHead(a))
+												low := stringDowncase(s)
+												return ((xaSbHasP(s, vars) == nil) &&
+													(xaSbHasP(low, vars) == nil) &&
+													(!(xaNtAffineAccName(low, xaSbGetVal(" ?nt_names", st), st) == nil)))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
-// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-func xaNtProjRoot(a any, st any) any {
-	if (xaNtProjStepP(a, st) == nil) {
+// Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+// or nil.
+func xaNtProjRoot(a any, st any, vars any) any {
+	if (xaNtProjStepP(a, st, vars) == nil) {
 		return nil
 	} else if (symbolp(nth(1, a)) && (!(nth(1, a) == nil))) {
 		return nth(1, a)
 	} else {
-		return xaNtProjRoot(nth(1, a), st)
+		return xaNtProjRoot(nth(1, a), st, vars)
 	}
 }
 
-// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-func xaNtProjCallP(a any, st any) any {
-	return (!(xaNtProjRoot(a, st) == nil))
+// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+func xaNtProjCallP(a any, st any, vars any) any {
+	return (!(xaNtProjRoot(a, st, vars) == nil))
 }
 
-// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-func xaNtUnprojArgs(args any, st any, acc any) any {
+// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+func xaNtUnprojArgs(args any, st any, vars any, acc any) any {
 	if ((st == nil) || (xaSbHasP(" ?nt", st) == nil)) {
 		return args
 	} else if (pairp(args) == nil) {
 		return xaRevPrepend(acc, args)
-	} else if alTruthy(xaNtProjCallP(alHead(args), st)) {
-		return xaNtUnprojArgs(alTail(args), st, alCons(xaNtProjRoot(alHead(args), st), acc))
+	} else if alTruthy(xaNtProjCallP(alHead(args), st, vars)) {
+		return xaNtUnprojArgs(alTail(args), st, vars, alCons(xaNtProjRoot(alHead(args), st, vars), acc))
 	} else {
-		return xaNtUnprojArgs(alTail(args), st, alCons(alHead(args), acc))
+		return xaNtUnprojArgs(alTail(args), st, vars, alCons(alHead(args), acc))
 	}
 }
 

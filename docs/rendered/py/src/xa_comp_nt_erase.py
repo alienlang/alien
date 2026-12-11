@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,9 +26,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -166,27 +166,6 @@ def xa_nte_helpers(ns, st, hm):
     else:
         return xa_nte_helpers(tail(ns), st, xa_nte_add_helpers(head(ns), st, hm))
 
-# Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-def xa_nte_binders(stk, acc):
-    if (stk is None):
-        return acc
-    else:
-        e = head(stk)
-        if (symbolp(e) and (not (e is None))):
-            return xa_nte_binders(tail(stk), acc)
-        elif (pairp(e) is None):
-            return xa_nte_binders(tail(stk), acc)
-        elif (symbolp(head(e)) and al_equal(str(head(e)), "quote")):
-            return xa_nte_binders(tail(stk), acc)
-        elif (symbolp(head(e)) and
-            al_truthy(xa_str_in(str(head(e)), "let", "let*", "lambda", "mv-let", "bind")) and
-            pairp(tail(e))):
-            return xa_nte_binders(xa_rev_prepend(tail(tail(e)), tail(stk)), xa_nte_bind_names(nth(1, e), acc))
-        elif al_truthy(xa_proper_list_p(e)):
-            return xa_nte_binders(xa_rev_prepend(e, tail(stk)), acc)
-        else:
-            return xa_nte_binders(tail(stk), acc)
-
 # Adds the names a binding list or parameter list binds.
 def xa_nte_bind_names(bs, acc):
     if (bs is None):
@@ -302,7 +281,8 @@ def xa_nte_call(h, args, cx):
     else:
         return None
 
-# Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+# Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+# and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 def xa_nte_expr(e, cx):
     if (pairp(e) is None):
         return e
@@ -312,10 +292,17 @@ def xa_nte_expr(e, cx):
         return xa_nte_list(e, cx, None)
     else:
         hn = string_downcase(str(head(e)))
-        if al_equal(hn, "quote"):
+        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return e
         elif (al_truthy(xa_nt_cast_head_p(hn)) and pairp(tail(e)) and pairp(tail(tail(e)))):
             return xa_nte_expr(nth(2, e), cx)
+        elif (al_equal(hn, "case") and pairp(tail(e))):
+            return cons(
+                head(e),
+                cons(head(xa_nte_list([nth(1, e)], cx, None)), xa_nte_case_cls(tail(tail(e)), cx, None))
+            )
+        elif al_equal(hn, "cond"):
+            return cons(head(e), xa_nte_cond_cls(tail(e), cx, None))
         elif (al_equal(hn, "let") and pairp(tail(e)) and al_truthy(xa_proper_list_p(nth(1, e)))):
             return xa_nte_let(e, cx)
         elif (al_equal(hn, "let*") and pairp(tail(e)) and al_truthy(xa_proper_list_p(nth(1, e)))):
@@ -345,10 +332,33 @@ def xa_nte_expr(e, cx):
             else:
                 return r
 
-# Context `cx` with the names a binder list binds removed from the kind environment.
+# Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+def xa_nte_case_cls(cls, cx, acc):
+    if (cls is None):
+        return reverse(acc)
+    elif (pairp(cls) is None):
+        return xa_rev_prepend(acc, cls)
+    elif (pairp(head(cls)) and al_truthy(xa_proper_list_p(head(cls)))):
+        return xa_nte_case_cls(tail(cls), cx, cons(cons(head(head(cls)), xa_nte_list(tail(head(cls)), cx, None)), acc))
+    else:
+        return xa_nte_case_cls(tail(cls), cx, cons(head(cls), acc))
+
+# Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+def xa_nte_cond_cls(cls, cx, acc):
+    if (cls is None):
+        return reverse(acc)
+    elif (pairp(cls) is None):
+        return xa_rev_prepend(acc, cls)
+    elif (pairp(head(cls)) and al_truthy(xa_proper_list_p(head(cls)))):
+        return xa_nte_cond_cls(tail(cls), cx, cons(xa_nte_list(head(cls), cx, None), acc))
+    else:
+        return xa_nte_cond_cls(tail(cls), cx, cons(head(cls), acc))
+
+# Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 def xa_nte_cx_forget(cx, bs):
     env = xa_nte_forget_env(map_keys(xa_nte_bind_names(bs, {})), nth(4, cx))
-    return [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)]
+    shad = xa_nte_bind_names(bs, nth(6, cx))
+    return [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad]
 
 # Removes every name of `ns` from kind environment `env`.
 def xa_nte_forget_env(ns, env):
@@ -357,26 +367,29 @@ def xa_nte_forget_env(ns, env):
     else:
         return xa_nte_forget_env(tail(ns), map_del(env, head(ns)))
 
-# Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+# Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 # `(bindings . cx)` with the body context.
 def xa_nte_letstar_binds(bs, cx, acc):
     if (pairp(bs) is None):
         return cons(xa_rev_prepend(acc, bs), cx)
     elif (pairp(head(bs)) and al_truthy(xa_proper_list_p(head(bs)))):
         b = cons(head(head(bs)), xa_nte_list(tail(head(bs)), cx, None))
-        return xa_nte_letstar_binds(tail(bs), xa_nte_cx_env(cx, xa_nte_let_env([b], nth(4, cx), cx)), cons(b, acc))
+        nenv = xa_nte_let_env([b], nth(4, cx), cx)
+        nshad = xa_nte_bind_names([b], nth(6, cx))
+        return xa_nte_letstar_binds(tail(bs), xa_nte_cx_env_shad(cx, nenv, nshad), cons(b, acc))
     else:
         return xa_nte_letstar_binds(tail(bs), cx, cons(head(bs), acc))
 
-# Context `cx` with kind environment `env`.
-def xa_nte_cx_env(cx, env):
-    return [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)]
+# Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+def xa_nte_cx_env_shad(cx, env, shad):
+    return [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad]
 
-# Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+# Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 def xa_nte_let(e, cx):
     bs = xa_nte_let_binds(nth(1, e), cx, None)
     lenv = xa_nte_let_env(bs, nth(4, cx), cx)
-    cx2 = [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), nth(6, cx)]
+    shad = xa_nte_bind_names(bs, nth(6, cx))
+    cx2 = [nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), shad]
     return cons(head(e), cons(bs, xa_nte_list(tail(tail(e)), cx2, None)))
 
 # Erased binding list of a `let`.
@@ -439,7 +452,7 @@ def xa_nte_funs(names, funs, hm, ft, st, notc):
         else:
             fe = xa_sb_get_val(head(names), ft)
             penv = xa_nte_param_env(nth(2, frec), (head(fe) if pairp(fe) else None), {})
-            shad = xa_nte_binders(nth(3, frec), xa_nte_bind_names(nth(2, frec), {}))
+            shad = xa_nte_bind_names(nth(2, frec), {})
             cx = [hm, ft, st, None, penv, notc, shad]
             nbody = xa_nte_list(nth(3, frec), cx, None)
             nrec = cons(
@@ -478,11 +491,7 @@ def xa_nte_cmod_with(mod, ft, st):
     ft1 = xa_nte_ftab(ft, st)
     funs = xa_nte_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), hm2, ft1, st, notc)
     tops = xa_cmod_xcmtops(mod)
-    ntops = (
-        tops
-        if (tops is None)
-        else xa_nte_list(tops, [hm2, ft1, st, None, {}, notc, xa_nte_binders(tops, {})], None)
-    )
+    ntops = (tops if (tops is None) else xa_nte_list(tops, [hm2, ft1, st, None, {}, notc, {}], None))
     pfx = xa_cmod_xcmobjpfx(mod)
     ord = (
         xa_cmod_xcmfunord(mod)

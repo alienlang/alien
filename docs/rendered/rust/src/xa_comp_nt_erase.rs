@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -174,30 +174,6 @@ pub fn xa_nte_helpers(ns: Val, st: Val, hm: Val) -> Val {
     }
 }
 
-/// Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-pub fn xa_nte_binders(stk: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        acc
-    } else {
-        let e = head(stk);
-        if (symbolp(e) && (!e.is_none())) {
-            xa_nte_binders(tail(stk), acc)
-        } else if pairp(e).is_none() {
-            xa_nte_binders(tail(stk), acc)
-        } else if (symbolp(head(e)) && (head(e).to_string() == "quote")) {
-            xa_nte_binders(tail(stk), acc)
-        } else if (symbolp(head(e)) &&
-            al_truthy(&(xa_str_in(head(e).to_string(), "let", "let*", "lambda", "mv-let", "bind"))) &&
-            pairp(tail(e))) {
-            xa_nte_binders(xa_rev_prepend(tail(tail(e)), tail(stk)), xa_nte_bind_names(nth(1, e), acc))
-        } else if al_truthy(&(xa_proper_list_p(e))) {
-            xa_nte_binders(xa_rev_prepend(e, tail(stk)), acc)
-        } else {
-            xa_nte_binders(tail(stk), acc)
-        }
-    }
-}
-
 /// Adds the names a binding list or parameter list binds.
 pub fn xa_nte_bind_names(bs: Val, acc: Val) -> Val {
     if bs.is_none() {
@@ -334,7 +310,8 @@ pub fn xa_nte_call(h: Val, args: Val, cx: Val) -> Val {
     }
 }
 
-/// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+/// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+/// and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 pub fn xa_nte_expr(e: Val, cx: Val) -> Val {
     if pairp(e).is_none() {
         e
@@ -344,10 +321,17 @@ pub fn xa_nte_expr(e: Val, cx: Val) -> Val {
         xa_nte_list(e, cx, None)
     } else {
         let hn = string_downcase(head(e).to_string());
-        if (hn == "quote") {
+        if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             e
         } else if (al_truthy(&(xa_nt_cast_head_p(hn))) && pairp(tail(e)) && pairp(tail(tail(e)))) {
             xa_nte_expr(nth(2, e), cx)
+        } else if ((hn == "case") && pairp(tail(e))) {
+            cons(
+                head(e),
+                cons(head(xa_nte_list(vec![nth(1, e)], cx, None)), xa_nte_case_cls(tail(tail(e)), cx, None))
+            )
+        } else if (hn == "cond") {
+            cons(head(e), xa_nte_cond_cls(tail(e), cx, None))
         } else if ((hn == "let") && pairp(tail(e)) && al_truthy(&(xa_proper_list_p(nth(1, e))))) {
             xa_nte_let(e, cx)
         } else if ((hn == "let*") && pairp(tail(e)) && al_truthy(&(xa_proper_list_p(nth(1, e))))) {
@@ -385,10 +369,37 @@ pub fn xa_nte_expr(e: Val, cx: Val) -> Val {
     }
 }
 
-/// Context `cx` with the names a binder list binds removed from the kind environment.
+/// Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+pub fn xa_nte_case_cls(cls: Val, cx: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        reverse(acc)
+    } else if pairp(cls).is_none() {
+        xa_rev_prepend(acc, cls)
+    } else if (pairp(head(cls)) && al_truthy(&(xa_proper_list_p(head(cls))))) {
+        xa_nte_case_cls(tail(cls), cx, cons(cons(head(head(cls)), xa_nte_list(tail(head(cls)), cx, None)), acc))
+    } else {
+        xa_nte_case_cls(tail(cls), cx, cons(head(cls), acc))
+    }
+}
+
+/// Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+pub fn xa_nte_cond_cls(cls: Val, cx: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        reverse(acc)
+    } else if pairp(cls).is_none() {
+        xa_rev_prepend(acc, cls)
+    } else if (pairp(head(cls)) && al_truthy(&(xa_proper_list_p(head(cls))))) {
+        xa_nte_cond_cls(tail(cls), cx, cons(xa_nte_list(head(cls), cx, None), acc))
+    } else {
+        xa_nte_cond_cls(tail(cls), cx, cons(head(cls), acc))
+    }
+}
+
+/// Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 pub fn xa_nte_cx_forget(cx: Val, bs: Val) -> Val {
     let env = xa_nte_forget_env(map_keys(xa_nte_bind_names(bs, HashMap::new())), nth(4, cx));
-    vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)]
+    let shad = xa_nte_bind_names(bs, nth(6, cx));
+    vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad]
 }
 
 /// Removes every name of `ns` from kind environment `env`.
@@ -400,29 +411,32 @@ pub fn xa_nte_forget_env(ns: Val, env: Val) -> Val {
     }
 }
 
-/// Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+/// Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 /// `(bindings . cx)` with the body context.
 pub fn xa_nte_letstar_binds(bs: Val, cx: Val, acc: Val) -> Val {
     if pairp(bs).is_none() {
         cons(xa_rev_prepend(acc, bs), cx)
     } else if (pairp(head(bs)) && al_truthy(&(xa_proper_list_p(head(bs))))) {
         let b = cons(head(head(bs)), xa_nte_list(tail(head(bs)), cx, None));
-        xa_nte_letstar_binds(tail(bs), xa_nte_cx_env(cx, xa_nte_let_env(vec![b], nth(4, cx), cx)), cons(b, acc))
+        let nenv = xa_nte_let_env(vec![b], nth(4, cx), cx);
+        let nshad = xa_nte_bind_names(vec![b], nth(6, cx));
+        xa_nte_letstar_binds(tail(bs), xa_nte_cx_env_shad(cx, nenv, nshad), cons(b, acc))
     } else {
         xa_nte_letstar_binds(tail(bs), cx, cons(head(bs), acc))
     }
 }
 
-/// Context `cx` with kind environment `env`.
-pub fn xa_nte_cx_env(cx: Val, env: Val) -> Val {
-    vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)]
+/// Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+pub fn xa_nte_cx_env_shad(cx: Val, env: Val, shad: Val) -> Val {
+    vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad]
 }
 
-/// Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+/// Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 pub fn xa_nte_let(e: Val, cx: Val) -> Val {
     let bs = xa_nte_let_binds(nth(1, e), cx, None);
     let lenv = xa_nte_let_env(bs, nth(4, cx), cx);
-    let cx2 = vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), nth(6, cx)];
+    let shad = xa_nte_bind_names(bs, nth(6, cx));
+    let cx2 = vec![nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), shad];
     cons(head(e), cons(bs, xa_nte_list(tail(tail(e)), cx2, None)))
 }
 
@@ -498,7 +512,7 @@ pub fn xa_nte_funs(names: Val, funs: Val, hm: Val, ft: Val, st: Val, notc: Val) 
         } else {
             let fe = xa_sb_get_val(head(names), ft);
             let penv = xa_nte_param_env(nth(2, frec), (if pairp(fe) { head(fe) } else { None }), HashMap::new());
-            let shad = xa_nte_binders(nth(3, frec), xa_nte_bind_names(nth(2, frec), HashMap::new()));
+            let shad = xa_nte_bind_names(nth(2, frec), HashMap::new());
             let cx = vec![hm, ft, st, None, penv, notc, shad];
             let nbody = xa_nte_list(nth(3, frec), cx, None);
             let nrec = cons(
@@ -547,7 +561,7 @@ pub fn xa_nte_cmod_with(mod_: Val, ft: Val, st: Val) -> Val {
     let ntops = if tops.is_none() {
         tops
     } else {
-        xa_nte_list(tops, vec![hm2, ft1, st, None, HashMap::new(), notc, xa_nte_binders(tops, HashMap::new())], None)
+        xa_nte_list(tops, vec![hm2, ft1, st, None, HashMap::new(), notc, HashMap::new()], None)
     };
     let pfx = xa_cmod_xcmobjpfx(mod_);
     let ord = if (stringp(pfx) && (pfx.len() > 0)) {

@@ -2,15 +2,39 @@
 -module(alien_mod).
 -export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
 
-%% True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+%% True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+%% compound linear length expression headed by `+`, `-` or `*`.
 xa_ref_len_idx_p(X) ->
-    ((is_number(X) andalso (not is_float(X))) orelse
-        (is_atom(X) andalso (not (X =:= nil orelse X =:= [])))).
+    case (is_number(X) andalso (not is_float(X))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (is_list(X) andalso X =/= []) of
+                        true ->
+                            case al_truthy(xa_proper_list_p(X)) of
+                                true ->
+                                    case is_atom(al_car(X)) of
+                                        true ->
+                                            case (not al_null(al_car(X))) of
+                                                true ->
+                                                    xa_str_in(al_str(al_car(X)), "+", "-", "*");
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
 
 %% Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-%% `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-%% both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-%% including a head the unit declares itself.
+%% `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+%% `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+%% other type, including a head the unit declares itself.
 xa_ref_ctr_parts(Rawt, Tnames) ->
     case ((is_list(Rawt) andalso Rawt =/= []) andalso
         al_truthy(xa_proper_list_p(Rawt)) andalso
@@ -23,13 +47,13 @@ xa_ref_ctr_parts(Rawt, Tnames) ->
                 true -> nil;
                 false -> case ((N =:= 2) andalso al_truthy(xa_str_in(H, "list", "vec", "pvec"))) of
                     true -> [H, nil, al_nth(1, Rawt)];
-                    false -> case ((N =:= 2) andalso (H =:= "vector")) of
+                    false -> case ((N =:= 2) andalso al_truthy(xa_str_in(H, "vector", "&vec"))) of
                         true -> ["vec", nil, al_nth(1, Rawt)];
                         false -> case ((N =:= 3) andalso
-                            al_truthy(xa_str_in(H, "vec", "vector")) andalso
+                            al_truthy(xa_str_in(H, "vec", "vector", "&vec")) andalso
                             al_truthy(xa_ref_len_idx_p(al_nth(2, Rawt)))) of
                             true -> ["vec", nil, al_nth(1, Rawt)];
-                            false -> case ((N =:= 3) andalso (H =:= "map")) of
+                            false -> case ((N =:= 3) andalso al_truthy(xa_str_in(H, "map", "&map"))) of
                                 true -> ["map", al_nth(1, Rawt), al_nth(2, Rawt)];
                                 false -> case ((N =:= 2) andalso (H =:= "!vec")) of
                                     true -> ["uniq", nil, al_nth(1, Rawt)];
@@ -49,25 +73,29 @@ xa_ref_ctr_parts(Rawt, Tnames) ->
         false -> nil
     end.
 
-%% True for an alias target the container-alias table follows: a container form (whose head the unit does not
-%% redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+%% True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+%% not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 xa_ref_talias_target_p(Tgt, Tnames) ->
-    case (not al_null(xa_ref_ctr_parts(Tgt, Tnames))) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case (is_atom(Tgt) andalso (not (Tgt =:= nil orelse Tgt =:= [])) andalso (not (Tgt =:= true))) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+    case al_null(xa_bor_type_p(Tgt)) of
+        true ->
+            case (not al_null(xa_ref_ctr_parts(Tgt, Tnames))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case (is_list(Tgt) andalso Tgt =/= []) of
-                        true ->
-                            case al_truthy(xa_proper_list_p(Tgt)) of
+                    case (is_atom(Tgt) andalso (not (Tgt =:= nil orelse Tgt =:= [])) andalso (not (Tgt =:= true))) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (is_list(Tgt) andalso Tgt =/= []) of
                                 true ->
-                                    case (xa_list_len(Tgt) =:= 2) of true -> xa_rec_sym_is_p(al_car(Tgt), "?"); false -> nil end;
+                                    case al_truthy(xa_proper_list_p(Tgt)) of
+                                        true ->
+                                            case (xa_list_len(Tgt) =:= 2) of true -> xa_rec_sym_is_p(al_car(Tgt), "?"); false -> nil end;
+                                        false -> nil
+                                    end;
                                 false -> nil
-                            end;
-                        false -> nil
+                            end
                     end
-            end
+            end;
+        false -> nil
     end.
 
 %% Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
@@ -429,7 +457,7 @@ xa_ref_ctr_helper(Nm) ->
             true -> [
                 'def-',
                 '__xa_ref_all_vec',
-                [v, f, i, n],
+                [[v, al_sym("&vec")], f, i, n],
                 [
                     'if',
                     ['__xa_b_fx<', i, n],
@@ -464,7 +492,7 @@ xa_ref_ctr_helper(Nm) ->
                     false -> [
                         'def-',
                         '__xa_ref_all_map',
-                        [m, ks, kf, vf],
+                        [[m, al_sym("&map")], ks, kf, vf],
                         [
                             'if',
                             ['__xa_b_pairp', ks],
@@ -1090,22 +1118,26 @@ xa_ref_chk_mark(Nm, Mark) ->
         end
     end.
 
-%% True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+%% True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 xa_ref_mark_top_type_p(X) ->
     Uw = xa_ref_unwrap_opt(X, 0),
     T0 = al_car(Uw),
-    case xa_rec_type_p(T0) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            (((al_cdr(Uw) > 0) andalso
-                    is_atom(T0) andalso
-                    (not (T0 =:= nil orelse T0 =:= [])) andalso
-                    (not (T0 =:= true))) orelse
-                ((not al_null(xa_ref_ctr_parts(T0, nil))) andalso
-                    (not (al_car(xa_ref_ctr_parts(T0, nil)) =:= "uniq"))))
+    case al_null(xa_bor_type_p(T0)) of
+        true ->
+            case xa_rec_type_p(T0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (((al_cdr(Uw) > 0) andalso
+                            is_atom(T0) andalso
+                            (not (T0 =:= nil orelse T0 =:= [])) andalso
+                            (not (T0 =:= true))) orelse
+                        ((not al_null(xa_ref_ctr_parts(T0, nil))) andalso
+                            (not (al_car(xa_ref_ctr_parts(T0, nil)) =:= "uniq"))))
+            end;
+        false -> nil
     end.
 
-%% Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+%% Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 %% record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 xa_ref_chk_type_mark(Stk, Nm, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -1115,23 +1147,26 @@ xa_ref_chk_type_mark(Stk, Nm, N) ->
             Rem = al_cdr(Stk),
             case (N > xa_ref_mark_lim()) of
                 true -> xa_ref_mark_err(Nm);
-                false -> case (is_atom(X) orelse al_truthy(xa_ref_len_idx_p(X))) of
-                    true -> xa_ref_chk_type_mark(Rem, Nm, (N + 1));
-                    false -> case al_null(case (is_list(X) andalso X =/= []) of true -> xa_proper_list_p(X); false -> nil end) of
-                        true -> xa_ref_mark_err(Nm);
-                        false -> case (not al_null(xa_ref_ctr_parts(X, nil))) of
-                            true -> case (al_car(xa_ref_ctr_parts(X, nil)) =:= "uniq") of
-                                true -> xa_ref_mark_err(Nm);
-                                false -> xa_ref_chk_type_mark(xa_append_fast(al_cdr(X), Rem), Nm, (N + 1))
-                            end;
-                            false -> case ((xa_list_len(X) =:= 2) andalso al_truthy(xa_rec_sym_is_p(al_car(X), "?"))) of
-                                true -> xa_ref_chk_type_mark(al_cons(al_nth(1, X), Rem), Nm, (N + 1));
-                                false -> case al_truthy(xa_rec_type_p(X)) of
-                                    true -> xa_ref_chk_type_mark(xa_rec_ref_scan_items(al_cdr(X), Rem), Nm, (N + 1));
-                                    false -> case (xa_ref_spec_kind(X, nil, nil) =:= 2) of
-                                        true -> _L = xa_ref_chk_level(al_cons(al_nth(1, X), al_cdr(al_cdr(X))), Nm),
-                                        xa_ref_chk_type_mark(al_cons(al_car(X), Rem), Nm, (N + 1));
-                                        false -> xa_ref_mark_err(Nm)
+                false -> case al_truthy(xa_bor_type_p(X)) of
+                    true -> xa_ref_mark_err(Nm);
+                    false -> case (is_atom(X) orelse al_truthy(xa_ref_len_idx_p(X))) of
+                        true -> xa_ref_chk_type_mark(Rem, Nm, (N + 1));
+                        false -> case al_null(case (is_list(X) andalso X =/= []) of true -> xa_proper_list_p(X); false -> nil end) of
+                            true -> xa_ref_mark_err(Nm);
+                            false -> case (not al_null(xa_ref_ctr_parts(X, nil))) of
+                                true -> case (al_car(xa_ref_ctr_parts(X, nil)) =:= "uniq") of
+                                    true -> xa_ref_mark_err(Nm);
+                                    false -> xa_ref_chk_type_mark(xa_append_fast(al_cdr(X), Rem), Nm, (N + 1))
+                                end;
+                                false -> case ((xa_list_len(X) =:= 2) andalso al_truthy(xa_rec_sym_is_p(al_car(X), "?"))) of
+                                    true -> xa_ref_chk_type_mark(al_cons(al_nth(1, X), Rem), Nm, (N + 1));
+                                    false -> case al_truthy(xa_rec_type_p(X)) of
+                                        true -> xa_ref_chk_type_mark(xa_rec_ref_scan_items(al_cdr(X), Rem), Nm, (N + 1));
+                                        false -> case (xa_ref_spec_kind(X, nil, nil) =:= 2) of
+                                            true -> _L = xa_ref_chk_level(al_cons(al_nth(1, X), al_cdr(al_cdr(X))), Nm),
+                                            xa_ref_chk_type_mark(al_cons(al_car(X), Rem), Nm, (N + 1));
+                                            false -> xa_ref_mark_err(Nm)
+                                        end
                                     end
                                 end
                             end
