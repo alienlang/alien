@@ -507,6 +507,29 @@
                           scoped-ok (cdr dn))))))))
     (fx+ f0 (fx+ f1 f2))))
 
+;; Verify DWARF unit regressions: AArch64 stp xzr slot kill and __xa_setq/bind/par-let loop-invariance tracking.
+(def- test-dwarf-unit-regress () -> i64 (!io !exec !try)
+  (let* ((comp "./build/alien-compiler")
+         (r0 (run-cmd (list comp "--call" "xa-dwl-a64-fp-mem-ops" "--args" "(2839480255 nil nil nil)")))
+         (r1 (run-cmd (list comp "--call" "xa-dwl-step-one-p" "--args"
+                            "((0 -16) (1 0) t nil ((31 . -16) (1 . -8)) nil \"\" 0 0 2839480255 nil nil t)")))
+         (r2 (run-cmd (list comp "--call" "xa-dwl-fn-inv" "--args"
+                            "(\"foo\" (0 2 (x n) (__xa_setq x 1)) (\"x\" \"n\"))")))
+         (r3 (run-cmd (list comp "--call" "xa-dwl-fn-inv" "--args"
+                            "(\"foo\" (0 2 (x n) (bind (x y) (values 1 2) (foo x n))) (\"x\" \"n\"))")))
+         (r4 (run-cmd (list comp "--call" "xa-dwl-fn-inv" "--args"
+                            "(\"foo\" (0 2 (x n) (par-let ((x 1)) (foo x n))) (\"x\" \"n\"))")))
+         (f0 (chk "AArch64 stp xzr, x1 [x29,-16] kills slot -16 in xa-dwl-a64-fp-mem-ops & xa-dwl-step-one-p"
+                  (and (fx= (car r0) 0) (has-str (cdr r0) "(31 . -16)")
+                       (fx= (car r1) 0) (equal (cdr r1) "(0)\n"))
+                  (cat (cdr r0) " / " (cdr r1))))
+         (f1 (chk "xa-dwl-fn-inv clears loop-invariance on __xa_setq, bind, and par-let shadowing"
+                  (and (fx= (car r2) 0) (equal (cdr r2) "(2 . 1)\n")
+                       (fx= (car r3) 0) (equal (cdr r3) "(2 . 0)\n")
+                       (fx= (car r4) 0) (equal (cdr r4) "(2 . 0)\n"))
+                  (cat (cdr r2) " / " (cdr r3) " / " (cdr r4)))))
+    (fx+ f0 f1)))
+
 ;; Script entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -518,7 +541,8 @@
                   (lambda ((tmp str)) -> i64
                     (fx+ (test-multiblock-params alien tmp dd gdb)
                          (fx+ (test-ffi-cfi-and-android-eh alien tmp dd ro gdb cc)
-                              (test-wasm-shadow-locals alien tmp dd)))))))
+                              (fx+ (test-wasm-shadow-locals alien tmp dd)
+                                   (test-dwarf-unit-regress))))))))
     (if (fx= fails 0)
       (progn (print "p6-dwarf-param-cfi: ALL PASS") 0)
       (progn (print (cat "p6-dwarf-param-cfi: " (str fails) " FAILED")) 1))))
