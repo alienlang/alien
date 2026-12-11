@@ -4,12 +4,53 @@
 ;;; fail-closed bridge validation, and torn-tail ADML v1 crash recovery.
 
 (import result :as res)
+(import json :as json)
 (import db_mobile.log :as adml)
 (import str :as s)
 (import alienpic_db :as apdb)
 
 (def- check ((label str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "[FAIL] test_alienpic_db: " label)) 1)))
+
+(def- check-all-err ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((res/err-p (apdb/apdb-parse-flat-obj (car xs))) (check-all-err (cdr xs)))
+    (t nil)))
+
+(def- check-flat-json () -> i64 !io
+  (let* ((ok-s "{\"s\":\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\\u0041\\uD83D\\uDE00\",\"n\":-42,\"z\":-0,\"t\":true,\"f\":false,\"u\":null}")
+         (r-ok (apdb/apdb-parse-flat-obj ok-s))
+         (ref (json/parse-unique ok-s))
+         (f0 (check "flat-json-valid-diff"
+               (match r-ok
+                 ((res/Err _) nil)
+                 ((res/Ok m)
+                  (and (car ref) (mapp (cdr ref))
+                       (equal (apdb/apdb-obj-str m "s" "") (json/json-get-str (cdr ref) "s" "X"))
+                       (fx= (apdb/apdb-obj-int m "n" 0) -42)
+                       (fx= (apdb/apdb-obj-int m "z" 9) 0))))))
+         (f1 (fx+ f0 (check "flat-json-empty" (res/ok-p (apdb/apdb-parse-flat-obj " { } ")))))
+         (f2 (fx+ f1 (check "flat-json-quote-roundtrip"
+               (let ((q (apdb/apdb-quote-str "x\"y\\z\n\t\r")))
+                 (match (apdb/apdb-parse-flat-obj (cat "{\"k\":" q "}"))
+                   ((res/Ok m) (equal (apdb/apdb-obj-str m "k" "") "x\"y\\z\n\t\r"))
+                   ((res/Err _) nil))))))
+         (bad-cases (list "{\"a\":\"1\",\"\\u0061\":\"2\"}"
+                          "{\"s\":\"\\uD83D\"}"
+                          "{\"s\":\"\\uDE00\"}"
+                          "{\"s\":\"\\uD83Dx\"}"
+                          "{\"n\":-}"
+                          "{\"n\":01}"
+                          "{\"n\":-01}"
+                          "{\"n\":1.5}"
+                          "{\"n\":1e3}"
+                          "{\"n\":12345678901234567}"
+                          "{\"a\":\"1\"} trailing"
+                          "{\"a\":{\"b\":1}}"
+                          "{\"a\":[1,2]}"
+                          "{\"a\":\"1\",}")))
+    (fx+ f2 (check "flat-json-reject-all-malformed" (check-all-err bad-cases)))))
 
 (def- str-contains-loop ((hay str) (needle str) (i i64) (hn i64) (nn i64)) -> bool
   (cond
@@ -138,7 +179,8 @@
                                              (str-contains? srch1 "\"id\":3")))))
                         (f14 (fx+ f13 (check "bm25-world-casefold-hit"
                                         (and (str-contains? srch2 "\"ok\":true")
-                                             (str-contains? srch2 "Europa Vista #0"))))))
-                   (if (fx= f14 0)
-                     (progn (print "[PASS] test_alienpic_db: AlienDB Mobile (ADML v1 + HLC LWW + BM25 + torn-tail recovery) PASS") 0)
+                                             (str-contains? srch2 "Europa Vista #0")))))
+                        (f15 (fx+ f14 (check-flat-json))))
+                   (if (fx= f15 0)
+                     (progn (print "[PASS] test_alienpic_db: AlienDB Mobile (ADML v1 + HLC LWW + BM25 + torn-tail recovery + flat JSON) PASS") 0)
                      1))))))))))))
