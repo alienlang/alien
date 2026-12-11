@@ -652,6 +652,299 @@
               ((not ok-corrupt-get) 7) ((not ok-ties) 8) ((not ok-p2-br) 9)
               ((not ok-vseg-bounds) 10) (t 0))))))))
 
+;; Build a 10-node near-tie (`1` vs `1 + 2^-23` in f32, `n=10 > 4*ef=8` so `Plan 3` HNSW beam runs) `ADMH v1` L2
+;; fixture where node 0 connects to both node 1 (`1.0`) and node 2 (`1 + 2^-23`), while node 2's layer-0 list
+;; contains a duplicate edge `(0, 0)` (rejected upfront by certified P2-1b open, rejected on query by default P2-1a).
+(def- mk-near-tie-bad-branch-admh () -> str
+  (let* (((sb0 !strbuf) (strbuf-new 640))
+         ;; Header (80 B): dim=1, metric=L2(0), M=4, ef_con=16, max_level=0, ep=0, n=10, n_live=10, flags=f32(0).
+         ;; vec_off=80, vec_end=120, graph_off=120.
+         ;; levels[10] at 120..130, pad 2B -> l0_off[11] at 132..176: u0->[0..2], u1->[2..3], u2->[3..5], u3..u9->[5..5] (e0=5).
+         ;; l0_nbr[5] at 176..196: [1, 2, 0, 0, 0] (node 2 has dup edge 0,0!).
+         ;; up_off[1] at 196..200: [0] (eu=0), pad 0 -> pk_off=align8(200)=200.
+         ;; node_pks (10*24=240) + sorted_pk_ord (10*12=120) = 360 B -> 200..560, tomb_off=560, tomb=2B -> 562, CRC=4B -> 566.
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                         (strbuf-push-str! sb0 "ADMH") 1) 1) 1) 1))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) 4) 16) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 0) 10) 10) 80))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 120) 200) 560) 0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 1) 0) 0))
+         ;; Vectors: u0=0.0, u1=1.0, u2=1+2^-23, u3..u9=10.0..16.0.
+         ((s6 !strbuf) (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! s5 0.0) 1.0) 1.0000001192092896))
+         ((s7 !strbuf) (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32!
+                         (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! s6 10.0) 11.0) 12.0) 13.0) 14.0) 15.0) 16.0))
+         ;; levels[10] + 2B pad = 12B zeros.
+         ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s7 0) 0) 0))
+         ;; l0_off[11]: [0, 2, 3, 5, 5, 5, 5, 5, 5, 5, 5].
+         ((s9 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s8 0) 2) 3) 5))
+         ((s10 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                          (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s9 5) 5) 5) 5) 5) 5) 5))
+         ;; l0_nbr[5]: [1, 2, 0, 0, 0] + up_off[1]: [0].
+         ((s11 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                          (strbuf-push-u32! (strbuf-push-u32! s10 1) 2) 0) 0) 0) 0))
+         ;; node_pks: pk = u + 1, tok=(0, 0) for u=0..9.
+         ((s12 !strbuf) (push-nt-pks 0 10 s11))
+         ;; sorted_pk_ord: (u+1, u) for u=0..9 + 2B zero tomb.
+         ((s13 !strbuf) (strbuf-push-u16! (push-nt-spo 0 10 s12) 0))
+         (body (strbuf-to-str s13))
+         (crc (bytes-crc32c body 0 (len body))))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+
+;; Push `n` canonical `(pk=i+1, tok_a=0, tok_b=0)` node_pks entries into `sb` (tail-rec).
+(def- push-nt-pks ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-nt-pks (fx+ i 1) n (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (fx+ i 1)) 0) 0))))
+
+;; Push `n` canonical `(pk=i+1, ord=i)` sorted_pk_ord entries into `sb` (tail-rec).
+(def- push-nt-spo ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-nt-spo (fx+ i 1) n (strbuf-push-u32! (strbuf-push-u64! sb (fx+ i 1)) i))))
+
+;; Fill `n` deterministic f32 lanes into a strbuf for P2-1b leaf tests (tail-rec).
+(def- fill-f32-sb-t ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (fill-f32-sb-t (fx+ i 1) n (strbuf-push-f32! sb (f64/ (f64 (fx- (fxmod (fx* i 37) 201) 100)) 50.0)))))
+
+;; Fill `n` deterministic f32 lanes into an `f32-vec` for P2-1b leaf tests (tail-rec).
+(def- fill-f32-vec-t ((i i64) (n i64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-f32-vec-t (fx+ i 1) n (f32-vec-set v i (f64/ (f64 (fx- (fxmod (fx* i 29) 199) 99)) 50.0)))))
+
+;; Check exact-bit behavior of `ext-bytes-f32-{dot,l2}-at` across unaligned offsets, dims, subnormals, and cancellation (pure).
+(def- check-p21b-leaf-edge-cases () -> bool
+  (let* ((raw-f (fill-f32-sb-t 0 384 (strbuf-new 1600)))
+         (q (fill-f32-vec-t 0 384 (f32-vec-make 384 0.0)))
+         (eb0 (ext-bytes-from-str raw-f))
+         (eb1 (ext-bytes-from-str (cat "A" raw-f)))
+         (eb3 (ext-bytes-from-str (cat "ABC" raw-f)))
+         (eb7 (ext-bytes-from-str (cat "ABCDEFG" raw-f)))
+         (ok-z (and (f64= (ext-bytes-f32-dot-at eb0 0 q 0) 0.0)
+                    (f64= (ext-bytes-f32-l2-at eb0 0 q 0) 0.0)
+                    (f64= (ext-bytes-f32-dot-at eb1 1 q 0) 0.0)))
+         (d384 (ext-bytes-f32-dot-at eb0 0 q 384))
+         (l384 (ext-bytes-f32-l2-at eb0 0 q 384))
+         (ok-unaligned
+           (and (f64= (ext-bytes-f32-dot-at eb1 1 q 384) d384)
+                (f64= (ext-bytes-f32-dot-at eb3 3 q 384) d384)
+                (f64= (ext-bytes-f32-dot-at eb7 7 q 384) d384)
+                (f64= (ext-bytes-f32-l2-at eb1 1 q 384) l384)
+                (f64= (ext-bytes-f32-l2-at eb3 3 q 384) l384)
+                (f64= (ext-bytes-f32-l2-at eb7 7 q 384) l384)
+                (f64= (ext-bytes-f32-dot-at eb1 1 q 1) (ext-bytes-f32-dot-at eb0 0 q 1))
+                (f64= (ext-bytes-f32-dot-at eb3 3 q 15) (ext-bytes-f32-dot-at eb0 0 q 15))
+                (f64= (ext-bytes-f32-l2-at eb7 7 q 65) (ext-bytes-f32-l2-at eb0 0 q 65))))
+         (spec-s (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32!
+                   (strbuf-new 16) 1.0) -1.0) -0.0) 1.0e-40)))
+         (eb-sp (ext-bytes-from-str spec-s))
+         (q-sp (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 4 0.0) 0 1.0) 1 1.0) 2 0.0) 3 1.0))
+         (ok-sp (and (f64< (f64-abs-t (ext-bytes-f32-dot-at eb-sp 0 q-sp 4)) 1.0e-38)
+                     (f64< (f64-abs-t (f64- (ext-bytes-f32-l2-at eb-sp 0 q-sp 2) 4.0)) 1.0e-6)))
+         ;; Verify `ext-bytes-f32-dot-batch` (copying & FBIP, unaligned base_off=3, cnt=0, stride=0, 6 rows across 4+2 tail).
+         (ids-b (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 6 0) 0 0) 1 1) 2 2) 3 3) 4 4) 5 5))
+         (out-shared (f64-vec-make 6 77.0))
+         (out-copy (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 out-shared))
+         ((out-fbip !f64-vec) (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 (f64-vec-make 6 99.0)))
+         (out-zero (ext-bytes-f32-dot-batch q eb0 0 64 64 ids-b 0 0 (f64-vec-make 2 55.0)))
+         (out-s0 (ext-bytes-f32-dot-batch q eb1 1 64 0 ids-b 0 2 (f64-vec-make 2 0.0)))
+         (d0 (ext-bytes-f32-dot-at eb0 0 q 64))
+         (d5 (ext-bytes-f32-dot-at eb0 (fx* 5 256) q 64))
+         (ok-batch
+           (and (f64= (f64-vec-ref out-shared 0) 77.0)
+                (f64< (f64-abs-t (f64- (f64-vec-ref out-copy 0) d0)) 1.0e-4)
+                (f64< (f64-abs-t (f64- (f64-vec-ref out-copy 5) d5)) 1.0e-4)
+                (f64= (f64-vec-ref out-fbip 0) (f64-vec-ref out-copy 0))
+                (f64= (f64-vec-ref out-fbip 5) (f64-vec-ref out-copy 5))
+                (f64= (f64-vec-ref out-zero 0) 55.0)
+                (f64= (f64-vec-ref out-s0 0) (f64-vec-ref out-s0 1))
+                (f64< (f64-abs-t (f64- (f64-vec-ref out-s0 0) d0)) 1.0e-4))))
+    (and ok-z ok-unaligned ok-sp ok-batch)))
+
+;; Absolute value helper for test checks.
+(def- f64-abs-t ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Helper: push `n` copies of f32 `1.0` into `sb`.
+(def- push-f32-ones ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-f32-ones (strbuf-push-f32! sb 1.0) (fx+ i 1) n)))
+
+;; Helper: push `n` `(pk, 0, 0)` node_pks entries (24 B each) into `sb`.
+(def- push-tie-node-pks ((sb !strbuf) (pks (vec i64)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-tie-node-pks (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (vec-ref pks i)) 0) 0) pks (fx+ i 1) n)))
+
+;; Helper: push sorted `(pk, ord)` pairs (12 B each) into `sb`.
+(def- push-tie-spo ((sb !strbuf) (pairs (list (pair i64 i64)))) -> !strbuf
+  (if (null pairs) sb
+    (push-tie-spo (strbuf-push-u32! (strbuf-push-u64! sb (car (car pairs))) (cdr (car pairs))) (cdr pairs))))
+
+;; Insert `(pk . ord)` into a PK-ascending list (insertion sort for small `n <= 80` test fixtures).
+(def- insert-pk-ord ((pr (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null xs) (list pr))
+    ((fx< (car pr) (car (car xs))) (cons pr xs))
+    (t (cons (car xs) (insert-pk-ord pr (cdr xs))))))
+
+;; Build PK-ascending `(pk . ord)` list for `sorted_pk_ord` section.
+(def- build-sorted-pk-ord ((pks (vec i64)) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) acc (build-sorted-pk-ord pks (fx+ i 1) n (insert-pk-ord (cons (vec-ref pks i) i) acc))))
+
+;; Helper: push `n` zero bytes into `sb`.
+(def- push-zero-u8s ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-zero-u8s (strbuf-push-byte! sb 0) (fx+ i 1) n)))
+
+;; Helper: push `u32` constant `v` for indices `i..n` inclusive into `sb`.
+(def- push-u32-const ((sb !strbuf) (i i64) (n i64) (v i64)) -> !strbuf
+  (if (fx> i n) sb (push-u32-const (strbuf-push-u32! sb v) (fx+ i 1) n v)))
+
+;; Helper: push a list of u32 neighbor ordinals into `sb`.
+(def- push-u32-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-u32-list (strbuf-push-u32! sb (car xs)) (cdr xs))))
+
+;; Build a valid ADMH v1 cosine (`mc=1`, `flags=0`, `dim=1`, `M=8`) segment with `n` all-`[1.0]` nodes, custom PK
+;; vector `pks`, and layer-0 adjacency `nbrs0` for entry ordinal 0 (and optional chain `1 -> 2`).
+(def- mk-equal-dist-tie-admh ((n i64) (pks (vec i64)) (nbrs0 (list i64)) (n1-to-2 bool)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new (fx+ 256 (fx* n 56))))
+         (vec-off 80)
+         (graph-off (fx+ vec-off (fx* n 4)))
+         (lvl-pad (fxand (fx- 4 (fxand n 3)) 3))
+         (d0 (len nbrs0))
+         (d1 (if n1-to-2 1 0))
+         (tot-e (fx+ d0 d1))
+         ;; levels(n + lvl-pad) + l0_off((n+1)*4) + l0_nbr(tot_e*4) + up_off(4)
+         (graph-raw (fx+ (fx+ n lvl-pad) (fx+ (fx* (fx+ n 1) 4) (fx+ (fx* tot-e 4) 4))))
+         (graph-end (fx+ graph-off graph-raw))
+         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
+         (pk-off (fx+ graph-end pk-pad))
+         (tomb-off (fx+ pk-off (fx+ (fx* n 24) (fx* n 12))))
+         (tomb-len (fxshr (fx+ n 7) 3))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                         (strbuf-push-str! sb0 "ADMH") 1) 1) 1) 1))
+         ;; metric=Cosine(1), M=8, ef_con=32, max_level=0
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 1) 8) 32) 0))
+         ;; entry_point=0, n_nodes=n, n_live=n, vec_off=80
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 0) n) n) vec-off))
+         ;; graph_off, pk_off, tomb_off, flags=0(f32)
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 graph-off) pk-off) tomb-off) 0))
+         ;; dim=1, pad=0, pad=0
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 1) 0) 0))
+         ((s6 !strbuf) (push-zero-u8s (push-f32-ones s5 0 n) 0 (fx+ n lvl-pad)))
+         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) d0) 2 n tot-e))
+         ((s8 !strbuf) (push-u32-list s7 nbrs0))
+         ((s9 !strbuf) (if n1-to-2 (strbuf-push-u32! s8 2) s8))
+         ;; up_off[1]=[0] + pk-pad + node_pks + sorted_pk_ord + tomb
+         ((s10 !strbuf) (push-zero-u8s (strbuf-push-u32! s9 0) 0 pk-pad))
+         ((s11 !strbuf) (push-tie-node-pks s10 pks 0 n))
+         ((s12 !strbuf) (push-zero-u8s (push-tie-spo s11 (build-sorted-pk-ord pks 0 n nil)) 0 tomb-len))
+         (body (strbuf-to-str s12))
+         (crc (bytes-crc32c body 0 (len body))))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+
+;; Helper: fill PK vector with `100 + i` and override `pos` with `pk`.
+(def- mk-tie-pk-vec-lp ((i i64) (n i64) (pos i64) (pk i64) (v (vec i64))) -> (vec i64)
+  (if (fx>= i n) (vec-set v pos pk) (mk-tie-pk-vec-lp (fx+ i 1) n pos pk (vec-set v i (fx+ 100 i)))))
+
+;; Build a PK vector `100..100+n-1` with explicit override at ordinal `pos` -> `pk`.
+(def- mk-tie-pk-vec ((n i64) (pos i64) (pk i64)) -> (vec i64)
+  (mk-tie-pk-vec-lp 0 n pos pk (vec-make n 0)))
+
+;; Build a 10-node `dim=2` cosine ADMH v1 fixture where all vectors equal `[-2^-60, 1.0]` (exact near-orthogonal
+;; tie where `1.0 - dot(q, v)` rounds to `1.0` for `q = [1.0, 0.0]`), entry 0 (PK 10) -> neighbor 1 (PK 1).
+(def- push-near-orth-vecs ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-near-orth-vecs (strbuf-push-f32! (strbuf-push-f32! sb -8.673617379884035e-19) 1.0) (fx+ i 1) n)))
+
+(def- mk-near-orth-tie-admh ((pks (vec i64))) -> str
+  (let* ((n 10)
+         ((sb0 !strbuf) (strbuf-new 640))
+         (vec-off 80)
+         (graph-off 160)
+         (pk-off 224)
+         (tomb-off 584)
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                         (strbuf-push-str! sb0 "ADMH") 1) 1) 1) 2))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 1) 8) 32) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 0) n) n) vec-off))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 graph-off) pk-off) tomb-off) 0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 1) 0) 0))
+         ((s6 !strbuf) (push-zero-u8s (push-near-orth-vecs s5 0 n) 0 12))
+         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) 1) 2 n 1))
+         ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s7 1) 0))
+         ((s9 !strbuf) (push-tie-node-pks s8 pks 0 n))
+         ((s10 !strbuf) (push-zero-u8s (push-tie-spo s9 (build-sorted-pk-ord pks 0 n nil)) 0 2))
+         (body (strbuf-to-str s10))
+         (crc (bytes-crc32c body 0 (len body))))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+
+;; Group 7: Wave P2-1b SIMD leaves (`ext-bytes-f32-{dot,l2}-at`, `ext-bytes-f32-dot-batch`), strict `lanes-certified`
+;; gate, near-tie bad-branch fixture, exact rescoring parity across Cosine/L2/IP, and equal-distance PK tie regressions.
+(def- test-p21b-simd-leaves-and-gates () -> i64
+  (let* ((ok-leaves (check-p21b-leaf-edge-cases))
+         ;; 7b. Near-tie bad-branch fixture: default P2-1a opens and rejects deterministically on query visiting u2;
+         ;; certified P2-1b (`certify-lanes = t`) rejects upfront on open!
+         (nt-bytes (mk-near-tie-bad-branch-admh))
+         (nt-eb (ext-bytes-from-str nt-bytes))
+         (ok-nt-cert (match (vsv/admh-open-view-ext nt-eb nil t "")
+                       ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-SEG))) ((res/Ok _) nil)))
+         (ok-nt-p21a (match (vsv/admh-open-view-ext nt-eb nil nil "")
+                       ((res/Err _) nil)
+                       ((res/Ok vw)
+                        (match (vsv/vseg-search vw (u8-vec-make 2 0) 0 (f32-vec-make 1 1.0) 1 2 nil nil)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-SEG)))
+                          ((res/Ok _) nil)))))
+         ;; 7c. Certified Cosine (unfiltered P2-1b native beam) exact-rescore bit-identity vs `vseg-scalar-dist` & exact=t.
+         (n 120) (dim 64)
+         (ok-cos-p21b
+           (bind (pks vecs toks _s1)
+                 (mk-corpus-loop 0 n dim 13579 (vec-make n 0) (vec-make n (vec-make dim 0.0))
+                                 (vec-make n (vc/make-vectoken 0 0)))
+             (let* ((idx (match (vseg/admv-index-build 1 1 (vc/MetricCosine) dim 8 32 pks vecs toks)
+                           ((res/Ok x) x) ((res/Err _) (error "p21b-cos-idx"))))
+                    (admh (vseg/admv-encode idx))
+                    (vw-c (match (vsv/admh-open-view-ext (ext-bytes-from-str admh) nil t "p21b-cos")
+                            ((res/Ok x) x) ((res/Err _) (error "p21b-cos-open"))))
+                    (vw-u (match (vsv/admh-open-view-ext (ext-bytes-from-str admh) nil nil "p21a-cos")
+                            ((res/Ok x) x) ((res/Err _) (error "p21a-cos-open"))))
+                    (qraw (vec-ref vecs 7))
+                    (qv (match (vc/vec-validate-and-canon (vc/MetricCosine) dim qraw)
+                          ((res/Ok x) x) ((res/Err _) (error "qv"))))
+                    (ov (u8-vec-make (fxshr (fx+ n 7) 3) 0))
+                    (hc (match (vsv/vseg-search vw-c ov 0 qv 10 32 nil nil) ((res/Ok x) x) ((res/Err _) nil)))
+                    (hu (match (vsv/vseg-search vw-u ov 0 qv 10 32 nil nil) ((res/Ok x) x) ((res/Err _) nil)))
+                    (he (match (vsv/vseg-search vw-c ov 0 qv 10 32 t nil) ((res/Ok x) x) ((res/Err _) nil)))
+                    (heu (match (vsv/vseg-search vw-u ov 0 qv 10 32 t nil) ((res/Ok x) x) ((res/Err _) nil))))
+               (and (fx= (len hc) 10) (fx= (car (car hc)) (car (car he)))
+                    (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car he))))
+                    (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car hu))))
+                    (equal he heu)))))
+         ;; 7d. Equal-distance 1-hop & 2-hop tie exploration with `k=1, ef=1` (Sol review HIGH-2).
+         ;; Entry PK 10 -> ord 1 (PK 20) -> ord 2 (PK 1), 10 nodes all [1.0]: native beam must return PK 1.
+         (pks10 (vec-set (vec-set (vec-set (mk-tie-pk-vec 10 2 1) 0 10) 1 20) 2 1))
+         (tie10-bytes (mk-equal-dist-tie-admh 10 pks10 (list 1) t))
+         (vw-t10 (match (vsv/admh-open-view-ext (ext-bytes-from-str tie10-bytes) nil t "t10")
+                   ((res/Ok x) x) ((res/Err _) (error "t10"))))
+         (h-t10 (match (vsv/vseg-search vw-t10 (u8-vec-make 2 0) 0 (f32-vec-make 1 1.0) 1 1 nil nil)
+                  ((res/Ok x) x) ((res/Err _) nil)))
+         (ok-tie10 (and (fx= (len h-t10) 1) (fx= (car (car h-t10)) 1) (f64= (cdr (car h-t10)) 0.0)))
+         ;; 7e. Rescore scan beyond `k+4` partial-sort prefix (Sol review HIGH-3).
+         ;; 80 nodes all [1.0], k=1, ef=16: entry 0 -> ordinals 1..15, ordinal 15 has PK 1 -> must return PK 1.
+         (pks80 (mk-tie-pk-vec 80 15 1))
+         (tie80-bytes (mk-equal-dist-tie-admh 80 pks80 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) nil))
+         (vw-t80 (match (vsv/admh-open-view-ext (ext-bytes-from-str tie80-bytes) nil t "t80")
+                   ((res/Ok x) x) ((res/Err _) (error "t80"))))
+         (h-t80 (match (vsv/vseg-search vw-t80 (u8-vec-make 10 0) 0 (f32-vec-make 1 1.0) 1 16 nil nil)
+                  ((res/Ok x) x) ((res/Err _) nil)))
+         (ok-tie80 (and (fx= (len h-t80) 1) (fx= (car (car h-t80)) 1) (f64= (cdr (car h-t80)) 0.0)))
+         ;; 7f. Seed vs batch key consistency on near-orthogonal `[-2^-60, 1.0]` identical vectors (Sol review MED-1).
+         (pks-no (vec-set (vec-set (mk-tie-pk-vec 10 1 1) 0 10) 1 1))
+         (no-bytes (mk-near-orth-tie-admh pks-no))
+         (vw-no (match (vsv/admh-open-view-ext (ext-bytes-from-str no-bytes) nil t "no10")
+                  ((res/Ok x) x) ((res/Err _) (error "no10"))))
+         (q-no (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
+         (h-no (match (vsv/vseg-search vw-no (u8-vec-make 2 0) 0 q-no 1 1 nil nil)
+                 ((res/Ok x) x) ((res/Err _) nil)))
+         (ok-no (and (fx= (len h-no) 1) (fx= (car (car h-no)) 1))))
+    (cond ((not ok-leaves) 1) ((not ok-nt-cert) 2) ((not ok-nt-p21a) 3)
+          ((not ok-cos-p21b) 4) ((not ok-tie10) 5) ((not ok-tie80) 6) ((not ok-no) 7) (t 0))))
+
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
   (let* ((r1 (test-open-and-csr-negatives))
@@ -659,7 +952,9 @@
          (r3 (test-legacy-actions-25-26))
          (r4 (test-planner-bridge-and-600x384-parity))
          (r5 (test-lifecycle-budget-and-1000x128))
-         (r6 (test-review-regressions)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0))
+         (r6 (test-review-regressions))
+         (r7 (test-p21b-simd-leaves-and-gates)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0))
       0
-      (fx+ (fx* r1 100000) (fx+ (fx* r2 10000) (fx+ (fx* r3 1000) (fx+ (fx* r4 100) (fx+ (fx* r5 10) r6))))))))
+      (fx+ (fx* r1 1000000) (fx+ (fx* r2 100000) (fx+ (fx* r3 10000)
+           (fx+ (fx* r4 1000) (fx+ (fx* r5 100) (fx+ (fx* r6 10) r7)))))))))

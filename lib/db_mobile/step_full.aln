@@ -690,11 +690,66 @@
              (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg)))))
         (t (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg))))))
 
+  ;; Fast-path OP-VECTOR-SEARCH (`op = 21`) bypass for unfiltered non-hybrid ADMQ frames: verifies header/CRC32C,
+  ;; extracts `[sid, MvList(dim MvReal), k, ef, exact, MvNull, MvNull, MvReal(rrfk)]` with zero intermediate Mv/vec allocs,
+  ;; and returns `nil` on any non-matching or error frame so `pr/admq-decode` preserves exact error parity.
+  (def- fast-step-vector-search ((st0 FullState) (raw str) (budget i64)) -> (? FullStepOut)
+    (let* ((n (len raw))
+           (ss0 (fullstate-search st0))
+           (c0 (sstep/searchstate-core ss0)))
+      (if (or (fx< n 68) (fx> n (pr/ADMQ-MAX-BYTES)) (fx> n budget)
+              (not (fx= (core/corestate-phase c0) (core/PHASE-READY)))
+              (null (core/corestate-eng c0))
+              (ss/r2extstate-ckpt-active (core/corestate-r2 c0))
+              (not (fx= (bytes-u32-at raw 12) (pr/OP-VECTOR-SEARCH)))
+              (not (string-eq-at raw 0 "ADMQ"))
+              (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
+              (not (fx= (bytes-u32-at raw 8) n))
+              (not (fx= (at raw 16) 7)) (not (fx= (bytes-u32-at raw 17) 8))
+              (not (fx= (at raw 21) 3)) (not (fx= (at raw 30) 7)))
+        nil
+        (let* ((qdim (bytes-u32-at raw 31))
+               (tail-pos (fx+ 35 (fx* qdim 9)))
+               (want-len (fx+ tail-pos 34))
+               (est-bud (fx+ (pr/ADMP-VALUE-CHARGE)
+                             (fx* (fx+ qdim 10) (fx+ (pr/ADMP-VALUE-CHARGE) (pr/ADMP-SLOT-CHARGE))))))
+          (if (or (fx< qdim (vc/VEC-MIN-DIM)) (fx> qdim (vc/VEC-MAX-DIM))
+                  (fx> est-bud budget)
+                  (not (fx= n want-len))
+                  (not (fx= (at raw tail-pos) 3))
+                  (not (fx= (at raw (fx+ tail-pos 9)) 3))
+                  (let ((bt (at raw (fx+ tail-pos 18)))) (and (not (fx= bt 1)) (not (fx= bt 2))))
+                  (not (fx= (at raw (fx+ tail-pos 19)) 0))
+                  (not (fx= (at raw (fx+ tail-pos 20)) 0))
+                  (not (fx= (at raw (fx+ tail-pos 21)) 4))
+                  (let ((rk (bytes-f64-at raw (fx+ tail-pos 22))))
+                    (or (not (f64= rk rk)) (not (f64= (f64- rk rk) 0.0))))
+                  (not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))))
+            nil
+            (bind (sid ok-s) (cd/read-i61 raw 22)
+              (bind (k ok-k) (cd/read-i61 raw (fx+ tail-pos 1))
+                (bind (ef ok-e) (cd/read-i61 raw (fx+ tail-pos 10))
+                  (let ((vecs (fullstate-vectors st0)))
+                    (if (or (not ok-s) (not ok-k) (not ok-e) (not (has vecs sid)))
+                      nil
+                      (let* ((vs (get vecs sid))
+                             (exact (fx= (at raw (fx+ tail-pos 18)) 2))
+                             (c1 (core/core-state-clear-step-meta c0))
+                             (st (make-fullstate (sstep/search-state-with-core ss0 c1) vecs
+                                                 (fullstate-vec-tids st0) (fullstate-inc-seq st0)
+                                                 (fullstate-owner-inc-id st0))))
+                        (match (vc/vec-search-mv-reals vs raw 35 qdim k ef exact)
+                          ((res/Err _) nil)
+                          ((res/Ok hs) (vec-hits-ok st hs))))))))))))))
+
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under FullState.
   (def full-step-raw-budget ((st FullState) (raw str) (budget i64)) -> FullStepOut
-    (match (pr/admq-decode raw budget)
-      ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-      ((res/Ok msg) (full-step-msg st msg))))
+    (let ((fast (fast-step-vector-search st raw budget)))
+      (if (not (null fast))
+        fast
+        (match (pr/admq-decode raw budget)
+          ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+          ((res/Ok msg) (full-step-msg st msg))))))
 
   ;; Decode one raw ADMQ binary request and execute it under FullState.
   (def full-step-raw ((st FullState) (raw str)) -> FullStepOut

@@ -1312,6 +1312,8 @@ func xaAirLDualFreshOpP(bn any) any {
 			alEqual(bn, "f32-vec-dot-at") ||
 			alEqual(bn, "f64-vec-sum") ||
 			alEqual(bn, "f32-vec-sum") ||
+			alEqual(bn, "ext-bytes-f32-dot-at") ||
+			alEqual(bn, "ext-bytes-f32-l2-at") ||
 			alEqual(bn, "__xa_raw_f64_ref") ||
 			alEqual(bn, "bits->f64") ||
 			alEqual(bn, "bytes-f64-at") ||

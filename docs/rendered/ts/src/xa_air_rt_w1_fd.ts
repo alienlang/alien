@@ -1142,12 +1142,12 @@ export function xaAirRtW1fCrc32cRawRoutine(): unknown {
       ],
       [
         sym("if"),
-        [sym("=="), sym("f"), 0n],
+        [sym("or"), [sym("=="), sym("f"), 0n], [sym("=="), sym("f"), 4n]],
         [sym("set!"), sym("f"), [sym("call"), "rt_crc32c_hw", 0n, 0n, -1n]]
       ],
       [
         sym("if"),
-        [sym("=="), sym("f"), 1n],
+        [sym("!="), [sym("and"), sym("f"), 1n], 0n],
         [sym("tailcall"), "rt_crc32c_hw", [sym("and"), sym("seed"), 4294967295n], sym("base"), sym("len")]
       ],
       [sym("tailcall"), "rt_crc32c_sw", sym("seed"), sym("base"), sym("len")]

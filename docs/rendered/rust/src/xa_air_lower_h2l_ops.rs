@@ -5303,25 +5303,28 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
 /// True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
 /// raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
 pub fn xa_air_h2l_f64v_red_p(cname: Val, args: Val, dst: Val, valtbl: Val) -> Val {
-    (
-        (!dst.is_none()) &&
-        (
-            (
-                (cname == "rt_b_f64_vec_sum") &&
-                ((xa_list_len(args) == 2) && (xa_air_v_op_type(nth(1, args), valtbl) == "val"))
-            ) ||
-            (
-                (cname == "rt_b_f64_vec_dot") &&
-                (
+    if (!dst.is_none()) {
+        if ((cname == "rt_b_f64_vec_sum") &&
+                (xa_list_len(args) == 2) &&
+                (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
+            true
+        } else {
+            if ((cname == "rt_b_f64_vec_dot") &&
                     (xa_list_len(args) == 3) &&
-                    (
-                        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
-                        (xa_air_v_op_type(nth(2, args), valtbl) == "val")
-                    )
-                )
-            )
-        )
-    )
+                    (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+                    (xa_air_v_op_type(nth(2, args), valtbl) == "val")) {
+                true
+            } else {
+                if ((cname == "rt_ext_bytes_f32_dot_at") || (cname == "rt_ext_bytes_f32_l2_at")) {
+                    (if (xa_list_len(args) == 5) { xa_air_h2l_all_val_ops_p(tail(args), valtbl) } else { None })
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    }
 }
 
 /// Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same

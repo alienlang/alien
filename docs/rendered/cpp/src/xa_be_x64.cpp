@@ -1170,6 +1170,10 @@ template <typename Tk = AlVal, typename Tv = AlVal>
         {
           return (al_equal(rt_name, "rt_val_to_i64") || al_equal(rt_name, "rt_val_to_raw_i64"));
         }
+        case int64_t{120}:
+        {
+          return al_equal(rt_name, "rt_x64_detect_avx2_fma");
+        }
         default: break;
       }
     }
@@ -1802,6 +1806,14 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           return int64_t{1};
         } else if (al_equal(rt_name, "rt_vref_f64s") || al_equal(rt_name, "rt_vref_i64s")) {
           return int64_t{2};
+        } else {
+          return int64_t{-1};
+        }
+      }
+      case int64_t{120}:
+      {
+        if (al_equal(rt_name, "rt_x64_detect_avx2_fma")) {
+          return int64_t{0};
         } else {
           return int64_t{-1};
         }

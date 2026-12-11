@@ -1881,6 +1881,26 @@ function xaTypBuiltinArgType(hn, argc, idx) {
           } else {
             return 1n;
           }
+        } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else if (al_equal(idx, 2n)) {
+            return "f32-vec";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 9n) && al_equal(hn, "ext-bytes-f32-dot-batch"))) {
+          if (al_equal(idx, 0n)) {
+            return "f32-vec";
+          } else if (al_equal(idx, 1n)) {
+            return "ext-bytes";
+          } else if (al_equal(idx, 5n)) {
+            return "i32-vec";
+          } else if (al_equal(idx, 8n)) {
+            return "f64-vec";
+          } else {
+            return 1n;
+          }
         } else {
           return 0n;
         }

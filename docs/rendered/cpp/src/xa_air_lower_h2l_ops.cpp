@@ -7614,14 +7614,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
 /// raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
 [[nodiscard]] AlVal xa_air_h2l_f64v_red_p(auto cname, auto args, auto dst, auto valtbl) {
-  return ((!al_is_null(dst)) &&
-    ((al_equal(cname, "rt_b_f64_vec_sum") &&
-        (xa_list_len(args) == int64_t{2}) &&
-        al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val")) ||
-      (al_equal(cname, "rt_b_f64_vec_dot") &&
-        (xa_list_len(args) == int64_t{3}) &&
-        al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val") &&
-        al_equal(xa_air_v_op_type(al_nth(int64_t{2}, args), valtbl), "val"))));
+  return al_and(
+    (!al_is_null(dst)),
+    [&]() -> AlVal {
+      return al_or(
+        (al_equal(cname, "rt_b_f64_vec_sum") &&
+          (xa_list_len(args) == int64_t{2}) &&
+          al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val")),
+        [&]() -> AlVal {
+          return al_or(
+            (al_equal(cname, "rt_b_f64_vec_dot") &&
+              (xa_list_len(args) == int64_t{3}) &&
+              al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val") &&
+              al_equal(xa_air_v_op_type(al_nth(int64_t{2}, args), valtbl), "val")),
+            [&]() -> AlVal {
+              return al_and(
+                (al_equal(cname, "rt_ext_bytes_f32_dot_at") || al_equal(cname, "rt_ext_bytes_f32_l2_at")),
+                [&]() -> AlVal {
+                  return al_and(
+                    (xa_list_len(args) == int64_t{5}),
+                    [&]() -> AlVal {
+                      return xa_air_h2l_all_val_ops_p(al_tail(args), valtbl);
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same

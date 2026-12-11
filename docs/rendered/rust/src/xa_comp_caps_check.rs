@@ -897,6 +897,8 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
     if ((argc == 8) && (hn == "f32-vec-dot-batch")) {
         7
+    } else if ((argc == 9) && (hn == "ext-bytes-f32-dot-batch")) {
+        8
     } else if ((argc == 9) && (hn == "u8-vec-png-unfilter-row")) {
         2
     } else if (((argc == 8) && (hn == "u8-vec-byte-op")) ||
@@ -1619,7 +1621,14 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         ((argc == 3) &&
                             al_truthy(&(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) ||
                         ((argc == 4) &&
-                            al_truthy(&(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update")))) ||
+                            al_truthy(&(xa_str_in(
+                                bhn,
+                                "crc32c-u8-vec",
+                                "crc32-ieee-u8-vec",
+                                "adler32-update",
+                                "ext-bytes-f32-dot-at",
+                                "ext-bytes-f32-l2-at"
+                            )))) ||
                         ((argc == 5) &&
                             al_truthy(&(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range"))))) {
                         xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)

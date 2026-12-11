@@ -628,6 +628,8 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
             )
         elif al_equal(__xar_case_k, 118):
             return (al_equal(rt_name, "rt_val_to_i64") or al_equal(rt_name, "rt_val_to_raw_i64"))
+        elif al_equal(__xar_case_k, 120):
+            return al_equal(rt_name, "rt_x64_detect_avx2_fma")
         else:
             return None
 
@@ -1146,6 +1148,11 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             return 1
         elif (al_equal(rt_name, "rt_vref_f64s") or al_equal(rt_name, "rt_vref_i64s")):
             return 2
+        else:
+            return -1
+    elif al_equal(__xar_case_k, 120):
+        if al_equal(rt_name, "rt_x64_detect_avx2_fma"):
+            return 0
         else:
             return -1
     else:

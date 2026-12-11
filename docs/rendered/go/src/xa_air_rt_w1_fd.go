@@ -1531,12 +1531,12 @@ func xaAirRtW1fCrc32cRawRoutine() any {
 			},
 			[]any{
 				alSym("if"),
-				[]any{alSym("=="), alSym("f"), 0},
+				[]any{alSym("or"), []any{alSym("=="), alSym("f"), 0}, []any{alSym("=="), alSym("f"), 4}},
 				[]any{alSym("set!"), alSym("f"), []any{alSym("call"), "rt_crc32c_hw", 0, 0, -1}},
 			},
 			[]any{
 				alSym("if"),
-				[]any{alSym("=="), alSym("f"), 1},
+				[]any{alSym("!="), []any{alSym("and"), alSym("f"), 1}, 0},
 				[]any{
 					alSym("tailcall"),
 					"rt_crc32c_hw",

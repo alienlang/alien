@@ -899,6 +899,12 @@ def xa_builtin_info_e(name):
         return [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
     elif al_equal(name, "ext-bytes-cmp-str-range"):
         return [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
+    elif al_equal(name, "ext-bytes-f32-dot-at"):
+        return [4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"]
+    elif al_equal(name, "ext-bytes-f32-l2-at"):
+        return [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
+    elif al_equal(name, "ext-bytes-f32-dot-batch"):
+        return [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
     else:
         return None
 
@@ -3556,7 +3562,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"))) or
                 (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) or
-                (al_equal(argc, 4) and al_equal(hname, "f64-vec-mask-dot")) or
+                (al_equal(argc, 4) and
+                    al_truthy(xa_str_in(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) or
                 (al_equal(argc, 5) and al_equal(hname, "f32-vec-dot-at"))):
                 return "f64"
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
@@ -3567,6 +3574,7 @@ def xa_typ_builtin_ret(hname, argc):
                     al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) or
                 (al_equal(argc, 5) and al_equal(hname, "f64-vec-scatter-add")) or
                 (al_equal(argc, 8) and al_equal(hname, "f32-vec-dot-batch")) or
+                (al_equal(argc, 9) and al_equal(hname, "ext-bytes-f32-dot-batch")) or
                 (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge"))) or
                 (al_equal(argc, 10) and al_truthy(xa_str_in(hname, "f32-beam-step", "f32-beam-search"))) or
                 (al_equal(argc, 6) and al_truthy(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) or

@@ -1180,6 +1180,8 @@ xa_air_l_dual_fresh_op_p(Bn) ->
             (Bn =:= "f32-vec-dot-at") orelse
             (Bn =:= "f64-vec-sum") orelse
             (Bn =:= "f32-vec-sum") orelse
+            (Bn =:= "ext-bytes-f32-dot-at") orelse
+            (Bn =:= "ext-bytes-f32-l2-at") orelse
             (Bn =:= "__xa_raw_f64_ref") orelse
             (Bn =:= "bits->f64") orelse
             (Bn =:= "bytes-f64-at") orelse

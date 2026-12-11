@@ -1925,6 +1925,9 @@
     ((equal hn "ext-bytes-eq")            (list 2 2 "rt_ext_bytes_eq" nil))
     ((equal hn "ext-bytes-eq-str-at")     (list 3 3 "rt_ext_bytes_eq_str_at" nil))
     ((equal hn "ext-bytes-cmp-str-range") (list 4 4 "rt_ext_bytes_cmp_str_range" nil))
+    ((equal hn "ext-bytes-f32-dot-at")    (list 4 4 "rt_ext_bytes_f32_dot_at" nil))
+    ((equal hn "ext-bytes-f32-l2-at")     (list 4 4 "rt_ext_bytes_f32_l2_at" nil))
+    ((equal hn "ext-bytes-f32-dot-batch") (list 9 9 "rt_b_ext_bytes_f32_dot_batch" nil))
     (t nil)))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.

@@ -3579,6 +3579,12 @@ fn xa_air_l_rt_builtin_eb(hn: Val) -> Val {
         vec![3, 3, "rt_ext_bytes_eq_str_at", None]
     } else if (hn == "ext-bytes-cmp-str-range") {
         vec![4, 4, "rt_ext_bytes_cmp_str_range", None]
+    } else if (hn == "ext-bytes-f32-dot-at") {
+        vec![4, 4, "rt_ext_bytes_f32_dot_at", None]
+    } else if (hn == "ext-bytes-f32-l2-at") {
+        vec![4, 4, "rt_ext_bytes_f32_l2_at", None]
+    } else if (hn == "ext-bytes-f32-dot-batch") {
+        vec![9, 9, "rt_b_ext_bytes_f32_dot_batch", None]
     } else {
         None
     }

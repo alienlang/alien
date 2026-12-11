@@ -26,7 +26,7 @@
     vec-validate-and-canon vec-validate-canon-f32 vec-scalar-dist
     vec-put vec-delete vec-on-row-incarnation
     vec-promote-delta vec-rebuild-shards vec-rebuild-shards-checked
-    vec-search vec-hybrid-rrf
+    vec-search vec-search-mv-reals vec-hybrid-rrf
     vec-seg-encode vec-seg-encode-checked vec-seg-decode vec-sidecar-from-entries
     VecShardBacking ShardHeap ShardMapped
     VecShard vec-shard-make vec-shard-make-mapped vec-shard-id vec-shard-backing
@@ -1206,6 +1206,74 @@
                (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed (cons (make-vechit pk dist) acc)))
              (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed acc))))))
 
+  ;; Validate `dim` tagged MvReal (`[0x04, f64_le8]`) lanes directly from `raw[qpos..qpos+dim*9)` and accumulate f64 norm2.
+  (def- check-mv-lanes-norm2 ((raw str) (pos i64) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
+    (cond
+      ((fx>= i dim) (res/Ok n2))
+      ((not (fx= (at raw pos) 4)) (res/Err (VecBadLane)))
+      (t
+       (let ((x (bytes-f64-at raw (fx+ pos 1))))
+         (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+           (res/Err (VecBadLane))
+           (check-mv-lanes-norm2 raw (fx+ pos 9) (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
+
+  ;; Pack L2-normalized canonical f32 lanes directly from tagged MvReal `raw` bytes into `!f32-vec` (tail-rec).
+  (def- pack-mv-f32-scaled ((raw str) (pos i64) (i i64) (dim i64) (inv f64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i dim)
+      out
+      (let* ((x (bytes-f64-at raw (fx+ pos 1)))
+             (val (if (f64= x 0.0) 0.0 (f64* x inv)))
+             ((out1 !f32-vec) (set-canon-f32! out i val)))
+        (pack-mv-f32-scaled raw (fx+ pos 9) (fx+ i 1) dim inv out1))))
+
+  ;; Pack unscaled canonical f32 lanes directly from tagged MvReal `raw` bytes into `!f32-vec` (tail-rec).
+  (def- pack-mv-f32-unscaled ((raw str) (pos i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i dim)
+      out
+      (let (((out1 !f32-vec) (set-canon-f32! out i (bytes-f64-at raw (fx+ pos 1)))))
+        (pack-mv-f32-unscaled raw (fx+ pos 9) (fx+ i 1) dim out1))))
+
+  ;; Validate & canonicalize `dim` tagged MvReal lanes directly from ADMQ `raw` without intermediate `(vec Mv)`/`(vec f64)`.
+  (def- vec-validate-and-canon-mv-reals ((metric VecMetric) (dim i64) (raw str) (qpos i64)) -> (res/Result f32-vec VecErr)
+    (if (or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM)))
+      (res/Err (VecBadDim))
+      (match (check-mv-lanes-norm2 raw qpos 0 dim 0.0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok n2)
+         (match metric
+           ((MetricCosine)
+            (if (or (not (f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
+              (res/Err (VecDegenerate))
+              (let ((inv (f64/ 1.0 (det-sqrt n2))))
+                (if (not (f64-finite-p inv))
+                  (res/Err (VecDegenerate))
+                  (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))))
+           (_ (res/Ok (pack-mv-f32-unscaled raw qpos 0 dim (f32-vec-make dim 0.0)))))))))
+
+  ;; Search local vector sidecar `vs` using a pre-canonicalized `f32-vec` query `qv`.
+  (def- vec-search-canon ((vs VecSidecar) (qv f32-vec) (k i64) (ef-search i64) (exact bool)
+                          (allowed (? (map i64 bool)))) -> (res/Result (list VecHit) VecErr)
+    (let* ((m (vecsidecar-metric vs))
+           (dim (vecsidecar-dim vs))
+           (rw (padded-row-width dim))
+           (d (vecsidecar-delta vs)))
+      (match (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h1)
+         (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
+           (res/Ok (take-vechits (sort-hits h2 nil) k nil)))))))
+
+  ;; Zero-intermediate search directly from ADMQ tagged `MvReal` bytes at `raw[qpos..qpos+dim*9)`.
+  (def vec-search-mv-reals ((vs VecSidecar) (raw str) (qpos i64) (qdim i64) (k i64) (ef-search i64)
+                            (exact bool)) -> (res/Result (list VecHit) VecErr)
+    (cond
+      ((or (fx< k 1) (fx< ef-search 1)) (res/Err (VecBadArg)))
+      ((not (fx= qdim (vecsidecar-dim vs))) (res/Err (VecBadDim)))
+      (t
+       (match (vec-validate-and-canon-mv-reals (vecsidecar-metric vs) qdim raw qpos)
+         ((res/Err e) (res/Err e))
+         ((res/Ok qv) (vec-search-canon vs qv k ef-search exact nil))))))
+
   ;; Search local vector sidecar `vs` for top-k nearest vectors (section 8.3):
   ;; validates/normalizes query identically to writes, queries heap & mapped shards + flat delta, ordered `(dist ASC, pk ASC)`.
   (def vec-search ((vs VecSidecar) (query (vec f64)) (k i64) (ef-search i64) (exact bool)
@@ -1215,16 +1283,7 @@
       (t
        (match (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) query)
          ((res/Err e) (res/Err e))
-         ((res/Ok qv)
-          (let* ((m (vecsidecar-metric vs))
-                 (dim (vecsidecar-dim vs))
-                 (rw (padded-row-width dim))
-                 (d (vecsidecar-delta vs)))
-            (match (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok h1)
-               (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
-                 (res/Ok (take-vechits (sort-hits h2 nil) k nil)))))))))))
+         ((res/Ok qv) (vec-search-canon vs qv k ef-search exact allowed))))))
 
   ;; Accumulate Reciprocal Rank Fusion scores `1.0 / (rrf-k + rank)` over the first 100 raw input positions
   ;; (deduplicating repeated PKs within those 100 raw entries, 100% tail-recursive).

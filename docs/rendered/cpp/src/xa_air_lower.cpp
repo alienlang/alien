@@ -4660,6 +4660,12 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{3}, int64_t{3}, "rt_ext_bytes_eq_str_at", nullptr);
   } else if (al_equal(hn, "ext-bytes-cmp-str-range")) {
     return al_list(int64_t{4}, int64_t{4}, "rt_ext_bytes_cmp_str_range", nullptr);
+  } else if (al_equal(hn, "ext-bytes-f32-dot-at")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_ext_bytes_f32_dot_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-f32-l2-at")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_ext_bytes_f32_l2_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-f32-dot-batch")) {
+    return al_list(int64_t{9}, int64_t{9}, "rt_b_ext_bytes_f32_dot_batch", nullptr);
   } else {
     return nullptr;
   }

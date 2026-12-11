@@ -20,7 +20,130 @@ function xaAirRtPalWinCore() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard"), sym("no-tc")],
-      [sym("ret")]
+      [
+        sym("let*"),
+        [
+          [sym("buf"), sym("ptr"), [sym("alloca"), 8n]],
+          [
+            sym("n_avx"),
+            sym("i64"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("trunc"),
+                sym("i32"),
+                [
+                  sym("call-ext-raw"),
+                  "GetEnvironmentVariableA",
+                  0n,
+                  [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_avx2"]], 14n],
+                  [sym("ptr->i64"), sym("buf")],
+                  4n
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("no_avx"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("n_avx"), 1n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("buf"), 0n]], 49n]
+              ],
+              1n,
+              0n
+            ]
+          ],
+          [
+            sym("n_fma"),
+            sym("i64"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("trunc"),
+                sym("i32"),
+                [
+                  sym("call-ext-raw"),
+                  "GetEnvironmentVariableA",
+                  0n,
+                  [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_fma3"]], 14n],
+                  [sym("ptr->i64"), sym("buf")],
+                  4n
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("no_fma"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("n_fma"), 1n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("buf"), 0n]], 49n]
+              ],
+              1n,
+              0n
+            ]
+          ],
+          [
+            sym("n_sse"),
+            sym("i64"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("trunc"),
+                sym("i32"),
+                [
+                  sym("call-ext-raw"),
+                  "GetEnvironmentVariableA",
+                  0n,
+                  [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_sse42"]], 14n],
+                  [sym("ptr->i64"), sym("buf")],
+                  4n
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("no_sse"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("n_sse"), 1n],
+                [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("buf"), 0n]], 49n]
+              ],
+              1n,
+              0n
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("no_sse"), 0n],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0n, 2n],
+          [
+            sym("if"),
+            [sym("!="), sym("no_avx"), 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0n, 4n]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("and"), [sym("=="), sym("no_avx"), 0n], [sym("=="), sym("no_fma"), 0n]],
+          [sym("call-void"), "rt_x64_detect_avx2_fma"]
+        ],
+        [sym("ret")]
+      ]
     ],
     [
       sym("routine"),

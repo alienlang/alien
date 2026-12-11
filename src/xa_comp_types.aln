@@ -1145,6 +1145,10 @@
           (if (equal idx 1) "ext-bytes" 1))
          ((and (equal argc 4) (equal hn "ext-bytes-cmp-str-range"))
           (cond ((equal idx 0) "ext-bytes") ((equal idx 3) "str") (t 1)))
+         ((and (equal argc 4) (xa-str-in hn "ext-bytes-f32-dot-at" "ext-bytes-f32-l2-at"))
+          (cond ((equal idx 0) "ext-bytes") ((equal idx 2) "f32-vec") (t 1)))
+         ((and (equal argc 9) (equal hn "ext-bytes-f32-dot-batch"))
+          (cond ((equal idx 0) "f32-vec") ((equal idx 1) "ext-bytes") ((equal idx 5) "i32-vec") ((equal idx 8) "f64-vec") (t 1)))
          (t 0)))
       (102
        (cond

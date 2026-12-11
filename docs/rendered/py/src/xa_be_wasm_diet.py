@@ -5072,6 +5072,81 @@ def xa_be_wasm_diet_compact_fbip_beam_routines():
         ],
         [
             sym("routine"),
+            "rt_fbip_ext_bytes_f32_dot_batch",
+            [
+                [sym("q"), sym("val")],
+                [sym("eb"), sym("val")],
+                [sym("bo_v"), sym("val")],
+                [sym("dim_v"), sym("val")],
+                [sym("rs_v"), sym("val")],
+                [sym("ids"), sym("val")],
+                [sym("off_v"), sym("val")],
+                [sym("cnt_v"), sym("val")],
+                [sym("out"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [
+                    sym("=="),
+                    [
+                        sym("call"),
+                        "rt_w1d_eb_f32_dots_chk",
+                        sym("q"),
+                        sym("eb"),
+                        sym("bo_v"),
+                        sym("dim_v"),
+                        sym("rs_v"),
+                        sym("ids"),
+                        sym("off_v"),
+                        sym("cnt_v"),
+                        sym("out")
+                    ],
+                    0
+                ],
+                [sym("ret"), [None]]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("c"),
+                        sym("val"),
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("call"), "rt_w1d_f64v_inplace", sym("out")], 0],
+                            sym("out"),
+                            [sym("call"), "rt_w1d_f64v_copy", sym("out")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let-mv"),
+                    [[sym("base"), sym("i64")], [sym("_blen"), sym("i64")]],
+                    [sym("call"), "rt_ext_bytes_resolve", sym("eb")],
+                    [
+                        sym("call-void"),
+                        "rt_w1d_f32_dots",
+                        [sym("+"), [sym("val->i64"), sym("q")], 11],
+                        [sym("+"), sym("base"), [sym("sar"), [sym("val->i64"), sym("bo_v")], 3]],
+                        [sym("sar"), [sym("val->i64"), sym("dim_v")], 3],
+                        [sym("sar"), [sym("val->i64"), sym("rs_v")], 3],
+                        [
+                            sym("+"),
+                            [sym("+"), [sym("val->i64"), sym("ids")], 11],
+                            [sym("shl"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3], 2]
+                        ],
+                        0,
+                        [sym("sar"), [sym("val->i64"), sym("cnt_v")], 3],
+                        [sym("+"), [sym("val->i64"), sym("c")], 11]
+                    ]
+                ],
+                [sym("ret"), sym("c")]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_fbip_f32_vec_rng_select",
             [
                 [sym("g"), sym("val")],

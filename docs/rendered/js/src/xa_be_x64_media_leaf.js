@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1359,6 +1359,106 @@ function xaCrcxSse48Onto(acc) {
   const a3 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a2, movdqaXx(4n, 0n)), 0n, 5n, 0n), 4n, 5n, 17n);
   const a4 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a3, movdqaXx(7n, 1n)), 1n, 6n, 0n), 7n, 6n, 17n);
   return xaAsm(a4, pxorXx(3n, 0n), pxorXx(3n, 4n), pxorXx(3n, 1n), pxorXx(3n, 7n), jmp(4n));
+}
+
+/**
+ * Emit 256-bit AVX2+VPCLMULQDQ (`len >= 128`, gated on bit 2 of `rt_has_sse42`) and 128-bit SSE4.2+PCLMULQDQ
+ * (`len >= 64`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
+ * Expects `rax` = zero-extended `~seed`, `rsi` = ptr, `rdx` = len, `r10` = `rt_has_sse42`; folds into `xmm3` and
+ * reduces those 16 bytes via two `crc32q` instructions before falling into `.Lrt_crc32c_hw_1w`.
+ */
+function xaRtCrc32cFastOnto(acc) {
+  const a0 = xaAsm(
+    acc,
+    cmpRi(2n, 64n),
+    jcc("b", ".Lrt_crc32c_hw_1w"),
+    movRrip(10n, "rt_has_sse42"),
+    cmpRi(2n, 128n),
+    jcc("b", ".Lrt_crc32c_hw_chk_sse"),
+    testRi(10n, 4n),
+    jcc("e", ".Lrt_crc32c_hw_chk_sse"),
+    vmovdquYm(0n, 6n, 0n),
+    vmovdquYm(1n, 6n, 32n),
+    vmovdquYm(2n, 6n, 64n),
+    vmovdquYm(3n, 6n, 96n)
+  );
+  const a1 = xaAsm(
+    xaR4xVmovqXr(a0, 4n, 0n),
+    vpxorYyy(0n, 0n, 4n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    cmpRi(2n, 128n),
+    jcc("b", ".Lrt_crc32c_vp_f64")
+  );
+  const a2 = xaAsm(xaCrcxLoadYmmBcast(a1, 5n, 6n, 1771228834n, 221995154n), label(".Lrt_crc32c_vp_lp"));
+  const a3 = xaAsm(
+    xaCrcxVfold2Mem(xaCrcxVfold2Mem(a2, 0n, 1n, 0n, 32n), 2n, 3n, 64n, 96n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    cmpRi(2n, 128n),
+    jcc("ae", ".Lrt_crc32c_vp_lp"),
+    label(".Lrt_crc32c_vp_f64")
+  );
+  const a4 = xaCrcxLoadYmmBcast(a3, 5n, 6n, 1947135746n, 2655706616n);
+  const a5 = xaCrcxVpclmul(xaCrcxVpclmul(xaCrcxVpclmul(xaCrcxVpclmul(a4, 1n, 4n, 0n, 5n, 0n), 1n, 0n, 0n, 5n, 17n), 1n, 6n, 1n, 5n, 0n), 1n, 1n, 1n, 5n, 17n);
+  const a6 = xaAsm(a5, vpxorYyy(2n, 2n, 4n), vpxorYyy(2n, 2n, 0n), vpxorYyy(3n, 3n, 6n), vpxorYyy(3n, 3n, 1n));
+  const a7 = xaCrcxLoadYmmBcast(a6, 5n, 6n, 5239383610n, 3125789326n);
+  const a8 = xaAsm(
+    xaCrcxVpclmul(xaCrcxVpclmul(a7, 1n, 4n, 2n, 5n, 0n), 1n, 2n, 2n, 5n, 17n),
+    vpxorYyy(3n, 3n, 4n),
+    vpxorYyy(3n, 3n, 2n),
+    label(".Lrt_crc32c_vp_32"),
+    cmpRi(2n, 32n),
+    jcc("b", ".Lrt_crc32c_vp_16")
+  );
+  const a9 = xaAsm(
+    xaCrcxVpxorYm(xaAsm(
+      xaCrcxVpclmul(xaCrcxVpclmul(a8, 1n, 4n, 3n, 5n, 0n), 1n, 3n, 3n, 5n, 17n),
+      vpxorYyy(3n, 3n, 4n)
+    ), 3n, 3n, 6n, 0n),
+    addRi(6n, 32n),
+    subRi(2n, 32n),
+    jmp(".Lrt_crc32c_vp_32"),
+    label(".Lrt_crc32c_vp_16")
+  );
+  const a10 = xaR4xVex(a9, 3n, 0n, 1n, 0n, 57n, 3n, 0n, 1n);
+  const a11 = xaR4xVex(xaR4xVmovqXr(xaAsm(xaR4xVmovqXr(xaAsm(a10, movRi(9n, 4060876286n)), 6n, 9n), movRi(9n, 5583670230n)), 7n, 9n), 1n, 0n, 0n, 6n, 108n, 6n, 7n, -1n);
+  const a12 = xaCrcxVpclmul(xaCrcxVpclmul(a11, 0n, 4n, 3n, 6n, 0n), 0n, 3n, 3n, 6n, 17n);
+  const a13 = xaAsm(
+    xaR4xVex(xaR4xVex(a12, 1n, 0n, 0n, 3n, 239n, 3n, 4n, -1n), 1n, 0n, 0n, 3n, 239n, 3n, 0n, -1n),
+    vzeroupper(),
+    jmp(".Lrt_crc32c_hw_fin16"),
+    label(".Lrt_crc32c_hw_chk_sse"),
+    testRi(10n, 2n),
+    jcc("e", ".Lrt_crc32c_hw_1w"),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 6n, 16n),
+    movdquXm(2n, 6n, 32n),
+    movdquXm(3n, 6n, 48n),
+    movqXr(4n, 0n),
+    pxorXx(0n, 4n),
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    cmpRi(2n, 64n),
+    jcc("b", ".Lrt_crc32c_sse_f32")
+  );
+  const a14 = xaAsm(xaCrcxLoadXmmQ(a13, 5n, 6n, 1947135746n, 2655706616n), label(".Lrt_crc32c_sse_lp"));
+  const a15 = xaCrcxSseFoldMem(xaCrcxSseFoldMem(xaCrcxSseFoldMem(xaCrcxSseFoldMem(a14, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
+  const a16 = xaCrcxLoadXmmQ(xaAsm(
+    a15,
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    cmpRi(2n, 64n),
+    jcc("ae", ".Lrt_crc32c_sse_lp"),
+    label(".Lrt_crc32c_sse_f32")
+  ), 5n, 7n, 5239383610n, 3125789326n);
+  const a17 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a16, movdqaXx(4n, 0n)), 0n, 5n, 0n), 4n, 5n, 17n);
+  const a18 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a17, movdqaXx(7n, 1n)), 1n, 5n, 0n), 7n, 5n, 17n);
+  const a19 = xaCrcxLoadXmmQ(xaAsm(a18, pxorXx(2n, 0n), pxorXx(2n, 4n), pxorXx(3n, 1n), pxorXx(3n, 7n)), 6n, 7n, 4060876286n, 5583670230n);
+  const a20 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a19, movdqaXx(4n, 2n)), 2n, 6n, 0n), 4n, 6n, 17n);
+  const a21 = xaAsm(a20, pxorXx(3n, 2n), pxorXx(3n, 4n), label(".Lrt_crc32c_hw_fin16"), movqRx(10n, 3n));
+  const a22 = xaAsm(xaR4xSseImm(a21, 115n, 3n, 3n, 8n), movqRx(11n, 3n), xorRr(0n, 0n));
+  return xaR4xRaw(a22, [242n, 73n, 15n, 56n, 241n, 194n, 242n, 73n, 15n, 56n, 241n, 195n]);
 }
 
 /**

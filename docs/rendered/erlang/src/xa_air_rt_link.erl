@@ -124,47 +124,48 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
     _Th12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11),
     _Th13 = xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12),
-    _Th14 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", nil, 1], _Th13),
-    _Th15 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", nil, 1], _Th14),
-    _Th16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", nil, 1], _Th15),
-    _Th17 = xa_sb_put("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", nil, 1], _Th16),
-    _Th18 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", nil, 1], _Th17),
-    _Th19 = xa_sb_put("rt_aead_chacha20_avx512", ["rt_aead_chacha20_avx512", nil, 1], _Th18),
-    _Th20 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", ["rt_aead_aes256_gcm_siv_hw", nil, 1], _Th19),
-    _Th21 = xa_sb_put("rt_argon2_fill_block_avx512", ["rt_argon2_fill_block_avx512", nil, 4], _Th20),
-    _Th22 = xa_sb_put("rt_argon2_fill_block_avx2", ["rt_argon2_fill_block_avx2", nil, 4], _Th21),
-    _Th23 = xa_sb_put("rt_sha512_hw_probe", ["rt_sha512_hw_probe", nil, 1], _Th22),
-    _Th24 = xa_sb_put("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", nil, 4], _Th23),
-    _Th25 = xa_sb_put("rt_sha512_blocks_avx512", ["rt_sha512_blocks_avx512", nil, 4], _Th24),
-    _Th26 = xa_sb_put("rt_pqc_hw_probe", ["rt_pqc_hw_probe", nil, 1], _Th25),
-    _Th27 = xa_sb_put("rt_keccak4x_hw", ["rt_keccak4x_hw", nil, 2], _Th26),
-    _Th28 = xa_sb_put("rt_keccak1x_hw", ["rt_keccak1x_hw", nil, 2], _Th27),
-    _Th29 = xa_sb_put("rt_keccak1x_avx512", ["rt_keccak1x_avx512", nil, 2], _Th28),
-    _Th30 = xa_sb_put("rt_keccak1x_absorb_avx512", ["rt_keccak1x_absorb_avx512", nil, 5], _Th29),
-    _Th31 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", nil, 6], _Th30),
-    _Th32 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", nil, 4], _Th31),
-    _Th33 = xa_sb_put("rt_ecc_hw_probe", ["rt_ecc_hw_probe", nil, 1], _Th32),
-    _Th34 = xa_sb_put("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", nil, 3], _Th33),
-    _Th35 = xa_sb_put("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", nil, 3], _Th34),
-    _Th36 = xa_sb_put("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", nil, 3], _Th35),
-    _Th37 = xa_sb_put("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", nil, 3], _Th36),
-    _Th38 = xa_sb_put("rt_fe25519_add_hw", ["rt_fe25519_add_hw", nil, 3], _Th37),
-    _Th39 = xa_sb_put("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", nil, 3], _Th38),
-    _Th40 = xa_sb_put("rt_p256_add_hw", ["rt_p256_add_hw", nil, 3], _Th39),
-    _Th41 = xa_sb_put("rt_p256_sub_hw", ["rt_p256_sub_hw", nil, 3], _Th40),
-    _Th42 = xa_sb_put("rt_p256_dbl_hw", ["rt_p256_dbl_hw", nil, 2], _Th41),
-    _Th43 = xa_sb_put("rt_p256_madd_hw", ["rt_p256_madd_hw", nil, 4], _Th42),
-    _Th44 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", nil, 3], _Th43),
-    _Th45 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", nil, 4], _Th44),
-    _Th46 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", nil, 5], _Th45),
-    _Th47 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", nil, 1], _Th46),
-    _Th48 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", nil, 6], _Th47),
-    _Th49 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", nil, 6], _Th48),
-    _Th50 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", nil, 4], _Th49),
-    _Th51 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", nil, 4], _Th50),
-    _Th52 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th51),
-    _Th53 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th52),
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th53).
+    _Th14 = xa_sb_put("rt_x64_detect_avx2_fma", ["rt_x64_detect_avx2_fma", nil, 0], _Th13),
+    _Th15 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", nil, 1], _Th14),
+    _Th16 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", nil, 1], _Th15),
+    _Th17 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", nil, 1], _Th16),
+    _Th18 = xa_sb_put("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", nil, 1], _Th17),
+    _Th19 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", nil, 1], _Th18),
+    _Th20 = xa_sb_put("rt_aead_chacha20_avx512", ["rt_aead_chacha20_avx512", nil, 1], _Th19),
+    _Th21 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", ["rt_aead_aes256_gcm_siv_hw", nil, 1], _Th20),
+    _Th22 = xa_sb_put("rt_argon2_fill_block_avx512", ["rt_argon2_fill_block_avx512", nil, 4], _Th21),
+    _Th23 = xa_sb_put("rt_argon2_fill_block_avx2", ["rt_argon2_fill_block_avx2", nil, 4], _Th22),
+    _Th24 = xa_sb_put("rt_sha512_hw_probe", ["rt_sha512_hw_probe", nil, 1], _Th23),
+    _Th25 = xa_sb_put("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", nil, 4], _Th24),
+    _Th26 = xa_sb_put("rt_sha512_blocks_avx512", ["rt_sha512_blocks_avx512", nil, 4], _Th25),
+    _Th27 = xa_sb_put("rt_pqc_hw_probe", ["rt_pqc_hw_probe", nil, 1], _Th26),
+    _Th28 = xa_sb_put("rt_keccak4x_hw", ["rt_keccak4x_hw", nil, 2], _Th27),
+    _Th29 = xa_sb_put("rt_keccak1x_hw", ["rt_keccak1x_hw", nil, 2], _Th28),
+    _Th30 = xa_sb_put("rt_keccak1x_avx512", ["rt_keccak1x_avx512", nil, 2], _Th29),
+    _Th31 = xa_sb_put("rt_keccak1x_absorb_avx512", ["rt_keccak1x_absorb_avx512", nil, 5], _Th30),
+    _Th32 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", nil, 6], _Th31),
+    _Th33 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", nil, 4], _Th32),
+    _Th34 = xa_sb_put("rt_ecc_hw_probe", ["rt_ecc_hw_probe", nil, 1], _Th33),
+    _Th35 = xa_sb_put("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", nil, 3], _Th34),
+    _Th36 = xa_sb_put("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", nil, 3], _Th35),
+    _Th37 = xa_sb_put("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", nil, 3], _Th36),
+    _Th38 = xa_sb_put("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", nil, 3], _Th37),
+    _Th39 = xa_sb_put("rt_fe25519_add_hw", ["rt_fe25519_add_hw", nil, 3], _Th38),
+    _Th40 = xa_sb_put("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", nil, 3], _Th39),
+    _Th41 = xa_sb_put("rt_p256_add_hw", ["rt_p256_add_hw", nil, 3], _Th40),
+    _Th42 = xa_sb_put("rt_p256_sub_hw", ["rt_p256_sub_hw", nil, 3], _Th41),
+    _Th43 = xa_sb_put("rt_p256_dbl_hw", ["rt_p256_dbl_hw", nil, 2], _Th42),
+    _Th44 = xa_sb_put("rt_p256_madd_hw", ["rt_p256_madd_hw", nil, 4], _Th43),
+    _Th45 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", nil, 3], _Th44),
+    _Th46 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", nil, 4], _Th45),
+    _Th47 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", nil, 5], _Th46),
+    _Th48 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", nil, 1], _Th47),
+    _Th49 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", nil, 6], _Th48),
+    _Th50 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", nil, 6], _Th49),
+    _Th51 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", nil, 4], _Th50),
+    _Th52 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", nil, 4], _Th51),
+    _Th53 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th52),
+    _Th54 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th53),
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th54).
 
 %% True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 xa_air_rt_target_x64_sysv_p(Target) ->
@@ -666,6 +667,8 @@ xa_air_rt_bclo_table_b(M1) ->
             ["ext_bytes_eq", 2, "rt_ext_bytes_eq"],
             ["ext_bytes_eq_str_at", 3, "rt_ext_bytes_eq_str_at"],
             ["ext_bytes_cmp_str_range", 4, "rt_ext_bytes_cmp_str_range"],
+            ["ext_bytes_f32_dot_at", 4, "rt_ext_bytes_f32_dot_at"],
+            ["ext_bytes_f32_l2_at", 4, "rt_ext_bytes_f32_l2_at"],
             ["ffi_secret_alloc", 1, "rt_ffi_secret_alloc"],
             ["ffi_zeroize", 2, "rt_ffi_zeroize"],
             ["sys_fd_read_ptr", 3],
@@ -732,6 +735,7 @@ xa_air_rt_bclo_table_b(M1) ->
             ["f32_vec_dot_batch", 8],
             ["f32_vec_dot_rows", 7],
             ["f32_vec_dot_at", 5],
+            ["ext_bytes_f32_dot_batch", 9],
             ["f64_beam_reset", 4],
             ["f64_beam_merge", 7],
             ["f64_beam_pop", 2],
@@ -831,12 +835,16 @@ xa_air_rt_bclo_table() ->
 %% Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
 %% and in-place forms), else nil.
 xa_air_rt_simd_fact(Rtn) ->
-    case (Rtn =:= "rt_b_f32_vec_dot_at") of
+    case ((Rtn =:= "rt_b_f32_vec_dot_at") orelse
+        (Rtn =:= "rt_ext_bytes_f32_dot_at") orelse
+        (Rtn =:= "rt_ext_bytes_f32_l2_at")) of
         true -> ["kind", "f64"];
         false -> case ((Rtn =:= "rt_b_f32_vec_rng_select") orelse (Rtn =:= "rt_fbip_f32_vec_rng_select")) of
             true -> ["kind", "i32-vec"];
             false -> case ((Rtn =:= "rt_b_f32_vec_dot_batch") orelse
                 (Rtn =:= "rt_fbip_f32_vec_dot_batch") orelse
+                (Rtn =:= "rt_b_ext_bytes_f32_dot_batch") orelse
+                (Rtn =:= "rt_fbip_ext_bytes_f32_dot_batch") orelse
                 (Rtn =:= "rt_b_f32_vec_dot_rows") orelse
                 (Rtn =:= "rt_fbip_f32_vec_dot_rows") orelse
                 al_truthy(string_eq_at(Rtn, 0, "rt_b_f64_beam_")) orelse
@@ -4071,6 +4079,7 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
         "rt_crc32c_hw",
+        "rt_x64_detect_avx2_fma",
         "rt_aead_hw_probe",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",

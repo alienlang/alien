@@ -114,6 +114,9 @@ typedef struct AdmEdClass {
     bool slot1_valid;
     bool slot1_unreadable;
     AdmSlotHeader slot1_hdr;
+    bool ed_stat_valid;
+    uint64_t ed_dev;
+    uint64_t ed_ino;
 } AdmEdClass;
 
 /* Non-pinned file descriptor cache slot (16-entry LRU, section 3.3). */
@@ -185,6 +188,12 @@ typedef struct AdmStoreHandle {
 
     /* Per-log append/flush ledger for S2 and section 9 trap drain. */
     AdmLogLedger logs[ADM_MAX_LOGS];
+
+    /* Optional one-shot cached manifest.0 / manifest.1 buffers captured during open classification. */
+    uint8_t *cached_m0;
+    size_t cached_m0_len;
+    uint8_t *cached_m1;
+    size_t cached_m1_len;
 } AdmStoreHandle;
 
 /* Initial files produced by engine OP-CREATE for S4 creation. */

@@ -1166,12 +1166,12 @@ pub fn xa_air_rt_w1f_crc32c_raw_routine() -> Val {
             ],
             vec![
                 sym("if"),
-                vec![sym("=="), sym("f"), 0],
+                vec![sym("or"), vec![sym("=="), sym("f"), 0], vec![sym("=="), sym("f"), 4]],
                 vec![sym("set!"), sym("f"), vec![sym("call"), "rt_crc32c_hw", 0, 0, -1]]
             ],
             vec![
                 sym("if"),
-                vec![sym("=="), sym("f"), 1],
+                vec![sym("!="), vec![sym("and"), sym("f"), 1], 0],
                 vec![
                     sym("tailcall"),
                     "rt_crc32c_hw",

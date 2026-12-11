@@ -767,6 +767,8 @@ func xaAirLUniqFreshBase(_ bn: Any?, _ argc: Any?) -> Any? {
 func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     if (argc == 8 && bn == "f32-vec-dot-batch") {
         return 7
+    } else if (argc == 9 && bn == "ext-bytes-f32-dot-batch") {
+        return 8
     } else if (argc == 9 && bn == "u8-vec-png-unfilter-row") {
         return 2
     } else if ((argc == 8 && bn == "u8-vec-byte-op") ||

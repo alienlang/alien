@@ -4459,7 +4459,9 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
                             (Hn =:= "ffi-read-f32") orelse
                             (Hn =:= "ffi-f64-dot-ptr") orelse
                             (Hn =:= "f32-vec-dot") orelse
-                            (Hn =:= "f32-vec-dot-at"))
+                            (Hn =:= "f32-vec-dot-at") orelse
+                            (Hn =:= "ext-bytes-f32-dot-at") orelse
+                            (Hn =:= "ext-bytes-f32-l2-at"))
                     end
                 end
             end

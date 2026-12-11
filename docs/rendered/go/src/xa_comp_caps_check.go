@@ -1239,6 +1239,8 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqRoUpdIdx(hn any, argc any) any {
 	if (alEqual(argc, 8) && alEqual(hn, "f32-vec-dot-batch")) {
 		return 7
+	} else if (alEqual(argc, 9) && alEqual(hn, "ext-bytes-f32-dot-batch")) {
+		return 8
 	} else if (alEqual(argc, 9) && alEqual(hn, "u8-vec-png-unfilter-row")) {
 		return 2
 	} else if ((alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) ||
@@ -2201,7 +2203,14 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						(alEqual(argc, 3) &&
 							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
 						(alEqual(argc, 4) &&
-							alTruthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
+							alTruthy(xaStrIn(
+								bhn,
+								"crc32c-u8-vec",
+								"crc32-ieee-u8-vec",
+								"adler32-update",
+								"ext-bytes-f32-dot-at",
+								"ext-bytes-f32-l2-at",
+							))) ||
 						(alEqual(argc, 5) &&
 							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)

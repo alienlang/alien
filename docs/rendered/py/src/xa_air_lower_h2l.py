@@ -1567,6 +1567,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             return "vec"
         elif (al_equal(rtn, "rt_b_f64_vec_ref") or
             al_equal(rtn, "rt_b_f32_vec_ref") or
+            al_equal(rtn, "rt_ext_bytes_f32_dot_at") or
+            al_equal(rtn, "rt_ext_bytes_f32_l2_at") or
             al_equal(rtn, "rt_ffi_read_f64") or
             al_equal(rtn, "rt_ffi_read_f32") or
             al_equal(rtn, "rt_ffi_f64_dot_ptr") or

@@ -1079,9 +1079,12 @@ static bool check_active_intent_quarantine(AdmStore *store, int ed_fd, const cha
  * -------------------------------------------------------------------------- */
 
 static void inspect_slot(AdmStore *store, int ed_fd, const char *fname, bool *out_valid,
-                         bool *out_unreadable, AdmSlotHeader *out_hdr) {
+                         bool *out_unreadable, AdmSlotHeader *out_hdr,
+                         uint8_t **out_buf, size_t *out_len) {
     *out_valid = false;
     *out_unreadable = false;
+    if (out_buf != NULL) *out_buf = NULL;
+    if (out_len != NULL) *out_len = 0u;
     uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
     if (slot == NULL) {
         *out_unreadable = true;
@@ -1091,16 +1094,27 @@ static void inspect_slot(AdmStore *store, int ed_fd, const char *fname, bool *ou
     ReadState rs = read_file_bounded(store, ed_fd, fname, slot, ADM_ADMN_SLOT_BYTES, &got);
     if (rs == READ_UNREADABLE) {
         *out_unreadable = true;
-    } else if (rs == READ_OK && got == ADM_ADMN_SLOT_BYTES) {
-        if (adm_admn_slot_header(slot, got, out_hdr) == ADM_OK) {
+    } else if (rs == READ_OK) {
+        if (got == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(slot, got, out_hdr) == ADM_OK) {
             *out_valid = true;
+        }
+        if (out_buf != NULL && out_len != NULL && got <= ADM_ADMN_SLOT_BYTES) {
+            *out_buf = slot;
+            *out_len = got;
+            return;
         }
     }
     free(slot);
 }
 
-AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *enc_name,
-                                     const char *ed_dir, AdmEdClass *out) {
+static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const char *enc_name,
+                                           const char *ed_dir, AdmEdClass *out,
+                                           uint8_t **out_s0, size_t *out_n0,
+                                           uint8_t **out_s1, size_t *out_n1) {
+    if (out_s0 != NULL) *out_s0 = NULL;
+    if (out_n0 != NULL) *out_n0 = 0u;
+    if (out_s1 != NULL) *out_s1 = NULL;
+    if (out_n1 != NULL) *out_n1 = 0u;
     if (store == NULL || name_fd < 0 || enc_name == NULL || ed_dir == NULL || out == NULL ||
         !adm_edition_dir_valid(ed_dir)) {
         return ADM_ERR_BAD_ARG;
@@ -1119,6 +1133,14 @@ AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *e
     if (ed_fd < 0) {
         out->state = ADM_ED_UNREADABLE_META;
         return ADM_OK;
+    }
+    {
+        struct stat ed_st;
+        if (fstat(ed_fd, &ed_st) == 0) {
+            out->ed_stat_valid = true;
+            out->ed_dev = (uint64_t)ed_st.st_dev;
+            out->ed_ino = (uint64_t)ed_st.st_ino;
+        }
     }
 
     uint8_t rbuf[512];
@@ -1156,8 +1178,8 @@ AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *e
     }
 
     /* 3. Inspect manifest.0 and manifest.1. */
-    inspect_slot(store, ed_fd, "manifest.0", &out->slot0_valid, &out->slot0_unreadable, &out->slot0_hdr);
-    inspect_slot(store, ed_fd, "manifest.1", &out->slot1_valid, &out->slot1_unreadable, &out->slot1_hdr);
+    inspect_slot(store, ed_fd, "manifest.0", &out->slot0_valid, &out->slot0_unreadable, &out->slot0_hdr, out_s0, out_n0);
+    inspect_slot(store, ed_fd, "manifest.1", &out->slot1_valid, &out->slot1_unreadable, &out->slot1_hdr, out_s1, out_n1);
 
     /* 4. Evidence-of-use check: slot1 valid, slot0 gen >= 2, log-1.adml > 36 B, or post-create engine file. */
     bool ev_unreadable = false;
@@ -1242,6 +1264,11 @@ AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *e
         out->state = ADM_ED_GARBAGE;
     }
     return ADM_OK;
+}
+
+AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *enc_name,
+                                     const char *ed_dir, AdmEdClass *out) {
+    return classify_edition_internal(store, name_fd, enc_name, ed_dir, out, NULL, NULL, NULL, NULL);
 }
 
 /* --------------------------------------------------------------------------
@@ -1973,21 +2000,48 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
     AdmEdClass classes[64];
     size_t non_garbage_idx = 0;
     size_t non_garbage_cnt = 0;
+    uint8_t *sel_s0 = NULL;
+    size_t sel_n0 = 0u;
+    uint8_t *sel_s1 = NULL;
+    size_t sel_n1 = 0u;
     for (size_t i = 0; i < ed_cnt; i++) {
-        st = adm_store_classify_edition(store, out->name_fd, enc_name, ed_dirs[i], &classes[i]);
+        uint8_t *cand_s0 = NULL, *cand_s1 = NULL;
+        size_t cand_n0 = 0u, cand_n1 = 0u;
+        st = classify_edition_internal(store, out->name_fd, enc_name, ed_dirs[i], &classes[i],
+                                       &cand_s0, &cand_n0, &cand_s1, &cand_n1);
         if (st != ADM_OK) {
+            free(cand_s0);
+            free(cand_s1);
+            free(sel_s0);
+            free(sel_s1);
             goto fail;
         }
         if (classes[i].state != ADM_ED_GARBAGE) {
+            if (non_garbage_cnt == 0u) {
+                sel_s0 = cand_s0;
+                sel_n0 = cand_n0;
+                sel_s1 = cand_s1;
+                sel_n1 = cand_n1;
+            } else {
+                free(cand_s0);
+                free(cand_s1);
+            }
             non_garbage_idx = i;
             non_garbage_cnt++;
+        } else {
+            free(cand_s0);
+            free(cand_s1);
         }
     }
     if (non_garbage_cnt > 1u) {
+        free(sel_s0);
+        free(sel_s1);
         st = ADM_ERR_CORRUPT;
         goto fail;
     }
     if (non_garbage_cnt == 0u) {
+        free(sel_s0);
+        free(sel_s1);
         for (size_t i = 0; i < ed_cnt; i++) {
             const char *eid = (strncmp(ed_dirs[i], "ed-", 3u) == 0) ? (ed_dirs[i] + 3u) : ed_dirs[i];
             if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
@@ -1999,6 +2053,10 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
         st = ADM_ERR_NOT_FOUND;
         goto fail;
     }
+    out->cached_m0 = sel_s0;
+    out->cached_m0_len = sel_n0;
+    out->cached_m1 = sel_s1;
+    out->cached_m1_len = sel_n1;
 
     const AdmEdClass *ed = &classes[non_garbage_idx];
     const char *ed_dir = ed_dirs[non_garbage_idx];
@@ -2062,6 +2120,15 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
             out->ed_stat_valid = true;
             out->ed_dev = (uint64_t)ed_st.st_dev;
             out->ed_ino = (uint64_t)ed_st.st_ino;
+        }
+        if (!ed->ed_stat_valid || !out->ed_stat_valid ||
+            out->ed_dev != ed->ed_dev || out->ed_ino != ed->ed_ino) {
+            free(out->cached_m0);
+            out->cached_m0 = NULL;
+            out->cached_m0_len = 0u;
+            free(out->cached_m1);
+            out->cached_m1 = NULL;
+            out->cached_m1_len = 0u;
         }
     }
     strcpy(out->ed_id, ed->ed_id);
@@ -3006,6 +3073,16 @@ void adm_store_handle_close(AdmStoreHandle *h) {
         close(h->root_fd);
         h->root_fd = -1;
     }
+    if (h->cached_m0 != NULL) {
+        free(h->cached_m0);
+        h->cached_m0 = NULL;
+    }
+    h->cached_m0_len = 0u;
+    if (h->cached_m1 != NULL) {
+        free(h->cached_m1);
+        h->cached_m1 = NULL;
+    }
+    h->cached_m1_len = 0u;
     if (h->lock_held && h->store != NULL) {
         inproc_lock_release(h->store, h->enc_name);
         h->lock_held = false;

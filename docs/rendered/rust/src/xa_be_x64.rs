@@ -670,6 +670,9 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
             118 => {
                 ((rt_name == "rt_val_to_i64") || (rt_name == "rt_val_to_raw_i64"))
             }
+            120 => {
+                (rt_name == "rt_x64_detect_avx2_fma")
+            }
             _ => {
                 None
             }
@@ -1254,6 +1257,13 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 1
             } else if ((rt_name == "rt_vref_f64s") || (rt_name == "rt_vref_i64s")) {
                 2
+            } else {
+                -1
+            }
+        }
+        120 => {
+            if (rt_name == "rt_x64_detect_avx2_fma") {
+                0
             } else {
                 -1
             }

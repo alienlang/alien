@@ -26,11 +26,12 @@
   (let* ((res (sys-exec argv ""))
          (rc (at res 0))
          (comb (cat (at res 1) "\n" (at res 2))))
-    (if (= rc 0)
-      (error (cat "r2_ext_bytes_test: " label " unexpectedly succeeded: " comb))
-      (if (>= (string-find comb needle 0) 0)
-        t
-        (error (cat "r2_ext_bytes_test: " label " missing '" needle "' in: " comb))))))
+    (cond
+      ((= rc 0)
+       (error (cat "r2_ext_bytes_test: " label " unexpectedly succeeded: " comb)))
+      ((>= (string-find comb needle 0) 0) t)
+      (t
+       (error (cat "r2_ext_bytes_test: " label " missing '" needle "' in: " comb))))))
 
 ;; Discover an optional host binary via PATH (returns "" if absent).
 (def- r2-find-bin ((name str)) -> str !exec
@@ -101,20 +102,56 @@
     "      42\n"
     "      1)))\n"))
 
-;; Trap-checking program for pure ext-bytes error paths (negative offsets, OOB, map-key hash trap).
+;; Trap-checking program for pure ext-bytes error paths (negative offsets, OOB, mistyped P2-1b args, map-key hash trap).
 (def- r2-traps-prog-src () -> str
   (cat
-    ";; Verify deterministic trap behavior on OOB, negative offset, and map-key hashing.\n"
+    ";; Verify deterministic trap behavior on OOB, negative offset, mistyped P2-1b leaves, and map-key hashing.\n"
+    "(def as-any ((x any)) -> any x)\n"
     "(def main () -> i64 !try\n"
     "  (let* ((eb (ext-bytes-from-str \"abcdef\"))\n"
+    "         (eb16 (ext-bytes-from-str \"0123456789abcdef\"))\n"
+    "         (q4 (f32-vec-make 4 1.0))\n"
     "         (t1 (xa-try (lambda () (ext-bytes-u8-at eb -1))))\n"
     "         (t2 (xa-try (lambda () (ext-bytes-u8-at eb 6))))\n"
     "         (t3 (xa-try (lambda () (ext-bytes-u32-at eb 3))))\n"
     "         (t4 (xa-try (lambda () (ext-bytes-slice eb 4 3))))\n"
     "         (t5 (xa-try (lambda () (ext-bytes-eq-str-at eb -1 \"\"))))\n"
-    "         (t6 (xa-try (lambda () (put (make-map) eb 1)))))\n"
+    "         (t6 (xa-try (lambda () (put (make-map) eb 1))))\n"
+    "         (t7 (xa-try (lambda () (ext-bytes-f32-dot-at (as-any \"not-eb\") 0 q4 2))))\n"
+    "         (t8 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 (as-any \"bad\") q4 2))))\n"
+    "         (t9 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 0 (as-any \"not-f32\") 2))))\n"
+    "         (t10 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 0 q4 (as-any \"bad\")))))\n"
+    "         (t11 (xa-try (lambda () (ext-bytes-f32-l2-at (as-any \"not-eb\") 0 q4 2))))\n"
+    "         (t12 (xa-try (lambda () (ext-bytes-f32-l2-at eb16 0 (as-any \"not-f32\") 2))))\n"
+    "         (t13 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 -4 q4 2))))\n"
+    "         (t14 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 0 q4 -1))))\n"
+    "         (t15 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 0 q4 5))))\n"
+    "         (t16 (xa-try (lambda () (ext-bytes-f32-dot-at eb16 12 q4 2))))\n"
+    "         (t17 (xa-try (lambda () (ext-bytes-f32-l2-at eb16 0 q4 268435457))))\n"
+    "         (ids4 (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 0) 1 1))\n"
+    "         (ids-neg (i32-vec-set (i32-vec-make 2 0) 0 -1))\n"
+    "         (ids-oob (i32-vec-set (i32-vec-make 2 0) 0 2))\n"
+    "         (out4 (f64-vec-make 4 0.0))\n"
+    "         (t18 (xa-try (lambda () (ext-bytes-f32-dot-batch (as-any 1) eb16 0 2 2 ids4 0 2 out4))))\n"
+    "         (t19 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 (as-any 1) 0 2 2 ids4 0 2 out4))))\n"
+    "         (t20 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 2 (as-any 1) 0 2 out4))))\n"
+    "         (t21 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 2 ids4 0 2 (as-any 1)))))\n"
+    "         (t22 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 -1 2 2 ids4 0 1 out4))))\n"
+    "         (t23 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 2 ids-neg 0 1 out4))))\n"
+    "         (t24 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 2 ids-oob 0 1 out4))))\n"
+    "         (t25 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 5 2 ids4 0 1 out4))))\n"
+    "         (t26 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 2 ids4 3 2 out4))))\n"
+    "         (t27 (xa-try (lambda () (ext-bytes-f32-dot-batch q4 eb16 0 2 268435457 ids4 0 1 out4)))))\n"
     "    (if (and (eq (at t1 0) 'err) (eq (at t2 0) 'err) (eq (at t3 0) 'err)\n"
-    "             (eq (at t4 0) 'err) (eq (at t5 0) 'err) (eq (at t6 0) 'err))\n"
+    "             (eq (at t4 0) 'err) (eq (at t5 0) 'err) (eq (at t6 0) 'err)\n"
+    "             (eq (at t7 0) 'err) (eq (at t8 0) 'err) (eq (at t9 0) 'err)\n"
+    "             (eq (at t10 0) 'err) (eq (at t11 0) 'err) (eq (at t12 0) 'err)\n"
+    "             (eq (at t13 0) 'err) (eq (at t14 0) 'err) (eq (at t15 0) 'err)\n"
+    "             (eq (at t16 0) 'err) (eq (at t17 0) 'err)\n"
+    "             (eq (at t18 0) 'err) (eq (at t19 0) 'err) (eq (at t20 0) 'err)\n"
+    "             (eq (at t21 0) 'err) (eq (at t22 0) 'err) (eq (at t23 0) 'err)\n"
+    "             (eq (at t24 0) 'err) (eq (at t25 0) 'err) (eq (at t26 0) 'err)\n"
+    "             (eq (at t27 0) 'err))\n"
     "      99\n"
     "      1)))\n"))
 
@@ -463,7 +500,16 @@
         (let ((out (r2-trim (r2-exec-ok "c-harness-run" (list bin)))))
           (if (not (equal out "HOST_OK"))
             (error (cat "c-harness unexpected output: " out))))
-        (print "[PASS] native x86-64 C/C++ dual-prefix host ext-bytes lifecycle + sticky prescan suite")
+        (let ((envbin (r2-find-bin "env")))
+          (if (> (len envbin) 0)
+            (progn
+              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-avx2" (list envbin "ALIEN_NO_AVX2=1" bin))) "HOST_OK"))
+                (error "c-harness failed under ALIEN_NO_AVX2=1"))
+              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-fma3" (list envbin "ALIEN_FORCE_NO_FMA3=1" bin))) "HOST_OK"))
+                (error "c-harness failed under ALIEN_FORCE_NO_FMA3=1"))
+              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-sse42" (list envbin "ALIEN_NO_SSE42=1" bin))) "HOST_OK"))
+                (error "c-harness failed under ALIEN_NO_SSE42=1")))))
+        (print "[PASS] native x86-64 C/C++ dual-prefix host ext-bytes lifecycle + env overrides + sticky prescan suite")
         t))))
 
 ;; Entry point for the R2 ext-bytes multi-target verification suite.

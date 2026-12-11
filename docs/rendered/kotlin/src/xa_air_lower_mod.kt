@@ -4370,7 +4370,9 @@ fun xaAirLRccKnownF64P(e: Any?, fpar: Any?, fnSigs: Any?): Any? {
                         hn == "ffi-read-f32" ||
                         hn == "ffi-f64-dot-ptr" ||
                         hn == "f32-vec-dot" ||
-                        hn == "f32-vec-dot-at")
+                        hn == "f32-vec-dot-at" ||
+                        hn == "ext-bytes-f32-dot-at" ||
+                        hn == "ext-bytes-f32-l2-at")
                 }
             }
         }

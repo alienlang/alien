@@ -4620,6 +4620,72 @@ private fun xaBeWasmDietCompactFbipBeamRoutines(): Any? {
         ),
         listOf(
             "routine",
+            "rt_fbip_ext_bytes_f32_dot_batch",
+            listOf(
+                listOf("q", "val"),
+                listOf("eb", "val"),
+                listOf("bo_v", "val"),
+                listOf("dim_v", "val"),
+                listOf("rs_v", "val"),
+                listOf("ids", "val"),
+                listOf("off_v", "val"),
+                listOf("cnt_v", "val"),
+                listOf("out", "val")
+            ),
+            "->",
+            listOf("val"),
+            listOf(
+                "if",
+                listOf(
+                    "==",
+                    listOf(
+                        "call", "rt_w1d_eb_f32_dots_chk", "q", "eb", "bo_v", "dim_v", "rs_v", "ids",
+                        "off_v", "cnt_v", "out"
+                    ),
+                    0L
+                ),
+                listOf("ret", listOf(null))
+            ),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "c",
+                        "val",
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("call", "rt_w1d_f64v_inplace", "out"), 0L),
+                            "out",
+                            listOf("call", "rt_w1d_f64v_copy", "out")
+                        )
+                    )
+                ),
+                listOf(
+                    "let-mv",
+                    listOf(listOf("base", "i64"), listOf("_blen", "i64")),
+                    listOf("call", "rt_ext_bytes_resolve", "eb"),
+                    listOf(
+                        "call-void",
+                        "rt_w1d_f32_dots",
+                        listOf("+", listOf("val->i64", "q"), 11L),
+                        listOf("+", "base", listOf("sar", listOf("val->i64", "bo_v"), 3L)),
+                        listOf("sar", listOf("val->i64", "dim_v"), 3L),
+                        listOf("sar", listOf("val->i64", "rs_v"), 3L),
+                        listOf(
+                            "+",
+                            listOf("+", listOf("val->i64", "ids"), 11L),
+                            listOf("shl", listOf("sar", listOf("val->i64", "off_v"), 3L), 2L)
+                        ),
+                        0L,
+                        listOf("sar", listOf("val->i64", "cnt_v"), 3L),
+                        listOf("+", listOf("val->i64", "c"), 11L)
+                    )
+                ),
+                listOf("ret", "c")
+            )
+        ),
+        listOf(
+            "routine",
             "rt_fbip_f32_vec_rng_select",
             listOf(
                 listOf("g", "val"),

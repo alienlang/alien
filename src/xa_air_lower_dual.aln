@@ -623,6 +623,7 @@
        (or (equal bn "f64+") (equal bn "f64-") (equal bn "f64*") (equal bn "f64/") (equal bn "f64sqrt")
            (equal bn "f64-vec-ref") (equal bn "f32-vec-ref") (equal bn "f64-vec-dot") (equal bn "f32-vec-dot")
            (equal bn "f32-vec-dot-at") (equal bn "f64-vec-sum") (equal bn "f32-vec-sum")
+           (equal bn "ext-bytes-f32-dot-at") (equal bn "ext-bytes-f32-l2-at")
            (equal bn "__xa_raw_f64_ref") (equal bn "bits->f64") (equal bn "bytes-f64-at")
            (equal bn "ffi-read-f64") (equal bn "ffi-read-f32") (equal bn "ffi-f64-dot-ptr") (equal bn "error"))))
 

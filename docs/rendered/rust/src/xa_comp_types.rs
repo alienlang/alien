@@ -1808,6 +1808,26 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     } else {
                         1
                     }
+                } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")))) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else if (idx == 2) {
+                        "f32-vec"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 9) && (hn == "ext-bytes-f32-dot-batch")) {
+                    if (idx == 0) {
+                        "f32-vec"
+                    } else if (idx == 1) {
+                        "ext-bytes"
+                    } else if (idx == 5) {
+                        "i32-vec"
+                    } else if (idx == 8) {
+                        "f64-vec"
+                    } else {
+                        1
+                    }
                 } else {
                     0
                 }

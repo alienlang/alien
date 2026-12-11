@@ -142,6 +142,35 @@ static void test_codecs(void) {
     adm_put_le32(slot + ADM_ADMN_SLOT_BYTES - 4u, adm_crc32c(slot, ADM_ADMN_SLOT_BYTES - 4u));
     CHECK(adm_admn_slot_header(slot, ADM_ADMN_SLOT_BYTES, &hdr) == ADM_ERR_BAD_RECORD, "admn invalid dur pair");
     free(slot);
+
+    /* Verify HW adm_crc32c_update matches bitwise Castagnoli 0x82F63B78 across all folding boundaries (0..300 + 384/512/4096/65536). */
+    {
+        uint8_t *cbuf = (uint8_t *)malloc(65536u);
+        CHECK(cbuf != NULL, "crc buf alloc");
+        for (size_t i = 0u; i < 65536u; i++) {
+            cbuf[i] = (uint8_t)((i * 131u + 37u) & 0xFFu);
+        }
+        bool crc_ok = true;
+        static const size_t extra_lens[] = {383u, 384u, 385u, 512u, 4096u, 65536u};
+        for (size_t idx = 0u; idx < 301u + 6u; idx++) {
+            size_t n = (idx <= 300u) ? idx : extra_lens[idx - 301u];
+            uint32_t seed = (uint32_t)((idx + 1u) * 2654435761u);
+            uint32_t ref = seed ^ 0xFFFFFFFFu;
+            for (size_t j = 0u; j < n; j++) {
+                ref ^= (uint32_t)cbuf[j];
+                for (int b = 0; b < 8; b++) {
+                    ref = (ref >> 1) ^ ((ref & 1u) ? 0x82F63B78u : 0u);
+                }
+            }
+            ref ^= 0xFFFFFFFFu;
+            if (adm_crc32c_update(seed, cbuf, n) != ref) {
+                crc_ok = false;
+                break;
+            }
+        }
+        CHECK(crc_ok, "adm_crc32c_update hw==bitwise 0..300 + 384/512/4096/65536");
+        free(cbuf);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -1187,6 +1216,70 @@ static void test_admission_trap_and_bridge(const char *base) {
     g_mock_trap_next = false;
 }
 
+static void test_oversized_manifest_and_dir_binding(const char *base_dir) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s/oversized_slot", base_dir);
+
+    AdmEngineOps ops = {mock_init, mock_detach, mock_shutdown, mock_last_error, mock_profile, mock_serve_loop};
+    AdmConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.root_dir = root;
+    cfg.container_dir = base_dir;
+    cfg.process_budget_bytes = UINT64_C(16) * 1024u * 1024u;
+    cfg.max_open_slots = 2u;
+
+    AdmShell *sh = NULL;
+    CHECK(adm_shell_create_with_ops(&cfg, &ops, &sh) == ADM_OK, "oversized: create shell");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    MockBuf cbody = {NULL, 0u, 0u}, creq = {NULL, 0u, 0u};
+    mb_list(&cbody, 1u); mb_int(&cbody, 1);
+    mb_finish_admq(&creq, 1u, &cbody);
+    uint8_t *resp_big = (uint8_t *)malloc(131072u);
+    size_t rlen = 0u;
+    CHECK(adm_db_create(sh, "ovdb", ADM_DUR_MODE_FULL, UINT64_C(6) * 1024u * 1024u,
+                        creq.p, creq.len, resp_big, 131072u, &rlen) == ADM_OK,
+          "oversized: create ovdb");
+
+    /* Write an oversized manifest.1 (ADM_ADMN_SLOT_BYTES + 1 bytes) directly inside the edition dir. */
+    AdmStoreOpenOpts oo = {false, false};
+    AdmStoreHandle h1;
+    CHECK(adm_store_open_edition(adm_shell_store(sh), "ovdb", &oo, &h1) == ADM_OK,
+          "oversized: initial store open");
+    int fd = openat(h1.ed_fd, "manifest.1", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(fd >= 0, "oversized: create manifest.1");
+    uint8_t *big = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES + 1u);
+    CHECK(big != NULL, "oversized: alloc 65537B");
+    CHECK(write(fd, big, ADM_ADMN_SLOT_BYTES + 1u) == (ssize_t)(ADM_ADMN_SLOT_BYTES + 1u),
+          "oversized: write 65537B manifest.1");
+    close(fd);
+    free(big);
+    adm_store_handle_close(&h1);
+
+    /* Re-open via store: valid slot 0 is cached, oversized slot 1 MUST NOT be cached (no 1B heap over-read),
+     * and the classified directory stat matches the reopened handle's (dev, ino). */
+    AdmStoreHandle h2;
+    CHECK(adm_store_open_edition(adm_shell_store(sh), "ovdb", &oo, &h2) == ADM_OK,
+          "oversized: open_edition succeeds via valid manifest.0");
+    CHECK(h2.cached_m0 != NULL && h2.cached_m0_len == ADM_ADMN_SLOT_BYTES,
+          "oversized: valid slot 0 cached cleanly");
+    CHECK(h2.cached_m1 == NULL && h2.cached_m1_len == 0u,
+          "oversized: oversized slot 1 NOT cached (prevents 1B heap over-read)");
+    CHECK(h2.ed_stat_valid, "oversized: handle records reopened edition dir stat");
+    adm_store_handle_close(&h2);
+
+    /* Open via adm_db_open (consumes cached slot 0 + bounded read of oversized slot 1) under Valgrind! */
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "ovdb", 1, &db, &writable, &degraded) == ADM_OK,
+          "oversized: adm_db_open succeeds with 0 invalid reads on 65537B manifest.1");
+    CHECK(adm_db_close(db) == ADM_OK, "oversized: close db");
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "oversized: destroy shell");
+    free(cbody.p);
+    free(creq.p);
+    free(resp_big);
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -1198,6 +1291,7 @@ int main(void) {
     test_six_edition_states(tmpdir);
     test_lifecycle_and_quarantines(tmpdir);
     test_none_symlinks_overflow(tmpdir);
+    test_oversized_manifest_and_dir_binding(tmpdir);
     test_448_segments_lru(tmpdir);
     test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);

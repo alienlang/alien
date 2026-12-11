@@ -1191,6 +1191,12 @@ func xaBuiltinInfoE(name any) any {
 		return []any{3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"}
 	} else if alEqual(name, "ext-bytes-cmp-str-range") {
 		return []any{4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"}
+	} else if alEqual(name, "ext-bytes-f32-dot-at") {
+		return []any{4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"}
+	} else if alEqual(name, "ext-bytes-f32-l2-at") {
+		return []any{4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"}
+	} else if alEqual(name, "ext-bytes-f32-dot-batch") {
+		return []any{9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"}
 	} else {
 		return nil
 	}
@@ -4609,7 +4615,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 						"ffi-read-f32",
 					))) ||
 				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
-				(alEqual(argc, 4) && alEqual(hname, "f64-vec-mask-dot")) ||
+				(alEqual(argc, 4) &&
+					alTruthy(xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) ||
 				(alEqual(argc, 5) && alEqual(hname, "f32-vec-dot-at"))) {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
@@ -4627,6 +4634,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 					))) ||
 				(alEqual(argc, 5) && alEqual(hname, "f64-vec-scatter-add")) ||
 				(alEqual(argc, 8) && alEqual(hname, "f32-vec-dot-batch")) ||
+				(alEqual(argc, 9) && alEqual(hname, "ext-bytes-f32-dot-batch")) ||
 				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
 				(alEqual(argc, 10) && alTruthy(xaStrIn(hname, "f32-beam-step", "f32-beam-search"))) ||
 				(alEqual(argc, 6) && alTruthy(xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||

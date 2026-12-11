@@ -756,6 +756,8 @@ def xa_air_l_uniq_fresh_base(bn, argc):
 def xa_air_l_ro_upd_idx(bn, argc):
     if (al_num_eq(argc, 8) and al_equal(bn, "f32-vec-dot-batch")):
         return 7
+    elif (al_num_eq(argc, 9) and al_equal(bn, "ext-bytes-f32-dot-batch")):
+        return 8
     elif (al_num_eq(argc, 9) and al_equal(bn, "u8-vec-png-unfilter-row")):
         return 2
     elif ((al_num_eq(argc, 8) and al_equal(bn, "u8-vec-byte-op")) or

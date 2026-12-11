@@ -1017,6 +1017,12 @@ pub fn xa_builtin_info_e(name: Val) -> Val {
         vec![3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
     } else if (name == "ext-bytes-cmp-str-range") {
         vec![4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
+    } else if (name == "ext-bytes-f32-dot-at") {
+        vec![4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"]
+    } else if (name == "ext-bytes-f32-l2-at") {
+        vec![4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
+    } else if (name == "ext-bytes-f32-dot-batch") {
+        vec![9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
     } else {
         None
     }
@@ -4065,7 +4071,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32")))) ||
                 ((argc == 3) && al_truthy(&(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel")))) ||
-                ((argc == 4) && (hname == "f64-vec-mask-dot")) ||
+                ((argc == 4) &&
+                    al_truthy(&(xa_str_in(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")))) ||
                 ((argc == 5) && (hname == "f32-vec-dot-at"))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
@@ -4075,6 +4082,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                     al_truthy(&(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec")))) ||
                 ((argc == 5) && (hname == "f64-vec-scatter-add")) ||
                 ((argc == 8) && (hname == "f32-vec-dot-batch")) ||
+                ((argc == 9) && (hname == "ext-bytes-f32-dot-batch")) ||
                 ((argc == 7) && al_truthy(&(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge")))) ||
                 ((argc == 10) && al_truthy(&(xa_str_in(hname, "f32-beam-step", "f32-beam-search")))) ||
                 ((argc == 6) && al_truthy(&(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) ||

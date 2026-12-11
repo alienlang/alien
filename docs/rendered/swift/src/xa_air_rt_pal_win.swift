@@ -9,7 +9,107 @@ func xaAirRtPalWinData() -> Any? {
 /// Normalize Win32 errors and provide virtual memory wrappers.
 private func xaAirRtPalWinCore() -> Any? {
     return [
-        ["routine", "rt_pal_init_fsgsbase", nil, "->", nil, ["attrs", "noguard", "no-tc"], ["ret"]],
+        [
+            "routine",
+            "rt_pal_init_fsgsbase",
+            nil,
+            "->",
+            nil,
+            ["attrs", "noguard", "no-tc"],
+            [
+                "let*",
+                [
+                    ["buf", "ptr", ["alloca", 8]],
+                    [
+                        "n_avx",
+                        "i64",
+                        [
+                            "zext",
+                            "i64",
+                            [
+                                "trunc",
+                                "i32",
+                                [
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0,
+                                    ["+", ["val->i64", ["data", "rt_d_pal_no_avx2"]], 14],
+                                    ["ptr->i64", "buf"],
+                                    4
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "no_avx",
+                        "i64",
+                        ["if", ["and", ["==", "n_avx", 1], ["==", ["zext", "i64", ["load", "i8", "buf", 0]], 49]], 1, 0]
+                    ],
+                    [
+                        "n_fma",
+                        "i64",
+                        [
+                            "zext",
+                            "i64",
+                            [
+                                "trunc",
+                                "i32",
+                                [
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0,
+                                    ["+", ["val->i64", ["data", "rt_d_pal_no_fma3"]], 14],
+                                    ["ptr->i64", "buf"],
+                                    4
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "no_fma",
+                        "i64",
+                        ["if", ["and", ["==", "n_fma", 1], ["==", ["zext", "i64", ["load", "i8", "buf", 0]], 49]], 1, 0]
+                    ],
+                    [
+                        "n_sse",
+                        "i64",
+                        [
+                            "zext",
+                            "i64",
+                            [
+                                "trunc",
+                                "i32",
+                                [
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0,
+                                    ["+", ["val->i64", ["data", "rt_d_pal_no_sse42"]], 14],
+                                    ["ptr->i64", "buf"],
+                                    4
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "no_sse",
+                        "i64",
+                        ["if", ["and", ["==", "n_sse", 1], ["==", ["zext", "i64", ["load", "i8", "buf", 0]], 49]], 1, 0]
+                    ]
+                ],
+                [
+                    "if",
+                    ["!=", "no_sse", 0],
+                    ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 2],
+                    ["if", ["!=", "no_avx", 0], ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 4]]
+                ],
+                [
+                    "if",
+                    ["and", ["==", "no_avx", 0], ["==", "no_fma", 0]],
+                    ["call-void", "rt_x64_detect_avx2_fma"]
+                ],
+                ["ret"]
+            ]
+        ],
         [
             "routine",
             "rt_pal_map_os_errno",

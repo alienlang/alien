@@ -1172,6 +1172,8 @@ fun xaAirLDualFreshOpP(bn: Any?): Any? {
             bn == "f32-vec-dot-at" ||
             bn == "f64-vec-sum" ||
             bn == "f32-vec-sum" ||
+            bn == "ext-bytes-f32-dot-at" ||
+            bn == "ext-bytes-f32-l2-at" ||
             bn == "__xa_raw_f64_ref" ||
             bn == "bits->f64" ||
             bn == "bytes-f64-at" ||
