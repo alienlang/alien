@@ -48,6 +48,7 @@
   (import audio_rt.nodes_studio :as nst)
   (import audio_rt.nodes_synth_p3 :as nsp3)
   (import audio_rt.nodes_fx_p3 :as nfp3)
+  (import audio_rt.nodes_rnnoise :as nrnn)
 
   ;; Validated artifact bundle ready for atomic emission to disk.
   (struct ArtBundle
@@ -155,7 +156,8 @@
           "conv_reverb_dyn" "conv_reverb_short" "freeverb" "stft_ola" "logmel" "w10a_music_chain"
           "w7_vad" "w8_ns" "w9_aec" "w9_aec_48k" "agc2" "w10b_voice"
           "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"
-          "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
+          "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"
+          "w8b_neural_ns" "w10c_neural_voice"))
 
   ;; Append `_unfused` suffix to each name in `xs`.
   (def- map-unfused-names ((xs (list str)) (acc (list str))) -> (list str)
@@ -225,6 +227,8 @@
         ((equal cb "zdf_ladder") (res/Ok (nfp3/zdf-ladder-program fused)))
         ((equal cb "tape_sat") (res/Ok (nfp3/tape-sat-program fused)))
         ((equal cb "shimmer_delay") (res/Ok (nfp3/shimmer-delay-program fused)))
+        ((equal cb "w8b_neural_ns") (res/Ok (nrnn/w8b-neural-ns-program fused)))
+        ((equal cb "w10c_neural_voice") (res/Ok (nrnn/w10c-neural-voice-program fused)))
         (t (res/Err (cat "unknown kernel: " orig))))))
 
   ;; Resolve a built-in kernel name (including `_unfused` suffix and documented aliases) into its lowered Program.

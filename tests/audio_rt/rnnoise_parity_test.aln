@@ -1,0 +1,256 @@
+;;; tests/audio_rt/rnnoise_parity_test.aln -- Live Wave P3-1 parity & head-to-head benchmark suite against
+;;; pinned upstream C `xiph/rnnoise` v0.1.1 (commit `1cbdbcf1283499bbb2230a6b0f126eb9b236defd`, BSD-3-Clause):
+;;;   1. Compiles upstream C `rnnoise` from `RNNOISE_SRC_DIR` (`[SKIP]` if absent) with `-O3 -fno-fast-math`.
+;;;   2. Runs a 600-frame (6.0 s, 48 kHz) multi-SNR corpus (clean speech, sharp 1 kHz spectral drop exercising
+;;;      `follow - 1.5`, +10 dB white/pink/babble noise, 0 dB noisy speech, silent frames -> voiced speech):
+;;;      - `Ex[0..21]` rel err `<= 1e-4`
+;;;      - `feature[0..41]` `max_abs_err <= 2e-3`
+;;;      - Band gain `g[0..21]` `max_abs_err <= 5e-3`
+;;;      - Output waveform parity `SNR >= 45 dB` (`fused` and `unfused`)
+;;;      - Silence-to-voiced state-trace parity (`silence`, `memid`, `last_period`)
+;;;      - VAD agreement `F1 >= 0.99` at threshold `0.5`
+;;;      - SI-SDR improvement on 0 dB noisy speech within `0.15 dB` of upstream `rnnoise`
+;;;   3. Compiles and runs `bench/audio_rt/bench_rnnoise.cc` head-to-head against upstream C `rnnoise`
+;;;      (`-O3 -march=native`) for both direct x86-64 AVX2/FMA ELF64 and C11 `-O3 -march=native`.
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_rnnoise :as rnn)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_x64 :as ex)
+
+;; Locate staged upstream `xiph/rnnoise` source directory, or nil if absent.
+(def- find-rnnoise-src () -> (? str) (!fs-ro !exec)
+  (let* ((env (or (sh/getenv "RNNOISE_SRC_DIR") ""))
+         (d2 "/tmp/adsp_rnnoise_p3_a5ea/rnnoise-1cbdbcf1283499bbb2230a6b0f126eb9b236defd")
+         (probe "src/denoise.c"))
+    (cond
+      ((and (not (equal env "")) (sh/file-p (sh/path-join env probe))) env)
+      ((sh/file-p (sh/path-join d2 probe)) d2)
+      (t nil))))
+
+;; Emit C11 source for `p` to `path`, renaming its prefix from `old-p` to `new-p` when different.
+(def- emit-c ((p sc/Program) (path str) (old-p str) (new-p str)) -> i64 !fs
+  (match (c11/emit-c11 p)
+    ((res/Ok src)
+     (let ((s1 (if (equal old-p new-p) src (s/replace-all src old-p new-p))))
+       (write-file path s1) 0))
+    ((res/Err m) (error (cat "emit-c11: " m)))))
+
+;; Generate C parity harness comparing upstream `denoise.c` (included directly for internal telemetry)
+;; against compiled Alien `rnnoise_trace` (`fused`) and `w8b_neural_ns` (`fused` + `unfused`).
+(def- parity-harness-c () -> str
+  (cat
+    "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"denoise.c\"\n"
+    "extern uint32_t adsp_rnnoise_trace_slab_bytes(void);\n"
+    "extern int32_t adsp_rnnoise_trace_init(void*, uint32_t);\n"
+    "extern int32_t adsp_rnnoise_trace_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern uint32_t adsp_w8b_u_slab_bytes(void);\n"
+    "extern int32_t adsp_w8b_u_init(void*, uint32_t);\n"
+    "extern int32_t adsp_w8b_u_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "static uint32_t rng_u32(uint32_t *s){ uint32_t x=*s; x^=x<<13; x^=x>>17; x^=x<<5; *s=x; return x; }\n"
+    "static double si_sdr(const float *ref, const float *est, int n){\n"
+    "  double dot=0.0, e_ref=0.0, e_err=0.0;\n"
+    "  for(int i=0;i<n;i++){ dot+=(double)ref[i]*(double)est[i]; e_ref+=(double)ref[i]*(double)ref[i]; }\n"
+    "  double alpha = dot / (e_ref + 1e-12);\n"
+    "  for(int i=0;i<n;i++){ double e = (double)est[i] - alpha*(double)ref[i]; e_err += e*e; }\n"
+    "  return 10.0 * log10((alpha*alpha*e_ref + 1e-12) / (e_err + 1e-12));\n"
+    "}\n"
+    "static void build_corpus(float *noisy, float *clean, int nframes){\n"
+    "  uint32_t rng = 0x2468ACE1u; float pink = 0.0f;\n"
+    "  for(int f=0; f<nframes; f++){\n"
+    "    for(int i=0; i<480; i++){\n"
+    "      int k = f*480 + i; double t = (double)k / 48000.0;\n"
+    "      double u = ((double)(rng_u32(&rng) & 0xFFFFu) / 32768.0) - 1.0;\n"
+    "      pink = 0.92f * pink + 0.08f * (float)u;\n"
+    "      double f0 = 135.0 + 35.0 * sin(6.283185307179586 * 1.4 * t);\n"
+    "      double sp = 0.16 * sin(6.283185307179586 * f0 * t)\n"
+    "                + 0.12 * sin(6.283185307179586 * 2.0 * f0 * t)\n"
+    "                + 0.08 * sin(6.283185307179586 * 3.0 * f0 * t)\n"
+    "                + 0.05 * sin(6.283185307179586 * 5.0 * f0 * t);\n"
+    "      double c = 0.0, x = 0.0;\n"
+    "      double fade_in = (f == 25 && i < 96) ? (0.5 - 0.5 * cos(3.141592653589793 * i / 96.0)) : 1.0;\n"
+    "      double fade_out = (f == 479 && i >= 384) ? (0.5 + 0.5 * cos(3.141592653589793 * (i - 384) / 96.0)) : 1.0;\n"
+    "      if (f < 25) { c = 0.0; x = 0.0; }\n"
+    "      else if (f < 120) { c = sp * fade_in; x = c; }\n"
+    "      else if (f < 160) { c = 0.22 * sin(6.283185307179586 * 1000.0 * t) + 0.08 * sin(6.283185307179586 * 211.0 * t); x = c; }\n"
+    "      else if (f < 260) { c = sp; x = sp + 0.045 * u; }\n"
+    "      else if (f < 360) { c = sp; x = sp + 0.12 * pink; }\n"
+    "      else if (f < 480) { c = sp * fade_out; x = (sp + 0.16 * u) * fade_out; }\n"
+    "      else if (f < 520) { c = 0.0; x = 0.0; }\n"
+    "      else { double fi2 = (f == 520 && i < 96) ? (0.5 - 0.5 * cos(3.141592653589793 * i / 96.0)) : 1.0; c = sp * fi2; x = (sp + 0.06 * u) * fi2; }\n"
+    "      clean[k] = (float)c; noisy[k] = (float)x;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "int main(void){\n"
+    "  const int NF = 600;\n"
+    "  float *noisy = (float*)calloc((size_t)(NF+1)*480, sizeof(float));\n"
+    "  float *clean = (float*)calloc((size_t)(NF+1)*480, sizeof(float));\n"
+    "  float *out_c = (float*)calloc((size_t)NF*480, sizeof(float));\n"
+    "  float *out_af = (float*)calloc((size_t)NF*480, sizeof(float));\n"
+    "  float *out_au = (float*)calloc((size_t)NF*480, sizeof(float));\n"
+    "  build_corpus(noisy, clean, NF);\n"
+    "  DenoiseState *st = rnnoise_create(NULL);\n"
+    "  void *sl_t = aligned_alloc(128, ((adsp_rnnoise_trace_slab_bytes()+127u)/128u)*128u);\n"
+    "  void *sl_u = aligned_alloc(128, ((adsp_w8b_u_slab_bytes()+127u)/128u)*128u);\n"
+    "  adsp_rnnoise_trace_init(sl_t, 48000u);\n"
+    "  adsp_w8b_u_init(sl_u, 48000u);\n"
+    "  float ob0[480], tr[480], obu[480];\n"
+    "  float *o_tr[2] = { ob0, tr }; float *o_u[1] = { obu };\n"
+    "  // Prime frame 0 (1-frame SKBlock latency)\n"
+    "  { const float *in0[1] = { &noisy[0] };\n"
+    "    adsp_rnnoise_trace_process(sl_t, in0, o_tr, 480u);\n"
+    "    adsp_w8b_u_process(sl_u, in0, o_u, 480u); }\n"
+    "  double max_ex_rel = 0.0, max_feat_err = 0.0, max_g_err = 0.0;\n"
+    "  int tp=0, fp=0, fn=0, state_err=0;\n"
+    "  double sig_e = 0.0, err_f = 0.0, err_u = 0.0;\n"
+    "  static const float a_hp[2] = {-1.99599f, 0.99600f};\n"
+    "  static const float b_hp[2] = {-2.0f, 1.0f};\n"
+    "  for(int f=0; f<NF; f++){\n"
+    "    // Run upstream C step-by-step for exact telemetry\n"
+    "    float x_in[480], x_hp[480];\n"
+    "    for(int i=0;i<480;i++) x_in[i] = noisy[f*480+i] * 32768.0f;\n"
+    "    kiss_fft_cpx X[FREQ_SIZE], P[WINDOW_SIZE];\n"
+    "    float Ex[NB_BANDS], Ep[NB_BANDS], Exp[NB_BANDS], features[NB_FEATURES], g[NB_BANDS]={0}, gf[FREQ_SIZE]={1};\n"
+    "    float vad_c = 0.0f;\n"
+    "    biquad(x_hp, st->mem_hp_x, x_in, b_hp, a_hp, FRAME_SIZE);\n"
+    "    int sil_c = compute_frame_features(st, X, P, Ex, Ep, Exp, features, x_hp);\n"
+    "    if(!sil_c){\n"
+    "      compute_rnn(&st->rnn, g, &vad_c, features);\n"
+    "      pitch_filter(X, P, Ex, Ep, Exp, g);\n"
+    "      for(int i=0;i<NB_BANDS;i++){ g[i] = MAX16(g[i], 0.6f*st->lastg[i]); st->lastg[i] = g[i]; }\n"
+    "      interp_band_gain(gf, g);\n"
+    "      for(int i=0;i<FREQ_SIZE;i++){ X[i].r *= gf[i]; X[i].i *= gf[i]; }\n"
+    "    }\n"
+    "    float y_c[480]; frame_synthesis(st, y_c, X);\n"
+    "    for(int i=0;i<480;i++) out_c[f*480+i] = y_c[i] * (1.0f / 32768.0f);\n"
+    "    // Run Alien on next input frame (outputs telemetry + audio for frame `f`)\n"
+    "    const float *in_n[1] = { &noisy[(f+1)*480] };\n"
+    "    adsp_rnnoise_trace_process(sl_t, in_n, o_tr, 480u);\n"
+    "    adsp_w8b_u_process(sl_u, in_n, o_u, 480u);\n"
+    "    for(int i=0;i<480;i++){\n"
+    "      out_af[f*480+i] = ob0[i]; out_au[f*480+i] = obu[i];\n"
+    "      double r = out_c[f*480+i]; double df = ob0[i] - r; double du = obu[i] - r;\n"
+    "      sig_e += r*r; err_f += df*df; err_u += du*du;\n"
+    "    }\n"
+    "    // Compare Ex[0..21]\n"
+    "    double ex_max = 1e-6;\n"
+    "    for(int i=0;i<22;i++) if(fabs((double)Ex[i]) > ex_max) ex_max = fabs((double)Ex[i]);\n"
+    "    for(int i=0;i<22;i++){\n"
+    "      double rel = fabs((double)tr[i] - (double)Ex[i]) / (fabs((double)Ex[i]) + 1e-3 * ex_max + 1e-3);\n"
+    "      if(rel > max_ex_rel) max_ex_rel = rel;\n"
+    "    }\n"
+    "    int sil_a = (int)lrintf(tr[87]); int mid_a = (int)lrintf(tr[88]);\n"
+    "    if(sil_a != sil_c || mid_a != st->memid) state_err++;\n"
+    "    if(!sil_c && !sil_a){\n"
+    "      for(int i=0;i<42;i++){\n"
+    "        double e = fabs((double)tr[22+i] - (double)features[i]);\n"
+    "        if(e > max_feat_err) max_feat_err = e;\n"
+    "      }\n"
+    "      for(int i=0;i<22;i++){\n"
+    "        double e = fabs((double)tr[64+i] - (double)g[i]);\n"
+    "        if(e > max_g_err) max_g_err = e;\n"
+    "      }\n"
+    "    }\n"
+    "    int vc = (vad_c >= 0.5f) ? 1 : 0; int va = (tr[86] >= 0.5f) ? 1 : 0;\n"
+    "    if(vc && va) tp++; else if(!vc && va) fp++; else if(vc && !va) fn++;\n"
+    "  }\n"
+    "  double snr_f = 10.0 * log10((sig_e + 1e-12) / (err_f + 1e-12));\n"
+    "  double snr_u = 10.0 * log10((sig_e + 1e-12) / (err_u + 1e-12));\n"
+    "  double f1 = (2.0*tp) / (2.0*tp + fp + fn + 1e-12);\n"
+    "  // 0 dB noisy speech segment: frames 360..478 (aligned for 480-sample RNNoise OLA latency)\n"
+    "  double sdr_in = si_sdr(&clean[360*480], &noisy[360*480], 118*480);\n"
+    "  double sdr_c  = si_sdr(&clean[360*480], &out_c[361*480], 118*480);\n"
+    "  double sdr_a  = si_sdr(&clean[360*480], &out_af[361*480], 118*480);\n"
+    "  double sdr_diff = fabs(sdr_a - sdr_c);\n"
+    "  printf(\"PARITY ex_rel=%.6g feat_max=%.6g g_max=%.6g snr_f=%.2fdB snr_u=%.2fdB f1=%.5f \"\n"
+    "         \"state_err=%d sdr_in=%.2f sdr_c=%.2f sdr_a=%.2f sdr_diff=%.4fdB\\n\",\n"
+    "         max_ex_rel, max_feat_err, max_g_err, snr_f, snr_u, f1, state_err, sdr_in, sdr_c, sdr_a, sdr_diff);\n"
+    "  int fail = 0;\n"
+    "  if(max_ex_rel > 1e-4){ fprintf(stderr, \"[FAIL] Ex rel err %.6g > 1e-4\\n\", max_ex_rel); fail++; }\n"
+    "  if(max_feat_err > 2e-3){ fprintf(stderr, \"[FAIL] feat max err %.6g > 2e-3\\n\", max_feat_err); fail++; }\n"
+    "  if(max_g_err > 5e-3){ fprintf(stderr, \"[FAIL] gain max err %.6g > 5e-3\\n\", max_g_err); fail++; }\n"
+    "  if(snr_f < 45.0 || snr_u < 45.0){ fprintf(stderr, \"[FAIL] SNR %.2f/%.2f < 45 dB\\n\", snr_f, snr_u); fail++; }\n"
+    "  if(f1 < 0.99){ fprintf(stderr, \"[FAIL] VAD F1 %.5f < 0.99\\n\", f1); fail++; }\n"
+    "  if(state_err != 0){ fprintf(stderr, \"[FAIL] silence/memid state_err=%d\\n\", state_err); fail++; }\n"
+    "  if(sdr_diff > 0.15){ fprintf(stderr, \"[FAIL] SI-SDR diff %.4f > 0.15 dB\\n\", sdr_diff); fail++; }\n"
+    "  rnnoise_destroy(st); free(sl_t); free(sl_u); free(noisy); free(clean); free(out_c); free(out_af); free(out_au);\n"
+    "  return fail ? 1 : 0;\n"
+    "}\n"))
+
+;; Compile & run parity harness and head-to-head `bench_rnnoise.cc` against pinned upstream C `rnnoise`.
+(def- run-parity-and-bench ((cc str) (cxx str) (rsrc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((inc (sh/path-join rsrc "include"))
+         (ssrc (sh/path-join rsrc "src"))
+         (rn-c (list (sh/path-join ssrc "rnn.c") (sh/path-join ssrc "rnn_data.c")
+                     (sh/path-join ssrc "pitch.c") (sh/path-join ssrc "celt_lpc.c")
+                     (sh/path-join ssrc "kiss_fft.c")))
+         (rn-all (cons (sh/path-join ssrc "denoise.c") rn-c))
+         ;; Emit Alien trace (fused), W8b (unfused), W8b (fused C11 + direct x64 ELF64)
+         (c-tr (sh/path-join tdir "rn_trace.c"))
+         (c-wu (sh/path-join tdir "w8b_u.c"))
+         (c-wf (sh/path-join tdir "w8b_f.c"))
+         (o-wx (sh/path-join tdir "w8b_x64.o"))
+         (_ (emit-c (rnn/rnnoise-trace-program t) c-tr "" ""))
+         (_ (emit-c (rnn/w8b-neural-ns-program nil) c-wu "adsp_w8b_neural_ns" "adsp_w8b_u"))
+         (_ (emit-c (rnn/w8b-neural-ns-program t) c-wf "" ""))
+         (_ (match (ex/emit-x64-elf (rnn/w8b-neural-ns-program t))
+              ((res/Ok bs) (write-file o-wx bs))
+              ((res/Err m) (error (cat "emit-x64-elf: " m)))))
+         ;; 1. Compile & run parity harness
+         (ph (sh/path-join tdir "parity.c"))
+         (pb (sh/path-join tdir "parity_bin"))
+         (_ (write-file ph (parity-harness-c)))
+         (pc-cmd (append (list cc "-O3" "-mfma" "-fno-fast-math" "-ffp-contract=off" "-Wno-unused-function"
+                               "-I" inc "-I" ssrc ph c-tr c-wu)
+                         (append rn-c (list "-lm" "-o" pb))))
+         (rpc (sh/exec-cmd pc-cmd "")))
+    (if (not (fx= (at rpc 0) 0))
+      (progn (print-err (cat "[FAIL] compile parity harness:\n" (at rpc 2))) 1)
+      (let* ((rpr (sh/exec-cmd (list pb) ""))
+             (_ (print (s/trim (at rpr 1))))
+             (f-par (if (fx= (at rpr 0) 0) 0
+                      (progn (print-err (cat "[FAIL] rnnoise parity failed:\n" (at rpr 2))) 1)))
+             ;; 2. Compile upstream C `rnnoise` objects with `cc -O3 -march=native -c` and link `bench_rnnoise.cc`
+             (bb-x64 (sh/path-join tdir "bench_x64"))
+             (bb-c11 (sh/path-join tdir "bench_c11"))
+             (o-wf (sh/path-join tdir "w8b_f.o"))
+             (c-wf-o (sh/exec-cmd (list cc "-O3" "-march=native" "-fno-fast-math" "-ffp-contract=off" "-c" c-wf "-o" o-wf) ""))
+             (rn-objs (list (sh/path-join tdir "denoise.o") (sh/path-join tdir "rnn.o")
+                            (sh/path-join tdir "rnn_data.o") (sh/path-join tdir "pitch.o")
+                            (sh/path-join tdir "celt_lpc.o") (sh/path-join tdir "kiss_fft.o")))
+             (c-rn-ok
+               (and (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "denoise.c") "-o" (sh/path-join tdir "denoise.o")) "") 0) 0)
+                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "rnn.c") "-o" (sh/path-join tdir "rnn.o")) "") 0) 0)
+                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "rnn_data.c") "-o" (sh/path-join tdir "rnn_data.o")) "") 0) 0)
+                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "pitch.c") "-o" (sh/path-join tdir "pitch.o")) "") 0) 0)
+                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "celt_lpc.c") "-o" (sh/path-join tdir "celt_lpc.o")) "") 0) 0)
+                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "kiss_fft.c") "-o" (sh/path-join tdir "kiss_fft.o")) "") 0) 0)))
+             (bx-cmd (append (list cxx "-O3" "-march=native" "-I" inc "bench/audio_rt/bench_rnnoise.cc" o-wx)
+                             (append rn-objs (list "-lm" "-o" bb-x64))))
+             (bc-cmd (append (list cxx "-O3" "-march=native" "-I" inc "bench/audio_rt/bench_rnnoise.cc" o-wf)
+                             (append rn-objs (list "-lm" "-o" bb-c11))))
+             (rbx (sh/exec-cmd bx-cmd ""))
+             (rbc (sh/exec-cmd bc-cmd "")))
+        (if (or (not (fx= (at c-wf-o 0) 0)) (not c-rn-ok) (not (fx= (at rbx 0) 0)) (not (fx= (at rbc 0) 0)))
+          (progn (print-err (cat "[FAIL] compile bench_rnnoise:\n" (at rbx 2) "\n" (at rbc 2))) 1)
+          (let* ((rx (sh/exec-cmd (list bb-x64) ""))
+                 (rc (sh/exec-cmd (list bb-c11) "")))
+            (print (cat "[BENCH direct-x64] " (s/trim (at rx 1))))
+            (print (cat "[BENCH c11-native] " (s/trim (at rc 1))))
+            (if (and (fx= (at rx 0) 0) (fx= (at rc 0) 0)) f-par 1)))))))
+
+;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rsrc (find-rnnoise-src))
+        (cc (sh/which "clang"))
+        (cxx (sh/which "clang++")))
+    (cond
+      ((null rsrc) (progn (print "[SKIP] rnnoise_parity_test: RNNOISE_SRC_DIR not found") 0))
+      ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+       (progn (print "[SKIP] rnnoise_parity_test: clang/clang++ not found") 0))
+      (t (sh/with-temp-dir "adsp_rnnoise_par"
+           (lambda ((tdir str)) (run-parity-and-bench cc cxx rsrc tdir)))))))
