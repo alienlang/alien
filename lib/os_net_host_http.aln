@@ -12,7 +12,7 @@
     close-rx-stream-handles tx-err-net-result retire-conn-in-host
     handle-pre-m1-fail publish-term-err write-tx-unit pump-rx-stream
     host-apply-k13-drain-verdict
-    host-run-request host-run-request-v2 host-run-request-hop)
+    host-run-request host-run-request-v2 host-run-request-v3 host-run-request-hop)
 
   (import os_net_host_state :as hs)
   (import os_net_host_resolve :as hres)
@@ -22,6 +22,7 @@
   (import os_net_url :as url)
   (import os_net_entropy_host :as ent)
   (import os_net_tls_host :as th)
+  (import os_net_quic_host :as qh)
   (import os_net_http1 :as h1)
   (import os_net_core_pipe :as pipe)
   (import os_net_core_v2 :as corev2)
@@ -46,25 +47,30 @@
            (st1 (core/net-conn-retire (pipe/netpipestate-broker p0) conn-id)))
       (hs/os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1))))
 
-  ;; Publish a sanitized terminal error on (handle, handle-gen) and sync AlienFS domain provenance.
+  ;; Publish a sanitized terminal error on (handle, handle-gen), clear op transport-pref, and sync AlienFS provenance.
   (def publish-term-err ((hst hs/HostLoopState) (dom-id i64) (handle i64) (handle-gen i64)
                          (res-kind abi/NetResult) (code str)) -> hs/HostLoopResult
     (let* ((p0 (hs/hostloopstate-pipe hst))
            (st0 (pipe/netpipestate-broker p0))
+           (hm0 (cs/netbrokerstate-handles st0))
+           (oid (if (has hm0 handle) (cs/nethandleentry-op-id (get hm0 handle)) 0))
            (cr (core/net-publish-sanitized-terminal st0 handle handle-gen res-kind code ""
                                                     (core/net-quarantined-p st0)))
            (hst1 (hs/os-net-host-loop-sync-fs-prov
                    (hs/os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
-                   dom-id)))
-      (hs/loop-res hst1 (cs/netcallresult-outcome cr))))
+                   dom-id))
+           (hst2 (if (fx> oid 0) (hs/os-net-host-loop-clear-op-transport-pref hst1 oid) hst1)))
+      (hs/loop-res hst2 (cs/netcallresult-outcome cr))))
 
   ;; Handle a pre-M1 failure on hop >= 0: on hop > 0 use retained 3xx head fallback (Section 6.4).
   (def handle-pre-m1-fail ((hst hs/HostLoopState) (dom-id i64) (op-id i64)
                            (handle i64) (handle-gen i64) (hop i64) (code str)) -> hs/HostLoopResult
     (if (fx> hop 0)
       (let* ((fb (h1/os-net-http1-redirect-fail-pre-m1 (hs/hostloopstate-pipe hst) op-id handle handle-gen code))
-             (hst1 (hs/os-net-host-loop-sync-fs-prov
-                     (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe fb)) dom-id)))
+             (hst1 (hs/os-net-host-loop-clear-op-transport-pref
+                     (hs/os-net-host-loop-sync-fs-prov
+                       (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe fb)) dom-id)
+                     op-id)))
         (hs/loop-res hst1 (pipe/piperesult-outcome fb)))
       (publish-term-err hst dom-id handle handle-gen (abi/NetErrClean) code)))
 
@@ -314,7 +320,9 @@
         (let* ((m3 (pipe/net-s9-complete-m3 (pipe/piperesult-pipe fc) hid hgen cid hd))
                (hst-r (retire-conn-in-host
                         (hs/os-net-host-loop-with-pipe hst0 (pipe/piperesult-pipe m3)) cid))
-               (hst-s (hs/os-net-host-loop-sync-fs-prov hst-r dom-id)))
+               (hst-s (hs/os-net-host-loop-clear-op-transport-pref
+                        (hs/os-net-host-loop-sync-fs-prov hst-r dom-id)
+                        (hs/hostrxstream-op-id rs))))
           (hs/make-hostloopresult hst-s (pipe/piperesult-outcome m3) hd sync-bytes nil)))))
 
   ;; Abort an active HostRxStream on error: close socket, drop rx-streams entry, retire conn, publish terminal.
@@ -398,8 +406,10 @@
            (fc-ok (pipe/piperesult-ok fc))
            (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id handle handle-gen
                                            conn-id hd drain-bytes fc-ok))
-           (hst-s (hs/os-net-host-loop-sync-fs-prov
-                    (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe vd)) dom-id)))
+           (hst-s (hs/os-net-host-loop-clear-op-transport-pref
+                    (hs/os-net-host-loop-sync-fs-prov
+                      (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe vd)) dom-id)
+                    op-id)))
       (hs/make-hostloopresult hst-s (pipe/piperesult-outcome vd) (if fc-ok hd nil) "" nil)))
 
   ;; Execute S9 response parsing, K13 redirect evaluation/drain verdict, and credit-gated RX.
@@ -438,7 +448,8 @@
                   (hst-r (retire-conn-in-host
                            (hs/os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 (cs/netcallresult-state cr)))
                            conn-id))
-                  (hst-s (hs/os-net-host-loop-sync-fs-prov hst-r dom-id)))
+                  (hst-s (hs/os-net-host-loop-clear-op-transport-pref
+                           (hs/os-net-host-loop-sync-fs-prov hst-r dom-id) op-id)))
              (hs/make-hostloopresult hst-s (cs/netcallresult-outcome cr) hd "" nil))))
         ((h1/Http1NeedMore p2)
          (let* ((dr (drain-parser-body p2)) (rs2 (rs-with-state rs1 (car dr) (cdr dr) nil)))
@@ -466,7 +477,9 @@
                                             (pipe/redirectstate-cur-method rs-n)
                                             (pipe/redirectstate-cur-headers rs-n)
                                             (pipe/redirectstate-cur-body rs-n) timeout-ms))
-                    (hs/make-hostloopresult hst1 (pipe/piperesult-outcome rd-ev) hd "" nil))))))
+                    (hs/make-hostloopresult
+                      (hs/os-net-host-loop-clear-op-transport-pref hst1 op-id)
+                      (pipe/piperesult-outcome rd-ev) hd "" nil))))))
            (t
             (let* ((p-done (parser-with-complete-meta (hs/hostrxstream-parser rs1) hd rxf))
                    (rs2 (rs-with-state rs1 p-done body t)))
@@ -524,55 +537,174 @@
         (h1/os-net-http1-build-hop-request (get rmap op-id) max-req)
         (h1/os-net-http1-build-request method pu hdrs body max-req))))
 
-  ;; Dial classified literal (K4) over TLS 1.3 or TCP, run S6 session gate (K10, K15), then S8..S9.
-  (def- host-dial-and-s6 ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
-                          (conn-id i64) (hop i64) (method str) (pu url/ParsedUrl)
-                          (built h1/Http1BuiltRequest) (body str) (rt pipe/RouteChoice)
-                          (is-tls bool) (seed str) (timeout-ms i64)) -> hs/HostLoopResult (!io !fs-ro !try)
+  ;; True iff HTTP status code is a K13 redirect status.
+  (def- h3-redirect-status-p ((st i64)) -> bool
+    (or (fx= st 301) (fx= st 302) (fx= st 303) (fx= st 307) (fx= st 308)))
+
+  ;; Complete a successful QUIC/H3 response: enforce max-resp-bytes, handle K13 drain-only
+  ;; and redirects (preserving TRANSPORT-H3 across hops), fail closed on RX credit exhaustion,
+  ;; and clear op-transport-pref on terminal completion.
+  (def- host-finish-h3-resp ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64)
+                             (handle-gen i64) (conn-id i64) (hop i64) (timeout-ms i64)
+                             (qresp qh/QuicH3HostResp)) -> hs/HostLoopResult (!io !fs-ro !try)
+    (let* ((p0 (hs/hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (c (get (cs/netbrokerstate-conns st0) conn-id))
+           (max-resp (cs/connrecord-max-resp-bytes c))
+           (drain-only (corev2/net-v2-drain-redirect-head-only-p st0 handle))
+           (st-code (qh/quich3hostresp-status qresp))
+           (rbody (qh/quich3hostresp-body qresp))
+           (hd (abi/make-netresponsehead st-code (qh/quich3hostresp-headers qresp) (len rbody)))
+           (rmap (pipe/netpipestate-redirects p0))
+           (is-redir (and (h3-redirect-status-p st-code) (has rmap op-id))))
+      (cond
+        ((and drain-only (h3-redirect-status-p st-code))
+         (host-apply-k13-drain-verdict hst dom-id op-id handle handle-gen conn-id hd 0 (len rbody)))
+        (is-redir
+         (let* ((rd-ev (h1/os-net-http1-drive-redirect p0 op-id handle handle-gen conn-id hd (len rbody)))
+                (hst1 (hs/os-net-host-loop-sync-fs-prov
+                        (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe rd-ev)) dom-id))
+                (rcode (pipe/piperesult-code rd-ev)))
+           (if (and (pipe/piperesult-ok rd-ev)
+                    (or (equal rcode "follow_same_origin") (equal rcode "follow_cross_origin")))
+             (let ((rs-n (get (pipe/netpipestate-redirects (hs/hostloopstate-pipe hst1)) op-id)))
+               (host-run-request-hop hst1 dom-id op-id handle handle-gen (fx+ hop 1)
+                                     (pipe/redirectstate-cur-url rs-n)
+                                     (pipe/redirectstate-cur-method rs-n)
+                                     (pipe/redirectstate-cur-headers rs-n)
+                                     (pipe/redirectstate-cur-body rs-n) timeout-ms))
+             (hs/make-hostloopresult (hs/os-net-host-loop-clear-op-transport-pref hst1 op-id)
+                                     (pipe/piperesult-outcome rd-ev) hd "" nil))))
+        ((fx> (len rbody) max-resp)
+         (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen
+                           (abi/NetErrIndeterminate) "ERR_LIMIT"))
+        (t
+         (let* ((pub (publish-pending-chunks-loop st0 handle handle-gen rbody t t nil))
+                (p1 (pipe/net-pipe-with-broker p0 (rxpubstep-st pub)))
+                (hst1 (hs/os-net-host-loop-with-pipe hst p1)))
+           (cond
+             ((not (rxpubstep-ok pub))
+              (publish-term-err (retire-conn-in-host hst1 conn-id) dom-id handle handle-gen
+                                (abi/NetErrIndeterminate) (rxpubstep-err-code pub)))
+             ((fx> (len (rxpubstep-rem-pending pub)) 0)
+              (publish-term-err (retire-conn-in-host hst1 conn-id) dom-id handle handle-gen
+                                (abi/NetErrIndeterminate) "ERR_LIMIT"))
+             (t
+              (let* ((m3 (pipe/net-s9-complete-m3 p1 handle handle-gen conn-id hd))
+                     (hst-r (retire-conn-in-host
+                              (hs/os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe m3)) conn-id))
+                     (hst-s (hs/os-net-host-loop-clear-op-transport-pref
+                              (hs/os-net-host-loop-sync-fs-prov hst-r dom-id) op-id)))
+                (hs/make-hostloopresult hst-s (pipe/piperesult-outcome m3) hd rbody nil)))))))))
+
+  ;; Execute an admitted post-S4 + S5 dial-claimed TRANSPORT-H3 request via os_net_quic_host
+  ;; with live broker Q6 authority, certified pins, random CSPRNG CIDs, and real observed S6 facts.
+  (def- host-dial-and-run-h3 ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64)
+                              (handle-gen i64) (conn-id i64) (hop i64) (method str)
+                              (pu url/ParsedUrl) (hdrs (list (pair str str))) (body str)
+                              (rt pipe/RouteChoice) (seed str) (timeout-ms i64))
+      -> hs/HostLoopResult (!io !fs-ro !try)
     (let* ((p0 (hs/hostloopstate-pipe hst))
            (st0 (pipe/netpipestate-broker p0))
            (c (get (cs/netbrokerstate-conns st0) conn-id))
            (slot (get (cs/netbrokerstate-slots st0) (cs/connrecord-slot-id c)))
            (pol (cs/netbrokerstate-policy st0))
-           (peer-ip (hs/peer-addr-to-literal (pipe/routechoice-peer-addr rt)))
-           (port (url/parsedurl-port pu)))
-      (if is-tls
-        (let ((pins (hs/find-pinset-pins (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot))))
-          (match (th/os-net-tls-connect peer-ip port (url/parsedurl-host pu)
-                                        (cs/netcaprecord-tls-mode slot) (cs/netcaprecord-kex-policy slot)
-                                        (hs/hostloopstate-ca-pem hst) pins "http/1.1" timeout-ms seed)
+           (peer-raw (pipe/routechoice-peer-addr rt))
+           (peer-ip (hs/peer-addr-to-literal peer-raw))
+           (family (cond ((fx= (len peer-raw) 4) 4) ((fx= (len peer-raw) 16) 6) (t 0)))
+           (port (url/parsedurl-port pu))
+           (is-https (fx= (url/parsedurl-scheme-bit pu) 1))
+           (allow-q (fx= (fxand (prof/netpolicy-global-flags pol) (prof/GFLAG-ALLOW-QUIC-H3))
+                         (prof/GFLAG-ALLOW-QUIC-H3)))
+           (tls-mode (cs/netcaprecord-tls-mode slot))
+           (kex-pol (cs/netcaprecord-kex-policy slot))
+           (pins (hs/find-pinset-pins (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
+           (auth-tx (qh/os-net-quic-host-build-auth-ctx st0 conn-id nil))
+           (auth-close (qh/os-net-quic-host-build-auth-ctx st0 conn-id t))
+           (qstr (url/parsedurl-query pu))
+           (req-path (if (fx= (len qstr) 0) (url/parsedurl-path pu) (cat (url/parsedurl-path pu) "?" qstr))))
+      (if (or (not is-https) (null pins))
+        (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen
+                          (abi/NetErrClean) "ERR_PERM")
+        (match (qh/os-net-quic-host-execute-h3-with-io
+                 peer-ip port (url/parsedurl-host pu) method req-path hdrs body tls-mode
+                 allow-q family timeout-ms auth-tx auth-close pins kex-pol seed
+                 (hs/hostloopstate-quic-port hst) (hs/hostloopstate-quic-udp-fn hst))
+          ((res/Err e)
+           (let ((nres (if (or (equal e "ERR_PERM") (equal e "ERR_NOSYS")
+                               (equal e "ERR_ARG") (equal e "ERR_RIGHTS"))
+                         (abi/NetErrClean) (abi/NetErrReset))))
+             (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen nres e)))
+          ((res/Ok qresp)
+           (let* ((alpn-ok (if (equal (qh/quich3hostresp-alpn qresp) (qh/QUIC-H3-ALPN)) 1 0))
+                  (s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen
+                                                 (qh/quich3hostresp-tls-ver qresp)
+                                                 (qh/quich3hostresp-chain-ok qresp)
+                                                 (qh/quich3hostresp-san-ok qresp)
+                                                 (qh/quich3hostresp-pin-ok qresp)
+                                                 (qh/quich3hostresp-kex-hybrid qresp)
+                                                 alpn-ok
+                                                 (qh/quich3hostresp-resumed qresp)
+                                                 (qh/quich3hostresp-key-ok qresp))))
+             (if (not (pipe/piperesult-ok s6))
+               (let ((hst-r (retire-conn-in-host
+                              (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
+                 (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
+               (host-finish-h3-resp (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
+                                    dom-id op-id handle handle-gen conn-id hop timeout-ms qresp))))))))
+
+  ;; Dial classified literal (K4) over QUIC/H3 (when TRANSPORT-H3) or TLS 1.3 / TCP, run S6, then S8..S9.
+  (def- host-dial-and-s6 ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
+                          (conn-id i64) (hop i64) (method str) (pu url/ParsedUrl)
+                          (hdrs (list (pair str str)))
+                          (built h1/Http1BuiltRequest) (body str) (rt pipe/RouteChoice)
+                          (is-tls bool) (seed str) (timeout-ms i64)) -> hs/HostLoopResult (!io !fs-ro !try)
+    (if (fx= (hs/os-net-host-loop-get-op-transport-pref hst op-id) (hs/TRANSPORT-H3))
+      (host-dial-and-run-h3 hst dom-id op-id handle handle-gen conn-id hop method pu hdrs body rt seed timeout-ms)
+      (let* ((p0 (hs/hostloopstate-pipe hst))
+             (st0 (pipe/netpipestate-broker p0))
+             (c (get (cs/netbrokerstate-conns st0) conn-id))
+             (slot (get (cs/netbrokerstate-slots st0) (cs/connrecord-slot-id c)))
+             (pol (cs/netbrokerstate-policy st0))
+             (peer-ip (hs/peer-addr-to-literal (pipe/routechoice-peer-addr rt)))
+             (port (url/parsedurl-port pu)))
+        (if is-tls
+          (let ((pins (hs/find-pinset-pins (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot))))
+            (match (th/os-net-tls-connect peer-ip port (url/parsedurl-host pu)
+                                          (cs/netcaprecord-tls-mode slot) (cs/netcaprecord-kex-policy slot)
+                                          (hs/hostloopstate-ca-pem hst) pins "http/1.1" timeout-ms seed)
+              ((res/Err e)
+               (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen (abi/NetErrReset) e))
+              ((res/Ok h-tls)
+               (let* ((f (th/tlsconnhandle-facts h-tls))
+                      (s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen
+                                                     (th/tlssessionfacts-tls-ver f)
+                                                     (th/tlssessionfacts-chain-ok f)
+                                                     (th/tlssessionfacts-san-ok f)
+                                                     (th/tlssessionfacts-pin-ok f)
+                                                     (th/tlssessionfacts-kex-hybrid f)
+                                                     (th/tlssessionfacts-alpn-ok f)
+                                                     (th/tlssessionfacts-resumed f)
+                                                     (th/tlssessionfacts-key-ok f))))
+                 (if (not (pipe/piperesult-ok s6))
+                   (let* ((_cl (th/os-net-tls-close h-tls))
+                          (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
+                     (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
+                   (host-run-hop-io (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
+                                    dom-id op-id handle handle-gen conn-id hop method built body
+                                    t h-tls nil timeout-ms))))))
+          (match (th/os-net-tcp-connect peer-ip port timeout-ms)
             ((res/Err e)
              (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen (abi/NetErrReset) e))
-            ((res/Ok h-tls)
-             (let* ((f (th/tlsconnhandle-facts h-tls))
-                    (s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen
-                                                   (th/tlssessionfacts-tls-ver f)
-                                                   (th/tlssessionfacts-chain-ok f)
-                                                   (th/tlssessionfacts-san-ok f)
-                                                   (th/tlssessionfacts-pin-ok f)
-                                                   (th/tlssessionfacts-kex-hybrid f)
-                                                   (th/tlssessionfacts-alpn-ok f)
-                                                   (th/tlssessionfacts-resumed f)
-                                                   (th/tlssessionfacts-key-ok f))))
+            ((res/Ok h-tcp)
+             (let ((s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen 0 0 0 0 0 0 0 1)))
                (if (not (pipe/piperesult-ok s6))
-                 (let* ((_cl (th/os-net-tls-close h-tls))
+                 (let* ((_cl (th/os-net-tcp-close h-tcp))
                         (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
                    (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
                  (host-run-hop-io (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
                                   dom-id op-id handle handle-gen conn-id hop method built body
-                                  t h-tls nil timeout-ms))))))
-        (match (th/os-net-tcp-connect peer-ip port timeout-ms)
-          ((res/Err e)
-           (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen (abi/NetErrReset) e))
-          ((res/Ok h-tcp)
-           (let ((s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen 0 0 0 0 0 0 0 1)))
-             (if (not (pipe/piperesult-ok s6))
-               (let* ((_cl (th/os-net-tcp-close h-tcp))
-                      (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
-                 (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
-               (host-run-hop-io (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
-                                dom-id op-id handle handle-gen conn-id hop method built body
-                                nil nil h-tcp timeout-ms))))))))
+                                  nil nil h-tcp timeout-ms)))))))))
 
   ;; Execute one full S1..S9 hop for an admitted net-request handle (Sections 4.3, 6.2, 6.4).
   (def host-run-request-hop ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
@@ -611,7 +743,7 @@
                                  (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s5)) cid)
                                  dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s5))
                                (host-dial-and-s6 (hs/os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s5))
-                                                 dom-id op-id handle handle-gen cid hop method pu built body
+                                                 dom-id op-id handle handle-gen cid hop method pu hdrs built body
                                                  rt is-tls seed timeout-ms)))))))))))))))))
 
   ;; Run S0 admission + S1..S9 + K13 redirects for HostStepRequest (Sections 4.3, 6.4).
@@ -631,10 +763,48 @@
                 (he (get (cs/netbrokerstate-handles (pipe/netpipestate-broker p1)) hid))
                 (oid (cs/nethandleentry-op-id he))
                 (p2 (pipe/net-redirect-init p1 oid url-str method hdrs body redirect-limit))
+                (hst2 (hs/os-net-host-loop-set-op-transport-pref
+                        (hs/os-net-host-loop-with-pipe hst1 p2) oid (hs/TRANSPORT-DEFAULT)))
                 (eff-to (if (fx> timeout-ms 0) timeout-ms (hs/HOST-LOOP-DEFAULT-TIMEOUT-MS))))
-           (host-run-request-hop (hs/os-net-host-loop-with-pipe hst1 p2)
+           (host-run-request-hop hst2
                                  (cs/netcaller-dom-id caller) oid hid hgen 0 url-str method hdrs body eff-to)))
         (_ (hs/loop-res hst1 out)))))
+
+  ;; Run V3 S0 admission (exact V2 root os_net_core_v2/net-request-v2) + S1..S9 with explicit
+  ;; transport-pref in {TRANSPORT-DEFAULT (0), TRANSPORT-H3 (1)}, rejecting unknown values ERR_ARG
+  ;; before S0/S4/S5 and persisting transport-pref across K13 redirect hops (v3 Section 5.3).
+  (def host-run-request-v3 ((hst hs/HostLoopState) (caller cs/NetCaller) (slot-id i64)
+                            (expected-slot-epoch i64) (dispatch-id i64) (url-str str)
+                            (method str) (hdrs (list (pair str str))) (body str)
+                            (redirect-limit i64) (drain-redirect-head-only bool)
+                            (timeout-ms i64) (transport-pref i64)) -> hs/HostLoopResult (!io !fs-ro !try)
+    (if (not (or (fx= transport-pref (hs/TRANSPORT-DEFAULT))
+                 (fx= transport-pref (hs/TRANSPORT-H3))))
+      (hs/loop-res hst (cs/net-outcome-clean "ERR_ARG"
+                         (core/net-quarantined-p (pipe/netpipestate-broker (hs/hostloopstate-pipe hst)))))
+      (let* ((hst-s (hs/sync-dom-prov-in hst (cs/netcaller-dom-id caller)))
+             (p0 (hs/hostloopstate-pipe hst-s))
+             (cr (corev2/net-request-v2 (pipe/netpipestate-broker p0) caller slot-id
+                                        expected-slot-epoch dispatch-id url-str method hdrs body
+                                        redirect-limit drain-redirect-head-only))
+             (out (cs/netcallresult-outcome cr))
+             (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+             (hst1 (hs/os-net-host-loop-with-pipe hst-s p1)))
+        (match (abi/netoutcome-res out)
+          ((abi/NetPending)
+           (let* ((hid (abi/netoutcome-handle out))
+                  (hgen (abi/netoutcome-handle-gen out))
+                  (he (get (cs/netbrokerstate-handles (pipe/netpipestate-broker p1)) hid))
+                  (oid (cs/nethandleentry-op-id he))
+                  (p2 (if drain-redirect-head-only
+                        p1
+                        (pipe/net-redirect-init p1 oid url-str method hdrs body redirect-limit)))
+                  (hst2 (hs/os-net-host-loop-set-op-transport-pref
+                          (hs/os-net-host-loop-with-pipe hst1 p2) oid transport-pref))
+                  (eff-to (if (fx> timeout-ms 0) timeout-ms (hs/HOST-LOOP-DEFAULT-TIMEOUT-MS))))
+             (host-run-request-hop hst2 (cs/netcaller-dom-id caller) oid hid hgen 0
+                                   url-str method hdrs body eff-to)))
+          (_ (hs/loop-res hst1 out))))))
 
   ;; Run V2 S0 admission (os_net_core_v2/net-request-v2) + S1..S9 for HostStepRequestV2 (v2 Section 1.2).
   (def host-run-request-v2 ((hst hs/HostLoopState) (caller cs/NetCaller) (slot-id i64)
@@ -642,24 +812,5 @@
                             (method str) (hdrs (list (pair str str))) (body str)
                             (redirect-limit i64) (drain-redirect-head-only bool)
                             (timeout-ms i64)) -> hs/HostLoopResult (!io !fs-ro !try)
-    (let* ((hst-s (hs/sync-dom-prov-in hst (cs/netcaller-dom-id caller)))
-           (p0 (hs/hostloopstate-pipe hst-s))
-           (cr (corev2/net-request-v2 (pipe/netpipestate-broker p0) caller slot-id
-                                      expected-slot-epoch dispatch-id url-str method hdrs body
-                                      redirect-limit drain-redirect-head-only))
-           (out (cs/netcallresult-outcome cr))
-           (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
-           (hst1 (hs/os-net-host-loop-with-pipe hst-s p1)))
-      (match (abi/netoutcome-res out)
-        ((abi/NetPending)
-         (let* ((hid (abi/netoutcome-handle out))
-                (hgen (abi/netoutcome-handle-gen out))
-                (he (get (cs/netbrokerstate-handles (pipe/netpipestate-broker p1)) hid))
-                (oid (cs/nethandleentry-op-id he))
-                (p2 (if drain-redirect-head-only
-                      p1
-                      (pipe/net-redirect-init p1 oid url-str method hdrs body redirect-limit)))
-                (eff-to (if (fx> timeout-ms 0) timeout-ms (hs/HOST-LOOP-DEFAULT-TIMEOUT-MS))))
-           (host-run-request-hop (hs/os-net-host-loop-with-pipe hst1 p2)
-                                 (cs/netcaller-dom-id caller) oid hid hgen 0 url-str method hdrs body eff-to)))
-        (_ (hs/loop-res hst1 out))))))
+    (host-run-request-v3 hst caller slot-id expected-slot-epoch dispatch-id url-str method hdrs body
+                         redirect-limit drain-redirect-head-only timeout-ms (hs/TRANSPORT-DEFAULT))))
