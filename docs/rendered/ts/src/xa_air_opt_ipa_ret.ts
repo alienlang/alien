@@ -473,9 +473,9 @@ export function xaAirIpaResolve(op: unknown, vt: unknown, blocks: unknown, inc1:
 }
 
 /**
- * Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
- * runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
- * proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+ * Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+ * or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+ * 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
  */
 export function xaAirIpaF64Class(op: unknown, ctx: unknown): unknown {
   const r = xaAirIpaResolve(op, nth(0n, ctx), nth(1n, ctx), nth(2n, ctx), 16n);
@@ -500,9 +500,13 @@ export function xaAirIpaF64Class(op: unknown, ctx: unknown): unknown {
         return null;
       } else if ((al_equal(opstr, "h.f64.box") ||
         (al_equal(opstr, "call.rt") && al_truthy(xaAirSroaBxRawDefP(opstr, args, true))))) {
-        return sym("fresh");
+        return xaAirIpaFreshCls(op, ctx);
       } else if (al_equal(opstr, "h.const")) {
-        return sym("const");
+        if (al_eq(xaAirIpaFreshCls(op, ctx), sym("fresh"))) {
+          return sym("const");
+        } else {
+          return sym("f64");
+        }
       } else {
         return sym("f64");
       }
@@ -906,7 +910,13 @@ export function xaAirIpaRetLocal(fn: unknown, dk: unknown): unknown {
     } else {
       const vt = xaAirFnValtbl(fn);
       const useCnt = xaAirOptCountUsesBlks(blocks, 0n, nb, new Map());
-      const ctx = [vt, blocks, xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(al_vec_ref(blocks, 0n)), new Map()), dk];
+      const ctx = [
+        vt,
+        blocks,
+        xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(al_vec_ref(blocks, 0n)), new Map()),
+        dk,
+        useCnt
+      ];
       const sp = ((nth(0n, sf) === null) ? null : xaAirIpaSitesSpec(nth(0n, sf), n, fn, useCnt, ctx));
       return [nth(0n, sf), nth(1n, sf), joins, sp, ctx, useCnt];
     }

@@ -3703,6 +3703,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
         ),
         xrtMkJob(
             "temp-cmd",
+            "o2-air-midlevel-opt",
+            "",
+            [
+                repo,
+                needCd,
+                "o2airmid",
+                xrtAlnScript(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "x64-uarch-codegen",
             "",
             [
