@@ -240,12 +240,14 @@
              (p3 (if (null prl) p2 (append p2 (list prl "--as=17179869184" "--")))))
         p3))))
 
-;; Execute argv under the job cap with extra environment pairs.
-(def exec-capped ((root str) (use-scope bool) (argv (list str)) (env-pairs any)) -> any (!io !fs-ro !exec)
-  (let ((cmd (append (cap-prefix root use-scope (job-timeout-sec)) argv)))
-    (if (null env-pairs)
-      (sh/exec-cmd cmd "")
-      (sh/exec-env env-pairs cmd ""))))
+;; Execute argv under the job cap with extra environment pairs, clearing job.pid once the job completes.
+(def exec-capped ((root str) (use-scope bool) (argv (list str)) (env-pairs any)) -> any (!io !fs-ro !fs !exec !try)
+  (let* ((cmd (append (cap-prefix root use-scope (job-timeout-sec)) argv))
+         (res (if (null env-pairs)
+                (sh/exec-cmd cmd "")
+                (sh/exec-env env-pairs cmd ""))))
+    (sh/rm-rf (cat root "/job.pid"))
+    res))
 
 ;; Read cooldown map from <root>/cooldown.json (maps "sig:<s>" / "lane:<l>" -> last_ts_sec).
 (def read-cooldown ((root str)) -> any (!fs-ro !try)
@@ -347,6 +349,12 @@
          (b2 (if (equal hp2 "") b1 (append b1 (list (cat "HTTP_PROXY=" hp2))))))
     (if (equal np "") b2 (append b2 (list (cat "NO_PROXY=" np))))))
 
+;; Atomically write an analyst report file, refusing symlinks at out-file.
+(def- write-report-atomic ((out-file str) (content str)) -> bool (!fs-ro !fs !try)
+  (if (sh/symlink-p out-file)
+    nil
+    (sh/write-atomic out-file content 384)))
+
 ;; Spawn an opt-in read-only Neon analyst (pi tools read,grep,find; env -i whitelist; capped) in a deleted-after scratch
 ;; clone. pi's read tools take absolute paths, so the analyst can read any file the user can; nothing is sandboxed for reads.
 (def spawn-analyst ((root str) (repo str) (use-scope bool) (lane str) (id str) (prompt str)) -> str (!io !fs-ro !fs !exec !try)
@@ -357,14 +365,14 @@
          (empty-home (cat root "/empty-home")))
     (if (null pi-bin)
       (progn
-        (write-file out-file (cat "# Analyst Skipped (" id ")\n\n[SKIP] pi not found\n"))
+        (write-report-atomic out-file (cat "# Analyst Skipped (" id ")\n\n[SKIP] pi not found\n"))
         out-file)
       (progn
         (sh/rm-rf clone-dir)
         (let ((cl (sh/exec-cmd (list "git" "clone" "-q" "--local" "--no-hardlinks" "--" repo clone-dir) "")))
           (if (not (fx= (at cl 0) 0))
             (progn
-              (write-file out-file (cat "# Analyst Clone Failed (" id ")\n\n" (at cl 2) "\n"))
+              (write-report-atomic out-file (cat "# Analyst Clone Failed (" id ")\n\n" (at cl 2) "\n"))
               out-file)
             (progn
               (sh/exec-cmd (list "git" "-C" clone-dir "remote" "remove" "origin") "")
@@ -376,7 +384,8 @@
                                                  prompt))))
                      (res (sh/exec-in-dir clone-dir nil argv "")))
                 (sh/rm-rf clone-dir)
-                (write-file out-file
+                (sh/rm-rf (cat root "/job.pid"))
+                (write-report-atomic out-file
                   (cat "# Neon Analyst Report (" lane " / " id ")\n\n"
                        "Exit code: " (str (at res 0)) "\n\n"
                        (at res 1) "\n"))
@@ -594,19 +603,28 @@
     ((fx<= polls 0) nil)
     (t (progn (sh/exec-cmd (list "sleep" "0.25") "") (wait-group-gone pgid (fx- polls 1))))))
 
-;; Kill the fallback-mode job group from job.pid only if it is still a `timeout` group leader (pgrp == pid).
-(def kill-job-group ((root str)) -> bool (!fs-ro !exec !try)
-  (let* ((raw (s/trim (sh/read-file-or (cat root "/job.pid") "")))
+;; True iff a NUL-delimited /proc/<pid>/cmdline has argv[0] basename exactly "timeout" (never matching arbitrary flags/args).
+(def job-cmdline-timeout-p ((raw str)) -> bool
+  (let* ((ws (s/split-char raw 0))
+         (a0 (if (pairp ws) (car ws) "")))
+    (or (equal a0 "timeout") (s/ends-with a0 "/timeout"))))
+
+;; Kill the fallback-mode job group from job.pid only if it is still a `timeout` group leader (pgrp == pid), then remove job.pid.
+(def kill-job-group ((root str)) -> bool (!fs-ro !fs !exec !try)
+  (let* ((jpath (cat root "/job.pid"))
+         (raw (s/trim (sh/read-file-or jpath "")))
          (pid0 (int raw))
          (pid (if (numberp pid0) pid0 0))
          (f (if (fx> pid 1) (proc-stat-fields (str pid)) nil))
-         (cmd (if (fx> pid 1) (sh/read-file-or (cat "/proc/" (str pid) "/cmdline") "") "")))
-    (if (and (not (null f)) (equal (nth 2 f) (str pid)) (s/contains cmd "timeout"))
+         (cmd (if (fx> pid 1) (sh/read-file-or (cat "/proc/" (str pid) "/cmdline") "") ""))
+         (hit (and (not (null f)) (equal (nth 2 f) (str pid)) (job-cmdline-timeout-p cmd))))
+    (if hit
       (progn
         (sh/exec-cmd (list "kill" "-TERM" "--" (cat "-" (str pid))) "")
-        (if (wait-group-gone pid 20) nil (sh/exec-cmd (list "kill" "-KILL" "--" (cat "-" (str pid))) ""))
-        t)
-      nil)))
+        (if (wait-group-gone pid 20) nil (sh/exec-cmd (list "kill" "-KILL" "--" (cat "-" (str pid))) "")))
+      nil)
+    (sh/rm-rf jpath)
+    hit))
 
 ;; Handle `stop`: signal the daemon group only after re-verifying the lock (boot id, pgid == pid, start ticks,
 ;; cmdline); TERM, then KILL after 5 s; the lock is removed only once the group is gone.
@@ -714,7 +732,12 @@
          (st-check "23% but under the 20 ns noise floor does not alert" (equal (car small) ""))
          (st-check "sustained 54% regression alerts with a stable number-free signature" (equal (car real) "perf:ffi_0arg_ns"))
          (st-check "cooldown expires signatures older than 24 h and keeps recent ones"
-                   (and (not (has cd1 "sig:old")) (has cd1 "sig:new") (has cd1 "lane:perf"))))))
+                   (and (not (has cd1 "sig:old")) (has cd1 "sig:new") (has cd1 "lane:perf")))
+         (st-check "job-cmdline-timeout-p matches only argv[0] basename timeout"
+                   (and (job-cmdline-timeout-p (cat "/usr/bin/timeout" (bytes-byte 0) "-k" (bytes-byte 0) "10"))
+                        (job-cmdline-timeout-p (cat "timeout" (bytes-byte 0) "10"))
+                        (not (job-cmdline-timeout-p (cat "/usr/bin/sleep" (bytes-byte 0) "--timeout" (bytes-byte 0) "10")))
+                        (not (job-cmdline-timeout-p (cat "/usr/bin/my-timeout-daemon" (bytes-byte 0) "1"))))))))
 
 ;; Root and lock checks: symlinked root refused; forged lock naming an unrelated live process is not signalled.
 (def st-lock ((tmp str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)

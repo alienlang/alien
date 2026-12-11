@@ -711,6 +711,23 @@
         (ensure-parent-dir dir)
         (if (sh/dir-p dir) t (not (null (sys-mkdir dir))))))))
 
+;; Returns t iff every byte in rev[i..n) is printable non-whitespace ASCII.
+(def- safe-git-rev-chars-p ((rev str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte rev i)))
+      (if (and (fx> b 32) (fx<= b 126))
+        (safe-git-rev-chars-p rev (fx+ i 1) n)
+        nil))))
+
+;; Rejects empty, option-like (leading '-'), NUL, or whitespace/control-char git revision specs to block git flag injection.
+(def- safe-git-rev-p ((rev str)) -> bool
+  (let ((n (len rev)))
+    (and (fx> n 0)
+         (fx<= n 256)
+         (not (fx= (byte rev 0) 45))
+         (safe-git-rev-chars-p rev 0 n))))
+
 ;; Reads the pre-split source text from --source-file, --source-rev (git show), or the manifest's source path.
 (def- read-split-source ((base-dir str) (src-rel str) source-file source-rev) (!fs-ro !exec !try)
   (cond
@@ -725,14 +742,16 @@
          (cons 'err (cat "failed to read --source-file: " p))
          (cons 'ok raw))))
     ((not (null source-rev))
-     (let* ((spec (cat source-rev ":" src-rel))
-            (argv (if (equal base-dir ".")
-                    (list "git" "show" spec)
-                    (list "git" "-C" base-dir "show" spec)))
-            (res (sh/exec-cmd argv nil)))
-       (if (not (fx= (at res 0) 0))
-         (cons 'err (cat "git show " spec " failed: " (s/trim (at res 2))))
-         (cons 'ok (at res 1)))))
+     (if (not (safe-git-rev-p source-rev))
+       (cons 'err (cat "invalid --source-rev (must not start with '-' or contain whitespace/control bytes): " source-rev))
+       (let* ((spec (cat source-rev ":" src-rel))
+              (argv (if (equal base-dir ".")
+                      (list "git" "show" spec)
+                      (list "git" "-C" base-dir "show" spec)))
+              (res (sh/exec-cmd argv nil)))
+         (if (not (fx= (at res 0) 0))
+           (cons 'err (cat "git show " spec " failed: " (s/trim (at res 2))))
+           (cons 'ok (at res 1))))))
     (t
      (let* ((src-abs (if (equal base-dir ".") src-rel (sh/path-join base-dir src-rel)))
             (raw (sh/read-file-or src-abs nil)))
@@ -861,8 +880,8 @@
         (check-outputs-loop base-dir (cdr outputs) diffs-rev)
         (check-outputs-loop base-dir (cdr outputs) (cons rel diffs-rev))))))
 
-;; Atomically writes all planned output files, preserving 0755 on existing executable destinations.
-(def- write-outputs-loop ((base-dir str) outputs cnt) (!fs !try)
+;; Atomically writes all planned output files, refusing symlinks and preserving 0755 on existing executable destinations.
+(def- write-outputs-loop ((base-dir str) outputs cnt) (!fs !fs-ro !try)
   (if (null outputs)
     (cons 'ok cnt)
     (let* ((o (car outputs))
@@ -872,8 +891,12 @@
            (mode (let ((er (xa-try (lambda () (sh/exec-p abs-p)))))
                    (if (and (eq (at er 0) 'ok) (at er 1)) 493 nil))))
       (cond
+        ((sh/symlink-p abs-p)
+         (cons 'err (cat "refusing to overwrite symlink: " abs-p)))
         ((not (ensure-parent-dir abs-p))
          (cons 'err (cat "failed to create parent directory for " abs-p)))
+        ((sh/symlink-p abs-p)
+         (cons 'err (cat "refusing to overwrite symlink: " abs-p)))
         ((not (sh/write-atomic abs-p txt mode))
          (cons 'err (cat "failed to write output file: " abs-p)))
         (t (write-outputs-loop base-dir (cdr outputs) (fx+ cnt 1)))))))
@@ -1274,7 +1297,10 @@
         (expect-err "manifest-target" (try-split (script-files (funcall to-b "m.sexp") "") nil) "is also the manifest file")
         (expect-err "source-not-rewritten"
           (try-split (script-files (cat "    (assign (top \"a\") \"src/hd_a.aln\")\n" (funcall to-b "src/hd_b.aln")) "") nil)
-          "would not be rewritten")))))
+          "would not be rewritten")
+        (expect-err "flag-like-source-rev"
+          (read-split-source "." "src/hd.aln" nil "--output=/tmp/pwn")
+          "invalid --source-rev")))))
 
 ;; Runs every self-test case and prints one PASS or FAIL line, returning the process exit code.
 (def- run-self-test () -> i64 (!io !fs !exec !try)

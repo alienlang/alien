@@ -1045,13 +1045,14 @@
           (t
            (finish-volatile-covered fs (cdr ws) agen frontier commit-ok gen-ended (cons w rem)))))))
 
-  ;; True iff any pending write in generation agen with wseq <= frontier exists.
+  ;; True iff any pending or indeterminate covered write in generation agen with wseq <= frontier exists.
   (def- has-covered-pending-p ((ws (list RamWrite)) (agen i64) (frontier i64)) -> bool
     (cond
       ((null ws) nil)
       ((and (fx= (ramwrite-agen (car ws)) agen)
             (fx<= (ramwrite-wseq (car ws)) frontier)
-            (fx= (ramwrite-wstate (car ws)) (FS-WSTATE-PENDING)))
+            (or (fx= (ramwrite-wstate (car ws)) (FS-WSTATE-PENDING))
+                (fx= (ramwrite-wstate (car ws)) (FS-WSTATE-INDET-ERR))))
        t)
       (t (has-covered-pending-p (cdr ws) agen frontier))))
 
@@ -1102,9 +1103,9 @@
            (rres fs (core/hal-ok (ht/DvNone) 0))))
         ((not (fx= (activeflush-agen af) (ramfs-attach-gen fs)))
          (rres fs (core/hal-err 3 "ERR_STALE" 0)))
-        ((activeflush-cmd-free af) (rres fs (core/hal-ok (ht/DvNone) 0)))
         ((fx= (core/hal-covered-aggregate (activeflush-covered-outs af)) 2)
          (rres fs (core/hal-err 3 "ERR_DEV_FAULT" 0)))
+        ((activeflush-cmd-free af) (rres fs (core/hal-ok (ht/DvNone) 0)))
         ((ramfs-power-fail fs)
          (rres fs (core/hal-project-root23 1 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0)))
         (t
