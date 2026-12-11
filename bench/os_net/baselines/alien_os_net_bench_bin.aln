@@ -1,0 +1,627 @@
+;;; bench/os_net/baselines/alien_os_net_bench_bin.aln -- Compiled Alien -O2 Suite 1..3 benchmark binary.
+;;;
+;;; Compiled with: build/alien -O2 --lib-dir lib --file bench/os_net/baselines/alien_os_net_bench_bin.aln
+;;; Keeps ALL os_net_access, K17, RFC 5961, HPACK, QPACK, and TLS 1.3 checks active.
+;;; Every benchmark iteration asserts exact success and aborts non-zero on any failure.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 8.1-8.2.
+
+(import result :as res)
+(import str :as s)
+(import sjson :as j)
+(import os_net_abi :as abi)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_l2l3 :as l2)
+(import os_net_ipv6 :as ip6)
+(import os_net_tcp :as tcp)
+(import os_net_tcp_srv :as tsrv)
+(import os_net_loopback :as lb)
+(import os_net_core_state :as cs)
+(import os_net_native_dualstack :as ds)
+(import os_net_http1_codec :as h1c)
+(import os_net_h2 :as h2)
+(import os_net_h3 :as h3)
+(import os_net_tls_native :as tls)
+(import acr_tls_sansio :as atls)
+
+;; Build a deterministic raw byte payload of length n.
+(def- mk-payload-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (mk-payload-loop (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) 7) 255)))))
+
+;; Allocate a deterministic n-byte payload string.
+(def- mk-payload ((n i64)) -> str
+  (mk-payload-loop 0 n (strbuf-new n)))
+
+;; Build a 16-byte raw IPv6 address from 8 big-endian 16-bit hextets.
+(def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)
+             (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h0 8)) (fxand h0 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h1 8)) (fxand h1 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h2 8)) (fxand h2 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h3 8)) (fxand h3 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h4 8)) (fxand h4 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h5 8)) (fxand h5 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h6 8)) (fxand h6 255)))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxshr h7 8)) (fxand h7 255))))
+    (strbuf-to-str sb)))
+
+;; Round f64 to 3 decimal places for clean JSON output.
+(def- round3 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 1000.0) 0.5))) 1000.0))
+
+;; Round f64 to 4 decimal places for millisecond latency output.
+(def- round4 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 10000.0) 0.5))) 10000.0))
+
+;; Merge two sorted lists of i64 samples in ascending order.
+(def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+    (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+
+;; Split list into two halves for merge sort.
+(def- split-list ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+  (if (null xs)
+    (cons a b)
+    (split-list (cdr xs) b (cons (car xs) a))))
+
+;; Sort a list of i64 nanosecond samples ascending.
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((sp (split-list xs nil nil)))
+      (merge-i64 (sort-i64 (car sp)) (sort-i64 (cdr sp)) nil))))
+
+;; Return the k-th element of a non-empty list (clamped to last element).
+(def- nth-clamped ((xs (list i64)) (k i64)) -> i64
+  (if (or (fx<= k 0) (null (cdr xs)))
+    (car xs)
+    (nth-clamped (cdr xs) (fx- k 1))))
+
+;; Compute p50/p95/p99 (in us), ops/s, ok_iters, and optional MiB/s from nanosecond samples.
+(def- stats-map ((samples (list i64)) (total-ns i64) (iters i64) (bytes-per-op i64)) -> (map str any)
+  (let* ((sorted (sort-i64 samples))
+         (p50-ns (nth-clamped sorted (fx/ (fx* iters 50) 100)))
+         (p95-ns (nth-clamped sorted (fx/ (fx* iters 95) 100)))
+         (p99-ns (nth-clamped sorted (fx/ (fx* iters 99) 100)))
+         (tot-s (let ((s0 (f64/ (f64 total-ns) 1000000000.0)))
+                  (if (f64> s0 0.0000001) s0 0.0000001)))
+         (ops (f64/ (f64 iters) tot-s))
+         (m0 (put (put (put (put (put (put (map) "iters" iters)
+                                      "ok_iters" iters)
+                                 "p50_us" (round3 (f64/ (f64 p50-ns) 1000.0)))
+                            "p95_us" (round3 (f64/ (f64 p95-ns) 1000.0)))
+                       "p99_us" (round3 (f64/ (f64 p99-ns) 1000.0)))
+                  "ops_per_sec" (round3 ops))))
+    (if (fx> bytes-per-op 0)
+      (put m0 "mib_per_sec"
+           (round3 (f64/ (f64* (f64 iters) (f64 bytes-per-op))
+                         (f64* 1048576.0 tot-s))))
+      m0)))
+
+;; Attach p50_ms, p95_ms, and p99_ms to a stats map for uniform Suite 3 handshake units.
+(def- with-ms-fields ((m (map str any))) -> (map str any)
+  (let ((p50 (get-or m "p50_us" 0.0))
+        (p95 (get-or m "p95_us" 0.0))
+        (p99 (get-or m "p99_us" 0.0)))
+    (put (put (put m "p50_ms" (round4 (f64/ p50 1000.0)))
+              "p95_ms" (round4 (f64/ p95 1000.0)))
+         "p99_ms" (round4 (f64/ p99 1000.0)))))
+
+;; Parse integer kB value from a /proc/self/smaps line such as "Rss: 128 kB".
+(def- parse-smaps-kb ((line str) (prefix str)) -> i64
+  (if (not (s/starts-with line prefix))
+    0
+    (let* ((rest (s/trim (sub line (len prefix) (len line))))
+           (sp (string-find rest " " 0))
+           (num-s (if (fx>= sp 0) (sub rest 0 sp) rest))
+           (v (s/parse-uint num-s)))
+      (if (fx> v 0) v 0))))
+
+;; Check whether a /proc/self/smaps line is an anonymous rw-p VMA header.
+(def- smaps-anon-rw-header-p ((line str)) -> bool
+  (and (fx>= (string-find line "-" 0) 0)
+       (fx>= (string-find line " rw-p " 0) 0)
+       (let ((z (string-find line " 00:00 0" 0)))
+         (and (fx>= z 0)
+              (equal (s/trim (sub line (fx+ z 8) (len line))) "")))))
+
+;; Check whether a /proc/self/smaps line is any VMA header.
+(def- smaps-vma-header-p ((line str)) -> bool
+  (and (fx> (len line) 0)
+       (let ((c (byte line 0)))
+         (or (and (fx>= c 48) (fx<= c 57))
+             (and (fx>= c 97) (fx<= c 102))))
+       (fx>= (string-find line "-" 0) 0)))
+
+;; Scan /proc/self/smaps lines accumulating (rss-kb, pss-kb, anon-rw-kb).
+(def- scan-smaps-lines ((lines (list str)) (in-anon bool) (rss i64) (pss i64) (anon i64))
+  -> (vec i64)
+  (if (null lines)
+    (vec rss pss anon)
+    (let ((ln (car lines)))
+      (cond
+        ((smaps-vma-header-p ln)
+         (scan-smaps-lines (cdr lines) (smaps-anon-rw-header-p ln) rss pss anon))
+        ((s/starts-with ln "Rss:")
+         (let ((kb (parse-smaps-kb ln "Rss:")))
+           (scan-smaps-lines (cdr lines) in-anon (fx+ rss kb) pss
+                             (if in-anon (fx+ anon kb) anon))))
+        ((s/starts-with ln "Pss:")
+         (let ((kb (parse-smaps-kb ln "Pss:")))
+           (scan-smaps-lines (cdr lines) in-anon rss (fx+ pss kb) anon)))
+        (t (scan-smaps-lines (cdr lines) in-anon rss pss anon))))))
+
+;; Read real /proc/self/smaps Rss, Pss, and anonymous rw-p GC mmap Rss in KiB.
+(def- read-self-smaps () -> (vec i64) !fs-ro
+  (let ((raw (read-file "/proc/self/smaps")))
+    (if (equal raw "")
+      (vec 0 0 0)
+      (scan-smaps-lines (s/split-lines raw) nil 0 0 0))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1a & 1b: Dual-Stack TCP Server Ring + Provenance Loopback
+;; ---------------------------------------------------------------------------
+
+;; Build a certified AOSN1 v6 dual-stack policy with ListenGrantSpec and LoopbackBindSpec.
+(def- build-ds-policy () -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t)
+                     (prof/make-netdomainspec 10 nil t)))
+         (own6 (mk-v6 64768 1 0 0 0 0 0 32))
+         (gw6 (mk-v6 65152 0 0 0 0 0 0 1))
+         (ll6 (mk-v6 65152 0 0 0 0 0 0 32))
+         (ifcs (list (prof/make-netinterfacespec-v4
+                       1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 192 168 1 1) 1500
+                       t own6 64 gw6 ll6)))
+         (lg (v6p/make-listengrantspec 9 1 3 3 16 0 8080 8080 4 8 4 65536 65536))
+         (lb-spec (v6p/make-loopbackbindspec 10 9 8080 8080 1 2 0))
+         (v6-ext (v6p/make-netpolicyv6ext
+                   (fxor (v6p/V6FLAG-ALLOW-IPV4-GATEWAY) (v6p/V6FLAG-ALLOW-TCP-LISTEN))
+                   (list lg) (list lb-spec) nil))
+         (grants (list (prof/make-netgrantspec
+                         10 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         8 1 16 0 0 0 0 0 0 8080 8080 2 0 4096 4096 0 63 0 "" "127.0.0.1"))))
+    (prof/make-netpolicy-v6
+      (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM) 15 z32 z32
+      doms ifcs nil nil nil grants v6-ext)))
+
+;; Initialize a DualStackState with an active listener and accepted TCP server connection.
+(def- setup-dualstack () -> (res/Result (vec any) str)
+  (let* ((pol (build-ds-policy))
+         (now-ms 10000))
+    (match (cs/net-broker-boot 1 now-ms pol nil nil (cs/net-boot-prereqs-ok))
+      ((res/Err e) (res/Err e))
+      ((res/Ok br)
+       (let* ((own-ip (prof/os-net-ipv4-bytes 192 168 1 20))
+              (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+              (lk (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+              (v6f (ip6/make-linkfactsv6
+                     1 1 t nil own-hw (mk-v6 64768 1 0 0 0 0 0 32) 64
+                     (mk-v6 65152 0 0 0 0 0 0 1) (mk-v6 65152 0 0 0 0 0 0 32) 1500))
+              (d0 (ds/os-net-ds-init br lk v6f now-ms nil 4))
+              (lg (v6p/make-listengrantspec 9 1 3 3 16 0 8080 8080 4 8 4 65536 65536))
+              (c9 (cs/make-netcaller 1 9 1)))
+         (match (ds/os-net-ds-mint-listen-cap d0 c9 100 lg 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok d1)
+            (let* ((lr (ds/os-net-ds-listen d1 c9 100 "tcp://127.0.0.1:8080" now-ms nil nil))
+                   (d2 (car lr))
+                   (lout (cdr lr))
+                   (lh (abi/netoutcome-handle lout))
+                   (lgen (abi/netoutcome-handle-gen lout))
+                   (live (tsrv/make-srvliveauth 1 1 1 1 0))
+                   (src-ip (prof/os-net-ipv4-bytes 127 0 0 1))
+                   (syn-r (ds/os-net-ds-srv-on-syn d2 1 live src-ip 40001 1000 5000 1460 1 1 now-ms))
+                   (d3 (car syn-r))
+                   (aauth (tsrv/make-srvacceptauth
+                            1 1 1 1 9 9 1 1 1 1 1 1 now-ms 0 0 0
+                            1 12 0 8 1 1 1 1 4 3 1 1 1))
+                   (ack-r (ds/os-net-ds-srv-on-ack d3 1 aauth src-ip 40001 1001 5001 1 1 now-ms))
+                   (d4 (car ack-r))
+                   (acc-r (ds/os-net-ds-accept d4 c9 lh lgen now-ms))
+                   (d5 (car acc-r))
+                   (cid (abi/netoutcome-handle (cdr acc-r))))
+              (if (fx> cid 0)
+                (res/Ok (vec d5 cid live))
+                (res/Err "accept failed"))))))))))
+
+;; Execute one Suite 1a segment delivery + RX consume, asserting empty err-code on both steps.
+(def- s1a-step ((d0 ds/DualStackState) (cid i64) (live tsrv/SrvLiveAuth)
+                (seq i64) (pay str) (now-ms i64)) -> (pair ds/DualStackState i64)
+  (let* ((seg (tcp/make-tcpsegment 40001 8080 seq 5001 5 (tcp/TCP-FLAG-ACK) 65535 0 0 0 pay))
+         (r1 (ds/os-net-ds-srv-on-seg d0 cid live seg now-ms))
+         (e1 (tsrv/tcpsrvstepout-err-code (cdr r1)))
+         (_c1 (if (not (equal e1 "")) (error (cat "s1a on-seg failed: " e1)) nil))
+         (r2 (ds/os-net-ds-srv-rx-consume (car r1) cid (len pay) live now-ms))
+         (e2 (tsrv/tcpsrvstepout-err-code (cdr r2)))
+         (_c2 (if (not (equal e2 "")) (error (cat "s1a rx-consume failed: " e2)) nil)))
+    (cons (car r2) (fx+ seq (len pay)))))
+
+;; Run Suite 1a warmup loop.
+(def- s1a-warmup ((d0 ds/DualStackState) (cid i64) (live tsrv/SrvLiveAuth)
+                  (seq i64) (pay str) (rem i64)) -> (pair ds/DualStackState i64)
+  (if (fx<= rem 0)
+    (cons d0 seq)
+    (let ((nx (s1a-step d0 cid live seq pay 10000)))
+      (s1a-warmup (car nx) cid live (cdr nx) pay (fx- rem 1)))))
+
+;; Run Suite 1a measured loop returning list of nanosecond samples.
+(def- s1a-meas ((d0 ds/DualStackState) (cid i64) (live tsrv/SrvLiveAuth)
+                (seq i64) (pay str) (rem i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (nx (s1a-step d0 cid live seq pay 10000))
+           (dt (fx- (sys-time-ns) t0)))
+      (s1a-meas (car nx) cid live (cdr nx) pay (fx- rem 1) (cons dt acc)))))
+
+;; Benchmark Suite 1a for a given payload length (400 warmup + 2000 measured).
+(def- bench-suite-1a-size ((d0 ds/DualStackState) (cid i64) (live tsrv/SrvLiveAuth)
+                           (seq0 i64) (plen i64)) -> (map str any) !io
+  (let* ((pay (mk-payload plen))
+         (w (s1a-warmup d0 cid live seq0 pay 400))
+         (t0 (sys-time-ns))
+         (samples (s1a-meas (car w) cid live (cdr w) pay 2000 nil))
+         (tot (fx- (sys-time-ns) t0)))
+    (stats-map samples tot 2000 plen)))
+
+;; Execute one Suite 1b loopback send and assert ok == t.
+(def- s1b-step ((d0 ds/DualStackState) (pay str)) -> ds/DualStackState
+  (let* ((r (ds/os-net-ds-loopback-send d0 1 (lb/LB-CLASS-DATA) 10 9 10 11 1 1 nil
+                                        pay 1 100 0 0 10000))
+         (pr (cdr r)))
+    (if (not (lb/loopbackpubresult-ok pr))
+      (error (cat "s1b loopback-send failed: " (lb/loopbackpubresult-code pr)))
+      (car r))))
+
+;; Run Suite 1b loopback warmup loop.
+(def- s1b-warmup ((d0 ds/DualStackState) (pay str) (rem i64)) -> ds/DualStackState
+  (if (fx<= rem 0)
+    d0
+    (s1b-warmup (s1b-step d0 pay) pay (fx- rem 1))))
+
+;; Run Suite 1b loopback measured loop (SINK-NET-LOOPBACK = 8 + 8-scalar os-acc-hwm-recv).
+(def- s1b-meas ((d0 ds/DualStackState) (pay str) (rem i64) (acc (list i64)))
+  -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (d1 (s1b-step d0 pay))
+           (dt (fx- (sys-time-ns) t0)))
+      (s1b-meas d1 pay (fx- rem 1) (cons dt acc)))))
+
+;; Benchmark Suite 1b for a given payload length (400 warmup + 2000 measured).
+(def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
+  (let* ((pay (mk-payload plen))
+         (c1 (ds/os-net-ds-loopback-connect d0 1 10 9 10 11 1 1 1 1 8080 1 100 0 0 10000))
+         (_ck (if (not (lb/loopbackpubresult-ok (cdr c1)))
+                (error (cat "s1b loopback-connect failed: " (lb/loopbackpubresult-code (cdr c1))))
+                nil))
+         (dw (s1b-warmup (car c1) pay 400))
+         (t0 (sys-time-ns))
+         (samples (s1b-meas dw pay 2000 nil))
+         (tot (fx- (sys-time-ns) t0)))
+    (stats-map samples tot 2000 plen)))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: Pure HTTP/1.1, HTTP/2 & HTTP/3/QPACK Codecs
+;; ---------------------------------------------------------------------------
+
+;; 12-header browser API request list matched 1-for-1 with go_http_bench.go.
+(def- bench-12-headers () -> (list (pair str str))
+  (list (cons "accept" "application/json")
+        (cons "accept-language" "en-US,en;q=0.9")
+        (cons "cache-control" "no-store")
+        (cons "user-agent" "AlienBench/3.0")
+        (cons "x-request-id" "req-0001-abcdef-987654")
+        (cons "x-client-version" "3.0.0")
+        (cons "x-trace-span" "4bf92f3577b34da6a3ce929d0e0e4736")
+        (cons "x-feature-flags" "h2,h3,tls13,pqc")
+        (cons "x-tenant-zone" "lan-01")
+        (cons "x-correlation" "corr-12345678")
+        (cons "x-content-digest" "sha256-0123456789abcdef")
+        (cons "x-bench-suite" "os-net-v3-suite2")))
+
+;; 12-header HTTP/1.1 raw response matched 1-for-1 with go_http_bench.go.
+(def- bench-h1-resp () -> str
+  (cat "HTTP/1.1 200 OK\r\n"
+       "Content-Type: application/json\r\n"
+       "Content-Length: 42\r\n"
+       "Cache-Control: no-store\r\n"
+       "Date: Thu, 10 Dec 2026 12:00:00 GMT\r\n"
+       "Server: AlienBench/3.0\r\n"
+       "X-Request-Id: req-0001-abcdef-987654\r\n"
+       "X-RateLimit-Limit: 1000\r\n"
+       "X-RateLimit-Remaining: 999\r\n"
+       "X-Content-Type-Options: nosniff\r\n"
+       "Vary: Accept-Encoding\r\n"
+       "ETag: \"v3-0123456789\"\r\n"
+       "Connection: keep-alive\r\n\r\n"
+       "{\"status\":\"ok\",\"suite\":\"os_net_v3\",\"v\":3}\n"))
+
+;; Execute one HTTP/1.1 12-header request build + response parse, asserting both succeed.
+(def- h1-step ((pu url/ParsedUrl) (hdrs (list (pair str str))) (raw-resp str)) -> i64
+  (let* ((req-r (h1c/os-net-http1-codec-build-request "GET" pu hdrs "" 4096))
+         (n1 (match req-r
+               ((res/Ok r) (len (h1c/http1codecrequest-raw r)))
+               ((res/Err e) (error (cat "h1 build-request failed: " (str e))))))
+         (st (h1c/os-net-http1-codec-parse-all nil nil t 65536 raw-resp t))
+         (n2 (match st
+               ((h1c/CodecComplete _ body _ _ _ _) (len body))
+               (_ (error "h1 parse-all failed")))))
+    (if (or (fx<= n1 0) (not (fx= n2 42)))
+      (error "h1 unexpected byte count")
+      (fx+ n1 n2))))
+
+;; Run HTTP/1.1 warmup + measured loop (200 warmup + 2000 measured).
+(def- bench-h1-loop ((pu url/ParsedUrl) (hdrs (list (pair str str))) (raw-resp str)
+                     (rem i64) (record bool) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (n (h1-step pu hdrs raw-resp))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (fx<= n 0)
+        (error "h1 step returned <= 0")
+        (bench-h1-loop pu hdrs raw-resp (fx- rem 1) record (if record (cons dt acc) acc))))))
+
+;; Benchmark Suite 2 HTTP/1.1 12-header codec.
+(def- bench-suite-2-h1 () -> (map str any) !io
+  (let* ((pu (res/ok-val (url/os-net-url-parse "https://api.lan/v1/items?limit=20&offset=0")))
+         (hdrs (bench-12-headers))
+         (raw-resp (bench-h1-resp))
+         (_w (bench-h1-loop pu hdrs raw-resp 200 nil nil))
+         (t0 (sys-time-ns))
+         (samples (bench-h1-loop pu hdrs raw-resp 2000 t nil))
+         (tot (fx- (sys-time-ns) t0)))
+    (stats-map samples tot 2000 0)))
+
+;; Execute one HTTP/2 12-header HPACK encode+decode + 16 KiB DATA frame, asserting success.
+(def- h2-step ((dt0 h2/H2DynTable) (hdrs (list (pair str str))) (data16k str)) -> i64
+  (let* ((enc-r (h2/os-net-h2-hpack-encode-request "GET" "api.lan" "/v1/items" hdrs))
+         (n1 (match enc-r
+               ((res/Ok blk)
+                (match (h2/os-net-h2-hpack-decode-block dt0 blk)
+                  ((res/Ok pr) (len (cdr pr)))
+                  ((res/Err e) (error (cat "h2 hpack decode failed: " (str e))))))
+               ((res/Err e) (error (cat "h2 hpack encode failed: " (str e))))))
+         (frm (h2/os-net-h2-encode-frame (h2/H2-FRAME-DATA) 0 1 data16k))
+         (dec (h2/os-net-h2-decode-frame frm 0 16384))
+         (n2 (match dec
+               ((h2/H2FrameOk f _) (len (h2/h2frame-payload f)))
+               (_ (error "h2 decode-frame failed")))))
+    (if (or (fx<= n1 0) (not (fx= n2 16384)))
+      (error "h2 unexpected output size")
+      (fx+ n1 n2))))
+
+;; Run HTTP/2 warmup + measured loop.
+(def- bench-h2-loop ((dt0 h2/H2DynTable) (hdrs (list (pair str str))) (data16k str)
+                     (rem i64) (record bool) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (n (h2-step dt0 hdrs data16k))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (fx<= n 0)
+        (error "h2 step returned <= 0")
+        (bench-h2-loop dt0 hdrs data16k (fx- rem 1) record (if record (cons dt acc) acc))))))
+
+;; Benchmark Suite 2 pure HTTP/2 HPACK + 16 KiB DATA frame codec.
+(def- bench-suite-2-h2 () -> (map str any) !io
+  (let* ((dt0 (h2/os-net-h2-hpack-dyn-new 4096))
+         (hdrs (bench-12-headers))
+         (data16k (mk-payload 16384))
+         (_w (bench-h2-loop dt0 hdrs data16k 200 nil nil))
+         (t0 (sys-time-ns))
+         (samples (bench-h2-loop dt0 hdrs data16k 2000 t nil))
+         (tot (fx- (sys-time-ns) t0)))
+    (stats-map samples tot 2000 16384)))
+
+;; Execute one HTTP/3 static QPACK encode+decode + 16 KiB DATA frame, asserting success.
+(def- h3-step ((hdrs (list (pair str str))) (data16k str)) -> i64
+  (let* ((enc-r (h3/os-net-h3-qpack-encode-static hdrs))
+         (n1 (match enc-r
+               ((res/Ok blk)
+                (match (h3/os-net-h3-qpack-decode-static blk)
+                  ((res/Ok hs) (len hs))
+                  ((res/Err e) (error (cat "h3 qpack decode failed: " (str e))))))
+               ((res/Err e) (error (cat "h3 qpack encode failed: " (str e))))))
+         (frm-r (h3/os-net-h3-encode-frame (h3/H3-FRAME-DATA) data16k))
+         (n2 (match frm-r
+               ((res/Ok frm)
+                (match (h3/os-net-h3-skipper-feed (h3/os-net-h3-skipper-new) frm)
+                  ((res/Ok pr) (len (cdr pr)))
+                  ((res/Err e) (error (cat "h3 skipper failed: " (str e))))))
+               ((res/Err e) (error (cat "h3 encode-frame failed: " (str e)))))))
+    (if (or (fx<= n1 0) (fx<= n2 0))
+      (error "h3 unexpected output size")
+      (fx+ n1 n2))))
+
+;; Run HTTP/3 warmup + measured loop.
+(def- bench-h3-loop ((hdrs (list (pair str str))) (data16k str)
+                     (rem i64) (record bool) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (n (h3-step hdrs data16k))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (fx<= n 0)
+        (error "h3 step returned <= 0")
+        (bench-h3-loop hdrs data16k (fx- rem 1) record (if record (cons dt acc) acc))))))
+
+;; Benchmark Suite 2 pure HTTP/3 static QPACK + 16 KiB DATA frame codec.
+(def- bench-suite-2-h3 () -> (map str any) !io
+  (let* ((hdrs (append (list (cons ":method" "GET") (cons ":scheme" "https")
+                             (cons ":authority" "api.lan") (cons ":path" "/v1/items"))
+                       (bench-12-headers)))
+         (data16k (mk-payload 16384))
+         (_w (bench-h3-loop hdrs data16k 200 nil nil))
+         (t0 (sys-time-ns))
+         (samples (bench-h3-loop hdrs data16k 2000 t nil))
+         (tot (fx- (sys-time-ns) t0)))
+    (stats-map samples tot 2000 16384)))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: Live Native TLS 1.3 Client Handshake & 16 KiB Record Seal
+;; ---------------------------------------------------------------------------
+
+;; Execute one client-only PIN-verified TLS 1.3 handshake + scrub via acr_tls_sansio.
+(def- tls-hs-step ((port tls/TlsSansIoPortV2) (cfg tls/TlsSansIoConfig)
+                   (seed32 str) (hs-rec str) (iv abi/NetTimeInterval)) -> bool
+  (match ((tls/tlssansioportv2-init-ctx port) cfg seed32 (tls/tls-span-new 1 2048) 2048)
+    ((res/Err _) nil)
+    ((res/Ok ir)
+     (let ((ctx0 (tls/tlsinitres-ctx ir)))
+       (match ((tls/tlssansioportv2-on-hs-record port)
+               ctx0 cfg hs-rec iv (tls/tls-span-new 1 2048) 2048)
+         ((tls/TlsProgress pr)
+          (progn ((tls/tlssansioportv2-scrub-keys port) (tls/tlsprogressres-ctx pr)) t))
+         (_ (progn ((tls/tlssansioportv2-scrub-keys port) ctx0) nil)))))))
+
+;; Run TLS 1.3 handshake warmup + measured loop, aborting non-zero on any failure.
+(def- bench-tls-hs-loop ((port tls/TlsSansIoPortV2) (cfg tls/TlsSansIoConfig)
+                         (seed32 str) (hs-rec str) (iv abi/NetTimeInterval)
+                         (rem i64) (record bool) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (ok (tls-hs-step port cfg seed32 hs-rec iv))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (not ok)
+        (error "tls-hs-step failed")
+        (bench-tls-hs-loop port cfg seed32 hs-rec iv (fx- rem 1) record
+                           (if record (cons dt acc) acc))))))
+
+;; Run 16 KiB live TLS 1.3 record seal via tls-v2-seal-tx-checked, asserting TlsProgress.
+(def- bench-tls-rec-loop ((port tls/TlsSansIoPortV2) (ctx tls/TlsCryptoCtx) (pt16k str)
+                          (sp tls/TlsByteSpan) (min-out i64) (rem i64) (record bool)
+                          (acc (list i64))) -> (pair tls/TlsCryptoCtx (list i64)) !io
+  (if (fx<= rem 0)
+    (cons ctx acc)
+    (let* ((t0 (sys-time-ns))
+           (out (tls/tls-v2-seal-tx-checked port ctx pt16k nil 0 nil sp 18432))
+           (dt (fx- (sys-time-ns) t0)))
+      (match out
+        ((tls/TlsProgress pr)
+         (if (fx< (tls/tlsprogressres-written pr) min-out)
+           (error "tls-v2-seal-tx-checked wrote fewer bytes than expected")
+           (bench-tls-rec-loop port (tls/tlsprogressres-ctx pr) pt16k sp min-out
+                               (fx- rem 1) record (if record (cons dt acc) acc))))
+        (_ (error "tls-v2-seal-tx-checked failed"))))))
+
+;; Build a no-op AEAD TlsSansIoPortV2 to measure real tls-v2-seal-tx-checked wrapper overhead.
+(def- make-noop-seal-port ((base tls/TlsSansIoPortV2)) -> tls/TlsSansIoPortV2
+  (tls/make-tlssansioportv2
+    (tls/tlssansioportv2-init-ctx base)
+    (tls/tlssansioportv2-on-hs-record base)
+    (tls/tlssansioportv2-open-app base)
+    (lambda ((ctx tls/TlsCryptoCtx) (pt str) (out-span tls/TlsByteSpan) (_cap i64))
+      (let* ((ctx1 (tls/make-tlscryptoctx
+                     (tls/tlscryptoctx-ctx-id ctx)
+                     (tls/tlscryptoctx-epoch ctx)
+                     (fx+ (tls/tlscryptoctx-tx-seq ctx) 1)
+                     (tls/tlscryptoctx-rx-seq ctx)
+                     (tls/tlscryptoctx-aead-limit ctx)
+                     (tls/tlscryptoctx-cipher-suite-id ctx)
+                     (tls/tlscryptoctx-wiped ctx)
+                     (tls/tlscryptoctx-slot-handle ctx)
+                     (tls/tlscryptoctx-hs-state ctx)))
+             (n (len pt))
+             (sp1 (tls/tls-span-write out-span pt n)))
+        (tls/TlsProgress (tls/make-tlsprogressres ctx1 0 n n sp1 (res/None) (tls/TlsAppNone)))))
+    (tls/tlssansioportv2-seal-key-update base)
+    (tls/tlssansioportv2-seal-close-notify base)
+    (tls/tlssansioportv2-scrub-keys base)
+    "noop_aead_wrapper_probe"
+    (tls/tlssansioportv2-self-test-hs-rec base)
+    (tls/tlssansioportv2-self-test-pin base)))
+
+;; Benchmark Suite 3 live native TLS 1.3 client handshake, 16 KiB seal & wrapper overhead.
+(def- bench-suite-3-tls () -> (map str any) !io
+  (let* ((port (atls/acr-tls-sansio-port-v2))
+         (_qual (if (not (tls/tls-sans-io-port-v2-live-p (res/Some port)))
+                  (error "acr_tls_sansio failed tls-sans-io-port-v2-live-p qualification gate")
+                  nil))
+         (hs-rec (tls/tlssansioportv2-self-test-hs-rec port))
+         (pin (tls/tlssansioportv2-self-test-pin port))
+         (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
+         (cfg (tls/make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 1000000))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         ;; 1. Client-only PIN-verified TLS 1.3 handshake (200 warmup + 1000 measured)
+         (_hw (bench-tls-hs-loop port cfg seed32 hs-rec iv 200 nil nil))
+         (th0 (sys-time-ns))
+         (hs-samples (bench-tls-hs-loop port cfg seed32 hs-rec iv 1000 t nil))
+         (th-tot (fx- (sys-time-ns) th0))
+         (hs-st (with-ms-fields (stats-map hs-samples th-tot 1000 0)))
+         ;; 2. 16 KiB record seal via tls-v2-seal-tx-checked (200 warmup + 2000 measured)
+         (ir (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg seed32 (tls/tls-span-new 2 2048) 2048)))
+         (ctx0 (tls/tlsinitres-ctx ir))
+         (ctx-rdy (match ((tls/tlssansioportv2-on-hs-record port)
+                          ctx0 cfg hs-rec iv (tls/tls-span-new 2 2048) 2048)
+                    ((tls/TlsProgress pr) (tls/tlsprogressres-ctx pr))
+                    (_ (error "tls record setup handshake failed"))))
+         (pt16k (mk-payload 16384))
+         (sp (tls/tls-span-new 3 18432))
+         (rw (bench-tls-rec-loop port ctx-rdy pt16k sp 16385 200 nil nil))
+         (tr0 (sys-time-ns))
+         (rm (bench-tls-rec-loop port (car rw) pt16k sp 16385 2000 t nil))
+         (tr-tot (fx- (sys-time-ns) tr0))
+         (rec-st (stats-map (cdr rm) tr-tot 2000 16384))
+         ;; 3. Real tls-v2-seal-tx-checked wrapper overhead with no-op AEAD provider
+         (noop-port (make-noop-seal-port port))
+         (ww (bench-tls-rec-loop noop-port (car rm) pt16k sp 16384 200 nil nil))
+         (tw0 (sys-time-ns))
+         (wm (bench-tls-rec-loop noop-port (car ww) pt16k sp 16384 2000 t nil))
+         (tw-tot (fx- (sys-time-ns) tw0))
+         (wrap-st (stats-map (cdr wm) tw-tot 2000 16384))
+         (_scrub ((tls/tlssansioportv2-scrub-keys port) (car rm))))
+    (put (put (put (put (put (put (put (map) "provider" "acr_tls_sansio_v1")
+                                      "qualification_gate" "tls-sans-io-port-v2-live-p")
+                                 "cipher" "TLS_AES_128_GCM_SHA256")
+                            "kex" "X25519MLKEM768")
+                       "handshake_scope" "client_only_pin_verified")
+                  "handshake" hs-st)
+         "record_16k_seal" (put rec-st "wrapper_only_noop_aead" wrap-st))))
+
+;; Entry point: run Suites 1a, 1b, 2, 3 and emit JSON with /proc/self/smaps Rss/Pss.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (match (setup-dualstack)
+    ((res/Err e)
+     (progn (print-err (cat "alien_os_net_bench_bin: setup failed: " e)) 1))
+    ((res/Ok ds-vec)
+     (let* ((d0 (at ds-vec 0))
+            (cid (at ds-vec 1))
+            (live (at ds-vec 2))
+            ;; Shared pre-warmup so Suite 1a 64 B is not penalized by cold instruction cache.
+            (pre (s1a-warmup d0 cid live 1001 (mk-payload 64) 500))
+            (s1a-64 (bench-suite-1a-size (car pre) cid live (cdr pre) 64))
+            (s1a-1220 (bench-suite-1a-size d0 cid live 1001 1220))
+            (s1b-64 (bench-suite-1b-size d0 64))
+            (s1b-1220 (bench-suite-1b-size d0 1220))
+            (s2-h1 (bench-suite-2-h1))
+            (s2-h2 (bench-suite-2-h2))
+            (s2-h3 (bench-suite-2-h3))
+            (s3-tls (bench-suite-3-tls))
+            (sm (read-self-smaps))
+            (out (put (put (put (put (put (put (put (map)
+                                                    "suite1a_ring"
+                                                    (put (put (map) "seg64" s1a-64) "seg1220" s1a-1220))
+                                               "suite1b_loopback"
+                                               (put (put (map) "seg64" s1b-64) "seg1220" s1b-1220))
+                                          "suite2_codecs"
+                                          (put (put (put (map) "http1_12hdr" s2-h1) "h2_12hdr_16k" s2-h2)
+                                               "h3_qpack_16k" s2-h3))
+                                     "suite3_tls" s3-tls)
+                                "rss_kb" (at sm 0))
+                           "pss_kb" (at sm 1))
+                      "anon_rw_kb" (at sm 2))))
+       (print (j/encode out))
+       0))))
