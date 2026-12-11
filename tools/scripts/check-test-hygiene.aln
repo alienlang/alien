@@ -894,7 +894,8 @@
       ((s/starts-with rel "bench/verify/ml/") (or (tok-contains mk base) (tok-contains mk stem)))
       ((s/starts-with rel "bench/verify/crypto/") (or (tok-contains crypto-r base) (tok-contains crypto-r stem)))
       ((s/starts-with rel "bench/verify/os/extract/") (or (tok-contains os-e base) (tok-contains os-e stem)))
-      ((s/starts-with rel "bench/verify/os/") (or (tok-contains os-f base) (tok-contains os-f stem)))
+      ((s/starts-with rel "bench/verify/os/")
+       (or (tok-contains os-f base) (tok-contains os-f stem) (and (tok-contains mk rel) (tok-contains rv rel))))
       ((s/starts-with rel "bench/verify/db/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/dw/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/mvc/") (tok-contains mk base))
@@ -926,8 +927,7 @@
                     (read-file (sh/path-join root "tests/run_os_net_wl_access_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_wl_v4_access_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_boot_sm_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_boot_m5_sm_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_alienfs_hw_storage_test.aln"))))
+                    (read-file (sh/path-join root "tests/run_os_boot_m5_sm_test.aln"))))
          (os-e (cat (read-file (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
