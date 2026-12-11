@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 165 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2735,16 +2735,22 @@ pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, r
     xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, 0)
 }
 
-/// Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-/// need the general conversion unless we can prove their range, not just their tag.
-pub fn xa_be_a64_leaf_sig_ok_p(params: Val, ret_ty: Val, n: Val) -> Val {
+/// Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+/// returning `i64`/`int`/`bool`/`void`/`f64`.
+pub fn xa_be_a64_leaf_sig_ok_2(params: Val, ret_ty: Val, ng: Val, nf: Val) -> Val {
     if params.is_none() {
-        xa_be_a64_in_list_p(ret_ty, vec!["i64", "int", "bool", "void"])
+        xa_be_a64_in_list_p(ret_ty, vec!["i64", "int", "bool", "void", "f64"])
     } else {
         let fty = xa_be_x64_param_fty(head(params));
-        if (n < 8) {
-            if al_truthy(&(al_or(xa_be_x64_leaf_int_fty_p(fty), || (fty == "bool")))) {
-                xa_be_a64_leaf_sig_ok_p(tail(params), ret_ty, al_wrap((n + 1)))
+        if (fty == "f64") {
+            if (nf < 8) {
+                xa_be_a64_leaf_sig_ok_2(tail(params), ret_ty, ng, al_wrap((nf + 1)))
+            } else {
+                None
+            }
+        } else if (al_truthy(&(xa_be_x64_leaf_int_fty_p(fty))) || (fty == "bool")) {
+            if (ng < 8) {
+                xa_be_a64_leaf_sig_ok_2(tail(params), ret_ty, al_wrap((ng + 1)), nf)
             } else {
                 None
             }
@@ -2752,6 +2758,11 @@ pub fn xa_be_a64_leaf_sig_ok_p(params: Val, ret_ty: Val, n: Val) -> Val {
             None
         }
     }
+}
+
+/// Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+pub fn xa_be_a64_leaf_sig_ok_p(params: Val, ret_ty: Val, n: Val) -> Val {
+    xa_be_a64_leaf_sig_ok_2(params, ret_ty, n, 0)
 }
 
 /// Share the architecture-independent AIR-L proof with x64: strict val/SSA
@@ -2764,16 +2775,19 @@ pub fn xa_be_a64_leaf_air_ok_p(fn_: Val, params: Val, ret_ty: Val) -> Val {
     }
 }
 
-/// Record which argument registers the C entry will initialize to tagged fixnums.
+/// Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 pub fn xa_be_a64_leaf_fix_regs(params: Val, i: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
-        xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), if al_truthy(&(xa_be_x64_leaf_int_fty_p(xa_be_x64_param_fty(head(params))))) {
-            cons(i, acc)
+        let fty = xa_be_x64_param_fty(head(params));
+        if (fty == "f64") {
+            xa_be_a64_leaf_fix_regs(tail(params), i, acc)
+        } else if al_truthy(&(xa_be_x64_leaf_int_fty_p(fty))) {
+            xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), cons(i, acc))
         } else {
-            acc
-        })
+            xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), acc)
+        }
     }
 }
 
@@ -2889,9 +2903,52 @@ pub fn xa_be_a64_leaf_transfer(ins: Val, defs: Val, arity: Val, reads: Val, zr_p
     }
 }
 
+/// True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+pub fn xa_be_a64_leaf_fpr_ok_p(r: Val) -> Val {
+    (numberp(r) && (((r >= 0) && (r <= 7)) || ((r >= 16) && (r <= 31))))
+}
+
+/// Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+pub fn xa_be_a64_leaf_fread_p(r: Val, defs: Val) -> Val {
+    if al_truthy(&(xa_be_a64_leaf_fpr_ok_p(r))) {
+        (!((defs & al_wrap((1 << (al_wrap((24 + r)) & 63)))) == 0))
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively check FPR read operands at MIR positions `positions`.
+pub fn xa_be_a64_leaf_freads_p(ins: Val, positions: Val, defs: Val) -> Val {
+    if positions.is_none() {
+        true
+    } else if al_truthy(&(xa_be_a64_leaf_fread_p(nth(head(positions), ins), defs))) {
+        xa_be_a64_leaf_freads_p(ins, tail(positions), defs)
+    } else {
+        None
+    }
+}
+
+/// Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+pub fn xa_be_a64_leaf_ftransfer(ins: Val, defs: Val, arity: Val, greads: Val, freads: Val, zr_p: Val, wkind: Val, cc_pos: Val, flags_def: Val) -> Val {
+    let dst = nth(1, ins);
+    let cc = (if al_truthy(&(cc_pos)) { xa_be_a64_leaf_cc_mask(nth(cc_pos, ins)) } else { 0 });
+    let w_ok = (if wkind.is_none() { true } else { (if al_eq(wkind, sym("fpr")) { xa_be_a64_leaf_fpr_ok_p(dst) } else { (numberp(dst) && ((dst >= 0) && (dst <= 17))) }) });
+    let w_bit = (if wkind.is_none() { 0 } else { (if al_eq(wkind, sym("fpr")) { al_wrap((1 << (al_wrap((24 + dst)) & 63))) } else { al_wrap((1 << (dst & 63))) }) });
+    if ((xa_list_len(ins) == arity) &&
+        al_truthy(&(w_ok)) &&
+        (cc >= 0) &&
+        ((cc & defs) == cc) &&
+        al_truthy(&(xa_be_a64_leaf_reads_p(ins, greads, defs, zr_p))) &&
+        al_truthy(&(xa_be_a64_leaf_freads_p(ins, freads, defs)))) {
+        (defs | al_wrap((flags_def + w_bit)))
+    } else {
+        sym("fail")
+    }
+}
+
 /// MIR allowlist, with explicit architectural read/write fields. No framing,
-/// SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-/// indirect control flow, division, or syscall may reach the clone.
+/// SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+/// memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 pub fn xa_be_a64_leaf_mins(ins: Val, defs: Val) -> Val {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("lbl") {
@@ -2948,6 +3005,20 @@ pub fn xa_be_a64_leaf_mins(ins: Val, defs: Val) -> Val {
         } else {
             sym("fail")
         }
+    } else if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 4, None, vec![2, 3], None, sym("fpr"), None, 0)
+    } else if __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmov-dd") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 3, None, vec![2], None, sym("fpr"), None, 0)
+    } else if __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 5, None, vec![2, 3, 4], None, sym("fpr"), None, 0)
+    } else if __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 3, vec![2], None, true, sym("fpr"), None, 0)
+    } else if __xar_case_k == sym("fmov-xd") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 3, None, vec![2], None, sym("gpr"), None, 0)
+    } else if __xar_case_k == sym("fcmp-d") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 3, None, vec![1, 2], None, None, None, 15728640)
+    } else if __xar_case_k == sym("fcsel-d") {
+        xa_be_a64_leaf_ftransfer(ins, defs, 5, None, vec![2, 3], None, sym("fpr"), 4, 0)
     } else {
         sym("fail")
     }
@@ -2993,7 +3064,7 @@ pub fn xa_be_a64_leaf_mir_ok_p(code: Val, labels: Val, wl: Val, seen: Val, ret_t
             if (al_eq(next, sym("fail")) || (al_truthy(&(dst)) && target.is_none())) {
                 sym("fail")
             } else if al_eq(op, sym("ret")) {
-                if ((ret_ty == "void") || al_truthy(&(xa_be_a64_leaf_read_p(0, defs, None)))) {
+                if al_truthy(&((if (ret_ty == "void") { true } else { (if (ret_ty == "f64") { xa_be_a64_leaf_fread_p(0, defs) } else { xa_be_a64_leaf_read_p(0, defs, None) }) }))) {
                     xa_be_a64_leaf_mir_ok_p(code, labels, tail(wl), seen1, ret_ty)
                 } else {
                     sym("fail")
@@ -3096,8 +3167,8 @@ pub fn xa_be_a64_leaf_strip_dbg(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Verify and clone the compiled body or decline without changing the export.
-pub fn xa_be_a64_leaf_clone(ir: Val, flbl: Val, c_sym: Val, fixr: Val, nargs: Val, ret_ty: Val) -> Val {
+/// Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+pub fn xa_be_a64_leaf_clone_fp(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr: Val, nfpr: Val, ret_ty: Val) -> Val {
     let rest = if (pairp(ir) && (head(ir) == vec![sym("lbl"), flbl])) {
         xa_be_a64_leaf_strip_dbg(tail(ir), None)
     } else {
@@ -3107,10 +3178,11 @@ pub fn xa_be_a64_leaf_clone(ir: Val, flbl: Val, c_sym: Val, fixr: Val, nargs: Va
         let body = xa_be_a64_leaf_strip_head(xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(rest), None), fixr, None);
         let labels = xa_be_a64_leaf_labels(body, 0, HashMap::new(), map_put(HashMap::new(), flbl.to_string(), true));
         let code = xa_air_list_to_vec(body);
+        let init_defs = (al_wrap((al_wrap((1 << (ngpr & 63))) - 1)) | al_wrap((al_wrap((al_wrap((1 << (nfpr & 63))) - 1)) << 24)));
         let seen = if al_eq(labels, sym("fail")) {
             sym("fail")
         } else {
-            xa_be_a64_leaf_mir_ok_p(code, labels, vec![cons(0, al_wrap((al_wrap((1 << (nargs & 63))) - 1)))], HashMap::new(), ret_ty)
+            xa_be_a64_leaf_mir_ok_p(code, labels, vec![cons(0, init_defs)], HashMap::new(), ret_ty)
         };
         if al_eq(seen, sym("fail")) {
             None
@@ -3122,37 +3194,48 @@ pub fn xa_be_a64_leaf_clone(ir: Val, flbl: Val, c_sym: Val, fixr: Val, nargs: Va
     }
 }
 
+/// Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+pub fn xa_be_a64_leaf_clone(ir: Val, flbl: Val, c_sym: Val, fixr: Val, nargs: Val, ret_ty: Val) -> Val {
+    xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, 0, ret_ty)
+}
+
 /// Reject out-of-range integer/pointer args before touching any incoming C
-/// register. Compare an i64 against its sign-extended low 61 bits; unsigned
-/// arguments (including c-ptr) must have all of bits 63:60 clear.
+/// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 pub fn xa_be_a64_leaf_check_args(ps: Val, i: Val, slow: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(ps));
-        let a = (if ((fty == "i64") || (fty == "int")) { cons(
-            vec![sym("bcond"), "ne", slow],
-            cons(vec![sym("cmp-r"), i, 9], cons(vec![sym("sbfm"), 9, i, 0, 60], acc))
-        ) } else { (if ((fty == "u64") || (fty == "c-ptr")) { cons(vec![sym("cbnz"), 9, slow], cons(vec![sym("ubfm"), 9, i, 60, 63], acc)) } else { acc }) });
-        xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
+        if (fty == "f64") {
+            xa_be_a64_leaf_check_args(tail(ps), i, slow, acc)
+        } else {
+            let a = (if ((fty == "i64") || (fty == "int")) { cons(
+                vec![sym("bcond"), "ne", slow],
+                cons(vec![sym("cmp-r"), i, 9], cons(vec![sym("sbfm"), 9, i, 0, 60], acc))
+            ) } else { (if ((fty == "u64") || (fty == "c-ptr")) { cons(vec![sym("cbnz"), 9, slow], cons(vec![sym("ubfm"), 9, i, 60, 63], acc)) } else { acc }) });
+            xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
+        }
     }
 }
 
-/// Tag the scalars after the last possible fallback. Ignore the unspecified
-/// upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+/// Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 pub fn xa_be_a64_leaf_tag_args(ps: Val, i: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(ps));
-        let a = (if (fty == "bool") { {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![sym("adr-ldr-x"), 9, "rt_val_t"], __th_1);
-            let __th_3 = cons(vec![sym("movz"), 10, 7, 0], __th_2);
-            let __th_4 = cons(vec![sym("tst-bm"), i, 0, 7], __th_3);
-            cons(vec![sym("csel"), i, 9, 10, "ne"], __th_4)
-        } } else { (if (fty == "i32") { cons(vec![sym("ubfm"), i, i, 61, 60], cons(vec![sym("sbfm"), i, i, 0, 31], acc)) } else { (if (fty == "u32") { cons(vec![sym("ubfm"), i, i, 61, 31], acc) } else { cons(vec![sym("ubfm"), i, i, 61, 60], acc) }) }) });
-        xa_be_a64_leaf_tag_args(tail(ps), al_wrap((i + 1)), a)
+        if (fty == "f64") {
+            xa_be_a64_leaf_tag_args(tail(ps), i, acc)
+        } else {
+            let a = (if (fty == "bool") { {
+                let __th_1 = acc;
+                let __th_2 = cons(vec![sym("adr-ldr-x"), 9, "rt_val_t"], __th_1);
+                let __th_3 = cons(vec![sym("movz"), 10, 7, 0], __th_2);
+                let __th_4 = cons(vec![sym("tst-bm"), i, 0, 7], __th_3);
+                cons(vec![sym("csel"), i, 9, 10, "ne"], __th_4)
+            } } else { (if (fty == "i32") { cons(vec![sym("ubfm"), i, i, 61, 60], cons(vec![sym("sbfm"), i, i, 0, 31], acc)) } else { (if (fty == "u32") { cons(vec![sym("ubfm"), i, i, 61, 31], acc) } else { cons(vec![sym("ubfm"), i, i, 61, 60], acc) }) }) });
+            xa_be_a64_leaf_tag_args(tail(ps), al_wrap((i + 1)), a)
+        }
     }
 }
 
@@ -3202,14 +3285,28 @@ pub fn xa_be_a64_leaf_tramp(d: Val, flbl: Val, idx: Val, general: Val) -> Val {
     let c_sym = xa_ffi_exp_c_sym(d);
     let ps = xa_ffi_exp_params(d);
     let rt = xa_ffi_exp_ret(d).to_string();
-    let clone = if (pairp(hit) &&
-            (head(general) == vec![sym("lbl"), c_sym]) &&
-            (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string())) &&
-            al_truthy(&(xa_be_a64_leaf_air_ok_p(head(hit), ps, rt)))) {
-        xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt)
+    let has_f64 = (if (rt == "f64") { true } else { xa_be_leaf_has_f64_p(ps) });
+    let ok_hdr = if pairp(hit) {
+        if (head(general) == vec![sym("lbl"), c_sym]) {
+            if al_truthy(&(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))) {
+                (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
+    let clone = (if (!al_truthy(&(ok_hdr))) { None } else { (if al_truthy(&(has_f64)) { {
+        let lfn = xa_be_leaf_unbox_air(head(hit), ps, rt);
+        if lfn.is_none() {
+            None
+        } else {
+            xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt)
+        }
+    } } else { (if al_truthy(&(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt))) { xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt) } else { None }) }) });
     if clone.is_none() {
         general
     } else {
@@ -3291,7 +3388,19 @@ pub fn xa_be_a64_leaf_selftest() -> Val {
         vec![sym("syscall"), None, vec![vec![sym("svc"), 0], vec![sym("ret")]]],
         vec![sym("break"), None, vec![vec![sym("brk"), 0]]],
         vec![sym("divide"), None, vec![vec![sym("udiv"), 0, 0, 1], vec![sym("ret")]]],
-        vec![sym("fp"), None, vec![vec![sym("fmov-dx"), 0, 1], vec![sym("ret")]]],
+        vec![
+            sym("fp-ok"),
+            true,
+            vec![
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("fadd-d"), 0, 0, 0],
+                vec![sym("fmov-xd"), 0, 0],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![sym("fp-callee-save"), None, vec![vec![sym("fmov-dx"), 8, 1], vec![sym("ret")]]],
+        vec![sym("fp-uninit"), None, vec![vec![sym("fadd-d"), 0, 0, 1], vec![sym("ret")]]],
+        vec![sym("fp-mem"), None, vec![vec![sym("ldr-d"), 0, 1, 0], vec![sym("ret")]]],
         vec![sym("tls"), None, vec![vec![sym("mrs-tpidr"), 0], vec![sym("ret")]]],
         vec![sym("store"), None, vec![vec![sym("str-x"), 0, 1, 0], vec![sym("ret")]]],
         vec![sym("load"), None, vec![vec![sym("ldr-x"), 0, 1, 0], vec![sym("ret")]]],
@@ -3602,7 +3711,8 @@ pub fn xa_be_a64_leaf_selftest() -> Val {
             ],
             vec!["A-stack-parameter", xa_be_a64_leaf_sig_ok_p(ip, "i64", 8), None],
             vec!["A-range-checked-return", xa_be_a64_leaf_sig_ok_p(ip, "u32", 0), None],
-            vec!["A-fp-parameter", xa_be_a64_leaf_sig_ok_p(vec![cons("x", "f64")], "void", 0), None]
+            vec!["A-f64-parameter", xa_be_a64_leaf_sig_ok_p(vec![cons("x", "f64")], "f64", 0), true],
+            vec!["A-f32-parameter", xa_be_a64_leaf_sig_ok_p(vec![cons("x", "f32")], "void", 0), None]
         ],
         0
     );
