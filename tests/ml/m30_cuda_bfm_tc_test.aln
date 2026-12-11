@@ -439,6 +439,15 @@
       (assert-true "g1d-real-s1" (not (eval-guard-ptx p-s1 pr3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
       (assert-true "g1d-real-s2" (not (eval-guard-ptx p-s2 pr4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256)))
       (assert-true "g1d-real-s2-gx+1" (eval-guard-ptx p-s2 pr4 (fx+ (nth 0 g-s2) 1) (nth 1 g-s2) (nth 2 g-s2) 256)))
+    ;; Non-multiple-of-64 edge shapes for BM=64xBN=64xBK=64 fwd (minimal B=1,D=16,R=16 & tail-K B=129,D=112,R=192)
+    (let* ((g-min (bfm/bfm-tc-fwd-grid 1 16))
+           (pm (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") 256 (map)) "p_B" 1) "p_D" 16) "p_R" 16))
+           (g-tl (bfm/bfm-tc-fwd-grid 129 192))
+           (pt (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* 129 192) (map)) "p_B" 129) "p_D" 112) "p_R" 192)))
+      (assert-true "g1d-min-fwd-ok" (not (eval-guard-ptx p-fi pm (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 128)))
+      (assert-true "g1d-min-fwd-short-x" (eval-guard-ptx p-fi (put pm "p_x_len" 15) (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 128))
+      (assert-true "g1d-tail-fwd-ok" (not (eval-guard-ptx p-ft pt (nth 0 g-tl) (nth 1 g-tl) (nth 2 g-tl) 128)))
+      (assert-true "g1d-tail-fwd-gy-1" (eval-guard-ptx p-ft pt (nth 0 g-tl) (fx- (nth 1 g-tl) 1) (nth 2 g-tl) 128)))
     t))
 
 ;; Upload f32-vec and cast to target half dtype (bf16/f16) on GPU.

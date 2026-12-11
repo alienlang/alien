@@ -2318,7 +2318,8 @@ func xaAirWproofSelftest() -> Any? {
             )
         )).0) == nil),
         ("bounds", xaAirWproofStBoundsP()),
-        ("peer-drop", xaAirWproofStPeerDropP())
+        ("peer-drop", xaAirWproofStPeerDropP()),
+        ("ipa-partner", xaAirWproofIpaStP())
     ]
     return xaAirWproofStFails(cs, nil)
 }

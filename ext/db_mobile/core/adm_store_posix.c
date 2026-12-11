@@ -1085,17 +1085,18 @@ static void inspect_slot(AdmStore *store, int ed_fd, const char *fname, bool *ou
     *out_unreadable = false;
     if (out_buf != NULL) *out_buf = NULL;
     if (out_len != NULL) *out_len = 0u;
-    uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    uint8_t *slot = (uint8_t *)malloc(ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
     if (slot == NULL) {
         *out_unreadable = true;
         return;
     }
+    uint8_t *payload = slot + ADM_SLOT_FRAME_HEAD;
     size_t got = 0;
-    ReadState rs = read_file_bounded(store, ed_fd, fname, slot, ADM_ADMN_SLOT_BYTES, &got);
+    ReadState rs = read_file_bounded(store, ed_fd, fname, payload, ADM_ADMN_SLOT_BYTES, &got);
     if (rs == READ_UNREADABLE) {
         *out_unreadable = true;
     } else if (rs == READ_OK) {
-        if (got == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(slot, got, out_hdr) == ADM_OK) {
+        if (got == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(payload, got, out_hdr) == ADM_OK) {
             *out_valid = true;
         }
         if (out_buf != NULL && out_len != NULL && got <= ADM_ADMN_SLOT_BYTES) {
@@ -1177,15 +1178,31 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         }
     }
 
-    /* 3. Inspect manifest.0 and manifest.1. */
+    /* 3. Inspect manifest.0 and manifest.1 (non-blocking S_ISREG hint for parallel NVMe prefetch on open). */
+#if defined(POSIX_FADV_WILLNEED)
+    if (out_s1 != NULL && store->faults.fail_op == ADM_FAULT_NONE) {
+        int m1_hint_fd = openat(ed_fd, "manifest.1", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (m1_hint_fd >= 0) {
+            struct stat mst;
+            if (fstat(m1_hint_fd, &mst) == 0 && S_ISREG(mst.st_mode)) {
+                (void)posix_fadvise(m1_hint_fd, 0, (off_t)ADM_ADMN_SLOT_BYTES, POSIX_FADV_WILLNEED);
+            }
+            close(m1_hint_fd);
+        }
+    }
+#endif
     inspect_slot(store, ed_fd, "manifest.0", &out->slot0_valid, &out->slot0_unreadable, &out->slot0_hdr, out_s0, out_n0);
     inspect_slot(store, ed_fd, "manifest.1", &out->slot1_valid, &out->slot1_unreadable, &out->slot1_hdr, out_s1, out_n1);
 
-    /* 4. Evidence-of-use check: slot1 valid, slot0 gen >= 2, log-1.adml > 36 B, or post-create engine file. */
+    /* 4. Evidence-of-use check: slot1 valid, slot0 gen >= 2, log-1.adml > 36 B, or post-create engine file.
+     * Note: always run fstatat("log-1.adml") so hostile symlinks/dirs preserve ADM_ED_UNREADABLE_META precedence;
+     * when both .created and .stable decoded cleanly (and no fault hook is armed), skip only the 32 KiB
+     * fdopendir() scan whose evidence_of_use boolean is never consulted by the 6-state classifier below. */
     bool ev_unreadable = false;
     if (out->slot1_valid || (out->slot0_valid && out->slot0_hdr.generation >= 2u)) {
         out->evidence_of_use = true;
     }
+    bool need_ev_scan = !(out->has_created && out->has_stable) || store->faults.fail_op != ADM_FAULT_NONE;
     int ferr = 0;
     if (fault_should_fail(store, ADM_FAULT_STAT, "log-1.adml", &ferr)) {
         ev_unreadable = true;
@@ -1194,7 +1211,7 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         if (fstatat(ed_fd, "log-1.adml", &lst, AT_SYMLINK_NOFOLLOW) == 0) {
             if (!S_ISREG(lst.st_mode)) {
                 ev_unreadable = true;
-            } else if ((uint64_t)lst.st_size > ADM_ADML_HEADER_BYTES) {
+            } else if (need_ev_scan && (uint64_t)lst.st_size > ADM_ADML_HEADER_BYTES) {
                 bool sealed_hdr_only = false;
                 if ((uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES) {
                     uint8_t head6[6];
@@ -1219,7 +1236,7 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
 
     if (fault_should_fail(store, ADM_FAULT_READDIR, ed_dir, &ferr)) {
         ev_unreadable = true;
-    } else {
+    } else if (need_ev_scan) {
         int dupfd = dup(ed_fd);
         if (dupfd < 0) {
             ev_unreadable = true;

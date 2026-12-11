@@ -1110,7 +1110,9 @@
                                     "t_w14b_quic_tx_chunked"
                                     "t_w11e_raft_wal_membership"
                                     "t_w12c_raft_perf"
-                                    "t_r98_acr_jtbl_restore" "t_w65_peer_signal"))
+                                    "t_r98_acr_jtbl_restore"
+                                    "t_w65_peer_signal"
+                                    "t74_acr_ets_packed"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

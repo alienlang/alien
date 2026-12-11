@@ -283,7 +283,11 @@
          (subhide (replace-once model "  exact bmod_of_inR x h\n"
                                 "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
          (bindhide (replace-once model "  exact bmod_of_inR x h\n"
-                                 "  exact bmod_of_inR x h <-- sorry\n")))
+                                 "  exact bmod_of_inR x h <-- sorry\n"))
+         (let-a "namespace AdspCertificates\ntheorem t_let : let x := 0; x = 0 := rfl\nend AdspCertificates\n")
+         (let-b "namespace AdspCertificates\ntheorem t_let : let x := 0; True := trivial\nend AdspCertificates\n")
+         (chr-a "namespace AdspCertificates\ntheorem t_chr (h : ')' = ')') : 1 = 1 := rfl\nend AdspCertificates\n")
+         (chr-b "namespace AdspCertificates\ntheorem t_chr (h : ')' = ')') : True := trivial\nend AdspCertificates\n"))
     (cond
       ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden "") (equal varhide "")
            (equal strhide "") (equal midshadow "") (equal docfake "") (equal opdesync "") (equal chardef "")
@@ -309,10 +313,15 @@
       ((not (model-rejected-p initcmd contract)) (gate-fail "an Init command (assert_not_exists) was accepted"))
       ((not (model-rejected-p subhide contract)) (gate-fail "a glued //- opener hiding instance hiddenInst was accepted"))
       ((not (model-rejected-p bindhide contract)) (gate-fail "a glued <-- opener hiding sorry was accepted"))
+      ((equal (cert/cert-spec let-a) (cert/cert-spec let-b))
+       (gate-fail "cert-spec truncated theorem statement at depth-0 'let ... :='"))
+      ((or (equal (cert/cert-spec chr-a) (cert/cert-spec chr-b))
+           (s/contains (cert/cert-spec chr-a) "rfl"))
+       (gate-fail "cert-spec bracket depth was desynced by ')' char literal"))
       ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
        (gate-fail "the freshness check cannot see a one-byte model edit"))
       (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
-                            " required theorems present, statement contract unchanged; 20 model negatives rejected"))
+                            " required theorems present, statement contract unchanged; 22 model negatives rejected"))
                 t)))))
 
 ;; True when run_verify rejected a copy of fname for the expected reason.

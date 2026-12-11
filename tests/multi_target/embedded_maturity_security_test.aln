@@ -1,0 +1,208 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/embedded_maturity_security_test.aln -- Security, hostile 64-bit boundary fuzz,
+;;; hard old-gen heap cap OOM (`--gc-max-heap` baked ELF64 + `ALIEN_MAX_HEAP` runtime override on
+;;; Linux x86-64 & AArch64), and cross-target Wasm32 parity gate for the 4-module embedded safety-critical kit.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Query trimmed output of `uname <flag>`, returning `""` on failure.
+(def- host-uname ((flag str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "uname" flag) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Verify `--gc-max-heap` baked caps and `ALIEN_MAX_HEAP` runtime overrides on Linux x86-64 and AArch64 ELFs.
+;; Skips cleanly on non-Linux hosts (e.g. Darwin) where Linux ELF execution is unavailable.
+(def- check-hard-heap-cap ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
+  (if (not (equal os "Linux"))
+    (progn (print (cat "[SKIP] native ELF --gc-max-heap OOM checks: requires Linux host (got " os ")")) 0)
+    (let* ((src (cat work "/oom_cap.aln"))
+           (_ (write-file src
+                (cat "(def- grow ((i i64) (n i64) (acc list)) -> i64\n"
+                     "  (if (fx>= i n) (len acc) (grow (fx+ i 1) n (cons (vec-make 1024 i) acc))))\n"
+                     "(def main () -> i64 !io (print (grow 0 4000 nil)) 0)\n")))
+           (fx64
+             (if (not (equal arch "x86_64"))
+               (progn (print (cat "[SKIP] x86-64 ELF --gc-max-heap live checks: host arch is " arch)) 0)
+               (let* ((xbin-ok (cat work "/oom_cap_x64_ok"))
+                      (xbin-cap (cat work "/oom_cap_x64_cap"))
+                      (xbin-unc (cat work "/oom_cap_x64_unc"))
+                      (c-ok (sh/exec-cmd (list "build/alien" "-O2" "--gc-max-heap" "67108864" "--file" src "--out-elf" xbin-ok) ""))
+                      (c-cap (sh/exec-cmd (list "build/alien" "-O2" "--gc-max-heap" "524288" "--file" src "--out-elf" xbin-cap) ""))
+                      (c-unc (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin-unc) ""))
+                      (f0 (if (and (fx= (at c-ok 0) 0) (fx= (at c-cap 0) 0) (fx= (at c-unc 0) 0)) 0
+                            (progn (print-err (cat "[FAIL] compile x64 oom tests:\n" (at c-ok 2) (at c-cap 2) (at c-unc 2))) 1)))
+                      (r-ok (sh/exec-cmd (list xbin-ok "--call" "main" "--gc-size" "65536") ""))
+                      (f1 (if (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "4000"))
+                            (progn (print "[PASS] --gc-max-heap generous 64 MiB baked cap succeeds") 0)
+                            (progn (print-err (cat "[FAIL] generous cap: " (at r-ok 1) (at r-ok 2))) 1)))
+                      (r-cli (sh/exec-cmd (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
+                      (f2 (if (and (not (fx= (at r-cli 0) 0)) (s/contains (cat (at r-cli 1) (at r-cli 2)) "Out of memory"))
+                            (progn (print "[PASS] --gc-max-heap 512 KiB baked cap fails closed with OOM") 0)
+                            (progn (print-err (cat "[FAIL] baked cap did not OOM: rc=" (str (at r-cli 0)) " " (at r-cli 2))) 1)))
+                      (r-env (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "524288"))
+                                          (list xbin-unc "--call" "main" "--gc-size" "65536") ""))
+                      (f3 (if (and (not (fx= (at r-env 0) 0)) (s/contains (cat (at r-env 1) (at r-env 2)) "Out of memory"))
+                            (progn (print "[PASS] ALIEN_MAX_HEAP=524288 runtime cap fails closed with OOM") 0)
+                            (progn (print-err (cat "[FAIL] env cap did not OOM: rc=" (str (at r-env 0)) " " (at r-env 2))) 1)))
+                      (r-ovr (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "0"))
+                                          (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
+                      (f4 (if (and (fx= (at r-ovr 0) 0) (s/contains (at r-ovr 1) "4000"))
+                            (progn (print "[PASS] ALIEN_MAX_HEAP=0 explicit unlimited override succeeds") 0)
+                            (progn (print-err (cat "[FAIL] ALIEN_MAX_HEAP=0 override: " (at r-ovr 1) (at r-ovr 2))) 1))))
+                 (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) f4)))))
+           (abin-cap (cat work "/oom_cap_a64_cap"))
+           (ca (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "524288"
+                                  "--file" src "--out-elf" abin-cap) ""))
+           (a64-native (or (equal arch "aarch64") (equal arch "arm64")))
+           (qemu (if a64-native nil (sh/which "qemu-aarch64")))
+           (fa64 (cond
+                   ((not (fx= (at ca 0) 0)) (print-err (cat "[FAIL] aarch64 compile oom test: " (at ca 2))) 1)
+                   ((and (not a64-native) (null qemu))
+                    (print "[SKIP] aarch64 OOM execution check: qemu-aarch64 not found in PATH") 0)
+                   (t (let* ((cmd (if a64-native
+                                    (list abin-cap "--call" "main" "--gc-size" "65536")
+                                    (list qemu abin-cap "--call" "main" "--gc-size" "65536")))
+                             (ra (sh/exec-cmd cmd "")))
+                        (if (and (not (fx= (at ra 0) 0)) (s/contains (cat (at ra 1) (at ra 2)) "Out of memory"))
+                          (progn (print (cat "[PASS] aarch64 --gc-max-heap 512 KiB fails closed with OOM ("
+                                             (if a64-native "native" "qemu-aarch64") ")")) 0)
+                          (progn (print-err (cat "[FAIL] aarch64 cap did not OOM: rc=" (str (at ra 0)) " " (at ra 2))) 1)))))))
+      (fx+ fx64 fa64))))
+
+;; Compile all 4 embedded modules to host Linux ELF `--lib` objects, link a C fuzz harness, and exercise
+;; 61-bit signed fixnum edges plus out-of-range hostile int64 inputs and `alien_last_error()` clear/set recovery.
+(def- check-hostile-c-abi ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((tgt (cond
+                ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+                ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+                (t nil)))
+         (cc-bin (let ((c0 (sh/which "clang"))) (if (not (null c0)) c0 (sh/which "cc")))))
+    (cond
+      ((null tgt)
+       (print (cat "[SKIP] native Linux ELF hostile C-ABI fuzz: requires Linux x86_64/aarch64 host (got " os "/" arch ")")) 0)
+      ((null cc-bin)
+       (print "[SKIP] native hostile C-ABI fuzz: clang/cc not found") 0)
+      (t
+       (let* ((obj-dsp (cat work "/dsp.o"))
+              (obj-il (cat work "/il.o"))
+              (obj-fr (cat work "/fr.o"))
+              (obj-pw (cat work "/pw.o"))
+              (cfile (cat work "/fuzz_cabi.c"))
+              (exe (cat work "/fuzz_cabi"))
+              (c1 (sh/exec-cmd (list "build/alien" "--target" tgt "--lib" "-O2" "--lib-prefix" "k1_"
+                                     "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" obj-dsp) ""))
+              (c2 (sh/exec-cmd (list "build/alien" "--target" tgt "--lib" "-O2" "--lib-prefix" "k2_"
+                                     "--file" "examples/wasm_embedded/interlock_fsm.aln" "--out-obj" obj-il) ""))
+              (c3 (sh/exec-cmd (list "build/alien" "--target" tgt "--lib" "-O2" "--lib-prefix" "k3_"
+                                     "--file" "examples/wasm_embedded/crc8_frame.aln" "--out-obj" obj-fr) ""))
+              (c4 (sh/exec-cmd (list "build/alien" "--target" tgt "--lib" "-O2" "--lib-prefix" "k4_"
+                                     "--file" "examples/wasm_embedded/power_budget.aln" "--out-obj" obj-pw) ""))
+              (_ (write-file cfile
+                   (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                        "extern int32_t k1_alien_lib_init(void);\nextern const char* k1_alien_last_error(void);\n"
+                        "extern int32_t k2_alien_lib_init(void);\nextern const char* k2_alien_last_error(void);\n"
+                        "extern int32_t k3_alien_lib_init(void);\nextern const char* k3_alien_last_error(void);\n"
+                        "extern int32_t k4_alien_lib_init(void);\nextern const char* k4_alien_last_error(void);\n"
+                        "extern int64_t dsp_ema_step(int64_t a, int64_t b);\n"
+                        "extern int64_t dsp_clamp(int64_t v, int64_t lo, int64_t hi);\n"
+                        "extern int64_t interlock_sweep_two(void);\n"
+                        "extern int64_t interlock_step(int64_t st, int64_t act);\n"
+                        "extern int64_t frame_pack_hdr(int64_t mt, int64_t seq, int64_t plen);\n"
+                        "extern int64_t frame_verify_hdr(int64_t hdr);\n"
+                        "extern int64_t replay_window_accept(int64_t hw, int64_t mask, int64_t seq);\n"
+                        "extern int64_t power_duty_limit(int64_t t, int64_t mw);\n"
+                        "extern int64_t power_budget_admit(int64_t u, int64_t r, int64_t c);\n"
+                        "int main(void) {\n"
+                        "  if (k1_alien_lib_init() || k2_alien_lib_init() || k3_alien_lib_init() || k4_alien_lib_init()) return 1;\n"
+                        "  int64_t mx = (1LL << 60) - 1, mn = -(1LL << 60);\n"
+                        "  if (dsp_clamp(mx, mn, mx) != mx || k1_alien_last_error() != NULL) return 2;\n"
+                        "  if (dsp_clamp(mn, mn, mx) != mn || k1_alien_last_error() != NULL) return 3;\n"
+                        "  /* mx has bit2 (therm)=1 -> hardwareFault (act=7) clears ind/sens/tok, preserves therm=1, latches flt=1 => 0b01100 = 12 */\n"
+                        "  if (interlock_sweep_two() != 0 || interlock_step(mx, 7) != 12 || interlock_step(mn, 7) != 8) return 4;\n"
+                        "  if (replay_window_accept(mx, 0, mx - 10) != 1 || replay_window_accept(mx, 1LL << 10, mx - 10) != 0) return 5;\n"
+                        "  if (replay_window_accept(mx, 0, mx - 32) != 0 || replay_window_accept(mn, 0, 0) != 0 || replay_window_accept(0, 0, mn) != 0) return 6;\n"
+                        "  if (power_duty_limit(mx, mn) != 0 || power_duty_limit(mn, mx) != 0 || power_duty_limit(mn, mn) != 1000) return 7;\n"
+                        "  if (power_budget_admit(1LL << 59, 1LL << 59, mx) != 0 || k4_alien_last_error() != NULL) return 8;\n"
+                        "  if (power_budget_admit(1LL << 59, (1LL << 59) - 1, mx) != 1 || k4_alien_last_error() != NULL) return 9;\n"
+                        "  int64_t bads[] = { (1LL << 60), -(1LL << 60) - 1, (1LL << 62), -(1LL << 62), INT64_MAX, INT64_MIN };\n"
+                        "  for (int i = 0; i < 6; ++i) {\n"
+                        "    if (dsp_clamp(bads[i], 0, 10) != 0 || k1_alien_last_error() == NULL) return 10 + i;\n"
+                        "    if (dsp_clamp(5, 0, 10) != 5 || k1_alien_last_error() != NULL) return 20 + i;\n"
+                        "    if (power_budget_admit(bads[i], 0, 100) != 0 || k4_alien_last_error() == NULL) return 30 + i;\n"
+                        "    if (power_budget_admit(10, 20, 100) != 1 || k4_alien_last_error() != NULL) return 40 + i;\n"
+                        "    if (replay_window_accept(bads[i], 0, 1) != 0 || k3_alien_last_error() == NULL) return 50 + i;\n"
+                        "    if (frame_verify_hdr(frame_pack_hdr(i, i * 3, i * 7)) != 1 || k3_alien_last_error() != NULL) return 60 + i;\n"
+                        "  }\n"
+                        "  puts(\"HOSTILE_CABI_FUZZ_PASS\"); return 0;\n"
+                        "}\n")))
+              (ok-c (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0)))
+              (cc (if ok-c (sh/exec-cmd (list cc-bin "-O2" cfile obj-dsp obj-il obj-fr obj-pw "-lpthread" "-lm" "-o" exe) "")
+                    (vec 1 "" "alien --lib compile failed")))
+              (rr (if (fx= (at cc 0) 0) (sh/exec-cmd (list exe) "") (vec 1 "" (at cc 2)))))
+         (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "HOSTILE_CABI_FUZZ_PASS"))
+           (progn (print (cat "[PASS] native " tgt " --lib 4-module hostile 64-bit boundary fuzz + last_error clear/set")) 0)
+           (progn (print-err (cat "[FAIL] hostile C-ABI fuzz: rc=" (str (at rr 0)) " " (at rr 1) (at rr 2))) 1)))))))
+
+;; Exercise Wasm32 `--wasm-embedded --verify-ir` modules under Node/V8 across 61-bit boundary inputs
+;; and hostile out-of-range BigInt values, verifying deterministic trap + `alien_wasm_reset()` recovery.
+(def- check-hostile-wasm ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] hostile wasm fuzz: node not found") 0)
+      (let* ((w1 (cat work "/dsp.wasm"))
+             (w2 (cat work "/crc8.wasm"))
+             (w3 (cat work "/power.wasm"))
+             (js (cat work "/fuzz_wasm.mjs"))
+             (c1 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                    "--wasm-embedded" "--verify-ir"
+                                    "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" w1) ""))
+             (c2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                    "--wasm-embedded" "--verify-ir"
+                                    "--file" "examples/wasm_embedded/crc8_frame.aln" "--out-obj" w2) ""))
+             (c3 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                    "--wasm-embedded" "--verify-ir"
+                                    "--file" "examples/wasm_embedded/power_budget.aln" "--out-obj" w3) ""))
+             (_ (write-file js
+                  (cat "import fs from 'fs';\n"
+                       "const [dspW, crcW, pwW] = process.argv.slice(2);\n"
+                       "function load(p) { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)), {}).exports; e.alien_lib_init(); return e; }\n"
+                       "const dsp = load(dspW), fr = load(crcW), pw = load(pwW);\n"
+                       "const mx = (1n << 60n) - 1n, mn = -(1n << 60n);\n"
+                       "if (dsp.dsp_clamp(mx, mn, mx) !== mx || dsp.dsp_clamp(mn, mn, mx) !== mn) throw new Error('dsp fix61 edge');\n"
+                       "if (fr.replay_window_accept(mx, 0n, mx) !== 1n || fr.replay_window_accept(mx, 1n, mx) !== 0n ||\n"
+                       "    fr.replay_window_accept(mx, 1n << 15n, mx - 15n) !== 0n ||\n"
+                       "    fr.replay_window_accept(mn, 0n, 0n) !== 0n || fr.replay_window_accept(0n, 0n, mn) !== 0n) throw new Error('crc8 fix61 edge');\n"
+                       "if (pw.power_duty_limit(mx, mn) !== 0n || pw.power_duty_limit(mn, mx) !== 0n ||\n"
+                       "    pw.power_duty_limit(mn, mn) !== 1000n ||\n"
+                       "    pw.power_budget_admit(1n << 59n, 1n << 59n, mx) !== 0n ||\n"
+                       "    pw.power_budget_admit(1n << 59n, (1n << 59n) - 1n, mx) !== 1n) throw new Error('power fix61 edge');\n"
+                       "const bads = [1n << 60n, -(1n << 60n) - 1n, 1n << 62n, -(1n << 62n)];\n"
+                       "for (const b of bads) {\n"
+                       "  for (const [fn, rec] of [\n"
+                       "    [() => dsp.dsp_clamp(0n, 10n, b), () => { dsp.alien_wasm_reset(); if (dsp.dsp_clamp(42n, 0n, 100n) !== 42n) throw new Error('dsp rec'); }],\n"
+                       "    [() => fr.replay_window_accept(b, 0n, 1n), () => { fr.alien_wasm_reset(); if (fr.replay_window_accept(10n, 0n, 11n) !== 1n) throw new Error('fr rec'); }],\n"
+                       "    [() => pw.power_budget_admit(b, 0n, 10n), () => { pw.alien_wasm_reset(); if (pw.power_budget_admit(5n, 5n, 10n) !== 1n) throw new Error('pw rec'); }]\n"
+                       "  ]) {\n"
+                       "    let trapped = false; try { fn(); } catch (_) { trapped = true; }\n"
+                       "    if (!trapped) throw new Error('missed trap for ' + b);\n"
+                       "    rec();\n"
+                       "  }\n"
+                       "}\n"
+                       "console.log('HOSTILE_WASM_FUZZ_PASS');\n")))
+             (ok-c (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0)))
+             (rr (if ok-c (sh/exec-cmd (list node js w1 w2 w3) "") (vec 1 "" (cat (at c1 2) (at c2 2) (at c3 2))))))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "HOSTILE_WASM_FUZZ_PASS"))
+          (progn (print "[PASS] wasm32 --wasm-embedded hostile BigInt boundary/trap/reset fuzz") 0)
+          (progn (print-err (cat "[FAIL] hostile wasm fuzz: " (at rr 1) (at rr 2))) 1))))))
+
+;; Entry point: runs Linux ELF heap-cap OOM checks, host native C-ABI hostile fuzzing, and Wasm32 hostile fuzzing.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((os (host-uname "-s"))
+         (arch (host-uname "-m"))
+         (work (sh/mktemp-dir "alien-emb-sec-"))
+         (f1 (check-hard-heap-cap work os arch))
+         (f2 (check-hostile-c-abi work os arch))
+         (f3 (check-hostile-wasm work))
+         (_ (sh/rm-rf work)))
+    (if (fx= (fx+ (fx+ f1 f2) f3) 0) 0 1)))

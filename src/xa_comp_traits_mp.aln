@@ -881,8 +881,9 @@
 
 ;; Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 ;; table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-(def xa-trmp-want-ctor (hn n w0 ctx)
-  (let* ((w (xa-trmp-unopt w0))
+(def xa-trmp-want-ctor (hn0 n w0 ctx)
+  (let* ((hn (xa-bi-name hn0))
+         (w (xa-trmp-unopt w0))
          (wh (if (and (pairp w) (symbolp (car w))) (string-downcase (str (car w))) nil))
          (wa (if (pairp w) (cdr w) nil)))
     (cond
@@ -900,7 +901,7 @@
       ((equal hn "values") (if (equal wh "values") wa nil))
       ((equal hn "map") (if (equal wh "map") (xa-trmp-map-wants (xa-nth-safe 1 wa) n 0 nil) nil))
       ((equal hn "map-put") (if (equal wh "map") (list w nil (xa-nth-safe 1 wa)) nil))
-      (t (xa-trmp-want-fields hn w ctx)))))
+      (t (xa-trmp-want-fields hn0 w ctx)))))
 
 ;; `n` copies of one expected type.
 (def xa-trmp-repeat (x n acc)

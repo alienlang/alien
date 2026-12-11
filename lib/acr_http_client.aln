@@ -108,6 +108,7 @@
                  (if (or has-te has-cl (fx<= rem-1xx 0))
                    (cons nil nil)
                    (read-http-response-cap fd rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
+                ((and (or (fx= status 101) (fx= status 204)) (or has-te has-cl)) (cons nil nil))
                 (no-body
                  ;; Never pool bodyless responses: a forbidden body may arrive after the headers.
                  (cons (map ':status status ':reason reason ':version version ':headers headers ':body "") nil))
@@ -209,6 +210,7 @@
                 (if (or has-te has-cl (fx<= rem-1xx 0))
                   (vec 'err nil "" c1)
                   (tls-read-http-response-cap c1 rest0 method timeout-ms (fx- rem-1xx 1) max-body)))
+               ((and (or (fx= status 101) (fx= status 204)) (or has-te has-cl)) (vec 'err nil "" c1))
                (no-body
                 (vec 'ok
                      (map ':status status ':reason reason ':version version ':headers headers ':body "")
@@ -430,6 +432,8 @@
            (no-body (or (equal method "HEAD") (fx= status 204) (fx= status 304)
                         (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
            (br (cond
+                 ((and (fx= status 204) (or has-te has-cl))
+                  (make-dlres 'bad "framing header in 204 response" "" s))
                  (no-body (make-dlres 'ok "" rest s))
                  ((and has-te has-cl) (make-dlres 'bad "transfer-encoding with content-length" "" s))
                  (has-te (if (equal (http-ascii-lower (http-trim-ows te)) "chunked") (read-chunked-loop-dl s rest max-body dl 0 nil)

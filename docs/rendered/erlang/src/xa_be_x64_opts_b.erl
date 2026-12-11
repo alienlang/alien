@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 179 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv_ex/10, xa_be_x64_peephole_sv/9, xa_be_x64_peephole_ex/8, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_r/2, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved_ex/6, xa_be_x64_remap_callee_saved/5, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_caller_src_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_trap_body_p/3, xa_be_x64_sw_collect_exits/7, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_args_mask/2, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_shrink_wrap/5, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold_loop/4, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_collect_lbls/2, xa_be_x64_ccw_cs_set/2, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_ccw_cold_gcs_ok_p/6, xa_be_x64_cold_call_wrap/9, xa_be_x64_crf_ins_cs_mask/1, xa_be_x64_pp_lbl_tails/2, xa_be_x64_post_peep_raw_opts/3, xa_be_x64_post_peep_raw/1, xa_be_x64_compact_raw_frame/5, xa_be_x64_xs_class/1, xa_be_x64_xs_scalar_ir_p/2, xa_be_x64_xs_ud/1, xa_be_x64_xs_live_before/2, xa_be_x64_xs_dst/1, xa_be_x64_xs_pure_def_p/1, xa_be_x64_xs_retarget/2, xa_be_x64_xs_pair_rw/3, xa_be_x64_xs_bwd_pair/5, xa_be_x64_xs_bwd/4, xa_be_x64_xs_kill_reg/3, xa_be_x64_xs_kill_eq/3, xa_be_x64_xs_kill_slot/4, xa_be_x64_xs_slot_get/2, xa_be_x64_xs_eq_p/3, xa_be_x64_lv_fold_const_swap/10, xa_be_x64_lv_rw_lea/11, xa_be_x64_xs_frame_write/1, xa_be_x64_xs_fwd_step/4, xa_be_x64_xs_fwd/5, xa_be_x64_xs_peep/4]).
 
@@ -410,7 +410,8 @@ xa_be_x64_peephole_sv_ex(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, ColdF
             P3h = xa_be_x64_steady_peep(P3, Fr, HasFpGetP, CallArityM, SafeSlotMin, CmodOut),
             P4 = xa_be_x64_dead_mv_clear(P3h, Fr, SvM),
             P4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(P4, Fr, HasFpGetP, SafeSlotMin), SafeSlotMin),
-            xa_be_x64_dead_slot_stores(P4x, Fr, SafeSlotMin, HasFpGetP)
+            P4n = xa_be_x64_drop_noop_tmpsave(P4x, Fr, SafeSlotMin, HasFpGetP),
+            xa_be_x64_dead_slot_stores(P4n, Fr, SafeSlotMin, HasFpGetP)
     end.
 
 %% Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
@@ -4408,6 +4409,17 @@ xa_be_x64_crf_filter_saves(Saves, UsedCs, Acc) ->
             )
     end.
 
+%% True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+% local
+xa_be_x64_crf_has_heap_p(Saves) ->
+    case (Saves =:= nil orelse Saves =:= []) of
+        true -> nil;
+        false -> case ((al_cdr(al_car(Saves)) =:= 12) orelse (al_cdr(al_car(Saves)) =:= 13)) of
+            true -> true;
+            false -> xa_be_x64_crf_has_heap_p(al_cdr(Saves))
+        end
+    end.
+
 %% Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 %% and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 % local
@@ -5492,10 +5504,11 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
                             case al_truthy(HasTrapCall) of true -> EvenK; false -> nil end;
                         false -> nil
                     end,
-                    case (al_truthy(HasTrapJmp) andalso ((not al_truthy(EvenK)) orelse al_truthy(Pad8))) of
+                    case (al_truthy(xa_be_x64_crf_has_heap_p(Kept)) orelse
+                        (al_truthy(HasTrapJmp) andalso ((not al_truthy(EvenK)) orelse al_truthy(Pad8)))) of
                         true ->
                             case al_truthy(RawOk) of
-                                true -> xa_be_x64_trim_framed_cs(Ir1);
+                                true -> xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(Ir1), (not al_truthy(IsRtFn)));
                                 false -> Ir1
                             end;
                         false ->

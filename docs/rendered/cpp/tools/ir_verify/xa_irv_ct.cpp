@@ -3449,7 +3449,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{4}))) {
     return xcb_pure_tail_p(c, al_fx_add(i, int64_t{1}), al_fx_add(n, int64_t{1}));
   } else if (((op == int64_t{7}) || (op == int64_t{8})) &&
-    al_is_int(al_nth(int64_t{1}, ins)) &&
+    (al_is_int(al_nth(int64_t{1}, ins)) ||
+      (al_is_str(al_nth(int64_t{1}, ins)) &&
+        al_truthy(xav_str_starts_with_p(al_nth(int64_t{1}, ins), ".")))) &&
     al_has(al_get(c, "lmap"), al_nth(int64_t{1}, ins))) {
     return xcb_pure_tail_p(
       c,
@@ -3467,7 +3469,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto fl = xcb_flags(st);
   const auto dec = xcb_decide(al_nth(int64_t{1}, ins), al_at_c<1>(fl));
   const auto tgt = al_nth(int64_t{2}, ins);
-  const auto local = (al_is_int(tgt) && al_has(al_get(c, "lmap"), tgt));
+  const auto local = al_and(
+    al_or(
+      al_is_int(tgt),
+      [&]() -> AlVal {
+        return al_and(al_is_str(tgt), [&]() -> AlVal { return xav_str_starts_with_p(tgt, "."); });
+      }
+    ),
+    [&]() -> AlVal {
+      return al_has(al_get(c, "lmap"), tgt);
+    }
+  );
   const auto sel = al_and(
     local,
     [&]() -> AlVal {
@@ -3636,7 +3648,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
       ), st, int64_t{3}, nullptr);
     }
   } else if (((op == int64_t{7}) || (op == int64_t{8})) &&
-    al_is_int(al_nth(int64_t{1}, ins)) &&
+    (al_is_int(al_nth(int64_t{1}, ins)) ||
+      (al_is_str(al_nth(int64_t{1}, ins)) &&
+        al_truthy(xav_str_starts_with_p(al_nth(int64_t{1}, ins), ".")))) &&
     al_has(al_get(c, "lmap"), al_nth(int64_t{1}, ins))) {
     return std::make_tuple(c, st, int64_t{2}, al_get(al_get(c, "lmap"), al_nth(int64_t{1}, ins)));
   } else if ((op == int64_t{7}) && al_is_str(al_nth(int64_t{1}, ins))) {

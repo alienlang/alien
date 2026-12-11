@@ -189,7 +189,11 @@ typedef struct AdmStoreHandle {
     /* Per-log append/flush ledger for S2 and section 9 trap drain. */
     AdmLogLedger logs[ADM_MAX_LOGS];
 
-    /* Optional one-shot cached manifest.0 / manifest.1 buffers captured during open classification. */
+    /* Optional one-shot cached manifest.0 / manifest.1 buffers captured during open classification.
+     * Each non-NULL buffer has size (ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL) with
+     * manifest bytes at (buf + ADM_SLOT_FRAME_HEAD) so adm_core can frame single-slot ADMQ in place. */
+#define ADM_SLOT_FRAME_HEAD 32u
+#define ADM_SLOT_FRAME_TAIL 16u
     uint8_t *cached_m0;
     size_t cached_m0_len;
     uint8_t *cached_m1;

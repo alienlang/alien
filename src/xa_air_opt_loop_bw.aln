@@ -288,17 +288,19 @@
 ;; `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 ;; that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 (def xa-air-opt-bw-bound (n (b i64) cx)
-  (let ((as (xa-air-opt-loop-def-args n cx)))
-    (if (and (equal (xa-air-opt-loop-def-op n cx) "l.shl") (fx= (xa-list-len as) 2)
-             (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
-      (let ((v (xa-air-opt-bw-count (nth 0 as) b cx)))
-        (if (not (null v))
-          (cons v 't)
-          (let ((sv (xa-air-opt-bw-str-count (nth 0 as) cx))) (if (null sv) nil (cons sv 'ts)))))
-      (let ((v (xa-air-opt-bw-count n b cx)))
-        (if (not (null v))
-          (cons v 'r)
-          (let ((sv (xa-air-opt-bw-str-count n cx))) (if (null sv) nil (cons sv 'rs))))))))
+  (let ((op (xa-air-opt-loop-def-op n cx)) (as (xa-air-opt-loop-def-args n cx)))
+    (cond
+      ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
+       (let ((v (xa-air-opt-bw-count (nth 0 as) b cx)))
+         (if (not (null v)) (cons v 't)
+           (let ((sv (xa-air-opt-bw-str-count (nth 0 as) cx))) (if (null sv) nil (cons sv 'ts))))))
+      ((and (equal op "l.sub") (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 0 as)))
+       (let ((k (xa-air-opt-loop-imm (nth 1 as))) (v (xa-air-opt-bw-count (nth 0 as) b cx)))
+         (if (and (numberp k) (fx>= k 1) (fx<= k 15) (not (null v)) (xa-air-opt-bw-ule-dom-p v k b cx 16))
+           (cons v k) nil)))
+      (t (let ((v (xa-air-opt-bw-count n b cx)))
+           (if (not (null v)) (cons v 'r)
+             (let ((sv (xa-air-opt-bw-str-count n cx))) (if (null sv) nil (cons sv 'rs)))))))))
 
 ;; `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
 ;; 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
@@ -455,6 +457,7 @@
 ;; has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 (def xa-air-opt-bw-elig-p (s (h i64) cx)
   (and (or (null (nth 7 s)) (xa-air-opt-bw-root-avail-p (nth 7 s) h cx))
+       (or (not (numberp (nth 5 s))) (xa-air-opt-bw-ule-dom-p (nth 4 s) (nth 5 s) h cx 16))
        (or (xa-air-opt-bw-avail-p (nth 9 s) h cx)
            (and (xa-air-opt-bw-avail-p (nth 4 s) h cx)
                 (if (or (eq (nth 5 s) 'rs) (eq (nth 5 s) 'ts))
@@ -1097,11 +1100,12 @@
            (off (if (or (eq lk 'rs) (eq lk 'ts)) 6 3))
            (ld (xa-air-mk-inst (list (list gname "i64")) "l.load"
                  (list (list 'imm-type "i64") (list 'var (nth 4 s)) (list 'imm-i off)) nil nil nil)))
-      (if (or (eq lk 't) (eq lk 'ts))
-        (cons (cons (xa-air-mk-inst (list (list (cat gname "s") "i64")) "l.shl" (list (list 'var gname) (list 'imm-i 3)) nil nil nil)
-                (cons ld acc))
-          (list 'var (cat gname "s")))
-        (cons (cons ld acc) (list 'var gname))))))
+      (let ((op2 (if (or (eq lk 't) (eq lk 'ts)) "l.shl" (if (numberp lk) "l.sub" nil))))
+        (if (null op2) (cons (cons ld acc) (list 'var gname))
+          (cons (cons (xa-air-mk-inst (list (list (cat gname "s") "i64")) op2
+                        (list (list 'var gname) (list 'imm-i (if (numberp lk) lk 3))) nil nil nil)
+                  (cons ld acc))
+            (list 'var (cat gname "s"))))))))
 
 ;; Instructions of guard condition `cd` at head `h` with fresh names `gp`<...>, ending in the `b1` named `gp`c:
 ;; `(hi s)` is `A(kmax) <u L` of site s, `(sign s)` is `root + kmin >= 0`.

@@ -217,9 +217,57 @@
     (and j-ok q1-ok q2-ok q3-ok q-rev-ok q-agg-only-ok bad-ungrouped null-eq-0 null-is-1 null-isnot-0
          bad1 bad2 bad3 bad4)))
 
+;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
+(def- g3-sql-hardening () -> bool
+  (let* ((e0 (mk-seeded-engine))
+         (sep (bytes-byte 31))
+         (e1 (commit-ops e0
+               (list (cd/OpPut 1 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText (cat "a" (cat sep "T:b"))) (dbt/DbText "c"))))
+                     (cd/OpPut 1 (dbt/make-dbrow 21 (vec (dbt/DbInt 21) (dbt/DbText "a") (dbt/DbText (cat "b" (cat sep "T:c")))))))))
+         (snap (en/engine-pub-snap e1))
+         ;; 1. Multi-column GROUP BY with embedded 0x1F + "T:" must NOT collide across columns (5 distinct groups).
+         (gb-no-col (match (sm/sql-exec-snap snap "SELECT region, tier, COUNT(*) FROM users GROUP BY region, tier" 1000)
+                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
+                      ((res/Err _) nil)))
+         ;; 2. 61-bit signed fixnum boundaries accepted; overflow literals fail closed with SqlBadExpr (5).
+         (i61-max-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id <= 1152921504606846975" 1000)
+                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
+                       ((res/Err _) nil)))
+         (i61-min-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id >= -1152921504606846976" 1000)
+                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
+                       ((res/Err _) nil)))
+         (ovf-pos (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = 1152921504606846976" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ovf-neg (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = -1152921504606846977" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ovf-wrap (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = 2305843009213693953" 1000)
+                     ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ovf-lim (match (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 2305843009213693952" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 3. Unsupported WHERE operators fail closed with SqlParseErr (1) instead of silently matching 0 rows.
+         (bad-op1 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id == 1" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad-op2 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id BOGUS 1" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad-op3 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id !> 1" 1000)
+                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         ;; 4. Trailing tokens after ';' fail closed with SqlParseErr (1).
+         (bad-semi1 (match (sm/sql-exec-snap snap "SELECT id FROM users; DROP TABLE users" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad-semi2 (match (sm/sql-exec-snap snap "SELECT id FROM users;;" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         ;; 5. Mixed wildcard '*' projections fail closed with SqlBadExpr (5) instead of OOB vec-ref -1.
+         (bad-star1 (match (sm/sql-exec-snap snap "SELECT *, id FROM users" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (bad-star2 (match (sm/sql-exec-snap snap "SELECT id, * FROM users" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil))))
+    (and gb-no-col i61-max-ok i61-min-ok ovf-pos ovf-neg ovf-wrap ovf-lim
+         bad-op1 bad-op2 bad-op3 bad-semi1 bad-semi2 bad-star1 bad-star2)))
+
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-migrations)) 1)
     ((not (g2-sql-join-groupby)) 2)
+    ((not (g3-sql-hardening)) 3)
     (t 0)))

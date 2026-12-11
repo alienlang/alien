@@ -1685,7 +1685,8 @@ xa_air_fact_valid_p(F) ->
             (F =:= "immutable") orelse
             (F =:= "unique") orelse
             (F =:= "young") orelse
-            (F =:= "noescape"));
+            (F =:= "noescape") orelse
+            (F =:= "nogc-imm"));
         false -> case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_air_proper_list_p(F))) of
             true -> Hd = al_car(F),
             N = xa_list_len(F),

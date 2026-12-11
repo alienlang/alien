@@ -2282,7 +2282,8 @@ function xcbPureTailP(c, i, n) {
   } else if (((op === 2n) && ((nth(2n, ins) === 5n) || (nth(2n, ins) === 4n)))) {
     return xcbPureTailP(c, al_wrap((i + 1n)), al_wrap((n + 1n)));
   } else if ((((op === 7n) || (op === 8n)) &&
-    numberp(nth(1n, ins)) &&
+    (numberp(nth(1n, ins)) ||
+      (stringp(nth(1n, ins)) && al_truthy(xavStrStartsWithP(nth(1n, ins), ".")))) &&
     (c.get("lmap") ?? null).has(nth(1n, ins)))) {
     return xcbPureTailP(c, ((c.get("lmap") ?? null).get(nth(1n, ins)) ?? null), al_wrap((n + 1n)));
   } else {
@@ -2299,7 +2300,11 @@ function xcbStepJcc(c, st, ins, idx) {
   const fl = xcbFlags(st);
   const dec = xcbDecide(nth(1n, ins), al_at(fl, 1n));
   const tgt = nth(2n, ins);
-  const local = (numberp(tgt) && al_bool((c.get("lmap") ?? null).has(tgt)));
+  const local = (
+    al_truthy((numberp(tgt) ? true : (stringp(tgt) ? xavStrStartsWithP(tgt, ".") : null)))
+      ? al_bool((c.get("lmap") ?? null).has(tgt))
+      : null
+  );
   const sel = (
     al_truthy(local)
       ? (
@@ -2433,7 +2438,8 @@ function xcbStepJmp(c, st, ins, idx) {
       return [xctViol(c, (xcbWhere(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3n, null];
     }
   } else if ((((op === 7n) || (op === 8n)) &&
-    numberp(nth(1n, ins)) &&
+    (numberp(nth(1n, ins)) ||
+      (stringp(nth(1n, ins)) && al_truthy(xavStrStartsWithP(nth(1n, ins), ".")))) &&
     (c.get("lmap") ?? null).has(nth(1n, ins)))) {
     return [c, st, 2n, ((c.get("lmap") ?? null).get(nth(1n, ins)) ?? null)];
   } else if (((op === 7n) && stringp(nth(1n, ins)))) {

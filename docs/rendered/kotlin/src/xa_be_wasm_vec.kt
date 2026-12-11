@@ -2578,7 +2578,12 @@ private fun xaBeWasmTreeScanInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, ep: A
         val ep1 = if (xaBeWasmTreeBarrierP(op) != null) ep0 + 1L else ep0
         val ds = xaAirInstDsts(ins)
         val dst1 = run {
-            if (pairp(ds) && ds.second == null && xaBeWasmTreeableInstP(op, xaAirVDstType(ds.first)) != null) {
+            if (pairp(ds) &&
+                ds.second == null &&
+                xaBeWasmTreeableInstP(op, xaAirVDstType(ds.first)) != null &&
+                !(op == "l.fix.word" &&
+                    (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != null &&
+                    !(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null))) {
                 val nm = xaAirVDstName(ds.first)
                 listOf(
                     ((nth(0L, dst)) + (nm to bi)),

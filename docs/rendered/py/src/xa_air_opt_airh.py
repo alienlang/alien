@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2573,7 +2573,8 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
+        compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")
+        max_insts = (10 if al_truthy(compact_p) else ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180)))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2594,7 +2595,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                         if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, None, xa_air_fn_name(fn)))
                         else None
                     )
-                    if (al_len(insts) <= (20 if al_truthy(pure_p) else 40))
+                    if (al_len(insts) <= (10 if al_truthy(compact_p) else (20 if al_truthy(pure_p) else 40)))
                     else None
                 )
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
@@ -2603,9 +2604,13 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         elif ((nb >= 2) and
             (nrets <= 4) and
             al_truthy((
-                al_bool((nb <= (12 if (nrets > 1) else 360)))
-                if al_truthy(pure_p)
-                else al_bool((nb <= (28 if (nrets > 1) else 36)))
+                al_bool((nb <= 3))
+                if al_truthy(compact_p)
+                else (
+                    al_bool((nb <= (12 if (nrets > 1) else 360)))
+                    if al_truthy(pure_p)
+                    else al_bool((nb <= (28 if (nrets > 1) else 36)))
+                )
             ))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
@@ -3948,18 +3953,35 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
 # Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 # sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
 # inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+# True when any function in `fns` carries the `wasm-compact` attribute.
+# local
+def xa_air_opt_h_any_compact_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "wasm-compact")):
+        return True
+    else:
+        return xa_air_opt_h_any_compact_p(tail(fns))
+
+# Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
 def xa_air_opt_h_inline_mod(hmod):
     if (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
         return hmod
     else:
         funcs = xa_air_mod_funcs(hmod)
+        compact_p = xa_air_opt_h_any_compact_p(funcs)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
-        nfuns = xa_air_ipa_plist_mod(
-            xa_air_opt_h_mv_stamp_fns_dk(
-                xa_air_w13b_promote_mod(
-                    xa_air_ipa_ret_sroa(
-                        xa_air_opt_h_inline_leaf_loops_fns(
-                            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        nfuns = (
+            xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+            if al_truthy(compact_p)
+            else xa_air_ipa_plist_mod(
+                xa_air_opt_h_mv_stamp_fns_dk(
+                    xa_air_w13b_promote_mod(
+                        xa_air_ipa_ret_sroa(
+                            xa_air_opt_h_inline_leaf_loops_fns(
+                                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                                data_kinds
+                            ),
                             data_kinds
                         ),
                         data_kinds
@@ -3967,8 +3989,7 @@ def xa_air_opt_h_inline_mod(hmod):
                     data_kinds
                 ),
                 data_kinds
-            ),
-            data_kinds
+            )
         )
         if al_eq(nfuns, funcs):
             return hmod

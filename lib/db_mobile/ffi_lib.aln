@@ -5,7 +5,7 @@
   (export
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
     r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-get-pk r1-adm-range-pk
-    r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-close)
+    r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-get-pk-arena r1-adm-range-pk-arena r1-adm-close)
 
   (import result :as res)
   (import db_mobile.proto :as pr)
@@ -367,6 +367,77 @@
                                   ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
                                   ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
                                   (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))))
+
+  ;; Direct R1 point PK lookup using 2-step lazy block prepare + zero-GC with-arena row decode/encode/write.
+  ;; Warm hits & eager views allocate 0 bytes on the GC heap; cold lazy misses commit only the tiny vcache update.
+  (def (r1-adm-get-pk-arena s) ((h int) (tid int) (pk int) (dst int) (cap int)
+                                (prep-fn (fn (s i64 i64) (values (? s) i64 i64 i64)))
+                                (emit-fn (fn (s i64 i64 i64 i64 i64) (res/Result str i64)))
+                                (fallback-fn (fn (s i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((cap-rc (sl/ffi-check-read-cap cap)))
+        (if (fx< cap-rc 0)
+          cap-rc
+          (let ((slot (ffi-handle-get h)))
+            (if (null slot)
+              (let ((vp (ffi-handle-valid-p h)))
+                (cond
+                  ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+                  ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+                  (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
+              (let ((st (sl/ffislot-state slot)))
+                (cond
+                  ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+                  ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+                  (t
+                   (let ((pay0 (sl/ffislot-payload slot)))
+                     (bind (new-p status o0 o1) (funcall prep-fn pay0 tid pk)
+                       (let ((crc (r1-commit-direct-state h new-p)))
+                         (cond
+                           ((not (fx= crc 0)) crc)
+                           ((fx< status 0) status)
+                           (t
+                            (let* ((cur-p (if (null new-p) pay0 new-p))
+                                   (rc (with-arena
+                                         (match (funcall emit-fn cur-p tid pk status o0 o1)
+                                           ((res/Err ecode) ecode)
+                                           ((res/Ok body)
+                                            (let ((rlen (len body)))
+                                              (cond
+                                                ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                                                ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                                                ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                                                (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))
+                              (if (and (fx= rc (sl/ADM-ABI-ERR-CORRUPT)) (fx= status 0))
+                                (r1-adm-get-pk-v2 h tid pk dst cap fallback-fn)
+                                rc))))))))))))))))
+
+  ;; Direct R1 PK range scan running stateless (packed/delta/eager) scans inside zero-GC with-arena, and delegating
+  ;; lazy RowSegView range scans to stateful r1-adm-range-pk-v2.
+  (def (r1-adm-range-pk-arena s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
+                                  (stateless-fn (fn (s i64) bool))
+                                  (range-fn (fn (s i64 i64 i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((cap-rc (sl/ffi-check-read-cap cap)))
+        (if (fx< cap-rc 0)
+          cap-rc
+          (let ((slot (ffi-handle-get h)))
+            (if (or (null slot) (not (fx= (sl/ffislot-state slot) (sl/ADM-SLOT-IDLE)))
+                    (not (funcall stateless-fn (sl/ffislot-payload slot) tid)))
+              (r1-adm-range-pk-v2 h tid lo hi lim dst cap range-fn)
+              (let ((pay0 (sl/ffislot-payload slot)))
+                (with-arena
+                  (match (cdr (funcall range-fn pay0 tid lo hi lim))
+                    ((res/Err ecode) ecode)
+                    ((res/Ok body)
+                     (let ((rlen (len body)))
+                       (cond
+                         ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                         ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                         ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                         (t (progn (ffi-write-bytes dst rlen body) rlen))))))))))))))
 
   ;; Close and free per-thread R1 handle h (live-idle or poisoned); returns 0 on success or ABI error -1/-4/-8.
   (def (r1-adm-close s) ((h int)) -> i64 !ffi

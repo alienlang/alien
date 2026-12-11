@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -384,7 +384,8 @@ def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmo
         p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out)
         p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m)
         p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min)
-        return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
+        p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p)
+        return xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)
 
 # Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
 def xa_be_x64_peephole_sv(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m):
@@ -3277,6 +3278,16 @@ def xa_be_x64_crf_filter_saves(saves, used_cs, acc):
         sv = head(saves)
         return xa_be_x64_crf_filter_saves(tail(saves), used_cs, (cons(sv, acc) if (not al_num_eq((used_cs & al_wrap((1 << (tail(sv) & 63)))), 0)) else acc))
 
+# True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+# local
+def xa_be_x64_crf_has_heap_p(saves):
+    if (saves is None):
+        return None
+    elif (al_num_eq(tail(head(saves)), 12) or al_num_eq(tail(head(saves)), 13)):
+        return True
+    else:
+        return xa_be_x64_crf_has_heap_p(tail(saves))
+
 # Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 # and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 # local
@@ -4171,8 +4182,13 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
                                                                                                                                     (
                                                                                                                                         lambda pad_traps:
                                                                                                                                             (
-                                                                                                                                                (xa_be_x64_trim_framed_cs(ir1) if al_truthy(raw_ok) else ir1)
-                                                                                                                                                if (al_truthy(has_trap_jmp) and ((not al_truthy(even_k)) or al_truthy(pad8)))
+                                                                                                                                                (
+                                                                                                                                                    xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), al_bool((not al_truthy(is_rt_fn))))
+                                                                                                                                                    if al_truthy(raw_ok)
+                                                                                                                                                    else ir1
+                                                                                                                                                )
+                                                                                                                                                if (al_truthy(xa_be_x64_crf_has_heap_p(kept)) or
+                                                                                                                                                    (al_truthy(has_trap_jmp) and ((not al_truthy(even_k)) or al_truthy(pad8))))
                                                                                                                                                 else xa_be_x64_crf_rewrite(ir2, saves, xa_be_x64_crf_push_rev(kept, pad8, None), xa_be_x64_crf_pop_rev(kept, pad8), pad_traps, tail_opt, None, None)
                                                                                                                                             )
                                                                                                                                     )(((even_k if al_truthy(has_trap_call) else None) if (not al_truthy(eff_ret_call)) else None))

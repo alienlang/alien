@@ -125,6 +125,8 @@ pub mod acr_http_client {
                     } else {
                         read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
                     }
+                } else if (((status == 101) || (status == 204)) && (al_truthy(&(has_te)) || al_truthy(&(has_cl)))) {
+                    cons(None, None)
                 } else if al_truthy(&(no_body)) {
                     cons(
                         HashMap::from([
@@ -278,6 +280,8 @@ pub mod acr_http_client {
                     } else {
                         tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
                     }
+                } else if (((status == 101) || (status == 204)) && (al_truthy(&(has_te)) || al_truthy(&(has_cl)))) {
+                    vec![sym("err"), None, "", c1]
                 } else if al_truthy(&(no_body)) {
                     vec![
                         sym("ok"),
@@ -740,11 +744,11 @@ pub mod acr_http_client {
                 ((status == 304) || ((method == "CONNECT") && ((status >= 200) && (status < 300))))
             )
         );
-        let br = (if al_truthy(&(no_body)) { make_dlres(sym("ok"), "", rest, s) } else { (if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) { make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) } else { (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
+        let br = (if ((status == 204) && (al_truthy(&(has_te)) || al_truthy(&(has_cl)))) { make_dlres(sym("bad"), "framing header in 204 response", "", s) } else { (if al_truthy(&(no_body)) { make_dlres(sym("ok"), "", rest, s) } else { (if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) { make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) } else { (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
             read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
         } else {
             make_dlres(sym("bad"), "unsupported transfer encoding", "", s)
-        } } else { (if (al_truthy(&(has_cl)) && (cl < 0)) { make_dlres(sym("bad"), "invalid content length", "", s) } else { (if (al_truthy(&(has_cl)) && (cl > max_body)) { make_dlres(sym("too-large"), "body too large", "", s) } else { (if al_truthy(&(has_cl)) { read_exact_loop_dl(s, rest, cl, dl) } else { read_until_eof_dl(s, (if (rest == "") { None } else { vec![rest] }), rest.len(), max_body, dl) }) }) }) }) }) });
+        } } else { (if (al_truthy(&(has_cl)) && (cl < 0)) { make_dlres(sym("bad"), "invalid content length", "", s) } else { (if (al_truthy(&(has_cl)) && (cl > max_body)) { make_dlres(sym("too-large"), "body too large", "", s) } else { (if al_truthy(&(has_cl)) { read_exact_loop_dl(s, rest, cl, dl) } else { read_until_eof_dl(s, (if (rest == "") { None } else { vec![rest] }), rest.len(), max_body, dl) }) }) }) }) }) }) });
         if (!(al_eq(dlres_tag(br), sym("ok")))) {
             ex_fail(br, None, sym("body-too-large"))
         } else {

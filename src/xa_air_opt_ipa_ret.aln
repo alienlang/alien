@@ -1148,7 +1148,9 @@
 ;; Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 ;; `data-kinds` name the `f64` literals).
 (def xa-air-ipa-ret-sroa (funcs data-kinds)
-  (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+  (if (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact"))
+    funcs
+    (let* ((fm (xa-air-sroa-fn-map funcs (map)))
          (lcs (xa-air-ipa-ret-locals (map-keys (xa-air-ipa-called-names funcs (map))) fm data-kinds (map) (map))))
     (if (fx= (map-len lcs) 0)
       funcs
@@ -1163,7 +1165,7 @@
                  (p4 (xa-air-ipa-ret-sroa-loop (nth 0 p3) nil (nth 1 p3) nil nil)))
             (if (or (nth 2 p1) (nth 2 p2))
               (xa-append-fast (nth 0 p2) (xa-append-fast (nth 0 p4) (reverse (nth 6 (nth 1 p4)))))
-              funcs)))))))
+              funcs))))))))
 
 ;; Pass B state `st` with its list of new clones replaced by `fns`.
 (def xa-air-ipa-st-new-fns (st fns)

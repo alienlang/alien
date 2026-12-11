@@ -381,11 +381,11 @@
          (_k1 (need (and (fx= (at ksc 0) 0) (fx= (at ksc 1) 1)) "kernel must have 0 imports and 1 defined memory"))
          (_k2 (need (fx<= (len kb) 1800000) (cat "kernel raw bytes exceed 1800000: " (str (len kb)))))
          (k-cid (prof/os-ui-prof-bytes-to-hex (sha256 kb)))
-         (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
+         (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" k-out) ""))
          (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
          (kgz (int (s/trim (at kgzr 1))))
-         ;; Cold kernel gzip ratchet (restored to b2b8b646e 521,420 B cap after 4ff5111f5 u64 Wasm32 growth; measured ~508.7 KiB gz).
-         (_k3 (need (fx<= kgz 521420) (cat "kernel gzip bytes exceed V2 cap 521420: " (str kgz))))
+         ;; Cold kernel gzip-9 ratchet (tightened from 521,420 B -> 385,000 B after --wasm-compact wins; measured ~362.2 KiB gz9).
+         (_k3 (need (fx<= kgz 385000) (cat "kernel gzip-9 bytes exceed 385000 cap: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
          (k-peak (measure-peak k-out))
@@ -431,6 +431,8 @@
          (h-v16 (copy-web-asset web-dir out-dir "desktop_browser_v16_bridge.mjs"))
          (h-stbr (copy-web-asset web-dir out-dir "desktop_store_bridge.mjs"))
          (h-v2sh (copy-web-asset web-dir out-dir "desktop_v2_shell.mjs"))
+         (h-v2tm (copy-web-asset web-dir out-dir "desktop_v2_term.mjs"))
+         (h-v2su (copy-web-asset web-dir out-dir "desktop_v2_store_ui.mjs"))
          (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
          (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
          (h-wlbr (copy-web-asset web-dir out-dir "desktop_wireless_bridge.mjs"))
@@ -450,6 +452,7 @@
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "desktop_store_bridge.mjs" h-stbr "desktop_v2_shell.mjs" h-v2sh
+                      "desktop_v2_term.mjs" h-v2tm "desktop_v2_store_ui.mjs" h-v2su
                       "desktop_adsp_processor.mjs" h-adsp "desktop_audio_monitor_ui.mjs" h-amui
                       "desktop_wireless_bridge.mjs" h-wlbr "wireless_lab.wasm" h-wlw
                       "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr

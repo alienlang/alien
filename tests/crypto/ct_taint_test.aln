@@ -136,6 +136,10 @@
        "(def- leak-sub1 ((k str)) -> i64 (if (eq (sub k 0 1) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-clamp ((k str)) -> i64 (if (eq (sub k 0 32) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-digest ((k str)) -> str (sub (sub (bytes-sha512 k) 0 32) 31 40))\n"
+       "(def- ok-sha512-key ((k str)) -> str (bytes-sha512 k))\n"
+       "(def- ok-sha384-key ((k str)) -> str (bytes-sha384 k))\n"
+       "(def- leak-sha512-dig ((k str)) -> i64 (if (fx= (byte (bytes-sha512 k) 0) 0) 1 2))\n"
+       "(def- leak-sha384-dig ((k str)) -> i64 (if (fx= (byte (bytes-sha384 k) 0) 0) 1 2))\n"
        "(def- leak-mixed-f64 ((x f64) (k i64)) -> i64 (if (fx< k 5) (fx+ k 1) (fx- k 7)))\n"
        "(def- ok-sub-digest ((k str)) -> str (sub (sub (bytes-keccak-sponge k 72 6 64) 0 32) 4 8))\n"
        "(def- ok-b2b-key ((k str)) -> str (bytes-blake2b \"msg\" 32 k))\n"
@@ -205,6 +209,8 @@
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-sub1 \"A\"))\n"
        "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (ok-sub-digest \"A\"))\n"
+       "         (print (ok-sha512-key \"A\")) (print (ok-sha384-key \"A\"))\n"
+       "         (print (leak-sha512-dig \"A\")) (print (leak-sha384-dig \"A\"))\n"
        "         (print (ok-b2b-key \"A\")) (print (ok-b2b-param \"A\")) (print (ok-b2b-sub \"A\"))\n"
        "         (print (leak-b2b-dig-data \"A\"))\n"
        "         (print (leak-b2b-dig-key \"A\")) (print (leak-b2b-dig-salt \"A\")) (print (leak-b2b-dig-pers \"A\")) (print (leak-b2b-sub \"A\"))\n"
@@ -307,6 +313,8 @@
     (list "tc-mvroot-raw-secret" "(71 240 7) (21)" "secret store into the thread control block")
     (list "tc-mvcount-fixnum-secret" "(34 7 3) (71 216 7) (21)" "secret store into the thread control block")
     (list "tc-unaligned-slot-secret" "(34 7 3) (71 236 7) (21)" "secret store into the thread control block")
+    (list "local-dot-label-jmp" "(7 \".Ldcl_1\") (0 \".Ldcl_1\") (4 0 0) (21)" "")
+    (list "unknown-dot-label-jmp" "(7 \".Ldcl_missing\") (21)" "jump to unknown target .Ldcl_missing")
     (list "tc-extra-arg-roundtrip" "(34 7 3) (71 512 7) (70 1 512) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "tc-unwritten-value-slot" "(70 1 528) (21)" "that no analyzed code writes")
     (list "tc-mvcount-load-before-store" "(70 1 216) (10 1 1) (5 \"g\" 2) (10 7 0) (5 \"e\" 2) (0 2) (4 1 8) (71 216 1) (21)"
@@ -1167,6 +1175,8 @@
                       (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")
                       (list "leak-sub1:0s" "possible 1-byte result") (list "leak-sub-clamp:0s" "possible 1-byte result")
                       (list "leak-sub-digest:0s" "possible 1-byte result")
+                      (list "leak-sha512-dig:0s" "secret branch")
+                      (list "leak-sha384-dig:0s" "secret branch")
                       (list "leak-mixed-f64:1x" "secret branch")
                       (list "leak-b2b-olen:0" "secret output length passed to rt_b_bytes_blake2b")
                       (list "leak-b2b-param-olen:0" "secret output length passed to rt_b_bytes_blake2b_param")
@@ -1201,7 +1211,7 @@
                       (list "leak-tls13-seal-ict:1x" "content-type passed to rt_b_secret_slot_tls13_seal")
                       (list "leak-tls13-seal-out:1s" "secret branch")
                       (list "leak-tls13-open-out:1s" "secret branch")))
-         (pass (list "ok-sub-digest:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
+         (pass (list "ok-sub-digest:0s" "ok-sha512-key:0s" "ok-sha384-key:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
                      "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"
                      "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"
                     "ok-sha256-mid:0s" "ok-sha256-from-mid:0s" "ok-sha256-from-mid-sub:0s" "ok-patch-u32:0s"

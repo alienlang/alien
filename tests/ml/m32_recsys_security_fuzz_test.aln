@@ -1,12 +1,18 @@
 ;;; tests/ml/m32_recsys_security_fuzz_test.aln -- Adversarial security hardening & deterministic fuzz suite
-;;; Covers lib/ml/recsys_serve_codec.aln, lib/ml/recsys_serve_bundle.aln, and lib/ml/recsys_dataloader.aln
-;;; with >= 60 deterministic adversarial/fuzz inputs plus valid round-trip parity controls.
+;;; Covers lib/ml/recsys_serve_codec.aln, lib/ml/recsys_serve_bundle.aln, lib/ml/recsys_dataloader.aln,
+;;; lib/ml/recsys_serve_cli.aln, lib/ml/serve_pool.aln, lib/ml/recsys_serve_pool.aln, and live HTTP/1.1
+;;; loopback adversarial fuzzing against examples/ml/serve_recsys.aln.
 
 (import str :as strx)
+(import sh :as sh)
+(import cli :as cli)
 (import ml.recsys_serve :as rs)
 (import ml.recsys_serve_codec :as codec)
 (import ml.recsys_serve_bundle :as bundle)
 (import ml.recsys_dataloader :as dl)
+(import ml.recsys_serve_cli :as rsc)
+(import ml.serve_pool :as sp)
+(import ml.recsys_serve_pool :as rsp)
 
 ;; Checks that res is (err . msg), returning 1 on pass or signaling failure.
 (def- expect-err ((label str) (res any)) -> i64
@@ -270,12 +276,457 @@
          (c (fx+ c (expect-err "hstu-bf16-tok-oom" (dl/hstu-data-cfg-validate (dl/make-hstudatacfg 10000 10000 32 1 64 'bf16 1 t nil))))))
     c))
 
+;; Checks that cond-val is true, returning 1 on pass or signaling failure.
+(def- expect-true ((label str) (cond-val bool)) -> i64
+  (if cond-val 1 (error (cat "FAIL expect-true [" label "]"))))
+
+;; Repeats string s n times.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Tests adversarial CLI args, config parsing, manifest traversal, and hostile JSON payloads.
+(def- test-cli-and-json-security () -> i64 (!fs !fs-ro !exec !try !dyn)
+  (let* ((specs (rsc/cli-specs))
+         (ts (list 10 10))
+         (deep-json (cat (repeat-str "[" 200 nil) "1" (repeat-str "]" 200 nil)))
+         (big-arr (cat "{\"items\":[" (repeat-str "{\"dense\":[1.0,2.0],\"sparse\":[[1],[2]]}," 20 nil)
+                       "{\"dense\":[1.0,2.0],\"sparse\":[[1],[2]]}]}"))
+         (c 0)
+         (c (fx+ c (expect-ok "cli-valid" (cli/parse-args (list "--port" "0" "--bundle" "/tmp/b" "--workers" "2") specs))))
+         (c (fx+ c (expect-err "cli-unknown-flag" (cli/parse-args (list "--evil-flag" "1") specs))))
+         (c (fx+ c (expect-err "cli-neg-max-batch" (cli/parse-args (list "--max-batch" "-5") specs))))
+         (c (fx+ c (expect-err "cli-zero-workers" (cli/parse-args (list "--workers" "0") specs))))
+         (c (fx+ c (expect-err "cli-bad-port" (cli/parse-args (list "--port" "notanint") specs))))
+         (c (fx+ c (expect-err "cli-missing-val" (cli/parse-args (list "--bundle") specs))))
+         (ov-cli (cli/parse-args (list "--max-batch" "9999999999999999999999999") specs))
+         (c (fx+ c (expect-true "cli-overflow-batch-rejected-by-bounds"
+                                (and (eq (car ov-cli) 'ok)
+                                     (not (rsc/int-in-bounds-p (get (cdr ov-cli) "max-batch") 1 4096))))))
+         (c (fx+ c (expect-ok "engine-cpu-legacy" (rsc/resolve-engine "legacy" "none" "cpu"))))
+         (c (fx+ c (expect-ok "engine-cpu-int8" (rsc/resolve-engine "fused" "int8" "cpu"))))
+         (c (fx+ c (expect-ok "engine-cuda-fp32" (rsc/resolve-engine "legacy" "none" "cuda"))))
+         (c (fx+ c (expect-err "engine-bad-backend" (rsc/resolve-engine "legacy" "none" "bogus"))))
+         (c (fx+ c (expect-err "engine-empty-backend" (rsc/resolve-engine "legacy" "none" ""))))
+         (c (fx+ c (expect-err "engine-bad-engine" (rsc/resolve-engine "evil" "none" "cpu"))))
+         (c (fx+ c (expect-err "engine-bad-quant" (rsc/resolve-engine "fused" "fp2" "cpu"))))
+         (c (fx+ c (expect-err "engine-cuda-int4" (rsc/resolve-engine "fused" "int4" "cuda"))))
+         (c (fx+ c (expect-ok "i64-valid" (rsc/parse-i64-res "1152921504606846975" "t"))))
+         (c (fx+ c (expect-err "i64-overflow-hi" (rsc/parse-i64-res "1152921504606846976" "t"))))
+         (c (fx+ c (expect-err "i64-overflow-lo" (rsc/parse-i64-res "-1152921504606846977" "t"))))
+         (c (fx+ c (expect-err "i64-nonnum" (rsc/parse-i64-res "12abc" "t"))))
+         (c (fx+ c (expect-err "json-deep-nest" (rs/parse-predict-request-opts deep-json 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-nan" (rs/parse-predict-request-opts "{\"items\":[{\"dense\":[NaN,1.0],\"sparse\":[[0],[0]]}]}" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-inf" (rs/parse-predict-request-opts "{\"items\":[{\"dense\":[Infinity,1.0],\"sparse\":[[0],[0]]}]}" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-wrong-type" (rs/parse-predict-request-opts "{\"items\":42}" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-missing-items" (rs/parse-predict-request-opts "{}" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-truncated" (rs/parse-predict-request-opts "{\"items\":[{\"dense\":[1.0" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-too-many-items" (rs/parse-predict-request-opts big-arr 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-neg-sparse" (rs/parse-predict-request-opts "{\"items\":[{\"dense\":[1.0,2.0],\"sparse\":[[-1],[0]]}]}" 2 2 16 ts))))
+         (c (fx+ c (expect-err "json-oob-sparse" (rs/parse-predict-request-opts "{\"items\":[{\"dense\":[1.0,2.0],\"sparse\":[[10],[0]]}]}" 2 2 16 ts)))))
+    (sh/with-temp-dir "m32-rec-trav"
+      (lambda ((tmp str)) -> i64
+        (let* ((schema (rs/make-serveschema 'dlrm 1 (list "t0") (list 10) 1 1 0))
+               (c0 (fx+ (expect-true "safe-rel-double-dot-name" (rsc/safe-manifest-rel-path-p "v1..idx"))
+                        (fx+ (expect-true "safe-rel-sub-double-dot-name" (rsc/safe-manifest-rel-path-p "sub/v1..idx"))
+                             (fx+ (expect-true "safe-rel-reject-mid-dotdot" (not (rsc/safe-manifest-rel-path-p "a/../b")))
+                                  (fx+ (expect-true "safe-rel-reject-lead-dotdot" (not (rsc/safe-manifest-rel-path-p "../evil.idx")))
+                                       (fx+ (expect-true "safe-rel-reject-dotdot" (not (rsc/safe-manifest-rel-path-p "..")))
+                                            (fx+ (expect-true "safe-rel-reject-abs" (not (rsc/safe-manifest-rel-path-p "/etc/passwd")))
+                                                 (expect-true "safe-rel-reject-bslash" (not (rsc/safe-manifest-rel-path-p "sub\\evil.idx"))))))))))
+               (_w0 (write-file (sh/path-join tmp "manifest.json")
+                                "{\"recommend\":{\"ann_index\":\"v1..idx\",\"candidate_feature\":0}}"))
+               (c0b (expect-ok "recommend-manifest-v1-double-dot-ok" (rsc/resolve-recommend! tmp "" -1 schema 8)))
+               (_w1 (write-file (sh/path-join tmp "manifest.json")
+                                "{\"recommend\":{\"ann_index\":\"a/../b\",\"candidate_feature\":0}}"))
+               (c1 (expect-err "recommend-manifest-dotdot-seg" (rsc/resolve-recommend! tmp "" -1 schema 8)))
+               (_w2 (write-file (sh/path-join tmp "manifest.json")
+                                "{\"recommend\":{\"ann_index\":\"/etc/passwd\",\"candidate_feature\":0}}"))
+               (c2 (expect-err "recommend-manifest-abs" (rsc/resolve-recommend! tmp "" -1 schema 8)))
+               (_w3 (write-file (sh/path-join tmp "manifest.json")
+                                "{\"recommend\":{\"ann_index\":\"sub\\\\evil.idx\",\"candidate_feature\":0}}"))
+               (c3 (expect-err "recommend-manifest-bslash" (rsc/resolve-recommend! tmp "" -1 schema 8))))
+          (fx+ c (fx+ c0 (fx+ c0b (fx+ c1 (fx+ c2 c3))))))))))
+
+;; Tests serve_pool two-phase hot-reload FSM edge cases and recsys_serve_pool LRU handle conservation.
+(def- test-pool-and-reload-fsm () -> i64
+  (let* ((ps0 (sp/pool-init 3 2 (list "unix" "unix" "unix") 1))
+         (tx0 (sp/reload-begin 1 "/tmp/v2" 2 (list 0 1 2)))
+         (tx1 (sp/reload-record-stage-ok (sp/reload-record-stage-ok tx0 0) 1))
+         (tx-err (sp/reload-record-stage-err tx1 "worker 2 oom"))
+         (tx-err-empty (sp/reload-record-stage-err tx1 ""))
+         (tx-err-empty-after (sp/reload-record-stage-ok tx-err-empty 2))
+         (tx-err-after (sp/reload-record-stage-ok tx-err 2))
+         (tx-err-dr (sp/reload-enter-draining tx-err-after))
+         (tx-err-cm (sp/reload-enter-committing tx-err-dr))
+         (tx-ok-st (sp/reload-record-stage-ok tx1 2))
+         (tx-ok-dr (sp/reload-enter-draining tx-ok-st))
+         (tx-ok-cm (sp/reload-enter-committing tx-ok-dr))
+         (tx-cm-err (sp/reload-record-stage-err tx-ok-cm "late commit fault"))
+         (tx-cm-err-ok (sp/reload-record-commit-ok tx-cm-err 0))
+         (tx-ok-done (sp/reload-record-commit-ok (sp/reload-record-commit-ok (sp/reload-record-commit-ok tx-ok-cm 0) 1) 2))
+         (ps-v2 (sp/pool-update-all-versions ps0 2))
+         (sel1 (sp/pool-select-worker ps0))
+         (wid1 (if (null sel1) (error "pool-select-worker returned nil") (car sel1)))
+         (ps-s1 (if (null sel1) ps0 (cdr sel1)))
+         (ps-rel (sp/pool-release-worker ps-s1 wid1 t))
+         (ps-rel0 (sp/pool-release-worker ps-rel wid1 nil))
+         (rp0 (cdr (rsp/serve-pool-init (list 1 2 4 8) 2)))
+         (ra1 (rsp/serve-pool-admit rp0 1 101))
+         (rp1 (cdr (cdr ra1)))
+         (ra2 (rsp/serve-pool-admit rp1 2 102))
+         (rp2 (cdr (cdr ra2)))
+         (rp-cf (rsp/serve-pool-record-compile-failure rp2))
+         (ra3 (rsp/serve-pool-admit rp-cf 4 104))
+         (rp3 (cdr (cdr ra3)))
+         (c 0)
+         (c (fx+ c (expect-true "pool-init-v1-unif" (sp/pool-all-versions-match-p ps0 1))))
+         (c (fx+ c (expect-true "reload-err-blocks-stage-ok" (equal (sp/reloadtxn-staged-ok tx-err) (sp/reloadtxn-staged-ok tx-err-after)))))
+         (c (fx+ c (expect-true "reload-empty-err-fail-closed" (fx> (len (sp/reloadtxn-failed-msg tx-err-empty)) 0))))
+         (c (fx+ c (expect-true "reload-empty-err-blocks-complete" (not (sp/reload-stage-complete-p tx-err-empty-after)))))
+         (c (fx+ c (expect-true "reload-err-blocks-draining" (eq (sp/reloadtxn-phase tx-err-dr) 'staging))))
+         (c (fx+ c (expect-true "reload-err-blocks-committing" (eq (sp/reloadtxn-phase tx-err-cm) 'staging))))
+         (c (fx+ c (expect-true "reload-ok-draining" (eq (sp/reloadtxn-phase tx-ok-dr) 'draining))))
+         (c (fx+ c (expect-true "reload-ok-committing" (eq (sp/reloadtxn-phase tx-ok-cm) 'committing))))
+         (c (fx+ c (expect-true "reload-cm-err-blocks-commit-ok" (null (sp/reloadtxn-committed-ok tx-cm-err-ok)))))
+         (c (fx+ c (expect-true "reload-cm-err-not-complete" (not (sp/reload-commit-complete-p tx-cm-err-ok)))))
+         (c (fx+ c (expect-true "reload-ok-complete" (sp/reload-commit-complete-p tx-ok-done))))
+         (c (fx+ c (expect-true "pool-commit-v2-unif" (sp/pool-all-versions-match-p ps-v2 2))))
+         (c (fx+ c (expect-true "pool-select-inflight-1" (fx= (sp/pool-total-inflight ps-s1) 1))))
+         (c (fx+ c (expect-true "pool-release-inflight-0" (fx= (sp/pool-total-inflight ps-rel) 0))))
+         (c (fx+ c (expect-true "pool-release-clamp-0" (fx= (sp/pool-total-inflight ps-rel0) 0))))
+         (c (fx+ c (expect-true "lru-compile-fail-keeps-buckets" (equal (rsp/serve-pool-cached-buckets rp2) (rsp/serve-pool-cached-buckets rp-cf)))))
+         (c (fx+ c (expect-true "lru-evict-victim-101" (fx= (car (cdr ra3)) 101))))
+         (c (fx+ c (expect-true "lru-cap-bound-2" (fx<= (rsp/serve-pool-active-entries rp3) 2))))
+         (c (fx+ c (expect-ok "pad-indices-zerocopy" (rsp/serve-pool-pad-indices-i64 (i64-vec-make 2 0) 2))))
+         (c (fx+ c (expect-err "pad-indices-oom-bomb" (rsp/serve-pool-pad-indices-i64 (i64-vec-make 2 0) 1000000000))))
+         (c (fx+ c (expect-ok "pad-offsets-i64-zerocopy" (rsp/serve-pool-pad-offsets-i64 (i64-vec-make 2 0) 1 1 1))))
+         (c (fx+ c (expect-err "pad-offsets-i64-oom-bomb" (rsp/serve-pool-pad-offsets-i64 (i64-vec-make 2 0) 1 1 40000000))))
+         (c (fx+ c (expect-ok "pad-offsets-i32-zerocopy" (rsp/serve-pool-pad-offsets-i32 (i32-vec-make 2 0) 1 1 1))))
+         (c (fx+ c (expect-err "pad-offsets-i32-oom-bomb" (rsp/serve-pool-pad-offsets-i32 (i32-vec-make 2 0) 1 1 40000000)))))
+    c))
+
+;; Marks sample indices visited in [start, end) into counts !i64-vec.
+(def- mark-range-loop ((perm i64-vec) (i i64) (end i64) (counts !i64-vec)) -> !i64-vec
+  (if (fx>= i end)
+    counts
+    (let* ((sid (i64-vec-ref perm i))
+           (cur (i64-vec-ref counts sid))
+           ((c1 !i64-vec) (i64-vec-set counts sid (fx+ cur 1))))
+      (mark-range-loop perm (fx+ i 1) end c1))))
+
+;; Marks stride-shard w out of W for pre (< kw) and post (>= kw) into counts !i64-vec.
+(def- mark-shard-loop ((perm i64-vec) (n i64) (pos i64) (w i64) (nw i64) (kw i64)
+                       (local-i i64) (counts !i64-vec)) -> !i64-vec
+  (cond
+    ((fx>= pos n) counts)
+    ((fx= (fxmod pos nw) w)
+     (let* ((sid (i64-vec-ref perm pos))
+            (cur (i64-vec-ref counts sid))
+            ((c1 !i64-vec) (i64-vec-set counts sid (fx+ cur 1))))
+       (mark-shard-loop perm n (fx+ pos 1) w nw kw (fx+ local-i 1) c1)))
+    (t (mark-shard-loop perm n (fx+ pos 1) w nw kw local-i counts))))
+
+;; Checks that every entry in counts[0..n) is strictly 1 (zero skipped, zero duplicated).
+(def- all-ones-p ((counts i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref counts i) 1)) nil)
+    (t (all-ones-p counts (fx+ i 1) n))))
+
+;; Verifies single-worker mid-epoch split conservation at cursor k.
+(def- verify-split-conservation ((n i64) (seed i64) (epoch i64) (k i64)) -> i64
+  (let* ((rp (dl/recsys-epoch-perm n seed epoch t))
+         (perm (cdr rp))
+         (cnt (let* (((c0 !i64-vec) (i64-vec-make n 0))
+                     ((c1 !i64-vec) (mark-range-loop perm 0 k c0)))
+                (mark-range-loop perm k n c1))))
+    (expect-true (cat "dl-split-n" (str n) "-k" (str k)) (all-ones-p cnt 0 n))))
+
+;; Marks all W shards into counts !i64-vec.
+(def- mark-all-shards ((perm i64-vec) (n i64) (w i64) (nw i64) (counts !i64-vec)) -> !i64-vec
+  (if (fx>= w nw)
+    counts
+    (let (((c1 !i64-vec) (mark-shard-loop perm n 0 w nw (fx/ n (fx* nw 2)) 0 counts)))
+      (mark-all-shards perm n (fx+ w 1) nw c1))))
+
+;; Verifies multi-shard mid-epoch checkpoint resume conservation across W shards.
+(def- verify-shard-conservation ((n i64) (nw i64) (seed i64) (epoch i64)) -> i64
+  (let* ((perm (cdr (dl/recsys-epoch-perm n seed epoch t)))
+         (cnt (let (((c0 !i64-vec) (i64-vec-make n 0)))
+                (mark-all-shards perm n 0 nw c0))))
+    (expect-true (cat "dl-shards-n" (str n) "-w" (str nw)) (all-ones-p cnt 0 n))))
+
+;; Tests recsys_dataloader epoch permutation bounds and mid-epoch checkpoint resume conservation.
+(def- test-dataloader-checkpoint-resume () -> i64
+  (let* ((c 0)
+         (c (fx+ c (expect-err "perm-n-0" (dl/recsys-epoch-perm 0 42 0 t))))
+         (c (fx+ c (expect-err "perm-n-oom" (dl/recsys-epoch-perm 40000000 42 0 t))))
+         (c (fx+ c (expect-err "perm-ep-neg" (dl/recsys-epoch-perm 16 42 -1 t))))
+         (c (fx+ c (verify-split-conservation 17 42 0 0)))
+         (c (fx+ c (verify-split-conservation 17 42 0 7)))
+         (c (fx+ c (verify-split-conservation 17 42 0 17)))
+         (c (fx+ c (verify-split-conservation 64 99 3 1)))
+         (c (fx+ c (verify-split-conservation 64 99 3 32)))
+         (c (fx+ c (verify-split-conservation 64 99 3 63)))
+         (c (fx+ c (verify-shard-conservation 17 3 7 1)))
+         (c (fx+ c (verify-shard-conservation 64 4 13 2)))
+         (c (fx+ c (verify-shard-conservation 100 4 55 5))))
+    c))
+
+;; Pure-Alien ACR raw-TCP HTTP/1.1 probe helper definitions.
+(def- raw-http-probe-helpers () -> str
+  (bytes-concat
+    (list
+      "(import acr_net :as net)\n"
+      "(import str :as strx)\n"
+      "(def- write-all ((fd i64) (s str) (off i64)) -> bool !io\n"
+      "  (if (fx>= off (len s)) t\n"
+      "    (let ((w (net/acr-tcp-write-opt fd (sub s off (len s)) 2000)))\n"
+      "      (if (or (null w) (fx<= w 0)) nil (write-all fd s (fx+ off w))))))\n"
+      "(def- read-resp ((fd i64) (tmo i64) (acc (list str))) -> str !io\n"
+      "  (let ((ch (net/acr-tcp-read-opt fd 4096 tmo)))\n"
+      "    (if (or (null ch) (fx= (len ch) 0)) (bytes-concat (reverse acc))\n"
+      "      (let ((s (bytes-concat (reverse (cons ch acc)))))\n"
+      "        (if (or (fx>= (len s) 16384) (strx/contains s \"\\r\\n\\r\\n\")) s\n"
+      "          (read-resp fd 200 (cons ch acc)))))))\n"
+      "(def- parse-status ((resp str)) -> i64\n"
+      "  (if (or (fx< (len resp) 12) (not (strx/starts-with resp \"HTTP/1.\"))) 0\n"
+      "    (let ((st (strx/parse-int-strict (sub resp 9 12))))\n"
+      "      (if (null st) 0 st))))\n"
+      "(def- send-raw-resp ((port i64) (payload str) (tmo i64)) -> str !io\n"
+      "  (let ((fd (net/acr-tcp-connect-opt \"127.0.0.1\" port 2000)))\n"
+      "    (if (null fd) \"\"\n"
+      "      (let* ((_w (write-all fd payload 0))\n"
+      "             (resp (read-resp fd tmo nil))\n"
+      "             (_c (net/acr-tcp-close fd)))\n"
+      "        resp))))\n"
+      "(def- send-raw ((port i64) (payload str) (tmo i64)) -> i64 !io\n"
+      "  (parse-status (send-raw-resp port payload tmo)))\n"
+      "(def- framing-400-p ((resp str)) -> bool\n"
+      "  (let ((lo (string-downcase resp)))\n"
+      "    (and (fx= (parse-status resp) 400)\n"
+      "         (strx/contains lo \"text/plain\")\n"
+      "         (strx/contains lo \"connection: close\"))))\n"
+      "(def- open-slowloris-loop ((port i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !io\n"
+      "  (if (fx>= i n) acc\n"
+      "    (let ((fd (net/acr-tcp-connect-opt \"127.0.0.1\" port 2000)))\n"
+      "      (if (null fd) acc\n"
+      "        (let* ((p (if (fx= (fxmod i 2) 0)\n"
+      "                    \"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Slow: \"\n"
+      "                    \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 100\\r\\n\\r\\n{\\\"items\\\":\"))\n"
+      "               (_w (write-all fd p 0)))\n"
+      "          (open-slowloris-loop port (fx+ i 1) n (cons fd acc)))))))\n"
+      "(def- close-fds-loop ((fds (list i64))) -> i64 !io\n"
+      "  (if (null fds) 0 (progn (net/acr-tcp-close (car fds)) (close-fds-loop (cdr fds)))))\n"
+      "(def- repeat-s ((s str) (n i64) (acc (list str))) -> str\n"
+      "  (if (fx<= n 0) (bytes-concat acc) (repeat-s s (fx- n 1) (cons s acc))))\n"
+      "(def- mk-post ((path str) (body str)) -> str\n"
+      "  (cat \"POST \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: \"\n"
+      "       (str (len body)) \"\\r\\nConnection: close\\r\\n\\r\\n\" body))\n"
+      "(def- mk-get ((path str)) -> str\n"
+      "  (cat \"GET \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"))\n"
+      "(def- chk ((name str) (ok bool)) -> i64 !io\n"
+      "  (if ok 1 (progn (print-err (cat \"PROBE_FAIL: \" name)) (error (cat \"PROBE_FAIL: \" name)))))\n"
+      "(def- reject-4xx-p ((st i64)) -> bool\n"
+      "  (or (fx= st 400) (fx= st 408) (fx= st 413) (fx= st 414) (fx= st 431) (fx= st 501)))\n"
+      "(def- reject-or-close-p ((st i64)) -> bool\n"
+      "  (or (fx= st 0) (reject-4xx-p st)))\n"
+      "(def- fd-loop ((port i64) (i i64) (n i64) (good-body str)) -> i64 !io\n"
+      "  (if (fx>= i n) n\n"
+      "    (let* ((m (fxmod i 3))\n"
+      "           (resp (cond\n"
+      "                   ((fx= m 0) (send-raw-resp port (mk-get \"/healthz\") 1000))\n"
+      "                   ((fx= m 1) (send-raw-resp port (mk-post \"/v1/predict\" good-body) 2000))\n"
+      "                   (t (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: \" (str (len good-body)) \"\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n\" good-body) 500))))\n"
+      "           (_ok (cond\n"
+      "                  ((fx= m 0) (chk \"fd-loop-healthz\" (fx= (parse-status resp) 200)))\n"
+      "                  ((fx= m 1) (chk \"fd-loop-predict\" (fx= (parse-status resp) 200)))\n"
+      "                  (t (chk \"fd-loop-smuggle\" (framing-400-p resp))))))\n"
+      "      (fd-loop port (fx+ i 1) n good-body))))\n")))
+
+;; Pure-Alien ACR raw-TCP HTTP/1.1 probe main entrypoint source.
+(def- raw-http-probe-main () -> str
+  (bytes-concat
+    (list
+      "(def xa-cli-main () -> i64 (!io !actors)\n"
+      "  (let* ((args (sys-argv))\n"
+      "         (port (strx/parse-int-strict (nth 1 args)))\n"
+      "         (mode (nth 2 args))\n"
+      "         (good-body \"{\\\"items\\\":[{\\\"dense\\\":[1.0],\\\"sparse\\\":[[0]]}]}\")\n"
+      "         (gb-len (str (len good-body))))\n"
+      "    (cond\n"
+      "      ((equal mode \"shutdown\")\n"
+      "       (let ((st (send-raw port (mk-post \"/v1/shutdown\" \"{}\") 2000)))\n"
+      "         (print (cat \"SHUTDOWN=\" (str st))) 0))\n"
+      "      ((equal mode \"fd-burst\")\n"
+      "       (let ((n (fd-loop port 0 54 good-body)))\n"
+      "         (print (cat \"FD_BURST=\" (str n))) 0))\n"
+      "      (t\n"
+      "       (let* ((c 0)\n"
+      "              (c (fx+ c (chk \"baseline-healthz\" (fx= (send-raw port (mk-get \"/healthz\") 2000) 200))))\n"
+      "              (c (fx+ c (chk \"baseline-predict\" (fx= (send-raw port (mk-post \"/v1/predict\" good-body) 2000) 200))))\n"
+      "              ;; 1. Request smuggling (RFC 9112) with valid JSON bodies so regressions would yield 200\n"
+      "              (c (fx+ c (chk \"smuggle-cl-te\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: \" gb-len \"\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n\" good-body) 1000)))))\n"
+      "              (c (fx+ c (chk \"smuggle-dup-cl-diff\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: \" gb-len \"\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\n\" good-body) 1000)))))\n"
+      "              (c (fx+ c (chk \"smuggle-dup-cl-same\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: \" gb-len \"\\r\\nContent-Length: \" gb-len \"\\r\\nConnection: close\\r\\n\\r\\n\" good-body) 1000)))))\n"
+      "              ;; 2. Malformed chunked transfer-encoding (status 0 allowed only on intentional truncation)\n"
+      "              (c (fx+ c (chk \"chunk-neg\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n-1\\r\\n\" good-body \"\\r\\n0\\r\\n\\r\\n\") 1000)))))\n"
+      "              (c (fx+ c (chk \"chunk-bad-hex\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\nZZZ\\r\\n\" good-body \"\\r\\n0\\r\\n\\r\\n\") 1000)))))\n"
+      "              (c (fx+ c (chk \"chunk-no-crlf\" (framing-400-p (send-raw-resp port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n26\\r\\n\" good-body \"0\\r\\n\\r\\n\") 1000)))))\n"
+      "              (c (fx+ c (chk \"chunk-trunc\" (reject-or-close-p (send-raw port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n26\\r\\n\" (sub good-body 0 10)) 1000)))))\n"
+      "              ;; 3. Oversized request line (> 64 KiB), headers, and body\n"
+      "              (big-line (cat \"GET /\" (repeat-s \"aaaaaaaaaa\" 7000 nil) \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"))\n"
+      "              (c (fx+ c (chk \"oversized-req-line\" (reject-4xx-p (send-raw port big-line 1000)))))\n"
+      "              (big-hdrs (cat \"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\" (repeat-s \"X-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\r\\n\" 900 nil) \"Connection: close\\r\\n\\r\\n\"))\n"
+      "              (c (fx+ c (chk \"oversized-headers\" (reject-4xx-p (send-raw port big-hdrs 1000)))))\n"
+      "              (c (fx+ c (chk \"oversized-body-cl\" (fx= (send-raw port (cat \"POST /v1/predict HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: 99999999\\r\\nConnection: close\\r\\n\\r\\n\" good-body) 1000) 413))))\n"
+      "              ;; 4. Concurrent Slowloris: hold 16 partial connections open while probing /healthz and /v1/predict\n"
+      "              (held (open-slowloris-loop port 0 16 nil))\n"
+      "              (c (fx+ c (chk \"slowloris-held-16\" (fx= (len held) 16))))\n"
+      "              (c (fx+ c (chk \"during-slowloris-healthz\" (fx= (send-raw port (mk-get \"/healthz\") 2000) 200))))\n"
+      "              (c (fx+ c (chk \"during-slowloris-predict\" (fx= (send-raw port (mk-post \"/v1/predict\" good-body) 2000) 200))))\n"
+      "              (_cl (close-fds-loop held))\n"
+      "              ;; 5. Hostile JSON payloads over live HTTP\n"
+      "              (c (fx+ c (chk \"http-json-nan\" (fx= (send-raw port (mk-post \"/v1/predict\" \"{\\\"items\\\":[{\\\"dense\\\":[NaN],\\\"sparse\\\":[[0]]}]}\") 1000) 400))))\n"
+      "              (c (fx+ c (chk \"http-json-inf\" (fx= (send-raw port (mk-post \"/v1/predict\" \"{\\\"items\\\":[{\\\"dense\\\":[Infinity],\\\"sparse\\\":[[0]]}]}\") 1000) 400))))\n"
+      "              (deep (cat (repeat-s \"[\" 200 nil) \"1\" (repeat-s \"]\" 200 nil)))\n"
+      "              (c (fx+ c (chk \"http-json-deep\" (fx= (send-raw port (mk-post \"/v1/predict\" deep) 1000) 400))))\n"
+      "              (c (fx+ c (chk \"http-json-wrong-type\" (fx= (send-raw port (mk-post \"/v1/predict\" \"{\\\"items\\\":42}\") 1000) 400))))\n"
+      "              (huge-b (cat \"{\\\"items\\\":[\" (repeat-s \"{\\\"dense\\\":[1.0],\\\"sparse\\\":[[0]]},\" 16 nil) \"{\\\"dense\\\":[1.0],\\\"sparse\\\":[[0]]}]}\"))\n"
+      "              (c (fx+ c (chk \"http-json-huge-batch\" (fx= (send-raw port (mk-post \"/v1/predict\" huge-b) 1000) 400))))\n"
+      "              (c (fx+ c (chk \"post-hostile-healthz\" (fx= (send-raw port (mk-get \"/healthz\") 2000) 200))))\n"
+      "              (c (fx+ c (chk \"post-hostile-predict\" (fx= (send-raw port (mk-post \"/v1/predict\" good-body) 2000) 200)))))\n"
+      "         (print (cat \"HTTP_FUZZ_CHECKS=\" (str c))) 0)))))\n")))
+
+;; Assembles the pure-Alien ACR raw-TCP HTTP/1.1 adversarial fuzzer probe source.
+(def- raw-http-probe-source () -> str
+  (cat (raw-http-probe-helpers) (raw-http-probe-main)))
+
+;; Polls port-file until serve_recsys writes its bound ephemeral TCP port.
+(def- wait-port-file! ((pfile str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (cond
+    ((fx<= tries 0) -1)
+    ((sh/file-p pfile)
+     (let* ((raw (strx/trim (read-file pfile)))
+            (p (strx/parse-int-strict raw)))
+       (if (and (not (null p)) (fx> p 0))
+         p
+         (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file! pfile (fx- tries 1))))))
+    (t
+     (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file! pfile (fx- tries 1))))))
+
+;; Counts open file descriptors in /proc/<pid>/fd, or -1 if unavailable.
+(def- count-proc-fds! ((pid-i i64)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-readdir (cat "/proc/" (str pid-i) "/fd"))))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (len (at r 1)) -1)))
+
+;; Returns true when /proc/<pid>/stat is absent or reports zombie state ") Z ".
+(def- proc-exited-or-zombie-p ((stat-p str)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p stat-p))
+    t
+    (let ((r (xa-try (lambda () (read-file stat-p)))))
+      (if (not (eq (at r 0) 'ok))
+        t
+        (fx>= (string-find (str (at r 1)) ") Z " 0) 0)))))
+
+;; Polls /proc/<os-pid>/stat until exit, zombie state, or deadline; sends SIGKILL before reaping ph.
+(def- reap-server-bounded! ((ph any) (os-pid i64) (tries i64)) -> bool (!fs-ro !exec !try)
+  (let ((stat-p (cat "/proc/" (str os-pid) "/stat")))
+    (cond
+      ((or (fx<= os-pid 0) (proc-exited-or-zombie-p stat-p))
+       (xa-try (lambda () (proc-wait ph)))
+       t)
+      ((fx<= tries 0)
+       (rsc/kill-pid-9! os-pid)
+       (xa-try (lambda () (proc-wait ph)))
+       t)
+      (t
+       (sh/exec-cmd (list "sleep" "0.05") "")
+       (reap-server-bounded! ph os-pid (fx- tries 1))))))
+
+;; Extracts a positive integer following prefix in stdout lines, or -1 if absent.
+(def- parse-prefixed-count ((out str) (prefix str)) -> i64
+  (let ((idx (string-find out prefix 0)))
+    (if (fx< idx 0)
+      -1
+      (let* ((start (fx+ idx (len prefix)))
+             (nl (string-find out "\n" start))
+             (end (if (fx< nl 0) (len out) nl))
+             (v (strx/parse-int-strict (strx/trim (sub out start end)))))
+        (if (null v) -1 v)))))
+
+;; Runs live HTTP/1.1 loopback adversarial fuzzing and FD-leak regression against serve_recsys.
+(def- test-live-http-fuzz! () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let ((rt-res (rsc/resolve-rt-bin! "")))
+    (if (eq (car rt-res) 'err)
+      (progn (print (cat "[SKIP] live HTTP fuzzing: " (str (cdr rt-res)))) 0)
+      (sh/with-temp-dir "m32-http-fuzz"
+        (lambda ((tmp str)) -> i64
+          (let* ((rt-bin (str (cdr rt-res)))
+                 (bdir (sh/path-join tmp "bundle"))
+                 (_mk (sh/mkdir-p bdir))
+                 (vp (make-valid-bundle-pair))
+                 (_w1 (write-file (sh/path-join bdir "manifest.json") (car vp)))
+                 (_w2 (write-file (sh/path-join bdir "weights.safetensors") (cdr vp)))
+                 (srv-bin (sh/path-join tmp "serve_recsys"))
+                 (probe-src (sh/path-join tmp "http_probe.aln"))
+                 (probe-bin (sh/path-join tmp "http_probe"))
+                 (_wp (write-file probe-src (raw-http-probe-source)))
+                 (c1 (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                    "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) ""))
+                 (_ok1 (expect-true (cat "compile-serve-recsys: " (at c1 2)) (fx= (at c1 0) 0)))
+                 (c2 (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                    "--file" probe-src "--bin" probe-bin) ""))
+                 (_ok2 (expect-true (cat "compile-http-probe: " (at c2 2)) (fx= (at c2 0) 0)))
+                 (pfile (sh/path-join tmp "port.txt"))
+                 (launch (list "/bin/sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "serve_recsys"
+                               srv-bin "--port" "0" "--port-file" pfile "--bundle" bdir
+                               "--rt-bin" rt-bin "--workers" "1" "--max-batch" "8" "--max-wait-ms" "1"))
+                 (ph (proc-spawn launch))
+                 (pid-line (strx/trim (proc-read-line ph)))
+                 (srv-pid (let ((p (strx/parse-int-strict pid-line))) (if (null p) 0 p)))
+                 (port (wait-port-file! pfile 200)))
+            (if (or (fx<= port 0) (fx<= srv-pid 0))
+              (progn
+                (reap-server-bounded! ph srv-pid 0)
+                (error "FAIL live-http-fuzz: serve_recsys failed to bind ephemeral port"))
+              (let* ((run-res
+                       (xa-try
+                         (lambda ()
+                           (let* ((fd-base (count-proc-fds! srv-pid))
+                                  (r-fuzz (sh/exec-timeout 30 nil (list probe-bin (str port) "fuzz") ""))
+                                  (_sl0 (sh/exec-cmd (list "sleep" "0.15") ""))
+                                  (fd-after-fuzz (count-proc-fds! srv-pid))
+                                  (r-burst (sh/exec-timeout 30 nil (list probe-bin (str port) "fd-burst") ""))
+                                  (_sl1 (sh/exec-cmd (list "sleep" "0.15") ""))
+                                  (fd-after-burst (count-proc-fds! srv-pid))
+                                  (_sd (sh/exec-timeout 10 nil (list probe-bin (str port) "shutdown") ""))
+                                  (fuzz-n (parse-prefixed-count (at r-fuzz 1) "HTTP_FUZZ_CHECKS="))
+                                  (c 0)
+                                  (c (fx+ c (expect-true (cat "live-http-fuzz: " (at r-fuzz 1) (at r-fuzz 2)) (fx= (at r-fuzz 0) 0))))
+                                  (c (fx+ c (expect-true (cat "live-http-fuzz-count: " (at r-fuzz 1)) (fx> fuzz-n 0))))
+                                  (c (fx+ c (expect-true (cat "live-http-no-fd-leak-slowloris base=" (str fd-base) " after=" (str fd-after-fuzz))
+                                                         (or (fx< fd-base 0) (fx<= fd-after-fuzz (fx+ fd-base 4))))))
+                                  (c (fx+ c (expect-true (cat "live-http-fd-burst: " (at r-burst 1) (at r-burst 2)) (fx= (at r-burst 0) 0))))
+                                  (c (fx+ c (expect-true (cat "live-http-no-fd-leak-burst base=" (str fd-base) " after=" (str fd-after-burst))
+                                                         (or (fx< fd-base 0) (fx<= fd-after-burst (fx+ fd-base 4)))))))
+                             (fx+ c fuzz-n)))))
+                     (_close (xa-try (lambda () (proc-write ph nil))))
+                     (_reap (reap-server-bounded! ph srv-pid 60)))
+                (if (eq (at run-res 0) 'ok)
+                  (at run-res 1)
+                  (error (str (at run-res 1))))))))))))
+
 ;; Entrypoint executing all RecSys adversarial security and fuzz checks.
-(def main () -> i64 !io
+(def main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (let* ((c1 (test-codec-arec))
          (c2 (test-codec-ares-and-helpers))
          (c3 (test-bundle-security))
          (c4 (test-dataloader-security))
-         (tot (fx+ (fx+ c1 c2) (fx+ c3 c4))))
+         (c5 (test-cli-and-json-security))
+         (c6 (test-pool-and-reload-fsm))
+         (c7 (test-dataloader-checkpoint-resume))
+         (c8 (test-live-http-fuzz!))
+         (tot (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ c7 c8)))))
     (print (cat "M32_RECSYS_SECURITY_FUZZ_OK (" (str tot) " checks passed)"))
     0))

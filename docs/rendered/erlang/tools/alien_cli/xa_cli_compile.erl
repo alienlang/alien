@@ -2454,7 +2454,7 @@ xac_run_built(Opts, BinPath, TmpBin, UsedBackend, T0) ->
             end
     end.
 
-%% Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+%% Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 % -spec xac_acr_obj_target_p(xac_opts()) -> boolean().
 xac_acr_obj_target_p(Opts) ->
     case xac_apple_target_p(Opts) of
@@ -2463,7 +2463,7 @@ xac_acr_obj_target_p(Opts) ->
             case xac_android_target_p(Opts) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case al_truthy(xac_effective_lib_p(Opts)) of
+                    case (al_truthy(xac_effective_lib_p(Opts)) orelse al_truthy(xac_obj_mode_p(Opts))) of
                         true ->
                             case (xac_target_name(Opts) =:= "x86-64-linux") of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;

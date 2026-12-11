@@ -1236,7 +1236,7 @@ function xaBeWasmMchkAffInst(ins: unknown, aff: unknown): unknown {
     if ((al_equal(op, "l.val.bits") ||
       al_equal(op, "l.val.from.i64") ||
       al_equal(op, "l.mov") ||
-      (al_equal(op, "l.fix.word") && (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") === null))))) {
+      (al_equal(op, "l.fix.word") && al_truthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0"))))) {
       if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
         const vn = al_str(xaAirVOpArg1(head(args)));
         const p = (aff.get(vn) ?? null);

@@ -149,26 +149,27 @@
                        ((res/Ok b) b) ((res/Err _) (error "wrap admf"))))
              (s-admd (match (sseg/search-del-wrap-adms fp sver 1 1 1 1 admd)
                        ((res/Ok b) b) ((res/Err _) (error "wrap admd"))))
-             ;; 2. Build ADRS v2 row segment for the exact same nrows rows.
+             ;; 2. Build ADMS v2 + ADRS v2 row segment for the exact same nrows rows (lazy-block row reopen).
              (rows (gen-search-rows vocab 1 nrows 305419896 nil))
              (adrs (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))
                      ((res/Ok b) b) ((res/Err _) (error "row-seg-encode-v2"))))
-             (s-rows (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp sver 0 0 1 (len adrs) 1) adrs)
-                       ((res/Ok b) b) ((res/Err _) (error "wrap adrs"))))
-             ;; 3. Build clean log-2.adml (first_lsn=2 above cut=1) and manifest.1 (gen=2).
+             (s-rows (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp sver 0 0 1 (len adrs) 1) adrs)
+                       ((res/Ok b) b) ((res/Err _) (error "wrap adrs v2"))))
+             ;; 3. Build clean log-2.adml (first_lsn=2 above cut=1) and manifest.1 (gen=2, ADMN-FEAT-ADMS-V2).
              (salt2 "87654321")
              (log2 (match (lg/adml-header-encode 2 salt2 2) ((res/Ok b) b) ((res/Err _) (error "log2 header"))))
              (se-rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len s-rows)
-                                        (bytes-crc32c s-rows 0 (fx- (len s-rows) 4)) 1 0 0))
+                                        (bytes-u32-at s-rows (fx- (len s-rows) 4)) 1 0 0))
              (se-admf (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" (len s-admf)
                                         (bytes-crc32c s-admf 0 (fx- (len s-admf) 4)) 1 1 1))
              (se-admd (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-1-2.adms" (len s-admd)
                                         (bytes-crc32c s-admd 0 (fx- (len s-admd) 4)) 1 1 1))
              (st-srch (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t))
              (le2 (sg/make-logentry 2 "log-2.adml" salt2 2 0))
-             (m1 (sg/make-manifest 2 (sg/manifest-dur-mode m0) (sg/manifest-dur-class m0)
-                                   (sg/manifest-heap-budget m0) fp sver 1 1 2
-                                   (list st-srch) (list gen-se se-rows se-admf se-admd) (list le2)))
+             (m1 (sg/make-manifest-feat 2 (sg/manifest-dur-mode m0) (sg/manifest-dur-class m0)
+                                        (sg/manifest-heap-budget m0) fp sver 1 1 2
+                                        (list st-srch) (list gen-se se-rows se-admf se-admd) (list le2)
+                                        (sg/ADMN-FEAT-ADMS-V2)))
              (m1-raw (match (sg/admn-encode m1)
                        ((res/Ok b) b)
                        ((res/Err e) (error (cat "admn-encode m1: " (sg/seg-err-msg e)))))))

@@ -191,7 +191,7 @@
     "int main(int argc,char**argv){\n"
     "  if(argc<4) return 2;\n"
     "  FILE*f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
-    "  uint8_t buf[65536]; size_t n=fread(buf,1,sizeof(buf),f); fclose(f);\n"
+    "  uint8_t buf[65537]; size_t n=fread(buf,1,sizeof(buf),f); int err=ferror(f); fclose(f); if(err) return 3;\n"
     "  if(strcmp(argv[2],\"aosa1\")==0){ printf(\"%d\\n\", aosa1_ok(buf,n)); return 0; }\n"
     "  if(strcmp(argv[2],\"blob4k\")==0){\n"
     "    if(n>4096) return 4;\n"
@@ -297,7 +297,8 @@
                                      (patch-bytes aosa1-w 96 (bytes-byte 3))
                                      (patch-bytes aosa1-w 135 (bytes-byte 16))
                                      (patch-bytes aosa1-w 136 (bytes-byte 128))
-                                     (patch-bytes aosa1-w (fx- (len aosa1-w) 1) (bytes-byte 7))))
+                                     (patch-bytes aosa1-w (fx- (len aosa1-w) 1) (bytes-byte 7))
+                                     (cat aosa1-w (mk-fill 65 (fx- 65537 (len aosa1-w)) (strbuf-new 65537)))))
                         (ok1 (diff-aosa1-loop dbin td cases 0 t))
                         (p4f (sh/path-join td "p4.bin")) (_w4 (write-file p4f pay4k))
                         (rb4 (sh/exec-cmd (list dbin p4f "blob4k" "-") ""))

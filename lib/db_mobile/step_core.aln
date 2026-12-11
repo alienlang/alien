@@ -20,7 +20,7 @@
     core-state-quarantined-p core-state-commit-vcache
     core-state-register-struct core-state-drop-struct core-state-with-r2
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p
-    core-step-msg core-step-raw core-step-raw-budget)
+    core-step-msg core-step-raw core-step-raw-budget core-fast-step-open-select)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -178,6 +178,10 @@
                          (_ (res/Ok rep)))))
                (match r1 ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se)))) ((res/Ok nr) (res/Ok nr))))))))))
 
+  ;; Prepend tid onto tids only if not equal to head (deduplicates consecutive identical tids in batches).
+  (def- cons-tid-dedup ((tid i64) (tids (list i64))) -> (list i64)
+    (if (and (not (null tids)) (fx= (car tids) tid)) tids (cons tid tids)))
+
   ;; Decode & validate ADMQ write operations against staged head + staged SyncReplica threading exact VblkResult.
   (def- decode-write-ops ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (srep (? sy/SyncReplica))
                           (xs (vec pr/Mv)) (i i64) (n i64) (pt i64)
@@ -211,7 +215,7 @@
                                  ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
                                  ((res/Ok srep1)
                                   (decode-write-ops eng (loc/put-overlay ov tid pk row) srep1 xs (fx+ i 1) n pt
-                                                    (cons op1 ops) (cons tid tids) pidxs vc1 d1))))))))
+                                                    (cons op1 ops) (cons-tid-dedup tid tids) pidxs vc1 d1))))))))
                        (t
                         (let ((ov1 (loc/put-overlay-checked eng ov tid pk row)))
                           (if (null ov1)
@@ -220,7 +224,7 @@
                               ((res/Err e) (vv/make-vblkresult vc dirty nil (res/Err e)))
                               ((res/Ok srep1)
                                (decode-write-ops eng ov1 srep1 xs (fx+ i 1) n pt
-                                                 (cons op1 ops) (cons tid tids) pidxs vc dirty)))))))))))
+                                                 (cons op1 ops) (cons-tid-dedup tid tids) pidxs vc dirty)))))))))))
               ((and (fx= k 3) (fx= (vec-len item) 4))
                (let ((pk (sc/mv-as-int (vec-ref item 2))) (ps (sc/mv-as-list (vec-ref item 3))))
                  (if (or (null pk) (null ps))
@@ -240,7 +244,7 @@
                                  ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
                                  ((res/Ok srep1)
                                   (decode-write-ops eng (loc/put-overlay ov tid pk nr) srep1 xs (fx+ i 1) n pt
-                                                    (cons op1 ops) (cons tid tids) (cons i pidxs) vc1 d1)))))))))))))
+                                                    (cons op1 ops) (cons-tid-dedup tid tids) (cons i pidxs) vc1 d1)))))))))))))
               ((and (fx= k 4) (fx= (vec-len item) 3))
                (let ((pk (sc/mv-as-int (vec-ref item 2))))
                  (if (null pk)
@@ -257,7 +261,7 @@
                               ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
                               ((res/Ok srep1)
                                (decode-write-ops eng (loc/put-overlay ov tid pk nil) srep1 xs (fx+ i 1) n pt
-                                                 (cons op1 ops) (cons tid tids) pidxs vc1 d1)))))))))))
+                                                 (cons op1 ops) (cons-tid-dedup tid tids) pidxs vc1 d1)))))))))))
               (t (vv/make-vblkresult vc dirty nil (res/Err (sc/STATUS-BAD-REQUEST)))))))
         (_ (vv/make-vblkresult vc dirty nil (res/Err (sc/STATUS-BAD-REQUEST)))))))
 
@@ -773,7 +777,9 @@
                                         ((res/Err _)
                                          (ss/core-fail-out st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))
                                                            "adms: checkpoint response exceeded ADMR limit"))
-                                        ((res/Ok _) (ss/core-ok-out st1 resp-body)))))))))))))))))))
+                                        ((res/Ok enc)
+                                         (ss/make-stepout st1 enc
+                                                          (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))))))))))))))))
             (t (loc/handle-maintain-common st eng act xs)))))))
 
   ;; SyncReplica creation hook for core OP-CREATE.
@@ -874,6 +880,10 @@
                                                            (en/stageresult-flush-before-publish sr) tids)))
                        (ss/make-stepout st1 resp nil))))))))))))))
 
+  ;; Zero-copy single-slot OP-OPEN-SELECT fast path delegated to step_open (for core, search, and full profiles).
+  (def core-fast-step-open-select ((st CoreState) (raw str) (budget i64)) -> (? StepOut)
+    (sopen/fast-step-open-select st raw budget))
+
   ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
   (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
     (let ((fast (loc/fast-step-get st raw budget)))
@@ -882,9 +892,12 @@
         (let ((fw (fast-step-core-write st raw budget)))
           (if (not (null fw))
             fw
-            (match (pr/admq-decode raw budget)
-              ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-              ((res/Ok msg) (core-step-msg st msg))))))))
+            (let ((fo (sopen/fast-step-open-select st raw budget)))
+              (if (not (null fo))
+                fo
+                (match (pr/admq-decode raw budget)
+                  ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+                  ((res/Ok msg) (core-step-msg st msg))))))))))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it cleanly.
   (def core-step-raw ((st CoreState) (raw str)) -> StepOut

@@ -1707,33 +1707,56 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                                             (Rtn =:= "rt_ext_bytes_crc32c") orelse
                                                                                                             (Rtn =:= "rt_ext_bytes_cmp_str_range")) of
                                                                                                             true -> "fix";
-                                                                                                            false -> case (Rtn =:= "rt_b_future") of
-                                                                                                                true -> "future";
-                                                                                                                false -> case ((Rtn =:= "rt_b_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_length") orelse
-                                                                                                                    (Rtn =:= "rt_b_i64_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_f64_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_i32_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_f32_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_u8_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_i32_vec_ref") orelse
-                                                                                                                    (Rtn =:= "rt_b_u8_vec_ref") orelse
-                                                                                                                    (Rtn =:= "rt_b_vec_len") orelse
-                                                                                                                    (Rtn =:= "rt_b_string_length") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_skip_ws") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_scan_atom") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_find_byte") orelse
-                                                                                                                    al_truthy(xa_word_rt_fix_p(Rtn)) orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_crc32c") orelse
-                                                                                                                    (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_find_byte_in") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_find_json_special") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_find_html_special") orelse
-                                                                                                                    (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
-                                                                                                                    (Rtn =:= "rt_b_strbuf_len") orelse
-                                                                                                                    al_truthy(xa_air_h2l_at_fix_p(Rtn, Args, KindMap))) of
-                                                                                                                    true -> "fix";
-                                                                                                                    false -> xa_word_rt_kind(Rtn)
+                                                                                                            false -> case ((Rtn =:= "rt_b_i64_vec_ref") orelse
+                                                                                                                (Rtn =:= "rt_i64_to_val") orelse
+                                                                                                                (Rtn =:= "rt_u64_to_val") orelse
+                                                                                                                (Rtn =:= "rt_b_f64_to_int") orelse
+                                                                                                                (Rtn =:= "rt_b_int") orelse
+                                                                                                                (Rtn =:= "rt_ffi_i64_to_val") orelse
+                                                                                                                (Rtn =:= "rt_ffi_u64_to_val") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_i64") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_i32") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_u32") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_u8") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_u32_be") orelse
+                                                                                                                (Rtn =:= "rt_ffi_read_u64_be")) of
+                                                                                                                true -> "int";
+                                                                                                                false -> case ((Rtn =:= "rt_add2") orelse
+                                                                                                                    (Rtn =:= "rt_sub2") orelse
+                                                                                                                    (Rtn =:= "rt_mul2") orelse
+                                                                                                                    (Rtn =:= "rt_div2") orelse
+                                                                                                                    (Rtn =:= "rt_mod2") orelse
+                                                                                                                    (Rtn =:= "rt_neg")) of
+                                                                                                                    true -> "number";
+                                                                                                                    false -> case (Rtn =:= "rt_b_future") of
+                                                                                                                        true -> "future";
+                                                                                                                        false -> case ((Rtn =:= "rt_b_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_length") orelse
+                                                                                                                            (Rtn =:= "rt_b_i64_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_f64_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_i32_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_f32_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_u8_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_i32_vec_ref") orelse
+                                                                                                                            (Rtn =:= "rt_b_u8_vec_ref") orelse
+                                                                                                                            (Rtn =:= "rt_b_vec_len") orelse
+                                                                                                                            (Rtn =:= "rt_b_string_length") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_skip_ws") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_scan_atom") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_find_byte") orelse
+                                                                                                                            al_truthy(xa_word_rt_fix_p(Rtn)) orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_crc32c") orelse
+                                                                                                                            (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_find_byte_in") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_find_json_special") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_find_html_special") orelse
+                                                                                                                            (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
+                                                                                                                            (Rtn =:= "rt_b_strbuf_len") orelse
+                                                                                                                            al_truthy(xa_air_h2l_at_fix_p(Rtn, Args, KindMap))) of
+                                                                                                                            true -> "fix";
+                                                                                                                            false -> xa_word_rt_kind(Rtn)
+                                                                                                                        end
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
