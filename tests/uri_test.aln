@@ -419,31 +419,52 @@
              ((r/Err _) (equal got "PRE:")))
            (span-resolve-matches? (cdr pairs))))))
 
-;; Exercise uri-resolve-span-into! across non-zero spans, ports 1..5 digits, dot segments, and fail-closed errors.
+;; Verify uri-resolve-span-into! stays exact when base/ref offsets exceed 2^17 (128 KiB) with /.. dot segments.
+(def- span-high-offset-ok? ((pad str) (pairs (list (pair str str)))) -> bool
+  (if (null pairs) t
+    (let* ((base (car (car pairs))) (ref (cdr (car pairs)))
+           (po (len pad)) (bwrap (cat pad base pad)) (rwrap (cat pad ref pad))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 128) "PRE:"))
+           ((sb2 !strbuf) (u/uri-resolve-span-into! bwrap po (fx+ po (len base)) rwrap po (fx+ po (len ref)) sb))
+           (got (strbuf-to-str sb2)))
+      (and (match (u/uri-resolve base ref)
+             ((r/Ok s) (equal got (cat "PRE:" s)))
+             ((r/Err _) (equal got "PRE:")))
+           (span-high-offset-ok? pad (cdr pairs))))))
+
+;; Exercise uri-resolve-span-into! across non-zero spans, high offsets (> 128 KiB), ports, dot segments, and errors.
 (def- span-resolve-tests ((f (list str))) -> (list str)
-  (check "uri-resolve-span-into! parity and untouched-out on error"
-    (span-resolve-matches?
-      (list (cons "https://api.example.com:8443/v1/items/index?x=1#top" "../next/./item?k=v#h")
-            (cons "http://example.com:80/a/b/c" "./d/./e/.")
-            (cons "http://example.com:65535/a/b/" "../../z")
-            (cons "http://example.com:65536/a/b" "c")
-            (cons "http://example.com:8/a/b" "?q=1#f")
-            (cons "http://example.com/a/b" "#frag")
-            (cons "http://example.com/a/b" "//other.test/p")
-            (cons "http://example.com/a/b" "https://abs.test/x")
-            (cons "http://example.com/a/b" "/root/./seg/.")
-            (cons "http://example.com/a/b" "bad space")
-            (cons "not-a-base" "rel")
-            (cons "http://127.0.0.1/a/b" "../c")
-            (cons "http://127.0.0.1./p" "q")
-            (cons "https://10.0.0.1.:8443/a/b" "../admin")
-            (cons "http://example.123./p" "q")
-            (cons "http://0x7f.1./" "x")
-            (cons "http://user@example.com/a/b" "../c")
-            (cons "https://u:p@example.com:8443/a/b" "c/d/../e")
-            (cons "http://[::1]/a/b" "../c")
-            (cons "http://[::1]:8080/a/b" "/x/y/../z")))
-    f))
+  (let* ((f1 (check "uri-resolve-span-into! parity and untouched-out on error"
+               (span-resolve-matches?
+                 (list (cons "https://api.example.com:8443/v1/items/index?x=1#top" "../next/./item?k=v#h")
+                       (cons "http://example.com:80/a/b/c" "./d/./e/.")
+                       (cons "http://example.com:65535/a/b/" "../../z")
+                       (cons "http://example.com:65536/a/b" "c")
+                       (cons "http://example.com:8/a/b" "?q=1#f")
+                       (cons "http://example.com/a/b" "#frag")
+                       (cons "http://example.com/a/b" "//other.test/p")
+                       (cons "http://example.com/a/b" "https://abs.test/x")
+                       (cons "http://example.com/a/b" "/root/./seg/.")
+                       (cons "http://example.com/a/b" "bad space")
+                       (cons "not-a-base" "rel")
+                       (cons "http://127.0.0.1/a/b" "../c")
+                       (cons "http://127.0.0.1./p" "q")
+                       (cons "https://10.0.0.1.:8443/a/b" "../admin")
+                       (cons "http://example.123./p" "q")
+                       (cons "http://0x7f.1./" "x")
+                       (cons "http://user@example.com/a/b" "../c")
+                       (cons "https://u:p@example.com:8443/a/b" "c/d/../e")
+                       (cons "http://[::1]/a/b" "../c")
+                       (cons "http://[::1]:8080/a/b" "/x/y/../z")))
+               f))
+         (pad (repeat "XXXXXXXXXXXXXXXX" 8500 "")))
+    (check "uri-resolve-span-into! >128 KiB offset dot-segment packing"
+      (span-high-offset-ok? pad
+        (list (cons "http://example.com/a/b/c" "a/../b")
+              (cons "http://example.com/a/b/c" "/a/b/../c")
+              (cons "https://user:pw@[2001:db8::1]:8443/d1/d2/f" "../d3/../e?k=v#h")
+              (cons "http://host:80/x/y/z" "p/q/r/../../s")))
+      f1)))
 
 ;; Use one marker only when every pure conformance and boundary check passed.
 (def main () -> str
