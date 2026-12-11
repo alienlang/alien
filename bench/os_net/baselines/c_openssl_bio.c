@@ -276,7 +276,7 @@ int main(void) {
     SSL_free(cli_s);
     SSL_free(srv_s);
 
-    /* 2b. 16 KiB record_16k_write_read (bidirectional SSL_write + SSL_read encrypt+decrypt) */
+    /* 2b. 16 KiB record_16k_write_read (bidirectional SSL_write + SSL_read encrypt+decrypt, plaintext verified) */
     BIO *cbio = NULL, *sbio = NULL;
     BIO_new_bio_pair(&cbio, 65536, &sbio, 65536);
     SSL *cli = make_ssl_pair_end(cctx, 0, cbio);
@@ -286,18 +286,21 @@ int main(void) {
     for (int i = 0; i < REC_WARMUP; i++) {
         if (SSL_write(cli, tx, REC_BYTES) != REC_BYTES) return 1;
         if (SSL_read(srv, rx, REC_BYTES) != REC_BYTES) return 1;
+        if (memcmp(rx, tx, REC_BYTES) != 0) return 1;
     }
     uint64_t rec_samples[REC_ITERS];
-    uint64_t tr0 = now_ns();
+    uint64_t rec_tot_ns = 0;
     for (int i = 0; i < REC_ITERS; i++) {
         uint64_t t0 = now_ns();
         if (SSL_write(cli, tx, REC_BYTES) != REC_BYTES) return 1;
         if (SSL_read(srv, rx, REC_BYTES) != REC_BYTES) return 1;
-        rec_samples[i] = now_ns() - t0;
+        uint64_t dt = now_ns() - t0;
+        if (memcmp(rx, tx, REC_BYTES) != 0) return 1;
+        rec_samples[i] = dt;
+        rec_tot_ns += dt;
     }
-    uint64_t tr1 = now_ns();
     qsort(rec_samples, REC_ITERS, sizeof(uint64_t), cmp_u64);
-    double rec_total_s = (double)(tr1 - tr0) / 1e9;
+    double rec_total_s = (double)rec_tot_ns / 1e9;
     double rec_p50_us = (double)rec_samples[(size_t)(REC_ITERS * 0.50)] / 1000.0;
     double rec_p95_us = (double)rec_samples[(size_t)(REC_ITERS * 0.95)] / 1000.0;
     double rec_p99_us = (double)rec_samples[(size_t)(REC_ITERS * 0.99)] / 1000.0;

@@ -124,7 +124,23 @@
          (big-val (repeat-byte 97 17000 (strbuf-new 17000)))
          (big-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
                                                    (list (cons "x-big" big-val))))
-         (ok (chk (res/err-p big-r) "HPACK rejects > 16 KiB header list" ok)))
+         (ok (chk (res/err-p big-r) "HPACK rejects > 16 KiB header list" ok))
+         ;; F6 regression: non-token header name ("x foo") and OWS-padded values rejected fail-closed
+         (bad-nm (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                    (list (cons "x foo" "bar"))))
+         (ok (chk (res/err-p bad-nm) "HPACK rejects non-token header name 'x foo'" ok))
+         (bad-ows-l (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                       (list (cons "x-ows" " leading"))))
+         (ok (chk (res/err-p bad-ows-l) "HPACK rejects leading SP in header value" ok))
+         (bad-ows-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                       (list (cons "x-ows" "trailing "))))
+         (ok (chk (res/err-p bad-ows-r) "HPACK rejects trailing SP in header value" ok))
+         (bad-tab-l (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                       (list (cons "x-ows" "\tleading"))))
+         (ok (chk (res/err-p bad-tab-l) "HPACK rejects leading HTAB in header value" ok))
+         (bad-tab-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"
+                                                       (list (cons "x-ows" "trailing\t"))))
+         (ok (chk (res/err-p bad-tab-r) "HPACK rejects trailing HTAB in header value" ok)))
     ok))
 
 ;; Feed N CONTINUATION frames without END_HEADERS and return final H2FeedResult.

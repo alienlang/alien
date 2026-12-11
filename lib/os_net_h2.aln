@@ -665,56 +665,85 @@
     -> (res/Result (pair H2DynTable (list (pair str str))) i64)
     (hpack-decode-loop tbl block 0 (len block) 0 0 0 nil))
 
-  ;; Encode a raw (non-Huffman) HPACK string literal.
-  (def- hpack-encode-raw-str ((s str)) -> str
-    (cat (os-net-h2-hpack-encode-int (len s) 0 7) s))
+  ;; Append an RFC 7541 Section 5.1 prefix integer directly into sb.
+  (def- push-hpack-int! ((sb !strbuf) (val i64) (prefix-bits i64) (n i64)) -> !strbuf
+    (let ((max-p (fx- (fxshl 1 n) 1)))
+      (if (fx< val max-p)
+        (strbuf-push-byte! sb (fxor prefix-bits val))
+        (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor prefix-bits max-p))))
+          (hpack-enc-int-cont (fx- val max-p) s1)))))
 
-  ;; Encode a literal header without indexing (0000xxxx) using static name index if known.
-  (def- hpack-encode-pair ((name str) (val str)) -> str
+  ;; Append a raw (non-Huffman) HPACK string literal directly into sb.
+  (def- push-hpack-raw-str! ((sb !strbuf) (s str)) -> !strbuf
+    (let (((s1 !strbuf) (push-hpack-int! sb (len s) 0 7)))
+      (strbuf-push-str! s1 s)))
+
+  ;; Append a literal header without indexing (0000xxxx) directly into sb using static index if known.
+  (def- push-hpack-pair! ((sb !strbuf) (name str) (val str)) -> !strbuf
     (cond
-      ((and (equal name ":method") (equal val "GET")) (os-net-h2-hpack-encode-int 2 128 7))
-      ((and (equal name ":method") (equal val "POST")) (os-net-h2-hpack-encode-int 3 128 7))
-      ((and (equal name ":scheme") (equal val "https")) (os-net-h2-hpack-encode-int 7 128 7))
-      ((and (equal name ":scheme") (equal val "http")) (os-net-h2-hpack-encode-int 6 128 7))
-      ((and (equal name ":path") (equal val "/")) (os-net-h2-hpack-encode-int 4 128 7))
-      ((equal name ":authority") (cat (os-net-h2-hpack-encode-int 1 0 4) (hpack-encode-raw-str val)))
-      ((equal name ":method") (cat (os-net-h2-hpack-encode-int 2 0 4) (hpack-encode-raw-str val)))
-      ((equal name ":path") (cat (os-net-h2-hpack-encode-int 4 0 4) (hpack-encode-raw-str val)))
-      ((equal name "accept") (cat (os-net-h2-hpack-encode-int 19 0 4) (hpack-encode-raw-str val)))
-      ((equal name "content-length") (cat (os-net-h2-hpack-encode-int 28 0 4) (hpack-encode-raw-str val)))
-      ((equal name "content-type") (cat (os-net-h2-hpack-encode-int 31 0 4) (hpack-encode-raw-str val)))
-      ((equal name "user-agent") (cat (os-net-h2-hpack-encode-int 58 0 4) (hpack-encode-raw-str val)))
-      (t (cat (os-net-h2-hpack-encode-int 0 0 4) (hpack-encode-raw-str name) (hpack-encode-raw-str val)))))
+      ((and (equal name ":method") (equal val "GET")) (push-hpack-int! sb 2 128 7))
+      ((and (equal name ":method") (equal val "POST")) (push-hpack-int! sb 3 128 7))
+      ((and (equal name ":scheme") (equal val "https")) (push-hpack-int! sb 7 128 7))
+      ((and (equal name ":scheme") (equal val "http")) (push-hpack-int! sb 6 128 7))
+      ((and (equal name ":path") (equal val "/")) (push-hpack-int! sb 4 128 7))
+      ((equal name ":authority") (push-hpack-raw-str! (push-hpack-int! sb 1 0 4) val))
+      ((equal name ":method") (push-hpack-raw-str! (push-hpack-int! sb 2 0 4) val))
+      ((equal name ":path") (push-hpack-raw-str! (push-hpack-int! sb 4 0 4) val))
+      ((equal name "accept") (push-hpack-raw-str! (push-hpack-int! sb 19 0 4) val))
+      ((equal name "accept-language") (push-hpack-raw-str! (push-hpack-int! sb 17 0 4) val))
+      ((equal name "cache-control") (push-hpack-raw-str! (push-hpack-int! sb 24 0 4) val))
+      ((equal name "content-length") (push-hpack-raw-str! (push-hpack-int! sb 28 0 4) val))
+      ((equal name "content-type") (push-hpack-raw-str! (push-hpack-int! sb 31 0 4) val))
+      ((equal name "user-agent") (push-hpack-raw-str! (push-hpack-int! sb 58 0 4) val))
+      (t
+       (let* (((s1 !strbuf) (strbuf-push-byte! sb 0))
+              ((s2 !strbuf) (push-hpack-raw-str! s1 name)))
+         (push-hpack-raw-str! s2 val)))))
 
   ;; True iff lowercase header name is forbidden in HTTP/2 requests (RFC 9113 Section 8.2.2).
   (def- h2-forbidden-req-hdr-p ((lname str) (val str)) -> bool
-    (or (fx= (len lname) 0)
-        (fx= (byte lname 0) 58)
-        (equal lname "connection")
-        (equal lname "keep-alive")
-        (equal lname "proxy-connection")
-        (equal lname "transfer-encoding")
-        (equal lname "upgrade")
-        (equal lname "host")
-        (and (equal lname "te") (not (equal (ascii-lower val) "trailers")))))
+    (if (fx= (len lname) 0)
+      t
+      (let ((b0 (byte lname 0)))
+        (case b0
+          (58 t)
+          (99 (equal lname "connection"))
+          (107 (equal lname "keep-alive"))
+          (112 (equal lname "proxy-connection"))
+          (116 (or (equal lname "transfer-encoding")
+                   (and (equal lname "te") (not (equal (ascii-lower val) "trailers")))))
+          (117 (equal lname "upgrade"))
+          (104 (equal lname "host"))
+          (t nil)))))
 
-  ;; Encode caller request headers (lowercased, rejecting pseudo/connection-specific/CRLF/NUL injection).
-  (def- encode-req-hdrs-loop ((hdrs (list (pair str str))) (used i64) (cnt i64) (acc (list str)))
+  ;; True iff s starts or ends with RFC 9110 OWS (SP 0x20 or HTAB 0x09).
+  (def- has-ows-edge-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (let ((b0 (byte s 0))
+                 (bn (byte s (fx- n 1))))
+             (or (fx= b0 32) (fx= b0 9) (fx= bn 32) (fx= bn 9))))))
+
+  ;; Encode caller request headers directly into sb (lowercased, rejecting non-token/pseudo/connection/CRLF/NUL/OWS-edge).
+  (def- encode-req-hdrs-loop ((hdrs (list (pair str str))) (used i64) (cnt i64) (sb !strbuf))
     -> (res/Result str str)
     (if (null hdrs)
-      (res/Ok (apply cat (reverse acc)))
+      (res/Ok (strbuf-to-str sb))
       (let* ((h (car hdrs))
-             (nm (ascii-lower (car h)))
+             (raw-nm (car h))
+             (nm (if (has-upper-loop raw-nm 0 (len raw-nm)) (ascii-lower raw-nm) raw-nm))
              (val (cdr h))
              (used2 (fx+ used (hpack-entry-size nm val))))
         (cond
-          ((or (h2-forbidden-req-hdr-p nm val)
+          ((or (not (url/os-net-http-token-p nm))
+               (h2-forbidden-req-hdr-p nm val)
                (has-ctl-smuggle-loop nm 0 (len nm))
-               (has-ctl-smuggle-loop val 0 (len val)))
+               (has-ctl-smuggle-loop val 0 (len val))
+               (has-ows-edge-p val))
            (res/Err "ERR_ARG"))
           ((or (fx>= cnt (H2-MAX-HEADERS)) (fx> used2 (H2-MAX-HEADER-LIST-SIZE))) (res/Err "ERR_LIMIT"))
           (t (encode-req-hdrs-loop (cdr hdrs) used2 (fx+ cnt 1)
-                                   (cons (hpack-encode-pair nm val) acc)))))))
+                                   (push-hpack-pair! sb nm val)))))))
 
   ;; Encode HTTP/2 request pseudo-headers (:method, :scheme, :authority, :path) and caller headers.
   (def os-net-h2-hpack-encode-request ((method str) (authority str) (path str)
@@ -730,13 +759,12 @@
                              (fx+ (hpack-entry-size ":authority" authority) (hpack-entry-size ":path" path)))))
          (if (fx> base-used (H2-MAX-HEADER-LIST-SIZE))
            (res/Err "ERR_LIMIT")
-           (let ((p0 (cat (hpack-encode-pair ":method" method)
-                          (hpack-encode-pair ":scheme" "https")
-                          (hpack-encode-pair ":authority" authority)
-                          (hpack-encode-pair ":path" path))))
-             (match (encode-req-hdrs-loop headers base-used 4 nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok rest) (res/Ok (cat p0 rest))))))))))
+           (let* (((sb !strbuf) (strbuf-new 512))
+                  ((s1 !strbuf) (push-hpack-pair! sb ":method" method))
+                  ((s2 !strbuf) (push-hpack-pair! s1 ":scheme" "https"))
+                  ((s3 !strbuf) (push-hpack-pair! s2 ":authority" authority))
+                  ((s4 !strbuf) (push-hpack-pair! s3 ":path" path)))
+             (encode-req-hdrs-loop headers base-used 4 s4)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. RFC 9113 9-Byte Frame Encoder & Decoder
