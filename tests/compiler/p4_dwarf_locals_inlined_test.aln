@@ -1020,9 +1020,11 @@
                   (fx+ (chk "N5 AArch64 cidr numeric-tests: no 8-byte uninitialized pre-store range on stp-paired spill"
                             (and (fx= (car dc) 0) ok-no-prestore)
                             (if (null nt-b) "clean" (str nt-b)))
-                       (fx+ (chk "N5 AArch64 branch-shadow: 0 sibling x ranges entered by an outside branch"
-                                 (and (fx= (car bs-od) 0) (pairp bs-brs) (fx= bs-bad 0))
-                                 (cat "branches=" (cat (str (len bs-brs)) (cat " bad-entries=" (str bs-bad)))))
+                       (fx+ (if (null objd)
+                              (progn (print "[SKIP] N5 AArch64 branch-shadow: llvm-objdump not found") 0)
+                              (chk "N5 AArch64 branch-shadow: 0 sibling x ranges entered by an outside branch"
+                                   (and (fx= (car bs-od) 0) (pairp bs-brs) (fx= bs-bad 0))
+                                   (cat "branches=" (cat (str (len bs-brs)) (cat " bad-entries=" (str bs-bad))))))
                             (chk "N5 traits_fs_demo: inlined __xat_ abstract subprograms carry their generic decl line"
                                  (and (fx= (car rt) 0) (fx>= (car xat) 1) (fx= (cdr xat) 0))
                                  (cat "abstract=" (cat (str (car xat)) (cat " line1=" (str (cdr xat))))))))))))))

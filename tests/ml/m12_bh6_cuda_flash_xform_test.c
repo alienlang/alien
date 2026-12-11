@@ -1729,6 +1729,403 @@ static void fp4_res_rmsnorm_quant_alias_cases(RtState *st) {
     st->cu.is_mock = saved_mock;
 }
 
+/* R589 pins: the vec_align table entries the R575 pins left open (IEEE Q/K/V/O/dO/dV, BF16 FLASH_ATTN_BWD Q/K/V/dO,
+ * FLASH_ATTN_FWD bf16 O and Sq == 1 with a norm slot, the decode K/V entries, the bf16 Split-K masks for D=128 and
+ * D=64) and the forward O / norm clears of a recorded delta. Each refusal has an accept control at its boundary. */
+#define R589_U(x) (unsigned long long)(x)
+#define R589_SHIFT(h, off, cmd, want) do {                                                    \
+        RtSlot *sl_ = rt_lookup_handle(st, (h));                                              \
+        CUdeviceptr keep_ = sl_->dev_ptr;                                                     \
+        sl_->dev_ptr += (CUdeviceptr)(off);                                                   \
+        if ((want) < 0) CHECK(r575_rej(st, (cmd))); else CHECK(r575_acc(st, (cmd), (unsigned)(want))); \
+        sl_->dev_ptr = keep_;                                                                 \
+    } while (0)
+/* Forward roles Q K V O LSE norm (norm optional); backward roles Q K V O dO norm delta dQ dK dV. B = 1. */
+static void r589_alloc(RtState *st, uint64_t *h, bool bwd, RtDtype dt, int hq, int hkv, int sq, int sk, int d,
+                       bool norm) {
+    int64_t rows = (int64_t)hq * sq, nq = rows * d, nkv = (int64_t)hkv * sk * d;
+    h[0] = allocate(st, dt, nq); h[1] = allocate(st, dt, nkv); h[2] = allocate(st, dt, nkv); h[3] = allocate(st, dt, nq);
+    if (!bwd) {
+        h[4] = allocate(st, DT_F32, rows); h[5] = norm ? allocate(st, DT_F32, 2 * rows) : 0;
+        return;
+    }
+    h[4] = allocate(st, dt, nq); h[5] = allocate(st, DT_F32, 2 * rows); h[6] = allocate(st, DT_F32, rows);
+    h[7] = allocate(st, DT_F32, nq); h[8] = allocate(st, DT_F32, nkv); h[9] = allocate(st, DT_F32, nkv);
+}
+static void r589_cmd(char *buf, size_t n, const char *verb, const uint64_t *h, bool bwd, int hq, int hkv, int sq, int sk,
+                     int d, const char *tail) {
+    if (!bwd)
+        snprintf(buf, n, "%s %llu %llu %llu %llu %llu %llu 1 %d %d %d %d %d 0.125 0%s", verb, R589_U(h[0]), R589_U(h[1]),
+                 R589_U(h[2]), R589_U(h[3]), R589_U(h[4]), R589_U(h[5]), hq, hkv, sq, sk, d, tail);
+    else
+        snprintf(buf, n, "%s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 %d %d %d %d %d 0.125 0%s", verb,
+                 R589_U(h[0]), R589_U(h[1]), R589_U(h[2]), R589_U(h[3]), R589_U(h[4]), R589_U(h[5]), R589_U(h[6]),
+                 R589_U(h[7]), R589_U(h[8]), R589_U(h[9]), hq, hkv, sq, sk, d, tail);
+}
+static void r589_free(RtState *st, const uint64_t *h, int n) {
+    for (int i = 0; i < n; ++i) if (h[i]) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
+static void r589_pin_cases(RtState *st) {
+    char cmd[640], init[640], acc[640];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_attr)(int *, int, CUdevice) = st->cu.cuDeviceGetAttribute;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuDeviceGetAttribute = mock_dev_attr_sm80;
+    st->cu.cuLaunchKernel = guard_launch_count;
+    uint64_t h[10] = {0};
+    /* 1. IEEE (f32, D=64): ld/st.v4.f32 on Q/K/V/O (forward) and Q/K/V/dO/dK/dV (backward). */
+    r589_alloc(st, h, false, DT_F32, 2, 2, 64, 64, 64, true);
+    r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_IEEE_FWD", h, false, 2, 2, 64, 64, 64, "");
+    CHECK(r575_acc(st, cmd, 1));
+    for (int i = 0; i < 4; ++i) R589_SHIFT(h[i], 4, cmd, -1);
+    R589_SHIFT(h[4], 4, cmd, 1);                         /* LSE is stored per row as f32 */
+    r589_free(st, h, 6);
+    r589_alloc(st, h, true, DT_F32, 2, 2, 64, 64, 64, true);
+    r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_IEEE_BWD", h, true, 2, 2, 64, 64, 64, "");
+    CHECK(r575_acc(st, cmd, 2));
+    {
+        const int r[] = {0, 1, 2, 4, 8, 9};             /* Q K V dO dK dV */
+        for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); ++i) R589_SHIFT(h[r[i]], 4, cmd, -1);
+        R589_SHIFT(h[3], 4, cmd, 2);                     /* O is read by the f32 delta kernel per element */
+    }
+    r589_free(st, h, 10);
+    /* 2. FLASH_ATTN_BWD (D=64): bf16 Q/K/V/dO go through cp.async 16; the f32 dQ/dK/dV kernels load them per element. */
+    for (int t = 0; t < 2; ++t) {
+        r589_alloc(st, h, true, t ? DT_BF16 : DT_F32, 2, 2, 64, 64, 64, true);
+        r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_BWD", h, true, 2, 2, 64, 64, 64, "");
+        CHECK(r575_acc(st, cmd, 3));
+        const int r[] = {0, 1, 2, 4};                    /* Q K V dO */
+        for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); ++i) R589_SHIFT(h[r[i]], t ? 2 : 4, cmd, t ? -1 : 3);
+        r589_free(st, h, 10);
+    }
+    /* 3. FLASH_ATTN_FWD (D=64): bf16 O is stored as bf16x2; Sq == 1 with a norm slot takes the non-decode kernel. */
+    r589_alloc(st, h, false, DT_BF16, 2, 2, 64, 64, 64, true);
+    r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_FWD", h, false, 2, 2, 64, 64, 64, "");
+    CHECK(r575_acc(st, cmd, 1));
+    R589_SHIFT(h[3], 2, cmd, -1);
+    R589_SHIFT(h[3], 4, cmd, 1);
+    r589_free(st, h, 6);
+    for (int t = 0; t < 2; ++t) {
+        r589_alloc(st, h, false, t ? DT_BF16 : DT_F32, 2, 2, 1, 64, 64, true);
+        r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_FWD", h, false, 2, 2, 1, 64, 64, "");
+        CHECK(r575_acc(st, cmd, 1));
+        R589_SHIFT(h[0], t ? 2 : 4, cmd, -1);
+        r589_free(st, h, 6);
+    }
+    /* 4. Generic decode (Sq=1, no norm, Sk=64 so no Split-K): K bf16 8 / f32 16; V bf16 2 (D=32) or 4, f32 D/8. */
+    {
+        const struct { RtDtype dt; int d, role, off, want; } c[] = {
+            {DT_BF16, 64, 0, 2, 1}, {DT_BF16, 64, 1, 4, -1}, {DT_BF16, 64, 1, 8, 1}, {DT_BF16, 64, 2, 2, -1},
+            {DT_BF16, 64, 2, 4, 1}, {DT_BF16, 32, 2, 2, 1}, {DT_F32, 128, 1, 8, -1}, {DT_F32, 128, 2, 8, -1},
+            {DT_F32, 64, 2, 4, -1}, {DT_F32, 64, 2, 8, 1}, {DT_F32, 32, 2, 4, 1},
+        };
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); ++i) {
+            r589_alloc(st, h, false, c[i].dt, 2, 2, 1, 64, c[i].d, false);
+            r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_FWD", h, false, 2, 2, 1, 64, c[i].d, "");
+            CHECK(r575_acc(st, cmd, 1));
+            R589_SHIFT(h[c[i].role], c[i].off, cmd, c[i].want);
+            r589_free(st, h, 6);
+        }
+    }
+    /* 5. bf16 Split-K decode (Sk=256, one KV group, 2 launches): Q/K/V need 16 B at D=128 and 8 B at D=64,
+     * otherwise the call falls back to the scalar decode kernel (1 launch). */
+    {
+        const struct { int d, role, off, want; } c[] = {{128, 0, 8, 1}, {128, 1, 8, 1}, {128, 2, 8, 1}, {64, 0, 4, 1}, {64, 0, 8, 2}};
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); ++i) {
+            r589_alloc(st, h, false, DT_BF16, 2, 2, 1, 256, c[i].d, false);
+            r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_FWD", h, false, 2, 2, 1, 256, c[i].d, "");
+            CHECK(r575_acc(st, cmd, 2));
+            R589_SHIFT(h[c[i].role], c[i].off, cmd, c[i].want);
+            r589_free(st, h, 6);
+        }
+    }
+    /* 6. A forward that writes a recorded delta (1024 f32) as its O (f32, Sq=16 x D=64) or norm (2 x 512 rows). */
+    {
+        uint64_t A[10], f[6];
+        r589_alloc(st, A, true, DT_BF16, 4, 2, 256, 256, 64, true);
+        r589_cmd(init, sizeof(init), "FLASH_ATTN_TRAIN_BWD", A, true, 4, 2, 256, 256, 64, "");
+        r589_cmd(acc, sizeof(acc), "FLASH_ATTN_TRAIN_BWD", A, true, 4, 2, 256, 256, 64, " accum");
+        for (int w = 0; w < 2; ++w) {
+            CHECK(r575_acc(st, init, 2));
+            CHECK(r575_acc(st, acc, 1));
+            if (w == 0) r589_alloc(st, f, false, DT_F32, 1, 1, 16, 16, 64, true);
+            else r589_alloc(st, f, false, DT_F32, 2, 2, 256, 256, 64, true);
+            uint64_t own = f[w ? 5 : 3];
+            f[w ? 5 : 3] = A[6];
+            r589_cmd(cmd, sizeof(cmd), "FLASH_ATTN_FWD", f, false, w ? 2 : 1, w ? 2 : 1, w ? 256 : 16, w ? 256 : 16, 64, "");
+            CHECK(r575_acc(st, cmd, 1));
+            CHECK(r575_rej(st, acc));
+            f[w ? 5 : 3] = own;
+            r589_free(st, f, 6);
+        }
+        r589_free(st, A, 10);
+    }
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.cuDeviceGetAttribute = saved_attr;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+/* R589 pins that need the LOW-2 follow-up (a backward's dQ / dK / dV outputs also invalidate a delta recorded in that
+ * slot): with B=1 Hq=Hkv=1 Sq=Sk=16 D=64 the dQ, dK and dV slots hold 1024 f32 elements, the size of the delta that a
+ * B=1 Hq=4 Sq=256 backward records, so the recorded slot is a valid output of all three backward verbs. */
+static void r589_fix_pin_cases(RtState *st) {
+    char cmd[640], init[640], acc[640];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_attr)(int *, int, CUdevice) = st->cu.cuDeviceGetAttribute;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuDeviceGetAttribute = mock_dev_attr_sm80;
+    st->cu.cuLaunchKernel = guard_launch_count;
+    uint64_t A[10], b[10];
+    r589_alloc(st, A, true, DT_BF16, 4, 2, 256, 256, 64, true);
+    r589_cmd(init, sizeof(init), "FLASH_ATTN_TRAIN_BWD", A, true, 4, 2, 256, 256, 64, "");
+    r589_cmd(acc, sizeof(acc), "FLASH_ATTN_TRAIN_BWD", A, true, 4, 2, 256, 256, 64, " accum");
+    const struct { const char *verb; RtDtype dt; int role; unsigned nl; } ov[] = {
+        {"FLASH_ATTN_TRAIN_BWD", DT_BF16, 7, 2}, {"FLASH_ATTN_TRAIN_BWD", DT_BF16, 8, 2}, {"FLASH_ATTN_TRAIN_BWD", DT_BF16, 9, 2},
+        {"FLASH_ATTN_BWD", DT_BF16, 7, 3}, {"FLASH_ATTN_BWD", DT_F32, 8, 3}, {"FLASH_ATTN_IEEE_BWD", DT_F32, 7, 2},
+    };
+    for (size_t k = 0; k < sizeof(ov) / sizeof(ov[0]); ++k) {
+        CHECK(r575_acc(st, init, 2));
+        CHECK(r575_acc(st, acc, 1));
+        r589_alloc(st, b, true, ov[k].dt, 1, 1, 16, 16, 64, true);
+        uint64_t own = b[ov[k].role];
+        b[ov[k].role] = A[6];
+        r589_cmd(cmd, sizeof(cmd), ov[k].verb, b, true, 1, 1, 16, 16, 64, "");
+        CHECK(r575_acc(st, cmd, ov[k].nl));
+        CHECK(r575_rej(st, acc));                        /* the recorded delta now holds dQ / dK / dV of the other call */
+        b[ov[k].role] = own;
+        r589_free(st, b, 10);
+    }
+    CHECK(r575_acc(st, init, 2));                        /* re-recording restores accum */
+    CHECK(r575_acc(st, acc, 1));
+    r589_free(st, A, 10);
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.cuDeviceGetAttribute = saved_attr;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+#undef R589_SHIFT
+#undef R589_U
+
+static int r327_disp_any(RtState *st, const char *command) {
+    char line[640], payload[128] = {0}, *toks[32] = {NULL}, *save = NULL;
+    int n = 0;
+    snprintf(line, sizeof(line), "REQ 1 %s", command);
+    for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+    code[0] = message[0] = '\0';
+    int rc = rt_cuda_sampling_try_dispatch(st, toks[2], toks, n, payload, sizeof(payload), code, message, sizeof(message));
+    if (rc == 0) rc = rt_cuda_paged_attn_try_dispatch(st, toks[2], toks, n, payload, sizeof(payload), code, message, sizeof(message));
+    if (rc == 0) rc = rt_cuda_quant_try_dispatch(st, toks[2], toks, n, code, message, sizeof(message));
+    if (rc == 0) rc = rt_cuda_xform_try_dispatch(st, toks[2], toks, n, payload, sizeof(payload), code, message, sizeof(message));
+    return rc;
+}
+
+static bool r327_rej(RtState *st, const char *want_code, const char *cmd) {
+    unsigned prev = launches;
+    return r327_disp_any(st, cmd) == -1 && strcmp(code, want_code) == 0 && launches == prev && !st->poisoned;
+}
+
+static bool r327_acc(RtState *st, const char *cmd, unsigned expect_nl) {
+    unsigned prev = launches;
+    return r327_disp_any(st, cmd) == 1 && launches == prev + expect_nl && !st->poisoned;
+}
+
+/* Pin Task 3 sampling/SwiGLU & quant byte-range overlap guards. */
+static void r327_sampling_and_quant_cases(RtState *st) {
+    char cmd[512];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    /* 1. SWIGLU_SPLIT_FWD/BWD alias guards */
+    uint64_t gu = allocate(st, DT_F32, 32), out = allocate(st, DT_F32, 16);
+    uint64_t dout = allocate(st, DT_F32, 32), dgu = allocate(st, DT_F32, 32);
+    snprintf(cmd, sizeof(cmd), "SWIGLU_SPLIT_FWD %llu %llu 2 8 0", (unsigned long long)gu, (unsigned long long)gu);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "SWIGLU_SPLIT_FWD %llu %llu 2 8 0", (unsigned long long)gu, (unsigned long long)out);
+    CHECK(r327_acc(st, cmd, 1));
+    snprintf(cmd, sizeof(cmd), "SWIGLU_SPLIT_BWD %llu %llu %llu 2 8 0",
+             (unsigned long long)gu, (unsigned long long)dout, (unsigned long long)dout);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "SWIGLU_SPLIT_BWD %llu %llu %llu 2 8 0",
+             (unsigned long long)gu, (unsigned long long)dout, (unsigned long long)gu);
+    CHECK(r327_acc(st, cmd, 1));                         /* exact in-place dgate_up == gate_up stays allowed */
+    CUdeviceptr dgu_orig = rt_lookup_handle(st, dgu)->dev_ptr;
+    rt_lookup_handle(st, dgu)->dev_ptr = rt_lookup_handle(st, gu)->dev_ptr + 16u;
+    snprintf(cmd, sizeof(cmd), "SWIGLU_SPLIT_BWD %llu %llu %llu 2 8 0",
+             (unsigned long long)gu, (unsigned long long)dout, (unsigned long long)dgu);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, dgu)->dev_ptr = dgu_orig;
+    CHECK(r327_acc(st, cmd, 1));
+
+    /* 2. SAMPLE_TOPK_TOPP / SAMPLE_ARGMAX / SAMPLE_REP_PENALTY overlap guards */
+    uint64_t lg = allocate(st, DT_F32, 64), tok = allocate(st, DT_I32, 16), step = allocate(st, DT_I64, 1);
+    uint64_t probs = allocate(st, DT_F32, 16), ids = allocate(st, DT_I32, 16), hist = allocate(st, DT_I32, 16);
+    snprintf(cmd, sizeof(cmd), "SAMPLE_TOPK_TOPP %llu %llu %llu 2 32 4 1.0 1.0 42 1 %llu %llu",
+             (unsigned long long)lg, (unsigned long long)tok, (unsigned long long)step,
+             (unsigned long long)probs, (unsigned long long)tok);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* out == ids */
+    snprintf(cmd, sizeof(cmd), "SAMPLE_TOPK_TOPP %llu %llu %llu 2 32 4 1.0 1.0 42 1 %llu %llu",
+             (unsigned long long)lg, (unsigned long long)tok, (unsigned long long)step,
+             (unsigned long long)lg, (unsigned long long)ids);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* probs == logits */
+    snprintf(cmd, sizeof(cmd), "SAMPLE_TOPK_TOPP %llu %llu %llu 2 32 4 1.0 1.0 42 1 %llu %llu",
+             (unsigned long long)lg, (unsigned long long)tok, (unsigned long long)step,
+             (unsigned long long)probs, (unsigned long long)ids);
+    CHECK(r327_acc(st, cmd, 2));                         /* cold workspace zero + topk launch */
+    CHECK(r327_acc(st, cmd, 1));                         /* warm topk launch */
+    CUdeviceptr tok_orig = rt_lookup_handle(st, tok)->dev_ptr;
+    rt_lookup_handle(st, tok)->dev_ptr = rt_lookup_handle(st, lg)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "SAMPLE_ARGMAX %llu %llu 2 32", (unsigned long long)lg, (unsigned long long)tok);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, tok)->dev_ptr = tok_orig;
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr hist_orig = rt_lookup_handle(st, hist)->dev_ptr;
+    rt_lookup_handle(st, hist)->dev_ptr = rt_lookup_handle(st, lg)->dev_ptr + 4u;
+    snprintf(cmd, sizeof(cmd), "SAMPLE_REP_PENALTY %llu %llu 2 32 4 1.1 0.0 0.0",
+             (unsigned long long)lg, (unsigned long long)hist);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, hist)->dev_ptr = hist_orig;
+    CHECK(r327_acc(st, cmd, 1));
+
+    /* 3. QUANT_PACK_W8 & QUANT_W8A16_GEMV cross-slot / partial residual overlap guards */
+    uint64_t qw = allocate(st, DT_F32, 32), qp = allocate(st, DT_U8, 32), qs = allocate(st, DT_F32, 4);
+    uint64_t qx = allocate(st, DT_F32, 8), qy = allocate(st, DT_F32, 4), qr = allocate(st, DT_F32, 4);
+    CUdeviceptr qp_orig = rt_lookup_handle(st, qp)->dev_ptr;
+    rt_lookup_handle(st, qp)->dev_ptr = rt_lookup_handle(st, qw)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "QUANT_PACK_W8 %llu %llu %llu 4 8",
+             (unsigned long long)qw, (unsigned long long)qp, (unsigned long long)qs);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, qp)->dev_ptr = qp_orig;
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr qr_orig = rt_lookup_handle(st, qr)->dev_ptr;
+    rt_lookup_handle(st, qr)->dev_ptr = rt_lookup_handle(st, qy)->dev_ptr + 4u;
+    snprintf(cmd, sizeof(cmd), "QUANT_W8A16_GEMV %llu %llu %llu %llu 1 4 8 0 %llu",
+             (unsigned long long)qx, (unsigned long long)qp, (unsigned long long)qs,
+             (unsigned long long)qy, (unsigned long long)qr);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* partial residual overlap rejected */
+    rt_lookup_handle(st, qr)->dev_ptr = qr_orig;
+    snprintf(cmd, sizeof(cmd), "QUANT_W8A16_GEMV %llu %llu %llu %llu 1 4 8 0 %llu",
+             (unsigned long long)qx, (unsigned long long)qp, (unsigned long long)qs,
+             (unsigned long long)qy, (unsigned long long)qy);
+    CHECK(r327_acc(st, cmd, 1));                         /* exact in-place residual allowed */
+
+    uint64_t all[] = {gu, out, dout, dgu, lg, tok, step, probs, ids, hist, qw, qp, qs, qx, qy, qr};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(all[i]));
+    st->cu.cuLaunchKernel = saved_launch;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+
+/* Pin Task 3 PagedAttention (out==q, alignment, NaN/neg-inf merge PTX) & XForm scalar/cross-slot guards. */
+static void r327_paged_and_xform_cases(RtState *st) {
+    char cmd[512];
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    /* 1. PagedAttention PTX merge oracle: NaN propagation + M == -inf / L == 0 guards */
+    {
+        RtPaBuf pb = {0};
+        CHECK(rt_pa_gen_decode_mma_ptx(&pb, 64, true));
+        CHECK(pb.p && strstr(pb.p, "max.NaN.f32 %M, %M, %mw;") != NULL);
+        CHECK(strstr(pb.p, "max.f32 %M, %M, %mw;") == NULL);
+        CHECK(strstr(pb.p, "setp.eq.f32 %p5, %M, 0fFF800000;") != NULL);
+        CHECK(strstr(pb.p, "setp.eq.f32 %p5, %L, 0f00000000;") != NULL);
+        free(pb.p);
+    }
+
+    /* 2. PAGED_ATTN_DECODE out == q + alignment; PAGED_KV_WRITE slots overlap + alignment */
+    uint64_t pq = allocate(st, DT_F32, 64), po = allocate(st, DT_F32, 64);
+    uint64_t pkc = allocate(st, DT_F32, 16 * 64), pvc = allocate(st, DT_F32, 16 * 64);
+    uint64_t pbt = allocate(st, DT_I32, 1), pcl = allocate(st, DT_I32, 1), psl = allocate(st, DT_I32, 1);
+    snprintf(cmd, sizeof(cmd), "PAGED_ATTN_DECODE %llu %llu %llu %llu %llu %llu 1 1 1 64 16 1 0.125",
+             (unsigned long long)pq, (unsigned long long)pq, (unsigned long long)pkc,
+             (unsigned long long)pvc, (unsigned long long)pbt, (unsigned long long)pcl);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* out == q rejected */
+    snprintf(cmd, sizeof(cmd), "PAGED_ATTN_DECODE %llu %llu %llu %llu %llu %llu 1 1 1 64 16 1 0.125",
+             (unsigned long long)po, (unsigned long long)pq, (unsigned long long)pkc,
+             (unsigned long long)pvc, (unsigned long long)pbt, (unsigned long long)pcl);
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr pq_orig = rt_lookup_handle(st, pq)->dev_ptr;
+    rt_lookup_handle(st, pq)->dev_ptr = pq_orig + 4u;
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* 16B alignment required on q */
+    rt_lookup_handle(st, pq)->dev_ptr = pq_orig;
+
+    snprintf(cmd, sizeof(cmd), "PAGED_KV_WRITE %llu %llu %llu %llu %llu 1 64 16",
+             (unsigned long long)pq, (unsigned long long)po, (unsigned long long)pkc,
+             (unsigned long long)pvc, (unsigned long long)psl);
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr psl_orig = rt_lookup_handle(st, psl)->dev_ptr;
+    rt_lookup_handle(st, psl)->dev_ptr = rt_lookup_handle(st, pkc)->dev_ptr;
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* slots overlapping k_cache rejected */
+    rt_lookup_handle(st, psl)->dev_ptr = psl_orig;
+    rt_lookup_handle(st, pq)->dev_ptr = pq_orig + 4u;
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* 16B alignment required on k_new */
+    rt_lookup_handle(st, pq)->dev_ptr = pq_orig;
+
+    /* 3. XFORM scalar NaN/Inf/f32-overflow/negative hyperparams + cross-slot mixed-width alias */
+    uint64_t xf0 = allocate(st, DT_F32, 16), xf1 = allocate(st, DT_F32, 16), xf2 = allocate(st, DT_F32, 16);
+    uint64_t xf3 = allocate(st, DT_F32, 16), xst = allocate(st, DT_F32, 8), xbf = allocate(st, DT_BF16, 16);
+    uint64_t xi32 = allocate(st, DT_I32, 4);
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 2 8 nan 0 2 0 0", (unsigned long long)xf0, (unsigned long long)xf1);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 2 8 1e100 0 2 0 0", (unsigned long long)xf0, (unsigned long long)xf1);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "XFORM_OPT_BEGIN %llu -0.1 0.9 0.99", (unsigned long long)xst);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "XFORM_OPT_BEGIN %llu nan 0.9 0.99", (unsigned long long)xst);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "XFORM_ADAMW %llu %llu %llu %llu 0 8 %llu 0.1 1.0 0.99 1e-8 0 0",
+             (unsigned long long)xf0, (unsigned long long)xf1, (unsigned long long)xf2,
+             (unsigned long long)xf3, (unsigned long long)xst);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));               /* b1 >= 1 rejected */
+    snprintf(cmd, sizeof(cmd), "XFORM_ADAMW %llu %llu %llu %llu 0 8 %llu 0.1 0.9 0.99 -1e-8 0 0",
+             (unsigned long long)xf0, (unsigned long long)xf1, (unsigned long long)xf2,
+             (unsigned long long)xf3, (unsigned long long)xst);
+    CHECK(r327_rej(st, "ERR_PARSE", cmd));               /* eps < 0 rejected */
+    snprintf(cmd, sizeof(cmd), "XFORM_ADAMW %llu %llu %llu %llu 0 8 %llu 0.1 0.9 0.99 1e-8 0 0",
+             (unsigned long long)xf0, (unsigned long long)xf1, (unsigned long long)xf2,
+             (unsigned long long)xf3, (unsigned long long)xst);
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr xbf_orig = rt_lookup_handle(st, xbf)->dev_ptr;
+    rt_lookup_handle(st, xbf)->dev_ptr = rt_lookup_handle(st, xf0)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "XFORM_CAST %llu %llu 8", (unsigned long long)xbf, (unsigned long long)xf0);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* cross-slot BF16 -> F32 in-place rejected */
+    rt_lookup_handle(st, xbf)->dev_ptr = xbf_orig;
+    CHECK(r327_acc(st, cmd, 1));
+    CUdeviceptr xi_orig = rt_lookup_handle(st, xi32)->dev_ptr;
+    rt_lookup_handle(st, xi32)->dev_ptr = rt_lookup_handle(st, xf0)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "XFORM_ARGMAX %llu %llu 2 2 2 0 0", (unsigned long long)xf0, (unsigned long long)xi32);
+    CHECK(r327_rej(st, "ERR_INVALID_ARG", cmd));         /* cross-slot ids overlapping logits rejected */
+    rt_lookup_handle(st, xi32)->dev_ptr = xi_orig;
+
+    uint64_t all[] = {pq, po, pkc, pvc, pbt, pcl, psl, xf0, xf1, xf2, xf3, xst, xbf, xi32};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(all[i]));
+    st->cu.cuLaunchKernel = saved_launch;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -1747,6 +2144,10 @@ static void mock_cases(RtState *st) {
     fp4_res_rmsnorm_quant_alias_cases(st);
     r575_pin_cases(st);
     r575_fix_pin_cases(st);
+    r589_pin_cases(st);
+    r589_fix_pin_cases(st);
+    r327_sampling_and_quant_cases(st);
+    r327_paged_and_xform_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 
