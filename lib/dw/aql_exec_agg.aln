@@ -111,15 +111,18 @@
                (match ty
                  ((s/DwDec64 _) nil) (s/DwBool nil) ((s/DwFixedF32 _) nil) (s/DwListI64 nil)
                  (_ (match zm
-                      ((c/IntZone mn _ nn _ _)
-                       (if (fx= nn 0) (s/DwValNull)
-                         (match ty (s/DwI32 (s/DwValI32 mn)) (s/DwDate32 (s/DwValI32 mn)) (_ (s/DwValI64 mn)))))
+                      ((c/IntZone mn mx nn _ _)
+                       (cond ((fx= nn 0) (s/DwValNull))
+                             ((or (fx= mn (s/DW-I61-MIN)) (fx= mx (s/DW-I61-MAX))) nil)
+                             (t (match ty (s/DwI32 (s/DwValI32 mn)) (s/DwDate32 (s/DwValI32 mn)) (_ (s/DwValI64 mn))))))
                       ((c/FltZone mn _ fc _ nanc fl)
-                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx= fc 0) nil)
-                             (t (match ty (s/DwF32 (s/DwValF32 mn)) (_ (s/DwValF64 mn))))))
-                      ((c/StrZone _ _ mns _ hm nn _ _)
-                       (cond ((fx= nn 0) (s/DwValNull)) ((not hm) nil)
-                             (t (match ty (s/DwBytes (s/DwValBytes mns)) (_ (s/DwValStr mns)))))))))))))
+                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull))
+                             ((or (fx= fc 0) (fx> nanc 0)) nil)
+                             (t (let ((cmn (s/dw-f64-canon mn)))
+                                  (match ty (s/DwF32 (s/DwValF32 cmn)) (_ (s/DwValF64 cmn)))))))
+                      ;; StrZone bounds truncate strings > 64 bytes (sound for pruning only, not exact MIN).
+                      ((c/StrZone _ _ _ _ _ nn _ _)
+                       (if (fx= nn 0) (s/DwValNull) nil)))))))))
         (p/AggMax
           (if (or (not (null ex)) (fx< ci 0))
             nil
@@ -134,18 +137,17 @@
                   (s/DwListI64 nil)
                   (_
                     (match zm
-                      ((c/IntZone _ mx nn _ _)
-                       (if (fx= nn 0) (s/DwValNull)
-                         (match ty (s/DwI32 (s/DwValI32 mx)) (s/DwDate32 (s/DwValI32 mx)) (_ (s/DwValI64 mx)))))
+                      ((c/IntZone mn mx nn _ _)
+                       (cond ((fx= nn 0) (s/DwValNull))
+                             ((or (fx= mn (s/DW-I61-MIN)) (fx= mx (s/DW-I61-MAX))) nil)
+                             (t (match ty (s/DwI32 (s/DwValI32 mx)) (s/DwDate32 (s/DwValI32 mx)) (_ (s/DwValI64 mx))))))
                       ((c/FltZone _ mx fc _ nanc fl)
                        (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx> nanc 0) nil)
-                             (t (match ty (s/DwF32 (s/DwValF32 mx)) (_ (s/DwValF64 mx))))))
-                      ((c/StrZone _ _ _ mxs hm nn _ _)
-                        (cond
-                          ((fx= nn 0) (s/DwValNull))
-                          (hm
-                           (match ty (s/DwBytes (s/DwValBytes mxs)) (_ (s/DwValStr mxs))))
-                          (t nil))))))))))
+                             (t (let ((cmx (s/dw-f64-canon mx)))
+                                  (match ty (s/DwF32 (s/DwValF32 cmx)) (_ (s/DwValF64 cmx)))))))
+                      ;; StrZone bounds truncate/increment strings > 64 bytes (sound for pruning only, not exact MAX).
+                      ((c/StrZone _ _ _ _ _ nn _ _)
+                       (if (fx= nn 0) (s/DwValNull) nil)))))))))
         (_ nil))))
   (def- meta-agg-lp ((tbl c/DwTable) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (acc (pvec s/DwVal)))
                     -> (? (list (pvec s/DwVal)))
