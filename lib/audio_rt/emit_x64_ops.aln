@@ -9,15 +9,22 @@
   (export
     SCR-G0 SCR-G1 SCR-G2 SCR-V0 SCR-V1 PIN-ABS32 PIN-SPAN32
     MemSrc MSNone MSRip MSDisp
-    emit-safe-f32 emit-fbin emit-fbin-mem emit-fma emit-fma-mem emit-fun
-    emit-guard emit-guard-zero emit-guard-mem emit-fcmp emit-fcmp-xmm emit-fcmp-mem
-    emit-ibin emit-iun emit-icmp emit-select emit-select-xmm-mask emit-select-mem
-    emit-select-zero-true emit-select-zero-false
-    emit-denan emit-denan-zero emit-cvt
-    emit-splat emit-extract emit-insert emit-hadd)
+    emit-safe-f32 emit-safe-f32-w emit-fbin emit-fbin-w emit-fbin-mem emit-fbin-mem-w
+    emit-fma emit-fma-w emit-fma-mem emit-fma-mem-w emit-fun emit-fun-w
+    emit-guard emit-guard-w emit-guard-zero emit-guard-zero-w emit-guard-mem emit-guard-mem-w
+    emit-fcmp emit-fcmp-w emit-fcmp-xmm emit-fcmp-xmm-w emit-fcmp-mem emit-fcmp-mem-w
+    emit-ibin emit-iun emit-icmp
+    emit-select emit-select-w emit-select-xmm-mask emit-select-xmm-mask-w emit-select-mem emit-select-mem-w
+    emit-select-zero-true emit-select-zero-true-w emit-select-zero-false emit-select-zero-false-w
+    emit-denan emit-denan-w emit-denan-zero emit-denan-zero-w emit-cvt
+    emit-splat emit-splat-w emit-extract emit-insert emit-hadd
+    stmts-eval-depth const-zero-p const-finite-nz-p expr-non-nan-p expr-in-i32-range-p
+    stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
   (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_regalloc :as ra)
 
   ;; Memory operand source for direct VEX memory-folding (`[rip + sym]` or `[base + disp]`).
   (data MemSrc
@@ -64,6 +71,21 @@
                  (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
             (enc/x-vint-rr b3 1 223 dst t0 ra)))))) ;; vpandn dst, t0, ra
 
+  ;; Emit exact `safe32` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-safe-f32-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((t0 (SCR-V0)))
+        (if pin-p
+          (let* ((b1 (enc/x-vint256-rr b 1 219 t0 ra (PIN-ABS32)))
+                 (b2 (enc/x-vint256-rip b1 1 250 t0 t0 "Lx64_sub_bias"))
+                 (b3 (enc/x-vint256-rr b2 1 102 t0 (PIN-SPAN32) t0)))
+            (enc/x-vint256-rr b3 1 219 dst ra t0))
+          (let* ((b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_abs_f32"))
+                 (b2 (enc/x-vint256-rip b1 1 250 t0 t0 "Lx64_sub_bias"))
+                 (b3 (enc/x-vint256-rip b2 1 102 t0 t0 "Lx64_span_m1_f32")))
+            (enc/x-vint256-rr b3 1 223 dst t0 ra))))
+      (emit-safe-f32 b ty dst ra pin-p)))
+
   ;; Emit float binary op `op` (`ra`, `rb` -> `dst`). Swaps operands for `FPmin`/`FPmax` (`vmin/vmax dst, rb, ra`).
   (def emit-fbin ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (let ((pp (f-pp ty)))
@@ -76,6 +98,18 @@
         ((ir/FPmin) (enc/x-vfp-rr b pp 93 dst rb ra))
         ((ir/FPmax) (enc/x-vfp-rr b pp 95 dst rb ra)))))
 
+  ;; Emit float binary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fbin-w ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (match op
+        ((ir/FAdd) (enc/x-vfp256-rr b 0 88 dst ra rb))
+        ((ir/FSub) (enc/x-vfp256-rr b 0 92 dst ra rb))
+        ((ir/FMul) (enc/x-vfp256-rr b 0 89 dst ra rb))
+        ((ir/FDiv) (enc/x-vfp256-rr b 0 94 dst ra rb))
+        ((ir/FPmin) (enc/x-vfp256-rr b 0 93 dst rb ra))
+        ((ir/FPmax) (enc/x-vfp256-rr b 0 95 dst rb ra)))
+      (emit-fbin b op ty dst ra rb)))
+
   ;; Emit float binary op with direct memory `rm` operand (`s1` in reg, `m` in memory -> `dst`).
   (def emit-fbin-mem ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
     (let ((pp (f-pp ty))
@@ -86,6 +120,18 @@
         ((MSRip sym) (enc/x-vfp-rip b pp opc dst s1 sym))
         ((MSDisp base disp) (enc/x-vfp-rm b pp opc dst s1 base disp))
         (_ b))))
+
+  ;; Emit float binary op with memory operand and optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fbin-mem-w ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((opc (match op
+                   ((ir/FAdd) 88) ((ir/FSub) 92) ((ir/FMul) 89)
+                   ((ir/FDiv) 94) ((ir/FPmin) 93) ((ir/FPmax) 95))))
+        (match m
+          ((MSRip sym) (enc/x-vfp256-rip b 0 opc dst s1 sym))
+          ((MSDisp base disp) (enc/x-vfp256-rm b 0 opc dst s1 base disp))
+          (_ b)))
+      (emit-fbin-mem b op ty dst s1 m)))
 
   ;; Emit hardware single-rounding FMA3 `ra * rb + rc -> dst` (`TF32` / `TF32x4`). Hazard-free even if `rc == XMM2`.
   (def emit-fma ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> enc/X64Buf
@@ -103,6 +149,20 @@
          (let ((t1 (SCR-V1)))
            (enc/x-vmov-rr (enc/x-vfma-rr (enc/x-vmov-rr b t1 rc) (if is-s 185 184) t1 ra rb) dst t1))))))
 
+  ;; Emit FMA3 with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fma-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (cond
+        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb))) (enc/x-vfma256-rr b 184 dst ra rb))
+        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc))) (enc/x-vfma256-rr b 152 dst rc rb))
+        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc))) (enc/x-vfma256-rr b 168 dst ra rc))
+        ((and (not (fx= dst ra)) (not (fx= dst rb)))
+         (enc/x-vfma256-rr (enc/x-vmov256-rr b dst rc) 184 dst ra rb))
+        (t
+         (let ((t1 (SCR-V1)))
+           (enc/x-vmov256-rr (enc/x-vfma256-rr (enc/x-vmov256-rr b t1 rc) 184 t1 ra rb) dst t1))))
+      (emit-fma b ty dst ra rb rc)))
+
   ;; Emit FMA3 with direct memory `rm` operand (`kind` in `{132, 213, 231}`).
   (def emit-fma-mem ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
     (let* ((is-s (equal ty (ir/TF32)))
@@ -113,6 +173,16 @@
         ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
         ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
         (_ b))))
+
+  ;; Emit FMA3 memory operand with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fma-mem-w ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((opc (cond ((fx= kind 132) 152) ((fx= kind 213) 168) (t 184))))
+        (match m
+          ((MSRip sym) (enc/x-vfma256-rip b opc dst s1 sym))
+          ((MSDisp base disp) (enc/x-vfma256-rm b opc dst s1 base disp))
+          (_ b)))
+      (emit-fma-mem b ty kind dst s1 m)))
 
   ;; Emit float unary op `op` (`ra` -> `dst`).
   (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
@@ -143,6 +213,27 @@
                 (b2 (enc/x-vcmp-rip b1 (f-pp ty) t0 t0 (if is32 "Lx64_flush_f32" "Lx64_flush_f64") (enc/CMP-LT-OQ))))
            (enc/x-vint-rr b2 1 223 dst t0 ra)))))) ;; vpandn dst, mask, ra
 
+  ;; Emit float unary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fun-w ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((t0 (SCR-V0)) (t1 (SCR-V1)))
+        (match op
+          ((ir/FAbs)
+           (if pin-p (enc/x-vfp256-rr b 0 84 dst ra (PIN-ABS32))
+             (enc/x-vfp256-rip b 0 84 dst ra "Lx64_abs_f32")))
+          ((ir/FNeg) (enc/x-vfp256-rip b 0 87 dst ra "Lx64_neg_f32"))
+          ((ir/FSqrt) (enc/x-vfp256-rr b 0 81 dst 0 ra))
+          ((ir/FCanon)
+           (let* ((b1 (enc/x-vcmp256-rr b 0 t0 ra ra (enc/CMP-EQ-OQ)))
+                  (b2 (enc/x-vmov256-rip b1 17 t1 "Lx64_qnan_f32")))
+             (enc/x-vblendv256-rr b2 nil dst t1 ra t0)))
+          ((ir/FFlush)
+           (let* ((b1 (if pin-p (enc/x-vint256-rr b 1 219 t0 ra (PIN-ABS32))
+                        (enc/x-vint256-rip b 1 219 t0 ra "Lx64_abs_f32")))
+                  (b2 (enc/x-vcmp256-rip b1 0 t0 t0 "Lx64_flush_f32" (enc/CMP-LT-OQ))))
+             (enc/x-vint256-rr b2 1 223 dst t0 ra)))))
+      (emit-fun b op ty dst ra pin-p)))
+
   ;; Emit bitwise `XGuard ty a r`: replaces Inf/NaN lanes of `ra` with `rb` -> `dst` (zero FP flags).
   (def emit-guard ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (let* ((t0 (SCR-V0))
@@ -154,6 +245,16 @@
                  (enc/x-vint-rr b2 1 118 t0 t0 t1)                   ;; vpcmpeqd
                  (enc/x-vint-rr b2 2 41 t0 t0 t1))))                 ;; vpcmpeqq
       (enc/x-vblendv-rr b3 (not is32) dst ra rb t0)))
+
+  ;; Emit bitwise `XGuard` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-guard-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let* ((t0 (SCR-V0)) (t1 (SCR-V1))
+             (b1 (enc/x-vmov256-rip b 18 t1 "Lx64_exp_f32"))
+             (b2 (enc/x-vint256-rr b1 1 219 t0 ra t1))
+             (b3 (enc/x-vint256-rr b2 1 118 t0 t0 t1)))
+        (enc/x-vblendv256-rr b3 nil dst ra rb t0))
+      (emit-guard b ty dst ra rb)))
 
   ;; Emit fast `XGuard ty a +0.0`: off-critical-path integer-ALU check for scalar `TF32` (zero `.rodata` loads,
   ;; 0c FP critical-path latency on finite audio) or 3-insn SIMD `vpand`/`vpcmpeq`/`vpandn` for vectors/`TF64`.
@@ -174,6 +275,15 @@
              (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
         (enc/x-vint-rr b2 1 223 dst t0 ra))))
 
+  ;; Emit fast `XGuard ty a +0.0` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-guard-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let* ((t0 (SCR-V0))
+             (b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_exp_f32"))
+             (b2 (enc/x-vint256-rip b1 1 118 t0 t0 "Lx64_exp_f32")))
+        (enc/x-vint256-rr b2 1 223 dst t0 ra))
+      (emit-guard-zero b ty dst ra)))
+
   ;; Emit 3-instruction `XGuard ty a [mem(r)]`: replaces Inf/NaN lanes with `[mem(r)]` (zero `xmm1`/`xmm3` clobber).
   (def emit-guard-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc)) -> enc/X64Buf
     (let* ((t0 (SCR-V0))
@@ -186,10 +296,29 @@
         ((MSDisp base disp) (enc/x-vblendv-rm b2 (not is32) dst ra base disp t0))
         (_ b2))))
 
+  ;; Emit `XGuard ty a [mem(r)]` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-guard-mem-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let* ((t0 (SCR-V0))
+             (b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_exp_f32"))
+             (b2 (enc/x-vint256-rip b1 1 118 t0 t0 "Lx64_exp_f32")))
+        (match mr
+          ((MSRip rsym) (enc/x-vblendv256-rip b2 nil dst ra rsym t0))
+          ((MSDisp base disp) (enc/x-vblendv256-rm b2 nil dst ra base disp t0))
+          (_ b2)))
+      (emit-guard-mem b ty dst ra mr)))
+
   ;; Emit scalar float comparison directly into XMM mask register `dst` (avoids GPR round-trip for fused `XSelect`).
   (def emit-fcmp-xmm ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
       (enc/x-vcmp-rr b (f-pp ty) dst ra rb pred)))
+
+  ;; Emit float comparison directly into XMM/YMM mask with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fcmp-xmm-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
+        (enc/x-vcmp256-rr b 0 dst ra rb pred))
+      (emit-fcmp-xmm b op ty dst ra rb)))
 
   ;; Emit float comparison `op` with RHS in memory `m` (`xmm-only=t` writes XMM mask directly).
   (def emit-fcmp-mem ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool)) -> enc/X64Buf
@@ -207,6 +336,16 @@
             ((ir/TF32) (enc/x-movsxd (enc/x-vmovd-rx (funcall emit-v b t0) g0 t0) dst g0))
             (_ (enc/x-vmovq-rx (funcall emit-v b t0) dst t0)))))))
 
+  ;; Emit float comparison with RHS in memory and optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fcmp-mem-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
+        (match m
+          ((MSRip sym) (enc/x-vcmp256-rip b 0 dst ra sym pred))
+          ((MSDisp base disp) (enc/x-vcmp256-rm b 0 dst ra base disp pred))
+          (_ b)))
+      (emit-fcmp-mem b op ty dst ra m xmm-only)))
+
   ;; Emit float comparison `op` on `ra`, `rb` -> `dst` (canonical 64-bit `0/-1` GPR for scalar, vector mask for SIMD).
   (def emit-fcmp ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ))))
@@ -221,6 +360,13 @@
          (enc/x-vmovq-rx (enc/x-vcmp-rr b 3 t0 ra rb pred) dst t0))
         ((ir/TF32x4) (enc/x-vcmp-rr b 0 dst ra rb pred))
         (_ (enc/x-vcmp-rr b 1 dst ra rb pred)))))
+
+  ;; Emit float comparison with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fcmp-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
+        (enc/x-vcmp256-rr b 0 dst ra rb pred))
+      (emit-fcmp b op ty dst ra rb)))
 
   ;; Emit scalar signed 32-bit saturating add (`subp=nil`) or sub (`subp=t`) via exact 64-bit clamping.
   (def- emit-sat32 ((b enc/X64Buf) (subp bool) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
@@ -389,9 +535,21 @@
              ((fx= dst rb) (enc/x-cmovcc b1 (enc/CC-NE) w dst ra))
              (t (enc/x-cmovcc (enc/x-mov-rr b1 w dst rb) (enc/CC-NE) w dst ra))))))))
 
+  ;; Emit `XSelect` with optional 256-bit YMM (`wide-p=t` on `TF32x4`/`TMask4`).
+  (def emit-select-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))
+      (enc/x-vblendv256-rr b nil dst rb ra rm)
+      (emit-select b ty dst rm ra rb)))
+
   ;; Emit `XSelect` for `TF32`/`TF64` using an XMM mask register `rm` directly (zero GPR round-trip).
   (def emit-select-xmm-mask ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64)) -> enc/X64Buf
     (enc/x-vblendv-rr b (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2))) dst rb ra rm))
+
+  ;; Emit `XSelect` using XMM/YMM mask with optional 256-bit YMM (`wide-p=t` on `TF32x4`/`TMask4`).
+  (def emit-select-xmm-mask-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))
+      (enc/x-vblendv256-rr b nil dst rb ra rm)
+      (emit-select-xmm-mask b ty dst rm ra rb)))
 
   ;; Emit `XSelect` with XMM mask `rm` and true-branch `m-a` directly from memory (`vblendv dst, rb, [m-a], rm`).
   (def emit-select-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64)) -> enc/X64Buf
@@ -401,13 +559,30 @@
         ((MSDisp base disp) (enc/x-vblendv-rm b is-pd dst rb base disp rm))
         (_ b))))
 
+  ;; Emit `XSelect` with memory true-branch and optional 256-bit YMM (`wide-p=t` on `TF32x4`/`TMask4`).
+  (def emit-select-mem-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))
+      (match m-a
+        ((MSRip sym) (enc/x-vblendv256-rip b nil dst rb sym rm))
+        ((MSDisp base disp) (enc/x-vblendv256-rm b nil dst rb base disp rm))
+        (_ b))
+      (emit-select-mem b ty dst rm m-a rb)))
+
   ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb) = (~rm) & rb -> dst` via `vpandn` (zero `vxorps`, zero `vblendv`).
   (def emit-select-zero-true ((b enc/X64Buf) (dst i64) (rm i64) (rb i64)) -> enc/X64Buf
     (enc/x-vint-rr b 1 223 dst rm rb))
 
+  ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb)` with optional 256-bit YMM (`wide-p=t`).
+  (def emit-select-zero-true-w ((b enc/X64Buf) (dst i64) (rm i64) (rb i64) (wide-p bool)) -> enc/X64Buf
+    (if wide-p (enc/x-vint256-rr b 1 223 dst rm rb) (enc/x-vint-rr b 1 223 dst rm rb)))
+
   ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0) = ra & rm -> dst` via `vpand` (zero `vxorps`, zero `vblendv`).
   (def emit-select-zero-false ((b enc/X64Buf) (dst i64) (rm i64) (ra i64)) -> enc/X64Buf
     (enc/x-vint-rr b 1 219 dst ra rm))
+
+  ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0)` with optional 256-bit YMM (`wide-p=t`).
+  (def emit-select-zero-false-w ((b enc/X64Buf) (dst i64) (rm i64) (ra i64) (wide-p bool)) -> enc/X64Buf
+    (if wide-p (enc/x-vint256-rr b 1 219 dst ra rm) (enc/x-vint-rr b 1 219 dst ra rm)))
 
   ;; Emit fused `denan(rx, rfb) = (rx == rx) ? rx : rfb -> dst`.
   (def emit-denan ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64)) -> enc/X64Buf
@@ -416,11 +591,27 @@
            (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
       (enc/x-vblendv-rr b1 is-pd dst rfb rx t0)))
 
+  ;; Emit fused `denan` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-denan-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let* ((t0 (SCR-V0))
+             (b1 (enc/x-vcmp256-rr b 0 t0 rx rx (enc/CMP-EQ-OQ))))
+        (enc/x-vblendv256-rr b1 nil dst rfb rx t0))
+      (emit-denan b ty dst rx rfb)))
+
   ;; Emit 2-instruction `denan(rx, +0.0) = (rx == rx) ? rx : +0.0 -> dst` via `vcmp* + vpand` (zero `vblendv`).
   (def emit-denan-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64)) -> enc/X64Buf
     (let* ((t0 (SCR-V0))
            (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
       (enc/x-vint-rr b1 1 219 dst rx t0)))
+
+  ;; Emit 2-instruction `denan(rx, +0.0)` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-denan-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4)))
+      (let* ((t0 (SCR-V0))
+             (b1 (enc/x-vcmp256-rr b 0 t0 rx rx (enc/CMP-EQ-OQ))))
+        (enc/x-vint256-rr b1 1 219 dst rx t0))
+      (emit-denan-zero b ty dst rx)))
 
   ;; Emit saturating `CvtFI32` (`TF32`/`TF64` -> `TI32`, NaN -> 0, exact range clamp).
   (def- emit-cvt-fi32 ((b enc/X64Buf) (is-f64 bool) (dst i64) (ra i64)) -> enc/X64Buf
@@ -486,6 +677,10 @@
         ((ir/TMask2) (enc/x-vpbroadcastq (enc/x-vmovq-xr b t0 ra) dst t0))
         (_ b))))
 
+  ;; Emit `XSplat ty` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-splat-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (wide-p bool)) -> enc/X64Buf
+    (if (and wide-p (equal ty (ir/TF32x4))) (enc/x-vbroadcastss256 b dst ra) (emit-splat b ty dst ra)))
+
   ;; Emit `XExtract ty lane` from vector `ra` -> scalar `dst` (sign-extending `TI16x8`/`TMask8`/`TMask4` to 64-bit).
   (def emit-extract ((b enc/X64Buf) (ty ir/Ty) (lane i64) (dst i64) (ra i64)) -> enc/X64Buf
     (let ((g0 (SCR-G0)))
@@ -542,4 +737,201 @@
                 (b3 (enc/x-vint-rr b2 1 254 t0 t0 t1))
                 (b4 (enc/x-vpshufd b3 t1 t0 2))
                 (b5 (enc/x-vint-rr b4 1 254 t0 t0 t1)))
-           (enc/x-vmovd-rx b5 dst t0)))))))
+           (enc/x-vmovd-rx b5 dst t0))))))
+
+  ;; ---- Conservative Eval-Stack Depth & Static Non-NaN / Constant Predicates ----
+
+  ;; Maximum of two fixnums.
+  (def- dmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Max eval-stack depth needed for `IExpr`.
+  (def- iexpr-depth ((ix ir/IExpr)) -> i64
+    (match ix
+      ((ir/IConst _) 1) ((ir/IVar _) 1)
+      ((ir/IAdd a b) (dmax (iexpr-depth a) (fx+ 1 (iexpr-depth b))))
+      ((ir/IMulc _ a) (iexpr-depth a))
+      ((ir/IMask _ a) (iexpr-depth a))
+      ((ir/IClamp _ _ a) (iexpr-depth a))))
+
+  ;; Max eval-stack depth needed for `Expr`.
+  (def- expr-depth ((e ir/Expr)) -> i64
+    (match e
+      ((ir/XF32 _) 1) ((ir/XF64 _) 1) ((ir/XInt _ _) 1) ((ir/XVar _) 1) ((ir/XIn _) 1)
+      ((ir/XIdx ix) (iexpr-depth ix))
+      ((ir/XLoad _ _ ix) (iexpr-depth ix))
+      ((ir/XBlockIn _ ix) (iexpr-depth ix))
+      ((ir/XDelayRead _ d) (expr-depth d))
+      ((ir/XFBin _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
+      ((ir/XFUn _ _ a) (expr-depth a))
+      ((ir/XFma _ a b c) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth c)))))
+      ((ir/XFCmp _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
+      ((ir/XIBin _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
+      ((ir/XIUn _ _ a) (expr-depth a))
+      ((ir/XICmp _ _ a b) (dmax (expr-depth a) (fx+ 1 (expr-depth b))))
+      ((ir/XSelect _ m a b) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth m)))))
+      ((ir/XGuard _ a r) (dmax (expr-depth a) (fx+ 1 (expr-depth r))))
+      ((ir/XCvt _ _ _ a) (expr-depth a))
+      ((ir/XSplat _ a) (expr-depth a))
+      ((ir/XExtract _ _ a) (expr-depth a))
+      ((ir/XInsert _ _ a v) (dmax (expr-depth a) (fx+ 1 (expr-depth v))))
+      ((ir/XHadd _ a) (expr-depth a))))
+
+  ;; Max eval-stack depth across statement list `ss` (`>= acc`).
+  (def stmts-eval-depth ((ss (list ir/Stmt)) (acc i64)) -> i64
+    (if (null ss) acc
+      (let ((d1 (match (car ss)
+                  ((ir/SLet _ _ e) (expr-depth e))
+                  ((ir/SSet _ e) (expr-depth e))
+                  ((ir/SStore _ _ ix v) (dmax (expr-depth v) (fx+ 1 (iexpr-depth ix))))
+                  ((ir/SIf c th el) (dmax (expr-depth c) (dmax (stmts-eval-depth th 1) (stmts-eval-depth el 1))))
+                  ((ir/SFor _ _ body) (stmts-eval-depth body 1))
+                  ((ir/SLoopExit _ _ test body) (dmax (expr-depth test) (stmts-eval-depth body 1)))
+                  ((ir/SOut _ e) (expr-depth e))
+                  ((ir/SDelayWrite _ v) (expr-depth v)))))
+        (stmts-eval-depth (cdr ss) (dmax acc d1)))))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite (not Inf/NaN).
+  (def- f32-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and non-zero.
+  (def- f32-finite-nz-p ((bits i64)) -> bool
+    (and (f32-finite-p bits) (not (fx= (fxand bits 2147483647) 0))))
+
+  ;; True when IEEE-754 f64 value `v` is finite (not Inf/NaN).
+  (def- f64-finite-p ((v f64)) -> bool
+    (let ((hi (cdr (enc/u64-halves (fe/f64-bits-u v)))))
+      (not (fx= (fxand hi 2146435072) 2146435072))))
+
+  ;; True when IEEE-754 f64 value `v` is finite and non-zero.
+  (def- f64-finite-nz-p ((v f64)) -> bool
+    (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))
+           (lo (car pr)) (hi (cdr pr)))
+      (and (not (fx= (fxand hi 2146435072) 2146435072))
+           (or (not (fx= lo 0)) (not (fx= (fxand hi 2147483647) 0))))))
+
+  ;; True when `e` is exact `+0.0` of type `ty`.
+  (def const-zero-p ((ty ir/Ty) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (and (equal ty (ir/TF32)) (fx= (fxand bits 4294967295) 0)))
+      ((ir/XF64 v)
+       (if (equal ty (ir/TF64))
+         (let ((pr (enc/u64-halves (fe/f64-bits-u v)))) (and (fx= (car pr) 0) (fx= (cdr pr) 0)))
+         nil))
+      ((ir/XSplat sty (ir/XF32 bits))
+       (and (equal sty (ir/TF32x4)) (equal ty (ir/TF32x4)) (fx= (fxand bits 4294967295) 0)))
+      (_ nil)))
+
+  ;; True when `e` is a finite non-zero float literal.
+  (def const-finite-nz-p ((ty ir/Ty) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (and (equal ty (ir/TF32)) (f32-finite-nz-p bits)))
+      ((ir/XF64 v) (and (equal ty (ir/TF64)) (f64-finite-nz-p v)))
+      ((ir/XSplat sty (ir/XF32 bits))
+       (and (equal sty (ir/TF32x4)) (equal ty (ir/TF32x4)) (f32-finite-nz-p bits)))
+      (_ nil)))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^30, +2^30]`.
+  (def- f32-safe-i32-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 157))
+
+  ;; Sound static check: true only when `e` is guaranteed never to produce a NaN lane.
+  (def expr-non-nan-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (f32-finite-p bits))
+      ((ir/XF64 v) (f64-finite-p v))
+      ((ir/XVar nm) (or (map-get nn nm) nil))
+      ((ir/XGuard _ _ r) (expr-non-nan-p nn r))
+      ((ir/XFUn op _ a)
+       (match op ((ir/FFlush) (expr-non-nan-p nn a)) ((ir/FAbs) (expr-non-nan-p nn a))
+                 ((ir/FNeg) (expr-non-nan-p nn a)) (_ nil)))
+      ((ir/XFBin op _ a b)
+       (match op
+         ((ir/FPmin) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))
+         ((ir/FPmax) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))
+         (_ nil)))
+      ((ir/XSelect ty m a b)
+       (let ((is-dn (and (ir/ty-float-p ty)
+                         (match m
+                           ((ir/XFCmp (ir/FEq) mty x1 x2) (and (equal mty ty) (equal x1 x2) (equal x1 a)))
+                           (_ nil)))))
+         (if is-dn (expr-non-nan-p nn b) (and (expr-non-nan-p nn a) (expr-non-nan-p nn b)))))
+      ((ir/XSplat _ a) (expr-non-nan-p nn a))
+      ((ir/XExtract _ _ a) (expr-non-nan-p nn a))
+      ((ir/XCvt op _ _ _) (or (equal op (ir/CvtS)) (equal op (ir/CvtU))))
+      (_ nil)))
+
+  ;; True when `e` is statically clamped inside `[-2^30, +2^30]` and non-NaN.
+  (def expr-in-i32-range-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XFBin (ir/FPmin) (ir/TF32) (ir/XFBin (ir/FPmax) (ir/TF32) inner (ir/XF32 lo)) (ir/XF32 hi))
+       (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi)))
+      ((ir/XFBin (ir/FPmax) (ir/TF32) (ir/XFBin (ir/FPmin) (ir/TF32) inner (ir/XF32 hi)) (ir/XF32 lo))
+       (and (expr-non-nan-p nn inner) (f32-safe-i32-p lo) (f32-safe-i32-p hi)))
+      (_ nil)))
+
+  ;; Collect immutable hoisted `SLet` names known to be `+2.0` (`TF32`/`TF32x4`/`TF64`).
+  (def stmts-collect-twos ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet nm ty e)
+                   (let ((is2 (match e
+                                ((ir/XF32 bits) (fx= (fxand bits 4294967295) 1073741824))
+                                ((ir/XSplat (ir/TF32x4) (ir/XF32 bits)) (fx= (fxand bits 4294967295) 1073741824))
+                                (_ nil))))
+                     (if (and is2 (not (ra/stmts-mutates-var-p (cdr ss) nm)))
+                       (map-put acc nm t) (map-del acc nm))))
+                  ((ir/SSet nm _) (map-del acc nm))
+                  (_ acc))))
+        (stmts-collect-twos (cdr ss) a1))))
+
+  ;; Update `nn` map and per-port non-NaN output map across statement list `ss`.
+  (def- scan-non-nan-stmts ((ss (list ir/Stmt)) (nn (map str bool)) (outs (map i64 bool)))
+      -> (pair (map str bool) (map i64 bool))
+    (if (null ss) (cons nn outs)
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (scan-non-nan-stmts (cdr ss) (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)) outs))
+        ((ir/SSet nm e)
+         (scan-non-nan-stmts (cdr ss) (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)) outs))
+        ((ir/SOut pt e)
+         (let* ((prev (map-get outs pt))
+                (ok (and (expr-non-nan-p nn e) (if (null prev) t prev))))
+           (scan-non-nan-stmts (cdr ss) nn (map-put outs pt ok))))
+        ((ir/SIf _ th el)
+         (let* ((rt (scan-non-nan-stmts th nn outs))
+                (re (scan-non-nan-stmts el nn (cdr rt))))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr re))))
+        ((ir/SFor _ _ body)
+         (let ((rb (scan-non-nan-stmts body (map) outs)))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
+        ((ir/SLoopExit _ _ _ body)
+         (let ((rb (scan-non-nan-stmts body (map) outs)))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
+        (_ (scan-non-nan-stmts (cdr ss) nn outs)))))
+
+  ;; Collect variables statically proven non-NaN across `ss`.
+  (def stmts-collect-nn ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (car (scan-non-nan-stmts ss acc (map))))
+
+  ;; Return `port -> bool` map of `SOut` ports in `st` statically proven non-NaN.
+  (def step-outs-non-nan ((st ir/Step)) -> (map i64 bool)
+    (cdr (scan-non-nan-stmts (ir/step-body st) (map) (map))))
+
+  ;; Return inner expression `x` if `e` is `XGuard(TF32|TF32x4, x, +0.0)`, else `nil`.
+  (def zero-guard-f32-p ((e ir/Expr)) -> (? ir/Expr)
+    (match e
+      ((ir/XGuard (ir/TF32) x (ir/XF32 bits)) (if (fx= (fxand bits 4294967295) 0) x nil))
+      ((ir/XGuard (ir/TF32x4) x (ir/XSplat (ir/TF32x4) (ir/XF32 bits)))
+       (if (fx= (fxand bits 4294967295) 0) x nil))
+      (_ nil)))
+
+  ;; True when `e` contains an expensive `FDiv` or `FSqrt` worth short-circuiting in scalar `XSelect`.
+  (def expr-has-div-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XFBin (ir/FDiv) _ _ _) t)
+      ((ir/XFUn (ir/FSqrt) _ _) t)
+      ((ir/XFBin _ _ a b) (or (expr-has-div-p a) (expr-has-div-p b)))
+      ((ir/XFUn _ _ a) (expr-has-div-p a))
+      ((ir/XFma _ a b c) (or (expr-has-div-p a) (expr-has-div-p b) (expr-has-div-p c)))
+      ((ir/XGuard _ a r) (or (expr-has-div-p a) (expr-has-div-p r)))
+      ((ir/XSelect _ _ a b) (or (expr-has-div-p a) (expr-has-div-p b)))
+      (_ nil))))
