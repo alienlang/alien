@@ -546,7 +546,23 @@
     (let ((ld (assert-ok "load boundary meta"
                 (load-with-meta! d-meta "ckpt-9" "{\"data_offset\":0,\"opt_step\":0,\"rng_k0\":-1152921504606846976,\"rng_k1\":1152921504606846975,\"schema_version\":1,\"step\":9}"))))
       (assert-eq "load accepts the 61-bit boundaries" (cons lo hi) (get ld "rng_key")))
-    (print "  [OK] resumable ckpt: save rejects rng-key/opt-step outside 61 bits like load, boundaries round-trip, failed saves leave no .tmp-ckpt-*")
+    ;; 5. Pre-publish symlink checks leave zero orphan ckpt-<step>, step mismatch is rejected, and non-finite JSON floats fail closed.
+    (assert-err-sub "load rejects step mismatch vs ckpt-9"
+      (load-with-meta! d-meta "ckpt-9" "{\"data_offset\":0,\"opt_step\":0,\"rng_k0\":1,\"rng_k1\":2,\"schema_version\":1,\"step\":99}")
+      "does not match")
+    (let* ((d-sym-man (sh/path-join tmpdir "ckpt_sym_man"))
+           (d-sym-dir (sh/path-join tmpdir "ckpt_sym_dir"))
+           (_mk1 (sh/mkdir-p d-sym-man))
+           (_l1 (sh/exec-cmd (list "ln" "-s" "/tmp/r14_nonexistent" (sh/path-join d-sym-man "latest.manifest")) ""))
+           (_l2 (sh/exec-cmd (list "ln" "-s" d-ok d-sym-dir) ""))
+           (bad-hdr "{\"__metadata__\":{\"x\":1e9999}}")
+           (bad-raw (cat (bytes-u32 (len bad-hdr)) (bytes-u32 0) bad-hdr)))
+      (assert-err-sub "save rejects symlinked latest.manifest" (ckpt/ckpt-save-resumable d-sym-man 1 p nil (cons 1 2) 0) "symlink")
+      (assert-eq "no orphan ckpt-1 after symlinked manifest" nil (sh/exists-p (sh/path-join d-sym-man "ckpt-1")))
+      (assert-err-sub "save rejects symlinked dir" (ckpt/ckpt-save-resumable d-sym-dir 1 p nil (cons 1 2) 0) "symlink")
+      (assert-err-sub "load rejects symlinked dir" (ckpt/ckpt-load-resumable d-sym-dir) "symlink")
+      (assert-err-sub "safetensors-decode rejects 1e9999 float overflow" (ckpt/safetensors-decode bad-raw) "non-finite"))
+    (print "  [OK] resumable ckpt: save rejects rng-key/opt-step outside 61 bits, symlink pre-publish safety, step match, non-finite JSON float")
     t))
 
 ;; ---------------------------------------------------------------------------
