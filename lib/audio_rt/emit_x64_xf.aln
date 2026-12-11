@@ -227,13 +227,15 @@
   (def emit-xf-frame-tail ((b enc/X64Buf) (p sc/Program) (bk sc/BankSpec) (st ir/Step) (ws (list sc/Wire))
                            (a-slot i64) (b-slot i64) (eval-base i64) (loc-base i64) (out-base i64)
                            (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                           (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
+                           (lp ex/LocPool) (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((boff (bank-rt-off p bk))
            (fl (sc/bankspec-fade-len bk))
            (hw (sc/bankspec-warm-hist bk))
            (nout (ir/step-outs st))
-           (ctx-in (ex/stepctx-with-pin
-                     (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil delay-idx-map) pin-p))
+           (ctx-in (ex/stepctx-with-stride
+                     (ex/stepctx-with-pin
+                       (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil delay-idx-map) pin-p)
+                     stride))
            ;; 1. Record inputs into `hist_state` if `hw > 0`
            (b1 (if (fx<= hw 0) b
                  (let* ((hoff (slab-off p (sc/bank-xf-hist-region bk)))
@@ -246,8 +248,10 @@
            (lsk-p (enc/buf-new-lbl b1)) (l-sk (car lsk-p)) (b2 (cdr lsk-p))
            (b3 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b2 0 (enc/RAX) (enc/RBX) (fx+ boff 4)) 0 (enc/RAX) (enc/RAX))
                           (enc/CC-E) l-sk))
-           (ctx-b (ex/stepctx-with-pin
-                    (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 b-slot (xf-remap bk) out-slot-map nil delay-idx-map) pin-p))
+           (ctx-b (ex/stepctx-with-stride
+                    (ex/stepctx-with-pin
+                      (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 b-slot (xf-remap bk) out-slot-map nil delay-idx-map) pin-p)
+                    stride))
            (rb (ex/emit-step-body b3 ctx-b lp (map) (ir/step-body st)))
            ;; `ecx = prog + 1`, check `prog + 1 >= fl`
            (b4 (enc/x-alu-ri (enc/x-mov-rm (car rb) 0 (enc/RCX) (enc/RBX) (fx+ boff 8)) 0 0 (enc/RCX) 1))
