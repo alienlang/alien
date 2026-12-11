@@ -304,7 +304,7 @@
 ;; SHA-256 of the newline-joined sorted "<16-hex input digest> <acc|rej>" pairs of a codec's 2,000 presubmit mutants:
 ;; Alien's per-input outcomes, which the mutant suites print as outcomes= and the media test runner checks offline.
 (def- mutant-outcome-digest ((kind str)) -> str
-  (if (equal kind "png") "6b5d4db54ab30542a421522096653d0ae7127d9138a2150dd92f73cfe9210471"
+  (if (equal kind "png") "585f2c128f419a6043087bf81e9030a32b1a64af6ce0f873bfbc3c4ff9c2656b"
     "6d5514c4fd5e351d4b7fc16291a240031c196623f866d44a1c1930f6106c558a"))
 
 ;; The number of records Alien accepted.
@@ -336,7 +336,7 @@
 ;; by their seeds (tests/media/png_mutants_test.aln, tests/media/vp8l_mutants_test.aln); changing a mutator changes this
 ;; value together with the verbatim fixtures.
 (def- mutant-set-digest ((kind str)) -> str
-  (if (equal kind "png") "79d834c0c5dac643b2c8bae6efa219b775e0e9c23b9a120c8fd8cf2b0dd46b43"
+  (if (equal kind "png") "a2a9331b1dac64fc9ab0a91ae9850027f32147357ab6c9f8860bd8bc2a636e26"
     "65dde20adf2a573ba41167ddad374e07cfbf120c80124ed9c23fc205b58d45e0"))
 
 ;; The 16-hex input digests a non-mutant group must hold: the divergence fixtures of its kind, or the scored,

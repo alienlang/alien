@@ -141,12 +141,14 @@
            (p1 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp0 tmp10) 524288) 20)))))
       (store-half2-i32! dst wi hi? p0 p1)))
 
+  ;; Loops over active 2x2 Pass 1 columns {0, 1, 3, 5, 7}.
+  (def- idct-2x2-pass1-loop! ((st !i64-vec) (c i64)) -> !i64-vec
+    (if (fx>= c 8) st
+      (idct-2x2-pass1-loop! (idct-2x2-col! st c) (if (fx= c 0) 1 (fx+ c 2)))))
+
   ;; Exact IJG jpeg_idct_2x2 Pass 1: reads st[16..79], writes 2x8 workspace into st[80..95].
   (def- idct-2x2-pass1! ((st !i64-vec)) -> !i64-vec
-    (if (fx= (i64-vec-ref st 12) 0) st
-      (let* (((s1 !i64-vec) (idct-2x2-col! st 0)) ((s2 !i64-vec) (idct-2x2-col! s1 1))
-             ((s3 !i64-vec) (idct-2x2-col! s2 3)) ((s4 !i64-vec) (idct-2x2-col! s3 5)))
-        (idct-2x2-col! s4 7))))
+    (if (fx= (i64-vec-ref st 12) 0) st (idct-2x2-pass1-loop! st 0)))
 
   ;; Exact IJG jpeg_idct_2x2 Pass 2: reads borrowed st workspace and writes 2x2 pixels into packed dst.
   (def- idct-2x2-pass2! ((st &i64-vec) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
@@ -198,13 +200,21 @@
            (p3 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp10 o2) 262144) 19)))))
       (i32-vec-set dst wi (pack4-i32 p0 p1 p2 p3))))
 
+  ;; Loops over active 4x4 Pass 1 columns {0, 1, 2, 3, 5, 6, 7}.
+  (def- idct-4x4-pass1-loop! ((st !i64-vec) (c i64)) -> !i64-vec
+    (cond
+      ((fx>= c 8) st)
+      ((fx= c 4) (idct-4x4-pass1-loop! st 5))
+      (t (idct-4x4-pass1-loop! (idct-4x4-col! st c) (fx+ c 1)))))
+
   ;; Exact IJG jpeg_idct_4x4 Pass 1: reads st[16..79], writes 4x8 workspace into st[80..111].
   (def- idct-4x4-pass1! ((st !i64-vec)) -> !i64-vec
-    (if (fx= (i64-vec-ref st 12) 0) st
-      (let* (((s1 !i64-vec) (idct-4x4-col! st 0)) ((s2 !i64-vec) (idct-4x4-col! s1 1))
-             ((s3 !i64-vec) (idct-4x4-col! s2 2)) ((s4 !i64-vec) (idct-4x4-col! s3 3))
-             ((s5 !i64-vec) (idct-4x4-col! s4 5)) ((s6 !i64-vec) (idct-4x4-col! s5 6)))
-        (idct-4x4-col! s6 7))))
+    (if (fx= (i64-vec-ref st 12) 0) st (idct-4x4-pass1-loop! st 0)))
+
+  ;; Loops over 4x4 Pass 2 rows 0..3 into packed dst.
+  (def- idct-4x4-pass2-loop! ((st &i64-vec) (r i64) (dst !i32-vec) (wi i64) (stride4 i64)) -> !i32-vec
+    (if (fx>= r 4) dst
+      (idct-4x4-pass2-loop! st (fx+ r 1) (idct-4x4-row! st r dst wi) (fx+ wi stride4) stride4)))
 
   ;; Exact IJG jpeg_idct_4x4 Pass 2: reads borrowed st workspace and writes 4x4 pixels into packed dst.
   (def- idct-4x4-pass2! ((st &i64-vec) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
@@ -215,10 +225,7 @@
                ((d1 !i32-vec) (i32-vec-set dst wi0 w)) ((d2 !i32-vec) (i32-vec-set d1 (fx+ wi0 stride4) w))
                ((d3 !i32-vec) (i32-vec-set d2 (fx+ wi0 (fxshl stride4 1)) w)))
           (i32-vec-set d3 (fx+ wi0 (fx* 3 stride4)) w))
-        (let* (((d1 !i32-vec) (idct-4x4-row! st 0 dst wi0))
-               ((d2 !i32-vec) (idct-4x4-row! st 1 d1 (fx+ wi0 stride4)))
-               ((d3 !i32-vec) (idct-4x4-row! st 2 d2 (fx+ wi0 (fxshl stride4 1)))))
-          (idct-4x4-row! st 3 d3 (fx+ wi0 (fx* 3 stride4)))))))
+        (idct-4x4-pass2-loop! st 0 dst wi0 stride4))))
 
   ;; Exact IJG jpeg_idct_4x4 (divisor 2) reading st[16..79] and writing 4x4 pixels into packed dst.
   (def idct-4x4-i32! ((st !i64-vec) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
