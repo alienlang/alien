@@ -1589,6 +1589,7 @@
                 (= (xa-be-a64-rt-fixed-arity-1 "rt_b_cons") 2)
                 (= (xa-be-a64-rt-fixed-arity-1 "rt_b_self") 0)
                 (= (xa-be-a64-rt-fixed-arity-1 "rt_jit_invoke_tramp") 7)
+                (= (xa-be-a64-rt-fixed-arity-1 "rt_b_bytes_find_non_ascii") 2)
                 (= (xa-be-a64-rt-fixed-arity-1 "rt_unknown_xyz") -1)))
          ;; 5. Dead-MV-receiver fast path: unused lanes beyond lane 0 omit [x28+224] check; live lane 1 keeps it.
          (mv-dead-ir
