@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_init/4, xa_dwl_low/2, xa_dwl_step/5, xa_dwl_not/2, xa_dwl_step_all/6, xa_dwl_close/3, xa_dwl_call_stub_p/7, xa_dwl_a64_far_trap_p/7, xa_dwl_walk/8, xa_dwl_target_counts/2, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_ptr_type_p/1, xa_dwl_expr/2, xa_dwl_expr_ptr/2, xa_dwl_loclist/5, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/5, xa_dwl_x64_rbp_hit_p/8, xa_dwl_a64_fp_store_p/5, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_frame_teardown_p/2, xa_dwl_local_end_off/10, xa_dwl_a64_prev_x1617/6, xa_dwl_mem_written_p/11, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/5, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/5, xa_dwl_param_type_key/1, xa_dwl_fn_ptypes/2, xa_dwl_fn_params_rel/10, xa_dwl_cu_all/15]).
+-export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_inv_all_mask/1, xa_dwl_param_idx/3, xa_dwl_sh_add_pat/2, xa_dwl_sh_add_list/2, xa_dwl_inv_push_exprs/3, xa_dwl_inv_push_let/4, xa_dwl_inv_push_letstar/3, xa_dwl_inv_push_case/3, xa_dwl_inv_push_cond/3, xa_dwl_inv_check_call/5, xa_dwl_inv_walk/5, xa_dwl_fn_inv/3, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_decode_all/6, xa_dwl_x64_rbp_disp/5, xa_dwl_x64_fp_mov/4, xa_dwl_a64_fp_mem_ops/4, xa_dwl_slot_add/3, xa_dwl_slot_kill_rng/4, xa_dwl_slot_kill_inst/9, xa_dwl_slots_inter/3, xa_dwl_slot_has_p/2, xa_dwl_df_init_ps/5, xa_dwl_df_init/3, xa_dwl_ps_kill_varying/4, xa_dwl_st_kill_varying/2, xa_dwl_ps_meet/4, xa_dwl_st_meet/2, xa_dwl_apply_spills/3, xa_dwl_apply_loads/4, xa_dwl_step_one_p/13, xa_dwl_step_ps/14, xa_dwl_step_inst/7, xa_dwl_df_edge/4, xa_dwl_df_edges/6, xa_dwl_df_sweep/11, xa_dwl_df_fix/10, xa_dwl_low/2, xa_dwl_not/2, xa_dwl_cs_pref_mask/1, xa_dwl_home_valid_p/2, xa_dwl_pick_home/3, xa_dwl_emit_step/7, xa_dwl_emit_init/2, xa_dwl_emit_finish/2, xa_dwl_emit_sweep/8, xa_dwl_jt_rel_list/4, xa_dwl_target_counts/2, xa_dwl_fn_locs_jt_inv/8, xa_dwl_fn_locs_jt/6, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_ptr_type_p/1, xa_dwl_expr/2, xa_dwl_expr_ptr/2, xa_dwl_home_expr/3, xa_dwl_loclist/5, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/5, xa_dwl_x64_rbp_hit_p/8, xa_dwl_a64_fp_store_p/5, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_frame_teardown_p/2, xa_dwl_local_end_off/10, xa_dwl_a64_prev_x1617/6, xa_dwl_mem_written_p/11, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/5, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/5, xa_dwl_param_type_key/1, xa_dwl_fn_ptypes/2, xa_dwl_fn_params_rel/10, xa_dwl_cu_all/15]).
 
 %% Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 xa_dwl_param_name(P) ->
@@ -81,6 +81,270 @@ xa_dwl_params_loop(Ps, Acc) ->
                 false -> xa_dwl_params_loop(al_cdr(Ps), al_cons(N, Acc))
             end
         end
+    end.
+
+%% Bitmask of bits `0..min(n,30)-1` for loop-invariant parameter tracking.
+xa_dwl_inv_all_mask(N) ->
+    C = case (N < 30) of
+        true -> N;
+        false -> 30
+    end,
+    case (C =< 0) of
+        true -> 0;
+        false -> al_wrap((al_wrap((1 bsl (C band 63))) - 1))
+    end.
+
+%% Index of parameter name `nm` in `pnames` starting at `k`, or -1 when absent.
+xa_dwl_param_idx(Nm, Pnames, K) ->
+    case (Pnames =:= nil orelse Pnames =:= []) of
+        true -> -1;
+        false -> case (Nm =:= al_car(Pnames)) of
+            true -> K;
+            false -> xa_dwl_param_idx(Nm, al_cdr(Pnames), al_wrap((K + 1)))
+        end
+    end.
+
+%% Add one bound parameter/variable name from pattern `pat` into shadow map `sh`.
+xa_dwl_sh_add_pat(Pat, Sh) ->
+    case is_atom(Pat) of
+        true -> al_put(Sh, al_str(Pat), true);
+        false -> case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat))) of
+            true -> al_put(Sh, al_str(al_car(Pat)), true);
+            false -> Sh
+        end
+    end.
+
+%% Add every bound name in parameter/variable list `ps` into shadow map `sh`.
+xa_dwl_sh_add_list(Ps, Sh) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Sh;
+        false -> xa_dwl_sh_add_list(al_cdr(Ps), xa_dwl_sh_add_pat(al_car(Ps), Sh))
+    end.
+
+%% Push each expression in `es` paired with shadow map `sh` onto worklist `wl`.
+xa_dwl_inv_push_exprs(Es, Sh, Wl) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> Wl;
+        false -> xa_dwl_inv_push_exprs(al_cdr(Es), Sh, al_cons(al_cons(al_car(Es), Sh), Wl))
+    end.
+
+%% Push `let` binding init expressions under outer `sh` and collect bound names into `sh1`: `(wl . sh1)`.
+xa_dwl_inv_push_let(Bnds, Sh, Wl, Sh1) ->
+    case (not (is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(Wl, Sh1);
+        false ->
+            B = al_car(Bnds),
+            case (is_list(B) andalso B =/= []) of
+                true ->
+                    xa_dwl_inv_push_let(
+                        al_cdr(Bnds),
+                        Sh,
+                        xa_dwl_inv_push_exprs(al_cdr(B), Sh, Wl),
+                        xa_dwl_sh_add_pat(al_car(B), Sh1)
+                    );
+                false -> xa_dwl_inv_push_let(al_cdr(Bnds), Sh, Wl, xa_dwl_sh_add_pat(B, Sh1))
+            end
+    end.
+
+%% Push `let*` binding init expressions sequentially under cumulative `sh`: `(wl . sh1)`.
+xa_dwl_inv_push_letstar(Bnds, Sh, Wl) ->
+    case (not (is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(Wl, Sh);
+        false ->
+            B = al_car(Bnds),
+            case (is_list(B) andalso B =/= []) of
+                true ->
+                    xa_dwl_inv_push_letstar(
+                        al_cdr(Bnds),
+                        xa_dwl_sh_add_pat(al_car(B), Sh),
+                        xa_dwl_inv_push_exprs(al_cdr(B), Sh, Wl)
+                    );
+                false -> xa_dwl_inv_push_letstar(al_cdr(Bnds), xa_dwl_sh_add_pat(B, Sh), Wl)
+            end
+    end.
+
+%% Push `case` clause bodies (skipping datum tags) under `sh` onto `wl`.
+xa_dwl_inv_push_case(Cls, Sh, Wl) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Wl;
+        false ->
+            C = al_car(Cls),
+            xa_dwl_inv_push_case(
+                al_cdr(Cls),
+                Sh,
+                case (is_list(C) andalso C =/= []) of
+                    true -> xa_dwl_inv_push_exprs(al_cdr(C), Sh, Wl);
+                    false -> Wl
+                end
+            )
+    end.
+
+%% Push `cond` clause expressions under `sh` onto `wl`.
+xa_dwl_inv_push_cond(Cls, Sh, Wl) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Wl;
+        false ->
+            C = al_car(Cls),
+            xa_dwl_inv_push_cond(
+                al_cdr(Cls),
+                Sh,
+                case (is_list(C) andalso C =/= []) of
+                    true -> xa_dwl_inv_push_exprs(C, Sh, Wl);
+                    false -> Wl
+                end
+            )
+    end.
+
+%% Clear bit `k` in `inv` for every self-call argument that is not the unshadowed parameter `p_k` (0 on arity mismatch).
+xa_dwl_inv_check_call(Args, Pnames, K, Sh, Inv) ->
+    case ((Args =:= nil orelse Args =:= []) andalso (Pnames =:= nil orelse Pnames =:= [])) of
+        true -> Inv;
+        false -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not (is_list(Pnames) andalso Pnames =/= []))) of
+            true -> 0;
+            false -> A = al_car(Args),
+            Pn = al_car(Pnames),
+            Same = (is_atom(A) andalso (al_str(A) =:= Pn) andalso (not maps:is_key(Pn, Sh))),
+            Inv1 = case (al_truthy(Same) orelse (K >= 30)) of
+                true -> Inv;
+                false -> (Inv band (xa_dwl_bit(K) bxor 1073741823))
+            end,
+            xa_dwl_inv_check_call(al_cdr(Args), al_cdr(Pnames), al_wrap((K + 1)), Sh, Inv1)
+        end
+    end.
+
+%% Iterative tail-recursive AST walk computing `(inv-mask . mut-mask)` for function `fname` with `pnames`.
+%% A parameter stays in `inv-mask` only if never `setq`'d and passed unchanged in every self-call; fails closed.
+xa_dwl_inv_walk(Wl, Fname, Pnames, Inv, Mut) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> al_cons(Inv, Mut);
+        false ->
+            Item = al_car(Wl),
+            Expr = al_car(Item),
+            Sh = al_cdr(Item),
+            Rest = al_cdr(Wl),
+            case (not (is_list(Expr) andalso Expr =/= [])) of
+                true -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut);
+                false -> case is_atom(al_car(Expr)) of
+                    true -> Hn = string:lowercase(al_str(al_car(Expr))),
+                    Args = al_cdr(Expr),
+                    case (Hn =:= "quote") of
+                        true -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut);
+                        false -> case (Hn =:= "setq") of
+                            true -> Vs = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
+                                true -> al_str(al_car(Args));
+                                false -> nil
+                            end,
+                            Idx = case ((not (Vs =:= nil orelse Vs =:= [])) andalso (not maps:is_key(Vs, Sh))) of
+                                true -> xa_dwl_param_idx(Vs, Pnames, 0);
+                                false -> -1
+                            end,
+                            Bit = case ((Idx >= 0) andalso (Idx < 30)) of
+                                true -> xa_dwl_bit(Idx);
+                                false -> 0
+                            end,
+                            Inv1 = (Inv band (Bit bxor 1073741823)),
+                            Mut1 = (Mut bor Bit),
+                            Wl1 = case (is_list(Args) andalso Args =/= []) of
+                                true -> xa_dwl_inv_push_exprs(al_cdr(Args), Sh, Rest);
+                                false -> Rest
+                            end,
+                            xa_dwl_inv_walk(Wl1, Fname, Pnames, Inv1, Mut1);
+                            false -> case (Hn =:= "let") of
+                                true -> case (is_list(Args) andalso Args =/= []) of
+                                    true ->
+                                        Lr = xa_dwl_inv_push_let(al_car(Args), Sh, Rest, Sh),
+                                        Wl1_1 = xa_dwl_inv_push_exprs(al_cdr(Args), al_cdr(Lr), al_car(Lr)),
+                                        xa_dwl_inv_walk(Wl1_1, Fname, Pnames, Inv, Mut);
+                                    false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
+                                end;
+                                false -> case (Hn =:= "let*") of
+                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            Lr_1 = xa_dwl_inv_push_letstar(al_car(Args), Sh, Rest),
+                                            Wl1_2 = xa_dwl_inv_push_exprs(al_cdr(Args), al_cdr(Lr_1), al_car(Lr_1)),
+                                            xa_dwl_inv_walk(Wl1_2, Fname, Pnames, Inv, Mut);
+                                        false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
+                                    end;
+                                    false -> case ((Hn =:= "lambda") orelse (Hn =:= "fn")) of
+                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                            true ->
+                                                Wl1_3 = xa_dwl_inv_push_exprs(al_cdr(Args), xa_dwl_sh_add_list(al_car(Args), Sh), Rest),
+                                                xa_dwl_inv_walk(Wl1_3, Fname, Pnames, Inv, Mut);
+                                            false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
+                                        end;
+                                        false -> case ((Hn =:= "mv-let") orelse (Hn =:= "multiple-value-bind")) of
+                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                true ->
+                                                    Wl1_4 = al_cons(al_cons(al_car(al_cdr(Args)), Sh), Rest),
+                                                    Wl2 = xa_dwl_inv_push_exprs(al_cdr(al_cdr(Args)), xa_dwl_sh_add_list(al_car(Args), Sh), Wl1_4),
+                                                    xa_dwl_inv_walk(Wl2, Fname, Pnames, Inv, Mut);
+                                                false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
+                                            end;
+                                            false -> case (Hn =:= "case") of
+                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                                    true ->
+                                                        xa_dwl_inv_walk(
+                                                            xa_dwl_inv_push_case(al_cdr(Args), Sh, al_cons(al_cons(al_car(Args), Sh), Rest)),
+                                                            Fname,
+                                                            Pnames,
+                                                            Inv,
+                                                            Mut
+                                                        );
+                                                    false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
+                                                end;
+                                                false -> case (Hn =:= "cond") of
+                                                    true -> xa_dwl_inv_walk(xa_dwl_inv_push_cond(Args, Sh, Rest), Fname, Pnames, Inv, Mut);
+                                                    false -> case ((Hn =:= "funcall") orelse (Hn =:= "apply")) of
+                                                        true -> Inv1_1 = case ((is_list(Args) andalso Args =/= []) andalso
+                                                            is_atom(al_car(Args)) andalso
+                                                            (string:lowercase(al_str(al_car(Args))) =:= Fname) andalso
+                                                            (not maps:is_key(al_str(al_car(Args)), Sh))) of
+                                                            true -> 0;
+                                                            false -> Inv
+                                                        end,
+                                                        xa_dwl_inv_walk(xa_dwl_inv_push_exprs(Args, Sh, Rest), Fname, Pnames, Inv1_1, Mut);
+                                                        false -> Inv1_2 = case ((Hn =:= Fname) andalso (not maps:is_key(al_str(al_car(Expr)), Sh))) of
+                                                            true -> xa_dwl_inv_check_call(Args, Pnames, 0, Sh, Inv);
+                                                            false -> Inv
+                                                        end,
+                                                        xa_dwl_inv_walk(xa_dwl_inv_push_exprs(Args, Sh, Rest), Fname, Pnames, Inv1_2, Mut)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> xa_dwl_inv_walk(
+                        xa_dwl_inv_push_exprs(al_cdr(Expr), Sh, al_cons(al_cons(al_car(Expr), Sh), Rest)),
+                        Fname,
+                        Pnames,
+                        Inv,
+                        Mut
+                    )
+                end
+            end
+    end.
+
+%% Compute `(inv-mask . mut-mask)` for function `fname` from its `funs` record `rec` and `pnames`; fails closed `(0 . 0)`.
+xa_dwl_fn_inv(Fname, Rec, Pnames) ->
+    case (is_list(Fname) andalso
+        (is_list(Rec) andalso Rec =/= []) andalso
+        al_pairp(al_cdr(Rec)) andalso
+        al_pairp(al_cdr(al_cdr(Rec))) andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(Rec)))) andalso
+        (not al_null(al_nth(3, Rec)))) of
+        true ->
+            xa_dwl_inv_walk(
+                [al_cons(al_nth(3, Rec), #{})],
+                string:lowercase(Fname),
+                Pnames,
+                xa_dwl_inv_all_mask(al_len(Pnames)),
+                0
+            );
+        false -> al_cons(0, 0)
     end.
 
 %% Mask of the x86-64 registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are
@@ -553,35 +817,587 @@ xa_dwl_effect_a64(W) ->
         end
     end.
 
-%% Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64).
-xa_dwl_init(K, N, Acc, A64) ->
+%% Decode every instruction in `[i, end)` of `s` into `(ok . ascending-rel-pk-list)`.
+xa_dwl_decode_all(S, I, End, Base, Acc, A64) ->
+    case (I >= End) of
+        true -> al_cons((I =:= End), lists:reverse(Acc));
+        false ->
+            Pk = case al_truthy(A64) of
+                true -> xa_dwa_decode(S, I, End);
+                false -> xa_dwc_decode(S, I, End)
+            end,
+            case (Pk =:= 0) of
+                true -> [nil];
+                false ->
+                    xa_dwl_decode_all(
+                        S,
+                        al_wrap((I + xa_dwc_pk_len(Pk))),
+                        End,
+                        Base,
+                        al_cons(al_cons(al_wrap((I - Base)), Pk), Acc),
+                        A64
+                    )
+            end
+    end.
+
+%% Extract exact signed displacement `disp` when x86-64 ModRM `m` at `mi` addresses `[rbp + disp]` with no index.
+xa_dwl_x64_rbp_disp(S, Mi, End, M, Rex) ->
+    Md = (M bsr 6),
+    Rm = (M band 7),
+    case (not ((Rex band 1) =:= 0)) of
+        true -> nil;
+        false -> case (Rm =:= 5) of
+            true -> case ((Md =:= 1) andalso (al_wrap((Mi + 1)) < End)) of
+                true -> xa_dwl_s8(al_at(S, al_wrap((Mi + 1))));
+                false -> case ((Md =:= 2) andalso (al_wrap((Mi + 4)) < End)) of
+                    true -> xa_dwl_s32(S, al_wrap((Mi + 1)));
+                    false -> nil
+                end
+            end;
+            false -> case ((Rm =:= 4) andalso ((Md =:= 1) orelse (Md =:= 2)) andalso (al_wrap((Mi + 1)) < End)) of
+                true -> Sib = al_at(S, al_wrap((Mi + 1))),
+                case ((not ((Sib band 7) =:= 5)) orelse
+                    (not ((Rex band 2) =:= 0)) orelse
+                    (not (((Sib bsr 3) band 7) =:= 4))) of
+                    true -> nil;
+                    false -> case ((Md =:= 1) andalso (al_wrap((Mi + 2)) < End)) of
+                        true -> xa_dwl_s8(al_at(S, al_wrap((Mi + 2))));
+                        false -> case ((Md =:= 2) andalso (al_wrap((Mi + 5)) < End)) of
+                            true -> xa_dwl_s32(S, al_wrap((Mi + 2)));
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Decode x86-64 64-bit `mov %reg, disp(%rbp)` (want-op = 137) or `mov disp(%rbp), %reg` (want-op = 139): `(reg . disp)` or nil.
+xa_dwl_x64_fp_mov(S, I, End, WantOp) ->
+    Pf = xa_dwl_x64_pfx(S, I, End, nil),
+    Oi = al_at(Pf, 0),
+    Rex = al_at(Pf, 1),
+    case ((al_wrap((Oi + 1)) >= End) orelse ((Rex band 8) =:= 0) orelse (not (al_at(S, Oi) =:= WantOp))) of
+        true -> nil;
+        false ->
+            Mi = al_wrap((Oi + 1)),
+            M = al_at(S, Mi),
+            D = xa_dwl_x64_rbp_disp(S, Mi, End, M, Rex),
+            case (D =:= nil orelse D =:= []) of
+                true -> nil;
+                false -> al_cons(xa_dwl_reg(M, Rex), D)
+            end
+    end.
+
+%% Decode AArch64 64-bit GPR store (`stur`/`str`/`stp`) or load (`ldur`/`ldr`/`ldp`) relative to `x29`/`x16`/`x17`:
+%% returns list of `(reg . fp-off)` pairs or nil.
+xa_dwl_a64_fp_mem_ops(W, X16o, X17o, LoadP) ->
+    Rn = ((W bsr 5) band 31),
+    Boff = case (Rn =:= 29) of
+        true -> 0;
+        false -> case (Rn =:= 16) of
+            true -> X16o;
+            false -> case (Rn =:= 17) of
+                true -> X17o;
+                false -> nil
+            end
+        end
+    end,
+    case (Boff =:= nil orelse Boff =:= []) of
+        true -> nil;
+        false ->
+            Rt = (W band 31),
+            Rt2 = ((W bsr 10) band 31),
+            case ((W band 4292873216) =:= case al_truthy(LoadP) of
+                true -> 4164943872;
+                false -> 4160749568
+            end) of
+                true -> Imm9 = ((W bsr 12) band 511),
+                D = al_wrap((Boff + case (Imm9 >= 256) of
+    true -> al_wrap((Imm9 - 512));
+    false -> Imm9
+end)),
+                case (Rt < 31) of
+                    true -> [al_cons(Rt, D)];
+                    false -> nil
+                end;
+                false -> case ((W band 4290772992) =:= case al_truthy(LoadP) of
+                    true -> 4181721088;
+                    false -> 4177526784
+                end) of
+                    true -> D_1 = al_wrap((Boff + al_wrap((8 * ((W bsr 10) band 4095))))),
+                    case (Rt < 31) of
+                        true -> [al_cons(Rt, D_1)];
+                        false -> nil
+                    end;
+                    false -> case ((W band 4290772992) =:= case al_truthy(LoadP) of
+                        true -> 2839543808;
+                        false -> 2835349504
+                    end) of
+                        true -> Imm7 = ((W bsr 15) band 127),
+                        D_2 = al_wrap((Boff + al_wrap((8 * case (Imm7 >= 64) of
+    true -> al_wrap((Imm7 - 128));
+    false -> Imm7
+end)))),
+                        A1 = case (Rt2 < 31) of
+                            true -> [al_cons(Rt2, al_wrap((D_2 + 8)))];
+                            false -> nil
+                        end,
+                        case (Rt < 31) of
+                            true -> al_cons(al_cons(Rt, D_2), A1);
+                            false -> A1
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Insert integer `x` into ascending deduplicated list `xs`.
+xa_dwl_slot_add(Xs, X, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> xa_dwc_rev_onto(Acc, [X]);
+        false -> case (al_car(Xs) =:= X) of
+            true -> xa_dwc_rev_onto(Acc, Xs);
+            false -> case (al_car(Xs) > X) of
+                true -> xa_dwc_rev_onto(Acc, al_cons(X, Xs));
+                false -> xa_dwl_slot_add(al_cdr(Xs), X, al_cons(al_car(Xs), Acc))
+            end
+        end
+    end.
+
+%% Remove any slot in `xs` overlapping `[lo, hi)`.
+xa_dwl_slot_kill_rng(Xs, Lo, Hi, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_car(Xs) < Hi) andalso (al_wrap((al_car(Xs) + 8)) > Lo)) of
+            true -> xa_dwl_slot_kill_rng(al_cdr(Xs), Lo, Hi, Acc);
+            false -> xa_dwl_slot_kill_rng(al_cdr(Xs), Lo, Hi, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Remove any slot in `xs` that instruction `[i, end)` / `w` may overwrite.
+xa_dwl_slot_kill_inst(Xs, S, I, End, W, X16o, X17o, A64, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Sl = al_car(Xs),
+            Hit = case al_truthy(A64) of
+                true -> xa_dwl_a64_fp_store_p(W, Sl, X16o, X17o, nil);
+                false -> xa_dwl_x64_fp_store_p(S, I, End, Sl, nil)
+            end,
+            xa_dwl_slot_kill_inst(
+                al_cdr(Xs),
+                S,
+                I,
+                End,
+                W,
+                X16o,
+                X17o,
+                A64,
+                case al_truthy(Hit) of
+                    true -> Acc;
+                    false -> al_cons(Sl, Acc)
+                end
+            )
+    end.
+
+%% Intersect two ascending integer lists `a` and `b`.
+xa_dwl_slots_inter(A, B, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(A) =:= al_car(B)) of
+            true -> xa_dwl_slots_inter(al_cdr(A), al_cdr(B), al_cons(al_car(A), Acc));
+            false -> case (al_car(A) < al_car(B)) of
+                true -> xa_dwl_slots_inter(al_cdr(A), B, Acc);
+                false -> xa_dwl_slots_inter(A, al_cdr(B), Acc)
+            end
+        end
+    end.
+
+%% True when integer `x` occurs in ascending list `xs`.
+xa_dwl_slot_has_p(Xs, X) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= X) of
+            true -> true;
+            false -> case (al_car(Xs) > X) of
+                true -> nil;
+                false -> xa_dwl_slot_has_p(al_cdr(Xs), X)
+            end
+        end
+    end.
+
+%% Build initial multi-block parameter list for `n` parameters (`(reg-mask . mem-slots)` per param),
+%% dropping any parameter marked mutated by `setq` in `mut-mask`.
+xa_dwl_df_init_ps(K, N, Acc, A64, MutMask) ->
     case (K >= N) of
         true -> lists:reverse(Acc);
         false ->
-            R = case al_truthy(A64) of
-                true -> case (K < 8) of
-                    true -> K;
-                    false -> -1
-                end;
-                false -> case (K < 6) of
-                    true -> al_nth(K, [7, 6, 2, 1, 8, 9]);
-                    false -> -1
+            MutP = ((K < 30) andalso (not ((MutMask band xa_dwl_bit(K)) =:= 0))),
+            R = case al_truthy(MutP) of
+                true -> -1;
+                false -> case al_truthy(A64) of
+                    true -> case (K < 8) of
+                        true -> K;
+                        false -> -1
+                    end;
+                    false -> case (K < 6) of
+                        true -> al_nth(K, [7, 6, 2, 1, 8, 9]);
+                        false -> -1
+                    end
                 end
             end,
-            xa_dwl_init(
+            xa_dwl_df_init_ps(
                 al_wrap((K + 1)),
                 N,
-                al_cons(al_vec([
-                    case (R < 0) of
-                        true -> 0;
-                        false -> xa_dwl_bit(R)
-                    end,
-                    R,
-                    0,
-                    nil
-                ]), Acc),
-                A64
+                al_cons([case (R < 0) of
+                    true -> 0;
+                    false -> xa_dwl_bit(R)
+                end], Acc),
+                A64,
+                MutMask
             )
+    end.
+
+%% Initial dataflow state `#(fp-ok x16o x17o params)` at function entry.
+xa_dwl_df_init(N, A64, MutMask) ->
+    al_vec([nil, nil, nil, xa_dwl_df_init_ps(0, N, nil, A64, MutMask)]).
+
+%% Drop entry-value homes for every parameter `k` not proven loop-invariant in `inv-mask`.
+xa_dwl_ps_kill_varying(Ps, K, InvMask, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Keep = ((K < 30) andalso (not ((InvMask band xa_dwl_bit(K)) =:= 0))),
+            xa_dwl_ps_kill_varying(
+                al_cdr(Ps),
+                al_wrap((K + 1)),
+                InvMask,
+                al_cons(case al_truthy(Keep) of
+                    true -> al_car(Ps);
+                    false -> [0]
+                end, Acc)
+            )
+    end.
+
+%% Clear non-invariant parameter homes on dataflow state `st` when crossing a backward branch edge.
+xa_dwl_st_kill_varying(St, InvMask) ->
+    case (St =:= nil orelse St =:= []) of
+        true -> nil;
+        false ->
+            al_vec([
+                al_at(St, 0),
+                al_at(St, 1),
+                al_at(St, 2),
+                xa_dwl_ps_kill_varying(al_at(St, 3), 0, InvMask, nil)
+            ])
+    end.
+
+%% Meet two parameter lists component-wise (intersection of reg-masks and, when `fp`, mem-slots).
+xa_dwl_ps_meet(A, B, Fp, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P1 = al_car(A),
+            P2 = al_car(B),
+            xa_dwl_ps_meet(
+                al_cdr(A),
+                al_cdr(B),
+                Fp,
+                al_cons(al_cons((al_car(P1) band al_car(P2)), case al_truthy(Fp) of
+                    true -> xa_dwl_slots_inter(al_cdr(P1), al_cdr(P2), nil);
+                    false -> nil
+                end), Acc)
+            )
+    end.
+
+%% Meet two dataflow states `a` and `b` (nil is top / unreached).
+xa_dwl_st_meet(A, B) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> B;
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> A;
+            false -> Fp = case al_truthy(al_at(A, 0)) of true -> al_at(B, 0); false -> nil end,
+            al_vec([
+                Fp,
+                case (al_truthy(Fp) andalso (al_at(A, 1) =:= al_at(B, 1))) of
+                    true -> al_at(A, 1);
+                    false -> nil
+                end,
+                case (al_truthy(Fp) andalso (al_at(A, 2) =:= al_at(B, 2))) of
+                    true -> al_at(A, 2);
+                    false -> nil
+                end,
+                xa_dwl_ps_meet(al_at(A, 3), al_at(B, 3), Fp, nil)
+            ])
+        end
+    end.
+
+%% Apply spill pairs `spills` (`(reg . fp-off)`) to one parameter `(mask . slots)`.
+xa_dwl_apply_spills(Mask, Slots, Spills) ->
+    case (Spills =:= nil orelse Spills =:= []) of
+        true -> Slots;
+        false ->
+            Sp = al_car(Spills),
+            R = al_car(Sp),
+            D = al_cdr(Sp),
+            S1 = xa_dwl_slot_kill_rng(Slots, D, al_wrap((D + 8)), nil),
+            S2 = case (not ((Mask band xa_dwl_bit(R)) =:= 0)) of
+                true -> xa_dwl_slot_add(S1, D, nil);
+                false -> S1
+            end,
+            xa_dwl_apply_spills(Mask, S2, al_cdr(Spills))
+    end.
+
+%% Apply reload pairs `loads` (`(dst . fp-off)`) to one parameter `(mask . slots)`, returning updated `mask`.
+xa_dwl_apply_loads(Mask, Slots, Loads, A64) ->
+    case (Loads =:= nil orelse Loads =:= []) of
+        true -> Mask;
+        false ->
+            Ld = al_car(Loads),
+            R = al_car(Ld),
+            D = al_cdr(Ld),
+            M1 = (Mask band xa_dwl_not(xa_dwl_bit(R), A64)),
+            M2 = case al_truthy(xa_dwl_slot_has_p(Slots, D)) of
+                true -> (M1 bor xa_dwl_bit(R));
+                false -> M1
+            end,
+            xa_dwl_apply_loads(M2, Slots, al_cdr(Loads), A64)
+    end.
+
+%% Transfer one parameter `(mask . slots)` through a single instruction's decoded effects.
+xa_dwl_step_one_p(P, Eff, FpOk, ClearMem, Spills, Loads, S, I, End, W, X16o, X17o, A64) ->
+    M0 = al_car(P),
+    S0 = case (al_truthy(ClearMem) orelse (not al_truthy(FpOk))) of
+        true -> nil;
+        false -> al_cdr(P)
+    end,
+    K = al_car(Eff),
+    case (K =:= 4) of
+        true -> [0];
+        false -> S1 = case (not al_truthy(FpOk)) of
+            true -> nil;
+            false -> case (not (Spills =:= nil orelse Spills =:= [])) of
+                true -> xa_dwl_apply_spills(M0, S0, Spills);
+                false -> case (S0 =:= nil orelse S0 =:= []) of
+                    true -> nil;
+                    false -> xa_dwl_slot_kill_inst(S0, S, I, End, W, X16o, X17o, A64, nil)
+                end
+            end
+        end,
+        M1 = case (not (Loads =:= nil orelse Loads =:= [])) of
+            true -> xa_dwl_apply_loads(M0, S0, Loads, A64);
+            false -> case (K =:= 1) of
+                true -> (M0 band xa_dwl_not(al_car(al_cdr(Eff)), A64));
+                false -> case (K =:= 2) of
+                    true -> Dstb = xa_dwl_bit(al_car(al_cdr(Eff))),
+                    case ((M0 band xa_dwl_bit(al_nth(2, Eff))) =:= 0) of
+                        true -> (M0 band xa_dwl_not(Dstb, A64));
+                        false -> ((M0 band xa_dwl_not(Dstb, A64)) bor Dstb)
+                    end;
+                    false -> case (K =:= 3) of
+                        true -> (M0 band xa_dwl_not(
+    case al_truthy(A64) of
+        true -> xa_dwl_call_mask_a64();
+        false -> xa_dwl_call_mask()
+    end,
+    A64
+));
+                        false -> M0
+                    end
+                end
+            end
+        end,
+        al_cons(M1, S1)
+    end.
+
+%% Transfer all parameters in `ps` through one instruction.
+xa_dwl_step_ps(Ps, Eff, FpOk, ClearMem, Spills, Loads, S, I, End, W, X16o, X17o, A64, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_dwl_step_ps(
+                al_cdr(Ps),
+                Eff,
+                FpOk,
+                ClearMem,
+                Spills,
+                Loads,
+                S,
+                I,
+                End,
+                W,
+                X16o,
+                X17o,
+                A64,
+                al_cons(xa_dwl_step_one_p(al_car(Ps), Eff, FpOk, ClearMem, Spills, Loads, S, I, End, W, X16o, X17o, A64), Acc)
+            )
+    end.
+
+%% Transfer full dataflow state `st` across instruction `[rel, nxt)` (`pk`): returns `(post-st . call-p)`.
+xa_dwl_step_inst(St, S, Off, Rel, Nxt, Pk, A64) ->
+    I = al_wrap((Off + Rel)),
+    End = al_wrap((Off + Nxt)),
+    W = case al_truthy(A64) of
+        true -> xa_dwa_word(S, I);
+        false -> 0
+    end,
+    Eff = case al_truthy(A64) of
+        true -> xa_dwl_effect_a64(W);
+        false -> xa_dwl_effect(S, I, End)
+    end,
+    Kind = xa_dwc_pk_kind(Pk),
+    Fp0 = al_at(St, 0),
+    X16o = al_at(St, 1),
+    X17o = al_at(St, 2),
+    SetupP = (Kind =:= 5),
+    TdP = case (not al_truthy(SetupP)) of true -> xa_dwl_frame_teardown_p(Pk, A64); false -> nil end,
+    Fp1 = case al_truthy(SetupP) of
+        true -> true;
+        false -> case al_truthy(TdP) of
+            true -> nil;
+            false -> Fp0
+        end
+    end,
+    ClearMem = case SetupP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case TdP of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (not al_truthy(Fp1))
+            end
+    end,
+    Spills = case (al_truthy(Fp0) andalso (not al_truthy(ClearMem))) of
+        true ->
+            case al_truthy(A64) of
+                true -> xa_dwl_a64_fp_mem_ops(W, X16o, X17o, nil);
+                false ->
+                    Mv = xa_dwl_x64_fp_mov(S, I, End, 137),
+                    case (Mv =:= nil orelse Mv =:= []) of
+                        true -> nil;
+                        false -> [Mv]
+                    end
+            end;
+        false -> nil
+    end,
+    Loads = case (al_truthy(Fp0) andalso (not al_truthy(ClearMem))) of
+        true ->
+            case al_truthy(A64) of
+                true -> xa_dwl_a64_fp_mem_ops(W, X16o, X17o, true);
+                false ->
+                    Mv_1 = xa_dwl_x64_fp_mov(S, I, End, 139),
+                    case (Mv_1 =:= nil orelse Mv_1 =:= []) of
+                        true -> nil;
+                        false -> [Mv_1]
+                    end
+            end;
+        false -> nil
+    end,
+    Ps1 = xa_dwl_step_ps(al_at(St, 3), Eff, Fp1, ClearMem, Spills, Loads, S, I, End, W, X16o, X17o, A64, nil),
+    Nx = case (al_truthy(A64) andalso al_truthy(Fp1) andalso (not al_truthy(SetupP))) of
+        true -> xa_dwl_a64_track_x1617(W, Eff, X16o, X17o);
+        false -> [nil]
+    end,
+    al_cons(al_vec([Fp1, al_car(Nx), al_cdr(Nx), Ps1]), (al_car(Eff) =:= 3)).
+
+%% Propagate edge state `edge` into `in-map` at target `tg`: returns `(in-map1 . changed-p)`.
+xa_dwl_df_edge(InMap, Tg, Edge, Changed) ->
+    Old = maps:get(Tg, InMap, nil),
+    Nv = xa_dwl_st_meet(Old, Edge),
+    case (Old =:= Nv) of
+        true -> al_cons(InMap, Changed);
+        false -> al_cons(al_put(InMap, Tg, Nv), true)
+    end.
+
+%% Propagate edge state `edge` from `rel` to every jump-table target in `tgs`, killing loop-varying parameters
+%% on backward edges (`tg <= rel`): returns `(in-map1 . changed-p)`.
+xa_dwl_df_edges(InMap, Tgs, Edge, Rel, InvMask, Changed) ->
+    case (Tgs =:= nil orelse Tgs =:= []) of
+        true -> al_cons(InMap, Changed);
+        false ->
+            Tg = al_car(Tgs),
+            E1 = case (Tg =< Rel) of
+                true -> xa_dwl_st_kill_varying(Edge, InvMask);
+                false -> Edge
+            end,
+            R = xa_dwl_df_edge(InMap, Tg, E1, Changed),
+            xa_dwl_df_edges(al_car(R), al_cdr(Tgs), Edge, Rel, InvMask, al_cdr(R))
+    end.
+
+%% One forward dataflow sweep over ascending `decs`: returns `(in-map1 . changed-p)`.
+%% Any backward edge (`tg <= rel`) kills entry-value homes for parameters not proven loop-invariant in `inv-mask`.
+xa_dwl_df_sweep(Decs, S, Off, Fnlen, Tgts, JtRels, InMap, Cur, Changed, InvMask, A64) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> al_cons(InMap, Changed);
+        false ->
+            D = al_car(Decs),
+            Rel = al_car(D),
+            Pk = al_cdr(D),
+            Nxt = al_wrap((Rel + xa_dwc_pk_len(Pk))),
+            St = xa_dwl_st_meet(Cur, maps:get(Rel, InMap, nil)),
+            case (St =:= nil orelse St =:= []) of
+                true -> xa_dwl_df_sweep(al_cdr(Decs), S, Off, Fnlen, Tgts, JtRels, InMap, nil, Changed, InvMask, A64);
+                false ->
+                    R0 = case maps:is_key(Rel, Tgts) of
+                        true -> xa_dwl_df_edge(InMap, Rel, St, Changed);
+                        false -> al_cons(InMap, Changed)
+                    end,
+                    Im0 = al_car(R0),
+                    Ch0 = al_cdr(R0),
+                    Sr = xa_dwl_step_inst(St, S, Off, Rel, Nxt, Pk, A64),
+                    Post = al_car(Sr),
+                    Kind = xa_dwc_pk_kind(Pk),
+                    Tg = case ((Kind =:= 9) orelse (Kind =:= 10)) of
+                        true -> xa_dwc_ev_target(D, Fnlen, A64);
+                        false -> -1
+                    end,
+                    R1 = case (Tg >= 0) of
+                        true -> xa_dwl_df_edge(
+                            Im0,
+                            Tg,
+                            case (Tg =< Rel) of
+                                true -> xa_dwl_st_kill_varying(Post, InvMask);
+                                false -> Post
+                            end,
+                            Ch0
+                        );
+                        false -> case (Kind =:= 11) of
+                            true -> xa_dwl_df_edges(Im0, JtRels, Post, Rel, InvMask, Ch0);
+                            false -> al_cons(Im0, Ch0)
+                        end
+                    end,
+                    Cur2 = case ((Kind =:= 8) orelse (Kind =:= 9) orelse (Kind =:= 11) orelse (Kind =:= 12)) of
+                        true -> nil;
+                        false -> Post
+                    end,
+                    xa_dwl_df_sweep(
+                        al_cdr(Decs),
+                        S,
+                        Off,
+                        Fnlen,
+                        Tgts,
+                        JtRels,
+                        al_car(R1),
+                        Cur2,
+                        al_cdr(R1),
+                        InvMask,
+                        A64
+                    )
+            end
+    end.
+
+%% Iterate `xa-dwl-df-sweep` until fixed point (at most `left` passes); returns converged `in-map` or nil.
+xa_dwl_df_fix(Decs, S, Off, Fnlen, Tgts, JtRels, InMap, Left, InvMask, A64) ->
+    R = xa_dwl_df_sweep(Decs, S, Off, Fnlen, Tgts, JtRels, InMap, nil, nil, InvMask, A64),
+    case (not al_truthy(al_cdr(R))) of
+        true -> al_car(R);
+        false -> case (Left =< 0) of
+            true -> nil;
+            false -> xa_dwl_df_fix(Decs, S, Off, Fnlen, Tgts, JtRels, al_car(R), al_wrap((Left - 1)), InvMask, A64)
+        end
     end.
 
 %% Lowest register of a non-zero mask.
@@ -589,57 +1405,6 @@ xa_dwl_low(Mask, R) ->
     case ((Mask band xa_dwl_bit(R)) =:= 0) of
         true -> xa_dwl_low(Mask, al_wrap((R + 1)));
         false -> R
-    end.
-
-%% One parameter state after effect `eff` of the instruction `[i, nxt)`. A register that loses the value ends its
-%% range at `nxt`, except across a call, where it ends at `i`: a debugger looks a caller frame up at its return
-%% address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
-%% (after a call, a callee-saved one) takes over from the same point.
-xa_dwl_step(P, Eff, I, Nxt, A64) ->
-    Mask = al_at(P, 0),
-    K = al_car(Eff),
-    M2 = case (K =:= 1) of
-        true -> (Mask band xa_dwl_not(al_car(al_cdr(Eff)), A64));
-        false -> case (K =:= 2) of
-            true -> case ((Mask band xa_dwl_bit(al_nth(2, Eff))) =:= 0) of
-                true -> (Mask band xa_dwl_not(xa_dwl_bit(al_car(al_cdr(Eff))), A64));
-                false -> ((Mask band xa_dwl_not(xa_dwl_bit(al_car(al_cdr(Eff))), A64)) bor xa_dwl_bit(al_car(al_cdr(Eff))))
-            end;
-            false -> case (K =:= 3) of
-                true -> (Mask band xa_dwl_not(
-    case al_truthy(A64) of
-        true -> xa_dwl_call_mask_a64();
-        false -> xa_dwl_call_mask()
-    end,
-    A64
-));
-                false -> case (K =:= 4) of
-                    true -> 0;
-                    false -> Mask
-                end
-            end
-        end
-    end,
-    Prim = al_at(P, 1),
-    Cut = case (K =:= 3) of
-        true -> I;
-        false -> Nxt
-    end,
-    case ((Prim >= 0) andalso (not ((M2 band xa_dwl_bit(Prim)) =:= 0))) of
-        true -> al_vec([M2, Prim, al_at(P, 2), al_at(P, 3)]);
-        false ->
-            al_vec([
-                M2,
-                case (M2 =:= 0) of
-                    true -> -1;
-                    false -> xa_dwl_low(M2, 0)
-                end,
-                Cut,
-                case ((Prim >= 0) andalso (al_at(P, 2) < Cut)) of
-                    true -> al_cons([al_at(P, 2), Cut, Prim], al_at(P, 3));
-                    false -> al_at(P, 3)
-                end
-            ])
     end.
 
 %% Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64).
@@ -650,126 +1415,155 @@ xa_dwl_not(X, A64) ->
     end,
     ((X bxor All) band All).
 
-%% States of all parameters after effect `eff` of the instruction `[i, nxt)`.
-xa_dwl_step_all(Ps, Eff, I, Nxt, Acc, A64) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> lists:reverse(Acc);
+%% Bitmask of preferred callee-saved GPRs for parameter home selection (`rbx/r14/r15` on x64; `x19..x25` on AArch64).
+xa_dwl_cs_pref_mask(A64) ->
+    case al_truthy(A64) of
+        true -> 66584576;
+        false -> 49160
+    end.
+
+%% True when `home` (integer GPR or `(mem . fp-off)`) is still valid in parameter state `p` (`(mask . slots)`).
+xa_dwl_home_valid_p(Home, P) ->
+    case (Home =:= nil orelse Home =:= []) of
+        true -> nil;
+        false -> case is_number(Home) of
+            true -> (not ((al_car(P) band xa_dwl_bit(Home)) =:= 0));
+            false -> case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
+                true -> xa_dwl_slot_has_p(al_cdr(P), al_cdr(Home));
+                false -> nil
+            end
+        end
+    end.
+
+%% Choose the best home for parameter state `p`: keep `cur-home` if still valid, else prefer callee-saved GPR,
+%% else lowest GPR, else first frame slot, else nil.
+xa_dwl_pick_home(CurHome, P, A64) ->
+    case al_truthy(xa_dwl_home_valid_p(CurHome, P)) of
+        true -> CurHome;
+        false -> M = al_car(P),
+        Csm = (M band xa_dwl_cs_pref_mask(A64)),
+        case (not (Csm =:= 0)) of
+            true -> xa_dwl_low(Csm, 0);
+            false -> case (not (M =:= 0)) of
+                true -> xa_dwl_low(M, 0);
+                false -> case al_pairp(al_cdr(P)) of
+                    true -> al_cons(mem, al_car(al_cdr(P)));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Update per-parameter range accumulators `#(home start end ranges)` for instruction `[rel, nxt)` with state `ps`.
+%% Splits contiguous ranges at branch targets (`tgt-p`) so no single `.debug_loc` entry straddles an incoming branch.
+xa_dwl_emit_step(Accs, Ps, Rel, Nxt, TgtP, A64, Out) ->
+    case (Accs =:= nil orelse Accs =:= []) of
+        true -> lists:reverse(Out);
         false ->
-            xa_dwl_step_all(
-                al_cdr(Ps),
-                Eff,
-                I,
+            A = al_car(Accs),
+            Ch = al_at(A, 0),
+            Cs = al_at(A, 1),
+            Ce = al_at(A, 2),
+            Rs = al_at(A, 3),
+            Nh = case (Ps =:= nil orelse Ps =:= []) of
+                true -> nil;
+                false -> xa_dwl_pick_home(Ch, al_car(Ps), A64)
+            end,
+            Na = case ((not (Nh =:= nil orelse Nh =:= [])) andalso
+                (Nh =:= Ch) andalso
+                (Ce =:= Rel) andalso
+                (not al_truthy(TgtP))) of
+                true -> al_vec([Ch, Cs, Nxt, Rs]);
+                false -> Rs1 = case ((not (Ch =:= nil orelse Ch =:= [])) andalso (Cs < Ce)) of
+                    true -> al_cons([Cs, Ce, Ch], Rs);
+                    false -> Rs
+                end,
+                case (Nh =:= nil orelse Nh =:= []) of
+                    true -> al_vec([nil, 0, 0, Rs1]);
+                    false -> al_vec([Nh, Rel, Nxt, Rs1])
+                end
+            end,
+            xa_dwl_emit_step(
+                al_cdr(Accs),
+                case (Ps =:= nil orelse Ps =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Ps)
+                end,
+                Rel,
                 Nxt,
-                al_cons(xa_dwl_step(al_car(Ps), Eff, I, Nxt, A64), Acc),
-                A64
+                TgtP,
+                A64,
+                al_cons(Na, Out)
             )
     end.
 
-%% Ranges of all parameters, closing every open range at `e`; each list ascending.
-xa_dwl_close(Ps, E, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> lists:reverse(Acc);
+%% Build initial empty range accumulators for `n` parameters.
+xa_dwl_emit_init(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_dwl_emit_init(al_wrap((N - 1)), al_cons(al_vec([nil, 0, 0, nil]), Acc))
+    end.
+
+%% Finalize per-parameter range accumulators into ascending `(begin end home)` lists.
+xa_dwl_emit_finish(Accs, Out) ->
+    case (Accs =:= nil orelse Accs =:= []) of
+        true -> lists:reverse(Out);
         false ->
-            P = al_car(Ps),
-            Rs = case ((al_at(P, 1) >= 0) andalso (al_at(P, 2) < E)) of
-                true -> al_cons([al_at(P, 2), E, al_at(P, 1)], al_at(P, 3));
-                false -> al_at(P, 3)
+            A = al_car(Accs),
+            Rs = case ((not al_null(al_at(A, 0))) andalso (al_at(A, 1) < al_at(A, 2))) of
+                true -> al_cons([al_at(A, 1), al_at(A, 2), al_at(A, 0)], al_at(A, 3));
+                false -> al_at(A, 3)
             end,
-            xa_dwl_close(al_cdr(Ps), E, al_cons(lists:reverse(Rs), Acc))
+            xa_dwl_emit_finish(al_cdr(Accs), al_cons(lists:reverse(Rs), Out))
     end.
 
-%% True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
-%% that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
-xa_dwl_call_stub_p(S, Off, Fnlen, Nxt, Pk, Tcnt, A64) ->
-    case ((xa_dwc_pk_kind(Pk) =:= 10) andalso (maps:get(Nxt, Tcnt, nil) =:= 1)) of
-        true ->
-            Ctgt = al_wrap((Nxt + xa_dwc_pk_arg(Pk))),
-            case ((Ctgt >= 0) andalso (Ctgt < Fnlen) andalso (maps:get(Ctgt, Tcnt, nil) =:= 1)) of
-                true ->
-                    Pk1 = case al_truthy(A64) of
-                        true -> xa_dwa_decode(S, al_wrap((Off + Ctgt)), al_wrap((Off + Fnlen)));
-                        false -> xa_dwc_decode(S, al_wrap((Off + Ctgt)), al_wrap((Off + Fnlen)))
-                    end,
-                    case ((not (Pk1 =:= 0)) andalso (xa_dwc_pk_kind(Pk1) =:= 18)) of
-                        true ->
-                            C2 = al_wrap((Ctgt + xa_dwc_pk_len(Pk1))),
-                            Pk2 = case al_truthy(A64) of
-                                true -> xa_dwa_decode(S, al_wrap((Off + C2)), al_wrap((Off + Fnlen)));
-                                false -> xa_dwc_decode(S, al_wrap((Off + C2)), al_wrap((Off + Fnlen)))
-                            end,
-                            ((not (Pk2 =:= 0)) andalso
-                                (xa_dwc_pk_kind(Pk2) =:= 9) andalso
-                                (al_wrap((al_wrap((C2 + xa_dwc_pk_len(Pk2))) + xa_dwc_pk_arg(Pk2))) =:= Nxt));
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
-%% whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
-xa_dwl_a64_far_trap_p(S, Off, Fnlen, Nxt, Pk, Tcnt, A64) ->
-    case (al_truthy(A64) andalso
-        (xa_dwc_pk_kind(Pk) =:= 10) andalso
-        (xa_dwc_pk_arg(Pk) =:= 4) andalso
-        (al_wrap((Nxt + 4)) < Fnlen) andalso
-        (maps:get(al_wrap((Nxt + 4)), Tcnt, nil) =:= 1)) of
-        true ->
-            Pk1 = xa_dwa_decode(S, al_wrap((Off + Nxt)), al_wrap((Off + Fnlen))),
-            case (not (Pk1 =:= 0)) of
-                true ->
-                    case (xa_dwc_pk_kind(Pk1) =:= 12) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (xa_dwc_pk_kind(Pk1) =:= 9) of
-                                true ->
-                                    begin
-                                        Tg = al_wrap((al_wrap((Nxt + 4)) + xa_dwc_pk_arg(Pk1))),
-                                        ((Tg < 0) orelse (Tg >= Fnlen))
-                                    end;
-                                false -> nil
-                            end
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
-%% `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
-%% widened external trap branch.
-xa_dwl_walk(S, Off, Fnlen, I, Tcnt, SkipP, Ps, A64) ->
-    case ((I >= Fnlen) orelse ((not al_truthy(SkipP)) andalso (I > 0) andalso maps:is_key(I, Tcnt))) of
-        true -> xa_dwl_close(Ps, I, nil);
+%% Single linear emission pass over `decs` using converged `in-map`, returning per-parameter range lists.
+xa_dwl_emit_sweep(Decs, S, Off, Tgts, InMap, Cur, Accs, A64) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> xa_dwl_emit_finish(Accs, nil);
         false ->
-            Pk = case al_truthy(A64) of
-                true -> xa_dwa_decode(S, al_wrap((Off + I)), al_wrap((Off + Fnlen)));
-                false -> xa_dwc_decode(S, al_wrap((Off + I)), al_wrap((Off + Fnlen)))
-            end,
-            case (Pk =:= 0) of
-                true -> xa_dwl_close(Ps, I, nil);
+            D = al_car(Decs),
+            Rel = al_car(D),
+            Pk = al_cdr(D),
+            Nxt = al_wrap((Rel + xa_dwc_pk_len(Pk))),
+            TgtP = maps:is_key(Rel, Tgts),
+            St = xa_dwl_st_meet(Cur, maps:get(Rel, InMap, nil)),
+            case (St =:= nil orelse St =:= []) of
+                true ->
+                    xa_dwl_emit_sweep(
+                        al_cdr(Decs),
+                        S,
+                        Off,
+                        Tgts,
+                        InMap,
+                        nil,
+                        xa_dwl_emit_step(Accs, nil, Rel, Nxt, TgtP, A64, nil),
+                        A64
+                    );
                 false ->
-                    Nxt = al_wrap((I + xa_dwc_pk_len(Pk))),
-                    FarP = xa_dwl_a64_far_trap_p(S, Off, Fnlen, Nxt, Pk, Tcnt, A64),
-                    case al_truthy(FarP) of
-                        true -> xa_dwl_walk(S, Off, Fnlen, al_wrap((Nxt + 4)), Tcnt, true, Ps, A64);
-                        false ->
-                            StubP = xa_dwl_call_stub_p(S, Off, Fnlen, Nxt, Pk, Tcnt, A64),
-                            Eff = case al_truthy(StubP) of
-                                true -> [3];
-                                false -> case al_truthy(A64) of
-                                    true -> xa_dwl_effect_a64(xa_dwa_word(S, al_wrap((Off + I))));
-                                    false -> xa_dwl_effect(S, al_wrap((Off + I)), al_wrap((Off + Nxt)))
-                                end
-                            end,
-                            Ps2 = xa_dwl_step_all(Ps, Eff, I, Nxt, nil, A64),
-                            case (al_car(Eff) =:= 0) of
-                                true -> xa_dwl_close(Ps2, Nxt, nil);
-                                false -> xa_dwl_walk(S, Off, Fnlen, Nxt, Tcnt, StubP, Ps2, A64)
-                            end
-                    end
+                    Sr = xa_dwl_step_inst(St, S, Off, Rel, Nxt, Pk, A64),
+                    EffSt = case al_truthy(al_cdr(Sr)) of
+                        true -> al_car(Sr);
+                        false -> St
+                    end,
+                    Accs1 = xa_dwl_emit_step(Accs, al_at(EffSt, 3), Rel, Nxt, TgtP, A64, nil),
+                    Kind = xa_dwc_pk_kind(Pk),
+                    Cur2 = case ((Kind =:= 8) orelse (Kind =:= 9) orelse (Kind =:= 11) orelse (Kind =:= 12)) of
+                        true -> nil;
+                        false -> al_car(Sr)
+                    end,
+                    xa_dwl_emit_sweep(al_cdr(Decs), S, Off, Tgts, InMap, Cur2, Accs1, A64)
             end
+    end.
+
+%% Collect function-relative jump-table target offsets from sorted absolute `jts` within `[flo, fhi)`.
+xa_dwl_jt_rel_list(Jts, Flo, Fhi, Acc) ->
+    case ((Jts =:= nil orelse Jts =:= []) orelse (al_car(Jts) >= Fhi)) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Jts) < Flo) of
+            true -> xa_dwl_jt_rel_list(al_cdr(Jts), Flo, Fhi, Acc);
+            false -> xa_dwl_jt_rel_list(al_cdr(Jts), Flo, Fhi, al_cons(al_wrap((al_car(Jts) - Flo)), Acc))
+        end
     end.
 
 %% Count occurrences of each internal branch target offset in `xs`.
@@ -788,24 +1582,42 @@ xa_dwl_target_counts(Xs, M) ->
             )
     end.
 
-%% Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
-%% function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
-xa_dwl_fn_locs(S, Off, Fnlen, N, A64) ->
-    Dec = xa_dwc_fn_decode(S, Off, al_wrap((Off + Fnlen)), Off, nil, A64),
-    case (not al_truthy(al_car(Dec))) of
+%% Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`,
+%% killing non-invariant parameters on backward edges (`inv-mask`) and `setq`-mutated parameters at entry (`mut-mask`).
+xa_dwl_fn_locs_jt_inv(S, Off, Fnlen, N, A64, JtRels, InvMask, MutMask) ->
+    case ((N =< 0) orelse (Fnlen =< 0)) of
         true -> nil;
         false ->
-            xa_dwl_walk(
-                S,
-                Off,
-                Fnlen,
-                0,
-                xa_dwl_target_counts(xa_dwc_fn_targets(lists:reverse(al_cdr(Dec)), Fnlen, nil, A64), #{}),
-                nil,
-                xa_dwl_init(0, N, nil, A64),
-                A64
-            )
+            Dec = xa_dwl_decode_all(S, Off, al_wrap((Off + Fnlen)), Off, nil, A64),
+            case (not al_truthy(al_car(Dec))) of
+                true -> nil;
+                false ->
+                    Decs = al_cdr(Dec),
+                    Tlist0 = xa_dwc_fn_targets(Decs, Fnlen, nil, A64),
+                    Tlist = xa_dwc_dedup(xa_dwc_isort((Tlist0 ++ JtRels)), -1, nil),
+                    case (not al_truthy(xa_dwc_fn_check_targets(S, Off, al_wrap((Off + Fnlen)), Off, Tlist, A64))) of
+                        true -> nil;
+                        false ->
+                            Tgts = xa_dwl_target_counts(Tlist, #{}),
+                            Im0 = al_put(#{}, 0, xa_dwl_df_init(N, A64, MutMask)),
+                            Im = xa_dwl_df_fix(Decs, S, Off, Fnlen, Tgts, JtRels, Im0, 12, InvMask, A64),
+                            case (Im =:= nil orelse Im =:= []) of
+                                true -> nil;
+                                false -> xa_dwl_emit_sweep(Decs, S, Off, Tgts, Im, nil, xa_dwl_emit_init(N, nil), A64)
+                            end
+                    end
+            end
     end.
+
+%% Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`
+%% (fails closed on backward edges when loop invariance is unknown).
+xa_dwl_fn_locs_jt(S, Off, Fnlen, N, A64, JtRels) ->
+    xa_dwl_fn_locs_jt_inv(S, Off, Fnlen, N, A64, JtRels, 0, 0).
+
+%% Per-parameter ascending `(begin end home)` ranges (offsets in the function) of `n` parameters of the
+%% function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
+xa_dwl_fn_locs(S, Off, Fnlen, N, A64) ->
+    xa_dwl_fn_locs_jt(S, Off, Fnlen, N, A64, nil).
 
 %% DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
 %% rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15.
@@ -840,16 +1652,32 @@ xa_dwl_expr(R, A64) ->
 xa_dwl_expr_ptr(R, A64) ->
     xa_dwc_bytes(lists:reverse([al_wrap((112 + xa_dwl_dwreg(R, A64))), 0, 55, 32, 26, 159])).
 
+%% Location expression for a parameter home (`r` GPR integer or `(mem . fp-off)` frame-pointer slot).
+xa_dwl_home_expr(Home, A64, PtrP) ->
+    case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
+        true -> Base = (xa_dw_u8(
+    case al_truthy(A64) of
+        true -> 141;
+        false -> 118
+    end
+) ++ xa_dw_sleb(al_cdr(Home))),
+        case al_truthy(PtrP) of
+            true -> (Base ++ xa_dwc_bytes(lists:reverse([6, 55, 32, 26, 159])));
+            false -> (Base ++ xa_dwc_bytes(lists:reverse([6, 18, 55, 26, 40, 2, 0, 51, 38, 159])))
+        end;
+        false -> case al_truthy(PtrP) of
+            true -> xa_dwl_expr_ptr(Home, A64);
+            false -> xa_dwl_expr(Home, A64)
+        end
+    end.
+
 %% Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
 xa_dwl_loclist(Rs, Base, Acc, A64, PtrP) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> xa_dw_join(lists:reverse(al_cons(xa_dw_join([xa_dw_u64(0), xa_dw_u64(0)]), Acc)));
         false ->
             R = al_car(Rs),
-            E = case al_truthy(PtrP) of
-                true -> xa_dwl_expr_ptr(al_nth(2, R), A64);
-                false -> xa_dwl_expr(al_nth(2, R), A64)
-            end,
+            E = xa_dwl_home_expr(al_nth(2, R), A64, PtrP),
             xa_dwl_loclist(
                 al_cdr(Rs),
                 Base,
@@ -911,21 +1739,29 @@ xa_dwl_cu_params(Fs, Funs, Ftypes, Img, Vb, M, Pos, Loc, A64) ->
         true -> al_cons(M, xa_dw_join(lists:reverse(Loc)));
         false ->
             F = al_car(Fs),
-            Names = case (al_truthy(al_at(F, 3)) andalso
+            Rec = case (al_truthy(al_at(F, 3)) andalso
                 (al_at(F, 6) =:= 0) andalso
                 (not al_truthy(xa_dwl_f64_fn_p(al_at(F, 2), Ftypes)))) of
-                true -> xa_dwl_params(xa_sb_get_val(al_at(F, 2), Funs));
+                true -> xa_sb_get_val(al_at(F, 2), Funs);
                 false -> nil
+            end,
+            Names = case (Rec =:= nil orelse Rec =:= []) of
+                true -> nil;
+                false -> xa_dwl_params(Rec)
             end,
             case (Names =:= nil orelse Names =:= []) of
                 true -> xa_dwl_cu_params(al_cdr(Fs), Funs, Ftypes, Img, Vb, M, Pos, Loc, A64);
                 false ->
-                    Rngs = xa_dwl_fn_locs(
+                    Im = xa_dwl_fn_inv(al_at(F, 2), Rec, Names),
+                    Rngs = xa_dwl_fn_locs_jt_inv(
                         Img,
                         al_wrap((al_at(F, 0) - Vb)),
                         al_wrap((al_at(F, 1) - al_at(F, 0))),
                         al_len(Names),
-                        A64
+                        A64,
+                        nil,
+                        al_car(Im),
+                        al_cdr(Im)
                     ),
                     R = xa_dwl_fn_params(Names, Rngs, al_at(F, 0), Pos, Loc, nil, A64),
                     xa_dwl_cu_params(
@@ -1973,10 +2809,7 @@ xa_dwl_param_loc_rels(Rs, Pos, Rel1, PtrP, Acc) ->
         true -> Acc;
         false ->
             R = al_car(Rs),
-            E = case al_truthy(PtrP) of
-                true -> xa_dwl_expr_ptr(al_nth(2, R), true);
-                false -> xa_dwl_expr(al_nth(2, R), true)
-            end,
+            E = xa_dwl_home_expr(al_nth(2, R), true, PtrP),
             Esz = al_wrap((18 + al_len(E))),
             xa_dwl_param_loc_rels(
                 al_cdr(Rs),
@@ -2081,16 +2914,24 @@ xa_dwl_cu_all(Fs, Funs, Ftypes, Img, Vb, FnLocalsMap, VarStarts, Jts, A64, Rel1,
             Flo = al_at(F, 0),
             Fhi = al_at(F, 1),
             Jts1 = xa_dws_skip_below(Jts, Flo),
-            Pnames = case ((not (Funs =:= nil orelse Funs =:= [])) andalso
+            Rec = case ((not (Funs =:= nil orelse Funs =:= [])) andalso
                 al_truthy(al_at(F, 3)) andalso
                 (al_at(F, 6) =:= 0) andalso
                 (not al_truthy(xa_dwl_f64_fn_p(al_at(F, 2), Ftypes)))) of
-                true -> xa_dwl_params(xa_sb_get_val(al_at(F, 2), Funs));
+                true -> xa_sb_get_val(al_at(F, 2), Funs);
                 false -> nil
+            end,
+            Pnames = case (Rec =:= nil orelse Rec =:= []) of
+                true -> nil;
+                false -> xa_dwl_params(Rec)
             end,
             Ptys = case (Pnames =:= nil orelse Pnames =:= []) of
                 true -> nil;
                 false -> xa_dwl_fn_ptypes(al_at(F, 2), Ftypes)
+            end,
+            Im = case (Pnames =:= nil orelse Pnames =:= []) of
+                true -> al_cons(0, 0);
+                false -> xa_dwl_fn_inv(al_at(F, 2), Rec, Pnames)
             end,
             Pr = case (Pnames =:= nil orelse Pnames =:= []) of
                 true -> [nil, Pos, Loc, Rels];
@@ -2098,7 +2939,16 @@ xa_dwl_cu_all(Fs, Funs, Ftypes, Img, Vb, FnLocalsMap, VarStarts, Jts, A64, Rel1,
                     xa_dwl_fn_params_rel(
                         Pnames,
                         Ptys,
-                        xa_dwl_fn_locs(Img, al_wrap((Flo - Vb)), al_wrap((Fhi - Flo)), al_len(Pnames), A64),
+                        xa_dwl_fn_locs_jt_inv(
+                            Img,
+                            al_wrap((Flo - Vb)),
+                            al_wrap((Fhi - Flo)),
+                            al_len(Pnames),
+                            A64,
+                            xa_dwl_jt_rel_list(Jts1, Flo, Fhi, nil),
+                            al_car(Im),
+                            al_cdr(Im)
+                        ),
                         Flo,
                         Pos,
                         Loc,

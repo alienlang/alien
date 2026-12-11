@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -229,6 +229,254 @@ func xaDwlParamsLoop(ps any, acc any) any {
 		} else {
 			return xaDwlParamsLoop(alTail(ps), alCons(n, acc))
 		}
+	}
+}
+
+// Bitmask of bits `0..min(n,30)-1` for loop-invariant parameter tracking.
+func xaDwlInvAllMask(n any) any {
+	c := func() any { if (n < 30) { return n }; return 30 }()
+	if (c <= 0) {
+		return 0
+	} else {
+		return alWrap((alWrap(alShl(1, c)) - 1))
+	}
+}
+
+// Index of parameter name `nm` in `pnames` starting at `k`, or -1 when absent.
+func xaDwlParamIdx(nm any, pnames any, k any) any {
+	if (pnames == nil) {
+		return -1
+	} else if alEqual(nm, alHead(pnames)) {
+		return k
+	} else {
+		return xaDwlParamIdx(nm, alTail(pnames), alWrap((k + 1)))
+	}
+}
+
+// Add one bound parameter/variable name from pattern `pat` into shadow map `sh`.
+func xaDwlShAddPat(pat any, sh any) any {
+	if symbolp(pat) {
+		return alPut(sh, alStr(pat), true)
+	} else if (pairp(pat) && symbolp(alHead(pat))) {
+		return alPut(sh, alStr(alHead(pat)), true)
+	} else {
+		return sh
+	}
+}
+
+// Add every bound name in parameter/variable list `ps` into shadow map `sh`.
+func xaDwlShAddList(ps any, sh any) any {
+	if (!pairp(ps)) {
+		return sh
+	} else {
+		return xaDwlShAddList(alTail(ps), xaDwlShAddPat(alHead(ps), sh))
+	}
+}
+
+// Push each expression in `es` paired with shadow map `sh` onto worklist `wl`.
+func xaDwlInvPushExprs(es any, sh any, wl any) any {
+	if (!pairp(es)) {
+		return wl
+	} else {
+		return xaDwlInvPushExprs(alTail(es), sh, alCons(alCons(alHead(es), sh), wl))
+	}
+}
+
+// Push `let` binding init expressions under outer `sh` and collect bound names into `sh1`: `(wl . sh1)`.
+func xaDwlInvPushLet(bnds any, sh any, wl any, sh1 any) any {
+	if (!pairp(bnds)) {
+		return alCons(wl, sh1)
+	} else {
+		b := alHead(bnds)
+		if pairp(b) {
+			return xaDwlInvPushLet(
+				alTail(bnds),
+				sh,
+				xaDwlInvPushExprs(alTail(b), sh, wl),
+				xaDwlShAddPat(alHead(b), sh1),
+			)
+		} else {
+			return xaDwlInvPushLet(alTail(bnds), sh, wl, xaDwlShAddPat(b, sh1))
+		}
+	}
+}
+
+// Push `let*` binding init expressions sequentially under cumulative `sh`: `(wl . sh1)`.
+func xaDwlInvPushLetstar(bnds any, sh any, wl any) any {
+	if (!pairp(bnds)) {
+		return alCons(wl, sh)
+	} else {
+		b := alHead(bnds)
+		if pairp(b) {
+			return xaDwlInvPushLetstar(
+				alTail(bnds),
+				xaDwlShAddPat(alHead(b), sh),
+				xaDwlInvPushExprs(alTail(b), sh, wl),
+			)
+		} else {
+			return xaDwlInvPushLetstar(alTail(bnds), xaDwlShAddPat(b, sh), wl)
+		}
+	}
+}
+
+// Push `case` clause bodies (skipping datum tags) under `sh` onto `wl`.
+func xaDwlInvPushCase(cls any, sh any, wl any) any {
+	if (!pairp(cls)) {
+		return wl
+	} else {
+		c := alHead(cls)
+		return xaDwlInvPushCase(
+			alTail(cls),
+			sh,
+			func() any { if pairp(c) { return xaDwlInvPushExprs(alTail(c), sh, wl) }; return wl }(),
+		)
+	}
+}
+
+// Push `cond` clause expressions under `sh` onto `wl`.
+func xaDwlInvPushCond(cls any, sh any, wl any) any {
+	if (!pairp(cls)) {
+		return wl
+	} else {
+		c := alHead(cls)
+		return xaDwlInvPushCond(
+			alTail(cls),
+			sh,
+			func() any { if pairp(c) { return xaDwlInvPushExprs(c, sh, wl) }; return wl }(),
+		)
+	}
+}
+
+// Clear bit `k` in `inv` for every self-call argument that is not the unshadowed parameter `p_k` (0 on arity mismatch).
+func xaDwlInvCheckCall(args any, pnames any, k any, sh any, inv any) any {
+	if ((args == nil) && (pnames == nil)) {
+		return inv
+	} else if ((!pairp(args)) || (!pairp(pnames))) {
+		return 0
+	} else {
+		a := alHead(args)
+		pn := alHead(pnames)
+		same := (symbolp(a) && alEqual(alStr(a), pn) && (!(alHas(sh, pn))))
+		inv1 := func() any { if (alTruthy(same) || (k >= 30)) { return inv }; return (inv & (xaDwlBit(k) ^ 1073741823)) }()
+		return xaDwlInvCheckCall(alTail(args), alTail(pnames), alWrap((k + 1)), sh, inv1)
+	}
+}
+
+// Iterative tail-recursive AST walk computing `(inv-mask . mut-mask)` for function `fname` with `pnames`.
+// A parameter stays in `inv-mask` only if never `setq`'d and passed unchanged in every self-call; fails closed.
+func xaDwlInvWalk(wl any, fname any, pnames any, inv any, mut any) any {
+	if (wl == nil) {
+		return alCons(inv, mut)
+	} else {
+		item := alHead(wl)
+		expr := alHead(item)
+		sh := alTail(item)
+		rest := alTail(wl)
+		if (!pairp(expr)) {
+			return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+		} else if symbolp(alHead(expr)) {
+			hn := stringDowncase(alStr(alHead(expr)))
+			args := alTail(expr)
+			if alEqual(hn, "quote") {
+				return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+			} else if alEqual(hn, "setq") {
+				vs := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
+				idx := func() any { if ((!(vs == nil)) && (!(alHas(sh, vs)))) { return xaDwlParamIdx(vs, pnames, 0) }; return -1 }()
+				bit := func() any { if ((idx >= 0) && (idx < 30)) { return xaDwlBit(idx) }; return 0 }()
+				inv1 := (inv & (bit ^ 1073741823))
+				mut1 := (mut | bit)
+				wl1 := func() any { if pairp(args) { return xaDwlInvPushExprs(alTail(args), sh, rest) }; return rest }()
+				return xaDwlInvWalk(wl1, fname, pnames, inv1, mut1)
+			} else if alEqual(hn, "let") {
+				if pairp(args) {
+					lr := xaDwlInvPushLet(alHead(args), sh, rest, sh)
+					wl1 := xaDwlInvPushExprs(alTail(args), alTail(lr), alHead(lr))
+					return xaDwlInvWalk(wl1, fname, pnames, inv, mut)
+				} else {
+					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+				}
+			} else if alEqual(hn, "let*") {
+				if pairp(args) {
+					lr := xaDwlInvPushLetstar(alHead(args), sh, rest)
+					wl1 := xaDwlInvPushExprs(alTail(args), alTail(lr), alHead(lr))
+					return xaDwlInvWalk(wl1, fname, pnames, inv, mut)
+				} else {
+					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+				}
+			} else if (alEqual(hn, "lambda") || alEqual(hn, "fn")) {
+				if pairp(args) {
+					wl1 := xaDwlInvPushExprs(alTail(args), xaDwlShAddList(alHead(args), sh), rest)
+					return xaDwlInvWalk(wl1, fname, pnames, inv, mut)
+				} else {
+					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+				}
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "multiple-value-bind")) {
+				if (pairp(args) && pairp(alTail(args))) {
+					wl1 := alCons(alCons(alHead(alTail(args)), sh), rest)
+					wl2 := xaDwlInvPushExprs(alTail(alTail(args)), xaDwlShAddList(alHead(args), sh), wl1)
+					return xaDwlInvWalk(wl2, fname, pnames, inv, mut)
+				} else {
+					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+				}
+			} else if alEqual(hn, "case") {
+				if pairp(args) {
+					return xaDwlInvWalk(
+						xaDwlInvPushCase(alTail(args), sh, alCons(alCons(alHead(args), sh), rest)),
+						fname,
+						pnames,
+						inv,
+						mut,
+					)
+				} else {
+					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
+				}
+			} else if alEqual(hn, "cond") {
+				return xaDwlInvWalk(xaDwlInvPushCond(args, sh, rest), fname, pnames, inv, mut)
+			} else if (alEqual(hn, "funcall") || alEqual(hn, "apply")) {
+				inv1 := func() any {
+					if (pairp(args) &&
+						symbolp(alHead(args)) &&
+						alEqual(stringDowncase(alStr(alHead(args))), fname) &&
+						(!(alHas(sh, alStr(alHead(args)))))) {
+						return 0
+					} else {
+						return inv
+					}
+				}()
+				return xaDwlInvWalk(xaDwlInvPushExprs(args, sh, rest), fname, pnames, inv1, mut)
+			} else {
+				inv1 := func() any { if (alEqual(hn, fname) && (!(alHas(sh, alStr(alHead(expr)))))) { return xaDwlInvCheckCall(args, pnames, 0, sh, inv) }; return inv }()
+				return xaDwlInvWalk(xaDwlInvPushExprs(args, sh, rest), fname, pnames, inv1, mut)
+			}
+		} else {
+			return xaDwlInvWalk(
+				xaDwlInvPushExprs(alTail(expr), sh, alCons(alCons(alHead(expr), sh), rest)),
+				fname,
+				pnames,
+				inv,
+				mut,
+			)
+		}
+	}
+}
+
+// Compute `(inv-mask . mut-mask)` for function `fname` from its `funs` record `rec` and `pnames`; fails closed `(0 . 0)`.
+func xaDwlFnInv(fname any, rec any, pnames any) any {
+	if (stringp(fname) &&
+		pairp(rec) &&
+		pairp(alTail(rec)) &&
+		pairp(alTail(alTail(rec))) &&
+		pairp(alTail(alTail(alTail(rec)))) &&
+		(!(nth(3, rec) == nil))) {
+		return xaDwlInvWalk(
+			[]any{alCons(nth(3, rec), map[any]any{})},
+			stringDowncase(fname),
+			pnames,
+			xaDwlInvAllMask(alLen(pnames)),
+			0,
+		)
+	} else {
+		return alCons(0, 0)
 	}
 }
 
@@ -636,13 +884,208 @@ func xaDwlEffectA64(w any) any {
 	}
 }
 
-// Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64).
-func xaDwlInit(k any, n any, acc any, a64 any) any {
+// Decode every instruction in `[i, end)` of `s` into `(ok . ascending-rel-pk-list)`.
+func xaDwlDecodeAll(s any, i any, end any, base any, acc any, a64 any) any {
+	if (i >= end) {
+		return alCons((i == end), reverse(acc))
+	} else {
+		pk := func() any { if alTruthy(a64) { return xaDwaDecode(s, i, end) }; return xaDwcDecode(s, i, end) }()
+		if (pk == 0) {
+			return alCons(nil, nil)
+		} else {
+			return xaDwlDecodeAll(
+				s,
+				alWrap((i + xaDwcPkLen(pk))),
+				end,
+				base,
+				alCons(alCons(alWrap((i - base)), pk), acc),
+				a64,
+			)
+		}
+	}
+}
+
+// Extract exact signed displacement `disp` when x86-64 ModRM `m` at `mi` addresses `[rbp + disp]` with no index.
+func xaDwlX64RbpDisp(s any, mi any, end any, m any, rex any) any {
+	md := alShr(m, 6)
+	rm := (m & 7)
+	if (!((rex & 1) == 0)) {
+		return nil
+	} else if (rm == 5) {
+		if ((md == 1) && (alWrap((mi + 1)) < end)) {
+			return xaDwlS8(alAt(s, alWrap((mi + 1))))
+		} else if ((md == 2) && (alWrap((mi + 4)) < end)) {
+			return xaDwlS32(s, alWrap((mi + 1)))
+		} else {
+			return nil
+		}
+	} else if ((rm == 4) && ((md == 1) || (md == 2)) && (alWrap((mi + 1)) < end)) {
+		sib := alAt(s, alWrap((mi + 1)))
+		if ((!((sib & 7) == 5)) || (!((rex & 2) == 0)) || (!((alShr(sib, 3) & 7) == 4))) {
+			return nil
+		} else if ((md == 1) && (alWrap((mi + 2)) < end)) {
+			return xaDwlS8(alAt(s, alWrap((mi + 2))))
+		} else if ((md == 2) && (alWrap((mi + 5)) < end)) {
+			return xaDwlS32(s, alWrap((mi + 2)))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Decode x86-64 64-bit `mov %reg, disp(%rbp)` (want-op = 137) or `mov disp(%rbp), %reg` (want-op = 139): `(reg . disp)` or nil.
+func xaDwlX64FpMov(s any, i any, end any, wantOp any) any {
+	pf := xaDwlX64Pfx(s, i, end, nil)
+	oi := alAt(pf, 0)
+	rex := alAt(pf, 1)
+	if ((alWrap((oi + 1)) >= end) || ((rex & 8) == 0) || (!(alAt(s, oi) == wantOp))) {
+		return nil
+	} else {
+		mi := alWrap((oi + 1))
+		m := alAt(s, mi)
+		d := xaDwlX64RbpDisp(s, mi, end, m, rex)
+		if (d == nil) {
+			return nil
+		} else {
+			return alCons(xaDwlReg(m, rex), d)
+		}
+	}
+}
+
+// Decode AArch64 64-bit GPR store (`stur`/`str`/`stp`) or load (`ldur`/`ldr`/`ldp`) relative to `x29`/`x16`/`x17`:
+// returns list of `(reg . fp-off)` pairs or nil.
+func xaDwlA64FpMemOps(w any, x16o any, x17o any, loadP any) any {
+	rn := (alShr(w, 5) & 31)
+	boff := func() any {
+		if (rn == 29) {
+			return 0
+		} else if (rn == 16) {
+			return x16o
+		} else if (rn == 17) {
+			return x17o
+		} else {
+			return nil
+		}
+	}()
+	if (boff == nil) {
+		return nil
+	} else {
+		rt := (w & 31)
+		rt2 := (alShr(w, 10) & 31)
+		if ((w & 4292873216) == func() any { if alTruthy(loadP) { return 4164943872 }; return 4160749568 }()) {
+			imm9 := (alShr(w, 12) & 511)
+			d := alWrap((boff + func() any { if (imm9 >= 256) { return alWrap((imm9 - 512)) }; return imm9 }()))
+			if (rt < 31) {
+				return []any{alCons(rt, d)}
+			} else {
+				return nil
+			}
+		} else if ((w & 4290772992) == func() any { if alTruthy(loadP) { return 4181721088 }; return 4177526784 }()) {
+			d := alWrap((boff + alWrap((8 * (alShr(w, 10) & 4095)))))
+			if (rt < 31) {
+				return []any{alCons(rt, d)}
+			} else {
+				return nil
+			}
+		} else if ((w & 4290772992) == func() any { if alTruthy(loadP) { return 2839543808 }; return 2835349504 }()) {
+			imm7 := (alShr(w, 15) & 127)
+			d := alWrap((boff + alWrap((8 * func() any { if (imm7 >= 64) { return alWrap((imm7 - 128)) }; return imm7 }()))))
+			a1 := func() any { if (rt2 < 31) { return []any{alCons(rt2, alWrap((d + 8)))} }; return nil }()
+			if (rt < 31) {
+				return alCons(alCons(rt, d), a1)
+			} else {
+				return a1
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Insert integer `x` into ascending deduplicated list `xs`.
+func xaDwlSlotAdd(xs any, x any, acc any) any {
+	if (xs == nil) {
+		return xaDwcRevOnto(acc, []any{x})
+	} else if (alHead(xs) == x) {
+		return xaDwcRevOnto(acc, xs)
+	} else if (alHead(xs) > x) {
+		return xaDwcRevOnto(acc, alCons(x, xs))
+	} else {
+		return xaDwlSlotAdd(alTail(xs), x, alCons(alHead(xs), acc))
+	}
+}
+
+// Remove any slot in `xs` overlapping `[lo, hi)`.
+func xaDwlSlotKillRng(xs any, lo any, hi any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if ((alHead(xs) < hi) && (alWrap((alHead(xs) + 8)) > lo)) {
+		return xaDwlSlotKillRng(alTail(xs), lo, hi, acc)
+	} else {
+		return xaDwlSlotKillRng(alTail(xs), lo, hi, alCons(alHead(xs), acc))
+	}
+}
+
+// Remove any slot in `xs` that instruction `[i, end)` / `w` may overwrite.
+func xaDwlSlotKillInst(xs any, s any, i any, end any, w any, x16o any, x17o any, a64 any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		sl := alHead(xs)
+		hit := func() any { if alTruthy(a64) { return xaDwlA64FpStoreP(w, sl, x16o, x17o, nil) }; return xaDwlX64FpStoreP(s, i, end, sl, nil) }()
+		return xaDwlSlotKillInst(
+			alTail(xs),
+			s,
+			i,
+			end,
+			w,
+			x16o,
+			x17o,
+			a64,
+			func() any { if alTruthy(hit) { return acc }; return alCons(sl, acc) }(),
+		)
+	}
+}
+
+// Intersect two ascending integer lists `a` and `b`.
+func xaDwlSlotsInter(a any, b any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else if (alHead(a) == alHead(b)) {
+		return xaDwlSlotsInter(alTail(a), alTail(b), alCons(alHead(a), acc))
+	} else if (alHead(a) < alHead(b)) {
+		return xaDwlSlotsInter(alTail(a), b, acc)
+	} else {
+		return xaDwlSlotsInter(a, alTail(b), acc)
+	}
+}
+
+// True when integer `x` occurs in ascending list `xs`.
+func xaDwlSlotHasP(xs any, x any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(xs) == x) {
+		return true
+	} else if (alHead(xs) > x) {
+		return nil
+	} else {
+		return xaDwlSlotHasP(alTail(xs), x)
+	}
+}
+
+// Build initial multi-block parameter list for `n` parameters (`(reg-mask . mem-slots)` per param),
+// dropping any parameter marked mutated by `setq` in `mut-mask`.
+func xaDwlDfInitPs(k any, n any, acc any, a64 any, mutMask any) any {
 	if (k >= n) {
 		return reverse(acc)
 	} else {
+		mutP := ((k < 30) && (!((mutMask & xaDwlBit(k)) == 0)))
 		r := func() any {
-			if alTruthy(a64) {
+			if alTruthy(mutP) {
+				return -1
+			} else if alTruthy(a64) {
 				if (k < 8) {
 					return k
 				} else {
@@ -654,12 +1097,319 @@ func xaDwlInit(k any, n any, acc any, a64 any) any {
 				return -1
 			}
 		}()
-		return xaDwlInit(
+		return xaDwlDfInitPs(
 			alWrap((k + 1)),
 			n,
-			alCons([]any{func() any { if (r < 0) { return 0 }; return xaDwlBit(r) }(), r, 0, nil}, acc),
+			alCons(alCons(func() any { if (r < 0) { return 0 }; return xaDwlBit(r) }(), nil), acc),
 			a64,
+			mutMask,
 		)
+	}
+}
+
+// Initial dataflow state `#(fp-ok x16o x17o params)` at function entry.
+func xaDwlDfInit(n any, a64 any, mutMask any) any {
+	return []any{nil, nil, nil, xaDwlDfInitPs(0, n, nil, a64, mutMask)}
+}
+
+// Drop entry-value homes for every parameter `k` not proven loop-invariant in `inv-mask`.
+func xaDwlPsKillVarying(ps any, k any, invMask any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		keep := ((k < 30) && (!((invMask & xaDwlBit(k)) == 0)))
+		return xaDwlPsKillVarying(
+			alTail(ps),
+			alWrap((k + 1)),
+			invMask,
+			alCons(func() any { if alTruthy(keep) { return alHead(ps) }; return alCons(0, nil) }(), acc),
+		)
+	}
+}
+
+// Clear non-invariant parameter homes on dataflow state `st` when crossing a backward branch edge.
+func xaDwlStKillVarying(st any, invMask any) any {
+	if (st == nil) {
+		return nil
+	} else {
+		return []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), xaDwlPsKillVarying(alAt(st, 3), 0, invMask, nil)}
+	}
+}
+
+// Meet two parameter lists component-wise (intersection of reg-masks and, when `fp`, mem-slots).
+func xaDwlPsMeet(a any, b any, fp any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else {
+		p1 := alHead(a)
+		p2 := alHead(b)
+		return xaDwlPsMeet(
+			alTail(a),
+			alTail(b),
+			fp,
+			alCons(alCons((alHead(p1) & alHead(p2)), func() any { if alTruthy(fp) { return xaDwlSlotsInter(alTail(p1), alTail(p2), nil) }; return nil }()), acc),
+		)
+	}
+}
+
+// Meet two dataflow states `a` and `b` (nil is top / unreached).
+func xaDwlStMeet(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if (b == nil) {
+		return a
+	} else {
+		fp := alAnd(alAt(a, 0), func() any { return alAt(b, 0) })
+		return []any{
+			fp,
+			func() any { if (alTruthy(fp) && alEqual(alAt(a, 1), alAt(b, 1))) { return alAt(a, 1) }; return nil }(),
+			func() any { if (alTruthy(fp) && alEqual(alAt(a, 2), alAt(b, 2))) { return alAt(a, 2) }; return nil }(),
+			xaDwlPsMeet(alAt(a, 3), alAt(b, 3), fp, nil),
+		}
+	}
+}
+
+// Apply spill pairs `spills` (`(reg . fp-off)`) to one parameter `(mask . slots)`.
+func xaDwlApplySpills(mask any, slots any, spills any) any {
+	if (spills == nil) {
+		return slots
+	} else {
+		sp := alHead(spills)
+		r := alHead(sp)
+		d := alTail(sp)
+		s1 := xaDwlSlotKillRng(slots, d, alWrap((d + 8)), nil)
+		s2 := func() any { if (!((mask & xaDwlBit(r)) == 0)) { return xaDwlSlotAdd(s1, d, nil) }; return s1 }()
+		return xaDwlApplySpills(mask, s2, alTail(spills))
+	}
+}
+
+// Apply reload pairs `loads` (`(dst . fp-off)`) to one parameter `(mask . slots)`, returning updated `mask`.
+func xaDwlApplyLoads(mask any, slots any, loads any, a64 any) any {
+	if (loads == nil) {
+		return mask
+	} else {
+		ld := alHead(loads)
+		r := alHead(ld)
+		d := alTail(ld)
+		m1 := (mask & xaDwlNot(xaDwlBit(r), a64))
+		m2 := func() any { if alTruthy(xaDwlSlotHasP(slots, d)) { return (m1 | xaDwlBit(r)) }; return m1 }()
+		return xaDwlApplyLoads(m2, slots, alTail(loads), a64)
+	}
+}
+
+// Transfer one parameter `(mask . slots)` through a single instruction's decoded effects.
+func xaDwlStepOneP(p any, eff any, fpOk any, clearMem any, spills any, loads any, s any, i any, end any, w any, x16o any, x17o any, a64 any) any {
+	m0 := alHead(p)
+	s0 := func() any { if (alTruthy(clearMem) || (!alTruthy(fpOk))) { return nil }; return alTail(p) }()
+	k := alHead(eff)
+	if (k == 4) {
+		return alCons(0, nil)
+	} else {
+		s1 := func() any {
+			if (!alTruthy(fpOk)) {
+				return nil
+			} else if (!(spills == nil)) {
+				return xaDwlApplySpills(m0, s0, spills)
+			} else if (s0 == nil) {
+				return nil
+			} else {
+				return xaDwlSlotKillInst(s0, s, i, end, w, x16o, x17o, a64, nil)
+			}
+		}()
+		m1 := func() any {
+			if (!(loads == nil)) {
+				return xaDwlApplyLoads(m0, s0, loads, a64)
+			} else if (k == 1) {
+				return (m0 & xaDwlNot(alHead(alTail(eff)), a64))
+			} else if (k == 2) {
+				dstb := xaDwlBit(alHead(alTail(eff)))
+				if ((m0 & xaDwlBit(nth(2, eff))) == 0) {
+					return (m0 & xaDwlNot(dstb, a64))
+				} else {
+					return ((m0 & xaDwlNot(dstb, a64)) | dstb)
+				}
+			} else if (k == 3) {
+				return (m0 & xaDwlNot(
+					func() any { if alTruthy(a64) { return xaDwlCallMaskA64() }; return xaDwlCallMask() }(),
+					a64,
+				))
+			} else {
+				return m0
+			}
+		}()
+		return alCons(m1, s1)
+	}
+}
+
+// Transfer all parameters in `ps` through one instruction.
+func xaDwlStepPs(ps any, eff any, fpOk any, clearMem any, spills any, loads any, s any, i any, end any, w any, x16o any, x17o any, a64 any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaDwlStepPs(
+			alTail(ps),
+			eff,
+			fpOk,
+			clearMem,
+			spills,
+			loads,
+			s,
+			i,
+			end,
+			w,
+			x16o,
+			x17o,
+			a64,
+			alCons(xaDwlStepOneP(alHead(ps), eff, fpOk, clearMem, spills, loads, s, i, end, w, x16o, x17o, a64), acc),
+		)
+	}
+}
+
+// Transfer full dataflow state `st` across instruction `[rel, nxt)` (`pk`): returns `(post-st . call-p)`.
+func xaDwlStepInst(st any, s any, off any, rel any, nxt any, pk any, a64 any) any {
+	i := alWrap((off + rel))
+	end := alWrap((off + nxt))
+	w := func() any { if alTruthy(a64) { return xaDwaWord(s, i) }; return 0 }()
+	eff := func() any { if alTruthy(a64) { return xaDwlEffectA64(w) }; return xaDwlEffect(s, i, end) }()
+	kind := xaDwcPkKind(pk)
+	fp0 := alAt(st, 0)
+	x16o := alAt(st, 1)
+	x17o := alAt(st, 2)
+	setupP := (kind == 5)
+	tdP := alAnd((!alTruthy(setupP)), func() any { return xaDwlFrameTeardownP(pk, a64) })
+	fp1 := func() any {
+		if alTruthy(setupP) {
+			return true
+		} else if alTruthy(tdP) {
+			return nil
+		} else {
+			return fp0
+		}
+	}()
+	clearMem := alOr(setupP, func() any { return alOr(tdP, func() any { return (!alTruthy(fp1)) }) })
+	spills := func() any {
+		if (alTruthy(fp0) && (!alTruthy(clearMem))) {
+			if alTruthy(a64) {
+				return xaDwlA64FpMemOps(w, x16o, x17o, nil)
+			} else {
+				mv := xaDwlX64FpMov(s, i, end, 137)
+				if (mv == nil) {
+					return nil
+				} else {
+					return []any{mv}
+				}
+			}
+		} else {
+			return nil
+		}
+	}()
+	loads := func() any {
+		if (alTruthy(fp0) && (!alTruthy(clearMem))) {
+			if alTruthy(a64) {
+				return xaDwlA64FpMemOps(w, x16o, x17o, true)
+			} else {
+				mv := xaDwlX64FpMov(s, i, end, 139)
+				if (mv == nil) {
+					return nil
+				} else {
+					return []any{mv}
+				}
+			}
+		} else {
+			return nil
+		}
+	}()
+	ps1 := xaDwlStepPs(alAt(st, 3), eff, fp1, clearMem, spills, loads, s, i, end, w, x16o, x17o, a64, nil)
+	nx := func() any { if (alTruthy(a64) && alTruthy(fp1) && (!alTruthy(setupP))) { return xaDwlA64TrackX1617(w, eff, x16o, x17o) }; return alCons(nil, nil) }()
+	return alCons([]any{fp1, alHead(nx), alTail(nx), ps1}, (alHead(eff) == 3))
+}
+
+// Propagate edge state `edge` into `in-map` at target `tg`: returns `(in-map1 . changed-p)`.
+func xaDwlDfEdge(inMap any, tg any, edge any, changed any) any {
+	old := alGet(inMap, tg)
+	nv := xaDwlStMeet(old, edge)
+	if alEqual(old, nv) {
+		return alCons(inMap, changed)
+	} else {
+		return alCons(alPut(inMap, tg, nv), true)
+	}
+}
+
+// Propagate edge state `edge` from `rel` to every jump-table target in `tgs`, killing loop-varying parameters
+// on backward edges (`tg <= rel`): returns `(in-map1 . changed-p)`.
+func xaDwlDfEdges(inMap any, tgs any, edge any, rel any, invMask any, changed any) any {
+	if (tgs == nil) {
+		return alCons(inMap, changed)
+	} else {
+		tg := alHead(tgs)
+		e1 := func() any { if (tg <= rel) { return xaDwlStKillVarying(edge, invMask) }; return edge }()
+		r := xaDwlDfEdge(inMap, tg, e1, changed)
+		return xaDwlDfEdges(alHead(r), alTail(tgs), edge, rel, invMask, alTail(r))
+	}
+}
+
+// One forward dataflow sweep over ascending `decs`: returns `(in-map1 . changed-p)`.
+// Any backward edge (`tg <= rel`) kills entry-value homes for parameters not proven loop-invariant in `inv-mask`.
+func xaDwlDfSweep(decs any, s any, off any, fnlen any, tgts any, jtRels any, inMap any, cur any, changed any, invMask any, a64 any) any {
+	if (decs == nil) {
+		return alCons(inMap, changed)
+	} else {
+		d := alHead(decs)
+		rel := alHead(d)
+		pk := alTail(d)
+		nxt := alWrap((rel + xaDwcPkLen(pk)))
+		st := xaDwlStMeet(cur, alGet(inMap, rel))
+		if (st == nil) {
+			return xaDwlDfSweep(alTail(decs), s, off, fnlen, tgts, jtRels, inMap, nil, changed, invMask, a64)
+		} else {
+			r0 := func() any { if alHas(tgts, rel) { return xaDwlDfEdge(inMap, rel, st, changed) }; return alCons(inMap, changed) }()
+			im0 := alHead(r0)
+			ch0 := alTail(r0)
+			sr := xaDwlStepInst(st, s, off, rel, nxt, pk, a64)
+			post := alHead(sr)
+			kind := xaDwcPkKind(pk)
+			tg := func() any { if ((kind == 9) || (kind == 10)) { return xaDwcEvTarget(d, fnlen, a64) }; return -1 }()
+			r1 := func() any {
+				if (tg >= 0) {
+					return xaDwlDfEdge(
+						im0,
+						tg,
+						func() any { if (tg <= rel) { return xaDwlStKillVarying(post, invMask) }; return post }(),
+						ch0,
+					)
+				} else if (kind == 11) {
+					return xaDwlDfEdges(im0, jtRels, post, rel, invMask, ch0)
+				} else {
+					return alCons(im0, ch0)
+				}
+			}()
+			cur2 := func() any { if ((kind == 8) || (kind == 9) || (kind == 11) || (kind == 12)) { return nil }; return post }()
+			return xaDwlDfSweep(
+				alTail(decs),
+				s,
+				off,
+				fnlen,
+				tgts,
+				jtRels,
+				alHead(r1),
+				cur2,
+				alTail(r1),
+				invMask,
+				a64,
+			)
+		}
+	}
+}
+
+// Iterate `xa-dwl-df-sweep` until fixed point (at most `left` passes); returns converged `in-map` or nil.
+func xaDwlDfFix(decs any, s any, off any, fnlen any, tgts any, jtRels any, inMap any, left any, invMask any, a64 any) any {
+	r := xaDwlDfSweep(decs, s, off, fnlen, tgts, jtRels, inMap, nil, nil, invMask, a64)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (left <= 0) {
+		return nil
+	} else {
+		return xaDwlDfFix(decs, s, off, fnlen, tgts, jtRels, alHead(r), alWrap((left - 1)), invMask, a64)
 	}
 }
 
@@ -672,164 +1422,151 @@ func xaDwlLow(mask any, r any) any {
 	}
 }
 
-// One parameter state after effect `eff` of the instruction `[i, nxt)`. A register that loses the value ends its
-// range at `nxt`, except across a call, where it ends at `i`: a debugger looks a caller frame up at its return
-// address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
-// (after a call, a callee-saved one) takes over from the same point.
-func xaDwlStep(p any, eff any, i any, nxt any, a64 any) any {
-	mask := alAt(p, 0)
-	k := alHead(eff)
-	m2 := func() any {
-		if (k == 1) {
-			return (mask & xaDwlNot(alHead(alTail(eff)), a64))
-		} else if (k == 2) {
-			if ((mask & xaDwlBit(nth(2, eff))) == 0) {
-				return (mask & xaDwlNot(xaDwlBit(alHead(alTail(eff))), a64))
-			} else {
-				return ((mask & xaDwlNot(xaDwlBit(alHead(alTail(eff))), a64)) | xaDwlBit(alHead(alTail(eff))))
-			}
-		} else if (k == 3) {
-			return (mask & xaDwlNot(
-				func() any { if alTruthy(a64) { return xaDwlCallMaskA64() }; return xaDwlCallMask() }(),
-				a64,
-			))
-		} else if (k == 4) {
-			return 0
-		} else {
-			return mask
-		}
-	}()
-	prim := alAt(p, 1)
-	cut := func() any { if (k == 3) { return i }; return nxt }()
-	if ((prim >= 0) && (!((m2 & xaDwlBit(prim)) == 0))) {
-		return []any{m2, prim, alAt(p, 2), alAt(p, 3)}
-	} else {
-		return []any{
-			m2,
-			func() any { if (m2 == 0) { return -1 }; return xaDwlLow(m2, 0) }(),
-			cut,
-			func() any { if ((prim >= 0) && (alAt(p, 2) < cut)) { return alCons([]any{alAt(p, 2), cut, prim}, alAt(p, 3)) }; return alAt(p, 3) }(),
-		}
-	}
-}
-
 // Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64).
 func xaDwlNot(x any, a64 any) any {
 	all := func() any { if alTruthy(a64) { return 2147483647 }; return 65535 }()
 	return ((x ^ all) & all)
 }
 
-// States of all parameters after effect `eff` of the instruction `[i, nxt)`.
-func xaDwlStepAll(ps any, eff any, i any, nxt any, acc any, a64 any) any {
-	if (ps == nil) {
-		return reverse(acc)
+// Bitmask of preferred callee-saved GPRs for parameter home selection (`rbx/r14/r15` on x64; `x19..x25` on AArch64).
+func xaDwlCsPrefMask(a64 any) any {
+	if alTruthy(a64) {
+		return 66584576
 	} else {
-		return xaDwlStepAll(alTail(ps), eff, i, nxt, alCons(xaDwlStep(alHead(ps), eff, i, nxt, a64), acc), a64)
+		return 49160
 	}
 }
 
-// Ranges of all parameters, closing every open range at `e`; each list ascending.
-func xaDwlClose(ps any, e any, acc any) any {
-	if (ps == nil) {
-		return reverse(acc)
+// True when `home` (integer GPR or `(mem . fp-off)`) is still valid in parameter state `p` (`(mask . slots)`).
+func xaDwlHomeValidP(home any, p any) any {
+	if (home == nil) {
+		return nil
+	} else if numberp(home) {
+		return (!((alHead(p) & xaDwlBit(home)) == 0))
+	} else if (pairp(home) && alEq(alHead(home), alSym("mem"))) {
+		return xaDwlSlotHasP(alTail(p), alTail(home))
 	} else {
-		p := alHead(ps)
-		rs := func() any { if ((alAt(p, 1) >= 0) && (alAt(p, 2) < e)) { return alCons([]any{alAt(p, 2), e, alAt(p, 1)}, alAt(p, 3)) }; return alAt(p, 3) }()
-		return xaDwlClose(alTail(ps), e, alCons(reverse(rs), acc))
+		return nil
 	}
 }
 
-// True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
-// that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
-func xaDwlCallStubP(s any, off any, fnlen any, nxt any, pk any, tcnt any, a64 any) any {
-	if ((xaDwcPkKind(pk) == 10) && alEqual(alGet(tcnt, nxt), 1)) {
-		ctgt := alWrap((nxt + xaDwcPkArg(pk)))
-		if ((ctgt >= 0) && (ctgt < fnlen) && alEqual(alGet(tcnt, ctgt), 1)) {
-			pk1 := func() any { if alTruthy(a64) { return xaDwaDecode(s, alWrap((off + ctgt)), alWrap((off + fnlen))) }; return xaDwcDecode(s, alWrap((off + ctgt)), alWrap((off + fnlen))) }()
-			if ((!(pk1 == 0)) && (xaDwcPkKind(pk1) == 18)) {
-				c2 := alWrap((ctgt + xaDwcPkLen(pk1)))
-				pk2 := func() any { if alTruthy(a64) { return xaDwaDecode(s, alWrap((off + c2)), alWrap((off + fnlen))) }; return xaDwcDecode(s, alWrap((off + c2)), alWrap((off + fnlen))) }()
-				return ((!(pk2 == 0)) &&
-					(xaDwcPkKind(pk2) == 9) &&
-					(alWrap((alWrap((c2 + xaDwcPkLen(pk2))) + xaDwcPkArg(pk2))) == nxt))
-			} else {
-				return nil
-			}
+// Choose the best home for parameter state `p`: keep `cur-home` if still valid, else prefer callee-saved GPR,
+// else lowest GPR, else first frame slot, else nil.
+func xaDwlPickHome(curHome any, p any, a64 any) any {
+	if alTruthy(xaDwlHomeValidP(curHome, p)) {
+		return curHome
+	} else {
+		m := alHead(p)
+		csm := (m & xaDwlCsPrefMask(a64))
+		if (!(csm == 0)) {
+			return xaDwlLow(csm, 0)
+		} else if (!(m == 0)) {
+			return xaDwlLow(m, 0)
+		} else if pairp(alTail(p)) {
+			return alCons(alSym("mem"), alHead(alTail(p)))
 		} else {
 			return nil
 		}
-	} else {
-		return nil
 	}
 }
 
-// True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
-// whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
-func xaDwlA64FarTrapP(s any, off any, fnlen any, nxt any, pk any, tcnt any, a64 any) any {
-	if (alTruthy(a64) &&
-		(xaDwcPkKind(pk) == 10) &&
-		(xaDwcPkArg(pk) == 4) &&
-		(alWrap((nxt + 4)) < fnlen) &&
-		alEqual(alGet(tcnt, alWrap((nxt + 4))), 1)) {
-		pk1 := xaDwaDecode(s, alWrap((off + nxt)), alWrap((off + fnlen)))
-		return alAnd(
-			(!(pk1 == 0)),
-			func() any {
-				return alOr(
-					(xaDwcPkKind(pk1) == 12),
-					func() any {
-						return alAnd(
-							(xaDwcPkKind(pk1) == 9),
-							func() any {
-								return func() any {
-									tg := alWrap((alWrap((nxt + 4)) + xaDwcPkArg(pk1)))
-									return ((tg < 0) || (tg >= fnlen))
-								}()
-							},
-						)
-					},
-				)
-			},
-		)
+// Update per-parameter range accumulators `#(home start end ranges)` for instruction `[rel, nxt)` with state `ps`.
+// Splits contiguous ranges at branch targets (`tgt-p`) so no single `.debug_loc` entry straddles an incoming branch.
+func xaDwlEmitStep(accs any, ps any, rel any, nxt any, tgtP any, a64 any, out any) any {
+	if (accs == nil) {
+		return reverse(out)
 	} else {
-		return nil
-	}
-}
-
-// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
-// `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
-// widened external trap branch.
-func xaDwlWalk(s any, off any, fnlen any, i any, tcnt any, skipP any, ps any, a64 any) any {
-	if ((i >= fnlen) || ((!alTruthy(skipP)) && (i > 0) && alHas(tcnt, i))) {
-		return xaDwlClose(ps, i, nil)
-	} else {
-		pk := func() any { if alTruthy(a64) { return xaDwaDecode(s, alWrap((off + i)), alWrap((off + fnlen))) }; return xaDwcDecode(s, alWrap((off + i)), alWrap((off + fnlen))) }()
-		if (pk == 0) {
-			return xaDwlClose(ps, i, nil)
-		} else {
-			nxt := alWrap((i + xaDwcPkLen(pk)))
-			farP := xaDwlA64FarTrapP(s, off, fnlen, nxt, pk, tcnt, a64)
-			if alTruthy(farP) {
-				return xaDwlWalk(s, off, fnlen, alWrap((nxt + 4)), tcnt, true, ps, a64)
+		a := alHead(accs)
+		ch := alAt(a, 0)
+		cs := alAt(a, 1)
+		ce := alAt(a, 2)
+		rs := alAt(a, 3)
+		nh := func() any { if (ps == nil) { return nil }; return xaDwlPickHome(ch, alHead(ps), a64) }()
+		na := func() any {
+			if ((!(nh == nil)) && alEqual(nh, ch) && (ce == rel) && (!alTruthy(tgtP))) {
+				return []any{ch, cs, nxt, rs}
 			} else {
-				stubP := xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt, a64)
-				eff := func() any {
-					if alTruthy(stubP) {
-						return []any{3}
-					} else if alTruthy(a64) {
-						return xaDwlEffectA64(xaDwaWord(s, alWrap((off + i))))
-					} else {
-						return xaDwlEffect(s, alWrap((off + i)), alWrap((off + nxt)))
-					}
-				}()
-				ps2 := xaDwlStepAll(ps, eff, i, nxt, nil, a64)
-				if (alHead(eff) == 0) {
-					return xaDwlClose(ps2, nxt, nil)
+				rs1 := func() any { if ((!(ch == nil)) && (cs < ce)) { return alCons([]any{cs, ce, ch}, rs) }; return rs }()
+				if (nh == nil) {
+					return []any{nil, 0, 0, rs1}
 				} else {
-					return xaDwlWalk(s, off, fnlen, nxt, tcnt, stubP, ps2, a64)
+					return []any{nh, rel, nxt, rs1}
 				}
 			}
+		}()
+		return xaDwlEmitStep(
+			alTail(accs),
+			func() any { if (ps == nil) { return nil }; return alTail(ps) }(),
+			rel,
+			nxt,
+			tgtP,
+			a64,
+			alCons(na, out),
+		)
+	}
+}
+
+// Build initial empty range accumulators for `n` parameters.
+func xaDwlEmitInit(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaDwlEmitInit(alWrap((n - 1)), alCons([]any{nil, 0, 0, nil}, acc))
+	}
+}
+
+// Finalize per-parameter range accumulators into ascending `(begin end home)` lists.
+func xaDwlEmitFinish(accs any, out any) any {
+	if (accs == nil) {
+		return reverse(out)
+	} else {
+		a := alHead(accs)
+		rs := func() any { if ((!(alAt(a, 0) == nil)) && (alAt(a, 1) < alAt(a, 2))) { return alCons([]any{alAt(a, 1), alAt(a, 2), alAt(a, 0)}, alAt(a, 3)) }; return alAt(a, 3) }()
+		return xaDwlEmitFinish(alTail(accs), alCons(reverse(rs), out))
+	}
+}
+
+// Single linear emission pass over `decs` using converged `in-map`, returning per-parameter range lists.
+func xaDwlEmitSweep(decs any, s any, off any, tgts any, inMap any, cur any, accs any, a64 any) any {
+	if (decs == nil) {
+		return xaDwlEmitFinish(accs, nil)
+	} else {
+		d := alHead(decs)
+		rel := alHead(d)
+		pk := alTail(d)
+		nxt := alWrap((rel + xaDwcPkLen(pk)))
+		tgtP := alHas(tgts, rel)
+		st := xaDwlStMeet(cur, alGet(inMap, rel))
+		if (st == nil) {
+			return xaDwlEmitSweep(
+				alTail(decs),
+				s,
+				off,
+				tgts,
+				inMap,
+				nil,
+				xaDwlEmitStep(accs, nil, rel, nxt, tgtP, a64, nil),
+				a64,
+			)
+		} else {
+			sr := xaDwlStepInst(st, s, off, rel, nxt, pk, a64)
+			effSt := func() any { if alTruthy(alTail(sr)) { return alHead(sr) }; return st }()
+			accs1 := xaDwlEmitStep(accs, alAt(effSt, 3), rel, nxt, tgtP, a64, nil)
+			kind := xaDwcPkKind(pk)
+			cur2 := func() any { if ((kind == 8) || (kind == 9) || (kind == 11) || (kind == 12)) { return nil }; return alHead(sr) }()
+			return xaDwlEmitSweep(alTail(decs), s, off, tgts, inMap, cur2, accs1, a64)
 		}
+	}
+}
+
+// Collect function-relative jump-table target offsets from sorted absolute `jts` within `[flo, fhi)`.
+func xaDwlJtRelList(jts any, flo any, fhi any, acc any) any {
+	if ((jts == nil) || (alHead(jts) >= fhi)) {
+		return reverse(acc)
+	} else if (alHead(jts) < flo) {
+		return xaDwlJtRelList(alTail(jts), flo, fhi, acc)
+	} else {
+		return xaDwlJtRelList(alTail(jts), flo, fhi, alCons(alWrap((alHead(jts) - flo)), acc))
 	}
 }
 
@@ -847,24 +1584,45 @@ func xaDwlTargetCounts(xs any, m any) any {
 	}
 }
 
-// Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
-// function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
-func xaDwlFnLocs(s any, off any, fnlen any, n any, a64 any) any {
-	dec := xaDwcFnDecode(s, off, alWrap((off + fnlen)), off, nil, a64)
-	if (!alTruthy(alHead(dec))) {
+// Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`,
+// killing non-invariant parameters on backward edges (`inv-mask`) and `setq`-mutated parameters at entry (`mut-mask`).
+func xaDwlFnLocsJtInv(s any, off any, fnlen any, n any, a64 any, jtRels any, invMask any, mutMask any) any {
+	if ((n <= 0) || (fnlen <= 0)) {
 		return nil
 	} else {
-		return xaDwlWalk(
-			s,
-			off,
-			fnlen,
-			0,
-			xaDwlTargetCounts(xaDwcFnTargets(reverse(alTail(dec)), fnlen, nil, a64), map[any]any{}),
-			nil,
-			xaDwlInit(0, n, nil, a64),
-			a64,
-		)
+		dec := xaDwlDecodeAll(s, off, alWrap((off + fnlen)), off, nil, a64)
+		if (!alTruthy(alHead(dec))) {
+			return nil
+		} else {
+			decs := alTail(dec)
+			tlist0 := xaDwcFnTargets(decs, fnlen, nil, a64)
+			tlist := xaDwcDedup(xaDwcIsort(append(tlist0, jtRels)), -1, nil)
+			if (!(alTruthy(xaDwcFnCheckTargets(s, off, alWrap((off + fnlen)), off, tlist, a64)))) {
+				return nil
+			} else {
+				tgts := xaDwlTargetCounts(tlist, map[any]any{})
+				im0 := alPut(map[any]any{}, 0, xaDwlDfInit(n, a64, mutMask))
+				im := xaDwlDfFix(decs, s, off, fnlen, tgts, jtRels, im0, 12, invMask, a64)
+				if (im == nil) {
+					return nil
+				} else {
+					return xaDwlEmitSweep(decs, s, off, tgts, im, nil, xaDwlEmitInit(n, nil), a64)
+				}
+			}
+		}
 	}
+}
+
+// Per-parameter ascending `(begin end home)` ranges of `n` parameters across all basic blocks of `[off, off+fnlen)`
+// (fails closed on backward edges when loop invariance is unknown).
+func xaDwlFnLocsJt(s any, off any, fnlen any, n any, a64 any, jtRels any) any {
+	return xaDwlFnLocsJtInv(s, off, fnlen, n, a64, jtRels, 0, 0)
+}
+
+// Per-parameter ascending `(begin end home)` ranges (offsets in the function) of `n` parameters of the
+// function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
+func xaDwlFnLocs(s any, off any, fnlen any, n any, a64 any) any {
+	return xaDwlFnLocsJt(s, off, fnlen, n, a64, nil)
 }
 
 // DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
@@ -901,13 +1659,29 @@ func xaDwlExprPtr(r any, a64 any) any {
 	return xaDwcBytes(reverse([]any{alWrap((112 + xaDwlDwreg(r, a64))), 0, 55, 32, 26, 159}))
 }
 
+// Location expression for a parameter home (`r` GPR integer or `(mem . fp-off)` frame-pointer slot).
+func xaDwlHomeExpr(home any, a64 any, ptrP any) any {
+	if (pairp(home) && alEq(alHead(home), alSym("mem"))) {
+		base := alCat(xaDwU8(func() any { if alTruthy(a64) { return 141 }; return 118 }()), xaDwSleb(alTail(home)))
+		if alTruthy(ptrP) {
+			return alCat(base, xaDwcBytes(reverse([]any{6, 55, 32, 26, 159})))
+		} else {
+			return alCat(base, xaDwcBytes(reverse([]any{6, 18, 55, 26, 40, 2, 0, 51, 38, 159})))
+		}
+	} else if alTruthy(ptrP) {
+		return xaDwlExprPtr(home, a64)
+	} else {
+		return xaDwlExpr(home, a64)
+	}
+}
+
 // Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
 func xaDwlLoclist(rs any, base any, acc any, a64 any, ptrP any) any {
 	if (rs == nil) {
 		return xaDwJoin(reverse(alCons(xaDwJoin([]any{xaDwU64(0), xaDwU64(0)}), acc)))
 	} else {
 		r := alHead(rs)
-		e := func() any { if alTruthy(ptrP) { return xaDwlExprPtr(nth(2, r), a64) }; return xaDwlExpr(nth(2, r), a64) }()
+		e := xaDwlHomeExpr(nth(2, r), a64, ptrP)
 		return xaDwlLoclist(
 			alTail(rs),
 			base,
@@ -964,16 +1738,21 @@ func xaDwlCuParams(fs any, funs any, ftypes any, img any, vb any, m any, pos any
 		return alCons(m, xaDwJoin(reverse(loc)))
 	} else {
 		f := alHead(fs)
-		names := func() any { if (alTruthy(alAt(f, 3)) && (alAt(f, 6) == 0) && (!(alTruthy(xaDwlF64FnP(alAt(f, 2), ftypes))))) { return xaDwlParams(xaSbGetVal(alAt(f, 2), funs)) }; return nil }()
+		rec := func() any { if (alTruthy(alAt(f, 3)) && (alAt(f, 6) == 0) && (!(alTruthy(xaDwlF64FnP(alAt(f, 2), ftypes))))) { return xaSbGetVal(alAt(f, 2), funs) }; return nil }()
+		names := func() any { if (rec == nil) { return nil }; return xaDwlParams(rec) }()
 		if (names == nil) {
 			return xaDwlCuParams(alTail(fs), funs, ftypes, img, vb, m, pos, loc, a64)
 		} else {
-			rngs := xaDwlFnLocs(
+			im := xaDwlFnInv(alAt(f, 2), rec, names)
+			rngs := xaDwlFnLocsJtInv(
 				img,
 				alWrap((alAt(f, 0) - vb)),
 				alWrap((alAt(f, 1) - alAt(f, 0))),
 				alLen(names),
 				a64,
+				nil,
+				alHead(im),
+				alTail(im),
 			)
 			r := xaDwlFnParams(names, rngs, alAt(f, 0), pos, loc, nil, a64)
 			return xaDwlCuParams(
@@ -1926,7 +2705,7 @@ func xaDwlParamLocRels(rs any, pos any, rel1 any, ptrP any, acc any) any {
 		return acc
 	} else {
 		r := alHead(rs)
-		e := func() any { if alTruthy(ptrP) { return xaDwlExprPtr(nth(2, r), true) }; return xaDwlExpr(nth(2, r), true) }()
+		e := xaDwlHomeExpr(nth(2, r), true, ptrP)
 		esz := alWrap((18 + alLen(e)))
 		return xaDwlParamLocRels(
 			alTail(rs),
@@ -2018,17 +2797,19 @@ func xaDwlCuAll(fs any, funs any, ftypes any, img any, vb any, fnLocalsMap any, 
 		flo := alAt(f, 0)
 		fhi := alAt(f, 1)
 		jts1 := xaDwsSkipBelow(jts, flo)
-		pnames := func() any {
+		rec := func() any {
 			if ((!(funs == nil)) &&
 				alTruthy(alAt(f, 3)) &&
 				(alAt(f, 6) == 0) &&
 				(!(alTruthy(xaDwlF64FnP(alAt(f, 2), ftypes))))) {
-				return xaDwlParams(xaSbGetVal(alAt(f, 2), funs))
+				return xaSbGetVal(alAt(f, 2), funs)
 			} else {
 				return nil
 			}
 		}()
+		pnames := func() any { if (rec == nil) { return nil }; return xaDwlParams(rec) }()
 		ptys := func() any { if (pnames == nil) { return nil }; return xaDwlFnPtypes(alAt(f, 2), ftypes) }()
+		im := func() any { if (pnames == nil) { return alCons(0, 0) }; return xaDwlFnInv(alAt(f, 2), rec, pnames) }()
 		pr := func() any {
 			if (pnames == nil) {
 				return []any{nil, pos, loc, rels}
@@ -2036,7 +2817,16 @@ func xaDwlCuAll(fs any, funs any, ftypes any, img any, vb any, fnLocalsMap any, 
 				return xaDwlFnParamsRel(
 					pnames,
 					ptys,
-					xaDwlFnLocs(img, alWrap((flo - vb)), alWrap((fhi - flo)), alLen(pnames), a64),
+					xaDwlFnLocsJtInv(
+						img,
+						alWrap((flo - vb)),
+						alWrap((fhi - flo)),
+						alLen(pnames),
+						a64,
+						xaDwlJtRelList(jts1, flo, fhi, nil),
+						alHead(im),
+						alTail(im),
+					),
 					flo,
 					pos,
 					loc,

@@ -1714,7 +1714,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_sys_fd_write_ptr") ||
                 (nm == "rt_b_strbuf_push_backref") ||
                 (nm == "rt_b_secret_slot_hmac_into") ||
-                (nm == "rt_b_secret_slot_hkdf_iv12")) {
+                (nm == "rt_b_secret_slot_hkdf_iv12") ||
+                (nm == "rt_b_secret_slot_slice")) {
                 3
             } else if ((nm == "rt_b_string_ref") ||
                 (nm == "rt_b_string_join") ||
@@ -1727,6 +1728,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_slice_eq") ||
                 (nm == "rt_b_secret_slot_aes128_ecb") ||
                 (nm == "rt_b_secret_slot_ct_eq") ||
+                (nm == "rt_b_secret_slot_concat") ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_strbuf_push_")))) {
                 2
             } else if ((nm == "rt_b_symbolp") ||
@@ -1757,6 +1759,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_secret_slot_from_bytes") ||
                 (nm == "rt_b_secret_slot_random") ||
                 (nm == "rt_b_secret_slot_len") ||
+                (nm == "rt_b_secret_slot_live_p") ||
                 (nm == "rt_b_secret_slot_wipe") ||
                 (nm == "rt_b_strbuf_len") ||
                 (nm == "rt_b_strbuf_to_str") ||

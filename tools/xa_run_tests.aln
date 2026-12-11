@@ -1809,26 +1809,9 @@
       (xrt-cmd-job "lib-bss-gc-cap" "" (xrt-aln-script repo "tests/multi_target/lib_bss_gc_cap_test.aln" nil) env wd 180)
       (xrt-cmd-job "p5-a64-leaf-export" "" (xrt-aln-script repo "tests/multi_target/p5_a64_leaf_export_test.aln" nil) env wd 180))))
 
-;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
-(def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
+;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
+(def- xrt-wave1-dwarf-jobs (repo need-cd env-s)
   (list
-    (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
-      (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
-    (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
-    (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
-    (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/t2_cli_flags.aln" nil) env-s wd nil)
-    (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
-    (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
-    (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))
-    (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "auth" "aarch64"))
-    (xrt-mk-job 'temp-cmd "actor-oom-isolation" ""
-      (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
-           (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
-    (xrt-mk-job 'temp-cmd "actor-oom-isolation (aarch64)" ""
-      (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
-           (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
-    (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
-      (vec repo need-cd "tlschk" (xrt-aln-script repo "tests/rt3_tls_check.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "dwarf-debuginfo (-g)" ""
       (vec repo need-cd "dwarf" (xrt-aln-script repo "tests/dwarf_debuginfo_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-dwarf-a64-macho (-g)" ""
@@ -1839,6 +1822,31 @@
       (vec repo need-cd "p5arity" (xrt-aln-script repo "tests/compiler/p5_high_arity_leaf_inline_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p5-dwarf-10target-structs (-g)" ""
       (vec repo need-cd "p5dwarf" (xrt-aln-script repo "tests/compiler/p5_dwarf_10target_structs_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p6-dwarf-param-ffi-cfi (-g)" ""
+      (vec repo need-cd "p6dwarf" (xrt-aln-script repo "tests/compiler/p6_dwarf_param_ffi_cfi_test.aln" nil) env-s))))
+
+;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
+(def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
+  (append
+    (xrt-wave1-dwarf-jobs repo need-cd env-s)
+    (list
+      (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
+        (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
+      (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
+      (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
+      (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/t2_cli_flags.aln" nil) env-s wd nil)
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "auth" "aarch64"))
+      (xrt-mk-job 'temp-cmd "actor-oom-isolation" ""
+        (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+             (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
+      (xrt-mk-job 'temp-cmd "actor-oom-isolation (aarch64)" ""
+        (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+             (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
+      (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
+        (vec repo need-cd "tlschk" (xrt-aln-script repo "tests/rt3_tls_check.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
       (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
@@ -1958,7 +1966,7 @@
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
       (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
-      (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))))
+      (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s)))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

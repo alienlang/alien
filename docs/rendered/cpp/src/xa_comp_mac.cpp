@@ -5009,7 +5009,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "futurep",
       "unix-close",
       "ffi-ptr-null?",
-      "shm-ring-close"
+      "shm-ring-close",
+      "secret-slot-live-p"
     ))) {
       return "bool";
     } else {

@@ -660,14 +660,15 @@ def xa_dwo_target_sym(k):
     else:
         return 11
 
-# `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-# written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+# `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+# or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 def xa_dwo_rela(rels, acc, a64):
     if (rels is None):
         return xa_dw_join(reverse(acc))
     else:
         r = head(rels)
-        ty = ((257 if al_num_eq(nth(1, r), 1) else 258) if al_truthy(a64) else nth(1, r))
+        rt = nth(1, r)
+        ty = ((257 if al_num_eq(rt, 1) else (261 if al_num_eq(rt, 2) else 258)) if al_truthy(a64) else rt)
         return xa_dwo_rela(tail(rels), cons(
             xa_dw_join([xa_dw_u64(nth(0, r)), xa_dw_u32(ty), xa_dw_u32(xa_dwo_target_sym(nth(2, r))), xa_dw_u64(nth(3, r))]),
             acc
@@ -764,7 +765,7 @@ def xa_dwo_keep(h, nm, d):
     )
 
 # Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-def xa_dwo_sections(b, hs, names, dw, frames, frel, symtab, a64):
+def xa_dwo_sections(b, hs, names, dw, frames, frel, eh, ehrel, symtab, a64):
     h = (lambda i: nth(i, hs))
     d = (lambda i: xa_dwo_sec_data(b, nth(i, hs)))
     return [
@@ -789,7 +790,9 @@ def xa_dwo_sections(b, hs, names, dw, frames, frel, symtab, a64):
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
         xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(frel, None, a64)),
         xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 7)),
-        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 8))
+        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 8)),
+        xa_dw_sec(".eh_frame", (1 if al_truthy(a64) else 1879048193), 2, 0, 0, 0, 0, 0, 8, 0, eh),
+        xa_dw_sec(".rela.eh_frame", 4, 64, 0, 0, 0, 6, 22, 8, 24, xa_dwo_rela(ehrel, None, a64))
     ]
 
 # Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
@@ -909,13 +912,15 @@ def xa_dwo_add_checked(b, hs, dbg, a64, extra):
         xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), al_len(text), ctx, None),
         al_at(sc, 2)
     )
-    fr = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), a64)
+    cf = xa_dw_cfi_funcs(fs, 0, None)
+    fr = xa_dw_debug_frame(text, 0, cf, a64)
     frel = xa_dwo_frame_rel(al_at(fr, 3), None)
+    eh = xa_dw_eh_frame(text, cf, a64)
     disp = xa_dw_display(dbg)
     ufs = xa_dw_filter_user(fs, True, None)
     ex = xa_dwo_build_extra(ufs, text, sc, extra, a64, None, xa_dw_scan_structs(usrcs))
     dw = xa_dwo_debug_sections(ufs, head(ex), tail(ex), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
-    return xa_dwo_assemble(al_sub(b, 0, 64), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, {}), ("<unknown>" if (al_at(disp, 1) is None) else head(al_at(disp, 1)))), a64))
+    return xa_dwo_assemble(al_sub(b, 0, 64), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, al_at(eh, 0), al_at(eh, 3), xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, {}), ("<unknown>" if (al_at(disp, 1) is None) else head(al_at(disp, 1)))), a64))
 
 # True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`.
 def xa_dwo_m_layout_ok_p(b):
@@ -1539,7 +1544,7 @@ def xa_dwarf_obj_macho_add_ext(b, dbg, sym_info, extra):
             al_wrap((al_len(rsrcs) + 1))
         ]
         fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), text_sz, ctx, None), al_at(sc, 2))
-        fr0 = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), True)
+        fr0 = xa_dw_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), True)
         frels = xa_dwo_m_frame_rels(al_at(fr0, 3), rel1, None)
         disp = xa_dw_display(dbg)
         ufs = xa_dw_filter_user(fs, True, None)

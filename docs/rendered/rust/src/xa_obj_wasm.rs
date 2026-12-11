@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 195 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1399,17 +1399,19 @@ pub fn xa_obj_wasm_pp_dbg_offs(ds: Val, total: Val, acc: Val) -> Val {
     }
 }
 
-/// Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
-pub fn xa_obj_wasm_pp_fix_dbg(rev: Val, remap: Val, lmap: Val, out: Val, tlen: Val, ds: Val) -> Val {
+/// Like `xa-obj-wasm-pp-fix`, returning `(list forward-bytes exact-dbg-rows (cons total-bytes local-uses-map))`
+/// with zero `(dbg src)` markers left in bytes and exact `(op tlen-start tlen-end)` access spans per final local.
+pub fn xa_obj_wasm_pp_fix_dbg(rev: Val, remap: Val, lmap: Val, out: Val, tlen: Val, ds: Val, luse: Val) -> Val {
     if rev.is_none() {
-        cons(out, xa_obj_wasm_pp_dbg_offs(ds, tlen, None))
+        vec![out, xa_obj_wasm_pp_dbg_offs(ds, tlen, None), cons(tlen, luse)]
     } else if pairp(head(rev)) {
         let x = head(rev);
         if al_eq(head(x), sym("dbg")) {
-            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, out, tlen, cons(cons(tlen, nth(1, x)), ds))
+            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, out, tlen, cons(cons(tlen, nth(1, x)), ds), luse)
         } else {
+            let is_loc = al_eq(head(x), sym("loc"));
             let v = nth(2, x);
-            let n = if al_eq(head(x), sym("loc")) {
+            let n = if al_truthy(&(is_loc)) {
                 {
                     let l = lmap.get(v);
                     if l.is_none() {
@@ -1422,10 +1424,16 @@ pub fn xa_obj_wasm_pp_fix_dbg(rev: Val, remap: Val, lmap: Val, out: Val, tlen: V
                 remap.get(v)
             };
             let ub = xa_obj_wasm_uleb(n, None);
-            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(ub, out)), al_wrap((tlen + al_wrap((1 + xa_obj_wasm_len(ub))))), ds)
+            let tlen1 = al_wrap((tlen + al_wrap((1 + xa_obj_wasm_len(ub)))));
+            let luse1 = if al_truthy(&(is_loc)) {
+                map_put(luse, n, cons(vec![nth(1, x), tlen1, tlen], luse.get(n)))
+            } else {
+                luse
+            };
+            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(ub, out)), tlen1, ds, luse1)
         }
     } else {
-        xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(head(rev), out), al_wrap((tlen + 1)), ds)
+        xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(head(rev), out), al_wrap((tlen + 1)), ds, luse)
     }
 }
 
@@ -1628,8 +1636,8 @@ pub fn xa_obj_wasm_pp_keep_dbg(fs: Val, i: Val, seen: Val, remap: Val, acc: Val,
         xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc, lacc)
     } else {
         let f = head(fs);
-        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
-        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
+        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None, HashMap::new());
+        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), nth(0, fxr)], acc), cons(nth(1, fxr), dacc), cons(cons(nth(4, f), nth(2, fxr)), lacc))
     }
 }
 
@@ -1639,8 +1647,8 @@ pub fn xa_obj_wasm_pp_hot_keep_dbg(es: Val, remap: Val, acc: Val, dacc: Val, lac
         vec![reverse(acc), reverse(dacc), reverse(lacc)]
     } else {
         let f = tail(tail(head(es)));
-        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
-        xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
+        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None, HashMap::new());
+        xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons(vec![nth(0, f), nth(1, f), nth(0, fxr)], acc), cons(nth(1, fxr), dacc), cons(cons(nth(4, f), nth(2, fxr)), lacc))
     }
 }
 
@@ -1696,7 +1704,7 @@ fn xa_obj_wasm_dw_fl(nm: Val, lmap: Val) -> Val {
     }
 }
 
-/// Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+/// Build DWARF subprogram records `(list name file line low sz stmts lmap luse)` for resolved user functions.
 // local
 fn xa_obj_wasm_dw_subs(spans: Val, names: Val, drows: Val, lmaps: Val, user_set: Val, lmap: Val, idx: Val, acc: Val) -> Val {
     if spans.is_none() {
@@ -1707,13 +1715,19 @@ fn xa_obj_wasm_dw_subs(spans: Val, names: Val, drows: Val, lmaps: Val, user_set:
         let sz = tail(sp);
         let nm = (if pairp(names) { head(names) } else { None });
         let stmts = (if pairp(drows) { head(drows) } else { None });
-        let lm = (if pairp(lmaps) { head(lmaps) } else { None });
+        let lm_rec = (if pairp(lmaps) { head(lmaps) } else { None });
+        let lm = (if pairp(lm_rec) { head(lm_rec) } else { None });
+        let luse = (if pairp(lm_rec) { tail(lm_rec) } else { None });
         let fl = if ((!user_set.get(idx).is_none()) && stringp(nm) && (sz > 0)) {
             xa_obj_wasm_dw_fl(nm, lmap)
         } else {
             None
         };
-        xa_obj_wasm_dw_subs(tail(spans), (if pairp(names) { tail(names) } else { None }), (if pairp(drows) { tail(drows) } else { None }), (if pairp(lmaps) { tail(lmaps) } else { None }), user_set, lmap, al_wrap((idx + 1)), (if fl.is_none() { acc } else { cons(vec![nm, head(fl), tail(fl), low, sz, stmts, lm], acc) }))
+        xa_obj_wasm_dw_subs(tail(spans), (if pairp(names) { tail(names) } else { None }), (if pairp(drows) { tail(drows) } else { None }), (if pairp(lmaps) { tail(lmaps) } else { None }), user_set, lmap, al_wrap((idx + 1)), if fl.is_none() {
+            acc
+        } else {
+            cons(vec![nm, head(fl), tail(fl), low, sz, stmts, lm, luse], acc)
+        })
     }
 }
 
@@ -1892,6 +1906,15 @@ fn xa_obj_wasm_dw_abbrev() -> Val {
                 11,
                 73,
                 19,
+                0,
+                0,
+                13,
+                11,
+                1,
+                17,
+                1,
+                18,
+                6,
                 0,
                 0,
                 0
@@ -2096,9 +2119,166 @@ fn xa_obj_wasm_dw_vty(vty: Val, lvt: Val) -> Val {
     }
 }
 
-/// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+/// Earliest statement relative offset `ro` in `stmts` matching `(f . l)` within `[0, sz)`, or nil.
 // local
-fn xa_obj_wasm_dw_var_dies(dlocs: Val, vmap: Val, lvt: Val, lmap: Val, np: Val, ty_map: Val, seen: Val, st: Val, acc: Val) -> Val {
+fn xa_obj_wasm_dw_decl_rel(stmts: Val, f: Val, l: Val, sz: Val) -> Val {
+    if stmts.is_none() {
+        None
+    } else {
+        let r = head(stmts);
+        let ro = head(r);
+        let src = tail(r);
+        if ((ro >= 0) && (ro < sz) && (xa_dws_src_file(src) == f) && (xa_dws_src_line(src) == l)) {
+            ro
+        } else {
+            xa_obj_wasm_dw_decl_rel(tail(stmts), f, l, sz)
+        }
+    }
+}
+
+/// Count defining `local.set` (33) / `local.tee` (34) records in `recs`.
+// local
+fn xa_obj_wasm_dw_def_count(recs: Val, cnt: Val) -> Val {
+    if recs.is_none() {
+        cnt
+    } else {
+        let op = nth(0, head(recs));
+        xa_obj_wasm_dw_def_count(tail(recs), (if ((op == 33) || (op == 34)) { al_wrap((cnt + 1)) } else { cnt }))
+    }
+}
+
+/// Extract `(list def-end last-end next-redef-start-or-nil)` for the first definition of a Wasm local at/after
+/// `min-rel` in ascending `(op tlen1 tlen)` records `recs`, stopping before any subsequent redefinition (slot reuse).
+// local
+fn xa_obj_wasm_dw_lspan_from(recs: Val, total: Val, min_rel: Val, def_end: Val, last_end: Val) -> Val {
+    if recs.is_none() {
+        if numberp(def_end) {
+            vec![def_end, last_end, None]
+        } else {
+            None
+        }
+    } else {
+        let r = head(recs);
+        let op = nth(0, r);
+        let ost = al_wrap((total - nth(1, r)));
+        let oend = al_wrap((total - nth(2, r)));
+        let is_def = ((op == 33) || (op == 34));
+        if def_end.is_none() {
+            if (al_truthy(&(is_def)) && (ost >= min_rel)) {
+                xa_obj_wasm_dw_lspan_from(tail(recs), total, min_rel, oend, oend)
+            } else {
+                xa_obj_wasm_dw_lspan_from(tail(recs), total, min_rel, None, None)
+            }
+        } else if al_truthy(&(is_def)) {
+            vec![def_end, last_end, ost]
+        } else {
+            xa_obj_wasm_dw_lspan_from(tail(recs), total, min_rel, def_end, oend)
+        }
+    }
+}
+
+/// Earliest statement offset `ro` in `stmts` at/after `bound` (strictly after when `strict`) within `sz`, else `sz`.
+// local
+fn xa_obj_wasm_dw_next_stmt(stmts: Val, bound: Val, strict: Val, sz: Val) -> Val {
+    if stmts.is_none() {
+        sz
+    } else {
+        let ro = head(head(stmts));
+        if ((ro <= sz) && al_truthy(&((if al_truthy(&(strict)) { (ro > bound) } else { (ro >= bound) })))) {
+            ro
+        } else {
+            xa_obj_wasm_dw_next_stmt(tail(stmts), bound, strict, sz)
+        }
+    }
+}
+
+/// Clamp upper relative bound `hi` before any instruction in `recs` starting at/after `bound`.
+// local
+fn xa_obj_wasm_dw_clamp_recs(recs: Val, total: Val, bound: Val, strict: Val, hi: Val) -> Val {
+    if recs.is_none() {
+        hi
+    } else {
+        let ost = al_wrap((total - nth(1, head(recs))));
+        if ((ost < hi) &&
+            al_truthy(&((if al_truthy(&(strict)) { (ost > bound) } else { (ost >= bound) })))) {
+            xa_obj_wasm_dw_clamp_recs(tail(recs), total, bound, strict, ost)
+        } else {
+            xa_obj_wasm_dw_clamp_recs(tail(recs), total, bound, strict, hi)
+        }
+    }
+}
+
+/// Clamp `hi` before any post-inner access to another local (outer or sibling) sharing the same source name.
+// local
+fn xa_obj_wasm_dw_clamp_others(fins: Val, fin: Val, luse_m: Val, total: Val, bound: Val, strict: Val, hi: Val) -> Val {
+    if fins.is_none() {
+        hi
+    } else {
+        let ofin = head(fins);
+        let hi1 = if (ofin == fin) {
+            hi
+        } else {
+            xa_obj_wasm_dw_clamp_recs(luse_m.get(ofin), total, bound, strict, hi)
+        };
+        xa_obj_wasm_dw_clamp_others(tail(fins), fin, luse_m, total, bound, strict, hi1)
+    }
+}
+
+/// Compute exact non-overlapping `[lo-rel, hi-rel)` lexical-block span for shadowed local `fin` declared at `(f . l)`,
+/// handling Wasm local-slot reuse across siblings and failing closed (nil) when unanchorable.
+// local
+fn xa_obj_wasm_dw_shadow_span(fin: Val, f: Val, l: Val, same_fins: Val, luse: Val, stmts: Val, sz: Val) -> Val {
+    if ((!pairp(luse)) || (!mapp(tail(luse)))) {
+        None
+    } else {
+        let total = head(luse);
+        let luse_m = tail(luse);
+        let recs = luse_m.get(fin);
+        let drel = xa_obj_wasm_dw_decl_rel(stmts, f, l, sz);
+        let min_rel = (if numberp(drel) { drel } else { (if (xa_obj_wasm_dw_def_count(recs, 0) == 1) { 0 } else { -1 }) });
+        if (min_rel < 0) {
+            None
+        } else {
+            let sp = xa_obj_wasm_dw_lspan_from(recs, total, min_rel, None, None);
+            if sp.is_none() {
+                None
+            } else {
+                let def_end = nth(0, sp);
+                let last_end = nth(1, sp);
+                let redef = nth(2, sp);
+                let strict = (last_end == def_end);
+                let hi0 = xa_obj_wasm_dw_next_stmt(stmts, last_end, strict, sz);
+                let hi1 = (if (numberp(redef) && (redef < hi0)) { redef } else { hi0 });
+                let hi = xa_obj_wasm_dw_clamp_others(same_fins, fin, luse_m, total, last_end, strict, hi1);
+                if ((def_end >= 0) && (hi > def_end) && (hi <= sz)) {
+                    cons(def_end, hi)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Collect `var-name -> list-of-final-local-indices` across all live entries of `dlocs`.
+// local
+fn xa_obj_wasm_dw_name_fins(dlocs: Val, vmap: Val, lmap: Val, np: Val, m: Val) -> Val {
+    if dlocs.is_none() {
+        m
+    } else {
+        let d = head(dlocs);
+        let vnm = al_at(d, 0);
+        let ssa = al_at(d, 2);
+        let pre = (if mapp(vmap) { vmap.get(ssa) } else { None });
+        let fin = (if (!numberp(pre)) { None } else { (if (pre < np) { pre } else { (if mapp(lmap) { lmap.get(pre) } else { None }) }) });
+        xa_obj_wasm_dw_name_fins(tail(dlocs), vmap, lmap, np, (if fin.is_none() { m } else { map_put(m, vnm, cons(fin, m.get(vnm))) }))
+    }
+}
+
+/// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`, wrapping shadowed inner
+/// bindings in exact PC-scoped `DW_TAG_lexical_block` DIEs (abbrev 13): `(bytes . st1)`.
+// local
+fn xa_obj_wasm_dw_var_dies(dlocs: Val, vmap: Val, lvt: Val, lmap: Val, luse: Val, np: Val, ty_map: Val, stmts: Val, low: Val, sz: Val, name_fins: Val, seen: Val, st: Val, acc: Val) -> Val {
     if dlocs.is_none() {
         cons(xa_dw_join(reverse(acc)), st)
     } else {
@@ -2109,26 +2289,51 @@ fn xa_obj_wasm_dw_var_dies(dlocs: Val, vmap: Val, lvt: Val, lmap: Val, np: Val, 
         let vty = al_at(d, 3);
         let pre = (if mapp(vmap) { vmap.get(ssa) } else { None });
         let fin = (if (!numberp(pre)) { None } else { (if (pre < np) { pre } else { (if mapp(lmap) { lmap.get(pre) } else { None }) }) });
-        if (fin.is_none() || seen.contains_key(vnm)) {
-            xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, seen, st, acc)
+        if fin.is_none() {
+            xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, luse, np, ty_map, stmts, low, sz, name_fins, seen, st, acc)
         } else {
-            let sr = xa_dw_strtab_add(vnm, st);
-            let f = (if numberp(dsrc) { xa_dws_src_file(dsrc) } else { 1 });
-            let l = (if numberp(dsrc) { xa_dws_src_line(dsrc) } else { 1 });
-            let tk = xa_obj_wasm_dw_vty(vty, (if mapp(lvt) { lvt.get(ssa) } else { None }));
-            let t0 = ty_map.get(tk);
-            let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
-            let die = xa_dw_join(
-                vec![
-                    xa_dw_u8(6),
-                    xa_dw_u32(head(sr)),
-                    xa_dw_uleb((if (f > 0) { f } else { 1 })),
-                    xa_dw_uleb((if (l > 0) { l } else { 1 })),
-                    xa_dw_u32(ty),
-                    xa_obj_wasm_dw_loc_expr(fin)
-                ]
-            );
-            xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, map_put(seen, vnm, true), tail(sr), cons(die, acc))
+            let f0 = (if numberp(dsrc) { xa_dws_src_file(dsrc) } else { 1 });
+            let l0 = (if numberp(dsrc) { xa_dws_src_line(dsrc) } else { 1 });
+            let f = (if (f0 > 0) { f0 } else { 1 });
+            let l = (if (l0 > 0) { l0 } else { 1 });
+            let shad_p = seen.contains_key(vnm);
+            let sp = if (al_truthy(&(shad_p)) && (sz > 0)) {
+                xa_obj_wasm_dw_shadow_span(fin, f, l, name_fins.get(vnm), luse, stmts, sz)
+            } else {
+                None
+            };
+            if (al_truthy(&(shad_p)) && sp.is_none()) {
+                xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, luse, np, ty_map, stmts, low, sz, name_fins, seen, st, acc)
+            } else {
+                let sr = xa_dw_strtab_add(vnm, st);
+                let tk = xa_obj_wasm_dw_vty(vty, (if mapp(lvt) { lvt.get(ssa) } else { None }));
+                let t0 = ty_map.get(tk);
+                let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
+                let vdie = xa_dw_join(
+                    vec![
+                        xa_dw_u8(6),
+                        xa_dw_u32(head(sr)),
+                        xa_dw_uleb(f),
+                        xa_dw_uleb(l),
+                        xa_dw_u32(ty),
+                        xa_obj_wasm_dw_loc_expr(fin)
+                    ]
+                );
+                let die = if al_truthy(&(shad_p)) {
+                    xa_dw_join(
+                        vec![
+                            xa_dw_u8(13),
+                            xa_dw_u32(al_wrap((low + head(sp)))),
+                            xa_dw_u32(al_wrap((tail(sp) - head(sp)))),
+                            vdie,
+                            xa_dw_u8(0)
+                        ]
+                    )
+                } else {
+                    vdie
+                };
+                xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, luse, np, ty_map, stmts, low, sz, name_fins, map_put(seen, vnm, true), tail(sr), cons(die, acc))
+            }
         }
     }
 }
@@ -2143,7 +2348,9 @@ fn xa_obj_wasm_dw_sub_dies(subs: Val, funs: Val, ftypes: Val, dbg_vmaps: Val, in
         let nm = nth(0, s);
         let low = nth(3, s);
         let sz = nth(4, s);
+        let stmts = nth(5, s);
         let lmap = nth(6, s);
+        let luse = nth(7, s);
         let sr = xa_dw_strtab_add(nm, st);
         let vmr = (if mapp(dbg_vmaps) { dbg_vmaps.get(nm) } else { None });
         let pv = (if vecp(vmr) { al_at(vmr, 2) } else { None });
@@ -2155,10 +2362,15 @@ fn xa_obj_wasm_dw_sub_dies(subs: Val, funs: Val, ftypes: Val, dbg_vmaps: Val, in
             xa_obj_wasm_dw_param_dies(pnames, pv, 0, ty_map, tail(sr), None)
         };
         let dlocs = (if (vecp(vmr) && (vmr.len() > 3)) { al_at(vmr, 3) } else { None });
+        let nfins = if dlocs.is_none() {
+            None
+        } else {
+            xa_obj_wasm_dw_name_fins(dlocs, al_at(vmr, 0), lmap, np, HashMap::new())
+        };
         let vr = if dlocs.is_none() {
             cons("", tail(pr))
         } else {
-            xa_obj_wasm_dw_var_dies(dlocs, al_at(vmr, 0), al_at(vmr, 1), lmap, np, ty_map, HashMap::new(), tail(pr), None)
+            xa_obj_wasm_dw_var_dies(dlocs, al_at(vmr, 0), al_at(vmr, 1), lmap, luse, np, ty_map, stmts, low, sz, nfins, HashMap::new(), tail(pr), None)
         };
         let inls = (if mapp(inlm) { inlm.get(low) } else { None });
         let ib = (if inls.is_none() { "" } else { xa_obj_wasm_dw_inl_dies(inls, abs_map, None) });

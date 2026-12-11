@@ -1,0 +1,524 @@
+#!/usr/bin/env alien-run
+;; Regression test for Phase 6 Track 3 DWARF maturation:
+;; 1) Multi-block formal parameter home tracking across loops, branches, joins, and struct pointer untagging
+;; 2) C callee-saved CFI in export-c & ffi-callback wrappers (x86-64 RBX/RBP/R12..R15, AArch64 X19..X30/D8..D15) + live gdb
+;; 3) Wasm32 shadowed & PC-scoped DW_TAG_lexical_block + DW_TAG_variable DIEs with 0-byte Code-section drift
+;; 4) Android aarch64-linux-android & x86-64-linux-android .eh_frame + .rela.eh_frame parity with 0-byte .text/.data/.bss drift
+
+(import sh)
+
+;; Run `argv` via sys-exec and return `(rc . combined-stdout-stderr)`.
+(def- run-cmd ((argv (list str))) -> any (!exec !try)
+  (let* ((r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (cons rc (if (fx= (len err) 0) out (cat out "\n" err)))))
+
+;; Probe candidate paths for an optional external binary; return its path or nil.
+(def- find-tool ((cands (list str))) -> any (!fs-ro !try)
+  (cond
+    ((null cands) nil)
+    ((sh/file-p (car cands)) (car cands))
+    (t (find-tool (cdr cands)))))
+
+;; Locate `llvm-dwarfdump` if installed.
+(def- find-dwarfdump () -> any (!fs-ro !try)
+  (find-tool (list "/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump" "/usr/local/bin/llvm-dwarfdump")))
+
+;; Locate `llvm-readobj` if installed.
+(def- find-readobj () -> any (!fs-ro !try)
+  (find-tool (list "/opt/llvm/bin/llvm-readobj" "/usr/bin/llvm-readobj" "/usr/local/bin/llvm-readobj")))
+
+;; Locate `gdb` if installed.
+(def- find-gdb () -> any (!fs-ro !try)
+  (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")))
+
+;; Locate `cc` if installed.
+(def- find-cc () -> any (!fs-ro !try)
+  (find-tool (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc")))
+
+;; Record a pass or fail with diagnostic detail; returns 0 on pass, 1 on fail.
+(def- chk ((name str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) 0)
+    (progn (print (cat "[FAIL] " name (if (fx> (len detail) 0) (cat ": " detail) ""))) 1)))
+
+;; True when `hay` contains `needle`.
+(def- has-str ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count non-overlapping occurrences of `needle` in `hay` starting at `pos`.
+(def- count-str ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-str hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Parse a hex literal starting after `0x` at `pos` in `s`, stopping at the first non-hex character.
+(def- parse-hex-loop ((s str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    acc
+    (let ((c (char-code-at s pos)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-hex-loop s (fx+ pos 1) n (fx+ (fx* acc 16) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (parse-hex-loop s (fx+ pos 1) n (fx+ (fx* acc 16) (fx- c 87))))
+        ((and (fx>= c 65) (fx<= c 70)) (parse-hex-loop s (fx+ pos 1) n (fx+ (fx* acc 16) (fx- c 55))))
+        (t acc)))))
+
+;; Extract the first hex address `0x...` following `needle` at/after `pos` in `s`, returning `(val . next-pos)` or nil.
+(def- find-hex-after ((s str) (needle str) (pos i64)) -> any
+  (let ((i (string-find s needle pos)))
+    (if (fx< i 0)
+      nil
+      (let ((hx (string-find s "0x" (fx+ i (len needle)))))
+        (if (fx< hx 0)
+          nil
+          (cons (parse-hex-loop s (fx+ hx 2) (len s) 0) (fx+ hx 2)))))))
+
+;; Collect all `(low_pc . high_pc)` pairs of `DW_TAG_lexical_block` DIEs in `di` starting at `pos`.
+(def- collect-lex-blocks ((di str) (pos i64) (acc (list any))) -> (list any)
+  (let ((i (string-find di "DW_TAG_lexical_block" pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((lo (find-hex-after di "DW_AT_low_pc" i))
+             (hi (if (null lo) nil (find-hex-after di "DW_AT_high_pc" (cdr lo)))))
+        (if (null hi)
+          (reverse acc)
+          (collect-lex-blocks di (cdr hi) (cons (cons (car lo) (car hi)) acc)))))))
+
+;; Read unsigned little-endian `w`-byte integer at offset `off` in byte string `b`.
+(def- rd-u ((b str) (off i64) (w i64)) -> i64
+  (rd-u-loop b off 0 w 0))
+
+;; Tail-recursive accumulator for `rd-u`.
+(def- rd-u-loop ((b str) (off i64) (i i64) (w i64) (acc i64)) -> i64
+  (if (fx>= i w)
+    acc
+    (rd-u-loop b off (fx+ i 1) w (fxor acc (fxshl (char-code-at b (fx+ off i)) (fx* i 8))))))
+
+;; Read NUL-terminated C string starting at `off` in `b`.
+(def- cstr-at ((b str) (off i64) (lim i64) (i i64)) -> str
+  (if (or (fx>= i lim) (fx= (char-code-at b i) 0))
+    (substring b off i)
+    (cstr-at b off lim (fx+ i 1))))
+
+;; Extract raw bytes of ELF64 section `target-name` from object bytes `b`, or nil when absent.
+(def- elf-sec-bytes ((b str) (target-name str)) -> any
+  (if (or (fx< (len b) 64) (not (fx= (char-code-at b 0) 127)) (not (fx= (char-code-at b 1) 69)))
+    nil
+    (let* ((shoff (rd-u b 40 8))
+           (shnum (rd-u b 60 2))
+           (shstr (rd-u b 62 2))
+           (str-hdr (fx+ shoff (fx* shstr 64)))
+           (str-off (rd-u b (fx+ str-hdr 24) 8))
+           (str-sz (rd-u b (fx+ str-hdr 32) 8)))
+      (elf-sec-scan b shoff shnum str-off (fx+ str-off str-sz) 0 target-name))))
+
+;; Scan ELF64 section headers `i..shnum-1` for section named `want`.
+(def- elf-sec-scan ((b str) (shoff i64) (shnum i64) (stroff i64) (strlim i64) (i i64) (want str)) -> any
+  (if (fx>= i shnum)
+    nil
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (nm (cstr-at b (fx+ stroff (rd-u b h 4)) strlim (fx+ stroff (rd-u b h 4)))))
+      (if (equal nm want)
+        (let ((so (rd-u b (fx+ h 24) 8))
+              (sz (rd-u b (fx+ h 32) 8))
+              (ty (rd-u b (fx+ h 4) 4)))
+          (if (fx= ty 8) (str sz) (substring b so (fx+ so sz))))
+        (elf-sec-scan b shoff shnum stroff strlim (fx+ i 1) want)))))
+
+;; Extract raw bytes of COFF section `want` from PE/COFF object bytes `b`, or nil when absent.
+(def- coff-sec-bytes ((b str) (want str)) -> any
+  (if (fx< (len b) 20)
+    nil
+    (coff-sec-scan b 20 (rd-u b 2 2) 0 want)))
+
+;; Scan COFF section headers for exact short section name `want`.
+(def- coff-sec-scan ((b str) (off i64) (nsec i64) (i i64) (want str)) -> any
+  (if (fx>= i nsec)
+    nil
+    (let* ((h (fx+ off (fx* i 40)))
+           (nm (cstr-at b h (fx+ h 8) h)))
+      (if (equal nm want)
+        (let ((sz (rd-u b (fx+ h 16) 4))
+              (ptr (rd-u b (fx+ h 20) 4)))
+          (if (fx= ptr 0) "" (substring b ptr (fx+ ptr sz))))
+        (coff-sec-scan b off nsec (fx+ i 1) want)))))
+
+;; Read unsigned LEB128 at `pos` in Wasm bytes `b`, returning `(val . next-pos)`.
+(def- wasm-uleb ((b str) (pos i64) (sh i64) (acc i64)) -> any
+  (let* ((byte (char-code-at b pos))
+         (acc1 (fxor acc (fxshl (fxand byte 127) sh))))
+    (if (fx= (fxand byte 128) 0)
+      (cons acc1 (fx+ pos 1))
+      (wasm-uleb b (fx+ pos 1) (fx+ sh 7) acc1))))
+
+;; Extract Wasm section with id `want-id` (10 = Code) from `.wasm` bytes `b`, or nil.
+(def- wasm-sec-bytes ((b str) (want-id i64)) -> any
+  (if (fx< (len b) 8) nil (wasm-sec-walk b 8 (len b) want-id)))
+
+;; Walk Wasm sections from `pos` to `n` until section id `want-id` is found.
+(def- wasm-sec-walk ((b str) (pos i64) (n i64) (want-id i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((sid (char-code-at b pos))
+           (sr (wasm-uleb b (fx+ pos 1) 0 0))
+           (ssz (car sr))
+           (sstart (cdr sr))
+           (send (fx+ sstart ssz)))
+      (if (fx= sid want-id)
+        (substring b sstart send)
+        (wasm-sec-walk b send n want-id)))))
+
+;; Sample program for multi-block formal parameter home tracking (post-branch join + loop body + struct pointer
+;; + loop-varying self-tail-call parameters `l1`).
+(def- param-program () -> str
+  (cat
+    "(defstruct box (a i64) (b i64))\n"
+    "(def helper ((x i64)) -> i64\n"
+    "  (fx+ x 1))\n"
+    "(def loop-fn ((p box) (scale i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i 4)\n"
+    "    acc\n"
+    "    (let ((step (fx+ (helper i) (fx* scale (box-b p)))))\n"
+    "      (loop-fn p scale (fx+ i 1) (fx+ acc step)))))\n"
+    "(def branch-fn ((p box) (scale i64) (flag i64)) -> i64\n"
+    "  (let ((base (if (fx> flag 0)\n"
+    "                (fx+ (helper 10) scale)\n"
+    "                (fx+ (helper 20) scale))))\n"
+    "    (let ((post-branch (fx+ base (box-a p))))\n"
+    "      (loop-fn p scale 0 post-branch))))\n"
+    "(def l1 ((a i64) (n i64)) -> i64\n"
+    "  (if (fx= n 0)\n"
+    "    a\n"
+    "    (l1 (fx+ (fx* a 3) n) (fx- n 1))))\n"
+    "(def call-l1 ((f any)) -> i64\n"
+    "  (funcall f 5 6))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((b (make-box 111 7)))\n"
+    "    (print (branch-fn b 13 1))\n"
+    "    (print (call-l1 l1))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Sample Alien library with export-c (framed + leaf fast-path) and ffi-callback for C callee-saved CFI and Android .eh_frame.
+(def- ffi-program () -> str
+  (cat
+    "(def inner-work ((x i64) (y i64)) -> i64\n"
+    "  (let ((v (list x y)))\n"
+    "    (fx+ (car v) (fx* (car (cdr v)) 3))))\n"
+    "(def exported-entry ((a i64) (b i64)) -> i64\n"
+    "  (inner-work a b))\n"
+    "(def leaf-add ((a i64) (b i64)) -> i64\n"
+    "  (fx+ a b))\n"
+    "(def cb-body ((x i64)) -> i64\n"
+    "  (fx+ x 42))\n"
+    "(def get-cb () -> i64 !ffi\n"
+    "  (let ((_p (ffi-callback cb-body ((x i64)) -> i64)))\n"
+    "    1))\n"
+    "(export-c \"alien_exported_entry\" exported-entry ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"alien_leaf_add\" leaf-add ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"alien_get_cb\" get-cb () -> i64)\n"))
+
+;; Sample C host exercising C callee-saved registers across an Alien export-c call.
+(def- c-host-source () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "extern int64_t alien_lib_init(void);\n"
+    "extern int64_t alien_exported_entry(int64_t a, int64_t b);\n"
+    "__attribute__((noinline))\n"
+    "static int64_t c_caller(int64_t a, int64_t b, int64_t c1, int64_t c2, int64_t c3, int64_t c4) {\n"
+    "    int64_t r = alien_exported_entry(a, b);\n"
+    "    return r + c1 + c2 + c3 + c4;\n"
+    "}\n"
+    "int main(void) {\n"
+    "    alien_lib_init();\n"
+    "    int64_t res = c_caller(10, 20, 1111, 2222, 3333, 4444);\n"
+    "    printf(\"res=%lld\\n\", (long long)res);\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Sample Wasm32 program with tail-position AND non-tail sibling shadowed inner let bindings in live Wasm locals.
+(def- wasm-shadow-program () -> str
+  (cat
+    "(def shadow-calc ((a i64) (b i64)) -> i64 !io\n"
+    "  (let ((sv (fx+ a 7)))\n"
+    "    (print sv)\n"
+    "    (let ((sv (fx+ b sv)))\n"
+    "      (print sv)\n"
+    "      (fx+ sv a))))\n"
+    "(def shadow-nontail ((a i64) (b i64)) -> i64 !io\n"
+    "  (let ((sv (fx+ a 7)))\n"
+    "    (print sv)\n"
+    "    (let ((sv (fx+ b 100)))\n"
+    "      (print sv)\n"
+    "      (print (fx+ sv 1)))\n"
+    "    (print sv)\n"
+    "    (let ((sv (fx+ a 200)))\n"
+    "      (print sv)\n"
+    "      (print (fx+ sv 2)))\n"
+    "    (fx+ sv b)))\n"
+    "(def main () -> i64 !io\n"
+    "  (fx+ (shadow-calc 5 7) (shadow-nontail 5 7)))\n"
+    "(main)\n"))
+
+;; Verify that loop-varying `l1` drops entry-value `.debug_loc` ranges before the loop/return tail on `obj`.
+(def- check-l1-no-stale-loc ((dd str) (obj str) (label str)) -> i64 (!io !exec !try)
+  (let* ((di (run-cmd (list dd "--debug-info" "--show-children" "--name" "l1" obj)))
+         (s (cdr di))
+         (lo (find-hex-after s "DW_AT_low_pc" 0))
+         (hi (if (null lo) nil (find-hex-after s "DW_AT_high_pc" (cdr lo))))
+         (ai (string-find s "DW_AT_name\t(\"a\")" 0))
+         (r0 (if (fx< ai 0) nil (find-hex-after s "[" ai)))
+         (r1 (if (null r0) nil (find-hex-after s "," (cdr r0))))
+         (ok (and (fx= (car di) 0) (not (null lo)) (not (null hi)) (not (null r0)) (not (null r1))
+                  (fx= (car r0) (car lo)) (fx< (car r1) (car hi))
+                  (fx< (fx- (car r1) (car r0)) (fx/ (fx- (car hi) (car lo)) 2)))))
+    (chk (cat label ": loop-varying l1 param a drops entry home before loop body") ok s)))
+
+;; Verify Feature 1: multi-block formal parameter tracking at -O1/-O2 (live gdb + 5-target verify + 0-byte drift).
+(def- test-multiblock-params ((alien str) (tmp str) (dd any) (gdb any)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat tmp "/p1.aln"))
+         (_ (write-file src (param-program)))
+         (b1 (cat tmp "/p1_o1"))
+         (b1p (cat tmp "/p1_o1_plain"))
+         (b2 (cat tmp "/p1_o2"))
+         (b2p (cat tmp "/p1_o2_plain"))
+         (a64b (cat tmp "/p1_a64"))
+         (maco (cat tmp "/p1_mac.o"))
+         (wino (cat tmp "/p1_win.obj"))
+         (winp (cat tmp "/p1_win_plain.obj"))
+         (r1 (run-cmd (list alien "--file" src "--bin" b1 "-g" "-O1")))
+         (r1p (run-cmd (list alien "--file" src "--bin" b1p "-O1")))
+         (r2 (run-cmd (list alien "--file" src "--bin" b2 "-g" "-O2")))
+         (r2p (run-cmd (list alien "--file" src "--bin" b2p "-O2")))
+         (ra64 (run-cmd (list alien "--file" src "--bin" a64b "-g" "-O2" "--target" "aarch64-linux")))
+         (rmac (run-cmd (list alien "--file" src "--out-obj" maco "-g" "-O2" "--target" "aarch64-apple-darwin")))
+         (rwin (run-cmd (list alien "--file" src "--out-obj" wino "-g" "-O2" "--target" "x86-64-pc-windows-msvc")))
+         (rwinp (run-cmd (list alien "--file" src "--out-obj" winp "-O2" "--target" "x86-64-pc-windows-msvc")))
+         (f0 (chk "Multi-block param builds succeed across x64 (-O1/-O2), AArch64, Mach-O 64, Win64 COFF"
+                  (and (fx= (car r1) 0) (fx= (car r1p) 0) (fx= (car r2) 0) (fx= (car r2p) 0)
+                       (fx= (car ra64) 0) (fx= (car rmac) 0) (fx= (car rwin) 0) (fx= (car rwinp) 0))
+                  (cat (cdr r1) " " (cdr r2) " " (cdr ra64) " " (cdr rmac) " " (cdr rwin))))
+         (f1 (chk "Win64 COFF -O2 -g multi-block params has 0-byte .text/.data drift"
+                  (and (equal (coff-sec-bytes (read-file wino) ".text") (coff-sec-bytes (read-file winp) ".text"))
+                       (equal (coff-sec-bytes (read-file wino) ".data") (coff-sec-bytes (read-file winp) ".data")))
+                  ""))
+         (f2 (if (null dd)
+               (progn (print "[SKIP] multi-block param llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+               (let* ((v1 (run-cmd (list dd "--verify" b1)))
+                      (v2 (run-cmd (list dd "--verify" b2)))
+                      (va (run-cmd (list dd "--verify" a64b)))
+                      (vm (run-cmd (list dd "--verify" maco)))
+                      (vw (run-cmd (list dd "--verify" wino))))
+                 (fx+
+                   (chk "llvm-dwarfdump --verify passes on x64 -O1/-O2, AArch64, Mach-O 64, Win64 COFF"
+                        (and (fx= (car v1) 0) (fx= (car v2) 0) (fx= (car va) 0) (fx= (car vm) 0) (fx= (car vw) 0))
+                        (cat (cdr v1) "\n" (cdr v2) "\n" (cdr va) "\n" (cdr vm) "\n" (cdr vw)))
+                   (fx+ (check-l1-no-stale-loc dd b1 "x64 -O1")
+                        (fx+ (check-l1-no-stale-loc dd b2 "x64 -O2")
+                             (fx+ (check-l1-no-stale-loc dd wino "Win64 COFF")
+                                  (check-l1-no-stale-loc dd a64b "AArch64"))))))))
+         (f3 (if (null gdb)
+               (progn (print "[SKIP] live gdb multi-block param test: gdb not found") 0)
+               (let* ((g1 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:13" "-ex" "break p1.aln:7" "-ex" "run"
+                                         "-ex" "p *p" "-ex" "p scale" "-ex" "p flag"
+                                         "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc"
+                                         "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc" b1)))
+                      (g2 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:7" "-ex" "run"
+                                         "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc"
+                                         "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc" b2)))
+                      (g3 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
+                                         "-ex" "p a" "-ex" "p n"
+                                         "-ex" "continue" "-ex" "p a" "-ex" "p n"
+                                         "-ex" "continue" "-ex" "p a" "-ex" "p n" b1)))
+                      (g4 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
+                                         "-ex" "p a" "-ex" "p n"
+                                         "-ex" "continue" "-ex" "p a" "-ex" "p n" b2))))
+                 (fx+
+                   (chk "Live gdb -O1 -g prints exact *p={a=111,b=7} & scale=13 in post-branch AND loop body (varying i/acc & dead flag optimized out)"
+                        (and (fx= (car g1) 0)
+                             (fx>= (count-str (cdr g1) "a = 111, b = 7" 0 0) 3)
+                             (fx>= (count-str (cdr g1) "= 13" 0 0) 3)
+                             (fx>= (count-str (cdr g1) "<optimized out>" 0 0) 5))
+                        (cdr g1))
+                   (fx+
+                     (chk "Live gdb -O2 -g prints exact *p={a=111,b=7} & scale=13 across loop body iterations (varying i/acc optimized out)"
+                          (and (fx= (car g2) 0)
+                               (fx>= (count-str (cdr g2) "a = 111, b = 7" 0 0) 2)
+                               (fx>= (count-str (cdr g2) "= 13" 0 0) 2)
+                               (fx>= (count-str (cdr g2) "<optimized out>" 0 0) 4))
+                          (cdr g2))
+                     (chk "Live gdb -O1/-O2 -g NEVER prints stale entry value for loop-varying l1 params a/n"
+                          (and (fx= (car g3) 0) (fx= (car g4) 0)
+                               (fx>= (count-str (cdr g3) "<optimized out>" 0 0) 6)
+                               (fx>= (count-str (cdr g4) "<optimized out>" 0 0) 4)
+                               (not (has-str (cdr g3) "= 5\n"))
+                               (not (has-str (cdr g4) "= 5\n")))
+                          (cat (cdr g3) "\n" (cdr g4)))))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Verify Features 2 & 4: C callee-saved CFI in export-c wrappers + Android .eh_frame parity + live gdb C->Alien unwind.
+(def- test-ffi-cfi-and-android-eh ((alien str) (tmp str) (dd any) (ro any) (gdb any) (cc any)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat tmp "/ffi_mod.aln"))
+         (_ (write-file src (ffi-program)))
+         (x64o (cat tmp "/ffi_x64.o"))
+         (a64o (cat tmp "/ffi_a64.o"))
+         (aa64 (cat tmp "/ffi_and_a64.o"))
+         (aa64p (cat tmp "/ffi_and_a64_plain.o"))
+         (ax64 (cat tmp "/ffi_and_x64.o"))
+         (ax64p (cat tmp "/ffi_and_x64_plain.o"))
+         (rx (run-cmd (list alien "--file" src "--lib" "--out-obj" x64o "-g" "-O1")))
+         (ra (run-cmd (list alien "--file" src "--lib" "--out-obj" a64o "-g" "-O1" "--target" "aarch64-linux")))
+         (raa (run-cmd (list alien "--file" src "--lib" "--out-obj" aa64 "-g" "-O2" "--target" "aarch64-linux-android")))
+         (raap (run-cmd (list alien "--file" src "--lib" "--out-obj" aa64p "-O2" "--target" "aarch64-linux-android")))
+         (rax (run-cmd (list alien "--file" src "--lib" "--out-obj" ax64 "-g" "-O2" "--target" "x86-64-linux-android")))
+         (raxp (run-cmd (list alien "--file" src "--lib" "--out-obj" ax64p "-O2" "--target" "x86-64-linux-android")))
+         (f0 (chk "FFI library objects build on x64, AArch64, Android aarch64, Android x86-64"
+                  (and (fx= (car rx) 0) (fx= (car ra) 0) (fx= (car raa) 0)
+                       (fx= (car raap) 0) (fx= (car rax) 0) (fx= (car raxp) 0))
+                  (cat (cdr rx) " " (cdr ra) " " (cdr raa) " " (cdr rax))))
+         (ba (read-file aa64))
+         (bap (read-file aa64p))
+         (bx (read-file ax64))
+         (bxp (read-file ax64p))
+         (f1 (chk "Android aarch64 & x86-64 -O2 -g have 0-byte .text/.data/.bss drift"
+                  (and (equal (elf-sec-bytes ba ".text") (elf-sec-bytes bap ".text"))
+                       (equal (elf-sec-bytes ba ".data") (elf-sec-bytes bap ".data"))
+                       (equal (elf-sec-bytes ba ".bss") (elf-sec-bytes bap ".bss"))
+                       (equal (elf-sec-bytes bx ".text") (elf-sec-bytes bxp ".text"))
+                       (equal (elf-sec-bytes bx ".data") (elf-sec-bytes bxp ".data"))
+                       (equal (elf-sec-bytes bx ".bss") (elf-sec-bytes bxp ".bss")))
+                  ""))
+         (f2 (if (null ro)
+               (progn (print "[SKIP] Android .eh_frame section check: llvm-readobj not found") 0)
+               (let* ((sa (run-cmd (list ro "--sections" aa64)))
+                      (sx (run-cmd (list ro "--sections" ax64))))
+                 (chk "Android aarch64 & x86-64 emit .eh_frame (SHF_ALLOC) and .rela.eh_frame"
+                      (and (fx= (car sa) 0) (has-str (cdr sa) "Name: .eh_frame") (has-str (cdr sa) "Name: .rela.eh_frame")
+                           (fx= (car sx) 0) (has-str (cdr sx) "Name: .eh_frame") (has-str (cdr sx) "Name: .rela.eh_frame")
+                           (has-str (cdr sx) "SHT_X86_64_UNWIND"))
+                      (cat (cdr sa) "\n" (cdr sx))))))
+         (f3 (if (null dd)
+               (progn (print "[SKIP] FFI CFI & Android .eh_frame llvm-dwarfdump check: llvm-dwarfdump not found") 0)
+               (let* ((ex (run-cmd (list dd "--eh-frame" x64o)))
+                      (ea (run-cmd (list dd "--eh-frame" a64o)))
+                      (eaa (run-cmd (list dd "--eh-frame" aa64)))
+                      (eax (run-cmd (list dd "--eh-frame" ax64)))
+                      (vaa (run-cmd (list dd "--verify" aa64)))
+                      (vax (run-cmd (list dd "--verify" ax64))))
+                 (fx+
+                   (chk "x86-64 export-c + ffi-callback .eh_frame saves & restores RBX/RBP/R12..R15 (multiple FFI FDEs)"
+                        (and (fx= (car ex) 0)
+                             (fx>= (count-str (cdr ex) "DW_CFA_offset: RBX -16" 0 0) 3)
+                             (has-str (cdr ex) "DW_CFA_offset: RBP -24")
+                             (has-str (cdr ex) "DW_CFA_offset: R12 -32")
+                             (has-str (cdr ex) "DW_CFA_offset: R13 -40")
+                             (has-str (cdr ex) "DW_CFA_offset: R14 -48")
+                             (has-str (cdr ex) "DW_CFA_offset: R15 -56")
+                             (has-str (cdr ex) "DW_CFA_restore: R15")
+                             (has-str (cdr ex) "DW_CFA_restore: RBX"))
+                        (cdr ex))
+                   (fx+
+                     (chk "AArch64 export-c (full + leaf fast-path) + ffi-callback .eh_frame saves & restores X19..X28, X29/X30, D8..D15"
+                          (and (fx= (car ea) 0)
+                               (fx>= (count-str (cdr ea) "DW_CFA_offset_extended: B8" 0 0) 3)
+                               (has-str (cdr ea) "DW_CFA_def_cfa_offset: +464")
+                               (has-str (cdr ea) "DW_CFA_offset: W29")
+                               (has-str (cdr ea) "DW_CFA_offset: W30")
+                               (has-str (cdr ea) "DW_CFA_offset: W19")
+                               (has-str (cdr ea) "DW_CFA_offset: W28")
+                               (has-str (cdr ea) "DW_CFA_offset_extended: B15")
+                               (has-str (cdr ea) "DW_CFA_restore_extended: B8")
+                               (has-str (cdr ea) "DW_CFA_restore: W28"))
+                          (cdr ea))
+                     (chk "Android aarch64 & x86-64 .eh_frame and --verify pass with 0 errors"
+                          (and (fx= (car eaa) 0) (fx= (car eax) 0) (fx= (car vaa) 0) (fx= (car vax) 0)
+                               (has-str (cdr eaa) ".eh_frame contents:")
+                               (has-str (cdr eax) ".eh_frame contents:")
+                               (has-str (cdr eaa) "DW_CFA_offset_extended: B8")
+                               (has-str (cdr eax) "DW_CFA_offset: R12 -32"))
+                          (cat (cdr vaa) "\n" (cdr vax))))))))
+         (f4 (if (or (null gdb) (null cc))
+               (progn (print "[SKIP] live gdb C->Alien FFI callee-saved unwind: gdb or cc not found") 0)
+               (let* ((csrc (cat tmp "/c_host.c"))
+                      (_ (write-file csrc (c-host-source)))
+                      (cexe (cat tmp "/c_host"))
+                      (rc (run-cmd (list cc "-O2" "-g" csrc x64o "-o" cexe "-lpthread" "-lm")))
+                      (rr (if (fx= (car rc) 0) (run-cmd (list cexe)) (cons 1 "cc failed")))
+                      (rg (if (fx= (car rc) 0)
+                            (run-cmd (list gdb "-batch" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
+                                           "-ex" "frame 3" "-ex" "p c1" "-ex" "p c2" "-ex" "p c3" "-ex" "p c4" cexe))
+                            (cons 1 "cc failed"))))
+                 (chk "Live gdb C->Alien export-c unwind restores exact C callee-saved c1=1111..c4=4444 in frame 3"
+                      (and (fx= (car rc) 0) (fx= (car rr) 0) (has-str (cdr rr) "res=11180")
+                           (fx= (car rg) 0) (has-str (cdr rg) "alien_exported_entry")
+                           (has-str (cdr rg) "= 1111") (has-str (cdr rg) "= 2222")
+                           (has-str (cdr rg) "= 3333") (has-str (cdr rg) "= 4444"))
+                      (cat (cdr rc) "\n" (cdr rr) "\n" (cdr rg)))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Verify Feature 3: Wasm32 shadowed & PC-scoped DW_TAG_lexical_block + DW_TAG_variable DIEs with 0-byte Code drift.
+(def- test-wasm-shadow-locals ((alien str) (tmp str) (dd any)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat tmp "/w_shadow.aln"))
+         (_ (write-file src (wasm-shadow-program)))
+         (wp (cat tmp "/w_plain.wasm"))
+         (wd (cat tmp "/w_dbg.wasm"))
+         (ww (cat tmp "/w_wasi.wasm"))
+         (rp (run-cmd (list alien "--file" src "--out-obj" wp "-O2" "--target" "wasm32-web")))
+         (rd (run-cmd (list alien "--file" src "--out-obj" wd "-O2" "-g" "--target" "wasm32-web")))
+         (rw (run-cmd (list alien "--file" src "--out-obj" ww "-O2" "-g" "--target" "wasm32-wasi")))
+         (f0 (chk "Wasm32 shadowed-locals builds succeed (wasm32-web plain/-g + wasm32-wasi -g)"
+                  (and (fx= (car rp) 0) (fx= (car rd) 0) (fx= (car rw) 0))
+                  (cat (cdr rp) " " (cdr rd) " " (cdr rw))))
+         (cp (wasm-sec-bytes (read-file wp) 10))
+         (cd (wasm-sec-bytes (read-file wd) 10))
+         (f1 (chk "Wasm32 -O2 -g shadowed locals has 0-byte Code-section drift"
+                  (and (not (null cp)) (equal cp cd))
+                  ""))
+         (f2 (if (null dd)
+               (progn (print "[SKIP] Wasm32 shadowed locals llvm-dwarfdump check: llvm-dwarfdump not found") 0)
+               (let* ((vd (run-cmd (list dd "--verify" wd)))
+                      (vw (run-cmd (list dd "--verify" ww)))
+                      (di (run-cmd (list dd "--debug-info" wd)))
+                      (dn (run-cmd (list dd "--debug-info" "--show-children" "--name" "shadow-nontail" wd)))
+                      (sub-lo (find-hex-after (cdr dn) "DW_AT_low_pc" 0))
+                      (sub-hi (if (null sub-lo) nil (find-hex-after (cdr dn) "DW_AT_high_pc" (cdr sub-lo))))
+                      (blks (collect-lex-blocks (cdr dn) 0 nil))
+                      (b0 (if (pairp blks) (car blks) nil))
+                      (b1 (if (and (pairp blks) (pairp (cdr blks))) (cadr blks) nil))
+                      (scoped-ok (and (fx= (car dn) 0) (not (null sub-lo)) (not (null sub-hi))
+                                      (not (null b0)) (not (null b1))
+                                      (fx> (car b0) (car sub-lo)) (fx< (car b0) (cdr b0))
+                                      (fx<= (cdr b0) (car b1)) (fx< (car b1) (cdr b1))
+                                      (fx< (cdr b1) (car sub-hi)))))
+                 (fx+
+                   (chk "Wasm32 wasm32-web & wasm32-wasi shadowed locals pass llvm-dwarfdump --verify"
+                        (and (fx= (car vd) 0) (fx= (car vw) 0))
+                        (cat (cdr vd) "\n" (cdr vw)))
+                   (fx+
+                     (chk "Wasm32 emits DW_TAG_lexical_block + shadowed sv DW_TAG_variable DIEs"
+                          (and (fx= (car di) 0)
+                               (has-str (cdr di) "DW_TAG_lexical_block")
+                               (fx>= (count-str (cdr di) "DW_AT_name\t(\"sv\")" 0 0) 5)
+                               (has-str (cdr di) "DW_OP_WASM_location"))
+                          (cdr di))
+                     (chk "Wasm32 non-tail sibling shadowed let blocks close strictly before post-inner outer sv and never overlap"
+                          scoped-ok (cdr dn))))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Script entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien "build/alien")
+         (dd (find-dwarfdump))
+         (ro (find-readobj))
+         (gdb (find-gdb))
+         (cc (find-cc))
+         (fails (sh/with-temp-dir "p6-dwarf-param-cfi"
+                  (lambda ((tmp str)) -> i64
+                    (fx+ (test-multiblock-params alien tmp dd gdb)
+                         (fx+ (test-ffi-cfi-and-android-eh alien tmp dd ro gdb cc)
+                              (test-wasm-shadow-locals alien tmp dd)))))))
+    (if (fx= fails 0)
+      (progn (print "p6-dwarf-param-cfi: ALL PASS") 0)
+      (progn (print (cat "p6-dwarf-param-cfi: " (str fails) " FAILED")) 1))))

@@ -1299,22 +1299,25 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-/// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+/// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+/// or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 [[nodiscard]] AlVal xa_dwo_rela(auto rels, auto acc, auto a64) {
   if (al_is_null(rels)) {
     return xa_dw_join(al_reverse(acc));
   } else {
     const auto r = al_head(rels);
+    const auto rt = al_nth(int64_t{1}, r);
     const auto ty = [&]() -> AlVal {
       if (al_truthy(a64)) {
-        if (al_nth(int64_t{1}, r) == int64_t{1}) {
+        if (rt == int64_t{1}) {
           return int64_t{257};
+        } else if (rt == int64_t{2}) {
+          return int64_t{261};
         } else {
           return int64_t{258};
         }
       } else {
-        return al_nth(int64_t{1}, r);
+        return rt;
       }
     }();
     return xa_dwo_rela(
@@ -1480,7 +1483,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-[[nodiscard]] AlVal xa_dwo_sections(auto b, auto hs, [[maybe_unused]] auto names, auto dw, auto frames, auto frel, auto symtab, auto a64) {
+[[nodiscard]] AlVal xa_dwo_sections(auto b, auto hs, [[maybe_unused]] auto names, auto dw, auto frames, auto frel, auto eh, auto ehrel, auto symtab, auto a64) {
   const auto h = [=](auto i) -> AlVal {
     return al_nth(i, hs);
   };
@@ -1709,6 +1712,32 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       int64_t{1},
       int64_t{1},
       al_at_c<8>(dw)
+    ),
+    xa_dw_sec(
+      ".eh_frame",
+      (al_truthy(a64) ? int64_t{1} : int64_t{1879048193}),
+      int64_t{2},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{8},
+      int64_t{0},
+      eh
+    ),
+    xa_dw_sec(
+      ".rela.eh_frame",
+      int64_t{4},
+      int64_t{64},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{6},
+      int64_t{22},
+      int64_t{8},
+      int64_t{24},
+      xa_dwo_rela(ehrel, nullptr, a64)
     )
   );
 }
@@ -1899,8 +1928,10 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     xa_dw_fn_records(xa_dwc_isort(al_map_keys(lmap)), al_len(text), ctx, nullptr),
     al_at_c<2>(sc)
   );
-  const auto fr = xa_dwc_debug_frame(text, int64_t{0}, xa_dw_cfi_funcs(fs, int64_t{0}, nullptr), a64);
+  const auto cf = xa_dw_cfi_funcs(fs, int64_t{0}, nullptr);
+  const auto fr = xa_dw_debug_frame(text, int64_t{0}, cf, a64);
   const auto frel = xa_dwo_frame_rel(al_at_c<3>(fr), nullptr);
+  const auto eh = xa_dw_eh_frame(text, cf, a64);
   const auto disp = xa_dw_display(dbg);
   const auto ufs = xa_dw_filter_user(fs, true, nullptr);
   const auto ex = xa_dwo_build_extra(ufs, text, sc, extra, a64, nullptr, xa_dw_scan_structs(usrcs));
@@ -1923,6 +1954,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       dw,
       xa_dwo_zero(al_at_c<0>(fr), frel),
       frel,
+      al_at_c<0>(eh),
+      al_at_c<3>(eh),
       xa_dwo_symtab(
         st,
         strs,
@@ -2816,7 +2849,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       xa_dw_fn_records(xa_dwc_isort(al_map_keys(lmap)), text_sz, ctx, nullptr),
       al_at_c<2>(sc)
     );
-    const auto fr0 = xa_dwc_debug_frame(text, int64_t{0}, xa_dw_cfi_funcs(fs, int64_t{0}, nullptr), true);
+    const auto fr0 = xa_dw_debug_frame(text, int64_t{0}, xa_dw_cfi_funcs(fs, int64_t{0}, nullptr), true);
     const auto frels = xa_dwo_m_frame_rels(al_at_c<3>(fr0), rel1, nullptr);
     const auto disp = xa_dw_display(dbg);
     const auto ufs = xa_dw_filter_user(fs, true, nullptr);
