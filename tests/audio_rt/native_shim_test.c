@@ -965,6 +965,88 @@ static void test_hardening_regressions(void) {
   adsp_slab_free(amgr.slab, amgr.slab_bytes, amgr.slab_mlocked);
 }
 
+/* H4 mock: request_stop() returns INVALID_STATE while transitioning stream asynchronously to target_state. */
+struct mock_aa_inv_state {
+  int32_t state;
+  int32_t next_after_req_stop;
+  int stop_calls;
+  int wait_calls;
+  int close_calls;
+};
+
+static int inv_aa_open(void *u, struct adsp_aa_ctx *ctx, uint32_t req_rate, uint32_t chans,
+                       uint32_t h_max, struct adsp_aa_stream_info *info, void **out_st) {
+  struct mock_aa_inv_state *m = (struct mock_aa_inv_state *)u;
+  (void)ctx; (void)h_max;
+  m->state = ADSP_AA_STATE_OPEN;
+  info->format = ADSP_AA_FORMAT_PCM_FLOAT;
+  info->sample_rate = (int32_t)req_rate;
+  info->channel_count = (int32_t)chans;
+  info->buffer_capacity = 256;
+  *out_st = (void *)0xAA44;
+  return 0;
+}
+static int32_t inv_aa_start(void *u, void *st) {
+  (void)st;
+  ((struct mock_aa_inv_state *)u)->state = ADSP_AA_STATE_STARTED;
+  return ADSP_AA_OK;
+}
+static int32_t inv_aa_get_state(void *u, void *st) {
+  (void)st;
+  return ((struct mock_aa_inv_state *)u)->state;
+}
+static int32_t inv_aa_req_stop(void *u, void *st) {
+  (void)st;
+  struct mock_aa_inv_state *m = (struct mock_aa_inv_state *)u;
+  m->stop_calls++;
+  m->state = m->next_after_req_stop;
+  return ADSP_AA_ERR_INVALID_STATE;
+}
+static int32_t inv_aa_wait(void *u, void *st, int32_t cur, int32_t *next, int64_t tmo) {
+  (void)st; (void)cur; (void)tmo;
+  struct mock_aa_inv_state *m = (struct mock_aa_inv_state *)u;
+  m->wait_calls++;
+  m->state = ADSP_AA_STATE_STOPPED;
+  if (next) *next = ADSP_AA_STATE_STOPPED;
+  return ADSP_AA_OK;
+}
+static int32_t inv_aa_close(void *u, void *st) {
+  (void)st;
+  struct mock_aa_inv_state *m = (struct mock_aa_inv_state *)u;
+  m->close_calls++;
+  m->state = ADSP_AA_STATE_CLOSED;
+  return ADSP_AA_OK;
+}
+
+static void test_aaudio_invalid_state_stop_race(void) {
+  struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w1_gain_mix);
+  struct mock_aa_inv_state ms;
+  memset(&ms, 0, sizeof(ms));
+  struct adsp_aa_platform_ops ops = {
+    &ms, inv_aa_open, inv_aa_start, inv_aa_get_state, inv_aa_req_stop, inv_aa_wait, inv_aa_close, NULL
+  };
+  struct adsp_aa_manager mgr;
+  adsp_aa_manager_init(&mgr, &ops, 512u, 2u, 0u, 50000000ull, 50000000ull);
+
+  /* Case 1: request_stop() returns INVALID_STATE because stream entered STOPPING -> waits & closes cleanly! */
+  ms.next_after_req_stop = ADSP_AA_STATE_STOPPING;
+  CHECK(adsp_aa_manager_start_or_restart(&mgr, &vt, 48000u, NULL, NULL, NULL, NULL) == 0, "H4 start 1");
+  CHECK(adsp_aa_manager_start_or_restart(&mgr, &vt, 48000u, NULL, NULL, NULL, NULL) == 0 &&
+        mgr.failed == 0 && ms.stop_calls == 1 && ms.wait_calls == 1 && ms.close_calls == 1,
+        "H4 INVALID_STATE -> STOPPING waits, closes, and restarts cleanly");
+
+  /* Case 2: request_stop() returns INVALID_STATE because stream already reached STOPPED -> closes directly! */
+  ms.next_after_req_stop = ADSP_AA_STATE_STOPPED;
+  CHECK(adsp_aa_manager_stop(&mgr) == 0 && mgr.failed == 0 &&
+        ms.stop_calls == 2 && ms.wait_calls == 1 && ms.close_calls == 2,
+        "H4 INVALID_STATE -> STOPPED closes cleanly without bricking manager");
+
+  /* Manager remains usable after both races. */
+  CHECK(adsp_aa_manager_start_or_restart(&mgr, &vt, 48000u, NULL, NULL, NULL, NULL) == 0 && mgr.failed == 0,
+        "H4 manager restarts cleanly after INVALID_STATE stop races");
+  adsp_aa_manager_destroy(&mgr);
+}
+
 /* ---- Duplex hardening regressions: AAudio over-read/xrun-underflow, CoreAudio non-finite ts, init invariants ---- */
 struct dup_spy_slab {
   float last_val0;
@@ -1206,6 +1288,7 @@ int main(void) {
   test_aa_manager_full();
   test_concurrent_restart_stress();
   test_hardening_regressions();
+  test_aaudio_invalid_state_stop_race();
   test_duplex_hardening_regressions();
   test_duplex_hardening_pins();
   if (g_fails == 0) {

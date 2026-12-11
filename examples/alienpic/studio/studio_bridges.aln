@@ -1004,14 +1004,19 @@
          (elf (match (aa64/emit-a64-elf pf)
                 ((res/Ok b) b)
                 ((res/Err e) (need nil (cat label " emit-a64-elf failed: " e)) "")))
-         (mo (match (aa64/emit-a64-macho pf (amacho/PLAT-MACOS))
-               ((res/Ok b) b)
-               ((res/Err e) (need nil (cat label " emit-a64-macho failed: " e)) ""))))
+         (mo-mac (match (aa64/emit-a64-macho pf (amacho/PLAT-MACOS))
+                   ((res/Ok b) b)
+                   ((res/Err e) (need nil (cat label " emit-a64-macho(macos) failed: " e)) "")))
+         (mo-ios (match (aa64/emit-a64-macho pf (amacho/PLAT-IOS))
+                   ((res/Ok b) b)
+                   ((res/Err e) (need nil (cat label " emit-a64-macho(ios) failed: " e)) ""))))
     (need (and (> (len c11) 2048) (> (len wb) 256) (null wa)
-               (> (len elf) 512) (valid-a64-macho? mo 1 want-sym))
-          (cat label " C11 + wasm_audit + Direct AArch64 ELF64/Mach-O verified"))
+               (> (len elf) 512) (valid-a64-macho? mo-mac 1 want-sym)
+               (valid-a64-macho? mo-ios 2 want-sym))
+          (cat label " C11 + wasm_audit + Direct AArch64 ELF64/Mach-O(macOS+iOS) verified"))
     (print (cat "[OK] studio audio_rt " label ": c11=" (str (len c11)) "B wasm=" (str (len wb))
-                "B a64_elf=" (str (len elf)) "B a64_macho=" (str (len mo)) "B"))
+                "B a64_elf=" (str (len elf)) "B a64_macho_mac=" (str (len mo-mac))
+                "B a64_macho_ios=" (str (len mo-ios)) "B"))
     0))
 
 ;; Pillar 3g (audio_rt Phase 2): verify NBinauralHrtf and NMultibandComp3 read-only across all 3 backends.
@@ -1161,14 +1166,38 @@
                              "B + 32x32 crop (" (str (len wbc)) "B) pixel-exact PASS"))
                  0))))))))))
 
+;; Return t iff `flag` is one of the recognized `studio_bridges.aln` CLI options.
+(def- known-cli-flag? ((flag str)) -> bool
+  (or (equal flag "--emit-ampk") (equal flag "--emit-captioner-ampk")
+      (equal flag "--emit-qwen3-ampk") (equal flag "--emit-smollm2-ampk")
+      (equal flag "--emit-audio-c") (equal flag "--emit-limiter-c")
+      (equal flag "--emit-biquad-c") (equal flag "--emit-delay-fb-c")
+      (equal flag "--emit-delay-fb-wasm") (equal flag "--emit-delay-fb-a64")
+      (equal flag "--emit-agc2-c") (equal flag "--emit-agc2-wasm")
+      (equal flag "--photo")))
+
+;; Validate CLI argument list strictly: fail closed on unknown flags or missing option values.
+(def- validate-cli-args ((args (list str))) -> i64
+  (cond
+    ((null args) 0)
+    ((not (known-cli-flag? (car args)))
+     (error (cat "studio_bridges: unrecognized CLI argument: " (car args))))
+    ((null (cdr args))
+     (error (cat "studio_bridges: missing value for CLI flag: " (car args))))
+    ((known-cli-flag? (car (cdr args)))
+     (error (cat "studio_bridges: missing value before next CLI flag for: " (car args))))
+    (t (validate-cli-args (cdr (cdr args))))))
+
+;; Look up option value for `flag` in a pre-validated alternating flag/value CLI list.
 (def- parse-opt ((args (list str)) (flag str)) -> str
   (cond
     ((or (null args) (null (cdr args))) "")
     ((equal (car args) flag) (car (cdr args)))
-    (t (parse-opt (cdr args) flag))))
+    (t (parse-opt (cdr (cdr args)) flag))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((args (cdr (sys-argv)))
+         (_va (validate-cli-args args))
          (ampk-out (parse-opt args "--emit-ampk"))
          (cap-out (parse-opt args "--emit-captioner-ampk"))
          (qwen3-out (parse-opt args "--emit-qwen3-ampk"))
