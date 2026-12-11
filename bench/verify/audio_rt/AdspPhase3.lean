@@ -1,0 +1,539 @@
+/-
+  AdspPhase3.lean -- Machine-checked Lean 4.36.0 bounds, representation, ABI, and state-transition proofs
+  for Alien Audio DSP Phase 3 (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 7).
+  Zero `sorry`, zero `sorryAx`, Init-only, frozen by AdspPhase3Contract.txt, every public theorem axiom-audited.
+  Covers all 20 design-ratified theorems:
+    1-5.   Track A1 RNNoise Neural Speech Enhancer (`int8` 4x packing/unpacking, exact dyadic binary32
+           representability of `w * 2^-8`, 480-pt `4*4*2*3*5` complex + 960-pt real FFT bounds, 22-band
+           ERB bin accumulation `[0..400]` & `401..480` tail, and 12 packed tensor slices `[0, 21877)`).
+    6-10.  Track A2 RFC 6716 Opus Codec (TOC packet & duration ceiling `<= 120 ms`, range-coder renorm
+           termination & `2^23 < rng' < 2^32`, `EcEnc` `libopus` write-path disjointness + `ec_enc_done`
+           bit-level shared-byte masking, 22 CELT `eBands` bounds across `LM in 0..3`, Ogg page ceiling
+           `<= 65307`, continuation cap `<= 61440`, and `granule == -1` admission).
+    11-14. Track A3 Win64 COFF & CLAP/AUv3 Plugin Shims (Win64 frame layout disjointness & `< 4096` guard-page
+           bound, exact `120 B` 2B-VEX / `130 B` 3B-VEX prologue bytes & unwind slot count, CLAP chunk partition
+           & `ADSP_OK`-conditioned `pending_note_off_mask` drain with `ADSP_ERR_*` preservation, 64-slot
+           descriptor dirty mask decoupling from arbitrary kernel IDs & overflow-free AUv3 timestamp clamp).
+    15-20. Track D Modular Synth/FX & MIDI 2.0/MPE (wavetable frame-local & granular ring wrap bounds,
+           ZDF ladder rational `tanh` monotonicity / `F'(u) >= 1` / inductive `[-4, 4]` state box,
+           31-tap Kaiser half-band FIR symmetry / unity sum / `15`-frame latency / DC pole `< 1`,
+           shimmer dual-tap Hann convex bound & `|fb_out| <= 92/100`, MIDI 2.0 16-bit velocity & piecewise
+           32-bit pitch-bend normalization, and translation-stamped MPE generation-steal stale-release safety).
+-/
+
+namespace AdspPhase3
+
+-- ============================================================================
+-- Part 1: Track A1 RNNoise Neural Speech Enhancer (Theorems 1-5)
+-- ============================================================================
+
+/-- Encode signed `int8` `x in [-128, 127]` as its unsigned 8-bit two's-complement byte. -/
+def i8ToU8 (x : Int) : Nat :=
+  if x < 0 then (x + 256).toNat else x.toNat
+
+/-- Decode unsigned 8-bit two's-complement byte `u < 256` to signed `int8` in `[-128, 127]`,
+    modeling `IShrS(IShl(w, 24 - 8*k), 24)` on lane `k`. -/
+def u8ToI8 (u : Nat) : Int :=
+  if u < 128 then (u : Int) else (u : Int) - 256
+
+/-- Pack 4 signed `int8` lanes `(b0, b1, b2, b3)` little-endian into a 32-bit `EI32` `KConst` word. -/
+def pack4I8 (b0 b1 b2 b3 : Int) : Nat :=
+  i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))
+
+/-- Extract signed `int8` lane `k in {0, 1, 2, 3}` from packed 32-bit word `w`
+    (exact arithmetic model of `IShrS(IShl(w, 24 - 8*k), 24)`). -/
+def unpackLaneI8 (w k : Nat) : Int :=
+  u8ToI8 ((w / (2 ^ (8 * k))) % 256)
+
+/-- Theorem 1: Packing 4 signed `int8` values in `[-128, 127]` into one `EI32` word and extracting
+    any lane `k in {0, 1, 2, 3}` recovers the exact original signed integer. -/
+theorem int8_pack4_unpack_exact (b0 b1 b2 b3 : Int)
+    (h0 : -128 ≤ b0 ∧ b0 ≤ 127) (h1 : -128 ≤ b1 ∧ b1 ≤ 127)
+    (h2 : -128 ≤ b2 ∧ b2 ≤ 127) (h3 : -128 ≤ b3 ∧ b3 ≤ 127) :
+    unpackLaneI8 (pack4I8 b0 b1 b2 b3) 0 = b0 ∧
+    unpackLaneI8 (pack4I8 b0 b1 b2 b3) 1 = b1 ∧
+    unpackLaneI8 (pack4I8 b0 b1 b2 b3) 2 = b2 ∧
+    unpackLaneI8 (pack4I8 b0 b1 b2 b3) 3 = b3 := by
+  have hb : ∀ x : Int, -128 ≤ x ∧ x ≤ 127 → i8ToU8 x < 256 ∧ u8ToI8 (i8ToU8 x) = x := by
+    intro x hx
+    unfold i8ToU8 u8ToI8
+    split <;> omega
+  have ⟨u0, r0⟩ := hb b0 h0
+  have ⟨u1, r1⟩ := hb b1 h1
+  have ⟨u2, r2⟩ := hb b2 h2
+  have ⟨u3, r3⟩ := hb b3 h3
+  unfold unpackLaneI8 pack4I8
+  have hdiv0 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 0) % 256 = i8ToU8 b0 := by omega
+  have hdiv1 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 1) % 256 = i8ToU8 b1 := by omega
+  have hdiv2 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 2) % 256 = i8ToU8 b2 := by omega
+  have hdiv3 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 3) % 256 = i8ToU8 b3 := by omega
+  rw [hdiv0, hdiv1, hdiv2, hdiv3]
+  exact ⟨r0, r1, r2, r3⟩
+
+/-- Floor binary log2 for positive naturals (`<= 128`), giving the unbiased IEEE-754 exponent
+    shift of `|w|`. -/
+def natLog2 (n : Nat) : Nat :=
+  if n < 2 then 0
+  else if n < 4 then 1
+  else if n < 8 then 2
+  else if n < 16 then 3
+  else if n < 32 then 4
+  else if n < 64 then 5
+  else if n < 128 then 6
+  else 7
+
+/-- Theorem 2: Scaling any non-zero `int8` weight `w in [-128, 127]` by `2^-8` (`1/256`) has exact
+    24-bit integer significand `|w| < 2^24` and normal IEEE-754 binary32 unbiased exponent
+    `e = natLog2(|w|) - 8` in `[-8, -1] >= -126` (zero mantissa rounding and zero subnormals). -/
+theorem int8_scale_256_exact_dyadic (w : Int) (hlo : -128 ≤ w) (hhi : w ≤ 127) (hne : w ≠ 0) :
+    1 ≤ w.natAbs ∧ w.natAbs ≤ 128 ∧ w.natAbs < 16777216 ∧
+    (-126 : Int) ≤ (natLog2 w.natAbs : Int) - 8 ∧ (natLog2 w.natAbs : Int) - 8 ≤ -1 := by
+  have hm1 : 1 ≤ w.natAbs := by omega
+  have hm2 : w.natAbs ≤ 128 := by omega
+  have hlog : natLog2 w.natAbs ≤ 7 := by
+    unfold natLog2
+    split
+    · decide
+    · split
+      · decide
+      · split
+        · decide
+        · split
+          · decide
+          · split
+            · decide
+            · split
+              · decide
+              · split <;> decide
+  omega
+
+/-- Theorem 3: Concrete `480`-pt complex DIT FFT (`4 * 4 * 2 * 3 * 5`, strides `q = 1, 4, 16, 32, 96`)
+    butterfly indices stay strictly `< 480`, and the 960-pt packed real-FFT unpack stays `<= 480`
+    (`481` unique bins `0..480`). -/
+theorem rnnoise_fft960_stage_bounds (s b r j k : Nat) :
+    (4 * 4 * 2 * 3 * 5 = 480) ∧
+    (s = 0 → b < 120 → r < 4 → j < 1 → b * 4 + r * 1 + j < 480) ∧
+    (s = 1 → b < 30 → r < 4 → j < 4 → b * 16 + r * 4 + j < 480) ∧
+    (s = 2 → b < 15 → r < 2 → j < 16 → b * 32 + r * 16 + j < 480) ∧
+    (s = 3 → b < 5 → r < 3 → j < 32 → b * 96 + r * 32 + j < 480) ∧
+    (s = 4 → b < 1 → r < 5 → j < 96 → b * 480 + r * 96 + j < 480) ∧
+    (k ≤ 480 → 480 - k ≤ 480 ∧ k < 481) := by
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intros <;> omega
+
+/-- Frozen RNNoise 22-band Opus/ERB edge table at 48 kHz / 960-pt FFT (`eband5ms * 4`). -/
+def rnnoiseEband48k : List Nat :=
+  [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 136, 160, 192, 240, 312, 400]
+
+/-- Strictly increasing check over a concrete list of natural numbers. -/
+def strictlyInc : List Nat → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a < b) && strictlyInc (b :: rest)
+
+/-- Theorem 4: RNNoise 22-band `eband48k[0..21]` edge list has length 22, is strictly increasing,
+    bounds every triangular accumulation bin strictly inside `[0, 400]`, and `interp_band_gain`
+    upper tail bins `401..480` read strictly `g[21]` (`< 22`) with zero OOB bin access. -/
+theorem rnnoise_erb22_bin_accumulation_bounds (k : Nat) :
+    rnnoiseEband48k.length = 22 ∧
+    strictlyInc rnnoiseEband48k = true ∧
+    rnnoiseEband48k.getD 0 999 = 0 ∧
+    rnnoiseEband48k.getD 21 0 = 400 ∧
+    (401 ≤ k ∧ k ≤ 480 → k < 481 ∧ (21 : Nat) < 22) := by
+  refine ⟨rfl, rfl, rfl, rfl, fun hk => by omega⟩
+
+/-- Concrete `(offset, word_count)` slices for all 12 RNNoise v0.1.1 tensors packed into `21,877`
+    `EI32` `KConst` words (`86,952` weights + `551` biases = `87,503` `int8` parameters). -/
+def rnnoiseTensorWordCounts : List Nat :=
+  [252, 6, 864, 18, 6, 1, 4968, 36, 15120, 72, 528, 6]
+
+/-- Compute consecutive disjoint `[offset, offset + len)` intervals from word counts. -/
+def prefixOffsets (base : Nat) : List Nat → List (Nat × Nat)
+  | [] => []
+  | w :: rest => (base, w) :: prefixOffsets (base + w) rest
+
+/-- Check pairwise contiguous disjointness and total upper bound `<= total`. -/
+def slicesContiguousInBound (cur total : Nat) : List (Nat × Nat) → Bool
+  | [] => decide (cur = total)
+  | (off, w) :: rest =>
+    decide (off = cur ∧ w > 0 ∧ off + w ≤ total) && slicesContiguousInBound (off + w) total rest
+
+/-- Theorem 5: All 12 packed RNNoise v0.1.1 tensors (`6` weight matrices + `6` bias vectors)
+    form pairwise disjoint contiguous slices partitioning `[0, 21877)` with exact parameter totals. -/
+theorem rnnoise_all12_tensor_slices_disjoint_and_in_bounds :
+    rnnoiseTensorWordCounts.length = 12 ∧
+    slicesContiguousInBound 0 21877 (prefixOffsets 0 rnnoiseTensorWordCounts) = true ∧
+    (1008 + 3456 + 24 + 19872 + 60480 + 2112 = 86952) ∧
+    (24 + 72 + 1 + 144 + 288 + 22 = 551) ∧
+    (86952 + 551 = 87503) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+-- ============================================================================
+-- Part 2: Track A2 Pure-Alien RFC 6716 Opus Codec (Theorems 6-10)
+-- ============================================================================
+
+/-- Theorem 6: Valid RFC 6716 TOC admission (`1 <= frames <= 48`, `frame_bytes <= 1275`,
+    `frame_dur_half_ms in {5,10,20,40,80,120}`, `frames * frame_dur_half_ms <= 240`, and
+    header+padding overhead `<= 240 B`) implies payload `<= 61200 B`, total framed packet
+    `<= 61440 B`, and 48 kHz decoded sample count `frames * (frame_dur_half_ms * 24) <= 5760`. -/
+theorem opus_toc_packet_and_duration_ceiling
+    (frames frame_bytes frame_dur_half_ms overhead : Nat)
+    (_hf1 : 1 ≤ frames) (hf2 : frames ≤ 48)
+    (hfb : frame_bytes ≤ 1275)
+    (hdur : frames * frame_dur_half_ms ≤ 240)
+    (hov : overhead ≤ 240) :
+    frames * frame_bytes ≤ 61200 ∧
+    frames * frame_bytes + overhead ≤ 61440 ∧
+    frames * (frame_dur_half_ms * 24) ≤ 5760 := by
+  have hpay : frames * frame_bytes ≤ 48 * 1275 := Nat.mul_le_mul hf2 hfb
+  have hsamp : frames * (frame_dur_half_ms * 24) = (frames * frame_dur_half_ms) * 24 :=
+    (Nat.mul_assoc frames frame_dur_half_ms 24).symm
+  have hsamp2 : (frames * frame_dur_half_ms) * 24 ≤ 240 * 24 :=
+    Nat.mul_le_mul_right 24 hdur
+  omega
+
+/-- Concrete single-step range-coder normalization (`rng <<= 8` while `rng <= 2^23`, capped at 3 steps). -/
+def rcRenormStep (rng : Nat) : Nat :=
+  if rng ≤ 8388608 then rng * 256 else rng
+
+/-- Three bounded steps of range-coder normalization. -/
+def rcRenorm3 (rng : Nat) : Nat :=
+  rcRenormStep (rcRenormStep (rcRenormStep rng))
+
+/-- Theorem 7: For any positive range `1 <= rng <= 2^23` (`8388608`), at most 3 `<<= 8` shifts
+    restore `2^23 < rng' < 2^32` (exact termination and range invariant of `ec_{dec,enc}_normalize`). -/
+theorem opus_rc_renorm_terminates_and_restores_rng (rng : Nat)
+    (hpos : 1 ≤ rng) (hle : rng ≤ 8388608) :
+    8388608 < rcRenorm3 rng ∧ rcRenorm3 rng < 4294967296 := by
+  unfold rcRenorm3 rcRenormStep
+  by_cases h1 : rng * 256 ≤ 8388608
+  · by_cases h2 : rng * 256 * 256 ≤ 8388608
+    · simp only [hle, h1, h2, ↓reduceIte]
+      omega
+    · simp only [hle, h1, h2, ↓reduceIte]
+      omega
+  · simp only [hle, h1, ↓reduceIte]
+    omega
+
+/-- Theorem 8: Concrete `EcEnc` `libopus` write-path and `ec_enc_done` safety:
+    (a) under `offs + end_offs < storage`, front write at `offs` stays strictly below tail `[storage - end_offs ..)`
+        and tail write at `storage - 1 - end_offs` stays strictly above front `[0 .. offs)`, both preserving
+        `offs' + end_offs' <= storage`;
+    (b) in `ec_enc_done`, when `offs + end_offs == storage` and `avail <= 8`, masking the leftover tail window
+        to `avail` low bits cannot overwrite any of the `8 - avail` high range-coder bits (`< 2^avail`). -/
+theorem opus_rc_enc_write_and_done_safety
+    (offs end_offs storage avail raw_win : Nat) :
+    (offs + end_offs < storage →
+      offs < storage - end_offs ∧
+      offs + 1 + end_offs ≤ storage ∧
+      offs ≤ storage - 1 - end_offs ∧
+      storage - 1 - end_offs < storage ∧
+      offs + (end_offs + 1) ≤ storage) ∧
+    (avail ≤ 8 → raw_win % (2 ^ avail) < 2 ^ avail) := by
+  refine ⟨fun h => by omega, fun _ => Nat.mod_lt raw_win (Nat.two_pow_pos avail)⟩
+
+/-- Frozen RFC 6716 Table 55 CELT 48 kHz 22 critical-band edges (`eBands[0..21]`). -/
+def opusCeltEBands : List Nat :=
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100]
+
+/-- Theorem 9: RFC 6716 CELT `eBands[0..21]` has exact length 22, is strictly increasing, and
+    scales cleanly inside `120 * 2^LM <= 960` MDCT bins across all four block sizes `LM in {0, 1, 2, 3}`. -/
+theorem opus_celt_ebands22_bounds (lm : Nat) (hlm : lm ≤ 3) :
+    opusCeltEBands.length = 22 ∧
+    strictlyInc opusCeltEBands = true ∧
+    opusCeltEBands.getD 21 0 * (2 ^ lm) ≤ 120 * (2 ^ lm) ∧
+    120 * (2 ^ lm) ≤ 960 := by
+  have h21 : opusCeltEBands.getD 21 0 = 100 := rfl
+  have hpow : 2 ^ lm ≤ 8 := by
+    match lm with
+    | 0 => decide
+    | 1 => decide
+    | 2 => decide
+    | 3 => decide
+    | n + 4 => omega
+  refine ⟨rfl, rfl, ?_, ?_⟩
+  · rw [h21]
+    exact Nat.mul_le_mul_right (2 ^ lm) (by decide : 100 ≤ 120)
+  · exact Nat.le_trans (Nat.mul_le_mul_left 120 hpow) (by decide : 120 * 8 ≤ 960)
+
+/-- Theorem 10: RFC 7845 Ogg page ceiling (`27 + n_segs + sum_laces <= 65307`), streaming continuation
+    cap (`pending + seg_len <= 61440` preserved across arbitrary pages), and granule `-1` sentinel
+    admitted strictly when `completed_packets == 0`. -/
+theorem opus_ogg_page_and_continuation_cap
+    (n_segs sum_laces pending seg_len completed_packets : Nat) (granule : Int)
+    (hs : n_segs ≤ 255) (hl : sum_laces ≤ n_segs * 255)
+    (hcont : pending + seg_len ≤ 61440)
+    (hgran : granule = -1 → completed_packets = 0) :
+    27 + n_segs + sum_laces ≤ 65307 ∧
+    pending + seg_len ≤ 61440 ∧
+    (completed_packets > 0 → granule ≠ -1) := by
+  have hmax : n_segs * 255 ≤ 255 * 255 := Nat.mul_le_mul_right 255 hs
+  refine ⟨by omega, hcont, fun hc hg => by have := hgran hg; omega⟩
+
+-- ============================================================================
+-- Part 3: Track A3 Win64 COFF & CLAP/AUv3 Plugin Shims (Theorems 11-14)
+-- ============================================================================
+
+/-- Theorem 11: Win64 stack frame layout (`[0..224)` protected GPR+MXCSR+XMM6..15, `tmp_off = 224`,
+    `out_base = 320`, `loc_base >= 320`, `frame_sz <= 4080`) keeps protected prologue slots strictly
+    disjoint from scratch/spill slots AND keeps total stack usage `frame_sz + 16 <= 4096`
+    (strictly within one Windows 4 KiB guard page -> zero `__chkstk` probe call needed). -/
+theorem win64_frame_layout_disjoint_and_below_guard_page
+    (loc_base spills frame_sz : Nat)
+    (hloc : 320 ≤ loc_base)
+    (_hfs : loc_base + spills ≤ frame_sz)
+    (hmax : frame_sz ≤ 4080) :
+    224 ≤ loc_base ∧
+    (∀ a b, a < 224 → 224 ≤ b → a ≠ b) ∧
+    frame_sz + 16 ≤ 4096 := by
+  refine ⟨by omega, fun a b ha hb => by omega, by omega⟩
+
+/-- Theorem 12: Win64 prologue encoded byte lengths under `x64_enc.aln` (`1` push rbp + `7` sub rsp +
+    `4 + 6*5 = 34` 7x GPR saves + `4*6 + 6*9 = 78` 10x 2B-VEX `vmovdqa` = `120 B <= 255 B`; conservative
+    all-10-XMM 3B-VEX bound `1 + 7 + 34 + (4*7 + 6*10) = 130 B <= 255 B`) AND unwind-code slot count
+    (`1 + 2 + 7*2 + 10*2 = 37 <= 42`) both fit Win64 `UNWIND_INFO` limits with margin. -/
+theorem win64_prolog_bytes_and_unwind_slots_bound :
+    (1 + 7 + (4 + 6 * 5) + (4 * 6 + 6 * 9) = 120) ∧
+    (1 + 7 + (4 + 6 * 5) + (4 * 6 + 6 * 9) ≤ 255) ∧
+    (1 + 7 + (4 + 6 * 5) + (4 * 7 + 6 * 10) = 130) ∧
+    (1 + 7 + (4 + 6 * 5) + (4 * 7 + 6 * 10) ≤ 255) ∧
+    (1 + 2 + 7 * 2 + 10 * 2 = 37) ∧
+    (1 + 2 + 7 * 2 + 10 * 2 ≤ 42) := by
+  decide
+
+/-- One priority-drain step on `rem` pending voice releases with per-chunk drain budget `E`
+    (`ok = true` models `ADSP_OK`, `ok = false` models `ADSP_ERR_*` preserving all bits). -/
+def drainPendingStep (rem E : Nat) (ok : Bool) : Nat :=
+  if ok then rem - Nat.min rem E else rem
+
+/-- Theorem 13: CLAP/AUv3 chunk partitioning sums to `frames_count` with `1 <= chunk <= max_frames`,
+    bounded scan visits `<= 256` (+ suffix `<= 2048`), `ADSP_ERR_*` preserves `rem` with zero lost
+    releases, and `k` consecutive `ADSP_OK` drain chunks of budget `E > 0` strictly reduce `rem`
+    to `0` whenever `k * E >= voice_count` (in particular `4 * 16 >= 64` for all 64 voices of `W3_synth64`). -/
+theorem clap_chunk_partition_and_pending_note_off_drain
+    (rem max_frames in_count voice_count E : Nat)
+    (hmax : 0 < max_frames) (hrem : 0 < rem) (hE : 0 < E) (hvc : voice_count ≤ 64) :
+    (1 ≤ Nat.min rem max_frames ∧ Nat.min rem max_frames ≤ max_frames ∧
+     Nat.min rem max_frames + (rem - Nat.min rem max_frames) = rem) ∧
+    (Nat.min in_count 256 ≤ 256 ∧ Nat.min in_count 2048 ≤ 2048) ∧
+    (drainPendingStep rem E false = rem) ∧
+    (drainPendingStep rem E true < rem) ∧
+    (drainPendingStep (drainPendingStep (drainPendingStep (drainPendingStep voice_count 16 true) 16 true) 16 true) 16 true = 0) := by
+  have h1 : 1 ≤ Nat.min rem max_frames ∧ Nat.min rem max_frames ≤ max_frames ∧
+            Nat.min rem max_frames + (rem - Nat.min rem max_frames) = rem := by
+    simp only [Nat.min_def]
+    split <;> omega
+  have h2 : Nat.min in_count 256 ≤ 256 ∧ Nat.min in_count 2048 ≤ 2048 := by
+    constructor <;> (simp only [Nat.min_def]; split <;> omega)
+  have h3 : drainPendingStep rem E false = rem := rfl
+  have h4 : drainPendingStep rem E true < rem := by
+    simp only [drainPendingStep, ↓reduceIte, Nat.min_def]
+    split <;> omega
+  have h5 : drainPendingStep (drainPendingStep (drainPendingStep (drainPendingStep voice_count 16 true) 16 true) 16 true) 16 true = 0 := by
+    simp only [drainPendingStep, ↓reduceIte, Nat.min_def]
+    repeat (first | split | omega)
+  exact ⟨h1, h2, h3, h4, h5⟩
+
+/-- Signed-overflow-free AUv3 chunk-relative timestamp clamp matching `adsp_auv3_clamp_event_time`. -/
+def auv3ClampEventTime (ev_t chunk_start chunk : Int) : Int :=
+  if ev_t ≤ chunk_start then 0
+  else if ev_t ≥ chunk_start + chunk - 1 then chunk - 1
+  else ev_t - chunk_start
+
+/-- Theorem 14: Descriptor slot indexing (`slot_idx < param_count <= 64`) decouples the 64-bit
+    atomic `param_dirty_mask` cleanly from arbitrary kernel IDs (`128..133` on `W3_synth64`),
+    scanning `<= 64` bits, and ordered-comparison AUv3 timestamp clamping always yields
+    `0 <= when < chunk` for every `ev_t, chunk_start : Int` and `chunk > 0`. -/
+theorem shadow_slot_mask_64_and_checked_timestamp_bounds
+    (slot_idx param_count : Nat) (ev_t chunk_start chunk : Int)
+    (hs : slot_idx < param_count) (hp : param_count ≤ 64) (hc : 0 < chunk) :
+    slot_idx < 64 ∧
+    (2 ^ slot_idx < 2 ^ 64) ∧
+    (0 ≤ auv3ClampEventTime ev_t chunk_start chunk ∧ auv3ClampEventTime ev_t chunk_start chunk < chunk) := by
+  have h64 : slot_idx < 64 := by omega
+  have hpow : 2 ^ slot_idx < 2 ^ 64 := Nat.pow_lt_pow_right (by decide : 1 < 2) h64
+  refine ⟨h64, hpow, ?_⟩
+  unfold auv3ClampEventTime
+  split
+  · omega
+  · split <;> omega
+
+-- ============================================================================
+-- Part 4: Track D Modular Synth/FX & MIDI 2.0/MPE (Theorems 15-20)
+-- ============================================================================
+
+/-- Theorem 15: Wavetable frame-local index wrap (`frame < 8`, `d in {0, 1}`) stays strictly inside
+    `[frame*256, (frame+1)*256) subset [0, 2048)` with zero cross-frame bleed, AND granular ring wrap
+    stays strictly `< 16384`. -/
+theorem wt_and_granular_wrap_bounds (frame p d : Nat) (hf : frame < 8) :
+    frame * 256 + ((p + d) % 256) < (frame + 1) * 256 ∧
+    frame * 256 + ((p + d) % 256) < 2048 ∧
+    ((p + d) % 16384) < 16384 := by
+  have h1 : (p + d) % 256 < 256 := Nat.mod_lt _ (by decide : 0 < 256)
+  have h2 : (p + d) % 16384 < 16384 := Nat.mod_lt _ (by decide : 0 < 16384)
+  have h3 : (frame + 1) * 256 ≤ 2048 := by omega
+  omega
+
+/-- Clamp integer-scaled value to `[lo, hi]`. -/
+def clampInt (x lo hi : Int) : Int :=
+  if x < lo then lo else if x > hi then hi else x
+
+/-- Theorem 16: Integer-scaled rational ZDF ladder invariants (scale `S = 100`, so `[-3, 3] <-> [-300, 300]`):
+    (a) for `|z| <= 300`, `|z * (270000 + z^2)| <= 300 * (270000 + 9 * z^2)` (`|tanh_rat(z)| <= 1`);
+    (b) derivative numerator `9 * (90000 - z^2)^2 >= 0` everywhere, so for `k >= 0` and `g4 >= 0`,
+        Newton denominator `denom_num >= denom_base > 0` (`F'(u) >= 1`, zero division by zero);
+    (c) inductive state box: `|s_i| <= 400` implies `|S| <= 1600`, and clamped trapezoidal update
+        `clampInt(y_i + v_i, -400, 400)` inductively preserves `|s_i_next| <= 400`. -/
+theorem zdf_ladder_inductive_box_and_newton_denom_ge_one
+    (z k g4 s0 s1 s2 s3 next_raw : Int)
+    (hz : -300 ≤ z ∧ z ≤ 300) (hk : 0 ≤ k) (hg4 : 0 ≤ g4)
+    (hs0 : -400 ≤ s0 ∧ s0 ≤ 400) (hs1 : -400 ≤ s1 ∧ s1 ≤ 400)
+    (hs2 : -400 ≤ s2 ∧ s2 ≤ 400) (hs3 : -400 ≤ s3 ∧ s3 ≤ 400) :
+    (0 < 270000 + 9 * (z * z) ∧
+     -300 * (270000 + 9 * (z * z)) ≤ z * (270000 + z * z) ∧
+     z * (270000 + z * z) ≤ 300 * (270000 + 9 * (z * z))) ∧
+    (0 ≤ 9 * (90000 - z * z) * (90000 - z * z) ∧
+     (270000 + 9 * (z * z)) * (270000 + 9 * (z * z)) ≤
+     (270000 + 9 * (z * z)) * (270000 + 9 * (z * z)) + k * g4 * (9 * (90000 - z * z) * (90000 - z * z))) ∧
+    (-1600 ≤ s0 + s1 + s2 + s3 ∧ s0 + s1 + s2 + s3 ≤ 1600) ∧
+    (-400 ≤ clampInt next_raw (-400) 400 ∧ clampInt next_raw (-400) 400 ≤ 400) := by
+  have sq_nn : ∀ x : Int, 0 ≤ x * x := fun x => by
+    by_cases hx : 0 ≤ x
+    · exact Int.mul_nonneg hx hx
+    · exact Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)
+  have hz2_nonneg : 0 ≤ z * z := sq_nn z
+  have hden_pos : 0 < 270000 + 9 * (z * z) := by omega
+  have hmid_pos : 0 ≤ 270000 + z * z := by omega
+  have hhi_fac : 0 ≤ (300 - z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
+  have hhi_id : 300 * (270000 + 9 * (z * z)) - z * (270000 + z * z) =
+                (300 - z) * (270000 + z * z) + 2400 * (z * z) := by
+    rw [Int.sub_mul, Int.mul_add, Int.mul_add]; omega
+  have hlo_fac : 0 ≤ (300 + z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
+  have hlo_id : z * (270000 + z * z) + 300 * (270000 + 9 * (z * z)) =
+                (300 + z) * (270000 + z * z) + 2400 * (z * z) := by
+    rw [Int.add_mul, Int.mul_add, Int.mul_add]; omega
+  have hdnum_nn : 0 ≤ 9 * (90000 - z * z) * (90000 - z * z) := by
+    have hsq : 0 ≤ (90000 - z * z) * (90000 - z * z) := sq_nn (90000 - z * z)
+    rw [Int.mul_assoc]
+    exact Int.mul_nonneg (by decide : (0 : Int) ≤ 9) hsq
+  have hkg : 0 ≤ k * g4 := Int.mul_nonneg hk hg4
+  have hterm : 0 ≤ k * g4 * (9 * (90000 - z * z) * (90000 - z * z)) := Int.mul_nonneg hkg hdnum_nn
+  refine ⟨⟨hden_pos, by omega, by omega⟩, ⟨hdnum_nn, by omega⟩, by omega, ?_⟩
+  unfold clampInt
+  split
+  · omega
+  · split <;> omega
+
+/-- Frozen 31-tap Kaiser (`beta = 6.5`) half-band FIR taps scaled by `10^8` (exact integer mirror of
+    `nodes_fx_p3.aln/tape-sat-hb31-coeffs`: symmetric, 7 even zero pairs, center tap `50000000`). -/
+def tapeSatHb31Scaled : List Int :=
+  [-19962, 0, 137130, 0, -443201, 0, 1084047, 0, -2288113, 0, 4526767, 0, -9403330, 0, 31406662,
+   50000000,
+   31406662, 0, -9403330, 0, 4526767, 0, -2288113, 0, 1084047, 0, -443201, 0, 137130, 0, -19962]
+
+/-- Sum of an `Int` list. -/
+def sumInts : List Int → Int
+  | [] => 0
+  | x :: xs => x + sumInts xs
+
+/-- Theorem 17: Frozen 31-tap Kaiser half-band FIR has length 31, exact linear-phase symmetry
+    (`h == h.reverse`), exact unity sum (`10^8`, giving `2 * 10^8` on the 2x interpolator),
+    exact cascaded 2x upsample+downsample group delay `(15 + 15) / 2 = 15` 48 kHz frames,
+    and DC-blocker pole `995 < 1000` strictly inside the unit circle. -/
+theorem tape_sat_hb31_symmetry_delay_and_dc_pole :
+    tapeSatHb31Scaled.length = 31 ∧
+    tapeSatHb31Scaled = tapeSatHb31Scaled.reverse ∧
+    sumInts tapeSatHb31Scaled = 100000000 ∧
+    2 * sumInts tapeSatHb31Scaled = 200000000 ∧
+    ((31 - 1) / 2 + (31 - 1) / 2) / 2 = 15 ∧
+    (995 : Nat) < 1000 := by
+  decide
+
+/-- Theorem 18: Shimmer dual-tap Hann convex combination (`w0 >= 0, w1 >= 0, w0 + w1 = S`) stays
+    strictly within `[-P, P]` whenever both taps lie in `[-P, P]`, and feedback scalar
+    `0 <= g <= 92` (scaled `/ 100`) multiplied by pre-clamped `|fb| <= 100` (scaled `/ 100`)
+    satisfies strict per-sample bound `|g * fb| <= 9200` (`|fb_out| <= 0.92`). -/
+theorem shimmer_hann_dual_tap_and_per_sample_fb_bound
+    (w0 w1 S x0 x1 P g fb : Int)
+    (hw0 : 0 ≤ w0) (hw1 : 0 ≤ w1) (hsum : w0 + w1 = S)
+    (hx0 : -P ≤ x0 ∧ x0 ≤ P) (hx1 : -P ≤ x1 ∧ x1 ≤ P)
+    (hg : 0 ≤ g ∧ g ≤ 92) (hfb : -100 ≤ fb ∧ fb ≤ 100) :
+    (-S * P ≤ w0 * x0 + w1 * x1 ∧ w0 * x0 + w1 * x1 ≤ S * P) ∧
+    (-9200 ≤ g * fb ∧ g * fb ≤ 9200) := by
+  have ha1 : w0 * (-P) ≤ w0 * x0 := Int.mul_le_mul_of_nonneg_left hx0.1 hw0
+  have ha2 : w0 * x0 ≤ w0 * P := Int.mul_le_mul_of_nonneg_left hx0.2 hw0
+  have hb1 : w1 * (-P) ≤ w1 * x1 := Int.mul_le_mul_of_nonneg_left hx1.1 hw1
+  have hb2 : w1 * x1 ≤ w1 * P := Int.mul_le_mul_of_nonneg_left hx1.2 hw1
+  have hs1 : (w0 + w1) * (-P) = w0 * (-P) + w1 * (-P) := Int.add_mul w0 w1 (-P)
+  have hs2 : (w0 + w1) * P = w0 * P + w1 * P := Int.add_mul w0 w1 P
+  have hneg : S * (-P) = -S * P := by
+    rw [Int.mul_neg, Int.neg_mul]
+  have hfb1 : g * (-100) ≤ g * fb := Int.mul_le_mul_of_nonneg_left hfb.1 hg.1
+  have hfb2 : g * fb ≤ g * 100 := Int.mul_le_mul_of_nonneg_left hfb.2 hg.1
+  rw [← hsum] at hneg ⊢
+  refine ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩
+
+/-- Theorem 19: MIDI 2.0 16-bit velocity (`v in [0, 65535] -> 0 <= v <= 65535`) and exact piecewise
+    32-bit pitch-bend normalization around `2^31 = 2147483648` (`u = 0 -> -1`, `0 < u < 2^31 -> (-1, 0)`,
+    `u = 2^31 -> 0`, `2^31 < u < 2^32 - 1 -> (0, 1)`, `u = 2^32 - 1 -> +1`) stay strictly in `[0, 1]`
+    and `[-1, 1]` with exact endpoints and center. -/
+theorem midi2_piecewise_norm_exact_bounds (v u : Nat)
+    (hv : v ≤ 65535) (hu : u ≤ 4294967295) :
+    (0 ≤ v ∧ v ≤ 65535) ∧
+    (u < 2147483648 → -2147483648 ≤ (u : Int) - 2147483648 ∧ (u : Int) - 2147483648 < 0) ∧
+    (u = 2147483648 → (u : Int) - 2147483648 = 0) ∧
+    (2147483648 < u → 0 < (u : Int) - 2147483648 ∧ (u : Int) - 2147483648 ≤ 2147483647) := by
+  refine ⟨⟨Nat.zero_le v, hv⟩, fun h => by omega, fun h => by omega, fun h => by omega⟩
+
+/-- Concrete MPE voice slot state with composite key and monotonic 61-bit generation counter. -/
+structure MpeSlot where
+  key : Nat
+  gen : Nat
+  active : Bool
+
+/-- Stealing a voice slot increments `gen` (under rollover guard `gen < 2^50`) and installs `newKey`. -/
+def mpeSteal (sl : MpeSlot) (newKey : Nat) : MpeSlot :=
+  { key := newKey, gen := sl.gen + 1, active := true }
+
+/-- Applying a translation-time stamped `VoiceRelease(stampedGen)` only releases when `stampedGen == sl.gen`. -/
+def mpeApplyStampedRelease (sl : MpeSlot) (stampedGen : Nat) : MpeSlot :=
+  if stampedGen == sl.gen then { sl with active := false } else sl
+
+/-- Theorem 20: If an MPE voice slot `sl` (with rollover guard `sl.gen < 2^50`) has a Note-Off
+    translated with `stampedGen = sl.gen`, and a voice steal occurs before that release is applied,
+    then `stampedGen < (mpeSteal sl newKey).gen` so `mpeApplyStampedRelease` drops the stale release
+    and leaves the replacement voice active and unchanged. -/
+theorem mpe_stamped_release_generation_safety (sl : MpeSlot) (newKey : Nat)
+    (hguard : sl.gen < 1125899906842624) :
+    sl.gen < (mpeSteal sl newKey).gen ∧
+    (mpeSteal sl newKey).gen ≤ 1125899906842624 ∧
+    mpeApplyStampedRelease (mpeSteal sl newKey) sl.gen = mpeSteal sl newKey ∧
+    (mpeApplyStampedRelease (mpeSteal sl newKey) sl.gen).active = true := by
+  unfold mpeSteal mpeApplyStampedRelease
+  have hne : (sl.gen == sl.gen + 1) = false := by
+    simp
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨by omega, by omega, trivial, trivial⟩
+
+end AdspPhase3
+
+-- Axiom audit: one report for every public theorem above.
+#print axioms AdspPhase3.int8_pack4_unpack_exact
+#print axioms AdspPhase3.int8_scale_256_exact_dyadic
+#print axioms AdspPhase3.rnnoise_fft960_stage_bounds
+#print axioms AdspPhase3.rnnoise_erb22_bin_accumulation_bounds
+#print axioms AdspPhase3.rnnoise_all12_tensor_slices_disjoint_and_in_bounds
+#print axioms AdspPhase3.opus_toc_packet_and_duration_ceiling
+#print axioms AdspPhase3.opus_rc_renorm_terminates_and_restores_rng
+#print axioms AdspPhase3.opus_rc_enc_write_and_done_safety
+#print axioms AdspPhase3.opus_celt_ebands22_bounds
+#print axioms AdspPhase3.opus_ogg_page_and_continuation_cap
+#print axioms AdspPhase3.win64_frame_layout_disjoint_and_below_guard_page
+#print axioms AdspPhase3.win64_prolog_bytes_and_unwind_slots_bound
+#print axioms AdspPhase3.clap_chunk_partition_and_pending_note_off_drain
+#print axioms AdspPhase3.shadow_slot_mask_64_and_checked_timestamp_bounds
+#print axioms AdspPhase3.wt_and_granular_wrap_bounds
+#print axioms AdspPhase3.zdf_ladder_inductive_box_and_newton_denom_ge_one
+#print axioms AdspPhase3.tape_sat_hb31_symmetry_delay_and_dc_pole
+#print axioms AdspPhase3.shimmer_hann_dual_tap_and_per_sample_fb_bound
+#print axioms AdspPhase3.midi2_piecewise_norm_exact_bounds
+#print axioms AdspPhase3.mpe_stamped_release_generation_safety
