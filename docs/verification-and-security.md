@@ -489,7 +489,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **199** Lean 4 proof files prove **10,071 public / 12,696 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **204** Lean 4 proof files prove **10,095 public / 12,761 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -648,12 +648,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 178
   - **Total Theorems:** 178
   - **Make Target / Notes:** `make verify-os-extract` (also run by `make verify`; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
-- **Hardware Sensor Interlock FSM:**
-  - **Directory / Files:** [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean)
-  - **Files:** 1
-  - **Public Theorems:** 8
-  - **Total Theorems:** 12
-  - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate)
+- **Hardware Sensor Interlock FSM & Embedded Safety-Critical Reference Kit:**
+  - **Directory / Files:** [`bench/verify/interlock/`](../bench/verify/interlock/) (`InterlockFsm`, `EmbeddedKitProofs`, `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`)
+  - **Files:** 6
+  - **Public Theorems:** 24
+  - **Total Theorems:** 69
+  - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate, plus zero-drift `alien-lean` extracted proofs over all 4 modules in `examples/wasm_embedded/{dsp_signal,interlock_fsm,crc8_frame,power_budget}.aln`, audited via `bench/verify/run_verify.aln --verify-acr-file`)
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
   - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`, `AdspPhase2`, `AdspPhase3`)
   - **Files:** 5
@@ -705,9 +705,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` resource bounds (rows, cols, no-Cartesian joins, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, `opRevokedObjs` preservation, terminal `faulted` state), and Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **199**
-  - **Public Theorems:** **10,071**
-  - **Total Theorems:** **12,696**
+  - **Files:** **204**
+  - **Public Theorems:** **10,095**
+  - **Total Theorems:** **12,761**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

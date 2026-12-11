@@ -1,0 +1,45 @@
+;;; Freestanding embedded thermal & peak-power duty-cycle limiter.
+;;; Pure fixed-point integer control law: zero heap, zero float non-determinism, zero GC.
+;;; Compiles to freestanding Wasm32 (`--wasm-embedded`), x86-64, and AArch64 `--lib`
+;;; and extracts with zero drift to Lean 4 via `build/alien-lean` (`bench/verify/interlock/PowerBudgetExtracted.lean`).
+
+;; Clamp integer `v` into `[lo, hi]`.
+(def power-clamp ((v i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< v lo) lo)
+    ((fx> v hi) hi)
+    (t v)))
+
+;; Fixed-point EWMA power integrator (alpha = 1/8): `(7 * prev_mw + cur_mw) / 8`, clamped to `[0, 10000]`.
+(def power-ewma-step ((prev-mw i64) (cur-mw i64)) -> i64
+  (let* ((p (power-clamp prev-mw 0 10000))
+         (c (power-clamp cur-mw 0 10000)))
+    (fxshr (fx+ (fx* p 7) c) 3)))
+
+;; Monotonic thermal + peak-power duty-cycle limiter returning allowed duty in per-mille `[0, 1000]`.
+;; Thermal derating: <= 55 C -> 1000; 56..84 C -> linear ramp down to 0; >= 85 C -> hard fail-safe cutoff (0).
+;; Peak-power derating: <= 1000 mW -> 1000; 1001..2999 mW -> linear ramp; >= 3000 mW -> 0.
+(def power-duty-limit ((temp-c i64) (peak-mw i64)) -> i64
+  (let* ((t-duty
+           (cond
+             ((fx>= temp-c 85) 0)
+             ((fx<= temp-c 55) 1000)
+             (t (fx* (fx- 85 temp-c) 33))))
+         (p-duty
+           (cond
+             ((fx>= peak-mw 3000) 0)
+             ((fx<= peak-mw 1000) 1000)
+             (t (fxshr (fx- 3000 peak-mw) 1)))))
+    (if (fx< t-duty p-duty) t-duty p-duty)))
+
+;; Fail-closed, overflow-free power-budget admission gate across the full 61-bit signed fixnum domain:
+;; returns 1 iff `used >= 0`, `req >= 0`, `cap >= 0`, and `used + req <= cap`.
+(def power-budget-admit ((used-mw i64) (req-mw i64) (cap-mw i64)) -> i64
+  (if (and (fx>= used-mw 0) (fx>= req-mw 0) (fx>= cap-mw 0)
+           (fx<= used-mw cap-mw) (fx<= req-mw (fx- cap-mw used-mw)))
+    1
+    0))
+
+(export-c "power_ewma_step" power-ewma-step ((prev_mw i64) (cur_mw i64)) -> i64)
+(export-c "power_duty_limit" power-duty-limit ((temp_c i64) (peak_mw i64)) -> i64)
+(export-c "power_budget_admit" power-budget-admit ((used_mw i64) (req_mw i64) (cap_mw i64)) -> i64)

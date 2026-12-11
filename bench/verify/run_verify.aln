@@ -3688,7 +3688,17 @@
     (vec "OsWholeSystemSafetyV4" 'proof "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" nil nil)
     (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
-    (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
+    (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)
+    (vec "InterlockFsm" 'proof "bench/verify/interlock/InterlockFsm.lean" nil nil)
+    (vec "DspSignalExtracted" 'extracted "bench/verify/interlock/DspSignalExtracted.lean"
+         "examples/wasm_embedded/dsp_signal.aln" "dsp-ema-step,dsp-clamp")
+    (vec "InterlockExtracted" 'extracted "bench/verify/interlock/InterlockExtracted.lean"
+         "examples/wasm_embedded/interlock_fsm.aln" "interlock-pack,interlock-step,interlock-is-safe")
+    (vec "Crc8FrameExtracted" 'extracted "bench/verify/interlock/Crc8FrameExtracted.lean"
+         "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
+    (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
+         "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
+    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)))
 
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
@@ -9779,6 +9789,14 @@
     ((equal label "AlienOsWholeSystemCert.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsAccessExtracted" "OsNetAccessExtracted"
            "OsUiAccessExtracted" "OsDevAccessExtracted" "OsBootAccessExtracted"))
+    ((equal label "InterlockFsm.lean") (list "Init"))
+    ((equal label "DspSignalExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "InterlockExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "Crc8FrameExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "PowerBudgetExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "EmbeddedKitProofs.lean")
+     (list "Init" "AlienPrelude" "InterlockFsm" "DspSignalExtracted" "InterlockExtracted"
+           "Crc8FrameExtracted" "PowerBudgetExtracted"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS whole-OS, boot, HW-HAL, desktop, AlienNet or AlienFS).
