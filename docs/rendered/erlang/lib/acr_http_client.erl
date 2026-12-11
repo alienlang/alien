@@ -129,7 +129,7 @@ read_http_response_cap(Fd, Buf, Method, TimeoutMs, Rem1xx, MaxBody) ->
                     case (Headers0 =:= nil orelse Headers0 =:= []) of
                         true -> [nil];
                         false -> case al_truthy(IsInterim) of
-                            true -> case (Rem1xx =< 0) of
+                            true -> case (al_truthy(HasTe) orelse al_truthy(HasCl) orelse (Rem1xx =< 0)) of
                                 true -> [nil];
                                 false -> read_http_response_cap(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)), MaxBody)
                             end;
@@ -290,7 +290,7 @@ tls_read_http_response_cap(Conn, Buf, Method, TimeoutMs, Rem1xx, MaxBody) ->
                 case (Headers0 =:= nil orelse Headers0 =:= []) of
                     true -> al_vec([err, nil, "", c1]);
                     false -> case al_truthy(IsInterim) of
-                        true -> case (Rem1xx =< 0) of
+                        true -> case (al_truthy(HasTe) orelse al_truthy(HasCl) orelse (Rem1xx =< 0)) of
                             true -> al_vec([err, nil, "", c1]);
                             false -> tls_read_http_response_cap(c1, rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)), MaxBody)
                         end;
@@ -705,10 +705,11 @@ resp_ex_loop(S, Buf, Method, Dl, MaxHead, MaxBody, Used, N) ->
                 false -> case (St =:= 101) of
                     true -> make_httpreadex(protocol, "switching-protocols", nil, "", S1);
                     false -> case ((St >= 100) andalso (St < 200)) of
-                        true -> case (N >= 8) of
-                            true -> make_httpreadex('head-too-large', "too many interim heads", nil, "", S1);
-                            false ->
-                                resp_ex_loop(
+                        true -> case (maps:is_key("transfer-encoding", Hm) orelse maps:is_key("content-length", Hm)) of
+                            true -> make_httpreadex(protocol, "framing header in interim response", nil, "", S1);
+                            false -> case (N >= 8) of
+                                true -> make_httpreadex('head-too-large', "too many interim heads", nil, "", S1);
+                                false -> resp_ex_loop(
                                     S1,
                                     dlres_rest(Hr),
                                     Method,
@@ -718,6 +719,7 @@ resp_ex_loop(S, Buf, Method, Dl, MaxHead, MaxBody, Used, N) ->
                                     al_wrap((Used + al_wrap((al_len(Blk) + 4)))),
                                     al_wrap((N + 1))
                                 )
+                            end
                         end;
                         false -> resp_ex_body(
                             S1,

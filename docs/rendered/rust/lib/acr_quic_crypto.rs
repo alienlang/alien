@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 3 structs | 0 effectful]
+// [Alien pure view (rust) | 115 fns, 3 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -17,7 +17,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_crypto {
-    // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+    // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
     use acr_tls as tls;
 
@@ -454,6 +454,83 @@ pub mod acr_quic_crypto {
             None
         } else {
             quic_aead_open(cipher, key, w::pn_nonce(iv, unmaskedshort_pn(u)), unmaskedshort_hdr(u), (&pkt[unmaskedshort_ct_off(u)..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        }
+    }
+
+    /// Compute 5-byte QUIC HP mask using hp-slot (AES-128-ECB inside SecretSlot) when hp-slot > 0, else hp bytes.
+    // local
+    fn hp_mask_slot_or_bytes(cipher: i64, hp_slot: i64, hp: String, sample: String) -> Option<String> {
+        if ((cipher == cipher_aes_128_gcm()) && (hp_slot > 0) && al_truthy(&(secret_slot_live_p(hp_slot)))) {
+            (&(secret_slot_aes128_ecb(hp_slot, sample))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else if (hp.len() == quic_key_len(cipher)) {
+            quic_hp_mask_for(cipher, hp, sample)
+        } else {
+            None
+        }
+    }
+
+    /// Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+    pub fn unmask_short_slot_cipher(cipher: i64, pkt: String, pnoff: i64, end: i64, hp_slot: i64, hp: String, largest: i64) -> Option<UnmaskedShort> {
+        if ((!((cipher == cipher_aes_128_gcm()) ||
+                (cipher == cipher_aes_256_gcm()) ||
+                (cipher == cipher_chacha20_poly1305()))) ||
+            (pnoff < 1) ||
+            (al_wrap((pnoff + 20)) > end) ||
+            (end > pkt.len()) ||
+            (!((al_at(pkt, 0) & 128) == 0))) {
+            None
+        } else {
+            let mask = hp_mask_slot_or_bytes(cipher, hp_slot, hp, (&pkt[al_wrap((pnoff + 4))..al_wrap((pnoff + 20))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            if mask.is_none() {
+                None
+            } else {
+                let b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & 31));
+                let pnlen = al_wrap(((b0 & 3) + 1));
+                let pnraw = w::xor_bytes(
+                    (&pkt[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                );
+                let pn = w::pn_decode(largest, w::be_int(pnraw, 0, pnraw.len(), 0), al_wrap((8 * pnlen)));
+                let hdr = concat(w::b1(b0), (&pkt[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnraw);
+                make_unmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0)
+            }
+        }
+    }
+
+    /// Authenticate and decrypt a previously unmasked 1-RTT packet reading the AEAD key directly from key-slot.
+    pub fn open_short_slot_unmasked(cipher: i64, pkt: String, u: UnmaskedShort, end: i64, key_slot: i64, iv: String) -> Option<String> {
+        if ((key_slot <= 0) || (!al_truthy(&(secret_slot_live_p(key_slot)))) || (!(iv.len() == 12))) {
+            None
+        } else {
+            secret_slot_aead_open(
+                quic_slot_alg(cipher),
+                key_slot,
+                w::pn_nonce(iv, unmaskedshort_pn(u)),
+                unmaskedshort_hdr(u),
+                (&pkt[unmaskedshort_ct_off(u)..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            )
+        }
+    }
+
+    /// Build a protected 1-RTT short header packet reading the AEAD key directly from key-slot (and AES-128 HP
+    /// from hp-slot when > 0), with zero GC-heap AEAD key copy.
+    pub fn protect_short_slot_cipher(cipher: i64, phase: i64, dcid: String, pn: i64, largest_acked: i64, payload: String, key_slot: i64, iv: String, hp_slot: i64, hp: String) -> String {
+        let pnlen = w::pn_encode_len(pn, largest_acked);
+        let hdr = concat(w::b1((64 | (al_wrap(((phase & 1) << 2)) | al_wrap((pnlen - 1))))), dcid, w::pn_bytes(pn, pnlen));
+        let pnoff = al_wrap((1 + dcid.len()));
+        let pl = w::pad_min(payload, al_wrap((4 - pnlen)));
+        let ct = secret_slot_aead_seal(quic_slot_alg(cipher), key_slot, w::pn_nonce(iv, pn), hdr, pl);
+        let soff = al_wrap((4 - pnlen));
+        let mask = hp_mask_slot_or_bytes(cipher, hp_slot, hp, (&ct[soff..al_wrap((soff + 16))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if mask.is_none() {
+            ""
+        } else {
+            let b0 = (al_at(hdr, 0) ^ (al_at(mask, 0) & 31));
+            let pnm = w::xor_bytes(
+                (&hdr[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            );
+            concat(w::b1(b0), (&hdr[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnm, ct)
         }
     }
 

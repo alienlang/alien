@@ -5934,7 +5934,7 @@ function xaBeX64SingleRetFnP(airFn) {
  * with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
  */
 function xaBeX64CompactRawFrame(ir, airFn, fr, noguardP, hasFpGetP) {
-  const ir0 = xaBeX64StripSvNomv(ir, airFn);
+  const ir0 = xaBeX64DedupLeaR11(xaBeX64StripSvNomv(ir, airFn));
   const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc");
   const rawOk = (al_truthy(noguardP) ? noTcP : null);
   const fname = xaAirFnName(airFn);

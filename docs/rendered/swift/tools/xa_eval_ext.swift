@@ -85,45 +85,56 @@ func xaePrintResult(_ val: Any?, _ rawFlag: Any?) -> Any? {
 /// Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeCliEvalFile(_ path: Any?, _ callFn: Any?, _ argsStr: Any?, _ rawFlag: Any?, _ contracts: Bool) -> Any? {
-    if sysStat(path) == nil {
+    let stR = xaTry({ sysStat(path) })
+    let st = ((vecp(stR) && stR[0] == "ok") ? stR[1] : nil)
+    if st == nil {
         print("Error: file not found:", path)
         return 1
+    } else if nth(3, st) != nil {
+        print("Error: cannot read file:", path)
+        return 1
     } else {
-        let src = readFile(path)
-        let env = (contracts ? xaeMakeEnvCt() : xaeMakeEnv()).merging([17: "check-maps"]) { _, new in new }
-        let (loadOk, loadVal, env1) = xaeTryRunEx(src, env)
-        if !(loadOk != nil) {
-            print("LispError:", loadVal)
+        let rd = xaTry({ readFile(path) })
+        if !(vecp(rd) && rd[0] == "ok") {
+            print("Error: cannot read file:", path)
             return 1
-        } else if callFn == nil {
-            xaePrintResult(loadVal, rawFlag)
-            return 0
-        } else if (xaeGenvBindings(env1).index(forKey: "xa-cli-main") != nil) {
-            let callR = xaeTryCall(env1, "xa-cli-main", nil)
-            if !(callR.0 != nil) {
-                print("LispError:", callR.1)
-                return 1
-            } else {
-                let v = callR.1
-                if (numberp(v) && v >= -1152921504606846976 && v <= 1152921504606846975) {
-                    return v & 255
-                } else {
-                    return 0
-                }
-            }
         } else {
-            let parsedA = (argsStr == nil ? (true, nil) : xaeTryParseArgs(argsStr))
-            if !(parsedA.0 != nil) {
-                print("LispError:", parsedA.1)
+            let src = rd[1]
+            let env = (contracts ? xaeMakeEnvCt() : xaeMakeEnv()).merging([17: "check-maps"]) { _, new in new }
+            let (loadOk, loadVal, env1) = xaeTryRunEx(src, env)
+            if !(loadOk != nil) {
+                print("LispError:", loadVal)
                 return 1
-            } else {
-                let callR = xaeTryCall(env1, callFn, parsedA.1)
+            } else if callFn == nil {
+                xaePrintResult(loadVal, rawFlag)
+                return 0
+            } else if (xaeGenvBindings(env1).index(forKey: "xa-cli-main") != nil) {
+                let callR = xaeTryCall(env1, "xa-cli-main", nil)
                 if !(callR.0 != nil) {
                     print("LispError:", callR.1)
                     return 1
                 } else {
-                    xaePrintResult(callR.1, rawFlag)
-                    return 0
+                    let v = callR.1
+                    if (numberp(v) && v >= -1152921504606846976 && v <= 1152921504606846975) {
+                        return v & 255
+                    } else {
+                        return 0
+                    }
+                }
+            } else {
+                let parsedA = (argsStr == nil ? (true, nil) : xaeTryParseArgs(argsStr))
+                if !(parsedA.0 != nil) {
+                    print("LispError:", parsedA.1)
+                    return 1
+                } else {
+                    let callR = xaeTryCall(env1, callFn, parsedA.1)
+                    if !(callR.0 != nil) {
+                        print("LispError:", callR.1)
+                        return 1
+                    } else {
+                        xaePrintResult(callR.1, rawFlag)
+                        return 0
+                    }
                 }
             }
         }

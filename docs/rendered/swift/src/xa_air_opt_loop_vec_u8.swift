@@ -4562,7 +4562,7 @@ private func xaAirOptHDkExtra(_ next: Any?, _ acc: Any?, _ name: Any?, _ kind: A
     }
 }
 
-/// Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+/// Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 func xaAirOptHInlineBuildDataKinds(_ dataList: Any?, _ acc: Any?) -> Any? {
     if dataList == nil {
         return acc
@@ -4571,8 +4571,9 @@ func xaAirOptHInlineBuildDataKinds(_ dataList: Any?, _ acc: Any?) -> Any? {
         let name = String(nth(0, d))
         let kind = String(nth(1, d))
         let payload = nth(2, d)
-        let next = acc.merging([name: kind]) { _, new in new }
-        return xaAirOptHInlineBuildDataKinds(dataList.1, xaAirOptHDkExtra(next, acc, name, kind, payload))
+        let acc0 = (acc["data-esc"] == nil ? acc.merging(["data-esc": xaAirIpa2ScanData(dataList, [:])]) { _, new in new } : acc)
+        let next = acc0.merging([name: kind]) { _, new in new }
+        return xaAirOptHInlineBuildDataKinds(dataList.1, xaAirOptHDkExtra(next, acc0, name, kind, payload))
     }
 }
 

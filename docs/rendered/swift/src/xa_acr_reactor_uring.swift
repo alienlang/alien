@@ -1487,7 +1487,7 @@ private func xaAcrReactorUringSubmitRoutines() -> Any? {
                                                 "if",
                                                 [
                                                     "and",
-                                                    ["==", ["and", ["load-acq", "i64", ["i64->ptr", "sp"], 16], 255], "owner"],
+                                                    ["==", ["and", ["load-acq", "i64", ["i64->ptr", "sp"], 16], 65535], "owner"],
                                                     ["==", ["load", "i64", ["i64->ptr", "sp"], 24], "id"]
                                                 ],
                                                 [
@@ -1664,7 +1664,7 @@ private func xaAcrReactorUringSubmitRoutines() -> Any? {
                     ["r", "i64", ["if", ["==", "owner", 0], 0, ["load", "i64", ["i64->ptr", "sb"], 48]]],
                     ["sp", "i64", ["call", "rt_acr_reactor_fdst_ptr", "fd"]]
                 ],
-                ["if", ["or", ["==", "r", 0], ["==", "sp", 0]], ["ret", 0]],
+                ["if", ["or", ["==", "r", 0], ["==", "sp", 0], ["u>=", "fd", 65536]], ["ret", 0]],
                 [
                     "let",
                     [
@@ -1738,6 +1738,7 @@ private func xaAcrReactorUringWatchRoutines() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard"],
+            ["if", ["u>=", "fd", 65536], ["ret", 0]],
             [
                 "let",
                 [["old_id", "i64", ["load", "i64", ["i64->ptr", "sp"], 24]]],
@@ -2103,7 +2104,7 @@ private func xaAcrReactorUringHarvestRoutines() -> Any? {
                                 [
                                     "or",
                                     ["==", "sp", 0],
-                                    ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sp"], 16], 255], "owner"],
+                                    ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sp"], 16], 65535], "owner"],
                                     ["!=", ["load", "i64", ["i64->ptr", "sp"], 24], "id"]
                                 ],
                                 ["continue"]

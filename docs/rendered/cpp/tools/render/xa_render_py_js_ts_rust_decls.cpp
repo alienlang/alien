@@ -2359,7 +2359,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 /// Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 /// `Box<...>`.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_prep_data_fields_in(auto fields, auto env, auto stbl, auto lang, auto kw, auto tlow, auto acc_n, auto acc_t, auto acc_rt) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return std::make_tuple(al_reverse(acc_n), al_reverse(acc_t), al_reverse(acc_rt));
   } else {
     const auto [fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));
@@ -2669,7 +2669,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xar_parse_import_opts(auto opts, auto has_al, auto alias, auto has_on, auto onlys) {
-  if (al_is_null(opts)) {
+  if (!al_is_pair(opts)) {
     return std::make_tuple(has_al, alias, has_on, onlys);
   } else {
     const auto kw = al_head(opts);

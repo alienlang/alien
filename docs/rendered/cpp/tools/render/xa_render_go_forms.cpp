@@ -1015,7 +1015,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 /// Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
 /// non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
 [[nodiscard]] AlVal xar_go_render_stmts(auto stmts, auto mode, auto lvl, auto env, auto stbl, auto multi_ret, auto acc) {
-  if (al_is_null(stmts)) {
+  if (!al_is_pair(stmts)) {
     return al_bytes_concat(al_reverse(al_cons(xar_go_emit_pass(mode, lvl, multi_ret), acc)));
   } else {
     const auto cur = al_head(stmts);
@@ -2088,7 +2088,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_go_prep_struct_fields(auto fields, auto env, auto stbl, auto kw, auto slow, auto tpset, auto acc_fn, auto acc_pn, auto acc_t, auto seen_f) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return std::make_tuple(al_reverse(acc_fn), al_reverse(acc_pn), al_reverse(acc_t));
   } else {
     const auto [fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));

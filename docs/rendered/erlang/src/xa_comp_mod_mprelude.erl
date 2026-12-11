@@ -3582,7 +3582,7 @@ xa_air_opt_hl_fns_opts(Fns0, DataKinds0, ModData, MinN, MinW) ->
             M = xa_air_opt_par_merge_res(pmap_vec(fun xa_air_opt_hl_par_chunk/1, Tasks)),
             xa_air_opt_par_strip_idx(al_cdr(M), nil)
     end,
-    xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(Pre, ModData), nil).
+    xa_air_ptw_post_fns_data(xa_air_ptw_mod_pass_safe(Pre, ModData), ModData).
 
 %% Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 %% the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.

@@ -63,6 +63,8 @@ import * as net from "./acr_net";
 
 import * as h2 from "./acr_h2";
 
+import * as h2c from "./acr_h2_conn";
+
 import * as tls from "./acr_tls";
 
 import * as pb from "./acr_proto";
@@ -1503,22 +1505,10 @@ export namespace acr_grpc_stream {
     }
   }
 
-  /** Parse HTTP response status and regular headers from decoded HPACK pairs. */
+  /** True when stream id sid is invalid or still idle on this client connection (even or >= next-sid). */
   // local
-  function gcParseRespHdrs(pairs: readonly [string, string][], status: bigint, hdrs: ReadonlyMap<string, string>): [bigint, ReadonlyMap<string, string>] {
-    if ((pairs === null)) {
-      return cons(status, hdrs);
-    } else {
-      const k = head(pairs)[0];
-      const v = head(pairs)[1];
-      if (al_equal(k, ":status")) {
-        return gcParseRespHdrs(tail(pairs), gc.parseDigits(v, 0n, al_len(v), 0n), hdrs);
-      } else if (((al_len(k) > 0n) && (al_at(k, 0n) === 58n))) {
-        return gcParseRespHdrs(tail(pairs), status, hdrs);
-      } else {
-        return gcParseRespHdrs(tail(pairs), status, mapPut(hdrs, k, v));
-      }
-    }
+  function gcIdleOrBadSidP(st: GcConn, sid: bigint): boolean {
+    return (al_bool((sid <= 0n)) || (al_bool(((sid & 1n) === 0n)) || al_bool((sid >= gcconnNextSid(st)))));
   }
 
   /** Interpret terminal gRPC status from response headers or trailers. */
@@ -1580,10 +1570,13 @@ export namespace acr_grpc_stream {
       } else {
         const s = (ss.get(sid) ?? null);
         if ((!al_truthy(gcstreamHeadersDone(s)))) {
-          const pr = gcParseRespHdrs(pairs, 0n, new Map());
-          const hst = pr[0];
-          const hdrs = gc.mdDecode(pr[1]);
-          if (((hst >= 100n) && (hst < 200n))) {
+          const ph = h2c.parseHeaderBlock(pairs, 1n);
+          const perr = h2c.h2parsedheadersErr(ph);
+          const hst = h2c.h2parsedheadersStatus(ph);
+          const hdrs = gc.mdDecode(h2c.h2parsedheadersHeaders(ph));
+          if ((!(al_equal(perr, "")))) {
+            return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, ("malformed response headers: " + perr), new Map());
+          } else if (((hst >= 100n) && (hst < 200n))) {
             if ((al_truthy(es) || (hst === 101n))) {
               return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "invalid informational response", new Map());
             } else if ((gcstreamInterim(s) >= 8n)) {
@@ -1601,15 +1594,20 @@ export namespace acr_grpc_stream {
         } else if ((!al_truthy(es))) {
           return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "trailers without END_STREAM", new Map());
         } else {
-          const pr = gcParseRespHdrs(pairs, 0n, new Map());
-          const trl = gc.mdDecode(pr[1]);
-          const fr = (
-            al_truthy(grpcInputPendingP(gcstreamInBuf(s)))
-              ? cons(13n, "truncated grpc response frame")
-              : null
-          );
-          const stMsg = ((!(fr === null)) ? fr : gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, null));
-          return gcCompleteStream(st1, sid, stMsg[0], stMsg[1], trl);
+          const ph = h2c.parseHeaderBlock(pairs, 2n);
+          const perr = h2c.h2parsedheadersErr(ph);
+          if ((!(al_equal(perr, "")))) {
+            return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, ("malformed trailers: " + perr), new Map());
+          } else {
+            const trl = gc.mdDecode(h2c.h2parsedheadersHeaders(ph));
+            const fr = (
+              al_truthy(grpcInputPendingP(gcstreamInBuf(s)))
+                ? cons(13n, "truncated grpc response frame")
+                : null
+            );
+            const stMsg = ((!(fr === null)) ? fr : gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, null));
+            return gcCompleteStream(st1, sid, stMsg[0], stMsg[1], trl);
+          }
         }
       }
     }
@@ -1637,7 +1635,9 @@ export namespace acr_grpc_stream {
     const n = al_len(payload);
     const es = al_bool((!((flags & 1n) === 0n)));
     const cwin = al_wrap((gcconnConnRecvWin(st) - n));
-    if ((cwin < 0n)) {
+    if (al_truthy(gcIdleOrBadSidP(st, sid))) {
+      return gcFatal(st, 1n, "DATA on idle or invalid stream");
+    } else if ((cwin < 0n)) {
       return gcFatal(st, 3n, "connection receive window exceeded");
     } else {
       const st0 = gcCreditConn(gcconnWithConnRecvWin(st, cwin), n);
@@ -1774,6 +1774,8 @@ export namespace acr_grpc_stream {
       } else {
         return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, nw)));
       }
+    } else if (al_truthy(gcIdleOrBadSidP(st, sid))) {
+      return gcFatal(st, 1n, "WINDOW_UPDATE on idle or invalid stream");
     } else {
       return st;
     }
@@ -1817,17 +1819,25 @@ export namespace acr_grpc_stream {
     } else if ((ftype === 0n)) {
       return gcOnData(st, frame);
     } else if ((ftype === 1n)) {
-      const es = al_bool((!((flags & 1n) === 0n)));
-      const eh = al_bool((!((flags & 4n) === 0n)));
-      const block = gc.stripHeaders(flags, payload);
-      if (al_truthy(eh)) {
-        return gcFinishHeaders(st, sid, block, es);
+      if (al_truthy(gcIdleOrBadSidP(st, sid))) {
+        return gcFatal(st, 1n, "HEADERS on idle or invalid stream");
       } else {
-        return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), [block]), es);
+        const es = al_bool((!((flags & 1n) === 0n)));
+        const eh = al_bool((!((flags & 4n) === 0n)));
+        const block = gc.stripHeaders(flags, payload);
+        if (al_truthy(eh)) {
+          return gcFinishHeaders(st, sid, block, es);
+        } else {
+          return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), [block]), es);
+        }
       }
     } else if ((ftype === 3n)) {
-      const ecode = gc.rdU32(payload, 0n);
-      return gcCompleteStream(st, sid, ((ecode === 8n) ? 1n : ((ecode === 7n) ? 14n : ((ecode === 11n) ? 8n : 13n))), ("stream reset (HTTP/2 error " + al_str(ecode) + ")"), new Map());
+      if (al_truthy(gcIdleOrBadSidP(st, sid))) {
+        return gcFatal(st, 1n, "RST_STREAM on idle or invalid stream");
+      } else {
+        const ecode = gc.rdU32(payload, 0n);
+        return gcCompleteStream(st, sid, ((ecode === 8n) ? 1n : ((ecode === 7n) ? 14n : ((ecode === 11n) ? 8n : 13n))), ("stream reset (HTTP/2 error " + al_str(ecode) + ")"), new Map());
+      }
     } else if ((ftype === 4n)) {
       if ((!((flags & 1n) === 0n))) {
         return st;

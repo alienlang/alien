@@ -111,49 +111,64 @@ fun xaePrintResult(`val`: Any?, rawFlag: Any?): Any? {
 // Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fun xaeCliEvalFile(path: Any?, callFn: Any?, argsStr: Any?, rawFlag: Any?, contracts: Boolean): Any? {
-    if (sysStat(path) == null) {
-        println(listOf("Error: file not found:", path).joinToString(" "))
-        return 1L
-    } else {
-        val src = readFile(path)
-        val env = ((if (contracts) xaeMakeEnvCt() else xaeMakeEnv()) + (17L to "check-maps"))
-        val (loadOk, loadVal, env1) = xaeTryRunEx(src, env)
-        when {
-            !(loadOk != null) -> {
-                println(listOf("LispError:", loadVal).joinToString(" "))
+    val stR = xaTry({ sysStat(path) })
+    val st = if (vecp(stR) && stR[0] == "ok") stR[1] else null
+    when {
+        st == null -> {
+            println(listOf("Error: file not found:", path).joinToString(" "))
+            return 1L
+        }
+        nth(3L, st) != null -> {
+            println(listOf("Error: cannot read file:", path).joinToString(" "))
+            return 1L
+        }
+        else -> {
+            val rd = xaTry({ readFile(path) })
+            if (!(vecp(rd) && rd[0] == "ok")) {
+                println(listOf("Error: cannot read file:", path).joinToString(" "))
                 return 1L
-            }
-            callFn == null -> {
-                xaePrintResult(loadVal, rawFlag)
-                return 0L
-            }
-            xaeGenvBindings(env1).containsKey("xa-cli-main") -> {
-                val callR = xaeTryCall(env1, "xa-cli-main", null)
-                if (!(callR.first != null)) {
-                    println(listOf("LispError:", callR.second).joinToString(" "))
-                    return 1L
-                } else {
-                    val v = callR.second
-                    if (numberp(v) && v >= -1152921504606846976L && v <= 1152921504606846975L) {
-                        return v and 255L
-                    } else {
+            } else {
+                val src = rd[1]
+                val env = ((if (contracts) xaeMakeEnvCt() else xaeMakeEnv()) + (17L to "check-maps"))
+                val (loadOk, loadVal, env1) = xaeTryRunEx(src, env)
+                when {
+                    !(loadOk != null) -> {
+                        println(listOf("LispError:", loadVal).joinToString(" "))
+                        return 1L
+                    }
+                    callFn == null -> {
+                        xaePrintResult(loadVal, rawFlag)
                         return 0L
                     }
-                }
-            }
-            else -> {
-                val parsedA = if (argsStr == null) Pair(true, null) else xaeTryParseArgs(argsStr)
-                if (!(parsedA.first != null)) {
-                    println(listOf("LispError:", parsedA.second).joinToString(" "))
-                    return 1L
-                } else {
-                    val callR = xaeTryCall(env1, callFn, parsedA.second)
-                    if (!(callR.first != null)) {
-                        println(listOf("LispError:", callR.second).joinToString(" "))
-                        return 1L
-                    } else {
-                        xaePrintResult(callR.second, rawFlag)
-                        return 0L
+                    xaeGenvBindings(env1).containsKey("xa-cli-main") -> {
+                        val callR = xaeTryCall(env1, "xa-cli-main", null)
+                        if (!(callR.first != null)) {
+                            println(listOf("LispError:", callR.second).joinToString(" "))
+                            return 1L
+                        } else {
+                            val v = callR.second
+                            if (numberp(v) && v >= -1152921504606846976L && v <= 1152921504606846975L) {
+                                return v and 255L
+                            } else {
+                                return 0L
+                            }
+                        }
+                    }
+                    else -> {
+                        val parsedA = if (argsStr == null) Pair(true, null) else xaeTryParseArgs(argsStr)
+                        if (!(parsedA.first != null)) {
+                            println(listOf("LispError:", parsedA.second).joinToString(" "))
+                            return 1L
+                        } else {
+                            val callR = xaeTryCall(env1, callFn, parsedA.second)
+                            if (!(callR.first != null)) {
+                                println(listOf("LispError:", callR.second).joinToString(" "))
+                                return 1L
+                            } else {
+                                xaePrintResult(callR.second, rawFlag)
+                                return 0L
+                            }
+                        }
                     }
                 }
             }

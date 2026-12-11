@@ -353,6 +353,8 @@
                          base-env))
                 ((equal name "t_w13d_linux_scale")
                  (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
+                ((and (equal name "t73_acr_scale_500k_256w") (equal tier "O2 uring"))
+                 (cons (cons "ALIEN_ACR_IO_URING" "1") base-env))
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 ((equal tier "O2 old-pool=3M")
@@ -549,6 +551,16 @@
                      (g4 (run-acr-matrix-cell (car c2) name "O2 GC64K" bin-o2 4 nil verbose (cdr c2)))
                      (c8 (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4))))
                 (car (run-acr-matrix-cell (car c8) name "O2" bin-o2 16 nil verbose (cdr c8)))))
+             ;; t73: 1M-slot TCP handle table (> 4,096 open sockets, fd>=65,600 epoll+uring, close/ABA) and 256-worker ceiling.
+             ((equal name "t73_acr_scale_500k_256w")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
+                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1)))
+                     (u4 (run-acr-matrix-cell (car g4) name "O2 uring" bin-o2 4 nil verbose (cdr g4)))
+                     (c8 (run-acr-matrix-cell (car u4) name "O2" bin-o2 8 nil verbose (cdr u4)))
+                     (c64 (run-acr-matrix-cell (car c8) name "O2" bin-o2 64 nil verbose (cdr c8)))
+                     (c96 (run-acr-matrix-cell (car c64) name "O2" bin-o2 96 nil verbose (cdr c64)))
+                     (c128 (run-acr-matrix-cell (car c96) name "O2" bin-o2 128 nil verbose (cdr c96))))
+                (car (run-acr-matrix-cell (car c128) name "O2" bin-o2 256 nil verbose (cdr c128)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -972,6 +984,7 @@
                                  "t70_acr_tcp_pin_close_stress"
                                  "t71_acr_fanout_glane_stress"
                                  "t72_acr_chaselev_steal_stress"
+                                 "t73_acr_scale_500k_256w"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"

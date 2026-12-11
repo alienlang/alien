@@ -9,6 +9,8 @@ enum AcrGrpcStream {
 
     // import acr_h2 as h2
 
+    // import acr_h2_conn as h2c
+
     // import acr_tls as tls
 
     // import acr_proto as pb
@@ -1200,21 +1202,9 @@ enum AcrGrpcStream {
         }
     }
 
-    /// Parse HTTP response status and regular headers from decoded HPACK pairs.
-    private static func gcParseRespHdrs(_ pairs: [(String, String)], _ status: Int64, _ hdrs: [String: String]) -> (Int64, [String: String]) {
-        if pairs == nil {
-            return (status, hdrs)
-        } else {
-            let k = pairs.0.0
-            let v = pairs.0.1
-            if k == ":status" {
-                return gcParseRespHdrs(pairs.1, Gc.parseDigits(v, 0, Int64(v.count), 0), hdrs)
-            } else if (Int64(k.count) > 0 && byte(k, 0) == 58) {
-                return gcParseRespHdrs(pairs.1, status, hdrs)
-            } else {
-                return gcParseRespHdrs(pairs.1, status, hdrs.merging([k: v]) { _, new in new })
-            }
-        }
+    /// True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
+    private static func gcIdleOrBadSidP(_ st: GcConn, _ sid: Int64) -> Bool {
+        return (sid <= 0 || (sid & 1) == 0 || sid >= st.nextSid)
     }
 
     /// Interpret terminal gRPC status from response headers or trailers.
@@ -1283,7 +1273,9 @@ enum AcrGrpcStream {
         let n = Int64(payload.count)
         let es = !((flags & 1) == 0)
         let cwin = st.connRecvWin - n
-        if cwin < 0 {
+        if gcIdleOrBadSidP(st, sid) {
+            return gcFatal(st, 1, "DATA on idle or invalid stream")
+        } else if cwin < 0 {
             return gcFatal(st, 3, "connection receive window exceeded")
         } else {
             let st0 = gcCreditConn(gcconnWithConnRecvWin(st, cwin), n)
@@ -1437,6 +1429,8 @@ enum AcrGrpcStream {
             } else {
                 return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, nw)))
             }
+        } else if gcIdleOrBadSidP(st, sid) {
+            return gcFatal(st, 1, "WINDOW_UPDATE on idle or invalid stream")
         } else {
             return st
         }
@@ -1489,33 +1483,41 @@ enum AcrGrpcStream {
         } else if ftype == 0 {
             return gcOnData(st, frame)
         } else if ftype == 1 {
-            let es = !((flags & 1) == 0)
-            let eh = !((flags & 4) == 0)
-            let block = Gc.stripHeaders(flags, payload)
-            if eh != nil {
-                return gcFinishHeaders(st, sid, block, es)
+            if gcIdleOrBadSidP(st, sid) {
+                return gcFatal(st, 1, "HEADERS on idle or invalid stream")
             } else {
-                return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), [block]), es)
+                let es = !((flags & 1) == 0)
+                let eh = !((flags & 4) == 0)
+                let block = Gc.stripHeaders(flags, payload)
+                if eh != nil {
+                    return gcFinishHeaders(st, sid, block, es)
+                } else {
+                    return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), [block]), es)
+                }
             }
         } else if ftype == 3 {
-            let ecode = Gc.rdU32(payload, 0)
-            return gcCompleteStream(
-                st,
-                sid,
-                ({
-                    if ecode == 8 {
-                        return 1
-                    } else if ecode == 7 {
-                        return 14
-                    } else if ecode == 11 {
-                        return 8
-                    } else {
-                        return 13
-                    }
-                }()),
-                "stream reset (HTTP/2 error " + String(ecode) + ")",
-                [:]
-            )
+            if gcIdleOrBadSidP(st, sid) {
+                return gcFatal(st, 1, "RST_STREAM on idle or invalid stream")
+            } else {
+                let ecode = Gc.rdU32(payload, 0)
+                return gcCompleteStream(
+                    st,
+                    sid,
+                    ({
+                        if ecode == 8 {
+                            return 1
+                        } else if ecode == 7 {
+                            return 14
+                        } else if ecode == 11 {
+                            return 8
+                        } else {
+                            return 13
+                        }
+                    }()),
+                    "stream reset (HTTP/2 error " + String(ecode) + ")",
+                    [:]
+                )
+            }
         } else if ftype == 4 {
             if !((flags & 1) == 0) {
                 return st

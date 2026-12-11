@@ -1674,7 +1674,7 @@ fun xarExportNames(args: Any?, acc: XarStrlist): XarStrlist {
 // Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 // `Box<...>`.
 fun xarPrepDataFieldsIn(fields: Any?, env: Any?, stbl: Any?, lang: Any?, kw: Any?, tlow: Any?, accN: Any?, accT: Any?, accRt: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return Triple(reverse(accN), reverse(accT), reverse(accRt))
     } else {
         val (fsym, hasTy, ty) = xarSplitTypedItem(fields.first)
@@ -1947,7 +1947,7 @@ fun xarIndentBlock(s: Any?, pad: Any?): Any? {
 
 // Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 fun xarParseImportOpts(opts: Any?, hasAl: Any?, alias: Any?, hasOn: Any?, onlys: Any?): Any? {
-    if (opts == null) {
+    if (!pairp(opts)) {
         return listOf(hasAl, alias, hasOn, onlys)
     } else {
         val kw = opts.first

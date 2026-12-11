@@ -3004,7 +3004,7 @@ pub fn xa_air_opt_hl_fns_opts(fns0: Val, data_kinds0: Val, mod_data: Val, min_n:
             xa_air_opt_par_strip_idx(tail(m), None)
         }
     };
-    xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), None)
+    xa_air_ptw_post_fns_data(xa_air_ptw_mod_pass_safe(pre, mod_data), mod_data)
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;

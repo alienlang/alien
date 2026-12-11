@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 111 fns, 3 structs | 0 effectful]
+// [Alien pure view (js) | 115 fns, 3 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,7 +48,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_quic_crypto
 
-// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 // import acr_tls as tls
 
@@ -570,6 +570,85 @@ function acr_quic_crypto__openShortUnmasked(cipher, pkt, u, end, key, iv) {
     return null;
   } else {
     return acr_quic_crypto__quicAeadOpen(cipher, key, w.pnNonce(iv, acr_quic_crypto__unmaskedshortPn(u)), acr_quic_crypto__unmaskedshortHdr(u), al_sub(pkt, acr_quic_crypto__unmaskedshortCtOff(u), end));
+  }
+}
+
+/** Compute 5-byte QUIC HP mask using hp-slot (AES-128-ECB inside SecretSlot) when hp-slot > 0, else hp bytes. */
+// local
+/** @param {bigint} cipher @param {bigint} hpSlot @param {string} hp @param {string} sample @returns {(string | null)} */
+function acr_quic_crypto__hpMaskSlotOrBytes(cipher, hpSlot, hp, sample) {
+  if (((cipher === acr_quic_crypto__cipherAes128Gcm()) &&
+    (hpSlot > 0n) &&
+    al_truthy(secretSlotLiveP(hpSlot)))) {
+    return al_sub((secretSlotAes128Ecb(hpSlot, sample)), 0n, 5n);
+  } else if ((al_len(hp) === acr_quic_crypto__quicKeyLen(cipher))) {
+    return acr_quic_crypto__quicHpMaskFor(cipher, hp, sample);
+  } else {
+    return null;
+  }
+}
+
+/** Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes. */
+/** @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {bigint} hpSlot @param {string} hp @param {bigint} largest @returns {(AcrQuicCrypto__UnmaskedShort | null)} */
+function acr_quic_crypto__unmaskShortSlotCipher(cipher, pkt, pnoff, end, hpSlot, hp, largest) {
+  if (((!((cipher === acr_quic_crypto__cipherAes128Gcm()) ||
+      (cipher === acr_quic_crypto__cipherAes256Gcm()) ||
+      (cipher === acr_quic_crypto__cipherChacha20Poly1305()))) ||
+    (pnoff < 1n) ||
+    (al_wrap((pnoff + 20n)) > end) ||
+    (end > al_len(pkt)) ||
+    (!((al_at(pkt, 0n) & 128n) === 0n)))) {
+    return null;
+  } else {
+    const mask = acr_quic_crypto__hpMaskSlotOrBytes(cipher, hpSlot, hp, al_sub(pkt, al_wrap((pnoff + 4n)), al_wrap((pnoff + 20n))));
+    if ((mask === null)) {
+      return null;
+    } else {
+      const b0 = (al_at(pkt, 0n) ^ (al_at(mask, 0n) & 31n));
+      const pnlen = al_wrap(((b0 & 3n) + 1n));
+      const pnraw = w.xorBytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1n, al_wrap((1n + pnlen))));
+      const pn = w.pnDecode(largest, w.beInt(pnraw, 0n, al_len(pnraw), 0n), al_wrap((8n * pnlen)));
+      const hdr = (w.b1(b0) + al_sub(pkt, 1n, pnoff) + pnraw);
+      return acr_quic_crypto__makeUnmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0);
+    }
+  }
+}
+
+/** Authenticate and decrypt a previously unmasked 1-RTT packet reading the AEAD key directly from key-slot. */
+/** @param {bigint} cipher @param {string} pkt @param {AcrQuicCrypto__UnmaskedShort} u @param {bigint} end @param {bigint} keySlot @param {string} iv @returns {(string | null)} */
+function acr_quic_crypto__openShortSlotUnmasked(cipher, pkt, u, end, keySlot, iv) {
+  if (((keySlot <= 0n) || (!al_truthy(secretSlotLiveP(keySlot))) || (!(al_len(iv) === 12n)))) {
+    return null;
+  } else {
+    return secretSlotAeadOpen(
+      acr_quic_crypto__quicSlotAlg(cipher),
+      keySlot,
+      w.pnNonce(iv, acr_quic_crypto__unmaskedshortPn(u)),
+      acr_quic_crypto__unmaskedshortHdr(u),
+      al_sub(pkt, acr_quic_crypto__unmaskedshortCtOff(u), end)
+    );
+  }
+}
+
+/**
+ * Build a protected 1-RTT short header packet reading the AEAD key directly from key-slot (and AES-128 HP
+ * from hp-slot when > 0), with zero GC-heap AEAD key copy.
+ */
+/** @param {bigint} cipher @param {bigint} phase @param {string} dcid @param {bigint} pn @param {bigint} largestAcked @param {string} payload @param {bigint} keySlot @param {string} iv @param {bigint} hpSlot @param {string} hp @returns {string} */
+function acr_quic_crypto__protectShortSlotCipher(cipher, phase, dcid, pn, largestAcked, payload, keySlot, iv, hpSlot, hp) {
+  const pnlen = w.pnEncodeLen(pn, largestAcked);
+  const hdr = (w.b1((64n | (al_wrap(((phase & 1n) << 2n)) | al_wrap((pnlen - 1n))))) + dcid + w.pnBytes(pn, pnlen));
+  const pnoff = al_wrap((1n + al_len(dcid)));
+  const pl = w.padMin(payload, al_wrap((4n - pnlen)));
+  const ct = secretSlotAeadSeal(acr_quic_crypto__quicSlotAlg(cipher), keySlot, w.pnNonce(iv, pn), hdr, pl);
+  const soff = al_wrap((4n - pnlen));
+  const mask = acr_quic_crypto__hpMaskSlotOrBytes(cipher, hpSlot, hp, al_sub(ct, soff, al_wrap((soff + 16n))));
+  if ((mask === null)) {
+    return "";
+  } else {
+    const b0 = (al_at(hdr, 0n) ^ (al_at(mask, 0n) & 31n));
+    const pnm = w.xorBytes(al_sub(hdr, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1n, al_wrap((1n + pnlen))));
+    return (w.b1(b0) + al_sub(hdr, 1n, pnoff) + pnm + ct);
   }
 }
 

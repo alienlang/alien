@@ -1056,7 +1056,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Translate a list of Alien type expressions into Kotlin type strings.
 [[nodiscard]] AlVal xar_kt_render_type_list(auto tys, auto kw, auto env, auto stbl, auto tpset, auto acc) {
-  if (al_is_null(tys)) {
+  if (!al_is_pair(tys)) {
     return al_reverse(acc);
   } else {
     return xar_kt_render_type_list(
@@ -1654,7 +1654,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Render a list of infix operands in Kotlin with precedence-safe parenthesization.
 // local
 [[nodiscard]] AlVal xar_kt_render_infix_args(auto xs, auto env, auto stbl, auto acc) {
-  if (al_is_null(xs)) {
+  if (!al_is_pair(xs)) {
     return al_reverse(acc);
   } else {
     return xar_kt_render_infix_args(

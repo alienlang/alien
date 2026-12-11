@@ -1293,7 +1293,7 @@ func init() {
 			xarLRenderTypeList,
 			tys(kw, env, stbl, tpset, acc),
 			func() any {
-				if (tys == nil) {
+				if (!pairp(tys)) {
 					return reverse(acc)
 				} else {
 					return xarLRenderTypeList(
@@ -1577,9 +1577,9 @@ func init() {
 			xarLBodyValuesArity,
 			body(),
 			func() any {
-				if (body == nil) {
+				if (!pairp(body)) {
 					return 0
-				} else if (alTail(body) == nil) {
+				} else if (!pairp(alTail(body))) {
 					return xarLExprValuesArity(alHead(body))
 				} else {
 					return xarLBodyValuesArity(alTail(body))
@@ -2486,7 +2486,26 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 			alEqual(hn, "match") ||
 			alEqual(hn, "recv-match") ||
 			alEqual(hn, "setq") ||
-			alEqual(hn, "while"))(xarGoRenderIife(expr, env, stbl)),
+			alEqual(hn, "while"))(
+			func() any {
+				if (alEqual(hn, "setq") && (!((xarProperListLen(args) == 2) && symbolp(alHead(args))))) {
+					return "nil"
+				} else if (alTruthy(xarStrEq2(hn, "mv-let", "bind")) && (!(pairp(args) && pairp(alTail(args))))) {
+					return "nil"
+				} else if ((alEqual(hn, "let") ||
+						alEqual(hn, "par-let") ||
+						alEqual(hn, "let*") ||
+						alEqual(hn, "case") ||
+						alEqual(hn, "match") ||
+						alEqual(hn, "recv-match") ||
+						alEqual(hn, "while")) &&
+					(!pairp(args))) {
+					return "nil"
+				} else {
+					return xarGoRenderIife(expr, env, stbl)
+				}
+			}(),
+		),
 		(xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)),
 		(xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)),
 		t(xarGoRenderUserCall(hn, args, env, stbl)),

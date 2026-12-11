@@ -2966,7 +2966,7 @@ func xaAcrReactorUringSubmitRoutines() any {
 														[]any{
 															alSym("and"),
 															[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 16},
-															255,
+															65535,
 														},
 														alSym("owner"),
 													},
@@ -3301,7 +3301,12 @@ func xaAcrReactorUringSubmitRoutines() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("or"), []any{alSym("=="), alSym("r"), 0}, []any{alSym("=="), alSym("sp"), 0}},
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("r"), 0},
+						[]any{alSym("=="), alSym("sp"), 0},
+						[]any{alSym("u>="), alSym("fd"), 65536},
+					},
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
@@ -3465,6 +3470,7 @@ func xaAcrReactorUringWatchRoutines() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("if"), []any{alSym("u>="), alSym("fd"), 65536}, []any{alSym("ret"), 0}},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -4222,7 +4228,7 @@ func xaAcrReactorUringHarvestRoutines() any {
 										[]any{
 											alSym("and"),
 											[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 16},
-											255,
+											65535,
 										},
 										alSym("owner"),
 									},

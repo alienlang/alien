@@ -951,13 +951,24 @@ private fun xaAirRtW1sRtGcRunInitOldStmt(acrPoolP: Any?): Any? {
                 "let*",
                 listOf(
                     listOf(
-                        "init_osz",
+                        "init0",
                         "i64",
                         listOf(
                             "if",
                             listOf("and", listOf("!=", listOf("tc-load", "sandbox"), 2L), listOf("u>=", "nsz", 1048576L)),
                             listOf("shl", "nsz", 1L),
                             listOf("if", listOf("u<", "nsz", 65536L), 65536L, "nsz")
+                        )
+                    ),
+                    listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
+                    listOf(
+                        "init_osz",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("and", listOf(">", "mcap", 0L), listOf("u>", "init0", "mcap")),
+                            "mcap",
+                            "init0"
                         )
                     ),
                     listOf("m", "i64", listOf("call", "rt_acr_old_alloc", "init_osz"))
@@ -994,13 +1005,24 @@ private fun xaAirRtW1sRtGcRunInitOldStmt(acrPoolP: Any?): Any? {
                 "let*",
                 listOf(
                     listOf(
-                        "init_osz",
+                        "init0",
                         "i64",
                         listOf(
                             "if",
                             listOf("and", listOf("!=", listOf("tc-load", "sandbox"), 2L), listOf("u>=", "nsz", 1048576L)),
                             listOf("shl", "nsz", 1L),
                             listOf("if", listOf("u<", "nsz", 65536L), 65536L, "nsz")
+                        )
+                    ),
+                    listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
+                    listOf(
+                        "init_osz",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("and", listOf(">", "mcap", 0L), listOf("u>", "init0", "mcap")),
+                            "mcap",
+                            "init0"
                         )
                     ),
                     listOf("m", "i64", listOf("sys", "mmap", 0L, "init_osz", 3L, 34L, -1L, 0L))
@@ -2448,6 +2470,27 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
                                     )
                                 )
                             )
+                        )
+                    )
+                ),
+                listOf(
+                    "let",
+                    listOf(listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap"))),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf(">", "mcap", 0L),
+                            listOf("u>", listOf("+", listOf("-", "final_to", "new_old"), "extra_need"), "mcap")
+                        ),
+                        listOf(
+                            "progn",
+                            listOf(
+                                "if",
+                                listOf("u>", listOf("-", "final_to", "new_old"), "mcap"),
+                                listOf("tc-store", "old-end", "final_to")
+                            ),
+                            listOf("call-void", "rt_gc_oom")
                         )
                     )
                 )
@@ -5749,7 +5792,18 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                             listOf("and", "cap_raw", -4096L)
                         )
                     ),
-                    listOf("cap", "i64", listOf("if", listOf("u>", "min_k", "cap0"), "min_k", "cap0")),
+                    listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
+                    listOf(
+                        "cap1",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("and", listOf(">", "mcap", 0L), listOf("u<", "mcap", "cap0")),
+                            "mcap",
+                            "cap0"
+                        )
+                    ),
+                    listOf("cap", "i64", listOf("if", listOf("u>", "min_k", "cap1"), "min_k", "cap1")),
                     listOf("keep1", "i64", listOf("if", listOf("u<", "keep0", "cap"), "keep0", "cap")),
                     listOf("keep", "i64", listOf("if", listOf("u<", "keep1", "min_k"), "min_k", "keep1"))
                 ),
@@ -5892,7 +5946,13 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                             65536L
                         )
                     ),
+                    listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
                     listOf("new_sz", "i64", listOf("if", listOf("u<", "cur_sz", 65536L), 65536L, "cur_sz"))
+                ),
+                listOf(
+                    "if",
+                    listOf("and", listOf(">", "mcap", 0L), listOf("u>", "need", "mcap")),
+                    listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
                 ),
                 listOf(
                     "while",
@@ -5903,6 +5963,11 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                         listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
                     ),
                     listOf("set!", "new_sz", listOf("shl", "new_sz", 1L))
+                ),
+                listOf(
+                    "if",
+                    listOf("and", listOf(">", "mcap", 0L), listOf("u>", "new_sz", "mcap")),
+                    listOf("set!", "new_sz", "mcap")
                 ),
                 listOf(
                     "if",
@@ -8171,6 +8236,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart17(): Any? {
             "->",
             listOf("i64"),
             listOf("attrs", "noguard"),
+            listOf("if", listOf(">", listOf("call", "rt_w1s_max_heap_cap"), 0L), listOf("ret", 0L)),
             listOf(
                 "let",
                 listOf(listOf("ev", "i64", listOf("call", "rt_w1s_env_old_va_cap"))),

@@ -1675,7 +1675,25 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
             (Hn =:= "match") orelse
             (Hn =:= "recv-match") orelse
             (Hn =:= "setq") orelse
-            (Hn =:= "while")))(xar_go_render_iife(Expr, Env, Stbl)), (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_go_render_adt_lit(Hn, Args, Env, Stbl)), (xar_t21a_call_p(Hn, Env, Stbl))(xar_t21a_go_call(Hn, Args, Env, Stbl)), t(xar_go_render_user_call(Hn, Args, Env, Stbl))]
+            (Hn =:= "while")))(case ((Hn =:= "setq") andalso
+            (not ((xar_proper_list_len(Args) =:= 2) andalso is_atom(al_car(Args))))) of
+            true -> "nil";
+            false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))))) of
+                true -> "nil";
+                false -> case (((Hn =:= "let") orelse
+                        (Hn =:= "par-let") orelse
+                        (Hn =:= "let*") orelse
+                        (Hn =:= "case") orelse
+                        (Hn =:= "match") orelse
+                        (Hn =:= "recv-match") orelse
+                        (Hn =:= "while")) andalso
+                    (not (is_list(Args) andalso Args =/= []))) of
+                    true -> "nil";
+                    false -> xar_go_render_iife(Expr, Env, Stbl)
+                end
+            end
+        end), (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_go_render_adt_lit(Hn, Args, Env, Stbl)), (xar_t21a_call_p(Hn, Env, Stbl))(xar_t21a_go_call(Hn, Args, Env, Stbl)), t(xar_go_render_user_call(Hn, Args, Env, Stbl))]
     ).
 
 %% Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
@@ -2920,7 +2938,7 @@ al_toplevel() ->
         [def(
             'xar-l-render-type-list',
             tys(kw, env, stbl, tpset, acc),
-            case (tys =:= nil orelse tys =:= []) of
+            case (not (is_list(tys) andalso tys =/= [])) of
                 true -> lists:reverse(acc);
                 false ->
                     xar_l_render_type_list(
@@ -2949,9 +2967,9 @@ al_toplevel() ->
         [def(
             'xar-l-body-values-arity',
             body(),
-            case (body =:= nil orelse body =:= []) of
+            case (not (is_list(body) andalso body =/= [])) of
                 true -> 0;
-                false -> case al_null(al_cdr(body)) of
+                false -> case (not al_pairp(al_cdr(body))) of
                     true -> xar_l_expr_values_arity(al_car(body));
                     false -> xar_l_body_values_arity(al_cdr(body))
                 end

@@ -732,10 +732,19 @@ def xae_test_t15_mrev_om4d_om5():
                         (
                             (
                                 (
-                                    xae_assert_err(
-                                        "t15-om5-rec-assoc-any-rt-guard-rej",
-                                        "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))\n       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))\n       (def (unw2 c :where (Seq c)) ((x c) (r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))\n       (def id ((x any)) -> any x)\n       (unw2 5 (id (map ':e 3 ':x 5)))",
-                                        xae_make_env()
+                                    (
+                                        xae_assert_run(
+                                            "t15-ctrl-cond-match-some-infer",
+                                            "(trait (Conv a b) (conv ((x a)) -> b))\n       (impl (Conv i64 str) (def conv ((x i64)) -> str (cat \"i:\" (str x))))\n       (impl (Conv str i64) (def conv ((x str)) -> i64 (len x)))\n       (data BoxI (BI (v i64)))\n       (def fc ((b bool) (x i64) (y i64)) -> str (conv (cond (b x) (t y))))\n       (def fis ((x (? i64))) -> str (if-some (v x) (conv v) \"none\"))\n       (def fws ((x (? i64))) -> (? str) (when-some (v x) (conv v)))\n       (def fma ((b BoxI)) -> str (match b ((BI v) (conv v))))\n       (def fim ((b BoxI)) -> str (if-match (BI v) b (conv v) \"none\"))\n       (def fwm ((b BoxI)) -> (? str) (when-match (BI v) b (conv v)))\n       (def fme ((k i64) (x i64) (y i64)) -> str (conv (match k (1 x) (_ y))))\n       (list (fc t 5 6) (fis nil) (fis 5) (fws nil) (fws 5) (fma (BI 5)) (fim (BI 5)) (fwm (BI 5)) (fme 1 5 6))",
+                                            ["i:5", "none", "i:5", None, "i:5", "i:5", "i:5", "i:5", "i:5"],
+                                            xae_make_env()
+                                        )
+                                        if al_truthy(xae_assert_err(
+                                            "t15-om5-rec-assoc-any-rt-guard-rej",
+                                            "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))\n       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))\n       (def (unw2 c :where (Seq c)) ((x c) (r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))\n       (def id ((x any)) -> any x)\n       (unw2 5 (id (map ':e 3 ':x 5)))",
+                                            xae_make_env()
+                                        ))
+                                        else None
                                     )
                                     if al_truthy(xae_assert_err_msg(
                                         "t15-om5-rec-assoc-lit-static-rej",

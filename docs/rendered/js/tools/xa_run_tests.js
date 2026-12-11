@@ -3187,6 +3187,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       xrtAlnScript(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", [
+      repo,
+      needCd,
+      "p9a64lib",
+      xrtAlnScript(repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "m8-simd-copy-bce-a64", "", [
       repo,
       needCd,

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 91 fns, 16 structs | 28 effectful]
+% [Alien pure view (erlang) | 92 fns, 16 structs | 28 effectful]
 -module(acr_h2_conn).
 -export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_note_open/1, srv_on_rst/2, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
 
@@ -357,30 +357,31 @@ no_ws_loop(S, I, N) ->
             end
     end.
 
-%% Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
-% local
-% -spec authority_loop(string(), integer(), integer()) -> boolean().
-authority_loop(S, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false ->
-            C = al_at(S, I),
-            case ((C =:= 32) orelse
-                (C =:= 9) orelse
-                (C =:= 64) orelse
-                (C =:= 47) orelse
-                (C =:= 63) orelse
-                (C =:= 35)) of
-                true -> nil;
-                false -> authority_loop(S, al_wrap((I + 1)), N)
-            end
-    end.
-
-%% Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+%% Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
 % local
 % -spec authority_ok(string()) -> boolean().
 authority_ok(S) ->
-    case (al_len(S) > 0) of true -> authority_loop(S, 0, al_len(S)); false -> nil end.
+    case (al_len(S) > 0) of true -> http1_lex:valid_host_value_p(S); false -> nil end.
+
+%% Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+% local
+% -spec has_port_p(string()) -> boolean().
+has_port_p(A) ->
+    N = al_len(A),
+    case (N =:= 0) of
+        true -> nil;
+        false -> case (al_at(A, 0) =:= 91) of
+            true -> Rb = bytes_find_byte(A, 1, 93),
+            ((Rb > 1) andalso (al_wrap((Rb + 2)) < N) andalso (al_at(A, al_wrap((Rb + 1))) =:= 58));
+            false -> (bytes_find_byte(A, 0, 58) > 0)
+        end
+    end.
+
+%% Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
+% local
+% -spec forbidden_trailer_p(string()) -> boolean().
+forbidden_trailer_p(K) ->
+    ((K =:= "content-length") orelse (K =:= "host") orelse (K =:= "te")).
 
 %% Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
 % local
@@ -612,19 +613,22 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
                         end;
                         false -> case al_truthy(conn_specific_hdr_p(K)) of
                             true -> ph_fail(Ph, ("connection-specific header " ++ K));
-                            false -> case (K =:= "te") of
-                                true -> case ((not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
-                                    true -> ph_fail(Ph, "TE other than single trailers");
-                                    false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
-                                end;
-                                false -> case ((Mode =:= 0) andalso (K =:= "host")) of
-                                    true -> case (maps:is_key("host", Frags) orelse (not al_truthy(authority_ok(V)))) of
-                                        true -> ph_fail(Ph, "duplicate or invalid host header");
+                            false -> case ((Mode =:= 2) andalso al_truthy(forbidden_trailer_p(K))) of
+                                true -> ph_fail(Ph, ("forbidden trailer header " ++ K));
+                                false -> case (K =:= "te") of
+                                    true -> case ((not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
+                                        true -> ph_fail(Ph, "TE other than single trailers");
                                         false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
                                     end;
-                                    false -> case (K =:= "content-length") of
-                                        true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
-                                        false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                    false -> case ((Mode =:= 0) andalso (K =:= "host")) of
+                                        true -> case (maps:is_key("host", Frags) orelse (not al_truthy(authority_ok(V)))) of
+                                            true -> ph_fail(Ph, "duplicate or invalid host header");
+                                            false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                        end;
+                                        false -> case (K =:= "content-length") of
+                                            true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
+                                            false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                        end
                                     end
                                 end
                             end
@@ -649,9 +653,13 @@ finish_parsed_headers(Ph, Mode, Seen) ->
         false -> ""
     end,
     case (Mode =:= 1) of
-        true -> case (h2parsedheaders_status(Ph) < 100) of
+        true -> St = h2parsedheaders_status(Ph),
+        case (St < 100) of
             true -> ph_fail(Ph, "missing or invalid :status");
-            false -> Ph
+            false -> case ((h2parsedheaders_clen(Ph) >= 0) andalso ((St < 200) orelse (St =:= 204))) of
+                true -> ph_fail(Ph, "content-length forbidden on 1xx/204 response");
+                false -> Ph
+            end
         end;
         false -> case (Mode =:= 2) of
             true -> Ph;
@@ -662,7 +670,9 @@ finish_parsed_headers(Ph, Mode, Seen) ->
                     (not al_truthy(ascii_ci_eq(Auth, HostV)))) of
                     true -> ph_fail(Ph, "conflicting :authority and host");
                     false -> case (Method =:= "CONNECT") of
-                        true -> case (maps:is_key(":scheme", Seen) orelse maps:is_key(":path", Seen) orelse (al_len(Auth) =:= 0)) of
+                        true -> case (maps:is_key(":scheme", Seen) orelse
+                            maps:is_key(":path", Seen) orelse
+                            (not al_truthy(has_port_p(Auth)))) of
                             true -> ph_fail(Ph, "malformed CONNECT request");
                             false -> Ph
                         end;
@@ -1452,11 +1462,11 @@ resp_strip_early_hints(Headers) ->
 % -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
 srv_send_resp(Writer, Sid, Status, Headers, Body) ->
     begin
-        _XarT18Tmp486 = resp_early_hints_info(Status, Headers),
-        case (_XarT18Tmp486 =:= nil orelse _XarT18Tmp486 =:= false) of
+        _XarT18Tmp492 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp492 =:= nil orelse _XarT18Tmp492 =:= false) of
             true -> nil;
             false ->
-                Info = _XarT18Tmp486,
+                Info = _XarT18Tmp492,
                 (Writer ! {h2wsendinfo, Sid, Info})
         end
     end,

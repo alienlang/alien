@@ -1456,7 +1456,7 @@ function xarSplitTypedParam(item) {
   if ((pairp(item) && symbolp(head(item)) && pairp(tail(item)))) {
     if ((tail(tail(item)) === null)) {
       return [head(item), true, head(tail(item)), null, null];
-    } else if ((tail(tail(tail(item))) === null)) {
+    } else if ((pairp(tail(tail(item))) && (tail(tail(tail(item))) === null))) {
       return [head(item), true, head(tail(item)), true, head(tail(tail(item)))];
     } else {
       return [sym("_"), null, null, null, null];
@@ -1715,7 +1715,7 @@ function xarStripBlkCmtsList(xs, acc) {
 
 /** Render a list of Alien type expressions into target-language type strings in order. */
 function xarRenderTypeListIn(tys, lang, kw, env, stbl, acc) {
-  if ((tys === null)) {
+  if ((!pairp(tys))) {
     return reverse(acc);
   } else {
     return xarRenderTypeListIn(tail(tys), lang, kw, env, stbl, cons(xarRenderTypeIn(head(tys), lang, kw, env, stbl), acc));
@@ -2145,7 +2145,7 @@ function xarStructFields(form, stbl) {
 
 /** Strip optional type annotations from struct/variant field specs, returning bare field name symbols. */
 function xarFieldNamesLoop(fields, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [fnm, _has, _ty] = xarSplitTypedItem(head(fields));
@@ -2155,7 +2155,7 @@ function xarFieldNamesLoop(fields, acc) {
 
 /** Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs. */
 function xarFieldTysLoop(fields, tpset, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fnm, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -2537,7 +2537,7 @@ function xarPrescanExprLoop(stk, sx, jt, sp, pm, io) {
  * name.
  */
 function xarDataFieldsHaveNameP(fields, target, kw) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return null;
   } else {
     const [fsym, _has, _ty] = xarSplitTypedItem(head(fields));
@@ -2552,7 +2552,7 @@ function xarDataFieldsHaveNameP(fields, target, kw) {
 
 /** Check whether any variant of an ADT already uses a candidate discriminant property name. */
 function xarDataVariantsHaveFieldP(variants, target, kw) {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return null;
   } else {
     const v = head(variants);
@@ -2586,7 +2586,7 @@ function xarDataPickDtag(variants) {
  * `Box<T>`.
  */
 function xarDataSelfFlags(fields, tlow, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -2976,7 +2976,7 @@ function xarModAddStructDefNames(mdefs, slow, fnames) {
  * module's definition set.
  */
 function xarModAddDataVarDefs(mdefs, variants) {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return mdefs;
   } else {
     const v = head(variants);
@@ -3063,7 +3063,7 @@ function xarDataVarRaws(vs, acc) {
  * flags, and PascalCase base.
  */
 function xarPrescanDataVariants(tlow, variants, stbl, cases, modPfx) {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return stbl;
   } else {
     const v = head(variants);
@@ -3540,7 +3540,7 @@ function xarTraitPascal(traw, stbl, kw) {
  * parameters, and ADT variants.
  */
 function xarPrescanTypeHdrsLoop(forms, stbl, cases, modPfx) {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return stbl;
   } else {
     const f = head(forms);
@@ -3699,7 +3699,7 @@ function xarModCtxApplyImport(ctx, f, stbl) {
  * registering struct accessors.
  */
 function xarPrescanTypeFieldsLoop(forms, stbl, modCtx, modPfx) {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return stbl;
   } else {
     const f = head(forms);
@@ -3763,7 +3763,7 @@ function xarPrescanParamPreds(ps, acc) {
  * across top-level and module bodies.
  */
 function xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx) {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return [df, st, ef, sx, jt, sp, pm, stbl, io];
   } else {
     const f = head(forms);

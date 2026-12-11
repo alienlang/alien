@@ -574,6 +574,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "a64-lse",
     "a64-dotprod",
     "gc-size",
+    "gc-max-heap",
     "fp-contract",
     "acr",
     "runtime-set",
@@ -1502,6 +1503,23 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     );
   } else if (!al_is_null(xac_debug_info_err(opts))) {
     return xac_err_opts(opts, "cli", xac_debug_info_err(opts), int64_t{1}, t0);
+  } else if ((!(al_is_null(al_get(opts, "gc-max-heap")))) && al_truthy(xac_wasm_target_p(opts))) {
+    return xac_err_opts(
+      opts,
+      "cli",
+      "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+      int64_t{1},
+      t0
+    );
+  } else if ((!(al_is_null(al_get(opts, "gc-max-heap")))) &&
+    (al_truthy(xac_obj_mode_p(opts)) || (!al_truthy(xac_elf_exe_target_p(opts))))) {
+    return xac_err_opts(
+      opts,
+      "cli",
+      "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+      int64_t{1},
+      t0
+    );
   } else if (al_is_null(file_p) && al_is_null(man_p)) {
     return xac_err_opts(
       opts,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5477,12 +5477,54 @@ fn xa_be_wasm_scfg_emit_range(blks: Val, cur: Val, hdr_bi: Val, end_bi: Val, nlb
 }
 
 /// Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+/// Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
 // local
-fn xa_be_wasm_scfg_emit_inner_loop(blks: Val, bi: Val, le: Val, nlbl: Val, stgts: Val, inlif: Val, iskip: Val, ls_base: Val, fx: Val, mc: Val, acc: Val) -> Val {
+fn xa_be_wasm_hoist_iv_aliases(ks: Val, aff: Val, iv_nm: Val, tiv32: Val, bm: Val) -> Val {
+    if ks.is_none() {
+        bm
+    } else {
+        let k = head(ks);
+        let ap = aff.get(k);
+        xa_be_wasm_hoist_iv_aliases(tail(ks), aff, iv_nm, tiv32, if ((!ap.is_none()) && (head(ap) == iv_nm) && (tail(ap) == 0)) {
+            map_put(bm, k, tiv32)
+        } else {
+            bm
+        })
+    }
+}
+
+/// Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
+// local
+fn xa_be_wasm_hoist_b32_bases(hlst: Val, slots: Val, bm: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (hlst.is_none() || slots.is_none()) {
+        vec![bm, acc, mc]
+    } else {
+        let bsym = nth(0, head(hlst));
+        let bnm = bsym.to_string();
+        if (!bm.get(bnm).is_none()) {
+            xa_be_wasm_hoist_b32_bases(tail(hlst), slots, bm, fx, mc, acc)
+        } else {
+            let r = xa_be_wasm_op(vec![sym("var"), bsym], 126, None, fx, mc, acc);
+            let a1 = xa_obj_wasm_local_set(head(slots), xa_obj_wasm_op(167, head(r)));
+            xa_be_wasm_hoist_b32_bases(tail(hlst), tail(slots), map_put(bm, bnm, head(slots)), fx, tail(r), a1)
+        }
+    }
+}
+
+// local
+fn xa_be_wasm_scfg_emit_inner_loop(blks: Val, bi: Val, le: Val, nlbl: Val, stgts: Val, inlif: Val, iskip: Val, ls_base: Val, fx: Val, mc: Val, acc: Val, iv_sym: Val) -> Val {
     let ls2 = cons(cons(sym("loop"), bi), ls_base);
     let a2 = xa_obj_wasm_loop(64, acc);
-    let opn = xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, a2);
-    let rr = xa_be_wasm_scfg_emit_range(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx, mc, tail(opn));
+    let iv_r = if ((!iv_sym.is_none()) && (!fx.get("tiv32").is_none())) {
+        {
+            let r = xa_be_wasm_op(vec![sym("var"), iv_sym], 126, None, fx, mc, a2);
+            cons(xa_obj_wasm_local_set(fx.get("tiv32"), xa_obj_wasm_op(167, head(r))), tail(r))
+        }
+    } else {
+        cons(a2, mc)
+    };
+    let opn = xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, head(iv_r));
+    let rr = xa_be_wasm_scfg_emit_range(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx, tail(iv_r), tail(opn));
     let ls_end = nth(0, rr);
     if (pairp(ls_end) && al_eq(head(head(ls_end)), sym("loop")) && (tail(head(ls_end)) == bi)) {
         cons(xa_obj_wasm_end(nth(1, rr)), nth(2, rr))
@@ -5518,9 +5560,37 @@ pub fn xa_be_wasm_scfg_emit_guarded_loop(blks: Val, bi: Val, le: Val, lend: Val,
         }
     };
     let vp_fast = xa_be_wasm_lh_merge_map(map_keys(fvp), fvp, vp0);
-    let fx_fast = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
-    let rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, tail(gr), a_if);
-    let rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)));
+    let can_b32 = (fx.get("b32-map").is_none() && ((!fx.get("tb32a").is_none()) && pairp(hlst)));
+    let hb = if al_truthy(&(can_b32)) {
+        xa_be_wasm_hoist_b32_bases(hlst, vec![fx.get("tb32a"), fx.get("tb32b")], HashMap::new(), fx, tail(gr), a_if)
+    } else {
+        vec![None, a_if, tail(gr)]
+    };
+    let iv_sym = (if al_truthy(&(can_b32)) { nth(1, head(hlst)) } else { None });
+    let aff0 = {
+        let sp = fx.get("mchk-span");
+        if sp.is_none() {
+            None
+        } else {
+            sp.get("aff")
+        }
+    };
+    let bm1 = if (al_truthy(&(can_b32)) && (!iv_sym.is_none()) && (!fx.get("tiv32").is_none())) {
+        {
+            let bm0 = map_put(nth(0, hb), iv_sym.to_string(), fx.get("tiv32"));
+            if aff0.is_none() {
+                bm0
+            } else {
+                xa_be_wasm_hoist_iv_aliases(map_keys(aff0), aff0, iv_sym.to_string(), fx.get("tiv32"), bm0)
+            }
+        }
+    } else {
+        nth(0, hb)
+    };
+    let fx_fast0 = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
+    let fx_fast = (if (!bm1.is_none()) { map_put(fx_fast0, "b32-map", bm1) } else { fx_fast0 });
+    let rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, nth(2, hb), nth(1, hb), iv_sym);
+    let rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)), None);
     let a_end = xa_obj_wasm_end(head(rs));
     let cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end);
     vec![head(cl), tail(cl), tail(rs)]

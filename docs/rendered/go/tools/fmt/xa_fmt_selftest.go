@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 45 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 46 effectful]
 // effects: sys-exec=21
 package alien
 
@@ -2868,6 +2868,20 @@ func xafStSpliceLiterals() any {
 	)
 }
 
+// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+// local
+// !caps: (!io !fs-ro !try)
+func xafStIoErrors() any {
+	okDir, msgDir := xafReadSourceSafe("/tmp")
+	okMiss, msgMiss := xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
+	ok := ((okDir == nil) &&
+		(stringFind(msgDir, "directory", 0) >= 0) &&
+		(okMiss == nil) &&
+		(stringFind(msgMiss, "not found", 0) >= 0))
+	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "io-errors-clean-no-backtrace"))
+	return ok
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 func xafRunSelfTest() any {
@@ -2877,6 +2891,7 @@ func xafRunSelfTest() any {
 		xafStCoreReader(),
 		xafStIndentCanon(),
 		xafStSpliceLiterals(),
+		xafStIoErrors(),
 		xafStAtomicGuards(),
 		xafStShebangEofStdout(),
 		xafStCliDiscoveryModes(),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 118 fns, 8 structs | 0 effectful]
+// [Alien pure view (js) | 131 fns, 10 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,7 +55,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_sansio_core
 
-// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
 // import result as r
 
@@ -153,6 +153,48 @@ function acr_tls_sansio_core__sansioStageCvDone() {
 /** @returns {bigint} */
 function acr_tls_sansio_core__sansioStageReady() {
   return 6n;
+}
+
+/** HelloRetryRequest processed and ClientHello2 emitted (forbids any second HRR per RFC 8446 Section 4.1.4). */
+/** @returns {bigint} */
+function acr_tls_sansio_core__sansioStageHrrSent() {
+  return 7n;
+}
+
+/** Server CertificateRequest (mTLS, type 13) received after EncryptedExtensions. */
+/** @returns {bigint} */
+function acr_tls_sansio_core__sansioStageCrDone() {
+  return 8n;
+}
+
+/** Pure guard (Lean-extracted): HelloRetryRequest is permitted ONLY in stage CH_SENT (single-HRR invariant). */
+/** @param {bigint} stage @returns {boolean} */
+function acr_tls_sansio_core__sansioHrrStageOkP(stage) {
+  return al_bool((stage === acr_tls_sansio_core__sansioStageChSent()));
+}
+
+/** Pure guard (Lean-extracted): TLS 1.3 outer record length rlen and u16 header length wlen lie within RFC 8446 bounds. */
+/** @param {bigint} rlen @param {bigint} wlen @returns {boolean} */
+function acr_tls_sansio_core__sansioRecordLenOkP(rlen, wlen) {
+  return (
+    al_bool((rlen >= 22n)) &&
+    (
+      al_bool((rlen <= 16645n)) &&
+      (
+        al_bool((al_wrap((5n + wlen)) === rlen)) &&
+        al_bool((wlen <= acr_tls_sansio_core__maxCiphertext()))
+      )
+    )
+  );
+}
+
+/** Opt-in mTLS client identity (leaf X.509 DER certificate and 32-byte Ed25519 private seed). */
+class AcrTlsSansioCore__SansIoClientCred {
+  constructor(certDer, ed25519Seed) {
+    this.certDer = certDer;
+    this.ed25519Seed = ed25519Seed;
+    Object.freeze(this);
+  }
 }
 
 /** Hard resource caps aligned with RFC 8446 and os_net_tls_native. */
@@ -287,9 +329,9 @@ function AcrTlsSansioCore__SansStepRetry(ctx, code) { return { tag: "AcrTlsSansi
 /** @param {bigint} ctxId @param {string} code @returns {AcrTlsSansioCore__SansIoStep} */
 function AcrTlsSansioCore__SansStepFatal(ctxId, code) { return { tag: "AcrTlsSansioCore__SansStepFatal", ctxId, code }; }
 
-/** Internal unpacked handshake progress blob (zero plaintext secret keys). */
+/** Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx). */
 class AcrTlsSansioCore__HsState {
-  constructor(stage, kexHybrid, hsRxSeq, wrappedSec, transcript, fragBuf, alpn, certDers, cvPubkey) {
+  constructor(stage, kexHybrid, hsRxSeq, wrappedSec, transcript, fragBuf, alpn, certDers, cvPubkey, crCtx) {
     this.stage = stage;
     this.kexHybrid = kexHybrid;
     this.hsRxSeq = hsRxSeq;
@@ -299,6 +341,7 @@ class AcrTlsSansioCore__HsState {
     this.alpn = alpn;
     this.certDers = certDers;
     this.cvPubkey = cvPubkey;
+    this.crCtx = crCtx;
     Object.freeze(this);
   }
 }
@@ -627,16 +670,37 @@ function acr_tls_sansio_core__sansioTlsNonce(iv, seq) {
   return strbufToStr(sb_13);
 }
 
-/** Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body). */
+/**
+ * Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body).
+ * Branchless constant-time scan over inner[0..i] tracking the rightmost non-zero byte (ict) and its index (pos).
+ */
 // local
-/** @param {string} inner @param {bigint} i @returns {([bigint, string] | null)} */
-function acr_tls_sansio_core__stripInnerLoop(inner, i) {
+/** @param {string} inner @param {bigint} i @param {bigint} found @param {bigint} ict @param {bigint} pos @returns {[bigint, bigint]} */
+function acr_tls_sansio_core__stripInnerCtLoop(inner, i, found, ict, pos) {
   if ((i < 0n)) {
-    return null;
-  } else if ((al_at(inner, i) === 0n)) {
-    return acr_tls_sansio_core__stripInnerLoop(inner, al_wrap((i - 1n)));
+    return cons(ict, pos);
   } else {
-    return cons(al_at(inner, i), al_sub(inner, 0n, i));
+    const b = al_at(inner, i);
+    const nzM = ((b | al_wrap((0n - b))) >> 60n);
+    const take = ((found ^ -1n) & nzM);
+    const nfound = (found | take);
+    const nict = ((take & b) | ((take ^ -1n) & ict));
+    const npos = ((take & i) | ((take ^ -1n) & pos));
+    return acr_tls_sansio_core__stripInnerCtLoop(inner, al_wrap((i - 1n)), nfound, nict, npos);
+  }
+}
+
+/**
+ * Strictly constant-time RFC 8446 Section 5.4 trailing-zero strip returning (ict . body-len),
+ * or (0 . 0) for empty/all-zero inner plaintext (zero secret-dependent branches; CT-taint audited).
+ */
+/** @param {string} inner @returns {[bigint, bigint]} */
+function acr_tls_sansio_core__sansioStripInnerCt(inner) {
+  const n = al_len(inner);
+  if ((n <= 0n)) {
+    return cons(0n, 0n);
+  } else {
+    return acr_tls_sansio_core__stripInnerCtLoop(inner, al_wrap((n - 1n)), 0n, 0n, 0n);
   }
 }
 
@@ -644,10 +708,11 @@ function acr_tls_sansio_core__stripInnerLoop(inner, i) {
 // local
 /** @param {string} inner @returns {([bigint, string] | null)} */
 function acr_tls_sansio_core__stripInner(inner) {
-  if ((al_len(inner) === 0n)) {
+  const p = acr_tls_sansio_core__sansioStripInnerCt(inner);
+  if ((head(p) === 0n)) {
     return null;
   } else {
-    return acr_tls_sansio_core__stripInnerLoop(inner, al_wrap((al_len(inner) - 1n)));
+    return cons(head(p), al_sub(inner, 0n, tail(p)));
   }
 }
 
@@ -730,7 +795,8 @@ function acr_tls_sansio_core__encodeHsState(hs) {
   const sb_8 = acr_tls_sansio_core__pushLv32(sb_7, acr_tls_sansio_core__hsstateAlpn(hs)); // !unique
   const sb_9 = acr_tls_sansio_core__pushLv32(sb_8, cdBlob); // !unique
   const sb_10 = acr_tls_sansio_core__pushLv32(sb_9, acr_tls_sansio_core__hsstateCvPubkey(hs)); // !unique
-  return strbufToStr(sb_10);
+  const sb_11 = acr_tls_sansio_core__pushLv32(sb_10, acr_tls_sansio_core__hsstateCrCtx(hs)); // !unique
+  return strbufToStr(sb_11);
 }
 
 /** Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string. */
@@ -751,52 +817,41 @@ function acr_tls_sansio_core__decodeHsState(s) {
     const hyb = al_bool((al_at(s, 1n) === 1n));
     const rxSeq = acr_tls_sansio_core__u32BeAt(s, 2n);
     const p1 = acr_tls_sansio_core__readLv32(s, 6n);
-    if ((p1 === null)) {
+    const p2 = ((p1 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p1)));
+    const p3 = ((p2 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p2)));
+    const p4 = ((p3 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p3)));
+    const p5 = ((p4 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p4)));
+    const p6 = ((p5 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p5)));
+    const p7 = ((p6 === null) ? null : acr_tls_sansio_core__readLv32(s, tail(p6)));
+    if (((p1 === null) ||
+      (p2 === null) ||
+      (p3 === null) ||
+      (p4 === null) ||
+      (p5 === null) ||
+      (p6 === null) ||
+      (p7 === null) ||
+      (!(tail(p7) === al_len(s))))) {
       return null;
     } else {
-      const p2 = acr_tls_sansio_core__readLv32(s, tail(p1));
-      if ((p2 === null)) {
+      const __xar_m = acr_tls_sansio_core__decodeDerList(head(p5));
+      if (false) {
         return null;
-      } else {
-        const p3 = acr_tls_sansio_core__readLv32(s, tail(p2));
-        if ((p3 === null)) {
-          return null;
-        } else {
-          const p4 = acr_tls_sansio_core__readLv32(s, tail(p3));
-          if ((p4 === null)) {
-            return null;
-          } else {
-            const p5 = acr_tls_sansio_core__readLv32(s, tail(p4));
-            if ((p5 === null)) {
-              return null;
-            } else {
-              const p6 = acr_tls_sansio_core__readLv32(s, tail(p5));
-              if (((p6 === null) || (!(tail(p6) === al_len(s))))) {
-                return null;
-              } else {
-                const __xar_m = acr_tls_sansio_core__decodeDerList(head(p5));
-                if (false) {
-                  return null;
-                }
-                if (false) {
-                  return acr_tls_sansio_core__makeHsstate(
-                    stage,
-                    hyb,
-                    rxSeq,
-                    head(p1),
-                    head(p2),
-                    head(p3),
-                    head(p4),
-                    ders,
-                    head(p6)
-                  );
-                }
-                return null;
-              }
-            }
-          }
-        }
       }
+      if (false) {
+        return acr_tls_sansio_core__makeHsstate(
+          stage,
+          hyb,
+          rxSeq,
+          head(p1),
+          head(p2),
+          head(p3),
+          head(p4),
+          ders,
+          head(p6),
+          head(p7)
+        );
+      }
+      return null;
     }
   }
 }
@@ -921,45 +976,23 @@ function acr_tls_sansio_core__encodeKeyShareEntry(grp, share) {
   return strbufToStr(sb_4);
 }
 
-/** Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed). */
+/**
+ * Build RFC 8446 ClientHello (CH1 when sel-grp == 0; HRR CH2 with sel-grp key share & optional cookie).
+ * kex-policy: 0 = hybrid-preferred (X25519MLKEM768 + X25519), 1 = hybrid-only, 2 = classic X25519-only.
+ */
 // local
-/** @param {string} chRand @param {string} hybShare @param {string} xShare @param {bigint} kexPolicy @param {string} sni @param {string} alpn @returns {string} */
-function acr_tls_sansio_core__buildClientHello(chRand, hybShare, xShare, kexPolicy, sni, alpn) {
-  const groupsBody = (
-    (kexPolicy === 1n)
-      ? (() => {
-        const sb = strbufNew(4n); // !unique
-        const sb_2 = acr_tls_sansio_core__pushU16Be(sb, 2n); // !unique
-        const sb_3 = acr_tls_sansio_core__pushU16Be(sb_2, acr_tls_sansio_core__grpX25519Mlkem768()); // !unique
-        return strbufToStr(sb_3);
-      })()
-      : (() => {
-        const sb = strbufNew(6n); // !unique
-        const sb_2 = acr_tls_sansio_core__pushU16Be(sb, 4n); // !unique
-        const sb_3 = acr_tls_sansio_core__pushU16Be(sb_2, acr_tls_sansio_core__grpX25519Mlkem768()); // !unique
-        const sb_4 = acr_tls_sansio_core__pushU16Be(sb_3, acr_tls_sansio_core__grpX25519()); // !unique
-        return strbufToStr(sb_4);
-      })()
+/** @param {string} chRand @param {string} hybShare @param {string} xShare @param {bigint} kexPolicy @param {string} sni @param {string} alpn @param {bigint} selGrp @param {string} cookie @returns {string} */
+function acr_tls_sansio_core__buildClientHelloOpts(chRand, hybShare, xShare, kexPolicy, sni, alpn, selGrp, cookie) {
+  const groupsBody = ((kexPolicy === 1n) ? (tc.bytesU16Be(2n) + tc.bytesU16Be(acr_tls_sansio_core__grpX25519Mlkem768())) : ((kexPolicy === 2n) ? (tc.bytesU16Be(2n) + tc.bytesU16Be(acr_tls_sansio_core__grpX25519())) : (tc.bytesU16Be(4n) + (tc.bytesU16Be(acr_tls_sansio_core__grpX25519Mlkem768()) + tc.bytesU16Be(acr_tls_sansio_core__grpX25519())))));
+  const ksEntries = (((selGrp === acr_tls_sansio_core__grpX25519()) || (kexPolicy === 2n)) ? acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519(), xShare) : (((selGrp === acr_tls_sansio_core__grpX25519Mlkem768()) || (kexPolicy === 1n)) ? acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519Mlkem768(), hybShare) : (acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519Mlkem768(), hybShare) + acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519(), xShare))));
+  const ksBody = (tc.bytesU16Be(al_len(ksEntries)) + ksEntries);
+  const ckExt = (
+    (al_len(cookie) === 0n)
+      ? ""
+      : acr_tls_sansio_core__tlsExt(44n, (tc.bytesU16Be(al_len(cookie)) + cookie))
   );
-  const ksEntries = (
-    (kexPolicy === 1n)
-      ? acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519Mlkem768(), hybShare)
-      : (acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519Mlkem768(), hybShare) + acr_tls_sansio_core__encodeKeyShareEntry(acr_tls_sansio_core__grpX25519(), xShare))
-  );
-  const ksBody = (() => {
-    const sb = strbufNew(al_wrap((2n + al_len(ksEntries)))); // !unique
-    const sb_2 = acr_tls_sansio_core__pushU16Be(sb, al_len(ksEntries)); // !unique
-    const sb_3 = strbufPushStrBang(sb_2, ksEntries); // !unique
-    return strbufToStr(sb_3);
-  })();
-  const svBody = (() => {
-    const sb = strbufNew(3n); // !unique
-    const sb_2 = strbufPushByteBang(sb, 2n); // !unique
-    const sb_3 = strbufPushByteBang(sb_2, 3n); // !unique
-    const sb_4 = strbufPushByteBang(sb_3, 4n); // !unique
-    return strbufToStr(sb_4);
-  })();
-  const exts = (acr_tls_sansio_core__buildSniExt(sni) + (acr_tls_sansio_core__tlsExt(43n, svBody) + (acr_tls_sansio_core__tlsExt(10n, groupsBody) + (acr_tls_sansio_core__tlsExt(51n, ksBody) + (acr_tls_sansio_core__buildSigalgsExt() + acr_tls_sansio_core__buildAlpnExt(alpn))))));
+  const svBody = (bytesByte(2n) + (bytesByte(3n) + bytesByte(4n)));
+  const exts = (acr_tls_sansio_core__buildSniExt(sni) + (acr_tls_sansio_core__tlsExt(43n, svBody) + (acr_tls_sansio_core__tlsExt(10n, groupsBody) + (acr_tls_sansio_core__tlsExt(51n, ksBody) + (ckExt + (acr_tls_sansio_core__buildSigalgsExt() + acr_tls_sansio_core__buildAlpnExt(alpn)))))));
   const sb = strbufNew(al_wrap((64n + al_len(exts)))); // !unique
   const sb_2 = strbufPushByteBang(sb, 3n); // !unique
   const sb_3 = strbufPushByteBang(sb_2, 3n); // !unique
@@ -974,6 +1007,13 @@ function acr_tls_sansio_core__buildClientHello(chRand, hybShare, xShare, kexPoli
   const sb_12 = acr_tls_sansio_core__pushU16Be(sb_11, al_len(exts)); // !unique
   const sb_13 = strbufPushStrBang(sb_12, exts); // !unique
   return acr_tls_sansio_core__hsMsg(1n, strbufToStr(sb_13));
+}
+
+/** Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed). */
+// local
+/** @param {string} chRand @param {string} hybShare @param {string} xShare @param {bigint} kexPolicy @param {string} sni @param {string} alpn @returns {string} */
+function acr_tls_sansio_core__buildClientHello(chRand, hybShare, xShare, kexPolicy, sni, alpn) {
+  return acr_tls_sansio_core__buildClientHelloOpts(chRand, hybShare, xShare, kexPolicy, sni, alpn, 0n, "");
 }
 
 /** Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation). */
@@ -1016,20 +1056,11 @@ function acr_tls_sansio_core__parseExtsExact(s, off) {
   }
 }
 
-/** RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes). */
+/** RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel = SHA-256("HelloRetryRequest"). */
 // local
 /** @returns {string} */
 function acr_tls_sansio_core__hrrMagicRandom() {
-  const sb = strbufNew(32n); // !unique
-  const sb_2 = acr_tls_sansio_core__pushU32Be(sb, 3475090804n); // !unique
-  const sb_3 = acr_tls_sansio_core__pushU32Be(sb_2, 3852067089n); // !unique
-  const sb_4 = acr_tls_sansio_core__pushU32Be(sb_3, 3189574658n); // !unique
-  const sb_5 = acr_tls_sansio_core__pushU32Be(sb_4, 510048401n); // !unique
-  const sb_6 = acr_tls_sansio_core__pushU32Be(sb_5, 3265368342n); // !unique
-  const sb_7 = acr_tls_sansio_core__pushU32Be(sb_6, 2060159582n); // !unique
-  const sb_8 = acr_tls_sansio_core__pushU32Be(sb_7, 127797730n); // !unique
-  const sb_9 = acr_tls_sansio_core__pushU32Be(sb_8, 3366466460n); // !unique
-  return strbufToStr(sb_9);
+  return tc.tlsHash(32n, "HelloRetryRequest");
 }
 
 /** True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel. */
@@ -1046,6 +1077,140 @@ function acr_tls_sansio_core__serverRandomBadP(rnd) {
       )
     )
   );
+}
+
+/** Parsed HelloRetryRequest fields (cipher, optional selected-group or 0, optional cookie or ""). */
+class AcrTlsSansioCore__ParsedHrr {
+  constructor(cipher, group, cookie) {
+    this.cipher = cipher;
+    this.group = group;
+    this.cookie = cookie;
+    Object.freeze(this);
+  }
+}
+
+/** Parse and validate an RFC 8446 Section 4.1.4 HelloRetryRequest against kex-policy, or nil. */
+// local
+/** @param {string} msg @param {bigint} kexPolicy @returns {(AcrTlsSansioCore__ParsedHrr | null)} */
+function acr_tls_sansio_core__parseHrr(msg, kexPolicy) {
+  const n = al_len(msg);
+  if (((n < 42n) ||
+    (!(al_at(msg, 0n) === 2n)) ||
+    (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)) ||
+    (!(al_at(msg, 4n) === 3n)) ||
+    (!(al_at(msg, 5n) === 3n)))) {
+    return null;
+  } else {
+    const rnd = al_sub(msg, 6n, 38n);
+    const sidLen = al_at(msg, 38n);
+    const csOff = al_wrap((39n + sidLen));
+    if (((!(al_equal(rnd, acr_tls_sansio_core__hrrMagicRandom()))) ||
+      (!(sidLen === 0n)) ||
+      (al_wrap((csOff + 3n)) > n))) {
+      return null;
+    } else {
+      const cipher = tc.u16BeAt(msg, csOff);
+      const comp = al_at(msg, al_wrap((csOff + 2n)));
+      const exts = acr_tls_sansio_core__parseExtsExact(msg, al_wrap((csOff + 3n)));
+      if (((!(comp === 0n)) ||
+        (acr_tls_sansio_core__cipherToCtag(cipher) === 0n) ||
+        (exts === null) ||
+        (!exts.has(43n)))) {
+        return null;
+      } else {
+        const sv = (exts.get(43n) ?? null);
+        const hasKs = al_bool(exts.has(51n));
+        const hasCk = al_bool(exts.has(44n));
+        const expN = al_wrap((1n + al_wrap(((al_truthy(hasKs) ? 1n : 0n) + (al_truthy(hasCk) ? 1n : 0n)))));
+        const svOk = (
+          al_bool((al_len(sv) === 2n)) &&
+          (al_bool((al_at(sv, 0n) === 3n)) && al_bool((al_at(sv, 1n) === 4n)))
+        );
+        const grp = (
+          al_truthy(hasKs)
+            ? (() => {
+              const ks = (exts.get(51n) ?? null);
+              if ((al_len(ks) === 2n)) {
+                return tc.u16BeAt(ks, 0n);
+              } else {
+                return -1n;
+              }
+            })()
+            : 0n
+        );
+        const grpOk = (
+          al_bool((grp === 0n)) ||
+          (
+            (al_bool((!(kexPolicy === 2n))) && al_bool((grp === acr_tls_sansio_core__grpX25519Mlkem768()))) ||
+            (al_bool((!(kexPolicy === 1n))) && al_bool((grp === acr_tls_sansio_core__grpX25519())))
+          )
+        );
+        const ck = (
+          al_truthy(hasCk)
+            ? (() => {
+              const cb = (exts.get(44n) ?? null);
+              if (((al_len(cb) >= 3n) && (al_wrap((2n + tc.u16BeAt(cb, 0n))) === al_len(cb)))) {
+                return al_sub(cb, 2n, al_len(cb));
+              } else {
+                return null;
+              }
+            })()
+            : ""
+        );
+        if (((!al_truthy(svOk)) ||
+          (!al_truthy(grpOk)) ||
+          (ck === null) ||
+          (!(al_len(exts) === expN)) ||
+          ((!al_truthy(hasKs)) && (!al_truthy(hasCk))))) {
+          return null;
+        } else {
+          return acr_tls_sansio_core__makeParsedhrr(cipher, grp, ck);
+        }
+      }
+    }
+  }
+}
+
+/** Parse RFC 8446 Section 4.3.2 CertificateRequest (msg_type = 13), returning (ctx . offers-ed25519) or nil. */
+// local
+/** @param {string} msg @returns {([string, boolean] | null)} */
+function acr_tls_sansio_core__parseCertReq(msg) {
+  const n = al_len(msg);
+  if (((n < 7n) || (!(al_at(msg, 0n) === 13n)) || (!(al_wrap((4n + tc.u24BeAt(msg, 1n))) === n)))) {
+    return null;
+  } else {
+    const clen = al_at(msg, 4n);
+    const eoff = al_wrap((5n + clen));
+    if ((al_wrap((eoff + 2n)) > n)) {
+      return null;
+    } else {
+      const exts = acr_tls_sansio_core__parseExtsExact(msg, eoff);
+      if (((exts === null) || (!exts.has(13n)))) {
+        return null;
+      } else {
+        const sa = (exts.get(13n) ?? null);
+        const sal = al_len(sa);
+        if (((sal < 4n) || (!(al_wrap((2n + tc.u16BeAt(sa, 0n))) === sal)) || (!((sal & 1n) === 0n)))) {
+          return null;
+        } else {
+          return cons(al_sub(msg, 5n, eoff), acr_tls_sansio_core__u16ListHasP(sa, 2n, sal, 2055n));
+        }
+      }
+    }
+  }
+}
+
+/** True iff big-endian u16 array s[i..end) contains target. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} target @returns {boolean} */
+function acr_tls_sansio_core__u16ListHasP(s, i, end, target) {
+  if ((i >= end)) {
+    return null;
+  } else if ((tc.u16BeAt(s, i) === target)) {
+    return true;
+  } else {
+    return acr_tls_sansio_core__u16ListHasP(s, al_wrap((i + 2n)), end, target);
+  }
 }
 
 /** Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes). */
@@ -1100,11 +1265,12 @@ function acr_tls_sansio_core__parseServerHello(msg, kexPolicy) {
           const grp = tc.u16BeAt(ks, 0n);
           const klen = tc.u16BeAt(ks, 2n);
           const share = ((al_wrap((4n + klen)) === al_len(ks)) ? al_sub(ks, 4n, al_len(ks)) : "");
-          if (((grp === acr_tls_sansio_core__grpX25519Mlkem768()) &&
+          if (((!(kexPolicy === 2n)) &&
+            (grp === acr_tls_sansio_core__grpX25519Mlkem768()) &&
             (klen === 1120n) &&
             (al_len(share) === 1120n))) {
             return acr_tls_sansio_core__makeParsedsh(cipher, grp, share);
-          } else if (((kexPolicy === 0n) &&
+          } else if (((!(kexPolicy === 1n)) &&
             (grp === acr_tls_sansio_core__grpX25519()) &&
             (klen === 32n) &&
             (al_len(share) === 32n))) {
@@ -1596,7 +1762,6 @@ function acr_tls_sansio_core__evaluatePeerInfo(cfg, hs, cipher, tq, loMs, hiMs) 
           return r.err("ERR_ARG");
         } else {
           const loS = al_wrap(al_div(loMs, 1000n));
-          const hiS = al_wrap(al_div(al_wrap((hiMs + 999n)), 1000n));
           const hOpt = ((al_len(sni) > 0n) ? sni : null);
           const optsLo = xver.verifyoptsWithMinRsaBits(
             xver.verifyoptsWithStrictSan(
@@ -1608,59 +1773,41 @@ function acr_tls_sansio_core__evaluatePeerInfo(cfg, hs, cipher, tq, loMs, hiMs) 
             ),
             2048n
           );
-          const optsHi = xver.verifyoptsWithMinRsaBits(
-            xver.verifyoptsWithStrictSan(
-              xver.verifyoptsWithEku(
-                xver.verifyoptsWithHostname(xver.x509VerifyOpts(hiS), hOpt),
-                xext.oidEkuServerAuth()
-              ),
-              true
-            ),
-            2048n
-          );
           const rLo = xver.x509VerifyChain(leaf, inters, roots, optsLo);
-          const rHi = xver.x509VerifyChain(leaf, inters, roots, optsHi);
           const __xar_m = rLo;
           if (false) {
             return r.err("ERR_NET_PROTO");
           }
           if (false) {
-            const __xar_m_2 = rHi;
-            if (false) {
+            const vchain = xver.verifyresultChain(vrLo);
+            const vbounds = acr_tls_sansio_core__certsToBoundsMs(vchain, null);
+            if ((!(al_truthy(acr_tls_sansio_core__boundsCoverIntervalP(vbounds, loMs, hiMs))))) {
+              return r.err("ERR_STATE");
+            } else if (((mode === 2n) && (!al_truthy(pinOk)))) {
               return r.err("ERR_NET_PROTO");
+            } else if ((!al_truthy(sanOk))) {
+              return r.err("ERR_NET_PROTO");
+            } else {
+              return r.ok(
+                acr_tls_sansio_core__makeSansiopeerinfo(
+                  leafPk,
+                  cvPk,
+                  xext.subjectaltnameDnsNames(san),
+                  xext.subjectaltnameIpStrings(san),
+                  true,
+                  true,
+                  pinOk,
+                  acr_tls_sansio_core__hsstateKexHybrid(hs),
+                  acr_tls_sansio_core__hsstateAlpn(hs),
+                  al_wrap((xext.x509certNotBeforeUnix(leaf) * 1000n)),
+                  al_wrap((xext.x509certNotAfterUnix(leaf) * 1000n)),
+                  al_len(vchain),
+                  totBytes,
+                  vbounds,
+                  aeadLim
+                )
+              );
             }
-            if (false) {
-              const vchain = xver.verifyresultChain(vrLo);
-              const vbounds = acr_tls_sansio_core__certsToBoundsMs(vchain, null);
-              if ((!(al_truthy(acr_tls_sansio_core__boundsCoverIntervalP(vbounds, loMs, hiMs))))) {
-                return r.err("ERR_STATE");
-              } else if (((mode === 2n) && (!al_truthy(pinOk)))) {
-                return r.err("ERR_NET_PROTO");
-              } else if ((!al_truthy(sanOk))) {
-                return r.err("ERR_NET_PROTO");
-              } else {
-                return r.ok(
-                  acr_tls_sansio_core__makeSansiopeerinfo(
-                    leafPk,
-                    cvPk,
-                    xext.subjectaltnameDnsNames(san),
-                    xext.subjectaltnameIpStrings(san),
-                    true,
-                    true,
-                    pinOk,
-                    acr_tls_sansio_core__hsstateKexHybrid(hs),
-                    acr_tls_sansio_core__hsstateAlpn(hs),
-                    al_wrap((xext.x509certNotBeforeUnix(leaf) * 1000n)),
-                    al_wrap((xext.x509certNotAfterUnix(leaf) * 1000n)),
-                    al_len(vchain),
-                    totBytes,
-                    vbounds,
-                    aeadLim
-                  )
-                );
-              }
-            }
-            return null;
           }
           return null;
         }
@@ -1724,71 +1871,86 @@ function acr_tls_sansio_core__sansioInitCh(cfg, seed32, outCap) {
     const mlSeed = al_at(mats, 1n);
     const chRand = al_at(mats, 2n);
     const kexPol = acr_tls_sansio_core__sansiocfgKexPolicy(cfg);
-    const hybR = kem.x25519Mlkem768ClientShare(mlSeed, xSk);
-    const xR = c.x25519Base(xSk);
-    const __xar_m = hybR;
+    const sharesR = (
+      (kexPol === 2n)
+        ? (() => {
+          const __xar_m = c.x25519Base(xSk);
+          if (false) {
+            return r.err("ERR_STATE");
+          }
+          if (false) {
+            return r.ok(cons("", xp));
+          }
+          return null;
+        })()
+        : (() => {
+          const __xar_m = kem.x25519Mlkem768ClientShare(mlSeed, xSk);
+          if (false) {
+            return r.err("ERR_STATE");
+          }
+          if (false) {
+            return r.ok(cons(hs, al_sub(hs, 1184n, 1216n)));
+          }
+          return null;
+        })()
+    );
+    const __xar_m = sharesR;
     if (false) {
       return r.err("ERR_STATE");
     }
     if (false) {
-      const __xar_m_2 = xR;
-      if (false) {
-        return r.err("ERR_STATE");
-      }
-      if (false) {
-        const chMsg = acr_tls_sansio_core__buildClientHello(chRand, hybShare, xPub, kexPol, acr_tls_sansio_core__sansiocfgSni(cfg), acr_tls_sansio_core__sansiocfgAlpn(cfg));
-        const chRec = acr_tls_sansio_core__sansioBuildRecord(22n, 1n, chMsg);
-        if ((outCap < al_len(chRec))) {
-          return r.err("ERR_SIZE");
-        } else {
-          const wrapKey = sha256(("AOS-TLS13-SANSIO-EPH-WRAP-V1" + seed32));
-          const ephSlot = secretSlotFromBytes(wrapKey);
-          const wrapped = (
-            (ephSlot > 0n)
-              ? secretSlotAeadSeal(
-                3n,
-                ephSlot,
-                acr_tls_sansio_core__ephWrapNonce(),
-                acr_tls_sansio_core__ephWrapAad(),
-                seed32
-              )
-              : ""
-          );
-          if (((ephSlot <= 0n) || (!(al_len(wrapped) === 48n)))) {
-            if ((ephSlot > 0n)) {
-              secretSlotWipeBang(ephSlot);
-            }
-            return r.err("ERR_STATE");
-          } else {
-            const cid = acr_tls_sansio_core__seedToCtxId(seed32);
-            const bag0 = acr_tls_sansio_core__makeSlotbag(0n, ephSlot, 0n, 0n, 0n);
-            const hs0 = acr_tls_sansio_core__makeHsstate(
-              acr_tls_sansio_core__sansioStageChSent(),
-              null,
-              0n,
-              wrapped,
-              chMsg,
-              "",
-              "",
-              null,
-              ""
-            );
-            const ctx0 = acr_tls_sansio_core__makeSansiocorectx(
-              cid,
-              0n,
-              0n,
-              0n,
-              acr_tls_sansio_core__sansioLimitGcm(),
-              acr_tls_sansio_core__sansioSuiteGcm(),
-              null,
+      const chMsg = acr_tls_sansio_core__buildClientHello(chRand, head(sp), tail(sp), kexPol, acr_tls_sansio_core__sansiocfgSni(cfg), acr_tls_sansio_core__sansiocfgAlpn(cfg));
+      const chRec = acr_tls_sansio_core__sansioBuildRecord(22n, 1n, chMsg);
+      if ((outCap < al_len(chRec))) {
+        return r.err("ERR_SIZE");
+      } else {
+        const wrapKey = sha256(("AOS-TLS13-SANSIO-EPH-WRAP-V1" + seed32));
+        const ephSlot = secretSlotFromBytes(wrapKey);
+        const wrapped = (
+          (ephSlot > 0n)
+            ? secretSlotAeadSeal(
+              3n,
               ephSlot,
-              acr_tls_sansio_core__encodeHsBlob(bag0, hs0)
-            );
-            return r.ok(cons(ctx0, chRec));
+              acr_tls_sansio_core__ephWrapNonce(),
+              acr_tls_sansio_core__ephWrapAad(),
+              seed32
+            )
+            : ""
+        );
+        if (((ephSlot <= 0n) || (!(al_len(wrapped) === 48n)))) {
+          if ((ephSlot > 0n)) {
+            secretSlotWipeBang(ephSlot);
           }
+          return r.err("ERR_STATE");
+        } else {
+          const cid = acr_tls_sansio_core__seedToCtxId(seed32);
+          const bag0 = acr_tls_sansio_core__makeSlotbag(0n, ephSlot, 0n, 0n, 0n);
+          const hs0 = acr_tls_sansio_core__makeHsstate(
+            acr_tls_sansio_core__sansioStageChSent(),
+            null,
+            0n,
+            wrapped,
+            chMsg,
+            "",
+            "",
+            null,
+            "",
+            ""
+          );
+          const ctx0 = acr_tls_sansio_core__makeSansiocorectx(
+            cid,
+            0n,
+            0n,
+            0n,
+            acr_tls_sansio_core__sansioLimitGcm(),
+            acr_tls_sansio_core__sansioSuiteGcm(),
+            null,
+            ephSlot,
+            acr_tls_sansio_core__encodeHsBlob(bag0, hs0)
+          );
+          return r.ok(cons(ctx0, chRec));
         }
       }
-      return null;
     }
     return null;
   }
@@ -1811,10 +1973,115 @@ function acr_tls_sansio_core__computeKexShared(seed32, grp, peerShare) {
   }
 }
 
-/** Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots. */
+/**
+ * Process an RFC 8446 Section 4.1.4 HelloRetryRequest in stage CH_SENT (rejects second HRR fail-closed),
+ * emitting ClientHello2 with message_hash transcript replacement while keeping eph-slot live for SH2.
+ */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} rec @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__stepServerHello(ctx, cfg, bag0, hs, rec) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} shMsg @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__stepHrr(ctx, cfg, bag0, hs, shMsg, outCap) {
+  const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
+  const ephSlot = acr_tls_sansio_core__slotbagS0(bag0);
+  const ph = (
+    al_truthy(acr_tls_sansio_core__sansioHrrStageOkP(acr_tls_sansio_core__hsstateStage(hs)))
+      ? acr_tls_sansio_core__parseHrr(shMsg, acr_tls_sansio_core__sansiocfgKexPolicy(cfg))
+      : null
+  );
+  if ((ph === null)) {
+    acr_tls_sansio_core__wipeSlotBagBang(bag0);
+    return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
+  } else {
+    const seedOpt = secretSlotAeadOpen(
+      3n,
+      ephSlot,
+      acr_tls_sansio_core__ephWrapNonce(),
+      acr_tls_sansio_core__ephWrapAad(),
+      acr_tls_sansio_core__hsstateWrappedSec(hs)
+    );
+    if (((seedOpt === null) || (!(al_len(seedOpt) === 32n)))) {
+      acr_tls_sansio_core__wipeSlotBagBang(bag0);
+      return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
+    } else {
+      const mats = acr_tls_sansio_core__deriveEphMaterials(seedOpt);
+      const xSk = al_at(mats, 0n);
+      const mlSeed = al_at(mats, 1n);
+      const chRand = al_at(mats, 2n);
+      const cipher = acr_tls_sansio_core__parsedhrrCipher(ph);
+      const grp = acr_tls_sansio_core__parsedhrrGroup(ph);
+      const sharesR = (
+        ((grp === acr_tls_sansio_core__grpX25519()) ||
+          (acr_tls_sansio_core__sansiocfgKexPolicy(cfg) === 2n))
+          ? (() => {
+            const __xar_m = c.x25519Base(xSk);
+            if (false) {
+              return r.err("ERR_STATE");
+            }
+            if (false) {
+              return r.ok(cons("", xp));
+            }
+            return null;
+          })()
+          : (() => {
+            const __xar_m = kem.x25519Mlkem768ClientShare(mlSeed, xSk);
+            if (false) {
+              return r.err("ERR_STATE");
+            }
+            if (false) {
+              return r.ok(cons(hs, al_sub(hs, 1184n, 1216n)));
+            }
+            return null;
+          })()
+      );
+      const __xar_m = sharesR;
+      if (false) {
+        acr_tls_sansio_core__wipeSlotBagBang(bag0);
+        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
+      }
+      if (false) {
+        const hl = tc.tlsCipherHashLen(cipher);
+        const ch2Msg = acr_tls_sansio_core__buildClientHelloOpts(chRand, head(sp), tail(sp), acr_tls_sansio_core__sansiocfgKexPolicy(cfg), acr_tls_sansio_core__sansiocfgSni(cfg), acr_tls_sansio_core__sansiocfgAlpn(cfg), grp, acr_tls_sansio_core__parsedhrrCookie(ph));
+        const ch2Rec = acr_tls_sansio_core__sansioBuildRecord(22n, 3n, ch2Msg);
+        if ((outCap < al_len(ch2Rec))) {
+          return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE");
+        } else {
+          const mhMsg = acr_tls_sansio_core__hsMsg(254n, tc.tlsHash(hl, acr_tls_sansio_core__hsstateTranscript(hs)));
+          const trHrr = (mhMsg + (shMsg + ch2Msg));
+          const hrrPin = (al_wrap((cipher << 16n)) | grp);
+          const hs1 = acr_tls_sansio_core__makeHsstate(
+            acr_tls_sansio_core__sansioStageHrrSent(),
+            null,
+            hrrPin,
+            acr_tls_sansio_core__hsstateWrappedSec(hs),
+            trHrr,
+            "",
+            "",
+            null,
+            "",
+            ""
+          );
+          const ctx1 = acr_tls_sansio_core__makeSansiocorectx(
+            cid,
+            0n,
+            0n,
+            0n,
+            acr_tls_sansio_core__cipherToAeadLimit(cipher),
+            acr_tls_sansio_core__cipherToSuiteId(cipher),
+            null,
+            ephSlot,
+            acr_tls_sansio_core__encodeHsBlob(bag0, hs1)
+          );
+          return AcrTlsSansioCore__SansStepOk(ctx1, ch2Rec, AcrTlsSansioCore__SansEvNone());
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT. */
+// local
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} rec @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__stepServerHello(ctx, cfg, bag0, hs, rec, outCap) {
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   const ephSlot = acr_tls_sansio_core__slotbagS0(bag0);
   const failBang = ((code) => {
@@ -1832,101 +2099,116 @@ function acr_tls_sansio_core__stepServerHello(ctx, cfg, bag0, hs, rec) {
     return failBang("ERR_NET_PROTO");
   } else {
     const shMsg = al_sub(rec, 5n, al_len(rec));
-    const psh = acr_tls_sansio_core__parseServerHello(shMsg, acr_tls_sansio_core__sansiocfgKexPolicy(cfg));
-    if ((psh === null)) {
-      return failBang("ERR_NET_PROTO");
+    if (((al_len(shMsg) >= 38n) &&
+      al_equal(al_sub(shMsg, 6n, 38n), acr_tls_sansio_core__hrrMagicRandom()))) {
+      return acr_tls_sansio_core__stepHrr(ctx, cfg, bag0, hs, shMsg, outCap);
     } else {
-      const seedOpt = secretSlotAeadOpen(
-        3n,
-        ephSlot,
-        acr_tls_sansio_core__ephWrapNonce(),
-        acr_tls_sansio_core__ephWrapAad(),
-        acr_tls_sansio_core__hsstateWrappedSec(hs)
-      );
-      secretSlotWipeBang(ephSlot);
-      if (((seedOpt === null) || (!(al_len(seedOpt) === 32n)))) {
-        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
+      const psh = acr_tls_sansio_core__parseServerHello(shMsg, acr_tls_sansio_core__sansiocfgKexPolicy(cfg));
+      if (((psh === null) ||
+        ((acr_tls_sansio_core__hsstateStage(hs) === acr_tls_sansio_core__sansioStageHrrSent()) &&
+          al_truthy((() => {
+            const hc = (acr_tls_sansio_core__hsstateHsRxSeq(hs) >> 16n);
+            const hg = (acr_tls_sansio_core__hsstateHsRxSeq(hs) & 65535n);
+            return (
+              al_bool((!(acr_tls_sansio_core__parsedshCipher(psh) === hc))) ||
+              (al_bool((hg > 0n)) && al_bool((!(acr_tls_sansio_core__parsedshGroup(psh) === hg))))
+            );
+          })())))) {
+        return failBang("ERR_NET_PROTO");
       } else {
-        const __xar_m = acr_tls_sansio_core__computeKexShared(seedOpt, acr_tls_sansio_core__parsedshGroup(psh), acr_tls_sansio_core__parsedshShare(psh));
-        if (false) {
-          return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
-        }
-        if (false) {
-          const cipher = acr_tls_sansio_core__parsedshCipher(psh);
-          const ctag = acr_tls_sansio_core__cipherToCtag(cipher);
-          const hl = tc.tlsCipherHashLen(cipher);
-          const halg = acr_tls_sansio_core__cipherToHalg(cipher);
-          const kl = ((cipher === acr_tls_sansio_core__sansioCsAes128Gcm()) ? 16n : 32n);
-          const tr1 = (acr_tls_sansio_core__hsstateTranscript(hs) + shMsg);
-          const slotsAndWrap = (() => {
-            const thSh = tc.tlsHash(hl, tr1);
-            const emptyH = tc.tlsHash(hl, "");
-            const z = tc.zeroBytes(hl);
-            const early = tc.hkdfExtractH(hl, z, z);
-            const dEarly = tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl);
-            const hsSec = tc.hkdfExtractH(hl, dEarly, shared);
-            const cHs = tc.hkdfExpandLabelH(hl, hsSec, "c hs traffic", thSh, hl);
-            const sHs = tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl);
-            const dHs = tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl);
-            const master = tc.hkdfExtractH(hl, dHs, z);
-            const cfWrapK = tc.hkdfExpandLabelH(hl, cHs, "alien cf wrap", "", 32n);
-            const sMaster = secretSlotFromBytes(master);
-            const sCfw = secretSlotFromBytes(cfWrapK);
-            const sShs = secretSlotFromBytes(sHs);
-            const sShk = (
-              (sShs > 0n)
-                ? secretSlotHkdfExpand(halg, sShs, acr_tls_sansio_core__sansioHkdfLabel(kl, "key", ""), kl)
-                : 0n
-            );
-            const wchs = (
-              (sCfw > 0n)
-                ? secretSlotAeadSeal(
-                  3n,
-                  sCfw,
-                  acr_tls_sansio_core__cfWrapNonce(),
-                  acr_tls_sansio_core__cfWrapAad(),
-                  cHs
-                )
-                : ""
-            );
-            return cons(acr_tls_sansio_core__makeSlotbag(ctag, sMaster, sCfw, sShs, sShk), wchs);
-          })();
-          const bag1 = head(slotsAndWrap);
-          const wrappedChs = tail(slotsAndWrap);
-          if (((acr_tls_sansio_core__slotbagS0(bag1) <= 0n) ||
-            (acr_tls_sansio_core__slotbagS1(bag1) <= 0n) ||
-            (acr_tls_sansio_core__slotbagS2(bag1) <= 0n) ||
-            (acr_tls_sansio_core__slotbagS3(bag1) <= 0n) ||
-            (!(al_len(wrappedChs) === al_wrap((hl + 16n)))))) {
-            acr_tls_sansio_core__wipeSlotBagBang(bag1);
-            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
-          } else {
-            const hs1 = acr_tls_sansio_core__makeHsstate(
-              acr_tls_sansio_core__sansioStageShDone(),
-              al_bool((acr_tls_sansio_core__parsedshGroup(psh) === acr_tls_sansio_core__grpX25519Mlkem768())),
-              0n,
-              wrappedChs,
-              tr1,
-              "",
-              "",
-              null,
-              ""
-            );
-            const ctx1 = acr_tls_sansio_core__makeSansiocorectx(
-              cid,
-              0n,
-              0n,
-              0n,
-              acr_tls_sansio_core__cipherToAeadLimit(cipher),
-              acr_tls_sansio_core__cipherToSuiteId(cipher),
-              null,
-              acr_tls_sansio_core__slotbagS3(bag1),
-              acr_tls_sansio_core__encodeHsBlob(bag1, hs1)
-            );
-            return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone());
+        const seedOpt = secretSlotAeadOpen(
+          3n,
+          ephSlot,
+          acr_tls_sansio_core__ephWrapNonce(),
+          acr_tls_sansio_core__ephWrapAad(),
+          acr_tls_sansio_core__hsstateWrappedSec(hs)
+        );
+        secretSlotWipeBang(ephSlot);
+        if (((seedOpt === null) || (!(al_len(seedOpt) === 32n)))) {
+          return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
+        } else {
+          const __xar_m = acr_tls_sansio_core__computeKexShared(seedOpt, acr_tls_sansio_core__parsedshGroup(psh), acr_tls_sansio_core__parsedshShare(psh));
+          if (false) {
+            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
           }
+          if (false) {
+            const cipher = acr_tls_sansio_core__parsedshCipher(psh);
+            const ctag = acr_tls_sansio_core__cipherToCtag(cipher);
+            const hl = tc.tlsCipherHashLen(cipher);
+            const halg = acr_tls_sansio_core__cipherToHalg(cipher);
+            const kl = ((cipher === acr_tls_sansio_core__sansioCsAes128Gcm()) ? 16n : 32n);
+            const tr1 = (acr_tls_sansio_core__hsstateTranscript(hs) + shMsg);
+            const slotsAndWrap = (() => {
+              const thSh = tc.tlsHash(hl, tr1);
+              const emptyH = tc.tlsHash(hl, "");
+              const z = tc.zeroBytes(hl);
+              const early = tc.hkdfExtractH(hl, z, z);
+              const dEarly = tc.hkdfExpandLabelH(hl, early, "derived", emptyH, hl);
+              const hsSec = tc.hkdfExtractH(hl, dEarly, shared);
+              const cHs = tc.hkdfExpandLabelH(hl, hsSec, "c hs traffic", thSh, hl);
+              const sHs = tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl);
+              const dHs = tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl);
+              const master = tc.hkdfExtractH(hl, dHs, z);
+              const cfWrapK = tc.hkdfExpandLabelH(hl, cHs, "alien cf wrap", "", 32n);
+              const sMaster = secretSlotFromBytes(master);
+              const sCfw = secretSlotFromBytes(cfWrapK);
+              const sShs = secretSlotFromBytes(sHs);
+              const sShk = (
+                (sShs > 0n)
+                  ? secretSlotHkdfExpand(halg, sShs, acr_tls_sansio_core__sansioHkdfLabel(kl, "key", ""), kl)
+                  : 0n
+              );
+              const wchs = (
+                (sCfw > 0n)
+                  ? secretSlotAeadSeal(
+                    3n,
+                    sCfw,
+                    acr_tls_sansio_core__cfWrapNonce(),
+                    acr_tls_sansio_core__cfWrapAad(),
+                    cHs
+                  )
+                  : ""
+              );
+              return cons(acr_tls_sansio_core__makeSlotbag(ctag, sMaster, sCfw, sShs, sShk), wchs);
+            })();
+            const bag1 = head(slotsAndWrap);
+            const wrappedChs = tail(slotsAndWrap);
+            if (((acr_tls_sansio_core__slotbagS0(bag1) <= 0n) ||
+              (acr_tls_sansio_core__slotbagS1(bag1) <= 0n) ||
+              (acr_tls_sansio_core__slotbagS2(bag1) <= 0n) ||
+              (acr_tls_sansio_core__slotbagS3(bag1) <= 0n) ||
+              (!(al_len(wrappedChs) === al_wrap((hl + 16n)))))) {
+              acr_tls_sansio_core__wipeSlotBagBang(bag1);
+              return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE");
+            } else {
+              const hs1 = acr_tls_sansio_core__makeHsstate(
+                acr_tls_sansio_core__sansioStageShDone(),
+                al_bool((acr_tls_sansio_core__parsedshGroup(psh) === acr_tls_sansio_core__grpX25519Mlkem768())),
+                0n,
+                wrappedChs,
+                tr1,
+                "",
+                "",
+                null,
+                "",
+                ""
+              );
+              const ctx1 = acr_tls_sansio_core__makeSansiocorectx(
+                cid,
+                0n,
+                0n,
+                0n,
+                acr_tls_sansio_core__cipherToAeadLimit(cipher),
+                acr_tls_sansio_core__cipherToSuiteId(cipher),
+                null,
+                acr_tls_sansio_core__slotbagS3(bag1),
+                acr_tls_sansio_core__encodeHsBlob(bag1, hs1)
+              );
+              return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone());
+            }
+          }
+          return null;
         }
-        return null;
       }
     }
   }
@@ -1950,39 +2232,98 @@ function acr_tls_sansio_core__verifyServerFinishedSlot(cipher, sShs, thCv, verif
   }
 }
 
-/** Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf. */
+/** Build encrypted Client flight record (optional mTLS Certificate + CertificateVerify, plus Client Finished). */
 // local
-/** @param {bigint} cipher @param {string} cHs @param {string} thSf @returns {(string | null)} */
-function acr_tls_sansio_core__buildClientFinishedRec(cipher, cHs, thSf) {
-  const hl = tc.tlsCipherHashLen(cipher);
-  const fk = tc.hkdfExpandLabelH(hl, cHs, "finished", "", hl);
-  const vd = tc.tlsHmac(hl, fk, thSf);
-  const finMsg = acr_tls_sansio_core__hsMsg(20n, vd);
-  const inner = (finMsg + bytesByte(22n));
-  const ckeySl = pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, cHs));
-  const civ = tc.tlsTrafficIv(cipher, cHs);
-  const hdr = acr_tls_sansio_core__sansioBuildRecord(23n, 3n, tc.zeroBytes(0n));
-  const aad = (al_sub(hdr, 0n, 3n) + tc.bytesU16Be(al_wrap((al_len(inner) + 16n))));
-  if (((ckeySl <= 0n) || (!(al_len(civ) === 12n)))) {
-    if ((ckeySl > 0n)) {
-      secretSlotWipeBang(ckeySl);
-    }
+/** @param {bigint} cipher @param {string} cHs @param {string} trSf @param {string} crCtx @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @returns {(string | null)} */
+function acr_tls_sansio_core__buildClientFlightRec(cipher, cHs, trSf, crCtx, cred) {
+  if (((!(cred === null)) &&
+    ((al_len(acr_tls_sansio_core__sansioclientcredCertDer(cred)) <= 0n) ||
+      (!(al_len(acr_tls_sansio_core__sansioclientcredEd25519Seed(cred)) === 32n))))) {
     return null;
   } else {
-    const ct = pqc.tlsSlotSeal(cipher, ckeySl, acr_tls_sansio_core__sansioTlsNonce(civ, 0n), aad, inner);
-    const _w = secretSlotWipeBang(ckeySl);
-    if ((!(al_len(ct) === al_wrap((al_len(inner) + 16n))))) {
+    const hl = tc.tlsCipherHashLen(cipher);
+    const mtlsP = al_bool((al_len(crCtx) > 0n));
+    const rawCtx = (al_truthy(mtlsP) ? al_sub(crCtx, 1n, al_len(crCtx)) : "");
+    const ccMsg = (
+      (!al_truthy(mtlsP))
+        ? ""
+        : (() => {
+          const entries = (
+            (cred === null)
+              ? ""
+              : (() => {
+                const d = acr_tls_sansio_core__sansioclientcredCertDer(cred);
+                const sb = strbufNew(al_wrap((5n + al_len(d)))); // !unique
+                const sb_2 = acr_tls_sansio_core__pushU24Be(sb, al_len(d)); // !unique
+                const sb_3 = strbufPushStrBang(sb_2, d); // !unique
+                const sb_4 = acr_tls_sansio_core__pushU16Be(sb_3, 0n); // !unique
+                return strbufToStr(sb_4);
+              })()
+          );
+          const sb = strbufNew(al_wrap((4n + al_wrap((al_len(rawCtx) + al_len(entries)))))); // !unique
+          const sb_2 = strbufPushByteBang(sb, al_len(rawCtx)); // !unique
+          const sb_3 = strbufPushStrBang(sb_2, rawCtx); // !unique
+          const sb_4 = acr_tls_sansio_core__pushU24Be(sb_3, al_len(entries)); // !unique
+          const sb_5 = strbufPushStrBang(sb_4, entries); // !unique
+          return acr_tls_sansio_core__hsMsg(11n, strbufToStr(sb_5));
+        })()
+    );
+    const trCc = (trSf + ccMsg);
+    const ccvMsg = (
+      ((!al_truthy(mtlsP)) || (cred === null))
+        ? ""
+        : (() => {
+          const cvIn = ("                                                                " + "TLS 1.3, client CertificateVerify" + bytesByte(0n) + tc.tlsHash(hl, trCc));
+          const __xar_m = c.ed25519Sign(acr_tls_sansio_core__sansioclientcredEd25519Seed(cred), cvIn);
+          if (false) {
+            return "ERR";
+          }
+          if (false) {
+            const sb = strbufNew(al_wrap((4n + al_len(sig)))); // !unique
+            const sb_2 = acr_tls_sansio_core__pushU16Be(sb, 2055n); // !unique
+            const sb_3 = acr_tls_sansio_core__pushU16Be(sb_2, al_len(sig)); // !unique
+            const sb_4 = strbufPushStrBang(sb_3, sig); // !unique
+            return acr_tls_sansio_core__hsMsg(15n, strbufToStr(sb_4));
+          }
+          return null;
+        })()
+    );
+    if (al_equal(ccvMsg, "ERR")) {
       return null;
     } else {
-      return (aad + ct);
+      const trFin = (trCc + ccvMsg);
+      const fk = tc.hkdfExpandLabelH(hl, cHs, "finished", "", hl);
+      const vd = tc.tlsHmac(hl, fk, tc.tlsHash(hl, trFin));
+      const flight = (ccMsg + (ccvMsg + acr_tls_sansio_core__hsMsg(20n, vd)));
+      const inner = (flight + bytesByte(22n));
+      const ckeySl = pqc.tlsSlotFromKey(tc.tlsTrafficKey(cipher, cHs));
+      const civ = tc.tlsTrafficIv(cipher, cHs);
+      const hdr = acr_tls_sansio_core__sansioBuildRecord(23n, 3n, tc.zeroBytes(0n));
+      const aad = (al_sub(hdr, 0n, 3n) + tc.bytesU16Be(al_wrap((al_len(inner) + 16n))));
+      if (((ckeySl <= 0n) ||
+        (!(al_len(civ) === 12n)) ||
+        (al_len(flight) > acr_tls_sansio_core__maxPlaintext()))) {
+        if ((ckeySl > 0n)) {
+          secretSlotWipeBang(ckeySl);
+        }
+        return null;
+      } else {
+        const ct = pqc.tlsSlotSeal(cipher, ckeySl, acr_tls_sansio_core__sansioTlsNonce(civ, 0n), aad, inner);
+        const _w = secretSlotWipeBang(ckeySl);
+        if ((!(al_len(ct) === al_wrap((al_len(inner) + 16n))))) {
+          return null;
+        } else {
+          return (aad + ct);
+        }
+      }
     }
   }
 }
 
-/** Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished. */
+/** Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client flight. */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} finMsg @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, finMsg, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} finMsg @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__finishHandshake(ctx, cfg, cred, bag0, hs, finMsg, tq, loMs, hiMs, outCap) {
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   const sMaster = acr_tls_sansio_core__slotbagS0(bag0);
   const sCfw = acr_tls_sansio_core__slotbagS1(bag0);
@@ -1991,7 +2332,6 @@ function acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, finMsg, tq, lo
   const cipher = acr_tls_sansio_core__ctagToCipher(ctag);
   const hl = tc.tlsCipherHashLen(cipher);
   const halg = acr_tls_sansio_core__cipherToHalg(cipher);
-  const kl = ((cipher === acr_tls_sansio_core__sansioCsAes128Gcm()) ? 16n : 32n);
   const failBang = ((code) => {
     acr_tls_sansio_core__wipeSlotBagBang(bag0);
     return AcrTlsSansioCore__SansStepFatal(cid, code);
@@ -2011,7 +2351,17 @@ function acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, finMsg, tq, lo
         return failBang(e);
       }
       if (false) {
-        const needOut = al_wrap((26n + hl));
+        const crCtx = acr_tls_sansio_core__hsstateCrCtx(hs);
+        const extra = (
+          (al_len(crCtx) === 0n)
+            ? 0n
+            : al_wrap((16n + al_wrap((al_len(crCtx) + (
+              (cred === null)
+                ? 0n
+                : al_wrap((76n + al_len(acr_tls_sansio_core__sansioclientcredCertDer(cred))))
+            )))))
+        );
+        const needOut = al_wrap((al_wrap((26n + hl)) + extra));
         if ((outCap < needOut)) {
           return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE");
         } else {
@@ -2026,7 +2376,7 @@ function acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, finMsg, tq, lo
           );
           const cfinRec = (
             ((!(chsOpt === null)) && (al_len(chsOpt) === hl))
-              ? acr_tls_sansio_core__buildClientFinishedRec(cipher, chsOpt, thSf)
+              ? acr_tls_sansio_core__buildClientFlightRec(cipher, chsOpt, trSf, crCtx, cred)
               : null
           );
           if ((cfinRec === null)) {
@@ -2075,10 +2425,10 @@ function acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, finMsg, tq, lo
   }
 }
 
-/** Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order. */
+/** Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR). */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} msg @param {string} restFrag @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {r.Result<[AcrTlsSansioCore__HsState, r.Option<AcrTlsSansioCore__SansIoStep>], string>} */
-function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} msg @param {string} restFrag @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {r.Result<[AcrTlsSansioCore__HsState, r.Option<AcrTlsSansioCore__SansIoStep>], string>} */
+function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, cred, bag0, hs, msg, restFrag, tq, loMs, hiMs, outCap) {
   const stage = acr_tls_sansio_core__hsstateStage(hs);
   const typ = al_at(msg, 0n);
   const tr0 = acr_tls_sansio_core__hsstateTranscript(hs);
@@ -2101,13 +2451,39 @@ function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, t
             restFrag,
             alpn,
             null,
+            "",
             ""
           ),
           r.none()
         )
       );
     }
-  } else if (((stage === acr_tls_sansio_core__sansioStageEeDone()) && (typ === 11n))) {
+  } else if (((stage === acr_tls_sansio_core__sansioStageEeDone()) && (typ === 13n))) {
+    const cr = acr_tls_sansio_core__parseCertReq(msg);
+    if (((cr === null) || ((!(cred === null)) && (!al_truthy(tail(cr)))))) {
+      return r.err("ERR_NET_PROTO");
+    } else {
+      return r.ok(
+        cons(
+          acr_tls_sansio_core__makeHsstate(
+            acr_tls_sansio_core__sansioStageCrDone(),
+            acr_tls_sansio_core__hsstateKexHybrid(hs),
+            acr_tls_sansio_core__hsstateHsRxSeq(hs),
+            acr_tls_sansio_core__hsstateWrappedSec(hs),
+            tr1,
+            restFrag,
+            acr_tls_sansio_core__hsstateAlpn(hs),
+            null,
+            "",
+            ("1" + head(cr))
+          ),
+          r.none()
+        )
+      );
+    }
+  } else if ((((stage === acr_tls_sansio_core__sansioStageEeDone()) ||
+      (stage === acr_tls_sansio_core__sansioStageCrDone())) &&
+    (typ === 11n))) {
     const ders = acr_tls_sansio_core__parseCertMsg(msg);
     if ((ders === null)) {
       return r.err("ERR_NET_PROTO");
@@ -2123,7 +2499,8 @@ function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, t
             restFrag,
             acr_tls_sansio_core__hsstateAlpn(hs),
             ders,
-            ""
+            "",
+            acr_tls_sansio_core__hsstateCrCtx(hs)
           ),
           r.none()
         )
@@ -2157,7 +2534,8 @@ function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, t
                 restFrag,
                 acr_tls_sansio_core__hsstateAlpn(hs),
                 ders,
-                acr_tls_sansio_core__spkiCanonicalBytes(pub)
+                acr_tls_sansio_core__spkiCanonicalBytes(pub),
+                acr_tls_sansio_core__hsstateCrCtx(hs)
               ),
               r.none()
             )
@@ -2173,7 +2551,7 @@ function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, t
       return r.ok(
         cons(
           hs,
-          r.some(acr_tls_sansio_core__finishHandshake(ctx, cfg, bag0, hs, msg, tq, loMs, hiMs, outCap))
+          r.some(acr_tls_sansio_core__finishHandshake(ctx, cfg, cred, bag0, hs, msg, tq, loMs, hiMs, outCap))
         )
       );
     }
@@ -2184,8 +2562,8 @@ function acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, restFrag, t
 
 /** Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf. */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, hs, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, cred, bag0, hs, tq, loMs, hiMs, outCap) {
   const fb = acr_tls_sansio_core__hsstateFragBuf(hs);
   const fl = al_len(fb);
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
@@ -2224,7 +2602,7 @@ function acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, hs, tq, loMs, hiMs,
     } else {
       const msg = al_sub(fb, 0n, mlen);
       const rest = al_sub(fb, mlen, fl);
-      const __xar_m = acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, bag0, hs, msg, rest, tq, loMs, hiMs, outCap);
+      const __xar_m = acr_tls_sansio_core__applyEncHsMsg(ctx, cfg, cred, bag0, hs, msg, rest, tq, loMs, hiMs, outCap);
       if (false) {
         acr_tls_sansio_core__wipeSlotBagBang(bag0);
         return AcrTlsSansioCore__SansStepFatal(cid, e);
@@ -2235,7 +2613,7 @@ function acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, hs, tq, loMs, hiMs,
           return done;
         }
         if (false) {
-          return acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, head(pr), tq, loMs, hiMs, outCap);
+          return acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, cred, bag0, head(pr), tq, loMs, hiMs, outCap);
         }
         return null;
       }
@@ -2246,8 +2624,8 @@ function acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, hs, tq, loMs, hiMs,
 
 /** Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler. */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} rec @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {AcrTlsSansioCore__SlotBag} bag0 @param {AcrTlsSansioCore__HsState} hs @param {string} rec @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, cred, bag0, hs, rec, tq, loMs, hiMs, outCap) {
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   const ctag = acr_tls_sansio_core__slotbagCtag(bag0);
   const cipher = acr_tls_sansio_core__ctagToCipher(ctag);
@@ -2304,9 +2682,10 @@ function acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs,
           (acr_tls_sansio_core__hsstateFragBuf(hs) + tail(sp)),
           acr_tls_sansio_core__hsstateAlpn(hs),
           acr_tls_sansio_core__hsstateCertDers(hs),
-          acr_tls_sansio_core__hsstateCvPubkey(hs)
+          acr_tls_sansio_core__hsstateCvPubkey(hs),
+          acr_tls_sansio_core__hsstateCrCtx(hs)
         );
-        return acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, bag0, hs1, tq, loMs, hiMs, outCap);
+        return acr_tls_sansio_core__drainEncHsMsgs(ctx, cfg, cred, bag0, hs1, tq, loMs, hiMs, outCap);
       }
     }
   }
@@ -2314,8 +2693,8 @@ function acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs,
 
 /** Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20). */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {string} rec @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__stepSingleHsRec(ctx, cfg, rec, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {string} rec @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__stepSingleHsRec(ctx, cfg, cred, rec, tq, loMs, hiMs, outCap) {
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   if ((al_truthy(acr_tls_sansio_core__sansiocorectxWiped(ctx)) ||
     (acr_tls_sansio_core__sansiocorectxEpoch(ctx) > 0n) ||
@@ -2338,26 +2717,49 @@ function acr_tls_sansio_core__stepSingleHsRec(ctx, cfg, rec, tq, loMs, hiMs, out
     } else {
       const bag0 = head(dec);
       const hs = tail(dec);
-      if ((acr_tls_sansio_core__hsstateStage(hs) === acr_tls_sansio_core__sansioStageChSent())) {
-        return acr_tls_sansio_core__stepServerHello(ctx, cfg, bag0, hs, rec);
+      if (((acr_tls_sansio_core__hsstateStage(hs) === acr_tls_sansio_core__sansioStageChSent()) ||
+        (acr_tls_sansio_core__hsstateStage(hs) === acr_tls_sansio_core__sansioStageHrrSent()))) {
+        return acr_tls_sansio_core__stepServerHello(ctx, cfg, bag0, hs, rec, outCap);
       } else {
-        return acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, bag0, hs, rec, tq, loMs, hiMs, outCap);
+        return acr_tls_sansio_core__stepEncHsRecord(ctx, cfg, cred, bag0, hs, rec, tq, loMs, hiMs, outCap);
       }
     }
   }
 }
 
+/** True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record. */
+// local
+/** @param {string} rec @returns {boolean} */
+function acr_tls_sansio_core__ccsRecordP(rec) {
+  return (
+    al_bool((al_len(rec) === 6n)) &&
+    (
+      al_bool((al_at(rec, 0n) === 20n)) &&
+      (
+        al_bool((al_at(rec, 1n) === 3n)) &&
+        (
+          al_bool((al_at(rec, 2n) === 3n)) &&
+          (
+            al_bool((al_at(rec, 3n) === 0n)) &&
+            (al_bool((al_at(rec, 4n) === 1n)) && al_bool((al_at(rec, 5n) === 1n)))
+          )
+        )
+      )
+    )
+  );
+}
+
 /**
- * Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
- * feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+ * Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
+ * only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
  */
 // local
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {string} buf @param {bigint} off @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__onHsRecordsLoop(ctx, cfg, buf, off, tq, loMs, hiMs, outCap) {
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {string} buf @param {bigint} off @param {string} outAcc @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__onHsRecordsLoop(ctx, cfg, cred, buf, off, outAcc, tq, loMs, hiMs, outCap) {
   const n = al_len(buf);
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   if ((off === n)) {
-    return AcrTlsSansioCore__SansStepOk(ctx, "", AcrTlsSansioCore__SansEvNone());
+    return AcrTlsSansioCore__SansStepOk(ctx, outAcc, AcrTlsSansioCore__SansEvNone());
   } else if ((al_wrap((off + 5n)) > n)) {
     acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctx);
     return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
@@ -2369,44 +2771,51 @@ function acr_tls_sansio_core__onHsRecordsLoop(ctx, cfg, buf, off, tq, loMs, hiMs
       return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
     } else {
       const rec = al_sub(buf, off, end);
-      const __xar_m = acr_tls_sansio_core__stepSingleHsRec(ctx, cfg, rec, tq, loMs, hiMs, outCap);
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepOk")) {
-        const ctx1 = __xar_m.ctx;
-        if ((end === n)) {
-          return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone());
-        } else {
-          return acr_tls_sansio_core__onHsRecordsLoop(ctx1, cfg, buf, end, tq, loMs, hiMs, outCap);
+      if (((al_len(outAcc) > 0n) && (!al_truthy(acr_tls_sansio_core__ccsRecordP(rec))))) {
+        acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctx);
+        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
+      } else {
+        const __xar_m = acr_tls_sansio_core__stepSingleHsRec(ctx, cfg, cred, rec, tq, loMs, hiMs, outCap);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepOk")) {
+          const ctx1 = __xar_m.ctx;
+          const out1 = __xar_m.outBytes;
+          const acc1 = ((al_len(out1) === 0n) ? outAcc : (outAcc + out1));
+          if ((end === n)) {
+            return AcrTlsSansioCore__SansStepOk(ctx1, acc1, AcrTlsSansioCore__SansEvNone());
+          } else {
+            return acr_tls_sansio_core__onHsRecordsLoop(ctx1, cfg, cred, buf, end, acc1, tq, loMs, hiMs, outCap);
+          }
         }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepDone")) {
-        const ctxRdy = __xar_m.ctx;
-        const cfin = __xar_m.outBytes;
-        const pinfo = __xar_m.peer;
-        if ((end === n)) {
-          return AcrTlsSansioCore__SansStepDone(ctxRdy, cfin, pinfo);
-        } else {
-          acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctxRdy);
-          return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepDone")) {
+          const ctxRdy = __xar_m.ctx;
+          const cfin = __xar_m.outBytes;
+          const pinfo = __xar_m.peer;
+          if (((end === n) && (al_len(outAcc) === 0n))) {
+            return AcrTlsSansioCore__SansStepDone(ctxRdy, cfin, pinfo);
+          } else {
+            acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctxRdy);
+            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO");
+          }
         }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepRetry")) {
+          const ctxR = __xar_m.ctx;
+          const code = __xar_m.code;
+          return AcrTlsSansioCore__SansStepRetry(ctxR, code);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepFatal")) {
+          const fid = __xar_m.ctxId;
+          const code = __xar_m.code;
+          return AcrTlsSansioCore__SansStepFatal(fid, code);
+        }
+        return null;
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepRetry")) {
-        const ctxR = __xar_m.ctx;
-        const code = __xar_m.code;
-        return AcrTlsSansioCore__SansStepRetry(ctxR, code);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrTlsSansioCore__SansStepFatal")) {
-        const fid = __xar_m.ctxId;
-        const code = __xar_m.code;
-        return AcrTlsSansioCore__SansStepFatal(fid, code);
-      }
-      return null;
     }
   }
 }
 
-/** Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight). */
-/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {string} recBytes @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
-function acr_tls_sansio_core__sansioOnHsRecord(ctx, cfg, recBytes, tq, loMs, hiMs, outCap) {
+/** Advance the sans-I/O TLS 1.3 handshake with optional mTLS client credential (handles HRR and CertificateRequest). */
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {(AcrTlsSansioCore__SansIoClientCred | null)} cred @param {string} recBytes @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__sansioOnHsRecordMtls(ctx, cfg, cred, recBytes, tq, loMs, hiMs, outCap) {
   if ((al_len(recBytes) <= 0n)) {
     acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctx);
     return AcrTlsSansioCore__SansStepFatal(acr_tls_sansio_core__sansiocorectxCtxId(ctx), "ERR_NET_PROTO");
@@ -2415,12 +2824,23 @@ function acr_tls_sansio_core__sansioOnHsRecord(ctx, cfg, recBytes, tq, loMs, hiM
       al_bool((al_len(recBytes) >= 5n)) &&
       al_bool((al_wrap((5n + tc.u16BeAt(recBytes, 3n))) < al_len(recBytes)))
     );
-    if ((al_truthy(multi) && (outCap < 80n))) {
+    const minCap = (
+      (cred === null)
+        ? 352n
+        : al_wrap((432n + al_len(acr_tls_sansio_core__sansioclientcredCertDer(cred))))
+    );
+    if ((al_truthy(multi) && (outCap < minCap))) {
       return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE");
     } else {
-      return acr_tls_sansio_core__onHsRecordsLoop(ctx, cfg, recBytes, 0n, tq, loMs, hiMs, outCap);
+      return acr_tls_sansio_core__onHsRecordsLoop(ctx, cfg, cred, recBytes, 0n, "", tq, loMs, hiMs, outCap);
     }
   }
+}
+
+/** Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight). */
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {AcrTlsSansioCore__SansIoCfg} cfg @param {string} recBytes @param {bigint} tq @param {bigint} loMs @param {bigint} hiMs @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__sansioOnHsRecord(ctx, cfg, recBytes, tq, loMs, hiMs, outCap) {
+  return acr_tls_sansio_core__sansioOnHsRecordMtls(ctx, cfg, null, recBytes, tq, loMs, hiMs, outCap);
 }
 
 /** Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body. */
@@ -2461,42 +2881,46 @@ function acr_tls_sansio_core__validNstP(body) {
   return acr_tls_sansio_core__validNstLoop(body, 0n, al_len(body), 0n);
 }
 
+/** Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation. */
+// local
+/** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {string} code @returns {AcrTlsSansioCore__SansIoStep} */
+function acr_tls_sansio_core__failStep(ctx, code) {
+  acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctx);
+  return AcrTlsSansioCore__SansStepFatal(acr_tls_sansio_core__sansiocorectxCtxId(ctx), code);
+}
+
 /**
  * Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
- * Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
+ * Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
+ * secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
  */
 /** @param {AcrTlsSansioCore__SansIoCoreCtx} ctx @param {string} recBytes @param {bigint} outCap @returns {AcrTlsSansioCore__SansIoStep} */
 function acr_tls_sansio_core__sansioOpenApp(ctx, recBytes, outCap) {
   const cid = acr_tls_sansio_core__sansiocorectxCtxId(ctx);
   const pairSl = acr_tls_sansio_core__sansiocorectxSlotHandle(ctx);
   const stag = acr_tls_sansio_core__readySlotStag(ctx);
-  const failBang = ((code) => {
-    acr_tls_sansio_core__sansioWipeCtxSlotsBang(ctx);
-    return AcrTlsSansioCore__SansStepFatal(cid, code);
-  });
   if ((stag <= 0n)) {
-    return failBang("ERR_STATE");
+    return acr_tls_sansio_core__failStep(ctx, "ERR_STATE");
   } else if (((acr_tls_sansio_core__sansiocorectxRxSeq(ctx) < 0n) ||
     (acr_tls_sansio_core__sansiocorectxRxSeq(ctx) >= acr_tls_sansio_core__sansiocorectxAeadLimit(ctx)))) {
-    return failBang("ERR_LIMIT");
+    return acr_tls_sansio_core__failStep(ctx, "ERR_LIMIT");
   } else if (((al_len(recBytes) < 22n) ||
     (!(al_at(recBytes, 0n) === 23n)) ||
     (!(al_at(recBytes, 1n) === 3n)) ||
     (!(al_at(recBytes, 2n) === 3n)) ||
     (!(al_wrap((5n + tc.u16BeAt(recBytes, 3n))) === al_len(recBytes))) ||
     (tc.u16BeAt(recBytes, 3n) > acr_tls_sansio_core__maxCiphertext()))) {
-    return failBang("ERR_NET_PROTO");
+    return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
   } else {
-    const inner = secretSlotTls13Open(stag, pairSl, acr_tls_sansio_core__sansiocorectxRxSeq(ctx), recBytes);
-    if ((inner === null)) {
-      return failBang("ERR_TLS_BAD_RECORD_MAC");
+    const sp = secretSlotTls13Open(stag, pairSl, acr_tls_sansio_core__sansiocorectxRxSeq(ctx), recBytes);
+    if ((sp === null)) {
+      return acr_tls_sansio_core__failStep(ctx, "ERR_TLS_BAD_RECORD_MAC");
     } else {
-      const sp = acr_tls_sansio_core__stripInner(inner);
-      if ((sp === null)) {
-        return failBang("ERR_NET_PROTO");
+      const ict = head(sp);
+      const body = tail(sp);
+      if ((ict === 0n)) {
+        return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
       } else {
-        const ict = head(sp);
-        const body = tail(sp);
         const ctxNext = acr_tls_sansio_core__makeSansiocorectx(
           cid,
           acr_tls_sansio_core__sansiocorectxEpoch(ctx),
@@ -2510,7 +2934,7 @@ function acr_tls_sansio_core__sansioOpenApp(ctx, recBytes, outCap) {
         );
         if ((ict === 23n)) {
           if ((al_len(body) > acr_tls_sansio_core__maxPlaintext())) {
-            return failBang("ERR_NET_PROTO");
+            return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
           } else if ((al_len(body) > outCap)) {
             return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE");
           } else {
@@ -2518,12 +2942,12 @@ function acr_tls_sansio_core__sansioOpenApp(ctx, recBytes, outCap) {
           }
         } else if ((ict === 21n)) {
           if ((!(al_len(body) === 2n))) {
-            return failBang("ERR_NET_PROTO");
+            return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
           } else {
             const lvl = al_at(body, 0n);
             const desc = al_at(body, 1n);
             if ((!((lvl === 1n) || (lvl === 2n)))) {
-              return failBang("ERR_NET_PROTO");
+              return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
             } else if ((desc === 0n)) {
               return AcrTlsSansioCore__SansStepOk(ctxNext, "", AcrTlsSansioCore__SansEvCloseNotify());
             } else if (((lvl === 1n) && (desc === 90n))) {
@@ -2552,7 +2976,7 @@ function acr_tls_sansio_core__sansioOpenApp(ctx, recBytes, outCap) {
             const newPair = (((txSec > 0n) && (nrxSec > 0n)) ? secretSlotConcat(txSec, nrxSec) : 0n);
             const _w = pqc.tlsSlotWipeAllBang(txSec, rxSec, nrxSec, 0n);
             if ((newPair <= 0n)) {
-              return failBang("ERR_STATE");
+              return acr_tls_sansio_core__failStep(ctx, "ERR_STATE");
             } else {
               secretSlotWipeBang(pairSl);
               const ctxKu = acr_tls_sansio_core__makeSansiocorectx(
@@ -2571,10 +2995,10 @@ function acr_tls_sansio_core__sansioOpenApp(ctx, recBytes, outCap) {
           } else if (al_truthy(acr_tls_sansio_core__validNstP(body))) {
             return AcrTlsSansioCore__SansStepOk(ctxNext, "", AcrTlsSansioCore__SansEvNone());
           } else {
-            return failBang("ERR_NET_PROTO");
+            return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
           }
         } else {
-          return failBang("ERR_NET_PROTO");
+          return acr_tls_sansio_core__failStep(ctx, "ERR_NET_PROTO");
         }
       }
     }

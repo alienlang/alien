@@ -1186,7 +1186,8 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                     val f0 = xaAirOptHOpFacts(a0, fm)
                     val v = if (xaAirVOpTag(a0) == "var") xaAirVOpArg1(a0) else null
                     when {
-                        xaAirOptHFactsSatisfyP(f0, "pair") != null -> {
+                        (xaAirOptHFactsSatisfyP(f0, "pair") != null ||
+                            (xaAirOptHFactsSatisfyP(f0, "list") != null && xaAirOptHFactsNonNilP(f0) != null)) -> {
                             return Pair(xaAirOptAttrsSet(attrs, "k0", "pair"), null)
                         }
                         xaAirOptHFactsNonNilP(f0) != null -> {
@@ -2980,7 +2981,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                     if (nrets > 1L) {
                         64L
                     } else {
-                        360L
+                        720L
                     }
                 }
                 nrets > 1L -> {
@@ -3006,7 +3007,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
             }
             (nb >= 2L &&
                 nrets <= 4L &&
-                if (pureP != null) nb <= (if (nrets > 1L) 12L else 180L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
+                if (pureP != null) nb <= (if (nrets > 1L) 12L else 360L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
                 val blk0 = blocks[0]
                 val blkidx = xaAirFnBlkidx(fn)
                 return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
@@ -4880,16 +4881,20 @@ fun xaAirOptHKnownCloLocal(funcs: Any?): Any? {
 
 // Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 // This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+// Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 fun xaAirOptHInlineM4bFns(funcs: Any?, dataKinds: Any?): Any? {
-    return xaAirOptHMvStampFnsDk(
-        xaAirW13bPromoteMod(
-            xaAirIpaRetSroa(
-                xaAirOptHInlineLeafLoopsFns(
-                    xaAirIpaSpecFixnum(
-                        xaAirOptHInlineLocalFns(
-                            xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-                            dataKinds
-                        )
+    return xaAirIpaPlistMod(
+        xaAirOptHMvStampFnsDk(
+            xaAirW13bPromoteMod(
+                xaAirIpaRetSroa(
+                    xaAirOptHInlineLeafLoopsFns(
+                        xaAirIpaSpecFixnum(
+                            xaAirOptHInlineLocalFns(
+                                xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                                dataKinds
+                            )
+                        ),
+                        dataKinds
                     ),
                     dataKinds
                 ),
@@ -4910,12 +4915,15 @@ fun xaAirOptHInlineMod(hmod: Any?): Any? {
     } else {
         val funcs = xaAirModFuncs(hmod)
         val dataKinds = ((xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), emptyMap())) + ("keep-frames" to true))
-        val nfuns = xaAirOptHMvStampFnsDk(
-            xaAirW13bPromoteMod(
-                xaAirIpaRetSroa(
-                    xaAirOptHInlineLeafLoopsFns(
-                        xaAirOptHInlineLocalFns(
-                            xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+        val nfuns = xaAirIpaPlistMod(
+            xaAirOptHMvStampFnsDk(
+                xaAirW13bPromoteMod(
+                    xaAirIpaRetSroa(
+                        xaAirOptHInlineLeafLoopsFns(
+                            xaAirOptHInlineLocalFns(
+                                xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                                dataKinds
+                            ),
                             dataKinds
                         ),
                         dataKinds

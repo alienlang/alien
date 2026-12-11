@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 17 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 18 fns, 0 structs | 9 effectful]
 // effects: sys-exec=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -89,8 +89,35 @@ export function xafWriteAtomic(path: string, out: string): boolean {
   }
 }
 
+/** Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`. */
+/** @caps (!fs-ro !try) */
+export function xafReadSourceSafe(path: string): unknown {
+  const stR = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(stR) && al_eq(al_at(stR, 0n), sym("ok"))) ? al_at(stR, 1n) : null);
+  if ((st === null)) {
+    return [null, ("cannot read " + path + ": file not found")];
+  } else if (al_truthy(nth(3n, st))) {
+    return [null, ("cannot read " + path + ": is a directory")];
+  } else {
+    const rd = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")))) {
+      return [true, al_at(rd, 1n)];
+    } else {
+      return [null, ("cannot read " + path + ": " + al_str((vecp(rd) ? al_at(rd, 1n) : rd)))];
+    }
+  }
+}
+
 /** Format, check, or atomically rewrite each CLI input file while enforcing comment preservation. */
-/** @caps (!io !fs !exec) */
+/** @caps (!io !fs !exec !try) */
 export function xafProcessFiles(files: XafStrlist, inPlace: unknown, checkOnly: unknown, flags: readonly unknown[], changedCnt: bigint): bigint {
   if ((files === null)) {
     if ((al_truthy(checkOnly) && (changedCnt > 0n))) {
@@ -103,35 +130,40 @@ export function xafProcessFiles(files: XafStrlist, inPlace: unknown, checkOnly: 
     if ((al_truthy(inPlace) && al_truthy(xafNotRegularP(path)))) {
       throw new Error(("alien-fmt: refusing to format symlink or non-regular file in place: " + path));
     } else {
-      const src = readFile(path);
-      const [ok, chg, out] = xafFormatSource(src, flags);
-      if ((ok === null)) {
-        throw new Error(("alien-fmt parse error in " + path + ": " + chg));
-      } else if (((!(al_eq(src, out))) && (!(al_truthy(xafCheckCommentsPreserved(src, out)))))) {
-        throw new Error(("alien-fmt internal error: comment drift in " + path));
-      } else if (al_truthy(checkOnly)) {
-        if (al_truthy(chg)) {
-          print(("[DIFF] " + path));
-          return xafProcessFiles(tail(files), inPlace, checkOnly, flags, al_wrap((changedCnt + 1n)));
-        } else {
-          return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
-        }
-      } else if (al_truthy(inPlace)) {
-        if (al_truthy(chg)) {
-          xafWriteAtomic(path, out);
-          print(("[FMT] " + path + " (" + al_str(al_len(src)) + " -> " + al_str(al_len(out)) + " B)"));
-          return xafProcessFiles(tail(files), inPlace, checkOnly, flags, al_wrap((changedCnt + 1n)));
-        } else {
-          return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
-        }
+      const [rok, src] = xafReadSourceSafe(path);
+      if ((rok === null)) {
+        printErr(("alien-fmt: " + src));
+        return 1n;
       } else {
-        const hasMore = al_bool((!(tail(files) === null)));
-        if ((al_truthy(hasMore) && (al_len(out) > 0n) && (!(al_at(out, -1n) === 10n)))) {
-          xafWriteStdout((out + "\n"));
+        const [ok, chg, out] = xafFormatSource(src, flags);
+        if ((ok === null)) {
+          throw new Error(("alien-fmt parse error in " + path + ": " + chg));
+        } else if (((!(al_eq(src, out))) && (!(al_truthy(xafCheckCommentsPreserved(src, out)))))) {
+          throw new Error(("alien-fmt internal error: comment drift in " + path));
+        } else if (al_truthy(checkOnly)) {
+          if (al_truthy(chg)) {
+            print(("[DIFF] " + path));
+            return xafProcessFiles(tail(files), inPlace, checkOnly, flags, al_wrap((changedCnt + 1n)));
+          } else {
+            return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
+          }
+        } else if (al_truthy(inPlace)) {
+          if (al_truthy(chg)) {
+            xafWriteAtomic(path, out);
+            print(("[FMT] " + path + " (" + al_str(al_len(src)) + " -> " + al_str(al_len(out)) + " B)"));
+            return xafProcessFiles(tail(files), inPlace, checkOnly, flags, al_wrap((changedCnt + 1n)));
+          } else {
+            return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
+          }
         } else {
-          xafWriteStdout(out);
+          const hasMore = al_bool((!(tail(files) === null)));
+          if ((al_truthy(hasMore) && (al_len(out) > 0n) && (!(al_at(out, -1n) === 10n)))) {
+            xafWriteStdout((out + "\n"));
+          } else {
+            xafWriteStdout(out);
+          }
+          return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
         }
-        return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
       }
     }
   }

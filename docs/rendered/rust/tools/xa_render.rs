@@ -142,48 +142,66 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
         xar_err(concat("input file not found: ", in_path))
     } else {
         let t0 = sys_time_ns();
-        let src = read_file(in_path);
-        let pres = xar_parse_lisp(src);
-        if head(pres).is_none() {
-            xar_err(concat("parse error in ", in_path, ": ", tail(pres)))
+        let rd = xa_try(
+            (|| {
+                read_file(in_path)
+            })
+        );
+        if (!(vecp(rd) && al_eq(al_at(rd, 0), sym("ok")))) {
+            xar_err(concat("cannot read input file: ", in_path))
         } else {
-            let lang = al_map_get_or(opts, "lang", "py");
-            let out_path = opts.get("out");
-            let want_ann = opts.get("annotate");
-            let want_stats = opts.get("stats");
-            let tr = xa_try(
-                (|| {
-                    let (out, df, st, ef, lines) = if (lang == "compact") {
-                    xar_render_compact_src(src, tail(pres), opts)
-                } else {
-                    xar_render_program_src(src, tail(pres), lang, want_ann)
-                };
-                    vec![out, df, st, ef, lines]
-                })
-            );
-            if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
-                xar_err(concat("render error in ", in_path, ": ", (if vecp(tr) { al_at(tr, 1) } else { tr }).to_string()))
+            let src = al_at(rd, 1);
+            let pres = xar_parse_lisp(src);
+            if head(pres).is_none() {
+                xar_err(concat("parse error in ", in_path, ": ", tail(pres)))
             } else {
-                let res = al_at(tr, 1);
-                let out = al_at(res, 0);
-                let df = al_at(res, 1);
-                let st = al_at(res, 2);
-                let ef = al_at(res, 3);
-                let lines = al_at(res, 4);
-                let ms = xar_ms_since(t0);
-                let st_line = xar_format_stats(lang, df, st, ef, lines, ms);
-                if (!out_path.is_none()) {
-                    write_file(out_path, out);
-                    if al_truthy(&(want_stats)) {
-                        print(st_line);
-                    }
+                let lang = al_map_get_or(opts, "lang", "py");
+                let out_path = opts.get("out");
+                let want_ann = opts.get("annotate");
+                let want_stats = opts.get("stats");
+                let tr = xa_try(
+                    (|| {
+                        let (out, df, st, ef, lines) = if (lang == "compact") {
+                        xar_render_compact_src(src, tail(pres), opts)
+                    } else {
+                        xar_render_program_src(src, tail(pres), lang, want_ann)
+                    };
+                        vec![out, df, st, ef, lines]
+                    })
+                );
+                if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
+                    xar_err(concat("render error in ", in_path, ": ", (if vecp(tr) { al_at(tr, 1) } else { tr }).to_string()))
                 } else {
-                    xar_write_stdout(out);
-                    if al_truthy(&(want_stats)) {
-                        xar_write_stderr(concat(st_line, "\n"));
+                    let res = al_at(tr, 1);
+                    let out = al_at(res, 0);
+                    let df = al_at(res, 1);
+                    let st = al_at(res, 2);
+                    let ef = al_at(res, 3);
+                    let lines = al_at(res, 4);
+                    let ms = xar_ms_since(t0);
+                    let st_line = xar_format_stats(lang, df, st, ef, lines, ms);
+                    if (!out_path.is_none()) {
+                        let wr = xa_try(
+                            (|| {
+                                write_file(out_path, out)
+                            })
+                        );
+                        if (!(vecp(wr) && al_eq(al_at(wr, 0), sym("ok")))) {
+                            xar_err(concat("cannot write output file: ", out_path))
+                        } else {
+                            if al_truthy(&(want_stats)) {
+                                print(st_line);
+                            }
+                            0
+                        }
+                    } else {
+                        xar_write_stdout(out);
+                        if al_truthy(&(want_stats)) {
+                            xar_write_stderr(concat(st_line, "\n"));
+                        }
+                        0
                     }
                 }
-                0
             }
         }
     }

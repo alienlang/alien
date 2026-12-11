@@ -896,7 +896,7 @@ pub fn xar_erl_bind_params_ex(ps: Val, is_macro: Val, env: Val, stbl: Val, acc_n
 
 /// Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 pub fn xar_erl_render_type_list(tys: Val, env: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
-    if tys.is_none() {
+    if (!pairp(tys)) {
         reverse(acc)
     } else {
         xar_erl_render_type_list(tail(tys), env, stbl, tpset, cons(xar_erl_render_type(head(tys), env, stbl, tpset), acc))
@@ -2128,10 +2128,10 @@ pub fn xar_erl_cmp_op(hn: Val) -> Val {
 
 /// Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 pub fn xar_erl_render_seq_items(exprs: Val, env: Val, stbl: Val, lvl: Val, acc: Val) -> Val {
-    if exprs.is_none() {
+    if (!pairp(exprs)) {
         (reverse(acc), xar_erl_env_used(env))
     } else {
-        let is_last = tail(exprs).is_none();
+        let is_last = (!pairp(tail(exprs)));
         let (s, u1) = xar_erl_expr(head(exprs), env, stbl, is_last, lvl);
         xar_erl_render_seq_items(tail(exprs), xar_erl_env_with_used(env, u1), stbl, lvl, cons(s, acc))
     }
@@ -2140,9 +2140,9 @@ pub fn xar_erl_render_seq_items(exprs: Val, env: Val, stbl: Val, lvl: Val, acc: 
 /// Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 pub fn xar_erl_render_body(exprs: Val, env: Val, stbl: Val, in_seq: Val, lvl: Val) -> Val {
     let pad = xar_indent(lvl);
-    if exprs.is_none() {
+    if (!pairp(exprs)) {
         ("nil", xar_erl_env_used(env))
-    } else if tail(exprs).is_none() {
+    } else if (!pairp(tail(exprs))) {
         xar_erl_expr(head(exprs), env, stbl, in_seq, lvl)
     } else {
         let (items, u1) = xar_erl_render_seq_items(exprs, env, stbl, (if al_truthy(&(in_seq)) { lvl } else { al_wrap((lvl + 1)) }), None);

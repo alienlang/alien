@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 161 fns, 16 structs | 59 effectful]
+% [Alien pure view (erlang) | 162 fns, 16 structs | 59 effectful]
 % effects: spawn=9
 -module(acr_h3).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, h3_qpack_enc_check/2, h3_qpack_parse_probe/3, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
@@ -513,16 +513,25 @@ scheme_ok(S) ->
 has_ws(S) ->
     ((bytes_find_byte(S, 0, 32) >= 0) orelse (bytes_find_byte(S, 0, 9) >= 0)).
 
-%% True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+%% True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
 % local
 % -spec authority_ok(string()) -> boolean().
 authority_ok(S) ->
-    ((al_len(S) > 0) andalso
-        (not al_truthy(has_ws(S))) andalso
-        (bytes_find_byte(S, 0, 64) < 0) andalso
-        (bytes_find_byte(S, 0, 47) < 0) andalso
-        (bytes_find_byte(S, 0, 63) < 0) andalso
-        (bytes_find_byte(S, 0, 35) < 0)).
+    case (al_len(S) > 0) of true -> http1_lex:valid_host_value_p(S); false -> nil end.
+
+%% True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+% local
+% -spec has_port_p(string()) -> boolean().
+has_port_p(A) ->
+    N = al_len(A),
+    case (N =:= 0) of
+        true -> nil;
+        false -> case (al_at(A, 0) =:= 91) of
+            true -> Rb = bytes_find_byte(A, 1, 93),
+            ((Rb > 1) andalso (al_wrap((Rb + 2)) < N) andalso (al_at(A, al_wrap((Rb + 1))) =:= 58));
+            false -> (bytes_find_byte(A, 0, 58) > 0)
+        end
+    end.
 
 %% True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
 % local
@@ -620,8 +629,8 @@ conn_specific(N, V) ->
         (N =:= "upgrade") orelse
         ((N =:= "te") andalso (not (V =:= "trailers")))).
 
-%% True when every pseudo-header is one of allowed and appears once, and no connection-specific
-%% field is present (RFC 9114 Sections 4.2 and 4.3).
+%% True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+%% and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
 % local
 % -spec fields_allowed(list({string(), string()}), list(string()), list(string())) -> boolean().
 fields_allowed(Fs, Allowed, Seen) ->
@@ -631,12 +640,18 @@ fields_allowed(Fs, Allowed, Seen) ->
             N = al_car(al_car(Fs)),
             case al_truthy(conn_specific(N, al_cdr(al_car(Fs)))) of
                 true -> nil;
-                false -> case al_truthy(pseudo_p(N)) of
-                    true -> case (al_null(member(N, Allowed)) orelse (not al_null(member(N, Seen)))) of
+                false -> case (N =:= "te") of
+                    true -> case (not al_null(member("te", Seen))) of
                         true -> nil;
-                        false -> fields_allowed(al_cdr(Fs), Allowed, al_cons(N, Seen))
+                        false -> fields_allowed(al_cdr(Fs), Allowed, al_cons("te", Seen))
                     end;
-                    false -> fields_allowed(al_cdr(Fs), Allowed, Seen)
+                    false -> case al_truthy(pseudo_p(N)) of
+                        true -> case (al_null(member(N, Allowed)) orelse (not al_null(member(N, Seen)))) of
+                            true -> nil;
+                            false -> fields_allowed(al_cdr(Fs), Allowed, al_cons(N, Seen))
+                        end;
+                        false -> fields_allowed(al_cdr(Fs), Allowed, Seen)
+                    end
                 end
             end
     end.
@@ -713,9 +728,19 @@ request_fields_ok(Fs) ->
                                 true ->
                                     case (M =:= "CONNECT") of
                                         true ->
-                                            ((count_field(Fs, ":scheme", 0) =:= 0) andalso
-                                                (count_field(Fs, ":path", 0) =:= 0) andalso
-                                                (count_field(Fs, ":authority", 0) =:= 1));
+                                            case (count_field(Fs, ":scheme", 0) =:= 0) of
+                                                true ->
+                                                    case (count_field(Fs, ":path", 0) =:= 0) of
+                                                        true ->
+                                                            case (count_field(Fs, ":authority", 0) =:= 1) of
+                                                                true ->
+                                                                    has_port_p(h3_header_get(Fs, ":authority"));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> case al_truthy(scheme_ok(Sc)) of true -> path_ok(M, Sc, P); false -> nil end
                                     end;
                                 false -> nil
@@ -741,14 +766,24 @@ response_fields_ok(Fs) ->
         false -> nil
     end.
 
-%% True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-%% connection-specific fields (RFC 9114 Section 4.1).
+%% True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+%% connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
 % local
 % -spec trailers_fields_ok(list({string(), string()}) | nil) -> boolean().
 trailers_fields_ok(Fs) ->
     case (not (Fs =:= nil orelse Fs =:= [])) of
         true ->
-            case al_truthy(fields_valid(Fs, nil)) of true -> fields_allowed(Fs, nil, nil); false -> nil end;
+            case al_truthy(fields_valid(Fs, nil)) of
+                true ->
+                    case al_truthy(fields_allowed(Fs, nil, nil)) of
+                        true ->
+                            ((count_field(Fs, "content-length", 0) =:= 0) andalso
+                                (count_field(Fs, "host", 0) =:= 0) andalso
+                                (count_field(Fs, "te", 0) =:= 0));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end.
 

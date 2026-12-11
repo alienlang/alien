@@ -626,39 +626,42 @@ export namespace acr_raft {
 
   /**
    * Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-   * or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+   * or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
    */
   // local
-  function mergeContiguous(st: RaftNodeState, entries: readonly RaftLogEntry[], expectedIndex: bigint): [RaftNodeState, bigint] | null {
+  function mergeContiguous(st: RaftNodeState, entries: readonly RaftLogEntry[], expectedIndex: bigint, rpcTerm: bigint): [RaftNodeState, bigint] | null {
     if ((entries === null)) {
       return cons(st, al_wrap((expectedIndex - 1n)));
     } else {
       const e = head(entries);
       const i = raftlogentryIndex(e);
-      if ((!(i === expectedIndex))) {
+      const et = raftlogentryTerm(e);
+      if (((!(i === expectedIndex)) || (et < 0n))) {
         return null;
       } else {
         const snap = raftnodestateSnapshotIndex(st);
         const last = raftnodestateLastIndex(st);
         const nextExp = al_wrap((expectedIndex + 1n));
         if ((i < snap)) {
-          return mergeContiguous(st, tail(entries), nextExp);
+          return mergeContiguous(st, tail(entries), nextExp, rpcTerm);
+        } else if ((et > rpcTerm)) {
+          return null;
         } else if ((i === snap)) {
-          if ((raftlogentryTerm(e) === raftnodestateSnapshotTerm(st))) {
-            return mergeContiguous(st, tail(entries), nextExp);
+          if ((et === raftnodestateSnapshotTerm(st))) {
+            return mergeContiguous(st, tail(entries), nextExp, rpcTerm);
           } else {
             return null;
           }
         } else if ((i > al_wrap((last + 1n)))) {
           return null;
         } else if ((i === al_wrap((last + 1n)))) {
-          return mergeContiguous(stAppend(st, e), tail(entries), nextExp);
-        } else if ((raftTermAt(st, i) === raftlogentryTerm(e))) {
-          return mergeContiguous(st, tail(entries), nextExp);
+          return mergeContiguous(stAppend(st, e), tail(entries), nextExp, rpcTerm);
+        } else if ((raftTermAt(st, i) === et)) {
+          return mergeContiguous(st, tail(entries), nextExp, rpcTerm);
         } else if ((i <= raftnodestateCommitIndex(st))) {
           return null;
         } else {
-          return mergeContiguous(stAppend(stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries), nextExp);
+          return mergeContiguous(stAppend(stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries), nextExp, rpcTerm);
         }
       }
     }
@@ -673,12 +676,12 @@ export namespace acr_raft {
       return cons(st, null);
     } else {
       const st1 = becomeFollower(stepDownIfHigher(st, term));
-      if ((prevIndex < 0n)) {
+      if (((prevIndex < 0n) || (prevTerm < 0n) || (prevIndex > raftnodestateLastIndex(st1)))) {
         return cons(st1, null);
       } else if (((prevIndex >= raftnodestateSnapshotIndex(st1)) && (!(raftTermAt(st1, prevIndex) === prevTerm)))) {
         return cons(st1, null);
       } else {
-        const res = mergeContiguous(st1, entries, al_wrap((prevIndex + 1n)));
+        const res = mergeContiguous(st1, entries, al_wrap((prevIndex + 1n)), term);
         if ((res === null)) {
           return cons(st1, null);
         } else {
@@ -1619,19 +1622,24 @@ export namespace acr_raft {
       return mpr;
     } else {
       const rt2 = mpr[0];
+      const failRt = (
+        al_truthy(metaChg)
+          ? raftnodertWithSt(rt, becomeFollower(stepDownIfHigher(old, raftnodestateTerm(st1))))
+          : rt
+      );
       const oldLast = raftnodestateLastIndex(old);
       const newLast = raftnodestateLastIndex(st1);
       const conflict = ((prevIndex < oldLast) ? firstConflict(old, entries) : 0n);
       const tpr = ((conflict > 0n) ? persistTruncate(rt2, al_wrap((conflict - 1n))) : cons(rt2, true));
       if ((!al_truthy(tpr[1]))) {
-        return cons(raftnodertWithStoreSeq(rt, raftnodertStoreSeq(tpr[0])), null);
+        return cons(raftnodertWithStoreSeq(failRt, raftnodertStoreSeq(tpr[0])), null);
       } else {
         const rt3 = tpr[0];
         const appendFrom = ((conflict > 0n) ? conflict : al_wrap((oldLast + 1n)));
         const toWrite = ((appendFrom <= newLast) ? logRange(raftnodestateLog(st1), appendFrom, newLast, null) : null);
         const apr = persistAppend(rt3, toWrite);
         if ((!al_truthy(apr[1]))) {
-          return cons(raftnodertWithStoreSeq(rt, raftnodertStoreSeq(apr[0])), null);
+          return cons(raftnodertWithStoreSeq(failRt, raftnodertStoreSeq(apr[0])), null);
         } else {
           return apr;
         }

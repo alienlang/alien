@@ -144,7 +144,7 @@ export namespace acr_raft_store {
     }
   }
 
-  /** Parse a non-negative decimal node ID string, or -1 if malformed. */
+  /** Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed. */
   // local
   function parseNodeIdLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
     if ((i >= n)) {
@@ -152,7 +152,12 @@ export namespace acr_raft_store {
     } else {
       const c = al_at(s, i);
       if (((c >= 48n) && (c <= 57n))) {
-        return parseNodeIdLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+        const d = al_wrap((c - 48n));
+        if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+          return -1n;
+        } else {
+          return parseNodeIdLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+        }
       } else {
         return -1n;
       }
@@ -715,7 +720,18 @@ export namespace acr_raft_store {
         if (((mr === null) || (!(al_at(mr, 3n) === n)))) {
           return null;
         } else {
-          return makeReplayacc(al_at(mr, 0n), al_at(mr, 1n), al_at(mr, 2n), replayaccLog(acc), replayaccLastIdx(acc));
+          const nt = al_at(mr, 0n);
+          const nv = al_at(mr, 1n);
+          const nvs = al_at(mr, 2n);
+          const ct = replayaccTerm(acc);
+          const cv = replayaccVotedFor(acc);
+          if ((nt < ct)) {
+            return acc;
+          } else if ((nt > ct)) {
+            return makeReplayacc(nt, nv, nvs, replayaccLog(acc), replayaccLastIdx(acc));
+          } else {
+            return makeReplayacc(ct, ((cv === null) ? nv : cv), nvs, replayaccLog(acc), replayaccLastIdx(acc));
+          }
         }
       } else if ((typ === 2n)) {
         if ((n < 5n)) {

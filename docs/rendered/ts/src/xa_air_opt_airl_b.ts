@@ -4472,17 +4472,34 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
       : cons(spBlks2, null)
   );
   const rr1 = ((al_truthy(tail(sp)) || al_truthy(tail(sp2)) || al_truthy(tail(sp3))) ? null : rr0);
-  const sc = (
+  const sc0 = (
     (sp2Nb <= 1n)
       ? [head(tr0), blkidx2, null, ((sp2Nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
       : xaAirOptLSimpCfgCore(head(tr0), blocks0, blkidx2, valtbl2, rr1, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
+  );
+  const o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt");
+  const sc = (
+    (al_truthy(o2P) && al_truthy(nth(2n, sc0)) && (al_len(nth(0n, sc0)) > 1n))
+      ? xaAirOptLScSrCascade(nth(0n, sc0), nth(1n, sc0), valtbl2, nth(3n, sc0), hasHnd, hasHcase, true, 6n)
+      : sc0
   );
   const scBlks = nth(0n, sc);
   const scBlkidx = nth(1n, sc);
   const scChg = nth(2n, sc);
   const scRr = nth(3n, sc);
-  const o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt");
-  const gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, null, valtbl2, hasHnd, hasHcase, o2P);
+  const valtbl3 = (
+    al_eq(sc, sc0)
+      ? valtbl2
+      : (() => {
+        const vr3 = xaAirOptRebuildVtLoop(scBlks, 0n, al_len(scBlks), new Map(), null, 0n);
+        if ((vr3 === null)) {
+          return valtbl2;
+        } else {
+          return nth(0n, vr3);
+        }
+      })()
+  );
+  const gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, null, valtbl3, hasHnd, hasHcase, o2P);
   const tr1 = (al_truthy(nth(2n, gv)) ? xaAirOptLJumpThreadCoreOpt(head(gv), hasHcase) : cons(head(gv), null));
   const fd = xaAirOptLFuseDiamondsCore(head(tr1), scBlkidx, hasHnd, hasHcase);
   const pr = xaAirOptPruneUnreachableWithRpo(
@@ -4555,7 +4572,10 @@ export function xaAirOptLMod(lmod: unknown): unknown {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
-    const fns1 = xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)), null);
+    const fns1 = xaAirPtwPostFnsData(
+      xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)),
+      xaAirModData(lmod)
+    );
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));
@@ -4648,10 +4668,15 @@ export function xaAirOptLSrVoidInst(insts: unknown, i: unknown, n: unknown, valt
   );
   const nfstore = (al_equal(opstr, "l.store") ? xaAirOptLUpdateFstore(iargs, valtbl, nalloc) : (((!(fstoreM === null)) && al_truthy(xaAirOptLSrKillsMemP(ins))) ? null : fstoreM));
   const next = ((al_eq(nfstore, fstoreM) && al_eq(nalloc, allocM)) ? ext : [fit61M, nalloc, nfstore]);
-  const sxf = (
+  const sxf0 = (
     al_equal(opstr, "l.storex")
       ? xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M)
       : null
+  );
+  const sxf = (
+    ((sxf0 === null) && al_equal(opstr, "l.storex"))
+      ? xaWordLFoldStorexAdd(iargs, ifacts, isrc, iattrs, defM)
+      : sxf0
   );
   const ins1 = ((sxf === null) ? ins : sxf);
   const schg1 = (al_truthy(subChg) ? subChg : al_bool((!(sxf === null))));

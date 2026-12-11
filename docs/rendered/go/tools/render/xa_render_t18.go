@@ -279,7 +279,7 @@ func xarT18Aliases(forms any, acc map[any]any) map[any]any {
 	} else {
 		f := alHead(forms)
 		h := func() any { if pairp(f) { return alHead(f) }; return nil }()
-		raw := func() any { if pairp(f) { return alHead(alTail(f)) }; return nil }()
+		raw := func() any { if (pairp(f) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
 		name := func() any {
 			if (pairp(raw) &&
 				(!(alEq(h, alSym("type")))) &&

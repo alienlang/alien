@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 115 fns, 3 structs | 0 effectful]
 -module(acr_quic_crypto).
--export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_hkdf_label/3, quic_secret_len_ok/1, quic_transcript_hash/2, quic_slot_keys_from_secret/2, quic_slot_ku_next_bang/1, quic_slot_aead_seal/4, quic_slot_aead_open/4, quic_slot_aes128_hp/2, quic_slot_keys_wipe_bang/1, quic_suite_for_key/2, quic_packet_keys/2, quic_ku_secret/1, quic_next_app_secret/1, quic_aead_conf_limit/1, quic_aead_integ_limit/1, unmask_short_cipher/6, open_short_unmasked/6, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw_any_for/9, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, quic_mldsa_cert/2, quic_mldsa_id_blob/3, quic_id_mldsa_level/1, quic_server_cert/2, quic_server_scheme/2, quic_server_cv/4, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_parse_cert_key/1, tls_build_cv/1, tls_build_cv_scheme/2, sig_ed25519/0, sig_mldsa_for_key/1, quic_cv_verify/4, tls_ch_sig_offered/2, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
+-export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_hkdf_label/3, quic_secret_len_ok/1, quic_transcript_hash/2, quic_slot_keys_from_secret/2, quic_slot_ku_next_bang/1, quic_slot_aead_seal/4, quic_slot_aead_open/4, quic_slot_aes128_hp/2, quic_slot_keys_wipe_bang/1, quic_suite_for_key/2, quic_packet_keys/2, quic_ku_secret/1, quic_next_app_secret/1, quic_aead_conf_limit/1, quic_aead_integ_limit/1, unmask_short_cipher/6, open_short_unmasked/6, unmask_short_slot_cipher/7, open_short_slot_unmasked/6, protect_short_slot_cipher/10, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw_any_for/9, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, quic_mldsa_cert/2, quic_mldsa_id_blob/3, quic_id_mldsa_level/1, quic_server_cert/2, quic_server_scheme/2, quic_server_cv/4, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_parse_cert_key/1, tls_build_cv/1, tls_build_cv_scheme/2, sig_ed25519/0, sig_mldsa_for_key/1, quic_cv_verify/4, tls_ch_sig_offered/2, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
 
 %% Zero-GC-residue 1-RTT packet protection key set backed by non-moving SecretSlots (zero !ffi needed).
 -record(qslotkeys, {cipher, sec_slot, key_slot, iv, hp_slot}).
@@ -474,6 +474,91 @@ open_short_unmasked(Cipher, Pkt, U, End, Key, Iv) ->
                 unmaskedshort_hdr(U),
                 al_sub(Pkt, unmaskedshort_ct_off(U), End)
             )
+    end.
+
+%% Compute 5-byte QUIC HP mask using hp-slot (AES-128-ECB inside SecretSlot) when hp-slot > 0, else hp bytes.
+% local
+% -spec hp_mask_slot_or_bytes(integer(), integer(), string(), string()) -> string() | nil.
+hp_mask_slot_or_bytes(Cipher, HpSlot, Hp, Sample) ->
+    case ((Cipher =:= cipher_aes_128_gcm()) andalso
+        (HpSlot > 0) andalso
+        al_truthy(secret_slot_live_p(HpSlot))) of
+        true -> al_sub(secret_slot_aes128_ecb(HpSlot, Sample), 0, 5);
+        false -> case (al_len(Hp) =:= quic_key_len(Cipher)) of
+            true -> quic_hp_mask_for(Cipher, Hp, Sample);
+            false -> nil
+        end
+    end.
+
+%% Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+% -spec unmask_short_slot_cipher(integer(), string(), integer(), integer(), integer(), string(), integer()) -> unmaskedshort() | nil.
+unmask_short_slot_cipher(Cipher, Pkt, Pnoff, End, HpSlot, Hp, Largest) ->
+    case ((not ((Cipher =:= cipher_aes_128_gcm()) orelse
+            (Cipher =:= cipher_aes_256_gcm()) orelse
+            (Cipher =:= cipher_chacha20_poly1305()))) orelse
+        (Pnoff < 1) orelse
+        (al_wrap((Pnoff + 20)) > End) orelse
+        (End > al_len(Pkt)) orelse
+        (not ((al_at(Pkt, 0) band 128) =:= 0))) of
+        true -> nil;
+        false ->
+            Mask = hp_mask_slot_or_bytes(Cipher, HpSlot, Hp, al_sub(Pkt, al_wrap((Pnoff + 4)), al_wrap((Pnoff + 20)))),
+            case (Mask =:= nil orelse Mask =:= []) of
+                true -> nil;
+                false ->
+                    B0 = (al_at(Pkt, 0) bxor (al_at(Mask, 0) band 31)),
+                    Pnlen = al_wrap(((B0 band 3) + 1)),
+                    Pnraw = acr_quic_wire:xor_bytes(
+                        al_sub(Pkt, Pnoff, al_wrap((Pnoff + Pnlen))),
+                        al_sub(Mask, 1, al_wrap((1 + Pnlen)))
+                    ),
+                    Pn = acr_quic_wire:pn_decode(
+                        Largest,
+                        acr_quic_wire:be_int(Pnraw, 0, al_len(Pnraw), 0),
+                        al_wrap((8 * Pnlen))
+                    ),
+                    Hdr = (acr_quic_wire:b1(B0) ++ al_sub(Pkt, 1, Pnoff) ++ Pnraw),
+                    make_unmaskedshort(Pn, Hdr, al_wrap((Pnoff + Pnlen)), B0)
+            end
+    end.
+
+%% Authenticate and decrypt a previously unmasked 1-RTT packet reading the AEAD key directly from key-slot.
+% -spec open_short_slot_unmasked(integer(), string(), unmaskedshort(), integer(), integer(), string()) -> string() | nil.
+open_short_slot_unmasked(Cipher, Pkt, U, End, KeySlot, Iv) ->
+    case ((KeySlot =< 0) orelse
+        (not al_truthy(secret_slot_live_p(KeySlot))) orelse
+        (not (al_len(Iv) =:= 12))) of
+        true -> nil;
+        false ->
+            secret_slot_aead_open(
+                quic_slot_alg(Cipher),
+                KeySlot,
+                acr_quic_wire:pn_nonce(Iv, unmaskedshort_pn(U)),
+                unmaskedshort_hdr(U),
+                al_sub(Pkt, unmaskedshort_ct_off(U), End)
+            )
+    end.
+
+%% Build a protected 1-RTT short header packet reading the AEAD key directly from key-slot (and AES-128 HP
+%% from hp-slot when > 0), with zero GC-heap AEAD key copy.
+% -spec protect_short_slot_cipher(integer(), integer(), string(), integer(), integer(), string(), integer(), string(), integer(), string()) -> string().
+protect_short_slot_cipher(Cipher, Phase, Dcid, Pn, LargestAcked, Payload, KeySlot, Iv, HpSlot, Hp) ->
+    Pnlen = acr_quic_wire:pn_encode_len(Pn, LargestAcked),
+    Hdr = (acr_quic_wire:b1((64 bor (al_wrap(((Phase band 1) bsl 2)) bor al_wrap((Pnlen - 1))))) ++ Dcid ++ acr_quic_wire:pn_bytes(Pn, Pnlen)),
+    Pnoff = al_wrap((1 + al_len(Dcid))),
+    Pl = acr_quic_wire:pad_min(Payload, al_wrap((4 - Pnlen))),
+    Ct = secret_slot_aead_seal(quic_slot_alg(Cipher), KeySlot, acr_quic_wire:pn_nonce(Iv, Pn), Hdr, Pl),
+    Soff = al_wrap((4 - Pnlen)),
+    Mask = hp_mask_slot_or_bytes(Cipher, HpSlot, Hp, al_sub(Ct, Soff, al_wrap((Soff + 16)))),
+    case (Mask =:= nil orelse Mask =:= []) of
+        true -> "";
+        false ->
+            B0 = (al_at(Hdr, 0) bxor (al_at(Mask, 0) band 31)),
+            Pnm = acr_quic_wire:xor_bytes(
+                al_sub(Hdr, Pnoff, al_wrap((Pnoff + Pnlen))),
+                al_sub(Mask, 1, al_wrap((1 + Pnlen)))
+            ),
+            (acr_quic_wire:b1(B0) ++ al_sub(Hdr, 1, Pnoff) ++ Pnm ++ Ct)
     end.
 
 %% Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.

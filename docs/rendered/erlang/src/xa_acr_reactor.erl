@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_reactor_concat/1, xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_uring_data_ir/0, xa_acr_uring_data_labels/0, xa_acr_uring_split_data/1, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_android_blocked_stub_p/1, xa_acr_reactor_x64_asm_ir_android/0, xa_acr_reactor_a64_asm_ir_android/0, xa_acr_reactor_asm_roots/1, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
 
@@ -22,98 +22,36 @@ xa_acr_reactor_concat_rev(Groups, Acc) ->
 xa_acr_reactor_concat(Groups) ->
     lists:reverse(xa_acr_reactor_concat_rev(Groups, nil)).
 
-%% Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures.
-xa_acr_reactor_data_ir() ->
-    lists:reverse(begin
-    _Th1 = xa_asm(
-        nil,
-        align8(),
-        label("acr_reactor_inited"),
-        quad_data(0),
-        label("acr_reactor_init_lock"),
-        quad_data(0),
-        label("acr_reactor_nshards"),
-        quad_data(0),
-        label("acr_reactor_shard_base"),
-        quad_data(0),
-        label("acr_reactor_fdst"),
-        quad_data(0),
-        label("acr_reactor_rspin"),
-        quad_data(0),
-        label("acr_reactor_k2n"),
-        quad_data(0),
-        label("acr_reactor_no_pwait2"),
-        quad_data(0),
-        label("acr_reactor_home_rr"),
-        quad_data(0),
-        label("acr_tcp_fd_lock"),
-        quad_data(0),
-        label("acr_tcp_fd_locks"),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
+%% Append n cache lines (n * 8 zero quads) onto reversed static .data accumulator acc.
+% local
+xa_acr_reactor_zero_lines(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false ->
+            xa_acr_reactor_zero_lines(
+                (N - 1),
+                xa_asm(
+                    Acc,
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0),
+                    quad_data(0)
+                )
+            )
+    end.
+
+%% Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc.
+% local
+xa_acr_reactor_data_tail_ir(Acc) ->
+    xa_asm(
+        Acc,
         label("acr_tcp_fd_tbl"),
+        quad_data(0),
+        label("acr_tcp_fd_hi"),
         quad_data(0),
         label("acr_node_listen_claimed"),
         quad_data(0),
@@ -152,17 +90,48 @@ xa_acr_reactor_data_ir() ->
         quad_data(0),
         label("acr_shutdown_lock"),
         quad_data(0)
+    ).
+
+%% Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures.
+xa_acr_reactor_data_ir() ->
+    lists:reverse(begin
+    _Th1 = xa_asm(
+        nil,
+        align8(),
+        label("acr_reactor_inited"),
+        quad_data(0),
+        label("acr_reactor_init_lock"),
+        quad_data(0),
+        label("acr_reactor_nshards"),
+        quad_data(0),
+        label("acr_reactor_shard_base"),
+        quad_data(0),
+        label("acr_reactor_fdst"),
+        quad_data(0),
+        label("acr_reactor_rspin"),
+        quad_data(0),
+        label("acr_reactor_k2n"),
+        quad_data(0),
+        label("acr_reactor_no_pwait2"),
+        quad_data(0),
+        label("acr_reactor_home_rr"),
+        quad_data(0),
+        label("acr_tcp_fd_lock"),
+        quad_data(0),
+        label("acr_tcp_fd_locks")
     ),
-    _Th2 = xa_rt_data_bclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, _Th1),
-    _Th3 = xa_rt_data_bclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1, _Th2),
-    _Th4 = xa_rt_data_bclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1, _Th3),
-    _Th5 = xa_rt_data_bclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1, _Th4),
-    _Th6 = xa_rt_data_bclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3, _Th5),
-    _Th7 = xa_rt_data_bclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2, _Th6),
-    _Th8 = xa_rt_data_bclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3, _Th7),
-    _Th9 = xa_rt_data_bclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1, _Th8),
-    _Th10 = xa_rt_data_bclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2, _Th9),
-    xa_rt_data_bclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3, _Th10)
+    _Th2 = xa_acr_reactor_zero_lines(64, _Th1),
+    _Th3 = xa_acr_reactor_data_tail_ir(_Th2),
+    _Th4 = xa_rt_data_bclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, _Th3),
+    _Th5 = xa_rt_data_bclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1, _Th4),
+    _Th6 = xa_rt_data_bclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1, _Th5),
+    _Th7 = xa_rt_data_bclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1, _Th6),
+    _Th8 = xa_rt_data_bclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3, _Th7),
+    _Th9 = xa_rt_data_bclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2, _Th8),
+    _Th10 = xa_rt_data_bclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3, _Th9),
+    _Th11 = xa_rt_data_bclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1, _Th10),
+    _Th12 = xa_rt_data_bclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2, _Th11),
+    xa_rt_data_bclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3, _Th12)
 end).
 
 %% Return the exact list of static .data labels defined by xa-acr-reactor-data-ir.
@@ -180,6 +149,7 @@ xa_acr_reactor_data_labels() ->
         "acr_tcp_fd_lock",
         "acr_tcp_fd_locks",
         "acr_tcp_fd_tbl",
+        "acr_tcp_fd_hi",
         "acr_node_listen_claimed",
         "acr_ctrl_inited",
         "acr_ctrl_init_lock",

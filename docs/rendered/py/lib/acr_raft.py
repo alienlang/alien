@@ -775,37 +775,40 @@ def acr_raft__raft_become_leader(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft_
     return acr_raft__become_leader_voters(st, rs.voters_init(n))
 
 # Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-# or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+# or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
 # local
-def acr_raft__merge_contiguous(st: AcrRaft__RaftNodeState, entries: list[AcrRaft__RaftLogEntry], expected_index: int) -> tuple[AcrRaft__RaftNodeState, int] | None:
+def acr_raft__merge_contiguous(st: AcrRaft__RaftNodeState, entries: list[AcrRaft__RaftLogEntry], expected_index: int, rpc_term: int) -> tuple[AcrRaft__RaftNodeState, int] | None:
     if (entries is None):
         return cons(st, al_wrap((expected_index - 1)))
     else:
         e = head(entries)
         i = acr_raft__raftlogentry_index(e)
-        if (not al_num_eq(i, expected_index)):
+        et = acr_raft__raftlogentry_term(e)
+        if ((not al_num_eq(i, expected_index)) or (et < 0)):
             return None
         else:
             snap = acr_raft__raftnodestate_snapshot_index(st)
             last = acr_raft__raftnodestate_last_index(st)
             next_exp = al_wrap((expected_index + 1))
             if (i < snap):
-                return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+                return acr_raft__merge_contiguous(st, tail(entries), next_exp, rpc_term)
+            elif (et > rpc_term):
+                return None
             elif al_num_eq(i, snap):
-                if al_num_eq(acr_raft__raftlogentry_term(e), acr_raft__raftnodestate_snapshot_term(st)):
-                    return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+                if al_num_eq(et, acr_raft__raftnodestate_snapshot_term(st)):
+                    return acr_raft__merge_contiguous(st, tail(entries), next_exp, rpc_term)
                 else:
                     return None
             elif (i > al_wrap((last + 1))):
                 return None
             elif al_num_eq(i, al_wrap((last + 1))):
-                return acr_raft__merge_contiguous(acr_raft__st_append(st, e), tail(entries), next_exp)
-            elif al_num_eq(acr_raft__raft_term_at(st, i), acr_raft__raftlogentry_term(e)):
-                return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+                return acr_raft__merge_contiguous(acr_raft__st_append(st, e), tail(entries), next_exp, rpc_term)
+            elif al_num_eq(acr_raft__raft_term_at(st, i), et):
+                return acr_raft__merge_contiguous(st, tail(entries), next_exp, rpc_term)
             elif (i <= acr_raft__raftnodestate_commit_index(st)):
                 return None
             else:
-                return acr_raft__merge_contiguous(acr_raft__st_append(acr_raft__st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp)
+                return acr_raft__merge_contiguous(acr_raft__st_append(acr_raft__st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp, rpc_term)
 
 # Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
 # truncation, and a monotonic commit-index bounded by the last new entry, then apply.
@@ -814,13 +817,13 @@ def acr_raft__raft_append_entries(st: AcrRaft__RaftNodeState, term: int, prev_in
         return cons(st, None)
     else:
         st1 = acr_raft__become_follower(acr_raft__step_down_if_higher(st, term))
-        if (prev_index < 0):
+        if ((prev_index < 0) or (prev_term < 0) or (prev_index > acr_raft__raftnodestate_last_index(st1))):
             return cons(st1, None)
         elif ((prev_index >= acr_raft__raftnodestate_snapshot_index(st1)) and
             (not al_num_eq(acr_raft__raft_term_at(st1, prev_index), prev_term))):
             return cons(st1, None)
         else:
-            res = acr_raft__merge_contiguous(st1, entries, al_wrap((prev_index + 1)))
+            res = acr_raft__merge_contiguous(st1, entries, al_wrap((prev_index + 1)), term)
             if (res is None):
                 return cons(st1, None)
             else:
@@ -1708,6 +1711,14 @@ def acr_raft__persist_after_append(rt: AcrRaft__RaftNodeRt, old: AcrRaft__RaftNo
         return mpr
     else:
         rt2 = head(mpr)
+        fail_rt = (
+            acr_raft__raftnodert_with_st(
+                rt,
+                acr_raft__become_follower(acr_raft__step_down_if_higher(old, acr_raft__raftnodestate_term(st1)))
+            )
+            if al_truthy(meta_chg)
+            else rt
+        )
         old_last = acr_raft__raftnodestate_last_index(old)
         new_last = acr_raft__raftnodestate_last_index(st1)
         conflict = (acr_raft__first_conflict(old, entries) if (prev_index < old_last) else 0)
@@ -1717,7 +1728,7 @@ def acr_raft__persist_after_append(rt: AcrRaft__RaftNodeRt, old: AcrRaft__RaftNo
             else cons(rt2, True)
         )
         if (not al_truthy(tail(tpr))):
-            return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(tpr))), None)
+            return cons(acr_raft__raftnodert_with_store_seq(fail_rt, acr_raft__raftnodert_store_seq(head(tpr))), None)
         else:
             rt3 = head(tpr)
             append_from = (conflict if (conflict > 0) else al_wrap((old_last + 1)))
@@ -1728,7 +1739,7 @@ def acr_raft__persist_after_append(rt: AcrRaft__RaftNodeRt, old: AcrRaft__RaftNo
             )
             apr = acr_raft__persist_append(rt3, to_write)
             if (not al_truthy(tail(apr))):
-                return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(apr))), None)
+                return cons(acr_raft__raftnodert_with_store_seq(fail_rt, acr_raft__raftnodert_store_seq(head(apr))), None)
             else:
                 return apr
 

@@ -2919,6 +2919,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", [
+            repo,
+            need_cd,
+            "p9a64lib",
+            xrt_aln_script(repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "m8-simd-copy-bce-a64", "", [
             repo,
             need_cd,

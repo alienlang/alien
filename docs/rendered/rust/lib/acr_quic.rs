@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 16 structs | 72 effectful]
+// [Alien pure view (rust) | 217 fns, 16 structs | 72 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -840,15 +840,24 @@ pub mod acr_quic {
         pub path: qcc::Qpath,
         pub cids: qcc::Qcids,
         pub rd: Option<Pid<QMsg>>,
-        pub ku: qtx::Qkeyup,
+        pub ku: qtx::Qslotku,
         pub ku_prev_exp: i64,
-        pub ku_next_rx: QKeys,
         pub gso: qtx::Qgso,
         pub app_goaway: i64,
     }
 
-    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qkeyup, ku_prev_exp: i64, ku_next_rx: QKeys, gso: qtx::Qgso, app_goaway: i64) -> QConn {
-        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, ku_next_rx, gso, app_goaway }
+    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qslotku, ku_prev_exp: i64, gso: qtx::Qgso, app_goaway: i64) -> QConn {
+        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, gso, app_goaway }
+    }
+
+    /// True when space i has active send keys (1-RTT reads live SecretSlots from qconn-ku).
+    // local
+    fn space_tx_ok(c: QConn, i: i64) -> bool {
+        if (i == 2) {
+            qtx::sku_live_p(qconn_ku(c))
+        } else {
+            keys_ok(qspace_tx(cspace(c, i)))
+        }
     }
 
     /// Fresh packet number space with the given keys.
@@ -949,9 +958,8 @@ pub mod acr_quic {
             qcc::empty_path(seed_bytes(seed, "path-secret")),
             qcc::cids_init(scid),
             rd,
-            qtx::ku_empty(),
+            qtx::sku_empty(),
             -1,
-            no_keys(),
             qtx::make_qgso(true, None, 0, 0),
             -1
         )
@@ -1178,14 +1186,8 @@ pub mod acr_quic {
             let c4 = (if (qtx::hsstepres_c1(r).len() > 0) { queue_crypto(c3, 1, qtx::hsstepres_c1(r)) } else { c3 });
             let c5 = if (qtx::hsstepres_ap_tx(r).len() > 0) {
                 {
-                    let nxt = qtx::ku_precompute_next_rx(cipher, qtx::hsstepres_ap_rx(r));
-                    qconn_with_ku_next_rx(
-                        qconn_with_ku(
-                            install_keys(c4, 2, quic_derive_keys_for(cipher, qtx::hsstepres_ap_tx(r)), quic_derive_keys_for(cipher, qtx::hsstepres_ap_rx(r))),
-                            qtx::ku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r))
-                        ),
-                        make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
-                    )
+                    let _old = qtx::sku_wipe_bang(qconn_ku(c4));
+                    qconn_with_ku(c4, qtx::sku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r)))
                 }
             } else {
                 c4
@@ -1903,98 +1905,80 @@ pub mod acr_quic {
         }
     }
 
-    /// Rotate local 1-RTT write keys to the next key phase, preserving the header protection key.
+    /// Rotate local 1-RTT write SecretSlots to the next key phase, preserving the header protection key.
     // local
     fn rotate_tx_keys(c: QConn) -> QConn {
-        let sp = qconn_sp2(c);
-        let tx = qspace_tx(sp);
-        let r = qtx::ku_rotate_tx(qconn_ku(c), qhs_cipher(qconn_hs(c)), qspace_next_pn(sp));
-        let ntx = make_qkeys(head(tail(r)), tail(tail(r)), qkeys_hp(tx));
-        qconn_with_ku(cset(c, 2, qspace_with_tx(sp, ntx)), head(r))
+        qconn_with_ku(c, qtx::sku_rotate_tx_bang(qconn_ku(c), qspace_next_pn(qconn_sp2(c))))
     }
 
-    /// Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5).
+    /// Clear and wipe expired previous-phase 1-RTT receive SecretSlot once the 3-PTO window elapses (RFC 9001 Section 6.5).
     // local
     fn expire_prev_ku(c: QConn, now: i64) -> QConn {
         let exp = qconn_ku_prev_exp(c);
         if ((exp >= 0) && (now >= exp)) {
-            qconn_with_ku_prev_exp(qconn_with_ku(c, qtx::ku_clear_prev(qconn_ku(c))), -1)
+            qconn_with_ku_prev_exp(qconn_with_ku(c, qtx::sku_clear_prev_bang(qconn_ku(c))), -1)
         } else {
             c
         }
     }
 
-    /// Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
+    /// Commit a verified 1-RTT SecretSlot Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
     // local
-    fn commit_1rtt_ku(c: QConn, sp: QSpace, rx: QKeys, res: qtx::Kuopenres, st: i64, ku2: qtx::Qkeyup, now: i64) -> QConn {
+    fn commit_1rtt_ku(c: QConn, res: qtx::Skuopenres, st: i64, ku2: qtx::Qslotku, now: i64) -> QConn {
         if (st == 1) {
-            if (qtx::qkeyup_first_rx_pn(ku2) == qtx::qkeyup_first_rx_pn(qconn_ku(c))) {
+            if (qtx::qslotku_first_rx_pn(ku2) == qtx::qslotku_first_rx_pn(qconn_ku(c))) {
                 c
             } else {
                 qconn_with_ku(c, ku2)
             }
         } else {
-            let nrx = make_qkeys(qtx::kuopenres_rx_key(res), qtx::kuopenres_rx_iv(res), qkeys_hp(rx));
             let exp = al_wrap((now + al_wrap((3 * qtx::pto_deadline_val(0, true, qconn_cc(c), 2)))));
-            let nxt = qtx::ku_precompute_next_rx(qhs_cipher(qconn_hs(c)), qtx::qkeyup_rx_sec(ku2));
-            let c1 = qconn_with_ku_next_rx(
-                qconn_with_ku_prev_exp(qconn_with_ku(cset(c, 2, qspace_with_rx(sp, nrx)), ku2), exp),
-                make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
-            );
-            if al_truthy(&(qtx::kuopenres_rotate_tx(res))) {
-                rotate_tx_keys(c1)
-            } else {
-                c1
-            }
+            qconn_with_ku_prev_exp(
+                qconn_with_ku(
+                    c,
+                    qtx::sku_commit_rx_bang(
+                        ku2,
+                        qtx::skuopenres_pn(res),
+                        qtx::skuopenres_rotate_tx(res),
+                        qspace_next_pn(qconn_sp2(c))
+                    )
+                ),
+                exp
+            )
         }
     }
 
     /// Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
     // local
-    fn open_failed(c: QConn, ku2: qtx::Qkeyup) -> QConn {
+    fn open_failed(c: QConn, ku2: qtx::Qslotku) -> QConn {
         let c1 = qconn_with_ku(c, ku2);
-        if (qtx::qkeyup_rx_fails(ku2) >= qtx::qkeyup_integ_limit(ku2)) {
+        if (qtx::qslotku_rx_fails(ku2) >= qtx::qslotku_integ_limit(ku2)) {
             fail(c1, 15, "AEAD_LIMIT_REACHED")
         } else {
             c1
         }
     }
 
-    /// Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
+    /// Unprotect a 1-RTT packet with SecretSlot RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
     /// and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
     // local
     fn on_1rtt_packet(c0: QConn, pkt: String, h: QHdr, now: i64) -> QConn {
         let c = expire_prev_ku(c0, now);
         let sp = qconn_sp2(c);
-        let rx = qspace_rx(sp);
-        let nrx_c = qconn_ku_next_rx(c);
-        let res = qtx::ku_unprotect_1rtt_cached(
-            qconn_ku(c),
-            qhs_cipher(qconn_hs(c)),
-            pkt,
-            qhdr_pnoff(h),
-            qhdr_end(h),
-            qkeys_key(rx),
-            qkeys_iv(rx),
-            qkeys_hp(rx),
-            qspace_largest_rx(sp),
-            qkeys_hp(nrx_c),
-            qkeys_key(nrx_c),
-            qkeys_iv(nrx_c)
-        );
-        let st = qtx::kuopenres_status(res);
-        let ku2 = qtx::kuopenres_ku(res);
+        let res = qtx::sku_unprotect_1rtt(qconn_ku(c), pkt, qhdr_pnoff(h), qhdr_end(h), qspace_largest_rx(sp));
+        let st = qtx::skuopenres_status(res);
+        let ku2 = qtx::skuopenres_ku(res);
         if (st == 0) {
             open_failed(c, ku2)
         } else if ((st == 2) && (!(qconn_state(c) == 1))) {
             fail(c, 14, "KEY_UPDATE_ERROR")
-        } else if ((st == 2) && al_truthy(&(reserved_set(None, qtx::kuopenres_b0(res))))) {
+        } else if ((st == 2) && al_truthy(&(reserved_set(None, qtx::skuopenres_b0(res))))) {
             fail(c, 10, "reserved header bits set")
         } else if ((st == 2) &&
-            al_truthy(&(quic_pn_window_dup(qspace_rx_ranges(sp), qspace_rx_floor(sp), qtx::kuopenres_pn(res))))) {
+            al_truthy(&(quic_pn_window_dup(qspace_rx_ranges(sp), qspace_rx_floor(sp), qtx::skuopenres_pn(res))))) {
             c
         } else {
-            accept_packet(commit_1rtt_ku(c, sp, rx, res, st, ku2, now), 2, h, make_qpacket(qtx::kuopenres_pn(res), qtx::kuopenres_payload(res), qtx::kuopenres_b0(res)), now)
+            accept_packet(commit_1rtt_ku(c, res, st, ku2, now), 2, h, make_qpacket(qtx::skuopenres_pn(res), qtx::skuopenres_payload(res), qtx::skuopenres_b0(res)), now)
         }
     }
 
@@ -2032,7 +2016,7 @@ pub mod acr_quic {
                 } else {
                     c
                 }
-            } else if ((i == 2) && al_truthy(&(keys_ok(qspace_rx(sp))))) {
+            } else if ((i == 2) && al_truthy(&(qtx::sku_live_p(qconn_ku(c))))) {
                 on_1rtt_packet(c, pkt, h, now)
             } else if al_truthy(&(keys_ok(qspace_rx(sp)))) {
                 let up = unprotect_any(qhs_cipher(qconn_hs(c)), pkt, h, qspace_rx(sp), qspace_largest_rx(sp));
@@ -2131,42 +2115,27 @@ pub mod acr_quic {
             if (h.is_none() ||
                 al_truthy(&(qhdr_long(h))) ||
                 (!(al_truthy(&(qcc::cids_has_local(qconn_cids(c), qhdr_dcid(h)))))) ||
-                (!al_truthy(&(keys_ok(qspace_rx(qconn_sp2(c))))))) {
+                (!al_truthy(&(qtx::sku_live_p(qconn_ku(c)))))) {
                 c
             } else {
                 let c_ex = expire_prev_ku(c, now);
                 let sp2 = qconn_sp2(c_ex);
-                let rx = qspace_rx(sp2);
-                let nrx_c = qconn_ku_next_rx(c_ex);
-                let res = qtx::ku_unprotect_1rtt_cached(
-                    qconn_ku(c_ex),
-                    qhs_cipher(qconn_hs(c_ex)),
-                    d,
-                    qhdr_pnoff(h),
-                    qhdr_end(h),
-                    qkeys_key(rx),
-                    qkeys_iv(rx),
-                    qkeys_hp(rx),
-                    qspace_largest_rx(sp2),
-                    qkeys_hp(nrx_c),
-                    qkeys_key(nrx_c),
-                    qkeys_iv(nrx_c)
-                );
-                let st = qtx::kuopenres_status(res);
-                let ku2 = qtx::kuopenres_ku(res);
+                let res = qtx::sku_unprotect_1rtt(qconn_ku(c_ex), d, qhdr_pnoff(h), qhdr_end(h), qspace_largest_rx(sp2));
+                let st = qtx::skuopenres_status(res);
+                let ku2 = qtx::skuopenres_ku(res);
                 if (st == 0) {
                     open_failed(c_ex, ku2)
-                } else if al_truthy(&(reserved_set(None, qtx::kuopenres_b0(res)))) {
+                } else if al_truthy(&(reserved_set(None, qtx::skuopenres_b0(res)))) {
                     fail(c_ex, 10, "reserved header bits set")
-                } else if al_truthy(&(quic_pn_window_dup(qspace_rx_ranges(sp2), qspace_rx_floor(sp2), qtx::kuopenres_pn(res)))) {
+                } else if al_truthy(&(quic_pn_window_dup(qspace_rx_ranges(sp2), qspace_rx_floor(sp2), qtx::skuopenres_pn(res)))) {
                     c_ex
                 } else {
-                    let up = make_qpacket(qtx::kuopenres_pn(res), qtx::kuopenres_payload(res), qtx::kuopenres_b0(res));
+                    let up = make_qpacket(qtx::skuopenres_pn(res), qtx::skuopenres_payload(res), qtx::skuopenres_b0(res));
                     let fs = quic_decode_frames(qpacket_payload(up));
                     if fs.is_none() {
                         fail(c_ex, 7, "frame encoding error")
                     } else {
-                        let c0 = commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now);
+                        let c0 = commit_1rtt_ku(c_ex, res, st, ku2, now);
                         let sp2b = qconn_sp2(c0);
                         let p0 = qconn_path(c0);
                         if ((ip == qcc::qpath_ip(p0)) &&
@@ -2187,27 +2156,22 @@ pub mod acr_quic {
                                 vec![acr_quic::QFrame::FPathChallenge(qcc::qpath_challenge(p1))]
                             };
                             let ku_m = qconn_ku(c0);
-                            let can_seal = (qtx::qkeyup_tx_pkts(ku_m) < al_wrap((qtx::qkeyup_conf_limit(ku_m) - 1)));
+                            let can_seal = (qtx::qslotku_tx_pkts(ku_m) < al_wrap((qtx::qslotku_conf_limit(ku_m) - 1)));
                             let pn = qspace_next_pn(sp2b);
-                            let tx = qspace_tx(sp2b);
                             let pr = if al_truthy(&(can_seal)) {
-                                qtx::mig_finish_probe(
+                                qtx::sku_mig_finish_probe(
                                     p1,
-                                    qhs_cipher(qconn_hs(c0)),
-                                    qtx::qkeyup_tx_phase(ku_m),
+                                    ku_m,
                                     qconn_dcid(c0),
                                     pn,
                                     qspace_largest_acked(sp2b),
-                                    quic_encode_frames(pfs),
-                                    qkeys_key(tx),
-                                    qkeys_iv(tx),
-                                    qkeys_hp(tx)
+                                    quic_encode_frames(pfs)
                                 )
                             } else {
                                 cons(p1, None)
                             };
                             let c1 = if al_truthy(&(tail(pr))) {
-                                qconn_with_ku(cset(c0, 2, qspace_with_next_pn(sp2b, al_wrap((pn + 1)))), qtx::ku_inc_tx_pkts(ku_m))
+                                qconn_with_ku(cset(c0, 2, qspace_with_next_pn(sp2b, al_wrap((pn + 1)))), qtx::sku_inc_tx_pkts(ku_m))
                             } else {
                                 c0
                             };
@@ -2390,8 +2354,11 @@ pub mod acr_quic {
 
     /// Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
     pub fn quic_debug_acks(cfg: QuicConfig, n: i64, step: i64, fs: Vec<QFrame>, now: i64, ptos: i64) -> Vec<i64> {
-        let k = quic_derive_keys(sha256("acr_quic debug acks"));
-        let c0 = install_keys(qconn_with_state(debug_conn(None, "", 0, cfg, sha256("acr_quic debug")), 1), 2, k, k);
+        let sec = sha256("acr_quic debug acks");
+        let c0 = qconn_with_ku(
+            qconn_with_state(debug_conn(None, "", 0, cfg, sha256("acr_quic debug")), 1),
+            qtx::sku_init(qc::cipher_chacha20_poly1305(), sec, sec)
+        );
         let sp = cspace(c0, 2);
         let sent = debug_sent(0, n, imax(step, 1), sntip());
         let c1 = qconn_with_cc(
@@ -2401,6 +2368,7 @@ pub mod acr_quic {
         let c = debug_ptos(frames_loop(c1, 2, fs, now), ptos);
         let sp2 = cspace(c, 2);
         let left = sn_all(qspace_sent(sp2), None);
+        let _w = qtx::sku_wipe_bang(qconn_ku(c));
         vec![
             qconn_err_code(c),
             left.len(),
@@ -2429,14 +2397,18 @@ pub mod acr_quic {
 
     /// Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
     pub fn quic_debug_mig(cfg: QuicConfig, seed: String, ds: Vec<(String, (String, i64))>) -> Vec<String> {
-        let k = quic_derive_keys(sha256("acr_quic debug mig"));
+        let sec = sha256("acr_quic debug mig");
         let cc0 = qcong_with_srtt(qcong_with_cwnd(qcc::cubic_new_cong(), 60000), 20000000);
         let c00 = debug_conn(None, "10.0.0.1", 4433, cfg, seed);
         let c0 = qconn_with_hs(
-            qconn_with_cc(install_keys(qconn_with_state(c00, 1), 2, k, k), cc0),
+            qconn_with_cc(
+                qconn_with_ku(qconn_with_state(c00, 1), qtx::sku_init(qc::cipher_chacha20_poly1305(), sec, sec)),
+                cc0
+            ),
             qhs_with_cipher(qconn_hs(c00), qc::cipher_chacha20_poly1305())
         );
         let c = debug_mig_loop(c0, ds, 1000);
+        let _w = qtx::sku_wipe_bang(qconn_ku(c));
         vec![
             qconn_ip(c),
             qconn_port(c).to_string(),
@@ -2449,24 +2421,19 @@ pub mod acr_quic {
 
     /// Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap.
     pub fn quic_debug_ku(cfg: QuicConfig, cipher: i64, tx_sec: String, rx_sec: String, st0: i64, integ_lim: i64, conf_lim: i64, mode: i64, ds: Vec<(String, (String, i64))>) -> Vec<i64> {
-        let tk = quic_derive_keys_for(cipher, tx_sec);
-        let rk = quic_derive_keys_for(cipher, rx_sec);
-        let ku0 = qtx::qkeyup_with_conf_limit(
-            qtx::qkeyup_with_integ_limit(qtx::ku_init(cipher, tx_sec, rx_sec), integ_lim),
+        let ku0 = qtx::qslotku_with_conf_limit(
+            qtx::qslotku_with_integ_limit(qtx::sku_init(cipher, tx_sec, rx_sec), integ_lim),
             conf_lim
         );
         let c00 = debug_conn((st0 == 0), "10.0.0.1", 4433, cfg, sha256("debug-ku"));
         let c0 = qconn_with_flow(
             qconn_with_ku(
-                qconn_with_hs(
-                    install_keys(qconn_with_state(c00, st0), 2, tk, rk),
-                    qhs_with_cipher(qconn_hs(c00), cipher)
-                ),
+                qconn_with_hs(qconn_with_state(c00, st0), qhs_with_cipher(qconn_hs(c00), cipher)),
                 ku0
             ),
             qflow_with_peer_max_udp(qflow_with_peer_max_data(qconn_flow(c00), 65536), 65527)
         );
-        let res = (if (mode == 0) { cons(debug_mig_loop(c0, ds, 1000), "") } else { (if (mode == 1) { build_packet(qconn_with_ku(c0, qtx::qkeyup_with_tx_pkts(ku0, conf_lim)), 2, vec![acr_quic::QFrame::FPing], 1000) } else { {
+        let res = (if (mode == 0) { cons(debug_mig_loop(c0, ds, 1000), "") } else { (if (mode == 1) { build_packet(qconn_with_ku(c0, qtx::qslotku_with_tx_pkts(ku0, conf_lim)), 2, vec![acr_quic::QFrame::FPing], 1000) } else { {
             let c1 = qconn_with_sendq(
                 put_stream(c0, qtx::stream_append_tx(new_stream(1, 65536, 65536), zeros(2000), None)),
                 vec![1]
@@ -2475,16 +2442,18 @@ pub mod acr_quic {
             build_packet(head(np), 2, tail(np), 1000)
         } }) });
         let ku = qconn_ku(head(res));
-        vec![
+        let out = vec![
             qconn_err_code(head(res)),
-            qtx::qkeyup_rx_phase(ku),
-            qtx::qkeyup_tx_phase(ku),
-            qtx::qkeyup_updates(ku),
-            qtx::qkeyup_rx_fails(ku),
-            qtx::qkeyup_tx_pkts(ku),
+            qtx::qslotku_rx_phase(ku),
+            qtx::qslotku_tx_phase(ku),
+            qtx::qslotku_updates(ku),
+            qtx::qslotku_rx_fails(ku),
+            qtx::qslotku_tx_pkts(ku),
             qspace_next_pn(qconn_sp2(head(res))),
             tail(res).len()
-        ]
+        ];
+        let _w = qtx::sku_wipe_bang(ku);
+        out
     }
 
     /// ACK frame for the received ranges of a space.
@@ -2600,8 +2569,8 @@ pub mod acr_quic {
     // local
     fn build_packet(c0: QConn, i: i64, fs: Vec<QFrame>, now: i64) -> (QConn, String) {
         let ku0 = qconn_ku(c0);
-        let c = if ((i == 2) && (qtx::qkeyup_tx_pkts(ku0) >= al_wrap((qtx::qkeyup_conf_limit(ku0) - 1)))) {
-            if al_truthy(&(qtx::ku_can_initiate(ku0, qspace_largest_acked(qconn_sp2(c0))))) {
+        let c = if ((i == 2) && (qtx::qslotku_tx_pkts(ku0) >= al_wrap((qtx::qslotku_conf_limit(ku0) - 1)))) {
+            if al_truthy(&(qtx::sku_can_initiate(ku0, qspace_largest_acked(qconn_sp2(c0))))) {
                 rotate_tx_keys(c0)
             } else {
                 fail(c0, 15, "AEAD_LIMIT_REACHED")
@@ -2616,20 +2585,32 @@ pub mod acr_quic {
             let pn = qspace_next_pn(sp);
             let elic = frames_eliciting(fs);
             let tx = qspace_tx(sp);
-            let pkt = qtx::protect_space_pkt(
-                i,
-                qhs_cipher(qconn_hs(c)),
-                qtx::qkeyup_tx_phase(qconn_ku(c)),
-                qconn_dcid(c),
-                qconn_scid(c),
-                pn,
-                qspace_largest_acked(sp),
-                quic_encode_frames(fs),
-                qkeys_key(tx),
-                qkeys_iv(tx),
-                qkeys_hp(tx),
-                (if al_truthy(&(has_path_frame(fs))) { amp_ok(c, 1200) } else { None })
-            );
+            let raw_fs = quic_encode_frames(fs);
+            let pkt = if (i == 2) {
+                qtx::sku_protect_1rtt(
+                    qconn_ku(c),
+                    qconn_dcid(c),
+                    pn,
+                    qspace_largest_acked(sp),
+                    raw_fs,
+                    (if al_truthy(&(has_path_frame(fs))) { amp_ok(c, 1200) } else { None })
+                )
+            } else {
+                qtx::protect_space_pkt(
+                    i,
+                    qhs_cipher(qconn_hs(c)),
+                    0,
+                    qconn_dcid(c),
+                    qconn_scid(c),
+                    pn,
+                    qspace_largest_acked(sp),
+                    raw_fs,
+                    qkeys_key(tx),
+                    qkeys_iv(tx),
+                    qkeys_hp(tx),
+                    None
+                )
+            };
             let cnt = qconn_cnt(c);
             let app = (if (i == 2) { elic } else { None });
             let every = quicconfig_drop_every(qconn_cfg(c));
@@ -2662,7 +2643,7 @@ pub mod acr_quic {
                 ),
                 al_wrap((qcnt_dropped(cnt) + (if al_truthy(&(drop)) { 1 } else { 0 })))
             );
-            let c1 = (if (i == 2) { qconn_with_ku(c, qtx::ku_inc_tx_pkts(qconn_ku(c))) } else { c });
+            let c1 = (if (i == 2) { qconn_with_ku(c, qtx::sku_inc_tx_pkts(qconn_ku(c))) } else { c });
             let c2 = if (al_truthy(&(qconn_client(c1))) && (i == 1) && al_truthy(&(keys_ok(qspace_tx(qconn_sp0(c1)))))) {
                 qconn_with_discard(c1, (qconn_discard(c1) | 1))
             } else {
@@ -2698,7 +2679,7 @@ pub mod acr_quic {
     fn flush_batch(c: QConn, i: i64, now: i64, n: i64, lim: i64, acc: Vec<String>) -> QConn {
         if ((n >= lim) ||
             al_truthy(&(conn_done(c))) ||
-            (!(al_truthy(&(keys_ok(qspace_tx(cspace(c, i))))))) ||
+            (!(al_truthy(&(space_tx_ok(c, i))))) ||
             (!(al_truthy(&(amp_ok(c, max_pkt())))))) {
             flush_gso(c, acc)
         } else {
@@ -2717,7 +2698,7 @@ pub mod acr_quic {
     // local
     // !caps: !io
     fn flush_space(c: QConn, i: i64, now: i64, n: i64) -> QConn {
-        if (!(al_truthy(&(keys_ok(qspace_tx(cspace(c, i))))))) {
+        if (!(al_truthy(&(space_tx_ok(c, i))))) {
             c
         } else {
             flush_batch(c, i, now, n, (if (i == 2) { qcc::cubic_burst_cap(qconn_cc(c)) } else { 16 }), None)
@@ -2777,7 +2758,7 @@ pub mod acr_quic {
         qtx::close_space_idx(
             keys_ok(qspace_tx(qconn_sp0(c))),
             keys_ok(qspace_tx(qconn_sp1(c))),
-            keys_ok(qspace_tx(qconn_sp2(c))),
+            qtx::sku_live_p(qconn_ku(c)),
             qconn_state(c)
         )
     }
@@ -2795,22 +2776,33 @@ pub mod acr_quic {
         let sp = (if (i < 0) { cspace(c, 0) } else { cspace(c, i) });
         let tx = qspace_tx(sp);
         let ku = qconn_ku(c);
-        let in_budget = ((!(i == 2)) || (qtx::qkeyup_tx_pkts(ku) < qtx::qkeyup_conf_limit(ku)));
+        let in_budget = ((!(i == 2)) || (qtx::qslotku_tx_pkts(ku) < qtx::qslotku_conf_limit(ku)));
         let pkt = if al_truthy(&(in_budget)) {
-            qtx::protect_space_pkt(
-                i,
-                qhs_cipher(qconn_hs(c)),
-                qtx::qkeyup_tx_phase(ku),
-                qconn_dcid(c),
-                qconn_scid(c),
-                qspace_next_pn(sp),
-                qspace_largest_acked(sp),
-                quic_encode_frame(f),
-                qkeys_key(tx),
-                qkeys_iv(tx),
-                qkeys_hp(tx),
-                None
-            )
+            if (i == 2) {
+                qtx::sku_protect_1rtt(
+                    ku,
+                    qconn_dcid(c),
+                    qspace_next_pn(sp),
+                    qspace_largest_acked(sp),
+                    quic_encode_frame(f),
+                    None
+                )
+            } else {
+                qtx::protect_space_pkt(
+                    i,
+                    qhs_cipher(qconn_hs(c)),
+                    0,
+                    qconn_dcid(c),
+                    qconn_scid(c),
+                    qspace_next_pn(sp),
+                    qspace_largest_acked(sp),
+                    quic_encode_frame(f),
+                    qkeys_key(tx),
+                    qkeys_iv(tx),
+                    qkeys_hp(tx),
+                    None
+                )
+            }
         } else {
             ""
         };
@@ -2820,7 +2812,7 @@ pub mod acr_quic {
         } else {
             None
         };
-        let c1 = (if ((i == 2) && (pkt.len() > 0)) { qconn_with_ku(c, qtx::ku_inc_tx_pkts(ku)) } else { c });
+        let c1 = (if ((i == 2) && (pkt.len() > 0)) { qconn_with_ku(c, qtx::sku_inc_tx_pkts(ku)) } else { c });
         add_tx(qconn_with_local_code(qconn_with_close_dgram(qconn_with_state(c1, 2), pkt), code), (if al_truthy(&(sendable)) { pkt.len() } else { 0 }))
     }
 
@@ -3279,10 +3271,12 @@ pub mod acr_quic {
         }
     }
 
-    /// Answer every pending call before the connection actor exits and close client reader/socket if owned.
+    /// Answer every pending call before the connection actor exits, deterministically wipe all 1-RTT SecretSlots,
+    /// and close client reader/socket if owned.
     // local
     // !caps: (!io !actors)
     fn conn_exit(c: QConn) -> Symbol {
+        qtx::sku_wipe_bang(qconn_ku(c));
         service(c, al_wrap((sys_time_ns() + 1000000000000000)));
         {
             let rd = qconn_rd(c);
@@ -3321,7 +3315,7 @@ pub mod acr_quic {
     // local
     fn api_key_update(c: QConn) -> (QConn, bool) {
         if ((qconn_state(c) == 1) &&
-            al_truthy(&(qtx::ku_can_initiate(qconn_ku(c), qspace_largest_acked(qconn_sp2(c)))))) {
+            al_truthy(&(qtx::sku_can_initiate(qconn_ku(c), qspace_largest_acked(qconn_sp2(c)))))) {
             cons(queue_frame(rotate_tx_keys(c), 2, acr_quic::QFrame::FPing), true)
         } else {
             cons(c, None)
@@ -3607,7 +3601,7 @@ pub mod acr_quic {
             }
             acr_quic::QMsg::QKuInfo(reply, tag) => {
                 let ku = qconn_ku(c);
-                send(reply, acr_quic::QReply::QRPair(tag, qtx::qkeyup_tx_phase(ku), qtx::qkeyup_updates(ku)));
+                send(reply, acr_quic::QReply::QRPair(tag, qtx::qslotku_tx_phase(ku), qtx::qslotku_updates(ku)));
                 conn_loop(c)
             }
             acr_quic::QMsg::QGsoInfo(reply, tag) => {

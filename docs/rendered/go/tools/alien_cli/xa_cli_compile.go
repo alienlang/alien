@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 package alien
 
@@ -1078,7 +1078,9 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 								}
 							} else {
 								gcszS := alGet(opts, "gc-size")
-								pr := func() any { if (alTruthy(xacElfExeTargetP(opts)) && alTruthy(xacPosUintStr(gcszS))) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+								gcmhS := alGet(opts, "gc-max-heap")
+								pr0 := func() any { if (alTruthy(xacElfExeTargetP(opts)) && alTruthy(xacPosUintStr(gcszS))) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+								pr := func() any { if (alTruthy(alHead(pr0)) && alTruthy(xacElfExeTargetP(opts)) && alTruthy(xacPosUintStr(gcmhS))) { return xacPatchElfMaxHeap(binPath, gcmhS) }; return pr0 }()
 								if (alHead(pr) == nil) {
 									return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
 								} else {
@@ -1828,6 +1830,157 @@ func xacPatchElfGcSize(binPath string, gcszS string) XacResult[string] {
 	}
 }
 
+// Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+// local
+func xacClampElfMaxHeap4k(raw string, isA64 bool) int64 {
+	v0 := xacParseUint(raw)
+	v1 := func() any {
+		if (v0 == nil) {
+			return 65536
+		} else if (v0 < 65536) {
+			return 65536
+		} else if (v0 > 4294967296) {
+			return 4294967296
+		} else {
+			return v0
+		}
+	}()
+	v2 := func() any { if alTruthy(isA64) { return (alWrap((v1 + 16383)) & -16384) }; return (alWrap((v1 + 4095)) & -4096) }()
+	v3 := func() any { if (v2 > 4294967296) { return 4294967296 }; return v2 }()
+	return alShr(v3, 12)
+}
+
+// Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+// local
+func xacElfFindRxSpan(ph string, idx int64, phnum int64, phent int64) any {
+	if (idx >= phnum) {
+		return nil
+	} else {
+		off := alWrap((idx * phent))
+		ptype := xacElfU32(ph, off)
+		pflags := xacElfU32(ph, alWrap((off + 4)))
+		if ((ptype == 1) && (!((pflags & 1) == 0))) {
+			return alCons(xacElfU64Lo(ph, alWrap((off + 8))), xacElfU64Lo(ph, alWrap((off + 32))))
+		} else {
+			return xacElfFindRxSpan(ph, alWrap((idx + 1)), phnum, phent)
+		}
+	}
+}
+
+// Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+// Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+// local
+func xacElfFindMhLoop(seg string, n1 string, n2 string, minGap int64, maxGap int64, align4 bool, pos int64, found int64) int64 {
+	p := stringFind(seg, n1, pos)
+	if (p < 0) {
+		return found
+	} else {
+		hi := alWrap((p + maxGap))
+		hiC := func() any { if (hi > alLen(seg)) { return alLen(seg) }; return hi }()
+		lo := alWrap((p + minGap))
+		ok := (((!alTruthy(align4)) || ((p & 3) == 0)) &&
+			(lo < hiC) &&
+			(stringFind(seg, n2, lo) >= lo) &&
+			(stringFind(seg, n2, lo) <= alWrap((hiC - alLen(n2)))))
+		if (alTruthy(ok) && (found >= 0)) {
+			return -2
+		} else if alTruthy(ok) {
+			return xacElfFindMhLoop(seg, n1, n2, minGap, maxGap, align4, alWrap((p + 1)), p)
+		} else {
+			return xacElfFindMhLoop(seg, n1, n2, minGap, maxGap, align4, alWrap((p + 1)), found)
+		}
+	}
+}
+
+// Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+// local
+// !caps: !fs
+func xacPatchElfMaxHeapFd(fd int64, gcmhS string) XacResult[string] {
+	hdr := fdPread(fd, 64, 0)
+	if ((alLen(hdr) < 64) ||
+		(!(alAt(hdr, 0) == 127)) ||
+		(!(alAt(hdr, 1) == 69)) ||
+		(!(alAt(hdr, 2) == 76)) ||
+		(!(alAt(hdr, 3) == 70)) ||
+		(!(alAt(hdr, 4) == 2))) {
+		return alCons(nil, "cannot apply --gc-max-heap: output is not an ELF64 executable")
+	} else {
+		mach := xacElfU16(hdr, 18)
+		isA64 := (mach == 183)
+		phoff := xacElfU64Lo(hdr, 32)
+		phent := xacElfU16(hdr, 54)
+		phnum := xacElfU16(hdr, 56)
+		if (((!(mach == 62)) && (!alTruthy(isA64))) || (phent < 56) || (phnum <= 0) || (phnum > 64)) {
+			return alCons(nil, "cannot apply --gc-max-heap: unsupported ELF64 header layout")
+		} else {
+			ph := fdPread(fd, alWrap((phent * phnum)), phoff)
+			rx := func() any { if (alLen(ph) < alWrap((phent * phnum))) { return nil }; return xacElfFindRxSpan(ph, 0, phnum, phent) }()
+			if (rx == nil) {
+				return alCons(nil, "cannot apply --gc-max-heap: missing executable PT_LOAD segment")
+			} else {
+				rxOff := alHead(rx)
+				rxSz := func() any { if (alTail(rx) > 134217728) { return 134217728 }; return alTail(rx) }()
+				seg := fdPread(fd, rxSz, rxOff)
+				raw4k := xacClampElfMaxHeap4k(gcmhS, isA64)
+				n1 := func() any { if alTruthy(isA64) { return bytesConcat([]any{bytesU32(3531604000), bytesU32(4071271072), bytesU32(4073302272), bytesU32(4074850912)}) }; return bytesConcat([]any{bytesByte(72), bytesByte(184), bytesU32(1431633921), bytesU32(173231432)}) }()
+				n2 := func() any { if alTruthy(isA64) { return bytesConcat([]any{bytesU32(3531604032), bytesU32(4071271072), bytesU32(4073302272), bytesU32(4074850912)}) }; return bytesConcat([]any{bytesByte(72), bytesByte(184), bytesU32(1431633922), bytesU32(173231432)}) }()
+				pos := xacElfFindMhLoop(
+					seg,
+					n1,
+					n2,
+					func() any { if alTruthy(isA64) { return 16 }; return 10 }(),
+					func() any { if alTruthy(isA64) { return 44 }; return 36 }(),
+					isA64,
+					0,
+					-1,
+				)
+				if (pos == -1) {
+					return alCons(true, "")
+				} else if (pos < 0) {
+					return alCons(nil, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site")
+				} else if alTruthy(isA64) {
+					i0 := (3531603968 | alWrap(alShl((raw4k & 65535), 5)))
+					i1 := (4070572032 | alWrap(alShl((alShr(raw4k, 16) & 65535), 5)))
+					w := fdPwrite(fd, bytesConcat([]any{bytesU32(i0), bytesU32(i1)}), alWrap((rxOff + pos)))
+					if (w == 8) {
+						return alCons(true, "")
+					} else {
+						return alCons(nil, "cannot apply --gc-max-heap: failed patching AArch64 cap")
+					}
+				} else {
+					w := fdPwrite(fd, bytesU32(raw4k), alWrap((rxOff + alWrap((pos + 2)))))
+					if (w == 4) {
+						return alCons(true, "")
+					} else {
+						return alCons(nil, "cannot apply --gc-max-heap: failed patching x86-64 cap")
+					}
+				}
+			}
+		}
+	}
+}
+
+// Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+// !caps: (!fs !try)
+func xacPatchElfMaxHeap(binPath string, gcmhS string) XacResult[string] {
+	fd := fdOpen(binPath, 66, 0)
+	if (fd < 0) {
+		return alCons(nil, alCat("cannot open staged ELF for --gc-max-heap propagation: ", binPath))
+	} else {
+		tr := xaTry(
+			func() XacResult[string] {
+				return xacPatchElfMaxHeapFd(fd, gcmhS)
+			},
+		)
+		_cl := fdClose(fd)
+		if alEq(alAt(tr, 0), alSym("ok")) {
+			return alAt(tr, 1)
+		} else {
+			return alCons(nil, alCat("failed applying --gc-max-heap to ELF64 output: ", alStr(alAt(tr, 1))))
+		}
+	}
+}
+
 // Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, t0 int64, emitOk bool) int64 {
@@ -1852,7 +2005,9 @@ func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, 
 			}
 		} else {
 			gcszS := alGet(opts, "gc-size")
-			pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+			gcmhS := alGet(opts, "gc-max-heap")
+			pr0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+			pr := func() any { if (alTruthy(alHead(pr0)) && alTruthy(xacPosUintStr(gcmhS))) { return xacPatchElfMaxHeap(binPath, gcmhS) }; return pr0 }()
 			if (alHead(pr) == nil) {
 				return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
 			} else {
@@ -1869,7 +2024,7 @@ func xacBuildElf(opts XacOpts, compiler string, binPath string, t0 int64, emitOk
 }
 
 // Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 func xacFastEligibleP(opts XacOpts) bool {
 	return ((!(alGet(opts, "fast") == nil)) &&
 		(!alTruthy(xacNonX64TargetP(opts))) &&
@@ -1878,6 +2033,7 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "emit-air-l") == nil) &&
 		(alGet(opts, "xao-cache") == nil) &&
 		(alGet(opts, "gc-size") == nil) &&
+		(alGet(opts, "gc-max-heap") == nil) &&
 		(alGet(opts, "verify-ir") == nil) &&
 		(!(alEqual(alGet(opts, "fp-contract"), "fast"))) &&
 		(alGet(opts, "profile") == nil) &&

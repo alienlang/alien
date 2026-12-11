@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 17 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 18 fns, 0 structs | 9 effectful]
 // effects: sys-exec=9
 package alien
 
@@ -157,6 +157,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alValues(xs ...any) []any { return xs }
 
 // Write formatted source bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 // !caps: !io
@@ -208,8 +209,35 @@ func xafWriteAtomic(path string, out string) bool {
 	}
 }
 
+// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+// !caps: (!fs-ro !try)
+func xafReadSourceSafe(path string) any {
+	stR := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(stR) && alEq(alAt(stR, 0), alSym("ok"))) { return alAt(stR, 1) }; return nil }()
+	if (st == nil) {
+		return alValues(nil, alCat("cannot read ", path, ": file not found"))
+	} else if alTruthy(nth(3, st)) {
+		return alValues(nil, alCat("cannot read ", path, ": is a directory"))
+	} else {
+		rd := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok"))) {
+			return alValues(true, alAt(rd, 1))
+		} else {
+			return alValues(nil, alCat("cannot read ", path, ": ", alStr(func() any { if vecp(rd) { return alAt(rd, 1) }; return rd }())))
+		}
+	}
+}
+
 // Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xafProcessFiles(files XafStrlist, inPlace any, checkOnly any, flags []any, changedCnt int64) int64 {
 	if (files == nil) {
 		if (alTruthy(checkOnly) && (changedCnt > 0)) {
@@ -222,35 +250,40 @@ func xafProcessFiles(files XafStrlist, inPlace any, checkOnly any, flags []any, 
 		if (alTruthy(inPlace) && alTruthy(xafNotRegularP(path))) {
 			panic(alCat("alien-fmt: refusing to format symlink or non-regular file in place: ", path))
 		} else {
-			src := readFile(path)
-			ok, chg, out := xafFormatSource(src, flags)
-			if (ok == nil) {
-				panic(alCat("alien-fmt parse error in ", path, ": ", chg))
-			} else if ((!(alEq(src, out))) && (!(alTruthy(xafCheckCommentsPreserved(src, out))))) {
-				panic(alCat("alien-fmt internal error: comment drift in ", path))
-			} else if alTruthy(checkOnly) {
-				if alTruthy(chg) {
-					print(alCat("[DIFF] ", path))
-					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
-				} else {
-					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
-				}
-			} else if alTruthy(inPlace) {
-				if alTruthy(chg) {
-					xafWriteAtomic(path, out)
-					print(alCat("[FMT] ", path, " (", alStr(alLen(src)), " -> ", alStr(alLen(out)), " B)"))
-					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
-				} else {
-					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
-				}
+			rok, src := xafReadSourceSafe(path)
+			if (rok == nil) {
+				printErr(alCat("alien-fmt: ", src))
+				return 1
 			} else {
-				hasMore := (!(alTail(files) == nil))
-				if (alTruthy(hasMore) && (alLen(out) > 0) && (!(alAt(out, -1) == 10))) {
-					xafWriteStdout(alCat(out, "\n"))
+				ok, chg, out := xafFormatSource(src, flags)
+				if (ok == nil) {
+					panic(alCat("alien-fmt parse error in ", path, ": ", chg))
+				} else if ((!(alEq(src, out))) && (!(alTruthy(xafCheckCommentsPreserved(src, out))))) {
+					panic(alCat("alien-fmt internal error: comment drift in ", path))
+				} else if alTruthy(checkOnly) {
+					if alTruthy(chg) {
+						print(alCat("[DIFF] ", path))
+						return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
+					} else {
+						return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
+					}
+				} else if alTruthy(inPlace) {
+					if alTruthy(chg) {
+						xafWriteAtomic(path, out)
+						print(alCat("[FMT] ", path, " (", alStr(alLen(src)), " -> ", alStr(alLen(out)), " B)"))
+						return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
+					} else {
+						return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
+					}
 				} else {
-					xafWriteStdout(out)
+					hasMore := (!(alTail(files) == nil))
+					if (alTruthy(hasMore) && (alLen(out) > 0) && (!(alAt(out, -1) == 10))) {
+						xafWriteStdout(alCat(out, "\n"))
+					} else {
+						xafWriteStdout(out)
+					}
+					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
 				}
-				return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
 			}
 		}
 	}

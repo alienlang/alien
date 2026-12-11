@@ -2616,8 +2616,9 @@ func xaAirIpaMarkSvNomv(funcs any) any {
 	if (nth(2, sd) == nil) {
 		return funcs
 	} else {
-		okM := xaAirIpaSvnmFixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), true)
 		a64M := xaAirIpaSvnmFixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), nil)
+		ok0 := xaAirIpaSvnmFixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), true)
+		okM := xaAirIpaSvnmX64Clean(funcs, a64M, ok0)
 		if ((alLen(okM) == 0) && (alLen(a64M) == 0)) {
 			return funcs
 		} else {

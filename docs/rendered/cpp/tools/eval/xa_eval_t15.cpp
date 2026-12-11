@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 228 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -540,7 +540,6 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] bool xae_t15_form_uses_p(auto x);
 [[nodiscard]] AlVal xae_t15_collect_prog_ctx(auto forms, auto smap);
 [[nodiscard]] AlVal xae_t15_collect_loop(auto forms, auto smap, auto traits, auto impls, auto methods, auto fsigs);
-[[nodiscard]] AlVal xae_t15_reg_data_ctors(auto vs, std::string dn, auto smap);
 [[nodiscard]] AlVal xae_t15_scan_trait_assocs(auto items, auto acc);
 [[nodiscard]] AlVal xae_t15_scan_trait_ms(auto items, std::string tnm, auto tps, auto amap, auto acc);
 [[nodiscard]] AlVal xae_t15_scan_trait_dflts(auto items, auto acc);
@@ -600,7 +599,6 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t15_bind_tuple(auto tps, auto cargs, auto binds);
 [[nodiscard]] AlVal xae_t15_infer_arg_tys(auto args, auto env, auto ctx, auto acc);
 [[nodiscard]] AlVal xae_t15_stamp_call_args(auto args, auto ptys, auto env, auto scope, auto ctx, auto acc);
-[[nodiscard]] AlVal xae_t15_shadow_pat_vars(auto pat, auto env);
 [[nodiscard]] bool xae_t15_chk_cns_traits(auto trs, auto ty, auto ctx);
 [[nodiscard]] bool xae_t15_wcons_mentions_tp_p(auto wcons, std::string tp);
 [[nodiscard]] bool xae_t15_sexp_has_sym_p(auto x, std::string tp);
@@ -3127,13 +3125,15 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
         methods,
         fsigs
       );
-    } else if (al_equal(h, "data") &&
-      al_is_pair(al_tail(f)) &&
-      al_is_sym(al_head(al_tail(f))) &&
-      (!al_is_null(al_head(al_tail(f))))) {
-      const auto dn = al_string_downcase(al_str(al_head(al_tail(f))));
-      const auto smap2 = xae_t15_reg_data_ctors(al_tail(al_tail(f)), dn, smap);
-      return xae_t15_collect_loop(al_tail(forms), smap2, traits, impls, methods, fsigs);
+    } else if (al_equal(h, "data") && al_is_pair(al_tail(f))) {
+      return xae_t15_collect_loop(
+        al_tail(forms),
+        xae_t15_reg_data_form(f, smap),
+        traits,
+        impls,
+        methods,
+        fsigs
+      );
     } else if (al_truthy(xae_impl_def_head_p(al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; }))) &&
       al_is_pair(al_tail(f)) &&
       al_is_pair(al_tail(al_tail(f)))) {
@@ -3161,27 +3161,6 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
     } else {
       return xae_t15_collect_loop(al_tail(forms), smap, traits, impls, methods, fsigs);
     }
-  }
-}
-
-/// Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
-// local
-[[nodiscard]] AlVal xae_t15_reg_data_ctors(auto vs, std::string dn, auto smap) {
-  if (!al_is_pair(vs)) {
-    return smap;
-  } else {
-    const auto v = al_head(vs);
-    const auto vsym = [&]() -> AlVal {
-      if (al_is_pair(v) && al_is_sym(al_head(v)) && (!al_is_null(al_head(v)))) {
-        return al_head(v);
-      } else if (al_is_sym(v) && (!al_is_null(v))) {
-        return v;
-      } else {
-        return nullptr;
-      }
-    }();
-    const auto sm2 = al_if(al_is_null(vsym), [&]() { return smap; }, [&]() { return al_put(smap, al_sym(al_cat("__t15_ctor:", al_string_downcase(al_str(vsym)))), al_sym(dn)); });
-    return xae_t15_reg_data_ctors(al_tail(vs), dn, sm2);
   }
 }
 
@@ -5077,14 +5056,15 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+/// Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body.
 // local
-[[nodiscard]] AlVal xae_t15_stamp_match_cls(auto cls, auto env, auto want, auto scope, auto ctx, auto acc) {
+[[nodiscard]] AlVal xae_t15_stamp_match_cls(auto scr_ty, auto cls, auto env, auto want, auto scope, auto ctx, auto acc) {
   if (!al_is_pair(cls)) {
     return al_reverse(acc);
   } else {
     const auto cl = al_head(cls);
     return xae_t15_stamp_match_cls(
+      scr_ty,
       al_tail(cls),
       env,
       want,
@@ -5092,7 +5072,7 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
       ctx,
       al_cons([&]() -> AlVal {
         if (al_is_pair(cl) && al_is_pair(al_tail(cl))) {
-          const auto env2 = xae_t15_shadow_pat_vars(al_head(cl), env);
+          const auto env2 = xae_t15_bind_pat_env(al_head(cl), scr_ty, env, ctx);
           return al_cons(al_head(cl), xae_t15_stamp_seq(al_tail(cl), env2, want, scope, ctx, nullptr));
         } else {
           return cl;
@@ -5623,12 +5603,39 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
       }
     } else if (al_equal(h, "match")) {
       if (al_is_pair(args)) {
-        return al_cons(al_head(e), al_cons(xae_t15_stamp_expr(al_head(args), env, nullptr, scope, ctx), xae_t15_stamp_match_cls(al_tail(args), env, want, scope, ctx, nullptr)));
+        const auto sscr = xae_t15_stamp_expr(al_head(args), env, nullptr, scope, ctx);
+        const auto scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx);
+        return al_cons(al_head(e), al_cons(sscr, xae_t15_stamp_match_cls(scr_ty, al_tail(args), env, want, scope, ctx, nullptr)));
       } else {
         return e;
       }
     } else if (al_equal(h, "recv-match")) {
-      return al_cons(al_head(e), xae_t15_stamp_match_cls(args, env, want, scope, ctx, nullptr));
+      return al_cons(al_head(e), xae_t15_stamp_match_cls(nullptr, args, env, want, scope, ctx, nullptr));
+    } else if (al_equal(h, "if-some") || al_equal(h, "when-some")) {
+      if (al_is_pair(args) && al_is_pair(al_head(args))) {
+        const auto spec = al_head(args);
+        const auto env2 = xae_t15_bind_some_env(spec, env, ctx);
+        if (al_equal(h, "if-some") && al_is_pair(al_tail(args))) {
+          return al_cons(al_head(e), al_cons(spec, al_cons(xae_t15_stamp_expr(al_head(al_tail(args)), env2, want, scope, ctx), xae_t15_stamp_seq(al_tail(al_tail(args)), env, want, scope, ctx, nullptr))));
+        } else {
+          return al_cons(al_head(e), al_cons(spec, xae_t15_stamp_seq(al_tail(args), env2, w, scope, ctx, nullptr)));
+        }
+      } else {
+        return e;
+      }
+    } else if (al_equal(h, "if-match") || al_equal(h, "when-match")) {
+      if (al_is_pair(args) && al_is_pair(al_tail(args))) {
+        const auto sscr = xae_t15_stamp_expr(al_head(al_tail(args)), env, nullptr, scope, ctx);
+        const auto scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx);
+        const auto env2 = xae_t15_bind_pat_env(al_head(args), scr_ty, env, ctx);
+        if (al_equal(h, "if-match") && al_is_pair(al_tail(al_tail(args)))) {
+          return al_cons(al_head(e), al_cons(al_head(args), al_cons(sscr, al_cons(xae_t15_stamp_expr(al_nth(int64_t{2}, args), env2, want, scope, ctx), xae_t15_stamp_seq(al_tail(al_tail(al_tail(args))), env, want, scope, ctx, nullptr)))));
+        } else {
+          return al_cons(al_head(e), al_cons(al_head(args), al_cons(sscr, xae_t15_stamp_seq(al_tail(al_tail(args)), env2, w, scope, ctx, nullptr))));
+        }
+      } else {
+        return e;
+      }
     } else if (al_equal(h, "when") || al_equal(h, "unless")) {
       if (al_is_pair(args)) {
         return al_cons(al_head(e), al_cons(xae_t15_stamp_expr(al_head(args), env, nullptr, scope, ctx), xae_t15_stamp_seq(al_tail(args), env, want, scope, ctx, nullptr)));

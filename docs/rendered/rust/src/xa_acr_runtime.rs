@@ -539,14 +539,15 @@ pub fn xa_acr_rt_data_ir() -> Val {
             let __th_2 = xa_acr_rt_data_config_ir(__th_1);
             let __th_3 = xa_acr_rt_data_shared_ir(__th_2);
             let __th_4 = xa_acr_rt_data_w12d_ir(__th_3);
-            let __th_5 = xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_4);
-            let __th_6 = xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", 0, __th_5);
-            let __th_7 = xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_6);
-            let __th_8 = xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", 2, __th_7);
-            let __th_9 = xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_8);
-            let __th_10 = xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_9);
-            let __th_11 = xa_rt_data_bclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_10);
-            xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_11)
+            let __th_5 = xa_acr_rt_data_sleep_ir(__th_4);
+            let __th_6 = xa_rt_data_bclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_5);
+            let __th_7 = xa_rt_data_bclo("rt_acr_clo_self", "rt_acr_self", 0, __th_6);
+            let __th_8 = xa_rt_data_bclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_7);
+            let __th_9 = xa_rt_data_bclo("rt_acr_clo_send", "rt_acr_send", 2, __th_8);
+            let __th_10 = xa_rt_data_bclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_9);
+            let __th_11 = xa_rt_data_bclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_10);
+            let __th_12 = xa_rt_data_bclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_11);
+            xa_rt_data_bclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_12)
         }
     )
 }
@@ -628,6 +629,7 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_sleep_bits",
         "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
@@ -1682,7 +1684,7 @@ pub fn xa_acr_rt_old_pool_maint() -> Val {
                         sym("if"),
                         vec![sym("<"), sym("nw"), 4],
                         33554432,
-                        vec![sym("if"), vec![sym(">"), sym("nw"), 8], 67108864, vec![sym("shl"), sym("nw"), 23]]
+                        vec![sym("if"), vec![sym(">"), sym("nw"), 64], 536870912, vec![sym("shl"), sym("nw"), 23]]
                     ]
                 ]
             ]
@@ -3904,16 +3906,18 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                                 sym("if"),
                                 vec![sym("and"), vec![sym(">"), sym("cur0"), 256], vec![sym(">="), sym("max_l"), 1024]],
                                 vec![
-                                    sym("let"),
+                                    sym("let*"),
                                     vec![
                                         vec![
-                                            sym("guard"),
+                                            sym("nw_l"),
                                             sym("i64"),
-                                            vec![
-                                                sym("*"),
-                                                vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nworkers"]], 0],
-                                                96
-                                            ]
+                                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nworkers"]], 0]
+                                        ],
+                                        vec![sym("guard"), sym("i64"), vec![sym("*"), sym("nw_l"), 96]],
+                                        vec![
+                                            sym("efl"),
+                                            sym("i64"),
+                                            vec![sym("if"), vec![sym(">"), sym("nw_l"), 32], vec![sym("shl"), sym("nw_l"), 1], 64]
                                         ]
                                     ],
                                     vec![
@@ -3945,12 +3949,12 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                                                         sym("if"),
                                                         vec![
                                                             sym("and"),
-                                                            vec![sym(">"), sym("tc_c"), 64],
+                                                            vec![sym(">"), sym("tc_c"), sym("efl")],
                                                             vec![sym(">"), vec![sym("+"), sym("cur0"), 32], vec![sym("+"), sym("tc_c"), 128]],
                                                             vec![
                                                                 sym(">"),
                                                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_eff_cap"]], 0],
-                                                                64
+                                                                sym("efl")
                                                             ]
                                                         ],
                                                         vec![
@@ -3958,7 +3962,7 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                                                             sym("i64"),
                                                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_eff_cap"]],
                                                             0,
-                                                            64
+                                                            sym("efl")
                                                         ]
                                                     ],
                                                     vec![sym("ret"), sym("cur0")]
@@ -3973,12 +3977,22 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                     ]
                 ],
                 vec![
-                    sym("let"),
+                    sym("let*"),
                     vec![
                         vec![
                             sym("tc_c"),
                             sym("i64"),
                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_cache"]], 0]
+                        ],
+                        vec![
+                            sym("nw_s"),
+                            sym("i64"),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nworkers"]], 0]
+                        ],
+                        vec![
+                            sym("efl"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym(">"), sym("nw_s"), 32], vec![sym("shl"), sym("nw_s"), 1], 64]
                         ]
                     ],
                     vec![
@@ -4004,11 +4018,11 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                                                 vec![
                                                     sym("and"),
                                                     vec![sym(">"), sym("cur"), vec![sym("+"), sym("tc_c"), 128]],
-                                                    vec![sym(">"), sym("tc_c"), 64],
+                                                    vec![sym(">"), sym("tc_c"), sym("efl")],
                                                     vec![
                                                         sym(">"),
                                                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_eff_cap"]], 0],
-                                                        64
+                                                        sym("efl")
                                                     ]
                                                 ],
                                                 vec![
@@ -4016,7 +4030,7 @@ fn xa_acr_rt_abi_spawn_helpers() -> Val {
                                                     sym("i64"),
                                                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_eff_cap"]],
                                                     0,
-                                                    64
+                                                    sym("efl")
                                                 ]
                                             ],
                                             vec![sym("ret"), sym("cur")]
@@ -7385,10 +7399,11 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
                 vec!["rt_acr_pop_ready", vec!["i64"], vec!["i64"]],
                 vec!["rt_acr_wake_sleeping_peer", vec!["i64"], None],
                 vec!["rt_acr_wake_sleeping_peer_io", vec!["i64"], None],
+                vec!["rt_acr_sleep_bit", vec!["i64", "i64"], None],
                 vec!["rt_acr_signal_sleeping_peer", vec!["i64"], None],
                 vec!["rt_acr_peer_runnext_locked", vec!["i64"], vec!["i64"]],
                 vec!["rt_acr_rn_tag", vec!["i64"], vec!["i64"]],
-                vec!["rt_acr_try_steal", vec!["i64"], vec!["i64"]],
+                vec!["rt_acr_try_steal", vec!["i64", "i64"], vec!["i64"]],
                 vec!["rt_acr_no_thp_main", None, None],
                 vec!["rt_acr_ensure_main", None, vec!["i64"]],
                 vec!["rt_acr_current_actor", None, vec!["i64"]],

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 228 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2067,13 +2067,8 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
             return xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
         elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and pairp(tail(f))):
             return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, xae_t18b_reg_struct_ctor(f, smap)), traits, impls, methods, fsigs)
-        elif (al_equal(h, "data") and
-            pairp(tail(f)) and
-            symbolp(head(tail(f))) and
-            (not (head(tail(f)) is None))):
-            dn = string_downcase(str(head(tail(f))))
-            smap2 = xae_t15_reg_data_ctors(tail(tail(f)), dn, smap)
-            return xae_t15_collect_loop(tail(forms), smap2, traits, impls, methods, fsigs)
+        elif (al_equal(h, "data") and pairp(tail(f))):
+            return xae_t15_collect_loop(tail(forms), xae_t15_reg_data_form(f, smap), traits, impls, methods, fsigs)
         elif (al_truthy(xae_impl_def_head_p((head(f) if pairp(f) else None))) and
             pairp(tail(f)) and
             pairp(tail(tail(f)))):
@@ -2085,21 +2080,6 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
             return xae_t15_collect_loop(tail(forms), smap, traits, impls, methods, map_put(fsigs, fnm, [fnm, al_at(hinfo, 1), ptys, rty, al_vec_get_or(hinfo, 6, None), f, al_at(hinfo, 5)]))
         else:
             return xae_t15_collect_loop(tail(forms), smap, traits, impls, methods, fsigs)
-
-# Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
-# local
-def xae_t15_reg_data_ctors(vs, dn: str, smap):
-    if (not pairp(vs)):
-        return smap
-    else:
-        v = head(vs)
-        vsym = (head(v) if (pairp(v) and symbolp(head(v)) and (not (head(v) is None))) else (v if (symbolp(v) and (not (v is None))) else None))
-        sm2 = (
-            smap
-            if (vsym is None)
-            else map_put(smap, string_to_symbol(("__t15_ctor:" + string_downcase(str(vsym)))), string_to_symbol(dn))
-        )
-        return xae_t15_reg_data_ctors(tail(vs), dn, sm2)
 
 # Collects lowercase associated-type names declared by `(:type Name ...)` in a raw trait body.
 # local
@@ -3537,19 +3517,19 @@ def xae_t15_stamp_case_cls(cls, env, want, scope, ctx, acc):
             acc
         ))
 
-# Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+# Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body.
 # local
-def xae_t15_stamp_match_cls(cls, env, want, scope, ctx, acc):
+def xae_t15_stamp_match_cls(scr_ty, cls, env, want, scope, ctx, acc):
     if (not pairp(cls)):
         return reverse(acc)
     else:
         cl = head(cls)
-        return xae_t15_stamp_match_cls(tail(cls), env, want, scope, ctx, cons(
+        return xae_t15_stamp_match_cls(scr_ty, tail(cls), env, want, scope, ctx, cons(
             (
                 (
                     lambda env2:
                         cons(head(cl), xae_t15_stamp_seq(tail(cl), env2, want, scope, ctx, None))
-                )(xae_t15_shadow_pat_vars(head(cl), env))
+                )(xae_t15_bind_pat_env(head(cl), scr_ty, env, ctx))
                 if (pairp(cl) and pairp(tail(cl)))
                 else cl
             ),
@@ -3981,17 +3961,58 @@ def xae_t15_stamp_expr(e, env, want, scope, ctx):
                 return e
         elif al_equal(h, "match"):
             if pairp(args):
-                return cons(
-                    head(e),
-                    cons(
-                        xae_t15_stamp_expr(head(args), env, None, scope, ctx),
-                        xae_t15_stamp_match_cls(tail(args), env, want, scope, ctx, None)
-                    )
-                )
+                sscr = xae_t15_stamp_expr(head(args), env, None, scope, ctx)
+                scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx)
+                return cons(head(e), cons(sscr, xae_t15_stamp_match_cls(scr_ty, tail(args), env, want, scope, ctx, None)))
             else:
                 return e
         elif al_equal(h, "recv-match"):
-            return cons(head(e), xae_t15_stamp_match_cls(args, env, want, scope, ctx, None))
+            return cons(head(e), xae_t15_stamp_match_cls(None, args, env, want, scope, ctx, None))
+        elif (al_equal(h, "if-some") or al_equal(h, "when-some")):
+            if (pairp(args) and pairp(head(args))):
+                spec = head(args)
+                env2 = xae_t15_bind_some_env(spec, env, ctx)
+                if (al_equal(h, "if-some") and pairp(tail(args))):
+                    return cons(
+                        head(e),
+                        cons(
+                            spec,
+                            cons(
+                                xae_t15_stamp_expr(head(tail(args)), env2, want, scope, ctx),
+                                xae_t15_stamp_seq(tail(tail(args)), env, want, scope, ctx, None)
+                            )
+                        )
+                    )
+                else:
+                    return cons(head(e), cons(spec, xae_t15_stamp_seq(tail(args), env2, w, scope, ctx, None)))
+            else:
+                return e
+        elif (al_equal(h, "if-match") or al_equal(h, "when-match")):
+            if (pairp(args) and pairp(tail(args))):
+                sscr = xae_t15_stamp_expr(head(tail(args)), env, None, scope, ctx)
+                scr_ty = xae_t15_infer_raw_ty(sscr, env, ctx)
+                env2 = xae_t15_bind_pat_env(head(args), scr_ty, env, ctx)
+                if (al_equal(h, "if-match") and pairp(tail(tail(args)))):
+                    return cons(
+                        head(e),
+                        cons(
+                            head(args),
+                            cons(
+                                sscr,
+                                cons(
+                                    xae_t15_stamp_expr(nth(2, args), env2, want, scope, ctx),
+                                    xae_t15_stamp_seq(tail(tail(tail(args))), env, want, scope, ctx, None)
+                                )
+                            )
+                        )
+                    )
+                else:
+                    return cons(
+                        head(e),
+                        cons(head(args), cons(sscr, xae_t15_stamp_seq(tail(tail(args)), env2, w, scope, ctx, None)))
+                    )
+            else:
+                return e
         elif (al_equal(h, "when") or al_equal(h, "unless")):
             if pairp(args):
                 return cons(

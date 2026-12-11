@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 29 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -216,6 +216,18 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   using DT = std::decay_t<T>;
   if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
@@ -244,18 +256,56 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_cons((al_shr(w, int64_t{24}) & int64_t{255}), al_cons((al_shr(w, int64_t{16}) & int64_t{255}), al_cons((al_shr(w, int64_t{8}) & int64_t{255}), al_cons((w & int64_t{255}), acc))));
 }
 
-/// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+/// Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1r5_n2z_one(auto nat) {
+  const auto r = al_shr(nat, int64_t{3});
+  const auto c = (nat & int64_t{7});
+  const auto s = al_fx_add(r, c);
+  if (s <= int64_t{7}) {
+    const auto tri = al_shr(al_fx_mul(s, al_fx_add(s, int64_t{1})), int64_t{1});
+    if ((s & int64_t{1}) == int64_t{0}) {
+      return al_fx_add(tri, c);
+    } else {
+      return al_fx_add(tri, r);
+    }
+  } else {
+    const auto s2 = al_fx_sub(int64_t{14}, s);
+    const auto tri = al_fx_sub(int64_t{64}, al_shr(al_fx_mul(al_fx_add(s2, int64_t{1}), al_fx_add(s2, int64_t{2})), int64_t{1}));
+    if ((s & int64_t{1}) == int64_t{0}) {
+      return al_fx_add(tri, al_fx_sub(c, al_fx_sub(s, int64_t{7})));
+    } else {
+      return al_fx_add(tri, al_fx_sub(r, al_fx_sub(s, int64_t{7})));
+    }
+  }
+}
+
+/// Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1r5_n2z_loop(auto i, auto acc) {
+  if (i >= int64_t{64}) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_rt_w1r5_n2z_loop(
+      al_fx_add(i, int64_t{1}),
+      al_cons(xa_air_rt_w1r5_n2z_one(i), acc)
+    );
+  }
+}
+
+/// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+/// followed by 64-byte nat->zz lookup table at byte offset 1024.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1r5_qrecip_loop(auto q, auto acc) {
   if (q >= int64_t{256}) {
-    return al_reverse(acc);
+    return xa_air_rt_w1r5_n2z_loop(int64_t{0}, acc);
   } else {
     const auto r = al_if((q == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_div(al_fx_add(int64_t{16777215}, q), q); });
     return xa_air_rt_w1r5_qrecip_loop(al_fx_add(q, int64_t{1}), xa_air_rt_w1r5_push_u32(r, acc));
   }
 }
 
-/// Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+/// Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 [[nodiscard]] AlVal xa_air_rt_w1r5_qrecip_bytes() {
   return xa_air_rt_w1r5_qrecip_loop(int64_t{0}, nullptr);
 }
@@ -4792,36 +4842,112 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("shl"), al_sym("qoff"), int64_t{3})
               )
             ),
-            sexp(al_sym("k"), al_sym("i64"), int64_t{0})
+            sexp(al_sym("k"), al_sym("i64"), int64_t{0}),
+            sexp(al_sym("qacc"), al_sym("i64"), int64_t{0})
           ),
           sexp(
             al_sym("while"),
-            sexp(al_sym("<"), al_sym("k"), int64_t{64}),
+            sexp(al_sym("<"), al_sym("k"), int64_t{512}),
             sexp(
-              al_sym("let"),
+              al_sym("let*"),
               sexp(
                 sexp(
-                  al_sym("qv"),
+                  al_sym("q0"),
                   al_sym("i64"),
                   sexp(
                     al_sym("load"),
                     al_sym("i64"),
                     sexp(al_sym("i64->ptr"), al_sym("qp0")),
-                    sexp(al_sym("shl"), al_sym("k"), int64_t{3})
+                    al_sym("k")
+                  )
+                ),
+                sexp(
+                  al_sym("q1"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("qp0")),
+                    sexp(al_sym("+"), al_sym("k"), int64_t{8})
+                  )
+                ),
+                sexp(
+                  al_sym("q2"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("qp0")),
+                    sexp(al_sym("+"), al_sym("k"), int64_t{16})
+                  )
+                ),
+                sexp(
+                  al_sym("q3"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("qp0")),
+                    sexp(al_sym("+"), al_sym("k"), int64_t{24})
+                  )
+                ),
+                sexp(
+                  al_sym("m0"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("-"), al_sym("q0"), int64_t{1}),
+                    sexp(al_sym("-"), int64_t{255}, al_sym("q0"))
+                  )
+                ),
+                sexp(
+                  al_sym("m1"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("-"), al_sym("q1"), int64_t{1}),
+                    sexp(al_sym("-"), int64_t{255}, al_sym("q1"))
+                  )
+                ),
+                sexp(
+                  al_sym("m2"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("-"), al_sym("q2"), int64_t{1}),
+                    sexp(al_sym("-"), int64_t{255}, al_sym("q2"))
+                  )
+                ),
+                sexp(
+                  al_sym("m3"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("-"), al_sym("q3"), int64_t{1}),
+                    sexp(al_sym("-"), int64_t{255}, al_sym("q3"))
                   )
                 )
               ),
               sexp(
-                al_sym("if"),
+                al_sym("set!"),
+                al_sym("qacc"),
                 sexp(
                   al_sym("or"),
-                  sexp(al_sym("<"), al_sym("qv"), int64_t{1}),
-                  sexp(al_sym(">"), al_sym("qv"), int64_t{255})
-                ),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  al_sym("qacc"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("or"), al_sym("m0"), al_sym("m1")),
+                    sexp(al_sym("or"), al_sym("m2"), al_sym("m3"))
+                  )
+                )
               )
             ),
-            sexp(al_sym("set!"), al_sym("k"), sexp(al_sym("+"), al_sym("k"), int64_t{1}))
+            sexp(al_sym("set!"), al_sym("k"), sexp(al_sym("+"), al_sym("k"), int64_t{32}))
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("<"), al_sym("qacc"), int64_t{0}),
+            sexp(al_sym("tailcall"), "rt_prim_oob_val")
           )
         ),
         sexp(

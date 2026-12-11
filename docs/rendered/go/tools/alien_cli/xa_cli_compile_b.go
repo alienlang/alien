@@ -284,6 +284,7 @@ func xacMcHashedOptKeys() XacStrlist {
 		"a64-lse",
 		"a64-dotprod",
 		"gc-size",
+		"gc-max-heap",
 		"fp-contract",
 		"acr",
 		"runtime-set",
@@ -1152,6 +1153,23 @@ func xacDoCompileSt(opts XacOpts, selfDir string, t0 int64, cachedFileSt any) in
 		return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
 	} else if (!(xacDebugInfoErr(opts) == nil)) {
 		return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
+	} else if ((!(alGet(opts, "gc-max-heap") == nil)) && alTruthy(xacWasmTargetP(opts))) {
+		return xacErrOpts(
+			opts,
+			"cli",
+			"--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+			1,
+			t0,
+		)
+	} else if ((!(alGet(opts, "gc-max-heap") == nil)) &&
+		(alTruthy(xacObjModeP(opts)) || (!alTruthy(xacElfExeTargetP(opts))))) {
+		return xacErrOpts(
+			opts,
+			"cli",
+			"--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+			1,
+			t0,
+		)
 	} else if ((fileP == nil) && (manP == nil)) {
 		return xacErrOpts(
 			opts,

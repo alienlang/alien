@@ -575,7 +575,8 @@ xa_acr_upb_accept_table_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[tail, i64, [load, i64, ['i64->ptr', a], 48]]],
+                [[head, i64, [load, i64, ['i64->ptr', a], 40]], [tail, i64, [load, i64, ['i64->ptr', a], 48]]],
+                ['if', ['>=', ['-', tail, head], 65536], [progn, ['sys-void', close, fd], [ret]]],
                 [store, i32, ['i64->ptr', ['+', a, [shl, ['and', tail, 65535], 2]]], 64, [trunc, i32, fd]],
                 [store, i64, ['i64->ptr', a], 48, ['+', tail, 1]],
                 [
@@ -980,7 +981,7 @@ xa_acr_upb_accept_cqe_routines() ->
                             [store, i64, ['i64->ptr', r], 272, 1],
                             [
                                 'if',
-                                ['u>=', res, 65536],
+                                ['u>=', res, 1048576],
                                 ['sys-void', close, res],
                                 ['set!', wake, [call, "rt_acr_upb_accept_offer_locked", sb, r, a, res, wake]]
                             ]
@@ -1072,7 +1073,7 @@ xa_acr_upb_accept_actor_routines() ->
                 [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]]],
                 [
                     ret,
-                    ['if', ['==', [load, i64, ['i64->ptr', ['+', tbl, [shl, ['and', h, 4095], 6]]], 24], 0], 1, 0]
+                    ['if', ['==', [load, i64, ['i64->ptr', ['+', tbl, [shl, ['and', h, 1048575], 6]]], 24], 0], 1, 0]
                 ]
             ]
         ],
@@ -1124,7 +1125,7 @@ xa_acr_upb_accept_actor_routines() ->
                 'let*',
                 [
                     [tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
-                    [slot, i64, ['+', tbl, [shl, ['and', h, 4095], 6]]]
+                    [slot, i64, ['+', tbl, [shl, ['and', h, 1048575], 6]]]
                 ],
                 [
                     while,
@@ -1319,7 +1320,7 @@ xa_acr_upb_accept_actor_routines() ->
                     ],
                     [
                         'if',
-                        ['and', ['u<', fd, 65536], ['==', [call, "rt_acr_tcp_fd_live_p", h], 1]],
+                        ['and', ['u<', fd, 1048576], ['==', [call, "rt_acr_tcp_fd_live_p", h], 1]],
                         [
                             'if',
                             ['!=', [call, "rt_acr_upb_accept_saved", h, fd], -1],
@@ -1363,7 +1364,7 @@ xa_acr_upb_accept_actor_routines() ->
                 'let*',
                 [
                     [tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
-                    [ep, i64, ['+', tbl, [shl, ['and', h, 4095], 6]]],
+                    [ep, i64, ['+', tbl, [shl, ['and', h, 1048575], 6]]],
                     [out, i64, -1]
                 ],
                 ['if', ['==', ['load-acq', i64, ['i64->ptr', ep], 32], 0], [ret, -1]],
@@ -2549,7 +2550,7 @@ xa_acr_upb_op_routines() ->
                         [
                             'and',
                             ['!=', tbl, 0],
-                            ['==', [load, i64, ['i64->ptr', ['+', tbl, [shl, ['and', th, 4095], 6]]], 24], 1]
+                            ['==', [load, i64, ['i64->ptr', ['+', tbl, [shl, ['and', th, 1048575], 6]]], 24], 1]
                         ],
                         1,
                         0
@@ -2760,13 +2761,13 @@ xa_acr_upb_read_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ]
                 ],
                 [
                     'if',
-                    ['and', ['==', rc, -2000], ['!=', ['and', ['load-acq', i64, ['i64->ptr', tslot], 8], 131072], 0]],
+                    ['and', ['==', rc, -2000], ['!=', ['and', ['load-acq', i64, ['i64->ptr', tslot], 8], 2097152], 0]],
                     ['set!', rc, -1]
                 ],
                 ['call-void', "rt_acr_tcp_fd_put", th],
@@ -2801,7 +2802,7 @@ xa_acr_upb_read_routines() ->
                                     [
                                         '+',
                                         ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                                        [shl, ['and', th, 4095], 6]
+                                        [shl, ['and', th, 1048575], 6]
                                     ]
                                 ]
                             ],
@@ -2898,21 +2899,26 @@ xa_acr_upb_spill_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]], [i, i64, 0]],
+                'let*',
+                [
+                    [tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
+                    [hi0, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_hi"]], 0]],
+                    [hi, i64, ['if', ['u>', hi0, 1048576], 1048576, hi0]],
+                    [i, i64, 0]
+                ],
                 ['if', ['or', ['==', tbl, 0], ['==', [load, i64, ['i64->ptr', r], 4064], 0]], [ret]],
                 [
                     while,
-                    ['<', i, 4096],
+                    ['<', i, hi],
                     [
                         'let*',
                         [
                             [ep, i64, ['+', tbl, [shl, i, 6]]],
-                            [fd, i64, ['-', ['and', ['load-acq', i64, ['i64->ptr', ep], 8], 131071], 1]]
+                            [fd, i64, ['-', ['and', ['load-acq', i64, ['i64->ptr', ep], 8], 2097151], 1]]
                         ],
                         [
                             'if',
-                            ['>=', fd, 0],
+                            ['and', ['>=', fd, 0], ['u<', fd, 65536]],
                             [
                                 'let',
                                 [[e, i64, [call, "rt_acr_upb_ent", r, fd]]],
@@ -2964,7 +2970,7 @@ xa_acr_upb_spill_routines() ->
                     'if',
                     [
                         'or',
-                        ['!=', ['and', [load, i64, ['i64->ptr', ep], 8], 131071], ['+', fd, 1]],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ep], 8], 2097151], ['+', fd, 1]],
                         ['!=', [load, i64, ['i64->ptr', ep], 24], 1]
                     ],
                     [progn, ['call-void', "rt_spin_unlock", lk], [ret]]
@@ -3038,7 +3044,7 @@ xa_acr_upb_spill_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ]
                 ],
@@ -3215,7 +3221,7 @@ xa_acr_upb_splice_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', sh, 4095], 6]
+                            [shl, ['and', sh, 1048575], 6]
                         ]
                     ],
                     [tot, i64, 0]
@@ -3698,7 +3704,7 @@ xa_acr_upb_send_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ],
                     [stg, i64, ['if', ['!=', big, 0], [call, "rt_acr_upb_stg_get"], sbuf]]
@@ -3818,7 +3824,7 @@ xa_acr_upb_send_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ]
                 ],
@@ -3830,6 +3836,7 @@ xa_acr_upb_send_routines() ->
                         ['==', tmo_ms, 0],
                         ['==', slen, 0],
                         ['>', slen, 1048576],
+                        ['u>=', fd, 65536],
                         ['!=', [load, i64, ['i64->ptr', tslot], 24], 1]
                     ],
                     [ret, ['fix-word', -8]]
@@ -4035,7 +4042,7 @@ xa_acr_upb_zc_write_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ]
                 ],
@@ -4804,7 +4811,7 @@ xa_acr_upb_udp_spill_routines() ->
                         [
                             '+',
                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                            [shl, ['and', th, 4095], 6]
+                            [shl, ['and', th, 1048575], 6]
                         ]
                     ]
                 ],

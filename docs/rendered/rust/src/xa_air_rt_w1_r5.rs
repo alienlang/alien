@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 29 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -9,18 +9,53 @@ fn xa_air_rt_w1r5_push_u32(w: Val, acc: Val) -> Val {
     cons(((w >> 24) & 255), cons(((w >> 16) & 255), cons(((w >> 8) & 255), cons((w & 255), acc))))
 }
 
-/// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+/// Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+// local
+fn xa_air_rt_w1r5_n2z_one(nat: Val) -> Val {
+    let r = (nat >> 3);
+    let c = (nat & 7);
+    let s = al_wrap((r + c));
+    if (s <= 7) {
+        let tri = (al_wrap((s * al_wrap((s + 1)))) >> 1);
+        if ((s & 1) == 0) {
+            al_wrap((tri + c))
+        } else {
+            al_wrap((tri + r))
+        }
+    } else {
+        let s2 = al_wrap((14 - s));
+        let tri = al_wrap((64 - (al_wrap((al_wrap((s2 + 1)) * al_wrap((s2 + 2)))) >> 1)));
+        if ((s & 1) == 0) {
+            al_wrap((tri + al_wrap((c - al_wrap((s - 7))))))
+        } else {
+            al_wrap((tri + al_wrap((r - al_wrap((s - 7))))))
+        }
+    }
+}
+
+/// Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+// local
+fn xa_air_rt_w1r5_n2z_loop(i: Val, acc: Val) -> Val {
+    if (i >= 64) {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1r5_n2z_loop(al_wrap((i + 1)), cons(xa_air_rt_w1r5_n2z_one(i), acc))
+    }
+}
+
+/// Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+/// followed by 64-byte nat->zz lookup table at byte offset 1024.
 // local
 fn xa_air_rt_w1r5_qrecip_loop(q: Val, acc: Val) -> Val {
     if (q >= 256) {
-        reverse(acc)
+        xa_air_rt_w1r5_n2z_loop(0, acc)
     } else {
         let r = (if (q == 0) { 0 } else { al_div(al_wrap((16777215 + q)), q) });
         xa_air_rt_w1r5_qrecip_loop(al_wrap((q + 1)), xa_air_rt_w1r5_push_u32(r, acc))
     }
 }
 
-/// Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+/// Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 pub fn xa_air_rt_w1r5_qrecip_bytes() -> Val {
     xa_air_rt_w1r5_qrecip_loop(0, None)
 }
@@ -3183,28 +3218,69 @@ fn xa_air_rt_w1r5_fdct_routine() -> Val {
                             sym("i64"),
                             vec![sym("+"), vec![sym("+"), sym("qw"), 11], vec![sym("shl"), sym("qoff"), 3]]
                         ],
-                        vec![sym("k"), sym("i64"), 0]
+                        vec![sym("k"), sym("i64"), 0],
+                        vec![sym("qacc"), sym("i64"), 0]
                     ],
                     vec![
                         sym("while"),
-                        vec![sym("<"), sym("k"), 64],
+                        vec![sym("<"), sym("k"), 512],
                         vec![
-                            sym("let"),
+                            sym("let*"),
                             vec![
                                 vec![
-                                    sym("qv"),
+                                    sym("q0"),
                                     sym("i64"),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("qp0")], vec![sym("shl"), sym("k"), 3]]
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("qp0")], sym("k")]
+                                ],
+                                vec![
+                                    sym("q1"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("qp0")], vec![sym("+"), sym("k"), 8]]
+                                ],
+                                vec![
+                                    sym("q2"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("qp0")], vec![sym("+"), sym("k"), 16]]
+                                ],
+                                vec![
+                                    sym("q3"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("qp0")], vec![sym("+"), sym("k"), 24]]
+                                ],
+                                vec![
+                                    sym("m0"),
+                                    sym("i64"),
+                                    vec![sym("or"), vec![sym("-"), sym("q0"), 1], vec![sym("-"), 255, sym("q0")]]
+                                ],
+                                vec![
+                                    sym("m1"),
+                                    sym("i64"),
+                                    vec![sym("or"), vec![sym("-"), sym("q1"), 1], vec![sym("-"), 255, sym("q1")]]
+                                ],
+                                vec![
+                                    sym("m2"),
+                                    sym("i64"),
+                                    vec![sym("or"), vec![sym("-"), sym("q2"), 1], vec![sym("-"), 255, sym("q2")]]
+                                ],
+                                vec![
+                                    sym("m3"),
+                                    sym("i64"),
+                                    vec![sym("or"), vec![sym("-"), sym("q3"), 1], vec![sym("-"), 255, sym("q3")]]
                                 ]
                             ],
                             vec![
-                                sym("if"),
-                                vec![sym("or"), vec![sym("<"), sym("qv"), 1], vec![sym(">"), sym("qv"), 255]],
-                                vec![sym("tailcall"), "rt_prim_oob_val"]
+                                sym("set!"),
+                                sym("qacc"),
+                                vec![
+                                    sym("or"),
+                                    sym("qacc"),
+                                    vec![sym("or"), vec![sym("or"), sym("m0"), sym("m1")], vec![sym("or"), sym("m2"), sym("m3")]]
+                                ]
                             ]
                         ],
-                        vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
-                    ]
+                        vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 32]]
+                    ],
+                    vec![sym("if"), vec![sym("<"), sym("qacc"), 0], vec![sym("tailcall"), "rt_prim_oob_val"]]
                 ],
                 vec![
                     sym("let*"),

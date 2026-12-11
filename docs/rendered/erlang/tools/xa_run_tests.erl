@@ -3955,6 +3955,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p9-a64-lib-simd-ffi",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p9a64lib",
+                xrt_aln_script(Repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "m8-simd-copy-bce-a64",
             "",
             al_vec([

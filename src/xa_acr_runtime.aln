@@ -24,10 +24,11 @@
 ;;; monotonic recv-match stash_ever_used flag (0/1, zeroed in init/clear, preserved by snapshots) and after exit
 ;;; rt_acr_actor_finish reuses +122968 for the retired nursery/pool link; on green actors where +122888 != 0,
 ;;; +122992 caches abs(acr_nursery_max) and +123000 carries the transient medium-alloc want_sz hint across rt_gc_entry,
-;;; while on ACR-joined native main where +122888 == 0, +123000 holds the rt_acr_no_thp_main flag): +123008 steal snapshots (64 x 16 B),
+;;; while on ACR-joined native main where +122888 == 0, +123000 holds the rt_acr_no_thp_main flag): +114688 steal snapshots (256 x 16 B),
+;;; +118784 reactor peer-stall snapshots (256 x 16 B),
 ;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
-;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
+;;; chunk, +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
 ;;; (head, count), +127536 worker send-target cache (act, lid), +127552 batched local-id range (cur, end), +127568 sticky
 ;;; peer placement/RR state, +127576 batched w+56 load delta, +127584 2-hit send-cache filter, +127592 live-actor credits,
@@ -167,7 +168,7 @@
     (quad-data 0)
     (label "acr_tc_cache")
     (quad-data 1024)
-    ;; Effective attached-TC detach threshold: equals acr_tc_cache normally, tightens to 64 when acr_live_actors > acr_tc_cache.
+    ;; Effective attached-TC detach threshold: equals acr_tc_cache normally, tightens to max(64, 2*nw) when acr_live_actors > acr_tc_cache.
     (label "acr_tc_eff_cap")
     (quad-data 1024)
     ;; Nonzero once any green actor has armed its lock-free fan-in lane (act+152 bit 1); zero keeps 1:1 paths overhead-free.
@@ -360,6 +361,7 @@
       xa-acr-rt-data-config-ir
       xa-acr-rt-data-shared-ir
       xa-acr-rt-data-w12d-ir
+      xa-acr-rt-data-sleep-ir
       (xa-rt-data-bclo "acr_apply_list_clo" "rt_acr_apply_list_entry" 0)
       (xa-rt-data-bclo "rt_acr_clo_self" "rt_acr_self" 0)
       (xa-rt-data-bclo "rt_acr_clo_spawn" "rt_acr_spawn" 2)
@@ -388,7 +390,7 @@
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
     "acr_msg_batches" "acr_msg_gact" "acr_msg_trim_act" "acr_msg_trim_ns"
-    "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers"
+    "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers" "acr_sleep_bits"
     "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref" "acr_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
@@ -840,11 +842,11 @@
                        10000000 250000000))
                1 0))))
 
-    ;; Warm budget of the old-gen pool: 8 MiB per worker, 32 to 64 MiB (the default pool cap).
+    ;; Warm budget of the old-gen pool: 8 MiB per worker, 32 MiB floor to 512 MiB ceiling (matches default pool cap).
     (routine "rt_acr_old_warm_cap" () -> (i64)
       (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-        (ret (if (< nw 4) 33554432 (if (> nw 8) 67108864 (shl nw 23))))))
+        (ret (if (< nw 4) 33554432 (if (> nw 64) 536870912 (shl nw 23))))))
 
     ;; Absolute CLOCK_MONOTONIC time the next deferred bucket trim becomes due (the oldest stamp of a bucket holding
     ;; global slabs + 11 ms while over rt_acr_old_warm_cap or + 251 ms otherwise), or 0 when the pool trims
@@ -1668,27 +1670,27 @@
                   (set! cr seen))))
             (let ((cur0 i64 (load-acq i64 lp 0)))
               (if (and (> cur0 256) (>= max_l 1024))
-                (let ((guard i64 (* (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 96)))
+                (let* ((nw_l i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
+                       (guard i64 (* nw_l 96)) (efl i64 (if (> nw_l 32) (shl nw_l 1) 64)))
                   (while (and (> cur0 256) (> (- max_l cur0) guard) (<= (+ cur0 32) max_l))
                     (let-mv ((seen i64) (ok b1)) (cas i64 lp 0 cur0 (+ cur0 32))
                       (if ok
                         (let ((tc_c i64 (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0)))
                           (xadd i64 cp 0 31)
-                          (if (and (> tc_c 64) (> (+ cur0 32) (+ tc_c 128))
-                                   (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) 64))
-                            (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 64))
+                          (if (and (> tc_c efl) (> (+ cur0 32) (+ tc_c 128)) (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) efl))
+                            (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 efl))
                           (ret cur0))
                         (set! cur0 seen)))))))))
-        (let ((tc_c i64 (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0)))
+        (let* ((tc_c i64 (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0))
+               (nw_s i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)) (efl i64 (if (> nw_s 32) (shl nw_s 1) 64)))
           (while (== 1 1)
             (let ((cur i64 (load-acq i64 lp 0)))
               (while (< cur max_l)
                 (let-mv ((seen i64) (ok b1)) (cas i64 lp 0 cur (+ cur 1))
                   (if ok
                     (progn
-                      (if (and (> cur (+ tc_c 128)) (> tc_c 64)
-                               (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) 64))
-                        (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 64))
+                      (if (and (> cur (+ tc_c 128)) (> tc_c efl) (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) efl))
+                        (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 efl))
                       (ret cur))
                     (set! cur seen))))
               (if (and (== (call "rt_acr_live_reclaim_all") 0)
@@ -2858,10 +2860,11 @@
       (list "rt_acr_pop_ready" (list "i64") (list "i64"))
       (list "rt_acr_wake_sleeping_peer" (list "i64") nil)
       (list "rt_acr_wake_sleeping_peer_io" (list "i64") nil)
+      (list "rt_acr_sleep_bit" (list "i64" "i64") nil)
       (list "rt_acr_signal_sleeping_peer" (list "i64") nil)
       (list "rt_acr_peer_runnext_locked" (list "i64") (list "i64"))
       (list "rt_acr_rn_tag" (list "i64") (list "i64"))
-      (list "rt_acr_try_steal" (list "i64") (list "i64"))
+      (list "rt_acr_try_steal" (list "i64" "i64") (list "i64"))
       (list "rt_acr_no_thp_main" nil nil)
       (list "rt_acr_ensure_main" nil (list "i64"))
       (list "rt_acr_current_actor" nil (list "i64"))

@@ -102,7 +102,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - `ALIEN_ACR_GUARD_PAGES=1` or `ALIEN_ACR_SLAB=0` maps a 4 KiB `PROT_NONE` guard page with 256 KiB runtime headroom plus `acr_max_frame` across `spawn` (`src/xa_acr_runtime.aln`) and `future`/`pmap` (`src/xa_acr_par.aln`).
   - `rt_w1d_eq_rec` enforces a stack floor 16 KiB above the guard page, and `recv-match` compiles clause and `:after` bodies in tail position (`t27_recv_match_tco`), containing deep recursion or `equal` faults to the offending actor (`t15_small_stack_deep_equal`, `t16_guard_headroom`).
 - **M:N scheduler, direct handoff & work-stealing:**
-  - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(online CPUs, 4))`, range `1..64`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), and destination caching (`+104`/`+112`).
+  - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(online CPUs, 4))`, range `1..256`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), a 4x64-bit cache-line-separated sleeping-worker bitset (`acr_sleep_bits` + hardware `ctz`), and destination caching (`+104`/`+112`).
   - Acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive timer compaction, non-blocking `cmpxchg` batch stealing with StoreLoad-fenced idle wakeups (`ALIEN_ACR_WORK_STEAL=1`), adaptive spinning, and a 2 ms idle prober that rescues `runnext` actors stranded for 200 us prevent starvation and deadlock.
   - `ALIEN_ACR_SIM_SEED=<n>` enables single-worker deterministic seeded scheduling for a fixed actor batch.
 - **Zero-syscall actor resource pooling:** Default slab mode exchanges 32-node batches of slots, pooled TCs, descriptors, and spawn args through global stacks, scrubbing only nonzero live TC slots on detach. Legacy mode recycles coalesced mappings via a per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 256).
@@ -136,7 +136,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
   - `fd-open`, `fd-close`, `fd-size`, `fd-ftruncate`, `fd-fallocate*`, `fd-write-append`, and positional reads/writes run synchronously; Apple PAL support is unchanged.
 - **Linux socket reactor ([manifest](../src/xa_acr_reactor.aln), [shards](../src/xa_acr_reactor_core.aln), [io_uring](../src/xa_acr_reactor_uring.aln), [sockets](../src/xa_acr_reactor_net.aln), [nodes](../src/xa_acr_reactor_node.aln)):**
   - Worker-local `epoll` shards and fallback reactors multiplex `unix-*`, IPv4/IPv6 TCP/UDP, zero-copy `sendfile(2)`/`splice(2)` (`acr-net-sendfile*`, `acr-net-splice`, `acr-net-uring-probe`, `acr-http-send-file`), and distributed ACR v2 node transport.
-  - The 4,096-slot handle table (48-bit generations, 8 cache-line-separated stripes, lock-free CAS borrow/release `rt_acr_tcp_fd_get`/`put`, `MSG_NOSIGNAL` writes) tracks per-fd waiters.
+  - The 1,048,576-slot demand-paged handle table (`MAP_NORESERVE` + `MADV_NOHUGEPAGE`, `fd < 1,048,576`, 40-bit generations, 64 cache-line-separated stripes, lock-free CAS borrow/release `rt_acr_tcp_fd_get`/`put`, `MSG_NOSIGNAL` writes) tracks per-fd waiters.
   - TCP reads ([`src/xa_acr_reactor_tcp.aln`](../src/xa_acr_reactor_tcp.aln)) use a lazily reserved 64 KiB per-worker scratch buffer (re-derived after every park; non-worker threads use a 4 KiB stack buffer), leaving zero receive buffers resident while parked.
   - Each shard uses a deadline min-heap (O(1) next timeout, O(log N) insert/remove) with `epoll_pwait2` nanosecond waits (falling back to `epoll_pwait`).
   - `__acr_rt_tcp_sendfile` requires `!io` + `!fs-ro`, opens with `O_NONBLOCK|O_CLOEXEC` (`+ O_NOFOLLOW` in sandbox mode), and checks deadlines/kills. Readiness keys use `fd + 1` plus generation; close retires the handle before canceling waiters.
@@ -151,7 +151,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 - `future`/`force`, `pmap`, `pmap-vec`, `pfold`, and `par-run` (`par-let`) run on [ACR's parallel runtime](../src/xa_acr_par.aln) under `--acr`, letting one program mix actors and fork-join on the same scheduler (`force` parks green actors).
 - Read-only borrows of outer `!T`/`&T` inside `par-let` follow rules B1..B3. Spawned branches take private deep copies (`rt_acr_copy_capture`, or `rt_w2p_copy_capture` above 4 KiB / 16 KiB AArch64) so caller GC or unwind never reaches running branches; unmappable branches run lazily at join.
 - Large borrowed inputs remain cheaper on stock's zero-copy pool ([AIR runtime contract](AIR.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)).
-- `pfold` preserves the exact stock reduction tree (`clamp(n / 32, 1, 4096)` chunks across up to 64 green actors) for identical results across all worker counts and `alien-eval`. `spawn` rejects improper argument lists before creating an actor.
+- `pfold` preserves the exact stock reduction tree (`clamp(n / 32, 1, 4096)` chunks across up to 256 green actors) for identical results across all worker counts and `alien-eval`. `spawn` rejects improper argument lists before creating an actor.
 
 **HTTP/1.1 client/server details (`lib/acr_http.aln`):**
 
@@ -176,7 +176,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 ### `build/alien` ACR CLI flags
 
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default).
-- **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary.
+- **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
@@ -197,10 +197,10 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1712). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1725). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
-  - **Range:** `1..64`
+  - **Range:** `1..256`
   - **Default:** `max(1, min(online CPUs, 4))`
   - **Purpose:** Scheduler OS worker threads
 - **`ALIEN_ACR_BUDGET`:**
@@ -224,8 +224,8 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
   - **Default:** `1` (auto)
   - **Purpose:** Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present
 - **`ALIEN_ACR_POOL_CAP`:**
-  - **Range:** `0..256`
-  - **Default:** `256`
+  - **Range:** `0..1024`
+  - **Default:** `256` (`<= 32` workers; `min(8 * nw, 1024)` above 32 workers)
   - **Purpose:** Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`)
 - **`ALIEN_ACR_SLAB`:**
   - **Range:** `0..1`
@@ -245,15 +245,15 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
   - **Purpose:** Explicit adaptive nursery limit in bytes for slab actors; `0` disables adaptive growth
 - **`ALIEN_ACR_TC_CACHE`:**
   - **Range:** `0..1000000`
-  - **Default:** `1024`
+  - **Default:** `1024` (`<= 128` workers; `8 * nw` above 128 workers, up to `2048` at 256 workers)
   - **Purpose:** Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor)
 - **`ALIEN_ACR_MSG_POOL_CAP`:**
   - **Range:** `0..65536`
-  - **Default:** `4096` (x64) / `1024` (AArch64)
-  - **Purpose:** Max pooled non-immediate message nodes (16 MiB default). At `>= 512`, each worker keeps a `<= 256 KiB` lock-free magazine (64 nodes x64, 16 AArch64); the global pool trims to a 1 MiB warm floor after 250 ms idle and drains on `--lib` shutdown.
+  - **Default:** `4096` (x64) / `1024` (AArch64) up to 8 workers, scaling by `ceil(nw / 8)` up to `65536`
+  - **Purpose:** Max pooled non-immediate message nodes (16 MiB at `<= 8` workers). At `>= 512`, each worker keeps a `<= 256 KiB` lock-free magazine (64 nodes x64, 16 AArch64); the global pool trims to a 1 MiB warm floor after 250 ms idle and drains on `--lib` shutdown.
 - **`ALIEN_ACR_OLD_POOL_CAP`:**
   - **Range:** `0..1073741824`
-  - **Default:** `67108864` (64 MiB)
+  - **Default:** `67108864` (64 MiB at `<= 8` workers; `8 MiB * nw` up to `512 MiB` at `64..256` workers)
   - **Purpose:** Byte cap for the power-of-2 old-gen slab pool (`64K`/`128K`/`256K`/`512K`/`1M`/`2M`; `0` disables pooling; `--acr --lib` uses the 64 MiB default and drains on shutdown).
   - **Trimming & warm budget:** Per-worker magazines cache up to 512 KiB of each small bucket plus one 1 MiB and one 2 MiB slab. Idle buckets trim to a 4 MiB warm floor after 250 ms unused (10 ms above the 8 MiB/worker budget, where `rt_acr_old_zero` drops freed pages via `MADV_DONTNEED` or zeroes manually); minor GCs cap promotion at `rt_acr_old_soft_end`.
 - **`ALIEN_ACR_SIM_SEED`:**
