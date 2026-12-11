@@ -66,6 +66,7 @@
     vlt-store-session-slot-live-p
     vlt-store-rotate-passphrase!
     vlt-store-rotate-passphrase-ex!
+    vlt-store-rotate-passphrase-live!
     vlt-store-list-entries
     vlt-store-open-entry
     vlt-store-create-entry
@@ -859,7 +860,7 @@
               ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
               ((res/Ok _k)
                (rotate-with-new-vmk be sess new-pass uuid flags kdf-mem kdf-passes kdf-lanes
-                                    nsalt rng)))))))))
+                                    nsalt nil rng)))))))))
 
   (def vlt-store-rotate-passphrase! ((be VaultSlotBackend) (sess VaultUnlockedSession)
                                      (new-pass str) (flags i64) (kdf-mem i64)
@@ -870,10 +871,33 @@
       ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
       ((res/Ok p) (res/Ok p))))
 
-  ;; Second half of VMK rotation: allocate vmk_slot', re-encrypt all records, CAS commit, wipe all on every path.
+  ;; Rotate passphrase + fresh VMK', wiping old VMK on every exit and returning a LIVE unlocked session under VMK' on success.
+  (def vlt-store-rotate-passphrase-live! ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                          (new-pass str) (flags i64) (kdf-mem i64)
+                                          (kdf-passes i64) (kdf-lanes i64)
+                                          (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+    (match (check-live-session be sess)
+      ((res/Err e) (let ((_w (vlt-store-lock-wipe! sess))) (res/Err e)))
+      ((res/Ok _l)
+       (let* ((pol (vaultunlockedsession-policy sess))
+              (oh (abi/vaultwireimage-hdr (vaultunlockedsession-img sess)))
+              (uuid (abi/vaultheader-vault-uuid oh)))
+         (match (rng-exact rng 16 (cat "rot-salt:" (u64-le (abi/vaultheader-vault-gen oh))))
+           ((res/Err e) (let ((_w (vlt-store-lock-wipe! sess))) (res/Err e)))
+           ((res/Ok nsalt)
+            (match (check-kdf-params pol flags kdf-mem kdf-passes kdf-lanes nsalt)
+              ((res/Err e) (let ((_w (vlt-store-lock-wipe! sess))) (res/Err e)))
+              ((res/Ok _k)
+               (match (rotate-with-new-vmk be sess new-pass uuid flags kdf-mem kdf-passes kdf-lanes
+                                           nsalt t rng)
+                 ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+                 ((res/Ok p) (res/Ok p)))))))))))
+
+  ;; Second half of VMK rotation: allocate vmk_slot', re-encrypt all records, CAS commit, wipe old VMK on every path.
   (def- rotate-with-new-vmk ((be VaultSlotBackend) (sess VaultUnlockedSession)
                              (new-pass str) (uuid str) (flags i64) (kdf-mem i64)
-                             (kdf-passes i64) (kdf-lanes i64) (nsalt str)
+                             (kdf-passes i64) (kdf-lanes i64) (nsalt str) (keep-live bool)
                              (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (match (rng-exact rng 32 (cat "rot-vmk:" nsalt))
@@ -891,23 +915,25 @@
                    (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil
                                                       (cat "ERR_CRYPTO: new vmk slot: " e))))
                   ((res/Ok nvslot)
-                    (let* ((r (rotate-commit-and-wipe be sess nvslot uuid flags kdf-mem kdf-passes
-                                                      kdf-lanes nsalt wnonce nwvmk rng))
-                           (_wn (cs/gcm-siv256-slot-key-wipe! nvslot)))
+                    (let ((r (rotate-commit-and-wipe be sess nvslot uuid flags kdf-mem kdf-passes
+                                                     kdf-lanes nsalt wnonce nwvmk keep-live rng)))
                       (match r
-                        ((res/Ok p) (res/Ok p))
+                        ((res/Ok p)
+                         (if keep-live (res/Ok p)
+                           (let ((_wn (cs/gcm-siv256-slot-key-wipe! nvslot))) (res/Ok p))))
                         ((res/Err ce)
-                         (res/Err (make-vaultstorecommiterr
-                                    (vaultstorecommiterr-backend ce)
-                                    (vlt-store-lock-wipe! sess)
-                                    (vaultstorecommiterr-indeterminate ce)
-                                    (vaultstorecommiterr-msg ce)))))))))))))))
+                         (let ((_wn (cs/gcm-siv256-slot-key-wipe! nvslot)))
+                           (res/Err (make-vaultstorecommiterr
+                                      (vaultstorecommiterr-backend ce)
+                                      (vlt-store-lock-wipe! sess)
+                                      (vaultstorecommiterr-indeterminate ce)
+                                      (vaultstorecommiterr-msg ce))))))))))))))))
 
   ;; Commit re-encrypted vault image under nvslot and wipe old vmk_slot on success.
   (def- rotate-commit-and-wipe ((be VaultSlotBackend) (sess VaultUnlockedSession)
                                 (nvslot cs/GcmSiv256SlotKey) (uuid str) (flags i64)
                                 (kdf-mem i64) (kdf-passes i64) (kdf-lanes i64)
-                                (nsalt str) (wnonce str) (nwvmk str)
+                                (nsalt str) (wnonce str) (nwvmk str) (keep-live bool)
                                 (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (let* ((oimg (vaultunlockedsession-img sess))
@@ -946,8 +972,19 @@
                                 (match (apply-ab-cas-ex be sess old-gen new-gen nimg rows raw)
                                   ((res/Err ce) (res/Err ce))
                                   ((res/Ok p)
-                                   ;; CS-V2: latch VLT-LOCK-LOCKED by wiping old VMK too!
-                                   (res/Ok (cons (car p) (vlt-store-lock-wipe! (cdr p))))))))))))))))))))))))
+                                   ;; Always wipe old VMK! If keep-live, draw fresh CSPRNG reuse-hmac-key & return live VMK' session.
+                                   (let* ((s-old (cdr p))
+                                          (s-wiped (vlt-store-lock-wipe! s-old)))
+                                     (if (not keep-live)
+                                       (res/Ok (cons (car p) s-wiped))
+                                       (match (rng-exact rng 32 (cat "rot-rhk:" nsalt (u64-le new-gen)))
+                                         ((res/Err re) (res/Err (make-vaultstorecommiterr (car p) s-wiped nil re)))
+                                         ((res/Ok rhk)
+                                          (let ((s-live (make-vaultunlockedsession nvslot rhk
+                                                          (vaultunlockedsession-active-slot s-old) nimg
+                                                          (vaultunlockedsession-img-sha256 s-old) rows
+                                                          (vaultunlockedsession-policy s-old) nil)))
+                                            (res/Ok (cons (car p) s-live)))))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Entry List, Single-Entry Open, Create, Update, Delete

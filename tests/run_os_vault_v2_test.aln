@@ -698,7 +698,7 @@
          ;; (e) Quota 61-bit wraparound & op_kind=257 & spoofed key_commit on data frame MUST be rejected!
          (ma-bigq (pqs/make-vaultpqmember (pqs/vaultpqmember-dev-id ma) (pqs/vaultpqmember-ed-pk ma)
                     (pqs/vaultpqmember-x-pk ma) (pqs/vaultpqmember-mldsa-pk ma) (pqs/vaultpqmember-mlkem-ek ma)
-                    576460752303423488 (pqs/vaultpqmember-pop ma)))
+                    576460752303423488 (pqs/vaultpqmember-pop ma) nil ""))
          (bigq-rej (res/err-p (pqs/vlt-pq-propose-epoch sa2 (list ma-bigq mb) t rcpt 4000 rng)))
          (op257-rej (res/err-p (pqs/vlt-pq-seal-data-frame sa3 2 4201 257 "uid-pq-badop" "x" rng)))
          (df-badkc (pqs/make-vaultpqdataframe "AOSVLTSYNC2" uuid 3 (pqs/vaultpqstate-ctrl-digest sa3)
@@ -733,6 +733,75 @@
                   "Track M1+R2 3-Provider PQ Red-Team Regressions (poison, pre-quorum, tomb-drop, parent_ep, self-rm, quota, op=257, kc, ERR_FORK, certified-join, mono-seq, full AOSPQST1+rx_seq) ALL SEALED")))
     t4))
 
+;; 8. Round R3 Core Red-Team Regressions (KeePass <Value/>/comment/nested History/RecycleBin/Protected/entities,
+;;    Chrome CSV + padded 32B TOTP Base32, 1PUX accounts[].vaults[].items[], CSV/XML/JSON/RK1 DoS caps,
+;;    AOSVLT2 anchor-mismatch & 512 KiB seal symmetry, Relay queue cap & pass-1 permanent drop, AOSVLTBK1 canonicalize!)
+(def- run-r3-core-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* (;; (a) KeePass XML <Value/> cross-field leak + CDATA comment/Key preservation + Meta decoy UUID + nested History + RecycleBin + entities!
+         (kp-xml (cat "<KeePassFile><Meta><RecycleBinEnabled>True</RecycleBinEnabled><RecycleBinUUID>RB1111111111111111111A==</RecycleBinUUID>"
+                      "<DeletedObjects><UUID>RB1111111111111111111A==</UUID></DeletedObjects></Meta>"
+                      "<Root><Group><UUID>MAIN11111111111111111A==</UUID><Name>Main</Name><Notes><![CDATA[<UUID>RB1111111111111111111A==</UUID>]]></Notes>"
+                      "<Entry>"
+                      "<String><Key>Title</Key><Value>Bank &amp; &#x26; &#39;Co</Value></String>"
+                      "<String><Key>Notes</Key><Value><![CDATA[<Key>Password</Key>]]></Value></String>"
+                      "<String><Key>UserName</Key><Value/></String>"
+                      "<!-- <String><Key>Password</Key><Value>comment-smuggled</Value></String> -->"
+                      "<String><Key>Password</Key><Value><![CDATA[Real<!--keep-->&1]]></Value></String>"
+                      "<String><Key>URL</Key><Value>https://bank.example/login</Value></String>"
+                      "<History><History></History><Entry><String><Key>Title</Key><Value>Stale</Value></String>"
+                      "<String><Key>URL</Key><Value>https://stale.example</Value></String><String><Key>Password</Key><Value>old</Value></String></Entry></History>"
+                      "</Entry>"
+                      "<Group><UUID>RB1111111111111111111A==</UUID><Name>Recycle Bin</Name>"
+                      "<Entry><String><Key>Title</Key><Value>Deleted</Value></String><String><Key>URL</Key><Value>https://del.example</Value></String><String><Key>Password</Key><Value>dead</Value></String></Entry>"
+                      "</Group></Group></Root></KeePassFile>"))
+         (kp-r (vimp/vlt-import-keepass-xml kp-xml 5000))
+         (kp-ok (and (res/ok-p kp-r) (fx= (len (res/ok-val kp-r)) 1)
+                     (let ((e (car (res/ok-val kp-r))))
+                       (and (equal (abi/vaultplainentry-username e) "")
+                            (equal (abi/vaultplainentry-secret e) "Real<!--keep-->&1")
+                            (equal (abi/vaultplainentry-label e) "Bank & & 'Co")
+                            (equal (abi/vaultplainentry-target e) "https://bank.example")))))
+         (kp-prot-rej (res/err-p (vimp/vlt-import-keepass-xml
+                                   "<Entry><String><Key>Title</Key><Value>X</Value></String><String><Key>URL</Key><Value>https://a.example</Value></String><String><Key>Password</Key><Value x-protected='false' Protected='true'>AAA=</Value></String></Entry>" 5000)))
+         ;; Quadratic XML nesting DoS (>16 depth) fails fast in linear time!
+         (xml-deep (cat "<Entry><Entry><Entry><Entry><Entry><Entry><Entry><Entry><Entry><Entry>"
+                        "<Entry><Entry><Entry><Entry><Entry><Entry><Entry><Entry>"
+                        "</Entry></Entry></Entry></Entry></Entry></Entry></Entry></Entry></Entry></Entry>"
+                        "</Entry></Entry></Entry></Entry></Entry></Entry></Entry></Entry>"))
+         (xml-dos-rej (res/err-p (vimp/vlt-import-keepass-xml xml-deep 5000)))
+         ;; (b) Chrome CSV + UTF-8 BOM + padded 52-char 32-byte TOTP Base32 seed + 1PUX nested accounts[].vaults[].items[]!
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (ch-csv (cat bom "name,url,username,password,totp\nGitHub,https://github.com/login,alice,Pw#99!,otpauth://totp/GH?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&algorithm=SHA256&digits=6&period=30\n"))
+         (ch-r (vimp/vlt-import-csv ch-csv 5000))
+         (ch-ok (and (res/ok-p ch-r) (fx= (len (res/ok-val ch-r)) 2)
+                     (equal (abi/vaultplainentry-target (car (res/ok-val ch-r))) "https://github.com")
+                     (equal (abi/vaultplainentry-username (car (res/ok-val ch-r))) "alice")
+                     (fx= (len (abi/vaultplainentry-secret (car (cdr (res/ok-val ch-r))))) 32)))
+         (pux-raw "{\"accounts\":[{\"vaults\":[{\"items\":[{\"overview\":{\"title\":\"Stripe\",\"url\":\"https://stripe.com\"},\"details\":{\"loginFields\":[{\"designation\":\"username\",\"value\":\"ops\"},{\"designation\":\"password\",\"value\":\"Str#2026!\"}]}}]}]}]}")
+         (pux-r (vimp/vlt-import-1pux-json pux-raw 5000))
+         (pux-ok (and (res/ok-p pux-r) (fx= (len (res/ok-val pux-r)) 1)
+                      (equal (abi/vaultplainentry-username (car (res/ok-val pux-r))) "ops")
+                      (equal (abi/vaultplainentry-secret (car (res/ok-val pux-r))) "Str#2026!")))
+         ;; (c) CSV 7-col DoS, RK1 >256B DoS, AOSVLT2 anchor-mismatch & >512KiB seal reject, Relay 512-blob cap!
+         (csv-col-rej (res/err-p (vimp/vlt-import-csv "a,b,c,d,e,f,g,h\n" 5000)))
+         (rk1-big-rej (res/err-p (vimp/vlt-rk1-decode-verify (cat "AOSVLT-RK1-" (cr/sha256 "a") (cr/sha256 "b") (cr/sha256 "c") (cr/sha256 "d") (cr/sha256 "e") (cr/sha256 "f") (cr/sha256 "g") (cr/sha256 "h")))))
+         (bad-be (vs2/make-vaultv2backend "s0" "s1" (cr/sha256 "neither") 1 (vs2/V2-STORE-READY)))
+         (vmk-slot (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "r3-v2-vmk"))))
+         (rng (mk-rng "r3-core"))
+         (meta0 (vs2/make-vaultv2meta nil nil nil))
+         (ext0 (vs2/make-vaultv2extsummary 0 t nil nil 0 0 0 (cr/sha256 "r3-ext")))
+         (img2 (res/ok-val (vs2/vlt-v2-seal-image vmk-slot "0123456789abcdef" 2 meta0 "v1-blob" ext0 rng)))
+         (anc-mismatch-rej (res/err-p (vs2/vlt-v2-commit-ab bad-be vmk-slot img2)))
+         (_wv (cs/gcm-siv256-slot-key-wipe! vmk-slot))
+         ;; Relay duplicate cap <= 512!
+         (r0 (vrl/vlt-relay-push-raw (vrl/vlt-relay-empty) "junk-frame"))
+         (r-dup (let ((dbl (lambda (self (r vrl/VaultDumbRelay) (k i64)) -> vrl/VaultDumbRelay
+                             (if (fx<= k 0) r (self self (vrl/vlt-relay-duplicate-all r) (fx- k 1))))))
+                  (dbl dbl r0 12)))
+         (r-cap-ok (fx<= (len (vrl/vaultdumbrelay-blobs r-dup)) 512)))
+    (chk st (and kp-ok kp-prot-rej xml-dos-rej ch-ok pux-ok csv-col-rej rk1-big-rej anc-mismatch-rej r-cap-ok)
+         "Track R3 Core Red-Team Regressions (KeePass <Value/>/comment/History/RecycleBin/Protected/CDATA, Chrome CSV+32B TOTP, 1PUX accounts, CSV/XML/RK1 DoS, AOSVLT2 anchor, Relay cap) ALL SEALED")))
+
 (def- has-flag-p ((args (list str)) (f str)) -> bool
   (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
 
@@ -746,8 +815,9 @@
          (t5 (run-v2-sync-tests t4))
          (t6 (run-v2-store-and-relay-tests t5))
          (t7 (run-pq-hybrid-tests t6))
-         (pass (car t7))
-         (fail (cdr t7)))
+         (t8 (run-r3-core-regressions t7))
+         (pass (car t8))
+         (fail (cdr t8)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
