@@ -18,6 +18,8 @@
     (last-gain-idx i64)
     (prev-gain-q16 i64)
     (slpc-q14 i64-vec)
+    (err-q14 i64-vec)
+    (out-buf i64-vec)
     (prev-nlsf i64-vec)
     (ec-prev-sig i64)
     (ec-prev-lag i64)
@@ -34,7 +36,8 @@
   (def- chan-enc-new ((fs-khz i64)) -> SilkChanEnc
     (let ((ord (if (fx= fs-khz 16) 16 10)))
       (make-silkchanenc fs-khz ord 10 65536 (i64-vec-make 16 0) (i64-vec-make 16 0)
-                        0 100 (f64-vec-make 16 0.0) 0)))
+                        (i64-vec-make 640 0) (i64-vec-make 16 0)
+                        0 100 (f64-vec-make 32 0.0) 0)))
 
   ;; Construct a fresh SILK encoder state for `channels` (`1` or `2`) and `fs-khz` (`8`, `12`, or `16`).
   (def silk-enc-new ((channels i64) (fs-khz i64)) -> SilkEncState
@@ -89,32 +92,72 @@
   ;; 48 kHz -> 8/12/16 kHz Anti-Aliased Downsampler
   ;; ===========================================================================
 
-  ;; 7-tap Hann-windowed lowpass average around sample `base` for clean integer `ratio` (`3`, `4`, or `6`) decimation.
-  (def- ds-tap-sum ((pcm f64-vec) (cc i64) (ch i64) (n48 i64) (center i64) (k i64) (r i64) (acc f64) (wsum f64))
-    -> f64
-    (if (fx> k r)
-      (f64/ acc wsum)
-      (let* ((idx (imax 0 (imin (fx- n48 1) (fx+ center k))))
-             (u (f64/ (f64 (fx+ k (fx+ r 1))) (f64 (fxshl (fx+ r 1) 1))))
-             (w (f64* 0.5 (f64- 1.0 (mp/cos (f64* 6.283185307179586 u)))))
-             (v (f64-vec-ref pcm (fx+ (fx* idx cc) ch))))
-        (ds-tap-sum pcm cc ch n48 center (fx+ k 1) r (f64+ acc (f64* w v)) (f64+ wsum w)))))
+  ;; Build normalized 33-tap Blackman-windowed sinc lowpass FIR for decimation by `ratio` (`3`, `4`, or `6`).
+  (def- build-ds-fir-raw ((ratio i64) (k i64) (dst !f64-vec) (wsum f64)) -> (values f64-vec f64)
+    (if (fx>= k 33)
+      (values dst wsum)
+      (let* ((d (fx- k 16))
+             (fc (f64/ 0.44 (f64 ratio)))
+             (h (if (fx= d 0)
+                  (f64* 2.0 fc)
+                  (let ((x (f64* 3.141592653589793 (f64 d))))
+                    (f64/ (mp/sin (f64* (f64* 2.0 fc) x)) x))))
+             (u (f64/ (f64 k) 32.0))
+             (w (f64+ (f64- 0.42 (f64* 0.5 (mp/cos (f64* 6.283185307179586 u))))
+                      (f64* 0.08 (mp/cos (f64* 12.566370614359172 u)))))
+             (v (f64* h w)))
+        (build-ds-fir-raw ratio (fx+ k 1) (f64-vec-set dst k v) (f64+ wsum v)))))
 
-  ;; Downsample channel `ch` of 48 kHz interleaved `pcm` (`n48` frames) by `ratio = 48 / fs-khz` into int16 `i64-vec`.
-  (def- downsample-ch ((pcm f64-vec) (cc i64) (ch i64) (n48 i64) (ratio i64) (i i64) (out-n i64)
-                       (dst !i64-vec)) -> i64-vec
+  ;; Normalize FIR tap vector `h[0..33)` by `inv-sum`.
+  (def- norm-ds-fir ((h !f64-vec) (k i64) (inv-sum f64)) -> f64-vec
+    (if (fx>= k 33) h (norm-ds-fir (f64-vec-set h k (f64* (f64-vec-ref h k) inv-sum)) (fx+ k 1) inv-sum)))
+
+  ;; Build 33-tap normalized lowpass FIR for decimation `ratio`.
+  (def- build-ds-fir ((ratio i64)) -> f64-vec
+    (bind (raw wsum) (build-ds-fir-raw ratio 0 (f64-vec-make 33 0.0) 0.0)
+      (norm-ds-fir (copy-f64-ds (f64-vec-make 33 0.0) 0 raw 0 0 33) 0 (f64/ 1.0 wsum))))
+
+  ;; Copy float slice `src[s-off..s-off+n)` into `dst[d-off..d-off+n)`.
+  (def- copy-f64-ds ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-ds (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
+                                    d-off src s-off (fx+ i 1) n)))
+
+  ;; Extract channel `ch` of interleaved `pcm` into `buf[32..32+n48)` preceded by 32-sample history `hist`.
+  (def- fill-ds-buf ((pcm f64-vec) (cc i64) (ch i64) (i i64) (n48 i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n48)
+      dst
+      (fill-ds-buf pcm cc ch (fx+ i 1) n48 (f64-vec-set dst (fx+ 32 i) (f64-vec-ref pcm (fx+ (fx* i cc) ch))))))
+
+  ;; Convolve 33-tap FIR `fir` with `buf` ending at `end-idx` (`k = 0..32`).
+  (def- ds-fir-dot ((buf f64-vec) (fir f64-vec) (base i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k 33)
+      acc
+      (ds-fir-dot buf fir base (fx+ k 1) (f64+ acc (f64* (f64-vec-ref fir k) (f64-vec-ref buf (fx+ base k)))))))
+
+  ;; Decimate `buf` (`32 + n48` samples) by `ratio` using 33-tap anti-aliasing FIR into int16 `i64-vec`.
+  (def- downsample-loop ((buf f64-vec) (fir f64-vec) (ratio i64) (i i64) (out-n i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i out-n)
       dst
-      (let* ((center (fx+ (fx* i ratio) (fxshr ratio 1)))
-             (v (ds-tap-sum pcm cc ch n48 center (fx- 0 ratio) ratio 0.0 0.0))
+      (let* ((base (fx* i ratio))
+             (v (ds-fir-dot buf fir base 0 0.0))
              (s16 (st/silk-sat16 (round-i64 (f64* v 32768.0)))))
-        (downsample-ch pcm cc ch n48 ratio (fx+ i 1) out-n (i64-vec-set dst i s16)))))
+        (downsample-loop buf fir ratio (fx+ i 1) out-n (i64-vec-set dst i s16)))))
+
+  ;; Downsample channel `ch` of 48 kHz interleaved `pcm` (`n48` frames) by `ratio` with persistent 32-sample history.
+  (def- downsample-ch ((pcm f64-vec) (hist f64-vec) (cc i64) (ch i64) (n48 i64) (ratio i64) (out-n i64))
+    -> (values i64-vec f64-vec)
+    (let* (((b0 !f64-vec) (copy-f64-ds (f64-vec-make (fx+ n48 32) 0.0) 0 hist 0 0 32))
+           (buf (fill-ds-buf pcm cc ch 0 n48 b0))
+           (fir (build-ds-fir ratio))
+           (out (downsample-loop buf fir ratio 0 out-n (i64-vec-make out-n 0)))
+           (nhist (copy-f64-ds (f64-vec-make 32 0.0) 0 buf n48 0 32)))
+      (values out nhist)))
 
   ;; ===========================================================================
   ;; LPC Analysis (Autocorrelation + Levinson-Durbin) & A2NLSF + NLSF VQ
   ;; ===========================================================================
 
-  ;; Autocorrelation lag `lag` of Hann-windowed `x[0..n)`.
+  ;; Autocorrelation lag `lag` of `x[0..n)`.
   (def- autocorr-lag ((x i64-vec) (n i64) (lag i64) (i i64) (acc f64)) -> f64
     (if (fx>= i (fx- n lag))
       acc
@@ -127,7 +170,7 @@
     (if (fx> k ord)
       dst
       (let* ((rk (autocorr-lag x n k 0 0.0))
-             (rv (if (fx= k 0) (f64+ (f64* rk 1.005) 300.0) rk)))
+             (rv (if (fx= k 0) (f64+ (f64* rk 1.0001) 1.0) rk)))
         (compute-autocorr x n ord (fx+ k 1) (f64-vec-set dst k rv)))))
 
   ;; Inner dot product for Levinson-Durbin reflection coefficient.
@@ -153,12 +196,6 @@
              (a1 (ld-update a (f64-vec-make ord 0.0) k 0 rc1))
              (nerr (f64* err (f64- 1.0 (f64* rc1 rc1)))))
         (levinson-loop r ord (fx+ k 1) a1 nerr))))
-
-  ;; Bandwidth-expand float LPC coefficients by `gamma^(k+1)` (`gamma = 0.94` for clean LSF separation).
-  (def- bwe-f64 ((a f64-vec) (ord i64) (k i64) (g f64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= k ord)
-      dst
-      (bwe-f64 a ord (fx+ k 1) (f64* g 0.945) (f64-vec-set dst k (f64* (f64-vec-ref a k) g)))))
 
   ;; Build symmetric (`P`) and antisymmetric (`Q`) half-order LSF polynomials (`length dd + 1`).
   (def- build-pq ((a f64-vec) (d i64) (dd i64) (k i64) (p !f64-vec) (q !f64-vec)) -> (values f64-vec f64-vec)
@@ -274,14 +311,14 @@
   ;; Closed-Loop Subframe Excitation Quantization & Pulse/Indices Entropy Encoding
   ;; ===========================================================================
 
-  ;; Compute open-loop whitened residual RMS per subframe to set initial SILK gains.
-  (def- subfr-res-rms ((in i64-vec) (a i64-vec) (ord i64) (base i64) (i i64) (slen i64) (acc f64)) -> f64
+  ;; Compute open-loop whitened residual RMS per subframe (`i0 = ord` on subframe 0 to avoid zero-history spike).
+  (def- subfr-res-rms ((in i64-vec) (a i64-vec) (ord i64) (base i64) (i i64) (slen i64) (acc f64) (cnt i64)) -> f64
     (if (fx>= i slen)
-      (f64sqrt (f64/ acc (f64 slen)))
+      (f64sqrt (f64/ acc (f64 (imax 1 cnt))))
       (let* ((p (fx+ base i))
              (pred (lpc-pred-in in a p 0 ord 0.0))
              (r (f64- (f64 (i64-vec-ref in p)) pred)))
-        (subfr-res-rms in a ord base (fx+ i 1) slen (f64+ acc (f64* r r))))))
+        (subfr-res-rms in a ord base (fx+ i 1) slen (f64+ acc (f64* r r)) (fx+ cnt 1)))))
 
   ;; Open-loop LPC prediction dot product on `in[p - 1 - j] * (a[j] / 4096.0)`.
   (def- lpc-pred-in ((in i64-vec) (a i64-vec) (p i64) (j i64) (ord i64) (acc f64)) -> f64
@@ -298,23 +335,149 @@
       (let ((x (f64 (i64-vec-ref in (fx+ base i)))))
         (subfr-sig-rms in base (fx+ i 1) slen (f64+ acc (f64* x x))))))
 
-  ;; Compute target `Gains_Q16[0..nb-1]` scaled by `gain-scale` to hit target bitrate cleanly.
+  ;; Compute target `Gains_Q16[0..nb-1]` scaled by `gain-scale` with smooth inter-subframe floor.
   (def- compute-subfr-gains ((in i64-vec) (a i64-vec) (ord i64) (slen i64) (k i64) (nb i64)
-                             (gain-scale f64) (dst !i64-vec)) -> i64-vec
+                             (gain-scale f64) (prev-gq i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= k nb)
       dst
-      (let* ((rms0 (subfr-res-rms in a ord (fx* k slen) 0 slen 0.0))
-             (srms (f64* 0.12 (subfr-sig-rms in (fx* k slen) 0 slen 0.0)))
+      (let* ((i0 (if (fx= k 0) (imin ord (fxshr slen 1)) 0))
+             (rms0 (subfr-res-rms in a ord (fx* k slen) i0 slen 0.0 0))
+             (srms (f64* 0.005 (subfr-sig-rms in (fx* k slen) 0 slen 0.0)))
              (rms (if (f64> rms0 srms) rms0 srms))
-             (gq (imax 65536 (round-i64 (f64* (f64* (f64+ rms 1.0) gain-scale) 65536.0)))))
-        (compute-subfr-gains in a ord slen (fx+ k 1) nb gain-scale (i64-vec-set dst k gq)))))
+             (gq0 (imax 65536 (round-i64 (f64* (f64* (f64+ rms 1.0) gain-scale) 65536.0))))
+             (gq (if (fx> k 0) (imax gq0 (fxshr prev-gq 1)) gq0)))
+        (compute-subfr-gains in a ord slen (fx+ k 1) nb gain-scale gq (i64-vec-set dst k gq)))))
 
-  ;; Closed-loop LPC quantization for one subframe (`i = 0..slen-1`), matching `silk_decode_core` bit-exact!
-  (def- nsq-subfr-loop ((in i64-vec) (base i64) (a i64-vec) (ord i64) (gain-q10 i64) (off-q14 i64)
-                        (i i64) (slen i64) (seed i64) (slpc !i64-vec) (pulses !i64-vec))
-    -> (values i64-vec i64-vec i64)
+  ;; Build chirped noise-shaping filter `a_shape[k] = (a_q12[k] / 4096.0) * gamma^(k+1)` (`gamma = 0.99`).
+  (def- build-a-shape ((a-q12 i64-vec) (ord i64) (k i64) (g f64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= k ord)
+      dst
+      (build-a-shape a-q12 ord (fx+ k 1) (f64* g 0.99)
+                     (f64-vec-set dst k (f64* (f64* (f64 (i64-vec-ref a-q12 k)) 0.000244140625) g)))))
+
+  ;; LPC analysis dot product matching `opus_silk_dec` bit-exact.
+  (def- lpc-ana-dot ((in i64-vec) (a i64-vec) (idx i64) (j i64) (d i64) (acc i64)) -> i64
+    (if (fx>= j d)
+      acc
+      (lpc-ana-dot in a idx (fx+ j 1) d (wrap-s32 (fx+ acc (fx* (i64-vec-ref in (fx- (fx- idx 1) j)) (i64-vec-ref a j)))))))
+
+  ;; Run `silk_LPC_analysis_filter` from `in[in-off..in-off+len)` into `out[out-off..out-off+len)`.
+  (def- lpc-analysis-loop ((in i64-vec) (in-off i64) (a i64-vec) (ix i64) (len i64) (d i64)
+                           (out !i64-vec) (out-off i64)) -> i64-vec
+    (if (fx>= ix len)
+      out
+      (let* ((v (if (fx< ix d)
+                  0
+                  (let* ((dot (lpc-ana-dot in a (fx+ in-off ix) 0 d 0))
+                         (diff (wrap-s32 (fx- (fxshl (i64-vec-ref in (fx+ in-off ix)) 12) dot))))
+                    (st/silk-sat16 (st/silk-rshift-round diff 12))))))
+        (lpc-analysis-loop in in-off a (fx+ ix 1) len d (i64-vec-set out (fx+ out-off ix) v) out-off))))
+
+  ;; Scale `v[off..off+n)` by `g` via `silk_SMULWW`.
+  (def- scale-range-smulww ((v !i64-vec) (off i64) (i i64) (n i64) (g i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (let* ((p (fx+ off i)) (x (i64-vec-ref v p)))
+        (scale-range-smulww (i64-vec-set v p (st/silk-smulww g x)) off (fx+ i 1) n g))))
+
+  ;; Fill `sLTP_Q15[s-idx - 1 - i] = silk_SMULWB(inv-g, sltp[ltp-m - 1 - i])` for `i = 0..cnt-1`.
+  (def- fill-sltp-q15 ((sltp-q15 !i64-vec) (sltp i64-vec) (s-idx i64) (ltp-m i64) (i i64) (cnt i64) (inv-g i64))
+    -> !i64-vec
+    (if (fx>= i cnt)
+      sltp-q15
+      (let ((v (st/silk-smulwb inv-g (i64-vec-ref sltp (fx- (fx- ltp-m i) 1)))))
+        (fill-sltp-q15 (i64-vec-set sltp-q15 (fx- (fx- s-idx i) 1) v) sltp s-idx ltp-m (fx+ i 1) cnt inv-g))))
+
+  ;; Compute normalized pitch correlation for `lag` on `res[ltp-m..ltp-m+flen)`.
+  (def- pitch-lag-corr ((res i64-vec) (ltp-m i64) (flen i64) (lag i64) (i i64) (c f64) (e1 f64)) -> (values f64 f64)
+    (if (fx>= i flen)
+      (values c e1)
+      (let ((x (f64 (i64-vec-ref res (fx+ ltp-m i))))
+            (y (f64 (i64-vec-ref res (fx- (fx+ ltp-m i) lag)))))
+        (pitch-lag-corr res ltp-m flen lag (fx+ i 1) (f64+ c (f64* x y)) (f64+ e1 (f64* y y))))))
+
+  ;; Compute energy of `res[ltp-m..ltp-m+flen)`.
+  (def- res-energy ((res i64-vec) (ltp-m i64) (flen i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i flen) acc
+      (let ((x (f64 (i64-vec-ref res (fx+ ltp-m i)))))
+        (res-energy res ltp-m flen (fx+ i 1) (f64+ acc (f64* x x))))))
+
+  ;; Scan lags `[lo..hi]` to find best pitch lag and normalized correlation.
+  (def- scan-pitch-lags ((res i64-vec) (ltp-m i64) (flen i64) (e0 f64) (lag i64) (hi i64)
+                         (best-lag i64) (best-nc f64)) -> (values i64 f64)
+    (if (fx> lag hi)
+      (values best-lag best-nc)
+      (bind (c e1) (pitch-lag-corr res ltp-m flen lag 0 0.0 0.0)
+        (let ((nc (if (f64> (f64* e0 e1) 1.0) (f64/ c (f64sqrt (f64* e0 e1))) 0.0)))
+          (if (f64> nc best-nc)
+            (scan-pitch-lags res ltp-m flen e0 (fx+ lag 1) hi lag nc)
+            (scan-pitch-lags res ltp-m flen e0 (fx+ lag 1) hi best-lag best-nc))))))
+
+  ;; Evaluate squared residual error for one 5-tap LTP VQ entry `idx` (`0..31`) on subframe `k`.
+  (def- score-ltp-entry ((res i64-vec) (base i64) (slen i64) (lag i64) (vq i64-vec) (voff i64) (i i64) (acc f64)) -> f64
     (if (fx>= i slen)
-      (values slpc pulses seed)
+      acc
+      (let* ((p (fx+ (fx- (fx+ base i) lag) 2))
+             (pr (f64* 0.0078125
+                       (f64+ (f64+ (f64* (f64 (i64-vec-ref res p)) (f64 (i64-vec-ref vq voff)))
+                                   (f64* (f64 (i64-vec-ref res (fx- p 1))) (f64 (i64-vec-ref vq (fx+ voff 1)))))
+                             (f64+ (f64+ (f64* (f64 (i64-vec-ref res (fx- p 2))) (f64 (i64-vec-ref vq (fx+ voff 2))))
+                                         (f64* (f64 (i64-vec-ref res (fx- p 3))) (f64 (i64-vec-ref vq (fx+ voff 3)))))
+                                   (f64* (f64 (i64-vec-ref res (fx- p 4))) (f64 (i64-vec-ref vq (fx+ voff 4))))))))
+             (d (f64- (f64 (i64-vec-ref res (fx+ base i))) pr)))
+        (score-ltp-entry res base slen lag vq voff (fx+ i 1) (f64+ acc (f64* d d))))))
+
+  ;; Pick best 5-tap LTP VQ entry in `0..31` for subframe `k`.
+  (def- pick-ltp-subfr ((res i64-vec) (base i64) (slen i64) (lag i64) (vq i64-vec)
+                        (v i64) (best-v i64) (best-e f64)) -> i64
+    (if (fx>= v 32)
+      best-v
+      (let ((e (score-ltp-entry res base slen lag vq (fx* v 5) 0 0.0)))
+        (if (f64< e best-e)
+          (pick-ltp-subfr res base slen lag vq (fx+ v 1) v e)
+          (pick-ltp-subfr res base slen lag vq (fx+ v 1) best-v best-e)))))
+
+  ;; Pick LTP VQ indices and unpack Q14 taps for all `nb` subframes.
+  (def- pick-all-ltp ((res i64-vec) (ltp-m i64) (slen i64) (lag i64) (vq i64-vec) (k i64) (nb i64)
+                      (idxs !i64-vec) (q14 !i64-vec)) -> (values i64-vec i64-vec)
+    (if (fx>= k nb)
+      (values idxs q14)
+      (let* ((vi (pick-ltp-subfr res (fx+ ltp-m (fx* k slen)) slen lag vq 0 0 1e30))
+             (vo (fx* vi 5))
+             (bo (fx* k 5))
+             ((q0 !i64-vec) (i64-vec-set q14 bo (fxshl (i64-vec-ref vq vo) 7)))
+             ((q1 !i64-vec) (i64-vec-set q0 (fx+ bo 1) (fxshl (i64-vec-ref vq (fx+ vo 1)) 7)))
+             ((q2 !i64-vec) (i64-vec-set q1 (fx+ bo 2) (fxshl (i64-vec-ref vq (fx+ vo 2)) 7)))
+             ((q3 !i64-vec) (i64-vec-set q2 (fx+ bo 3) (fxshl (i64-vec-ref vq (fx+ vo 3)) 7)))
+             ((q4 !i64-vec) (i64-vec-set q3 (fx+ bo 4) (fxshl (i64-vec-ref vq (fx+ vo 4)) 7))))
+        (pick-all-ltp res ltp-m slen lag vq (fx+ k 1) nb (i64-vec-set idxs k vi) q4))))
+
+  ;; Estimate pitch lag and LTP parameters from `out-buf` + `in`, returning `(values sig lag-idx ltp-idxs ltp-q14)`.
+  (def- analyze-pitch ((out-buf i64-vec) (in i64-vec) (a-q12 i64-vec) (fs i64) (ord i64) (nb i64) (slen i64) (flen i64))
+    -> (values i64 i64 i64-vec i64-vec)
+    (let* ((ltp-m (fx* 20 fs))
+           ((comb0 !i64-vec) (copy-i64-slice (i64-vec-make (fx+ ltp-m flen) 0) 0 out-buf 0 0 ltp-m))
+           (comb (copy-i64-slice comb0 ltp-m in 0 0 flen))
+           (e0 (res-energy comb ltp-m flen 0 0.0)))
+      (if (f64< e0 100.0)
+        (values 1 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0))
+        (bind (best-lag best-nc) (scan-pitch-lags comb ltp-m flen e0 (fx* 2 fs) (fx- (fx* 18 fs) 1) (fx* 2 fs) 0.0)
+          (if (f64> best-nc 0.45)
+            (let ((res (lpc-analysis-loop comb 0 a-q12 0 (fx+ ltp-m flen) ord (i64-vec-make (fx+ ltp-m flen) 0) 0)))
+              (bind (l-idxs l-q14)
+                (pick-all-ltp res ltp-m slen best-lag (st/silk-ltp-gain-vq-2) 0 nb
+                              (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0))
+                (values 2 (fx- best-lag (fx* 2 fs)) l-idxs l-q14)))
+            (values 1 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0)))))))
+
+  ;; Closed-loop noise-shaped LPC+LTP quantization for one subframe (`i = 0..slen-1`), matching `silk_decode_core` bit-exact!
+  (def- nsq-subfr-loop ((in i64-vec) (base i64) (a i64-vec) (a-sh f64-vec) (ord i64) (sig i64)
+                        (b-q14 i64-vec) (b-off i64) (lag i64) (gain-q10 i64) (off-q14 i64)
+                        (i i64) (slen i64) (s-idx i64) (seed i64)
+                        (slpc !i64-vec) (ebuf !i64-vec) (sltp !i64-vec) (xq !i64-vec) (pulses !i64-vec))
+    -> (values i64-vec i64-vec i64-vec i64-vec i64-vec i64)
+    (if (fx>= i slen)
+      (values slpc ebuf sltp xq pulses seed)
       (let* ((idx (fx+ 16 i))
              (lp0 (st/silk-smlawb (fxshr ord 1) (i64-vec-ref slpc (fx- idx 1)) (i64-vec-ref a 0)))
              (lp1 (st/silk-smlawb lp0 (i64-vec-ref slpc (fx- idx 2)) (i64-vec-ref a 1)))
@@ -335,12 +498,41 @@
                         (l14 (st/silk-smlawb l13 (i64-vec-ref slpc (fx- idx 15)) (i64-vec-ref a 14))))
                    (st/silk-smlawb l14 (i64-vec-ref slpc (fx- idx 16)) (i64-vec-ref a 15)))
                  lp9))
+             (ltp-q14
+               (if (fx= sig 2)
+                 (let* ((p (fx+ (fx- s-idx lag) 2))
+                        (t0 (st/silk-smlawb 2 (i64-vec-ref sltp p) (i64-vec-ref b-q14 b-off)))
+                        (t1 (st/silk-smlawb t0 (i64-vec-ref sltp (fx- p 1)) (i64-vec-ref b-q14 (fx+ b-off 1))))
+                        (t2 (st/silk-smlawb t1 (i64-vec-ref sltp (fx- p 2)) (i64-vec-ref b-q14 (fx+ b-off 2))))
+                        (t3 (st/silk-smlawb t2 (i64-vec-ref sltp (fx- p 3)) (i64-vec-ref b-q14 (fx+ b-off 3))))
+                        (t4 (st/silk-smlawb t3 (i64-vec-ref sltp (fx- p 4)) (i64-vec-ref b-q14 (fx+ b-off 4)))))
+                   (fxshl t4 1))
+                 0))
+             (ef0 (f64* (f64 (i64-vec-ref ebuf (fx- idx 1))) (f64-vec-ref a-sh 0)))
+             (ef1 (f64+ ef0 (f64* (f64 (i64-vec-ref ebuf (fx- idx 2))) (f64-vec-ref a-sh 1))))
+             (ef2 (f64+ ef1 (f64* (f64 (i64-vec-ref ebuf (fx- idx 3))) (f64-vec-ref a-sh 2))))
+             (ef3 (f64+ ef2 (f64* (f64 (i64-vec-ref ebuf (fx- idx 4))) (f64-vec-ref a-sh 3))))
+             (ef4 (f64+ ef3 (f64* (f64 (i64-vec-ref ebuf (fx- idx 5))) (f64-vec-ref a-sh 4))))
+             (ef5 (f64+ ef4 (f64* (f64 (i64-vec-ref ebuf (fx- idx 6))) (f64-vec-ref a-sh 5))))
+             (ef6 (f64+ ef5 (f64* (f64 (i64-vec-ref ebuf (fx- idx 7))) (f64-vec-ref a-sh 6))))
+             (ef7 (f64+ ef6 (f64* (f64 (i64-vec-ref ebuf (fx- idx 8))) (f64-vec-ref a-sh 7))))
+             (ef8 (f64+ ef7 (f64* (f64 (i64-vec-ref ebuf (fx- idx 9))) (f64-vec-ref a-sh 8))))
+             (ef9 (f64+ ef8 (f64* (f64 (i64-vec-ref ebuf (fx- idx 10))) (f64-vec-ref a-sh 9))))
+             (err-fb
+               (if (fx= ord 16)
+                 (let* ((f10 (f64+ ef9 (f64* (f64 (i64-vec-ref ebuf (fx- idx 11))) (f64-vec-ref a-sh 10))))
+                        (f11 (f64+ f10 (f64* (f64 (i64-vec-ref ebuf (fx- idx 12))) (f64-vec-ref a-sh 11))))
+                        (f12 (f64+ f11 (f64* (f64 (i64-vec-ref ebuf (fx- idx 13))) (f64-vec-ref a-sh 12))))
+                        (f13 (f64+ f12 (f64* (f64 (i64-vec-ref ebuf (fx- idx 14))) (f64-vec-ref a-sh 13))))
+                        (f14 (f64+ f13 (f64* (f64 (i64-vec-ref ebuf (fx- idx 15))) (f64-vec-ref a-sh 14)))))
+                   (f64+ f14 (f64* (f64 (i64-vec-ref ebuf (fx- idx 16))) (f64-vec-ref a-sh 15))))
+                 ef9))
              (rs (st/silk-rand seed))
              (lp-q14 (lshift-sat32 lp 4))
              (target-s16 (f64 (i64-vec-ref in (fx+ base i))))
              (g-f64 (f64* (f64 gain-q10) 5.960464477539063e-8))
              (target-q14 (if (f64> g-f64 1e-12) (f64/ target-s16 g-f64) 0.0))
-             (want-exc (f64- target-q14 (f64 lp-q14)))
+             (want-exc (f64- (f64+ target-q14 err-fb) (f64 (fx+ lp-q14 ltp-q14))))
              (signed-exc (if (fx< rs 0) (f64- 0.0 want-exc) want-exc))
              (q-raw (round-i64 (f64/ (f64- signed-exc (f64 off-q14)) 16384.0)))
              (q (imax -127 (imin 127 q-raw)))
@@ -348,30 +540,61 @@
              (e1 (cond ((fx> e0 0) (fx- e0 1280)) ((fx< e0 0) (fx+ e0 1280)) (t e0)))
              (e2 (fx+ e1 off-q14))
              (e3 (if (fx< rs 0) (fx- 0 e2) e2))
-             (sv (add-sat32 e3 lp-q14))
+             (rv (fx+ e3 ltp-q14))
+             (sv (add-sat32 rv lp-q14))
+             (ov (st/silk-sat16 (st/silk-rshift-round (st/silk-smulww sv gain-q10) 8)))
+             (err-i (round-i64 (f64- (f64 sv) target-q14)))
              (rs1 (wrap-s32 (fx+ rs q))))
-        (nsq-subfr-loop in base a ord gain-q10 off-q14 (fx+ i 1) slen rs1
-                        (i64-vec-set slpc idx sv) (i64-vec-set pulses (fx+ base i) q)))))
+        (nsq-subfr-loop in base a a-sh ord sig b-q14 b-off lag gain-q10 off-q14 (fx+ i 1) slen (fx+ s-idx 1) rs1
+                        (i64-vec-set slpc idx sv) (i64-vec-set ebuf idx err-i)
+                        (if (fx= sig 2) (i64-vec-set sltp s-idx (fxshl rv 1)) sltp)
+                        (i64-vec-set xq (fx+ base i) ov) (i64-vec-set pulses (fx+ base i) q)))))
 
   ;; Scale `v[0..16)` by `g` via `silk_SMULWW`.
   (def- scale16-smulww ((v !i64-vec) (i i64) (g i64)) -> !i64-vec
     (if (fx>= i 16) v (let ((x (i64-vec-ref v i))) (scale16-smulww (i64-vec-set v i (st/silk-smulww g x)) (fx+ i 1) g))))
 
-  ;; Run closed-loop quantization across all `nb` subframes, returning `(values pulses new-slpc new-prev-g)`.
-  (def- nsq-all-subfrs ((k i64) (nb i64) (slen i64) (ord i64) (in i64-vec) (a i64-vec) (gains i64-vec)
-                        (off-q14 i64) (prev-g i64) (seed i64) (slpc-16 i64-vec) (pulses i64-vec))
-    -> (values i64-vec i64-vec i64)
+  ;; Run closed-loop noise-shaped quantization across all `nb` subframes (unvoiced or voiced+LTP).
+  (def- nsq-all-subfrs ((k i64) (nb i64) (slen i64) (ord i64) (ltp-m i64) (sig i64) (lag i64)
+                        (ltp-q14 i64-vec) (ltp-sc-q14 i64) (in i64-vec) (out-buf i64-vec)
+                        (a i64-vec) (a-sh f64-vec) (gains i64-vec) (off-q14 i64) (prev-g i64) (seed i64)
+                        (s-idx i64) (sltp-q15 i64-vec) (slpc-16 i64-vec) (err-16 i64-vec)
+                        (xq i64-vec) (pulses i64-vec))
+    -> (values i64-vec i64-vec i64-vec i64-vec i64)
     (if (fx>= k nb)
-      (values pulses slpc-16 prev-g)
+      (values pulses xq slpc-16 err-16 prev-g)
       (let* ((gk (i64-vec-ref gains k))
              (g-q10 (fxshr gk 6))
              (g-adj (if (not (fx= gk prev-g)) (st/silk-div32-varq prev-g gk 16) 65536))
              ((s0 !i64-vec) (copy-i64-slice (i64-vec-make (fx+ slen 16) 0) 0 slpc-16 0 0 16))
              ((s1 !i64-vec) (if (not (fx= g-adj 65536)) (scale16-smulww s0 0 g-adj) s0))
+             ((eb0 !i64-vec) (copy-i64-slice (i64-vec-make (fx+ slen 16) 0) 0 err-16 0 0 16))
+             ((eb1 !i64-vec) (if (not (fx= g-adj 65536)) (scale16-smulww eb0 0 g-adj) eb0))
+             ((sltp1 !i64-vec)
+               (if (fx= sig 2)
+                 (cond
+                   ((fx= k 0)
+                    (let* ((st-ix (imax 0 (fx- (fx- (fx- ltp-m lag) ord) 2)))
+                           (sltp-raw (lpc-analysis-loop out-buf st-ix a 0 (fx- ltp-m st-ix) ord
+                                                        (i64-vec-make ltp-m 0) st-ix))
+                           (inv-g0 (st/silk-inv32-varq gk 47))
+                           (inv-g (fxshl (st/silk-smulwb inv-g0 ltp-sc-q14) 2)))
+                      (fill-sltp-q15 (clone-i64 sltp-q15 (i64-vec-make (i64-vec-len sltp-q15) 0) (i64-vec-len sltp-q15))
+                                     sltp-raw s-idx ltp-m 0 (fx+ lag 2) inv-g)))
+                   ((not (fx= g-adj 65536))
+                    (scale-range-smulww (clone-i64 sltp-q15 (i64-vec-make (i64-vec-len sltp-q15) 0) (i64-vec-len sltp-q15))
+                                        (fx- s-idx (fx+ lag 2)) 0 (fx+ lag 2) g-adj))
+                   (t (clone-i64 sltp-q15 (i64-vec-make (i64-vec-len sltp-q15) 0) (i64-vec-len sltp-q15))))
+                 (i64-vec-make 1 0)))
+             ((xq0 !i64-vec) (clone-i64 xq (i64-vec-make (i64-vec-len xq) 0) (i64-vec-len xq)))
              ((p0 !i64-vec) (clone-i64 pulses (i64-vec-make (i64-vec-len pulses) 0) (i64-vec-len pulses))))
-        (bind (s2 p1 nseed) (nsq-subfr-loop in (fx* k slen) a ord g-q10 off-q14 0 slen seed s1 p0)
-          (let ((next-s (copy-i64-slice (i64-vec-make 16 0) 0 s2 slen 0 16)))
-            (nsq-all-subfrs (fx+ k 1) nb slen ord in a gains off-q14 gk nseed next-s p1))))))
+        (bind (s2 eb2 sltp2 xq1 p1 nseed)
+          (nsq-subfr-loop in (fx* k slen) a a-sh ord sig ltp-q14 (fx* k 5) lag g-q10 off-q14 0 slen s-idx seed
+                          s1 eb1 sltp1 xq0 p0)
+          (let ((next-s (copy-i64-slice (i64-vec-make 16 0) 0 s2 slen 0 16))
+                (next-e (copy-i64-slice (i64-vec-make 16 0) 0 eb2 slen 0 16)))
+            (nsq-all-subfrs (fx+ k 1) nb slen ord ltp-m sig lag ltp-q14 ltp-sc-q14 in out-buf
+                            a a-sh gains off-q14 gk nseed (fx+ s-idx slen) sltp2 next-s next-e xq1 p1))))))
 
   ;; Encode one shell split (`encode_split`).
   (def- enc-shell-split ((enc rc/EcEnc) (c1 i64) (p i64) (tab i64-vec) (offs i64-vec)) -> rc/EcEnc
@@ -544,75 +767,158 @@
                    (t (rc/ec-enc-icdf enc ix cb2-icdf base 8)))))
         (enc-nlsf-res e1 nlsf-i ec-ix cb2-icdf ext-icdf (fx+ i 1) ord))))
 
-  ;; Encode SILK side-information indices (`silk_encode_indices`, unvoiced mode `sig = 1, qoff = 0`).
-  (def- silk-encode-indices ((enc rc/EcEnc) (wb-p bool) (nb i64) (cond-p bool) (gains-i i64-vec)
-                             (nlsf-i i64-vec) (seed i64)) -> rc/EcEnc
+  ;; Encode `nb` subframe LTP VQ indices using `silk-ltp-gain-icdf-2`.
+  (def- enc-ltp-indices ((enc rc/EcEnc) (ltp-i i64-vec) (k i64) (nb i64) (icdf i64-vec)) -> rc/EcEnc
+    (if (fx>= k nb) enc (enc-ltp-indices (rc/ec-enc-icdf enc (i64-vec-ref ltp-i k) icdf 0 8) ltp-i (fx+ k 1) nb icdf)))
+
+  ;; Encode voiced pitch lag, flat contour (`0`), periodicity (`2`), LTP VQ indices, and LTP scale (`0`).
+  (def- enc-voiced-part ((enc rc/EcEnc) (fs i64) (nb i64) (lag-idx i64) (ltp-i i64-vec)) -> rc/EcEnc
+    (let* ((step (fxshr fs 1))
+           (hi (fx/ lag-idx step))
+           (lo (fx- lag-idx (fx* hi step)))
+           (lo-icdf (case fs (8 (st/silk-uniform4-icdf)) (12 (st/silk-uniform6-icdf)) (else (st/silk-uniform8-icdf))))
+           (c-icdf
+             (cond
+               ((fx= fs 8) (if (fx= nb 4) (st/silk-pitch-contour-nb-icdf) (st/silk-pitch-contour-10-nb-icdf)))
+               ((fx= nb 4) (st/silk-pitch-contour-icdf))
+               (t (st/silk-pitch-contour-10-icdf))))
+           (e1 (rc/ec-enc-icdf enc hi (st/silk-pitch-lag-icdf) 0 8))
+           (e2 (rc/ec-enc-icdf e1 lo lo-icdf 0 8))
+           (e3 (rc/ec-enc-icdf e2 0 c-icdf 0 8))
+           (e4 (rc/ec-enc-icdf e3 2 (st/silk-ltp-per-icdf) 0 8))
+           (e5 (enc-ltp-indices e4 ltp-i 0 nb (st/silk-ltp-gain-icdf-2))))
+      (rc/ec-enc-icdf e5 0 (st/silk-ltpscale-icdf) 0 8)))
+
+  ;; Encode SILK side-information indices (`silk_encode_indices`, unvoiced `sig=1` or voiced `sig=2`, `qoff=0`).
+  (def- silk-encode-indices ((enc rc/EcEnc) (fs i64) (wb-p bool) (nb i64) (cond-p bool) (sig i64)
+                             (gains-i i64-vec) (nlsf-i i64-vec) (lag-idx i64) (ltp-i i64-vec) (seed i64)) -> rc/EcEnc
     (let* ((ord (if wb-p 16 10))
-           ;; vad=1, sig=1, qoff=0 -> ix=2 -> sym = ix - 2 = 0
-           (e1 (rc/ec-enc-icdf enc 0 (st/silk-type-vad-icdf) 0 8))
+           ;; vad=1, qoff=0: sig=1 -> ix=2 -> sym=0; sig=2 -> ix=4 -> sym=2
+           (type-sym (if (fx= sig 2) 2 0))
+           (e1 (rc/ec-enc-icdf enc type-sym (st/silk-type-vad-icdf) 0 8))
            (g0 (i64-vec-ref gains-i 0))
            (e2 (if cond-p
                  (rc/ec-enc-icdf e1 g0 (st/silk-delta-gain-icdf) 0 8)
-                 (rc/ec-enc-icdf (rc/ec-enc-icdf e1 (fxshr g0 3) (st/silk-gain-icdf) 8 8)
+                 (rc/ec-enc-icdf (rc/ec-enc-icdf e1 (fxshr g0 3) (st/silk-gain-icdf) (fxshl sig 3) 8)
                                  (fxand g0 7) (st/silk-uniform8-icdf) 0 8)))
            (e3 (enc-gains-rest e2 gains-i 1 nb (st/silk-delta-gain-icdf)))
            (cb1 (i64-vec-ref nlsf-i 0))
            (cb1-icdf (if wb-p (st/silk-nlsf-cb1-wb-icdf) (st/silk-nlsf-cb1-nb-icdf)))
            (cb2-icdf (if wb-p (st/silk-nlsf-cb2-wb-icdf) (st/silk-nlsf-cb2-nb-icdf)))
-           (e4 (rc/ec-enc-icdf e3 cb1 cb1-icdf 0 8)))
+           (e4 (rc/ec-enc-icdf e3 cb1 cb1-icdf (fx* (fxshr sig 1) 32) 8)))
       (bind (ec-ix _pr) (st/silk-nlsf-unpack wb-p cb1)
         (let* ((e5 (enc-nlsf-res e4 nlsf-i ec-ix cb2-icdf (st/silk-nlsf-ext-icdf) 0 ord))
-               (e6 (if (fx= nb 4) (rc/ec-enc-icdf e5 4 (st/silk-nlsf-interp-icdf) 0 8) e5)))
-          (rc/ec-enc-icdf e6 seed (st/silk-uniform4-icdf) 0 8)))))
+               (e6 (if (fx= nb 4) (rc/ec-enc-icdf e5 4 (st/silk-nlsf-interp-icdf) 0 8) e5))
+               (e7 (if (fx= sig 2) (enc-voiced-part e6 fs nb lag-idx ltp-i) e6)))
+          (rc/ec-enc-icdf e7 seed (st/silk-uniform4-icdf) 0 8)))))
 
-  ;; Rate-controlled single-channel SILK encode loop: gently steps `gain-scale` by 1.25x to use ~95% of `budget-bits`.
-  (def- encode-chan-fit ((c SilkChanEnc) (in i64-vec) (a-q12 i64-vec) (nlsf-i i64-vec) (nlsf-q15 i64-vec)
+  ;; Evaluate one candidate `gain-scale` for single-channel SILK encoding, returning `(values used new-chan new-enc)`.
+  (def- try-encode-chan ((c SilkChanEnc) (in i64-vec) (a-q12 i64-vec) (a-sh f64-vec) (nlsf-i i64-vec)
+                         (nlsf-q15 i64-vec) (sig i64) (lag-idx i64) (ltp-i i64-vec) (ltp-q14 i64-vec)
                          (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc)
-                         (budget-bits i64) (gain-scale f64) (attempt i64)) -> (values SilkChanEnc rc/EcEnc)
-    (let* ((ord (silkchanenc-lpc-order c))
+                         (gain-scale f64)) -> (values i64 SilkChanEnc rc/EcEnc)
+    (let* ((fs (silkchanenc-fs-khz c))
+           (ord (silkchanenc-lpc-order c))
            (wb-p (fx= ord 16))
-           (g-raw (compute-subfr-gains in a-q12 ord slen 0 nb gain-scale (i64-vec-make nb 0)))
+           (ltp-m (fx* 20 fs))
+           (lag (fx+ (fx* 2 fs) lag-idx))
+           (off-q14 (if (fx= sig 2) 512 1600))
+           (ltp-sc (i64-vec-ref (st/silk-ltp-scales-q14) 0))
+           (g-raw (compute-subfr-gains in a-q12 ord slen 0 nb gain-scale 65536 (i64-vec-make nb 0)))
            (seed (fxand (silkchanenc-frame-cnt c) 3)))
       (bind (g-ind g-q16 new-lgi) (st/silk-gains-quant g-raw (silkchanenc-last-gain-idx c) cond-p nb)
-        (bind (pulses new-slpc new-pg)
-          (nsq-all-subfrs 0 nb slen ord in a-q12 g-q16 1600 (silkchanenc-prev-gain-q16 c) seed
-                          (silkchanenc-slpc-q14 c) (i64-vec-make flen 0))
-          (let* ((e1 (silk-encode-indices enc wb-p nb cond-p g-ind nlsf-i seed))
-                 (e2 (silk-encode-pulses e1 pulses 1 0 flen))
-                 (used (rc/ec-enc-tell e2)))
-            (if (or (fx<= used budget-bits) (fx>= attempt 16))
-              (values (make-silkchanenc (silkchanenc-fs-khz c) ord new-lgi new-pg new-slpc
-                                        (copy-i64-slice (i64-vec-make 16 0) 0 nlsf-q15 0 0 ord)
-                                        1 (silkchanenc-ec-prev-lag c) (silkchanenc-ds-hist c)
-                                        (fx+ (silkchanenc-frame-cnt c) 1))
-                      e2)
-              (encode-chan-fit c in a-q12 nlsf-i nlsf-q15 nb slen flen cond-p enc budget-bits
-                               (f64* gain-scale 1.28) (fx+ attempt 1))))))))
+        (bind (pulses xq new-slpc new-err new-pg)
+          (nsq-all-subfrs 0 nb slen ord ltp-m sig lag ltp-q14 ltp-sc in (silkchanenc-out-buf c)
+                          a-q12 a-sh g-q16 off-q14 (silkchanenc-prev-gain-q16 c) seed ltp-m
+                          (i64-vec-make (fx+ ltp-m flen) 0) (silkchanenc-slpc-q14 c)
+                          (silkchanenc-err-q14 c) (i64-vec-make flen 0) (i64-vec-make flen 0))
+          (let* ((e1 (silk-encode-indices enc fs wb-p nb cond-p sig g-ind nlsf-i lag-idx ltp-i seed))
+                 (e2 (silk-encode-pulses e1 pulses sig 0 flen))
+                 (mv-len (fx- ltp-m flen))
+                 ((ob1 !i64-vec) (copy-i64-slice (i64-vec-make 640 0) 0 (silkchanenc-out-buf c) flen 0 mv-len))
+                 (new-ob (copy-i64-slice ob1 mv-len xq 0 0 flen))
+                 (nc (make-silkchanenc fs ord new-lgi new-pg new-slpc new-err new-ob
+                                       (copy-i64-slice (i64-vec-make 16 0) 0 nlsf-q15 0 0 ord)
+                                       sig (if (fx= sig 2) lag-idx (silkchanenc-ec-prev-lag c))
+                                       (silkchanenc-ds-hist c) (fx+ (silkchanenc-frame-cnt c) 1))))
+            (values (rc/ec-enc-tell e2) nc e2))))))
 
-  ;; Backward Schur-Cohn stability check on Q12 LPC vector `a` (`|rc| < 0.995` for every reflection coef).
-  (def- schur-step ((cur f64-vec) (k i64)) -> bool
-    (if (fx<= k 0)
-      t
+  ;; 8-step geometric binary search on `gain-scale in [lo, hi]` to fill ~95% of `budget-bits`.
+  (def- encode-chan-bsearch ((c SilkChanEnc) (in i64-vec) (a-q12 i64-vec) (a-sh f64-vec) (nlsf-i i64-vec)
+                             (nlsf-q15 i64-vec) (sig i64) (lag-idx i64) (ltp-i i64-vec) (ltp-q14 i64-vec)
+                             (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc)
+                             (budget-bits i64) (lo f64) (hi f64) (step i64) (has-best bool)
+                             (best-c SilkChanEnc) (best-e rc/EcEnc)) -> (values SilkChanEnc rc/EcEnc)
+    (if (fx>= step 8)
+      (if has-best
+        (values best-c best-e)
+        (bind (_u nc ne) (try-encode-chan c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                                          nb slen flen cond-p enc hi)
+          (values nc ne)))
+      (let ((mid (f64sqrt (f64* lo hi))))
+        (bind (used nc ne) (try-encode-chan c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                                            nb slen flen cond-p enc mid)
+          (if (fx<= used budget-bits)
+            (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                                 nb slen flen cond-p enc budget-bits lo mid (fx+ step 1) t nc ne)
+            (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                                 nb slen flen cond-p enc budget-bits mid hi (fx+ step 1) has-best best-c best-e))))))
+
+  ;; Rate-controlled single-channel SILK encode entrypoint using geometric binary search.
+  (def- encode-chan-fit ((c SilkChanEnc) (in i64-vec) (a-q12 i64-vec) (nlsf-i i64-vec) (nlsf-q15 i64-vec)
+                         (sig i64) (lag-idx i64) (ltp-i i64-vec) (ltp-q14 i64-vec)
+                         (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc)
+                         (budget-bits i64)) -> (values SilkChanEnc rc/EcEnc)
+    (let ((a-sh (build-a-shape a-q12 (silkchanenc-lpc-order c) 0 0.99 (f64-vec-make (silkchanenc-lpc-order c) 0.0))))
+      (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
+                           nb slen flen cond-p enc budget-bits 0.01 24.0 0 nil c enc)))
+
+  ;; Backward Schur-Cohn stability & inverse prediction gain check on Q12 LPC vector `a`.
+  (def- schur-step ((cur f64-vec) (k i64) (inv-g f64)) -> bool
+    (if (fx< k 0)
+      (not (f64< inv-g 0.001))
       (let ((rc (f64-vec-ref cur k)))
-        (if (f64> (fabs rc) 0.992)
+        (if (f64> (fabs rc) 0.995)
           nil
           (let ((denom (f64- 1.0 (f64* rc rc))))
-            (schur-step (schur-red cur (f64-vec-make k 0.0) 0 k rc denom) (fx- k 1)))))))
+            (schur-step (schur-red cur (f64-vec-make k 0.0) 0 k rc denom) (fx- k 1) (f64* inv-g denom)))))))
 
-  ;; Reduce polynomial degree by one in Schur-Cohn test.
+  ;; Reduce polynomial degree by one in Schur-Cohn test (positive prediction sign `a_old[j] = (a[j] + rc*a[k-1-j])/(1-rc^2)`).
   (def- schur-red ((cur f64-vec) (nxt !f64-vec) (j i64) (k i64) (rc f64) (denom f64)) -> f64-vec
     (if (fx>= j k)
       nxt
-      (let ((v (f64/ (f64+ (f64-vec-ref cur j) (f64* (f64- 0.0 rc) (f64-vec-ref cur (fx- (fx- k 1) j)))) denom)))
+      (let ((v (f64/ (f64+ (f64-vec-ref cur j) (f64* rc (f64-vec-ref cur (fx- (fx- k 1) j)))) denom)))
         (schur-red cur (f64-vec-set nxt j v) (fx+ j 1) k rc denom))))
 
   ;; Convert Q12 `a` to float vector and verify strict Schur-Cohn stability.
   (def- q12-to-f64 ((a i64-vec) (i i64) (d i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i d) dst (q12-to-f64 a (fx+ i 1) d (f64-vec-set dst i (f64* (f64 (i64-vec-ref a i)) 0.000244140625)))))
 
-  ;; True when Q12 LPC filter `a[0..d-1]` has all poles strictly inside radius `0.992`.
+  ;; True when Q12 LPC filter `a[0..d-1]` has all poles inside radius `0.985` and `inv_pred_gain >= 0.0005`.
   (def- lpc-q12-stable-p ((a i64-vec) (d i64)) -> bool
-    (schur-step (q12-to-f64 a 0 d (f64-vec-make d 0.0)) (fx- d 1)))
+    (schur-step (q12-to-f64 a 0 d (f64-vec-make d 0.0)) (fx- d 1) 1.0))
+
+  ;; Bandwidth-expand float LPC coefficients by `gamma^(k+1)`.
+  (def- bwe-gamma ((a f64-vec) (ord i64) (k i64) (g f64) (gamma f64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= k ord)
+      dst
+      (bwe-gamma a ord (fx+ k 1) (f64* g gamma) gamma (f64-vec-set dst k (f64* (f64-vec-ref a k) g)))))
+
+  ;; Try progressively stronger BWE (`0.985, 0.96, 0.93, 0.88`) until quantized Q12 LPC is strictly stable.
+  (def- quant-stable-lpc ((a0 f64-vec) (ord i64) (wb-p bool) (gammas (list f64))) -> (values i64-vec i64-vec i64-vec)
+    (if (null gammas)
+      (let* ((ni (quant-nlsf (fill-uniform-nlsf 0 ord (i64-vec-make ord 0)) wb-p))
+             (nq (st/silk-nlsf-decode wb-p ni)))
+        (values ni nq (st/silk-nlsf2a nq ord)))
+      (let* ((gm (car gammas))
+             (a-bw (bwe-gamma a0 ord 0 gm gm (f64-vec-make ord 0.0)))
+             (nlsf0 (lpc-to-nlsf a-bw ord wb-p))
+             (ni (quant-nlsf nlsf0 wb-p))
+             (nq (st/silk-nlsf-decode wb-p ni))
+             (aq (st/silk-nlsf2a nq ord)))
+        (if (lpc-q12-stable-p aq ord)
+          (values ni nq aq)
+          (quant-stable-lpc a0 ord wb-p (cdr gammas))))))
 
   ;; Encode one channel's 10/20 ms SILK frame onto `enc`.
   (def- encode-silk-chan ((c SilkChanEnc) (in i64-vec) (nb i64) (cond-p bool)
@@ -623,17 +929,10 @@
            (slen (fx* 5 fs))
            (flen (fx* nb slen))
            (r (compute-autocorr in flen ord 0 (f64-vec-make (fx+ ord 1) 0.0)))
-           (a0 (levinson-loop r ord 0 (f64-vec-make ord 0.0) (f64-vec-ref r 0)))
-           (a-bw (bwe-f64 a0 ord 0 0.945 (f64-vec-make ord 0.0)))
-           (nlsf0 (lpc-to-nlsf a-bw ord wb-p))
-           (nlsf-i0 (quant-nlsf nlsf0 wb-p))
-           (nlsf-q0 (st/silk-nlsf-decode wb-p nlsf-i0))
-           (a-q12-0 (st/silk-nlsf2a nlsf-q0 ord))
-           (ok0 (lpc-q12-stable-p a-q12-0 ord))
-           (nlsf-i (if ok0 nlsf-i0 (quant-nlsf (fill-uniform-nlsf 0 ord (i64-vec-make ord 0)) wb-p)))
-           (nlsf-q (if ok0 nlsf-q0 (st/silk-nlsf-decode wb-p nlsf-i)))
-           (a-q12 (if ok0 a-q12-0 (st/silk-nlsf2a nlsf-q ord))))
-      (encode-chan-fit c in a-q12 nlsf-i nlsf-q nb slen flen cond-p enc budget-bits 0.45 0)))
+           (a0 (levinson-loop r ord 0 (f64-vec-make ord 0.0) (f64-vec-ref r 0))))
+      (bind (nlsf-i nlsf-q a-q12) (quant-stable-lpc a0 ord wb-p (list 0.99 0.97 0.94 0.88))
+        (bind (sig lag-idx ltp-i ltp-q14) (analyze-pitch (silkchanenc-out-buf c) in a-q12 fs ord nb slen flen)
+          (encode-chan-fit c in a-q12 nlsf-i nlsf-q sig lag-idx ltp-i ltp-q14 nb slen flen cond-p enc budget-bits)))))
 
   ;; Encode zero stereo MS predictors (`pred = [0, 0]`, `ix = 7, sub = 2 -> joint = 12`).
   (def- enc-stereo-pred-zero ((enc rc/EcEnc)) -> rc/EcEnc
@@ -666,17 +965,32 @@
            (e0 (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp enc 1 1) 0 1))
            (e1 (if (fx= ch 2) (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp e0 1 1) 0 1) e0)))
       (if (fx= ch 1)
-        (let ((in0 (downsample-ch pcm 1 0 n48 ratio 0 flen (i64-vec-make flen 0))))
-          (bind (c0-n e2) (encode-silk-chan c0 in0 nb nil e1 silk-budget-bits)
-            (values (make-silkencstate 1 c0-n c1) e2)))
-        (let* ((l0 (downsample-ch pcm 2 0 n48 ratio 0 flen (i64-vec-make flen 0)))
-               (r0 (downsample-ch pcm 2 1 n48 ratio 0 flen (i64-vec-make flen 0)))
-               (e2 (enc-stereo-pred-zero e1))
-               (mid-b (fx/ (fx* silk-budget-bits 5) 9)))
-          (bind (mid side) (lr-to-ms l0 r0 0 flen (i64-vec-make flen 0) (i64-vec-make flen 0))
-            (bind (c0-n e3) (encode-silk-chan c0 mid nb nil e2 mid-b)
-              (bind (c1-n e4) (encode-silk-chan c1 side nb nil e3 silk-budget-bits)
-                (values (make-silkencstate 2 c0-n c1-n) e4))))))))
+        (bind (in0 nh0) (downsample-ch pcm (silkchanenc-ds-hist c0) 1 0 n48 ratio flen)
+          (let ((c0-h (make-silkchanenc fs (silkchanenc-lpc-order c0) (silkchanenc-last-gain-idx c0)
+                                        (silkchanenc-prev-gain-q16 c0) (silkchanenc-slpc-q14 c0)
+                                        (silkchanenc-err-q14 c0) (silkchanenc-out-buf c0)
+                                        (silkchanenc-prev-nlsf c0) (silkchanenc-ec-prev-sig c0)
+                                        (silkchanenc-ec-prev-lag c0) nh0 (silkchanenc-frame-cnt c0))))
+            (bind (c0-n e2) (encode-silk-chan c0-h in0 nb nil e1 silk-budget-bits)
+              (values (make-silkencstate 1 c0-n c1) e2))))
+        (bind (l0 nh0) (downsample-ch pcm (silkchanenc-ds-hist c0) 2 0 n48 ratio flen)
+          (bind (r0 nh1) (downsample-ch pcm (silkchanenc-ds-hist c1) 2 1 n48 ratio flen)
+            (let* ((c0-h (make-silkchanenc fs (silkchanenc-lpc-order c0) (silkchanenc-last-gain-idx c0)
+                                           (silkchanenc-prev-gain-q16 c0) (silkchanenc-slpc-q14 c0)
+                                           (silkchanenc-err-q14 c0) (silkchanenc-out-buf c0)
+                                           (silkchanenc-prev-nlsf c0) (silkchanenc-ec-prev-sig c0)
+                                           (silkchanenc-ec-prev-lag c0) nh0 (silkchanenc-frame-cnt c0)))
+                   (c1-h (make-silkchanenc fs (silkchanenc-lpc-order c1) (silkchanenc-last-gain-idx c1)
+                                           (silkchanenc-prev-gain-q16 c1) (silkchanenc-slpc-q14 c1)
+                                           (silkchanenc-err-q14 c1) (silkchanenc-out-buf c1)
+                                           (silkchanenc-prev-nlsf c1) (silkchanenc-ec-prev-sig c1)
+                                           (silkchanenc-ec-prev-lag c1) nh1 (silkchanenc-frame-cnt c1)))
+                   (e2 (enc-stereo-pred-zero e1))
+                   (mid-b (fx/ (fx* silk-budget-bits 5) 9)))
+              (bind (mid side) (lr-to-ms l0 r0 0 flen (i64-vec-make flen 0) (i64-vec-make flen 0))
+                (bind (c0-n e3) (encode-silk-chan c0-h mid nb nil e2 mid-b)
+                  (bind (c1-n e4) (encode-silk-chan c1-h side nb nil e3 silk-budget-bits)
+                    (values (make-silkencstate 2 c0-n c1-n) e4))))))))))
 
   ;; Encode one standalone 10 ms or 20 ms SILK frame (`nb-bytes` payload), returning `(values bytes new-state)`.
   (def silk-encode-frame ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (nb-bytes i64))
