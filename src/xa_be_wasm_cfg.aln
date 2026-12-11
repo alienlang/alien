@@ -638,7 +638,7 @@
            (equal op "call") (equal op "call.u") (equal op "call.clo")) t)
       ((equal op "call.rt")
        (let ((nm (xa-air-v-callee-name (xa-air-inst-args ins))))
-         (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery")))))
+         (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery") (equal nm "rt_w1d_hash_seed")))))
       (t nil))))
 
 ;; Key string for an indexed `l.loadx`/`l.storex` access `(base, idx, scale)` in `mchk` maps (NUL-separated).

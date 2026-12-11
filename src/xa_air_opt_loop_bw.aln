@@ -167,7 +167,8 @@
 (def xa-air-opt-bw-lset-p (o)
   (and (pairp o) (eq (car o) 'imm-sym)
        (xa-air-opt-licm-str-in-p (str (nth 1 o))
-         (list "rt_fbip_f64_vec_set" "rt_fbip_i64_vec_set" "rt_fbip_i32_vec_set" "rt_fbip_f32_vec_set" "rt_fbip_u8_vec_set"))))
+         (list "rt_fbip_f64_vec_set" "rt_fbip_i64_vec_set" "rt_fbip_i32_vec_set" "rt_fbip_f32_vec_set"
+               "rt_fbip_u8_vec_set" "rt_fbip_u8_vec_set_u16" "rt_fbip_u8_vec_set_u32" "rt_fbip_u8_vec_set_u56"))))
 
 ;; Length root of SSA name `vn`: the value whose element count it shares, through `h.refine` copies, setter slow
 ;; paths (xa-air-opt-bw-lset-p) and block parameters whose incoming values all share one root; `vn` itself

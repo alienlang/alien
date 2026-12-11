@@ -1380,7 +1380,7 @@
               (pairp (cdr x)) (pairp (cadr x)))
          (let* ((ref (cadr x)) (raw (if (and (pairp ref) (pairp (cdr ref))) (str (cadr ref)) ""))
                 (lbl (get-or ulbl raw raw))
-                (inl-p (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable")))
+                (inl-p (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable") (equal lbl "rt_w1d_hash_seed")))
                 (self-tail-p (and (or (eq hd 'tailcall) (eq hd 'tailcall.rt)) (equal lbl self-lbl))))
            (xav-fp-air-explicit-targets (cdr x) self-lbl ulbl iset
              (if (and (not inl-p) (not self-tail-p) (has iset lbl)) (put m lbl t) m))))
