@@ -354,9 +354,38 @@ static bool rt_dma_wait_u64(volatile uint64_t *p, uint64_t want, uint64_t deadli
     return true;
 }
 
-/* Validates a POSIX SHM object name received from rank 0 ("/<non-empty, no extra slash>"). */
-static bool rt_dma_shm_name_ok(const char *name) {
-    return name && name[0] == '/' && name[1] != '\0' && strchr(name + 1, '/') == NULL;
+/* Validates a POSIX SHM object name received from rank 0 ("<prefix><safe chars>", no extra slash or traversal). */
+static bool rt_dma_shm_name_ok(const char *name, const char *prefix) {
+    if (!name || !prefix || name[0] != '/' || name[1] == '\0') return false;
+    size_t plen = strlen(prefix);
+    if (plen == 0 || strncmp(name, prefix, plen) != 0) return false;
+    size_t nlen = strlen(name);
+    if (nlen <= plen || nlen >= 64) return false;
+    for (size_t i = 1; i < nlen; ++i) {
+        unsigned char ch = (unsigned char)name[i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Opens an existing SHM object strictly without following symlinks and verifies regular file, UID, mode 0600, and size. */
+static int rt_dma_shm_open_verified(const char *name, const char *prefix, size_t expected_bytes) {
+    if (!rt_dma_shm_name_ok(name, prefix) || expected_bytes == 0 || expected_bytes > (size_t)INT64_MAX) return -1;
+    int flags = O_RDWR;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = shm_open(name, flags, 0600);
+    if (fd < 0) return -1;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_uid != geteuid() ||
+        (sb.st_mode & 0077) != 0 || sb.st_size < 0 || (size_t)sb.st_size != expected_bytes) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 /* -------------------------------------------------------------------------
@@ -845,11 +874,18 @@ static void rt_dma_cleanup_all(RtState *st) {
  * /dev/shm returns ENOSPC cleanly (zero SIGBUS) while every rank's buffers sit on its GPU's local NUMA node. */
 static bool rt_dma_shm_create_sized(const char *name, size_t bytes, size_t prealloc_head, bool *linked_out) {
     *linked_out = false;
-    if (bytes == 0 || bytes > (size_t)INT64_MAX || prealloc_head > bytes) return false;
-    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (!rt_dma_shm_name_ok(name, "/alien-") || bytes == 0 || bytes > (size_t)INT64_MAX || prealloc_head > bytes)
+        return false;
+    int flags = O_RDWR | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = shm_open(name, flags, 0600);
     if (fd < 0) return false;
     *linked_out = true;
-    bool ok = (ftruncate(fd, (off_t)bytes) == 0);
+    struct stat sb;
+    bool ok = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() &&
+               (sb.st_mode & 0077) == 0 && ftruncate(fd, (off_t)bytes) == 0);
     if (ok && prealloc_head > 0) ok = (posix_fallocate(fd, 0, (off_t)prealloc_head) == 0);
     close(fd);
     if (!ok) {
@@ -929,10 +965,9 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     if (ok1) {
         char name[64];
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
-        int fd = rt_dma_shm_name_ok(name) ? shm_open(name, O_RDWR, 0600) : -1;
+        int fd = rt_dma_shm_open_verified(name, "/alien-dma-", c->bytes);
         if (fd >= 0) {
-            struct stat sb;
-            if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == c->bytes) {
+            {
                 size_t ag_off = rt_dma_ag_off(c->rank, 0);
                 size_t ag_len = (size_t)RT_DMA_AG_DEPTH * RT_DMA_AG_CHUNK;
                 size_t rs_in_off = rt_dma_rs_in_off(c, c->rank, 0, 0);
@@ -1068,9 +1103,24 @@ static bool rt_dma_ensure_cp_thread(RtDmaChan *c) {
     return true;
 }
 
+static bool rt_dma_check_pg_owner(RtState *st, RtDistGroup *pg, const char *verb,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    if (pg->owner && pg->owner != st) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "%s: pg_id %d belongs to another session", verb, pg->pg_id);
+        return false;
+    }
+    return true;
+}
+
 static bool rt_dma_ensure_chan(RtState *st, RtDistGroup *pg, RtDmaChan **out,
                                char *errcode, char *errbuf, size_t errsz) {
     RtDmaChan *c = &g_dma[pg->pg_id];
+    if (c->state != RT_DMA_NONE && c->gen == g_dist_close_gen[pg->pg_id] && c->st && c->st != st) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "SHM DMA: pg_id %d belongs to another session", pg->pg_id);
+        return false;
+    }
     if (c->state == RT_DMA_READY && c->gen == g_dist_close_gen[pg->pg_id]) {
         *out = c;
         return true;
@@ -1096,6 +1146,7 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
+    if (!rt_dma_check_pg_owner(st, pg, "SHM_DMA_AG_ASYNC", errcode, errbuf, errsz)) return false;
     RtSlot *s_in = rt_lookup_handle(st, in_h);
     RtSlot *s_out = rt_lookup_handle(st, out_h);
     if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
@@ -1221,6 +1272,7 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
+    if (!rt_dma_check_pg_owner(st, pg, "SHM_DMA_RS_ASYNC", errcode, errbuf, errsz)) return false;
     RtSlot *s_in = rt_lookup_handle(st, in_h);
     RtSlot *s_out = rt_lookup_handle(st, out_h);
     if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
@@ -1375,6 +1427,7 @@ static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
+    if (!rt_dma_check_pg_owner(st, pg, "SHM_DMA_AR_ASYNC", errcode, errbuf, errsz)) return false;
     RtSlot *s_in = rt_lookup_handle(st, in_h);
     RtSlot *s_out = rt_lookup_handle(st, out_h);
     if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
@@ -1538,6 +1591,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         snprintf(errbuf, errsz, "SHM_CP_PREPARE requires active NCCL process group");
         return false;
     }
+    if (!rt_dma_check_pg_owner(st, pg, "SHM_CP_PREPARE", errcode, errbuf, errsz)) return false;
     if (pg->world_size < 2 || pg->world_size > RT_DMA_MAX_W) return true;
     RtDmaChan *c = NULL;
     if (!rt_dma_ensure_chan(st, pg, &c, errcode, errbuf, errsz)) return false;
@@ -1612,10 +1666,9 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     if (ok1) {
         char name[64];
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
-        int fd = rt_dma_shm_name_ok(name) ? shm_open(name, O_RDWR, 0600) : -1;
+        int fd = rt_dma_shm_open_verified(name, "/alien-cp-", total);
         if (fd >= 0) {
-            struct stat sb;
-            if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == total) {
+            {
                 size_t kv_off = rt_dma_cp_kv_off(c, c->rank, 0);
                 size_t dkv_in_off = rt_dma_cp_dkv_in_off(c, c->rank, 0);
                 size_t dkv_acc_off = rt_dma_cp_dkv_acc_off(c, c->rank);
@@ -1677,6 +1730,7 @@ static RtDmaChan *rt_dma_get_cp_chan(RtState *st, int pg_id, const char *verb, R
     if (!rt_fsdp_check_session(st, errcode, errbuf, errsz)) return NULL;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return NULL;
+    if (!rt_dma_check_pg_owner(st, pg, verb, errcode, errbuf, errsz)) return NULL;
     RtDmaChan *c = &g_dma[pg_id];
     if (c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
         c->gen != g_dist_close_gen[pg_id] || c->st != st) {
@@ -2074,7 +2128,8 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
             snprintf(errbuf, errsz, "SHM_DMA_SYNC expects pg_id");
             return -1;
         }
-        if (g_dma[pg_id].st && g_dma[pg_id].st != st) {
+        if ((g_dma[pg_id].st && g_dma[pg_id].st != st) ||
+            (g_dist_groups[pg_id].active && g_dist_groups[pg_id].owner && g_dist_groups[pg_id].owner != st)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "SHM_DMA_SYNC: pg_id %d belongs to another session", pg_id);
             return -1;
