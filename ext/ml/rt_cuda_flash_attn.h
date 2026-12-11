@@ -105231,20 +105231,25 @@ static bool rt_cuda_flash_train_bwd_det(RtState *st, RtSlot *const *s, RtFlashSh
     unsigned kv_gx = (unsigned)(shape.b * shape.hkv), k_tiles = ((unsigned)shape.sk + 63) / 64;
     unsigned q_tiles = ((unsigned)shape.sq + 63) / 64, q_heads = (unsigned)(shape.b * shape.hq);
     if (!shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = 0;
-    bool ok = true;
+    bool ok = true, wrote = false;
     if (ieee) {
         ok = rt_cuda_flash_launch(st, st->cu.flash.delta[0], "delta", ((unsigned)rows + 3) / 4, 1, 128, 0,
-                                  delta_params, errcode, errbuf, errsz) &&
-             rt_flash_zero(st, s[RT_FLASH_DQ], errcode, errbuf, errsz) &&
+                                  delta_params, errcode, errbuf, errsz);
+        if (ok) wrote = true;
+        ok = ok && rt_flash_zero(st, s[RT_FLASH_DQ], errcode, errbuf, errsz) &&
              rt_cuda_flash_launch(st, kvf, "IEEE backward", kv_gx, k_tiles, 128,
                                   (unsigned)rt_flash_train_smem(RT_FLASH_IEEE_BWD), ieee_params, errcode, errbuf, errsz);
     } else {
         if (!shape.accum) {
             ok = rt_cuda_flash_launch(st, prep, "fused backward prologue", prep_ctas, 1, 256, 0, prep_params,
                                       errcode, errbuf, errsz);
+            if (ok) wrote = true;
         }
-        ok = ok && rt_cuda_flash_launch(st, kvf, "deterministic dK / dV", kv_gx, k_tiles, 128,
-                                        (unsigned)rt_flash_det_smem(kvi), kv_params, errcode, errbuf, errsz);
+        if (ok) {
+            ok = rt_cuda_flash_launch(st, kvf, "deterministic dK / dV", kv_gx, k_tiles, 128,
+                                      (unsigned)rt_flash_det_smem(kvi), kv_params, errcode, errbuf, errsz);
+            if (ok) wrote = true;
+        }
     }
     ok = ok && rt_cuda_flash_launch(st, dqf, "deterministic dQ", q_tiles, q_heads, 128,
                                     (unsigned)rt_flash_det_smem(dqi), dq_params, errcode, errbuf, errsz);
@@ -105252,7 +105257,7 @@ static bool rt_cuda_flash_train_bwd_det(RtState *st, RtSlot *const *s, RtFlashSh
     if (ok && !shape.accum) {
         rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
     }
-    if (!ok && !st->cu.is_capturing) st->poisoned = true;
+    if (!ok && wrote && !st->cu.is_capturing) st->poisoned = true;
     return ok;
 }
 
@@ -105573,7 +105578,11 @@ static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks
     } else if (ieee_fwd || ieee_bwd) {
         va[RT_FLASH_Q] = va[RT_FLASH_K] = va[RT_FLASH_V] = 16;
         if (ieee_fwd) va[RT_FLASH_O] = 16;
-        else va[RT_FLASH_DO] = va[RT_FLASH_DK] = va[RT_FLASH_DV] = 16;
+        else {
+            va[RT_FLASH_DO] = va[RT_FLASH_DK] = va[RT_FLASH_DV] = 16;
+            /* flash_det_dq_f32_d64 unconditionally stores dQ with 16-byte fa_st4 (st.global.v4.f32). */
+            if (st->deterministic) va[RT_FLASH_DQ] = 16;
+        }
     } else if (bwd) {
         if (bf16) va[RT_FLASH_Q] = va[RT_FLASH_K] = va[RT_FLASH_V] = va[RT_FLASH_DO] = 16;
         va[RT_FLASH_NORM] = 8;
