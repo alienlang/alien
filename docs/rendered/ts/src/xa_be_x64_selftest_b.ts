@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1051,46 +1051,53 @@ export function xaBeX64TrampMarshalArgsSysv(params: unknown, idx: unknown, gi: u
   }
 }
 
-/** Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]). */
-export function xaBeX64TrampMarshalArgsWin64(params: unknown, idx: unknown, outerOff: unknown, acc: unknown): unknown {
+/** Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`. */
+// local
+function xaBeX64Win64SlotOff(slot: unknown, isFp: unknown): unknown {
+  if ((slot < 4n)) {
+    return al_wrap(((al_truthy(isFp) ? 224n : 192n) + al_wrap((slot * 8n))));
+  } else {
+    return al_wrap((368n + al_wrap((al_wrap((slot - 4n)) * 8n))));
+  }
+}
+
+/** Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots). */
+// local
+function xaBeX64TrampMarshalArgsWin64At(params: unknown, idx: unknown, slot: unknown, outerOff: unknown, acc: unknown): unknown {
   if ((params === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(params));
     const gcOff = al_wrap((-16n - al_wrap((idx * 8n))));
     const isFp = (al_equal(fty, "f64") || al_equal(fty, "f32"));
-    const srcOff = (
-      (idx < 4n)
-        ? al_wrap(((al_truthy(isFp) ? 224n : 192n) + al_wrap((idx * 8n))))
-        : al_wrap((368n + al_wrap((al_wrap((idx - 4n)) * 8n))))
-    );
+    const srcOff = xaBeX64Win64SlotOff(slot, isFp);
     const a0 = cons([2n, 10n, 5n, outerOff], acc);
     if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
       const __th_3 = cons([9n, "rt_ffi_i64_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_4);
     } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
       const __th_3 = cons([9n, "rt_ffi_u64_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_4);
     } else if (al_equal(fty, "i32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, srcOff], __th_1);
       const __th_3 = cons([145n, 32n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_5);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_5);
     } else if (al_equal(fty, "u32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, srcOff], __th_1);
       const __th_3 = cons([56n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_5);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_5);
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, srcOff], __th_1);
@@ -1100,30 +1107,43 @@ export function xaBeX64TrampMarshalArgsWin64(params: unknown, idx: unknown, oute
       const __th_6 = cons([16n, 10n, "rt_val_t"], __th_5);
       const __th_7 = cons([76n, "ne", 11n, 10n], __th_6);
       const __th_8 = cons([3n, 5n, gcOff, 11n], __th_7);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_8);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_8);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, srcOff], __th_1);
       const __th_3 = cons([9n, "rt_ffi_box_f64"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_4);
     } else if (al_equal(fty, "f32")) {
       const __th_1 = a0;
       const __th_2 = cons([114n, 0n, 10n, srcOff], __th_1);
       const __th_3 = cons([116n, 0n, 0n], __th_2);
       const __th_4 = cons([9n, "rt_ffi_box_f64"], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_5);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_5);
     } else if (al_equal(fty, "c-str")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
       const __th_3 = cons([9n, "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_4);
+    } else if (al_equal(fty, "c-bytes")) {
+      const lenOff = xaBeX64Win64SlotOff(al_wrap((slot + 1n)), null);
+      const __th_1 = a0;
+      const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
+      const __th_3 = cons([2n, 6n, 10n, lenOff], __th_2);
+      const __th_4 = cons([9n, "rt_ffi_cbytes_to_val"], __th_3);
+      const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
+      return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 2n)), outerOff, __th_5);
     } else {
       throw new Error(("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: " + fty));
     }
   }
+}
+
+/** Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]). */
+export function xaBeX64TrampMarshalArgsWin64(params: unknown, idx: unknown, outerOff: unknown, acc: unknown): unknown {
+  return xaBeX64TrampMarshalArgsWin64At(params, idx, idx, outerOff, acc);
 }
 
 /** Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192]. */

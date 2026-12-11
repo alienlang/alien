@@ -1953,7 +1953,7 @@ function xaFfiCstrDefsRegP(ins: unknown, r: unknown): unknown {
         )
         : null
     );
-  } else if (al_equal(op, 15n)) {
+  } else if ((al_equal(op, 15n) || al_equal(op, 70n))) {
     return al_equal(nth(1n, ins), r);
   } else if ((al_equal(op, 2n) || al_equal(op, 38n))) {
     return (al_equal(nth(1n, ins), r) && al_bool((!(al_equal(nth(2n, ins), r)))));
@@ -1967,7 +1967,7 @@ function xaFfiCstrDefsRegP(ins: unknown, r: unknown): unknown {
   }
 }
 
-/** Worklist check proving GPR `r` is dead on every path in `wl`. */
+/** Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream). */
 // local
 function xaFfiCstrRegDeadWl(wl: unknown, r: unknown, tails: unknown, seen: unknown): unknown {
   if ((wl === null)) {
@@ -1975,10 +1975,11 @@ function xaFfiCstrRegDeadWl(wl: unknown, r: unknown, tails: unknown, seen: unkno
   } else {
     const xs = head(wl);
     const rest = tail(wl);
-    if ((xs === null)) {
-      return xaFfiCstrRegDeadWl(rest, r, tails, seen);
-    } else if ((!pairp(head(xs)))) {
+    if (((xs === null) || (!pairp(head(xs))))) {
       return null;
+    } else if (((al_equal(r, 0n) || al_equal(r, 10n) || al_equal(r, 11n)) &&
+      al_truthy(xaFfiCstrMirBailBlkP(xs)))) {
+      return xaFfiCstrRegDeadWl(rest, r, tails, seen);
     } else if (al_equal(head(head(xs)), 21n)) {
       if (al_equal(r, 0n)) {
         return null;
@@ -2417,10 +2418,10 @@ function xaFfiCstrEmitByteLd(dst: unknown, base: unknown, idx: unknown, disp: un
 
 /**
  * Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
- * `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+ * `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
  */
 // local
-function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown, dead: unknown, acc: unknown): unknown {
+function xaFfiCstrEmitInsts(xs: unknown, fall: unknown, cfg: unknown, cnt: unknown, ub: unknown, dead: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return [acc, cnt, ub];
   } else {
@@ -2438,7 +2439,7 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
     const rest = tail(xs);
     const op = (pairp(ins) ? head(ins) : null);
     if (al_truthy(dead)) {
-      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
+      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
     } else if (al_truthy(xaFfiCstrMirBailBlkP(xs))) {
       return [cons([7n, lBail], acc), cnt, true];
     } else if ((al_truthy(dropFr) &&
@@ -2453,7 +2454,7 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
       if ((mp === null)) {
         return sym("fail");
       } else {
-        return xaFfiCstrEmitInsts(tail(tail(tail(rest))), cfg, cnt, ub, true, cons([7n, mp], acc));
+        return xaFfiCstrEmitInsts(tail(tail(tail(rest))), fall, cfg, cnt, ub, true, cons([7n, mp], acc));
       }
     } else if ((al_truthy(framedP) &&
       al_equal(ins, [1n, 4n, 5n]) &&
@@ -2464,40 +2465,40 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
       const eop = (pairp(ex) ? head(ex) : null);
       const acc1 = (al_truthy(dropFr) ? acc : cons([19n, 5n], cons([1n, 4n, 5n], acc)));
       if (al_equal(eop, 21n)) {
-        return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons(ex, acc1));
+        return xaFfiCstrEmitInsts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons(ex, acc1));
       } else if (al_equal(eop, 7n)) {
         const mp = xaFfiCstrMapCallee(nth(1n, ex), clMap);
         if ((mp === null)) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons([7n, mp], acc1));
+          return xaFfiCstrEmitInsts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons([7n, mp], acc1));
         }
       } else {
         return sym("fail");
       }
     } else if (((!al_truthy(framedP)) && al_equal(op, 21n))) {
-      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons(ins, acc));
+      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons(ins, acc));
     } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
       const tg = nth(1n, ins);
       if (lm.has(tg)) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, (lm.get(tg) ?? null)], acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons([7n, (lm.get(tg) ?? null)], acc));
       } else if (((!al_truthy(framedP)) && (!(xaFfiCstrMapCallee(tg, clMap) === null)))) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, xaFfiCstrMapCallee(tg, clMap)], acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons([7n, xaFfiCstrMapCallee(tg, clMap)], acc));
       } else {
         return sym("fail");
       }
     } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
       if ((stringp(nth(1n, ins)) && lm.has(nth(2n, ins)))) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
       } else {
         return sym("fail");
       }
-    } else if (al_equal(op, 9n)) {
+    } else if ((al_truthy(framedP) && (!al_truthy(dropFr)) && al_equal(op, 9n))) {
       const mp = xaFfiCstrMapCallee(nth(1n, ins), clMap);
       if ((mp === null)) {
         return sym("fail");
       } else {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, true, null, cons([5n, "e", lBail], cons([10n, 0n, 15n], cons([9n, mp], acc))));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, true, null, cons([5n, "e", lBail], cons([10n, 0n, 15n], cons([9n, mp], acc))));
       }
     } else if (al_equal(op, 2n)) {
       const d = nth(1n, ins);
@@ -2508,7 +2509,7 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
         ((al_truthy(framedP) && (!al_truthy(dropFr)) && al_equal(b, 5n) && (disp < 0n)) ||
           (al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
             (al_equal(disp, 6n) || (al_equal(d, b) && al_equal(b, hreg) && al_equal(disp, 14n))))))) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2519,7 +2520,7 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
         numberp(nth(2n, ins)) &&
         (nth(2n, ins) < 0n) &&
         al_truthy(xaFfiCstrRegOkP(nth(3n, ins), allowed)))) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2530,7 +2531,7 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
         numberp(nth(2n, ins)) &&
         (nth(2n, ins) < 0n) &&
         numberp(nth(3n, ins)))) {
-        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2543,11 +2544,11 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
         (!(al_equal(b, 11n))) &&
         numberp(disp) &&
         (disp >= 14n))) {
-        const br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
+        const br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, xaAppendFast(rest, fall), tails, acc);
         if (al_eq(br, sym("fail"))) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
+          return xaFfiCstrEmitInsts(rest, fall, cfg, head(br), ub, null, tail(br));
         }
       } else {
         return sym("fail");
@@ -2564,17 +2565,17 @@ function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown
         (!(al_equal(ix, 11n))) &&
         numberp(disp) &&
         (disp >= 14n))) {
-        const br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
+        const br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, xaAppendFast(rest, fall), tails, acc);
         if (al_eq(br, sym("fail"))) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
+          return xaFfiCstrEmitInsts(rest, fall, cfg, head(br), ub, null, tail(br));
         }
       } else {
         return sym("fail");
       }
     } else if (al_truthy(xaFfiCstrAluOkP(ins, allowed))) {
-      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
     } else {
       return sym("fail");
     }
@@ -2593,12 +2594,19 @@ function xaFfiCstrEmitBlks(blks: unknown, seen: unknown, bailBm: unknown, cfg: u
     const lbl = head(b);
     const lm = nth(0n, cfg);
     const lBail = nth(7n, cfg);
+    const tails = nth(9n, cfg);
+    const nxt = nth(10n, cfg);
+    const fall = (
+      nxt.has(lbl)
+        ? cons([0n, (nxt.get(lbl) ?? null)], (tails.get((nxt.get(lbl) ?? null)) ?? null))
+        : null
+    );
     const acc0 = cons([0n, (lm.get(lbl) ?? null)], acc);
     const acc1 = (al_equal(lbl, entry) ? xaRevPrepend(proIr, acc0) : acc0);
     if (al_truthy((bailBm.get(lbl) ?? null))) {
       return xaFfiCstrEmitBlks(tail(blks), seen, bailBm, cfg, proIr, entry, cnt, true, cons([7n, lBail], acc1));
     } else {
-      const r = xaFfiCstrEmitInsts(tail(b), cfg, cnt, ub, null, acc1);
+      const r = xaFfiCstrEmitInsts(tail(b), fall, cfg, cnt, ub, null, acc1);
       if (al_eq(r, sym("fail"))) {
         return sym("fail");
       } else {
@@ -2689,7 +2697,7 @@ export function xaFfiCstrCloneOne(hlbl: unknown, uIr: unknown, clMap: unknown, o
     );
     const lBail = (pfx + "bail");
     const tails = xaBeX64LeafLabelTails(rest, new Map());
-    const cfg = [mapPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails];
+    const cfg = [mapPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails, nxt0];
     const er = (
       al_eq(seen, sym("fail"))
         ? sym("fail")
