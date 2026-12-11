@@ -1486,6 +1486,7 @@
                 (hit (and (equal st "measured")
                           (equal (bj/obj-str rm "arm" "") c-arm)
                           (equal (bj/obj-str rm "schedule" "") "pipelined")
+                          (equal (bj/obj-str rm "metric_family" "") metric)
                           (fx> (len aid) 0) (has rows-by-id aid)
                           (equal (bj/obj-str (get rows-by-id aid) "status" "") "measured")
                           (equal (derive-claim-key-base (get rows-by-id aid) rm metric) ckb))))
