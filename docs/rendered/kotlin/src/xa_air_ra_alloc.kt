@@ -2605,10 +2605,11 @@ private fun xaAirRaLsLoopU(sortedIvs: Any?, cx: Any?, locMap: Any?, active: Any?
     }
 }
 
-// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+// earlier-spilled intervals whose blocking occupant was later evicted.
 private fun xaAirRaLsRun(sortedIvs: Any?, cx: Any?, target: Any?, wst: Any?): Any? {
     val n = xaAirRaTgtRegNames(target).size
-    return xaAirRaLsLoopU(
+    val st = xaAirRaLsLoopU(
         sortedIvs,
         cx,
         emptyMap(),
@@ -2618,6 +2619,7 @@ private fun xaAirRaLsRun(sortedIvs: Any?, cx: Any?, target: Any?, wst: Any?): An
         0L,
         i64VecMake(n, -1L)
     )
+    return xaAirRaLxRefillSpills(sortedIvs, cx, st)
 }
 
 // Drives the linear-scan allocator across all intervals sorted by start position.
@@ -4420,14 +4422,20 @@ fun xaAirRaAllocate(mfn: Any?, target: Any?): Any? {
     return xaAirRaAllocateOpts(mfn, target, true)
 }
 
-// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+// True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+// fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 fun xaAirRaRematImmP(a: Any?, tname: Any?): Any? {
     when {
         !pairp(a) -> {
             return null
         }
         a.first == "imm-nil" -> {
+            return true
+        }
+        (tname == "x86-64" &&
+            (a.first == "imm-t" ||
+                a.first == "imm-sym" ||
+                (a.first == "imm-str" && pairp(a.second) && stringp(nth(1L, a)) && (nth(1L, a)).size == 0L))) -> {
             return true
         }
         (a.first == "imm-i" && pairp(a.second) && numberp(nth(1L, a))) -> {
@@ -5116,7 +5124,7 @@ fun xaAirRaRematPresplit(airFn0: Any?, target: Any?): Any? {
     if (sc == null || !(nth(4L, sc) != null) || (nth(0L, sc)).size == 0L) {
         return airFn
     } else {
-        val split = xaAirRaRematPresplitKeep(
+        val split = xaAirRaRematPresplitKeepBlks(
             xaAirRaRematSpSplitU(
                 blocks,
                 0L,
@@ -5132,7 +5140,8 @@ fun xaAirRaRematPresplit(airFn0: Any?, target: Any?): Any? {
                 emptyMap()
             ),
             nth(0L, sc),
-            target
+            target,
+            airFn
         )
         if (split.size == 0L) {
             return airFn

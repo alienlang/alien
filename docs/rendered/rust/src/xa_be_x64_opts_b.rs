@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -16,6 +16,7 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Prescan `xs` for `(150 224 0)` MV-marker clears and absence of `h.catch.enter` (`(71 208 _)`) or raw TC-base
@@ -512,16 +513,16 @@ pub fn xa_be_x64_ins_rbp_below_p(ins: Val, limit: Val) -> Val {
         None
     } else {
         match head(ins) {
-            2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 171 => {
+            2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 245 | 171 => {
                 ((nth(2, ins) == 5) && (numberp(nth(3, ins)) && (nth(3, ins) < limit)))
             }
             3 | 39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 | 142 | 144 | 151 => {
                 ((nth(1, ins) == 5) && (numberp(nth(2, ins)) && (nth(2, ins) < limit)))
             }
-            148 | 40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 => {
+            148 | 40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 | 246 | 247 => {
                 ((nth(2, ins) == 5) || (nth(3, ins) == 5))
             }
-            41 | 43 | 45 | 188 | 190 | 211 => {
+            41 | 43 | 45 | 188 | 190 | 211 | 248 => {
                 ((nth(1, ins) == 5) || (nth(2, ins) == 5))
             }
             _ => {
@@ -647,7 +648,7 @@ pub fn xa_be_x64_rcs_check(xs: Val, cs_off_m: Val, has_call: Val) -> Val {
                     xa_be_x64_rcs_check(tail(xs), cs_off_m, has_call)
                 }
             }
-            38 | 135 | 143 => {
+            38 | 135 | 143 | 245 => {
                 if ((nth(2, ins) == 5) && cs_off_m.contains_key(nth(3, ins))) {
                     cons(None, None)
                 } else {
@@ -661,14 +662,14 @@ pub fn xa_be_x64_rcs_check(xs: Val, cs_off_m: Val, has_call: Val) -> Val {
                     xa_be_x64_rcs_check(tail(xs), cs_off_m, has_call)
                 }
             }
-            40 | 42 | 44 | 187 | 196 | 197 | 120 => {
+            40 | 42 | 44 | 187 | 196 | 197 | 120 | 246 | 247 => {
                 if (nth(2, ins) == 5) {
                     cons(None, None)
                 } else {
                     xa_be_x64_rcs_check(tail(xs), cs_off_m, has_call)
                 }
             }
-            41 | 43 | 45 | 188 | 190 | 72 | 73 | 74 => {
+            41 | 43 | 45 | 188 | 190 | 248 | 72 | 73 | 74 => {
                 if (nth(1, ins) == 5) {
                     cons(None, None)
                 } else {
@@ -717,7 +718,7 @@ pub fn xa_be_x64_rcs_mask_sr(xs: Val, off_m: Val, acc: Val) -> Val {
 pub fn xa_be_x64_rcs_def_mask(ins: Val, lbl_to_bid: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 51 | 191 | 71 | 75 | 186 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+        0 | 3 | 5 | 6 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 51 | 191 | 71 | 75 | 186 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             0
         }
         7 | 8 => {
@@ -730,7 +731,7 @@ pub fn xa_be_x64_rcs_def_mask(ins: Val, lbl_to_bid: Val) -> Val {
         9 | 59 => {
             4039
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         76 | 140 | 145 => {
@@ -882,7 +883,7 @@ pub fn xa_be_x64_rcs_subst_ins(ins: Val, remap_m: Val) -> Val {
         22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 189 | 139 | 163 => {
             vec![op, xa_be_x64_rcs_r(nth(1, ins), remap_m), xa_be_x64_rcs_r(nth(2, ins), remap_m)]
         }
-        2 | 14 | 38 | 77 | 135 | 143 => {
+        2 | 14 | 38 | 77 | 135 | 143 | 245 => {
             vec![op, xa_be_x64_rcs_r(nth(1, ins), remap_m), xa_be_x64_rcs_r(nth(2, ins), remap_m), nth(3, ins)]
         }
         3 | 39 | 72 | 73 | 74 | 136 | 144 => {
@@ -910,7 +911,7 @@ pub fn xa_be_x64_rcs_subst_ins(ins: Val, remap_m: Val) -> Val {
                 nth(5, ins)
             ]
         }
-        40 | 42 | 44 | 187 | 120 => {
+        40 | 42 | 44 | 187 | 120 | 246 | 247 => {
             let t4 = tail(tail(tail(tail(ins))));
             if pairp(t4) {
                 vec![
@@ -929,7 +930,7 @@ pub fn xa_be_x64_rcs_subst_ins(ins: Val, remap_m: Val) -> Val {
                 ]
             }
         }
-        41 | 43 | 45 | 188 => {
+        41 | 43 | 45 | 188 | 248 => {
             let t4 = tail(tail(tail(tail(ins))));
             if pairp(t4) {
                 vec![
@@ -1342,10 +1343,10 @@ pub fn xa_be_x64_sw_pure_info(ins: Val, allow_gsi_p: Val) -> Val {
         56 | 69 | 77 | 78 | 189 | 139 => {
             cons(al_wrap((1 << (nth(2, ins) & 63))), al_wrap((1 << (nth(1, ins) & 63))))
         }
-        2 | 14 | 38 | 135 | 143 => {
+        2 | 14 | 38 | 135 | 143 | 245 => {
             cons(al_wrap((1 << (nth(2, ins) & 63))), al_wrap((1 << (nth(1, ins) & 63))))
         }
-        40 | 42 | 44 | 187 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
             cons(
                 (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))),
                 al_wrap((1 << (nth(1, ins) & 63)))
@@ -1684,7 +1685,53 @@ pub fn xa_be_x64_sw_prefix_cands(xs: Val, cs_copy_m: Val, forbid_wm: Val, writte
     }
 }
 
-/// Collect clean direct or 1-hop split early exits, indexing continuations only after a split shape matches.
+/// True when `xs` is a cold straight-line noreturn trap body ending in `(9 noreturn-rt) (75)` within `k` ops
+/// and `r11` is dead on entry (never read before overwritten, so `.Lswp_` stack-guard writes to `r11` are safe).
+pub fn xa_be_x64_sw_trap_body_p(xs: Val, k: Val, r11_def_p: Val) -> Val {
+    if (xs.is_none() || (k < 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 9) {
+            if al_truthy(&(xa_be_x64_gcd_noreturn_lbl_p(nth(1, ins)))) {
+                (pairp(tail(xs)) && (head(tail(xs)) == vec![75]))
+            } else {
+                None
+            }
+        } else if ((op == 0) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 7) ||
+            (op == 8) ||
+            (op == 18) ||
+            (op == 19) ||
+            (op == 20) ||
+            (op == 21) ||
+            (op == 53) ||
+            (op == 59) ||
+            (op == 60)) {
+            None
+        } else if al_truthy(&(r11_def_p)) {
+            xa_be_x64_sw_trap_body_p(tail(xs), al_wrap((k - 1)), true)
+        } else if ((((op == 4) || (op == 15) || (op == 16) || (op == 70)) && (nth(1, ins) == 11)) ||
+            (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+                (nth(1, ins) == 11) &&
+                (!(nth(2, ins) == 11))) ||
+            ((op == 163) && (nth(1, ins) == 11) && (nth(2, ins) == 11))) {
+            xa_be_x64_sw_trap_body_p(tail(xs), al_wrap((k - 1)), true)
+        } else {
+            let gm = xa_be_x64_ccw_ins_gpr_mask(ins);
+            if ((gm >= 0) && ((gm & 2048) == 0)) {
+                xa_be_x64_sw_trap_body_p(tail(xs), al_wrap((k - 1)), None)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Collect clean direct, 1-hop split, or cold noreturn trap targets for prefix shrink-wrapping.
 pub fn xa_be_x64_sw_collect_exits(xs: Val, full_rest: Val, cand_m: Val, allow_empty_tail_p: Val, allow_split_p: Val, tails: Val, m: Val) -> Val {
     if xs.is_none() {
         m
@@ -1701,7 +1748,14 @@ pub fn xa_be_x64_sw_collect_exits(xs: Val, full_rest: Val, cand_m: Val, allow_em
                     None
                 };
                 if split.is_none() {
-                    xa_be_x64_sw_collect_exits(tail(xs), full_rest, cand_m, allow_empty_tail_p, allow_split_p, tails, m)
+                    let m1 = if (al_truthy(&(allow_split_p)) &&
+                            al_truthy(&(xa_be_x64_sw_trap_body_p(tail(xs), 16, None))) &&
+                            al_truthy(&(xa_be_x64_peep_flags_dead_next_p(tail(xs), None, 16)))) {
+                        map_put(m, nth(1, ins), sym("trap"))
+                    } else {
+                        m
+                    };
+                    xa_be_x64_sw_collect_exits(tail(xs), full_rest, cand_m, allow_empty_tail_p, allow_split_p, tails, m1)
                 } else {
                     let index = (if tails.is_none() { xa_be_x64_sw_local_tails(full_rest, HashMap::new()) } else { tails });
                     let target = index.get(nth(3, split));
@@ -1766,21 +1820,23 @@ pub fn xa_be_x64_sw_scan_prefix(xs: Val, clean_exits: Val, cs_copy_m: Val, sunk_
         if (op == 5) {
             let lex = nth(2, ins);
             let spec = (if clean_exits.contains_key(lex) { clean_exits.get(lex) } else { None });
-            let built = if spec.is_none() {
-                None
-            } else {
-                xa_be_x64_sw_build_stub(spec, cs_copy_m, forbid_wm, sunk_movs, allow_et)
-            };
-            if built.is_none() {
+            if al_eq(spec, sym("trap")) {
+                xa_be_x64_sw_scan_prefix(r1, clean_exits, cs_copy_m, sunk_movs, forbid_wm, written, allow_et, cons(vec![sym("sw-trap"), nth(1, ins), lex, reverse(sunk_movs)], pfx_acc), best)
+            } else if spec.is_none() {
                 best
             } else {
-                let pfx1 = cons(vec![sym("sw-br"), nth(1, ins), lex, built], pfx_acc);
-                let nbest = if al_truthy(&(xa_be_x64_peep_flags_dead_next_p(r1, None, 16))) {
-                    vec![pfx1, r1, reverse(sunk_movs)]
-                } else {
+                let built = xa_be_x64_sw_build_stub(spec, cs_copy_m, forbid_wm, sunk_movs, allow_et);
+                if built.is_none() {
                     best
-                };
-                xa_be_x64_sw_scan_prefix(r1, clean_exits, cs_copy_m, sunk_movs, forbid_wm, written, allow_et, pfx1, nbest)
+                } else {
+                    let pfx1 = cons(vec![sym("sw-br"), nth(1, ins), lex, built], pfx_acc);
+                    let nbest = if al_truthy(&(xa_be_x64_peep_flags_dead_next_p(r1, None, 16))) {
+                        vec![pfx1, r1, reverse(sunk_movs)]
+                    } else {
+                        best
+                    };
+                    xa_be_x64_sw_scan_prefix(r1, clean_exits, cs_copy_m, sunk_movs, forbid_wm, written, allow_et, pfx1, nbest)
+                }
             }
         } else if ((op == 1) &&
             al_truthy(&(xa_be_x64_sw_cs_reg_p(nth(1, ins)))) &&
@@ -2132,14 +2188,28 @@ fn xa_be_x64_sw_drop_mvclr(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Materialize hoisted prefix `sw-br` entries into fresh frameless local `.Lsw_` direct or split exit stubs
-/// (outlining eligible single-value 1-call fast-return split continuations into zero-callee-save `.Lswm_` mini-frames).
+/// Materialize hoisted prefix `sw-br`/`sw-trap` entries into frameless `.Lsw_` exit stubs and deduplicated `.Lswp_`
+/// prologue bridges (outlining eligible single-value 1-call fast-return split continuations into `.Lswm_` mini-frames).
 pub fn xa_be_x64_sw_rewrite_pfx(xs: Val, pro: Val, rem: Val, air_l_fn: Val, fr: Val, spill_m: Val, sv_m: Val, use_cnt_m: Val, stub_lbl_m: Val, inj_m: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
     if xs.is_none() {
         vec![reverse(pfx_acc), reverse(stubs_acc), inj_m, cmod]
     } else {
         let ins = head(xs);
-        if al_eq(head(ins), sym("sw-br")) {
+        if al_eq(head(ins), sym("sw-trap")) {
+            let cc = nth(1, ins);
+            let ltrap = nth(2, ins);
+            let smovs = nth(3, ins);
+            let tkey = cons(ltrap, xa_list_len(smovs));
+            if stub_lbl_m.contains_key(tkey) {
+                xa_be_x64_sw_rewrite_pfx(tail(xs), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, stub_lbl_m, inj_m, cmod, cons(vec![5, cc, stub_lbl_m.get(tkey)], pfx_acc), stubs_acc)
+            } else {
+                let lp = xa_cmod_label(".Lswp_", cmod);
+                let plbl = head(lp);
+                let cmod1 = tail(lp);
+                let st1 = cons(vec![7, ltrap], xa_rev_prepend(smovs, xa_rev_prepend(pro, cons(vec![0, plbl], stubs_acc))));
+                xa_be_x64_sw_rewrite_pfx(tail(xs), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, map_put(stub_lbl_m, tkey, plbl), inj_m, cmod1, cons(vec![5, cc, plbl], pfx_acc), st1)
+            }
+        } else if al_eq(head(ins), sym("sw-br")) {
             let cc = nth(1, ins);
             let lex = nth(2, ins);
             let built = nth(3, ins);
@@ -2265,7 +2335,7 @@ pub fn xa_be_x64_shrink_wrap_ex(ir: Val, air_l_fn: Val, fr: Val, fn_lbl: Val, no
             let forbid_wm = (61496 | spill_m);
             let cand_m = xa_be_x64_sw_prefix_cands(rest, HashMap::new(), forbid_wm, 0, None);
             if cand_m.is_none() {
-                cons(ir, cmod)
+                xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
             } else {
                 let allow_et = if al_truthy(&(noguard_p)) {
                     (
@@ -2281,11 +2351,11 @@ pub fn xa_be_x64_shrink_wrap_ex(ir: Val, air_l_fn: Val, fr: Val, fn_lbl: Val, no
                 let allow_split = (xa_list_len(pro) <= 16);
                 let clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, None, HashMap::new());
                 if (clean_exits.len() == 0) {
-                    cons(ir, cmod)
+                    xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                 } else {
                     let cut = xa_be_x64_sw_scan_prefix(rest, clean_exits, HashMap::new(), None, forbid_wm, 0, allow_et, None, None);
                     if cut.is_none() {
-                        cons(ir, cmod)
+                        xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                     } else {
                         let rem = nth(1, cut);
                         let sunk_movs = nth(2, cut);
@@ -2311,8 +2381,8 @@ pub fn xa_be_x64_shrink_wrap(ir: Val, fr: Val, fn_lbl: Val, noguard_p: Val, cmod
     xa_be_x64_shrink_wrap_ex(ir, None, fr, fn_lbl, noguard_p, None, None, cmod)
 }
 
-/// Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` / `bjoin-m` blocks)
-/// Return nil if there is no trailing cold block, so hot blocks do not allocate empty maps.
+/// Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` blocks only;
+/// excludes `bjoin-m` boolean-join blocks so hot paths like `numberp` fixnum joins stay frameless under `cold-call-wrap`).
 pub fn xa_be_x64_cold_lbl_set(ord: Val, blks: Val, bjoin_m: Val, blk_lbl_map: Val, m: Val) -> Val {
     if ord.is_none() {
         m
@@ -2320,14 +2390,11 @@ pub fn xa_be_x64_cold_lbl_set(ord: Val, blks: Val, bjoin_m: Val, blk_lbl_map: Va
         let bid = head(ord);
         let blk = xa_air_v_blk_at(blks, bid);
         let cold_p = if (!(bid == 0)) {
-            al_or(
-                if pairp(xa_air_blk_attrs(blk)) {
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
-                } else {
-                    None
-                },
-                || ((!bjoin_m.is_none()) && bjoin_m.contains_key(xa_air_blk_name(blk)))
-            )
+            if pairp(xa_air_blk_attrs(blk)) {
+                xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2419,11 +2486,11 @@ pub fn xa_be_x64_ext_jcc_used(xs: Val, tail_m: Val, m: Val) -> Val {
         m
     } else {
         let ins = head(xs);
-        if (((head(ins) == 5) || (head(ins) == 6)) && tail_m.contains_key(nth(2, ins))) {
-            xa_be_x64_ext_jcc_used(tail(xs), tail_m, map_put(m, nth(2, ins), true))
+        xa_be_x64_ext_jcc_used(tail(xs), tail_m, if (((head(ins) == 5) || (head(ins) == 6)) && tail_m.contains_key(nth(2, ins))) {
+            map_put(m, nth(2, ins), true)
         } else {
-            xa_be_x64_ext_jcc_used(tail(xs), tail_m, m)
-        }
+            m
+        })
     }
 }
 
@@ -2434,11 +2501,11 @@ pub fn xa_be_x64_guard_ext_tails(xs: Val, guard_m: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let ins = head(xs);
-        if ((head(ins) == 0) && guard_m.contains_key(nth(1, ins))) {
-            xa_be_x64_guard_ext_tails(tail(xs), guard_m, cons(vec![163, 11, 11], cons(ins, acc)))
+        xa_be_x64_guard_ext_tails(tail(xs), guard_m, if ((head(ins) == 0) && guard_m.contains_key(nth(1, ins))) {
+            cons(vec![163, 11, 11], cons(ins, acc))
         } else {
-            xa_be_x64_guard_ext_tails(tail(xs), guard_m, cons(ins, acc))
-        }
+            cons(ins, acc)
+        })
     }
 }
 
@@ -2453,9 +2520,8 @@ pub fn xa_be_x64_fix_ext_jcc(ir: Val, fr: Val, cmod: Val, stripped_p: Val) -> Va
         } else {
             let r1 = xa_be_x64_fix_ext_jcc_loop(ir, tm, cmod, None);
             let ir1 = head(r1);
-            let cmod1 = tail(r1);
             let gm = xa_be_x64_ext_jcc_used(ir1, tm, HashMap::new());
-            cons((if (gm.len() == 0) { ir1 } else { xa_be_x64_guard_ext_tails(ir1, gm, None) }), cmod1)
+            cons((if (gm.len() == 0) { ir1 } else { xa_be_x64_guard_ext_tails(ir1, gm, None) }), tail(r1))
         }
     }
 }
@@ -2487,9 +2553,40 @@ pub fn xa_be_x64_ccw_entry_mask(gcnt: Val) -> Val {
     }
 }
 
-/// Split at the cold boundary only if the hot prefix contains no calls and cannot fall through.
-/// Check the last hot instruction on the reversed prefix, before reversing or indexing any labels.
-pub fn xa_be_x64_ccw_split_cold(xs: Val, cold_m: Val, acc: Val) -> Val {
+/// True when a cold-suffix block `xs` has zero calls, touches neither `rsp` nor `rbp` (except canonical epilogue
+/// ops/cs-restores), and ends with an unconditional transfer before the next label (so it stays frameless in `hot-ir`).
+// local
+fn xa_be_x64_ccw_blk_callfree_p(xs: Val, last_op: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 0) {
+            ((last_op == 7) || ((last_op == 8) || ((last_op == 21) || (last_op == 60))))
+        } else if ((op == 21) ||
+            (ins == vec![1, 4, 5]) ||
+            (ins == vec![19, 5]) ||
+            ((op == 2) &&
+                (nth(2, ins) == 5) &&
+                al_truthy(&({
+                    let d = nth(1, ins);
+                    ((d == 3) || ((d == 12) || ((d == 13) || ((d == 14) || (d == 15)))))
+                })))) {
+            xa_be_x64_ccw_blk_callfree_p(tail(xs), op)
+        } else {
+            let gm = xa_be_x64_ccw_ins_gpr_mask(ins);
+            if ((gm >= 0) && ((gm & 48) == 0)) {
+                xa_be_x64_ccw_blk_callfree_p(tail(xs), op)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Split at the first frame-needing cold boundary only if the hot prefix contains no calls and cannot fall through.
+pub fn xa_be_x64_ccw_split_cold_loop(xs: Val, cold_m: Val, seen_cold: Val, acc: Val) -> Val {
     if xs.is_none() {
         None
     } else {
@@ -2500,7 +2597,8 @@ pub fn xa_be_x64_ccw_split_cold(xs: Val, cold_m: Val, acc: Val) -> Val {
                 None
             }
             0 => {
-                if cold_m.contains_key(nth(1, ins)) {
+                let sc = (if al_truthy(&(seen_cold)) { seen_cold } else { cold_m.contains_key(nth(1, ins)) });
+                if (al_truthy(&(sc)) && (!(al_truthy(&(xa_be_x64_ccw_blk_callfree_p(tail(xs), -1)))))) {
                     if pairp(acc) {
                         {
                             match head(head(acc)) {
@@ -2516,14 +2614,19 @@ pub fn xa_be_x64_ccw_split_cold(xs: Val, cold_m: Val, acc: Val) -> Val {
                         None
                     }
                 } else {
-                    xa_be_x64_ccw_split_cold(tail(xs), cold_m, cons(ins, acc))
+                    xa_be_x64_ccw_split_cold_loop(tail(xs), cold_m, sc, cons(ins, acc))
                 }
             }
             _ => {
-                xa_be_x64_ccw_split_cold(tail(xs), cold_m, cons(ins, acc))
+                xa_be_x64_ccw_split_cold_loop(tail(xs), cold_m, seen_cold, cons(ins, acc))
             }
         }
     }
+}
+
+/// Backwards-compatible 3-arg wrapper for `xa-be-x64-ccw-split-cold-loop`.
+pub fn xa_be_x64_ccw_split_cold(xs: Val, cold_m: Val, acc: Val) -> Val {
+    xa_be_x64_ccw_split_cold_loop(xs, cold_m, None, acc)
 }
 
 /// Split `hot-ir` into `(list pre-pro pro-frame hot-body cs-offs)` where `pro-frame` is strictly the stack frame
@@ -2591,7 +2694,7 @@ pub fn xa_be_x64_ccw_split_pro(xs: Val, phase: Val, pre_acc: Val, pro_acc: Val, 
                     None
                 } else {
                     let cs_fwd = reverse(cs_offs);
-                    if ((!cs_fwd.is_none()) && ((n_hdr == 0) || (n_hdr == xa_list_len(cs_fwd)))) {
+                    if ((n_hdr == 0) || (n_hdr == xa_list_len(cs_fwd))) {
                         vec![reverse(pre_acc), reverse(pro_acc), xs, cs_fwd]
                     } else {
                         None
@@ -2601,6 +2704,41 @@ pub fn xa_be_x64_ccw_split_pro(xs: Val, phase: Val, pre_acc: Val, pro_acc: Val, 
             _ => {
                 None
             }
+        }
+    }
+}
+
+/// Prepend `n` nil-slot pushes `(20 7)` onto `acc`.
+// local
+fn xa_be_x64_ccw_push_nils(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_be_x64_ccw_push_nils(al_wrap((n - 1)), cons(vec![20, 7], acc))
+    }
+}
+
+/// Restore a `gcd`-shortened cold prologue `(20 k-cs) ... (12 4 sub)` to full `(20 n-tot) ... (20 7)*extra [(12 4 ns)]`
+/// so `.Lhc_` never sets MIR running-count bit 1024 and `.Lch_` merges cleanly back into frameless hot blocks.
+// local
+fn xa_be_x64_ccw_unroll_gcd_pro(xs: Val, n_tot: Val, extra: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 20) {
+            xa_be_x64_ccw_unroll_gcd_pro(tail(xs), n_tot, extra, cons(vec![20, n_tot], acc))
+        } else if ((op == 12) && (nth(1, ins) == 4) && tail(xs).is_none()) {
+            let ns = al_wrap((nth(2, ins) - al_wrap((8 * extra))));
+            if (ns < 0) {
+                None
+            } else {
+                let a1 = xa_be_x64_ccw_push_nils(extra, acc);
+                reverse((if (ns > 0) { cons(vec![12, 4, ns], a1) } else { a1 }))
+            }
+        } else {
+            xa_be_x64_ccw_unroll_gcd_pro(tail(xs), n_tot, extra, cons(ins, acc))
         }
     }
 }
@@ -2706,7 +2844,7 @@ pub fn xa_be_x64_ccw_ins_gpr_mask(ins: Val) -> Val {
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
-        2 | 14 | 38 | 135 | 143 => {
+        2 | 14 | 38 | 135 | 143 | 245 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
         3 | 39 | 136 | 144 => {
@@ -2718,10 +2856,10 @@ pub fn xa_be_x64_ccw_ins_gpr_mask(ins: Val) -> Val {
         76 | 145 => {
             (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
         }
-        40 | 42 | 44 | 187 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
         }
-        41 | 43 | 45 | 188 | 190 => {
+        41 | 43 | 45 | 188 | 190 | 248 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
         }
         _ => {
@@ -2876,10 +3014,7 @@ pub fn xa_be_x64_ccw_r11_dead_p(xs: Val, lv_l2b: Val, lv_in: Val, fuel: Val) -> 
         let op = head(ins);
         if (op == 21) {
             true
-        } else if (op == 0) {
-            let bid = lv_l2b.get(nth(1, ins));
-            ((!bid.is_none()) && ((xa_be_x64_lv_get(lv_in, bid) & 2048) == 0))
-        } else if ((op == 7) || (op == 8)) {
+        } else if ((op == 0) || (op == 7) || (op == 8)) {
             let bid = lv_l2b.get(nth(1, ins));
             ((!bid.is_none()) && ((xa_be_x64_lv_get(lv_in, bid) & 2048) == 0))
         } else if ((op == 5) || (op == 6)) {
@@ -2895,7 +3030,13 @@ pub fn xa_be_x64_ccw_r11_dead_p(xs: Val, lv_l2b: Val, lv_in: Val, fuel: Val) -> 
             }
         } else if (((op == 4) || (op == 15) || (op == 16) || (op == 70)) && (nth(1, ins) == 11)) {
             true
-        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+        } else if (((op == 1) ||
+                (op == 2) ||
+                (op == 14) ||
+                (op == 38) ||
+                (op == 135) ||
+                (op == 143) ||
+                (op == 245)) &&
             (nth(1, ins) == 11) &&
             (!(nth(2, ins) == 11))) {
             true
@@ -3156,14 +3297,9 @@ pub fn xa_be_x64_ccw_build_hc(tgts: Val, pro_frame: Val, cs_offs: Val, cs_remap:
         reverse(acc)
     } else {
         let lc = head(tgts);
-        let blbl = hc_lbl_m.get(lc);
         let bid = lbl_to_bid.get(lc);
         let lr0 = (if bid.is_none() { None } else { xa_be_x64_lv_get(live_in_m, bid) });
-        let live_lc = (if lr0.is_none() { 65535 } else { lr0 });
-        let must_lc = (if hc_r.contains_key(lc) { hc_m.get(lc) } else { 0 });
-        let a1 = xa_rev_prepend(pro_frame, cons(vec![0, blbl], acc));
-        let a2 = xa_be_x64_ccw_hc_cs_moves(cs_offs, cs_remap, live_lc, must_lc, a1);
-        let a3 = xa_be_x64_ccw_hc_raw_moves(raw_offs, raw_remap, a2);
+        let a3 = xa_be_x64_ccw_hc_raw_moves(raw_offs, raw_remap, xa_be_x64_ccw_hc_cs_moves(cs_offs, cs_remap, (if lr0.is_none() { 65535 } else { lr0 }), (if hc_r.contains_key(lc) { hc_m.get(lc) } else { 0 }), xa_rev_prepend(pro_frame, cons(vec![0, hc_lbl_m.get(lc)], acc))));
         xa_be_x64_ccw_build_hc(tail(tgts), pro_frame, cs_offs, cs_remap, raw_offs, raw_remap, hc_lbl_m, lbl_to_bid, live_in_m, hc_r, hc_m, cons(vec![7, lc], a3))
     }
 }
@@ -3175,22 +3311,13 @@ pub fn xa_be_x64_ccw_rw_cold(xs: Val, hot_lbls: Val, ch_m: Val, cmod: Val, acc: 
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if (((op == 5) || (op == 6)) && hot_lbls.contains_key(nth(2, ins))) {
-            let lh = nth(2, ins);
-            if ch_m.contains_key(lh) {
-                xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, ch_m, cmod, cons(vec![op, nth(1, ins), ch_m.get(lh)], acc))
-            } else {
-                let lp = xa_cmod_label(".Lch_", cmod);
-                xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, map_put(ch_m, lh, head(lp)), tail(lp), cons(vec![op, nth(1, ins), head(lp)], acc))
-            }
-        } else if (((op == 7) || (op == 8)) && hot_lbls.contains_key(nth(1, ins))) {
-            let lh = nth(1, ins);
-            if ch_m.contains_key(lh) {
-                xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, ch_m, cmod, cons(vec![op, ch_m.get(lh)], acc))
-            } else {
-                let lp = xa_cmod_label(".Lch_", cmod);
-                xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, map_put(ch_m, lh, head(lp)), tail(lp), cons(vec![op, head(lp)], acc))
-            }
+        let jcc_p = ((op == 5) || (op == 6));
+        let lh = (if al_truthy(&(jcc_p)) { nth(2, ins) } else { (if ((op == 7) || (op == 8)) { nth(1, ins) } else { None }) });
+        if ((!lh.is_none()) && hot_lbls.contains_key(lh)) {
+            let has_p = ch_m.contains_key(lh);
+            let lp = (if al_truthy(&(has_p)) { cons(ch_m.get(lh), cmod) } else { xa_cmod_label(".Lch_", cmod) });
+            let blbl = head(lp);
+            xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, (if al_truthy(&(has_p)) { ch_m } else { map_put(ch_m, lh, blbl) }), tail(lp), cons((if al_truthy(&(jcc_p)) { vec![op, nth(1, ins), blbl] } else { vec![op, blbl] }), acc))
         } else {
             xa_be_x64_ccw_rw_cold(tail(xs), hot_lbls, ch_m, cmod, cons(ins, acc))
         }
@@ -3234,18 +3361,91 @@ pub fn xa_be_x64_ccw_build_ch(lhs: Val, ch_m: Val, cs_offs: Val, cs_remap: Val, 
     } else {
         let lh = head(lhs);
         let blbl = ch_m.get(lh);
-        let a1 = cons(vec![0, blbl], acc);
-        let a2 = xa_be_x64_ccw_ch_cs_moves(cs_offs, cs_remap, a1);
-        let a3 = xa_be_x64_ccw_ch_raw_moves(raw_offs, raw_remap, a2);
-        let a4 = xa_be_x64_ccw_ch_restores(cs_offs, a3);
+        let a4 = xa_be_x64_ccw_ch_restores(cs_offs, xa_be_x64_ccw_ch_raw_moves(raw_offs, raw_remap, xa_be_x64_ccw_ch_cs_moves(cs_offs, cs_remap, cons(vec![0, blbl], acc))));
         xa_be_x64_ccw_build_ch(tail(lhs), ch_m, cs_offs, cs_remap, raw_offs, raw_remap, cons(vec![7, lh], cons(vec![19, 5], cons(vec![1, 4, 5], a4))))
+    }
+}
+
+/// Drop running-count `[rbp-8]` header stores `(142 5 -8 _)` from `cold-ir` once `.Lhc_` pushes full `n-tot`.
+// local
+fn xa_be_x64_ccw_strip_hdr_st(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        xa_be_x64_ccw_strip_hdr_st(tail(xs), if ((head(ins) == 142) && (nth(1, ins) == 5) && (nth(2, ins) == -8)) {
+            acc
+        } else {
+            cons(ins, acc)
+        })
+    }
+}
+
+/// Verify fail-closed that cold-only extra GC slots `[gc-floor .. extra-hi)` in `cold-ir` are never read before
+/// being written in the same straight-line cold block and that every cold `call` has `[rbp-8]` updated to cover them.
+pub fn xa_be_x64_ccw_cold_gcs_ok_p(xs: Val, gc_floor: Val, extra_hi: Val, wr_m: Val, max_k: Val, cur_hdr: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) || (op == 7) || (op == 8) || (op == 21) || (op == 75)) {
+            xa_be_x64_ccw_cold_gcs_ok_p(tail(xs), gc_floor, extra_hi, HashMap::new(), 0, 0)
+        } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) == -8) && numberp(nth(3, ins))) {
+            xa_be_x64_ccw_cold_gcs_ok_p(tail(xs), gc_floor, extra_hi, wr_m, max_k, nth(3, ins))
+        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) == -8)) {
+            None
+        } else if (((op == 3) || (op == 142)) &&
+            (nth(1, ins) == 5) &&
+            (nth(2, ins) >= gc_floor) &&
+            (nth(2, ins) < extra_hi)) {
+            let off = nth(2, ins);
+            let k = al_wrap((al_wrap(al_div(al_wrap((0 - off)), 8)) - 1));
+            xa_be_x64_ccw_cold_gcs_ok_p(tail(xs), gc_floor, extra_hi, map_put(wr_m, off, true), (if (k > max_k) { k } else { max_k }), cur_hdr)
+        } else if (((op == 2) || (op == 38) || (op == 135) || (op == 143)) &&
+            (nth(2, ins) == 5) &&
+            (nth(3, ins) >= gc_floor) &&
+            (nth(3, ins) < extra_hi)) {
+            if wr_m.contains_key(nth(3, ins)) {
+                xa_be_x64_ccw_cold_gcs_ok_p(tail(xs), gc_floor, extra_hi, wr_m, max_k, cur_hdr)
+            } else {
+                None
+            }
+        } else if ((op == 9) && (max_k > 0) && (cur_hdr < max_k)) {
+            None
+        } else if al_truthy(&({
+            match op {
+                14 => {
+                    ((nth(2, ins) == 5) && ((nth(3, ins) >= gc_floor) && (nth(3, ins) < extra_hi)))
+                }
+                39 | 72 | 73 | 74 | 96 | 98 | 115 | 136 | 144 | 151 => {
+                    (nth(1, ins) == 5)
+                }
+                81 | 95 | 97 | 114 => {
+                    (nth(2, ins) == 5)
+                }
+                40 | 42 | 44 | 120 | 148 | 187 | 196 | 197 | 210 => {
+                    ((nth(2, ins) == 5) || (nth(3, ins) == 5))
+                }
+                41 | 43 | 45 | 188 | 190 | 211 => {
+                    ((nth(1, ins) == 5) || (nth(2, ins) == 5))
+                }
+                _ => {
+                    None
+                }
+            }
+        })) {
+            None
+        } else {
+            xa_be_x64_ccw_cold_gcs_ok_p(tail(xs), gc_floor, extra_hi, wr_m, max_k, cur_hdr)
+        }
     }
 }
 
 /// Cold-call frameless hot-path shrink-wrapping: for functions whose `call` instructions live exclusively in the
 /// out-of-line cold suffix (`gcd-cold-m`), remap callee-saved roots and raw slots in the call-free hot path into free
 /// caller-saved GPRs, run the hot path 100% frameless, and construct/tear down the canonical counted/uncounted frame
-/// strictly on hot<->cold bridge edges.
+/// strictly on hot<->cold bridge edges (supporting zero-CS and cold-safepoint GC save-slot frames).
 pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val, clo_self_vids: Val, has_jtbl_p: Val, has_fp_get_p: Val, call_arity_m: Val, cmod: Val) -> Val {
     if (ir.is_none() ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
@@ -3257,8 +3457,6 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
         al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
         (xa_be_x64_fr_alloca_base(fr) < 0) ||
         pairp(clo_self_vids) ||
-        (al_truthy(&(xa_be_x64_fr_counted_p(fr))) &&
-            (!(xa_be_x64_fr_n_tot(fr) == xa_list_len(xa_be_x64_fr_saved_roots(fr))))) ||
         ((!air_l_fn.is_none()) && (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) ||
         al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
         cons(ir, cmod)
@@ -3282,10 +3480,27 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                     let pro_frame = nth(1, sp);
                     let hot_body = nth(2, sp);
                     let cs_offs = nth(3, sp);
-                    let gc_floor = if al_truthy(&(xa_be_x64_fr_counted_p(fr))) {
-                        al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
+                    let k_cs = xa_list_len(cs_offs);
+                    let n_tot = xa_be_x64_fr_n_tot(fr);
+                    let unroll_p = (if al_truthy(&(xa_be_x64_fr_counted_p(fr))) { (n_tot > k_cs) } else { None });
+                    let pro_use = if al_truthy(&(unroll_p)) {
+                        xa_be_x64_ccw_unroll_gcd_pro(pro_frame, n_tot, al_wrap((n_tot - k_cs)), None)
                     } else {
-                        al_wrap((-8 - al_wrap((8 * xa_list_len(cs_offs)))))
+                        pro_frame
+                    };
+                    let gc_floor = if al_truthy(&(xa_be_x64_fr_counted_p(fr))) {
+                        al_wrap((-8 - al_wrap((8 * n_tot))))
+                    } else {
+                        al_wrap((-8 - al_wrap((8 * k_cs))))
+                    };
+                    let extra_gc_ok = if (!pro_use.is_none()) {
+                        if (!al_truthy(&(unroll_p))) {
+                            true
+                        } else {
+                            xa_be_x64_ccw_cold_gcs_ok_p(cold_ir, gc_floor, al_wrap((-8 - al_wrap((8 * k_cs)))), HashMap::new(), 0, 0)
+                        }
+                    } else {
+                        None
                     };
                     let cs_set = xa_be_x64_ccw_cs_set(cs_offs, HashMap::new());
                     let ec = xa_be_x64_ccw_peel_entry_copies(hot_body, cs_set, HashMap::new());
@@ -3293,7 +3508,11 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                     let hot_after_ec = tail(ec);
                     let hot_lbls = xa_be_x64_ccw_collect_lbls(hot_body, HashMap::new());
                     let cold_lbls = xa_be_x64_ccw_collect_lbls(cold_ir, HashMap::new());
-                    let hs = xa_be_x64_ccw_scan_hot(hot_after_ec, cs_offs, gc_floor, cold_lbls, hot_lbls, 0, HashMap::new(), HashMap::new());
+                    let hs = if al_truthy(&(extra_gc_ok)) {
+                        xa_be_x64_ccw_scan_hot(hot_after_ec, cs_offs, gc_floor, cold_lbls, hot_lbls, 0, HashMap::new(), HashMap::new())
+                    } else {
+                        None
+                    };
                     if (hs.is_none() || ((nth(2, hs)).len() == 0)) {
                         cons(ir, cmod)
                     } else {
@@ -3335,9 +3554,10 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                                         let hc_lbl_m = head(ha);
                                         let cmod1 = tail(ha);
                                         let cr = xa_be_x64_ccw_rw_cold(cold_ir, hot_lbls, HashMap::new(), cmod1, None);
-                                        let cold_rw = nth(0, cr);
+                                        let cold_rw0 = nth(0, cr);
                                         let ch_m = nth(1, cr);
                                         let cmod2 = nth(2, cr);
+                                        let cold_rw = (if al_truthy(&(unroll_p)) { xa_be_x64_ccw_strip_hdr_st(cold_rw0, None) } else { cold_rw0 });
                                         let cs_all_m = xa_be_x64_ccw_cs_mask(cs_offs, 0);
                                         let seed_ch = xa_be_x64_ccw_def_seed_ch(map_keys(ch_m), cs_all_m, HashMap::new(), HashMap::new(), HashMap::new());
                                         let hdefs = xa_be_x64_ccw_def_fix(hot_body, cs_offs, cs_all_m, cold_lbls, hot_lbls, nth(0, seed_ch), nth(1, seed_ch), nth(2, seed_ch), HashMap::new(), HashMap::new(), HashMap::new(), 16);
@@ -3346,7 +3566,7 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                                             cons(ir, cmod)
                                         } else {
                                             let hot_rw = xa_be_x64_ccw_rw_hot(hot_body, cs_offs, cs_remap, raw_remap, hc_lbl_m, lv_l2b, lv_in, None);
-                                            let hc_br = xa_be_x64_ccw_build_hc(hc_tgts, pro_frame, cs_offs, cs_remap, raw_offs, raw_remap, hc_lbl_m, lv_l2b, lv_in, nth(0, hdefs), nth(1, hdefs), None);
+                                            let hc_br = xa_be_x64_ccw_build_hc(hc_tgts, pro_use, cs_offs, cs_remap, raw_offs, raw_remap, hc_lbl_m, lv_l2b, lv_in, nth(0, hdefs), nth(1, hdefs), None);
                                             let ch_br = xa_be_x64_ccw_build_ch(map_keys(ch_m), ch_m, cs_offs, cs_remap, raw_offs, raw_remap, None);
                                             let out_ir = xa_append_fast(
                                                 pre_pro,
@@ -3491,7 +3711,7 @@ fn xa_be_x64_crf_any_spbp_p(args: Val, op: Val, p: Val) -> Val {
                     1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 139 | 189 | 163 => {
                         ((p == 1) || (p == 2))
                     }
-                    2 | 14 | 38 | 135 | 143 => {
+                    2 | 14 | 38 | 135 | 143 | 245 => {
                         ((p == 1) || (p == 2))
                     }
                     3 | 39 | 136 | 144 | 72 | 73 | 74 => {
@@ -3507,10 +3727,10 @@ fn xa_be_x64_crf_any_spbp_p(args: Val, op: Val, p: Val) -> Val {
                             (p == 1)
                         }
                     }
-                    40 | 42 | 44 | 120 | 148 | 187 | 190 => {
+                    40 | 42 | 44 | 120 | 148 | 187 | 190 | 246 | 247 => {
                         ((p == 1) || ((p == 2) || (p == 3)))
                     }
-                    41 | 43 | 45 | 188 => {
+                    41 | 43 | 45 | 188 | 248 => {
                         ((p == 1) || ((p == 2) || (p == 3)))
                     }
                     76 | 145 => {
@@ -3592,7 +3812,7 @@ fn xa_be_x64_crf_args_cs_mask(args: Val, op: Val, p: Val, mask: Val) -> Val {
                         0
                     }
                 }
-                2 | 14 | 38 | 135 | 143 => {
+                2 | 14 | 38 | 135 | 143 | 245 => {
                     if ((p == 1) || (p == 2)) {
                         1
                     } else {
@@ -3620,14 +3840,14 @@ fn xa_be_x64_crf_args_cs_mask(args: Val, op: Val, p: Val, mask: Val) -> Val {
                         0
                     }
                 }
-                40 | 42 | 44 | 120 | 148 | 187 | 190 => {
+                40 | 42 | 44 | 120 | 148 | 187 | 190 | 246 | 247 => {
                     if ((p == 1) || (p == 2) || (p == 3)) {
                         1
                     } else {
                         0
                     }
                 }
-                41 | 43 | 45 | 188 => {
+                41 | 43 | 45 | 188 | 248 => {
                     if ((p == 1) || (p == 2) || (p == 3)) {
                         1
                     } else {
@@ -3976,7 +4196,8 @@ fn xa_be_x64_pp_skip_indep(r: Val, xs: Val, lt_m: Val, fuel: i64, single_ret_p: 
                 (op == 28) ||
                 (op == 38) ||
                 (op == 135) ||
-                (op == 143)) &&
+                (op == 143) ||
+                (op == 245)) &&
             (!(head(tail(ins)) == r)) &&
             (!(nth(2, ins) == r))) {
             xa_be_x64_pp_skip_indep(r, tail(xs), lt_m, al_wrap((fuel - 1)), single_ret_p, cons(ins, acc))
@@ -4889,7 +5110,57 @@ pub fn xa_be_x64_xs_eq_p(m: Val, a: Val, b: Val) -> Val {
     }
 }
 
-/// True when `(3 5 off r)` precedes `ins` within `fuel` flag/branch-only ops (proving `r` still caches `[rbp+off]`).
+/// Collapse `(4/15/16 cr val); (1 t s); (1 s cr); (1 cr t)` (or symmetric `(1 t cr); (1 cr s); (1 s t)`) with dead `t`
+/// into `(1 cr s); (4/15/16 s val)`, eliminating 2-cycle parallel-copy swaps after rematerialized return constants.
+pub fn xa_be_x64_lv_fold_const_swap(ins: Val, op: Val, rem: Val, o0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    if (((op == 4) || (op == 15) || (op == 16)) && pairp(tail(out)) && pairp(tail(tail(out)))) {
+        let cr = nth(1, ins);
+        let t0 = nth(1, o0);
+        let s0 = nth(2, o0);
+        let o1 = nth(1, out);
+        let o2 = nth(2, out);
+        let l2 = nth(2, out_lives);
+        let s = (if ((head(o1) == 1) &&
+            (head(o2) == 1) &&
+            (nth(1, o1) == s0) &&
+            (nth(2, o1) == cr) &&
+            (nth(1, o2) == cr) &&
+            (nth(2, o2) == t0)) { s0 } else { (if ((head(o1) == 1) &&
+            (head(o2) == 1) &&
+            (s0 == cr) &&
+            (nth(1, o1) == cr) &&
+            (nth(1, o2) == nth(2, o1)) &&
+            (nth(2, o2) == t0)) { nth(2, o1) } else { -1 }) });
+        if ((s >= 0) &&
+            (!(s == cr)) &&
+            (!(t0 == cr)) &&
+            (!(t0 == s)) &&
+            (!(cr == 4)) &&
+            (!(cr == 5)) &&
+            (!(s == 4)) &&
+            (!(s == 5)) &&
+            (!(t0 == 4)) &&
+            (!(t0 == 5)) &&
+            ((l2 & al_wrap((1 << (t0 & 63)))) == 0)) {
+            let n2 = vec![op, s, nth(2, ins)];
+            let n1 = vec![1, cr, s];
+            let lm = xa_be_x64_lv_step(n2, l2, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            let nl = xa_be_x64_lv_step(n1, lm, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            vec![
+                rem,
+                nl,
+                cons(n1, cons(n2, tail(tail(tail(out))))),
+                cons(lm, cons(l2, tail(tail(tail(out_lives)))))
+            ]
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `(3 5 off r)` precedes `ins` within `fuel` non-clobbering ops (proving `r` still caches `[rbp+off]`).
 // local
 fn xa_be_x64_lv_has_prior_spill_p(r: Val, off: Val, rem: Val, fuel: i64) -> Val {
     if (rem.is_none() || (fuel <= 0)) {
@@ -4899,7 +5170,14 @@ fn xa_be_x64_lv_has_prior_spill_p(r: Val, off: Val, rem: Val, fuel: i64) -> Val 
         let op = head(x);
         if ((op == 3) && (nth(1, x) == 5) && (nth(2, x) == off) && (nth(3, x) == r)) {
             true
-        } else if ((op == 5) || (op == 6) || (op == 10) || (op == 13) || (op == 22) || (op == 28)) {
+        } else if ((op == 5) ||
+            (op == 6) ||
+            (op == 10) ||
+            (op == 13) ||
+            (op == 22) ||
+            (op == 28) ||
+            (((op == 1) || (op == 2) || (op == 4) || (op == 14) || (op == 38) || (op == 135)) &&
+                (!(nth(1, x) == r)))) {
             xa_be_x64_lv_has_prior_spill_p(r, off, tail(rem), al_wrap((fuel - 1)))
         } else {
             None
@@ -4942,7 +5220,7 @@ pub fn xa_be_x64_lv_rw_lea(ins: Val, rem: Val, o0: Val, o0_op: Val, l0: Val, out
                         if (nth(3, o2) < -8) {
                             if (!(nth(1, o2) == 4)) {
                                 if (!(nth(1, o2) == 5)) {
-                                    xa_be_x64_lv_has_prior_spill_p(r, nth(3, o2), rem, 4)
+                                    xa_be_x64_lv_has_prior_spill_p(r, nth(3, o2), rem, 6)
                                 } else {
                                     None
                                 }
@@ -5088,7 +5366,7 @@ pub fn xa_be_x64_xs_frame_write(ins: Val) -> Val {
                 None
             }
         }
-        41 | 43 | 45 | 188 | 190 | 211 => {
+        41 | 43 | 45 | 188 | 190 | 211 | 248 => {
             if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
                 sym("all")
             } else {

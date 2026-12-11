@@ -315,8 +315,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -449,7 +448,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3312,11 +3316,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+/// earlier-spilled intervals whose blocking occupant was later evicted.
 // local
 [[nodiscard]] AlVal xa_air_ra_ls_run(auto sorted_ivs, auto cx, auto target, auto wst) {
   const auto n = al_len(xa_air_ra_tgt_reg_names(target));
-  return xa_air_ra_ls_loop_u(
+  const auto st = xa_air_ra_ls_loop_u(
     sorted_ivs,
     cx,
     AlMap{},
@@ -3326,6 +3331,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     int64_t{0},
     al_i64_vec_make(n, int64_t{-1})
   );
+  return xa_air_ra_lx_refill_spills(sorted_ivs, cx, st);
 }
 
 /// Drives the linear-scan allocator across all intervals sorted by start position.
@@ -5514,12 +5520,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_ra_allocate_opts(mfn, target, true);
 }
 
-/// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-/// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+/// True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+/// fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 [[nodiscard]] AlVal xa_air_ra_remat_imm_p(auto a, auto tname) {
   if (!al_is_pair(a)) {
     return nullptr;
   } else if (al_eq(al_head(a), al_sym("imm-nil"))) {
+    return true;
+  } else if (al_equal(tname, "x86-64") &&
+    (al_eq(al_head(a), al_sym("imm-t")) ||
+      al_eq(al_head(a), al_sym("imm-sym")) ||
+      (al_eq(al_head(a), al_sym("imm-str")) &&
+        al_is_pair(al_tail(a)) &&
+        al_is_str(al_nth(int64_t{1}, a)) &&
+        (al_len(al_nth(int64_t{1}, a)) == int64_t{0})))) {
     return true;
   } else if (al_eq(al_head(a), al_sym("imm-i")) &&
     al_is_pair(al_tail(a)) &&
@@ -6345,7 +6359,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (al_len(al_nth(int64_t{0}, sc)) == int64_t{0})) {
     return air_fn;
   } else {
-    const auto split = xa_air_ra_remat_presplit_keep(
+    const auto split = xa_air_ra_remat_presplit_keep_blks(
       xa_air_ra_remat_sp_split_u(
         blocks,
         int64_t{0},
@@ -6361,7 +6375,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {}
       ),
       al_nth(int64_t{0}, sc),
-      target
+      target,
+      air_fn
     );
     if (al_len(split) == int64_t{0}) {
       return air_fn;

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -143,6 +143,46 @@ export function xaBeX64PeepAlDelSlotRegLoop(r: unknown, al: unknown, acc: unknow
   } else {
     const p = head(al);
     return xaBeX64PeepAlDelSlotRegLoop(r, tail(al), ((tail(p) === r) ? acc : cons(p, acc)));
+  }
+}
+
+/** Find another live GPR aliased to `r` in copy alist `cm`, or -1. */
+// local
+function xaBeX64PeepCopyPeer(r: unknown, cm: unknown): unknown {
+  if ((cm === null)) {
+    return -1n;
+  } else if ((head(head(cm)) === r)) {
+    return tail(head(cm));
+  } else if ((tail(head(cm)) === r)) {
+    return head(head(cm));
+  } else {
+    return xaBeX64PeepCopyPeer(r, tail(cm));
+  }
+}
+
+/** Rewrite stack-slot entries cached in `r` to peer GPR `p`. */
+// local
+function xaBeX64PeepAlXferSlotLoop(r: unknown, p: unknown, al: unknown, acc: unknown): unknown {
+  if ((al === null)) {
+    return acc;
+  } else {
+    const e = head(al);
+    return xaBeX64PeepAlXferSlotLoop(r, p, tail(al), cons(((tail(e) === r) ? cons(head(e), p) : e), acc));
+  }
+}
+
+/** Transfer stack-slot entries cached in `r` to a live copy peer in `cm`, else drop them (zero-alloc when absent). */
+// local
+function xaBeX64PeepAlXferSlotReg(r: unknown, cm: unknown, sm: unknown): unknown {
+  if (((sm === null) || (!(al_truthy(xaBeX64PeepAlHasSlotRegP(r, sm)))))) {
+    return sm;
+  } else {
+    const p = ((cm === null) ? -1n : xaBeX64PeepCopyPeer(r, cm));
+    if (((p >= 0n) && (!(p === 4n)) && (!(p === 5n)))) {
+      return xaBeX64PeepAlXferSlotLoop(r, p, sm, null);
+    } else {
+      return xaBeX64PeepAlDelSlotRegLoop(r, sm, null);
+    }
   }
 }
 
@@ -497,6 +537,7 @@ export function xaBeX64PeepSubstIns(ins: unknown, copyM: unknown): unknown {
       case 38n:
       case 135n:
       case 143n:
+      case 245n:
       {
         const b = nth(2n, ins);
         const b1 = ((b === 5n) ? 5n : xaBeX64PeepCopyRoot(b, copyM, 4n));
@@ -539,6 +580,8 @@ export function xaBeX64PeepSubstIns(ins: unknown, copyM: unknown): unknown {
       case 44n:
       case 187n:
       case 120n:
+      case 246n:
+      case 247n:
       {
         const b = nth(2n, ins);
         const idx = nth(3n, ins);
@@ -560,6 +603,7 @@ export function xaBeX64PeepSubstIns(ins: unknown, copyM: unknown): unknown {
       case 43n:
       case 45n:
       case 188n:
+      case 248n:
       {
         const b = nth(1n, ins);
         const idx = nth(2n, ins);
@@ -1030,6 +1074,10 @@ export function xaBeX64PeepFlagTranspP(op: unknown): unknown {
     case 56n:
     case 70n:
     case 71n:
+    case 245n:
+    case 246n:
+    case 247n:
+    case 248n:
     case 79n:
     case 80n:
     case 81n:
@@ -1216,6 +1264,9 @@ export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
     case 42n:
     case 44n:
     case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
     case 56n:
     case 57n:
     case 58n:
@@ -1279,7 +1330,13 @@ export function xaBeX64PeepFoldLeaLoad(ins: unknown, ins1: unknown): unknown {
   const base = nth(2n, ins);
   const disp = nth(3n, ins);
   const op1 = head(ins1);
-  if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 187n) || (op1 === 120n)) &&
+  if ((((op1 === 40n) ||
+      (op1 === 42n) ||
+      (op1 === 44n) ||
+      (op1 === 187n) ||
+      (op1 === 120n) ||
+      (op1 === 246n) ||
+      (op1 === 247n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r) &&
     (!(nth(3n, ins1) === r)) &&
@@ -1296,7 +1353,7 @@ export function xaBeX64PeepFoldLeaLoad(ins: unknown, ins1: unknown): unknown {
     } else {
       return null;
     }
-  } else if ((((op1 === 2n) || (op1 === 38n) || (op1 === 135n) || (op1 === 143n)) &&
+  } else if ((((op1 === 2n) || (op1 === 38n) || (op1 === 135n) || (op1 === 143n) || (op1 === 245n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r))) {
     const sum_2 = (disp + nth(3n, ins1));
@@ -1553,7 +1610,7 @@ export function xaBeX64PeepFoldLeasibLoad(ins: unknown, ins1: unknown): unknown 
   const idx = nth(3n, ins);
   const sc = nth(4n, ins);
   const op1 = head(ins1);
-  const sop = (((op1 === 2n) && (sc === 3n)) ? 44n : (((op1 === 2n) && (sc === 0n)) ? 187n : (((op1 === 135n) && (sc === 2n)) ? 42n : (((op1 === 38n) && (sc === 0n)) ? 40n : 0n))));
+  const sop = (((op1 === 2n) && (sc === 3n)) ? 44n : (((op1 === 2n) && (sc === 0n)) ? 187n : (((op1 === 135n) && (sc === 2n)) ? 42n : (((op1 === 135n) && (sc === 0n)) ? 247n : (((op1 === 245n) && (sc === 0n)) ? 246n : (((op1 === 38n) && (sc === 0n)) ? 40n : 0n))))));
   if (((!(sop === 0n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r) &&
@@ -1741,7 +1798,7 @@ export function xaBeX64PeepRunExTail(ins: unknown, op: unknown, r1: unknown, ref
       } else {
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-        const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
+        const sm1 = xaBeX64PeepAlXferSlotReg(r, copyM, slotM);
         const km0 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
         const km1 = (((r === 4n) || (r === 5n)) ? km0 : cons(cons(r, imm), km0));
         if ((al_equal(imm, 0n) && al_truthy(xaBeX64PeepFlagsDeadNextP(r1, tail(refM), 8n)))) {
@@ -1845,25 +1902,22 @@ export function xaBeX64PeepRunExTail(ins: unknown, op: unknown, r1: unknown, ref
     {
       const r = head(tail(ins));
       const lbl = nth(2n, ins);
-      if ((pairp(r1) &&
-        (head(head(r1)) === 2n) &&
-        (nth(1n, head(r1)) === r) &&
-        (nth(2n, head(r1)) === r) &&
-        (nth(3n, head(r1)) === 0n))) {
-        const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
-        const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-        const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
-        const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
-        const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
-        return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons([16n, r, lbl], acc));
-      } else {
-        const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
-        const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-        const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
-        const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
-        const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
-        return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
-      }
+      const fold = (
+        pairp(r1) &&
+        (
+          al_bool((head(head(r1)) === 2n)) &&
+          (
+            al_bool((nth(1n, head(r1)) === r)) &&
+            (al_bool((nth(2n, head(r1)) === r)) && al_bool((nth(3n, head(r1)) === 0n)))
+          )
+        )
+      );
+      const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
+      const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
+      const sm1 = xaBeX64PeepAlXferSlotReg(r, copyM, slotM);
+      const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
+      const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
+      return xaBeX64PeepRunEx((al_truthy(fold) ? tail(r1) : r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons((al_truthy(fold) ? [16n, r, lbl] : ins), acc));
     }
     case 14n:
     {
@@ -1872,23 +1926,17 @@ export function xaBeX64PeepRunExTail(ins: unknown, op: unknown, r1: unknown, ref
     case 148n:
     {
       const fls = (pairp(r1) ? xaBeX64PeepFoldLeasibLoad(ins, head(r1)) : null);
-      if ((!(fls === null))) {
-        const r = nth(1n, fls);
-        const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
-        const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-        const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
-        const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
-        const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
-        return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(fls, acc));
-      } else {
-        const d = head(tail(ins));
-        const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
-        const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-        const sm1 = (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)) ? null : ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null)));
-        const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
-        const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
-        return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
-      }
+      const d = ((fls === null) ? head(tail(ins)) : nth(1n, fls));
+      const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
+      const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
+      const sm1 = (
+        ((fls === null) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))
+          ? null
+          : xaBeX64PeepAlXferSlotReg(d, copyM, slotM)
+      );
+      const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
+      const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
+      return xaBeX64PeepRunEx(((fls === null) ? r1 : tail(r1)), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(((fls === null) ? ins : fls), acc));
     }
     case 145n:
     {
@@ -1999,7 +2047,13 @@ function xaBeX64PeepDeadAfterP(d: unknown, xs: unknown, fuel: bigint): unknown {
       } else {
         return xaBeX64PeepDeadAfterP(d, tail(xs), al_wrap((fuel - 1n)));
       }
-    } else if (((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n))) {
+    } else if (((op === 1n) ||
+      (op === 2n) ||
+      (op === 14n) ||
+      (op === 38n) ||
+      (op === 135n) ||
+      (op === 143n) ||
+      (op === 245n))) {
       if (((head(tail(ins)) === d) && (!(nth(2n, ins) === d)))) {
         return true;
       } else if ((nth(2n, ins) === d)) {
@@ -2007,7 +2061,13 @@ function xaBeX64PeepDeadAfterP(d: unknown, xs: unknown, fuel: bigint): unknown {
       } else {
         return xaBeX64PeepDeadAfterP(d, tail(xs), al_wrap((fuel - 1n)));
       }
-    } else if (((op === 40n) || (op === 42n) || (op === 44n) || (op === 148n) || (op === 187n))) {
+    } else if (((op === 40n) ||
+      (op === 42n) ||
+      (op === 44n) ||
+      (op === 148n) ||
+      (op === 187n) ||
+      (op === 246n) ||
+      (op === 247n))) {
       if (((head(tail(ins)) === d) && (!(nth(2n, ins) === d)) && (!(nth(3n, ins) === d)))) {
         return true;
       } else if (((nth(2n, ins) === d) || (nth(3n, ins) === d))) {
@@ -2124,13 +2184,9 @@ export function xaBeX64PeepArm145(ins: unknown, r1: unknown, refM: unknown, safe
   const w = head(tail(ins));
   const d = nth(2n, ins);
   const s = nth(3n, ins);
-  if (((w === 8n) &&
-    (d === s) &&
-    pairp(r1) &&
-    (head(head(r1)) === 31n) &&
-    (nth(1n, head(r1)) === d) &&
-    (nth(2n, head(r1)) === 255n))) {
-    return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
+  const sk = xaBeX64Peep145Skip(w, d, s, r1, acc, refM);
+  if ((!(sk === null))) {
+    return xaBeX64PeepRunEx((al_eq(sk, sym("drop2")) ? tail(r1) : r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
   } else if ((pairp(r1) &&
     (!(s === 4n)) &&
     (!(s === 5n)) &&
@@ -2144,7 +2200,7 @@ export function xaBeX64PeepArm145(ins: unknown, r1: unknown, refM: unknown, safe
     } else {
       const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
       const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-      const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+      const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
       const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
       const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
       return xaBeX64PeepRunEx(cons(nst, tail(r1)), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
@@ -2152,7 +2208,7 @@ export function xaBeX64PeepArm145(ins: unknown, r1: unknown, refM: unknown, safe
   } else {
     const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
     const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-    const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+    const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
     const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
@@ -2458,6 +2514,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     case 45n:
     case 188n:
     case 211n:
+    case 248n:
     {
       const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
       if (((head(tail(ins)) === 5n) || (nth(2n, ins) === 5n))) {
@@ -2525,6 +2582,9 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     case 42n:
     case 44n:
     case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
     case 56n:
     case 70n:
     case 80n:
@@ -2563,7 +2623,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
       } else {
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-        const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+        const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
         const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
         return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, null, backM, edgeCm, cons(ins, acc));
       }
@@ -2600,7 +2660,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
       const d = head(tail(ins));
       const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
       const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-      const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+      const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
       const km0 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
       const km1 = (
         ((op === 163n) && (d === nth(2n, ins)) && (!(d === 4n)) && (!(d === 5n)))
@@ -2825,7 +2885,7 @@ export function xaBeX64PeepArm1(ins: unknown, r1: unknown, refM: unknown, safeSl
     } else {
       const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
       const am1 = cons(cons(d, cons(s, imm)), ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null)));
-      const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+      const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
       const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
       return xaBeX64PeepRunEx(r2, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, cons(sym("logic"), d), backM, edgeCm, cons(ins1, cons(ins, acc)));
     }
@@ -2855,7 +2915,7 @@ export function xaBeX64PeepArm1(ins: unknown, r1: unknown, refM: unknown, safeSl
     (nth(1n, head(r1)) === d) &&
     al_truthy((() => {
       const disp = ((head(head(r1)) === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
-      return (al_truthy(xaBeX64I32Fits(disp)) ? xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 8n) : null);
+      return (al_truthy(xaBeX64I32Fits(disp)) ? xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 16n) : null);
     })()))) {
     const disp = ((head(head(r1)) === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
     if ((disp === 0n)) {
@@ -2918,7 +2978,7 @@ export function xaBeX64PeepArm1(ins: unknown, r1: unknown, refM: unknown, safeSl
     const cm0 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
     const cm1 = (((d === 4n) || (d === 5n) || (s === 4n) || (s === 5n)) ? cm0 : cons(cons(d, s), cm0));
     const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-    const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+    const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
     const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
@@ -2930,29 +2990,17 @@ export function xaBeX64PeepArm2(ins: unknown, r1: unknown, refM: unknown, safeSl
   const r = head(tail(ins));
   const base = nth(2n, ins);
   const off = nth(3n, ins);
-  if (((base === 5n) && (off < 0n) && (off >= safeSlotMin))) {
-    const cached = ((slotM === null) ? null : xaBeX64PeepAlGet(off, slotM));
-    if (((!(cached === null)) && (cached === r))) {
-      return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
-    } else if ((!(cached === null))) {
-      return xaBeX64PeepRunEx(cons([1n, r, cached], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
-    } else {
-      const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
-      const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-      const sm0 = (
-        (slotM === null)
-          ? null
-          : xaBeX64PeepAlDelSlotReg(r, xaBeX64PeepAlDelSlotOff(off, slotM, null), null)
-      );
-      const sm1 = ((r === 5n) ? sm0 : cons(cons(off, r), sm0));
-      const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
-      const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
-      return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
-    }
+  const spP = (al_bool((base === 5n)) && (al_bool((off < 0n)) && al_bool((off >= safeSlotMin))));
+  const cached = ((al_truthy(spP) && (!(slotM === null))) ? xaBeX64PeepAlGet(off, slotM) : null);
+  if (((!(cached === null)) && (cached === r))) {
+    return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
+  } else if ((!(cached === null))) {
+    return xaBeX64PeepRunEx(cons([1n, r, cached], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
   } else {
     const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
     const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-    const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
+    const sm0 = xaBeX64PeepAlXferSlotReg(r, copyM, ((al_truthy(spP) && (!(slotM === null))) ? xaBeX64PeepAlDelSlotOff(off, slotM, null) : slotM));
+    const sm1 = ((al_truthy(spP) && (!(r === 5n))) ? cons(cons(off, r), sm0) : sm0);
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
     const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
@@ -3038,7 +3086,7 @@ export function xaBeX64PeepArm14(ins: unknown, r1: unknown, refM: unknown, safeS
       al_bool((head(folded) === 148n)) &&
       (al_bool((nth(2n, folded) === 5n)) || al_bool((nth(3n, folded) === 5n)))
     );
-    const sm1 = (al_truthy(fpEsc) ? null : ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null)));
+    const sm1 = (al_truthy(fpEsc) ? null : xaBeX64PeepAlXferSlotReg(r, copyM, slotM));
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(r, constM, null));
     const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
     return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(folded, acc));
@@ -3148,7 +3196,11 @@ export function xaBeX64PeepArm14(ins: unknown, r1: unknown, refM: unknown, safeS
     const d = head(tail(ins));
     const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
     const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-    const sm1 = (((nth(2n, ins) === 5n) && (nth(3n, ins) < 0n)) ? null : ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null)));
+    const sm1 = (
+      ((nth(2n, ins) === 5n) && (nth(3n, ins) < 0n))
+        ? null
+        : xaBeX64PeepAlXferSlotReg(d, copyM, slotM)
+    );
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
     const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, d);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(ins, acc));
@@ -3195,7 +3247,7 @@ export function xaBeX64PeepArm1112(ins: unknown, op: unknown, r1: unknown, refM:
   } else {
     const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
     const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
-    const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+    const sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM);
     const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(d, constM, null));
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, null, backM, edgeCm, cons(ins, acc));
   }
@@ -3390,7 +3442,8 @@ function xaBeX64ExtIndepInsP(ins: unknown, r: unknown): unknown {
     (op === 28n) ||
     (op === 38n) ||
     (op === 135n) ||
-    (op === 143n))) {
+    (op === 143n) ||
+    (op === 245n))) {
     return (al_bool((!(head(tail(ins)) === r))) && al_bool((!(nth(2n, ins) === r))));
   } else if (((op === 4n) || (op === 10n) || (op === 31n) || (op === 141n))) {
     return al_bool((!(head(tail(ins)) === r)));
@@ -3723,6 +3776,7 @@ function xaBeX64ExtDefMask(ins: unknown): unknown {
     case 191n:
     case 210n:
     case 211n:
+    case 248n:
     {
       return 0n;
     }
@@ -3784,6 +3838,9 @@ function xaBeX64ExtDefMask(ins: unknown): unknown {
     case 183n:
     case 187n:
     case 189n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -4332,6 +4389,7 @@ function xaBeX64SpMentionsRegP(ins: unknown, r: unknown): unknown {
     (op === 135n) ||
     (op === 139n) ||
     (op === 143n) ||
+    (op === 245n) ||
     (op === 163n) ||
     (op === 189n))) {
     return (al_bool((nth(1n, ins) === r)) || al_bool((nth(2n, ins) === r)));
@@ -4386,7 +4444,10 @@ function xaBeX64SpMentionsRegP(ins: unknown, r: unknown): unknown {
     (op === 148n) ||
     (op === 187n) ||
     (op === 188n) ||
-    (op === 190n))) {
+    (op === 190n) ||
+    (op === 246n) ||
+    (op === 247n) ||
+    (op === 248n))) {
     return (
       al_bool((nth(1n, ins) === r)) ||
       (al_bool((nth(2n, ins) === r)) || al_bool((nth(3n, ins) === r)))
@@ -5450,7 +5511,13 @@ function xaBeX64SpRegDeadBfs(v: unknown, n: unknown, lblM: unknown, r: unknown, 
         } else {
           return null;
         }
-      } else if ((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+      } else if ((((op === 1n) ||
+          (op === 2n) ||
+          (op === 14n) ||
+          (op === 38n) ||
+          (op === 135n) ||
+          (op === 143n) ||
+          (op === 245n)) &&
         (head(tail(ins)) === r) &&
         (!(nth(2n, ins) === r)))) {
         return xaBeX64SpRegDeadBfs(v, n, lblM, r, saveOffM, rest, vis1);
@@ -5459,7 +5526,9 @@ function xaBeX64SpRegDeadBfs(v: unknown, n: unknown, lblM: unknown, r: unknown, 
           (op === 44n) ||
           (op === 120n) ||
           (op === 148n) ||
-          (op === 187n)) &&
+          (op === 187n) ||
+          (op === 246n) ||
+          (op === 247n)) &&
         (head(tail(ins)) === r) &&
         (!(nth(2n, ins) === r)) &&
         (!(nth(3n, ins) === r)))) {
@@ -5925,12 +5994,12 @@ export function xaBeX64LvFoldLeasib(ins: unknown, o0: unknown, l0: unknown): unk
     (!(nth(1n, o0) === 5n)) &&
     al_truthy(xaBeX64I32Fits((dp1 + nth(3n, o0)))))) {
     return [148n, nth(1n, o0), b, ix, sc, (dp1 + nth(3n, o0))];
-  } else if ((((op0 === 2n) || (op0 === 38n) || (op0 === 135n)) &&
+  } else if ((((op0 === 2n) || (op0 === 38n) || (op0 === 135n) || (op0 === 245n)) &&
     (nth(2n, o0) === d) &&
     ((nth(1n, o0) === d) || al_truthy(dDead)) &&
     al_truthy(xaBeX64I32Fits((dp1 + nth(3n, o0)))))) {
     const sum_2 = (dp1 + nth(3n, o0));
-    const nop = (((op0 === 2n) && (sc === 3n)) ? 44n : (((op0 === 2n) && (sc === 0n)) ? 187n : (((op0 === 38n) && (sc === 0n)) ? 40n : (((op0 === 135n) && (sc === 2n)) ? 42n : 0n))));
+    const nop = (((op0 === 2n) && (sc === 3n)) ? 44n : (((op0 === 2n) && (sc === 0n)) ? 187n : (((op0 === 38n) && (sc === 0n)) ? 40n : (((op0 === 245n) && (sc === 0n)) ? 246n : (((op0 === 135n) && (sc === 2n)) ? 42n : (((op0 === 135n) && (sc === 0n)) ? 247n : 0n))))));
     if ((nop === 0n)) {
       return null;
     } else if ((sum_2 === 0n)) {
@@ -5944,7 +6013,7 @@ export function xaBeX64LvFoldLeasib(ins: unknown, o0: unknown, l0: unknown): unk
     (!(nth(3n, o0) === d)) &&
     al_truthy(xaBeX64I32Fits((dp1 + nth(2n, o0)))))) {
     const sum_2 = (dp1 + nth(2n, o0));
-    const nop = (((op0 === 3n) && (sc === 3n)) ? 45n : (((op0 === 3n) && (sc === 0n)) ? 188n : (((op0 === 39n) && (sc === 0n)) ? 41n : (((op0 === 136n) && (sc === 2n)) ? 43n : 0n))));
+    const nop = (((op0 === 3n) && (sc === 3n)) ? 45n : (((op0 === 3n) && (sc === 0n)) ? 188n : (((op0 === 39n) && (sc === 0n)) ? 41n : (((op0 === 136n) && (sc === 2n)) ? 43n : (((op0 === 136n) && (sc === 0n)) ? 248n : 0n)))));
     if ((nop === 0n)) {
       return null;
     } else if ((sum_2 === 0n)) {
