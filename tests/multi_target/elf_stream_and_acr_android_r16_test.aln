@@ -245,6 +245,7 @@
     "build/xa_cli_all.aln"
     (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
            (src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"

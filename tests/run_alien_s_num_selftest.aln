@@ -91,6 +91,7 @@
         "src/xa_air_opt_ipa.aln"
         "src/xa_air_opt_ipa_ret.aln"
         "src/xa_air_opt_airl_a.aln"
+        "src/xa_air_opt_airl_a2.aln"
         "src/xa_air_opt_licm.aln"
         "src/xa_air_opt_loop.aln"
         "src/xa_air_opt_loop_vec.aln"
@@ -108,11 +109,13 @@
         "src/xa_be_x64.aln"
         "src/xa_be_x64_isel_a.aln"
         "src/xa_be_x64_isel_b.aln"
+        "src/xa_be_x64_isel_c.aln"
         "src/xa_be_x64_term.aln"
         "src/xa_be_x64_peep.aln"
         "src/xa_be_x64_opts_a.aln"
         "src/xa_be_x64_opts_b.aln"
         "src/xa_be_x64_api.aln"
+        "src/xa_be_x64_api_b.aln"
         "src/xa_be_x64_selftest_a.aln"
         "src/xa_be_x64_selftest_b.aln"
         "src/xa_be_x64_leaf.aln"
@@ -135,6 +138,7 @@
         "src/xa_be_a64_selftest_b.aln"
         "src/xa_be_wasm.aln"
         "src/xa_be_wasm_isel.aln"
+        "src/xa_be_wasm_isel_b.aln"
         "src/xa_be_wasm_vec.aln"
         "src/xa_be_wasm_diet.aln"
         "src/xa_be_wasm_cfg.aln"
@@ -145,6 +149,7 @@
         "src/xa_comp_mac_match.aln"
         "src/xa_comp_mpat.aln"
         "src/xa_comp_mac_expand.aln"
+        "src/xa_comp_mac_expand_b.aln"
         "src/xa_comp_mac_hygiene.aln"
         "src/xa_comp_mac_module.aln"
         "src/xa_comp_traits.aln"
@@ -396,7 +401,7 @@
             (cons seed alien-env))
           (let* ((alien-w (sh/path-join work-dir "alien"))
                  (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                 (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                 (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
                  (cr (tk/compile-aln seed "x86-64" nil cli-all alien-w)))
             (if (not (fx= (at cr 0) 0))
               (progn
@@ -433,7 +438,7 @@
                           (_p2 (print (cat "[PASS] Stage-2 == Stage-3 fixed point (" (str sz) " B)")))
                           (alien-w (sh/path-join work-dir "alien"))
                           (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                          (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                          (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
                           (ra (tk/compile-aln s2 "x86-64" nil cli-all alien-w)))
                      (if (not (fx= (at ra 0) 0))
                        (progn

@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **201 modular `.aln` files** (181 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **206 modular `.aln` files** (186 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 - **x86-64 Encoder & Object Emitters:**
   - **Module:** [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln)
@@ -110,8 +110,8 @@ The compiler source is organized into **201 modular `.aln` files** (181 core mod
   - **Responsibility:** AArch64 post-RA peepholes (`cset` sinking, dead/self moves, frame reload forwarding, `cbz`/`cbnz` fusion), no-heap-regs call facts (callers of NHR leaves drop counted GC frames), f64 constants (`movi`, `fmov #imm`, data-pool `adrp`+`ldr d`) ([AIR §11](AIR.md#11-backend-kits))
 - **n/a:**
   - **Module:** [`src/xa_be_wasm.aln`](../src/xa_be_wasm.aln)
-  - **Responsibility:** WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`, `xa_be_wasm_vec.aln`, [`src/xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln), [`src/xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln), [`src/xa_be_wasm_cfg.aln`](../src/xa_be_wasm_cfg.aln)): verified AIR-L -> Wasm32 lowering (2x128-bit SIMD128 `v128` auto-vec, native SIMD128 R4 media leaves, and lowering of every `v.*` op), shadow-stack copying GC, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub verifier, and flow-sensitive string-print specialization
-- **Frontend (41 core `src/xa_comp_*.aln` modules; 55 `src/xa_comp_*.aln` total with Module Driver/Scope, Word Builtins, and AEAD leaves):**
+  - **Responsibility:** WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`, `xa_be_wasm_isel_b.aln`, `xa_be_wasm_vec.aln`, [`src/xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln), [`src/xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln), [`src/xa_be_wasm_cfg.aln`](../src/xa_be_wasm_cfg.aln)): verified AIR-L -> Wasm32 lowering (2x128-bit SIMD128 `v128` auto-vec, native SIMD128 R4 media leaves, and lowering of every `v.*` op), shadow-stack copying GC, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub verifier, and flow-sensitive string-print specialization
+- **Frontend (42 core `src/xa_comp_*.aln` modules; 56 `src/xa_comp_*.aln` total with Module Driver/Scope, Word Builtins, and AEAD leaves):**
   - **Module:** [`src/xa_comp_mac.aln`](../src/xa_comp_mac.aln)
   - **Responsibility:** Module/context structs, 484 builtins across `src/xa_comp_mac.aln` (412) + `src/xa_comp_word.aln` (72), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
 - **n/a:**
@@ -235,7 +235,7 @@ The compiler source is organized into **201 modular `.aln` files** (181 core mod
   - **Module:** `src/xa_acr_compile_a64.aln`
   - **Responsibility:** AArch64 ACR compile pipeline
 
-The list above groups the main compiler modules by subsystem rather than listing all 201 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The list above groups the main compiler modules by subsystem rather than listing all 206 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
