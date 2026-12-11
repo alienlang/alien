@@ -455,6 +455,19 @@
                                              (cons (list (cat pfx ".p") p doff soff cnt) acc)))))
           (f8-overlap-specs-go (cdr bufs) (fx+ idx 1) rank new-w old-s old-w f2p acc)))))
 
+  ;; Opens shard at path, verifies its 64-bit payload checksum, runs body-fn with lid, and always closes lid.
+  (def- with-verified-shard! ((sess rt/RtSession) (path str) (ctx str)
+                              (body-fn (fn (i64) (pair sym any) (!io !net !try))))
+    -> bool (!io !net !try)
+    (let* ((open-r (must (ckpt-load-open! sess path) (cat ctx " open")))
+           (lid (nth 0 open-r))
+           (vr (ckpt-load-verify! sess lid))
+           (lr (if (eq (car vr) 'ok) (funcall body-fn lid) vr))
+           (cr (ckpt-load-close! sess lid)))
+      (must lr ctx)
+      (must cr (cat ctx " close"))
+      t))
+
   ;; Loads all overlapping slices from old shards [s, old-w) into this rank's F8Engine.
   (def- f8-load-shards-go! ((sess rt/RtSession) (dir str) (bufs (list f2/F8Buf)) (rank i64) (new-w i64)
                             (s i64) (old-w i64) (f2p bool)) -> bool (!io !net !try)
@@ -463,10 +476,9 @@
       (let ((specs (f8-overlap-specs-go bufs 0 rank new-w s old-w f2p nil)))
         (if (null specs)
           (f8-load-shards-go! sess dir bufs rank new-w (fx+ s 1) old-w f2p)
-          (let* ((open-r (must (ckpt-load-open! sess (cat dir "/shard_r" (str s) ".acpt")) "f8 load open"))
-                 (lid (nth 0 open-r)))
-            (must (ckpt-load-slice-many! sess lid specs) "f8 load slices")
-            (must (ckpt-load-close! sess lid) "f8 load close")
+          (progn
+            (with-verified-shard! sess (cat dir "/shard_r" (str s) ".acpt") "f8 load"
+                                  (lambda ((lid i64)) (ckpt-load-slice-many! sess lid specs)))
             (f8-load-shards-go! sess dir bufs rank new-w (fx+ s 1) old-w f2p))))))
 
   ;; Loads a DCP checkpoint saved at old-world onto this live F8Engine (supports bit-exact 8<->8, 8->4, 4->8).
@@ -476,20 +488,22 @@
            (new-w (f2/f8engine-world e))
            (f2p (eq (pt/ptopts-strategy (f2/f8engine-opts e)) 'fsdp2))
            (bufs (get (f2/f8engine-st e) "bufs"))
-           (ostate (get (f2/f8engine-st e) "state")))
+           (ostate (get (f2/f8engine-st e) "state"))
+           (src-r (if f2p -1 (fxmod rank old-world))))
       (if f2p
         (f8-load-shards-go! sess dir bufs rank new-w 0 old-world t)
-        (let* ((src-r (fxmod rank old-world))
-               (open-r (must (ckpt-load-open! sess (cat dir "/shard_r" (str src-r) ".acpt")) "ddp open"))
-               (lid (nth 0 open-r))
-               (specs (f8-overlap-specs-go bufs 0 rank new-w src-r old-world nil nil)))
-          (must (ckpt-load-slice-many! sess lid specs) "ddp load slices")
-          (must (ckpt-load-close! sess lid) "ddp close")))
-      ;; Load bit-exact optimizer state (step, beta1_pow, beta2_pow, scale, lr) from shard 0.
-      (let* ((or0 (must (ckpt-load-open! sess (cat dir "/shard_r0.acpt")) "open ostate"))
-             (lid0 (nth 0 or0)))
-        (must (ckpt-load-slice! sess lid0 "ostate" ostate 0 0 0) "load ostate")
-        (must (ckpt-load-close! sess lid0) "close ostate"))
+        (let ((specs (f8-overlap-specs-go bufs 0 rank new-w src-r old-world nil nil)))
+          (with-verified-shard! sess (cat dir "/shard_r" (str src-r) ".acpt") "ddp load"
+                                (lambda ((lid i64))
+                                  (let ((r1 (ckpt-load-slice-many! sess lid specs)))
+                                    (if (or (eq (car r1) 'err) (not (fx= src-r 0)))
+                                      r1
+                                      (ckpt-load-slice! sess lid "ostate" ostate 0 0 0)))))))
+      ;; Load bit-exact optimizer state (step, beta1_pow, beta2_pow, scale, lr) from verified shard 0.
+      (if (or f2p (not (fx= src-r 0)))
+        (with-verified-shard! sess (cat dir "/shard_r0.acpt") "load ostate"
+                              (lambda ((lid0 i64)) (ckpt-load-slice! sess lid0 "ostate" ostate 0 0 0)))
+        t)
       (f2/fsdp2-sync-shadows! e)))
 
   ;; Collects all live (p, m, v) + ostate handles of an F8Engine for checkpointless NCCL hot-broadcast.
@@ -559,17 +573,15 @@
       (must (ckpt-async-add-many! sess jid specs) "ql70 ckpt add")
       (must (ckpt-async-commit! sess jid) "ql70 ckpt commit")))
 
-  ;; Reloads this rank's full Qlora70Model trainable state (LoRA A/B + AdamW m/v + ostate) from disk shard.
+  ;; Reloads this rank's full Qlora70Model trainable state (LoRA A/B + AdamW m/v + ostate) from verified disk shard.
   (def eft-qlora70-load! ((sess rt/RtSession) (model ql70/Qlora70Model) (dir str)) -> bool (!io !net !try)
     (let* ((rank (ql70/qloramesh-rank (ql70/qlora70model-mesh model)))
            (path (cat dir "/qlora70_r" (str rank) ".acpt"))
            (specs (append (ql70-all-specs (ql70/qlora70model-layers model) nil)
                           (list (list "ostate" (ql70/qlora70model-ostate model) 0 0))))
-           (lspecs (to-load-specs specs nil))
-           (or0 (must (ckpt-load-open! sess path) "ql70 load open"))
-           (lid (nth 0 or0)))
-      (must (ckpt-load-slice-many! sess lid lspecs) "ql70 load slices")
-      (must (ckpt-load-close! sess lid) "ql70 load close")
+           (lspecs (to-load-specs specs nil)))
+      (with-verified-shard! sess path "ql70 load"
+                            (lambda ((lid i64)) (ckpt-load-slice-many! sess lid lspecs)))
       (ql70/qlora70-sync-shadows! sess model)))
 
   ;; Collects trainable LoRA + AdamW handles in one layer for batched NCCL hot-broadcast.
