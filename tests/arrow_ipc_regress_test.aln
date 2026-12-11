@@ -9,6 +9,7 @@
 ;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/arrow_ipc_regress_test.aln --run main
 (import arrow_ipc :as a)
 (import arrow_ipc_meta :as m)
+(import arrow_ipc_read :as rd)
 (import arrow_ipc_write :as w)
 (import arrow_ipc_dump :as d)
 (import arrow_ipc_lz4 :as z4)
@@ -356,6 +357,29 @@
          (lz4-rt? (cat (rep "A" 40) tail))
          (lz4-rt? off65535) (lz4-rt? off65536))))
 
+;; Hardening for BigInt i64-vec lanes in int-array-vec (widths 1/2/4) and direct read-frame/block-frame/validate-array bounds.
+(def- vec-bigint-and-frame-bounds? () -> bool
+  (let* ((xs (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 9223372036854775807)
+                                                     1 -9223372036854775808)
+                                       2 1152921504606846976)
+                          3 -1152921504606846977))
+         (lim (m/default-limits))
+         (bad-dict (m/make-dict 0 (m/TInt 0 t) (vec) 0))
+         (bad-arr (m/make-array (m/TNull) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) bad-dict)))
+    (and (r/err-p (w/int-array-vec (m/TInt 8 t) xs nil))
+         (r/err-p (w/int-array-vec (m/TInt 8 nil) xs nil))
+         (r/err-p (w/int-array-vec (m/TInt 16 t) xs nil))
+         (r/err-p (w/int-array-vec (m/TInt 16 nil) xs nil))
+         (r/err-p (w/int-array-vec (m/TInt 32 t) xs nil))
+         (r/err-p (w/int-array-vec (m/TInt 32 nil) xs nil))
+         (r/ok-p (w/int-array-vec (m/TInt 64 t) xs nil))
+         (r/err-p (rd/read-frame "abc" -4 3 lim))
+         (r/err-p (rd/read-frame "abc" 0 100 lim))
+         (r/err-p (rd/block-frame "abcdefgh" (m/make-block -8 8 0) 8 lim))
+         (r/err-p (rd/block-frame "abcdefgh" (m/make-block 0 8 -8) 8 lim))
+         (r/err-p (rd/block-frame "abcdefgh" (m/make-block 0 8 0) 100 lim))
+         (r/err-p (rd/validate-array bad-arr)))))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -372,7 +396,8 @@
                               (cons "R55 FlatBuffers overlap/alignment/width/root" (lambda () (r55-fb-hardening?)))
                               (cons "R55 Arrow dict-Null/validity-bounds/schema-body" (lambda () (r55-arrow-read-hardening?)))
                               (cons "R55 Arrow concat/builders/64MiB cap" (lambda () (r55-concat-and-builders?)))
-                              (cons "R55 LZ4 encoder offsets and boundaries" (lambda () (r55-lz4-edges?))))
+                              (cons "R55 LZ4 encoder offsets and boundaries" (lambda () (r55-lz4-edges?)))
+                              (cons "BigInt i64-vec lanes and frame bounds" (lambda () (vec-bigint-and-frame-bounds?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))
