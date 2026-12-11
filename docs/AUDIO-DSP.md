@@ -90,6 +90,11 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   <img alt="Alien Audio DSP Spectral and Voice Performance" src="assets/bench/audio-rt-voice-light.svg" width="390">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-phase3-dark.svg">
+  <img alt="Alien Audio DSP Neural RNNoise and Opus SIMD Performance" src="assets/bench/audio-rt-phase3-light.svg" width="390">
+</picture>
+
 - **Live Apple M4 Pro `[MAC]` highlights (`bench/audio_rt/results_mac_a64.json`, 48 kHz / 128 frames, 0-ULP vs reference; 5/5 direct NEON sweep vs JUCE 8.0.6 + physical Android 16 `SM-S721U1` 7/7 0-ULP pass)**:
   - `W1 biquad8`: `1.34 us` direct NEON (`1,985x` RT, `2.67x` faster than JUCE 8.0.6 `3.59 us`, beats bare C++ scalar `1.39 us` and ties `-ffast-math` `1.34 us`) and `1.28 us` freestanding C11 (`2,081x` RT, `2.81x` JUCE, beats both bare C++ scalar `1.41 us` and `-ffast-math` `1.36 us`).
   - `W2 svf16`: `0.89 us` direct NEON (`2,994x` RT, `2.32x` faster than JUCE 8.0.6 `2.06 us`, `1.65x` faster than C++ scalar `1.47 us`, beats Clang C11 `0.92 us`) and `0.92 us` freestanding C11 (`2,893x` RT).

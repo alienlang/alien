@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 526" width="390" height="526" role="img" aria-label="Alien Audio DSP Neural RNNoise and Opus SIMD Performance">
+  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>
+  <rect x="0" y="0" width="390" height="526" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="16" y="30" font-size="18.0" font-weight="700" fill="#f0f6fc">Alien Audio DSP: Neural &amp; Opus</text>
+  <text x="16" y="51" font-size="13.5" fill="#8b949e">W8b Neural NS vs xiph/rnnoise &amp; Opus vs libopus</text>
+  <text x="16" y="69" font-size="13.5" fill="#8b949e">48 kHz real-time; lower us/frame is faster</text>
+  <text x="16" y="103" font-size="15.0" font-weight="700" fill="#f0f6fc">RNNoise x64 Direct AVX2</text>
+  <rect x="246" y="87" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="102" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">1.68x vs C</text>
+  <rect x="16" y="112" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="112" width="110" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="126" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien: 95.62 us</text>
+  <rect x="16" y="136" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="136" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="149" font-size="14.5" fill="#8b949e">xiph C: 160.26 us</text>
+  <text x="16" y="185" font-size="15.0" font-weight="700" fill="#f0f6fc">RNNoise Linux C11</text>
+  <rect x="246" y="169" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="184" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">3.05x vs C</text>
+  <rect x="16" y="194" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="194" width="60" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="208" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien: 52.62 us</text>
+  <rect x="16" y="218" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="218" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="231" font-size="14.5" fill="#8b949e">xiph C: 160.26 us</text>
+  <text x="16" y="267" font-size="15.0" font-weight="700" fill="#f0f6fc">RNNoise Browser Wasm32</text>
+  <rect x="246" y="251" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="266" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">2.45x vs C</text>
+  <rect x="16" y="276" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="276" width="75" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="290" font-size="14.5" font-weight="700" fill="#f0f6fc">Wasm: 65.31 us</text>
+  <rect x="16" y="300" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="300" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="313" font-size="14.5" fill="#8b949e">xiph C: 160.26 us</text>
+  <text x="16" y="349" font-size="15.0" font-weight="700" fill="#f0f6fc">RNNoise M4 Pro NEON</text>
+  <rect x="246" y="333" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="348" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">1.51x vs C</text>
+  <rect x="16" y="358" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="358" width="122" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="372" font-size="14.5" font-weight="700" fill="#f0f6fc">NEON: 53.00 us</text>
+  <rect x="16" y="382" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="382" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="395" font-size="14.5" fill="#8b949e">xiph C: 80.00 us</text>
+  <text x="16" y="431" font-size="15.0" font-weight="700" fill="#f0f6fc">Opus SILK 16k Resamp</text>
+  <rect x="246" y="415" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="430" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">1.62x libopus</text>
+  <rect x="16" y="440" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="440" width="114" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="454" font-size="14.5" font-weight="700" fill="#f0f6fc">x64: 2.47 us</text>
+  <rect x="16" y="464" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="464" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="477" font-size="14.5" fill="#8b949e">libopus: 3.99 us</text>
+  <text x="16" y="510" font-size="13.5" fill="#8b949e">Source: bench/audio_rt/results*.json (83.1 dB SNR)</text>
+</svg>
