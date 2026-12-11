@@ -8,7 +8,7 @@ import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_workl
 import { buildAppCompactFrame, buildBrowserSubFrame } from './desktop_worker.mjs';
 import {
   isSafeInt, detectFramedRo, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom, defaultWinGeom,
+  clampWindowBounds, computeMaximizeGeom, defaultWinGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim,
   maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
   handleCanvasPointerForShim, handleRoutedKeyForShim,
@@ -28,10 +28,11 @@ import {
 } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
+import { createV2Shell } from './desktop_v2_shell.mjs';
 
 export {
   isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom,
+  clampWindowBounds, computeMaximizeGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl,
   OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
   WasmDesktopKernel, PresentationGate, mountRecoveryControls,
@@ -87,6 +88,7 @@ export class DesktopHostShim {
     this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
     this.alienVault = new AlienVaultBridge({ manifest: this.manifest });
     this.fsSync = new AlienFsSyncBridge({ manifest: this.manifest });
+    this.v2Shell = createV2Shell(this, opts);
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -124,15 +126,18 @@ export class DesktopHostShim {
   }
   _appExec(ep, op, args) { return this.kernel.execJson({ ep, inc: 1, dom: ep, gen: 1, req_id: this.appReqIds[ep]++, body: JSON.stringify({ op, args }) }); }
   _nextHostNowMs(minMs) {
-    const wall = typeof performance?.now === 'function' ? Math.floor(performance.now()) + 1000 : (this._lastHostNowMs + 1);
     const kNow = this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0;
-    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : wall, Math.max(this._lastHostNowMs, kNow) + 1));
+    const pNow = typeof performance?.now === 'function' ? Math.floor(performance.now()) : 0;
+    if (!isSafeInt(this._perfDelta)) this._perfDelta = pNow - Math.max(this._lastHostNowMs, kNow);
+    const mono = typeof performance?.now === 'function' ? (pNow - this._perfDelta) : (this._lastHostNowMs + 1);
+    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : mono, Math.max(this._lastHostNowMs, kNow) + 1));
   }
   tickHost() {
     if (this.halted) return { ok: false, code: 'ERR_STATE' };
     const now = this._nextHostNowMs();
-    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
-    // Keep live kernel watchdog_ms synced while browser is responsive (zero weakening of the 1000 ms stall fence).
+    if (!isSafeInt(this._wallDelta)) this._wallDelta = Date.now() - now;
+    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: Math.max(now, Date.now() - this._wallDelta) }));
+    if (r?.locked && !this.locked) { this.locked = true; this._presentFromKernel?.(r); }
     if (r?.ok && this.fsMode === 'live' && !this.locked && !this.framedRo && !this.halted) this._afs('shim:inspector', 'afs_telemetry', {});
     return r;
   }
@@ -309,10 +314,10 @@ export class DesktopHostShim {
     return this.fsBridge.runMutatingOp(fn, opts);
   }
   _afs(port, op, args) {
-    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: this._nextHostNowMs() });
+    const now = this._nextHostNowMs(), wall = isSafeInt(this._wallDelta) ? Math.max(now, Date.now() - this._wallDelta) : now;
+    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: now, wallMs: wall });
     return this.locked || this.framedRo || this.halted ? null : this.kernel.deliverAppFs(reply);
   }
-  // Production AlienFiles write: a durable note in Space 2 through the bridge's write-ahead, fail-stop mutation queue.
   saveLiveNote(text = 'note') {
     if (this.fsMode !== 'live' || this.locked || this.framedRo) return Promise.resolve({ ok: false, code: 'ERR_STATE' });
     const label = `note_${Date.now() % 1000000}.md`, payload_hex = [...new TextEncoder().encode(String(text).slice(0, 512))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -361,7 +366,7 @@ export class DesktopHostShim {
   bootDesktop(w, h, nowMs) {
     return this._guardKernel(() => {
       this.authEpoch++; this.deferredRender = null; this.overlayPress = null; this._overlayOpenSubId = 0; this.savedWindowGeoms.clear(); this.bumpUiFence('boot');
-      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._perfDelta = this._wallDelta = null, this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
       const bid = this._nextUiBootId++;
       this.lastBoot = this.kernel.boot(bid, { w, h, now_ms: t, framed_ro: this.framedRo, fs_mode: this.fsMode });
       this.kernel.bindAppPort('shim:files', { ep: 'alien-files' });
@@ -453,7 +458,7 @@ export class DesktopHostShim {
   unlockWithFixture(passphrase, nowMs) {
     if (this.framedRo || this.halted) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
-      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._perfDelta = this._wallDelta = null, this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
       const r = this.kernel.execHostCtrl({ op: 'host_unlock', passphrase, now_ms: t });
       if (r.ok) {
         this.deferredRender = null; this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
@@ -977,6 +982,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }));
       bindTrusted('btn-fs-lab', () => toggleDrawer(fsLabPanel, 'btn-fs-lab', 'alien-files', () => {
         if (!fsLabMounted) { fsLabCtrl = mountFsLabPanel(fsLabPanel, shim, shim.fsSync, { onClose: () => { syncPanelBtn('btn-fs-lab', false); syncDockedLayout(true); } }); fsLabMounted = true; }
+      shim.v2Shell?.bindDom(document);
       }));
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
