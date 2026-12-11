@@ -215,8 +215,9 @@ struct AdmDbHandle {
         char name[64];
         int64_t slot_tok;
     } mapped_segs[ADM_MAX_SEG_META];
-    uint32_t mapped_seg_count;
+    _Atomic uint32_t mapped_seg_count;
     _Atomic bool ckpt_cancel_req;
+    _Atomic uint32_t ckpt_phase; /* 0 = idle, 1 = cancellable, 2 = publishing */
 };
 
 typedef int64_t (*AdmExtCallFn)(AdmShell *sh, void *arg);
@@ -237,7 +238,7 @@ struct AdmShell {
     /* R1 direct per-thread handle ops (used when native engine is linked instead of serve_loop). */
     bool use_r1_direct;
     bool direct_caller_mode;
-    bool mmap_enabled;
+    _Atomic bool mmap_enabled;
     pthread_t owner_tid;
     int64_t (*r1_open)(void);
     int64_t (*r1_step)(int64_t h, void *req_ptr, int64_t req_len);
@@ -450,22 +451,6 @@ static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_sta
     }
     uint32_t want_crc = adm_get_le32(resp + len - 4u);
     if (want_crc != adm_crc32c(resp, len - 4u)) {
-        return false;
-    }
-    *out_status = adm_get_le32(resp + 12);
-    cur->p = resp + 16;
-    cur->len = len - 20u;
-    cur->pos = 0u;
-    return true;
-}
-
-/* Parse an internal in-process R1 scratch ADMR header without redundant software CRC32C. */
-static bool parse_admr_header_r1_internal(const uint8_t *resp, size_t len, uint32_t *out_status, AdmMvCur *cur) {
-    if (resp == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMR_MAX_BYTES) {
-        return false;
-    }
-    if (memcmp(resp, "ADMR", 4u) != 0 || adm_get_le32(resp + 4) != ADM_ADMP_VERSION ||
-        adm_get_le32(resp + 8) != (uint32_t)len) {
         return false;
     }
     *out_status = adm_get_le32(resp + 12);
@@ -1060,7 +1045,7 @@ static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
     arg.flags = ADM_EXT_BYTES_REVOKE_QUAR;
     int64_t rc = 0;
     int32_t cst = shell_call_ext(db->shell, ext_cb_force_revoke_tag, &arg, &rc);
-    db->mapped_seg_count = 0u;
+    atomic_store_explicit(&db->mapped_seg_count, 0u, memory_order_release);
     if (cst != ADM_OK || rc != 0) {
         unmap_quarantine_mark(db->store_h.enc_name, db->store_h.ed_id);
         adm_store_mark_unmap_quarantine(&db->shell->store, db->store_h.enc_name, db->store_h.ed_id);
@@ -1179,10 +1164,12 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
 
 /* Record a mapped segment token on db->mapped_segs; fails closed (returns false) if 448-entry cap is full (Opus L20). */
 static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot_tok) {
-    if (db == NULL || name == NULL || slot_tok <= 0 || db->mapped_seg_count >= ADM_MAX_SEG_META) {
+    uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
+    if (db == NULL || name == NULL || slot_tok <= 0 || cur_n >= ADM_MAX_SEG_META) {
         return false;
     }
-    uint32_t idx = db->mapped_seg_count++;
+    uint32_t idx = cur_n;
+    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     snprintf(db->mapped_segs[idx].name, sizeof(db->mapped_segs[idx].name), "%s", name);
     db->mapped_segs[idx].slot_tok = slot_tok;
     return true;
@@ -1191,10 +1178,11 @@ static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot
 /* Revoke and remove one mapped segment by name BEFORE unlinkat (S6 invariant).
  * Requires cst == ADM_OK && rrc == 0 before removing entry or permitting unlink (Opus M10; Sol #3). */
 static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
-    if (db == NULL || name == NULL || db->mapped_seg_count == 0u) {
+    uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
+    if (db == NULL || name == NULL || cur_n == 0u) {
         return ADM_OK;
     }
-    for (uint32_t i = 0u; i < db->mapped_seg_count; i++) {
+    for (uint32_t i = 0u; i < cur_n; i++) {
         if (strcmp(db->mapped_segs[i].name, name) == 0) {
             ExtRevokeOneArg rarg;
             rarg.slot_tok = db->mapped_segs[i].slot_tok;
@@ -1209,8 +1197,8 @@ static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
                 }
                 return ADM_ERR_UNMAP_FAILED;
             }
-            db->mapped_segs[i] = db->mapped_segs[db->mapped_seg_count - 1u];
-            db->mapped_seg_count--;
+            db->mapped_segs[i] = db->mapped_segs[cur_n - 1u];
+            atomic_store_explicit(&db->mapped_seg_count, cur_n - 1u, memory_order_release);
             return ADM_OK;
         }
     }
@@ -1718,7 +1706,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         sh->ops = *ops;
         sh->use_r1_direct = false;
         sh->direct_caller_mode = false;
-        sh->mmap_enabled = false;
+        atomic_init(&sh->mmap_enabled, false);
     } else {
 #ifndef ADM_NO_NATIVE_ENGINE
         sh->ops.lib_init = alien_lib_init;
@@ -1738,7 +1726,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         sh->r1_close = adm_close_r1;
         sh->use_r1_direct = true;
         sh->direct_caller_mode = direct_caller;
-        sh->mmap_enabled = true;
+        atomic_init(&sh->mmap_enabled, true);
         sh->owner_tid = pthread_self();
 #else
         (void)direct_caller;
@@ -2073,22 +2061,22 @@ int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled) {
         return ADM_ERR_BAD_ARG;
     }
     /* Legacy adm_serve_loop strictly stays at mmap_enabled = false (Design section 1.2). */
-    shell->mmap_enabled = (shell->use_r1_direct && enabled);
+    atomic_store_explicit(&shell->mmap_enabled, (shell->use_r1_direct && enabled), memory_order_release);
     return ADM_OK;
 }
 
 bool adm_shell_mmap_enabled(const AdmShell *shell) {
-    return (shell != NULL) ? shell->mmap_enabled : false;
+    return (shell != NULL) ? atomic_load_explicit(&shell->mmap_enabled, memory_order_acquire) : false;
 }
 
 void adm_db_request_ckpt_cancel(AdmDbHandle *h) {
-    if (h != NULL) {
+    if (h != NULL && atomic_load_explicit(&h->ckpt_phase, memory_order_acquire) != 2u) {
         atomic_store_explicit(&h->ckpt_cancel_req, true, memory_order_release);
     }
 }
 
 uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h) {
-    return (h != NULL) ? h->mapped_seg_count : 0u;
+    return (h != NULL) ? atomic_load_explicit(&h->mapped_seg_count, memory_order_acquire) : 0u;
 }
 
 static int32_t map_seal_err(int64_t rc) {
@@ -2678,7 +2666,9 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     db->slot_reserved = true;
     db->reserved_bytes = stage1;
     db->db_incarnation_tag = atomic_fetch_add_explicit(&g_next_db_incarnation, 1u, memory_order_relaxed) + 1u;
+    atomic_init(&db->mapped_seg_count, 0u);
     atomic_init(&db->ckpt_cancel_req, false);
+    atomic_init(&db->ckpt_phase, 0u);
     if (shell->use_r1_direct && seal_cfg == NULL) {
         /* 0 (or -1) = follow shell default, 1 = force on, 2 = force off (Opus M17; Sol #23). */
         if (open_opts != NULL && open_opts->mmap_override == 2) {
@@ -2686,7 +2676,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         } else if (open_opts != NULL && open_opts->mmap_override == 1) {
             db->mmap_active = true;
         } else {
-            db->mmap_active = shell->mmap_enabled;
+            db->mmap_active = atomic_load_explicit(&shell->mmap_enabled, memory_order_acquire);
         }
     } else {
         db->mmap_active = false;
@@ -3132,7 +3122,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         }
         /* Fast zero-copy POSIX mmap path for immutable plaintext ADRS/ADMF segments in R1 direct mode. */
         if (fk == 0 && db->mmap_active && !db->sealed &&
-            db->mapped_seg_count < ADM_MAX_SEG_META &&
+            atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) < ADM_MAX_SEG_META &&
             (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH) &&
             fsz >= ADM_ADMS_MIN_BYTES && fsz <= ADM_ADMS_MAX_FILE_BYTES) {
             ExtMapAttachArg marg;
@@ -4194,16 +4184,40 @@ static void notify_persist_failed(AdmDbHandle *h) {
 static int32_t send_op_scratch(AdmDbHandle *h, uint32_t op, const AdmBuf *body,
                                uint8_t **out_resp, size_t *out_len, uint32_t *out_status,
                                AdmMvCur *out_cur) {
-    AdmBuf msg;
-    abuf_init(&msg, body->len + 32u);
-    if (!build_admq(&msg, op, body)) {
-        abuf_free(&msg);
+    if (body == NULL || body->oom || (body->len > 0u && body->data == NULL) ||
+        body->len > body->cap || body->len > ADM_ADMQ_MAX_BYTES - 20u) {
         return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    uint8_t stack_buf[256];
+    const uint8_t *send_p = NULL;
+    size_t send_n = 0u;
+    AdmBuf msg;
+    bool use_heap = false;
+    if (body->len <= sizeof(stack_buf) - 20u) {
+        size_t total = 16u + body->len + 4u;
+        memcpy(stack_buf, "ADMQ", 4u);
+        adm_put_le32(stack_buf + 4u, ADM_ADMP_VERSION);
+        adm_put_le32(stack_buf + 8u, (uint32_t)total);
+        adm_put_le32(stack_buf + 12u, op);
+        if (body->len > 0u) memcpy(stack_buf + 16u, body->data, body->len);
+        uint32_t crc = adm_crc32c(stack_buf, 16u + body->len);
+        adm_put_le32(stack_buf + 16u + body->len, crc);
+        send_p = stack_buf;
+        send_n = total;
+    } else {
+        use_heap = true;
+        abuf_init(&msg, body->len + 20u);
+        if (!build_admq(&msg, op, body)) {
+            abuf_free(&msg);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        send_p = msg.data;
+        send_n = msg.len;
     }
     uint8_t *resp = NULL;
     size_t rlen = 0u;
-    int32_t st = engine_exec_and_read_scratch(h, msg.data, msg.len, &resp, &rlen);
-    abuf_free(&msg);
+    int32_t st = engine_exec_and_read_scratch(h, send_p, send_n, &resp, &rlen);
+    if (use_heap) abuf_free(&msg);
     if (st != ADM_OK) {
         return st;
     }
@@ -4294,10 +4308,12 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         h->appended_lsn = (uint64_t)lsn;
     }
 
-    AdmBuf body;
-    abuf_init(&body, 32u);
-    mv_put_list(&body, 1u);
-    mv_put_int(&body, lsn);
+    uint8_t body_arr[16];
+    body_arr[0] = 7u;
+    adm_put_le32(body_arr + 1u, 1u);
+    body_arr[5] = 3u;
+    adm_put_le64(body_arr + 6u, (uint64_t)lsn);
+    AdmBuf body = { body_arr, 14u, sizeof(body_arr), false };
 
     uint8_t *pub_resp = NULL;
     size_t pub_len = 0u;
@@ -4305,11 +4321,9 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
     AdmMvCur cur;
     st = send_op_scratch(h, ADM_OP_PERSISTED, &body, &pub_resp, &pub_len, &admr_st, &cur);
     if (st != ADM_OK) {
-        abuf_free(&body);
         return st;
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
-        abuf_free(&body);
         if (out_pub_resp != NULL && out_pub_len != NULL) {
             *out_pub_resp = pub_resp;
             *out_pub_len = pub_len;
@@ -4325,7 +4339,6 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         uint64_t new_flushed = prev_flushed;
         st = (int32_t)adm_store_handle_flush_log(&h->store_h, h->active_log_seq, &new_flushed);
         if (st != ADM_OK) {
-            abuf_free(&body);
             notify_persist_failed(h);
             if (prev_flushed < h->appended_lsn) {
                 invoke_dur_lost_cb(h, prev_flushed + 1u, h->appended_lsn);
@@ -4339,11 +4352,9 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
 
         st = send_op_scratch(h, ADM_OP_FLUSHED, &body, &pub_resp, &pub_len, &admr_st, &cur);
         if (st != ADM_OK) {
-            abuf_free(&body);
             return st;
         }
         if (admr_st != ADM_ADMR_STATUS_OK) {
-            abuf_free(&body);
             if (out_pub_resp != NULL && out_pub_len != NULL) {
                 *out_pub_resp = pub_resp;
                 *out_pub_len = pub_len;
@@ -4357,7 +4368,6 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
         }
     }
 
-    abuf_free(&body);
     if (out_pub_resp != NULL) *out_pub_resp = pub_resp;
     if (out_pub_len != NULL) *out_pub_len = pub_len;
     return ADM_OK;
@@ -4397,10 +4407,7 @@ int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t wr
     }
     uint32_t admr_st = 999u;
     AdmMvCur cur;
-    bool hdr_ok = h->shell->use_r1_direct
-        ? parse_admr_header_r1_internal(wresp, wlen, &admr_st, &cur)
-        : parse_admr_header(wresp, wlen, &admr_st, &cur);
-    if (!hdr_ok) {
+    if (!parse_admr_header(wresp, wlen, &admr_st, &cur)) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_BAD_RECORD;
     }
@@ -4941,7 +4948,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
          * if replacement backing cannot be admitted! */
         if (st == ADM_OK && h->mmap_active && written_seg_len >= ADM_ADMS_MIN_BYTES &&
             written_seg_len <= ADM_ADMS_MAX_FILE_BYTES) {
-            if (h->mapped_seg_count >= ADM_MAX_SEG_META) {
+            if (atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) >= ADM_MAX_SEG_META) {
                 st = ADM_ERR_CAPACITY_EXCEEDED;
             } else {
                 ExtMapAttachArg marg;
@@ -5009,7 +5016,9 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     }
 
     /* Final pre-manifest cancel check immediately before writing manifest slot (Sol #15). */
+    atomic_store_explicit(&h->ckpt_phase, 2u, memory_order_release);
     if (atomic_exchange_explicit(&h->ckpt_cancel_req, false, memory_order_acq_rel)) {
+        atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
         free(man_copy);
         abuf_free(&body);
         abandon_checkpoint_locked(h, seg_name, (reg_name_n > 0u) ? reg_name : NULL, false);
@@ -5020,6 +5029,8 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     /* Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
      * Any pending mapping is already tracked in h->mapped_segs and will be force-revoked on close/drain. */
     st = (int32_t)adm_store_handle_write_manifest_slot(&h->store_h, (int)tslot, man_copy, man_bytes_n);
+    atomic_store_explicit(&h->ckpt_phase, 0u, memory_order_release);
+    atomic_store_explicit(&h->ckpt_cancel_req, false, memory_order_release);
     free(man_copy);
     if (st != ADM_OK) {
         body.len = 0u;
