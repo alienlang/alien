@@ -581,7 +581,7 @@
           ((or (fx= b 92) (fx< b 32)) -2)
           (t (scan-str-raw s (fx+ i 1) n))))))
 
-  ;; Parse JSON string with escapes starting at i (inside quotes); returns Ok(str . next-pos).
+  ;; Parse JSON string with escapes starting at i (inside quotes); pure self-tail loop (O(1) Wasm32 stack).
   (def- parse-str-esc ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) dbt/DbErr)
     (if (fx>= i n)
       (res/Err (dbt/DbErrSql "jsonb: unterminated string"))
@@ -589,42 +589,40 @@
         (cond
           ((fx= b 34) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
           ((fx< b 32) (res/Err (dbt/DbErrSql "jsonb: unescaped control char in string")))
-          ((fx= b 92) (parse-str-bs s (fx+ i 1) n sb))
+          ((fx= b 92)
+           (let ((j (fx+ i 1)))
+             (if (fx>= j n)
+               (res/Err (dbt/DbErrSql "jsonb: truncated escape"))
+               (let ((e (byte s j)))
+                 (cond
+                   ((fx= e 34) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 34)))
+                   ((fx= e 92) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 92)))
+                   ((fx= e 47) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 47)))
+                   ((fx= e 98) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 8)))
+                   ((fx= e 102) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 12)))
+                   ((fx= e 110) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 10)))
+                   ((fx= e 114) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 13)))
+                   ((fx= e 116) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 9)))
+                   ((fx= e 117)
+                    (let ((cp (parse-hex4 s (fx+ j 1) n)))
+                      (cond
+                        ((fx< cp 0)
+                         (res/Err (dbt/DbErrSql "jsonb: invalid \\u escape")))
+                        ((and (fx>= cp 55296) (fx<= cp 56319))
+                         (if (and (fx<= (fx+ j 11) n)
+                                  (fx= (byte s (fx+ j 5)) 92)
+                                  (fx= (byte s (fx+ j 6)) 117))
+                           (let ((lo (parse-hex4 s (fx+ j 7) n)))
+                             (if (and (fx>= lo 56320) (fx<= lo 57343))
+                               (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                                 (parse-str-esc s (fx+ j 11) n (push-utf8! sb full)))
+                               (res/Err (dbt/DbErrSql "jsonb: invalid low surrogate"))))
+                           (res/Err (dbt/DbErrSql "jsonb: unpaired high surrogate"))))
+                        ((and (fx>= cp 56320) (fx<= cp 57343))
+                         (res/Err (dbt/DbErrSql "jsonb: unpaired low surrogate")))
+                        (t (parse-str-esc s (fx+ j 5) n (push-utf8! sb cp))))))
+                   (t (res/Err (dbt/DbErrSql "jsonb: unknown escape"))))))))
           (t (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-  ;; Handle one backslash escape sequence inside a JSON string.
-  (def- parse-str-bs ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) dbt/DbErr)
-    (if (fx>= i n)
-      (res/Err (dbt/DbErrSql "jsonb: truncated escape"))
-      (let ((e (byte s i)))
-        (cond
-          ((fx= e 34) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 34)))
-          ((fx= e 92) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 92)))
-          ((fx= e 47) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 47)))
-          ((fx= e 98) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 8)))
-          ((fx= e 102) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 12)))
-          ((fx= e 110) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 10)))
-          ((fx= e 114) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 13)))
-          ((fx= e 116) (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb 9)))
-          ((fx= e 117)
-           (let ((cp (parse-hex4 s (fx+ i 1) n)))
-             (cond
-               ((fx< cp 0)
-                (res/Err (dbt/DbErrSql "jsonb: invalid \\u escape")))
-               ((and (fx>= cp 55296) (fx<= cp 56319))
-                (if (and (fx<= (fx+ i 11) n)
-                         (fx= (byte s (fx+ i 5)) 92)
-                         (fx= (byte s (fx+ i 6)) 117))
-                  (let ((lo (parse-hex4 s (fx+ i 7) n)))
-                    (if (and (fx>= lo 56320) (fx<= lo 57343))
-                      (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
-                        (parse-str-esc s (fx+ i 11) n (push-utf8! sb full)))
-                      (res/Err (dbt/DbErrSql "jsonb: invalid low surrogate"))))
-                  (res/Err (dbt/DbErrSql "jsonb: unpaired high surrogate"))))
-               ((and (fx>= cp 56320) (fx<= cp 57343))
-                (res/Err (dbt/DbErrSql "jsonb: unpaired low surrogate")))
-               (t (parse-str-esc s (fx+ i 5) n (push-utf8! sb cp))))))
-          (t (res/Err (dbt/DbErrSql "jsonb: unknown escape")))))))
 
   ;; Parse a JSON string starting at opening quote index i; returns Ok(unescaped . next-pos).
   ;; Rejects invalid UTF-8 (raw or via escapes) so every parsed document passes jsonb-from-u8-vec validation.
@@ -1186,12 +1184,20 @@
              (el (sub s eoff (fx+ eoff (node-byte-len s eoff)))))
         (arr-extract-elems s off (fx+ i 1) cnt (cons el acc)))))
 
-  ;; Replace element at index idx in list xs with new-el.
-  (def- list-replace-at ((xs (list str)) (idx i64) (new-el str)) -> (list str)
+  ;; Prepend reversed prefix rev onto tail (tail-recursive, O(1) stack).
+  (def- rev-append-str ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-append-str (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive prefix scan replacing element at index idx with new-el.
+  (def- list-replace-acc ((xs (list str)) (idx i64) (new-el str) (rev (list str))) -> (list str)
     (cond
-      ((null xs) nil)
-      ((fx= idx 0) (cons new-el (cdr xs)))
-      (t (cons (car xs) (list-replace-at (cdr xs) (fx- idx 1) new-el)))))
+      ((null xs) (reverse rev))
+      ((fx= idx 0) (rev-append-str rev (cons new-el (cdr xs))))
+      (t (list-replace-acc (cdr xs) (fx- idx 1) new-el (cons (car xs) rev)))))
+
+  ;; Replace element at index idx in list xs with new-el (O(1) stack).
+  (def- list-replace-at ((xs (list str)) (idx i64) (new-el str)) -> (list str)
+    (list-replace-acc xs idx new-el nil))
 
   ;; Remove key k from a (key . val) list.
   (def- kvs-remove ((kvs (list (pair str str))) (k str) (acc (list (pair str str))))
