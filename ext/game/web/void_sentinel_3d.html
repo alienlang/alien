@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <meta name="theme-color" content="#040814" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="../manifest.webmanifest" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self';" />
   <title>Void Sentinel 3D -- AlienGames</title>
   <link rel="stylesheet" href="../assets/alien_game_ui.css" />
@@ -102,19 +105,19 @@
       } catch (_) {}
     }
 
-    let keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 0.5, ptrY = 0.72;
+    let keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 460, wasmBytes = null;
     let mutWorker = null, mutReady = false, mutInitPromise = null, mutActive = false, mutBusy = false, mutReqId = 0, mutEpoch = 0, latestCompileId = 0, pendingAgov = null;
 
-    function toNorm(ev) {
+    function toVirtual(ev) {
       const r = canvas.getBoundingClientRect();
-      return [(ev.clientX - r.left) / Math.max(1, r.width), (ev.clientY - r.top) / Math.max(1, r.height)];
+      return [((ev.clientX - r.left) / Math.max(1, r.width)) * 360, ((ev.clientY - r.top) / Math.max(1, r.height)) * 640];
     }
-    canvas.addEventListener('pointerdown', (ev) => { ensureAudioRt(); const [x, y] = toNorm(ev); ptrX = x; ptrY = y; ptrDown = true; });
-    canvas.addEventListener('pointermove', (ev) => { if (!ptrDown) return; const [x, y] = toNorm(ev); ptrX = x; ptrY = y; });
+    canvas.addEventListener('pointerdown', (ev) => { ensureAudioRt(); const [x, y] = toVirtual(ev); ptrX = x; ptrY = y; ptrDown = true; });
+    canvas.addEventListener('pointermove', (ev) => { if (!ptrDown) return; const [x, y] = toVirtual(ev); ptrX = x; ptrY = y; });
     window.addEventListener('pointerup', () => { ptrDown = false; });
     window.addEventListener('pointercancel', () => { ptrDown = false; });
 
-    const KEY_MAP = { ArrowLeft: 1, KeyA: 1, ArrowRight: 2, KeyD: 2, ArrowUp: 4, KeyW: 4, ArrowDown: 8, KeyS: 8 };
+    const KEY_MAP = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, Space: 16 };
     window.addEventListener('keydown', (ev) => {
       ensureAudioRt();
       if (document.activeElement === agmpCode) return;
@@ -184,11 +187,17 @@
 
     btnApply.addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });
     btnReset.addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = false; mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default Boss AI restored.'; });
-    btnRestart.addEventListener('click', () => { mutEpoch++; pendingAgov = null; host.resetParamsToDefault(); host.ex && host.ex.ag_init(90210, 360, 640); });
+    btnRestart.addEventListener('click', () => {
+      mutEpoch++; latestCompileId = 0; mutActive = false; mutBusy = false; pendingAgov = null;
+      audio.resetDedupe(0, -1); host.lastSfxCommit.seq = -1;
+      if (wasmBytes) { host.seed = 90210; host.boot(wasmBytes, 'void_sentinel_3d-v1').catch(() => {}); }
+      agmpStatus.textContent = 'Arena restarted with default Boss AI.';
+    });
 
     async function main() {
       const resp = await fetch('./void_sentinel_3d.wasm');
       const bytes = new Uint8Array(await resp.arrayBuffer());
+      wasmBytes = bytes;
       host.seed = 90210;
       await host.boot(bytes, 'void_sentinel_3d-v1');
       statusText.textContent = `Void Sentinel 3D (${(bytes.byteLength / 1024).toFixed(1)} KiB zero-import Wasm + WebGL2 Z-Buffer & Point Light)`;

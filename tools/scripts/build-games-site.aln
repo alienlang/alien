@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/build-games-site.aln -- Builds zero-server AlienGames Wasm32 showcase site
 ;;; into build/games-site/ (or custom output dir via --out <dir>).
-;;; Compiles all 7 games (plasma_rift, hyperion_3d, saucer_breaker, nebula_drop, swarm_gliese,
-;;; kepler_dash, titan_defense), alien_games_livec.wasm, and audited adsp_game_sfx.unshared.wasm.
+;;; Compiles all 9 games (plasma_rift, hyperion_3d, aether_drift_3d, void_sentinel_3d, saucer_breaker,
+;;; nebula_drop, swarm_gliese, kepler_dash, titan_defense), alien_games_livec.wasm, and audited adsp_game_sfx.unshared.wasm.
 
 (import sh :as sh)
 
