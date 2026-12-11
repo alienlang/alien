@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -199,15 +199,21 @@ func alNarrow[T any](x any) T {
 }
 
 // Scan string literal state across [i, end)
+// Tail-recursive counter for leading ASCII spaces on a line.
+// local
+func xafCountLeadSpacesLoop(s string, i int64, n int64, acc int64) int64 {
+	if (i >= n) {
+		return acc
+	} else if (alAt(s, i) == 32) {
+		return xafCountLeadSpacesLoop(s, alWrap((i + 1)), n, alWrap((acc + 1)))
+	} else {
+		return acc
+	}
+}
+
 // Count leading ASCII space characters on a line to compute relative indentation shifts.
 func xafCountLeadSpaces(s any, i any, n any) any {
-	if (i >= n) {
-		return 0
-	} else if (alAt(s, i) == 32) {
-		return alWrap((1 + xafCountLeadSpaces(s, alWrap((i + 1)), n)))
-	} else {
-		return 0
-	}
+	return xafCountLeadSpacesLoop(s, i, n, 0)
 }
 
 // Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
