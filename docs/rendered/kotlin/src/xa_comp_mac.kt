@@ -1077,6 +1077,12 @@ fun xaBuiltinInfoE(name: Any?): Any? {
         name == "ext-bytes-f32-dot-batch" -> {
             return listOf(9L, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch")
         }
+        name == "ext-bytes-f32-certify-slab" -> {
+            return listOf(5L, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab")
+        }
+        name == "ext-bytes-f32-beam-search" -> {
+            return listOf(4L, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search")
+        }
         else -> {
             return null
         }
@@ -5110,7 +5116,7 @@ fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
         (argc == 3L && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != null) -> {
             return "bool"
         }
-        (argc == 5L && hname == "ffi-memeq") -> {
+        (argc == 5L && xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab") != null) -> {
             return "bool"
         }
         argc == 1L -> {
@@ -5236,7 +5242,7 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 7L && xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge") != null) ||
                     (argc == 10L && xaStrIn(hname, "f32-beam-step", "f32-beam-search") != null) ||
                     (argc == 6L && xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows") != null) ||
-                    (argc == 4L && hname == "f64-beam-reset") ||
+                    (argc == 4L && xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search") != null) ||
                     (argc == 2L && hname == "f64-beam-pop") ||
                     (argc == 3L && hname == "f64-beam-sort")) -> {
                     return "f64-vec"

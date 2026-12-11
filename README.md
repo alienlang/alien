@@ -79,7 +79,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#6-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="6. Database (AlienDB)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#6-database-aliendb">6. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#6-database-aliendb">6. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="docs/ALIEN-DB-MOBILE-GUIDE.md">Mobile</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a> · <a href="docs/assets/alien-db-mobile-showcase.gif">Mobile GIF</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
       • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>434</strong> public Lean proofs.
     </td>
@@ -759,6 +759,11 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
 <p align="center">
+  <img src="docs/assets/alien-db-mobile-showcase.gif" alt="AlienDB Mobile live interactive showcase: BM25 prefix search, Wave P2-1b SIMD HNSW vector search, SQL INNER JOIN + multi-column GROUP BY, ADME v1 online DEK rotation, and verified benchmark summary" width="640"><br>
+  <sub><em>AlienDB Mobile live showcase: BM25 prefix search, Wave P2-1b certified <code>ADMH v1</code> SIMD HNSW, opt-in SQL join + <code>GROUP BY</code>, <code>ADME v1</code> online DEK rotation, and 50 Lean 4 proofs (<a href="docs/ALIEN-DB-MOBILE-GUIDE.md">Mobile Guide</a>).</em></sub>
+</p>
+
+<p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-1-light.svg"><img src="docs/assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-2-light.svg"><img src="docs/assets/bench/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-3-light.svg"><img src="docs/assets/bench/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
@@ -1147,7 +1152,7 @@ make check        # Full gate: test + examples + formal proof verification
 
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
-- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 54 modules; `ext/db_mobile/`), R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS v2` (`ADMS v2` 64 KiB lazy block-CRC, `1.08 ms` warm / `4.83 ms` evicted 100k reopen, `940 KiB` anon RAM), search, & `ADMH v1` HNSW vector views (`2.14 ms` warm open, `0.161 ms` p50 certified SIMD ANN, `2.1 MiB` 10k×384-dim anon RAM), BM25 + HNSW vector search, Merkle sync, end-to-end `ADME v1` encryption, and 40 public Lean proofs.
+- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 55 modules; `ext/db_mobile/`), R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS v2` (`ADMS v2` 64 KiB lazy block-CRC, `1.08 ms` warm / `4.83 ms` evicted 100k reopen, `940 KiB` anon RAM), search, & `ADMH v1` HNSW vector views (`1.98 ms` warm open, `3.88 ms` SIMD-certified open, `0.161 ms` p50 certified SIMD ANN, `2.1 MiB` 10k×384-dim anon RAM), BM25 + HNSW vector search, Merkle sync, opt-in SQL join/migrations, end-to-end `ADME v1` encryption with online DEK rotation & Option 6B key wipe, [Showcase GIF](docs/assets/alien-db-mobile-showcase.gif), and 50 public Lean proofs.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).

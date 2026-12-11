@@ -809,19 +809,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Signature:** `(f64p x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f64`.
-- **[`f64+`](../src/xa_air_lower.aln#L1951):**
+- **[`f64+`](../src/xa_air_lower.aln#L1953):**
   - **Signature:** `(f64+ a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 addition.
-- **[`f64-`](../src/xa_air_lower.aln#L1952):**
+- **[`f64-`](../src/xa_air_lower.aln#L1954):**
   - **Signature:** `(f64- a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 subtraction.
-- **[`f64*`](../src/xa_air_lower.aln#L1953):**
+- **[`f64*`](../src/xa_air_lower.aln#L1955):**
   - **Signature:** `(f64* a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 multiplication.
-- **[`f64/`](../src/xa_air_lower.aln#L1954):**
+- **[`f64/`](../src/xa_air_lower.aln#L1956):**
   - **Signature:** `(f64/ a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 division.
@@ -837,15 +837,15 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 - `(f16-bits->f32 h)` decodes the low 16 bits of a signed 64-bit integer. It preserves signed zeros, subnormals, and NaN signs and payloads, quieting signaling NaNs.
 - `(f32->f16-bits x)` rounds `x` to binary32 and then to binary16, returning an integer in `0..65535`. Overflow yields infinity and all NaNs map to `0x7e00`.
 
-- **[`f64<`](../src/xa_air_lower.aln#L1956):**
+- **[`f64<`](../src/xa_air_lower.aln#L1958):**
   - **Signature:** `(f64< a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 less-than (`nil` if either operand is `NaN`).
-- **[`f64>`](../src/xa_air_lower.aln#L1957):**
+- **[`f64>`](../src/xa_air_lower.aln#L1959):**
   - **Signature:** `(f64> a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 greater-than (`nil` if either operand is `NaN`).
-- **[`f64=`](../src/xa_air_lower.aln#L1958):**
+- **[`f64=`](../src/xa_air_lower.aln#L1960):**
   - **Signature:** `(f64= a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`).
@@ -904,11 +904,11 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 
 ### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)
 
-- **[`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L2018):**
+- **[`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L2020):**
   - **Signature:** `(ffi-f64-dot-ptr a-ptr b-ptr n)`
   - **Cap:** `!ffi`
   - **Description:** Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`).
-- **[`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L2019):**
+- **[`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L2021):**
   - **Signature:** `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)`
   - **Cap:** `!ffi`
   - **Description:** Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`).
@@ -931,41 +931,43 @@ Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed eithe
 - **`ext-bytes-f32-dot-at`:** `(ext-bytes-f32-dot-at v byte-off q dim) -> f64` (pure). Unaligned little-endian `f32` dot product over `v[byte-off .. byte-off + dim*4)` against `f32-vec` `q` (`0 <= dim <= min(len(q), 2^28)`), using AVX2+FMA on x86-64, NEON on AArch64, and portable scalar on `wasm32` (with unboxed `nogc` box elision).
 - **`ext-bytes-f32-l2-at`:** `(ext-bytes-f32-l2-at v byte-off q dim) -> f64` (pure). Unaligned little-endian `f32` squared L2 distance over `v[byte-off .. byte-off + dim*4)` against `f32-vec` `q` (`0 <= dim <= min(len(q), 2^28)`), using AVX2+FMA on x86-64, NEON on AArch64, and portable scalar on `wasm32` (with unboxed `nogc` box elision).
 - **`ext-bytes-f32-dot-batch`:** `(ext-bytes-f32-dot-batch q v base-off dim stride ids off cnt out) -> f64-vec` (pure, FBIP on `!f64-vec` `out`). 4-row simultaneous AVX2+FMA / NEON gather-dot over an `ext-bytes` `f32` slab (`v[base-off + 4*ids[off+i]*stride .. + 4*dim)` for `0 <= i < cnt`) written into `out[0..cnt)`. Type-checks all 9 operands before owner/liveness checks, verifies overflow-safe per-row bounds, and charges sandbox fuel.
+- **`ext-bytes-f32-certify-slab`:** `(ext-bytes-f32-certify-slab v byte-off n-nodes dim check-cosine) -> bool` (pure). Zero-allocation AVX2+FMA / NEON / scalar validator verifying all `n-nodes * dim` IEEE-754 `f32` lanes at `v[byte-off..)` are finite, non-`-0.0`, and `|x| <= 2^30`, plus exact cosine unit-norm `[0.999999, 1.000001]` (`== 1.0` for `dim == 1`) with dimension-scaled boundary fallback to exact left-to-right `f64` accumulation when `check-cosine != 0`.
+- **`ext-bytes-f32-beam-search`:** `(ext-bytes-f32-beam-search q v meta s) -> f64-vec` (pure, FBIP on `!f64-vec` `s`). Native zero-allocation layer-0 HNSW CSR beam search directly over `ext-bytes` (`meta`: 9-lane `i64-vec` `[vec-off, dim, n, l0-off, l0-nbr, e0, pk-off, start-u, ef]`, `s`: scratch/result `f64-vec` with `s[2] = ccap`), using 4-row AVX2+FMA / NEON gather-dot with deterministic `(dist ASC, pk ASC)` tie admission, upfront overflow-safe `udiv` section checks, and per-hop sandbox fuel accounting.
 - **`ffi-ext-bytes-wrap`:** `(ffi-ext-bytes-wrap slot-tok) -> ext-bytes` (`!ffi`, native only). Construct a host-mapped `ext-bytes` descriptor for a canonical live slot token registered on the calling host thread via `<pfx>alien_ext_bytes_register`.
 
 ### Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)
 
 Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit process-unique atomic generations) for `--lib` C-ABI and `wasm32` libraries. Fail closed in Tier-1 sandboxes, parallel pool workers, and ACR green actors; `alien_lib_thread_detach` returns busy (`-1`) while live or busy handles remain on the thread; any trapping `export-c` call automatically poisons busy handles on unwind (native `rt_ffi_set_last_err_val`, `wasm32` `rt_wasm_reset_state`, and `wasm32` EH catch blocks) without touching idle sibling handles.
 
-- **[`ffi-handle-new`](../src/xa_air_lower.aln#L1983):**
+- **[`ffi-handle-new`](../src/xa_air_lower.aln#L1985):**
   - **Signature:** `(ffi-handle-new val)`
   - **Cap:** `!ffi`
   - **Description:** Allocate a per-thread GC-rooted handle storing `val` (marking active `with-arena` frames dirty) and return its positive 56-bit generation-tagged token (`0` when all 62 slots are occupied).
-- **[`ffi-handle-get`](../src/xa_air_lower.aln#L1984):**
+- **[`ffi-handle-get`](../src/xa_air_lower.aln#L1986):**
   - **Signature:** `(ffi-handle-get h)`
   - **Cap:** `!ffi`
   - **Description:** Return the value stored in live-idle handle `h`, or `nil` if `h` is invalid, stale, freed, busy, or poisoned.
-- **[`ffi-handle-set`](../src/xa_air_lower.aln#L1985):**
+- **[`ffi-handle-set`](../src/xa_air_lower.aln#L1987):**
   - **Signature:** `(ffi-handle-set h val)`
   - **Cap:** `!ffi`
   - **Description:** Replace the value stored in live-idle handle `h` (marking active arenas dirty); returns `1` on success or `0` otherwise.
-- **[`ffi-handle-take`](../src/xa_air_lower.aln#L1986):**
+- **[`ffi-handle-take`](../src/xa_air_lower.aln#L1988):**
   - **Signature:** `(ffi-handle-take h)`
   - **Cap:** `!ffi`
   - **Description:** Transition live-idle handle `h` to busy (`valid-p == 2`), keeping its value GC-rooted and rejecting reentrant `take`/`get`/`set`/`free` calls; returns the stored value, or `nil` if not live-idle.
-- **[`ffi-handle-put`](../src/xa_air_lower.aln#L1987):**
+- **[`ffi-handle-put`](../src/xa_air_lower.aln#L1989):**
   - **Signature:** `(ffi-handle-put h val)`
   - **Cap:** `!ffi`
   - **Description:** Commit `val` into busy handle `h` (marking active arenas dirty) and transition it back to idle (`valid-p == 1`); returns `1` on success or `0` if not busy/matching.
-- **[`ffi-handle-poison`](../src/xa_air_lower.aln#L1988):**
+- **[`ffi-handle-poison`](../src/xa_air_lower.aln#L1990):**
   - **Signature:** `(ffi-handle-poison h)`
   - **Cap:** `!ffi`
   - **Description:** Poison occupied handle `h`, dropping its GC root and clearing busy/live bits while preserving its generation until freed; returns `1` on success or `0` otherwise.
-- **[`ffi-handle-free`](../src/xa_air_lower.aln#L1989):**
+- **[`ffi-handle-free`](../src/xa_air_lower.aln#L1991):**
   - **Signature:** `(ffi-handle-free h)`
   - **Cap:** `!ffi`
   - **Description:** Free a non-busy occupied handle `h` (live-idle or poisoned); returns `1` on success or `0` if invalid, stale, or busy.
-- **[`ffi-handle-valid-p`](../src/xa_air_lower.aln#L1990):**
+- **[`ffi-handle-valid-p`](../src/xa_air_lower.aln#L1992):**
   - **Signature:** `(ffi-handle-valid-p h)`
   - **Cap:** `!ffi`
   - **Description:** Return `1` when `h` is live-idle, `2` when live-busy, `-1` when poisoned, or `0` when invalid, stale, freed, or owned by another thread.
@@ -1048,15 +1050,15 @@ unused entries `(1e300, -1)`) and the candidate pairs (a min-heap). Every argume
 payload) is checked before use and a bad one traps; the vector a builtin returns is updated in place only when it is a
 uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is returned and the argument is unchanged.
 
-- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2642):**
+- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2668):**
   - **Signature:** `(f32-vec-dot-batch q fl dim stride ids off cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`.
-- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2671):**
+- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2697):**
   - **Signature:** `(f32-vec-dot-rows q fl dim stride start cnt out)`
   - **Cap:** `pure`
   - **Description:** As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`.
-- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2697):**
+- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2723):**
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
@@ -1531,15 +1533,15 @@ Upstream xxHash (v0.8) XXH32 and XXH64 over `s[start..end)` bit-for-bit without 
 - Hashes 4 untagged 32-bit/64-bit lanes per stripe (16 or 32 bytes) with zero tagging or allocation inside the loop (portable across x86-64 and AArch64).
 - Validates `str` (`Expected string`), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
 
-- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2813):**
+- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2839):**
   - **Signature:** `(bytes-xxh32 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`.
-- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2818):**
+- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2844):**
   - **Signature:** `(bytes-xxh64 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up.
-- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2823):**
+- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2849):**
   - **Signature:** `(bytes-xxh64-low s start end seed)`
   - **Cap:** `pure`
   - **Description:** The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation.

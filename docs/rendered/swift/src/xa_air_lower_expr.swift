@@ -769,6 +769,8 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
         return 7
     } else if (argc == 9 && bn == "ext-bytes-f32-dot-batch") {
         return 8
+    } else if (argc == 4 && bn == "ext-bytes-f32-beam-search") {
+        return 3
     } else if (argc == 9 && bn == "u8-vec-png-unfilter-row") {
         return 2
     } else if ((argc == 8 && bn == "u8-vec-byte-op") ||

@@ -905,6 +905,10 @@ def xa_builtin_info_e(name):
         return [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
     elif al_equal(name, "ext-bytes-f32-dot-batch"):
         return [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
+    elif al_equal(name, "ext-bytes-f32-certify-slab"):
+        return [5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"]
+    elif al_equal(name, "ext-bytes-f32-beam-search"):
+        return [4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"]
     else:
         return None
 
@@ -3496,7 +3500,7 @@ def xa_typ_builtin_ret_bool(hname, argc):
     if (al_equal(argc, 3) and
         al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"))):
         return "bool"
-    elif (al_equal(argc, 5) and al_equal(hname, "ffi-memeq")):
+    elif (al_equal(argc, 5) and al_truthy(xa_str_in(hname, "ffi-memeq", "ext-bytes-f32-certify-slab"))):
         return "bool"
     elif al_equal(argc, 1):
         if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p")):
@@ -3578,7 +3582,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge"))) or
                 (al_equal(argc, 10) and al_truthy(xa_str_in(hname, "f32-beam-step", "f32-beam-search"))) or
                 (al_equal(argc, 6) and al_truthy(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) or
-                (al_equal(argc, 4) and al_equal(hname, "f64-beam-reset")) or
+                (al_equal(argc, 4) and
+                    al_truthy(xa_str_in(hname, "f64-beam-reset", "ext-bytes-f32-beam-search"))) or
                 (al_equal(argc, 2) and al_equal(hname, "f64-beam-pop")) or
                 (al_equal(argc, 3) and al_equal(hname, "f64-beam-sort"))):
                 return "f64-vec"

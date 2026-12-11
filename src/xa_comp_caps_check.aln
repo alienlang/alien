@@ -566,6 +566,7 @@
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
     ((and (equal argc 9) (equal hn "ext-bytes-f32-dot-batch")) 8)
+    ((and (equal argc 4) (equal hn "ext-bytes-f32-beam-search")) 3)
     ((and (equal argc 9) (equal hn "u8-vec-png-unfilter-row")) 2)
     ((or (and (equal argc 8) (equal hn "u8-vec-byte-op"))
          (and (equal argc 6) (xa-str-in hn "i32-vec-vp8l-xform" "u8-vec-vp8-lpf"))) 1)

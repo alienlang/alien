@@ -830,8 +830,49 @@
          ((sb-bad !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new 108) bad-cid-hdr) bad-mc))
          (bad-eb (ext-bytes-from-str (strbuf-to-str sb-bad)))
          (bad-cid-rej (and (not (res/ok-p (sg/adms-header-decode-ext bad-eb)))
-                           (not (res/ok-p (vv/vv-open-lazy bad-eb "seg-1-0.adms" bad-mc vc0))))))
-    (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej)))
+                           (not (res/ok-p (vv/vv-open-lazy bad-eb "seg-1-0.adms" bad-mc vc0)))))
+         ;; Regression (adversarial HIGH-2): multi-block span [0..140000) covering blocks 0, 1, 2 with endpoints 0 & 2
+         ;; cached and interior block 1 corrupted MUST NOT bypass block-1 CRC verification in `vv-adrs-get-span`!
+         (big-body (bytes-from-tvec (u8-vec-make 140000 65) 0 140000))
+         (mt1 (val/make-mobiletable
+                (dbt/make-tableschema 1 "big" 1 "id"
+                  (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "blob" 'str nil "")) nil 'local)
+                (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 200000)) (val/SyncLocal) nil 0))
+         (sc1 (match (cd/adsc-encode 1 (list mt1)) ((res/Ok x) x) ((res/Err _) (error "adsc-big"))))
+         (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-body))))
+         (adrs1 (match (rsv/row-seg-encode-v2 sc1 (list (cd/make-adrstablerows 1 (list row1))))
+                  ((res/Ok x) x) ((res/Err _) (error "enc-big"))))
+         (sh-big (sg/make-segheader (sg/SEG-KIND-ROWS) "00000000000000000000000000000000" 1 0 0 1 (len adrs1) 1))
+         (adms-big (match (sg/adms-encode-v2 sh-big adrs1)
+                     ((res/Ok x) x) ((res/Err _) (error "adms-big"))))
+         ;; Flip 1 byte inside interior block 1 (payload offset 70000 -> file offset 80 + 70000 = 70080).
+         (flip-pos (fx+ 80 70000))
+         (corrupt-big (cat (sub adms-big 0 flip-pos)
+                           (cat (bytes-byte (fxxor (byte adms-big flip-pos) 255))
+                                (sub adms-big (fx+ flip-pos 1) (len adms-big)))))
+         (ceb (ext-bytes-from-str corrupt-big))
+         (mc-big (match (sg/adms-v2-verify-footer-ext ceb sh-big)
+                   ((res/Ok x) x) ((res/Err _) 0)))
+         (vr-big (rsv/row-seg-open-adms-ext-lazy ceb "seg-big.adms" mc-big nil (vv/vv-cache-new 88)))
+         (interior-rej
+           (match (vv/vblkresult-val vr-big)
+             ((res/Err _) nil)
+             ((res/Ok prb)
+              (let* ((vw-b (cdr prb))
+                     (vv-b (rsv/rowsegview-vv vw-b))
+                     (vc-b0 (vv/vblkresult-vcache vr-big))
+                     ;; Warm endpoint blocks 0 and 2 ONLY, leaving interior block 1 unverified!
+                     (w0 (vv/vv-ensure-range vv-b vc-b0 0 16))
+                     (vc-b1 (vv/vblkresult-vcache w0))
+                     (w2 (vv/vv-ensure-range vv-b vc-b1 131072 16))
+                     (vc-b2 (vv/vblkresult-vcache w2))
+                     ;; Now call row-seg-get-vcache (which invokes vv-adrs-get-span across blocks 0, 1, 2): MUST fail closed with corrupt-id!
+                     (gr (rsv/row-seg-get-vcache vw-b 1 1 vc-b2)))
+                (and (res/ok-p (vv/vblkresult-val w0))
+                     (res/ok-p (vv/vblkresult-val w2))
+                     (not (res/ok-p (vv/vblkresult-val gr)))
+                     (not (null (vv/vblkresult-corrupt-id gr)))))))))
+    (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej interior-rej)))
 
 ;; Main entrypoint: return 0 when all 6 groups pass, else 1-based failing group index.
 (def main () -> i64

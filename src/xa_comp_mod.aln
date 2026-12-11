@@ -1377,6 +1377,108 @@
 (def xa-build-user-data-pooled (mod)
   (xa-build-user-data-opts mod t t))
 
+;; Filter a list of function names to those present in `kept-fns`, preserving order.
+(def- xa-filter-kept-fnames (names kept-fns acc)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (xa-filter-kept-fnames (cdr names) kept-fns (if (null (get kept-fns nm)) acc (cons nm acc))))))
+
+;; Build a map of emitted `xen_<fid>` labels for all function names in `names`.
+(def- xa-build-xen-set (names mod m)
+  (if (null names)
+    m
+    (let* ((frec (cdr (xa-sb-get (car names) (xa-cmod-xcmfuns mod))))
+           (elbl (xa-obj-sym "xen_" (car frec) mod)))
+      (xa-build-xen-set (cdr names) mod (xa-sb-put elbl t m)))))
+
+;; Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`.
+(def- xa-emit-data-lam-btbl-live (items mod xen-set acc)
+  (if (null items)
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let ((clbl (nth 1 it)))
+          (if (equal clbl "xa_bt_top_bar_mark")
+            (xa-asm acc (quad-data 1) (quad-data 0) (quad-label "xa_bt_top_bar")
+              (xa-emit-data-lam-btbl-live (cdr items) mod xen-set))
+            (let ((fid (xa-parse-lam-btbl-fid clbl (xa-cmod-xcmobjpfx mod))))
+              (if (null fid)
+                (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)
+                (let ((elbl (xa-obj-sym "xen_" fid mod)))
+                  (if (not (xa-sb-has-p elbl xen-set))
+                    (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)
+                    (xa-asm acc (quad-label elbl) (quad-label clbl) (quad-data 0)
+                      (xa-emit-data-lam-btbl-live (cdr items) mod xen-set))))))))
+        (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)))))
+
+;; Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
+;; from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
+(def- xa-filter-xcmdata-bclo-fwd (xs kept-flbls acc)
+  (if (null xs)
+    acc
+    (let* ((e0 (car xs))
+           (r1 (cdr xs))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (r4 (if (pairp r3) (cdr r3) nil))
+           (r5 (if (pairp r4) (cdr r4) nil))
+           (r6 (if (pairp r5) (cdr r5) nil))
+           (drop-p (and (pairp r6)
+                        (pairp e0) (equal (car e0) 50)
+                        (pairp (car r1)) (equal (car (car r1)) 0)
+                        (pairp (car r2)) (equal (car (car r2)) 46) (equal (nth 1 (car r2)) 10272)
+                        (pairp (car r3)) (equal (car (car r3)) 47) (stringp (nth 1 (car r3)))
+                        (not (xa-sb-has-p (nth 1 (car r3)) kept-flbls)))))
+      (if drop-p
+        (xa-filter-xcmdata-bclo-fwd (cdr r6) kept-flbls acc)
+        (xa-filter-xcmdata-bclo-fwd r1 kept-flbls (cons e0 acc))))))
+
+;; Filter reversed `xcmdata` to drop dead lambda closure records whose target `flbl` is absent from `kept-flbls`.
+(def xa-filter-xcmdata-live (xcmdata kept-flbls)
+  (if (null kept-flbls) xcmdata (xa-filter-xcmdata-bclo-fwd (reverse xcmdata) kept-flbls nil)))
+
+;; Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
+;; while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+(def xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
+  (let* ((xdat (xa-filter-xcmdata-live (xa-cmod-xcmdata mod) kept-flbls))
+         (mod2 (if (null kept-flbls) mod (xa-cmod-upd mod :data xdat))))
+    (cond
+      ((or (null live-m) (not (xa-sb-has-p "xa_exports_table" live-m)))
+       (xa-build-user-data-shaken mod2 live-m))
+      ((null kept-fns)
+       (xa-build-user-data-opts mod2 t t))
+      (t
+       (let* ((kept-ord (xa-filter-kept-fnames (xa-cmod-xcmfunord mod2) kept-fns nil))
+              (kept-exps (xa-filter-kept-fnames (xa-host-export-names-for mod2) kept-fns nil))
+              (xen-set (xa-build-xen-set kept-ord mod2 (map)))
+              (rbigs (reverse (xa-cmod-xcmbigord mod2)))
+              (rsyms (reverse (xa-cmod-xcmsymord mod2)))
+              (d0 (xa-asm nil (label "xa_user_globals_start")))
+              (d1 (xa-asm d0 (label "xa_const_globals_start")))
+              (d2 (xa-emit-data-bigslots rbigs mod2 d1))
+              (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod2)) mod2 d2))
+              (d4 (xa-emit-data-symslots rsyms mod2 d3))
+              (d4b (xa-asm d4 (label "xa_const_globals_end")))
+              (d4c (xa-asm d4b (label "xa_mut_globals_start")))
+              (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod2)) mod2 d4c))
+              (d4e (xa-asm d4d (label "xa_mut_globals_end")))
+              (d5 (xa-asm d4e (label "xa_user_globals_end")))
+              (d6 (xa-emit-data-symstrs rsyms mod2 d5))
+              (d7 (xa-emit-data-bigstrs rbigs mod2 d6))
+              (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod2)) mod2 d7))
+              (d8b (xa-rev-prepend (xa-air-pool-raw-data xdat) d8))
+              (d9 (xa-emit-data-fnclos kept-ord mod2 d8b))
+              (d10 (xa-asm d9 (label "xa_exports_table")))
+              (d11 (xa-emit-data-exports-body kept-exps mod2 d10))
+              (d12 (->> d11
+                     xa-emit-exports-btbl-term-onto
+                     (xa-emit-data-exports-body kept-ord mod2)
+                     (xa-emit-data-lam-btbl-live xdat mod2 xen-set)
+                     xa-emit-exports-term-onto))
+              (d13 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12)))
+         (reverse d13))))))
+
 ;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 (def xa-build-user-data-shaken (mod live-m)
   (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))

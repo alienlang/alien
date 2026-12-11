@@ -1681,6 +1681,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{7};
   } else if ((argc == int64_t{9}) && al_equal(bn, "ext-bytes-f32-dot-batch")) {
     return int64_t{8};
+  } else if ((argc == int64_t{4}) && al_equal(bn, "ext-bytes-f32-beam-search")) {
+    return int64_t{3};
   } else if ((argc == int64_t{9}) && al_equal(bn, "u8-vec-png-unfilter-row")) {
     return int64_t{2};
   } else if (((argc == int64_t{8}) && al_equal(bn, "u8-vec-byte-op")) ||

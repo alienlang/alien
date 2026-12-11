@@ -960,41 +960,44 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
         true -> 7;
         false -> case ((Argc =:= 9) andalso (Bn =:= "ext-bytes-f32-dot-batch")) of
             true -> 8;
-            false -> case ((Argc =:= 9) andalso (Bn =:= "u8-vec-png-unfilter-row")) of
-                true -> 2;
-                false -> case (((Argc =:= 8) andalso (Bn =:= "u8-vec-byte-op")) orelse
-                    ((Argc =:= 6) andalso ((Bn =:= "i32-vec-vp8l-xform") orelse (Bn =:= "u8-vec-vp8-lpf")))) of
-                    true -> 1;
-                    false -> case (((Argc =:= 8) andalso
-                            ((Bn =:= "u8-vec-blit-2d") orelse
-                                (Bn =:= "u8-vec-macc-u8") orelse
-                                (Bn =:= "u8-vec-resample-h") orelse
-                                (Bn =:= "u8-vec-resample-v16"))) orelse
-                        ((Argc =:= 7) andalso
-                            ((Bn =:= "u8-vec-deinterleave") orelse
-                                (Bn =:= "u8-vec-interleave") orelse
-                                (Bn =:= "secret-slot-aead-seal-into") orelse
-                                (Bn =:= "secret-slot-aead-open-into") orelse
-                                (Bn =:= "i32-vec-argon2-fill-block") orelse
-                                (Bn =:= "i64-vec-jpeg-fdct8x8"))) orelse
-                        ((Argc =:= 6) andalso ((Bn =:= "u8-vec-lut256") orelse (Bn =:= "u8-vec-swizzle4"))) orelse
-                        ((Argc =:= 5) andalso ((Bn =:= "u8-vec-copy") orelse (Bn =:= "i32-vec-jpeg-idct8x8")))) of
-                        true -> 0;
-                        false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
-                            true -> 6;
-                            false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
-                                true -> 5;
-                                false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
-                                    ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
-                                    ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
-                                    ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
-                                    ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
-                                    ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
-                                    ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                                    ((Argc =:= 4) andalso
-                                        ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
-                                    true -> 0;
-                                    false -> -1
+            false -> case ((Argc =:= 4) andalso (Bn =:= "ext-bytes-f32-beam-search")) of
+                true -> 3;
+                false -> case ((Argc =:= 9) andalso (Bn =:= "u8-vec-png-unfilter-row")) of
+                    true -> 2;
+                    false -> case (((Argc =:= 8) andalso (Bn =:= "u8-vec-byte-op")) orelse
+                        ((Argc =:= 6) andalso ((Bn =:= "i32-vec-vp8l-xform") orelse (Bn =:= "u8-vec-vp8-lpf")))) of
+                        true -> 1;
+                        false -> case (((Argc =:= 8) andalso
+                                ((Bn =:= "u8-vec-blit-2d") orelse
+                                    (Bn =:= "u8-vec-macc-u8") orelse
+                                    (Bn =:= "u8-vec-resample-h") orelse
+                                    (Bn =:= "u8-vec-resample-v16"))) orelse
+                            ((Argc =:= 7) andalso
+                                ((Bn =:= "u8-vec-deinterleave") orelse
+                                    (Bn =:= "u8-vec-interleave") orelse
+                                    (Bn =:= "secret-slot-aead-seal-into") orelse
+                                    (Bn =:= "secret-slot-aead-open-into") orelse
+                                    (Bn =:= "i32-vec-argon2-fill-block") orelse
+                                    (Bn =:= "i64-vec-jpeg-fdct8x8"))) orelse
+                            ((Argc =:= 6) andalso ((Bn =:= "u8-vec-lut256") orelse (Bn =:= "u8-vec-swizzle4"))) orelse
+                            ((Argc =:= 5) andalso ((Bn =:= "u8-vec-copy") orelse (Bn =:= "i32-vec-jpeg-idct8x8")))) of
+                            true -> 0;
+                            false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+                                true -> 6;
+                                false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
+                                    true -> 5;
+                                    false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                                        ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                                        ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                                        ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                                        ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                                        ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
+                                        ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
+                                        ((Argc =:= 4) andalso
+                                            ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
+                                        true -> 0;
+                                        false -> -1
+                                    end
                                 end
                             end
                         end

@@ -2117,7 +2117,25 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                                                 end
                                                             end
                                                         end;
-                                                        false -> 0
+                                                        false -> case ((Argc =:= 5) andalso (Hn =:= "ext-bytes-f32-certify-slab")) of
+                                                            true -> case (Idx =:= 0) of
+                                                                true -> "ext-bytes";
+                                                                false -> 1
+                                                            end;
+                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "ext-bytes-f32-beam-search")) of
+                                                                true -> case (Idx =:= 0) of
+                                                                    true -> "f32-vec";
+                                                                    false -> case (Idx =:= 1) of
+                                                                        true -> "ext-bytes";
+                                                                        false -> case (Idx =:= 2) of
+                                                                            true -> "i64-vec";
+                                                                            false -> "f64-vec"
+                                                                        end
+                                                                    end
+                                                                end;
+                                                                false -> 0
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end

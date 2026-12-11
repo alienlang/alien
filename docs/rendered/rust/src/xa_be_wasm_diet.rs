@@ -5828,6 +5828,64 @@ fn xa_be_wasm_diet_compact_fbip_beam_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_fbip_ext_bytes_f32_beam_search",
+            vec![
+                vec![sym("q"), sym("val")],
+                vec![sym("eb"), sym("val")],
+                vec![sym("meta"), sym("val")],
+                vec![sym("s"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("=="),
+                    vec![sym("call"), "rt_w1d_eb_beam_chk", sym("q"), sym("eb"), sym("meta"), sym("s")],
+                    0
+                ],
+                vec![sym("ret"), vec![None]]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("c"),
+                        sym("val"),
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("call"), "rt_w1d_f64v_inplace", sym("s")], 0],
+                            sym("s"),
+                            vec![sym("call"), "rt_w1d_f64v_copy", sym("s")]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("let-mv"),
+                    vec![vec![sym("base"), sym("i64")], vec![sym("_blen"), sym("i64")]],
+                    vec![sym("call"), "rt_ext_bytes_resolve", sym("eb")],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("call"),
+                                "rt_w1d_eb_beam_run",
+                                vec![sym("val->i64"), sym("q")],
+                                sym("base"),
+                                vec![sym("val->i64"), sym("meta")],
+                                vec![sym("val->i64"), sym("c")]
+                            ],
+                            0
+                        ],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![sym("ret"), sym("c")]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_fbip_f32_vec_rng_select",
             vec![
                 vec![sym("g"), sym("val")],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1326,6 +1326,64 @@ func xaBeWasmFilterAirFns(fns any, seen any, acc any) any {
 	}
 }
 
+// Collect callback Alien target names from `cbs` into root list `acc`.
+// local
+func xaBeWasmCbTargets(cbs any, acc any) any {
+	if (cbs == nil) {
+		return acc
+	} else {
+		return xaBeWasmCbTargets(alTail(cbs), alCons(nth(1, alHead(cbs)), acc))
+	}
+}
+
+// Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`.
+// local
+func xaObjKeptFlbls(kept any, flm any, m any) any {
+	if (kept == nil) {
+		return m
+	} else {
+		nm := xaAirFnName(alHead(kept))
+		h := alGet(flm, nm)
+		return xaObjKeptFlbls(
+			alTail(kept),
+			flm,
+			func() any { if (pairp(h) && stringp(nth(0, h))) { return alPut(m, nth(0, h), true) }; return m }(),
+		)
+	}
+}
+
+// Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+// targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+func xaObjShakeUserLmodPair(lmod any, cmod any, topFn any, fnLblMap any, libP any, exps any, cbs any) any {
+	ufns := xaAirModFuncs(lmod)
+	idx := xaBeWasmIndexFns(ufns, map[any]any{}, map[any]any{})
+	fnM := alHead(idx)
+	ufnSet := alTail(idx)
+	lblRev := xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), map[any]any{})
+	r0 := xaBeWasmCbTargets(cbs, xaBeWasmExpTargets(exps, nil))
+	r1 := func() any { if (stringp(topFn) && (!(alGet(ufnSet, topFn) == nil))) { return alCons(topFn, r0) }; return r0 }()
+	r2 := func() any {
+		if alTruthy(libP) {
+			return r1
+		} else {
+			ra := func() any { if (!(alGet(ufnSet, "xa-cli-main") == nil)) { return alCons("xa-cli-main", r1) }; return r1 }()
+			if (!(alGet(ufnSet, "main") == nil)) {
+				return alCons("main", ra)
+			} else {
+				return ra
+			}
+		}
+	}()
+	seen := xaBeWasmUfnReach(r2, map[any]any{}, fnM, ufnSet, lblRev)
+	kept := xaBeWasmFilterAirFns(ufns, seen, nil)
+	kflbls := xaObjKeptFlbls(kept, fnLblMap, map[any]any{})
+	return []any{
+		xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), kept, xaAirModAttrs(lmod)),
+		seen,
+		kflbls,
+	}
+}
+
 // Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
 // runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
 func xaBeWasmShakeUserLmod(lmod any, cmod any, topFn any, fnLblMap any, libP any, exps any) any {
@@ -1480,7 +1538,8 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 		m5 := func() any { if (alTruthy(xaBeWasmStrHasP(nm, "f32_vec")) || alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32"))) { return alPut(m4, "has-f32v", true) }; return m4 }()
 		m6 := func() any {
 			if (alTruthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
-				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch"))) {
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) ||
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search"))) {
 				return alPut(m5, "has-f64v", true)
 			} else {
 				return m5
@@ -1494,7 +1553,14 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				return m6
 			}
 		}()
-		m8 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "i64_vec")) { return alPut(m7, "has-i64v", true) }; return m7 }()
+		m8 := func() any {
+			if (alTruthy(xaBeWasmStrHasP(nm, "i64_vec")) ||
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search"))) {
+				return alPut(m7, "has-i64v", true)
+			} else {
+				return m7
+			}
+		}()
 		m9 := func() any { if (alTruthy(xaBeWasmStrHasP(nm, "u8_vec")) || alEqual(nm, "rt_b_bytes_from_tvec")) { return alPut(m8, "has-u8v", true) }; return m8 }()
 		m10 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "slice")) { return alPut(m9, "has-slice", true) }; return m9 }()
 		m10b := func() any { if alTruthy(xaBeWasmStrHasP(nm, "ext_bytes")) { return alPut(m10, "has-ext-bytes", true) }; return m10 }()

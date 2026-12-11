@@ -3585,6 +3585,10 @@ fn xa_air_l_rt_builtin_eb(hn: Val) -> Val {
         vec![4, 4, "rt_ext_bytes_f32_l2_at", None]
     } else if (hn == "ext-bytes-f32-dot-batch") {
         vec![9, 9, "rt_b_ext_bytes_f32_dot_batch", None]
+    } else if (hn == "ext-bytes-f32-certify-slab") {
+        vec![5, 5, "rt_b_ext_bytes_f32_certify_slab", None]
+    } else if (hn == "ext-bytes-f32-beam-search") {
+        vec![4, 4, "rt_b_ext_bytes_f32_beam_search", None]
     } else {
         None
     }

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 114 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 117 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -1231,6 +1231,66 @@ xa_be_wasm_filter_air_fns(Fns, Seen, Acc) ->
             )
     end.
 
+%% Collect callback Alien target names from `cbs` into root list `acc`.
+% local
+xa_be_wasm_cb_targets(Cbs, Acc) ->
+    case (Cbs =:= nil orelse Cbs =:= []) of
+        true -> Acc;
+        false -> xa_be_wasm_cb_targets(al_cdr(Cbs), al_cons(al_nth(1, al_car(Cbs)), Acc))
+    end.
+
+%% Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`.
+% local
+xa_obj_kept_flbls(Kept, Flm, M) ->
+    case (Kept =:= nil orelse Kept =:= []) of
+        true -> M;
+        false ->
+            Nm = xa_air_fn_name(al_car(Kept)),
+            H = maps:get(Nm, Flm, nil),
+            xa_obj_kept_flbls(
+                al_cdr(Kept),
+                Flm,
+                case ((is_list(H) andalso H =/= []) andalso is_list(al_nth(0, H))) of
+                    true -> al_put(M, al_nth(0, H), true);
+                    false -> M
+                end
+            )
+    end.
+
+%% Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+%% targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+xa_obj_shake_user_lmod_pair(Lmod, Cmod, TopFn, FnLblMap, LibP, Exps, Cbs) ->
+    Ufns = xa_air_mod_funcs(Lmod),
+    Idx = xa_be_wasm_index_fns(Ufns, #{}, #{}),
+    FnM = al_car(Idx),
+    UfnSet = al_cdr(Idx),
+    LblRev = xa_be_wasm_ufn_lbl_rev(FnLblMap, maps:keys(FnLblMap), #{}),
+    R0 = xa_be_wasm_cb_targets(Cbs, xa_be_wasm_exp_targets(Exps, nil)),
+    R1 = case (is_list(TopFn) andalso (not al_null(maps:get(TopFn, UfnSet, nil)))) of
+        true -> al_cons(TopFn, R0);
+        false -> R0
+    end,
+    R2 = case al_truthy(LibP) of
+        true -> R1;
+        false ->
+            Ra = case (not al_null(maps:get("xa-cli-main", UfnSet, nil))) of
+                true -> al_cons("xa-cli-main", R1);
+                false -> R1
+            end,
+            case (not al_null(maps:get("main", UfnSet, nil))) of
+                true -> al_cons("main", Ra);
+                false -> Ra
+            end
+    end,
+    Seen = xa_be_wasm_ufn_reach(R2, #{}, FnM, UfnSet, LblRev),
+    Kept = xa_be_wasm_filter_air_fns(Ufns, Seen, nil),
+    Kflbls = xa_obj_kept_flbls(Kept, FnLblMap, #{}),
+    [
+        xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Kept, xa_air_mod_attrs(Lmod)),
+        Seen,
+        Kflbls
+    ].
+
 %% Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
 %% runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
 xa_be_wasm_shake_user_lmod(Lmod, Cmod, TopFn, FnLblMap, LibP, Exps) ->
@@ -1392,7 +1452,8 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 false -> M4
             end,
             M6 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "f64_vec")) orelse
-                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_dot_batch"))) of
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_dot_batch")) orelse
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_beam_search"))) of
                 true -> al_put(M5, "has-f64v", true);
                 false -> M5
             end,
@@ -1401,7 +1462,8 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 true -> al_put(M6, "has-i32v", true);
                 false -> M6
             end,
-            M8 = case al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec")) of
+            M8 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec")) orelse
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_beam_search"))) of
                 true -> al_put(M7, "has-i64v", true);
                 false -> M7
             end,

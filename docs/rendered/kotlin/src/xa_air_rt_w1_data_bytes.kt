@@ -7758,7 +7758,7 @@ private fun xaAirRtW1dF32DotScalar(): Any? {
 }
 
 // Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
-// canonical order (x86-64 form).
+// canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
 fun xaAirRtW1dF32RedX64(lo: Any?, hi: Any?, dst: Any?): Any? {
     return listOf(
         "let*",
@@ -7773,26 +7773,25 @@ fun xaAirRtW1dF32RedX64(lo: Any?, hi: Any?, dst: Any?): Any? {
                     listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sv", 1L))
                 )
             ),
-            listOf(
-                "hv",
-                listOf("vec", "f64", 2L),
-                listOf(
-                    "vadd",
-                    listOf("vget", listOf("vec", "f64", 2L), "wv", 0L),
-                    listOf("vget", listOf("vec", "f64", 2L), "wv", 1L)
-                )
-            )
+            listOf("lo2", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wv", 0L)),
+            listOf("hi2", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wv", 1L))
         ),
+        listOf("vzeroupper"),
         listOf(
-            "set!",
-            dst,
-            listOf("fadd", listOf("vget", "f64", "hv", 0L), listOf("vget", "f64", "hv", 1L))
+            "let",
+            listOf(listOf("hv", listOf("vec", "f64", 2L), listOf("vadd", "lo2", "hi2"))),
+            listOf(
+                "set!",
+                dst,
+                listOf("fadd", listOf("vget", "f64", "hv", 0L), listOf("vget", "f64", "hv", 1L))
+            )
         )
     )
 }
 
-// x86-64 AVX2+FMA four-row gather-dot step (q loads shared by the four rows); a short final group repeats its last
-// row (stores go from the last row back so each slot ends with its own value).
+// x86-64 AVX2+FMA gather-dot driver: contiguous scans (`idp == 0`) dispatch to 1-row sequential `rt_w1d_f32_dots_seq_x64`
+// to saturate L3/DRAM hardware stream prefetchers; random gathers (`idp != 0`) run 4 rows simultaneously with one
+// hoisted `vzeroupper` before all four 128-bit reductions (zero AVX-SSE transitions).
 private fun xaAirRtW1dF32DotsX64(): Any? {
     return listOf(
         "x86-64",
@@ -7846,6 +7845,20 @@ private fun xaAirRtW1dF32DotsX64(): Any? {
                 )
             ),
             listOf(
+                "if",
+                listOf("==", "idp", 0L),
+                listOf(
+                    "tailcall",
+                    "rt_w1d_f32_dots_seq_x64",
+                    "qp",
+                    listOf("+", "fp", listOf("*", "start", "rb4")),
+                    "dim",
+                    "rb4",
+                    "cnt",
+                    "op"
+                )
+            ),
+            listOf(
                 "while",
                 listOf("<", "i", "cnt"),
                 listOf(
@@ -7869,42 +7882,22 @@ private fun xaAirRtW1dF32DotsX64(): Any? {
                         listOf(
                             "r0",
                             "i64",
-                            listOf(
-                                "if",
-                                listOf("==", "idp", 0L),
-                                listOf("+", "start", "i"),
-                                listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i", 4L, 0L))
-                            )
+                            listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i", 4L, 0L))
                         ),
                         listOf(
                             "r1",
                             "i64",
-                            listOf(
-                                "if",
-                                listOf("==", "idp", 0L),
-                                listOf("+", "start", "i1"),
-                                listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i1", 4L, 0L))
-                            )
+                            listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i1", 4L, 0L))
                         ),
                         listOf(
                             "r2",
                             "i64",
-                            listOf(
-                                "if",
-                                listOf("==", "idp", 0L),
-                                listOf("+", "start", "i2"),
-                                listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i2", 4L, 0L))
-                            )
+                            listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i2", 4L, 0L))
                         ),
                         listOf(
                             "r3",
                             "i64",
-                            listOf(
-                                "if",
-                                listOf("==", "idp", 0L),
-                                listOf("+", "start", "i3"),
-                                listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i3", 4L, 0L))
-                            )
+                            listOf("sext", "i64", listOf("loadx", "i32", listOf("i64->ptr", "idp"), "i3", 4L, 0L))
                         ),
                         listOf("pa", "ptr", listOf("i64->ptr", listOf("+", "fp", listOf("*", "r0", "rb4")))),
                         listOf("pb", "ptr", listOf("i64->ptr", listOf("+", "fp", listOf("*", "r1", "rb4")))),
@@ -8016,11 +8009,89 @@ private fun xaAirRtW1dF32DotsX64(): Any? {
                             listOf("set!", "k", listOf("+", "k", 8L))
                         )
                     ),
-                    xaAirRtW1dF32RedX64("a0", "a1", "da"),
-                    xaAirRtW1dF32RedX64("b0", "b1", "db"),
-                    xaAirRtW1dF32RedX64("c0", "c1", "dc"),
-                    xaAirRtW1dF32RedX64("d0", "d1", "dd"),
-                    listOf("vzeroupper"),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf("sa", listOf("vec", "f32", 8L), listOf("vadd", "a0", "a1")),
+                            listOf(
+                                "wa",
+                                listOf("vec", "f64", 4L),
+                                listOf(
+                                    "vadd",
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sa", 0L)),
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sa", 1L))
+                                )
+                            ),
+                            listOf("la", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wa", 0L)),
+                            listOf("ha", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wa", 1L)),
+                            listOf("sb", listOf("vec", "f32", 8L), listOf("vadd", "b0", "b1")),
+                            listOf(
+                                "wb",
+                                listOf("vec", "f64", 4L),
+                                listOf(
+                                    "vadd",
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sb", 0L)),
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sb", 1L))
+                                )
+                            ),
+                            listOf("lb", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wb", 0L)),
+                            listOf("hb", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wb", 1L)),
+                            listOf("sc", listOf("vec", "f32", 8L), listOf("vadd", "c0", "c1")),
+                            listOf(
+                                "wc",
+                                listOf("vec", "f64", 4L),
+                                listOf(
+                                    "vadd",
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sc", 0L)),
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sc", 1L))
+                                )
+                            ),
+                            listOf("lc", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wc", 0L)),
+                            listOf("hc", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wc", 1L)),
+                            listOf("sd", listOf("vec", "f32", 8L), listOf("vadd", "d0", "d1")),
+                            listOf(
+                                "wd",
+                                listOf("vec", "f64", 4L),
+                                listOf(
+                                    "vadd",
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sd", 0L)),
+                                    listOf("vwiden", listOf("vec", "f64", 4L), listOf("vget", listOf("vec", "f32", 4L), "sd", 1L))
+                                )
+                            ),
+                            listOf("ld", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wd", 0L)),
+                            listOf("hd", listOf("vec", "f64", 2L), listOf("vget", listOf("vec", "f64", 2L), "wd", 1L))
+                        ),
+                        listOf("vzeroupper"),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf("hva", listOf("vec", "f64", 2L), listOf("vadd", "la", "ha")),
+                                listOf("hvb", listOf("vec", "f64", 2L), listOf("vadd", "lb", "hb")),
+                                listOf("hvc", listOf("vec", "f64", 2L), listOf("vadd", "lc", "hc")),
+                                listOf("hvd", listOf("vec", "f64", 2L), listOf("vadd", "ld", "hd"))
+                            ),
+                            listOf(
+                                "set!",
+                                "da",
+                                listOf("fadd", listOf("vget", "f64", "hva", 0L), listOf("vget", "f64", "hva", 1L))
+                            ),
+                            listOf(
+                                "set!",
+                                "db",
+                                listOf("fadd", listOf("vget", "f64", "hvb", 0L), listOf("vget", "f64", "hvb", 1L))
+                            ),
+                            listOf(
+                                "set!",
+                                "dc",
+                                listOf("fadd", listOf("vget", "f64", "hvc", 0L), listOf("vget", "f64", "hvc", 1L))
+                            ),
+                            listOf(
+                                "set!",
+                                "dd",
+                                listOf("fadd", listOf("vget", "f64", "hvd", 0L), listOf("vget", "f64", "hvd", 1L))
+                            )
+                        )
+                    ),
                     listOf(
                         "while",
                         listOf("<", "k", "dim"),

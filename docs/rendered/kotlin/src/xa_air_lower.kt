@@ -3823,6 +3823,12 @@ private fun xaAirLRtBuiltinEb(hn: Any?): Any? {
         hn == "ext-bytes-f32-dot-batch" -> {
             return listOf(9L, 9L, "rt_b_ext_bytes_f32_dot_batch", null)
         }
+        hn == "ext-bytes-f32-certify-slab" -> {
+            return listOf(5L, 5L, "rt_b_ext_bytes_f32_certify_slab", null)
+        }
+        hn == "ext-bytes-f32-beam-search" -> {
+            return listOf(4L, 4L, "rt_b_ext_bytes_f32_beam_search", null)
+        }
         else -> {
             return null
         }

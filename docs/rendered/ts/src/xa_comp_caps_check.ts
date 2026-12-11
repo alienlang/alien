@@ -1019,6 +1019,8 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
     return 7n;
   } else if ((al_equal(argc, 9n) && al_equal(hn, "ext-bytes-f32-dot-batch"))) {
     return 8n;
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "ext-bytes-f32-beam-search"))) {
+    return 3n;
   } else if ((al_equal(argc, 9n) && al_equal(hn, "u8-vec-png-unfilter-row"))) {
     return 2n;
   } else if (((al_equal(argc, 8n) && al_equal(hn, "u8-vec-byte-op")) ||

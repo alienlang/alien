@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2098,6 +2098,162 @@ func xaEmitDataFnclosLive(names any, mod any, liveM any, acc any) any {
 // Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 func xaBuildUserDataPooled(mod any) any {
 	return xaBuildUserDataOpts(mod, true, true)
+}
+
+// Filter a list of function names to those present in `kept-fns`, preserving order.
+// local
+func xaFilterKeptFnames(names any, keptFns any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		return xaFilterKeptFnames(
+			alTail(names),
+			keptFns,
+			func() any { if (alGet(keptFns, nm) == nil) { return acc }; return alCons(nm, acc) }(),
+		)
+	}
+}
+
+// Build a map of emitted `xen_<fid>` labels for all function names in `names`.
+// local
+func xaBuildXenSet(names any, mod any, m any) any {
+	if (names == nil) {
+		return m
+	} else {
+		frec := alTail(xaSbGet(alHead(names), xaCmodXcmfuns(mod)))
+		elbl := xaObjSym("xen_", alHead(frec), mod)
+		return xaBuildXenSet(alTail(names), mod, xaSbPut(elbl, true, m))
+	}
+}
+
+// Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`.
+// local
+func xaEmitDataLamBtblLive(items any, mod any, xenSet any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		it := alHead(items)
+		if (pairp(it) && alEqual(alHead(it), 0) && pairp(alTail(it)) && stringp(nth(1, it))) {
+			clbl := nth(1, it)
+			if alEqual(clbl, "xa_bt_top_bar_mark") {
+				return xaAsm(
+					acc,
+					quadData(1),
+					quadData(0),
+					quadLabel("xa_bt_top_bar"),
+					xaEmitDataLamBtblLive(alTail(items), mod, xenSet),
+				)
+			} else {
+				fid := xaParseLamBtblFid(clbl, xaCmodXcmobjpfx(mod))
+				if (fid == nil) {
+					return xaEmitDataLamBtblLive(alTail(items), mod, xenSet, acc)
+				} else {
+					elbl := xaObjSym("xen_", fid, mod)
+					if (!(alTruthy(xaSbHasP(elbl, xenSet)))) {
+						return xaEmitDataLamBtblLive(alTail(items), mod, xenSet, acc)
+					} else {
+						return xaAsm(
+							acc,
+							quadLabel(elbl),
+							quadLabel(clbl),
+							quadData(0),
+							xaEmitDataLamBtblLive(alTail(items), mod, xenSet),
+						)
+					}
+				}
+			}
+		} else {
+			return xaEmitDataLamBtblLive(alTail(items), mod, xenSet, acc)
+		}
+	}
+}
+
+// Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
+// from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
+// local
+func xaFilterXcmdataBcloFwd(xs any, keptFlbls any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		e0 := alHead(xs)
+		r1 := alTail(xs)
+		r2 := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		r3 := func() any { if pairp(r2) { return alTail(r2) }; return nil }()
+		r4 := func() any { if pairp(r3) { return alTail(r3) }; return nil }()
+		r5 := func() any { if pairp(r4) { return alTail(r4) }; return nil }()
+		r6 := func() any { if pairp(r5) { return alTail(r5) }; return nil }()
+		dropP := (pairp(r6) &&
+			pairp(e0) &&
+			alEqual(alHead(e0), 50) &&
+			pairp(alHead(r1)) &&
+			alEqual(alHead(alHead(r1)), 0) &&
+			pairp(alHead(r2)) &&
+			alEqual(alHead(alHead(r2)), 46) &&
+			alEqual(nth(1, alHead(r2)), 10272) &&
+			pairp(alHead(r3)) &&
+			alEqual(alHead(alHead(r3)), 47) &&
+			stringp(nth(1, alHead(r3))) &&
+			(!(alTruthy(xaSbHasP(nth(1, alHead(r3)), keptFlbls)))))
+		if alTruthy(dropP) {
+			return xaFilterXcmdataBcloFwd(alTail(r6), keptFlbls, acc)
+		} else {
+			return xaFilterXcmdataBcloFwd(r1, keptFlbls, alCons(e0, acc))
+		}
+	}
+}
+
+// Filter reversed `xcmdata` to drop dead lambda closure records whose target `flbl` is absent from `kept-flbls`.
+func xaFilterXcmdataLive(xcmdata any, keptFlbls any) any {
+	if (keptFlbls == nil) {
+		return xcmdata
+	} else {
+		return xaFilterXcmdataBcloFwd(reverse(xcmdata), keptFlbls, nil)
+	}
+}
+
+// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
+// while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+func xaBuildUserDataShakenFns(mod any, liveM any, keptFns any, keptFlbls any) any {
+	xdat := xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls)
+	mod2 := func() any { if (keptFlbls == nil) { return mod }; return xaCmodUpd(mod, _data, xdat) }()
+	if ((liveM == nil) || (!(alTruthy(xaSbHasP("xa_exports_table", liveM))))) {
+		return xaBuildUserDataShaken(mod2, liveM)
+	} else if (keptFns == nil) {
+		return xaBuildUserDataOpts(mod2, true, true)
+	} else {
+		keptOrd := xaFilterKeptFnames(xaCmodXcmfunord(mod2), keptFns, nil)
+		keptExps := xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, nil)
+		xenSet := xaBuildXenSet(keptOrd, mod2, map[any]any{})
+		rbigs := reverse(xaCmodXcmbigord(mod2))
+		rsyms := reverse(xaCmodXcmsymord(mod2))
+		d0 := xaAsm(nil, label("xa_user_globals_start"))
+		d1 := xaAsm(d0, label("xa_const_globals_start"))
+		d2 := xaEmitDataBigslots(rbigs, mod2, d1)
+		d3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod2)), mod2, d2)
+		d4 := xaEmitDataSymslots(rsyms, mod2, d3)
+		d4b := xaAsm(d4, label("xa_const_globals_end"))
+		d4c := xaAsm(d4b, label("xa_mut_globals_start"))
+		d4d := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod2)), mod2, d4c)
+		d4e := xaAsm(d4d, label("xa_mut_globals_end"))
+		d5 := xaAsm(d4e, label("xa_user_globals_end"))
+		d6 := xaEmitDataSymstrs(rsyms, mod2, d5)
+		d7 := xaEmitDataBigstrs(rbigs, mod2, d6)
+		d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod2)), mod2, d7)
+		d8b := xaRevPrepend(xaAirPoolRawData(xdat), d8)
+		d9 := xaEmitDataFnclos(keptOrd, mod2, d8b)
+		d10 := xaAsm(d9, label("xa_exports_table"))
+		d11 := xaEmitDataExportsBody(keptExps, mod2, d10)
+		d12 := func() any {
+			__th_1 := d11
+			__th_2 := xaEmitExportsBtblTermOnto(__th_1)
+			__th_3 := xaEmitDataExportsBody(keptOrd, mod2, __th_2)
+			__th_4 := xaEmitDataLamBtblLive(xdat, mod2, xenSet, __th_3)
+			return xaEmitExportsTermOnto(__th_4)
+		}()
+		d13 := func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod2, d12) }; return d12 }()
+		return reverse(d13)
+	}
 }
 
 // Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.

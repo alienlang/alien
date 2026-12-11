@@ -5,7 +5,12 @@
 Every engine component is written in pure, statically typed Alien (`--caps none --strict-types`), executes against an abstract storage contract with zero ambient I/O, and compiles cleanly to native AArch64/x86-64 libraries and zero-import WebAssembly (`wasm32`). Platform shells (`ext/db_mobile/{core,ios,android,web}/`) supply the thread-confined FFI runner, POSIX and OPFS S1-S10 storage adapters, and memory/trap safety fences.
 
 - Design specifications: [AlienDB Mobile Design](ALIEN-DB-MOBILE-DESIGN.md), [Storage Adapters Design](ALIEN-DB-MOBILE-STORAGE-DESIGN.md), and [R2 External Byte Views Design](ALIEN-EXT-BYTES-R2-DESIGN.md)
-- Formal proofs: 40 public / 203 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
+- Formal proofs: 50 public / 213 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
+
+<p align="center">
+  <img src="assets/alien-db-mobile-showcase.gif" alt="AlienDB Mobile live interactive showcase: BM25 prefix search, Wave P2-1b SIMD HNSW vector search, SQL INNER JOIN + multi-column GROUP BY, ADME v1 online DEK rotation, and verified benchmark summary" width="640"><br>
+  <sub><em>Live-rendered AlienDB Mobile showcase (reproducible via <code>./examples/db_mobile/playground/render_showcase_gif.aln --check</code>).</em></sub>
+</p>
 
 ---
 
@@ -59,7 +64,7 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 54 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 55 modules, --caps none)      |
 |  - engine, recover, log, segment, verified_view, row_seg_view     |
 |  - query, live, validate, admit, registers, sync{,_tree,_codec,_persist} |
 |  - search, search_{norm,attach,seg,util,view}, vector{,_seg,_seg_view} |
@@ -71,7 +76,7 @@ Reproduce exact per-module size attribution at any time with:
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 54 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+1. **Zero-ambient-I/O pure engine**: All 55 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal below the trusted OS app container on POSIX, exclusive Web Locks + OPFS sync handles on the Web, and full storage-command pumps (`write`, `flush`, `maintainCheckpoint`, `syncStep`) with uniform raw-exec safety guards across C11, Swift, Kotlin, and Web.
 3. **R2 `ext-bytes` POSIX `mmap` zero-copy `RowSegView` (`ADRS v2`) and paired `SearchSegView` (`ADMF`/`ADMD`)**: Reopened row checkpoints and search segments read directly out of POSIX `mmap(PROT_READ | MAP_PRIVATE)` segments (`ext-bytes`, zero retained FDs, versioned `ExtBytesRegistry`, Lean 4 safety proofs, and in-place 3-way `ADMS v1` CRC32C verification + P5 bounds checks), keeping dirty anonymous heap RAM constant at **`928 KiB` (`0.91 MiB`)** across both 10k and 100k row reopens (**23.8x lower** than `22.1 MiB` heap-backed reopen) while reopening 100k rows in **`8.79 ms`** (**9.1x faster** than `80.13 ms` heap-backed reopen).
 4. **Per-thread GC-rooted R1 library handles**: Native profiles expose direct `adm_{open,step,read,close}_r1` handles over the compiler's per-thread 62-slot GC-rooted handle table (`ffi-handle-*`) alongside the serve-loop ABI, with busy-state reentrancy rejection, allocation-free unwind trap poisoning, `alien_lib_thread_detach` busy guards, and global atomic generation isolation.
@@ -293,7 +298,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - **Android (`aarch64-linux-android26`)**: ELF64 AArch64 cross-compile verified across all 5 profiles (`local`/`core`/`search`/`full`/`seal`); Bionic-linked 16 KiB-aligned (`Align = 0x4000`) `libaliendb_mobile.so` verified with Android NDK r27b.
   - **Web Runtimes**: `33/33` live Wasm32 + OPFS SDK test suites PASS on both Node.js `v24.19.0` and Bun `1.3.11`, plus live Mobile Safari WebKit on iOS 26.2 Simulator.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on `lib/db_mobile/seal.aln` and `2/2` on `lib/db_mobile/seal_key_wasm.aln` across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
-- **Formal Proofs (`make verify-db-mobile`)**: 40 public / 203 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
+- **Formal Proofs (`make verify-db-mobile`)**: 50 public / 213 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
 - **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash

@@ -16,6 +16,7 @@
 
 #include "adm_core.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -73,10 +74,27 @@ static void write_raw_file(const char *path, const uint8_t *data, size_t len) {
 }
 
 static void rm_rf_dir(const char *path) {
-    char cmd[1200];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
-    int r = system(cmd);
-    (void)r;
+    if (path == NULL || path[0] == '\0') return;
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        (void)unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d != NULL) {
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char child[2048];
+            int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+            if (n > 0 && (size_t)n < sizeof(child)) {
+                rm_rf_dir(child);
+            }
+        }
+        closedir(d);
+    }
+    (void)rmdir(path);
 }
 
 /* --------------------------------------------------------------------------
