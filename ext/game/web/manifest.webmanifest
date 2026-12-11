@@ -1,0 +1,19 @@
+{
+  "name": "AlienGames — Zero-Import Wasm32 Arcade",
+  "short_name": "AlienGames",
+  "description": "9 pure deterministic Alien 2D & 3D Wasm32 games with WebGL2 HDR Bloom, live .aln hot-reload & offline play.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#040814",
+  "theme_color": "#040814",
+  "icons": [
+    {
+      "src": "./assets/alien-games-icon-dark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

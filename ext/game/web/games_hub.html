@@ -3,6 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#040814" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <title>AlienGames — Mobile-First 2D &amp; 3D Wasm32 Arcade</title>
   <link rel="icon" type="image/svg+xml" href="./assets/alien-games-icon-dark.svg" />
   <link rel="stylesheet" href="./assets/alien_game_ui.css" />
@@ -34,15 +38,15 @@
     <section class="hero">
       <img class="hero-banner" src="./assets/alien-games-banner-dark.svg" alt="AlienGames — Mobile-First Wasm Arcade" />
       <p>
-        Seven pure deterministic Alien (<code>.aln</code>) 2D &amp; 3D games compiled directly to zero-import WebAssembly
-        with a unified WebGL2 HDR-bloom pipeline, off-thread <code>AudioWorklet</code> synthesis, zero-server
-        <code>?replay=</code> Ghost Racing &amp; Rollback P2P Lab, <code>AGMP v1</code> sub-3 ms live code mutation,
-        and <code>50/50</code> Lean 4 verified invariants.
+        Nine pure deterministic Alien (<code>.aln</code>) 2D &amp; 3D games compiled directly to zero-import WebAssembly
+        with a unified WebGL2 HDR-bloom + hardware Z-buffer pipeline, off-thread <code>AudioWorklet</code> synthesis,
+        zero-server <code>?replay=</code> Ghost Racing &amp; Rollback P2P Lab, <code>AGMP v2</code> reactive live code
+        mutation, offline Mobile PWA caching, and <code>90/90</code> Lean 4 verified invariants.
       </p>
       <div class="badge-row">
-        <span class="pill pill-mint">Zero-Import Wasm 1.0 (65–94 KiB gz9)</span>
-        <span class="pill">WebGL2 HDR Bloom + AudioWorklet</span>
-        <span class="pill">50/50 Lean 4 Proofs (G-P1..G-P6)</span>
+        <span class="pill pill-mint">Zero-Import Wasm 1.0 (47–72 KiB gz9)</span>
+        <span class="pill">WebGL2 Z-Buffer + HDR Bloom + Offline PWA</span>
+        <span class="pill">90/90 Lean 4 Proofs (G-P1..G-P12)</span>
         <span class="pill">Live .aln Hot-Reload + Rollback P2P</span>
       </div>
     </section>
@@ -79,7 +83,7 @@
       </article>
 
       <article class="game-card live">
-        <img class="card-gif" src="./assets/alien-games-3d-hyperion.gif" alt="Aether Drift 3D canyon racer" />
+        <img class="card-gif" src="./assets/alien-games-3d-aether-drift.gif" alt="Aether Drift 3D canyon racer" />
         <h3>Aether Drift 3D <span class="tag tag-3d">6-DOF 3D</span></h3>
         <p>
           6-DOF synthwave canyon boost-ring racer with procedural 3D ridge terrain, glowing octagonal warp rings,
@@ -87,10 +91,25 @@
         </p>
         <ul class="meta-list">
           <li>58.5 KiB gz9 zero-import Wasm32 + WebGL2 HDR Bloom</li>
-          <li>Live 6-DOF speed, grip, ring &amp; turbo AGMP presets</li>
+          <li>Live 6-DOF speed, grip, ring &amp; turbo AGMP v2 presets</li>
           <li>FramePacer p95/p99 HUD + zero-server 3D Ghost Racing</li>
         </ul>
         <a class="btn btn-primary" href="./aether_drift_3d/">Play Aether Drift 3D</a>
+      </article>
+
+      <article class="game-card live">
+        <img class="card-gif" src="./assets/alien-games-3d-hyperion.gif" alt="Void Sentinel 3D orbital boss arena" />
+        <h3>Void Sentinel 3D <span class="tag tag-3d">Z-BUF 3D</span></h3>
+        <p>
+          3D orbital boss-rush arena powered by WebGL2 hardware Z-buffering and dynamic 3D point-light cores:
+          shatter orbiting 3D shield plates, fire homing twin plasma bolts, and live-hot-reload boss AI rules.
+        </p>
+        <ul class="meta-list">
+          <li>Zero-import Wasm32 + 16-bit hardware WebGL2 Z-Buffer</li>
+          <li>Dynamic boss core point-light illumination + HDR Bloom</li>
+          <li>Live AGMP v2 boss-AI mutation + multi-tier escalation</li>
+        </ul>
+        <a class="btn btn-primary" href="./void_sentinel_3d/">Play Void Sentinel 3D</a>
       </article>
 
       <article class="game-card live">
@@ -188,5 +207,10 @@
       </article>
     </section>
   </main>
+  <script>
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+    }
+  </script>
 </body>
 </html>
