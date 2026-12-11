@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 236 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 242 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -3613,6 +3613,45 @@ template <typename A = AlVal>
   }
 }
 
+/// True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+// local
+[[nodiscard]] bool xac_warn_eff_list_loop(AlVal xs) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (!al_is_pair(xs)) {
+    return false;
+  } else {
+    const auto s = xac_warn_sym_str(al_head(xs));
+    if ((al_len(s) > int64_t{1}) && (al_at_c<0>(s) == int64_t{33})) {
+      return xac_warn_eff_list_loop(al_tail(xs));
+    } else {
+      return false;
+    }
+  }
+}
+
+/// True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+// local
+[[nodiscard]] bool xac_warn_eff_list_p(AlVal xs) {
+  if (!al_is_pair(xs)) {
+    return false;
+  } else {
+    return xac_warn_eff_list_loop(xs);
+  }
+}
+
+/// Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+// local
+[[nodiscard]] AlVal xac_warn_skip_ret(AlVal body) {
+  if (al_is_pair(body) &&
+    al_equal(xac_warn_sym_str(al_head(body)), "->") &&
+    al_is_pair(al_tail(body))) {
+    return al_tail(al_tail(body));
+  } else {
+    return body;
+  }
+}
+
 /// Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 // local
 [[nodiscard]] AlVal xac_warn_skip_ret_eff(AlVal body) {
@@ -3627,9 +3666,7 @@ template <typename A = AlVal>
   }();
   const auto h = al_if(al_is_pair(b1), [&]() { return al_head(b1); }, [&]() { return nullptr; });
   const auto hs = xac_warn_sym_str(h);
-  const auto hcs = al_if(al_is_pair(h), [&]() { return xac_warn_sym_str(al_head(h)); }, [&]() { return ""; });
-  const auto is_eff = (((al_len(hs) > int64_t{1}) && (al_at_c<0>(hs) == int64_t{33})) ||
-    ((al_len(hcs) > int64_t{1}) && (al_at_c<0>(hcs) == int64_t{33})));
+  const auto is_eff = (((al_len(hs) > int64_t{1}) && (al_at_c<0>(hs) == int64_t{33})) || xac_warn_eff_list_p(h));
   if (al_truthy(is_eff) && al_is_pair(al_tail(b1))) {
     return al_tail(b1);
   } else {
@@ -3905,6 +3942,80 @@ template <typename A = AlVal>
   }
 }
 
+/// Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+// local
+[[nodiscard]] std::pair<std::vector<AlVal>, XacStrSet> xac_warn_bind_rec_fields(AlVal fs, std::vector<AlVal> stk, XacStrSet env) {
+  if (!al_is_pair(fs)) {
+    return std::pair<std::vector<AlVal>, XacStrSet>{stk, env};
+  } else {
+    const auto f = al_head(fs);
+    if (!al_is_pair(f)) {
+      return xac_warn_bind_rec_fields(al_tail(fs), stk, env);
+    } else {
+      const auto ks = xac_warn_sym_str(al_head(f));
+      const auto r = al_tail(f);
+      if (al_is_null(r)) {
+        const auto e1 = al_if(((al_len(ks) > int64_t{1}) && (al_at_c<0>(ks) == int64_t{58})), [&]() { return al_put(env, al_sub(ks, int64_t{1}, al_len(ks)), true); }, [&]() { return env; });
+        return xac_warn_bind_rec_fields(al_tail(fs), stk, e1);
+      } else if (al_equal(xac_warn_sym_str(al_head(r)), ":opt") && al_is_pair(al_tail(r))) {
+        return xac_warn_bind_rec_fields(al_tail(fs), al_cons(al_nth(int64_t{1}, r), stk), env);
+      } else {
+        return xac_warn_bind_rec_fields(al_tail(fs), al_cons(al_head(r), stk), env);
+      }
+    }
+  }
+}
+
+/// Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+// local
+[[nodiscard]] std::pair<std::vector<AlVal>, std::vector<AlVal>> xac_warn_rec_dflts(AlVal fs, std::vector<AlVal> stk, std::vector<AlVal> acc) {
+  if (!al_is_pair(fs)) {
+    return std::pair<std::vector<AlVal>, std::vector<AlVal>>{stk, acc};
+  } else {
+    const auto f = al_head(fs);
+    if (al_is_pair(f) && al_is_pair(al_tail(f))) {
+      const auto r = al_tail(f);
+      if (al_equal(xac_warn_sym_str(al_head(r)), ":opt") && al_is_pair(al_tail(r))) {
+        const auto acc1 = al_if(al_is_pair(al_tail(al_tail(r))), [&]() { return al_cons(al_nth(int64_t{2}, r), acc); }, [&]() { return acc; });
+        return xac_warn_rec_dflts(al_tail(fs), al_cons(al_nth(int64_t{1}, r), stk), acc1);
+      } else {
+        return xac_warn_rec_dflts(al_tail(fs), al_cons(al_head(r), stk), acc);
+      }
+    } else {
+      return xac_warn_rec_dflts(al_tail(fs), stk, acc);
+    }
+  }
+}
+
+/// Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+// local
+[[nodiscard]] std::vector<AlVal> xac_warn_collect_pat_dflts(std::vector<AlVal> stk, std::vector<AlVal> acc) {
+  if (al_list_empty(stk)) {
+    return acc;
+  } else {
+    const auto p = al_head(stk);
+    const auto rest = al_tail(stk);
+    if (!al_is_pair(p)) {
+      return xac_warn_collect_pat_dflts(rest, acc);
+    } else {
+      const auto h = xac_warn_sym_str(al_head(p));
+      if (al_equal(h, "quote") || al_equal(h, "quasiquote")) {
+        return xac_warn_collect_pat_dflts(rest, acc);
+      } else if (al_equal(h, ":")) {
+        return xac_warn_collect_pat_dflts(
+          al_if(al_is_pair(al_tail(p)), [&]() { return al_cons(al_nth(int64_t{1}, p), rest); }, [&]() { return rest; }),
+          acc
+        );
+      } else if (al_equal(h, "record")) {
+        const auto r = xac_warn_rec_dflts(al_tail(p), rest, acc);
+        return xac_warn_collect_pat_dflts(al_head(r), al_tail(r));
+      } else {
+        return xac_warn_collect_pat_dflts(xac_warn_push_list(al_tail(p), rest), acc);
+      }
+    }
+  }
+}
+
 /// Bind pattern variables from a `match` pattern into `env`.
 // local
 [[nodiscard]] XacStrSet xac_warn_bind_pat_stk(std::vector<AlVal> stk, XacStrSet ctors, XacStrSet env) {
@@ -3919,6 +4030,15 @@ template <typename A = AlVal>
       const auto h = xac_warn_sym_str(al_head(p));
       if (al_equal(h, "quote") || al_equal(h, "quasiquote")) {
         return xac_warn_bind_pat_stk(rest, ctors, env);
+      } else if (al_equal(h, ":")) {
+        return xac_warn_bind_pat_stk(
+          al_if(al_is_pair(al_tail(p)), [&]() { return al_cons(al_nth(int64_t{1}, p), rest); }, [&]() { return rest; }),
+          ctors,
+          env
+        );
+      } else if (al_equal(h, "record")) {
+        const auto r = xac_warn_bind_rec_fields(al_tail(p), rest, env);
+        return xac_warn_bind_pat_stk(al_head(r), ctors, al_tail(r));
       } else {
         return xac_warn_bind_pat_stk(xac_warn_push_list(al_tail(p), rest), ctors, env);
       }
@@ -3997,21 +4117,18 @@ template <typename A = AlVal>
   }
 }
 
-/// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+/// Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 // local
 [[nodiscard]] std::vector<AlVal> xac_warn_push_match_free(AlVal cls, std::string target, XacStrSet ctors, std::vector<AlVal> stk) {
   if (!al_is_pair(cls)) {
     return stk;
   } else {
     const auto cl = al_head(cls);
-    if (al_is_pair(cl) &&
-      (!(al_has(xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, {}), target)))) {
-      return xac_warn_push_match_free(
-        al_tail(cls),
-        target,
-        ctors,
-        xac_warn_push_qlist(al_tail(cl), int64_t{0}, stk)
-      );
+    if (al_is_pair(cl)) {
+      const auto dflts = xac_warn_collect_pat_dflts(std::vector<AlVal>{al_head(cl)}, {});
+      const auto s1 = xac_warn_push_qlist(dflts, int64_t{0}, stk);
+      const auto s2 = al_if((!(al_has(xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, {}), target))), [&]() { return xac_warn_push_qlist(al_tail(cl), int64_t{0}, s1); }, [&]() { return s1; });
+      return xac_warn_push_match_free(al_tail(cls), target, ctors, s2);
     } else {
       return xac_warn_push_match_free(al_tail(cls), target, ctors, stk);
     }
@@ -4109,7 +4226,7 @@ template <typename A = AlVal>
           return xac_warn_free_stk(
             target,
             ctx,
-            xac_warn_push_qlist(xac_warn_skip_ret_eff(al_tail(args)), int64_t{0}, rest)
+            xac_warn_push_qlist(xac_warn_skip_ret(al_tail(args)), int64_t{0}, rest)
           );
         }
       } else if ((al_equal(h, "bind") || al_equal(h, "mv-let")) &&
@@ -4311,7 +4428,7 @@ template <typename A = AlVal>
   }
 }
 
-/// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+/// Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 // local
 [[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_match_frames(AlVal cls, XacStrSet env, XacStrSet lenv, XacStrSet ctors, std::vector<std::vector<AlVal>> stk) {
   if (!al_is_pair(cls)) {
@@ -4319,6 +4436,8 @@ template <typename A = AlVal>
   } else {
     const auto cl = al_head(cls);
     if (al_is_pair(cl)) {
+      const auto dflts = xac_warn_collect_pat_dflts(std::vector<AlVal>{al_head(cl)}, {});
+      const auto s1 = xac_warn_push_frames(dflts, env, int64_t{0}, lenv, stk);
       const auto env2 = xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, env);
       const auto lenv2 = xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, lenv);
       return xac_warn_push_match_frames(
@@ -4326,7 +4445,7 @@ template <typename A = AlVal>
         env,
         lenv,
         ctors,
-        xac_warn_push_frames(al_tail(cl), env2, int64_t{0}, lenv2, stk)
+        xac_warn_push_frames(al_tail(cl), env2, int64_t{0}, lenv2, s1)
       );
     } else {
       return xac_warn_push_match_frames(al_tail(cls), env, lenv, ctors, stk);
@@ -4410,13 +4529,7 @@ template <typename A = AlVal>
         const auto env2 = xac_warn_bind_params(al_head(args), env);
         const auto lenv2 = xac_warn_bind_params(al_head(args), lenv);
         return xac_warn_walk_fn(
-          xac_warn_push_frames(
-            xac_warn_skip_ret_eff(al_tail(args)),
-            env2,
-            int64_t{0},
-            lenv2,
-            rest
-          ),
+          xac_warn_push_frames(xac_warn_skip_ret(al_tail(args)), env2, int64_t{0}, lenv2, rest),
           mask,
           ctx,
           fn,

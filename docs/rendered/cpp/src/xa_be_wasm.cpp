@@ -5594,37 +5594,41 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else if (d >= al_get(fx, "N")) {
       throw std::runtime_error(al_str("unsupported on wasm32: quoted literal exceeds startup shadow slots"));
     } else if (al_is_pair(qv) && al_eq(al_head(qv), al_sym("__xa_vec_lit"))) {
-      const auto n = xa_list_len(al_tail(qv));
-      if (n >= int64_t{32}) {
-        if (al_fx_add(d, int64_t{1}) >= al_get(fx, "N")) {
+      if (!al_truthy(xa_air_proper_list_p(al_tail(qv)))) {
+        throw std::runtime_error(al_str("Malformed vector literal: improper argument list"));
+      } else {
+        const auto n = xa_list_len(al_tail(qv));
+        if (n >= int64_t{32}) {
+          if (al_fx_add(d, int64_t{1}) >= al_get(fx, "N")) {
+            throw std::runtime_error(al_str("unsupported on wasm32: quoted vector exceeds startup shadow slots"));
+          } else {
+            const auto alloc = [&]() -> AlVal {
+              [[maybe_unused]] const auto _x_th_1 = nullptr;
+              [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(n, _x_th_1);
+              return xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), _x_th_2);
+            }();
+            const auto a1 = xa_be_wasm_slot_put(d, alloc, fx, acc);
+            return xa_be_wasm_q_work(
+              xa_be_wasm_q_vec_fill(al_reverse(al_tail(qv)), d, al_fx_sub(n, int64_t{1}), rest),
+              fx,
+              mc,
+              a1
+            );
+          }
+        } else if (al_fx_add(d, n) >= al_get(fx, "N")) {
           throw std::runtime_error(al_str("unsupported on wasm32: quoted vector exceeds startup shadow slots"));
         } else {
-          const auto alloc = [&]() -> AlVal {
-            [[maybe_unused]] const auto _x_th_1 = nullptr;
-            [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(n, _x_th_1);
-            return xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), _x_th_2);
-          }();
-          const auto a1 = xa_be_wasm_slot_put(d, alloc, fx, acc);
           return xa_be_wasm_q_work(
-            xa_be_wasm_q_vec_fill(al_reverse(al_tail(qv)), d, al_fx_sub(n, int64_t{1}), rest),
+            xa_be_wasm_q_vector(
+              al_reverse(al_tail(qv)),
+              al_fx_add(d, n),
+              al_cons(al_list(al_sym("vec"), d, n), rest)
+            ),
             fx,
             mc,
-            a1
+            acc
           );
         }
-      } else if (al_fx_add(d, n) >= al_get(fx, "N")) {
-        throw std::runtime_error(al_str("unsupported on wasm32: quoted vector exceeds startup shadow slots"));
-      } else {
-        return xa_be_wasm_q_work(
-          xa_be_wasm_q_vector(
-            al_reverse(al_tail(qv)),
-            al_fx_add(d, n),
-            al_cons(al_list(al_sym("vec"), d, n), rest)
-          ),
-          fx,
-          mc,
-          acc
-        );
       }
     } else if (al_is_pair(qv) && al_eq(al_head(qv), al_sym("__xa_map_lit"))) {
       return xa_be_wasm_q_work(

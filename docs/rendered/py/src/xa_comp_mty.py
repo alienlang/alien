@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2037,10 +2037,19 @@ def xa_mty_field_cands(atoms, ms, k, mode, cx, seen, acc):
             ft = xa_mty_member_field(nth(i, ms), k, mode, cx)
             return xa_mty_field_cands(tail(atoms), ms, k, mode, cx, cons(i, seen), (acc if al_eq(ft, sym("none")) else cons(ft, acc)))
 
-# Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-def xa_mty_field_type(st, k, mode, pri, cx):
+# Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+def xa_mty_filter_rec(atoms, ms, rsum, cx, acc):
+    if (atoms is None):
+        return reverse(acc)
+    else:
+        a = head(atoms)
+        return xa_mty_filter_rec(tail(atoms), ms, rsum, cx, (cons(a, acc) if al_truthy(xa_mty_sum_may_p(rsum, nth(head(a), ms), tail(a), cx)) else acc))
+
+# Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+def xa_mty_field_type(st, k, mode, pri, rsum, cx):
     rs = xa_mty_residual(st, pri, cx)
-    return xa_mty_join_all(xa_mty_field_cands(head(rs), tail(rs), str(k), string_downcase(str(mode)), cx, None, None), None, nth(3, cx))
+    atoms = (head(rs) if (rsum is None) else xa_mty_filter_rec(head(rs), tail(rs), rsum, cx, None))
+    return xa_mty_join_all(xa_mty_field_cands(atoms, tail(rs), str(k), string_downcase(str(mode)), cx, None, None), None, nth(3, cx))
 
 # Non-`nil` part of a type (for `__xa_nn`).
 def xa_mty_nonnil(t0, subst):
@@ -2066,7 +2075,7 @@ def xa_mty_msrc(sdxs, env, state, dyn, acc):
 # default never binds as a refined newtype); returns `(type . dyn)`.
 def xa_mty_eval_dflt(spec, e, env, state, dyn):
     mr = xa_mty_sync(nth(1, spec), env, state, dyn)
-    fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_mty_cx(state, tail(mr)))
+    fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_nth_safe(4, spec), xa_mty_cx(state, tail(mr)))
     exp = head(fr)
     dr = xa_mty_sync(e, env, state, tail(fr))
     _nt = (True if (exp is None) else xa_nt_gchk_refined(head(dr), exp, state, tail(dr)))
@@ -2098,7 +2107,7 @@ def xa_mty_eval(spec, args, env, kstk, state, dyn):
         return xa_gtyp_cont(head(r), env, kstk, state, tail(r))
     elif al_equal(hd, "__xa_mfld"):
         r = xa_mty_sync(nth(1, spec), env, state, dyn)
-        ft = xa_mty_field_type(head(r), nth(2, spec), nth(3, spec), nth(4, spec), xa_mty_cx(state, tail(r)))
+        ft = xa_mty_field_type(head(r), nth(2, spec), nth(3, spec), nth(4, spec), xa_nth_safe(5, spec), xa_mty_cx(state, tail(r)))
         return xa_gtyp_cont(head(ft), env, kstk, state, tail(ft))
     elif al_equal(hd, "__xa_mdflt"):
         r = xa_mty_eval_dflt(spec, e, env, state, dyn)

@@ -747,7 +747,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
         ),
         __th_2
     )
-    return xaAirRtBcloAddSpecs(
+    val __th_4 = xaAirRtBcloAddSpecs(
         listOf(
             listOf("bytes_u16_at", 2L),
             listOf("bytes_u56_at", 2L),
@@ -818,6 +818,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
         ),
         __th_3
     )
+    return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4)
 }
 
 // Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
@@ -1550,23 +1551,27 @@ private fun xaAirRtScanQvalLoop(stk: Any?, flags: Any?): Any? {
                     }
                     (symbolp(hd) && hd.toString() == "__xa_vec_lit") -> {
                         val elems = x.second
-                        val n = xaListLen(elems)
-                        val staged = (n == 0L || xaInitQvecStagedP(slot, n) != null)
-                        val slot1 = run {
-                            when {
-                                n == 0L -> {
-                                    slot
-                                }
-                                staged != null -> {
-                                    slot + n
-                                }
-                                else -> {
-                                    slot + 1L
+                        if (!(xaAirProperListP(elems) != null)) {
+                            error("Malformed vector literal: improper argument list")
+                        } else {
+                            val n = xaListLen(elems)
+                            val staged = (n == 0L || xaInitQvecStagedP(slot, n) != null)
+                            val slot1 = run {
+                                when {
+                                    n == 0L -> {
+                                        slot
+                                    }
+                                    staged != null -> {
+                                        slot + n
+                                    }
+                                    else -> {
+                                        slot + 1L
+                                    }
                                 }
                             }
+                            val f1 = flags or (if (staged != null) 64L else 72L)
+                            return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
                         }
-                        val f1 = flags or (if (staged != null) 64L else 72L)
-                        return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
                     }
                     else -> {
                         val s1 = slot + 1L

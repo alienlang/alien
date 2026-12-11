@@ -2742,33 +2742,37 @@ xa_be_wasm_q_work(Tasks, Fx, Mc, Acc) ->
                             false -> case (D >= maps:get("N", Fx, nil)) of
                                 true -> error("unsupported on wasm32: quoted literal exceeds startup shadow slots");
                                 false -> case ((is_list(Qv) andalso Qv =/= []) andalso (al_car(Qv) =:= '__xa_vec_lit')) of
-                                    true -> N = xa_list_len(al_cdr(Qv)),
-                                    case (N >= 32) of
-                                        true -> case (al_wrap((D + 1)) >= maps:get("N", Fx, nil)) of
-                                            true -> error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
-                                            false ->
-                                                Alloc = begin
-                                                    _Th1_3 = nil,
-                                                    _Th2_3 = xa_obj_wasm_i64_const(N, _Th1_3),
-                                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", Mc), _Th2_3)
-                                                end,
-                                                A1_1 = xa_be_wasm_slot_put(D, Alloc, Fx, Acc),
-                                                xa_be_wasm_q_work(
-                                                    xa_be_wasm_q_vec_fill(lists:reverse(al_cdr(Qv)), D, al_wrap((N - 1)), Rest),
-                                                    Fx,
-                                                    Mc,
-                                                    A1_1
-                                                )
-                                        end;
-                                        false -> case (al_wrap((D + N)) >= maps:get("N", Fx, nil)) of
-                                            true -> error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
-                                            false -> xa_be_wasm_q_work(
-                                                xa_be_wasm_q_vector(lists:reverse(al_cdr(Qv)), al_wrap((D + N)), al_cons([vec, D, N], Rest)),
-                                                Fx,
-                                                Mc,
-                                                Acc
-                                            )
-                                        end
+                                    true -> case (not al_truthy(xa_air_proper_list_p(al_cdr(Qv)))) of
+                                        true -> error("Malformed vector literal: improper argument list");
+                                        false ->
+                                            N = xa_list_len(al_cdr(Qv)),
+                                            case (N >= 32) of
+                                                true -> case (al_wrap((D + 1)) >= maps:get("N", Fx, nil)) of
+                                                    true -> error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
+                                                    false ->
+                                                        Alloc = begin
+                                                            _Th1_3 = nil,
+                                                            _Th2_3 = xa_obj_wasm_i64_const(N, _Th1_3),
+                                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", Mc), _Th2_3)
+                                                        end,
+                                                        A1_1 = xa_be_wasm_slot_put(D, Alloc, Fx, Acc),
+                                                        xa_be_wasm_q_work(
+                                                            xa_be_wasm_q_vec_fill(lists:reverse(al_cdr(Qv)), D, al_wrap((N - 1)), Rest),
+                                                            Fx,
+                                                            Mc,
+                                                            A1_1
+                                                        )
+                                                end;
+                                                false -> case (al_wrap((D + N)) >= maps:get("N", Fx, nil)) of
+                                                    true -> error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
+                                                    false -> xa_be_wasm_q_work(
+                                                        xa_be_wasm_q_vector(lists:reverse(al_cdr(Qv)), al_wrap((D + N)), al_cons([vec, D, N], Rest)),
+                                                        Fx,
+                                                        Mc,
+                                                        Acc
+                                                    )
+                                                end
+                                            end
                                     end;
                                     false -> case ((is_list(Qv) andalso Qv =/= []) andalso (al_car(Qv) =:= '__xa_map_lit')) of
                                         true -> xa_be_wasm_q_work(

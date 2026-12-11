@@ -790,7 +790,7 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["uring_ring_pwrite_sync", 5],
         vec!["uring_ring_pread_u8", 4]
     ], __th_2);
-    xa_air_rt_bclo_add_specs(vec![
+    let __th_4 = xa_air_rt_bclo_add_specs(vec![
         vec!["bytes_u16_at", 2],
         vec!["bytes_u56_at", 2],
         vec!["bytes_u16be_at", 2],
@@ -857,7 +857,8 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["vecx_take", 2],
         vec!["vecx_drop", 2],
         vec!["vecx_tail", 1]
-    ], __th_3)
+    ], __th_3);
+    xa_air_rt_bclo_add_specs(xa_word_u64_bclo_specs(), __th_4)
 }
 
 /// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
@@ -1553,11 +1554,15 @@ fn xa_air_rt_scan_qval_loop(stk: Val, flags: Val) -> Val {
                 xa_air_rt_scan_qval_loop(cons(cons(slot, tail(x)), rem), (flags | 4))
             } else if (symbolp(hd) && (hd.to_string() == "__xa_vec_lit")) {
                 let elems = tail(x);
-                let n = xa_list_len(elems);
-                let staged = (if (n == 0) { true } else { xa_init_qvec_staged_p(slot, n) });
-                let slot1 = (if (n == 0) { slot } else { (if al_truthy(&(staged)) { al_wrap((slot + n)) } else { al_wrap((slot + 1)) }) });
-                let f1 = (flags | (if al_truthy(&(staged)) { 64 } else { 72 }));
-                xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(elems, slot1, rem), f1)
+                if (!al_truthy(&(xa_air_proper_list_p(elems)))) {
+                    panic!("{}", "Malformed vector literal: improper argument list");
+                } else {
+                    let n = xa_list_len(elems);
+                    let staged = (if (n == 0) { true } else { xa_init_qvec_staged_p(slot, n) });
+                    let slot1 = (if (n == 0) { slot } else { (if al_truthy(&(staged)) { al_wrap((slot + n)) } else { al_wrap((slot + 1)) }) });
+                    let f1 = (flags | (if al_truthy(&(staged)) { 64 } else { 72 }));
+                    xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(elems, slot1, rem), f1)
+                }
             } else {
                 let s1 = al_wrap((slot + 1));
                 xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_list(tail(x), s1, cons(cons(s1, head(x)), rem)), (flags | 16))

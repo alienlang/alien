@@ -4442,17 +4442,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto rem = al_tail(stk);
     const auto mx1 = al_if((al_fx_add(d, int64_t{1}) > mx), [&]() { return al_fx_add(d, int64_t{1}); }, [&]() { return mx; });
     if (al_is_pair(qv) && al_eq(al_head(qv), al_sym("__xa_vec_lit"))) {
-      const auto n = xa_list_len(al_tail(qv));
-      if (n >= int64_t{32}) {
-        const auto mx2 = al_if((al_fx_add(d, int64_t{2}) > mx1), [&]() { return al_fx_add(d, int64_t{2}); }, [&]() { return mx1; });
-        return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(al_tail(qv), d, rem), mx2);
+      if (!al_truthy(xa_air_proper_list_p(al_tail(qv)))) {
+        throw std::runtime_error(al_str("Malformed vector literal: improper argument list"));
       } else {
-        const auto need = al_fx_add(al_fx_add(d, n), int64_t{1});
-        const auto mx2 = al_if((need > mx1), [&]() { return need; }, [&]() { return mx1; });
-        return xa_be_wasm_q_need_loop(
-          xa_be_wasm_q_need_vec(al_tail(qv), al_fx_add(d, int64_t{1}), rem),
-          mx2
-        );
+        const auto n = xa_list_len(al_tail(qv));
+        if (n >= int64_t{32}) {
+          const auto mx2 = al_if((al_fx_add(d, int64_t{2}) > mx1), [&]() { return al_fx_add(d, int64_t{2}); }, [&]() { return mx1; });
+          return xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(al_tail(qv), d, rem), mx2);
+        } else {
+          const auto need = al_fx_add(al_fx_add(d, n), int64_t{1});
+          const auto mx2 = al_if((need > mx1), [&]() { return need; }, [&]() { return mx1; });
+          return xa_be_wasm_q_need_loop(
+            xa_be_wasm_q_need_vec(al_tail(qv), al_fx_add(d, int64_t{1}), rem),
+            mx2
+          );
+        }
       }
     } else if (al_is_pair(qv) && al_eq(al_head(qv), al_sym("__xa_map_lit"))) {
       return xa_be_wasm_q_need_loop(

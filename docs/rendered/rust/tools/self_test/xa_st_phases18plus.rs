@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 59 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 59 effectful]
 // effects: sys-exec=18, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1626,10 +1626,30 @@ pub fn xat_p19_builtin_defs(names: Val, caps: Val, i: Val, acc: Val) -> Val {
     }
 }
 
+/// Group probe call strings `xs` into balanced `(+ ...)` chunks of up to 32 items so `pb-all` stays within the sandbox quadratic `+` budget.
+pub fn xat_p19_chunk_sum(xs: Val, cur: Val, cnt: i64, groups: Val) -> Val {
+    if xs.is_none() {
+        let gs = if cur.is_none() {
+            groups
+        } else {
+            cons(concat("(+ ", string_join(reverse(cur), " "), ")"), groups)
+        };
+        if (pairp(gs) && tail(gs).is_none()) {
+            head(gs)
+        } else {
+            concat("(+ ", string_join(reverse(gs), " "), ")")
+        }
+    } else if (cnt >= 32) {
+        xat_p19_chunk_sum(xs, None, 0, cons(concat("(+ ", string_join(reverse(cur), " "), ")"), groups))
+    } else {
+        xat_p19_chunk_sum(tail(xs), cons(head(xs), cur), al_wrap((cnt + 1)), groups)
+    }
+}
+
 /// Generate `pb-all` summing all generated builtin-reference probes so every entry is compiled and reachable.
 pub fn xat_p19_builtin_sum(n: Val, caps: Val, i: Val, acc: Val) -> Val {
     if (i >= n) {
-        concat("(def pb-all () ", caps, " (+ ", string_join(reverse(acc), " "), "))")
+        concat("(def pb-all () ", caps, " ", xat_p19_chunk_sum(reverse(acc), None, 0, None), ")")
     } else {
         xat_p19_builtin_sum(n, caps, al_wrap((i + 1)), cons(concat("(pb", i.to_string(), ")"), acc))
     }

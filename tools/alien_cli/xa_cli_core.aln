@@ -1987,6 +1987,27 @@
       (xac-warn-bind-params (cdr ps)
         (if (or (equal nm "") (equal nm "&rest")) env (put env nm t))))))
 
+;; True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+(def- xac-warn-eff-list-loop ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t
+     (let ((s (xac-warn-sym-str (car xs))))
+       (if (and (fx> (len s) 1) (fx= (at s 0) 33))
+         (xac-warn-eff-list-loop (cdr xs))
+         nil)))))
+
+;; True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+(def- xac-warn-eff-list-p ((xs any)) -> bool
+  (if (not (pairp xs)) nil (xac-warn-eff-list-loop xs)))
+
+;; Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+(def- xac-warn-skip-ret ((body any)) -> any
+  (if (and (pairp body) (equal (xac-warn-sym-str (car body)) "->") (pairp (cdr body)))
+    (cdr (cdr body))
+    body))
+
 ;; Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 (def- xac-warn-skip-ret-eff ((body any)) -> any
   (let* ((b1 (if (and (pairp body) (equal (xac-warn-sym-str (car body)) "->") (pairp (cdr body)))
@@ -1994,9 +2015,8 @@
                body))
          (h (if (pairp b1) (car b1) nil))
          (hs (xac-warn-sym-str h))
-         (hcs (if (pairp h) (xac-warn-sym-str (car h)) ""))
          (is-eff (or (and (fx> (len hs) 1) (fx= (at hs 0) 33))
-                     (and (fx> (len hcs) 1) (fx= (at hcs 0) 33)))))
+                     (xac-warn-eff-list-p h))))
     (if (and is-eff (pairp (cdr b1))) (cdr b1) b1)))
 
 ;; Push all elements of a list onto worklist `stk`.
@@ -2152,6 +2172,57 @@
                (not (equal low "else"))
                (not (equal low "&rest"))))))))
 
+;; Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+(def- xac-warn-bind-rec-fields ((fs any) (stk (list any)) (env xac-StrSet)) -> (pair (list any) xac-StrSet)
+  (if (not (pairp fs))
+    (cons stk env)
+    (let ((f (car fs)))
+      (if (not (pairp f))
+        (xac-warn-bind-rec-fields (cdr fs) stk env)
+        (let ((ks (xac-warn-sym-str (car f)))
+              (r (cdr f)))
+          (cond
+            ((null r)
+             (let ((e1 (if (and (fx> (len ks) 1) (fx= (at ks 0) 58))
+                         (put env (sub ks 1 (len ks)) t)
+                         env)))
+               (xac-warn-bind-rec-fields (cdr fs) stk e1)))
+            ((and (equal (xac-warn-sym-str (car r)) ":opt") (pairp (cdr r)))
+             (xac-warn-bind-rec-fields (cdr fs) (cons (nth 1 r) stk) env))
+            (t (xac-warn-bind-rec-fields (cdr fs) (cons (car r) stk) env))))))))
+
+;; Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+(def- xac-warn-rec-dflts ((fs any) (stk (list any)) (acc (list any))) -> (pair (list any) (list any))
+  (if (not (pairp fs))
+    (cons stk acc)
+    (let ((f (car fs)))
+      (if (and (pairp f) (pairp (cdr f)))
+        (let ((r (cdr f)))
+          (if (and (equal (xac-warn-sym-str (car r)) ":opt") (pairp (cdr r)))
+            (let ((acc1 (if (pairp (cdr (cdr r))) (cons (nth 2 r) acc) acc)))
+              (xac-warn-rec-dflts (cdr fs) (cons (nth 1 r) stk) acc1))
+            (xac-warn-rec-dflts (cdr fs) (cons (car r) stk) acc)))
+        (xac-warn-rec-dflts (cdr fs) stk acc)))))
+
+;; Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+(def- xac-warn-collect-pat-dflts ((stk (list any)) (acc (list any))) -> (list any)
+  (if (null stk)
+    acc
+    (let ((p (car stk))
+          (rest (cdr stk)))
+      (if (not (pairp p))
+        (xac-warn-collect-pat-dflts rest acc)
+        (let ((h (xac-warn-sym-str (car p))))
+          (cond
+            ((or (equal h "quote") (equal h "quasiquote"))
+             (xac-warn-collect-pat-dflts rest acc))
+            ((equal h ":")
+             (xac-warn-collect-pat-dflts (if (pairp (cdr p)) (cons (nth 1 p) rest) rest) acc))
+            ((equal h "record")
+             (let ((r (xac-warn-rec-dflts (cdr p) rest acc)))
+               (xac-warn-collect-pat-dflts (car r) (cdr r))))
+            (t (xac-warn-collect-pat-dflts (xac-warn-push-list (cdr p) rest) acc))))))))
+
 ;; Bind pattern variables from a `match` pattern into `env`.
 (def- xac-warn-bind-pat-stk ((stk (list any)) (ctors xac-StrSet) (env xac-StrSet)) -> xac-StrSet
   (if (null stk)
@@ -2163,9 +2234,15 @@
          (xac-warn-bind-pat-stk rest ctors (put env (string-downcase (str p)) t)))
         ((pairp p)
          (let ((h (xac-warn-sym-str (car p))))
-           (if (or (equal h "quote") (equal h "quasiquote"))
-             (xac-warn-bind-pat-stk rest ctors env)
-             (xac-warn-bind-pat-stk (xac-warn-push-list (cdr p) rest) ctors env))))
+           (cond
+             ((or (equal h "quote") (equal h "quasiquote"))
+              (xac-warn-bind-pat-stk rest ctors env))
+             ((equal h ":")
+              (xac-warn-bind-pat-stk (if (pairp (cdr p)) (cons (nth 1 p) rest) rest) ctors env))
+             ((equal h "record")
+              (let ((r (xac-warn-bind-rec-fields (cdr p) rest env)))
+                (xac-warn-bind-pat-stk (car r) ctors (cdr r))))
+             (t (xac-warn-bind-pat-stk (xac-warn-push-list (cdr p) rest) ctors env)))))
         (t (xac-warn-bind-pat-stk rest ctors env))))))
 
 ;; True when `target` is bound by any pair in `bnds` (let binding list).
@@ -2207,13 +2284,18 @@
       (xac-warn-push-case-free (cdr cls)
         (if (and (pairp cl) (pairp (cdr cl))) (xac-warn-push-qlist (cdr cl) 0 stk) stk)))))
 
-;; Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+;; Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 (def- xac-warn-push-match-free ((cls any) (target str) (ctors xac-StrSet) (stk (list any))) -> (list any)
   (if (not (pairp cls))
     stk
     (let ((cl (car cls)))
-      (if (and (pairp cl) (not (has (xac-warn-bind-pat-stk (list (car cl)) ctors (map)) target)))
-        (xac-warn-push-match-free (cdr cls) target ctors (xac-warn-push-qlist (cdr cl) 0 stk))
+      (if (pairp cl)
+        (let* ((dflts (xac-warn-collect-pat-dflts (list (car cl)) nil))
+               (s1 (xac-warn-push-qlist dflts 0 stk))
+               (s2 (if (not (has (xac-warn-bind-pat-stk (list (car cl)) ctors (map)) target))
+                     (xac-warn-push-qlist (cdr cl) 0 s1)
+                     s1)))
+          (xac-warn-push-match-free (cdr cls) target ctors s2))
         (xac-warn-push-match-free (cdr cls) target ctors stk)))))
 
 ;; Collect all locally defined `defmacro` names in `forms` into a lowercase name set.
@@ -2268,7 +2350,7 @@
              ((and (equal h "lambda") (pairp args))
               (if (has (xac-warn-bind-params (car args) (map)) target)
                 (xac-warn-free-stk target ctx rest)
-                (xac-warn-free-stk target ctx (xac-warn-push-qlist (xac-warn-skip-ret-eff (cdr args)) 0 rest))))
+                (xac-warn-free-stk target ctx (xac-warn-push-qlist (xac-warn-skip-ret (cdr args)) 0 rest))))
              ((and (or (equal h "bind") (equal h "mv-let")) (pairp args) (pairp (cdr args)))
               (let* ((s1 (cons (cons (nth 1 args) 0) rest))
                      (s2 (if (has (xac-warn-bind-params (car args) (map)) target)
@@ -2340,15 +2422,17 @@
       (xac-warn-push-case-frames (cdr cls) env lenv
         (if (and (pairp cl) (pairp (cdr cl))) (xac-warn-push-frames (cdr cl) env 0 lenv stk) stk)))))
 
-;; Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+;; Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 (def- xac-warn-push-match-frames ((cls any) (env xac-StrSet) (lenv xac-StrSet) (ctors xac-StrSet) (stk (list vec))) -> (list vec)
   (if (not (pairp cls))
     stk
     (let ((cl (car cls)))
       (if (pairp cl)
-        (let ((env2 (xac-warn-bind-pat-stk (list (car cl)) ctors env))
-              (lenv2 (xac-warn-bind-pat-stk (list (car cl)) ctors lenv)))
-          (xac-warn-push-match-frames (cdr cls) env lenv ctors (xac-warn-push-frames (cdr cl) env2 0 lenv2 stk)))
+        (let* ((dflts (xac-warn-collect-pat-dflts (list (car cl)) nil))
+               (s1 (xac-warn-push-frames dflts env 0 lenv stk))
+               (env2 (xac-warn-bind-pat-stk (list (car cl)) ctors env))
+               (lenv2 (xac-warn-bind-pat-stk (list (car cl)) ctors lenv)))
+          (xac-warn-push-match-frames (cdr cls) env lenv ctors (xac-warn-push-frames (cdr cl) env2 0 lenv2 s1)))
         (xac-warn-push-match-frames (cdr cls) env lenv ctors stk)))))
 
 ;; Explicit-stack body walker collecting unused/shadow warnings for one function.
@@ -2390,7 +2474,7 @@
             ((and (equal h "lambda") (pairp args))
              (let ((env2 (xac-warn-bind-params (car args) env))
                    (lenv2 (xac-warn-bind-params (car args) lenv)))
-               (xac-warn-walk-fn (xac-warn-push-frames (xac-warn-skip-ret-eff (cdr args)) env2 0 lenv2 rest) mask ctx fn warns)))
+               (xac-warn-walk-fn (xac-warn-push-frames (xac-warn-skip-ret (cdr args)) env2 0 lenv2 rest) mask ctx fn warns)))
             ((and (or (equal h "bind") (equal h "mv-let")) (pairp args) (pairp (cdr args)))
              (let ((env2 (xac-warn-bind-params (car args) env))
                    (lenv2 (xac-warn-bind-params (car args) lenv)))

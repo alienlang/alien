@@ -61951,16 +61951,18 @@
              ((and (symbolp hd) (equal (str hd) "__xa_map_lit"))
               (xa-air-rt-scan-qval-loop (cons (cons slot (cdr x)) rem) (fxor flags 4)))
              ((and (symbolp hd) (equal (str hd) "__xa_vec_lit"))
-              (let* ((elems (cdr x))
-                     (n (xa-list-len elems))
-                     (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
-                     (slot1
-                       (cond
-                         ((fx= n 0) slot)
-                         (staged (fx+ slot n))
-                         (t (fx+ slot 1))))
-                     (f1 (fxor flags (if staged 64 72))))
-                (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))
+              (let ((elems (cdr x)))
+                (if (not (xa-air-proper-list-p elems))
+                  (error "Malformed vector literal: improper argument list")
+                  (let* ((n (xa-list-len elems))
+                         (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
+                         (slot1
+                           (cond
+                             ((fx= n 0) slot)
+                             (staged (fx+ slot n))
+                             (t (fx+ slot 1))))
+                         (f1 (fxor flags (if staged 64 72))))
+                    (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))))
              (t
               (let ((s1 (fx+ slot 1)))
                 (xa-air-rt-scan-qval-loop
@@ -261601,18 +261603,20 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (xa-be-wasm-q-work rest fx mc a1)))
         ((fx>= d (get fx "N")) (error "unsupported on wasm32: quoted literal exceeds startup shadow slots"))
         ((and (pairp qv) (eq (car qv) '__xa_vec_lit))
-         (let ((n (xa-list-len (cdr qv))))
-           (cond
-             ((fx>= n 32)
-              (if (fx>= (fx+ d 1) (get fx "N"))
-                (error "unsupported on wasm32: quoted vector exceeds startup shadow slots")
-                (let* ((alloc (->> nil (xa-obj-wasm-i64-const n)
-                                (xa-obj-wasm-call (xa-be-wasm-fidx "rt_w2p_alloc_vec_nil" mc))))
-                       (a1 (xa-be-wasm-slot-put d alloc fx acc)))
-                  (xa-be-wasm-q-work (xa-be-wasm-q-vec-fill (reverse (cdr qv)) d (fx- n 1) rest) fx mc a1))))
-             ((fx>= (fx+ d n) (get fx "N"))
-              (error "unsupported on wasm32: quoted vector exceeds startup shadow slots"))
-             (t (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (cons (list 'vec d n) rest)) fx mc acc)))))
+         (if (not (xa-air-proper-list-p (cdr qv)))
+           (error "Malformed vector literal: improper argument list")
+           (let ((n (xa-list-len (cdr qv))))
+             (cond
+               ((fx>= n 32)
+                (if (fx>= (fx+ d 1) (get fx "N"))
+                  (error "unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                  (let* ((alloc (->> nil (xa-obj-wasm-i64-const n)
+                                  (xa-obj-wasm-call (xa-be-wasm-fidx "rt_w2p_alloc_vec_nil" mc))))
+                         (a1 (xa-be-wasm-slot-put d alloc fx acc)))
+                    (xa-be-wasm-q-work (xa-be-wasm-q-vec-fill (reverse (cdr qv)) d (fx- n 1) rest) fx mc a1))))
+               ((fx>= (fx+ d n) (get fx "N"))
+                (error "unsupported on wasm32: quoted vector exceeds startup shadow slots"))
+               (t (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (cons (list 'vec d n) rest)) fx mc acc))))))
         ((and (pairp qv) (eq (car qv) '__xa_map_lit))
          (xa-be-wasm-q-work (cons (list 'visit (fx+ d 1) (cdr qv)) (cons (list 'map d nil) rest)) fx mc acc))
         ((pairp qv)
@@ -273215,13 +273219,15 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (mx1 (if (fx> (fx+ d 1) mx) (fx+ d 1) mx)))
       (cond
         ((and (pairp qv) (eq (car qv) '__xa_vec_lit))
-         (let ((n (xa-list-len (cdr qv))))
-           (if (fx>= n 32)
-             (let ((mx2 (if (fx> (fx+ d 2) mx1) (fx+ d 2) mx1)))
-               (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-list (cdr qv) d rem) mx2))
-             (let* ((need (fx+ (fx+ d n) 1))
-                    (mx2 (if (fx> need mx1) need mx1)))
-               (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-vec (cdr qv) (fx+ d 1) rem) mx2)))))
+         (if (not (xa-air-proper-list-p (cdr qv)))
+           (error "Malformed vector literal: improper argument list")
+           (let ((n (xa-list-len (cdr qv))))
+             (if (fx>= n 32)
+               (let ((mx2 (if (fx> (fx+ d 2) mx1) (fx+ d 2) mx1)))
+                 (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-list (cdr qv) d rem) mx2))
+               (let* ((need (fx+ (fx+ d n) 1))
+                      (mx2 (if (fx> need mx1) need mx1)))
+                 (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-vec (cdr qv) (fx+ d 1) rem) mx2))))))
         ((and (pairp qv) (eq (car qv) '__xa_map_lit))
          (xa-be-wasm-q-need-loop (cons (cons (fx+ d 1) (cdr qv)) rem) mx1))
         ((pairp qv)
@@ -285797,9 +285803,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-mpat-wild-p (p)
   (and (symbolp p) (not (null p)) (equal (str p) "_")))
 
-;; Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-(def xa-mpat-fsdx (msdx kstr mode pri)
-  (xa-mpat-mark nil (list '__xa_mfld msdx (string-to-symbol kstr) mode pri)))
+;; Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+(def xa-mpat-fsdx (msdx kstr mode pri rsum)
+  (xa-mpat-mark nil (list '__xa_mfld msdx (string-to-symbol kstr) mode pri rsum)))
 
 ;; Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 ;; `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
@@ -285986,7 +285992,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (t (if fnn 'rk 'has)))))
 
 ;; Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-(def xa-mpat-pc-fields (fs m msdx top closed ctx items hks nreq gid)
+(def xa-mpat-pc-fields (fs m msdx top closed rsum ctx items hks nreq gid)
   (if (null fs)
     (list (reverse items) hks nreq gid)
     (let* ((f (car fs))
@@ -286004,8 +286010,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                    (cond ((eq hkd 'has) (cons h hks)) ((eq hkd 'rk) (cons rk hks)) (t hks))
                    hks))
            (nreq1 (if (or (equal mode "req") (and closed (eq hkd 'always))) (+ nreq 1) nreq)))
-      (xa-mpat-pc-fields (cdr fs) m msdx top closed ctx
-        (cons (list 1 f m msdx rk h top cached hkd defer-p) items)
+      (xa-mpat-pc-fields (cdr fs) m msdx top closed rsum ctx
+        (cons (list 1 f m msdx rk h top cached hkd defer-p rsum) items)
         hks1 nreq1 (cdr g2)))))
 
 ;; Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
@@ -286013,12 +286019,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-mpat-pc-record (p v sdx top rem steps gid ctx)
   (let* ((pr (xa-mpat-parse-rec p))
          (closed (not (nth 1 pr)))
+         (rsum (xa-mpat-summary p (nth 2 ctx) (nth 3 ctx)))
          (sm (if top (nth 6 ctx) nil))
          (steps1 (cond
                    ((eq sm t) steps)
                    ((and (symbolp sm) (not (null sm))) (cons (list 't sm) steps))
                    (t (cons (list 't (list '__xa_b_mapp v)) steps))))
-         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed ctx nil nil 0 gid))
+         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed rsum ctx nil nil 0 gid))
          (tail (if closed (cons (list 2 v (nth 2 fr) (reverse (nth 1 fr))) rem) rem)))
     (list (xa-mpat-rev-items (reverse (nth 0 fr)) tail) steps1 (nth 3 fr))))
 
@@ -286034,25 +286041,26 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (cached (nth 7 it))
          (hkd (nth 8 it))
          (defer-p (nth 9 it))
+         (rsum (nth 10 it))
          (kstr (car f))
          (mode (nth 1 f))
          (qk (list 'quote (string-to-symbol kstr))))
     (if defer-p
       (list rem steps
-        (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri m qk hkd) dflts)
+        (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri m qk hkd rsum) dflts)
         gid)
       (let* ((s1 (if (not (null cached)) steps (cons (list 'b rk (xa-mpat-many (list '__xa_b_map-get m qk))) steps)))
              (s2 (if (eq hkd 'has) (cons (list 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk)))) s1) s1))
              (pres (cond ((eq hkd 'has) hk) ((eq hkd 'rk) rk) (t nil))))
         (cond
           ((equal mode "req")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri) nil) rem)
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri rsum) nil) rem)
              (if (null pres) s2 (cons (list 't pres) s2)) dflts gid))
           ((equal mode "opt")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri) nil) rem) s2 dflts gid))
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri rsum) nil) rem) s2 dflts gid))
           (t
            (list rem s2
-             (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri nil nil nil) dflts)
+             (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri nil nil nil rsum) dflts)
              gid)))))))
 
 ;; Compiles one pattern item; returns `(stk steps outs gid)`.
@@ -286136,7 +286144,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  b1))
            (ptest (if (and (not (null dm)) (eq dhkd 'rk)) rk pres0))
            (rw (xa-mac-rw-eval (nth 3 d) nil stbl gid))
-           (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d))))
+           (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d) (nth 11 d))))
            (gp (xa-mac-gensym (cdr rw)))
            (tmp (car gp)))
       (xa-mpat-pc-dflts (cdr ds) (cons (list tmp (list 'if ptest rk wrapped)) b2)
@@ -354099,10 +354107,19 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (let ((ft (xa-mty-member-field (nth i ms) k mode cx)))
           (xa-mty-field-cands (cdr atoms) ms k mode cx (cons i seen) (if (eq ft 'none) acc (cons ft acc))))))))
 
-;; Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-(def xa-mty-field-type (st k mode pri cx)
-  (let ((rs (xa-mty-residual st pri cx)))
-    (xa-mty-join-all (xa-mty-field-cands (car rs) (cdr rs) (str k) (string-downcase (str mode)) cx nil nil) nil (nth 3 cx))))
+;; Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+(def xa-mty-filter-rec (atoms ms rsum cx acc)
+  (if (null atoms)
+    (reverse acc)
+    (let ((a (car atoms)))
+      (xa-mty-filter-rec (cdr atoms) ms rsum cx
+        (if (xa-mty-sum-may-p rsum (nth (car a) ms) (cdr a) cx) (cons a acc) acc)))))
+
+;; Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+(def xa-mty-field-type (st k mode pri rsum cx)
+  (let* ((rs (xa-mty-residual st pri cx))
+         (atoms (if (null rsum) (car rs) (xa-mty-filter-rec (car rs) (cdr rs) rsum cx nil))))
+    (xa-mty-join-all (xa-mty-field-cands atoms (cdr rs) (str k) (string-downcase (str mode)) cx nil nil) nil (nth 3 cx))))
 
 ;; Non-`nil` part of a type (for `__xa_nn`).
 (def xa-mty-nonnil (t0 subst)
@@ -354124,7 +354141,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; default never binds as a refined newtype); returns `(type . dyn)`.
 (def xa-mty-eval-dflt (spec e env state dyn)
   (let* ((mr (xa-mty-sync (nth 1 spec) env state dyn))
-         (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-mty-cx state (cdr mr))))
+         (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-nth-safe 4 spec) (xa-mty-cx state (cdr mr))))
          (exp (car fr))
          (dr (xa-mty-sync e env state (cdr fr)))
          (_nt (if (null exp) t (xa-nt-gchk-refined (car dr) exp state (cdr dr)))))
@@ -354158,7 +354175,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
        (let ((r (xa-mty-msrc (cdr spec) env state dyn nil))) (xa-gtyp-cont (car r) env kstk state (cdr r))))
       ((equal hd "__xa_mfld")
        (let* ((r (xa-mty-sync (nth 1 spec) env state dyn))
-              (ft (xa-mty-field-type (car r) (nth 2 spec) (nth 3 spec) (nth 4 spec) (xa-mty-cx state (cdr r)))))
+              (ft (xa-mty-field-type (car r) (nth 2 spec) (nth 3 spec) (nth 4 spec) (xa-nth-safe 5 spec) (xa-mty-cx state (cdr r)))))
          (xa-gtyp-cont (car ft) env kstk state (cdr ft))))
       ((equal hd "__xa_mdflt")
        (let ((r (xa-mty-eval-dflt spec e env state dyn))) (xa-gtyp-cont (car r) env kstk state (cdr r))))

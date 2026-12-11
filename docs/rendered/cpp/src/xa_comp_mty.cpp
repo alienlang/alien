@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3143,12 +3143,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-[[nodiscard]] AlVal xa_mty_field_type(auto st, auto k, auto mode, auto pri, auto cx) {
+/// Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+[[nodiscard]] AlVal xa_mty_filter_rec(auto atoms, auto ms, auto rsum, auto cx, auto acc) {
+  if (al_is_null(atoms)) {
+    return al_reverse(acc);
+  } else {
+    const auto a = al_head(atoms);
+    return xa_mty_filter_rec(
+      al_tail(atoms),
+      ms,
+      rsum,
+      cx,
+      al_if(al_truthy(xa_mty_sum_may_p(rsum, al_nth(al_head(a), ms), al_tail(a), cx)), [&]() { return al_cons(a, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+[[nodiscard]] AlVal xa_mty_field_type(auto st, auto k, auto mode, auto pri, auto rsum, auto cx) {
   const auto rs = xa_mty_residual(st, pri, cx);
+  const auto atoms = al_if(al_is_null(rsum), [&]() { return al_head(rs); }, [&]() { return xa_mty_filter_rec(al_head(rs), al_tail(rs), rsum, cx, nullptr); });
   return xa_mty_join_all(
     xa_mty_field_cands(
-      al_head(rs),
+      atoms,
       al_tail(rs),
       al_str(k),
       al_string_downcase(al_str(mode)),
@@ -3195,6 +3212,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{2}, spec),
     al_sym("dflt"),
     al_nth(int64_t{3}, spec),
+    xa_nth_safe(int64_t{4}, spec),
     xa_mty_cx(state, al_tail(mr))
   );
   const auto exp_ = al_head(fr);
@@ -3252,6 +3270,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{2}, spec),
       al_nth(int64_t{3}, spec),
       al_nth(int64_t{4}, spec),
+      xa_nth_safe(int64_t{5}, spec),
       xa_mty_cx(state, al_tail(r))
     );
     return xa_gtyp_cont(al_head(ft), env, kstk, state, al_tail(ft));

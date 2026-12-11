@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -912,7 +926,7 @@ func xaAirRtBcloTableB(m1 any) any {
 		},
 		__th_2,
 	)
-	return xaAirRtBcloAddSpecs(
+	__th_4 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"bytes_u16_at", 2},
 			[]any{"bytes_u56_at", 2},
@@ -983,6 +997,7 @@ func xaAirRtBcloTableB(m1 any) any {
 		},
 		__th_3,
 	)
+	return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4)
 }
 
 // Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
@@ -1652,19 +1667,23 @@ func xaAirRtScanQvalLoop(stk any, flags any) any {
 				return xaAirRtScanQvalLoop(alCons(alCons(slot, alTail(x)), rem), (flags | 4))
 			} else if (symbolp(hd) && alEqual(alStr(hd), "__xa_vec_lit")) {
 				elems := alTail(x)
-				n := xaListLen(elems)
-				staged := alOr((n == 0), func() any { return xaInitQvecStagedP(slot, n) })
-				slot1 := func() any {
-					if (n == 0) {
-						return slot
-					} else if alTruthy(staged) {
-						return alWrap((slot + n))
-					} else {
-						return alWrap((slot + 1))
-					}
-				}()
-				f1 := (flags | func() any { if alTruthy(staged) { return 64 }; return 72 }())
-				return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
+				if (!alTruthy(xaAirProperListP(elems))) {
+					panic("Malformed vector literal: improper argument list")
+				} else {
+					n := xaListLen(elems)
+					staged := alOr((n == 0), func() any { return xaInitQvecStagedP(slot, n) })
+					slot1 := func() any {
+						if (n == 0) {
+							return slot
+						} else if alTruthy(staged) {
+							return alWrap((slot + n))
+						} else {
+							return alWrap((slot + 1))
+						}
+					}()
+					f1 := (flags | func() any { if alTruthy(staged) { return 64 }; return 72 }())
+					return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
+				}
 			} else {
 				s1 := alWrap((slot + 1))
 				return xaAirRtScanQvalLoop(

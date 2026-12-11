@@ -3317,14 +3317,18 @@ private fun xaBeWasmQNeedLoop(stk: Any?, mx: Any?): Any? {
         val mx1 = if ((d + 1L) > mx) d + 1L else mx
         when {
             (pairp(qv) && qv.first == "__xa_vec_lit") -> {
-                val n = xaListLen(qv.second)
-                if (n >= 32L) {
-                    val mx2 = if ((d + 2L) > mx1) d + 2L else mx1
-                    return xaBeWasmQNeedLoop(xaBeWasmQNeedList(qv.second, d, rem), mx2)
+                if (!(xaAirProperListP(qv.second) != null)) {
+                    error("Malformed vector literal: improper argument list")
                 } else {
-                    val need = (d + n) + 1L
-                    val mx2 = if (need > mx1) need else mx1
-                    return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(qv.second, d + 1L, rem), mx2)
+                    val n = xaListLen(qv.second)
+                    if (n >= 32L) {
+                        val mx2 = if ((d + 2L) > mx1) d + 2L else mx1
+                        return xaBeWasmQNeedLoop(xaBeWasmQNeedList(qv.second, d, rem), mx2)
+                    } else {
+                        val need = (d + n) + 1L
+                        val mx2 = if (need > mx1) need else mx1
+                        return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(qv.second, d + 1L, rem), mx2)
+                    }
                 }
             }
             (pairp(qv) && qv.first == "__xa_map_lit") -> {

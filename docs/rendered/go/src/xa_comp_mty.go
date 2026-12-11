@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2610,11 +2610,28 @@ func xaMtyFieldCands(atoms any, ms any, k any, mode any, cx any, seen any, acc a
 	}
 }
 
-// Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`.
-func xaMtyFieldType(st any, k any, mode any, pri any, cx any) any {
+// Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
+func xaMtyFilterRec(atoms any, ms any, rsum any, cx any, acc any) any {
+	if (atoms == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(atoms)
+		return xaMtyFilterRec(
+			alTail(atoms),
+			ms,
+			rsum,
+			cx,
+			func() any { if alTruthy(xaMtySumMayP(rsum, nth(alHead(a), ms), alTail(a), cx)) { return alCons(a, acc) }; return acc }(),
+		)
+	}
+}
+
+// Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+func xaMtyFieldType(st any, k any, mode any, pri any, rsum any, cx any) any {
 	rs := xaMtyResidual(st, pri, cx)
+	atoms := func() any { if (rsum == nil) { return alHead(rs) }; return xaMtyFilterRec(alHead(rs), alTail(rs), rsum, cx, nil) }()
 	return xaMtyJoinAll(
-		xaMtyFieldCands(alHead(rs), alTail(rs), alStr(k), stringDowncase(alStr(mode)), cx, nil, nil),
+		xaMtyFieldCands(atoms, alTail(rs), alStr(k), stringDowncase(alStr(mode)), cx, nil, nil),
 		nil,
 		nth(3, cx),
 	)
@@ -2654,6 +2671,7 @@ func xaMtyEvalDflt(spec any, e any, env any, state any, dyn any) any {
 		nth(2, spec),
 		alSym("dflt"),
 		nth(3, spec),
+		xaNthSafe(4, spec),
 		xaMtyCx(state, alTail(mr)),
 	)
 	exp := alHead(fr)
@@ -2700,7 +2718,14 @@ func xaMtyEval(spec any, args any, env any, kstk any, state any, dyn any) any {
 		return xaGtypCont(alHead(r), env, kstk, state, alTail(r))
 	} else if alEqual(hd, "__xa_mfld") {
 		r := xaMtySync(nth(1, spec), env, state, dyn)
-		ft := xaMtyFieldType(alHead(r), nth(2, spec), nth(3, spec), nth(4, spec), xaMtyCx(state, alTail(r)))
+		ft := xaMtyFieldType(
+			alHead(r),
+			nth(2, spec),
+			nth(3, spec),
+			nth(4, spec),
+			xaNthSafe(5, spec),
+			xaMtyCx(state, alTail(r)),
+		)
 		return xaGtypCont(alHead(ft), env, kstk, state, alTail(ft))
 	} else if alEqual(hd, "__xa_mdflt") {
 		r := xaMtyEvalDflt(spec, e, env, state, dyn)

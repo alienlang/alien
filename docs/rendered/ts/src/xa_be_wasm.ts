@@ -3138,23 +3138,27 @@ export function xaBeWasmQWork(tasks: unknown, fx_2: unknown, mc: unknown, acc: u
     } else if ((d >= (fx_2.get("N") ?? null))) {
       throw new Error("unsupported on wasm32: quoted literal exceeds startup shadow slots");
     } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit")))) {
-      const n = xaListLen(tail(qv));
-      if ((n >= 32n)) {
-        if ((al_wrap((d + 1n)) >= (fx_2.get("N") ?? null))) {
+      if ((!al_truthy(xaAirProperListP(tail(qv))))) {
+        throw new Error("Malformed vector literal: improper argument list");
+      } else {
+        const n = xaListLen(tail(qv));
+        if ((n >= 32n)) {
+          if ((al_wrap((d + 1n)) >= (fx_2.get("N") ?? null))) {
+            throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
+          } else {
+            const alloc = (() => {
+              const __th_1 = null;
+              const __th_2 = xaObjWasmI64Const(n, __th_1);
+              return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2);
+            })();
+            const a1 = xaBeWasmSlotPut(d, alloc, fx_2, acc);
+            return xaBeWasmQWork(xaBeWasmQVecFill(reverse(tail(qv)), d, al_wrap((n - 1n)), rest), fx_2, mc, a1);
+          }
+        } else if ((al_wrap((d + n)) >= (fx_2.get("N") ?? null))) {
           throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
         } else {
-          const alloc = (() => {
-            const __th_1 = null;
-            const __th_2 = xaObjWasmI64Const(n, __th_1);
-            return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2);
-          })();
-          const a1 = xaBeWasmSlotPut(d, alloc, fx_2, acc);
-          return xaBeWasmQWork(xaBeWasmQVecFill(reverse(tail(qv)), d, al_wrap((n - 1n)), rest), fx_2, mc, a1);
+          return xaBeWasmQWork(xaBeWasmQVector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx_2, mc, acc);
         }
-      } else if ((al_wrap((d + n)) >= (fx_2.get("N") ?? null))) {
-        throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
-      } else {
-        return xaBeWasmQWork(xaBeWasmQVector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx_2, mc, acc);
       }
     } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_map_lit")))) {
       return xaBeWasmQWork(cons([sym("visit"), al_wrap((d + 1n)), tail(qv)], cons([sym("map"), d, null], rest)), fx_2, mc, acc);
