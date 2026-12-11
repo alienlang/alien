@@ -2195,6 +2195,31 @@ static void pretrain_optim_safetensors_cases(RtState *st) {
         CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.f32  %f132, %f47, 0f3F800000;") == NULL);
         CHECK(strstr(RT_CUDA_XFORM_PTX, "min.NaN.f32   %f206, %f19, 0f3F800000;") != NULL);
         CHECK(strstr(RT_CUDA_XFORM_PTX, "min.f32   %f206, %f19, 0f3F800000;") == NULL);
+        /* Two-stage multi-tensor grad-norm (f32 + bf16) must also propagate NaN in clip_coef. */
+        {
+            const char *gn_names[2] = {
+                ".visible .entry alien_optim_gnorm_f32(",
+                ".visible .entry alien_optim_gnorm_bf16("
+            };
+            for (int i = 0; i < 2; ++i) {
+                const char *gs = strstr(RT_CUDA_OPTIM_PTX, gn_names[i]);
+                const char *ge = gs ? strstr(gs + 1, ".visible .entry ") : NULL;
+                CHECK(gs && ge);
+                if (gs && ge) {
+                    size_t len = (size_t)(ge - gs);
+                    char *fn = malloc(len + 1);
+                    CHECK(fn != NULL);
+                    if (fn) {
+                        memcpy(fn, gs, len);
+                        fn[len] = '\0';
+                        CHECK(strstr(fn, "min.NaN.f32 %f13, %f15, 0f3F800000;") != NULL);
+                        CHECK(strstr(fn, "min.f32 ") == NULL);
+                        free(fn);
+                    }
+                }
+            }
+            CHECK(strstr(RT_CUDA_OPTIM_PTX, "min.f32") == NULL);
+        }
     }
 
     /* 2. rt_st_slots_overlap direct unit checks (same slot, distinct overlapping DLPack views, adjacent) */
