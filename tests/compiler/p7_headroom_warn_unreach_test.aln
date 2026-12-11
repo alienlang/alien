@@ -1,0 +1,339 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p7_headroom_warn_unreach_test.aln -- Compiler headroom splits & --warn=unreachable verification:
+;;; 1. All 10 split core modules are <= 2,200 LOC and every non-generated src/*.aln stays <= 3,000 LOC.
+;;; 2. Opt-in --warn=unreachable static lint: cond catch-all, match unguarded wildcard/variable, dead constant if
+;;;    branches, zero false positives on guarded :when / constructors / shadowed t / quotes, exact caret spans,
+;;;    valid escaped --json, -Werror non-zero exit with no stale output binary, --warn=unused,unreachable,
+;;;    --warn=all integration, and default-off zero-warning compilation.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count physical lines (`wc -l` newline semantics) in string `txt`.
+(def- count-lines-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((nl (string-find txt "\n" i)))
+      (if (fx< nl 0) (fx+ acc 1) (count-lines-loop txt (fx+ nl 1) n (fx+ acc 1))))))
+
+;; Return physical line count of file at `path`.
+(def- file-loc ((path str)) -> i64 !fs-ro
+  (let ((txt (read-file path)))
+    (count-lines-loop txt 0 (len txt) 0)))
+
+;; True when `name` is a generated src/ file exempt from the 3,000-LOC source cap.
+(def- generated-src-p ((name str)) -> bool
+  (or (equal name "xa_compiler_all.aln")
+      (s/starts-with name "xa_air_rt_x64_tmpl_")))
+
+;; Check every split file in `paths` is <= `cap` LOC, returning error details or "".
+(def- check-split-caps ((paths (list str)) (cap i64) (errs (list str))) -> str !fs-ro
+  (if (null paths)
+    (string-join (reverse errs) "; ")
+    (let* ((p (car paths))
+           (n (file-loc p))
+           (e2 (if (fx> n cap) (cons (cat p "=" (str n) ">" (str cap)) errs) errs)))
+      (check-split-caps (cdr paths) cap e2))))
+
+;; Check every non-generated `src/*.aln` file is <= 3,000 LOC, returning error details or "".
+(def- check-all-src-caps ((entries (list str)) (errs (list str))) -> str !fs-ro
+  (if (null entries)
+    (string-join (reverse errs) "; ")
+    (let ((nm (car entries)))
+      (if (and (s/ends-with nm ".aln") (not (generated-src-p nm)))
+        (let* ((p (cat "src/" nm))
+               (n (file-loc p))
+               (e2 (if (fx> n 3000) (cons (cat p "=" (str n) ">3000") errs) errs)))
+          (check-all-src-caps (cdr entries) e2))
+        (check-all-src-caps (cdr entries) errs)))))
+
+;; Verify Deliverable 1: all 10 split modules <= 2,200 LOC and every non-generated src/*.aln <= 3,000 LOC.
+(def- test-headroom-splits () -> i64 (!io !fs-ro)
+  (let* ((splits (list "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_expand_b.aln"
+                       "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln"
+                       "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln"
+                       "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a2.aln"
+                       "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln"))
+         (e1 (check-split-caps splits 2200 nil))
+         (e2 (check-all-src-caps (sys-readdir "src") nil))
+         (f0 (report (equal e1 "") "headroom: all 10 split modules are <= 2,200 LOC" e1))
+         (f1 (report (equal e2 "") "headroom: all non-generated src/*.aln modules are <= 3,000 LOC" e2)))
+    (fx+ f0 f1)))
+
+;; Run `build/alien` on `src-path` with `extra` flags and return `(vec rc stdout stderr)`.
+(def- run-alien ((src-path str) (out-path str) (extra (list str))) -> vec (!exec)
+  (let ((r (sys-exec (append (list "build/alien" "--file" src-path "--lib-dir" "lib" "--bin" out-path) extra) "")))
+    (vec (car r) (cadr r) (nth 2 r))))
+
+;; Write fixture with unreachable cond, match, and dead constant if branches (including JSON-special chars).
+(def- write-unreach-fixture ((path str)) -> any !fs
+  (bytes-write-file
+    (cat "(def dead-cond ((x i64)) -> i64\n"
+         "  (cond\n"
+         "    ((fx= x 1) 10)\n"
+         "    (t 20)\n"
+         "    ((fx= x 2) 30)))\n"
+         "(def dead-match ((x i64)) -> i64\n"
+         "  (match x\n"
+         "    (1 10)\n"
+         "    (_ 20)\n"
+         "    (2 30)))\n"
+         "(def dead-match-var ((x i64)) -> i64\n"
+         "  (match x\n"
+         "    (v v)\n"
+         "    (99 0)))\n"
+         "(def dead-if-nil () -> str\n"
+         "  (if nil\n"
+         "    \"bad\\\"quote\\\\slash\"\n"
+         "    \"ok\"))\n"
+         "(def dead-if-t ((x i64)) -> i64\n"
+         "  (if t\n"
+         "    (fx+ x 1)\n"
+         "    (fx+ x 1)))\n"
+         "(def main () -> i64\n"
+         "  (let ((_s (dead-if-nil)))\n"
+         "    (fx+ (dead-cond 1) (fx+ (dead-match 1) (fx+ (dead-match-var 1) (dead-if-t 2))))))\n")
+    path 384))
+
+;; Write clean fixture with guarded match wildcards, 0-arg ADT constructors, shadowed t, 2-arg if, and quotes.
+(def- write-clean-fixture ((path str)) -> any !fs
+  (bytes-write-file
+    (cat "(data Maybe (None) (Some (v i64)))\n"
+         "(data LowerEnum (alpha) (beta))\n"
+         "(def ok-guarded ((x i64)) -> i64\n"
+         "  (match x\n"
+         "    (_ :when (fx> x 10) 1)\n"
+         "    (n :when (fx< n 0) -1)\n"
+         "    (0 0)\n"
+         "    (_ 2)))\n"
+         "(def ok-adt ((m Maybe) (e LowerEnum)) -> i64\n"
+         "  (fx+ (match m (None 0) ((Some v) v))\n"
+         "       (match e (alpha 1) (beta 2))))\n"
+         "(def ok-shadow-and-quote ((flag bool)) -> i64\n"
+         "  (let ((t flag)\n"
+         "        (else flag)\n"
+         "        (_q '(if t 1 2))\n"
+         "        (_qq `(if nil 1 2)))\n"
+         "    (cond (else 7) (t 8) (otherwise 9))))\n"
+         "(def ok-two-arg-if () -> any\n"
+         "  (if t 42))\n"
+         "(def main () -> i64\n"
+         "  (let ((_u (ok-two-arg-if)))\n"
+         "    (fx+ (ok-guarded 5) (fx+ (ok-adt (None) (alpha)) (ok-shadow-and-quote nil)))))\n")
+    path 384))
+
+;; Verify core --warn=unreachable detection, exact caret spans, default-off, and zero false positives.
+(def- test-unreach-core ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-bad (cat tmp "/u_bad.aln"))
+         (f-ok (cat tmp "/u_ok.aln"))
+         (out (cat tmp "/u_out")))
+    (write-unreach-fixture f-bad)
+    (write-clean-fixture f-ok)
+    (let* ((r-def (run-alien f-bad out nil))
+           (r-u (run-alien f-bad out (list "--warn=unreachable")))
+           (r-ok (run-alien f-ok out (list "--warn=unreachable" "-Werror")))
+           (err-u (at r-u 2))
+           (f0 (report (and (fx= (at r-def 0) 0) (not (has-sub (at r-def 2) "warning[")))
+                 "warn-unreach: default compile without --warn emits 0 warnings" (at r-def 2)))
+           (f1 (report (and (fx= (at r-u 0) 0)
+                            (has-sub err-u "warning[unreachable]: unreachable cond arm after unconditional catch-all")
+                            (has-sub err-u (cat "--> " f-bad ":5:5"))
+                            (has-sub err-u "  5 |     ((fx= x 2) 30)))")
+                            (has-sub err-u "    |     ^^^^^^^^^^^^^^"))
+                 "warn-unreach: flags unreachable cond arm with exact line/col caret span" err-u))
+           (f2 (report (and (has-sub err-u "warning[unreachable]: unreachable match arm after unguarded catch-all pattern")
+                            (has-sub err-u (cat "--> " f-bad ":10:5"))
+                            (has-sub err-u (cat "--> " f-bad ":14:5")))
+                 "warn-unreach: flags unreachable match arms after unguarded _ and catch-all variable" err-u))
+           (f3 (report (and (has-sub err-u "warning[unreachable]: dead then-branch in constant (if nil ...)")
+                            (has-sub err-u (cat "--> " f-bad ":17:5"))
+                            (has-sub err-u "warning[unreachable]: dead else-branch in constant (if t ...)")
+                            (has-sub err-u (cat "--> " f-bad ":22:5")))
+                 "warn-unreach: flags dead (if nil ...) then-branch and (if t ...) else-branch at exact lines" err-u))
+           (f4 (report (and (fx= (at r-ok 0) 0) (not (has-sub (at r-ok 2) "warning[")))
+                 "warn-unreach: 0 false positives on guarded :when, ADT constructors, shadowed t, 2-arg if, quotes"
+                 (at r-ok 2))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
+;; Verify --json escaping, -Werror output safety, comma lists, and --warn=all.
+(def- test-unreach-json-werr-combo ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-bad (cat tmp "/u_bad.aln"))
+         (f-mix (cat tmp "/u_mix.aln"))
+         (out-j (cat tmp "/u_out_j"))
+         (out-w1 (cat tmp "/u_out_werr_fresh"))
+         (out-obj (cat tmp "/u_out_werr_obj.o"))
+         (out-w2 (cat tmp "/u_out_werr_existing")))
+    (bytes-write-file
+      (cat "(def- dead-helper () -> i64 1)\n"
+           "(def main () -> i64\n"
+           "  (let ((x 10))\n"
+           "    (let ((x 20))\n"
+           "      (if t x 99))))\n")
+      f-mix 384)
+    (bytes-write-file "keep-existing" out-w2 384)
+    (let* ((r-j (run-alien f-bad out-j (list "--warn=unreachable" "--json")))
+           (jp (j/decode (at r-j 1)))
+           (j-ok (and (eq (car jp) 'ok)
+                      (let* ((obj (cdr jp))
+                             (ws (get-or obj "warnings" nil)))
+                        (and (j/json-true-p (get-or obj "ok" nil))
+                             (vecp ws)
+                             (fx= (vec-len ws) 5)
+                             (equal (get-or (at ws 0) "kind" "") "unreachable")
+                             (equal (get-or (at ws 3) "symbol" "") "\"bad\\\"quote\\\\slash\"")))))
+           (r-w1 (run-alien f-bad out-w1 (list "--warn=unreachable" "-Werror")))
+           (r-obj (sys-exec (list "build/alien" "--file" f-bad "--lib-dir" "lib"
+                                  "--out-obj" out-obj "--warn=unreachable" "-Werror") ""))
+           (r-w2 (run-alien f-bad out-w2 (list "--warn=unreachable" "--warn-error" "--json")))
+           (jp2 (j/decode (at r-w2 1)))
+           (r-cmb (run-alien f-mix out-j (list "--warn=unused,unreachable")))
+           (r-all (run-alien f-mix out-j (list "--warn=all")))
+           (r-err (run-alien f-mix out-j (list "--warn=unused,")))
+           (f0 (report (and (fx= (at r-j 0) 0) j-ok)
+                 "warn-unreach: --json parses cleanly with 5 properly escaped unreachable warnings" (at r-j 1)))
+           (f1 (report (and (not (fx= (at r-w1 0) 0))
+                            (null (sys-stat out-w1))
+                            (not (fx= (car r-obj) 0))
+                            (null (sys-stat out-obj))
+                            (not (fx= (at r-w2 0) 0))
+                            (equal (read-file out-w2) "keep-existing")
+                            (eq (car jp2) 'ok)
+                            (j/json-false-p (get-or (cdr jp2) "ok" nil)))
+                 "warn-unreach: -Werror aborts before writing --bin/--out-obj and preserves pre-existing files"
+                 (cat (at r-w1 2) " | " (at r-w2 1))))
+           (f2 (report (and (fx= (at r-cmb 0) 0)
+                            (has-sub (at r-cmb 2) "warning[unused]:")
+                            (has-sub (at r-cmb 2) "warning[unreachable]:")
+                            (not (has-sub (at r-cmb 2) "warning[shadow]:")))
+                 "warn-unreach: --warn=unused,unreachable combines exactly those categories" (at r-cmb 2)))
+           (f3 (report (and (fx= (at r-all 0) 0)
+                            (has-sub (at r-all 2) "warning[unused]:")
+                            (has-sub (at r-all 2) "warning[shadow]:")
+                            (has-sub (at r-all 2) "warning[unreachable]:")
+                            (not (fx= (at r-err 0) 0)))
+                 "warn-unreach: --warn=all includes unused+shadow+unreachable and rejects trailing comma"
+                 (cat (at r-all 2) " | " (at r-err 2)))))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
+
+;; Verify H1 (vector literals, mid-symbol pipes, dotted pairs), M1 (unqualified imports), and L6 (defmacro & UTF-8).
+(def- test-unreach-r2-regressions ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-h1 (cat tmp "/u_h1.aln"))
+         (out-h1 (cat tmp "/u_h1_bin"))
+         (mod-dir (cat tmp "/mods"))
+         (_mk (sys-mkdir mod-dir))
+         (f-colors (cat mod-dir "/colors.aln"))
+         (f-m1 (cat tmp "/u_m1_caller.aln"))
+         (out-m1 (cat tmp "/u_m1_bin"))
+         (f-m1-bad (cat tmp "/u_m1_wild.aln"))
+         (f-l6 (cat tmp "/u_l6_mac_utf8.aln"))
+         (out-l6 (cat tmp "/u_l6_bin")))
+    (bytes-write-file
+      (cat "(def match-vec ((v any)) -> i64\n"
+           "  (match v\n"
+           "    (#(1 2) 10)\n"
+           "    (_ 20)))\n"
+           "(def dotted-lit () -> any '(a . b))\n"
+           "(def mid-pipe ((x i64)) -> i64\n"
+           "  (let ((t|x| x))\n"
+           "    (cond\n"
+           "      ((fx> t|x| 0) t|x|)\n"
+           "      (t 0))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((_d (dotted-lit)))\n"
+           "    (print (str (fx+ (match-vec #(3 4)) (fx+ (match-vec #(1 2)) (mid-pipe 5)))))\n"
+           "    0))\n")
+      f-h1 384)
+    (bytes-write-file
+      (cat "(module colors\n"
+           "  (export Color red green)\n"
+           "  (data Color (red) (green)))\n")
+      f-colors 384)
+    (bytes-write-file
+      (cat "(import colors)\n"
+           "(def color-code ((c Color)) -> i64\n"
+           "  (match c\n"
+           "    (red 1)\n"
+           "    (green 2)))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (color-code (green))))\n"
+           "  0)\n")
+      f-m1 384)
+    (bytes-write-file
+      (cat "(import colors)\n"
+           "(def bad-wild ((x any)) -> i64\n"
+           "  (match x\n"
+           "    (_ 1)\n"
+           "    (2 2)))\n"
+           "(def main () -> i64 (bad-wild 1))\n")
+      f-m1-bad 384)
+    (bytes-write-file
+      (cat "(defmacro skip-dead (e) 42)\n"
+           "(def ok-mac () -> i64 (skip-dead (if nil 1 2)))\n"
+           "(def utf8-dead () -> str\n"
+           "  (if nil\n"
+           "    \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+           (bytes-byte 195) (bytes-byte 169) "tail\"\n"
+           "    \"ok\"))\n"
+           "(def main () -> i64 (let ((_s (utf8-dead))) (ok-mac)))\n")
+      f-l6 384)
+    (let* ((r-h1 (run-alien f-h1 out-h1 (list "--warn=unreachable" "-Werror")))
+           (x-h1 (if (fx= (at r-h1 0) 0) (sys-exec (list out-h1) "") (list 1 "" "not built")))
+           (r-m1 (sys-exec (list "build/alien" "--file" f-m1 "--lib-dir" mod-dir
+                                 "--bin" out-m1 "--warn=unreachable" "-Werror") ""))
+           (x-m1 (if (fx= (car r-m1) 0) (sys-exec (list out-m1) "") (list 1 "" "not built")))
+           (r-m1b (sys-exec (list "build/alien" "--file" f-m1-bad "--lib-dir" mod-dir
+                                  "--bin" out-m1 "--warn=unreachable") ""))
+           (r-l6 (run-alien f-l6 out-l6 (list "--warn=unreachable" "--json")))
+           (jp6 (j/decode (at r-l6 1)))
+           (l6-ok (and (eq (car jp6) 'ok)
+                       (let* ((obj (cdr jp6))
+                              (ws (get-or obj "warnings" nil)))
+                         (and (vecp ws)
+                              (fx= (vec-len ws) 1)
+                              (let ((sym (get-or (at ws 0) "symbol" "")))
+                                (and (fx= (len sym) 63)
+                                     (not (has-sub (at r-l6 1) "\\u00c3"))))))))
+           (f0 (report (and (fx= (at r-h1 0) 0)
+                            (not (has-sub (at r-h1 2) "warning["))
+                            (fx= (car x-h1) 0)
+                            (equal (s/trim (cadr x-h1)) "35"))
+                 "warn-unreach H1: #(1 2) vector pattern, dotted pair, and t|x| pipe symbol emit 0 warnings"
+                 (cat (at r-h1 2) " | out=" (cadr x-h1))))
+           (f1 (report (and (fx= (car r-m1) 0)
+                            (not (has-sub (nth 2 r-m1) "warning["))
+                            (fx= (car x-m1) 0)
+                            (equal (s/trim (cadr x-m1)) "2"))
+                 "warn-unreach M1: unqualified (import colors) lowercase ADT constructors emit 0 warnings and print 2"
+                 (cat (nth 2 r-m1) " | out=" (cadr x-m1))))
+           (f2 (report (and (fx= (car r-m1b) 0)
+                            (has-sub (nth 2 r-m1b) "warning[unreachable]: unreachable match arm"))
+                 "warn-unreach M1: wildcard _ still flags unreachable arm even with unqualified (import colors)"
+                 (nth 2 r-m1b)))
+           (f3 (report (and (fx= (at r-l6 0) 0) l6-ok)
+                 "warn-unreach L6: local defmacro call skipped and UTF-8 snippet truncation stays on char boundary"
+                 (at r-l6 1))))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
+
+;; Entrypoint running headroom split and --warn=unreachable verification suites.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((f-hr (test-headroom-splits))
+         (f-wu (sh/with-temp-dir "p7_wu_"
+                 (lambda ((tmp str)) -> i64
+                   (fx+ (test-unreach-core tmp)
+                        (fx+ (test-unreach-json-werr-combo tmp)
+                             (test-unreach-r2-regressions tmp))))))
+         (fails (fx+ f-hr f-wu)))
+    (print (cat "=== p7_headroom_warn_unreach_test: " (if (fx= fails 0) "PASS" "FAIL")
+                " (failures=" (str fails) ") ==="))
+    (if (fx= fails 0) 0 1)))

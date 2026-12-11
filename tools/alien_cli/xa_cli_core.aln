@@ -1235,7 +1235,7 @@
     (print "  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     (print "  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     (print "  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-    (print "  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)")
+    (print "  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
     (print "  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
     (print "  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -1791,19 +1791,39 @@
         (xac-parse-args-loop (cdr rest) (put opts key (str n)))
         (cons nil (cat flag " expects a page count from 1 to 65536, got: " raw))))))
 
-;; Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
-(def- xac-set-warn ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
-  (let ((cur (map-get-or opts "warn-mask" 0)))
+;; Map one --warn category token to its bitmask (0 on unknown).
+(def- xac-warn-cat-bit ((val str)) -> i64
+  (cond
+    ((equal val "unused") 1)
+    ((equal val "shadow") 2)
+    ((equal val "unreachable") 4)
+    ((equal val "all") 7)
+    (t 0)))
+
+;; Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+(def- xac-warn-parse-list ((val str) (i i64) (n i64) (cur i64)) -> (xac-Result any)
+  (let* ((cm (string-find val "," i))
+         (end (if (fx< cm 0) n cm))
+         (tok (sub val i end))
+         (bit (xac-warn-cat-bit tok)))
     (cond
-      ((equal val "unused") (xac-parse-args-loop rest (put opts "warn-mask" (fxor cur 1))))
-      ((equal val "shadow") (xac-parse-args-loop rest (put opts "warn-mask" (fxor cur 2))))
-      ((equal val "all") (xac-parse-args-loop rest (put opts "warn-mask" (fxor cur 3))))
-      (t (cons nil (cat "unknown --warn category (expected unused, shadow, or all): " val))))))
+      ((fx= bit 0)
+       (cons nil (cat "unknown --warn category (expected unused, shadow, unreachable, or all): " tok)))
+      ((fx< cm 0) (cons t (fxor cur bit)))
+      (t (xac-warn-parse-list val (fx+ cm 1) n (fxor cur bit))))))
+
+;; Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
+(def- xac-set-warn ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (let* ((cur (map-get-or opts "warn-mask" 0))
+         (r (xac-warn-parse-list val 0 (len val) cur)))
+    (if (car r)
+      (xac-parse-args-loop rest (put opts "warn-mask" (cdr r)))
+      r)))
 
 ;; Consume the argument following --warn and merge it into the options warn-mask bitset.
 (def- xac-take-warn ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing value for --warn (expected unused, shadow, or all)")
+    (cons nil "missing value for --warn (expected unused, shadow, unreachable, or all)")
     (xac-set-warn (car rest) (cdr rest) opts)))
 
 ;; Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
@@ -2637,23 +2657,31 @@
       (xac-warn-attach-locs src (cdr ws)
         (cons (vec (at w 0) (at w 1) (at w 2) (at loc 0) (at loc 1)) acc)))))
 
-;; Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+;; Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 (def xac-warn-analyze-src ((src str) (mask i64)) -> (list vec) !try
   (if (fx= mask 0)
     nil
-    (let ((pr (xa-try (lambda () (xa-std-parse-lisp src)))))
-      (if (not (eq (at pr 0) 'ok))
-        nil
-        (let* ((fl (xac-warn-flatten-top (at pr 1) nil (map)))
-               (forms (car fl))
-               (exps (cdr fl))
-               (macs (xac-warn-collect-local-macros forms (map)))
-               (ctors (xac-warn-collect-ctors forms (map)))
-               (top-ws (if (not (fx= (fxand mask 1) 0))
-                         (xac-warn-top-unused forms (xac-warn-count-forms forms (map)) exps nil)
-                         nil))
-               (fn-ws (xac-warn-walk-defs forms mask (cons macs ctors) nil)))
-          (xac-warn-attach-locs src (append top-ws fn-ws) nil))))))
+    (let* ((base-ws
+             (if (fx= (fxand mask 3) 0)
+               nil
+               (let ((pr (xa-try (lambda () (xa-std-parse-lisp src)))))
+                 (if (not (eq (at pr 0) 'ok))
+                   nil
+                   (let* ((fl (xac-warn-flatten-top (at pr 1) nil (map)))
+                          (forms (car fl))
+                          (exps (cdr fl))
+                          (macs (xac-warn-collect-local-macros forms (map)))
+                          (ctors (xac-warn-collect-ctors forms (map)))
+                          (top-ws (if (not (fx= (fxand mask 1) 0))
+                                    (xac-warn-top-unused forms (xac-warn-count-forms forms (map)) exps nil)
+                                    nil))
+                          (fn-ws (xac-warn-walk-defs forms mask (cons macs ctors) nil)))
+                     (xac-warn-attach-locs src (append top-ws fn-ws) nil))))))
+           (unreach-ws
+             (if (not (fx= (fxand mask 4) 0))
+               (xac-warn-analyze-unreachable src)
+               nil)))
+      (append base-ws unreach-ws))))
 
 ;; Extract 1-based line `target` from `text` for warning caret rendering.
 (def- xac-warn-line-at ((text str) (i i64) (n i64) (cur i64) (target i64)) -> str
@@ -2694,12 +2722,14 @@
                          (nl-in-sym (string-find sym "\n" 0))
                          (w0 (if (fx>= nl-in-sym 0) (fx+ nl-in-sym 1) (len sym)))
                          (wlen (if (fx> w0 0) w0 1))
-                         (w1 (if (fx> wlen 64) 64 wlen)))
+                         (avail (if (fx> (len lt) c1) (fx- (len lt) c1) 1))
+                         (w1 (if (fx> wlen avail) avail wlen))
+                         (w2 (if (fx> w1 64) 64 w1)))
                     (cat "warning[" kind "]: " msg "\n"
                          "  --> " file ":" lstr ":" cstr "\n"
                          "  " lstr " | " lt "\n"
                          "  " (xac-warn-rep " " (len lstr) nil) " | "
-                         (xac-warn-rep " " c1 nil) (xac-warn-rep "^" w1 nil) "\n")))))
+                         (xac-warn-rep " " c1 nil) (xac-warn-rep "^" w2 nil) "\n")))))
       (xac-warn-format-text file src (cdr ws) plain (cons txt acc)))))
 
 ;; Serialize located warnings as a JSON array string `[{...},...]`.

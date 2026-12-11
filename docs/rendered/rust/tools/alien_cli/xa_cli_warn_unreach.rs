@@ -1,0 +1,1058 @@
+// [Alien pure view (rust) | 43 fns, 0 structs | 1 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// True when byte `c` is a Lisp delimiter matching `xa-std-is-delim` in `src/xa_stdlib.aln`.
+// local
+fn xac_wu_delim_p(c: i64) -> bool {
+    (
+        (c == 9) ||
+        (
+            (c == 10) ||
+            (
+                (c == 13) ||
+                (
+                    (c == 32) ||
+                    (
+                        (c == 34) ||
+                        ((c == 39) || ((c == 40) || ((c == 41) || ((c == 44) || ((c == 59) || (c == 96))))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Advance to the end of a bare atom starting at `i` in `s`, matching `xa-std-scan-atom`.
+// local
+fn xac_wu_tok_end(s: String, i: i64, n: i64) -> i64 {
+    if ((i < n) && (!(al_truthy(&(xac_wu_delim_p(al_at(s, i))))))) {
+        xac_wu_tok_end(s, al_wrap((i + 1)), n)
+    } else {
+        i
+    }
+}
+
+/// Skip a double-quoted string literal starting right after `"`, returning `(vec next-i next-ln next-ls)` or nil on EOF.
+// local
+fn xac_wu_skip_str(s: String, i: i64, n: i64, ln: i64, ls: i64) -> Val {
+    if (i >= n) {
+        None
+    } else if (al_at(s, i) == 92) {
+        if (al_wrap((i + 1)) >= n) {
+            None
+        } else {
+            let nc = al_at(s, al_wrap((i + 1)));
+            xac_wu_skip_str(s, al_wrap((i + 2)), n, (if (nc == 10) { al_wrap((ln + 1)) } else { ln }), (if (nc == 10) { al_wrap((i + 2)) } else { ls }))
+        }
+    } else if (al_at(s, i) == 34) {
+        vec![al_wrap((i + 1)), ln, ls]
+    } else if (al_at(s, i) == 10) {
+        xac_wu_skip_str(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)))
+    } else {
+        xac_wu_skip_str(s, al_wrap((i + 1)), n, ln, ls)
+    }
+}
+
+/// Decode a single backslash escape character inside a `|...|` bar-quoted symbol, matching `xa-std-unesc`.
+// local
+fn xac_wu_unesc(c: i64) -> String {
+    if (c == 110) {
+        "\n"
+    } else if (c == 116) {
+        "\t"
+    } else if (c == 114) {
+        "\r"
+    } else if (c == 34) {
+        "\""
+    } else if (c == 92) {
+        "\\"
+    } else {
+        bytes_byte(c)
+    }
+}
+
+/// Scan a `|...|` bar-quoted symbol starting right after `|`, returning `(vec next-i next-ln next-ls text)` or nil on EOF.
+// local
+fn xac_wu_read_bar(s: String, i: i64, n: i64, ln: i64, ls: i64, acc: XacStrlist) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 92) {
+            if (al_wrap((i + 1)) >= n) {
+                None
+            } else {
+                let nc = al_at(s, al_wrap((i + 1)));
+                let nln = (if (nc == 10) { al_wrap((ln + 1)) } else { ln });
+                let nls = (if (nc == 10) { al_wrap((i + 2)) } else { ls });
+                xac_wu_read_bar(s, al_wrap((i + 2)), n, nln, nls, cons(xac_wu_unesc(nc), acc))
+            }
+        } else if (c == 124) {
+            vec![al_wrap((i + 1)), ln, ls, bytes_concat(reverse(acc))]
+        } else if (c == 10) {
+            xac_wu_read_bar(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)), cons("\n", acc))
+        } else {
+            xac_wu_read_bar(s, al_wrap((i + 1)), n, ln, ls, cons(bytes_byte(c), acc))
+        }
+    }
+}
+
+/// Advance past contiguous ASCII decimal digits in `s` starting at `i`.
+// local
+fn xac_wu_scan_digits(s: String, i: i64, n: i64) -> i64 {
+    if ((i < n) && (al_at(s, i) >= 48) && (al_at(s, i) <= 57)) {
+        xac_wu_scan_digits(s, al_wrap((i + 1)), n)
+    } else {
+        i
+    }
+}
+
+/// True when bare token `tok` matches Alien's base-10 integer or f64 literal grammar (`xa-std-parse-atom`).
+// local
+fn xac_wu_num_tok_p(tok: String) -> bool {
+    let n = tok.len();
+    if (n == 0) {
+        None
+    } else {
+        let c0 = al_at(tok, 0);
+        let signed = ((c0 == 45) || (c0 == 43));
+        let i1 = (if al_truthy(&(signed)) { 1 } else { 0 });
+        let e1 = xac_wu_scan_digits(tok, i1, n);
+        if (e1 == i1) {
+            None
+        } else if (e1 == n) {
+            (!(c0 == 43))
+        } else {
+            let dot = ((e1 < n) && (al_at(tok, e1) == 46));
+            let e2 = (if al_truthy(&(dot)) { xac_wu_scan_digits(tok, al_wrap((e1 + 1)), n) } else { e1 });
+            if (al_truthy(&(dot)) && (e2 == al_wrap((e1 + 1)))) {
+                None
+            } else {
+                let e3 = if ((e2 < n) && ((al_at(tok, e2) == 101) || (al_at(tok, e2) == 69))) {
+                    {
+                        let j = if ((al_wrap((e2 + 1)) < n) &&
+                                ((al_at(tok, al_wrap((e2 + 1))) == 45) || (al_at(tok, al_wrap((e2 + 1))) == 43))) {
+                            al_wrap((e2 + 2))
+                        } else {
+                            al_wrap((e2 + 1))
+                        };
+                        let k = xac_wu_scan_digits(tok, j, n);
+                        if (k == j) {
+                            -1
+                        } else {
+                            k
+                        }
+                    }
+                } else {
+                    e2
+                };
+                (if (e3 == n) { (if al_truthy(&(dot)) { dot } else { (e3 > e2) }) } else { None })
+            }
+        }
+    }
+}
+
+/// Convert any stray `'dot` marker node back to an ordinary `'sym` `"."` node.
+// local
+fn xac_wu_undot(nd: Vec<Val>) -> Vec<Val> {
+    if al_eq(al_at(nd, 0), sym("dot")) {
+        vec![sym("sym"), ".", al_at(nd, 2), al_at(nd, 3), al_at(nd, 4), al_at(nd, 5)]
+    } else {
+        nd
+    }
+}
+
+/// Reverse accumulated frame elements while normalizing any stray `'dot` markers to `'sym` `"."`.
+// local
+fn xac_wu_fix_dots(rxs: Vec<Vec<Val>>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if rxs.is_none() {
+        acc
+    } else {
+        xac_wu_fix_dots(tail(rxs), cons(xac_wu_undot(head(rxs)), acc))
+    }
+}
+
+/// True when reversed frame elements `rxs` have a bare `'dot` marker in penultimate position.
+// local
+fn xac_wu_dot_penult_p(rxs: Vec<Vec<Val>>) -> bool {
+    (
+        pairp(rxs) &&
+        (pairp(tail(rxs)) && (pairp(tail(tail(rxs))) && al_eq(al_at(nth(1, rxs), 0), sym("dot"))))
+    )
+}
+
+/// Attach finished spanned node `nd` onto pending prefix frames and the enclosing list/vector or top-level list.
+// local
+fn xac_wu_attach(nd: Vec<Val>, open: Vec<Vec<Val>>, tops: Vec<Vec<Val>>) -> (Vec<Vec<Val>>, Vec<Vec<Val>>) {
+    if open.is_none() {
+        cons(None, cons(nd, tops))
+    } else if al_eq(al_at(head(open), 0), sym("pfx")) {
+        let pf = head(open);
+        xac_wu_attach(vec![al_at(pf, 1), nd, al_at(pf, 2), al_at(pf, 3), al_at(pf, 4), al_at(nd, 5)], tail(open), tops)
+    } else {
+        let fr = head(open);
+        cons(
+            cons(
+                vec![al_at(fr, 0), cons(nd, al_at(fr, 1)), al_at(fr, 2), al_at(fr, 3), al_at(fr, 4)],
+                tail(open)
+            ),
+            tops
+        )
+    }
+}
+
+/// Close the active `'list` or `'vec` frame on `)` at byte `i`, returning `(cons open tops)` or nil on syntax error.
+// local
+fn xac_wu_close_paren(i: i64, open: Vec<Vec<Val>>, tops: Vec<Vec<Val>>) -> Val {
+    if (open.is_none() || al_eq(al_at(head(open), 0), sym("pfx"))) {
+        None
+    } else {
+        let fr = head(open);
+        let fkind = al_at(fr, 0);
+        let ritems = al_at(fr, 1);
+        let ln = al_at(fr, 2);
+        let col = al_at(fr, 3);
+        let s0 = al_at(fr, 4);
+        if al_eq(fkind, sym("vec")) {
+            if al_truthy(&(xac_wu_dot_penult_p(ritems))) {
+                None
+            } else {
+                xac_wu_attach(vec![sym("vec"), xac_wu_fix_dots(ritems, None), ln, col, s0, al_wrap((i + 1))], tail(open), tops)
+            }
+        } else if al_truthy(&(xac_wu_dot_penult_p(ritems))) {
+            let nd = vec![
+                sym("dlist"),
+                cons(xac_wu_fix_dots(tail(tail(ritems)), None), xac_wu_undot(head(ritems))),
+                ln,
+                col,
+                s0,
+                al_wrap((i + 1))
+            ];
+            xac_wu_attach(nd, tail(open), tops)
+        } else {
+            xac_wu_attach(vec![sym("list"), xac_wu_fix_dots(ritems, None), ln, col, s0, al_wrap((i + 1))], tail(open), tops)
+        }
+    }
+}
+
+/// Explicit-stack spanned S-expression reader matching `xa-std-parse-lisp` (shebang, `#(...)`, `|...|`, dotted pairs).
+// local
+fn xac_wu_parse_loop(s: String, i: i64, n: i64, ln: i64, ls: i64, open: Vec<Vec<Val>>, tops: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if (i >= n) {
+        if open.is_none() {
+            xac_wu_fix_dots(tops, None)
+        } else {
+            None
+        }
+    } else {
+        let c = al_at(s, i);
+        if ((i == 0) && (c == 35) && (1 < n) && (al_at(s, 1) == 33)) {
+            let nl = string_find(s, "\n", 0);
+            if (nl < 0) {
+                None
+            } else {
+                xac_wu_parse_loop(s, al_wrap((nl + 1)), n, 2, al_wrap((nl + 1)), open, tops)
+            }
+        } else if (c == 10) {
+            xac_wu_parse_loop(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)), open, tops)
+        } else if ((c == 32) || (c == 9) || (c == 13)) {
+            xac_wu_parse_loop(s, al_wrap((i + 1)), n, ln, ls, open, tops)
+        } else if (c == 59) {
+            let nl = string_find(s, "\n", i);
+            if (nl < 0) {
+                if open.is_none() {
+                    xac_wu_fix_dots(tops, None)
+                } else {
+                    None
+                }
+            } else {
+                xac_wu_parse_loop(s, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)), open, tops)
+            }
+        } else if (c == 40) {
+            xac_wu_parse_loop(s, al_wrap((i + 1)), n, ln, ls, cons(vec![sym("list"), None, ln, al_wrap((al_wrap((i - ls)) + 1)), i], open), tops)
+        } else if ((c == 35) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 40)) {
+            xac_wu_parse_loop(s, al_wrap((i + 2)), n, ln, ls, cons(vec![sym("vec"), None, ln, al_wrap((al_wrap((i - ls)) + 1)), i], open), tops)
+        } else if (c == 41) {
+            let at_r = xac_wu_close_paren(i, open, tops);
+            if at_r.is_none() {
+                None
+            } else {
+                xac_wu_parse_loop(s, al_wrap((i + 1)), n, ln, ls, head(at_r), tail(at_r))
+            }
+        } else if (c == 39) {
+            xac_wu_parse_loop(s, al_wrap((i + 1)), n, ln, ls, cons(vec![sym("pfx"), sym("quote"), ln, al_wrap((al_wrap((i - ls)) + 1)), i], open), tops)
+        } else if (c == 96) {
+            xac_wu_parse_loop(s, al_wrap((i + 1)), n, ln, ls, cons(vec![sym("pfx"), sym("qq"), ln, al_wrap((al_wrap((i - ls)) + 1)), i], open), tops)
+        } else if (c == 44) {
+            let sp = ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64));
+            xac_wu_parse_loop(s, al_wrap((i + (if al_truthy(&(sp)) { 2 } else { 1 }))), n, ln, ls, cons(
+                vec![
+                    sym("pfx"),
+                    (if al_truthy(&(sp)) { sym("unqs") } else { sym("unq") }),
+                    ln,
+                    al_wrap((al_wrap((i - ls)) + 1)),
+                    i
+                ],
+                open
+            ), tops)
+        } else if (c == 34) {
+            let r = xac_wu_skip_str(s, al_wrap((i + 1)), n, ln, ls);
+            if r.is_none() {
+                None
+            } else {
+                let at_r = xac_wu_attach(vec![sym("str"), "", ln, al_wrap((al_wrap((i - ls)) + 1)), i, al_at(r, 0)], open, tops);
+                xac_wu_parse_loop(s, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), head(at_r), tail(at_r))
+            }
+        } else if (c == 124) {
+            let r = xac_wu_read_bar(s, al_wrap((i + 1)), n, ln, ls, None);
+            if r.is_none() {
+                None
+            } else {
+                let at_r = xac_wu_attach(vec![sym("bsym"), al_at(r, 3), ln, al_wrap((al_wrap((i - ls)) + 1)), i, al_at(r, 0)], open, tops);
+                xac_wu_parse_loop(s, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), head(at_r), tail(at_r))
+            }
+        } else {
+            let e = xac_wu_tok_end(s, al_wrap((i + 1)), n);
+            let tok = (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let pfx_p = (pairp(open) && al_eq(al_at(head(open), 0), sym("pfx")));
+            let kind = (if ((!al_truthy(&(pfx_p))) && (tok == ".")) { sym("dot") } else { (if al_truthy(&(xac_wu_num_tok_p(tok))) { sym("num") } else { sym("sym") }) });
+            let at_r = xac_wu_attach(vec![kind, tok, ln, al_wrap((al_wrap((i - ls)) + 1)), i, e], open, tops);
+            xac_wu_parse_loop(s, e, n, ln, ls, head(at_r), tail(at_r))
+        }
+    }
+}
+
+/// Push paired `(cons span-elem real-elem)` entries for a proper list, returning updated worklist or nil on mismatch.
+// local
+fn xac_wu_pair_list(ses: Vec<Vec<Val>>, r: Val, stk: Vec<Val>) -> Val {
+    if ses.is_none() {
+        if r.is_none() {
+            cons(true, stk)
+        } else {
+            None
+        }
+    } else if (!pairp(r)) {
+        None
+    } else {
+        xac_wu_pair_list(tail(ses), tail(r), cons(cons(head(ses), head(r)), stk))
+    }
+}
+
+/// Push paired `(cons span-elem real-elem)` entries for a dotted list, returning `(cons t stk)` or nil on mismatch.
+// local
+fn xac_wu_pair_dlist(ses: Vec<Vec<Val>>, tl: Vec<Val>, r: Val, stk: Vec<Val>) -> Val {
+    if ses.is_none() {
+        cons(true, cons(cons(tl, r), stk))
+    } else if (!pairp(r)) {
+        None
+    } else {
+        xac_wu_pair_dlist(tail(ses), tl, tail(r), cons(cons(head(ses), head(r)), stk))
+    }
+}
+
+/// Push paired `(cons span-elem real-elem)` entries for a vector literal, returning `(cons t stk)` or nil on mismatch.
+// local
+fn xac_wu_pair_vec(ses: Vec<Vec<Val>>, rv: Val, idx: i64, stk: Vec<Val>) -> Val {
+    if ses.is_none() {
+        cons(true, stk)
+    } else {
+        xac_wu_pair_vec(tail(ses), rv, al_wrap((idx + 1)), cons(cons(head(ses), al_vec_ref(rv, idx)), stk))
+    }
+}
+
+/// Iterative fail-closed structural parity check verifying a spanned AST matches `xa-std-parse-lisp` output exactly.
+// local
+fn xac_wu_parity_stk(stk: Vec<Val>) -> bool {
+    if stk.is_none() {
+        true
+    } else {
+        let it = head(stk);
+        let nd = head(it);
+        let r = tail(it);
+        let rest = tail(stk);
+        let k = al_at(nd, 0);
+        if al_eq(k, sym("sym")) {
+            let low = string_downcase(al_at(nd, 1));
+            if (low == "nil") {
+                (if r.is_none() { xac_wu_parity_stk(rest) } else { None })
+            } else {
+                if symbolp(r) {
+                    if (!r.is_none()) {
+                        (if (symbol_to_string(r) == low) { xac_wu_parity_stk(rest) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else if al_eq(k, sym("bsym")) {
+            let low = string_downcase(al_at(nd, 1));
+            if symbolp(r) {
+                if (!r.is_none()) {
+                    (if (symbol_to_string(r) == low) { xac_wu_parity_stk(rest) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if al_eq(k, sym("str")) {
+            (if stringp(r) { xac_wu_parity_stk(rest) } else { None })
+        } else if al_eq(k, sym("num")) {
+            (if (numberp(r) || f64p(r)) { xac_wu_parity_stk(rest) } else { None })
+        } else if (al_eq(k, sym("quote")) || al_eq(k, sym("qq")) || al_eq(k, sym("unq")) || al_eq(k, sym("unqs"))) {
+            let qsym = (if al_eq(k, sym("quote")) { sym("quote") } else { (if al_eq(k, sym("qq")) { sym("quasiquote") } else { (if al_eq(k, sym("unq")) { sym("unquote") } else { sym("unquote-splicing") }) }) });
+            if pairp(r) {
+                if al_eq(head(r), qsym) {
+                    if pairp(tail(r)) {
+                        if tail(tail(r)).is_none() {
+                            xac_wu_parity_stk(cons(cons(al_at(nd, 1), nth(1, r)), rest))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if al_eq(k, sym("vec")) {
+            if vecp(r) {
+                if ((al_at(nd, 1)).len() == r.len()) {
+                    {
+                        let pr = xac_wu_pair_vec(al_at(nd, 1), r, 0, rest);
+                        (if (!pr.is_none()) { xac_wu_parity_stk(tail(pr)) } else { None })
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if al_eq(k, sym("list")) {
+            let pr = xac_wu_pair_list(al_at(nd, 1), r, rest);
+            (if (!pr.is_none()) { xac_wu_parity_stk(tail(pr)) } else { None })
+        } else if al_eq(k, sym("dlist")) {
+            let pr = xac_wu_pair_dlist(head(al_at(nd, 1)), tail(al_at(nd, 1)), r, rest);
+            (if (!pr.is_none()) { xac_wu_parity_stk(tail(pr)) } else { None })
+        } else {
+            None
+        }
+    }
+}
+
+/// Keep only top-level spanned forms whose structure agrees 100% with the corresponding `xa-std-parse-lisp` form.
+// local
+fn xac_wu_filter_parity(sfs: Vec<Vec<Val>>, rfs: Vec<Val>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if (sfs.is_none() && rfs.is_none()) {
+        reverse(acc)
+    } else if (sfs.is_none() || rfs.is_none()) {
+        None
+    } else if al_truthy(&(xac_wu_parity_stk(vec![cons(head(sfs), head(rfs))]))) {
+        xac_wu_filter_parity(tail(sfs), tail(rfs), cons(head(sfs), acc))
+    } else {
+        xac_wu_filter_parity(tail(sfs), tail(rfs), acc)
+    }
+}
+
+/// Back up byte index `e` past any UTF-8 continuation bytes (`0x80..0xBF`) so truncation never splits a character.
+// local
+fn xac_wu_trim_utf8(src: String, s0: i64, e: i64) -> i64 {
+    if ((e > s0) && (al_at(src, e) >= 128) && (al_at(src, e) < 192)) {
+        xac_wu_trim_utf8(src, s0, al_wrap((e - 1)))
+    } else {
+        e
+    }
+}
+
+/// Extract a UTF-8-safe single-line source snippet (at most 64 bytes) for spanned node `nd`.
+// local
+fn xac_wu_snippet(src: String, nd: Vec<Val>) -> String {
+    let s0 = al_at(nd, 4);
+    let e0 = al_at(nd, 5);
+    let nl = string_find(src, "\n", s0);
+    let e1 = (if ((nl >= 0) && (nl < e0)) { nl } else { e0 });
+    let e2 = (if ((e1 > s0) && (al_at(src, al_wrap((e1 - 1))) == 13)) { al_wrap((e1 - 1)) } else { e1 });
+    let e3 = (if (al_wrap((e2 - s0)) > 64) { xac_wu_trim_utf8(src, s0, al_wrap((s0 + 64))) } else { e2 });
+    if (e3 > s0) {
+        (&src[s0..e3] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        ""
+    }
+}
+
+/// Lowercased symbol name of spanned node `nd`, or "" if not a `'sym` or `'bsym` node.
+// local
+fn xac_wu_sym_low(nd: Vec<Val>) -> String {
+    if (al_eq(al_at(nd, 0), sym("sym")) || al_eq(al_at(nd, 0), sym("bsym"))) {
+        string_downcase(al_at(nd, 1))
+    } else {
+        ""
+    }
+}
+
+/// Lowercased head symbol of spanned `'list` node `nd`, or "".
+// local
+fn xac_wu_head(nd: Vec<Val>) -> String {
+    if (al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1))) {
+        xac_wu_sym_low(head(al_at(nd, 1)))
+    } else {
+        ""
+    }
+}
+
+/// Extract lowercased binder name from a spanned parameter or let-binding LHS node.
+// local
+fn xac_wu_binder_name(nd: Vec<Val>) -> String {
+    if (al_eq(al_at(nd, 0), sym("sym")) || al_eq(al_at(nd, 0), sym("bsym"))) {
+        string_downcase(al_at(nd, 1))
+    } else if (al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1))) {
+        xac_wu_sym_low(head(al_at(nd, 1)))
+    } else {
+        ""
+    }
+}
+
+/// Bind all parameter names of a spanned parameter list node into `env`.
+// local
+fn xac_wu_bind_params(ps: Val, env: XacStrset) -> XacStrset {
+    if (!pairp(ps)) {
+        env
+    } else {
+        let nm = xac_wu_binder_name(head(ps));
+        xac_wu_bind_params(tail(ps), (if ((nm == "") || (nm == "_")) { env } else { map_put(env, nm, true) }))
+    }
+}
+
+/// Skip optional `-> Type` and effect tag clauses at the start of a spanned body list.
+// local
+fn xac_wu_skip_ret_eff(body: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    let b1 = if (pairp(body) && (xac_wu_sym_low(head(body)) == "->") && pairp(tail(body))) {
+        tail(tail(body))
+    } else {
+        body
+    };
+    let h = (if pairp(b1) { head(b1) } else { None });
+    let hs = (if al_truthy(&(h)) { xac_wu_sym_low(h) } else { "" });
+    let hcs = (if al_truthy(&(h)) { xac_wu_head(h) } else { "" });
+    if (pairp(b1) &&
+        pairp(tail(b1)) &&
+        (al_truthy(&(xac_starts_with_p(hs, "!"))) || al_truthy(&(xac_starts_with_p(hcs, "!"))))) {
+        tail(b1)
+    } else {
+        b1
+    }
+}
+
+/// Insert variant constructor names from one `(data ...)` variant list into `acc`.
+// local
+fn xac_wu_add_data_variants(vs: Vec<Vec<Val>>, acc: XacStrset) -> XacStrset {
+    if vs.is_none() {
+        acc
+    } else {
+        let v = head(vs);
+        let nm = (if (al_eq(al_at(v, 0), sym("sym")) || al_eq(al_at(v, 0), sym("bsym"))) { string_downcase(al_at(v, 1)) } else { (if (al_eq(al_at(v, 0), sym("list")) && pairp(al_at(v, 1))) { xac_wu_sym_low(head(al_at(v, 1))) } else { "" }) });
+        xac_wu_add_data_variants(tail(vs), (if (nm == "") { acc } else { map_put(acc, nm, true) }))
+    }
+}
+
+/// Insert symbol names from an `(import mod :only (...))` list into `acc`.
+// local
+fn xac_wu_add_only_syms(xs: Vec<Vec<Val>>, acc: XacStrset) -> XacStrset {
+    if xs.is_none() {
+        acc
+    } else {
+        let nm = xac_wu_sym_low(head(xs));
+        xac_wu_add_only_syms(tail(xs), (if (nm == "") { acc } else { map_put(acc, nm, true) }))
+    }
+}
+
+/// Scan `(import mod opts...)` clauses, adding `:only` names to `dvars` and flagging unqualified imports.
+// local
+fn xac_wu_scan_import_opts(opts: Vec<Vec<Val>>, dvars: XacStrset, has_as: bool, has_only: bool) -> (XacStrset, bool) {
+    if opts.is_none() {
+        cons(dvars, (!(al_truthy(&(has_as)) || al_truthy(&(has_only)))))
+    } else {
+        let kw = xac_wu_sym_low(head(opts));
+        if ((kw == ":as") && pairp(tail(opts))) {
+            xac_wu_scan_import_opts(tail(tail(opts)), dvars, true, has_only)
+        } else if ((kw == ":only") && pairp(tail(opts)) && al_eq(al_at(nth(1, opts), 0), sym("list"))) {
+            xac_wu_scan_import_opts(tail(tail(opts)), xac_wu_add_only_syms(al_at(nth(1, opts), 1), dvars), has_as, true)
+        } else {
+            cons(dvars, true)
+        }
+    }
+}
+
+/// Collect `(vec dvars has-unqual-imp macs)` across top-level and `(module ...)` forms.
+// local
+fn xac_wu_collect_top_info(forms: Vec<Vec<Val>>, dvars: XacStrset, unqual: bool, macs: XacStrset) -> Vec<Val> {
+    if forms.is_none() {
+        vec![dvars, unqual, macs]
+    } else {
+        let f = head(forms);
+        let h = xac_wu_head(f);
+        if ((h == "module") && pairp(al_at(f, 1)) && pairp(tail(al_at(f, 1)))) {
+            xac_wu_collect_top_info(append(tail(tail(al_at(f, 1))), tail(forms)), dvars, unqual, macs)
+        } else if ((h == "data") && pairp(al_at(f, 1)) && pairp(tail(al_at(f, 1)))) {
+            xac_wu_collect_top_info(tail(forms), xac_wu_add_data_variants(tail(tail(al_at(f, 1))), dvars), unqual, macs)
+        } else if ((h == "import") && pairp(al_at(f, 1)) && pairp(tail(al_at(f, 1)))) {
+            let ir = xac_wu_scan_import_opts(tail(tail(al_at(f, 1))), dvars, None, None);
+            xac_wu_collect_top_info(tail(forms), head(ir), (if al_truthy(&(unqual)) { unqual } else { tail(ir) }), macs)
+        } else if ((h == "defmacro") && pairp(al_at(f, 1)) && pairp(tail(al_at(f, 1)))) {
+            let mn = xac_wu_sym_low(nth(1, al_at(f, 1)));
+            xac_wu_collect_top_info(tail(forms), dvars, unqual, (if (mn == "") { macs } else { map_put(macs, mn, true) }))
+        } else {
+            xac_wu_collect_top_info(tail(forms), dvars, unqual, macs)
+        }
+    }
+}
+
+/// Bind pattern variables from a spanned `match` pattern (list, dotted pair, or vector) into `env`.
+// local
+fn xac_wu_bind_pat_stk(stk: Vec<Vec<Val>>, env: XacStrset) -> XacStrset {
+    if stk.is_none() {
+        env
+    } else {
+        let p = head(stk);
+        let rest = tail(stk);
+        if (al_eq(al_at(p, 0), sym("sym")) || al_eq(al_at(p, 0), sym("bsym"))) {
+            let nm = string_downcase(al_at(p, 1));
+            xac_wu_bind_pat_stk(rest, if ((nm == "_") ||
+                    (nm == "nil") ||
+                    (nm == "t") ||
+                    (nm == ".") ||
+                    al_truthy(&(xac_starts_with_p(nm, ":")))) {
+                env
+            } else {
+                map_put(env, nm, true)
+            })
+        } else if al_eq(al_at(p, 0), sym("list")) {
+            let h = xac_wu_head(p);
+            if ((h == "quote") || (h == "quasiquote")) {
+                xac_wu_bind_pat_stk(rest, env)
+            } else {
+                xac_wu_bind_pat_stk((if pairp(al_at(p, 1)) { append(tail(al_at(p, 1)), rest) } else { rest }), env)
+            }
+        } else if al_eq(al_at(p, 0), sym("dlist")) {
+            xac_wu_bind_pat_stk(append(head(al_at(p, 1)), cons(tail(al_at(p, 1)), rest)), env)
+        } else if al_eq(al_at(p, 0), sym("vec")) {
+            xac_wu_bind_pat_stk(append(al_at(p, 1), rest), env)
+        } else {
+            xac_wu_bind_pat_stk(rest, env)
+        }
+    }
+}
+
+/// True when spanned `cond` test node `tst` is an unshadowed unconditional catch-all (`t`, `else`, or `otherwise`).
+// local
+fn xac_wu_cond_catchall_p(tst: Vec<Val>, env: XacStrset) -> bool {
+    if (!(al_eq(al_at(tst, 0), sym("sym")) || al_eq(al_at(tst, 0), sym("bsym")))) {
+        None
+    } else {
+        let nm = string_downcase(al_at(tst, 1));
+        (((nm == "t") || ((nm == "else") || (nm == "otherwise"))) && (!env.contains_key(nm)))
+    }
+}
+
+/// True when a spanned `match` pattern is an unconditional catch-all (`_`, `else`, safe bare variable, or `or` with one).
+// local
+fn xac_wu_match_catchall_p(pat: Vec<Val>, dvars: XacStrset, unqual: bool) -> bool {
+    if (al_eq(al_at(pat, 0), sym("sym")) || al_eq(al_at(pat, 0), sym("bsym"))) {
+        let raw = al_at(pat, 1);
+        let low = string_downcase(raw);
+        let c0 = (if (raw.len() > 0) { al_at(raw, 0) } else { 0 });
+        if ((low == "_") || (low == "else")) {
+            true
+        } else if ((low == "nil") || (low == "t") || (low == ".")) {
+            None
+        } else if (al_truthy(&(xac_starts_with_p(low, ":"))) || (string_find(raw, "/", 0) >= 0)) {
+            None
+        } else if dvars.contains_key(low) {
+            None
+        } else if ((c0 >= 65) && (c0 <= 90)) {
+            None
+        } else if al_truthy(&(unqual)) {
+            None
+        } else {
+            true
+        }
+    } else if (al_eq(al_at(pat, 0), sym("list")) && (xac_wu_head(pat) == "or")) {
+        xac_wu_any_catchall_p(tail(al_at(pat, 1)), dvars, unqual)
+    } else {
+        None
+    }
+}
+
+/// True when any pattern in `ps` is an unconditional catch-all.
+// local
+fn xac_wu_any_catchall_p(ps: Vec<Vec<Val>>, dvars: XacStrset, unqual: bool) -> bool {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&(xac_wu_match_catchall_p(head(ps), dvars, unqual))) {
+        true
+    } else {
+        xac_wu_any_catchall_p(tail(ps), dvars, unqual)
+    }
+}
+
+/// Push `(vec node env qq)` frames for reversed spanned nodes `rxs` onto `stk`.
+// local
+fn xac_wu_push_nodes_rev(rxs: Vec<Vec<Val>>, env: XacStrset, qq: i64, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if rxs.is_none() {
+        stk
+    } else {
+        xac_wu_push_nodes_rev(tail(rxs), env, qq, cons(vec![head(rxs), env, qq], stk))
+    }
+}
+
+/// Push `(vec node env qq)` frames for spanned nodes `xs` onto `stk` preserving source order.
+// local
+fn xac_wu_push_nodes(xs: Vec<Vec<Val>>, env: XacStrset, qq: i64, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    xac_wu_push_nodes_rev(reverse(xs), env, qq, stk)
+}
+
+/// Check `cond` clauses for arms after an unconditional catch-all, pushing reachable arms onto `stk`.
+// local
+fn xac_wu_check_cond(cls: Vec<Vec<Val>>, seen: bool, src: String, env: XacStrset, stk: Vec<Vec<Val>>, ws: Vec<Vec<Val>>) -> Vec<Val> {
+    if cls.is_none() {
+        vec![stk, ws]
+    } else {
+        let cl = head(cls);
+        if al_truthy(&(seen)) {
+            let w = vec![
+                "unreachable",
+                xac_wu_snippet(src, cl),
+                "unreachable cond arm after unconditional catch-all",
+                al_at(cl, 2),
+                al_at(cl, 3)
+            ];
+            xac_wu_check_cond(tail(cls), true, src, env, stk, cons(w, ws))
+        } else if (al_eq(al_at(cl, 0), sym("list")) && pairp(al_at(cl, 1))) {
+            let elems = al_at(cl, 1);
+            let tst = head(elems);
+            let ca = xac_wu_cond_catchall_p(tst, env);
+            let stk2 = xac_wu_push_nodes(elems, env, 0, stk);
+            xac_wu_check_cond(tail(cls), ca, src, env, stk2, ws)
+        } else {
+            xac_wu_check_cond(tail(cls), None, src, env, stk, ws)
+        }
+    }
+}
+
+/// Check `match` clauses for arms after an unguarded catch-all, pushing reachable guards/bodies onto `stk`.
+// local
+fn xac_wu_check_match(cls: Vec<Vec<Val>>, seen: bool, src: String, env: XacStrset, dvars: XacStrset, unqual: bool, stk: Vec<Vec<Val>>, ws: Vec<Vec<Val>>) -> Vec<Val> {
+    if cls.is_none() {
+        vec![stk, ws]
+    } else {
+        let cl = head(cls);
+        if al_truthy(&(seen)) {
+            let w = vec![
+                "unreachable",
+                xac_wu_snippet(src, cl),
+                "unreachable match arm after unguarded catch-all pattern",
+                al_at(cl, 2),
+                al_at(cl, 3)
+            ];
+            xac_wu_check_match(tail(cls), true, src, env, dvars, unqual, stk, cons(w, ws))
+        } else if (al_eq(al_at(cl, 0), sym("list")) && pairp(al_at(cl, 1))) {
+            let elems = al_at(cl, 1);
+            let pat = head(elems);
+            let crest = tail(elems);
+            let guarded = (pairp(crest) && (xac_wu_sym_low(head(crest)) == ":when"));
+            let env2 = (if (xac_wu_sym_low(pat) == "else") { env } else { xac_wu_bind_pat_stk(vec![pat], env) });
+            let body_nodes = (if al_truthy(&(guarded)) { tail(crest) } else { crest });
+            let stk2 = xac_wu_push_nodes(body_nodes, env2, 0, stk);
+            let ca = (if (!al_truthy(&(guarded))) { xac_wu_match_catchall_p(pat, dvars, unqual) } else { None });
+            xac_wu_check_match(tail(cls), ca, src, env, dvars, unqual, stk2, ws)
+        } else {
+            xac_wu_check_match(tail(cls), None, src, env, dvars, unqual, stk, ws)
+        }
+    }
+}
+
+/// Check `(if test then [else])` for constant `nil`/`t` conditions with dead branches.
+// local
+fn xac_wu_check_if(args: Vec<Vec<Val>>, src: String, env: XacStrset, stk: Vec<Vec<Val>>, ws: Vec<Vec<Val>>) -> Vec<Val> {
+    if (args.is_none() || tail(args).is_none()) {
+        vec![xac_wu_push_nodes(args, env, 0, stk), ws]
+    } else {
+        let tst = head(args);
+        let thn = nth(1, args);
+        let has_els = pairp(tail(tail(args)));
+        let els = (if al_truthy(&(has_els)) { nth(2, args) } else { None });
+        let tlow = xac_wu_sym_low(tst);
+        if (al_eq(al_at(tst, 0), sym("sym")) && (tlow == "nil") && (!env.contains_key("nil"))) {
+            let w = vec![
+                "unreachable",
+                xac_wu_snippet(src, thn),
+                "dead then-branch in constant (if nil ...)",
+                al_at(thn, 2),
+                al_at(thn, 3)
+            ];
+            vec![(if al_truthy(&(has_els)) { cons(vec![els, env, 0], stk) } else { stk }), cons(w, ws)]
+        } else if ((al_eq(al_at(tst, 0), sym("sym")) || al_eq(al_at(tst, 0), sym("bsym"))) &&
+            (tlow == "t") &&
+            (!env.contains_key("t"))) {
+            let stk2 = cons(vec![thn, env, 0], stk);
+            if al_truthy(&(has_els)) {
+                vec![
+                    stk2,
+                    cons(
+                        vec![
+                            "unreachable",
+                            xac_wu_snippet(src, els),
+                            "dead else-branch in constant (if t ...)",
+                            al_at(els, 2),
+                            al_at(els, 3)
+                        ],
+                        ws
+                    )
+                ]
+            } else {
+                vec![stk2, ws]
+            }
+        } else {
+            vec![xac_wu_push_nodes(args, env, 0, stk), ws]
+        }
+    }
+}
+
+/// Push `let` binding init expressions and body onto `stk` with bound names added to `benv`.
+// local
+fn xac_wu_push_let(bnds: Vec<Vec<Val>>, body: Vec<Vec<Val>>, env: XacStrset, benv: XacStrset, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if bnds.is_none() {
+        xac_wu_push_nodes(body, benv, 0, stk)
+    } else {
+        let b = head(bnds);
+        if (al_eq(al_at(b, 0), sym("list")) && pairp(al_at(b, 1)) && pairp(tail(al_at(b, 1)))) {
+            let nm = xac_wu_binder_name(head(al_at(b, 1)));
+            let benv2 = (if ((nm == "") || (nm == "_")) { benv } else { map_put(benv, nm, true) });
+            xac_wu_push_let(tail(bnds), body, env, benv2, cons(vec![nth(1, al_at(b, 1)), env, 0], stk))
+        } else {
+            xac_wu_push_let(tail(bnds), body, env, benv, stk)
+        }
+    }
+}
+
+/// Push `let*` (or `let-some`/`let-result`) binding init expressions sequentially and body onto `stk`.
+// local
+fn xac_wu_push_letstar(bnds: Vec<Vec<Val>>, body: Vec<Vec<Val>>, env: XacStrset, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if bnds.is_none() {
+        xac_wu_push_nodes(body, env, 0, stk)
+    } else {
+        let b = head(bnds);
+        if (al_eq(al_at(b, 0), sym("list")) && pairp(al_at(b, 1)) && pairp(tail(al_at(b, 1)))) {
+            let nm = xac_wu_binder_name(head(al_at(b, 1)));
+            let env2 = (if ((nm == "") || (nm == "_")) { env } else { map_put(env, nm, true) });
+            xac_wu_push_letstar(tail(bnds), body, env2, cons(vec![nth(1, al_at(b, 1)), env, 0], stk))
+        } else {
+            xac_wu_push_letstar(tail(bnds), body, env, stk)
+        }
+    }
+}
+
+/// Dispatch one live (`qq == 0`) spanned `'list` node for unreachable-branch analysis.
+// local
+fn xac_wu_step_list(nd: Vec<Val>, src: String, env: XacStrset, info: Vec<Val>, rest: Vec<Vec<Val>>, ws: Vec<Vec<Val>>) -> Vec<Val> {
+    let elems = al_at(nd, 1);
+    let h = (if pairp(elems) { xac_wu_sym_low(head(elems)) } else { "" });
+    let args = (if pairp(elems) { tail(elems) } else { None });
+    let dvars = al_at(info, 0);
+    let unqual = al_at(info, 1);
+    let macs = al_at(info, 2);
+    if ((h == "quote") ||
+        (h == "type") ||
+        (h == "struct") ||
+        (h == "data") ||
+        (h == "import") ||
+        (h == "export") ||
+        (h == "trait") ||
+        macs.contains_key(h)) {
+        vec![rest, ws]
+    } else if (h == "quasiquote") {
+        vec![xac_wu_push_nodes(args, env, 1, rest), ws]
+    } else if (h == "cond") {
+        xac_wu_check_cond(args, None, src, env, rest, ws)
+    } else if ((h == "match") && pairp(args)) {
+        xac_wu_check_match(tail(args), None, src, env, dvars, unqual, cons(vec![head(args), env, 0], rest), ws)
+    } else if (h == "if") {
+        xac_wu_check_if(args, src, env, rest, ws)
+    } else if ((h == "module") && pairp(args)) {
+        vec![xac_wu_push_nodes(tail(args), env, 0, rest), ws]
+    } else if ((h == "impl") && pairp(args)) {
+        vec![xac_wu_push_nodes(tail(args), env, 0, rest), ws]
+    } else if (((h == "def") || (h == "def-") || (h == "defun") || (h == "defun-local") || (h == "defmacro")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(al_at(nth(1, args), 0), sym("list"))) {
+        let env2 = xac_wu_bind_params(al_at(nth(1, args), 1), HashMap::new());
+        let body = xac_wu_skip_ret_eff(tail(tail(args)));
+        vec![xac_wu_push_nodes(body, env2, 0, rest), ws]
+    } else if ((h == "lambda") && pairp(args) && al_eq(al_at(head(args), 0), sym("list"))) {
+        let env2 = xac_wu_bind_params(al_at(head(args), 1), env);
+        let body = xac_wu_skip_ret_eff(tail(args));
+        vec![xac_wu_push_nodes(body, env2, 0, rest), ws]
+    } else if ((h == "let") && pairp(args)) {
+        let named = (
+            (al_eq(al_at(head(args), 0), sym("sym")) || al_eq(al_at(head(args), 0), sym("bsym"))) &&
+            (pairp(tail(args)) && al_eq(al_at(nth(1, args), 0), sym("list")))
+        );
+        let bnds_nd = (if al_truthy(&(named)) { nth(1, args) } else { head(args) });
+        let body = (if al_truthy(&(named)) { tail(tail(args)) } else { tail(args) });
+        let benv0 = (if al_truthy(&(named)) { map_put(env, xac_wu_sym_low(head(args)), true) } else { env });
+        if al_eq(al_at(bnds_nd, 0), sym("list")) {
+            vec![xac_wu_push_let(al_at(bnds_nd, 1), body, env, benv0, rest), ws]
+        } else {
+            vec![xac_wu_push_nodes(args, env, 0, rest), ws]
+        }
+    } else if (((h == "let*") || (h == "and-let*")) &&
+        pairp(args) &&
+        al_eq(al_at(head(args), 0), sym("list"))) {
+        vec![xac_wu_push_letstar(al_at(head(args), 1), tail(args), env, rest), ws]
+    } else if (((h == "let-some") || (h == "let-result")) &&
+        pairp(args) &&
+        al_eq(al_at(head(args), 0), sym("list"))) {
+        let a0 = al_at(head(args), 1);
+        let has_ctors = (
+            pairp(a0) &&
+            (
+                (!(al_eq(al_at(head(a0), 0), sym("list")))) &&
+                (pairp(tail(args)) && al_eq(al_at(nth(1, args), 0), sym("list")))
+            )
+        );
+        let bnds = (if al_truthy(&(has_ctors)) { al_at(nth(1, args), 1) } else { a0 });
+        let body = (if al_truthy(&(has_ctors)) { tail(tail(args)) } else { tail(args) });
+        vec![xac_wu_push_letstar(bnds, body, env, rest), ws]
+    } else if (((h == "if-some") || (h == "if-let") || (h == "when-let")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(al_at(head(args), 0), sym("list")) &&
+        pairp(al_at(head(args), 1)) &&
+        pairp(tail(al_at(head(args), 1)))) {
+        let spec = al_at(head(args), 1);
+        let nm = xac_wu_binder_name(head(spec));
+        let env2 = (if ((nm == "") || (nm == "_")) { env } else { map_put(env, nm, true) });
+        let s1 = (if pairp(tail(tail(args))) { cons(vec![nth(2, args), env, 0], rest) } else { rest });
+        vec![cons(vec![nth(1, spec), env, 0], cons(vec![nth(1, args), env2, 0], s1)), ws]
+    } else if (((h == "dolist") || (h == "dotimes")) &&
+        pairp(args) &&
+        al_eq(al_at(head(args), 0), sym("list")) &&
+        pairp(al_at(head(args), 1)) &&
+        pairp(tail(al_at(head(args), 1)))) {
+        let spec = al_at(head(args), 1);
+        let nm = xac_wu_binder_name(head(spec));
+        let env2 = (if ((nm == "") || (nm == "_")) { env } else { map_put(env, nm, true) });
+        vec![cons(vec![nth(1, spec), env, 0], xac_wu_push_nodes(tail(args), env2, 0, rest)), ws]
+    } else if (((h == "bind") || (h == "mv-let")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(al_at(head(args), 0), sym("list"))) {
+        let env2 = xac_wu_bind_params(al_at(head(args), 1), env);
+        vec![cons(vec![nth(1, args), env, 0], xac_wu_push_nodes(tail(tail(args)), env2, 0, rest)), ws]
+    } else {
+        vec![xac_wu_push_nodes(elems, env, 0, rest), ws]
+    }
+}
+
+/// Explicit-stack walker collecting located unreachable warnings across spanned AST nodes.
+// local
+fn xac_wu_walk(stk: Vec<Vec<Val>>, src: String, info: Vec<Val>, ws: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if stk.is_none() {
+        reverse(ws)
+    } else {
+        let fr = head(stk);
+        let nd = al_at(fr, 0);
+        let env = al_at(fr, 1);
+        let qq = al_at(fr, 2);
+        let rest = tail(stk);
+        let k = al_at(nd, 0);
+        if (al_eq(k, sym("sym")) ||
+            al_eq(k, sym("bsym")) ||
+            al_eq(k, sym("str")) ||
+            al_eq(k, sym("num")) ||
+            al_eq(k, sym("quote"))) {
+            xac_wu_walk(rest, src, info, ws)
+        } else if al_eq(k, sym("vec")) {
+            if (qq > 0) {
+                xac_wu_walk(xac_wu_push_nodes(al_at(nd, 1), env, qq, rest), src, info, ws)
+            } else {
+                xac_wu_walk(rest, src, info, ws)
+            }
+        } else if al_eq(k, sym("dlist")) {
+            if (qq > 0) {
+                xac_wu_walk(xac_wu_push_nodes(head(al_at(nd, 1)), env, qq, cons(vec![tail(al_at(nd, 1)), env, qq], rest)), src, info, ws)
+            } else {
+                xac_wu_walk(rest, src, info, ws)
+            }
+        } else if al_eq(k, sym("qq")) {
+            xac_wu_walk(cons(vec![al_at(nd, 1), env, al_wrap((qq + 1))], rest), src, info, ws)
+        } else if (al_eq(k, sym("unq")) || al_eq(k, sym("unqs"))) {
+            if (qq > 0) {
+                xac_wu_walk(cons(vec![al_at(nd, 1), env, al_wrap((qq - 1))], rest), src, info, ws)
+            } else {
+                xac_wu_walk(rest, src, info, ws)
+            }
+        } else if (qq > 0) {
+            let h = xac_wu_head(nd);
+            if (h == "quasiquote") {
+                xac_wu_walk(xac_wu_push_nodes(tail(al_at(nd, 1)), env, al_wrap((qq + 1)), rest), src, info, ws)
+            } else if ((h == "unquote") || (h == "unquote-splicing")) {
+                xac_wu_walk(xac_wu_push_nodes(tail(al_at(nd, 1)), env, al_wrap((qq - 1)), rest), src, info, ws)
+            } else {
+                xac_wu_walk(xac_wu_push_nodes(al_at(nd, 1), env, qq, rest), src, info, ws)
+            }
+        } else {
+            let r = xac_wu_step_list(nd, src, env, info, rest, ws);
+            xac_wu_walk(al_at(r, 0), src, info, al_at(r, 1))
+        }
+    }
+}
+
+/// Run `--warn=unreachable` analysis directly on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+// !caps: !try
+pub fn xac_warn_analyze_unreachable(src: String) -> Vec<Vec<Val>> {
+    let pr = xa_try(
+        (|| {
+            xa_std_parse_lisp(src)
+        })
+    );
+    if (!(al_eq(al_at(pr, 0), sym("ok")))) {
+        None
+    } else {
+        let rtops = al_at(pr, 1);
+        let stops = xac_wu_parse_loop(src, 0, src.len(), 1, 0, None, None);
+        let verified = if (stops.is_none() || (!(stops.len() == rtops.len()))) {
+            None
+        } else {
+            xac_wu_filter_parity(stops, rtops, None)
+        };
+        if verified.is_none() {
+            None
+        } else {
+            let info = xac_wu_collect_top_info(stops, HashMap::new(), None, HashMap::new());
+            xac_wu_walk(xac_wu_push_nodes(verified, HashMap::new(), 0, None), src, info, None)
+        }
+    }
+}
+

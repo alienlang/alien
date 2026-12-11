@@ -30,7 +30,7 @@
 ;;;   free list, write/read/exit/clock via WASI preview1 or an in-memory capture buffer).
 ;;;   Unsupported AIR operations fail compilation with an "unsupported on wasm32: ..." diagnostic.
 ;;; - Sections 4-7 (operands, instruction lowering, terminators and per-function compilation) live in the
-;;;   companion shard src/xa_be_wasm_isel.aln, assembled right after this file.
+;;;   companion shards src/xa_be_wasm_isel.aln and src/xa_be_wasm_isel_b.aln, assembled right after this file.
 
 ;;; ============================================================================
 ;;; 1. Linear memory layout, globals and small helpers
