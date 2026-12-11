@@ -19,6 +19,12 @@ static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
         return;
     }
     jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if ((*env)->ExceptionCheck(env)) {
+        if (ex_cls != NULL) {
+            (*env)->DeleteLocalRef(env, ex_cls);
+        }
+        return;
+    }
     if (ex_cls == NULL) {
         return;
     }
@@ -41,6 +47,22 @@ static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
     }
     (void)(*env)->ThrowNew(env, ex_cls, buf);
     (*env)->DeleteLocalRef(env, ex_cls);
+}
+
+static void amm_jni_throw_oom_if_none(JNIEnv *env, const char *msg) {
+    if ((*env)->ExceptionCheck(env)) {
+        return;
+    }
+    amm_jni_throw(env, AMM_ERR_OOM, msg);
+    if (!(*env)->ExceptionCheck(env)) {
+        jclass oom_cls = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+        if (!(*env)->ExceptionCheck(env) && oom_cls != NULL) {
+            (void)(*env)->ThrowNew(env, oom_cls, msg);
+        }
+        if (oom_cls != NULL) {
+            (*env)->DeleteLocalRef(env, oom_cls);
+        }
+    }
 }
 
 static void amm_jni_throw_copy_err(JNIEnv *env, AmmError copy_err) {
@@ -95,10 +117,14 @@ static jbyteArray amm_jni_copy_out(JNIEnv *env, const uint8_t *src, size_t len) 
         return NULL;
     }
     jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
-    if (out == NULL || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         if (out != NULL) {
             (*env)->DeleteLocalRef(env, out);
         }
+        return NULL;
+    }
+    if (out == NULL) {
+        amm_jni_throw_oom_if_none(env, "amm_jni: NewByteArray returned NULL");
         return NULL;
     }
     if (len > 0u) {
@@ -142,7 +168,15 @@ JNIEXPORT jbyteArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray data,
                                              jboolean autoOrient, jintArray outMeta6) {
     (void)cls;
-    if (outMeta6 == NULL || (*env)->GetArrayLength(env, outMeta6) < 6 || (*env)->ExceptionCheck(env)) {
+    if (outMeta6 == NULL) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
+        return NULL;
+    }
+    jsize mlen = (*env)->GetArrayLength(env, outMeta6);
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    if (mlen < 6) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
     }
@@ -188,6 +222,19 @@ JNIEXPORT jbyteArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray pixels,
                                              jint w, jint h, jint pixFmt, jint dstFmt, jint quality) {
     (void)cls;
+#if AMM_PROFILE < 1
+    (void)pixels;
+    (void)w;
+    (void)h;
+    (void)pixFmt;
+    (void)dstFmt;
+    (void)quality;
+    uint8_t *enc_buf = NULL;
+    size_t enc_len = 0u;
+    AmmError rc = amm_encode(NULL, 0u, 0u, 0u, 0u, 0u, 0u, NULL, &enc_buf, &enc_len);
+    amm_jni_throw(env, rc, NULL);
+    return NULL;
+#else
     if (w <= 0 || h <= 0 || quality < 0 || quality > 100) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid encode dimensions or quality");
         return NULL;
@@ -213,6 +260,7 @@ Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray
     jbyteArray out = amm_jni_copy_out(env, enc_buf, enc_len);
     amm_buffer_free(enc_buf);
     return out;
+#endif
 }
 
 JNIEXPORT void JNICALL
@@ -231,6 +279,14 @@ Java_dev_alien_media_AlienMedia_nativeProbe(JNIEnv *env, jclass cls, jbyteArray 
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outProbe8 must have length >= 8");
         return;
     }
+#if AMM_PROFILE < 1
+    (void)data;
+    AmmProbe pr;
+    amm_probe_init(&pr);
+    AmmError rc = amm_probe(NULL, 0u, &pr);
+    amm_jni_throw(env, rc, NULL);
+    return;
+#else
     size_t in_len = 0u;
     AmmError copy_err = AMM_OK;
     uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
@@ -259,12 +315,13 @@ Java_dev_alien_media_AlienMedia_nativeProbe(JNIEnv *env, jclass cls, jbyteArray 
     fields[7] = (jint)pr.orientation;
     (*env)->SetIntArrayRegion(env, outProbe8, 0, 8, fields);
     (void)(*env)->ExceptionCheck(env);
+#endif
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyteArray data,
                                                    jint x, jint y, jint w, jint h,
-                                                   jboolean autoOrient, jintArray outMeta6) {
+                                                   jintArray outMeta6) {
     (void)cls;
     if (outMeta6 == NULL) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
@@ -278,6 +335,19 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
     }
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    AmmImage img;
+    amm_image_init(&img);
+    AmmError rc = amm_decode_region(NULL, 0u, 0u, 0u, 0u, 0u, NULL, &img);
+    amm_image_free(&img);
+    amm_jni_throw(env, rc, NULL);
+    return NULL;
+#else
     if (x < 0 || y < 0 || w <= 0 || h <= 0) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid region coordinates or dimensions");
         return NULL;
@@ -291,7 +361,6 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
     }
 
     AmmLimits lim = amm_limits_default();
-    lim.auto_orient = autoOrient ? 1u : 0u;
 
     AmmImage img;
     amm_image_init(&img);
@@ -320,11 +389,21 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
     jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
     amm_image_free(&img);
     return out;
+#endif
 }
 
 JNIEXPORT jobjectArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
+#if AMM_PROFILE < 1
+    (void)data;
+    AmmMeta meta;
+    amm_meta_init(&meta);
+    AmmError rc = amm_extract_meta(NULL, 0u, &meta);
+    amm_meta_free(&meta);
+    amm_jni_throw(env, rc, NULL);
+    return NULL;
+#else
     size_t in_len = 0u;
     AmmError copy_err = AMM_OK;
     uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
@@ -344,20 +423,31 @@ Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyte
     }
 
     jclass byte_arr_cls = (*env)->FindClass(env, "[B");
-    if (byte_arr_cls == NULL || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         if (byte_arr_cls != NULL) {
             (*env)->DeleteLocalRef(env, byte_arr_cls);
         }
         amm_meta_free(&meta);
         return NULL;
     }
+    if (byte_arr_cls == NULL) {
+        amm_meta_free(&meta);
+        amm_jni_throw_oom_if_none(env, "amm_jni: FindClass([B) returned NULL");
+        return NULL;
+    }
     jobjectArray out = (*env)->NewObjectArray(env, 3, byte_arr_cls, NULL);
+    jboolean new_arr_exc = (*env)->ExceptionCheck(env);
     (*env)->DeleteLocalRef(env, byte_arr_cls);
-    if (out == NULL || (*env)->ExceptionCheck(env)) {
+    if (new_arr_exc) {
         if (out != NULL) {
             (*env)->DeleteLocalRef(env, out);
         }
         amm_meta_free(&meta);
+        return NULL;
+    }
+    if (out == NULL) {
+        amm_meta_free(&meta);
+        amm_jni_throw_oom_if_none(env, "amm_jni: NewObjectArray returned NULL");
         return NULL;
     }
 
@@ -366,7 +456,7 @@ Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyte
     for (jsize i = 0; i < 3; ++i) {
         if (ptrs[i] != NULL && lens[i] > 0u) {
             jbyteArray slot = amm_jni_copy_out(env, ptrs[i], lens[i]);
-            if (slot == NULL || (*env)->ExceptionCheck(env)) {
+            if ((*env)->ExceptionCheck(env)) {
                 if (slot != NULL) {
                     (*env)->DeleteLocalRef(env, slot);
                 }
@@ -374,9 +464,16 @@ Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyte
                 amm_meta_free(&meta);
                 return NULL;
             }
+            if (slot == NULL) {
+                (*env)->DeleteLocalRef(env, out);
+                amm_meta_free(&meta);
+                amm_jni_throw_oom_if_none(env, "amm_jni: copy_out returned NULL");
+                return NULL;
+            }
             (*env)->SetObjectArrayElement(env, out, i, slot);
+            jboolean set_exc = (*env)->ExceptionCheck(env);
             (*env)->DeleteLocalRef(env, slot);
-            if ((*env)->ExceptionCheck(env)) {
+            if (set_exc) {
                 (*env)->DeleteLocalRef(env, out);
                 amm_meta_free(&meta);
                 return NULL;
@@ -386,6 +483,7 @@ Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyte
 
     amm_meta_free(&meta);
     return out;
+#endif
 }
 
 JNIEXPORT jint JNICALL
