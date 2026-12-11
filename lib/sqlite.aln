@@ -57,17 +57,41 @@
     (h/clamp-limits (h/make-sqlitelimits depth overflow-pages payload-bytes rows cells bytes pages wal-frames columns schema-entries)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Opening
+  ;; Opening and fast internal helpers
   ;; ---------------------------------------------------------------------------
+
+  ;; True when s[i..n) contains an ASCII uppercase byte ('A'..'Z').
+  (def- has-upper? ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) t)
+          (t (has-upper? s (fx+ i 1) n))))
+
+  ;; ASCII lowercase key without allocating when name is already lowercase.
+  (def- ascii-lower-fast ((s str)) -> str
+    (if (has-upper? s 0 (len s)) (s/schema-table-key s) s))
+
+  ;; Fills v[i..2099) with successive doublings starting from x (matching sqlite_hdr/pow2-table bit-for-bit).
+  (def- fill-pow2 ((v !f64-vec) (i i64) (x f64)) -> f64-vec
+    (if (fx>= i 2099) v
+      (fill-pow2 (f64-vec-set v i x) (fx+ i 1) (f64* x 2.0))))
+
+  ;; Exact 2,099-entry power-of-two table built in place in !f64-vec (zero cons/box allocations).
+  (def- fast-pow2-table () -> f64-vec
+    (fill-pow2 (f64-vec-set (f64-vec-make 2099 0.0) 0 4.9e-324) 1 4.9e-324))
 
   ;; s padded with zero bytes to a multiple of page-size (SQLite zero-fills a short last page).
   (def- pad-pages ((s str) (page-size i64)) -> str
     (let ((rem (fxmod (len s) page-size)))
-      (if (fx= rem 0) s (zero-fill (fx- page-size rem) (strbuf-push-str! (strbuf-new (fx+ (len s) (fx- page-size rem))) s)))))
+      (if (fx= rem 0) s
+        (let ((need (fx- page-size rem)))
+          (zero-fill need (strbuf-push-str! (strbuf-new (fx+ (len s) need)) s))))))
 
-  ;; Appends n zero bytes.
+  ;; Appends n zero bytes, 8 bytes per step using two u32 writes (avoids pulling u64/BigInt helpers into Wasm32).
   (def- zero-fill ((n i64) (out !strbuf)) -> str
-    (if (fx<= n 0) (strbuf-to-str out) (zero-fill (fx- n 1) (strbuf-push-byte! out 0))))
+    (cond ((fx>= n 8) (zero-fill (fx- n 8) (strbuf-push-u32! (strbuf-push-u32! out 0) 0)))
+          ((fx>= n 4) (zero-fill (fx- n 4) (strbuf-push-u32! out 0)))
+          ((fx> n 0) (zero-fill (fx- n 1) (strbuf-push-byte! out 0)))
+          (t (strbuf-to-str out))))
 
   ;; The limits of an optional trailing argument, clamped.
   (def- limits-of ((opts (list h/SqliteLimits))) -> h/SqliteLimits
@@ -75,7 +99,7 @@
 
   ;; Database with no pages (a zero-byte file): no tables.
   (def- empty-db ((wal str) (info w/WalInfo) (lim h/SqliteLimits)) -> SqliteDb
-    (make-sqlitedb (h/make-pager "" wal (i64-vec-make 0 0) 4096 4096 0 0 (h/lock-page-of 4096) 1 (h/pow2-table) lim (map)
+    (make-sqlitedb (h/make-pager "" wal (i64-vec-make 0 0) 4096 4096 0 0 (h/lock-page-of 4096) 1 (fast-pow2-table) lim (map)
                                  (i64-vec-make 0 0))
                    (h/empty-header 4096) info (s/make-schema nil (map))))
 
@@ -91,7 +115,7 @@
   ;; fixes the page count and reads the schema.
   (def- open-pages ((data str) (wal str) (wm w/WalMap) (ps i64) (file-pages i64) (info w/WalInfo) (lim h/SqliteLimits))
       -> (res/Result SqliteDb str)
-    (let* ((pow2 (h/pow2-table)) (frames (w/walmap-frames wm))
+    (let* ((pow2 (fast-pow2-table)) (frames (w/walmap-frames wm))
            (readable (let ((m (fx/ (len data) ps)) (w (fx- (len frames) 1))) (if (fx> w m) w m)))
            (pg0 (h/make-pager data wal frames ps ps file-pages readable (h/lock-page-of ps) 1 pow2 lim (w/walmap-xmap wm)
                               (w/walmap-xoffs wm)))
@@ -185,40 +209,37 @@
 
   ;; Table metadata by case-insensitive name; sqlite_schema and sqlite_master name the schema table.
   (def sqlite-table-info ((db SqliteDb) (name str)) -> (res/Result s/SqliteTable str)
-    (let ((k (s/schema-table-key name)))
-      (if (or (equal k "sqlite_schema") (equal k "sqlite_master")) (res/Ok (s/master-table))
-        (let ((m (s/schema-tables (sqlitedb-schema db))))
-          (if (has m k) (get m k) (res/Err (cat "sqlite: no such table: " name)))))))
+    (let ((k (ascii-lower-fast name)))
+      (if (and (fx= (len k) 13) (fx= (byte k 0) 115) (or (equal k "sqlite_schema") (equal k "sqlite_master")))
+        (res/Ok (s/master-table))
+        (let ((v (get (s/schema-tables (sqlitedb-schema db)) k)))
+          (if (null v) (res/Err (cat "sqlite: no such table: " name)) v)))))
 
   ;; Column names of a table, in declaration order.
   (def sqlite-table-columns ((db SqliteDb) (name str)) -> (res/Result (list str) str)
     (match (sqlite-table-info db name)
       ((res/Err m) (res/Err m))
-      ((res/Ok tb) (res/Ok (column-names (sqlitetable-cols tb) 0 nil)))))
+      ((res/Ok tb) (let ((cols (s/sqlitetable-columns tb))) (res/Ok (column-names cols (fx- (len cols) 1) nil))))))
 
-  ;; Columns of tb as a list.
-  (def- sqlitetable-cols ((tb s/SqliteTable)) -> (vec s/SqliteColumn)
-    (s/sqlitetable-columns tb))
-
-  ;; Names of columns i.. of cols.
+  ;; Names of columns 0..i of cols, built back to front without reversing.
   (def- column-names ((cols (vec s/SqliteColumn)) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len cols)) (reverse acc) (column-names cols (fx+ i 1) (cons (s/sqlitecolumn-name (at cols i)) acc))))
+    (if (fx< i 0) acc (column-names cols (fx- i 1) (cons (s/sqlitecolumn-name (at cols i)) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; Scans and lookups
   ;; ---------------------------------------------------------------------------
 
-  ;; Index of the column named name in cols (case-insensitive), or -1.
-  (def- column-index ((cols (vec s/SqliteColumn)) (name str) (i i64)) -> i64
-    (cond ((fx>= i (len cols)) -1)
-          ((equal (s/schema-table-key (s/sqlitecolumn-name (at cols i))) (s/schema-table-key name)) i)
-          (t (column-index cols name (fx+ i 1)))))
+  ;; Index of the column whose lowercased name equals key in cols[i..n), or -1.
+  (def- column-index ((cols (vec s/SqliteColumn)) (key str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((cn (s/sqlitecolumn-name (at cols i))))
+        (if (or (equal cn key) (equal (ascii-lower-fast cn) key)) i (column-index cols key (fx+ i 1) n)))))
 
   ;; Column indices of the projected names; nil and the first unknown name when one is missing.
-  (def- projection ((cols (vec s/SqliteColumn)) (names (list str)) (acc (list i64))) -> (values (? (list i64)) str)
+  (def- projection ((cols (vec s/SqliteColumn)) (n i64) (names (list str)) (acc (list i64))) -> (values (? (list i64)) str)
     (if (null names) (values (reverse acc) "")
-      (let ((i (column-index cols (car names) 0)))
-        (if (fx< i 0) (values nil (car names)) (projection cols (cdr names) (cons i acc))))))
+      (let* ((nm (car names)) (i (column-index cols (ascii-lower-fast nm) 0 n)))
+        (if (fx< i 0) (values nil nm) (projection cols n (cdr names) (cons i acc))))))
 
   ;; Field of column i under shape sh (identity when the shape has no field map; -2, the rowid, for the
   ;; INTEGER PRIMARY KEY).
@@ -227,25 +248,23 @@
           ((fx= (len (r/shape-fields sh)) 0) i)
           (t (at (r/shape-fields sh) i))))
 
+  ;; Fills projected defaults, real-affinity flags and field indices in a single pass.
+  (def- fill-projected ((sh r/Shape) (defs (vec r/SqliteValue)) (reals i64-vec) (idxs (list i64)) (k i64)
+                        (od (!vec r/SqliteValue)) (orv !i64-vec) (ofv !i64-vec)) -> r/Shape
+    (if (null idxs)
+      (r/make-shape k -1 od orv ofv)
+      (let ((idx (car idxs)))
+        (fill-projected sh defs reals (cdr idxs) (fx+ k 1)
+                        (vec-set od k (at defs idx))
+                        (i64-vec-set orv k (at reals idx))
+                        (i64-vec-set ofv k (field-of sh idx))))))
+
   ;; Shape that decodes only the columns idxs, in that order (a column may repeat; every occurrence of
   ;; the INTEGER PRIMARY KEY reads the rowid through field -2).
   (def- project-shape ((sh r/Shape) (idxs (list i64))) -> r/Shape
-    (r/make-shape (length idxs) -1
-                  (apply vec (pick-values (r/shape-defaults sh) idxs nil))
-                  (i64-vec-from-list (pick-flags (r/shape-real sh) idxs nil))
-                  (i64-vec-from-list (pick-fields sh idxs nil))))
-
-  ;; defaults[i] for i in idxs.
-  (def- pick-values ((v (vec r/SqliteValue)) (idxs (list i64)) (acc (list r/SqliteValue))) -> (list r/SqliteValue)
-    (if (null idxs) (reverse acc) (pick-values v (cdr idxs) (cons (at v (car idxs)) acc))))
-
-  ;; flags[i] for i in idxs.
-  (def- pick-flags ((v i64-vec) (idxs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null idxs) (reverse acc) (pick-flags v (cdr idxs) (cons (at v (car idxs)) acc))))
-
-  ;; Record field of each projected column.
-  (def- pick-fields ((sh r/Shape) (idxs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null idxs) (reverse acc) (pick-fields sh (cdr idxs) (cons (field-of sh (car idxs)) acc))))
+    (let ((n (length idxs)))
+      (fill-projected sh (r/shape-defaults sh) (r/shape-real sh) idxs 0
+                      (vec-make n (r/SqlNull)) (i64-vec-make n 0) (i64-vec-make n 0))))
 
   ;; Table and the shape a scan with opts decodes.
   (def- scan-plan ((db SqliteDb) (name str) (opts SqliteScan)) -> (res/Result (pair s/SqliteTable r/Shape) str)
@@ -253,9 +272,10 @@
       ((res/Err m) (res/Err m))
       ((res/Ok tb)
        (if (null (sqlitescan-columns opts)) (res/Ok (cons tb (s/sqlitetable-shape tb)))
-         (bind ((idxs (? (list i64))) (bad str)) (projection (s/sqlitetable-columns tb) (sqlitescan-columns opts) nil)
-           (if (null idxs) (res/Err (cat "sqlite: no such column: " bad))
-             (res/Ok (cons tb (project-shape (s/sqlitetable-shape tb) idxs)))))))))
+         (let ((cols (s/sqlitetable-columns tb)))
+           (bind ((idxs (? (list i64))) (bad str)) (projection cols (len cols) (sqlitescan-columns opts) nil)
+             (if (null idxs) (res/Err (cat "sqlite: no such column: " bad))
+               (res/Ok (cons tb (project-shape (s/sqlitetable-shape tb) idxs))))))))))
 
   ;; Folds f over the rows of a table in rowid order (key order for WITHOUT ROWID tables) under opts,
   ;; streaming one row at a time.
@@ -347,14 +367,17 @@
 
   ;; Schema entry of the index named name (case-insensitive), or nil.
   (def- find-index ((es (list s/SqliteSchemaEntry)) (k str)) -> (? s/SqliteSchemaEntry)
-    (cond ((null es) nil)
-          ((and (equal (s/sqliteschemaentry-type (car es)) "index") (equal (s/schema-table-key (s/sqliteschemaentry-name (car es))) k)) (car es))
-          (t (find-index (cdr es) k))))
+    (if (null es) nil
+      (let ((e (car es)))
+        (if (and (equal (s/sqliteschemaentry-type e) "index")
+                 (let ((nm (s/sqliteschemaentry-name e))) (or (equal nm k) (equal (ascii-lower-fast nm) k))))
+          e
+          (find-index (cdr es) k)))))
 
   ;; Entries of an index in key order, each the stored key columns followed by the rowid (or, for an index
   ;; on a WITHOUT ROWID table, the primary key columns), exactly as stored.
   (def sqlite-scan-index ((db SqliteDb) (name str)) -> (res/Result (list (vec r/SqliteValue)) str)
-    (let ((e (find-index (sqlite-schema db) (s/schema-table-key name))))
+    (let ((e (find-index (sqlite-schema db) (ascii-lower-fast name))))
       (if (null e) (res/Err (cat "sqlite: no such index: " name))
         (match (bt/fold-btree (sqlitedb-pager db) (s/sqliteschemaentry-rootpage e) t (r/raw-shape) -1 nil
                               (lambda ((acc (list (vec r/SqliteValue))) (row r/SqliteRow)) -> (list (vec r/SqliteValue))
@@ -367,7 +390,7 @@
     (match (sqlite-table-info db name)
       ((res/Ok tb) (bt/count-btree (sqlitedb-pager db) (s/sqlitetable-root tb) (s/sqlitetable-without-rowid tb)))
       ((res/Err m)
-       (let ((e (find-index (sqlite-schema db) (s/schema-table-key name))))
+       (let ((e (find-index (sqlite-schema db) (ascii-lower-fast name))))
          (if (null e) (res/Err m) (bt/count-btree (sqlitedb-pager db) (s/sqliteschemaentry-rootpage e) t))))))
 
   ;; ---------------------------------------------------------------------------
@@ -406,14 +429,23 @@
   (def sqlite-value-blob ((v r/SqliteValue)) -> (? str)
     (match v ((r/SqlBlob x) x) (_ nil)))
 
-  ;; Hex digit of n (0..15).
-  (def- hex-digit ((n i64)) -> i64
-    (if (fx< n 10) (fx+ n 48) (fx+ n 55)))
-
-  ;; Upper-case hex of the bytes of s from i.
-  (def- hex-of ((s str) (i i64) (out !strbuf)) -> str
-    (if (fx>= i (len s)) (strbuf-to-str out)
-      (hex-of s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (hex-digit (fxshr (byte s i) 4))) (hex-digit (fxand (byte s i) 15))))))
+  ;; Appends upper-case hex of s[i..n) into out (2 input bytes -> 1 u32 write), then closing quote.
+  (def- hex-blob-loop ((s str) (i i64) (n i64) (lut str) (out !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((w16 (bytes-u16-at s i))
+              (b0 (fxand w16 255))
+              (b1 (fxshr w16 8))
+              (u (fxor (byte lut (fxshr b0 4))
+                       (fxor (fxshl (byte lut (fxand b0 15)) 8)
+                             (fxor (fxshl (byte lut (fxshr b1 4)) 16)
+                                   (fxshl (byte lut (fxand b1 15)) 24))))))
+         (hex-blob-loop s (fx+ i 2) n lut (strbuf-push-u32! out u))))
+      ((fx< i n)
+       (let* ((b (byte s i))
+              (u16 (fxor (byte lut (fxshr b 4)) (fxshl (byte lut (fxand b 15)) 8))))
+         (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! out u16) 39))))
+      (t (strbuf-to-str (strbuf-push-byte! out 39)))))
 
   ;; Display text of a value: NULL, the integer, the shortest round-trip real, the text, or X'..' hex.
   (def sqlite-value-str ((v r/SqliteValue)) -> str
@@ -422,4 +454,6 @@
       ((r/SqlInt i) (str i))
       ((r/SqlReal x) (f64->str x))
       ((r/SqlText x) x)
-      ((r/SqlBlob x) (cat "X'" (hex-of x 0 (strbuf-new (fx+ 1 (fx* 2 (len x))))) "'")))))
+      ((r/SqlBlob x)
+       (let ((n (len x)))
+         (hex-blob-loop x 0 n "0123456789ABCDEF" (strbuf-push-str! (strbuf-new (fx+ 3 (fx* 2 n))) "X'")))))))

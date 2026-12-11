@@ -1,0 +1,93 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/embedded/embedded_net_t1_tls_ca.aln -- T1-TLS-CA opt-in profile root.
+;;;
+;;; Opt-in T1-TLS-CA (PROFILE-T1-TLS = 2, V6FLAG-ALLOW-T1-TLS-CA = 4) profile root adding ONLY
+;;; os_net_t1_tls_ca_loop, os_net_timed, and os_time over base T1-TLS. Enforces the
+;;; 174,576 B <= 192 KiB logical static buffer envelope, on-link IPv4 ZONE-LAN Roughtime UDP-2002
+;;; relay validation, holdover-checked os_time whole-interval cert-chain validation, and fail-closed
+;;; ERR_NOSYS / [UNAVAILABLE] until live TlsSansIoPortV2 lands.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.3, 4.1, 4.2, 9.1.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_core_state :as cs)
+(import os_net_entropy_hal :as ent)
+(import os_net_timed :as timed)
+(import os_time :as ot)
+(import os_net_t1_tls_ca_loop :as t1ca)
+
+;; Build a certified AOSN1 v6 T1-TLS-CA policy (PROFILE-T1-TLS = 2, BACKEND-NATIVE,
+;; V6FLAG-ALLOW-T1-TLS-CA = 4, gf = 70 = allow_timed | allow_plaintext_lan | allow_native_tcp,
+;; non-zero CA digest, 1 HTTPS CA grant tls_mode = 1 + 1 DOM-TIMED = 33 on-link LAN UDP-2002 grant).
+(def- build-t1-tls-ca-policy () -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (ca-dig (cat "ca0123456789abcd" "ef0123456789abcd"))
+         (doms (list (prof/make-netdomainspec 9 nil t)
+                     (prof/make-netdomainspec 33 nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (hm (list (prof/make-nethostmapentry "ca.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))
+                   (prof/make-nethostmapentry "roughtime.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 2))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 1 0 0 0 0 0 443 443 1 0
+                                               4096 65536 1 63 0 "" "ca.lan")
+                       (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 2002 2002 1 0
+                                               2048 2048 0 63 0 "" "roughtime.lan")))
+         (v6-ext (v6p/make-netpolicyv6ext (v6p/V6FLAG-ALLOW-T1-TLS-CA) nil nil nil)))
+    (prof/make-netpolicy-v6 (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 70 aosp1 ca-dig
+                            doms ifcs nil nil hm grants v6-ext)))
+
+;; Verify T1-TLS-CA policy, 174,576 B <= 192 KiB static envelope, Roughtime relay check,
+;; fail-closed ERR_NOSYS without live TlsSansIoPortV2, and 4-metric qualification report.
+(def- run-t1-tls-ca-root () -> bool (!io !fs-ro !try)
+  (let* ((pol (build-t1-tls-ca-policy))
+         (v-r (prof/os-net-policy-validate pol)))
+    (match v-r
+      ((res/Err e)
+       (progn (print-err (cat "[FAIL] embedded_net_t1_tls_ca: policy invalid: " e)) nil))
+      ((res/Ok _)
+       (match (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))
+         ((res/Err e)
+          (progn (print-err (cat "[FAIL] embedded_net_t1_tls_ca: broker boot failed: " e)) nil))
+         ((res/Ok br)
+          (let* ((seed (cat "0123456789abcdef" "fedcba9876543210"))
+                 (e2 (ent/hal-entropy-v2-test-new 11 22 1 seed))
+                 (bufs (t1ca/t1-tls-ca-static-bufs-new))
+                 (env-ok (t1ca/t1-tls-ca-envelope-valid-p bufs))
+                 (relay-ip (prof/os-net-ipv4-bytes 192 168 1 2))
+                 (offlink-ip (prof/os-net-ipv4-bytes 8 8 8 8))
+                 (relay-ok (t1ca/t1-tls-ca-roughtime-relay-ok-p pol relay-ip (timed/ROUGHTIME-PORT)))
+                 (bad-relay (not (t1ca/t1-tls-ca-roughtime-relay-ok-p pol offlink-ip (timed/ROUGHTIME-PORT))))
+                 (tcfg (ot/make-timeconfig 1 1700000000000 86400000 3600000 1000 100 nil))
+                 (tb-r (ot/time-broker-init tcfg 1000000 1700000000000 1700000000000))
+                 (prod-nosys (match tb-r
+                               ((res/Err _) nil)
+                               ((res/Ok tb0)
+                                (match (t1ca/t1-tls-ca-boot-production
+                                         br e2 (res/None) (res/None) t nil tb0 relay-ip 1000)
+                                  ((res/Err code) (equal code "ERR_NOSYS"))
+                                  ((res/Ok _) nil)))))
+                 (m (t1ca/t1-tls-ca-measure-metrics)))
+            (if (and env-ok relay-ok bad-relay prod-nosys
+                     (fx= (t1ca/t1tlscaqualmetrics-logical-static-bytes m) 174576)
+                     (not (t1ca/t1tlscaqualmetrics-bare-metal-qualified m)))
+              (progn
+                (print (cat "[UNAVAILABLE] embedded_net_t1_tls_ca: live TlsSansIoPortV2 provider absent (fail-closed ERR_NOSYS); static="
+                            (str (t1ca/t1tlscaqualmetrics-logical-static-bytes m))
+                            " B <= 192 KiB gc="
+                            (str (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes m))
+                            " B rss="
+                            (str (t1ca/t1tlscaqualmetrics-process-rss-bytes m)) " B OK"))
+                t)
+              (progn
+                (print-err (cat "[FAIL] embedded_net_t1_tls_ca: env=" (str env-ok)
+                                " relay=" (str relay-ok) " bad=" (str bad-relay)
+                                " nosys=" (str prod-nosys)))
+                nil)))))))))
+
+;; CLI entry point for T1-TLS-CA profile root.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (if (run-t1-tls-ca-root) 0 1))

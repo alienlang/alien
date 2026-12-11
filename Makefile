@@ -1537,7 +1537,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_vault_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_vault_e2e_test.mjs && node tests/web/desktop_media_v2_e2e.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.mjs: node not found"; fi
 	build/alien-run --lib-dir lib tests/run_os_pkg_verify_wasm_test.aln
 	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
 
@@ -1579,6 +1579,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln --require-lean
 
 # Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, HW-HAL link/Roughtime, native TLS 1.3 / T1-TLS, and freestanding leaves.
@@ -1611,6 +1612,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien --acr --lib-dir lib --file tests/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
 	"$$tmp/os_net_v2_transports_test"; \
 	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 
