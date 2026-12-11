@@ -686,6 +686,8 @@
         (list "tests/touch/test_ios_wave3.c")
         (list "tests/touch/test_anim_engine.c")
         (list "bench/touch/am_napi_addon.c")
+        (list "ext/touch/desktop/am_desktop_host.c")
+        (list "ext/touch/desktop/test_desktop_host.c" "-Wframe-larger-than=262144")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
 ;; Compile every warning unit with one compiler in one build mode; returns failures.
@@ -696,7 +698,7 @@
     (let* ((u (car units))
            (label (cat "C11 -Werror " cc (if (null mode) " dev: " " release: ") (car u)))
            (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios")
+                               "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/desktop")
                          (append mode (append (cdr u) (list "-c" (car u) "-o" obj))))))
       (warning-loop cc mode (cdr units) obj (+ fails (run label argv))))))
 
@@ -1600,6 +1602,30 @@
                         1)))
              (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c4 (+ c5 (+ lk qr)))))))))))))))
 
+;; Build and run ext/touch/desktop/test_desktop_host.c under Clang UBSan-trap, Valgrind, and release mode.
+(def- desktop-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] Desktop host suite: clang not found") 0)
+      (let* ((_ (sh/mkdir-p dir))
+             (srcs (cons "ext/touch/desktop/test_desktop_host.c"
+                         (cons "ext/touch/desktop/am_desktop_host.c" (core-srcs))))
+             (counter (cat assets "/counter.ambc"))
+             (alienpic (cat assets "/alienpic.ambc"))
+             (f1 (ubsan-valgrind clang-opt "Desktop host (counter)" (cat dir "/desktop-ubsan")
+                   srcs (list "-Iext/touch/desktop" "-lm") (list counter)))
+             (f2 (if (= f1 0) (run "Desktop host UBSan-trap (alienpic)" (list (cat dir "/desktop-ubsan") alienpic)) 1))
+             (rel (cat dir "/desktop-release"))
+             (f3 (run "Desktop host release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/desktop")
+                           (append srcs (list "-lm" "-o" rel)))))
+             (f4 (if (= f3 0)
+                   (+ (run "Desktop host release run (counter)" (list rel counter))
+                      (run "Desktop host release run (alienpic)" (list rel alienpic)))
+                   1)))
+        (+ f1 (+ f2 (+ f3 f4)))))))
+
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
@@ -1710,8 +1736,9 @@
                       "tests/touch/test_touch_size_budgets.aln")))
          (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                      "tests/touch/test_web_bundle.aln"))))
-    (+ f41 (+ f40 (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))))))
+                      "tests/touch/test_web_bundle.aln")))
+         (f42 (desktop-suite (cat root "/desktop") assets)))
+    (+ f42 (+ f41 (+ f40 (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
