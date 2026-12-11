@@ -65,6 +65,8 @@
         "bench/verify/crypto/MlKemNttExtracted.lean"
         "bench/verify/crypto/MlKemNttExtractedProof.lean"
         "bench/verify/crypto/MlKemProofs.lean"
+        "bench/verify/crypto/NoiseExtracted.lean"
+        "bench/verify/crypto/NoiseExtractedProof.lean"
         "bench/verify/crypto/P256Extracted.lean"
         "bench/verify/crypto/P256ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Extracted.lean"
@@ -271,8 +273,9 @@
               (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
               (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512"))
               (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705"))
-              (g7 (step-provenance-neg g6 runner "TlsSansIoExtracted.lean" "8388608" "8388609")))
-         (->> g7
+              (g7 (step-provenance-neg g6 runner "TlsSansIoExtracted.lean" "8388608" "8388609"))
+              (g8 (step-provenance-neg g7 runner "NoiseExtracted.lean" "65535" "65534")))
+         (->> g8
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -293,7 +296,10 @@
              "[PASS] TlsQuicKeyScheduleExtracted matches a fresh alien-lean extraction")
            (step-into "TLS/QUIC sans-I/O extraction provenance (check-tls-sansio-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-tls-sansio-extraction.aln" "--check")
-             "[PASS] TlsSansIoExtracted matches a fresh alien-lean extraction")))))))
+             "[PASS] TlsSansIoExtracted matches a fresh alien-lean extraction")
+           (step-into "Noise rev 34 extraction provenance (check-noise-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-noise-extraction.aln" "--check")
+             "[PASS] NoiseExtracted matches a fresh alien-lean extraction")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
@@ -515,6 +521,9 @@
           (->> g1
             (step-into "tests/run_pkg_test.aln crypto"
               (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "crypto")
+              "PASSED")
+            (step-into "tests/run_pkg_test.aln cryptoproto"
+              (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "cryptoproto")
               "PASSED")
             (step-extra-into runner alien
               (cons "adversarial_cve_suite.aln" (dir-files "tests/crypto" "_test.aln" "")))
