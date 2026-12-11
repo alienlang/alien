@@ -963,7 +963,9 @@
     (xa-uq-cont 'shared dead uid kstk state)
     (let* ((pt (if (null pu) nil (car pu)))
            (rpu (if (null pu) nil (cdr pu)))
-           (a0 (if (xa-bor-slot-p pt) (car (xa-nt-unproj-args (list (car args)) (xa-nth-safe 4 state) nil)) (car args))))
+           (a0 (if (xa-bor-slot-p pt)
+                 (car (xa-nt-unproj-args (list (car args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
+                 (car args))))
       (xa-uq-eval a0 (and (xa-bor-slot-p pt) (symbolp a0)) env dead uid
         (cons (list 'call-arg pt (cdr args) (+ idx 1) rpu fname env) kstk)
         state))))
@@ -999,7 +1001,7 @@
 
 ;; Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 (def xa-uq-eval-ro-args (args0 env dead uid kstk state)
-  (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) nil))
+  (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows args env nil)))
     (xa-uq-eval-ro-args-loop args env dead uid
       (if (null bs) kstk (cons (list 'chk-borrows bs) kstk))
@@ -1009,7 +1011,7 @@
 ;; borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 ;; `!T` owners), guards `v` against sibling consumption, and returns fresh.
 (def xa-uq-eval-vec-push (bhn args env dead uid kstk state)
-  (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) nil))
+  (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows ro-arg env nil))
          (rbase (xa-uq-vecx-res-base args env))
          (k1 (cons (list 'ret-fresh rbase) kstk))
@@ -1045,7 +1047,7 @@
            (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
                  (or is-bi (null stypes) (null (xa-sb-get-val (cat " ?user_std:" bhn) stypes))))
-             (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes nil)) (list (nth 1 args))))
+             (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes vars nil)) (list (nth 1 args))))
                     (bs (xa-uq-collect-ro-borrows ro-pair env nil))
                     (k1 (cons (list 'ret-shared) kstk))
                     (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
@@ -1059,7 +1061,7 @@
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
-                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) nil) pu env nil))
+                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) vars nil) pu env nil))
                         (k1 (cons (list 'ret-fn ru) kstk)))
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))

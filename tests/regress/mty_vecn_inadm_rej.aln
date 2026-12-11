@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Typed match cannot decide between two length-indexed vectors of the same kind by type pattern alone.
+(def- bad-vn ((u (or (f64-vec 2) (f64-vec 4)))) -> i64
+  (match u
+    ((: v (f64-vec 4)) (len v))
+    (_ 0)))
+
+;; Calls bad-vn on a length-2 vector.
+(def main () -> i64
+  (bad-vn (f64-vec-make 2 1.0)))
