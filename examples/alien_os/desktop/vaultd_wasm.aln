@@ -75,13 +75,19 @@
             (modv (if (fx= digits 8) 100000000 1000000)))
        (res/Ok (pad-digits (i64-str (fxmod bin modv)) digits))))))
 
-;; Minimal JSON string quoting.
+;; Minimal JSON string quoting (faithfully escapes \n/\r/\t/\u00XX without corrupting revealed secrets).
+(def- qhex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
 (def- qstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
     (let ((c (byte s i)))
       (cond ((fx= c 34) (qstr-loop s (fx+ i 1) n (cons "\\\"" acc)))
             ((fx= c 92) (qstr-loop s (fx+ i 1) n (cons "\\\\" acc)))
-            ((fx< c 32) (qstr-loop s (fx+ i 1) n (cons " " acc)))
+            ((fx= c 10) (qstr-loop s (fx+ i 1) n (cons "\\n" acc)))
+            ((fx= c 13) (qstr-loop s (fx+ i 1) n (cons "\\r" acc)))
+            ((fx= c 9)  (qstr-loop s (fx+ i 1) n (cons "\\t" acc)))
+            ((or (fx< c 32) (fx= c 127))
+             (qstr-loop s (fx+ i 1) n
+               (cons (cat "\\u00" (bytes-byte (qhex-nib (fxshr c 4))) (bytes-byte (qhex-nib c))) acc)))
             (t (qstr-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
 
 (def- qstr ((s str)) -> str (qstr-loop s 0 (len s) (list "\"")))
@@ -226,6 +232,38 @@
                                         (wasmrevealrcpt-exp-ms r) t) acc))
         (burn-rcpt (cdr rs) rid (cons r acc))))))
 
+;; Drop expired/used receipts and expired/revoked/exhausted leases so broker state stays bounded.
+(def- prune-rcpts ((rs (list WasmRevealRcpt)) (now-ms i64) (acc (list WasmRevealRcpt))) -> (list WasmRevealRcpt)
+  (if (null rs) (reverse acc)
+    (let ((r (car rs)))
+      (if (or (wasmrevealrcpt-used r) (fx> now-ms (wasmrevealrcpt-exp-ms r)))
+        (prune-rcpts (cdr rs) now-ms acc)
+        (prune-rcpts (cdr rs) now-ms (cons r acc))))))
+
+(def- prune-leases ((ls (list WasmLease)) (now-ms i64) (acc (list WasmLease))) -> (list WasmLease)
+  (if (null ls) (reverse acc)
+    (let ((l (car ls)))
+      (if (or (fx= (wasmlease-active l) 0) (fx= (wasmlease-revoked l) 1)
+              (fx>= (wasmlease-used l) (wasmlease-max-uses l))
+              (not (va/os-vlt-lease-time-ok now-ms (wasmlease-exp-ms l))))
+        (prune-leases (cdr ls) now-ms acc)
+        (prune-leases (cdr ls) now-ms (cons l acc))))))
+
+;; Revoke all leases and burn all reveal receipts referencing a deleted entry id.
+(def- revoke-entry-leases ((ls (list WasmLease)) (eid i64) (acc (list WasmLease))) -> (list WasmLease)
+  (if (null ls) (reverse acc)
+    (let ((l (car ls)))
+      (if (fx= (wasmlease-entry-id l) eid)
+        (revoke-entry-leases (cdr ls) eid acc)
+        (revoke-entry-leases (cdr ls) eid (cons l acc))))))
+
+(def- burn-entry-rcpts ((rs (list WasmRevealRcpt)) (eid i64) (acc (list WasmRevealRcpt))) -> (list WasmRevealRcpt)
+  (if (null rs) (reverse acc)
+    (let ((r (car rs)))
+      (if (fx= (wasmrevealrcpt-entry-id r) eid)
+        (burn-entry-rcpts (cdr rs) eid acc)
+        (burn-entry-rcpts (cdr rs) eid (cons r acc))))))
+
 ;; Compact loop to seed synthetic showcase credentials across OS / Native App / Web Site + Ed25519 Passkey.
 (def- seed-list-loop ((es (list abi/VaultPlainEntry)) (be vs/VaultSlotBackend) (s vs/VaultUnlockedSession)
                       (rng (fn (i64 str) (res/Result str str))))
@@ -266,8 +304,9 @@
 ;; 1. Genesis + seed 6 synthetic showcase entries & install live unlocked session in Wasm state!
 (def vlt-wasm-init-demo ((pass-p any) (pass-n i64) (seed-p any) (seed-n i64) (prod-kdf i64)
                          (out-b any) (out-cap i64)) -> i64 !ffi
-  (if (or (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p) (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16))
-    -1
+  (if (or (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p) (fx<= pass-n 0) (fx> pass-n 128)
+          (fx< seed-n 16) (fx> seed-n 256))
+    (err-out "ERR_ARG: passphrase must be 1..128 B with 16..256 B seed" out-b out-cap)
     (let* ((pass (ffi-read-str pass-p pass-n))
            (seed (ffi-read-str seed-p seed-n))
            (rng (host-seed-rng seed))
@@ -296,8 +335,9 @@
                            (pass-p any) (pass-n i64) (seed-p any) (seed-n i64)
                            (prod-kdf i64) (out-b any) (out-cap i64)) -> i64 !ffi
   (if (or (ffi-ptr-null? hex-p) (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p)
-          (fx<= hex-n 0) (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16))
-    -1
+          (fx<= hex-n 0) (fx> hex-n 1048576) (fx> anc-n 128)
+          (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16) (fx> seed-n 256))
+    (err-out "ERR_ARG: invalid unlock arguments" out-b out-cap)
     (let* ((anc-s (if (or (ffi-ptr-null? anc-p) (fx<= anc-n 0)) "" (ffi-read-str anc-p anc-n)))
            (seed (ffi-read-str seed-p seed-n)))
       (match (hex-decode (ffi-read-str hex-p hex-n))
@@ -325,9 +365,10 @@
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       (t
        (let* ((rid (wasmvaultstate-next-rcpt-id st)) (exp (fx+ now-ms 15000))
+              (live-rs (prune-rcpts (wasmvaultstate-receipts st) now-ms nil))
               (_u (state-update! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
                     (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
-                    (fx+ rid 1) (cons (make-wasmrevealrcpt rid eid exp nil) (wasmvaultstate-receipts st)))))
+                    (fx+ rid 1) (cons (make-wasmrevealrcpt rid eid exp nil) live-rs))))
          (write-out (cat "{\"ok\":true,\"receipt_id\":" (i64-str rid) ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap))))))
 
 ;; 4. Receipt-gated single reveal or live RFC 6238 TOTP code (burns receipt; enforces Lean Root 8!).
@@ -396,10 +437,11 @@
                                                 auth-mode max-u ttl max-u ttl tlen 1 tot-l ag-l)))
             (if (not ok10) (err-out "ERR_PERM: lease mint denied by Lean Roots 9/10" out-b out-cap)
               (let* ((lid (wasmvaultstate-next-lease-id st))
+                     (live-ls (prune-leases (wasmvaultstate-leases st) now-ms nil))
                      (nl (make-wasmlease lid agent-dom eid (abi/vaultwirerecord-policy-ver rec)
                                          auth-mode 0 max-u exp 1 0))
                      (_u (state-update! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
-                           (fx+ lid 1) (cons nl (wasmvaultstate-leases st))
+                           (fx+ lid 1) (cons nl live-ls)
                            (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
                 (write-out (cat "{\"ok\":true,\"lease_id\":" (i64-str lid)
                                 ",\"max_uses\":" (i64-str max-u) ",\"exp_ms\":" (i64-str exp) "}") out-b out-cap))))))))))
@@ -444,7 +486,8 @@
   (let ((st (state-get)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
-      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16)) (err-out "ERR_RNG: missing CSPRNG seed" out-b out-cap))
+      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256)) (err-out "ERR_RNG: missing CSPRNG seed" out-b out-cap))
+      ((fx> chal-n 256) (err-out "ERR_ARG: rp_challenge hex exceeds 256 B" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       ((fx= auth-mode 4) (err-out "ERR_NOSYS: Path-2 blind HTTP fails closed on T3-Wasm" out-b out-cap))
       (t
@@ -509,7 +552,7 @@
       ((or (ffi-ptr-null? lbl-p) (fx<= lbl-n 0) (fx> lbl-n 128)
            (ffi-ptr-null? url-p) (fx<= url-n 0) (fx> url-n 256)
            (ffi-ptr-null? sec-p) (fx<= sec-n 0) (fx> sec-n 4096)
-           (ffi-ptr-null? seed-p) (fx< seed-n 16))
+           (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256))
        (err-out "ERR_ARG: invalid add-entry arguments" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       (t
@@ -547,7 +590,7 @@
   (let ((st (state-get)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
-      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16)) (err-out "ERR_RNG: missing CSPRNG seed" out-b out-cap))
+      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256)) (err-out "ERR_RNG: missing CSPRNG seed" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       (t
        (match (vs/vlt-store-open-entry (wasmvaultstate-sess st) eid)
@@ -563,8 +606,10 @@
                (let* ((be1 (car p)) (s1 (cdr p))
                       (raw (backend-active-raw be1))
                       (ngen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
-                      (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
-                            (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
+                      (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
+                            (revoke-entry-leases (wasmvaultstate-leases st) eid nil)
+                            (wasmvaultstate-next-rcpt-id st)
+                            (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil))))
                  (write-out (cat "{\"ok\":true,\"deleted_id\":" (i64-str eid)
                                  ",\"vault_gen\":" (i64-str ngen)
                                  ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
@@ -573,8 +618,8 @@
 
 ;; 11. Track M4 CSPRNG Password Generator (`vs/vlt-generate-password`).
 (def vlt-wasm-gen-password ((plen i64) (seed-p any) (seed-n i64) (out-b any) (out-cap i64)) -> i64 !ffi
-  (if (or (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx< plen 12) (fx> plen 64))
-    (err-out "ERR_ARG: password length must be 12..64 with >= 16 B seed" out-b out-cap)
+  (if (or (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256) (fx< plen 12) (fx> plen 64))
+    (err-out "ERR_ARG: password length must be 12..64 with 16..256 B seed" out-b out-cap)
     (match (vs/vlt-generate-password plen t t t t (host-seed-rng (ffi-read-str seed-p seed-n)))
       ((res/Err e) (err-out e out-b out-cap))
       ((res/Ok pw) (write-out (cat "{\"ok\":true,\"password\":" (qstr pw) "}") out-b out-cap)))))
@@ -600,8 +645,12 @@
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
       ((or (ffi-ptr-null? old-p) (fx<= old-n 0) (fx> old-n 128)
            (ffi-ptr-null? new-p) (fx< new-n 8) (fx> new-n 128)
-           (ffi-ptr-null? seed-p) (fx< seed-n 16))
-       (err-out "ERR_ARG: old pass 1..128 B, new pass 8..128 B, seed >= 16 B required" out-b out-cap))
+           (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256))
+       (err-out "ERR_ARG: old pass 1..128 B, new pass 8..128 B, seed 16..256 B required" out-b out-cap))
+      ((and (not (fx= prod-kdf 1))
+            (fx= (fxand (abi/vaultheader-flags (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img (wasmvaultstate-sess st))))
+                        (abi/AOSVLT1-FLAG-TEST-KDF)) 0))
+       (err-out "ERR_POLICY: cannot downgrade production KDF vault to test KDF" out-b out-cap))
       (t
        (let* ((mem (if (fx= prod-kdf 1) 19456 512))
               (passes (if (fx= prod-kdf 1) 2 1))
