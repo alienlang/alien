@@ -503,14 +503,21 @@
        "--target aarch64-none conflicts with --isa-oracle x86-64")
       (t nil))))
 
-;; Extract the file path prefix from a --source <path[:defs]> entry and check if it aliases out-p.
+;; Find the last index `<= i` of byte `b` in string `s`, or `-1` when absent.
+(def- xac-rfind-byte ((s str) (i i64) (b i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) b) i)
+    (t (xac-rfind-byte s (fx- i 1) b))))
+
+;; Extract the file path prefix from a --source <path[:defs]> entry (splitting at the last `:`) and check if it aliases out-p.
 (def- xac-lean-sources-alias-err ((srcs xac-StrList) (out-p str)) -> any (!fs-ro !exec !try)
   (if (null srcs)
     nil
     (let* ((s (car srcs))
-           (colon (string-find s ":" 0))
+           (colon (xac-rfind-byte s (fx- (len s) 1) 58))
            (p (if (fx> colon 0) (sub s 0 colon) s)))
-      (if (xac-fs-paths-alias-p p out-p)
+      (if (or (xac-fs-paths-alias-p s out-p) (xac-fs-paths-alias-p p out-p))
         (cat "path alias: --source and --out refer to the same path (" p ")")
         (xac-lean-sources-alias-err (cdr srcs) out-p)))))
 
