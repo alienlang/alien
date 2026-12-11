@@ -1,0 +1,965 @@
+;;; lib/browser/web_audio_dsp.aln -- Opt-in AlienBrowser Web Audio DSP bridge to audited `audio_rt` kernels
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 5, Track C).
+;;; Pure (`--caps none --strict-types`), zero edits to `lib/browser/web_audio_rt.aln` or
+;;; `lib/browser/verify_sec_theorems.lean`.
+;;; Enforces explicitly separated resource bounds:
+;;;   - Decoded asset frames <= 3,840,000 (`browser.web_audio_rt/AUDIO-RT-MAX-FRAMES`)
+;;;   - Convolver IR frames <= 48,000 (1.0 s @ 48 kHz)
+;;;   - Web Audio DAG nodes <= 32
+;;;   - IIRFilterNode polynomial order <= 20 (<= 10 biquad SOS sections, Schur-Cohn pole-margin verified)
+;;;   - Callback `max_frames` <= 4096 (default 128)
+;;; Lowers `GainNode`/`BiquadFilterNode`/`IIRFilterNode`/`DynamicsCompressorNode` via `audio_rt.graph`,
+;;; schedules `ConvolverNode` (`w4-conv-reverb-dynamic`) and `PannerNode` HRTF (`binaural-hrtf-program`) as
+;;; standalone audited `sc/Program` DAG stages with topological cycle rejection, path-latency accounting,
+;;; and audited Wasm32 SIMD128 compilation.
+(module browser.web_audio_dsp
+  (export
+    WEB-AUDIO-MAX-ASSET-FRAMES WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES WEB-AUDIO-MAX-DAG-NODES
+    WEB-AUDIO-MAX-IIR-ORDER WEB-AUDIO-MAX-IIR-SECTIONS WEB-AUDIO-MAX-CALLBACK-FRAMES
+    WEB-AUDIO-DEFAULT-CALLBACK-FRAMES WEB-AUDIO-POLE-MARGIN WEB-AUDIO-COEF-BOUND
+    WebAudioNodeKind WAGain WABiquad WAIir WACompressor WAConvolver WAPannerHrtf
+    WebAudioNode make-webaudionode webaudionode-id webaudionode-name webaudionode-kind webaudionode-inputs
+    WebAudioGraph make-webaudiograph webaudiograph-name webaudiograph-sample-rate
+    webaudiograph-max-frames webaudiograph-fused webaudiograph-nodes webaudiograph-output-node
+    StageKind StageGraph StageConvolver StagePannerHrtf
+    WebAudioStage make-webaudiostage webaudiostage-kind webaudiostage-name
+    webaudiostage-node-ids webaudiostage-latency webaudiostage-program
+    WebAudioSchedule make-webaudioschedule webaudioschedule-name webaudioschedule-sample-rate
+    webaudioschedule-max-frames webaudioschedule-fused webaudioschedule-topo-order
+    webaudioschedule-node-latencies webaudioschedule-total-latency webaudioschedule-stages
+    WebAudioWasmStage make-webaudiowasmstage webaudiowasmstage-kind webaudiowasmstage-name
+    webaudiowasmstage-latency webaudiowasmstage-program webaudiowasmstage-wasm-bytes
+    webaudiowasmstage-audited
+    web-audio-validate-asset iir-schur-cohn-stable-p iir-factor-sos biquad-rbj-coeffs
+    web-audio-topo-order web-audio-lower-graph web-audio-compile-wasm)
+
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import browser.web_audio_rt :as wrt)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lo)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.wasm_audit :as wa)
+
+  ;; ---- Explicitly Separated Resource Bounds ----
+
+  ;; Maximum decoded audio asset length in frames (80 s @ 48 kHz; matches `browser.web_audio_rt`).
+  (def WEB-AUDIO-MAX-ASSET-FRAMES () -> i64 (wrt/AUDIO-RT-MAX-FRAMES))
+
+  ;; Maximum convolver impulse response length in frames (1.0 s @ 48 kHz).
+  (def WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES () -> i64 48000)
+
+  ;; Maximum Web Audio DAG node count per scheduled graph.
+  (def WEB-AUDIO-MAX-DAG-NODES () -> i64 32)
+
+  ;; Maximum `IIRFilterNode` numerator/denominator polynomial order.
+  (def WEB-AUDIO-MAX-IIR-ORDER () -> i64 20)
+
+  ;; Maximum cascaded biquad second-order sections (`ceil(20 / 2) = 10`).
+  (def WEB-AUDIO-MAX-IIR-SECTIONS () -> i64 10)
+
+  ;; Maximum callback block size (`max_frames`) for Web Audio DSP stages.
+  (def WEB-AUDIO-MAX-CALLBACK-FRAMES () -> i64 4096)
+
+  ;; Default Web Audio render quantum (`128` frames).
+  (def WEB-AUDIO-DEFAULT-CALLBACK-FRAMES () -> i64 128)
+
+  ;; Minimum radial pole stability margin inside the unit circle for Schur-Cohn validation.
+  (def WEB-AUDIO-POLE-MARGIN () -> f64 1.0e-4)
+
+  ;; Maximum absolute magnitude permitted for lowered biquad bank coefficients.
+  (def WEB-AUDIO-COEF-BOUND () -> f64 64.0)
+
+  ;; ---- Public Data Types ----
+
+  ;; Supported Web Audio DSP node descriptors.
+  (data WebAudioNodeKind
+    (WAGain (gain f64))
+    (WABiquad (biquad-type str) (freq-hz f64) (q f64) (gain-db f64))
+    (WAIir (feedforward (list f64)) (feedback (list f64)))
+    (WACompressor (threshold-db f64) (ratio f64) (attack-s f64) (release-s f64)
+                  (makeup-db f64) (la-frames i64))
+    (WAConvolver (ir-frames i64) (wet f64) (normalize bool))
+    (WAPannerHrtf (n-dirs i64) (n-parts i64) (az-deg f64) (el-deg f64) (dist-m f64)))
+
+  ;; One node in a Web Audio DAG (`inputs` holds upstream node IDs, or `-1` for graph audio input).
+  (struct WebAudioNode
+    (id i64)
+    (name str)
+    (kind WebAudioNodeKind)
+    (inputs (list i64)))
+
+  ;; Immutable Web Audio DSP DAG specification.
+  (struct WebAudioGraph
+    (name str)
+    (sample-rate i64)
+    (max-frames i64)
+    (fused bool)
+    (nodes (list WebAudioNode))
+    (output-node i64))
+
+  ;; Kind of scheduled `sc/Program` stage produced by `web-audio-lower-graph`.
+  (data StageKind (StageGraph) (StageConvolver) (StagePannerHrtf))
+
+  ;; One audited `sc/Program` execution stage in topological order.
+  (struct WebAudioStage
+    (kind StageKind)
+    (name str)
+    (node-ids (list i64))
+    (latency i64)
+    (program sc/Program))
+
+  ;; Complete lowered Web Audio DAG schedule with exact per-node and total path-latency accounting.
+  (struct WebAudioSchedule
+    (name str)
+    (sample-rate i64)
+    (max-frames i64)
+    (fused bool)
+    (topo-order (list i64))
+    (node-latencies (map i64 i64))
+    (total-latency i64)
+    (stages (list WebAudioStage)))
+
+  ;; One compiled and independently `wasm_audit`-verified Wasm32 SIMD128 stage.
+  (struct WebAudioWasmStage
+    (kind StageKind)
+    (name str)
+    (latency i64)
+    (program sc/Program)
+    (wasm-bytes str)
+    (audited bool))
+
+  ;; ---- Small Pure Math & List Helpers ----
+
+  ;; Pi in f64.
+  (def- pi64 () -> f64 3.1415926535897932384626433832795)
+
+  ;; True when `x` is finite (not NaN or +/-Inf).
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; True when finite `a <= b`.
+  (def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; True when finite `a >= b`.
+  (def- f64-ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; Absolute value in f64.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Clamp f64 `x` into `[lo, hi]`.
+  (def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond ((not (finite-p x)) lo) ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+  ;; Smallest power of two >= `n` starting at `p`.
+  (def- next-pow2 ((n i64) (p i64)) -> i64
+    (if (fx>= p n) p (next-pow2 n (fx* p 2))))
+
+  ;; True when all floats in `xs` are finite.
+  (def- all-finite-p ((xs (list f64))) -> bool
+    (cond ((null xs) t)
+          ((not (finite-p (car xs))) nil)
+          (t (all-finite-p (cdr xs)))))
+
+  ;; True when `s` is a valid non-empty C identifier.
+  (def- c-ident-p ((s str)) -> bool (and (fx> (len s) 0) (c-ident-at s 0)))
+
+  ;; Check identifier bytes from index `i`.
+  (def- c-ident-at ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)
+                 (and (fx> i 0) (fx>= b 48) (fx<= b 57)))
+             (c-ident-at s (fx+ i 1))))))
+
+  ;; Validate decoded audio asset header against the 3,840,000-frame cap in `browser.web_audio_rt`.
+  (def web-audio-validate-asset ((encoded-bytes i64) (rate i64) (channels i64) (frames i64)
+                                 (block-pow2 i64) (ring-cap i64)) -> (res/Result wrt/AudioRtSpec str)
+    (wrt/audio-rt-validate-header encoded-bytes rate channels frames block-pow2 ring-cap t))
+
+  ;; ---- Schur-Cohn Pole-Margin Stability & IIR Polynomial-to-SOS Factorization ----
+
+  ;; Strip trailing exact-zero coefficients from a reversed polynomial coefficient list (preserving degree 0).
+  (def- strip-trail-rev ((rs (list f64))) -> (list f64)
+    (cond
+      ((null rs) nil)
+      ((null (cdr rs)) rs)
+      ((f64= (car rs) 0.0) (strip-trail-rev (cdr rs)))
+      (t rs)))
+
+  ;; Trim trailing zero coefficients from `xs` in ascending z^-k order (leaving at least 1 entry).
+  (def- trim-poly ((xs (list f64))) -> (list f64)
+    (reverse (strip-trail-rev (reverse xs))))
+
+  ;; Scale every element of `xs` by `inv`.
+  (def- scale-list ((xs (list f64)) (inv f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (scale-list (cdr xs) inv (cons (f64* (car xs) inv) acc))))
+
+  ;; Scale monic polynomial coefficients `c[k]` by `inv_r^k` for radial pole-margin test `|z| < r`.
+  (def- radial-scale-poly ((xs (list f64)) (inv-r f64) (pow f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc)
+      (radial-scale-poly (cdr xs) inv-r (f64* pow inv-r) (cons (f64* (car xs) pow) acc))))
+
+  ;; One Schur-Cohn step lowering monic polynomial `p` of degree `m` (`len = m + 1`) to degree `m - 1`.
+  (def- schur-cohn-step ((pv f64-vec) (m i64) (km f64) (denom f64) (j i64) (acc (list f64))) -> (list f64)
+    (if (fx>= j m) (reverse acc)
+      (let ((cj (f64/ (f64- (at pv j) (f64* km (at pv (fx- m j)))) denom)))
+        (schur-cohn-step pv m km denom (fx+ j 1) (cons cj acc)))))
+
+  ;; Recursive Schur-Cohn reflection check: all roots strictly inside open unit disk iff every |k_m| < 1.
+  (def- schur-cohn-loop ((cs (list f64))) -> bool
+    (let ((m (fx- (len cs) 1)))
+      (if (fx<= m 0) t
+        (let* ((pv (f64-vec-from-list cs))
+               (km (at pv m))
+               (denom (f64- 1.0 (f64* km km))))
+          (if (or (not (finite-p km)) (not (finite-p denom))
+                  (not (f64< (fabs km) 1.0)) (not (f64> denom 1.0e-12)))
+            nil
+            (let ((next-cs (cons 1.0 (schur-cohn-step pv m km denom 1 nil))))
+              (if (all-finite-p next-cs) (schur-cohn-loop next-cs) nil)))))))
+
+  ;; Exact Schur-Cohn pole-margin stability predicate for real IIR denominator `fb = [a0, a1, ..., aN]`:
+  ;; true iff `0 <= N <= 20`, `|a0| > 1e-15`, all coeffs finite, and all roots satisfy `|z| < 1 - margin`.
+  (def iir-schur-cohn-stable-p ((fb (list f64)) (margin f64)) -> bool
+    (cond
+      ((or (null fb) (fx> (len fb) (fx+ (WEB-AUDIO-MAX-IIR-ORDER) 1))) nil)
+      ((or (not (all-finite-p fb)) (not (finite-p margin))
+           (f64-le margin 0.0) (not (f64< margin 0.5))) nil)
+      ((not (f64> (fabs (car fb)) 1.0e-15)) nil)
+      (t
+       (let* ((trimmed (trim-poly fb))
+              (norm (scale-list trimmed (f64/ 1.0 (car trimmed)) nil))
+              (r-max (f64- 1.0 margin))
+              (scaled (radial-scale-poly norm (f64/ 1.0 r-max) 1.0 nil)))
+         (and (all-finite-p scaled) (schur-cohn-loop scaled))))))
+
+  ;; Complex number `(re . im)` helper: multiply `(ar, ai)` by `(br, bi)`.
+  (def- cmul ((a (pair f64 f64)) (b (pair f64 f64))) -> (pair f64 f64)
+    (cons (f64- (f64* (car a) (car b)) (f64* (cdr a) (cdr b)))
+          (f64+ (f64* (car a) (cdr b)) (f64* (cdr a) (car b)))))
+
+  ;; Complex division `a / b` guarded against tiny denominators.
+  (def- cdiv ((a (pair f64 f64)) (b (pair f64 f64))) -> (pair f64 f64)
+    (let ((d (f64+ (f64* (car b) (car b)) (f64* (cdr b) (cdr b)))))
+      (if (f64< d 1.0e-30) (cons 0.0 0.0)
+        (cons (f64/ (f64+ (f64* (car a) (car b)) (f64* (cdr a) (cdr b))) d)
+              (f64/ (f64- (f64* (cdr a) (car b)) (f64* (car a) (cdr b))) d)))))
+
+  ;; Evaluate monic polynomial `z^n + c1*z^(n-1) + ... + cn` at complex `z` via Horner's rule.
+  (def- ceval-poly ((cs (list f64)) (z (pair f64 f64)) (acc (pair f64 f64))) -> (pair f64 f64)
+    (if (null cs) acc
+      (let ((p (cmul acc z)))
+        (ceval-poly (cdr cs) z (cons (f64+ (car p) (car cs)) (cdr p))))))
+
+  ;; Build deterministic asymmetric initial root guesses on radius `0.85` for Durand-Kerner.
+  (def- dk-init-roots ((n i64) (k i64) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (fx>= k n) (reverse acc)
+      (let* ((ang (f64+ (f64/ (f64* (f64* 2.0 (pi64)) (f64 k)) (f64 n)) 0.1234567))
+             (r (f64+ 0.75 (f64* 0.02 (f64 k)))))
+        (dk-init-roots n (fx+ k 1) (cons (cons (f64* r (mp/cos ang)) (f64* r (mp/sin ang))) acc)))))
+
+  ;; Product of `(z - r_j)` over all `j != idx`.
+  (def- dk-denom ((roots (list (pair f64 f64))) (z (pair f64 f64)) (idx i64) (j i64)
+                  (acc (pair f64 f64))) -> (pair f64 f64)
+    (if (null roots) acc
+      (let ((acc1 (if (fx= j idx) acc
+                    (cmul acc (cons (f64- (car z) (car (car roots)))
+                                    (f64- (cdr z) (cdr (car roots))))))))
+        (dk-denom (cdr roots) z idx (fx+ j 1) acc1))))
+
+  ;; One Gauss-Seidel Durand-Kerner sweep over all roots; returns `(next-roots . max-step)`.
+  (def- dk-sweep ((cs (list f64)) (all (list (pair f64 f64))) (rem (list (pair f64 f64)))
+                  (idx i64) (acc (list (pair f64 f64))) (mstep f64))
+      -> (pair (list (pair f64 f64)) f64)
+    (if (null rem) (cons (reverse acc) mstep)
+      (let* ((z (car rem))
+             (pz (ceval-poly cs z (cons 0.0 0.0)))
+             (dn (dk-denom all z idx 0 (cons 1.0 0.0)))
+             (delta (cdiv pz dn))
+             (z1 (cons (f64- (car z) (car delta)) (f64- (cdr z) (cdr delta))))
+             (st (f64+ (fabs (car delta)) (fabs (cdr delta))))
+             (ms1 (if (f64> st mstep) st mstep)))
+        (dk-sweep cs all (cdr rem) (fx+ idx 1) (cons z1 acc) ms1))))
+
+  ;; Run up to `iters` Durand-Kerner iterations returning converged complex roots.
+  (def- dk-solve ((cs (list f64)) (roots (list (pair f64 f64))) (iters i64)) -> (list (pair f64 f64))
+    (if (fx<= iters 0) roots
+      (let* ((sw (dk-sweep cs roots roots 0 nil 0.0))
+             (r1 (car sw))
+             (ms (cdr sw)))
+        (if (f64< ms 1.0e-13) r1 (dk-solve cs r1 (fx- iters 1))))))
+
+  ;; Remove the first root closest to target `(tre, tim)` from `rs`, returning `(best . rest)`.
+  (def- pop-closest-root ((rs (list (pair f64 f64))) (tre f64) (tim f64)
+                          (best (pair f64 f64)) (best-d f64) (has-b bool)
+                          (rest (list (pair f64 f64))))
+      -> (pair (pair f64 f64) (list (pair f64 f64)))
+    (if (null rs) (cons best (reverse rest))
+      (let* ((r (car rs))
+             (d (f64+ (fabs (f64- (car r) tre)) (fabs (f64- (cdr r) tim)))))
+        (if (or (not has-b) (f64< d best-d))
+          (pop-closest-root (cdr rs) tre tim r d t (if has-b (cons best rest) rest))
+          (pop-closest-root (cdr rs) tre tim best best-d has-b (cons r rest))))))
+
+  ;; Pair complex roots into real quadratic/linear factors `(c1 . c2)` representing `1 + c1*z^-1 + c2*z^-2`.
+  (def- roots-to-quads ((rs (list (pair f64 f64))) (reals (list f64))
+                        (quads (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (cond
+      ((null rs) (pair-reals reals quads))
+      ((f64-le (fabs (cdr (car rs))) 1.0e-6)
+       (roots-to-quads (cdr rs) (cons (car (car rs)) reals) quads))
+      ((null (cdr rs))
+       (roots-to-quads nil (cons (car (car rs)) reals) quads))
+      (t
+       (let* ((r (car rs))
+              (pr (pop-closest-root (cdr rs) (car r) (f64- 0.0 (cdr r)) (cons 0.0 0.0) 0.0 nil nil))
+              (cj (car pr))
+              (rem (cdr pr))
+              (re (f64* 0.5 (f64+ (car r) (car cj))))
+              (im (f64* 0.5 (f64- (cdr r) (cdr cj))))
+              (c1 (f64* -2.0 re))
+              (c2 (f64+ (f64* re re) (f64* im im))))
+         (roots-to-quads rem reals (cons (cons c1 c2) quads))))))
+
+  ;; Pair real roots two-by-two into `(c1 . c2)` factors.
+  (def- pair-reals ((rs (list f64)) (quads (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (cond
+      ((null rs) (reverse quads))
+      ((null (cdr rs)) (reverse (cons (cons (f64- 0.0 (car rs)) 0.0) quads)))
+      (t
+       (let ((r1 (car rs)) (r2 (car (cdr rs))))
+         (pair-reals (cdr (cdr rs)) (cons (cons (f64- 0.0 (f64+ r1 r2)) (f64* r1 r2)) quads))))))
+
+  ;; Multiply polynomial `p` by `(q0 + q1*z^-1 + q2*z^-2)`.
+  (def- poly-mul-quad ((p (list f64)) (q0 f64) (q1 f64) (q2 f64)) -> (list f64)
+    (let* ((pv (f64-vec-from-list p))
+           (np (len p))
+           (n2 (fx+ np 2)))
+      (poly-mul-quad-at pv np n2 q0 q1 q2 0 nil)))
+
+  ;; Build element `k` of `p * (q0, q1, q2)`.
+  (def- poly-mul-quad-at ((pv f64-vec) (np i64) (n2 i64) (q0 f64) (q1 f64) (q2 f64)
+                          (k i64) (acc (list f64))) -> (list f64)
+    (if (fx>= k n2) (trim-poly (reverse acc))
+      (let* ((t0 (if (fx< k np) (f64* (at pv k) q0) 0.0))
+             (t1 (if (and (fx>= k 1) (fx< (fx- k 1) np)) (f64* (at pv (fx- k 1)) q1) 0.0))
+             (t2 (if (and (fx>= k 2) (fx< (fx- k 2) np)) (f64* (at pv (fx- k 2)) q2) 0.0)))
+        (poly-mul-quad-at pv np n2 q0 q1 q2 (fx+ k 1) (cons (f64+ t0 (f64+ t1 t2)) acc)))))
+
+  ;; Reconstruct monic polynomial from `(c1 . c2)` quadratic factors.
+  (def- recon-monic ((qs (list (pair f64 f64))) (acc (list f64))) -> (list f64)
+    (if (null qs) acc
+      (recon-monic (cdr qs) (poly-mul-quad acc 1.0 (car (car qs)) (cdr (car qs))))))
+
+  ;; Maximum absolute difference between two polynomial coefficient lists.
+  (def- poly-max-err ((a (list f64)) (b (list f64)) (m f64)) -> f64
+    (cond
+      ((and (null a) (null b)) m)
+      (t
+       (let* ((va (if (null a) 0.0 (car a)))
+              (vb (if (null b) 0.0 (car b)))
+              (d (fabs (f64- va vb))))
+         (poly-max-err (if (null a) nil (cdr a)) (if (null b) nil (cdr b))
+                       (if (f64> d m) d m))))))
+
+  ;; Factor a monic polynomial `cs` (`c0 = 1`) into real `(c1 . c2)` quadratic/linear factors.
+  (def- factor-monic ((cs (list f64))) -> (res/Result (list (pair f64 f64)) str)
+    (let ((ord (fx- (len cs) 1)))
+      (cond
+        ((fx<= ord 0) (res/Ok nil))
+        ((fx= ord 1) (res/Ok (list (cons (nth 1 cs) 0.0))))
+        ((fx= ord 2) (res/Ok (list (cons (nth 1 cs) (nth 2 cs)))))
+        (t
+         (let* ((roots (dk-solve cs (dk-init-roots ord 0 nil) 120))
+                (qs (roots-to-quads roots nil nil))
+                (rec (recon-monic qs (list 1.0)))
+                (err (poly-max-err cs rec 0.0)))
+           (if (or (not (finite-p err)) (f64> err 1.0e-3))
+             (res/Err "ERR_WEB_AUDIO_IIR_FACTOR: SOS polynomial factorization did not converge")
+             (res/Ok qs)))))))
+
+  ;; Count leading zero coefficients of numerator `ff` (pure delay zeros `z^-k`).
+  (def- count-lead-zeros ((xs (list f64)) (k i64)) -> (pair i64 (list f64))
+    (cond
+      ((null xs) (cons k nil))
+      ((f64= (car xs) 0.0) (count-lead-zeros (cdr xs) (fx+ k 1)))
+      (t (cons k xs))))
+
+  ;; Convert `k` leading zeros into `(b0, b1, b2)` pure-delay sections (`(0,0,1)` pairs + optional `(0,1,0)`).
+  (def- delay-num-secs ((k i64) (acc (list (list f64)))) -> (list (list f64))
+    (cond
+      ((fx<= k 0) (reverse acc))
+      ((fx>= k 2) (delay-num-secs (fx- k 2) (cons (list 0.0 0.0 1.0) acc)))
+      (t (reverse (cons (list 0.0 1.0 0.0) acc)))))
+
+  ;; Convert monic `(c1 . c2)` pairs to `(1.0, c1, c2)` numerator triples.
+  (def- quads-to-num-triples ((qs (list (pair f64 f64))) (acc (list (list f64)))) -> (list (list f64))
+    (if (null qs) (reverse acc)
+      (quads-to-num-triples (cdr qs) (cons (list 1.0 (car (car qs)) (cdr (car qs))) acc))))
+
+  ;; Scale first numerator triple by `g0` (creating `(g0, 0, 0)` if empty).
+  (def- apply-num-gain ((ns (list (list f64))) (g0 f64)) -> (list (list f64))
+    (if (null ns)
+      (list (list g0 0.0 0.0))
+      (let ((h (car ns)))
+        (cons (list (f64* g0 (nth 0 h)) (f64* g0 (nth 1 h)) (f64* g0 (nth 2 h))) (cdr ns)))))
+
+  ;; Zip numerator triples `(b0 b1 b2)` and denominator pairs `(a1 . a2)` into flat 5-coeff SOS bank list.
+  (def- zip-sos ((ns (list (list f64))) (ds (list (pair f64 f64))) (acc (list f64))) -> (list f64)
+    (cond
+      ((and (null ns) (null ds)) acc)
+      (t
+       (let* ((nt (if (null ns) (list 1.0 0.0 0.0) (car ns)))
+              (dp (if (null ds) (cons 0.0 0.0) (car ds)))
+              (sec (list (nth 0 nt) (nth 1 nt) (nth 2 nt) (car dp) (cdr dp))))
+         (zip-sos (if (null ns) nil (cdr ns)) (if (null ds) nil (cdr ds)) (append acc sec))))))
+
+  ;; Quadratic f32 stability triangle floor matching `audio_rt.graph/GBank` (compatible with 20 Hz..Nyq biquads).
+  (def- biquad-tri-margin () -> f64 1.0e-6)
+
+  ;; Verify every 5-coeff SOS section in `sos` satisfies binary32 stability triangle and coefficient bound.
+  (def- sos-sections-ok-p ((sos (list f64)) (margin f64)) -> bool
+    (cond
+      ((null sos) t)
+      ((fx< (len sos) 5) nil)
+      (t
+       (let* ((b0 (fe/f32-round (nth 0 sos))) (b1 (fe/f32-round (nth 1 sos)))
+              (b2 (fe/f32-round (nth 2 sos))) (a1 (fe/f32-round (nth 3 sos)))
+              (a2 (fe/f32-round (nth 4 sos)))
+              (mb (WEB-AUDIO-COEF-BOUND))
+              (tm (if (f64< margin (biquad-tri-margin)) margin (biquad-tri-margin)))
+              (bnd (and (finite-p b0) (finite-p b1) (finite-p b2) (finite-p a1) (finite-p a2)
+                        (f64-le (fabs b0) mb) (f64-le (fabs b1) mb) (f64-le (fabs b2) mb)
+                        (f64-le (fabs a1) mb) (f64-le (fabs a2) mb)))
+              (st (and (f64> (f64- 1.0 (fabs a2)) tm)
+                       (f64> (f64+ (f64+ 1.0 a1) a2) tm)
+                       (f64> (f64+ (f64- 1.0 a1) a2) tm))))
+         (and bnd st (sos-sections-ok-p (cdr (cdr (cdr (cdr (cdr sos))))) margin))))))
+
+  ;; Factor Web Audio `IIRFilterNode` `(ff, fb)` of order `<= 20` into `<= 10` flat 5-coeff SOS sections
+  ;; `(b0 b1 b2 a1 a2 ...)` after verifying Schur-Cohn pole-margin stability on `fb`.
+  (def iir-factor-sos ((ff (list f64)) (fb (list f64)) (margin f64)) -> (res/Result (list f64) str)
+    (cond
+      ((or (null ff) (null fb)) (res/Err "ERR_WEB_AUDIO_IIR_EMPTY: empty feedforward or feedback list"))
+      ((or (fx> (len ff) (fx+ (WEB-AUDIO-MAX-IIR-ORDER) 1))
+           (fx> (len fb) (fx+ (WEB-AUDIO-MAX-IIR-ORDER) 1)))
+       (res/Err "ERR_WEB_AUDIO_IIR_ORDER: IIR polynomial order exceeds 20"))
+      ((or (not (all-finite-p ff)) (not (all-finite-p fb)))
+       (res/Err "ERR_WEB_AUDIO_IIR_NAN: non-finite IIR coefficient"))
+      ((not (iir-schur-cohn-stable-p fb margin))
+       (res/Err "ERR_WEB_AUDIO_IIR_UNSTABLE: denominator failed Schur-Cohn pole-margin stability"))
+      (t
+       (let* ((a0-inv (f64/ 1.0 (car fb)))
+              (ff-n (trim-poly (scale-list ff a0-inv nil)))
+              (fb-n (trim-poly (scale-list fb a0-inv nil)))
+              (ord-b (fx- (len ff-n) 1))
+              (ord-a (fx- (len fb-n) 1)))
+         (if (and (fx<= ord-b 2) (fx<= ord-a 2))
+           (let* ((b0 (nth 0 ff-n))
+                  (b1 (if (fx>= ord-b 1) (nth 1 ff-n) 0.0))
+                  (b2 (if (fx>= ord-b 2) (nth 2 ff-n) 0.0))
+                  (a1 (if (fx>= ord-a 1) (nth 1 fb-n) 0.0))
+                  (a2 (if (fx>= ord-a 2) (nth 2 fb-n) 0.0))
+                  (sos (list b0 b1 b2 a1 a2)))
+             (if (sos-sections-ok-p sos margin)
+               (res/Ok sos)
+               (res/Err "ERR_WEB_AUDIO_IIR_UNSTABLE: f32 SOS section failed stability margin")))
+           (match (factor-monic fb-n)
+             ((res/Err e) (res/Err e))
+             ((res/Ok den-qs)
+              (let* ((lz (count-lead-zeros ff-n 0))
+                     (k-del (car lz))
+                     (rem-b (cdr lz)))
+                (if (null rem-b)
+                  (let ((sos (zip-sos (list (list 0.0 0.0 0.0)) den-qs nil)))
+                    (if (sos-sections-ok-p sos margin) (res/Ok sos)
+                      (res/Err "ERR_WEB_AUDIO_IIR_UNSTABLE: f32 SOS section failed stability margin")))
+                  (let* ((g0 (car rem-b))
+                         (mon-b (scale-list rem-b (f64/ 1.0 g0) nil)))
+                    (match (factor-monic mon-b)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok num-qs)
+                       (let* ((n-secs (apply-num-gain
+                                        (append (delay-num-secs k-del nil)
+                                                (quads-to-num-triples num-qs nil))
+                                        g0))
+                              (sos (zip-sos n-secs den-qs nil))
+                              (n-sec (fx/ (len sos) 5)))
+                         (cond
+                           ((or (fx<= n-sec 0) (fx> n-sec (WEB-AUDIO-MAX-IIR-SECTIONS)))
+                            (res/Err "ERR_WEB_AUDIO_IIR_SECTIONS: factored SOS sections exceed 10"))
+                           ((not (sos-sections-ok-p sos margin))
+                            (res/Err "ERR_WEB_AUDIO_IIR_UNSTABLE: f32 SOS section failed stability margin"))
+                           (t (res/Ok sos))))))))))))))))
+
+  ;; ---- RBJ Web Audio `BiquadFilterNode` Coefficients ----
+
+  ;; Compute normalized RBJ Web Audio biquad `(b0 b1 b2 a1 a2)` and verify Schur-Cohn pole stability.
+  (def biquad-rbj-coeffs ((btype str) (sr i64) (freq-hz f64) (q f64) (gain-db f64))
+      -> (res/Result (list f64) str)
+    (cond
+      ((or (fx<= sr 0) (not (finite-p freq-hz)) (not (finite-p q)) (not (finite-p gain-db)))
+       (res/Err "ERR_WEB_AUDIO_BIQUAD: non-finite biquad parameters"))
+      ((or (f64-le freq-hz 0.0) (not (f64< freq-hz (f64* 0.499 (f64 sr)))))
+       (res/Err "ERR_WEB_AUDIO_BIQUAD: frequency must lie strictly in (0, 0.499 * sr)"))
+      ((or (f64-le q 0.0) (f64> q 100.0) (f64< gain-db -40.0) (f64> gain-db 40.0))
+       (res/Err "ERR_WEB_AUDIO_BIQUAD: Q must be in (0, 100] and gain_db in [-40, 40]"))
+      (t
+       (let* ((w0 (f64/ (f64* (f64* 2.0 (pi64)) freq-hz) (f64 sr)))
+              (cw (mp/cos w0))
+              (sw (mp/sin w0))
+              (alpha (f64/ sw (f64* 2.0 q)))
+              (a-lin (mp/pow 10.0 (f64/ gain-db 40.0)))
+              (raw
+                (cond
+                  ((equal btype "lowpass")
+                   (let ((omc (f64- 1.0 cw)))
+                     (list (f64* 0.5 omc) omc (f64* 0.5 omc) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha))))
+                  ((equal btype "highpass")
+                   (let ((opc (f64+ 1.0 cw)))
+                     (list (f64* 0.5 opc) (f64- 0.0 opc) (f64* 0.5 opc) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha))))
+                  ((equal btype "bandpass")
+                   (list alpha 0.0 (f64- 0.0 alpha) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
+                  ((equal btype "notch")
+                   (list 1.0 (f64* -2.0 cw) 1.0 (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
+                  ((equal btype "allpass")
+                   (list (f64- 1.0 alpha) (f64* -2.0 cw) (f64+ 1.0 alpha) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
+                  ((equal btype "peaking")
+                   (list (f64+ 1.0 (f64* alpha a-lin)) (f64* -2.0 cw) (f64- 1.0 (f64* alpha a-lin))
+                         (f64+ 1.0 (f64/ alpha a-lin)) (f64* -2.0 cw) (f64- 1.0 (f64/ alpha a-lin))))
+                  ((equal btype "lowshelf")
+                   (let ((sa (f64* 2.0 (f64* (f64sqrt a-lin) alpha))))
+                     (list (f64* a-lin (f64+ (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw))))
+                           (f64* (f64* 2.0 a-lin) (f64- (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
+                           (f64* a-lin (f64- (f64+ a-lin 1.0) (f64+ sa (f64* (f64- a-lin 1.0) cw))))
+                           (f64+ (f64+ a-lin 1.0) (f64+ (f64* (f64- a-lin 1.0) cw) sa))
+                           (f64* -2.0 (f64+ (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
+                           (f64- (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw))))))
+                  ((equal btype "highshelf")
+                   (let ((sa (f64* 2.0 (f64* (f64sqrt a-lin) alpha))))
+                     (list (f64* a-lin (f64+ (f64+ a-lin 1.0) (f64+ (f64* (f64- a-lin 1.0) cw) sa)))
+                           (f64* (f64* -2.0 a-lin) (f64+ (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
+                           (f64* a-lin (f64- (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw))))
+                           (f64+ (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw)))
+                           (f64* 2.0 (f64- (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
+                           (f64- (f64+ a-lin 1.0) (f64+ sa (f64* (f64- a-lin 1.0) cw))))))
+                  (t nil))))
+         (if (null raw)
+           (res/Err (cat "ERR_WEB_AUDIO_BIQUAD: unsupported filter type " btype))
+           (let* ((a0 (nth 3 raw)))
+             (if (or (not (finite-p a0)) (not (f64> (fabs a0) 1.0e-15)))
+               (res/Err "ERR_WEB_AUDIO_BIQUAD: degenerate a0")
+               (let* ((inv (f64/ 1.0 a0))
+                      (sos (list (f64* (nth 0 raw) inv) (f64* (nth 1 raw) inv) (f64* (nth 2 raw) inv)
+                                 (f64* (nth 4 raw) inv) (f64* (nth 5 raw) inv))))
+                 (if (and (iir-schur-cohn-stable-p (list 1.0 (nth 3 sos) (nth 4 sos)) (WEB-AUDIO-POLE-MARGIN))
+                          (sos-sections-ok-p sos (WEB-AUDIO-POLE-MARGIN)))
+                   (res/Ok sos)
+                   (res/Err "ERR_WEB_AUDIO_BIQUAD: coefficients failed stability margin"))))))))))
+
+  ;; ---- DAG Validation, Topological Sort & Cycle Rejection ----
+
+  ;; Build `id -> WebAudioNode` map while checking unique non-negative IDs and valid C-ident names.
+  (def- index-nodes ((ns (list WebAudioNode)) (m (map i64 WebAudioNode)) (names (list str)))
+      -> (res/Result (map i64 WebAudioNode) str)
+    (if (null ns) (res/Ok m)
+      (let* ((nd (car ns)) (nid (webaudionode-id nd)) (nm (webaudionode-name nd)))
+        (cond
+          ((fx< nid 0) (res/Err "ERR_WEB_AUDIO_NODE: node id must be non-negative"))
+          ((has m nid) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node id " (str nid))))
+          ((not (c-ident-p nm)) (res/Err (cat "ERR_WEB_AUDIO_NODE: invalid C identifier name " nm)))
+          ((not (null (member nm names))) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node name " nm)))
+          ((null (webaudionode-inputs nd)) (res/Err (cat "ERR_WEB_AUDIO_NODE: node " nm " has zero inputs")))
+          (t (index-nodes (cdr ns) (put m nid nd) (cons nm names)))))))
+
+  ;; Check that every input reference in `ins` is `-1` (graph input) or an existing node ID.
+  (def- inputs-valid-p ((ins (list i64)) (nm (map i64 WebAudioNode))) -> bool
+    (cond ((null ins) t)
+          ((or (fx= (car ins) -1) (has nm (car ins))) (inputs-valid-p (cdr ins) nm))
+          (t nil)))
+
+  ;; Validate all node input references across `ns`.
+  (def- all-inputs-valid-p ((ns (list WebAudioNode)) (nm (map i64 WebAudioNode))) -> bool
+    (cond ((null ns) t)
+          ((not (inputs-valid-p (webaudionode-inputs (car ns)) nm)) nil)
+          (t (all-inputs-valid-p (cdr ns) nm))))
+
+  ;; Count upstream in-graph node dependencies of `ins` (ignoring `-1` graph input and duplicates).
+  (def- count-in-deg ((ins (list i64)) (seen (list i64)) (acc i64)) -> i64
+    (cond
+      ((null ins) acc)
+      ((or (fx= (car ins) -1) (not (null (member (car ins) seen))))
+       (count-in-deg (cdr ins) seen acc))
+      (t (count-in-deg (cdr ins) (cons (car ins) seen) (fx+ acc 1)))))
+
+  ;; Build initial in-degree map for Kahn's topological sort.
+  (def- init-indeg ((ns (list WebAudioNode)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ns) acc
+      (let ((nd (car ns)))
+        (init-indeg (cdr ns) (put acc (webaudionode-id nd) (count-in-deg (webaudionode-inputs nd) nil 0))))))
+
+  ;; Collect node IDs whose in-degree is zero (preserving declaration order).
+  (def- zero-indeg-ids ((ns (list WebAudioNode)) (indeg (map i64 i64)) (acc (list i64))) -> (list i64)
+    (if (null ns) (reverse acc)
+      (let ((nid (webaudionode-id (car ns))))
+        (zero-indeg-ids (cdr ns) indeg (if (fx= (get indeg nid) 0) (cons nid acc) acc)))))
+
+  ;; Decrement in-degree of every downstream node reading `src-id`, appending newly ready nodes to `q`.
+  (def- kahn-relax ((ns (list WebAudioNode)) (src-id i64) (indeg (map i64 i64)) (q (list i64)))
+      -> (pair (map i64 i64) (list i64))
+    (if (null ns) (cons indeg q)
+      (let* ((nd (car ns))
+             (nid (webaudionode-id nd))
+             (has-edge (not (null (member src-id (webaudionode-inputs nd))))))
+        (if (not has-edge)
+          (kahn-relax (cdr ns) src-id indeg q)
+          (let* ((d1 (fx- (get indeg nid) 1))
+                 (indeg1 (put indeg nid d1))
+                 (q1 (if (fx= d1 0) (append q (list nid)) q)))
+            (kahn-relax (cdr ns) src-id indeg1 q1))))))
+
+  ;; Kahn's topological sort loop over `ns`.
+  (def- kahn-loop ((ns (list WebAudioNode)) (q (list i64)) (indeg (map i64 i64)) (out (list i64))) -> (list i64)
+    (if (null q) (reverse out)
+      (let* ((u (car q))
+             (res-p (kahn-relax ns u indeg (cdr q))))
+        (kahn-loop ns (cdr res-p) (car res-p) (cons u out)))))
+
+  ;; Compute topological order of `g` via Kahn's algorithm, rejecting cycles and bound violations fail-closed.
+  (def web-audio-topo-order ((g WebAudioGraph)) -> (res/Result (list i64) str)
+    (let ((ns (webaudiograph-nodes g))
+          (sr (webaudiograph-sample-rate g))
+          (mf (webaudiograph-max-frames g)))
+      (cond
+        ((not (c-ident-p (webaudiograph-name g)))
+         (res/Err "ERR_WEB_AUDIO_GRAPH: invalid graph C identifier name"))
+        ((or (fx< sr (wrt/AUDIO-RT-MIN-RATE)) (fx> sr (wrt/AUDIO-RT-MAX-RATE)))
+         (res/Err "ERR_WEB_AUDIO_RATE: sample rate must be in 8000..96000 Hz"))
+        ((or (fx<= mf 0) (fx> mf (WEB-AUDIO-MAX-CALLBACK-FRAMES)))
+         (res/Err "ERR_WEB_AUDIO_MAX_FRAMES: callback max_frames must be in 1..4096"))
+        ((or (null ns) (fx> (len ns) (WEB-AUDIO-MAX-DAG-NODES)))
+         (res/Err "ERR_WEB_AUDIO_DAG_SIZE: DAG node count must be in 1..32"))
+        (t
+         (match (index-nodes ns (map) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok nm)
+            (cond
+              ((not (has nm (webaudiograph-output-node g)))
+               (res/Err "ERR_WEB_AUDIO_OUTPUT: output-node id not found in DAG"))
+              ((not (all-inputs-valid-p ns nm))
+               (res/Err "ERR_WEB_AUDIO_EDGE: node references unknown input id"))
+              (t
+               (let* ((indeg (init-indeg ns (map)))
+                      (q0 (zero-indeg-ids ns indeg nil))
+                      (ord (kahn-loop ns q0 indeg nil)))
+                 (if (fx= (len ord) (len ns))
+                   (res/Ok ord)
+                   (res/Err "ERR_WEB_AUDIO_CYCLE: cycle detected in Web Audio DAG")))))))))))
+
+  ;; ---- Node Validation & Path-Latency Accounting ----
+
+  ;; True when node kind is lowered via `audio_rt.graph` (as opposed to a standalone stage).
+  (def- is-graph-node-p ((nk WebAudioNodeKind)) -> bool
+    (match nk
+      ((WAConvolver _ _ _) nil)
+      ((WAPannerHrtf _ _ _ _ _) nil)
+      (_ t)))
+
+  ;; Intrinsic latency in frames of one Web Audio node.
+  (def- node-own-latency ((nk WebAudioNodeKind)) -> i64
+    (match nk
+      ((WACompressor _ _ _ _ _ la) la)
+      ((WAConvolver _ _ _) 128)
+      ((WAPannerHrtf _ _ _ _ _) 128)
+      (_ 0)))
+
+  ;; Validate parameters and bounds of a single Web Audio node.
+  (def- validate-node-spec ((sr i64) (nd WebAudioNode)) -> (res/Result bool str)
+    (match (webaudionode-kind nd)
+      ((WAGain g)
+       (if (and (finite-p g) (f64-ge g 0.0) (f64-le g 4.0)) (res/Ok t)
+         (res/Err "ERR_WEB_AUDIO_GAIN: gain must be finite in [0.0, 4.0]")))
+      ((WABiquad bt f q gdb)
+       (match (biquad-rbj-coeffs bt sr f q gdb)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok t))))
+      ((WAIir ff fb)
+       (match (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN))
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok t))))
+      ((WACompressor thr rat atk rel mk la)
+       (cond
+         ((not (and (finite-p thr) (finite-p rat) (finite-p atk) (finite-p rel) (finite-p mk)))
+          (res/Err "ERR_WEB_AUDIO_COMP: non-finite compressor parameter"))
+         ((or (f64< thr -60.0) (f64> thr 0.0) (f64< rat 1.0) (f64> rat 100.0)
+              (f64-le atk 0.0) (f64-le rel 0.0) (f64< mk -20.0) (f64> mk 24.0))
+          (res/Err "ERR_WEB_AUDIO_COMP: compressor parameter out of valid range"))
+         ((or (fx< la 1) (fx> la 2048))
+          (res/Err "ERR_WEB_AUDIO_COMP: compressor lookahead frames must be in 1..2048"))
+         (t (res/Ok t))))
+      ((WAConvolver ir-fr wet _)
+       (cond
+         ((or (fx<= ir-fr 0) (fx> ir-fr (WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES)))
+          (res/Err "ERR_WEB_AUDIO_IR_SIZE: convolver IR exceeds 48,000-frame (1.0 s @ 48 kHz) ceiling"))
+         ((not (fx= sr 48000))
+          (res/Err "ERR_WEB_AUDIO_CONVOLVER_RATE: ConvolverNode requires 48000 Hz sample rate"))
+         ((or (not (finite-p wet)) (f64< wet 0.0) (f64> wet 1.0))
+          (res/Err "ERR_WEB_AUDIO_CONVOLVER_WET: wet mix must be finite in [0.0, 1.0]"))
+         (t (res/Ok t))))
+      ((WAPannerHrtf ndirs nparts az el dist)
+       (cond
+         ((not (or (fx= sr 44100) (fx= sr 48000)))
+          (res/Err "ERR_WEB_AUDIO_PANNER_RATE: PannerNode HRTF requires 44100 or 48000 Hz"))
+         ((or (fx< ndirs 1) (fx> ndirs 128))
+          (res/Err "ERR_WEB_AUDIO_PANNER_DIRS: HRTF n-dirs must be in 1..128"))
+         ((not (or (fx= nparts 1) (fx= nparts 2) (fx= nparts 4)))
+          (res/Err "ERR_WEB_AUDIO_PANNER_PARTS: HRTF n-parts must be 1, 2, or 4"))
+         ((not (and (finite-p az) (finite-p el) (finite-p dist) (f64-ge dist 0.25)))
+          (res/Err "ERR_WEB_AUDIO_PANNER_COORDS: non-finite or < 0.25 m HRTF coordinates"))
+         (t (res/Ok t))))))
+
+  ;; Validate all nodes in `ns` against their bounds and stability requirements.
+  (def- validate-all-nodes ((sr i64) (ns (list WebAudioNode))) -> (res/Result bool str)
+    (if (null ns) (res/Ok t)
+      (match (validate-node-spec sr (car ns))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (validate-all-nodes sr (cdr ns))))))
+
+  ;; Maximum upstream latency over input IDs `ins`.
+  (def- max-in-lat ((ins (list i64)) (lm (map i64 i64)) (acc i64)) -> i64
+    (if (null ins) acc
+      (let* ((id (car ins))
+             (l (if (fx= id -1) 0 (or (map-get lm id) 0))))
+        (max-in-lat (cdr ins) lm (if (fx> l acc) l acc)))))
+
+  ;; Compute per-node cumulative path latency across topological order `ord`.
+  (def- compute-latencies ((ord (list i64)) (nm (map i64 WebAudioNode)) (lm (map i64 i64))) -> (map i64 i64)
+    (if (null ord) lm
+      (let* ((nid (car ord))
+             (nd (get nm nid))
+             (in-l (max-in-lat (webaudionode-inputs nd) lm 0))
+             (tot (fx+ in-l (node-own-latency (webaudionode-kind nd)))))
+        (compute-latencies (cdr ord) nm (put lm nid tot)))))
+
+  ;; ---- Subgraph Lowering (`audio_rt.graph`) & Multi-Stage Scheduling ----
+
+  ;; Mutable accumulator state while constructing one stereo `audio_rt.graph` subgraph.
+  (struct SubAcc
+    (next-gid i64)
+    (next-pid i64)
+    (next-bid i64)
+    (params (list gr/GParam))
+    (banks (list gr/GBank))
+    (gnodes (list gr/GNode))
+    (port-map (map i64 i64)))
+
+  ;; Resolve a stereo input source (`-1` or outside-run node -> `GIn 0/1`, else `GNodePort gid 0/1`).
+  (def- resolve-stereo-in ((src-id i64) (pmap (map i64 i64))) -> (list gr/GPort)
+    (if (has pmap src-id)
+      (let ((gid (get pmap src-id)))
+        (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))
+      (list (gr/GIn 0) (gr/GIn 1))))
+
+  ;; Concatenate resolved stereo ports for multiple fan-in sources.
+  (def- collect-fan-in ((ins (list i64)) (pmap (map i64 i64)) (acc (list gr/GPort))) -> (list gr/GPort)
+    (if (null ins) acc
+      (collect-fan-in (cdr ins) pmap (append acc (resolve-stereo-in (car ins) pmap)))))
+
+  ;; If `nd` has >= 2 inputs, insert an `NMix` bus sum node first; return `(acc1 . stereo-in-ports)`.
+  (def- prepare-node-ins ((acc SubAcc) (nd WebAudioNode)) -> (pair SubAcc (list gr/GPort))
+    (let ((ins (webaudionode-inputs nd))
+          (pm (subacc-port-map acc)))
+      (if (fx<= (len ins) 1)
+        (cons acc (resolve-stereo-in (car ins) pm))
+        (let* ((gid (subacc-next-gid acc))
+               (ports (collect-fan-in ins pm nil))
+               (mn (gr/make-gnode gid (cat (webaudionode-name nd) "_mix") (gr/NMix (len ins) 2) ports))
+               (acc1 (make-subacc (fx+ gid 1) (subacc-next-pid acc) (subacc-next-bid acc)
+                                  (subacc-params acc) (subacc-banks acc)
+                                  (append (subacc-gnodes acc) (list mn)) pm)))
+          (cons acc1 (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))))))
+
+  ;; Append one graph-lowerable Web Audio node (`Gain`/`Biquad`/`IIR`/`Compressor`) into `SubAcc`.
+  (def- add-graph-node ((sr i64) (acc SubAcc) (nd WebAudioNode)) -> (res/Result SubAcc str)
+    (let* ((prep (prepare-node-ins acc nd))
+           (a0 (car prep))
+           (in-ports (cdr prep))
+           (nid (webaudionode-id nd))
+           (nm (webaudionode-name nd))
+           (gid (subacc-next-gid a0))
+           (pid (subacc-next-pid a0))
+           (bid (subacc-next-bid a0))
+           (ps (subacc-params a0))
+           (bs (subacc-banks a0))
+           (gs (subacc-gnodes a0))
+           (pm (put (subacc-port-map a0) nid gid)))
+      (match (webaudionode-kind nd)
+        ((WAGain g)
+         (let ((p0 (gr/make-gparam pid (cat nm "_gain") 0.0 4.0 g 0.0))
+               (gn (gr/make-gnode gid nm (gr/NGain 2 pid) in-ports)))
+           (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 1) bid (append ps (list p0)) bs (append gs (list gn)) pm))))
+        ((WABiquad bt f q gdb)
+         (match (biquad-rbj-coeffs bt sr f q gdb)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sos)
+            (let ((b0 (gr/make-gbank bid (cat nm "_bq") 1 nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
+                  (gn (gr/make-gnode gid nm (gr/NBiquad 2 1 bid) in-ports)))
+              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (append bs (list b0)) (append gs (list gn)) pm))))))
+        ((WAIir ff fb)
+         (match (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sos)
+            (let* ((nsec (fx/ (len sos) 5))
+                   (b0 (gr/make-gbank bid (cat nm "_iir") nsec nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
+                   (gn (gr/make-gnode gid nm (gr/NBiquad 2 nsec bid) in-ports)))
+              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (append bs (list b0)) (append gs (list gn)) pm))))))
+        ((WACompressor thr-db rat atk-s rel-s mk-db la)
+         (let* ((thr (clamp64 (mp/pow 10.0 (f64/ thr-db 20.0)) 0.001 1.0))
+                (mk (clamp64 (mp/pow 10.0 (f64/ mk-db 20.0)) 0.1 16.0))
+                (atk (clamp64 (mp/exp (f64/ -1.0 (f64* atk-s (f64 sr)))) 0.0 0.9999))
+                (rel (clamp64 (mp/exp (f64/ -1.0 (f64* rel-s (f64 sr)))) 0.0 0.9999))
+                (la-cap (next-pow2 (fx+ la 1) 4))
+                (p0 (gr/make-gparam pid (cat nm "_thr") 0.001 1.0 thr 0.0))
+                (p1 (gr/make-gparam (fx+ pid 1) (cat nm "_rat") 1.0 100.0 rat 0.0))
+                (p2 (gr/make-gparam (fx+ pid 2) (cat nm "_atk") 0.0 0.9999 atk 0.0))
+                (p3 (gr/make-gparam (fx+ pid 3) (cat nm "_rel") 0.0 0.9999 rel 0.0))
+                (p4 (gr/make-gparam (fx+ pid 4) (cat nm "_mk") 0.1 16.0 mk 0.0))
+                (gn (gr/make-gnode gid nm (gr/NComp 2 la-cap la pid (fx+ pid 1) (fx+ pid 2) (fx+ pid 3) (fx+ pid 4))
+                                   in-ports)))
+           (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 5) bid
+                                (append ps (list p0 p1 p2 p3 p4)) bs (append gs (list gn)) pm))))
+        (_ (res/Err "ERR_WEB_AUDIO_STAGE: unexpected standalone node inside graph subgraph")))))
+
+  ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc`.
+  (def- build-subacc ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
+    (if (null run) (res/Ok acc)
+      (match (add-graph-node sr acc (car run))
+        ((res/Err e) (res/Err e))
+        ((res/Ok a1) (build-subacc sr (cdr run) a1)))))
+
+  ;; Collect node IDs of a run in order.
+  (def- run-ids ((run (list WebAudioNode)) (acc (list i64))) -> (list i64)
+    (if (null run) (reverse acc) (run-ids (cdr run) (cons (webaudionode-id (car run)) acc))))
+
+  ;; Lower one contiguous `audio_rt.graph` run into a `WebAudioStage`.
+  (def- lower-graph-stage ((gname str) (sidx i64) (sr i64) (mf i64) (fused bool)
+                           (run (list WebAudioNode))) -> (res/Result WebAudioStage str)
+    (match (build-subacc sr run (make-subacc 0 0 0 nil nil nil (map)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok acc)
+       (let* ((last-id (webaudionode-id (car (reverse run))))
+              (out-gid (get (subacc-port-map acc) last-id))
+              (sname (cat "adsp_" gname "_s" (str sidx)))
+              (grph (gr/make-graph sname mf 2 2 (list sr) 7 64 64 fused 67108864
+                                   (subacc-params acc) (subacc-banks acc)
+                                   (subacc-gnodes acc)
+                                   (list (gr/GNodePort out-gid 0) (gr/GNodePort out-gid 1)))))
+         (match (lo/lower-graph grph)
+           ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_LOWER: " e)))
+           ((res/Ok prog)
+            (res/Ok (make-webaudiostage (StageGraph) sname (run-ids run nil)
+                                        (sc/program-latency prog) prog))))))))
+
+  ;; Schedule a standalone `ConvolverNode` or `PannerNode` HRTF stage as an audited `sc/Program`.
+  (def- lower-standalone-stage ((sr i64) (fused bool) (nd WebAudioNode)) -> (res/Result WebAudioStage str)
+    (let ((nid (webaudionode-id nd)) (nm (webaudionode-name nd)))
+      (match (webaudionode-kind nd)
+        ((WAConvolver _ _ _)
+         (let* ((p (kw4/w4-conv-reverb-dynamic fused))
+                (vs (sc/program-violations p)))
+           (if (null vs)
+             (res/Ok (make-webaudiostage (StageConvolver) nm (list nid) (sc/program-latency p) p))
+             (res/Err (cat "ERR_WEB_AUDIO_CONVOLVER: " (car vs))))))
+        ((WAPannerHrtf ndirs nparts _ _ _)
+         (let* ((p (nsp/binaural-hrtf-program sr ndirs nparts fused))
+                (vs (sc/program-violations p)))
+           (if (null vs)
+             (res/Ok (make-webaudiostage (StagePannerHrtf) nm (list nid) (sc/program-latency p) p))
+             (res/Err (cat "ERR_WEB_AUDIO_PANNER: " (car vs))))))
+        (_ (res/Err "ERR_WEB_AUDIO_STAGE: expected standalone stage node")))))
+
+  ;; Partition topologically ordered nodes into maximal contiguous graph runs + standalone stages.
+  (def- schedule-stages ((gname str) (sr i64) (mf i64) (fused bool)
+                         (ord (list i64)) (nm (map i64 WebAudioNode))
+                         (cur-run (list WebAudioNode)) (sidx i64)
+                         (stages (list WebAudioStage))) -> (res/Result (list WebAudioStage) str)
+    (if (null ord)
+      (if (null cur-run)
+        (res/Ok (reverse stages))
+        (match (lower-graph-stage gname sidx sr mf fused (reverse cur-run))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st) (res/Ok (reverse (cons st stages))))))
+      (let ((nd (get nm (car ord))))
+        (if (is-graph-node-p (webaudionode-kind nd))
+          (schedule-stages gname sr mf fused (cdr ord) nm (cons nd cur-run) sidx stages)
+          (let ((flushed
+                  (if (null cur-run)
+                    (res/Ok (cons sidx stages))
+                    (match (lower-graph-stage gname sidx sr mf fused (reverse cur-run))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok gst) (res/Ok (cons (fx+ sidx 1) (cons gst stages))))))))
+            (match flushed
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (match (lower-standalone-stage sr fused nd)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok sst)
+                  (schedule-stages gname sr mf fused (cdr ord) nm nil
+                                   (fx+ (car pr) 1) (cons sst (cdr pr))))))))))))
+
+  ;; Validate and lower a Web Audio DAG into a topological multi-stage `WebAudioSchedule` with exact
+  ;; path-latency accounting and Schur-Cohn / cycle / IR-size / DAG-size enforcement.
+  (def web-audio-lower-graph ((g WebAudioGraph)) -> (res/Result WebAudioSchedule str)
+    (match (web-audio-topo-order g)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ord)
+       (match (validate-all-nodes (webaudiograph-sample-rate g) (webaudiograph-nodes g))
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (match (index-nodes (webaudiograph-nodes g) (map) nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok nm)
+             (let* ((lm (compute-latencies ord nm (map)))
+                    (tot-lat (or (map-get lm (webaudiograph-output-node g)) 0)))
+               (match (schedule-stages (webaudiograph-name g) (webaudiograph-sample-rate g)
+                                       (webaudiograph-max-frames g) (webaudiograph-fused g)
+                                       ord nm nil 0 nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok stages)
+                  (res/Ok (make-webaudioschedule (webaudiograph-name g) (webaudiograph-sample-rate g)
+                                                 (webaudiograph-max-frames g) (webaudiograph-fused g)
+                                                 ord lm tot-lat stages))))))))))))
+
+  ;; ---- Audited Wasm32 SIMD128 Emission ----
+
+  ;; Emit and independently audit Wasm32 SIMD128 binaries for every stage in `stages`.
+  (def- compile-stages-wasm ((stages (list WebAudioStage)) (shared bool) (acc (list WebAudioWasmStage)))
+      -> (res/Result (list WebAudioWasmStage) str)
+    (if (null stages) (res/Ok (reverse acc))
+      (let* ((st (car stages))
+             (prog (webaudiostage-program st))
+             (pvs (sc/program-violations prog)))
+        (if (not (null pvs))
+          (res/Err (cat "ERR_WEB_AUDIO_PROG: " (webaudiostage-name st) ": " (car pvs)))
+          (match (ew/emit-wasm prog shared)
+            ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_WASM_EMIT: " (webaudiostage-name st) ": " e)))
+            ((res/Ok bytes)
+             (let ((avs (wa/audit-wasm prog shared bytes)))
+               (if (not (null avs))
+                 (res/Err (cat "ERR_WEB_AUDIO_WASM_AUDIT: " (webaudiostage-name st) ": " (car avs)))
+                 (compile-stages-wasm
+                   (cdr stages) shared
+                   (cons (make-webaudiowasmstage (webaudiostage-kind st) (webaudiostage-name st)
+                                                 (webaudiostage-latency st) prog bytes t)
+                         acc))))))))))
+
+  ;; Emit and independently `wasm_audit`-verify Wasm32 SIMD128 binaries for every stage in `sched`.
+  (def web-audio-compile-wasm ((sched WebAudioSchedule) (shared bool))
+      -> (res/Result (list WebAudioWasmStage) str)
+    (if (webaudioschedule-fused sched)
+      (res/Err "ERR_WEB_AUDIO_WASM_PROFILE: Wasm32 SIMD128 requires unfused profile (fused = nil)")
+      (compile-stages-wasm (webaudioschedule-stages sched) shared nil))))
