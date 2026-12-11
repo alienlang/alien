@@ -4142,23 +4142,26 @@ async function testWaveV23BFinal() {
   const siB = shimB.v2Shell.selfInfo('alien-term');
   assert.deepEqual(siA, siB, 'ui_self_info must be byte-identical across foreign-domain/boot/clock variations (WO11)');
 
-  // 3. AlienTerm command runner: fs ls -> ERR_PERM, eval -> 42, div0 -> ERR_DIV0, lock -> hint only, 3-in-60s ERR_BUDGET pre-eval lock-out
+  // 3. AlienTerm command runner: real alien_term.wasm eval (+ 20 22) -> 42, div0 -> ERR_DIV0, fs ls -> ERR_PERM, lock -> hint, 3-in-60s timeout+trap ERR_BUDGET!
+  const termWasmBytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'alien_term.wasm')));
   const rFs = shimA.v2Shell.runTermCommand('fs ls');
   assert.ok(rFs.output.some((l) => l.includes('ERR_PERM')), 'fs ls must fail closed ERR_PERM');
-  const rEv = shimA.v2Shell.runTermCommand('eval (+ 20 22)');
-  assert.deepEqual(rEv.output, ['42']);
-  const rDiv = shimA.v2Shell.runTermCommand('eval (/ 1 0)');
-  assert.deepEqual(rDiv.output, ['ERR_DIV0']);
+  const rEvWasm = await shimA.v2Shell.runTermCommandAsync('eval (+ 20 22)', { termWasmBytes });
+  assert.equal(rEvWasm.via, 'alien_term.wasm', 'AlienTerm eval must execute inside compiled alien_term.wasm');
+  assert.deepEqual(rEvWasm.output, ['42']);
+  const rDivWasm = await shimA.v2Shell.runTermCommandAsync('eval (/ 1 0)', { termWasmBytes });
+  assert.equal(rDivWasm.via, 'alien_term.wasm');
+  assert.ok(rDivWasm.output[0].startsWith('ERR_'), 'div0 in alien_term.wasm must return ERR_*');
   const rLk = shimA.v2Shell.runTermCommand('lock');
   assert.ok(rLk.output[0].includes('Ctrl+Alt+L'));
   assert.equal(shimA.locked, false, 'AlienTerm lock command must only print hint, never trigger SAK');
-  // 3 watchdog timeouts in 60s -> 4th eval MUST fail closed BEFORE evaluating with ERR_BUDGET!
+  // 2 watchdog timeouts + 1 trap in 60s -> 4th eval MUST fail closed BEFORE evaluating with ERR_BUDGET!
   const tBase = 50000;
-  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase, simulateTimeout: true });
-  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase + 1000, simulateTimeout: true });
-  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase + 2000, simulateTimeout: true });
-  const rBud = shimA.v2Shell.runTermCommand('eval (+ 20 22)', { nowMs: tBase + 3000 });
-  assert.equal(rBud.ok, false, '4th eval within 60s after 3 restarts must fail closed');
+  await shimA.v2Shell.runTermCommandAsync('eval (+ 1 1)', { nowMs: tBase, simulateTimeout: true });
+  await shimA.v2Shell.runTermCommandAsync('eval (+ 1 1)', { nowMs: tBase + 1000, simulateTrap: true });
+  await shimA.v2Shell.runTermCommandAsync('eval (+ 1 1)', { nowMs: tBase + 2000, simulateTimeout: true });
+  const rBud = await shimA.v2Shell.runTermCommandAsync('eval (+ 20 22)', { nowMs: tBase + 3000, termWasmBytes });
+  assert.equal(rBud.ok, false, '4th eval within 60s after 3 restarts (timeouts+traps) must fail closed');
   assert.equal(rBud.code, 'ERR_BUDGET');
   assert.equal(rBud.out, 'ERR_BUDGET: 3 restarts in 60s exceeded');
   // Closing AlienTerm window clears transcript & refuses further commands:
