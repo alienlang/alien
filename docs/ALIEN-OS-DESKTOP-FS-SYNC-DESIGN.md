@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell Persistent AlienFS and Cross-Node Merkle Space Sync over AlienNet
 
-Status: draft v9, under design review.
+Status: Approved v9 (3/3 unanimous adversarial design review; implemented in `51eeefd1a` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](ALIEN-OS-DESKTOP-FS-SYNC-V2-DESIGN.md) Approved v3.3).
 Target Project: AlienOS (`T3-Wasm` Desktop Shell + `T2`/`T3-HW` Verified Sync)
 Companion Specifications:
 - [AlienFS and Proven Access Specification](ALIEN-FS-PROVEN-ACCESS-DESIGN.md)

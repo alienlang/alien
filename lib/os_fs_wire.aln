@@ -528,8 +528,8 @@
     (cond
       ((or (fx< chunk-size 64) (not (os-fs-pow2-p chunk-size)))
        (res/Err "ERR_ARG: invalid chunk_size"))
-      ((fx= (len payload) 0)
-       (let ((c0 (os-fs-leaf-cid ""))) (res/Ok (cons c0 (list (cons c0 (cons 0 "")))))))
+      ((fx<= (len payload) chunk-size)
+       (let ((c0 (os-fs-leaf-cid payload))) (res/Ok (cons c0 (list (cons c0 (cons 0 payload)))))))
       (t
        (let ((lv0 (chunk-leaves-loop payload 0 (len payload) chunk-size nil nil)))
          (res/Ok (reduce-merkle-tree (car lv0) (cdr lv0)))))))

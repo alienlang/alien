@@ -1208,7 +1208,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "37e9ea6d0b4b0eff1e94f5b02af10af9eaa80c027b11807457df9c20d1ffa864")
+  "c84833d8abc34dae66fb426d06c650f3d4fc2cea5119b9f3b8458c3b3f9e4b27")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
@@ -1304,6 +1304,57 @@
         (and (equal (ej/ej-step4-below-floor-code t t) "ERR_RO") (equal (ej/ej-step4-below-floor-code nil t) "ERR_STALE")))
       (cons "device-scoped fs-quiesce fence blocks replacement reattach until verified drain/reset"
         (and (not (ej/ej-quiesce-can-attach-p qf "dev-nor-0" nil)) (ej/ej-quiesce-can-attach-p qf "dev-nor-0" t)))) 0)))
+
+;; End-to-end live executor tests for inline v4.13 guards in lib/os_fs_flash_hal.aln & lib/os_hal_flash_ej.aln.
+(def- live-v413-executor-tests ((nand bool)) -> i64 !io
+  (let* ((d0 (rw-dev nand))
+         (eb (ej/ej-block-bytes (ej/ejexec-geometry (raw/flashdevice-exec d0))))
+         (pu (ej/ejgeometry-unit (ej/ejexec-geometry (raw/flashdevice-exec d0))))
+         (oc0 (ej/ejexec-op-count (raw/flashdevice-exec d0)))
+         (sc0 (ej/ejexec-step-count (raw/flashdevice-exec d0)))
+         (rot0 (ej/ejexec-rotations (raw/flashdevice-exec d0)))
+         ;; 1. MountedRw direct write to provisioning-blank (erase_gen=1 FRESH) key block 2 -> ERR_KIND, 0 bus/journal I/O
+         (w-prov (raw/flash-cmd-write d0 (fx* 2 eb) (s/repeat "K" pu)))
+         ;; 2. MountedRw straddling write across block 1 -> block 2 -> ERR_KIND BEFORE touching block 1
+         (w-strad (raw/flash-cmd-write d0 (fx- (fx* 2 eb) pu) (s/repeat "S" (fx* 2 pu))))
+         ;; 3. MountedRw flash-cmd-write-key-block without prior session erase -> ERR_KIND, 0 bus/journal I/O
+         (w-noperm (raw/flash-cmd-write-key-block d0 0 (s/repeat "P" pu)))
+         ;; 4. Session INTENT->DONE erase of key block 2 grants single-use write permit; 1st write succeeds, 2nd fails ERR_KIND
+         (er2 (raw/flash-cmd-erase d0 2))
+         (d-er2 (car er2))
+         (w-ok (raw/flash-cmd-write-key-block d-er2 0 (s/repeat "V" pu)))
+         (d-ok (car w-ok))
+         (w-reuse (raw/flash-cmd-write-key-block d-ok 0 (s/repeat "W" pu)))
+         ;; 5. Failed flash-quiesce (flush-fail) latches device-scoped QuiesceFence blocking flash-open-ro until power-cut reset
+         (q-fail (raw/flash-quiesce (flt d0 (mkf "flush-fail" 0 -1))))
+         (q-reopen (raw/flash-open-ro (car q-fail)))
+         (q-reset (res/ok-val (raw/flash-dev-power-cut (car q-fail))))
+         (q-after (raw/flash-open-ro q-reset)))
+    (checks (if nand "live v4.13 inline guards (NAND)" "live v4.13 inline guards (NOR)") (list
+      (cons "live MountedRw write to provisioning-blank key block 2 fails ERR_KIND (not issued) with zero bus/journal steps"
+        (and (res/err-p (cdr w-prov)) (equal (raw/flashfailure-token (res/err-err (cdr w-prov))) "ERR_KIND")
+             (equal (raw/flash-write-error (res/err-err (cdr w-prov))) "ERR_NOT_ISSUED: ERR_KIND")
+             (fx= (ej/ejexec-op-count (raw/flashdevice-exec (car w-prov))) oc0)
+             (fx= (ej/ejexec-step-count (raw/flashdevice-exec (car w-prov))) sc0)
+             (fx= (ej/ejexec-rotations (raw/flashdevice-exec (car w-prov))) rot0)))
+      (cons "live MountedRw straddling write across blocks 1..2 fails ERR_KIND before touching block 1"
+        (and (res/err-p (cdr w-strad)) (equal (raw/flashfailure-token (res/err-err (cdr w-strad))) "ERR_KIND")
+             (equal (raw/flash-write-error (res/err-err (cdr w-strad))) "ERR_NOT_ISSUED: ERR_KIND")
+             (fx= (ej/ejexec-op-count (raw/flashdevice-exec (car w-strad))) oc0)
+             (fx= (ej/ejexec-step-count (raw/flashdevice-exec (car w-strad))) sc0)))
+      (cons "live flash-cmd-write-key-block without prior session erase fails ERR_KIND with zero I/O"
+        (and (res/err-p (cdr w-noperm)) (equal (raw/flashfailure-token (res/err-err (cdr w-noperm))) "ERR_KIND")
+             (equal (raw/flash-write-error (res/err-err (cdr w-noperm))) "ERR_NOT_ISSUED: ERR_KIND")
+             (fx= (ej/ejexec-op-count (raw/flashdevice-exec (car w-noperm))) oc0)))
+      (cons "live session INTENT->DONE erase on block 2 permits one flash-cmd-write-key-block and consumes permit"
+        (and (res/ok-p (cdr er2)) (fx= (ej/ej-meta-gen (raw/flash-dev-replay d-er2) 2) 2)
+             (res/ok-p (cdr w-ok))
+             (res/err-p (cdr w-reuse)) (equal (raw/flashfailure-token (res/err-err (cdr w-reuse))) "ERR_KIND")
+             (equal (raw/flash-write-error (res/err-err (cdr w-reuse))) "ERR_NOT_ISSUED: ERR_KIND")))
+      (cons "live failed flash-quiesce latches device QuiesceFence blocking flash-open-ro until verified power-cut reset"
+        (and (res/err-p (cdr q-fail))
+             (res/err-p (cdr q-reopen)) (equal (raw/flashfailure-token (res/err-err (cdr q-reopen))) "ERR_FLASH_RO")
+             (res/ok-p (cdr q-after))))) 0)))
 
 ;; Mechanically compute the transitive import closure of a list of lib/<mod>.aln entry points.
 (def- scan-imports-forms ((fs any) (acc (list str))) -> (list str)
@@ -1464,7 +1515,9 @@
        (let ((f (fx+ (compile-adapter)
                   (fx+ (r3-wear-and-zero-tests)
                     (fx+ (v413-runtime-tests)
-                      (fx+ (record-tests)
+                      (fx+ (live-v413-executor-tests nil)
+                        (fx+ (live-v413-executor-tests t)
+                          (fx+ (record-tests)
                         (fx+ (replay-tests nil)
                           (fx+ (replay-tests t)
                             (fx+ (witness-tests)
@@ -1481,7 +1534,7 @@
                                                   (fx+ (reclaim-tests)
                                                     (fx+ (evidence-tests nil)
                                                       (fx+ (evidence-tests t)
-                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))))
+                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))))))
          (cond
            ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
            ((or req-fl req-kvm req-fp req-sil req-qemu)
