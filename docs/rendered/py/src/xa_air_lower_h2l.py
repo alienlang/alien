@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1281,10 +1281,25 @@ def xa_air_h2l_emit_trap_blk(bname, trap_kind, src, st):
     __th_2 = xa_air_h2l_open_blk(bname, None, ["cold"], __th_1)
     return xa_air_h2l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), trap_kind]], src, None), __th_2)
 
+# True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap).
+def xa_air_h2l_all_fix_vec_p(v, i, n):
+    if (i >= n):
+        return True
+    else:
+        e = al_vec_ref(v, i)
+        if (numberp(e) and
+            (f64p(e) is None) and
+            (e >= -1152921504606846976) and
+            (e <= 1152921504606846975)):
+            return xa_air_h2l_all_fix_vec_p(v, al_wrap((i + 1)), n)
+        else:
+            return None
+
 # Fact / kind helpers for H->L
 # Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-# payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
-# payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+# payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+# payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+# length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
 def xa_air_h2l_build_data_kinds(data, acc):
     if (data is None):
         return acc
@@ -1298,6 +1313,19 @@ def xa_air_h2l_build_data_kinds(data, acc):
                             (
                                 lambda acc1:
                                     (xa_sb_put(("$s:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "string") and al_truthy(pl_p) and stringp(nth(2, d)) and (al_len(nth(2, d)) <= 32)) else (xa_sb_put(("$f:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "f64") and al_truthy(pl_p) and f64p(nth(2, d))) else ((
+                                        lambda v:
+                                            (
+                                                lambda vn:
+                                                    (
+                                                        lambda acc2:
+                                                            (
+                                                                xa_sb_put(("$vf:" + nth(0, d)), True, acc2)
+                                                                if al_truthy(xa_air_h2l_all_fix_vec_p(v, 0, vn))
+                                                                else acc2
+                                                            )
+                                                    )(xa_sb_put(("$vl:" + nth(0, d)), vn, acc1))
+                                            )(al_len(v))
+                                    )(nth(2, d)) if (al_equal(k, "vec") and al_truthy(pl_p) and vecp(nth(2, d))) else ((
                                         lambda nv:
                                             (
                                                 lambda u64:
@@ -1313,7 +1341,7 @@ def xa_air_h2l_build_data_kinds(data, acc):
                                                             )(xa_sb_put(("$i:" + nth(0, d)), i64v, acc1))
                                                     )(((u64 - 18446744073709551616) if (u64 >= 9223372036854775808) else u64))
                                             )((nv % 18446744073709551616))
-                                    )(nth(2, d)) if (al_equal(k, "bigint") and al_truthy(pl_p) and numberp(nth(2, d)) and (f64p(nth(2, d)) is None)) else acc1)))
+                                    )(nth(2, d)) if (al_equal(k, "bigint") and al_truthy(pl_p) and numberp(nth(2, d)) and (f64p(nth(2, d)) is None)) else acc1))))
                             )(xa_sb_put(nth(0, d), k, acc))
                     )(pairp(tail(tail(d))))
             )(str(nth(1, d)))

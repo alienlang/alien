@@ -2962,8 +2962,13 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
 fn xa_air_rt_step_expr_simd(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
     if (hd == "vload") {
         xa_air_rt_eval_args(sym("vload"), xa_air_rt_parse_ty(nth(1, form)), vec![nth(2, form), nth(3, form)], None, kstk, st)
-    } else if ((hd == "vadd") || (hd == "vmul") || (hd == "veq") || (hd == "vgt") || (hd == "vor")) {
-        xa_air_rt_eval_args(sym("vbin"), (if (hd == "vadd") { "v.add" } else { (if (hd == "vmul") { "v.mul" } else { (if (hd == "vor") { "v.or" } else { (if (hd == "vgt") { "v.cmpgt" } else { "v.cmpeq" }) }) }) }), vec![nth(1, form), nth(2, form)], None, kstk, st)
+    } else if ((hd == "vadd") ||
+        (hd == "vmul") ||
+        (hd == "veq") ||
+        (hd == "vgt") ||
+        (hd == "vor") ||
+        (hd == "vxor")) {
+        xa_air_rt_eval_args(sym("vbin"), (if (hd == "vadd") { "v.add" } else { (if (hd == "vmul") { "v.mul" } else { (if (hd == "vor") { "v.or" } else { (if (hd == "vxor") { "v.xor" } else { (if (hd == "vgt") { "v.cmpgt" } else { "v.cmpeq" }) }) }) }) }), vec![nth(1, form), nth(2, form)], None, kstk, st)
     } else if (hd == "vfma") {
         xa_air_rt_eval_args(sym("vfma"), None, vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     } else if (hd == "vbcast") {

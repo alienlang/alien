@@ -4883,7 +4883,8 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(hd, "vmul") ||
     al_equal(hd, "veq") ||
     al_equal(hd, "vgt") ||
-    al_equal(hd, "vor")) {
+    al_equal(hd, "vor") ||
+    al_equal(hd, "vxor")) {
     return xa_air_rt_eval_args(
       al_sym("vbin"),
       [&]() -> AlVal {
@@ -4893,6 +4894,8 @@ inline std::string al_string_downcase(std::string s) {
           return "v.mul";
         } else if (al_equal(hd, "vor")) {
           return "v.or";
+        } else if (al_equal(hd, "vxor")) {
+          return "v.xor";
         } else if (al_equal(hd, "vgt")) {
           return "v.cmpgt";
         } else {

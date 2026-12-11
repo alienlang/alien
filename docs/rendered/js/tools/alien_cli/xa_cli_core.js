@@ -2497,17 +2497,20 @@ function xacTakeAppleVer(flag, rest, opts, key) {
   }
 }
 
-/** Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values. */
+/** Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes. */
 /** @param {string} flag @param {XacStrList} rest @param {XacOpts} opts @param {string} key @returns {XacResult<unknown>} */
 function xacTakeLinkArg(flag, rest, opts, key) {
   if ((rest === null)) {
     return cons(null, ("missing value for " + flag));
   } else {
     const val = head(rest);
+    const c0 = ((al_len(val) > 0n) ? al_at(val, 0n) : -1n);
     if (((al_len(val) === 0n) || al_truthy(xacHasBadPathCtrlP(val)))) {
       return cons(null, ("invalid " + flag + " value (empty or contains control characters)"));
-    } else if ((al_at(val, 0n) === 45n)) {
+    } else if ((c0 === 45n)) {
       return cons(null, ("invalid " + flag + " value: " + val + " (leading '-' is forbidden)"));
+    } else if ((al_equal(flag, "--link-lib") && ((c0 === 47n) || (c0 === 92n) || (c0 === 64n)))) {
+      return cons(null, ("invalid --link-lib value: " + val + " (leading '/', '\\', or '@' is forbidden)"));
     } else {
       const prev = al_map_get_or(opts, key, null);
       return xacParseArgsLoop(tail(rest), mapPut(opts, key, cons(val, prev)));

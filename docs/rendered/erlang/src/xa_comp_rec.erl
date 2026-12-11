@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 248 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 251 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_push_field/2, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_parse/1, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_cwh_plain_kind/0, xa_cwh_plain_k_p/1, xa_cwh_sat_p/2, xa_cwh_elig/5, xa_cwh_elig_p/2, xa_cwh_guards/3, xa_cwh_zip_guards/3, xa_cwh_note/3, xa_cwh_merge/10, xa_cwh_pass/7, xa_cwh_solve/5, xa_cwh_prune/5, xa_cwh_keep/3, xa_cwh_seeds/5, xa_cwh_seed_params/7, xa_cwh_apply_defs/4, xa_cwh_map_facts/3, xa_cwh_wrap_plain/3, xa_cwh_wrap_plain_loop/3, xa_air_opt_gvn_filter_store/4, xa_air_opt_l_fn_post/1, xa_air_opt_l_fns_pre_loop/2, xa_air_ptw_post_fns/2, xa_air_dp_sar_exact/2, xa_air_opt_loop_short_trip_p/4, xa_air_ptw_mod_pass/2, xa_be_x64_sw_fallthrough_ret/7, xa_air_opt_l_match_sar3_add/4, xa_air_dp_ult_nonneg_add_p/5]).
 
@@ -2624,6 +2624,19 @@ xa_air_ptw_trap_rt_p(Rtn) ->
         false -> nil
     end.
 
+%% Pure read-only zero-alloc-on-return runtime callees safe inside `<fn>__pwf` twins (cannot allocate or trigger GC on
+%% any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
+%% structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
+% local
+xa_air_ptw_ro_rt_p(Rtn) ->
+    (is_list(Rtn) andalso
+        ((Rtn =:= "rt_b_u8_vec_ref") orelse
+            (Rtn =:= "rt_b_i32_vec_ref") orelse
+            (Rtn =:= "rt_b_char_code_at") orelse
+            (Rtn =:= "rt_b_u8_vec_eq_range") orelse
+            (Rtn =:= "rt_b_car") orelse
+            (Rtn =:= "rt_b_cdr"))).
+
 % local
 xa_air_ptw_fbip_rt_p(Rtn) ->
     K = xa_air_pwf_rt_kind(Rtn),
@@ -2805,7 +2818,9 @@ xa_air_ptw_scan_insts(Insts, I, N, Callees) ->
                 true -> xa_air_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Callees);
                 false -> case (Op =:= "call.rt") of
                     true -> Rtn = xa_air_v_callee_name(Args),
-                    case (al_truthy(xa_air_ptw_trap_rt_p(Rtn)) orelse al_truthy(xa_air_ptw_fbip_rt_p(Rtn))) of
+                    case (al_truthy(xa_air_ptw_trap_rt_p(Rtn)) orelse
+                        al_truthy(xa_air_ptw_fbip_rt_p(Rtn)) orelse
+                        al_truthy(xa_air_ptw_ro_rt_p(Rtn))) of
                         true -> xa_air_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Callees);
                         false -> [nil]
                     end;
@@ -4027,6 +4042,233 @@ xa_air_ptw_expand_cold_fbox(Blk, B, Sk, BSt, Uses) ->
             [B0 | [B1, B2, B2b, B3, B4]]
     end.
 
+%% Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+%% AIR-L matching `rt_w1f_u8_set_word` bit-for-bit (unsigned bounds -> `bounds` trap, non-fixnum val -> `int` trap).
+% local
+xa_air_ptw_u8w_store_insts(Width, VOp, VBi, VIv, Fs) ->
+    VT1 = xa_air_ptw_nm("wt1", Fs),
+    VS1 = xa_air_ptw_nm("ws1", Fs),
+    VT2 = xa_air_ptw_nm("wt2", Fs),
+    VS2 = xa_air_ptw_nm("ws2", Fs),
+    VT3 = xa_air_ptw_nm("wt3", Fs),
+    case (Width =:= 2) of
+        true -> [
+            xa_air_mk_inst([[VT1, "i16"]], "l.trunc", [['imm-type', "i16"], [var, VIv]], nil, nil, nil),
+            xa_air_mk_inst(
+                nil,
+                "l.storex",
+                [['imm-type', "i16"], VOp, [var, VBi], ['imm-i', 1], ['imm-i', 11], [var, VT1]],
+                nil,
+                nil,
+                nil
+            )
+        ];
+        false -> case (Width =:= 4) of
+            true -> [
+                xa_air_mk_inst([[VT1, "i32"]], "l.trunc", [['imm-type', "i32"], [var, VIv]], nil, nil, nil),
+                xa_air_mk_inst(
+                    nil,
+                    "l.storex",
+                    [['imm-type', "i32"], VOp, [var, VBi], ['imm-i', 1], ['imm-i', 11], [var, VT1]],
+                    nil,
+                    nil,
+                    nil
+                )
+            ];
+            false -> [
+                xa_air_mk_inst([[VT1, "i32"]], "l.trunc", [['imm-type', "i32"], [var, VIv]], nil, nil, nil),
+                xa_air_mk_inst(
+                    nil,
+                    "l.storex",
+                    [['imm-type', "i32"], VOp, [var, VBi], ['imm-i', 1], ['imm-i', 11], [var, VT1]],
+                    nil,
+                    nil,
+                    nil
+                ),
+                xa_air_mk_inst([[VS1, "i64"]], "l.shr", [[var, VIv], ['imm-i', 32]], nil, nil, nil),
+                xa_air_mk_inst([[VT2, "i16"]], "l.trunc", [['imm-type', "i16"], [var, VS1]], nil, nil, nil),
+                xa_air_mk_inst(
+                    nil,
+                    "l.storex",
+                    [['imm-type', "i16"], VOp, [var, VBi], ['imm-i', 1], ['imm-i', 15], [var, VT2]],
+                    nil,
+                    nil,
+                    nil
+                ),
+                xa_air_mk_inst([[VS2, "i64"]], "l.shr", [[var, VIv], ['imm-i', 48]], nil, nil, nil),
+                xa_air_mk_inst([[VT3, "i8"]], "l.trunc", [['imm-type', "i8"], [var, VS2]], nil, nil, nil),
+                xa_air_mk_inst(
+                    nil,
+                    "l.storex",
+                    [['imm-type', "i8"], VOp, [var, VBi], ['imm-i', 1], ['imm-i', 17], [var, VT3]],
+                    nil,
+                    nil,
+                    nil
+                )
+            ]
+        end
+    end.
+
+%% Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+%% AIR-L matching `rt_w1f_u8_set_word` error kinds/order (`bounds` on non-fix/OOB `off`, `int` on non-fix `val`).
+% local
+xa_air_ptw_expand_cold_u8w(Blk, B, Sk, BSt, Uses) ->
+    Insts = xa_air_blk_insts(Blk),
+    Term = xa_air_blk_term(Blk),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    case (not ((Sk =:= u8) andalso
+        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold")) andalso
+        al_null(xa_air_blk_params(Blk)) andalso
+        (xa_air_v_ninsts(Insts) =:= 1) andalso
+        (not (Term =:= nil orelse Term =:= [])) andalso
+        (al_str(xa_air_term_op(Term)) =:= "jump") andalso
+        (is_list(Targs) andalso Targs =/= []) andalso
+        al_null(al_cdr(Targs)) andalso
+        (xa_air_v_op_tag(al_car(Targs)) =:= 'blk-ref'))) of
+        true -> nil;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, 0),
+            Args = xa_air_inst_args(Ins),
+            Dst = xa_air_pwf_dst(Ins),
+            Rtn = case ((xa_air_pwf_op(Ins) =:= "call.rt") andalso
+                al_null(xa_air_inst_attrs(Ins)) andalso
+                (xa_list_len(Args) =:= 4) andalso
+                (not (Dst =:= nil orelse Dst =:= []))) of
+                true -> xa_air_v_callee_name(Args);
+                false -> nil
+            end,
+            W = case (Rtn =:= "rt_fbip_u8_vec_set_u16") of
+                true -> 2;
+                false -> case (Rtn =:= "rt_fbip_u8_vec_set_u32") of
+                    true -> 4;
+                    false -> case (Rtn =:= "rt_fbip_u8_vec_set_u56") of
+                        true -> 7;
+                        false -> 0
+                    end
+                end
+            end,
+            Vnm = case (W > 0) of
+                true -> xa_air_pwf_var(al_nth(1, Args));
+                false -> nil
+            end,
+            Jops = xa_air_v_op_arg2(al_car(Targs)),
+            case (not ((W > 0) andalso
+                (not (Vnm =:= nil orelse Vnm =:= [])) andalso
+                (not (BSt =:= nil orelse BSt =:= [])) andalso
+                (maps:get(Vnm, BSt, nil) =:= u8) andalso
+                (xa_air_ptw_use_cnt(Uses, Dst) =:= xa_air_ptw_count_var_ops(Jops, Dst, 0)))) of
+                true -> nil;
+                false ->
+                    VOp = al_nth(1, Args),
+                    IdxOp = al_nth(2, Args),
+                    ValOp = al_nth(3, Args),
+                    Jbn = xa_air_v_op_arg1(al_car(Targs)),
+                    Jargs = xa_air_opt_subst_ops(Jops, al_put(#{}, Dst, VOp), nil),
+                    Fs = al_str(B),
+                    BI1 = xa_air_ptw_nm("wi1", Fs),
+                    BI2 = xa_air_ptw_nm("wi2", Fs),
+                    BCv = xa_air_ptw_nm("wcv", Fs),
+                    BStN = xa_air_ptw_nm("wst", Fs),
+                    BOob = xa_air_ptw_nm("woob", Fs),
+                    BTi = xa_air_ptw_nm("wti", Fs),
+                    VWi = xa_air_ptw_nm("wwi", Fs),
+                    VItg = xa_air_ptw_nm("wit", Fs),
+                    VIok = xa_air_ptw_nm("wik", Fs),
+                    VI = xa_air_ptw_nm("wi", Fs),
+                    VN = xa_air_ptw_nm("wn", Fs),
+                    VOkn = xa_air_ptw_nm("won", Fs),
+                    VLim = xa_air_ptw_nm("wlm", Fs),
+                    VIc = xa_air_ptw_nm("wic", Fs),
+                    VWv = xa_air_ptw_nm("wwv", Fs),
+                    VVtg = xa_air_ptw_nm("wvt", Fs),
+                    VVok = xa_air_ptw_nm("wvk", Fs),
+                    VIv = xa_air_ptw_nm("wiv", Fs),
+                    B0 = xa_air_mk_blk(
+                        B,
+                        xa_air_blk_name(Blk),
+                        nil,
+                        xa_air_list_to_vec(
+                            [
+                                xa_air_mk_inst([[VWi, "i64"]], "l.val.bits", [IdxOp], nil, nil, nil),
+                                xa_air_mk_inst([[VItg, "i64"]], "l.and", [[var, VWi], ['imm-i', 7]], nil, nil, nil),
+                                xa_air_mk_inst([[VIok, "b1"]], "l.eq", [[var, VItg], ['imm-i', 0]], nil, nil, nil)
+                            ]
+                        ),
+                        xa_air_mk_term("br", [[var, VIok], ['blk-ref', BI1, nil], ['blk-ref', BOob, nil]], nil, nil),
+                        ["cold"]
+                    ),
+                    B1 = xa_air_mk_blk(
+                        0,
+                        BI1,
+                        nil,
+                        xa_air_list_to_vec(
+                            [
+                                xa_air_mk_inst([[VI, "i64"]], "l.sar", [[var, VWi], ['imm-i', 3]], nil, nil, nil),
+                                xa_air_mk_inst([[VN, "i64"]], "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], nil, nil, nil),
+                                xa_air_mk_inst([[VOkn, "b1"]], "l.ule", [['imm-i', al_wrap((W - 1))], [var, VN]], nil, nil, nil)
+                            ]
+                        ),
+                        xa_air_mk_term("br", [[var, VOkn], ['blk-ref', BI2, nil], ['blk-ref', BOob, nil]], nil, nil),
+                        ["cold"]
+                    ),
+                    B2 = xa_air_mk_blk(
+                        0,
+                        BI2,
+                        nil,
+                        xa_air_list_to_vec(
+                            [
+                                xa_air_mk_inst([[VLim, "i64"]], "l.sub", [[var, VN], ['imm-i', al_wrap((W - 1))]], nil, nil, nil),
+                                xa_air_mk_inst([[VIc, "b1"]], "l.ult", [[var, VI], [var, VLim]], nil, nil, nil)
+                            ]
+                        ),
+                        xa_air_mk_term("br", [[var, VIc], ['blk-ref', BCv, nil], ['blk-ref', BOob, nil]], nil, nil),
+                        ["cold"]
+                    ),
+                    B3 = xa_air_mk_blk(
+                        0,
+                        BCv,
+                        nil,
+                        xa_air_list_to_vec(
+                            [
+                                xa_air_mk_inst([[VWv, "i64"]], "l.val.bits", [ValOp], nil, nil, nil),
+                                xa_air_mk_inst([[VVtg, "i64"]], "l.and", [[var, VWv], ['imm-i', 7]], nil, nil, nil),
+                                xa_air_mk_inst([[VVok, "b1"]], "l.eq", [[var, VVtg], ['imm-i', 0]], nil, nil, nil)
+                            ]
+                        ),
+                        xa_air_mk_term("br", [[var, VVok], ['blk-ref', BStN, nil], ['blk-ref', BTi, nil]], nil, nil),
+                        ["cold"]
+                    ),
+                    B4 = xa_air_mk_blk(
+                        0,
+                        BStN,
+                        nil,
+                        xa_air_list_to_vec(al_cons(xa_air_mk_inst([[VIv, "i64"]], "l.sar", [[var, VWv], ['imm-i', 3]], nil, nil, nil), xa_air_ptw_u8w_store_insts(W, VOp, VI, VIv, Fs))),
+                        xa_air_mk_term("jump", [['blk-ref', Jbn, Jargs]], nil, nil),
+                        ["cold"]
+                    ),
+                    B5 = xa_air_mk_blk(
+                        0,
+                        BOob,
+                        nil,
+                        xa_air_list_to_vec(nil),
+                        xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil),
+                        ["cold"]
+                    ),
+                    B6 = xa_air_mk_blk(
+                        0,
+                        BTi,
+                        nil,
+                        xa_air_list_to_vec(nil),
+                        xa_air_mk_term("trap", [['imm-sym', "int"]], nil, nil),
+                        ["cold"]
+                    ),
+                    [B0 | [B1, B2, B3, B4, B5, B6]]
+            end
+    end.
+
 % local
 xa_air_ptw_inline_cold_blks(Blocks, B, Nb, Sk, NameSt, Uses, Acc, Extra) ->
     case (B >= Nb) of
@@ -4035,9 +4277,13 @@ xa_air_ptw_inline_cold_blks(Blocks, B, Nb, Sk, NameSt, Uses, Acc, Extra) ->
             Blk = al_at(Blocks, B),
             BSt = maps:get(xa_air_blk_name(Blk), NameSt, nil),
             Er0 = xa_air_ptw_expand_cold_fbip(Blk, B, Sk, BSt, Uses),
-            Er = case (Er0 =:= nil orelse Er0 =:= []) of
-                true -> xa_air_ptw_expand_cold_fbox(Blk, B, Sk, BSt, Uses);
+            Er1 = case (Er0 =:= nil orelse Er0 =:= []) of
+                true -> xa_air_ptw_expand_cold_u8w(Blk, B, Sk, BSt, Uses);
                 false -> Er0
+            end,
+            Er = case (Er1 =:= nil orelse Er1 =:= []) of
+                true -> xa_air_ptw_expand_cold_fbox(Blk, B, Sk, BSt, Uses);
+                false -> Er1
             end,
             case (Er =:= nil orelse Er =:= []) of
                 true ->

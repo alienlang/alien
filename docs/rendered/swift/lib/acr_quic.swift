@@ -1754,18 +1754,14 @@ enum AcrQuic {
                 if st == 0 {
                     return openFailed(cEx, ku2)
                 } else if reservedSet(nil, Qtx.kuopenresB0(res)) != nil {
-                    if st == 2 {
-                        return fail(cEx, 10, "reserved header bits set")
-                    } else {
-                        return cEx
-                    }
+                    return fail(cEx, 10, "reserved header bits set")
                 } else if quicPnWindowDup(sp2.rxRanges, sp2.rxFloor, Qtx.kuopenresPn(res)) {
                     return cEx
                 } else {
                     let up = QPacket(pn: Qtx.kuopenresPn(res), payload: Qtx.kuopenresPayload(res), first: Qtx.kuopenresB0(res))
                     let fs = quicDecodeFrames(up.payload)
                     if fs == nil {
-                        return cEx
+                        return fail(cEx, 7, "frame encoding error")
                     } else {
                         let c0 = commit1rttKu(cEx, sp2, rx, res, st, ku2, now)
                         let sp2b = c0.sp2

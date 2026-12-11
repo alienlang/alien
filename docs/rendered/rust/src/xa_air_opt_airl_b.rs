@@ -3016,8 +3016,8 @@ pub fn xa_air_opt_l_sc_check_param(edges: Val, j: Val, pname: Val, rep: Val) -> 
 }
 
 /// Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-/// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
-pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, kept_acc: Val, mask_acc: Val, subst: Val, any_drop: Val) -> Val {
+/// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, kept_acc: Val, mask_acc: Val, subst: Val, any_drop: Val) -> Val {
     if bparams.is_none() {
         vec![reverse(kept_acc), reverse(mask_acc), subst, any_drop]
     } else {
@@ -3038,18 +3038,19 @@ pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val
             rpo_num,
             valtbl,
             orig_blocks,
+            mut_m,
             subst
         );
         if (!root_op.is_none()) {
-            xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), true)
+            xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), true)
         } else {
-            xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, cons(p, kept_acc), cons(true, mask_acc), subst, any_drop)
+            xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, cons(p, kept_acc), cons(true, mask_acc), subst, any_drop)
         }
     }
 }
 
 /// Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edges_m: Val, abnormal_m: Val, rpo_num: Val, valtbl: Val, drop_m: Val, new_bp_m: Val, subst: Val) -> Val {
+pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edges_m: Val, abnormal_m: Val, rpo_num: Val, valtbl: Val, mut_m: Val, drop_m: Val, new_bp_m: Val, subst: Val) -> Val {
     if rpo.is_none() {
         vec![drop_m, new_bp_m, subst]
     } else {
@@ -3060,18 +3061,18 @@ pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edg
             bparams.is_none() ||
             abnormal_m.contains_key(b) ||
             al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) {
-            xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+            xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
         } else {
             let edges = in_edges_m.get(b);
             if edges.is_none() {
-                xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+                xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
             } else {
                 let bp_set = xa_air_opt_l_sc_bparam_set(bparams, HashMap::new());
-                let pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, xa_air_opt_rn_get(rpo_num, b), rpo_num, valtbl, orig_blocks, None, None, subst, None);
+                let pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, xa_air_opt_rn_get(rpo_num, b), rpo_num, valtbl, orig_blocks, mut_m, None, None, subst, None);
                 if (nth(3, pr)).is_none() {
-                    xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+                    xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
                 } else {
-                    xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, map_put(drop_m, xa_air_blk_name(blk), nth(1, pr)), map_put(new_bp_m, b, nth(0, pr)), nth(2, pr))
+                    xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, map_put(drop_m, xa_air_blk_name(blk), nth(1, pr)), map_put(new_bp_m, b, nth(0, pr)), nth(2, pr))
                 }
             }
         }
@@ -3357,7 +3358,8 @@ pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, va
         let rr1 = (if rw.is_none() { rr } else { xa_air_opt_blks_rpo_opt(bs, blkidx, None) });
         let rpo1 = head(rr1);
         let rn1 = tail(rr1);
-        let el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, HashMap::new(), HashMap::new(), HashMap::new());
+        let mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
+        let el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, HashMap::new(), HashMap::new(), HashMap::new());
         let drop_m = nth(0, el);
         let new_bp_m = nth(1, el);
         let subst = nth(2, el);

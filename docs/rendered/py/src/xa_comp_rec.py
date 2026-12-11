@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 248 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 251 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2159,6 +2159,28 @@ def xa_air_ptw_trap_rt_p(rtn):
         else None
     )
 
+# Pure read-only zero-alloc-on-return runtime callees safe inside `<fn>__pwf` twins (cannot allocate or trigger GC on
+# any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
+# structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
+# local
+def xa_air_ptw_ro_rt_p(rtn):
+    return (
+        stringp(rtn) and
+        (
+            al_equal(rtn, "rt_b_u8_vec_ref") or
+            (
+                al_equal(rtn, "rt_b_i32_vec_ref") or
+                (
+                    al_equal(rtn, "rt_b_char_code_at") or
+                    (
+                        al_equal(rtn, "rt_b_u8_vec_eq_range") or
+                        (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
+                    )
+                )
+            )
+        )
+    )
+
 # local
 def xa_air_ptw_fbip_rt_p(rtn):
     k = xa_air_pwf_rt_kind(rtn)
@@ -2317,7 +2339,9 @@ def xa_air_ptw_scan_insts(insts, i, n, callees):
             return xa_air_ptw_scan_insts(insts, al_wrap((i + 1)), n, callees)
         elif al_equal(op, "call.rt"):
             rtn = xa_air_v_callee_name(args)
-            if (al_truthy(xa_air_ptw_trap_rt_p(rtn)) or al_truthy(xa_air_ptw_fbip_rt_p(rtn))):
+            if (al_truthy(xa_air_ptw_trap_rt_p(rtn)) or
+                al_truthy(xa_air_ptw_fbip_rt_p(rtn)) or
+                al_truthy(xa_air_ptw_ro_rt_p(rtn))):
                 return xa_air_ptw_scan_insts(insts, al_wrap((i + 1)), n, callees)
             else:
                 return cons(None, None)
@@ -3312,6 +3336,332 @@ def xa_air_ptw_expand_cold_fbox(blk, b, sk, b_st, uses):
         )
         return cons(b0, [b1, b2, b2b, b3, b4])
 
+# Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+# AIR-L matching `rt_w1f_u8_set_word` bit-for-bit (unsigned bounds -> `bounds` trap, non-fixnum val -> `int` trap).
+# local
+def xa_air_ptw_u8w_store_insts(width, v_op, v_bi, v_iv, fs):
+    v_t1 = xa_air_ptw_nm("wt1", fs)
+    v_s1 = xa_air_ptw_nm("ws1", fs)
+    v_t2 = xa_air_ptw_nm("wt2", fs)
+    v_s2 = xa_air_ptw_nm("ws2", fs)
+    v_t3 = xa_air_ptw_nm("wt3", fs)
+    if al_num_eq(width, 2):
+        return [
+            xa_air_mk_inst(
+                [[v_t1, "i16"]],
+                "l.trunc",
+                [[sym("imm-type"), "i16"], [sym("var"), v_iv]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                None,
+                "l.storex",
+                [
+                    [sym("imm-type"), "i16"],
+                    v_op,
+                    [sym("var"), v_bi],
+                    [sym("imm-i"), 1],
+                    [sym("imm-i"), 11],
+                    [sym("var"), v_t1]
+                ],
+                None,
+                None,
+                None
+            )
+        ]
+    elif al_num_eq(width, 4):
+        return [
+            xa_air_mk_inst(
+                [[v_t1, "i32"]],
+                "l.trunc",
+                [[sym("imm-type"), "i32"], [sym("var"), v_iv]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                None,
+                "l.storex",
+                [
+                    [sym("imm-type"), "i32"],
+                    v_op,
+                    [sym("var"), v_bi],
+                    [sym("imm-i"), 1],
+                    [sym("imm-i"), 11],
+                    [sym("var"), v_t1]
+                ],
+                None,
+                None,
+                None
+            )
+        ]
+    else:
+        return [
+            xa_air_mk_inst(
+                [[v_t1, "i32"]],
+                "l.trunc",
+                [[sym("imm-type"), "i32"], [sym("var"), v_iv]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                None,
+                "l.storex",
+                [
+                    [sym("imm-type"), "i32"],
+                    v_op,
+                    [sym("var"), v_bi],
+                    [sym("imm-i"), 1],
+                    [sym("imm-i"), 11],
+                    [sym("var"), v_t1]
+                ],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst([[v_s1, "i64"]], "l.shr", [[sym("var"), v_iv], [sym("imm-i"), 32]], None, None, None),
+            xa_air_mk_inst(
+                [[v_t2, "i16"]],
+                "l.trunc",
+                [[sym("imm-type"), "i16"], [sym("var"), v_s1]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                None,
+                "l.storex",
+                [
+                    [sym("imm-type"), "i16"],
+                    v_op,
+                    [sym("var"), v_bi],
+                    [sym("imm-i"), 1],
+                    [sym("imm-i"), 15],
+                    [sym("var"), v_t2]
+                ],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst([[v_s2, "i64"]], "l.shr", [[sym("var"), v_iv], [sym("imm-i"), 48]], None, None, None),
+            xa_air_mk_inst(
+                [[v_t3, "i8"]],
+                "l.trunc",
+                [[sym("imm-type"), "i8"], [sym("var"), v_s2]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                None,
+                "l.storex",
+                [
+                    [sym("imm-type"), "i8"],
+                    v_op,
+                    [sym("var"), v_bi],
+                    [sym("imm-i"), 1],
+                    [sym("imm-i"), 17],
+                    [sym("var"), v_t3]
+                ],
+                None,
+                None,
+                None
+            )
+        ]
+
+# Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+# AIR-L matching `rt_w1f_u8_set_word` error kinds/order (`bounds` on non-fix/OOB `off`, `int` on non-fix `val`).
+# local
+def xa_air_ptw_expand_cold_u8w(blk, b, sk, b_st, uses):
+    insts = xa_air_blk_insts(blk)
+    term = xa_air_blk_term(blk)
+    targs = (None if (term is None) else xa_air_term_args(term))
+    if (not (al_eq(sk, sym("u8")) and
+        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")) and
+        (xa_air_blk_params(blk) is None) and
+        al_num_eq(xa_air_v_ninsts(insts), 1) and
+        (not (term is None)) and
+        al_equal(str(xa_air_term_op(term)), "jump") and
+        pairp(targs) and
+        (tail(targs) is None) and
+        al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")))):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, 0)
+        args = xa_air_inst_args(ins)
+        dst = xa_air_pwf_dst(ins)
+        rtn = (
+            xa_air_v_callee_name(args)
+            if (al_equal(xa_air_pwf_op(ins), "call.rt") and
+                (xa_air_inst_attrs(ins) is None) and
+                al_num_eq(xa_list_len(args), 4) and
+                (not (dst is None)))
+            else None
+        )
+        w = (2 if al_equal(rtn, "rt_fbip_u8_vec_set_u16") else (4 if al_equal(rtn, "rt_fbip_u8_vec_set_u32") else (7 if al_equal(rtn, "rt_fbip_u8_vec_set_u56") else 0)))
+        vnm = (xa_air_pwf_var(nth(1, args)) if (w > 0) else None)
+        jops = xa_air_v_op_arg2(head(targs))
+        if (not ((w > 0) and
+            (not (vnm is None)) and
+            (not (b_st is None)) and
+            al_eq(b_st.get(vnm), sym("u8")) and
+            al_num_eq(xa_air_ptw_use_cnt(uses, dst), xa_air_ptw_count_var_ops(jops, dst, 0)))):
+            return None
+        else:
+            v_op = nth(1, args)
+            idx_op = nth(2, args)
+            val_op = nth(3, args)
+            jbn = xa_air_v_op_arg1(head(targs))
+            jargs = xa_air_opt_subst_ops(jops, map_put({}, dst, v_op), None)
+            fs = str(b)
+            b_i1 = xa_air_ptw_nm("wi1", fs)
+            b_i2 = xa_air_ptw_nm("wi2", fs)
+            b_cv = xa_air_ptw_nm("wcv", fs)
+            b_st_n = xa_air_ptw_nm("wst", fs)
+            b_oob = xa_air_ptw_nm("woob", fs)
+            b_ti = xa_air_ptw_nm("wti", fs)
+            v_wi = xa_air_ptw_nm("wwi", fs)
+            v_itg = xa_air_ptw_nm("wit", fs)
+            v_iok = xa_air_ptw_nm("wik", fs)
+            v_i = xa_air_ptw_nm("wi", fs)
+            v_n = xa_air_ptw_nm("wn", fs)
+            v_okn = xa_air_ptw_nm("won", fs)
+            v_lim = xa_air_ptw_nm("wlm", fs)
+            v_ic = xa_air_ptw_nm("wic", fs)
+            v_wv = xa_air_ptw_nm("wwv", fs)
+            v_vtg = xa_air_ptw_nm("wvt", fs)
+            v_vok = xa_air_ptw_nm("wvk", fs)
+            v_iv = xa_air_ptw_nm("wiv", fs)
+            b0 = xa_air_mk_blk(
+                b,
+                xa_air_blk_name(blk),
+                None,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[v_wi, "i64"]], "l.val.bits", [idx_op], None, None, None),
+                        xa_air_mk_inst([[v_itg, "i64"]], "l.and", [[sym("var"), v_wi], [sym("imm-i"), 7]], None, None, None),
+                        xa_air_mk_inst([[v_iok, "b1"]], "l.eq", [[sym("var"), v_itg], [sym("imm-i"), 0]], None, None, None)
+                    ]
+                ),
+                xa_air_mk_term(
+                    "br",
+                    [[sym("var"), v_iok], [sym("blk-ref"), b_i1, None], [sym("blk-ref"), b_oob, None]],
+                    None,
+                    None
+                ),
+                ["cold"]
+            )
+            b1 = xa_air_mk_blk(
+                0,
+                b_i1,
+                None,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[v_i, "i64"]], "l.sar", [[sym("var"), v_wi], [sym("imm-i"), 3]], None, None, None),
+                        xa_air_mk_inst(
+                            [[v_n, "i64"]],
+                            "l.load",
+                            [[sym("imm-type"), "i64"], v_op, [sym("imm-i"), 3]],
+                            None,
+                            None,
+                            None
+                        ),
+                        xa_air_mk_inst(
+                            [[v_okn, "b1"]],
+                            "l.ule",
+                            [[sym("imm-i"), al_wrap((w - 1))], [sym("var"), v_n]],
+                            None,
+                            None,
+                            None
+                        )
+                    ]
+                ),
+                xa_air_mk_term(
+                    "br",
+                    [[sym("var"), v_okn], [sym("blk-ref"), b_i2, None], [sym("blk-ref"), b_oob, None]],
+                    None,
+                    None
+                ),
+                ["cold"]
+            )
+            b2 = xa_air_mk_blk(
+                0,
+                b_i2,
+                None,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst(
+                            [[v_lim, "i64"]],
+                            "l.sub",
+                            [[sym("var"), v_n], [sym("imm-i"), al_wrap((w - 1))]],
+                            None,
+                            None,
+                            None
+                        ),
+                        xa_air_mk_inst([[v_ic, "b1"]], "l.ult", [[sym("var"), v_i], [sym("var"), v_lim]], None, None, None)
+                    ]
+                ),
+                xa_air_mk_term(
+                    "br",
+                    [[sym("var"), v_ic], [sym("blk-ref"), b_cv, None], [sym("blk-ref"), b_oob, None]],
+                    None,
+                    None
+                ),
+                ["cold"]
+            )
+            b3 = xa_air_mk_blk(
+                0,
+                b_cv,
+                None,
+                xa_air_list_to_vec(
+                    [
+                        xa_air_mk_inst([[v_wv, "i64"]], "l.val.bits", [val_op], None, None, None),
+                        xa_air_mk_inst([[v_vtg, "i64"]], "l.and", [[sym("var"), v_wv], [sym("imm-i"), 7]], None, None, None),
+                        xa_air_mk_inst([[v_vok, "b1"]], "l.eq", [[sym("var"), v_vtg], [sym("imm-i"), 0]], None, None, None)
+                    ]
+                ),
+                xa_air_mk_term(
+                    "br",
+                    [[sym("var"), v_vok], [sym("blk-ref"), b_st_n, None], [sym("blk-ref"), b_ti, None]],
+                    None,
+                    None
+                ),
+                ["cold"]
+            )
+            b4 = xa_air_mk_blk(
+                0,
+                b_st_n,
+                None,
+                xa_air_list_to_vec(
+                    cons(
+                        xa_air_mk_inst([[v_iv, "i64"]], "l.sar", [[sym("var"), v_wv], [sym("imm-i"), 3]], None, None, None),
+                        xa_air_ptw_u8w_store_insts(w, v_op, v_i, v_iv, fs)
+                    )
+                ),
+                xa_air_mk_term("jump", [[sym("blk-ref"), jbn, jargs]], None, None),
+                ["cold"]
+            )
+            b5 = xa_air_mk_blk(
+                0,
+                b_oob,
+                None,
+                xa_air_list_to_vec(None),
+                xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None),
+                ["cold"]
+            )
+            b6 = xa_air_mk_blk(
+                0,
+                b_ti,
+                None,
+                xa_air_list_to_vec(None),
+                xa_air_mk_term("trap", [[sym("imm-sym"), "int"]], None, None),
+                ["cold"]
+            )
+            return cons(b0, [b1, b2, b3, b4, b5, b6])
+
 # local
 def xa_air_ptw_inline_cold_blks(blocks, b, nb, sk, name_st, uses, acc, extra):
     if (b >= nb):
@@ -3320,7 +3670,8 @@ def xa_air_ptw_inline_cold_blks(blocks, b, nb, sk, name_st, uses, acc, extra):
         blk = al_vec_ref(blocks, b)
         b_st = name_st.get(xa_air_blk_name(blk))
         er0 = xa_air_ptw_expand_cold_fbip(blk, b, sk, b_st, uses)
-        er = (xa_air_ptw_expand_cold_fbox(blk, b, sk, b_st, uses) if (er0 is None) else er0)
+        er1 = (xa_air_ptw_expand_cold_u8w(blk, b, sk, b_st, uses) if (er0 is None) else er0)
+        er = (xa_air_ptw_expand_cold_fbox(blk, b, sk, b_st, uses) if (er1 is None) else er1)
         if (er is None):
             return xa_air_ptw_inline_cold_blks(blocks, al_wrap((b + 1)), nb, sk, name_st, uses, cons(blk, acc), extra)
         else:

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 0 structs | 36 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 37 effectful]
 # effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2286,6 +2286,114 @@ def xal_st_btbl_framing():
     else:
         return None
 
+# Build a synthetic Mach-O 64-bit object with `n` external symbols in reverse name order plus one trailing duplicate.
+# local
+def xal_st_make_macho_syms(k: int, n: int, st_off: int, nlist_acc: XalStrlist, str_acc: XalStrlist) -> list[Any]:
+    if (k >= n):
+        dup = bytes_concat([bytes_u32(1), bytes_byte(15), bytes_byte(1), xal_bytes_of([0, 0]), xal_zeros(8)])
+        nlists = bytes_concat(reverse(cons(dup, nlist_acc)))
+        strtab = bytes_concat(cons(bytes_byte(0), reverse(str_acc)))
+        return [nlists, strtab]
+    else:
+        nm = ("_s" + str(al_wrap((n - k))))
+        rec = bytes_concat([bytes_u32(st_off), bytes_byte(15), bytes_byte(1), xal_bytes_of([0, 0]), xal_zeros(8)])
+        return xal_st_make_macho_syms(al_wrap((k + 1)), n, al_wrap((st_off + al_wrap((al_len(nm) + 1)))), cons(rec, nlist_acc), cons((nm + bytes_byte(0)), str_acc))
+
+# Verify XAO7 decode rejects hostile exports/relocs, Mach-O symtab sorts O(N log N) within strsize, and COFF rejects offset < 4.
+# !caps: !try
+def xal_st_xao7_hostile_decode() -> Any:
+    base = xal_build_obj_full(
+        "o_h_",
+        None,
+        None,
+        xal_bytes_of([195, 195, 195, 195]),
+        None,
+        None,
+        "",
+        None,
+        "",
+        None,
+        xal_zeros(16),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+    )
+    bad_exp_trunc = xal_encode_xao2(map_put(base, 14, "abc"))
+    bad_exp_clo = xal_encode_xao2(map_put(base, 14, bytes_concat([bytes_u32(1), "f", bytes_u32(8), bytes_u32(0), bytes_u32(0)])))
+    bad_exp_cstr = xal_encode_xao2(map_put(base, 14, bytes_concat([bytes_u32(1), "f", bytes_u32(0), bytes_u32(12), bytes_u32(0)])))
+    bad_rel_loc = xal_encode_xao2(map_put(base, 11, (bytes_u32(0) + bytes_u32(2684354559))))
+    bad_rel_ext = xal_encode_xao2(map_put(base, 11, (bytes_u32(0) + bytes_u32(9))))
+    bad_crel_off = xal_encode_xao2(map_put(base, 12, (bytes_u32(12) + bytes_u32(2147483648))))
+    ms = xal_st_make_macho_syms(0, 512, 1, None, None)
+    nlists = al_at(ms, 0)
+    strtab = al_at(ms, 1)
+    symoff = 56
+    stroff = al_wrap((symoff + al_len(nlists)))
+    lc = bytes_concat(
+        [
+            bytes_u32(2),
+            bytes_u32(24),
+            bytes_u32(symoff),
+            bytes_u32(513),
+            bytes_u32(stroff),
+            bytes_u32(al_len(strtab))
+        ]
+    )
+    mh = bytes_concat(
+        [
+            bytes_u32(4277009103),
+            bytes_u32(16777228),
+            bytes_u32(0),
+            bytes_u32(1),
+            bytes_u32(1),
+            bytes_u32(24),
+            bytes_u32(0),
+            bytes_u32(0)
+        ]
+    )
+    mobj = bytes_concat([mh, lc, nlists, strtab, "TRAILING_GARBAGE"])
+    msyms = xal_macho_ext_syms(mobj)
+    cstr = (bytes_u32(16) + "_ok_long_sym")
+    csym_bad = bytes_concat([bytes_u32(0), bytes_u32(2), bytes_u32(0), xal_bytes_of([1, 0, 0, 0, 2, 0])])
+    csym_ok = bytes_concat([bytes_u32(0), bytes_u32(4), bytes_u32(0), xal_bytes_of([1, 0, 0, 0, 2, 0])])
+    cobj = bytes_concat(
+        [
+            xal_bytes_of([100, 134, 1, 0]),
+            xal_zeros(4),
+            bytes_u32(20),
+            bytes_u32(2),
+            xal_zeros(4),
+            csym_bad,
+            csym_ok,
+            cstr,
+            "JUNK"
+        ]
+    )
+    csyms = xal_coff_ext_syms_loop(cobj, 20, 2, 56, 72, 0, None)
+    if ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_exp_trunc))) is None):
+        return "Hostile truncated XAO7 exports accepted"
+    elif ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_exp_clo))) is None):
+        return "Hostile OOB XAO7 export closure accepted"
+    elif ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_exp_cstr))) is None):
+        return "Hostile OOB XAO7 export cstring accepted"
+    elif ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_rel_loc))) is None):
+        return "Hostile OOB XAO7 local reloc target accepted"
+    elif ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_rel_ext))) is None):
+        return "Hostile OOB XAO7 ext reloc index accepted"
+    elif ((lambda _o, e: e)(*(xal_decode_xao2_safe(bad_crel_off))) is None):
+        return "Hostile OOB XAO7 crel patch site accepted"
+    elif (not al_num_eq(xal_list_len(msyms), 512)):
+        return "Mach-O ext sym sort/dedup count mismatch"
+    elif (not al_equal(head(msyms), "_s1")):
+        return "Mach-O ext sym sort order mismatch"
+    elif (not al_equal(csyms, ["_ok_long_sym"])):
+        return "COFF ext-syms failed strtab boundary/header-offset check"
+    else:
+        return None
+
 # Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 # !caps: (!fs !exec !actors !try)
 def xal_st_a64_tests():
@@ -2294,14 +2402,17 @@ def xal_st_a64_tests():
         lambda: al_or(
             xal_st_btbl_framing(),
             lambda: al_or(
-                xal_st_init_freeze_top_order(),
+                xal_st_xao7_hostile_decode(),
                 lambda: al_or(
-                    xal_st_a64_xao6_and_parse(),
+                    xal_st_init_freeze_top_order(),
                     lambda: al_or(
-                        xal_st_a64_link_and_relocs(),
+                        xal_st_a64_xao6_and_parse(),
                         lambda: al_or(
-                            xal_st_a64_veneer_and_guards(),
-                            lambda: al_or(xal_st_a64_fwd_veneer_and_guards(), lambda: xal_st_btbl_and_xao7())
+                            xal_st_a64_link_and_relocs(),
+                            lambda: al_or(
+                                xal_st_a64_veneer_and_guards(),
+                                lambda: al_or(xal_st_a64_fwd_veneer_and_guards(), lambda: xal_st_btbl_and_xao7())
+                            )
                         )
                     )
                 )

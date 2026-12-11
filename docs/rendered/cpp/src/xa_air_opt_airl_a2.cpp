@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3658,6 +3658,148 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       }
     }
+  }
+}
+
+/// Find 0-based parameter slot index of `pname` in `bparams`, or -1 if absent.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sc_param_pos(auto bparams, auto pname, auto j) {
+  if (al_is_null(bparams)) {
+    return int64_t{-1};
+  } else if (al_equal(xa_air_v_param_name(al_head(bparams)), pname)) {
+    return j;
+  } else {
+    return xa_air_opt_l_sc_param_pos(al_tail(bparams), pname, al_fx_add(j, int64_t{1}));
+  }
+}
+
+/// Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sc_push_edges(auto edges, auto j, auto wl, auto m) {
+  if (al_is_null(edges)) {
+    return al_cons(wl, m);
+  } else {
+    const auto ea = al_head(edges);
+    const auto arg = al_if((j < xa_list_len(ea)), [&]() { return al_nth(j, ea); }, [&]() { return nullptr; });
+    if ((!al_is_null(arg)) && al_eq(xa_air_v_op_tag(arg), al_sym("var"))) {
+      const auto an = xa_air_v_op_arg1(arg);
+      if (al_has(m, an)) {
+        return xa_air_opt_l_sc_push_edges(al_tail(edges), j, wl, m);
+      } else {
+        return xa_air_opt_l_sc_push_edges(al_tail(edges), j, al_cons(an, wl), al_put(m, an, true));
+      }
+    } else {
+      return xa_air_opt_l_sc_push_edges(al_tail(edges), j, wl, m);
+    }
+  }
+}
+
+/// Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
+/// edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
+/// `l.memcpy`, or `l.memset`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sc_mut_wl(auto wl, auto m, auto valtbl, auto orig_blocks, auto in_edges_m) {
+  if (al_is_null(wl)) {
+    return m;
+  } else {
+    const auto vn = al_head(wl);
+    const auto rest = al_tail(wl);
+    const auto ri = xa_air_v_refine_info(vn, valtbl, orig_blocks);
+    const auto p1 = al_if(((!al_is_null(ri)) && (!al_is_null(al_head(ri))) && (!(al_has(m, al_head(ri))))), [&]() { return al_cons(al_cons(al_head(ri), rest), al_put(m, al_head(ri), true)); }, [&]() { return al_cons(rest, m); });
+    const auto ve = al_get(valtbl, vn);
+    if ((!al_is_null(ve)) && al_equal(al_str(al_nth(int64_t{5}, ve)), "param")) {
+      const auto b = al_nth(int64_t{3}, ve);
+      const auto edges = al_get(in_edges_m, b);
+      const auto j = al_if(al_is_null(edges), [&]() { return int64_t{-1}; }, [&]() { return xa_air_opt_l_sc_param_pos(xa_air_blk_params(al_vec_ref(orig_blocks, b)), vn, int64_t{0}); });
+      const auto p2 = al_if((j >= int64_t{0}), [&]() { return xa_air_opt_l_sc_push_edges(edges, j, al_head(p1), al_tail(p1)); }, [&]() { return p1; });
+      return xa_air_opt_l_sc_mut_wl(al_head(p2), al_tail(p2), valtbl, orig_blocks, in_edges_m);
+    } else {
+      return xa_air_opt_l_sc_mut_wl(al_head(p1), al_tail(p1), valtbl, orig_blocks, in_edges_m);
+    }
+  }
+}
+
+/// Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sc_seed_insts(auto insts, auto i, auto ni, auto wl, auto m) {
+  if (i >= ni) {
+    return al_cons(wl, m);
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto args = xa_air_inst_args(ins);
+    const auto base = [&]() -> AlVal {
+      if (al_equal(op, "l.store.wb")) {
+        return al_nth(int64_t{1}, xa_air_v_mem_operands(args));
+      } else if (al_equal(op, "l.memcpy") || al_equal(op, "l.memset")) {
+        if (al_is_pair(args)) {
+          return al_head(args);
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    }();
+    if ((!al_is_null(base)) && al_eq(xa_air_v_op_tag(base), al_sym("var"))) {
+      const auto bn = xa_air_v_op_arg1(base);
+      if (al_has(m, bn)) {
+        return xa_air_opt_l_sc_seed_insts(insts, al_fx_add(i, int64_t{1}), ni, wl, m);
+      } else {
+        return xa_air_opt_l_sc_seed_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          ni,
+          al_cons(bn, wl),
+          al_put(m, bn, true)
+        );
+      }
+    } else {
+      return xa_air_opt_l_sc_seed_insts(insts, al_fx_add(i, int64_t{1}), ni, wl, m);
+    }
+  }
+}
+
+/// Scan all blocks `[b, nb)` once to collect initial mutating base seeds.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sc_seed_blks(auto blocks, auto b, auto nb, auto wl, auto m) {
+  if (b >= nb) {
+    return al_cons(wl, m);
+  } else {
+    const auto is = xa_air_blk_insts(al_vec_ref(blocks, b));
+    const auto p = xa_air_opt_l_sc_seed_insts(is, int64_t{0}, al_len(is), wl, m);
+    return xa_air_opt_l_sc_seed_blks(blocks, al_fx_add(b, int64_t{1}), nb, al_head(p), al_tail(p));
+  }
+}
+
+/// Compute once per function the backward closure of all SSA vars that can reach `l.store.wb`/`l.memcpy`/`l.memset`.
+[[nodiscard]] AlVal xa_air_opt_l_sc_build_mut_set(auto orig_blocks, auto in_edges_m, auto valtbl) {
+  const auto seeds = xa_air_opt_l_sc_seed_blks(
+    orig_blocks,
+    int64_t{0},
+    al_len(orig_blocks),
+    nullptr,
+    AlMap{}
+  );
+  if (al_is_null(al_head(seeds))) {
+    return al_tail(seeds);
+  } else {
+    return xa_air_opt_l_sc_mut_wl(al_head(seeds), al_tail(seeds), valtbl, orig_blocks, in_edges_m);
+  }
+}
+
+/// True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
+/// values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+[[nodiscard]] AlVal xa_air_opt_l_sc_imm_ok_p(auto pname, auto root_nm, auto ve, auto valtbl, auto orig_blocks, auto mut_m) {
+  if (!(al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks)))) {
+    return true;
+  } else {
+    return al_and(
+      xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "fix"),
+      [&]() -> AlVal {
+        return (!(al_has(mut_m, pname)));
+      }
+    );
   }
 }
 

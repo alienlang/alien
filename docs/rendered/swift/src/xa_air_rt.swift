@@ -3090,7 +3090,7 @@ private func xaAirRtStepExprSimd(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: A
             kstk,
             st
         )
-    } else if (hd == "vadd" || hd == "vmul" || hd == "veq" || hd == "vgt" || hd == "vor") {
+    } else if (hd == "vadd" || hd == "vmul" || hd == "veq" || hd == "vgt" || hd == "vor" || hd == "vxor") {
         return xaAirRtEvalArgs(
             "vbin",
             ({
@@ -3100,6 +3100,8 @@ private func xaAirRtStepExprSimd(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: A
                     return "v.mul"
                 } else if hd == "vor" {
                     return "v.or"
+                } else if hd == "vxor" {
+                    return "v.xor"
                 } else if hd == "vgt" {
                     return "v.cmpgt"
                 } else {

@@ -2063,95 +2063,141 @@ fun xaAirH2lWordFixCheck(ty: Any?, raw: Any?, sh: Any?, sblk: Any?, src: Any?, s
 // reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 // 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 fun xaAirH2lEmitStrWord(sOp: Any?, idxOp: Any?, isI64Idx: Any?, knownStr: Any?, knownFixIdx: Any?, constK: Any?, ty: Any?, rtn: Any?, dst: Any?, st: Any?): Any? {
-    val src = xaAirH2lStSrc(st)
     val hasConstK = constK != null
     val span = xaAirH2lWordSpan(ty)
     val mem = xaAirH2lWordMem(ty)
     val idxKnown = (isI64Idx != null || knownFixIdx != null || hasConstK != null)
-    val brg = xaAirH2lFreshBlk(st)
-    val brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, brg.second)
-    val st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, brg.first, src, brt.second)
-    val uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
-    val lr = xaAirH2lEmitFresh(
-        "i64",
-        "l.load",
-        listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
-        uir.second
-    )
-    val cr = xaAirH2lWordBoundsTr(
-        uir.first,
-        lr.first,
-        span,
-        (span == 1L && !(hasConstK != null)),
-        brt.first,
-        src,
-        lr.second
-    )
-    val st5 = run {
-        val __th_1 = cr.second.second
-        val __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", brt.first, src, __th_1)
-        xaAirH2lWordGuardTrap(
-            (knownStr != null && idxKnown != null),
-            brg.first,
-            sOp,
-            idxOp,
-            isI64Idx,
-            rtn,
-            src,
-            __th_2
-        )
-    }
-    val st6 = xaAirH2lOpenBlk(
-        cr.first,
-        if ((nth(1L, cr)) == null) null else listOf(listOf(nth(1L, cr), "i64", null)),
-        null,
-        st5
-    )
-    val uiOp = if ((nth(1L, cr)) == null) uir.first else listOf("var", nth(1L, cr))
-    val b8r = run {
-        if (hasConstK != null) {
-            xaAirH2lEmitFresh(
-                mem.first,
-                "l.load",
-                listOf(listOf("imm-type", mem.first), sOp, listOf("imm-i", mem.second + constK)),
-                st6
-            )
-        } else {
-            xaAirH2lEmitFresh(
-                mem.first,
-                "l.loadx",
-                listOf(
-                    listOf("imm-type", mem.first),
-                    sOp,
-                    uiOp,
-                    listOf("imm-i", 1L),
-                    listOf("imm-i", mem.second)
-                ),
-                st6
-            )
+    if (span == 1L &&
+        knownStr != null &&
+        idxKnown != null &&
+        !(isI64Idx != null) &&
+        xaAirH2lVsInbP(dst, st) != null) {
+        val uir = xaAirH2lWordRawIdx(idxOp, null, constK, st)
+        val b8r = run {
+            if (hasConstK != null) {
+                xaAirH2lEmitFresh(
+                    mem.first,
+                    "l.load",
+                    listOf(listOf("imm-type", mem.first), sOp, listOf("imm-i", mem.second + constK)),
+                    uir.second
+                )
+            } else {
+                xaAirH2lEmitFresh(
+                    mem.first,
+                    "l.loadx",
+                    listOf(
+                        listOf("imm-type", mem.first),
+                        sOp,
+                        uir.first,
+                        listOf("imm-i", 1L),
+                        listOf("imm-i", mem.second)
+                    ),
+                    uir.second
+                )
+            }
         }
-    }
-    val zr = xaAirH2lWordValue(ty, mem.first, b8r.first, b8r.second)
-    if (xaStrIn(ty, "i64s", "u64") != null && xaSbHasP(dst, xaAirH2lStElideu64(zr.second)) != null) {
-        return xaWordU64PutMap(dst, zr.first, ty == "i64s", zr.second)
-    } else {
+        val zr = xaAirH2lWordValue(ty, mem.first, b8r.first, b8r.second)
         val shr = xaAirH2lEmitFresh(
             "i64",
             "l.shl",
             listOf(listOf("var", zr.first), listOf("imm-i", 3L)),
             zr.second
         )
-        if (xaStrIn(ty, "i64s", "u64") != null) {
-            return xaAirH2lWordEmitWide(ty, zr.first, shr.first, sOp, idxOp, isI64Idx, rtn, dst, src, shr.second)
-        } else {
-            return xaAirH2lEmitDst(
-                dst,
-                "val",
-                "l.fix.word",
-                listOf(listOf("var", shr.first)),
-                listOf(listOf("tag0", true)),
-                shr.second
+        return xaAirH2lEmitDst(
+            dst,
+            "val",
+            "l.fix.word",
+            listOf(listOf("var", shr.first)),
+            listOf(listOf("tag0", true)),
+            shr.second
+        )
+    } else {
+        val src = xaAirH2lStSrc(st)
+        val brg = xaAirH2lFreshBlk(st)
+        val brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, brg.second)
+        val st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, brg.first, src, brt.second)
+        val uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
+        val lr = xaAirH2lEmitFresh(
+            "i64",
+            "l.load",
+            listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
+            uir.second
+        )
+        val cr = xaAirH2lWordBoundsTr(
+            uir.first,
+            lr.first,
+            span,
+            (span == 1L && !(hasConstK != null)),
+            brt.first,
+            src,
+            lr.second
+        )
+        val st5 = run {
+            val __th_1 = cr.second.second
+            val __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", brt.first, src, __th_1)
+            xaAirH2lWordGuardTrap(
+                (knownStr != null && idxKnown != null),
+                brg.first,
+                sOp,
+                idxOp,
+                isI64Idx,
+                rtn,
+                src,
+                __th_2
             )
+        }
+        val st6 = xaAirH2lOpenBlk(
+            cr.first,
+            if ((nth(1L, cr)) == null) null else listOf(listOf(nth(1L, cr), "i64", null)),
+            null,
+            st5
+        )
+        val uiOp = if ((nth(1L, cr)) == null) uir.first else listOf("var", nth(1L, cr))
+        val b8r = run {
+            if (hasConstK != null) {
+                xaAirH2lEmitFresh(
+                    mem.first,
+                    "l.load",
+                    listOf(listOf("imm-type", mem.first), sOp, listOf("imm-i", mem.second + constK)),
+                    st6
+                )
+            } else {
+                xaAirH2lEmitFresh(
+                    mem.first,
+                    "l.loadx",
+                    listOf(
+                        listOf("imm-type", mem.first),
+                        sOp,
+                        uiOp,
+                        listOf("imm-i", 1L),
+                        listOf("imm-i", mem.second)
+                    ),
+                    st6
+                )
+            }
+        }
+        val zr = xaAirH2lWordValue(ty, mem.first, b8r.first, b8r.second)
+        if (xaStrIn(ty, "i64s", "u64") != null && xaSbHasP(dst, xaAirH2lStElideu64(zr.second)) != null) {
+            return xaWordU64PutMap(dst, zr.first, ty == "i64s", zr.second)
+        } else {
+            val shr = xaAirH2lEmitFresh(
+                "i64",
+                "l.shl",
+                listOf(listOf("var", zr.first), listOf("imm-i", 3L)),
+                zr.second
+            )
+            if (xaStrIn(ty, "i64s", "u64") != null) {
+                return xaAirH2lWordEmitWide(ty, zr.first, shr.first, sOp, idxOp, isI64Idx, rtn, dst, src, shr.second)
+            } else {
+                return xaAirH2lEmitDst(
+                    dst,
+                    "val",
+                    "l.fix.word",
+                    listOf(listOf("var", shr.first)),
+                    listOf(listOf("tag0", true)),
+                    shr.second
+                )
+            }
         }
     }
 }
@@ -3179,24 +3225,24 @@ fun xaAirH2lWordEmitU8set(width: Any?, args: Any?, knownV: Any?, knownI: Any?, k
                 iw.second
             )
             val sb1 = xaAirH2lWordGuard(
-                "l.ult",
-                listOf(listOf("var", ui.first), listOf("var", lenr.first)),
+                "l.ule",
+                listOf(listOf("imm-i", width - 1L), listOf("var", lenr.first)),
                 fail,
                 src,
                 ui.second
             )
-            val lst = xaAirH2lEmitFresh(
+            val lim = xaAirH2lEmitFresh(
                 "i64",
-                "l.add",
-                listOf(listOf("var", ui.first), listOf("imm-i", width - 1L)),
+                "l.sub",
+                listOf(listOf("var", lenr.first), listOf("imm-i", width - 1L)),
                 sb1
             )
             Pair(listOf("var", ui.first), xaAirH2lWordGuard(
                 "l.ult",
-                listOf(listOf("var", lst.first), listOf("var", lenr.first)),
+                listOf(listOf("var", ui.first), listOf("var", lim.first)),
                 fail,
                 src,
-                lst.second
+                lim.second
             ))
         }
     }
@@ -6106,7 +6152,7 @@ fun xaWordLSrUmulhStep(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks
 
 // Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 // params without facts), or nil if non-trivial.
-fun xaWordLScResolveParam(pname: Any?, pty: Any?, pfacts: Any?, vfacts: Any?, edges: Any?, j: Any?, bpSet: Any?, bRpo: Any?, rpoNum: Any?, valtbl: Any?, origBlocks: Any?, subst: Any?): Any? {
+fun xaWordLScResolveParam(pname: Any?, pty: Any?, pfacts: Any?, vfacts: Any?, edges: Any?, j: Any?, bpSet: Any?, bRpo: Any?, rpoNum: Any?, valtbl: Any?, origBlocks: Any?, mutM: Any?, subst: Any?): Any? {
     if (xaAirOptLScProtectedFactP(pfacts) != null || xaAirOptLScProtectedFactP(vfacts) != null) {
         return null
     } else {
@@ -6126,7 +6172,7 @@ fun xaWordLScResolveParam(pname: Any?, pty: Any?, pfacts: Any?, vfacts: Any?, ed
                         xaAirOptLScFactsCompatP(vfacts, nth(2L, ve)) != null &&
                         !(xaAirOptTagsHasP(nth(2L, ve), "unique") != null) &&
                         !(xaAirOptTagsHasP(nth(2L, ve), "young") != null) &&
-                        !(xaAirVValImmutableP(rootNm, valtbl, origBlocks) != null)) -> {
+                        xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM) != null) -> {
                         return rootOp
                     }
                     (pairp(rootOp) &&

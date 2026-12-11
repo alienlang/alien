@@ -2702,8 +2702,8 @@ def xa_air_opt_l_sc_check_param(edges, j, pname, rep):
                 return None
 
 # Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-# Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
-def xa_air_opt_l_sc_params_loop(bparams, j, edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, kept_acc, mask_acc, subst, any_drop):
+# Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+def xa_air_opt_l_sc_params_loop(bparams, j, edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, kept_acc, mask_acc, subst, any_drop):
     if (bparams is None):
         return [reverse(kept_acc), reverse(mask_acc), subst, any_drop]
     else:
@@ -2724,15 +2724,16 @@ def xa_air_opt_l_sc_params_loop(bparams, j, edges, bp_set, b_rpo, rpo_num, valtb
             rpo_num,
             valtbl,
             orig_blocks,
+            mut_m,
             subst
         )
         if (not (root_op is None)):
-            return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), True)
+            return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), True)
         else:
-            return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, cons(p, kept_acc), cons(True, mask_acc), subst, any_drop)
+            return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, mut_m, cons(p, kept_acc), cons(True, mask_acc), subst, any_drop)
 
 # Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-def xa_air_opt_l_sc_find_elim(rpo, blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst):
+def xa_air_opt_l_sc_find_elim(rpo, blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst):
     if (rpo is None):
         return [drop_m, new_bp_m, subst]
     else:
@@ -2743,18 +2744,18 @@ def xa_air_opt_l_sc_find_elim(rpo, blocks, orig_blocks, in_edges_m, abnormal_m, 
             (bparams is None) or
             (b in abnormal_m) or
             al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))):
-            return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+            return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
         else:
             edges = in_edges_m.get(b)
             if (edges is None):
-                return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+                return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
             else:
                 bp_set = xa_air_opt_l_sc_bparam_set(bparams, {})
-                pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, xa_air_opt_rn_get(rpo_num, b), rpo_num, valtbl, orig_blocks, None, None, subst, None)
+                pr = xa_air_opt_l_sc_params_loop(bparams, 0, edges, bp_set, xa_air_opt_rn_get(rpo_num, b), rpo_num, valtbl, orig_blocks, mut_m, None, None, subst, None)
                 if (nth(3, pr) is None):
-                    return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
+                    return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, drop_m, new_bp_m, subst)
                 else:
-                    return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, map_put(drop_m, xa_air_blk_name(blk), nth(1, pr)), map_put(new_bp_m, b, nth(0, pr)), nth(2, pr))
+                    return xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, mut_m, map_put(drop_m, xa_air_blk_name(blk), nth(1, pr)), map_put(new_bp_m, b, nth(0, pr)), nth(2, pr))
 
 # Filters a block-reference argument list according to a boolean keep-mask.
 def xa_air_opt_l_sc_filter_mask(args, mask, acc):
@@ -2996,7 +2997,8 @@ def xa_air_opt_l_simp_cfg_core(blocks, orig_blocks, blkidx, valtbl, rr_opt, has_
         rr1 = (rr if (rw is None) else xa_air_opt_blks_rpo_opt(bs, blkidx, None))
         rpo1 = head(rr1)
         rn1 = tail(rr1)
-        el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, {}, {}, {})
+        mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl)
+        el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, {}, {}, {})
         drop_m = nth(0, el)
         new_bp_m = nth(1, el)
         subst = nth(2, el)

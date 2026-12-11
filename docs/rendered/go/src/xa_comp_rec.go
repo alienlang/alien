@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 251 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2844,6 +2844,20 @@ func xaAirPtwTrapRtP(rtn any) any {
 	)
 }
 
+// Pure read-only zero-alloc-on-return runtime callees safe inside `<fn>__pwf` twins (cannot allocate or trigger GC on
+// any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
+// structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
+// local
+func xaAirPtwRoRtP(rtn any) any {
+	return (stringp(rtn) &&
+		(alEqual(rtn, "rt_b_u8_vec_ref") ||
+			alEqual(rtn, "rt_b_i32_vec_ref") ||
+			alEqual(rtn, "rt_b_char_code_at") ||
+			alEqual(rtn, "rt_b_u8_vec_eq_range") ||
+			alEqual(rtn, "rt_b_car") ||
+			alEqual(rtn, "rt_b_cdr")))
+}
+
 // local
 func xaAirPtwFbipRtP(rtn any) any {
 	k := xaAirPwfRtKind(rtn)
@@ -3019,7 +3033,9 @@ func xaAirPtwScanInsts(insts any, i any, n any, callees any) any {
 			return xaAirPtwScanInsts(insts, alWrap((i + 1)), n, callees)
 		} else if alEqual(op, "call.rt") {
 			rtn := xaAirVCalleeName(args)
-			if (alTruthy(xaAirPtwTrapRtP(rtn)) || alTruthy(xaAirPtwFbipRtP(rtn))) {
+			if (alTruthy(xaAirPtwTrapRtP(rtn)) ||
+				alTruthy(xaAirPtwFbipRtP(rtn)) ||
+				alTruthy(xaAirPtwRoRtP(rtn))) {
 				return xaAirPtwScanInsts(insts, alWrap((i + 1)), n, callees)
 			} else {
 				return alCons(nil, nil)
@@ -4492,6 +4508,425 @@ func xaAirPtwExpandColdFbox(blk any, b any, sk any, bSt any, uses any) any {
 	}
 }
 
+// Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+// AIR-L matching `rt_w1f_u8_set_word` bit-for-bit (unsigned bounds -> `bounds` trap, non-fixnum val -> `int` trap).
+// local
+func xaAirPtwU8wStoreInsts(width any, vOp any, vBi any, vIv any, fs any) any {
+	vT1 := xaAirPtwNm("wt1", fs)
+	vS1 := xaAirPtwNm("ws1", fs)
+	vT2 := xaAirPtwNm("wt2", fs)
+	vS2 := xaAirPtwNm("ws2", fs)
+	vT3 := xaAirPtwNm("wt3", fs)
+	if (width == 2) {
+		return []any{
+			xaAirMkInst(
+				[]any{[]any{vT1, "i16"}},
+				"l.trunc",
+				[]any{[]any{alSym("imm-type"), "i16"}, []any{alSym("var"), vIv}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i16"},
+					vOp,
+					[]any{alSym("var"), vBi},
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 11},
+					[]any{alSym("var"), vT1},
+				},
+				nil,
+				nil,
+				nil,
+			),
+		}
+	} else if (width == 4) {
+		return []any{
+			xaAirMkInst(
+				[]any{[]any{vT1, "i32"}},
+				"l.trunc",
+				[]any{[]any{alSym("imm-type"), "i32"}, []any{alSym("var"), vIv}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i32"},
+					vOp,
+					[]any{alSym("var"), vBi},
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 11},
+					[]any{alSym("var"), vT1},
+				},
+				nil,
+				nil,
+				nil,
+			),
+		}
+	} else {
+		return []any{
+			xaAirMkInst(
+				[]any{[]any{vT1, "i32"}},
+				"l.trunc",
+				[]any{[]any{alSym("imm-type"), "i32"}, []any{alSym("var"), vIv}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i32"},
+					vOp,
+					[]any{alSym("var"), vBi},
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 11},
+					[]any{alSym("var"), vT1},
+				},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				[]any{[]any{vS1, "i64"}},
+				"l.shr",
+				[]any{[]any{alSym("var"), vIv}, []any{alSym("imm-i"), 32}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				[]any{[]any{vT2, "i16"}},
+				"l.trunc",
+				[]any{[]any{alSym("imm-type"), "i16"}, []any{alSym("var"), vS1}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i16"},
+					vOp,
+					[]any{alSym("var"), vBi},
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 15},
+					[]any{alSym("var"), vT2},
+				},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				[]any{[]any{vS2, "i64"}},
+				"l.shr",
+				[]any{[]any{alSym("var"), vIv}, []any{alSym("imm-i"), 48}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				[]any{[]any{vT3, "i8"}},
+				"l.trunc",
+				[]any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), vS2}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i8"},
+					vOp,
+					[]any{alSym("var"), vBi},
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 17},
+					[]any{alSym("var"), vT3},
+				},
+				nil,
+				nil,
+				nil,
+			),
+		}
+	}
+}
+
+// Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+// AIR-L matching `rt_w1f_u8_set_word` error kinds/order (`bounds` on non-fix/OOB `off`, `int` on non-fix `val`).
+// local
+func xaAirPtwExpandColdU8w(blk any, b any, sk any, bSt any, uses any) any {
+	insts := xaAirBlkInsts(blk)
+	term := xaAirBlkTerm(blk)
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if (!(alEq(sk, alSym("u8")) &&
+		alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) &&
+		(xaAirBlkParams(blk) == nil) &&
+		(xaAirVNinsts(insts) == 1) &&
+		(!(term == nil)) &&
+		alEqual(alStr(xaAirTermOp(term)), "jump") &&
+		pairp(targs) &&
+		(alTail(targs) == nil) &&
+		alEq(xaAirVOpTag(alHead(targs)), alSym("blk-ref")))) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, 0)
+		args := xaAirInstArgs(ins)
+		dst := xaAirPwfDst(ins)
+		rtn := func() any {
+			if (alEqual(xaAirPwfOp(ins), "call.rt") &&
+				(xaAirInstAttrs(ins) == nil) &&
+				(xaListLen(args) == 4) &&
+				(!(dst == nil))) {
+				return xaAirVCalleeName(args)
+			} else {
+				return nil
+			}
+		}()
+		w := func() any {
+			if alEqual(rtn, "rt_fbip_u8_vec_set_u16") {
+				return 2
+			} else if alEqual(rtn, "rt_fbip_u8_vec_set_u32") {
+				return 4
+			} else if alEqual(rtn, "rt_fbip_u8_vec_set_u56") {
+				return 7
+			} else {
+				return 0
+			}
+		}()
+		vnm := func() any { if (w > 0) { return xaAirPwfVar(nth(1, args)) }; return nil }()
+		jops := xaAirVOpArg2(alHead(targs))
+		if (!((w > 0) &&
+			(!(vnm == nil)) &&
+			(!(bSt == nil)) &&
+			alEq(alGet(bSt, vnm), alSym("u8")) &&
+			(xaAirPtwUseCnt(uses, dst) == xaAirPtwCountVarOps(jops, dst, 0)))) {
+			return nil
+		} else {
+			vOp := nth(1, args)
+			idxOp := nth(2, args)
+			valOp := nth(3, args)
+			jbn := xaAirVOpArg1(alHead(targs))
+			jargs := xaAirOptSubstOps(jops, alPut(map[any]any{}, dst, vOp), nil)
+			fs := alStr(b)
+			bI1 := xaAirPtwNm("wi1", fs)
+			bI2 := xaAirPtwNm("wi2", fs)
+			bCv := xaAirPtwNm("wcv", fs)
+			bStN := xaAirPtwNm("wst", fs)
+			bOob := xaAirPtwNm("woob", fs)
+			bTi := xaAirPtwNm("wti", fs)
+			vWi := xaAirPtwNm("wwi", fs)
+			vItg := xaAirPtwNm("wit", fs)
+			vIok := xaAirPtwNm("wik", fs)
+			vI := xaAirPtwNm("wi", fs)
+			vN := xaAirPtwNm("wn", fs)
+			vOkn := xaAirPtwNm("won", fs)
+			vLim := xaAirPtwNm("wlm", fs)
+			vIc := xaAirPtwNm("wic", fs)
+			vWv := xaAirPtwNm("wwv", fs)
+			vVtg := xaAirPtwNm("wvt", fs)
+			vVok := xaAirPtwNm("wvk", fs)
+			vIv := xaAirPtwNm("wiv", fs)
+			b0 := xaAirMkBlk(
+				b,
+				xaAirBlkName(blk),
+				nil,
+				xaAirListToVec(
+					[]any{
+						xaAirMkInst([]any{[]any{vWi, "i64"}}, "l.val.bits", []any{idxOp}, nil, nil, nil),
+						xaAirMkInst(
+							[]any{[]any{vItg, "i64"}},
+							"l.and",
+							[]any{[]any{alSym("var"), vWi}, []any{alSym("imm-i"), 7}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vIok, "b1"}},
+							"l.eq",
+							[]any{[]any{alSym("var"), vItg}, []any{alSym("imm-i"), 0}},
+							nil,
+							nil,
+							nil,
+						),
+					},
+				),
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), vIok},
+						[]any{alSym("blk-ref"), bI1, nil},
+						[]any{alSym("blk-ref"), bOob, nil},
+					},
+					nil,
+					nil,
+				),
+				[]any{"cold"},
+			)
+			b1 := xaAirMkBlk(
+				0,
+				bI1,
+				nil,
+				xaAirListToVec(
+					[]any{
+						xaAirMkInst(
+							[]any{[]any{vI, "i64"}},
+							"l.sar",
+							[]any{[]any{alSym("var"), vWi}, []any{alSym("imm-i"), 3}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vN, "i64"}},
+							"l.load",
+							[]any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), 3}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vOkn, "b1"}},
+							"l.ule",
+							[]any{[]any{alSym("imm-i"), alWrap((w - 1))}, []any{alSym("var"), vN}},
+							nil,
+							nil,
+							nil,
+						),
+					},
+				),
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), vOkn},
+						[]any{alSym("blk-ref"), bI2, nil},
+						[]any{alSym("blk-ref"), bOob, nil},
+					},
+					nil,
+					nil,
+				),
+				[]any{"cold"},
+			)
+			b2 := xaAirMkBlk(
+				0,
+				bI2,
+				nil,
+				xaAirListToVec(
+					[]any{
+						xaAirMkInst(
+							[]any{[]any{vLim, "i64"}},
+							"l.sub",
+							[]any{[]any{alSym("var"), vN}, []any{alSym("imm-i"), alWrap((w - 1))}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vIc, "b1"}},
+							"l.ult",
+							[]any{[]any{alSym("var"), vI}, []any{alSym("var"), vLim}},
+							nil,
+							nil,
+							nil,
+						),
+					},
+				),
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), vIc},
+						[]any{alSym("blk-ref"), bCv, nil},
+						[]any{alSym("blk-ref"), bOob, nil},
+					},
+					nil,
+					nil,
+				),
+				[]any{"cold"},
+			)
+			b3 := xaAirMkBlk(
+				0,
+				bCv,
+				nil,
+				xaAirListToVec(
+					[]any{
+						xaAirMkInst([]any{[]any{vWv, "i64"}}, "l.val.bits", []any{valOp}, nil, nil, nil),
+						xaAirMkInst(
+							[]any{[]any{vVtg, "i64"}},
+							"l.and",
+							[]any{[]any{alSym("var"), vWv}, []any{alSym("imm-i"), 7}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vVok, "b1"}},
+							"l.eq",
+							[]any{[]any{alSym("var"), vVtg}, []any{alSym("imm-i"), 0}},
+							nil,
+							nil,
+							nil,
+						),
+					},
+				),
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), vVok},
+						[]any{alSym("blk-ref"), bStN, nil},
+						[]any{alSym("blk-ref"), bTi, nil},
+					},
+					nil,
+					nil,
+				),
+				[]any{"cold"},
+			)
+			b4 := xaAirMkBlk(
+				0,
+				bStN,
+				nil,
+				xaAirListToVec(
+					alCons(xaAirMkInst(
+						[]any{[]any{vIv, "i64"}},
+						"l.sar",
+						[]any{[]any{alSym("var"), vWv}, []any{alSym("imm-i"), 3}},
+						nil,
+						nil,
+						nil,
+					), xaAirPtwU8wStoreInsts(w, vOp, vI, vIv, fs)),
+				),
+				xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), jbn, jargs}}, nil, nil),
+				[]any{"cold"},
+			)
+			b5 := xaAirMkBlk(
+				0,
+				bOob,
+				nil,
+				xaAirListToVec(nil),
+				xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil),
+				[]any{"cold"},
+			)
+			b6 := xaAirMkBlk(
+				0,
+				bTi,
+				nil,
+				xaAirListToVec(nil),
+				xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "int"}}, nil, nil),
+				[]any{"cold"},
+			)
+			return alCons(b0, []any{b1, b2, b3, b4, b5, b6})
+		}
+	}
+}
+
 // local
 func xaAirPtwInlineColdBlks(blocks any, b any, nb any, sk any, nameSt any, uses any, acc any, extra any) any {
 	if (b >= nb) {
@@ -4500,7 +4935,8 @@ func xaAirPtwInlineColdBlks(blocks any, b any, nb any, sk any, nameSt any, uses 
 		blk := alVecRef(blocks, b)
 		bSt := alGet(nameSt, xaAirBlkName(blk))
 		er0 := xaAirPtwExpandColdFbip(blk, b, sk, bSt, uses)
-		er := func() any { if (er0 == nil) { return xaAirPtwExpandColdFbox(blk, b, sk, bSt, uses) }; return er0 }()
+		er1 := func() any { if (er0 == nil) { return xaAirPtwExpandColdU8w(blk, b, sk, bSt, uses) }; return er0 }()
+		er := func() any { if (er1 == nil) { return xaAirPtwExpandColdFbox(blk, b, sk, bSt, uses) }; return er1 }()
 		if (er == nil) {
 			return xaAirPtwInlineColdBlks(blocks, alWrap((b + 1)), nb, sk, nameSt, uses, alCons(blk, acc), extra)
 		} else {
