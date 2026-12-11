@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 234 fns, 0 structs | 53 effectful]
+// [Alien pure view (rust) | 236 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1829,7 +1829,7 @@ pub fn xac_print_help() -> i64 {
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md");
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)");
     print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)");
-    print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)");
+    print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)");
     print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error");
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run");
@@ -2731,18 +2731,47 @@ pub fn xac_take_wasm_pages(flag: String, rest: XacStrList, opts: XacOpts, key: S
     }
 }
 
-/// Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+/// Map one --warn category token to its bitmask (0 on unknown).
+// local
+fn xac_warn_cat_bit(val: String) -> i64 {
+    if (val == "unused") {
+        1
+    } else if (val == "shadow") {
+        2
+    } else if (val == "unreachable") {
+        4
+    } else if (val == "all") {
+        7
+    } else {
+        0
+    }
+}
+
+/// Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+// local
+fn xac_warn_parse_list(val: String, i: i64, n: i64, cur: i64) -> XacResult<Val> {
+    let cm = string_find(val, ",", i);
+    let end = (if (cm < 0) { n } else { cm });
+    let tok = (&val[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let bit = xac_warn_cat_bit(tok);
+    if (bit == 0) {
+        cons(None, concat("unknown --warn category (expected unused, shadow, unreachable, or all): ", tok))
+    } else if (cm < 0) {
+        cons(true, (cur | bit))
+    } else {
+        xac_warn_parse_list(val, al_wrap((cm + 1)), n, (cur | bit))
+    }
+}
+
+/// Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
 // local
 fn xac_set_warn(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     let cur = al_map_get_or(opts, "warn-mask", 0);
-    if (val == "unused") {
-        xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 1)))
-    } else if (val == "shadow") {
-        xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 2)))
-    } else if (val == "all") {
-        xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 3)))
+    let r = xac_warn_parse_list(val, 0, val.len(), cur);
+    if al_truthy(&(head(r))) {
+        xac_parse_args_loop(rest, map_put(opts, "warn-mask", tail(r)))
     } else {
-        cons(None, concat("unknown --warn category (expected unused, shadow, or all): ", val))
+        r
     }
 }
 
@@ -2750,7 +2779,7 @@ fn xac_set_warn(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> 
 // local
 fn xac_take_warn(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     if rest.is_none() {
-        cons(None, "missing value for --warn (expected unused, shadow, or all)")
+        cons(None, "missing value for --warn (expected unused, shadow, unreachable, or all)")
     } else {
         xac_set_warn(head(rest), tail(rest), opts)
     }
@@ -4051,33 +4080,41 @@ fn xac_warn_attach_locs(src: String, ws: Vec<Vec<Val>>, acc: Vec<Vec<Val>>) -> V
     }
 }
 
-/// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+/// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 // !caps: !try
 pub fn xac_warn_analyze_src(src: String, mask: i64) -> Vec<Vec<Val>> {
     if (mask == 0) {
         None
     } else {
-        let pr = xa_try(
-            (|| {
-                xa_std_parse_lisp(src)
-            })
-        );
-        if (!(al_eq(al_at(pr, 0), sym("ok")))) {
+        let base_ws = if ((mask & 3) == 0) {
             None
         } else {
-            let fl = xac_warn_flatten_top(al_at(pr, 1), None, HashMap::new());
-            let forms = head(fl);
-            let exps = tail(fl);
-            let macs = xac_warn_collect_local_macros(forms, HashMap::new());
-            let ctors = xac_warn_collect_ctors(forms, HashMap::new());
-            let top_ws = if (!((mask & 1) == 0)) {
-                xac_warn_top_unused(forms, xac_warn_count_forms(forms, HashMap::new()), exps, None)
-            } else {
-                None
-            };
-            let fn_ws = xac_warn_walk_defs(forms, mask, cons(macs, ctors), None);
-            xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
-        }
+            {
+                let pr = xa_try(
+                    (|| {
+                        xa_std_parse_lisp(src)
+                    })
+                );
+                if (!(al_eq(al_at(pr, 0), sym("ok")))) {
+                    None
+                } else {
+                    let fl = xac_warn_flatten_top(al_at(pr, 1), None, HashMap::new());
+                    let forms = head(fl);
+                    let exps = tail(fl);
+                    let macs = xac_warn_collect_local_macros(forms, HashMap::new());
+                    let ctors = xac_warn_collect_ctors(forms, HashMap::new());
+                    let top_ws = if (!((mask & 1) == 0)) {
+                        xac_warn_top_unused(forms, xac_warn_count_forms(forms, HashMap::new()), exps, None)
+                    } else {
+                        None
+                    };
+                    let fn_ws = xac_warn_walk_defs(forms, mask, cons(macs, ctors), None);
+                    xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
+                }
+            }
+        };
+        let unreach_ws = (if (!((mask & 4) == 0)) { xac_warn_analyze_unreachable(src) } else { None });
+        append(base_ws, unreach_ws)
     }
 }
 
@@ -4133,8 +4170,10 @@ pub fn xac_warn_format_text(file: String, src: String, ws: Vec<Vec<Val>>, plain:
                 let nl_in_sym = string_find(sym_2, "\n", 0);
                 let w0 = (if (nl_in_sym >= 0) { al_wrap((nl_in_sym + 1)) } else { sym_2.len() });
                 let wlen = (if (w0 > 0) { w0 } else { 1 });
-                let w1 = (if (wlen > 64) { 64 } else { wlen });
-                concat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xac_warn_rep(" ", lstr.len(), None), " | ", xac_warn_rep(" ", c1, None), xac_warn_rep("^", w1, None), "\n")
+                let avail = (if (lt.len() > c1) { al_wrap((lt.len() - c1)) } else { 1 });
+                let w1 = (if (wlen > avail) { avail } else { wlen });
+                let w2 = (if (w1 > 64) { 64 } else { w1 });
+                concat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xac_warn_rep(" ", lstr.len(), None), " | ", xac_warn_rep(" ", c1, None), xac_warn_rep("^", w2, None), "\n")
             }
         };
         xac_warn_format_text(file, src, tail(ws), plain, cons(txt, acc))

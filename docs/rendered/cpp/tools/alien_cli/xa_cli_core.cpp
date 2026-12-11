@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 234 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 236 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2485,7 +2485,7 @@ template <typename A = AlVal>
   (void)(al_print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md"));
   (void)(al_print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)"));
   (void)(al_print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)"));
-  (void)(al_print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)"));
+  (void)(al_print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)"));
   (void)(al_print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error"));
   (void)(al_print("  --profile                 Compile instrumented ELF64 and pass --profile on run"));
   (void)(al_print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run"));
@@ -3317,18 +3317,47 @@ template <typename A = AlVal>
   }
 }
 
-/// Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+/// Map one --warn category token to its bitmask (0 on unknown).
+// local
+[[nodiscard]] int64_t xac_warn_cat_bit(std::string val) {
+  if (al_equal(val, "unused")) {
+    return int64_t{1};
+  } else if (al_equal(val, "shadow")) {
+    return int64_t{2};
+  } else if (al_equal(val, "unreachable")) {
+    return int64_t{4};
+  } else if (al_equal(val, "all")) {
+    return int64_t{7};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+// local
+[[nodiscard]] XacResult<AlVal> xac_warn_parse_list(std::string val, int64_t i, int64_t n, int64_t cur) {
+  const auto cm = al_string_find(val, ",", i);
+  const auto end = al_if((cm < int64_t{0}), [&]() { return n; }, [&]() { return cm; });
+  const auto tok = al_sub(val, i, end);
+  const auto bit = xac_warn_cat_bit(tok);
+  if (bit == int64_t{0}) {
+    return al_cons(nullptr, al_cat("unknown --warn category (expected unused, shadow, unreachable, or all): ", tok));
+  } else if (cm < int64_t{0}) {
+    return al_cons(true, (cur | bit));
+  } else {
+    return xac_warn_parse_list(val, al_fx_add(cm, int64_t{1}), n, (cur | bit));
+  }
+}
+
+/// Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
 // local
 [[nodiscard]] XacResult<AlVal> xac_set_warn(std::string val, XacStrList rest, XacOpts opts) {
   const auto cur = al_map_get_or(opts, "warn-mask", int64_t{0});
-  if (al_equal(val, "unused")) {
-    return xac_parse_args_loop(rest, al_put(opts, "warn-mask", (cur | int64_t{1})));
-  } else if (al_equal(val, "shadow")) {
-    return xac_parse_args_loop(rest, al_put(opts, "warn-mask", (cur | int64_t{2})));
-  } else if (al_equal(val, "all")) {
-    return xac_parse_args_loop(rest, al_put(opts, "warn-mask", (cur | int64_t{3})));
+  const auto r = xac_warn_parse_list(val, int64_t{0}, al_len(val), cur);
+  if (al_truthy(al_head(r))) {
+    return xac_parse_args_loop(rest, al_put(opts, "warn-mask", al_tail(r)));
   } else {
-    return al_cons(nullptr, al_cat("unknown --warn category (expected unused, shadow, or all): ", val));
+    return r;
   }
 }
 
@@ -3336,7 +3365,7 @@ template <typename A = AlVal>
 // local
 [[nodiscard]] XacResult<AlVal> xac_take_warn(XacStrList rest, XacOpts opts) {
   if (al_list_empty(rest)) {
-    return al_cons(nullptr, "missing value for --warn (expected unused, shadow, or all)");
+    return al_cons(nullptr, "missing value for --warn (expected unused, shadow, unreachable, or all)");
   } else {
     return xac_set_warn(al_head(rest), al_tail(rest), opts);
   }
@@ -5015,27 +5044,35 @@ template <typename A = AlVal>
   }
 }
 
-/// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+/// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 // effects: !try
 [[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_analyze_src(std::string src, int64_t mask) {
   if (mask == int64_t{0}) {
     return {};
   } else {
-    const auto pr = al_try([=]() -> AlVal {
-      return xa_std_parse_lisp(src);
-    });
-    if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
-      return {};
-    } else {
-      const auto fl = xac_warn_flatten_top(al_at_c<1>(pr), {}, {});
-      const auto forms = al_head(fl);
-      const auto exps = al_tail(fl);
-      const auto macs = xac_warn_collect_local_macros(forms, {});
-      const auto ctors = xac_warn_collect_ctors(forms, {});
-      const auto top_ws = al_if((!((mask & int64_t{1}) == int64_t{0})), [&]() { return xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, {}); }, [&]() { return nullptr; });
-      const auto fn_ws = xac_warn_walk_defs(forms, mask, std::pair<XacStrSet, XacStrSet>{macs, ctors}, {});
-      return xac_warn_attach_locs(src, al_append(top_ws, fn_ws), {});
-    }
+    const auto base_ws = [&]() -> AlVal {
+      if ((mask & int64_t{3}) == int64_t{0}) {
+        return nullptr;
+      } else {
+        const auto pr = al_try([=]() -> AlVal {
+          return xa_std_parse_lisp(src);
+        });
+        if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
+          return nullptr;
+        } else {
+          const auto fl = xac_warn_flatten_top(al_at_c<1>(pr), {}, {});
+          const auto forms = al_head(fl);
+          const auto exps = al_tail(fl);
+          const auto macs = xac_warn_collect_local_macros(forms, {});
+          const auto ctors = xac_warn_collect_ctors(forms, {});
+          const auto top_ws = al_if((!((mask & int64_t{1}) == int64_t{0})), [&]() { return xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, {}); }, [&]() { return nullptr; });
+          const auto fn_ws = xac_warn_walk_defs(forms, mask, std::pair<XacStrSet, XacStrSet>{macs, ctors}, {});
+          return xac_warn_attach_locs(src, al_append(top_ws, fn_ws), {});
+        }
+      }
+    }();
+    const auto unreach_ws = al_if((!((mask & int64_t{4}) == int64_t{0})), [&]() { return xac_warn_analyze_unreachable(src); }, [&]() { return nullptr; });
+    return al_append(base_ws, unreach_ws);
   }
 }
 
@@ -5095,8 +5132,10 @@ template <typename A = AlVal>
         const auto nl_in_sym = al_string_find(sym, "\n", int64_t{0});
         const auto w0 = al_if((nl_in_sym >= int64_t{0}), [&]() { return al_fx_add(nl_in_sym, int64_t{1}); }, [&]() { return al_len(sym); });
         const auto wlen = al_if((w0 > int64_t{0}), [&]() { return w0; }, [&]() { return int64_t{1}; });
-        const auto w1 = al_if((wlen > int64_t{64}), [&]() { return int64_t{64}; }, [&]() { return wlen; });
-        return al_cat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xac_warn_rep(" ", al_len(lstr), {}), " | ", xac_warn_rep(" ", c1, {}), xac_warn_rep("^", w1, {}), "\n");
+        const auto avail = al_if((al_len(lt) > c1), [&]() { return al_fx_sub(al_len(lt), c1); }, [&]() { return int64_t{1}; });
+        const auto w1 = al_if((wlen > avail), [&]() { return avail; }, [&]() { return wlen; });
+        const auto w2 = al_if((w1 > int64_t{64}), [&]() { return int64_t{64}; }, [&]() { return w1; });
+        return al_cat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xac_warn_rep(" ", al_len(lstr), {}), " | ", xac_warn_rep(" ", c1, {}), xac_warn_rep("^", w2, {}), "\n");
       }
     }();
     return xac_warn_format_text(file, src, al_tail(ws), plain, al_cons(txt, acc));

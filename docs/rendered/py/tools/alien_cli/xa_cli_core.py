@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 234 fns, 0 structs | 53 effectful]
+# [Alien pure view (python) | 236 fns, 0 structs | 53 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1555,7 +1555,7 @@ def xac_print_help() -> int:
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-    print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)")
+    print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
     print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -2368,24 +2368,49 @@ def xac_take_wasm_pages(flag: str, rest: XacStrList, opts: XacOpts, key: str) ->
         else:
             return cons(None, (flag + " expects a page count from 1 to 65536, got: " + raw))
 
-# Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+# Map one --warn category token to its bitmask (0 on unknown).
+# local
+def xac_warn_cat_bit(val: str) -> int:
+    if al_equal(val, "unused"):
+        return 1
+    elif al_equal(val, "shadow"):
+        return 2
+    elif al_equal(val, "unreachable"):
+        return 4
+    elif al_equal(val, "all"):
+        return 7
+    else:
+        return 0
+
+# Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+# local
+def xac_warn_parse_list(val: str, i: int, n: int, cur: int) -> XacResult[Any]:
+    cm = string_find(val, ",", i)
+    end = (n if (cm < 0) else cm)
+    tok = al_sub(val, i, end)
+    bit = xac_warn_cat_bit(tok)
+    if al_num_eq(bit, 0):
+        return cons(None, ("unknown --warn category (expected unused, shadow, unreachable, or all): " + tok))
+    elif (cm < 0):
+        return cons(True, (cur | bit))
+    else:
+        return xac_warn_parse_list(val, al_wrap((cm + 1)), n, (cur | bit))
+
+# Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
 # local
 def xac_set_warn(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     cur = al_map_get_or(opts, "warn-mask", 0)
-    if al_equal(val, "unused"):
-        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 1)))
-    elif al_equal(val, "shadow"):
-        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 2)))
-    elif al_equal(val, "all"):
-        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", (cur | 3)))
+    r = xac_warn_parse_list(val, 0, al_len(val), cur)
+    if al_truthy(head(r)):
+        return xac_parse_args_loop(rest, map_put(opts, "warn-mask", tail(r)))
     else:
-        return cons(None, ("unknown --warn category (expected unused, shadow, or all): " + val))
+        return r
 
 # Consume the argument following --warn and merge it into the options warn-mask bitset.
 # local
 def xac_take_warn(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     if (rest is None):
-        return cons(None, "missing value for --warn (expected unused, shadow, or all)")
+        return cons(None, "missing value for --warn (expected unused, shadow, unreachable, or all)")
     else:
         return xac_set_warn(head(rest), tail(rest), opts)
 
@@ -3526,28 +3551,51 @@ def xac_warn_attach_locs(src: str, ws: list[list[Any]], acc: list[list[Any]]) ->
         loc = xac_warn_locate(src, w)
         return xac_warn_attach_locs(src, tail(ws), cons([al_at(w, 0), al_at(w, 1), al_at(w, 2), al_at(loc, 0), al_at(loc, 1)], acc))
 
-# Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+# Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 # !caps: !try
 def xac_warn_analyze_src(src: str, mask: int) -> list[list[Any]]:
     if al_num_eq(mask, 0):
         return None
     else:
-        pr = xa_try((lambda : xa_std_parse_lisp(src)))
-        if (not al_eq(al_at(pr, 0), sym("ok"))):
-            return None
-        else:
-            fl = xac_warn_flatten_top(al_at(pr, 1), None, {})
-            forms = head(fl)
-            exps = tail(fl)
-            macs = xac_warn_collect_local_macros(forms, {})
-            ctors = xac_warn_collect_ctors(forms, {})
-            top_ws = (
-                xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, None)
-                if (not al_num_eq((mask & 1), 0))
-                else None
-            )
-            fn_ws = xac_warn_walk_defs(forms, mask, cons(macs, ctors), None)
-            return xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
+        base_ws = (
+            None
+            if al_num_eq((mask & 3), 0)
+            else (
+                lambda pr:
+                    (
+                        None
+                        if (not al_eq(al_at(pr, 0), sym("ok")))
+                        else (
+                            lambda fl:
+                                (
+                                    lambda forms:
+                                        (
+                                            lambda exps:
+                                                (
+                                                    lambda macs:
+                                                        (
+                                                            lambda ctors:
+                                                                (
+                                                                    lambda top_ws:
+                                                                        (
+                                                                            lambda fn_ws:
+                                                                                xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
+                                                                        )(xac_warn_walk_defs(forms, mask, cons(macs, ctors), None))
+                                                                )((
+                                                                        xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, None)
+                                                                        if (not al_num_eq((mask & 1), 0))
+                                                                        else None
+                                                                    ))
+                                                        )(xac_warn_collect_ctors(forms, {}))
+                                                )(xac_warn_collect_local_macros(forms, {}))
+                                        )(tail(fl))
+                                )(head(fl))
+                        )(xac_warn_flatten_top(al_at(pr, 1), None, {}))
+                    )
+            )(xa_try((lambda : xa_std_parse_lisp(src))))
+        )
+        unreach_ws = (xac_warn_analyze_unreachable(src) if (not al_num_eq((mask & 4), 0)) else None)
+        return append(base_ws, unreach_ws)
 
 # Extract 1-based line `target` from `text` for warning caret rendering.
 # local
@@ -3602,9 +3650,15 @@ def xac_warn_format_text(file: str, src: str, ws: list[list[Any]], plain: bool, 
                                                     (
                                                         lambda wlen:
                                                             (
-                                                                lambda w1:
-                                                                    ("warning[" + kind + "]: " + msg + "\n" + "  --> " + file + ":" + lstr + ":" + cstr + "\n" + "  " + lstr + " | " + lt + "\n" + "  " + xac_warn_rep(" ", al_len(lstr), None) + " | " + xac_warn_rep(" ", c1, None) + xac_warn_rep("^", w1, None) + "\n")
-                                                            )((64 if (wlen > 64) else wlen))
+                                                                lambda avail:
+                                                                    (
+                                                                        lambda w1:
+                                                                            (
+                                                                                lambda w2:
+                                                                                    ("warning[" + kind + "]: " + msg + "\n" + "  --> " + file + ":" + lstr + ":" + cstr + "\n" + "  " + lstr + " | " + lt + "\n" + "  " + xac_warn_rep(" ", al_len(lstr), None) + " | " + xac_warn_rep(" ", c1, None) + xac_warn_rep("^", w2, None) + "\n")
+                                                                            )((64 if (w1 > 64) else w1))
+                                                                    )((avail if (wlen > avail) else wlen))
+                                                            )((al_wrap((al_len(lt) - c1)) if (al_len(lt) > c1) else 1))
                                                     )((w0 if (w0 > 0) else 1))
                                             )((al_wrap((nl_in_sym + 1)) if (nl_in_sym >= 0) else al_len(sym_2)))
                                     )(string_find(sym_2, "\n", 0))

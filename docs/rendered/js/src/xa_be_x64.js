@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -461,7 +460,9 @@ function xaBeX64FfiNogcP(nm) {
 function xaBeX64RtNogcP(rtName) {
   if ((al_len(rtName) < 6n)) {
     return null;
-  } else if ((al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_w1d_vec_writable"))) {
+  } else if ((al_equal(rtName, "rt_w1d_in_nursery") ||
+    al_equal(rtName, "rt_w1d_vec_writable") ||
+    al_equal(rtName, "rt_w1d_hash_seed"))) {
     return true;
   } else if (al_truthy(xaBeX64FpxSoftNogcP(rtName))) {
     return true;
@@ -631,7 +632,13 @@ function xaBeX64RtNogcP(rtName) {
                   al_equal(rtName, "rt_b_map_get_raw") ||
                   (
                     al_equal(rtName, "rt_b_map_has_raw") ||
-                    (al_equal(rtName, "rt_b_map_get_sym_raw") || al_equal(rtName, "rt_b_map_has_sym_raw"))
+                    (
+                      al_equal(rtName, "rt_b_map_get_sym_raw") ||
+                      (
+                        al_equal(rtName, "rt_b_map_has_sym_raw") ||
+                        (al_equal(rtName, "rt_b_map_get_id_sub") || al_equal(rtName, "rt_b_map_get_str_sub"))
+                      )
+                    )
                   )
                 )
               )
@@ -994,7 +1001,10 @@ function xaBeX64RtFixedArityBHi(rtName, c5) {
         al_equal(rtName, "rt_b_member") ||
         al_equal(rtName, "rt_b_make_pid"))) {
         return 2n;
-      } else if ((al_equal(rtName, "rt_b_map_put") || al_equal(rtName, "rt_b_map_fold"))) {
+      } else if ((al_equal(rtName, "rt_b_map_put") ||
+        al_equal(rtName, "rt_b_map_fold") ||
+        al_equal(rtName, "rt_b_map_get_id_sub") ||
+        al_equal(rtName, "rt_b_map_get_str_sub"))) {
         return 3n;
       } else if ((al_equal(rtName, "rt_b_mapp") ||
         al_equal(rtName, "rt_b_map_len") ||
@@ -4195,6 +4205,14 @@ function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, n
     const extCallP = (al_bool((c0 === 99n)) && al_equal(opstr, "call.ext"));
     const extRawP = (al_bool((c0 === 99n)) && al_equal(opstr, "call.ext.raw"));
     const rtCallee = ((al_truthy(rtCallP) && pairp(rawArgs)) ? xaAirVCalleeName(rawArgs) : null);
+    const seedP = (
+      al_truthy(rtCallP)
+        ? (
+          al_equal(rtCallee, "rt_w1d_hash_seed") &&
+          (al_bool((xaListLen(rawArgs) === 1n)) && al_bool((xaListLen(defVids) === 1n)))
+        )
+        : null
+    );
     const inNursP = (
       al_truthy(rtCallP)
         ? (
@@ -4203,7 +4221,7 @@ function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, n
         )
         : null
     );
-    const callP = (al_truthy(inNursP) ? null : ((c0 === 99n) ? (
+    const callP = ((al_truthy(inNursP) || al_truthy(seedP)) ? null : ((c0 === 99n) ? (
       al_equal(opstr, "call") ||
       (
         al_equal(opstr, "call.u") ||
@@ -4914,5 +4932,53 @@ function xaBeX64FpxSoftNogcP(nm) {
       )
     )
   );
+}
+
+/**
+ * Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+ * consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+ * redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+ */
+function xaBeX64Peep145Skip(w, d, s, r1, acc, refM) {
+  if (((!(d === s)) || (r1 === null))) {
+    return null;
+  } else {
+    const nx = head(r1);
+    const nop = head(nx);
+    const prev = (pairp(acc) ? head(acc) : null);
+    const pop = (pairp(prev) ? head(prev) : -1n);
+    if (((w === 32n) &&
+      (nop === 56n) &&
+      (nth(1n, nx) === d) &&
+      (nth(2n, nx) === d) &&
+      ((pop === 138n) || (pop === 135n) || (pop === 42n) || (pop === 247n)) &&
+      (nth(1n, prev) === d))) {
+      return sym("drop2");
+    } else if (((w === 16n) &&
+      (nop === 31n) &&
+      (nth(1n, nx) === d) &&
+      (nth(2n, nx) === 65535n) &&
+      (pop === 35n) &&
+      (nth(1n, prev) === d) &&
+      (nth(2n, prev) === 16n) &&
+      pairp(tail(acc)) &&
+      al_equal(head(tail(acc)), [138n, d]) &&
+      al_truthy(xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 16n)))) {
+      return sym("drop2");
+    } else if ((((w === 8n) && (nop === 31n) && (nth(1n, nx) === d) && (nth(2n, nx) === 255n)) ||
+      ((w === 16n) && (nop === 31n) && (nth(1n, nx) === d) && (nth(2n, nx) === 65535n)) ||
+      ((w === 32n) && (nop === 138n) && (nth(1n, nx) === d)) ||
+      ((w === 32n) && (nop === 56n) && (nth(1n, nx) === d) && (nth(2n, nx) === d)) ||
+      ((w === 32n) &&
+        ((nop === 43n) || (nop === 248n)) &&
+        (nth(3n, nx) === d) &&
+        (!(nth(1n, nx) === d)) &&
+        (!(nth(2n, nx) === d)) &&
+        al_truthy(xaBeX64PeepDeadAfterP(d, tail(r1), 4n))))) {
+      return sym("drop1");
+    } else {
+      return null;
+    }
+  }
 }
 
