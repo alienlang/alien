@@ -424,7 +424,7 @@
          (let ((bias (not (fx= (fxand fl 4) 0))) (pad (if (fx= (fxand fl 16) 0) 0 2)))
            (if (or (not (fx= (fxand fl -21) 0)) (not (fx= n (if bias 4 3))) (not (fx= f0 0)) (not (fx= f1 0))
                    (fx< i0 1) (fx< i1 1) (fx< i2 1) (fx< i3 1) (fx< i4 1) (fx< (fx+ i4 pad) i2) (fx< i5 1)
-                   (fx> i0 1024) (fx> i1 1024) (fx> i2 1024) (fx> i4 4096)
+                   (fx> i0 2048) (fx> i1 2048) (fx> i2 1024) (fx> i4 4096)
                    (not (fx= i5 (fx+ (fx/ (fx- (fx+ i4 pad) i2) i3) 1)))
                    (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts (fx* i0 i2) i1 t))
                    (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts i1))))

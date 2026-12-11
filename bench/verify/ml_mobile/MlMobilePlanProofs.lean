@@ -1262,4 +1262,83 @@ private theorem step_row_equivalence_witness (hist : Nat -> Nat) (pos n : Nat) (
     (fun _ => 0) 1 id (fun lg h len => if len = 0 then lg else lg + h (len - 1)) hRules pos n hn hist hist (fun _ _ => rfl) kv0 hValid
   exact ⟨h.1, h.2.1, h.2.2.1⟩
 
+/-- CONV1D channel-cap lift (`cIn, cOut <= 2048`, `kw <= 1024`, supporting Whisper large-v3-turbo
+    `n_audio_state = 1280`): proves `cIn * kw` and scratch demand `4 * cIn * kw` stay strictly
+    below `2^32` (<= 8 MiB) without overflow, and for Whisper's `kw = 3` convolutions fit within
+    `12 * max emb melBins` per-thread scratch. -/
+theorem conv1d_2048_scratch_no_overflow
+    (cIn cOut kw emb melBins : Nat)
+    (hIn : 1 <= cIn /\ cIn <= 2048) (hOut : 1 <= cOut /\ cOut <= 2048) (hKw : 1 <= kw /\ kw <= 1024)
+    (hWh : cIn <= max emb melBins) :
+    cIn * kw <= 2097152 /\ cOut <= 2048 /\ 4 * (cIn * kw) <= 8388608 /\ 4 * (cIn * kw) < 4294967296 /\
+    (kw = 3 -> 4 * (cIn * kw) <= 12 * max emb melBins) := by
+  have h1 : cIn * kw <= 2048 * 1024 := Nat.mul_le_mul hIn.2 hKw.2
+  refine ⟨by omega, hOut.2, by omega, by omega, ?_⟩
+  intro h3
+  subst h3
+  omega
+
+/-- Exact static work-range partition `slice_for` of `ext/ml_mobile/ampk_pool.c`. -/
+def poolSliceBegin (tid nt total : Nat) : Nat :=
+  tid * (total / nt) + (if tid < total % nt then tid else total % nt)
+
+def poolSliceEnd (tid nt total : Nat) : Nat :=
+  poolSliceBegin tid nt total + (total / nt) + (if tid < total % nt then 1 else 0)
+
+/-- Threadpool static partition completeness & disjointness: `slice_for` partitions `[0, total)`
+    across `tid = 0 .. nt - 1` with `beg(0) = 0`, `end(nt - 1) = total`, contiguous boundaries
+    `end(tid) = beg(tid + 1)`, and `beg(tid) <= end(tid) <= total` for every thread. -/
+theorem pool_slice_partition_disjoint_complete (nt total : Nat) (hNt : 1 <= nt) :
+    poolSliceBegin 0 nt total = 0 /\
+    poolSliceEnd (nt - 1) nt total = total /\
+    (forall tid, tid < nt ->
+      poolSliceBegin tid nt total <= poolSliceEnd tid nt total /\
+      poolSliceEnd tid nt total <= total) /\
+    (forall tid, tid + 1 < nt ->
+      poolSliceEnd tid nt total = poolSliceBegin (tid + 1) nt total) := by
+  have hDivMod : nt * (total / nt) + total % nt = total := by
+    have h := Nat.div_add_mod total nt
+    simpa [Nat.mul_comm] using h
+  have hModLt : total % nt < nt := Nat.mod_lt total (by omega)
+  have hBeg0 : poolSliceBegin 0 nt total = 0 := by
+    unfold poolSliceBegin
+    by_cases h : 0 < total % nt <;> simp [h] <;> omega
+  have hEndLast : poolSliceEnd (nt - 1) nt total = total := by
+    unfold poolSliceEnd poolSliceBegin
+    have hNotLt : ¬ (nt - 1 < total % nt) := by omega
+    simp only [hNotLt, ↓reduceIte, Nat.add_zero]
+    have hMul : (nt - 1) * (total / nt) + (total / nt) = nt * (total / nt) := by
+      have : (nt - 1 + 1) * (total / nt) = nt * (total / nt) := by congr 1; omega
+      rw [Nat.add_mul, Nat.one_mul] at this
+      exact this
+    omega
+  have hContig : forall tid, tid + 1 < nt ->
+      poolSliceEnd tid nt total = poolSliceBegin (tid + 1) nt total := by
+    intro tid hT
+    unfold poolSliceEnd poolSliceBegin
+    have hMul : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
+      rw [Nat.add_mul, Nat.one_mul]
+    rw [hMul]
+    by_cases h1 : tid < total % nt <;> by_cases h2 : tid + 1 < total % nt <;> simp [h1, h2] <;> omega
+  have hBounds : forall tid, tid < nt ->
+      poolSliceBegin tid nt total <= poolSliceEnd tid nt total /\
+      poolSliceEnd tid nt total <= total := by
+    intro tid hT
+    constructor
+    · unfold poolSliceEnd
+      exact Nat.le_trans (Nat.le_add_right _ _) (Nat.le_add_right _ _)
+    · unfold poolSliceEnd poolSliceBegin
+      have hMulLe : (tid + 1) * (total / nt) <= nt * (total / nt) := Nat.mul_le_mul_right _ (by omega)
+      have hMul : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
+        rw [Nat.add_mul, Nat.one_mul]
+      by_cases h1 : tid < total % nt <;> simp [h1] <;> omega
+  exact ⟨hBeg0, hEndLast, hBounds, hContig⟩
+
+/-- 4-token multi-token prefill tiling (`dot_q4_k_mt`, `dot_q6_k_mt`, `dot_q8_0_l1_mt`, `ampk_dot_f16_f32_mt`):
+    every tile access `t0 + tk` stays strictly in-bounds `< m` with `1 <= mt <= 4`. -/
+theorem qk_mt_tile_index_bound (m t0 tk : Nat) (ht0 : t0 < m)
+    (htk : tk < min 4 (m - t0)) :
+    1 <= min 4 (m - t0) /\ min 4 (m - t0) <= 4 /\ t0 + tk < m := by
+  omega
+
 end MlMobilePlanProofs

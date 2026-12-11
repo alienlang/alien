@@ -73,6 +73,7 @@ lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_h
 lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/gguf_stream.aln pure,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/pack_io_common.aln pure,packer,speech,vision,mobile,wasm,fmt
 lib/ml_mobile/gguf_pack_io.aln pure,packer,mobile,wasm,vision,fmt
 lib/ml_mobile/whisper_pack_io.aln pure,speech,fmt
 lib/ml_mobile/ggml_stream.aln pure,speech,mobile,metal_host,vision,fmt
