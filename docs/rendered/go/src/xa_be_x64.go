@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -521,7 +535,9 @@ func xaBeX64FfiNogcP(nm any) any {
 func xaBeX64RtNogcP(rtName string) bool {
 	if (alLen(rtName) < 6) {
 		return nil
-	} else if (alEqual(rtName, "rt_w1d_in_nursery") || alEqual(rtName, "rt_w1d_vec_writable")) {
+	} else if (alEqual(rtName, "rt_w1d_in_nursery") ||
+		alEqual(rtName, "rt_w1d_vec_writable") ||
+		alEqual(rtName, "rt_w1d_hash_seed")) {
 		return true
 	} else if alTruthy(xaBeX64FpxSoftNogcP(rtName)) {
 		return true
@@ -595,7 +611,9 @@ func xaBeX64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_map_get_raw") ||
 				alEqual(rtName, "rt_b_map_has_raw") ||
 				alEqual(rtName, "rt_b_map_get_sym_raw") ||
-				alEqual(rtName, "rt_b_map_has_sym_raw"))
+				alEqual(rtName, "rt_b_map_has_sym_raw") ||
+				alEqual(rtName, "rt_b_map_get_id_sub") ||
+				alEqual(rtName, "rt_b_map_get_str_sub"))
 		case 110:
 			return (alEqual(rtName, "rt_b_null") ||
 				alEqual(rtName, "rt_b_not") ||
@@ -855,7 +873,10 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_member") ||
 			alEqual(rtName, "rt_b_make_pid")) {
 			return 2
-		} else if (alEqual(rtName, "rt_b_map_put") || alEqual(rtName, "rt_b_map_fold")) {
+		} else if (alEqual(rtName, "rt_b_map_put") ||
+			alEqual(rtName, "rt_b_map_fold") ||
+			alEqual(rtName, "rt_b_map_get_id_sub") ||
+			alEqual(rtName, "rt_b_map_get_str_sub")) {
 			return 3
 		} else if (alEqual(rtName, "rt_b_mapp") ||
 			alEqual(rtName, "rt_b_map_len") ||
@@ -3952,6 +3973,14 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		extCallP := ((c0 == 99) && alEqual(opstr, "call.ext"))
 		extRawP := ((c0 == 99) && alEqual(opstr, "call.ext.raw"))
 		rtCallee := func() any { if (alTruthy(rtCallP) && pairp(rawArgs)) { return xaAirVCalleeName(rawArgs) }; return nil }()
+		seedP := alAnd(
+			rtCallP,
+			func() any {
+				return (alEqual(rtCallee, "rt_w1d_hash_seed") &&
+					(xaListLen(rawArgs) == 1) &&
+					(xaListLen(defVids) == 1))
+			},
+		)
 		inNursP := alAnd(
 			rtCallP,
 			func() any {
@@ -3961,7 +3990,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			},
 		)
 		callP := func() any {
-			if alTruthy(inNursP) {
+			if (alTruthy(inNursP) || alTruthy(seedP)) {
 				return nil
 			} else if (c0 == 99) {
 				return (alEqual(opstr, "call") ||
@@ -4858,5 +4887,51 @@ func xaBeX64FpxSoftNogcP(nm any) any {
 		alEqual(nm, "rt_f32_to_f16") ||
 		alEqual(nm, "rt_f16_widen_v") ||
 		alEqual(nm, "rt_f16_narrow_v"))
+}
+
+// Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+// consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+// redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+func xaBeX64Peep145Skip(w any, d any, s any, r1 any, acc any, refM any) any {
+	if ((!(d == s)) || (r1 == nil)) {
+		return nil
+	} else {
+		nx := alHead(r1)
+		nop := alHead(nx)
+		prev := func() any { if pairp(acc) { return alHead(acc) }; return nil }()
+		pop := func() any { if pairp(prev) { return alHead(prev) }; return -1 }()
+		if ((w == 32) &&
+			(nop == 56) &&
+			(nth(1, nx) == d) &&
+			(nth(2, nx) == d) &&
+			((pop == 138) || (pop == 135) || (pop == 42) || (pop == 247)) &&
+			(nth(1, prev) == d)) {
+			return alSym("drop2")
+		} else if ((w == 16) &&
+			(nop == 31) &&
+			(nth(1, nx) == d) &&
+			(nth(2, nx) == 65535) &&
+			(pop == 35) &&
+			(nth(1, prev) == d) &&
+			(nth(2, prev) == 16) &&
+			pairp(alTail(acc)) &&
+			alEqual(alHead(alTail(acc)), []any{138, d}) &&
+			alTruthy(xaBeX64PeepFlagsDeadNextP(alTail(r1), alTail(refM), 16))) {
+			return alSym("drop2")
+		} else if (((w == 8) && (nop == 31) && (nth(1, nx) == d) && (nth(2, nx) == 255)) ||
+			((w == 16) && (nop == 31) && (nth(1, nx) == d) && (nth(2, nx) == 65535)) ||
+			((w == 32) && (nop == 138) && (nth(1, nx) == d)) ||
+			((w == 32) && (nop == 56) && (nth(1, nx) == d) && (nth(2, nx) == d)) ||
+			((w == 32) &&
+				((nop == 43) || (nop == 248)) &&
+				(nth(3, nx) == d) &&
+				(!(nth(1, nx) == d)) &&
+				(!(nth(2, nx) == d)) &&
+				alTruthy(xaBeX64PeepDeadAfterP(d, alTail(r1), 4)))) {
+			return alSym("drop1")
+		} else {
+			return nil
+		}
+	}
 }
 

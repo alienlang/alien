@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 234 fns, 0 structs | 53 effectful]
+// [Alien pure view (ts) | 236 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1877,7 +1877,7 @@ export function xacPrintHelp(): bigint {
   print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md");
   print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)");
   print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)");
-  print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)");
+  print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)");
   print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error");
   print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
   print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run");
@@ -2796,18 +2796,47 @@ export function xacTakeWasmPages(flag: string, rest: XacStrList, opts: XacOpts, 
   }
 }
 
-/** Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset. */
+/** Map one --warn category token to its bitmask (0 on unknown). */
+// local
+function xacWarnCatBit(val: string): bigint {
+  if (al_equal(val, "unused")) {
+    return 1n;
+  } else if (al_equal(val, "shadow")) {
+    return 2n;
+  } else if (al_equal(val, "unreachable")) {
+    return 4n;
+  } else if (al_equal(val, "all")) {
+    return 7n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`. */
+// local
+function xacWarnParseList(val: string, i: bigint, n: bigint, cur: bigint): XacResult<unknown> {
+  const cm = stringFind(val, ",", i);
+  const end = ((cm < 0n) ? n : cm);
+  const tok = al_sub(val, i, end);
+  const bit = xacWarnCatBit(tok);
+  if ((bit === 0n)) {
+    return cons(null, ("unknown --warn category (expected unused, shadow, unreachable, or all): " + tok));
+  } else if ((cm < 0n)) {
+    return cons(true, (cur | bit));
+  } else {
+    return xacWarnParseList(val, al_wrap((cm + 1n)), n, (cur | bit));
+  }
+}
+
+/** Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset. */
 // local
 function xacSetWarn(val: string, rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   const cur = al_map_get_or(opts, "warn-mask", 0n);
-  if (al_equal(val, "unused")) {
-    return xacParseArgsLoop(rest, mapPut(opts, "warn-mask", (cur | 1n)));
-  } else if (al_equal(val, "shadow")) {
-    return xacParseArgsLoop(rest, mapPut(opts, "warn-mask", (cur | 2n)));
-  } else if (al_equal(val, "all")) {
-    return xacParseArgsLoop(rest, mapPut(opts, "warn-mask", (cur | 3n)));
+  const r = xacWarnParseList(val, 0n, al_len(val), cur);
+  if (al_truthy(head(r))) {
+    return xacParseArgsLoop(rest, mapPut(opts, "warn-mask", tail(r)));
   } else {
-    return cons(null, ("unknown --warn category (expected unused, shadow, or all): " + val));
+    return r;
   }
 }
 
@@ -2815,7 +2844,7 @@ function xacSetWarn(val: string, rest: XacStrList, opts: XacOpts): XacResult<unk
 // local
 function xacTakeWarn(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
-    return cons(null, "missing value for --warn (expected unused, shadow, or all)");
+    return cons(null, "missing value for --warn (expected unused, shadow, unreachable, or all)");
   } else {
     return xacSetWarn(head(rest), tail(rest), opts);
   }
@@ -4119,33 +4148,41 @@ function xacWarnAttachLocs(src: string, ws: readonly (readonly unknown[])[], acc
   }
 }
 
-/** Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors. */
+/** Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors. */
 /** @caps !try */
 export function xacWarnAnalyzeSrc(src: string, mask: bigint): readonly (readonly unknown[])[] {
   if ((mask === 0n)) {
     return null;
   } else {
-    const pr = xaTry(
-      (() => {
-        return xaStdParseLisp(src);
-      })
+    const baseWs = (
+      ((mask & 3n) === 0n)
+        ? null
+        : (() => {
+          const pr = xaTry(
+            (() => {
+              return xaStdParseLisp(src);
+            })
+          );
+          if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
+            return null;
+          } else {
+            const fl = xacWarnFlattenTop(al_at(pr, 1n), null, new Map());
+            const forms = fl[0];
+            const exps = fl[1];
+            const macs = xacWarnCollectLocalMacros(forms, new Map());
+            const ctors = xacWarnCollectCtors(forms, new Map());
+            const topWs = (
+              (!((mask & 1n) === 0n))
+                ? xacWarnTopUnused(forms, xacWarnCountForms(forms, new Map()), exps, null)
+                : null
+            );
+            const fnWs = xacWarnWalkDefs(forms, mask, cons(macs, ctors), null);
+            return xacWarnAttachLocs(src, append(topWs, fnWs), null);
+          }
+        })()
     );
-    if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
-      return null;
-    } else {
-      const fl = xacWarnFlattenTop(al_at(pr, 1n), null, new Map());
-      const forms = fl[0];
-      const exps = fl[1];
-      const macs = xacWarnCollectLocalMacros(forms, new Map());
-      const ctors = xacWarnCollectCtors(forms, new Map());
-      const topWs = (
-        (!((mask & 1n) === 0n))
-          ? xacWarnTopUnused(forms, xacWarnCountForms(forms, new Map()), exps, null)
-          : null
-      );
-      const fnWs = xacWarnWalkDefs(forms, mask, cons(macs, ctors), null);
-      return xacWarnAttachLocs(src, append(topWs, fnWs), null);
-    }
+    const unreachWs = ((!((mask & 4n) === 0n)) ? xacWarnAnalyzeUnreachable(src) : null);
+    return append(baseWs, unreachWs);
   }
 }
 
@@ -4201,8 +4238,10 @@ export function xacWarnFormatText(file: string, src: string, ws: readonly (reado
           const nlInSym = stringFind(sym_2, "\n", 0n);
           const w0 = ((nlInSym >= 0n) ? al_wrap((nlInSym + 1n)) : al_len(sym_2));
           const wlen = ((w0 > 0n) ? w0 : 1n);
-          const w1 = ((wlen > 64n) ? 64n : wlen);
-          return ("warning[" + kind + "]: " + msg + "\n" + "  --> " + file + ":" + lstr + ":" + cstr + "\n" + "  " + lstr + " | " + lt + "\n" + "  " + xacWarnRep(" ", al_len(lstr), null) + " | " + xacWarnRep(" ", c1, null) + xacWarnRep("^", w1, null) + "\n");
+          const avail = ((al_len(lt) > c1) ? al_wrap((al_len(lt) - c1)) : 1n);
+          const w1 = ((wlen > avail) ? avail : wlen);
+          const w2 = ((w1 > 64n) ? 64n : w1);
+          return ("warning[" + kind + "]: " + msg + "\n" + "  --> " + file + ":" + lstr + ":" + cstr + "\n" + "  " + lstr + " | " + lt + "\n" + "  " + xacWarnRep(" ", al_len(lstr), null) + " | " + xacWarnRep(" ", c1, null) + xacWarnRep("^", w2, null) + "\n");
         })()
     );
     return xacWarnFormatText(file, src, tail(ws), plain, cons(txt, acc));
