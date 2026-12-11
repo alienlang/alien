@@ -1,0 +1,61 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/playground_pages_test.aln -- End-to-end test wrapper for the AlienDB Mobile Web Playground
+;;; Builds and verifies the /db-mobile/ Pages bundle via examples/db_mobile/playground/publish_pages.aln,
+;;; then executes examples/db_mobile/playground/e2e_test.mjs under Node when available.
+;;; Prints [SKIP] and 0 when DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate Alien checkout root containing examples/db_mobile/playground/publish_pages.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "examples/db_mobile/playground/publish_pages.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build and verify the offline CSP-clean playground bundle into wd.
+(def- run-publish-pages ((root str) (wd str)) -> i64 (!io !exec !try)
+  (let* ((alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (pub (sh/path-join root "examples/db_mobile/playground/publish_pages.aln"))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir pub "--out-dir" wd) "")))
+    (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
+    (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] db_mobile publish_pages"))
+      0
+      (progn (print-err "[FAIL] playground_pages_test: publish_pages verification failed") 1))))
+
+;; Run the Node.js E2E test suite against the built bundle in wd.
+(def- run-node-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
+  (let* ((e2e (sh/path-join root "examples/db_mobile/playground/e2e_test.mjs"))
+         (r (sh/exec-cmd (list node e2e wd) "")))
+    (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
+    (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] AlienDB Mobile Playground E2E"))
+      0
+      (progn (print-err "[FAIL] playground_pages_test: Node E2E suite failed") 1))))
+
+;; CLI entrypoint: run publish_pages.aln + Node E2E suite in a clean temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (node (sh/sys-which "node")))
+    (cond
+      ((null root)
+       (progn (print-err "[FAIL] playground_pages_test: run from Alien checkout") (print 1) 1))
+      ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
+       (progn (print "[SKIP] playground_pages_test: skipped by DB_MOBILE_NO_WASM=1") (print 0) 0))
+      (t
+       (let* ((wd (sh/mktemp-dir "dbm-playground-pages"))
+              (rc1 (run-publish-pages root wd))
+              (rc2
+                (cond
+                  ((not (fx= rc1 0)) rc1)
+                  ((null node)
+                   (progn (print "[SKIP] playground_pages_test E2E: node not found") 0))
+                  (t (run-node-e2e root node wd)))))
+         (sh/rm-rf wd)
+         (print rc2)
+         rc2)))))

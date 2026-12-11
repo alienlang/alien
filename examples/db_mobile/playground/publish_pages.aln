@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; examples/db_mobile/playground/publish_pages.aln -- Reproducible GitHub Pages verifier for /db-mobile/.
+;;; Runs build_playground.aln into --out-dir (default build/db-mobile-pages) unless --check-only is set,
+;;; enforcing strict offline CSP, zero external URLs, non-symlink regular files, exact SHA-256 digests
+;;; in playground_manifest.json, and Wasm32 magic header (\0asm\x01\0\0\0) on every deployed module.
+
+(import cli :as cli)
+(import json :as json)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the GitHub Pages publisher and verifier.
+(def- publish-options ()
+  (list (list "out-dir" 'str "-o" "" "Output directory (default build/db-mobile-pages)")
+        (list "check-only" 'flag "" nil "Verify an existing output directory without rebuilding")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing examples/db_mobile/playground/build_playground.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "examples/db_mobile/playground/build_playground.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Abort with a clear message when condition ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "db_mobile publish_pages: " msg))))
+
+;; Convert raw 32-byte SHA-256 string to 64-char lowercase hex.
+(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (byte b i))
+           (hx "0123456789abcdef"))
+      (bytes-to-hex-loop b (fx+ i 1) n
+                         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
+                                            (byte hx (fxand v 15)))))))
+
+;; Compute lowercase hex SHA-256 digest of raw bytes.
+(def- sha256-hex ((raw str)) -> str
+  (let ((h (sha256 raw)))
+    (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+
+;; Lowercase ASCII copy of string s.
+(def- ascii-lower-loop ((src str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (ascii-lower-loop src (fx+ i 1) n
+                        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+;; Convert ASCII uppercase characters in src to lowercase.
+(def- ascii-lower ((src str)) -> str
+  (ascii-lower-loop src 0 (len src) (strbuf-new (len src))))
+
+;; Verify path exists as a regular non-symlink file.
+(def- verify-regular-file ((fp str) (label str)) -> bool (!fs-ro)
+  (need (and (sh/file-p fp) (not (sh/symlink-p fp)))
+        (cat "missing or symlinked file: " label)))
+
+;; Reject any forbidden external URL or CDN pattern inside text asset lo.
+(def- reject-needles ((lo str) (needles (list str)) (label str)) -> bool
+  (if (null needles)
+    t
+    (let ((nd (car needles)))
+      (need (not (s/contains lo nd)) (cat "forbidden external pattern '" nd "' in " label))
+      (reject-needles lo (cdr needles) label))))
+
+;; Verify strict offline CSP directives and zero inline styles/scripts in index.html.
+(def- verify-csp ((html str)) -> bool
+  (let ((lo (ascii-lower html)))
+    (need (s/contains lo "content-security-policy") "missing CSP meta tag in index.html")
+    (need (s/contains lo "default-src 'none'") "missing default-src 'none'")
+    (need (s/contains lo "script-src 'self' 'wasm-unsafe-eval'") "missing script-src 'self' 'wasm-unsafe-eval'")
+    (need (s/contains lo "style-src 'self'") "missing style-src 'self'")
+    (need (s/contains lo "connect-src 'self'") "missing connect-src 'self'")
+    (need (s/contains lo "worker-src 'self'") "missing worker-src 'self'")
+    (need (s/contains lo "base-uri 'none'") "missing base-uri 'none'")
+    (need (s/contains lo "frame-ancestors 'none'") "missing frame-ancestors 'none'")
+    (need (not (s/contains lo "<style")) "inline <style> tag forbidden under strict CSP")
+    (need (not (s/contains lo "style=\"")) "inline style attribute forbidden under strict CSP")
+    t))
+
+;; Verify a text asset contains zero external URLs or CDN references (plus CSP on index.html).
+(def- verify-text-offline ((out-dir str) (fname str) (raw str)) -> bool
+  (let ((lo (ascii-lower raw)))
+    (reject-needles lo
+                    (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis"
+                          "unpkg.com" "jsdelivr" "cdnjs." "fonts.gstatic")
+                    fname)
+    (if (equal fname "index.html") (verify-csp raw) t)))
+
+;; Verify Wasm32 magic header (\0asm\x01\0\0\0), regular file status, byte size, and SHA-256 digest.
+(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool (!fs-ro)
+  (let ((fp (sh/path-join out-dir fname)))
+    (verify-regular-file fp fname)
+    (let ((raw (read-file fp)))
+      (need (fx= (len raw) exp-bytes) (cat "byte mismatch for " fname))
+      (need (equal (sha256-hex raw) exp-sha) (cat "sha256 mismatch for " fname))
+      (need (and (fx>= (len raw) 8)
+                 (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+                 (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)
+                 (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
+                 (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+            (cat "invalid wasm32 magic header in " fname))
+      t)))
+
+;; Verify all static text assets listed in playground_manifest.json.
+(def- verify-assets ((out-dir str) (ks (list str)) (assets any)) -> i64 (!fs-ro)
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (ent (get assets k))
+           (exp-b (json/get-int ent "bytes" -1))
+           (exp-s (json/get-str ent "sha256" ""))
+           (fp (sh/path-join out-dir k)))
+      (verify-regular-file fp k)
+      (let ((raw (read-file fp)))
+        (need (fx= (len raw) exp-b) (cat "asset byte mismatch: " k))
+        (need (equal (sha256-hex raw) exp-s) (cat "asset sha256 mismatch: " k))
+        (verify-text-offline out-dir k raw)
+        (fx+ 1 (verify-assets out-dir (cdr ks) assets))))))
+
+;; Verify all Wasm32 modules listed in playground_manifest.json.
+(def- verify-modules ((out-dir str) (ks (list str)) (mods any)) -> i64 (!fs-ro)
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (ent (get mods k))
+           (fname (json/get-str ent "file" ""))
+           (exp-b (json/get-int ent "bytes" -1))
+           (exp-s (json/get-str ent "sha256" "")))
+      (verify-wasm-file out-dir fname exp-b exp-s)
+      (fx+ 1 (verify-modules out-dir (cdr ks) mods)))))
+
+;; Run build_playground.aln into out-dir when --check-only is not set.
+(def- run-build-step ((root str) (out-dir str)) -> bool (!io !exec !try)
+  (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run")
+                               "--lib-dir" (sh/path-join root "lib")
+                               (sh/path-join root "examples/db_mobile/playground/build_playground.aln")
+                               "--out-dir" out-dir)
+                         ""))
+         (rc (at r 0)))
+    (if (not (equal (s/trim (at r 1)) "")) (print (s/trim (at r 1))) nil)
+    (need (fx= rc 0) (cat "build_playground failed:\n" (at r 2)))
+    t))
+
+;; CLI entrypoint: optionally build bundle, then verify CSP, digests, offline purity, and Wasm32 magic.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (publish-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "publish_pages.aln" "Verify AlienDB Mobile /db-mobile/ Pages bundle" specs)) 0)
+          ((null root)
+           (print-err "[FAIL] publish_pages.aln: run from the Alien checkout") 1)
+          (t
+           (let* ((raw-out (get opts "out-dir"))
+                  (out-dir (if (or (null raw-out) (equal raw-out ""))
+                             (sh/path-join root "build/db-mobile-pages")
+                             raw-out))
+                  (check-only (get opts "check-only")))
+             (if (not check-only) (run-build-step root out-dir) t)
+             (let ((mfp (sh/path-join out-dir "playground_manifest.json")))
+               (verify-regular-file mfp "playground_manifest.json")
+               (let* ((pr (json/parse (read-file mfp)))
+                      (_ok (need (car pr) (cat "invalid playground_manifest.json: " (str (cdr pr)))))
+                      (doc (cdr pr))
+                      (_sc (need (equal (json/get-str doc "schema" "") "alien.db_mobile.playground.v1")
+                                 "unexpected manifest schema"))
+                      (mods (get doc "modules"))
+                      (assets (get doc "assets"))
+                      (nm (verify-modules out-dir (map-keys mods) mods))
+                      (na (verify-assets out-dir (map-keys assets) assets)))
+                 (need (fx>= nm 2) "expected profile_full.wasm and profile_seal.wasm modules")
+                 (need (fx>= na 8) "expected at least 8 offline CSP-clean web/SDK assets")
+                 (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
+                             (str na) " offline CSP-clean assets in " out-dir))
+                 0)))))))))

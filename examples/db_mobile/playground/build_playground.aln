@@ -1,0 +1,173 @@
+#!/usr/bin/env alien-run
+;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
+;;; Compiles profile_full.wasm and profile_seal.wasm with shipped Web flags, copies ext/db_mobile/web/*.mjs
+;;; and playground UI assets into --out-dir (default build/db-mobile-pages), and emits playground_manifest.json.
+
+(import cli :as cli)
+(import json :as json)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the playground bundle builder.
+(def- build-options ()
+  (list (list "out-dir" 'str "-o" "" "Output directory (default build/db-mobile-pages)")
+        (list "alien-bin" 'str "" "" "Path to build/alien compiler binary")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_full.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_full.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Convert raw SHA-256 bytes into a 64-character lowercase hexadecimal digest.
+(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (byte b i))
+           (hx "0123456789abcdef"))
+      (bytes-to-hex-loop b (fx+ i 1) n
+                         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
+                                            (byte hx (fxand v 15)))))))
+
+;; Compute lowercase hex SHA-256 digest of a byte string.
+(def- sha256-hex ((raw str)) -> str
+  (let ((h (sha256 raw)))
+    (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+
+;; Join a list of strings with separator sep.
+(def- join-str ((xs (list str)) (sep str) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((equal acc "") (join-str (cdr xs) sep (car xs)))
+    (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
+
+;; Measure gzip -9 byte size of a file when gzip is installed, or -1 if unavailable.
+(def- measure-gzip9 ((path str)) -> i64 (!exec !fs-ro !try)
+  (let ((gz (sh/sys-which "gzip")))
+    (if (null gz)
+      -1
+      (let ((r (sh/exec-cmd (list gz "-9nc" path) "")))
+        (if (fx= (at r 0) 0) (len (at r 1)) -1)))))
+
+;; Compile one AlienDB Mobile profile module with shipped Web release flags.
+(def- compile-profile ((root str) (alien-bin str) (out-dir str) (prof str)) -> (pair i64 str) (!io !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join root "lib"))
+         (src (sh/path-join root (cat "lib/db_mobile/profile_" prof ".aln")))
+         (fname (cat "profile_" prof ".wasm"))
+         (dst (sh/path-join out-dir fname))
+         (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                     "--lib-dir" lib-dir "--file" src "--out-obj" dst))
+         (r (sh/exec-timeout 180 nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (progn
+        (print-err (cat "[FAIL] build_playground: compile " fname ": " (cat (at r 1) (at r 2))))
+        (cons 1 ""))
+      (let* ((raw (read-file dst))
+             (gz (measure-gzip9 dst))
+             (sha (sha256-hex raw))
+             (entry (cat (json/quote-str (cat "profile_" prof)) ":{"
+                         "\"file\":" (json/quote-str fname)
+                         ",\"bytes\":" (str (len raw))
+                         ",\"gzip9_bytes\":" (str gz)
+                         ",\"sha256\":" (json/quote-str sha) "}")))
+        (print (cat "  [WASM] " fname ": raw=" (str (len raw)) " B, gzip9=" (str gz) " B"))
+        (cons 0 entry)))))
+
+;; Copy a single static asset into out-dir and return its manifest JSON field entry.
+(def- copy-asset ((src str) (out-dir str) (name str)) -> str (!fs !fs-ro)
+  (let* ((raw (read-file src))
+         (dst (sh/path-join out-dir name))
+         (_w (write-file dst raw)))
+    (cat (json/quote-str name) ":{\"bytes\":" (str (len raw))
+         ",\"sha256\":" (json/quote-str (sha256-hex raw)) "}")))
+
+;; Read a profile's verified wasm32_gzip9_bytes from bench/db_mobile/results_sizes.json with a fallback.
+(def- read-size-metric ((profs any) (name str) (fallback i64)) -> i64
+  (if (and (mapp profs) (has profs name))
+    (json/get-int (get profs name) "wasm32_gzip9_bytes" fallback)
+    fallback))
+
+;; Build scorecard JSON object combining verified bench profile sizes with live compiled modules.
+(def- build-scorecard-json ((root str) (full-gz i64) (seal-gz i64)) -> str (!fs-ro !try)
+  (let* ((p (sh/path-join root "bench/db_mobile/results_sizes.json"))
+         (profs (if (sh/file-p p)
+                  (let ((pr (json/parse (read-file p))))
+                    (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "profiles"))
+                      (get (cdr pr) "profiles")
+                      nil))
+                  nil))
+         (loc-gz (read-size-metric profs "local" 235220))
+         (cor-gz (read-size-metric profs "core" 322851))
+         (src-gz (read-size-metric profs "search" 434980))
+         (ful-gz (if (fx> full-gz 0) full-gz (read-size-metric profs "full" 500942))))
+    (cat "{\"local_gzip9_bytes\":" (str loc-gz)
+         ",\"core_gzip9_bytes\":" (str cor-gz)
+         ",\"search_gzip9_bytes\":" (str src-gz)
+         ",\"full_gzip9_bytes\":" (str ful-gz)
+         ",\"seal_gzip9_bytes\":" (str seal-gz)
+         ",\"sqljs_gzip9_bytes\":336384}")))
+
+;; Copy all UI and shipped Web ESM SDK assets and write playground_manifest.json.
+(def- emit-assets-and-manifest ((root str) (out-dir str) (m-full str) (m-seal str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pg-dir (sh/path-join root "examples/db_mobile/playground"))
+         (sdk-dir (sh/path-join root "ext/db_mobile/web"))
+         (a1 (copy-asset (sh/path-join pg-dir "index.html") out-dir "index.html"))
+         (a2 (copy-asset (sh/path-join pg-dir "playground.css") out-dir "playground.css"))
+         (a3 (copy-asset (sh/path-join pg-dir "playground_app.mjs") out-dir "playground_app.mjs"))
+         (a4 (copy-asset (sh/path-join sdk-dir "index.mjs") out-dir "index.mjs"))
+         (a5 (copy-asset (sh/path-join sdk-dir "worker.mjs") out-dir "worker.mjs"))
+         (a6 (copy-asset (sh/path-join sdk-dir "wasm_bridge.mjs") out-dir "wasm_bridge.mjs"))
+         (a7 (copy-asset (sh/path-join sdk-dir "opfs_adapter.mjs") out-dir "opfs_adapter.mjs"))
+         (a8 (copy-asset (sh/path-join sdk-dir "admp_codec.mjs") out-dir "admp_codec.mjs"))
+         (full-gz (measure-gzip9 (sh/path-join out-dir "profile_full.wasm")))
+         (seal-gz (measure-gzip9 (sh/path-join out-dir "profile_seal.wasm")))
+         (sc-json (build-scorecard-json root full-gz seal-gz))
+         (manifest (cat "{\n  \"schema\": \"alien.db_mobile.playground.v1\",\n"
+                        "  \"modules\": {\n    " m-full ",\n    " m-seal "\n  },\n"
+                        "  \"assets\": {\n    "
+                        (join-str (list a1 a2 a3 a4 a5 a6 a7 a8) ",\n    " "") "\n  },\n"
+                        "  \"scorecard\": " sc-json "\n}\n"))
+         (_w (write-file (sh/path-join out-dir "playground_manifest.json") manifest)))
+    (print (cat "[PASS] AlienDB Mobile Playground built into " out-dir))
+    0))
+
+;; CLI entrypoint: resolve paths, compile profile_full + profile_seal wasm, and emit bundle.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (build-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "build_playground.aln" "Build AlienDB Mobile Web Playground bundle" specs)) 0)
+          ((null root)
+           (print-err "[FAIL] build_playground.aln: run from the Alien checkout") 1)
+          (t
+           (let* ((raw-bin (get opts "alien-bin"))
+                  (alien-bin (if (or (null raw-bin) (equal raw-bin ""))
+                               (sh/path-join root "build/alien")
+                               raw-bin))
+                  (raw-out (get opts "out-dir"))
+                  (out-dir (if (or (null raw-out) (equal raw-out ""))
+                             (sh/path-join root "build/db-mobile-pages")
+                             raw-out)))
+             (if (not (sh/exec-p alien-bin))
+               (progn (print-err (cat "[FAIL] build_playground.aln: missing compiler " alien-bin)) 1)
+               (progn
+                 (sh/mkdir-p out-dir)
+                 (print (cat "Building AlienDB Mobile Playground into " out-dir "..."))
+                 (let ((r1 (compile-profile root alien-bin out-dir "full")))
+                   (if (not (fx= (car r1) 0))
+                     1
+                     (let ((r2 (compile-profile root alien-bin out-dir "seal")))
+                       (if (not (fx= (car r2) 0))
+                         1
+                         (emit-assets-and-manifest root out-dir (cdr r1) (cdr r2)))))))))))))))
