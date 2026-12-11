@@ -552,7 +552,7 @@ pub fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Va
                     xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "f64"),
                     || xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")
                 )
-            } else if ((cname == "rt_b_f64") &&
+            } else if (((cname == "rt_b_f64") || (cname == "rt_b_f64_i64")) &&
                 (xa_list_len(args) == 2) &&
                 (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
                 true

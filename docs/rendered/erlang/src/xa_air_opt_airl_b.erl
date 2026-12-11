@@ -5852,7 +5852,10 @@ xa_air_opt_l_fn_pre(Fn0) ->
         true -> xa_air_opt_l_fn_core(F1);
         false -> F1
     end,
-    xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2))))))).
+    case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F2), "opt-size")) of
+        true -> xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(F2))));
+        false -> xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2)))))))
+    end.
 
 xa_air_opt_l_fn(Fn0) ->
     xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(Fn0)).
@@ -6006,16 +6009,34 @@ xa_air_opt_l_fn_core(Fn0) ->
             false -> al_nth(3, Gv)
         end
     ),
-    Dr = xa_air_opt_dce_after_prune(
+    Dr0 = xa_air_opt_dce_after_prune(
         Pr,
         case HasHnd of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasHcase end
     ),
+    Tr2 = case (al_truthy(al_cdr(Dr0)) andalso
+        (al_truthy(al_cdr(Tr)) orelse al_truthy(al_cdr(Tr0)) orelse al_truthy(al_cdr(Tr1)))) of
+        true -> xa_air_opt_l_jump_thread_core_opt(al_car(Dr0), HasHcase);
+        false -> [al_car(Dr0)]
+    end,
+    Pr2 = case al_truthy(al_cdr(Tr2)) of
+        true -> xa_air_opt_prune_unreachable_with_rpo(al_car(Tr2), al_nth(1, Pr), nil);
+        false -> [al_car(Dr0), al_nth(1, Pr), nil]
+    end,
+    Dr = al_cons(al_nth(0, Pr2), case al_cdr(Dr0) of
+    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+    _ ->
+        case al_cdr(Tr2) of
+            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+            _ ->
+                al_nth(2, Pr2)
+        end
+end),
     Pc = case (al_truthy(O2P) andalso
         al_truthy(al_nth(2, Gv)) andalso
         al_truthy(al_cdr(Dr)) andalso
         al_truthy(xa_air_opt_l_can_cascade_p(al_car(Dr), 1, al_len(al_car(Dr))))) of
-        true -> xa_air_opt_l_post_dce_cascade(al_car(Dr), al_nth(1, Pr), nil, HasHnd, HasHcase, 2);
-        false -> [al_car(Dr), al_nth(1, Pr), nil]
+        true -> xa_air_opt_l_post_dce_cascade(al_car(Dr), al_nth(1, Pr2), nil, HasHnd, HasHcase, 2);
+        false -> [al_car(Dr), al_nth(1, Pr2), nil]
     end,
     Cr = xa_air_opt_l_coalesce_blks(al_nth(0, Pc), 0, al_len(al_nth(0, Pc)), nil, nil),
     case (al_truthy(SrChg) orelse

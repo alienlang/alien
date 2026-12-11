@@ -1140,6 +1140,8 @@ function xacDaemonDroppedFlag(opts, mode) {
     } else {
       return "--profile";
     }
+  } else if (al_truthy((opts.get("opt-size") ?? null))) {
+    return "-Os";
   } else if (al_truthy((opts.get("o2") ?? null))) {
     return "-O2";
   } else if (al_truthy(xacNonX64TargetP(opts))) {

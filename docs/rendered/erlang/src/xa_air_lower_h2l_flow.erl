@@ -597,7 +597,7 @@ xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Km
                                             _ ->
                                                 xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
                                         end;
-                                        false -> case ((Cname =:= "rt_b_f64") andalso
+                                        false -> case (((Cname =:= "rt_b_f64") orelse (Cname =:= "rt_b_f64_i64")) andalso
                                             (xa_list_len(Args) =:= 2) andalso
                                             (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
                                             true -> true;

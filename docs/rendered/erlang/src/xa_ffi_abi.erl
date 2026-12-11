@@ -191,7 +191,8 @@ xa_ffi_atomic_param_type_valid_p(Ty) ->
             (Ty =:= "f32") orelse
             (Ty =:= "bool") orelse
             (Ty =:= "c-ptr") orelse
-            (Ty =:= "c-str"))).
+            (Ty =:= "c-str") orelse
+            (Ty =:= "c-bytes"))).
 
 %% Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
 xa_ffi_param_type_valid_p(Ty) ->
@@ -244,7 +245,7 @@ xa_ffi_type_to_alien_norm(Ty) ->
                 true -> "f64";
                 false -> case (Ty =:= "bool") of
                     true -> "bool";
-                    false -> case (Ty =:= "c-str") of
+                    false -> case ((Ty =:= "c-str") orelse (Ty =:= "c-bytes")) of
                         true -> "str";
                         false -> 0
                     end
@@ -293,7 +294,7 @@ xa_ffi_alien_type_compat_p(FfiTy, NormTy, RawTy, IsRetP) ->
                             true -> (NormTy =:= "f64");
                             false -> case (FfiTy =:= "bool") of
                                 true -> (NormTy =:= "bool");
-                                false -> case (FfiTy =:= "c-str") of
+                                false -> case ((FfiTy =:= "c-str") orelse (FfiTy =:= "c-bytes")) of
                                     true -> (NormTy =:= "str");
                                     false -> nil
                                 end
@@ -323,8 +324,8 @@ xa_ffi_parse_c_fn_type(Raw, Ctx) ->
                             true -> error(("FFI error in " ++ (Ctx ++ ": nested c-fn return types are not supported in v2.0")));
                             false -> Ps = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, (Ctx ++ " c-fn"), nil, true),
                             Rty = xa_ffi_type_tok(RawRet),
-                            case (Rty =:= "c-str") of
-                                true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as c-fn return type")));
+                            case ((Rty =:= "c-str") orelse (Rty =:= "c-bytes")) of
+                                true -> error(("FFI error in " ++ (Ctx ++ (": " ++ (Rty ++ " is param-only and disallowed as c-fn return type")))));
                                 false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
                                     true -> error(("FFI error in " ++ (Ctx ++ (": invalid c-fn return type " ++ al_str(RawRet)))));
                                     false -> ['c-fn', Ps, Rty]
@@ -370,16 +371,19 @@ xa_ffi_parse_params_loop_opts(Ps, Seen, Acc, Ctx, AllowCfn, InCfn) ->
                             false -> Ty = xa_ffi_type_tok(RawTy),
                             case (Ty =:= "void") of
                                 true -> error(("FFI error in " ++ (Ctx ++ ": void is only allowed as a return type")));
-                                false -> case al_null(xa_ffi_atomic_param_type_valid_p(Ty)) of
-                                    true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI parameter type " ++ al_str(RawTy)))));
-                                    false -> xa_ffi_parse_params_loop_opts(
-                                        al_cdr(Ps),
-                                        al_cons(Pnm, Seen),
-                                        al_cons(al_cons(Pnm, Ty), Acc),
-                                        Ctx,
-                                        AllowCfn,
-                                        InCfn
-                                    )
+                                false -> case ((Ty =:= "c-bytes") andalso (al_truthy(AllowCfn) orelse al_truthy(InCfn))) of
+                                    true -> error(("FFI error in " ++ (Ctx ++ ": c-bytes is only supported in export-c parameters in v1")));
+                                    false -> case al_null(xa_ffi_atomic_param_type_valid_p(Ty)) of
+                                        true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI parameter type " ++ al_str(RawTy)))));
+                                        false -> xa_ffi_parse_params_loop_opts(
+                                            al_cdr(Ps),
+                                            al_cons(Pnm, Seen),
+                                            al_cons(al_cons(Pnm, Ty), Acc),
+                                            Ctx,
+                                            AllowCfn,
+                                            InCfn
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -480,8 +484,8 @@ xa_ffi_parse_extern(Form) ->
                                                 Ctx = ("extern-c " ++ al_str(AnameSym)),
                                                 Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, true, nil),
                                                 Rty = xa_ffi_type_tok(RawRet),
-                                                case (Rty =:= "c-str") of
-                                                    true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                                case ((Rty =:= "c-str") orelse (Rty =:= "c-bytes")) of
+                                                    true -> error(("FFI error in " ++ (Ctx ++ (": " ++ (Rty ++ " is param-only and disallowed as return type in v1")))));
                                                     false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
                                                         true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
                                                         false -> xa_ffi_mk_extern(al_str(AnameSym), CSym, Params, Rty)
@@ -571,8 +575,8 @@ xa_ffi_parse_export(Form) ->
                                     Ctx = ("export-c " ++ CSym),
                                     Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, nil, nil),
                                     Rty = xa_ffi_type_tok(RawRet),
-                                    case (Rty =:= "c-str") of
-                                        true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                    case ((Rty =:= "c-str") orelse (Rty =:= "c-bytes")) of
+                                        true -> error(("FFI error in " ++ (Ctx ++ (": " ++ (Rty ++ " is param-only and disallowed as return type in v1")))));
                                         false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
                                             true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
                                             false -> OnErr = case (Flen =:= 8) of
@@ -616,8 +620,8 @@ xa_ffi_parse_callback(Form) ->
                                     false -> Ctx = ("ffi-callback " ++ al_str(AfnSym)),
                                     Params = xa_ffi_parse_params_loop_opts(RawPs, nil, nil, Ctx, nil, true),
                                     Rty = xa_ffi_type_tok(RawRet),
-                                    case (Rty =:= "c-str") of
-                                        true -> error(("FFI error in " ++ (Ctx ++ ": c-str is param-only and disallowed as return type in v1")));
+                                    case ((Rty =:= "c-str") orelse (Rty =:= "c-bytes")) of
+                                        true -> error(("FFI error in " ++ (Ctx ++ (": " ++ (Rty ++ " is param-only and disallowed as return type in v1")))));
                                         false -> case al_null(xa_ffi_ret_type_valid_p(Rty)) of
                                             true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
                                             false -> ['ffi-callback', al_str(AfnSym), Params, Rty]
@@ -2219,9 +2223,12 @@ xa_ffi_type_to_c99(Ty) ->
                                     true -> "void *";
                                     false -> case (Ty =:= "c-str") of
                                         true -> "const char *";
-                                        false -> case (Ty =:= "void") of
-                                            true -> "void";
-                                            false -> error(("FFI error: unknown FFI type for C99 header: " ++ al_str(Ty)))
+                                        false -> case (Ty =:= "c-bytes") of
+                                            true -> "const uint8_t *";
+                                            false -> case (Ty =:= "void") of
+                                                true -> "void";
+                                                false -> error(("FFI error: unknown FFI type for C99 header: " ++ al_str(Ty)))
+                                            end
                                         end
                                     end
                                 end
@@ -2477,9 +2484,21 @@ xa_ffi_c99_params_loop_cb(Ps, Idx, Seen, CbMap, Acc) ->
             P = al_car(Ps),
             Pnm0 = xa_ffi_c_param_name(al_car(P), Idx),
             Pnm = xa_ffi_c99_dedup_param(Pnm0, Idx, Seen),
-            Nseen = al_put(Seen, Pnm, true),
+            Nseen0 = al_put(Seen, Pnm, true),
+            IsCb = (al_cdr(P) =:= "c-bytes"),
+            Lnm = case al_truthy(IsCb) of
+                true -> xa_ffi_c99_dedup_param((Pnm ++ "_len"), Idx, Nseen0);
+                false -> ""
+            end,
+            Nseen = case al_truthy(IsCb) of
+                true -> al_put(Nseen0, Lnm, true);
+                false -> Nseen0
+            end,
             Cty = xa_ffi_type_to_c99_with_cb(al_cdr(P), CbMap),
-            Decl = xa_ffi_c99_decl(Cty, Pnm),
+            Decl = case al_truthy(IsCb) of
+                true -> (xa_ffi_c99_decl("const uint8_t *", Pnm) ++ (", " ++ xa_ffi_c99_decl("size_t", Lnm)));
+                false -> xa_ffi_c99_decl(Cty, Pnm)
+            end,
             Nacc = case (Idx =:= 0) of
                 true -> Decl;
                 false -> (Acc ++ (", " ++ Decl))
@@ -2899,35 +2918,78 @@ xa_ffi_classify_indep8_loop(Ps, Idx, Gpr, Fpr, StkOff, MaxGpr, Acc) ->
             Ty = xa_ffi_param_ty_of(al_car(Ps)),
             Sz = xa_ffi_type_size(Ty),
             IsFpr = xa_ffi_type_is_fpr_p(Ty),
-            case (al_truthy(IsFpr) andalso (Fpr < 8)) of
-                true -> xa_ffi_classify_indep8_loop(
+            case (Ty =:= "c-bytes") of
+                true -> PCls = case (Gpr < MaxGpr) of
+                    true -> "gpr";
+                    false -> "stack"
+                end,
+                PSlot = case (Gpr < MaxGpr) of
+                    true -> Gpr;
+                    false -> StkOff
+                end,
+                G1 = case (Gpr < MaxGpr) of
+                    true -> al_wrap((Gpr + 1));
+                    false -> Gpr
+                end,
+                S1 = case (Gpr < MaxGpr) of
+                    true -> StkOff;
+                    false -> al_wrap((StkOff + 8))
+                end,
+                LCls = case (G1 < MaxGpr) of
+                    true -> "gpr";
+                    false -> "stack"
+                end,
+                LSlot = case (G1 < MaxGpr) of
+                    true -> G1;
+                    false -> S1
+                end,
+                G2 = case (G1 < MaxGpr) of
+                    true -> al_wrap((G1 + 1));
+                    false -> G1
+                end,
+                S2 = case (G1 < MaxGpr) of
+                    true -> S1;
+                    false -> al_wrap((S1 + 8))
+                end,
+                xa_ffi_classify_indep8_loop(
                     al_cdr(Ps),
                     al_wrap((Idx + 1)),
-                    Gpr,
-                    al_wrap((Fpr + 1)),
-                    StkOff,
+                    G2,
+                    Fpr,
+                    S2,
                     MaxGpr,
-                    al_cons([Idx, "fpr", Fpr, Sz], Acc)
+                    al_cons([Idx, "cbytes", al_cons(PCls, PSlot), al_cons(LCls, LSlot)], Acc)
                 );
-                false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < MaxGpr)) of
+                false -> case (al_truthy(IsFpr) andalso (Fpr < 8)) of
                     true -> xa_ffi_classify_indep8_loop(
                         al_cdr(Ps),
                         al_wrap((Idx + 1)),
-                        al_wrap((Gpr + 1)),
-                        Fpr,
+                        Gpr,
+                        al_wrap((Fpr + 1)),
                         StkOff,
                         MaxGpr,
-                        al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                        al_cons([Idx, "fpr", Fpr, Sz], Acc)
                     );
-                    false -> xa_ffi_classify_indep8_loop(
-                        al_cdr(Ps),
-                        al_wrap((Idx + 1)),
-                        Gpr,
-                        Fpr,
-                        al_wrap((StkOff + 8)),
-                        MaxGpr,
-                        al_cons([Idx, "stack", StkOff, Sz], Acc)
-                    )
+                    false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < MaxGpr)) of
+                        true -> xa_ffi_classify_indep8_loop(
+                            al_cdr(Ps),
+                            al_wrap((Idx + 1)),
+                            al_wrap((Gpr + 1)),
+                            Fpr,
+                            StkOff,
+                            MaxGpr,
+                            al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                        );
+                        false -> xa_ffi_classify_indep8_loop(
+                            al_cdr(Ps),
+                            al_wrap((Idx + 1)),
+                            Gpr,
+                            Fpr,
+                            al_wrap((StkOff + 8)),
+                            MaxGpr,
+                            al_cons([Idx, "stack", StkOff, Sz], Acc)
+                        )
+                    end
                 end
             end
     end.
@@ -2941,47 +3003,90 @@ xa_ffi_classify_apple_a64_loop(Ps, Idx, Gpr, Fpr, StkOff, Nfixed, Acc) ->
             Sz = xa_ffi_type_size(Ty),
             IsFpr = xa_ffi_type_is_fpr_p(Ty),
             IsVar = ((Nfixed > 0) andalso (Idx >= Nfixed)),
-            case al_truthy(IsVar) of
-                true -> Off = xa_ffi_align_up(StkOff, 8),
+            case (Ty =:= "c-bytes") of
+                true -> PCls = case (Gpr < 8) of
+                    true -> "gpr";
+                    false -> "stack"
+                end,
+                POff = case (Gpr < 8) of
+                    true -> Gpr;
+                    false -> xa_ffi_align_up(StkOff, 8)
+                end,
+                G1 = case (Gpr < 8) of
+                    true -> al_wrap((Gpr + 1));
+                    false -> Gpr
+                end,
+                S1 = case (Gpr < 8) of
+                    true -> StkOff;
+                    false -> al_wrap((POff + 8))
+                end,
+                LCls = case (G1 < 8) of
+                    true -> "gpr";
+                    false -> "stack"
+                end,
+                LOff = case (G1 < 8) of
+                    true -> G1;
+                    false -> xa_ffi_align_up(S1, 8)
+                end,
+                G2 = case (G1 < 8) of
+                    true -> al_wrap((G1 + 1));
+                    false -> G1
+                end,
+                S2 = case (G1 < 8) of
+                    true -> S1;
+                    false -> al_wrap((LOff + 8))
+                end,
                 xa_ffi_classify_apple_a64_loop(
                     al_cdr(Ps),
                     al_wrap((Idx + 1)),
-                    Gpr,
+                    G2,
                     Fpr,
-                    al_wrap((Off + 8)),
+                    S2,
                     Nfixed,
-                    al_cons([Idx, "stack", Off, 8], Acc)
+                    al_cons([Idx, "cbytes", al_cons(PCls, POff), al_cons(LCls, LOff)], Acc)
                 );
-                false -> case (al_truthy(IsFpr) andalso (Fpr < 8)) of
-                    true -> xa_ffi_classify_apple_a64_loop(
+                false -> case al_truthy(IsVar) of
+                    true -> Off = xa_ffi_align_up(StkOff, 8),
+                    xa_ffi_classify_apple_a64_loop(
                         al_cdr(Ps),
                         al_wrap((Idx + 1)),
                         Gpr,
-                        al_wrap((Fpr + 1)),
-                        StkOff,
+                        Fpr,
+                        al_wrap((Off + 8)),
                         Nfixed,
-                        al_cons([Idx, "fpr", Fpr, Sz], Acc)
+                        al_cons([Idx, "stack", Off, 8], Acc)
                     );
-                    false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < 8)) of
+                    false -> case (al_truthy(IsFpr) andalso (Fpr < 8)) of
                         true -> xa_ffi_classify_apple_a64_loop(
                             al_cdr(Ps),
                             al_wrap((Idx + 1)),
-                            al_wrap((Gpr + 1)),
-                            Fpr,
+                            Gpr,
+                            al_wrap((Fpr + 1)),
                             StkOff,
                             Nfixed,
-                            al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                            al_cons([Idx, "fpr", Fpr, Sz], Acc)
                         );
-                        false -> Off_1 = xa_ffi_align_up(StkOff, Sz),
-                        xa_ffi_classify_apple_a64_loop(
-                            al_cdr(Ps),
-                            al_wrap((Idx + 1)),
-                            Gpr,
-                            Fpr,
-                            al_wrap((Off_1 + Sz)),
-                            Nfixed,
-                            al_cons([Idx, "stack", Off_1, Sz], Acc)
-                        )
+                        false -> case ((IsFpr =:= nil orelse IsFpr =:= []) andalso (Gpr < 8)) of
+                            true -> xa_ffi_classify_apple_a64_loop(
+                                al_cdr(Ps),
+                                al_wrap((Idx + 1)),
+                                al_wrap((Gpr + 1)),
+                                Fpr,
+                                StkOff,
+                                Nfixed,
+                                al_cons([Idx, "gpr", Gpr, Sz], Acc)
+                            );
+                            false -> Off_1 = xa_ffi_align_up(StkOff, Sz),
+                            xa_ffi_classify_apple_a64_loop(
+                                al_cdr(Ps),
+                                al_wrap((Idx + 1)),
+                                Gpr,
+                                Fpr,
+                                al_wrap((Off_1 + Sz)),
+                                Nfixed,
+                                al_cons([Idx, "stack", Off_1, Sz], Acc)
+                            )
+                        end
                     end
                 end
             end

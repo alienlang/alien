@@ -1372,19 +1372,23 @@ xa_be_wasm_may_grow_p(Ins, Ng) ->
     Op = al_str(xa_air_inst_op(Ins)),
     case al_truthy(xa_be_wasm_safepoint_p(Ins, Ng)) of
         true -> true;
-        false -> case ((Op =:= "call.ext.raw") orelse
-            (Op =:= "l.sys") orelse
-            (Op =:= "l.store.wb") orelse
-            (Op =:= "call") orelse
-            (Op =:= "call.u") orelse
-            (Op =:= "call.clo")) of
-            true -> true;
-            false -> case (Op =:= "call.rt") of
-                true -> Nm = xa_air_v_callee_name(xa_air_inst_args(Ins)),
-                (not ((Nm =:= "rt_w1d_vec_writable") orelse
+        false -> case (((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) andalso
+            (not al_null(maps:get(xa_air_v_callee_name(xa_air_inst_args(Ins)), Ng, nil)))) of
+            true -> nil;
+            false -> case ((Op =:= "call.ext.raw") orelse
+                (Op =:= "l.sys") orelse
+                (Op =:= "l.store.wb") orelse
+                (Op =:= "call") orelse
+                (Op =:= "call.u") orelse
+                (Op =:= "call.clo")) of
+                true -> true;
+                false -> case (Op =:= "call.rt") of
+                    true -> Nm = xa_air_v_callee_name(xa_air_inst_args(Ins)),
+                    (not ((Nm =:= "rt_w1d_vec_writable") orelse
     (Nm =:= "rt_w1d_in_nursery") orelse
     (Nm =:= "rt_w1d_hash_seed")));
-                false -> nil
+                    false -> nil
+                end
             end
         end
     end.
@@ -2488,6 +2492,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                             Vc
                         );
                     false ->
+                        Vc1 = xa_be_wasm_lh_match_v128(Ins, Ii, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands),
                         xa_be_wasm_lh_collect_insts(
                             Insts,
                             al_wrap((Ii + 1)),
@@ -2502,7 +2507,10 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                             Aff,
                             Sar3,
                             VpPos,
-                            Cands
+                            case (Vc1 =:= nil orelse Vc1 =:= []) of
+                                true -> Cands;
+                                false -> Vc1
+                            end
                         )
                 end;
                 false -> case (not ((Op =:= "l.loadx") orelse (Op =:= "l.storex"))) of

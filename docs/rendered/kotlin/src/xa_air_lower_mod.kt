@@ -5416,8 +5416,9 @@ fun xaAirLScanCmod(cmod0: Any?, topFn: Any?, extSigs: Any?): Any? {
 // Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 // else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 fun xaAirLLoopOptApply(sd: Any?, cmod: Any?): Any? {
-    val lo = (xaCmodO2P(cmod) != null &&
+    val lo0 = (xaCmodO2P(cmod) != null &&
         if (xaCmodAcrPreemptP(cmod) != null) "acr-preempt" else true != null)
+    val lo = if (lo0 != null && xaCmodOptSizeP(cmod) != null) Pair("size", lo0) else lo0
     val fast = xaCmodFpContractKey(cmod) == "fp-contract=fast"
     if (lo != null || fast != null) {
         return Pair(nth(0L, sd), Pair(xaAirLLoopOptDefs(nth(1L, sd), if (fast != null) Pair("fp-contract-fast", lo) else lo, null), sd.second.second))

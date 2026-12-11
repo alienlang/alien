@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 166 fns, 0 structs | 9 effectful]
+// [Alien pure view (cpp) | 170 fns, 0 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3811,6 +3811,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Compute stack-relative source offset for one AArch64 classified sub-slot `(cls . slot)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_tramp_sub_src_off(auto pair, auto base, auto frame_sz) {
+  if (al_equal(al_head(pair), "gpr")) {
+    return al_fx_add(base, al_fx_add(int64_t{160}, al_fx_mul(al_tail(pair), int64_t{8})));
+  } else {
+    return al_fx_add(frame_sz, al_tail(pair));
+  }
+}
+
 /// Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
 [[nodiscard]] AlVal xa_be_a64_tramp_marshal_args_cls(auto params, auto cls_list, auto base, auto frame_sz, auto acc) {
   if (al_is_null(params) || al_is_null(cls_list)) {
@@ -3824,7 +3834,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto slot = al_nth(int64_t{2}, e);
     const auto slot_off = al_fx_sub(int64_t{-16}, al_fx_mul(idx, int64_t{8}));
     const auto src_off = [&]() -> AlVal {
-      if (al_equal(cls, "gpr")) {
+      if (al_equal(cls, "cbytes")) {
+        return int64_t{0};
+      } else if (al_equal(cls, "gpr")) {
         return al_fx_add(base, al_fx_add(int64_t{160}, al_fx_mul(slot, int64_t{8})));
       } else if (al_equal(cls, "fpr")) {
         return al_fx_add(base, al_fx_add(int64_t{224}, al_fx_mul(slot, int64_t{8})));
@@ -4043,6 +4055,42 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         base,
         frame_sz,
         _x_th_4
+      );
+    } else if (al_equal(fty, "c-bytes")) {
+      const auto p_off = xa_be_a64_tramp_sub_src_off(al_nth(int64_t{2}, e), base, frame_sz);
+      const auto l_off = xa_be_a64_tramp_sub_src_off(al_nth(int64_t{3}, e), base, frame_sz);
+      [[maybe_unused]] const auto _x_th_1 = acc;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off_onto(
+        al_sym("x"),
+        int64_t{0},
+        int64_t{31},
+        p_off,
+        int64_t{17},
+        _x_th_1
+      );
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_load_off_onto(
+        al_sym("x"),
+        int64_t{1},
+        int64_t{31},
+        l_off,
+        int64_t{17},
+        _x_th_2
+      );
+      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("bl"), "rt_ffi_cbytes_to_val"), _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit_store_off_onto(
+        al_sym("x"),
+        int64_t{0},
+        int64_t{29},
+        slot_off,
+        int64_t{17},
+        _x_th_4
+      );
+      return xa_be_a64_tramp_marshal_args_cls(
+        al_tail(params),
+        al_tail(cls_list),
+        base,
+        frame_sz,
+        _x_th_5
       );
     } else {
       throw std::runtime_error(al_str(al_cat("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: ", al_str(fty))));
@@ -4267,8 +4315,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-/// with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
-[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse_err(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p, auto on_err) {
+/// with explicit `lse-p`, `:on-error` sentinel `on-err`, and optional outlined TC helpers (`out-p`).
+[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse_err_opt(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p, auto on_err, auto out_p) {
   const auto m = xa_list_len(params);
   const auto cls_list = xa_be_a64_classify_args(params, tgt_desc, int64_t{0});
   const auto gc_bytes = xa_be_a64_align_up(al_fx_mul(al_fx_add(m, int64_t{3}), int64_t{8}), int64_t{16});
@@ -4346,7 +4394,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }();
   const auto a7 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = a6;
-    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_tramp_save_tc_loop(tc_specs, base, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_tramp_save_tc_opt(tc_specs, base, out_p, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_a64_tramp_clear_err_onto(
       lib_p,
       lse_p,
@@ -4465,7 +4513,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       _x_th_1
     );
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("bl"), "rt_ffi_cleanup_unwind"), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, _x_th_3);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_be_a64_tramp_clear_err_onto(
       lib_p,
       lse_p,
@@ -4584,7 +4632,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       _x_th_13
     );
     [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("bl"), "rt_ffi_cleanup_unwind"), _x_th_14);
-    [[maybe_unused]] const auto _x_th_16 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, _x_th_15);
+    [[maybe_unused]] const auto _x_th_16 = xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, _x_th_15);
     [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}), _x_th_16);
     [[maybe_unused]] const auto _x_th_18 = xa_be_a64_emit_store_off_onto(
       al_sym("x"),
@@ -4641,6 +4689,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_cons(al_list(al_sym("ret")), _x_th_7);
   }();
   return al_reverse(a15);
+}
+
+/// Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
+[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse_err(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p, auto on_err) {
+  return xa_be_a64_emit_c_tramp_core_lse_err_opt(
+    c_sym,
+    alien_fn,
+    params,
+    ret_ty,
+    lib_p,
+    tgt_desc,
+    lse_p,
+    on_err,
+    nullptr
+  );
 }
 
 /// Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
@@ -6278,14 +6341,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p);
 }
 
-/// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
-[[nodiscard]] AlVal xa_be_a64_emit_export_c_tramp_lbl_opts_lse(auto export_decl, [[maybe_unused]] auto lib_pfx, auto tgt_desc, auto alien_fn_lbl, auto lib_p, auto lse_p) {
+/// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+[[nodiscard]] AlVal xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(auto export_decl, [[maybe_unused]] auto lib_pfx, auto tgt_desc, auto alien_fn_lbl, auto lib_p, auto lse_p, auto out_p) {
   const auto c_sym = xa_ffi_exp_c_sym(export_decl);
   const auto alien_fn = al_if(al_is_str(alien_fn_lbl), [&]() { return alien_fn_lbl; }, [&]() { return al_str(xa_ffi_exp_alien_fn(export_decl)); });
   const auto params = xa_ffi_exp_params(export_decl);
   const auto ret_ty = xa_ffi_exp_ret(export_decl);
   const auto on_err = xa_ffi_exp_on_error(export_decl);
-  return xa_be_a64_emit_c_tramp_core_lse_err(
+  return xa_be_a64_emit_c_tramp_core_lse_err_opt(
     c_sym,
     alien_fn,
     params,
@@ -6293,7 +6356,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     lib_p,
     tgt_desc,
     lse_p,
-    on_err
+    on_err,
+    out_p
+  );
+}
+
+/// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+[[nodiscard]] AlVal xa_be_a64_emit_export_c_tramp_lbl_opts_lse(auto export_decl, auto lib_pfx, auto tgt_desc, auto alien_fn_lbl, auto lib_p, auto lse_p) {
+  return xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(
+    export_decl,
+    lib_pfx,
+    tgt_desc,
+    alien_fn_lbl,
+    lib_p,
+    lse_p,
+    nullptr
   );
 }
 
@@ -6369,8 +6446,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Emit the 5 C-ABI library lifecycle wrapper symbols plus rt_lib_run_init_on_tc (x18 preserved, zero svc).
-[[nodiscard]] AlVal xa_be_a64_emit_lib_lifecycle_wrappers(auto lib_pfx) {
+/// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+[[nodiscard]] AlVal xa_be_a64_emit_lib_lifecycle_wrappers_opt(auto lib_pfx, auto eb_p) {
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
   const auto saved_regs = xa_append_fast(
     al_list(al_cons(int64_t{29}, int64_t{32}), al_cons(int64_t{30}, int64_t{40})),
@@ -6531,36 +6608,51 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_list(al_sym("lbl"), al_cat(pfx, "alien_lib_shutdown")),
       al_list(al_sym("b"), "rt_lib_shutdown"),
       al_list(al_sym("lbl"), al_cat(pfx, "alien_last_error")),
-      al_list(al_sym("b"), "rt_lib_last_error"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_registry_init")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_registry_init"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_bind_registry")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_bind_registry"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_disable_host_reg")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_disable_host_reg"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_set_va_cap")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_set_va_cap"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_reserve")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_va_reserve"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_release")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_va_release"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_quarantine_raw")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_register")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_register"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_pin")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_pin"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_unpin")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_unpin"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_revoke")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_revoke"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_force_revoke_tag")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_force_revoke_tag"),
-      al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_force_revoke_thread")),
-      al_list(al_sym("b"), "rt_lib_ext_bytes_force_revoke_thread")
+      al_list(al_sym("b"), "rt_lib_last_error")
     ),
-    al_reverse(a1)
+    xa_append_fast(
+      [&]() -> AlVal {
+        if (al_truthy(eb_p)) {
+          return al_list(
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_registry_init")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_registry_init"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_bind_registry")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_bind_registry"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_disable_host_reg")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_disable_host_reg"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_set_va_cap")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_set_va_cap"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_reserve")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_va_reserve"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_release")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_va_release"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_va_quarantine_raw")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_register")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_register"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_pin")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_pin"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_unpin")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_unpin"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_revoke")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_revoke"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_force_revoke_tag")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_force_revoke_tag"),
+            al_list(al_sym("lbl"), al_cat(pfx, "alien_ext_bytes_force_revoke_thread")),
+            al_list(al_sym("b"), "rt_lib_ext_bytes_force_revoke_thread")
+          );
+        } else {
+          return nullptr;
+        }
+      }(),
+      al_reverse(a1)
+    )
   );
+}
+
+/// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+[[nodiscard]] AlVal xa_be_a64_emit_lib_lifecycle_wrappers(auto lib_pfx) {
+  return xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, true);
 }
 
 /// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with

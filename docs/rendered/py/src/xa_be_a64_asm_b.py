@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3113,6 +3113,7 @@ def xa_be_a64_peep_rt_arity_mask(lbl):
         al_equal(lbl, "rt_w1d_vec_writable") or
         al_equal(lbl, "rt_w1d_in_nursery") or
         al_equal(lbl, "rt_f64_unbox") or
+        al_equal(lbl, "rt_f64_from_i64_u") or
         al_equal(lbl, "rt_b_string_length") or
         al_equal(lbl, "rt_b_vec_len") or
         al_equal(lbl, "rt_b_i64_vec_len") or
@@ -4176,4 +4177,71 @@ def xa_be_a64_peep_post_live_ex(ir, ref_m, flag_m):
 # Backward-compatible wrapper around `xa-be-a64-peep-post-live-ex` with empty `flag-m`.
 def xa_be_a64_peep_post_live(ir, ref_m):
     return xa_be_a64_peep_post_live_ex(ir, ref_m, None)
+
+# Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_save` helper.
+# local
+def xa_be_a64_tramp_save_tc_x9(specs, acc):
+    if (specs is None):
+        return cons([sym("ret")], acc)
+    else:
+        sp = head(specs)
+        tc_off = nth(0, sp)
+        rel = al_wrap((nth(1, sp) - 288))
+        reset_val = nth(2, sp)
+        a1 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, tc_off, 17, acc)
+        a2 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 9, rel, 17, a1)
+        a3 = (
+            a2
+            if (reset_val is None)
+            else xa_be_a64_emit_store_off_onto(
+                sym("x"),
+                16,
+                28,
+                tc_off,
+                17,
+                xa_be_a64_emit_imm64_onto(16, reset_val, a2)
+            )
+        )
+        return xa_be_a64_tramp_save_tc_x9(tail(specs), a3)
+
+# Restore the 15 reentrant TC slots from `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_rest` helper.
+# local
+def xa_be_a64_tramp_rest_tc_x9(specs, acc):
+    if (specs is None):
+        return cons([sym("ret")], acc)
+    else:
+        sp = head(specs)
+        tc_off = nth(0, sp)
+        rel = al_wrap((nth(1, sp) - 288))
+        __th_1 = acc
+        __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 9, rel, 17, __th_1)
+        __th_3 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, tc_off, 17, __th_2)
+        return xa_be_a64_tramp_rest_tc_x9(tail(specs), __th_3)
+
+# Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
+def xa_be_a64_tramp_shared_helpers():
+    specs = xa_be_a64_tramp_tc_specs()
+    a1 = xa_be_a64_tramp_save_tc_x9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]])
+    a2 = xa_be_a64_tramp_rest_tc_x9(specs, cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], a1))
+    return reverse(a2)
+
+# Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+def xa_be_a64_tramp_save_tc_opt(tc_specs, base, out_p, acc):
+    if al_truthy(out_p):
+        return cons(
+            [sym("bl"), "__xa_a64_tramp_tc_save"],
+            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
+        )
+    else:
+        return xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
+
+# Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
+def xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, acc):
+    if al_truthy(out_p):
+        return cons(
+            [sym("bl"), "__xa_a64_tramp_tc_rest"],
+            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
+        )
+    else:
+        return xa_be_a64_tramp_restore_tc_loop(tc_specs, base, acc)
 

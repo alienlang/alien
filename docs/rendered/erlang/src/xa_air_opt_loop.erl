@@ -4899,10 +4899,14 @@ xa_air_opt_loop_phases(Fn) ->
         true -> F1a;
         false -> xa_air_opt_l_fn_core(F1b)
     end,
-    NoVec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(F1), "no-loop-vec"),
+    NoVec = case xa_air_opt_licm_tag_p(xa_air_fn_attrs(F1), "no-loop-vec") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_opt_licm_tag_p(xa_air_fn_attrs(F1), "opt-size")
+    end,
     Pv = case al_truthy(NoVec) of
         true -> [F1, al_nth(1, P1), al_nth(2, P1)];
-        false -> xa_air_opt_loop_vec_phase(F1, al_nth(1, P1), al_nth(2, P1), 4)
+        false -> xa_air_opt_loop_vec_phase_all(F1, al_nth(1, P1), al_nth(2, P1), 4)
     end,
     Vd = (al_nth(2, Pv) > al_nth(2, P1)),
     F2 = case al_truthy(Vd) of

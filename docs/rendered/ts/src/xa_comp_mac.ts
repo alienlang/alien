@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -227,7 +227,7 @@ export function xaCmodXcmo2(item: unknown): unknown {
   return al_at(tail(tail(tail(item))), 21n);
 }
 
-/** Reports whether `-O2` optimization mode is enabled, handling both bare boolean and tuple `xcmo2` forms. */
+/** Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms. */
 export function xaCmodO2P(mod: unknown): unknown {
   const o2 = xaCmodXcmo2(mod);
   if (pairp(o2)) {
@@ -235,6 +235,12 @@ export function xaCmodO2P(mod: unknown): unknown {
   } else {
     return al_bool((!(o2 === null)));
   }
+}
+
+/** Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`. */
+export function xaCmodOptSizeP(mod: unknown): unknown {
+  const o2 = xaCmodXcmo2(mod);
+  return al_eq((pairp(o2) ? head(o2) : o2), sym("size"));
 }
 
 /** Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple. */

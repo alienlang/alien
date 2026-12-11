@@ -763,11 +763,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+/// True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
 [[nodiscard]] AlVal xa_air_rt_target_x64_sysv_p(auto target) {
-  return (al_is_str(target) &&
-    al_string_eq_at(target, int64_t{0}, "x86-64") &&
-    (!al_truthy(xa_air_rt_target_windows_p(target))));
+  const auto ch = xa_air_rt_target_chain(target);
+  return ((!(al_is_null(xa_air_rt_in_list_p("x86-64", ch)))) &&
+    al_is_null(xa_air_rt_in_list_p("windows", ch)));
 }
 
 /// True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
@@ -3015,6 +3015,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
     al_cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
     al_cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
+    al_cons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
+    al_cons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
     al_cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
     al_cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
     al_cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),

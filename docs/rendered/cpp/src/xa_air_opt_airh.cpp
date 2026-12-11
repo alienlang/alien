@@ -833,6 +833,7 @@ inline std::string al_string_downcase(std::string s) {
   if (!al_is_null(xa_air_rt_simd_fact(rtn))) {
     return xa_air_rt_simd_fact(rtn);
   } else if (al_equal(rtn, "rt_b_f64") ||
+    al_equal(rtn, "rt_b_f64_i64") ||
     al_equal(rtn, "rt_b_f64_add") ||
     al_equal(rtn, "rt_b_f64_sub") ||
     al_equal(rtn, "rt_b_f64_mul") ||
@@ -1637,7 +1638,9 @@ inline std::string al_string_downcase(std::string s) {
             }
           }();
           return al_cons(a2, nullptr);
-        } else if (al_equal(rtn, "rt_b_f64") || al_equal(rtn, "rt_b_f64_to_str")) {
+        } else if (al_equal(rtn, "rt_b_f64") ||
+          al_equal(rtn, "rt_b_f64_i64") ||
+          al_equal(rtn, "rt_b_f64_to_str")) {
           if (al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(int64_t{1}, args), fm), "fix"))) {
             return al_cons(xa_air_opt_attrs_set(attrs, "k1", "fix"), nullptr);
           } else {
@@ -3820,9 +3823,17 @@ inline std::string al_string_downcase(std::string s) {
     const auto nrets = xa_list_len(xa_air_fn_rets(fn));
     const auto pure_p = al_equal(xa_air_fn_caps(fn), int64_t{0});
     const auto compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact");
+    const auto size_p = al_or(
+      compact_p,
+      [&]() -> AlVal {
+        return xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size");
+      }
+    );
     const auto max_insts = [&]() -> AlVal {
       if (al_truthy(compact_p)) {
         return int64_t{10};
+      } else if (al_truthy(size_p)) {
+        return int64_t{12};
       } else if (al_truthy(pure_p)) {
         if (nrets > int64_t{1}) {
           return int64_t{64};
@@ -3847,8 +3858,10 @@ inline std::string al_string_downcase(std::string s) {
             (al_len(insts) <= [&]() -> AlVal {
               if (al_truthy(compact_p)) {
                 return int64_t{10};
+              } else if (al_truthy(size_p)) {
+                return int64_t{12};
               } else if (al_truthy(pure_p)) {
-                return int64_t{20};
+                return int64_t{120};
               } else {
                 return int64_t{40};
               }
@@ -3882,7 +3895,8 @@ inline std::string al_string_downcase(std::string s) {
           );
         }
       );
-    } else if ((nb >= int64_t{2}) &&
+    } else if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")))) &&
+      (nb >= int64_t{2}) &&
       (nrets <= int64_t{4}) &&
       al_truthy([&]() -> AlVal {
         if (al_truthy(compact_p)) {
@@ -6187,9 +6201,11 @@ inline std::string al_string_downcase(std::string s) {
             xa_air_w13b_promote_mod(
               xa_air_ipa_ret_sroa(
                 xa_air_opt_h_inline_leaf_loops_fns(
-                  xa_air_opt_h_inline_local_fns(
-                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
-                    data_kinds
+                  xa_air_ipa_spec_fixnum(
+                    xa_air_opt_h_inline_local_fns(
+                      xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+                      data_kinds
+                    )
                   ),
                   data_kinds
                 ),

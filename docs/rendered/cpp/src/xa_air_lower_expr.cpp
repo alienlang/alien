@@ -4999,7 +4999,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_l_def_fn_attrs(auto def_item, auto retcnt) {
   const auto tag = al_if((xa_list_len(def_item) > int64_t{14}), [&]() { return al_nth(int64_t{14}, def_item); }, [&]() { return nullptr; });
   const auto fast = (al_is_pair(tag) && al_eq(al_head(tag), al_sym("fp-contract-fast")));
-  const auto lo = al_if(al_truthy(fast), [&]() { return al_tail(tag); }, [&]() { return tag; });
+  const auto lo1 = al_if(al_truthy(fast), [&]() { return al_tail(tag); }, [&]() { return tag; });
+  const auto sz = (al_is_pair(lo1) && al_eq(al_head(lo1), al_sym("size")));
+  const auto lo = al_if(al_truthy(sz), [&]() { return al_tail(lo1); }, [&]() { return lo1; });
   const auto a0 = [&]() -> AlVal {
     if (al_eq(lo, al_sym("no-vec"))) {
       return al_list("loop-opt", "no-loop-vec");
@@ -5011,7 +5013,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     }
   }();
-  const auto a = al_if(al_truthy(fast), [&]() { return al_cons("fp-contract-fast", a0); }, [&]() { return a0; });
+  const auto a1 = al_if(al_truthy(sz), [&]() { return al_cons("opt-size", a0); }, [&]() { return a0; });
+  const auto a = al_if(al_truthy(fast), [&]() { return al_cons("fp-contract-fast", a1); }, [&]() { return a1; });
   if (retcnt < int64_t{0}) {
     return al_cons("var-results", a);
   } else {

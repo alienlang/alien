@@ -221,7 +221,8 @@ fun xaFfiAtomicParamTypeValidP(ty: Any?): Any? {
             ty == "f32" ||
             ty == "bool" ||
             ty == "c-ptr" ||
-            ty == "c-str"))
+            ty == "c-str" ||
+            ty == "c-bytes"))
 }
 
 // Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
@@ -280,7 +281,7 @@ fun xaFfiTypeToAlienNorm(ty: Any?): Any? {
         ty == "bool" -> {
             return "bool"
         }
-        ty == "c-str" -> {
+        (ty == "c-str" || ty == "c-bytes") -> {
             return "str"
         }
         else -> {
@@ -336,7 +337,7 @@ fun xaFfiAlienTypeCompatP(ffiTy: Any?, normTy: Any?, rawTy: Any?, isRetP: Any?):
         ffiTy == "bool" -> {
             return normTy == "bool"
         }
-        ffiTy == "c-str" -> {
+        (ffiTy == "c-str" || ffiTy == "c-bytes") -> {
             return normTy == "str"
         }
         else -> {
@@ -370,8 +371,8 @@ fun xaFfiParseCFnType(raw: Any?, ctx: Any?): Any? {
                 val ps = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx + " c-fn", null, true)
                 val rty = xaFfiTypeTok(rawRet)
                 when {
-                    rty == "c-str" -> {
-                        error("FFI error in " + ctx + ": c-str is param-only and disallowed as c-fn return type")
+                    (rty == "c-str" || rty == "c-bytes") -> {
+                        error("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as c-fn return type")
                     }
                     xaFfiRetTypeValidP(rty) == null -> {
                         error("FFI error in " + ctx + ": invalid c-fn return type " + rawRet.toString())
@@ -426,6 +427,9 @@ fun xaFfiParseParamsLoopOpts(ps: Any?, seen: Any?, acc: Any?, ctx: Any?, allowCf
                     when {
                         ty == "void" -> {
                             error("FFI error in " + ctx + ": void is only allowed as a return type")
+                        }
+                        (ty == "c-bytes" && (allowCfn != null || inCfn != null)) -> {
+                            error("FFI error in " + ctx + ": c-bytes is only supported in export-c parameters in v1")
                         }
                         xaFfiAtomicParamTypeValidP(ty) == null -> {
                             error("FFI error in " + ctx + ": invalid FFI parameter type " + rawTy.toString())
@@ -516,8 +520,8 @@ fun xaFfiParseExtern(form: Any?): Any? {
                 val params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, true, null)
                 val rty = xaFfiTypeTok(rawRet)
                 when {
-                    rty == "c-str" -> {
-                        error("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+                    (rty == "c-str" || rty == "c-bytes") -> {
+                        error("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
                     }
                     xaFfiRetTypeValidP(rty) == null -> {
                         error("FFI error in " + ctx + ": invalid FFI return type " + rawRet.toString())
@@ -617,8 +621,8 @@ fun xaFfiParseExport(form: Any?): Any? {
                 val params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, null, null)
                 val rty = xaFfiTypeTok(rawRet)
                 when {
-                    rty == "c-str" -> {
-                        error("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+                    (rty == "c-str" || rty == "c-bytes") -> {
+                        error("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
                     }
                     xaFfiRetTypeValidP(rty) == null -> {
                         error("FFI error in " + ctx + ": invalid FFI return type " + rawRet.toString())
@@ -666,8 +670,8 @@ fun xaFfiParseCallback(form: Any?): Any? {
                 val params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, null, true)
                 val rty = xaFfiTypeTok(rawRet)
                 when {
-                    rty == "c-str" -> {
-                        error("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+                    (rty == "c-str" || rty == "c-bytes") -> {
+                        error("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
                     }
                     xaFfiRetTypeValidP(rty) == null -> {
                         error("FFI error in " + ctx + ": invalid FFI return type " + rawRet.toString())
@@ -2234,6 +2238,9 @@ fun xaFfiTypeToC99(ty: Any?): Any? {
         ty == "c-str" -> {
             return "const char *"
         }
+        ty == "c-bytes" -> {
+            return "const uint8_t *"
+        }
         ty == "void" -> {
             return "void"
         }
@@ -2375,9 +2382,12 @@ fun xaFfiC99ParamsLoopCb(ps: Any?, idx: Any?, seen: Any?, cbMap: Any?, acc: Any?
         val p = ps.first
         val pnm0 = xaFfiCParamName(p.first, idx)
         val pnm = xaFfiC99DedupParam(pnm0, idx, seen)
-        val nseen = (seen + (pnm to true))
+        val nseen0 = (seen + (pnm to true))
+        val isCb = p.second == "c-bytes"
+        val lnm = if (isCb != null) xaFfiC99DedupParam(pnm + "_len", idx, nseen0) else ""
+        val nseen = if (isCb != null) (nseen0 + (lnm to true)) else nseen0
         val cty = xaFfiTypeToC99WithCb(p.second, cbMap)
-        val decl = xaFfiC99Decl(cty, pnm)
+        val decl = if (isCb != null) xaFfiC99Decl("const uint8_t *", pnm) + ", " + xaFfiC99Decl("size_t", lnm) else xaFfiC99Decl(cty, pnm)
         val nacc = if (idx == 0L) decl else acc + ", " + decl
         return xaFfiC99ParamsLoopCb(ps.second, idx + 1L, nseen, cbMap, nacc)
     }
@@ -2794,6 +2804,25 @@ fun xaFfiClassifyIndep8Loop(ps: Any?, idx: Any?, gpr: Any?, fpr: Any?, stkOff: A
         val sz = xaFfiTypeSize(ty)
         val isFpr = xaFfiTypeIsFprP(ty)
         when {
+            ty == "c-bytes" -> {
+                val pCls = if (gpr < maxGpr) "gpr" else "stack"
+                val pSlot = if (gpr < maxGpr) gpr else stkOff
+                val g1 = if (gpr < maxGpr) gpr + 1L else gpr
+                val s1 = if (gpr < maxGpr) stkOff else stkOff + 8L
+                val lCls = if (g1 < maxGpr) "gpr" else "stack"
+                val lSlot = if (g1 < maxGpr) g1 else s1
+                val g2 = if (g1 < maxGpr) g1 + 1L else g1
+                val s2 = if (g1 < maxGpr) s1 else s1 + 8L
+                return xaFfiClassifyIndep8Loop(
+                    ps.second,
+                    idx + 1L,
+                    g2,
+                    fpr,
+                    s2,
+                    maxGpr,
+                    Pair(listOf(idx, "cbytes", Pair(pCls, pSlot), Pair(lCls, lSlot)), acc)
+                )
+            }
             (isFpr != null && fpr < 8L) -> {
                 return xaFfiClassifyIndep8Loop(
                     ps.second,
@@ -2841,6 +2870,25 @@ fun xaFfiClassifyAppleA64Loop(ps: Any?, idx: Any?, gpr: Any?, fpr: Any?, stkOff:
         val isFpr = xaFfiTypeIsFprP(ty)
         val isVar = (nfixed > 0L && idx >= nfixed)
         when {
+            ty == "c-bytes" -> {
+                val pCls = if (gpr < 8L) "gpr" else "stack"
+                val pOff = if (gpr < 8L) gpr else xaFfiAlignUp(stkOff, 8L)
+                val g1 = if (gpr < 8L) gpr + 1L else gpr
+                val s1 = if (gpr < 8L) stkOff else pOff + 8L
+                val lCls = if (g1 < 8L) "gpr" else "stack"
+                val lOff = if (g1 < 8L) g1 else xaFfiAlignUp(s1, 8L)
+                val g2 = if (g1 < 8L) g1 + 1L else g1
+                val s2 = if (g1 < 8L) s1 else lOff + 8L
+                return xaFfiClassifyAppleA64Loop(
+                    ps.second,
+                    idx + 1L,
+                    g2,
+                    fpr,
+                    s2,
+                    nfixed,
+                    Pair(listOf(idx, "cbytes", Pair(pCls, pOff), Pair(lCls, lOff)), acc)
+                )
+            }
             isVar != null -> {
                 val off = xaFfiAlignUp(stkOff, 8L)
                 return xaFfiClassifyAppleA64Loop(

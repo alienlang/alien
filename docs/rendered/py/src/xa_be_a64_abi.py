@@ -355,7 +355,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                         al_equal(rt_name, "rt_b_bytes_u32_at") or
                         (
                             al_equal(rt_name, "rt_val_to_raw_i64") or
-                            (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_ffi_memcpy_raw"))
+                            (
+                                al_equal(rt_name, "rt_f64_from_i64_u") or
+                                (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_ffi_memcpy_raw"))
+                            )
                         )
                     )
                 )
@@ -542,7 +545,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             else:
                 return -1
         elif al_equal(__xar_case_k, 12):
-            if (al_equal(rt_name, "rt_b_futurep") or
+            if (al_equal(rt_name, "rt_b_f64_i64") or
+                al_equal(rt_name, "rt_b_futurep") or
                 al_equal(rt_name, "rt_b_map_len") or
                 al_equal(rt_name, "rt_b_monitor") or
                 al_equal(rt_name, "rt_b_numberp") or
@@ -726,6 +730,7 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_sys_readlink") or
             al_equal(rt_name, "rt_b_unix_connect") or
             al_equal(rt_name, "rt_b_write_stdout") or
+            al_equal(rt_name, "rt_f64_from_i64_u") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
             al_equal(rt_name, "rt_ffi_handle_new") or
             al_equal(rt_name, "rt_ffi_handle_get") or
@@ -798,7 +803,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             return 1
         elif (al_equal(rt_name, "rt_b_bytes_scan_atom") or
             al_equal(rt_name, "rt_b_map_get_sym_raw") or
-            al_equal(rt_name, "rt_b_map_has_sym_raw")):
+            al_equal(rt_name, "rt_b_map_has_sym_raw") or
+            al_equal(rt_name, "rt_ffi_cbytes_to_val")):
             return 2
         elif (al_equal(rt_name, "rt_b_bytes_find_byte") or
             al_equal(rt_name, "rt_b_bytes_patch_u32") or

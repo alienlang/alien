@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 220 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1133,10 +1133,18 @@ pub fn xa_be_x64_leaf_tramp_try(d: Val, flbl: Val, idx: Val, td: Val) -> Val {
     }
 }
 
-/// Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
-pub fn xa_be_x64_emit_export_c_tramps_loop(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, acc: Val) -> Val {
+/// Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
+pub fn xa_be_x64_emit_export_c_tramps_loop_opt(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, out_p: Val, acc: Val) -> Val {
     if exps.is_none() {
-        xa_obj_flatten_irs_rev(reverse(acc), None)
+        let base = xa_obj_flatten_irs_rev(reverse(acc), None);
+        if al_truthy(&(out_p)) {
+            xa_append_fast(
+                base,
+                xa_be_x64_tramp_shared_helpers((if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None }))
+            )
+        } else {
+            base
+        }
     } else {
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
@@ -1152,7 +1160,7 @@ pub fn xa_be_x64_emit_export_c_tramps_loop(exps: Val, lib_pfx: Val, td: Val, fn_
         };
         let tir = if lir.is_none() {
             {
-                let g = xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td);
+                let g = xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p);
                 if al_truthy(&(r15_gen)) {
                     xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), 0, None)
                 } else {
@@ -1162,19 +1170,25 @@ pub fn xa_be_x64_emit_export_c_tramps_loop(exps: Val, lib_pfx: Val, td: Val, fn_
         } else {
             lir
         };
-        xa_be_x64_emit_export_c_tramps_loop(tail(exps), lib_pfx, td, fn_lbl_map, idx, cons(tir, acc))
+        xa_be_x64_emit_export_c_tramps_loop_opt(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, cons(tir, acc))
     }
 }
 
+/// Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.
+pub fn xa_be_x64_emit_export_c_tramps_loop(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, acc: Val) -> Val {
+    xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, None, acc)
+}
+
 /// Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-/// qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
-/// AIR-L functions and their compiled IR lists, in the same order.
+/// qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+/// outlined cold TC save/restore and `gs:` restore helpers across exports.
 pub fn xa_be_x64_emit_export_c_tramps_td(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, lib_p: Val, funcs: Val, irs: Val) -> Val {
-    xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, if (al_truthy(&(lib_p)) && al_truthy(&(xa_be_x64_leaf_target_p(td)))) {
+    let out_p = (pairp(exps) && (!((!td.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(td))))));
+    xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, if (al_truthy(&(lib_p)) && al_truthy(&(xa_be_x64_leaf_target_p(td)))) {
         xa_be_x64_leaf_index(funcs, irs, HashMap::new())
     } else {
         None
-    }, None)
+    }, out_p, None)
 }
 
 /// Run the machine-level leaf clone of the self-test function "f" (clone label .Lleaf_t) with tagged registers fixr.
@@ -1851,8 +1865,8 @@ pub fn xa_be_x64_emit_tc_r15_lib_helpers() -> Val {
     ]
 }
 
-/// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
+/// Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`).
+pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(lib_pfx: Val, td: Val, eb_p: Val) -> Val {
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     let win64_p = (if (!td.is_none()) { xa_tgt_win64_abi_p(td) } else { None });
     let tc_r15_p = (if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None });
@@ -1876,7 +1890,7 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
     } else if al_truthy(&(tc_r15_p)) {
         xa_append_fast(
             xa_append_fast(
-                xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+                (if al_truthy(&(eb_p)) { xa_be_x64_emit_eb_lifecycle_wrappers(pfx) } else { None }),
                 vec![
                     vec![0, concat(pfx, "alien_abi_version")],
                     vec![4, 0, 1],
@@ -1894,8 +1908,13 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
             xa_be_x64_emit_tc_r15_lib_helpers()
         )
     } else {
-        xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+        xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p)
     }
+}
+
+/// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
+    xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(lib_pfx, td, true)
 }
 
 /// Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).

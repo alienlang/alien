@@ -765,7 +765,7 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 						return xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")
 					},
 				)
-			} else if (alEqual(cname, "rt_b_f64") &&
+			} else if ((alEqual(cname, "rt_b_f64") || alEqual(cname, "rt_b_f64_i64")) &&
 				(xaListLen(args) == 2) &&
 				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 				return true

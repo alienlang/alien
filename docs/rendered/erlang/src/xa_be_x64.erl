@@ -455,13 +455,17 @@ xa_be_x64_rt_nogc_p(RtName) ->
                             102 -> case (RtName =:= "rt_f64_unbox") of
                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    case (RtName =:= "rt_f64_both") of
+                                    case (RtName =:= "rt_f64_from_i64_u") of
                                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                         _ ->
-                                            case (RtName =:= "rt_fatal_str") of
+                                            case (RtName =:= "rt_f64_both") of
                                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                                 _ ->
-                                                    xa_be_x64_ffi_nogc_p(RtName)
+                                                    case (RtName =:= "rt_fatal_str") of
+                                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                        _ ->
+                                                            xa_be_x64_ffi_nogc_p(RtName)
+                                                    end
                                             end
                                     end
                             end;
@@ -572,6 +576,7 @@ xa_be_x64_rt_fixed_arity_b_lo(RtName, C5) ->
                 (RtName =:= "rt_b_f64_vecp") orelse
                 (RtName =:= "rt_b_f32_vecp") orelse
                 (RtName =:= "rt_b_f64") orelse
+                (RtName =:= "rt_b_f64_i64") orelse
                 (RtName =:= "rt_b_f64_to_int") orelse
                 (RtName =:= "rt_b_f64_to_str") orelse
                 (RtName =:= "rt_b_f64_sqrt") orelse
@@ -925,6 +930,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
         102 -> case (RtName =:= "rt_ffi_state_get") of
             true -> 0;
             false -> case ((RtName =:= "rt_f64_unbox") orelse
+                (RtName =:= "rt_f64_from_i64_u") orelse
                 (RtName =:= "rt_f64_box") orelse
                 (RtName =:= "rt_f64_box_slow") orelse
                 (RtName =:= "rt_f64_to_str_raw") orelse
@@ -942,6 +948,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                 true -> 1;
                 false -> case ((RtName =:= "rt_ffi_free_buf") orelse
                     (RtName =:= "rt_ffi_zeroize") orelse
+                    (RtName =:= "rt_ffi_cbytes_to_val") orelse
                     (RtName =:= "rt_ffi_handle_set") orelse
                     (RtName =:= "rt_ffi_handle_put")) of
                     true -> 2;

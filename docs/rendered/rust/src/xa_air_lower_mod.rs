@@ -4618,10 +4618,15 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
-    let lo = if al_truthy(&(xa_cmod_o2_p(cmod))) {
+    let lo0 = if al_truthy(&(xa_cmod_o2_p(cmod))) {
         (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true })
     } else {
         None
+    };
+    let lo = if (al_truthy(&(lo0)) && al_truthy(&(xa_cmod_opt_size_p(cmod)))) {
+        cons(sym("size"), lo0)
+    } else {
+        lo0
     };
     let fast = (xa_cmod_fp_contract_key(cmod) == "fp-contract=fast");
     if (al_truthy(&(lo)) || al_truthy(&(fast))) {

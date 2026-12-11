@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 259 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -523,7 +523,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_init_call_prog(auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_init_try(auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_init_catch(auto mc, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_ffi_pvts(auto ps, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_o(auto mc, auto k);
 [[nodiscard]] AlVal xa_be_wasm_helper_guard(auto sv, auto bt, auto body, auto dflt, auto mc);
 [[nodiscard]] AlVal xa_be_wasm_exit_throw(auto mc, auto acc);
@@ -6052,26 +6051,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_be_wasm_ffi_err_val(ty, int64_t{0}, acc);
 }
 
-/// Convert each export parameter into a val stored in frame slot i.
-[[nodiscard]] AlVal xa_be_wasm_exp_params(auto ps, auto i, auto fx, auto mc, auto acc) {
-  if (al_is_null(ps)) {
-    return acc;
-  } else {
-    return xa_be_wasm_exp_params(
-      al_tail(ps),
-      al_fx_add(i, int64_t{1}),
-      fx,
-      mc,
-      xa_be_wasm_slot_put(
-        i,
-        xa_be_wasm_ffi_in(al_tail(al_head(ps)), mc, xa_obj_wasm_local_get(i, nullptr)),
-        fx,
-        acc
-      )
-    );
-  }
-}
-
 /// Push frame slots 0..n-1.
 [[nodiscard]] AlVal xa_be_wasm_push_slots(auto i, auto n, auto fx, auto acc) {
   if (i >= n) {
@@ -6091,6 +6070,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto ret = xa_ffi_exp_ret(d);
   const auto np = xa_list_len(ps);
   const auto pvts = xa_be_wasm_ffi_pvts(ps, nullptr);
+  const auto nwp = xa_list_len(pvts);
   const auto rvt = al_if(al_equal(al_str(ret), "void"), [&]() { return nullptr; }, [&]() { return xa_be_wasm_ffi_vt(ret); });
   const auto info = xa_be_wasm_fn_info(afn, mc);
   (void)([&]() -> AlVal {
@@ -6101,10 +6081,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }
   }());
   const auto fx = al_put(xa_be_wasm_gen_fx(
-    np,
+    nwp,
     al_if((np > int64_t{0}), [&]() { return np; }, [&]() { return int64_t{1}; })
   ), "has-hnd", true);
-  const auto sv = al_fx_add(np, int64_t{13});
+  const auto sv = al_fx_add(nwp, int64_t{13});
   const auto bt = al_if(al_is_null(rvt), [&]() { return int64_t{64}; }, [&]() { return rvt; });
   const auto call = [&]() -> AlVal {
     const auto a = xa_obj_wasm_call(
@@ -6149,15 +6129,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     xa_append_fast(xa_be_wasm_gen_locals(), xa_be_wasm_state_locals()),
     a0
   );
-}
-
-/// Wasm valtypes of FFI parameters.
-[[nodiscard]] AlVal xa_be_wasm_ffi_pvts(auto ps, auto acc) {
-  if (al_is_null(ps)) {
-    return al_reverse(acc);
-  } else {
-    return xa_be_wasm_ffi_pvts(al_tail(ps), al_cons(xa_be_wasm_ffi_vt(al_tail(al_head(ps))), acc));
-  }
 }
 
 /// Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
@@ -7171,7 +7142,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td);
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
-  const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
+  const auto bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
+  const auto bclo_flbls = al_if(al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes")), [&]() { return al_cons("rt_ffi_cbytes_to_val", bclo_flbls0); }, [&]() { return bclo_flbls0; });
   const auto caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls);
   const auto rt_built = xa_be_wasm_build_rt(
     td,
@@ -7250,12 +7222,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return mc0;
     }
   }();
-  const auto nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)));
-  const auto mc0c = al_put(al_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
-    xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
-    nogc0,
-    xa_be_wasm_o(mc0b, "no-tail-call")
-  ));
+  const auto all_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
+  const auto nogc0 = xa_be_wasm_nogc_set(all_fns);
+  const auto mc0c = al_put(al_put(al_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call")));
   const auto stub_specs = xa_be_wasm_stub_specs();
   const auto r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
   const auto r1 = xa_be_wasm_reg_air(ufns, al_tail(r0), al_head(r0), true);

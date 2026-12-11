@@ -417,7 +417,10 @@ export function xaBeA64RtNogcP(rtName: string): boolean {
               al_equal(rtName, "rt_b_bytes_u32_at") ||
               (
                 al_equal(rtName, "rt_val_to_raw_i64") ||
-                (al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_ffi_memcpy_raw"))
+                (
+                  al_equal(rtName, "rt_f64_from_i64_u") ||
+                  (al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_ffi_memcpy_raw"))
+                )
               )
             )
           )
@@ -641,7 +644,8 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
       }
       case 12n:
       {
-        if ((al_equal(rtName, "rt_b_futurep") ||
+        if ((al_equal(rtName, "rt_b_f64_i64") ||
+          al_equal(rtName, "rt_b_futurep") ||
           al_equal(rtName, "rt_b_map_len") ||
           al_equal(rtName, "rt_b_monitor") ||
           al_equal(rtName, "rt_b_numberp") ||
@@ -847,6 +851,7 @@ function xaBeA64RtFixedArity1G2(rtName: unknown): unknown {
         al_equal(rtName, "rt_b_sys_readlink") ||
         al_equal(rtName, "rt_b_unix_connect") ||
         al_equal(rtName, "rt_b_write_stdout") ||
+        al_equal(rtName, "rt_f64_from_i64_u") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
         al_equal(rtName, "rt_ffi_handle_new") ||
         al_equal(rtName, "rt_ffi_handle_get") ||
@@ -928,7 +933,8 @@ function xaBeA64RtFixedArity1G2(rtName: unknown): unknown {
         return 1n;
       } else if ((al_equal(rtName, "rt_b_bytes_scan_atom") ||
         al_equal(rtName, "rt_b_map_get_sym_raw") ||
-        al_equal(rtName, "rt_b_map_has_sym_raw"))) {
+        al_equal(rtName, "rt_b_map_has_sym_raw") ||
+        al_equal(rtName, "rt_ffi_cbytes_to_val"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_bytes_find_byte") ||
         al_equal(rtName, "rt_b_bytes_patch_u32") ||
