@@ -1,12 +1,23 @@
 #!/usr/bin/env alien-run
 ;;; bench/db_mobile/run_r2_bench.aln -- 4-Arm Isolated-Process Reopen & Memory Benchmark Runner for R2
-;;; Measures 10k and 100k rows across alien_mmap_on, alien_mmap_off, sqlite3_mmap_0, and sqlite3_mmap_512m
+;;; Measures 10k/100k rows AND 100k full-text search (ADMF+ADMD SegMapped + RowSegView) across:
+;;;   rows:   alien_mmap_on, alien_mmap_off, sqlite3_mmap_0, sqlite3_mmap_512m
+;;;   search: alien_mmap_on, alien_mmap_off, sqlite3_fts5_mmap_0, sqlite3_fts5_mmap_512m
 ;;; for both warm page cache and eviction-advised (POSIX_FADV_DONTNEED + mincore) reopen, verifying exact
 ;;; FNV-1a parity hashes across all 4 arms and writing bench/db_mobile/results_r2_mmap.json.
 
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.search :as srch)
+(import db_mobile.search_seg :as sseg)
 
 ;; Locate the Alien checkout root from candidate directories.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -35,10 +46,146 @@
   (let* ((sorted (sort-f64 xs nil)) (mid (fx/ (len sorted) 2)))
     (nth-f64 sorted mid)))
 
+;; Deterministic 32-bit xorshift step matching bench_r2_reopen.c s_xorshift32 exactly.
+(def- xorshift32 ((x i64)) -> i64
+  (let* ((x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17))))
+    (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+
+;; Append extra pseudo-random lowercase letters for word index v matching s_fmt_word.
+(def- fmt-word-extra ((h i64) (i i64) (extra i64) (sb !strbuf)) -> str
+  (if (fx>= i extra)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 97 (fxmod (fxshr h (fx* i 5)) 26)))))
+      (fmt-word-extra h (fx+ i 1) extra s1))))
+
+;; Format deterministic vocabulary word v in [0, 50000) matching bench_r2_reopen.c s_fmt_word.
+(def- fmt-word ((v i64)) -> str
+  (let* ((extra (fx+ 1 (fxmod v 4)))
+         (h (fxand (fx* v 2654435761) 4294967295))
+         ((sb0 !strbuf) (strbuf-new 8))
+         ((sb1 !strbuf) (strbuf-push-byte! sb0 (fx+ 97 (fxmod v 26))))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ 97 (fxmod (fx/ v 26) 26))))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 (fx+ 97 (fxmod (fx/ v 676) 26))))
+         ((sb4 !strbuf) (strbuf-push-byte! sb3 (fx+ 97 (fxmod (fx/ v 17576) 26)))))
+    (fmt-word-extra h 0 extra sb4)))
+
+;; Precompute 50,000-word vocabulary vector for fast corpus generation (100% tail-recursive).
+(def- build-vocab ((i i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i 50000) out (build-vocab (fx+ i 1) (vec-set out i (fmt-word i)))))
+
+;; Generate 8 space-separated Zipf words matching s_gen_doc_body; returns (body . next-rng).
+(def- gen-doc-words ((vocab (vec str)) (i i64) (rng i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i 8)
+    (cons (strbuf-to-str sb) rng)
+    (let* ((r1 (xorshift32 rng))
+           (u (fxand r1 65535))
+           (v (fxshr (fx* (fx* u u) 50000) 32))
+           ((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 (vec-ref vocab v))))
+      (gen-doc-words vocab (fx+ i 1) r1 s2))))
+
+;; Generate one deterministic doc (pk, vals, next-rng) for search-bulk-load-stream.
+(def- gen-search-doc ((vocab (vec str)) (ord i64) (rng i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+  (let* ((pk (fx+ ord 1))
+         (pr (gen-doc-words vocab 0 rng (strbuf-new 80)))
+         (sc (fxmod (fx* pk 37) 100000)))
+    (cons (cdr pr) (cons pk (vec (dbt/DbInt pk) (dbt/DbText (car pr)) (dbt/DbInt sc))))))
+
+;; Generate all nrows DbRows in ascending PK order matching build_search_databases (100% tail-recursive).
+(def- gen-search-rows ((vocab (vec str)) (i i64) (n i64) (rng i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx> i n)
+    (reverse acc)
+    (let* ((pr (gen-doc-words vocab 0 rng (strbuf-new 80)))
+           (sc (fxmod (fx* i 37) 100000))
+           (r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbText (car pr)) (dbt/DbInt sc)))))
+      (gen-search-rows vocab (fx+ i 1) n (cdr pr) (cons r acc)))))
+
+;; Locate the single `ed-*` edition directory created inside `<dir>/AlienDB-Mobile-v1/r2search`.
+(def- find-ed-dir ((dir str)) -> (? str) (!io !exec)
+  (let ((r (sh/exec-cmd (list "find" (sh/path-join dir "AlienDB-Mobile-v1/r2search")
+                              "-maxdepth" "1" "-type" "d" "-name" "ed-*") "")))
+    (if (not (fx= (at r 0) 0))
+      nil
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p)))))
+
+;; Build the `docs` MobileTable schema matching bench_r2_reopen.c build_search_databases.
+(def- search-bench-table () -> val/MobileTable
+  (let ((ts (dbt/make-tableschema 1 "docs" 1 "id"
+                                  (list (dbt/make-coldef "id" 'i64 nil "")
+                                        (dbt/make-coldef "body" 'str nil "")
+                                        (dbt/make-coldef "score" 'i64 nil ""))
+                                  nil 'local)))
+    (val/make-mobiletable ts (vec 1 2 3)
+                          (vec (val/col-limit-none) (val/col-limit-bytes 512) (val/col-limit-none))
+                          (val/SyncLocal) nil 1)))
+
+;; Populate the `r2search` edition on disk with paired ADRS v2 rows + ADMF search + ADMD del segments + manifest.1.
+(def- populate-search-edition ((dir str) (nrows i64)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ed-dir (find-ed-dir dir)))
+    (if (null ed-dir)
+      (progn (print-err "[FAIL] populate-search-edition: ed-* directory not found") nil)
+      (let* ((m0-raw (read-file (sh/path-join ed-dir "manifest.0")))
+             (m0 (match (sg/admn-decode m0-raw)
+                   ((res/Ok m) m)
+                   ((res/Err e) (error (cat "admn-decode manifest.0: " (sg/seg-err-msg e))))))
+             (fp (sg/manifest-schema-fp m0))
+             (sver (sg/manifest-schema-version m0))
+             (gen-se (car (sg/manifest-segs m0)))
+             (vocab (build-vocab 0 (vec-make 50000 "")))
+             (mt (search-bench-table))
+             (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok b) b) ((res/Err _) (error "adsc-encode"))))
+             (sd (srch/make-searchdef 1 1 (vec (srch/make-fieldspec 1 1.0)) (srch/make-staticrankspec t 2 t)))
+             ;; 1. Build ADMF v1 + ADMD v1 via search-bulk-load-stream (zero intermediate full-corpus vec).
+             (idx (match (srch/search-bulk-load-stream sd nrows 305419896
+                           (lambda ((ord i64) (r i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                             (gen-search-doc vocab ord r)))
+                    ((res/Ok ix) ix)
+                    ((res/Err e) (error (cat "search-bulk-load-stream: " (srch/search-err-msg e))))))
+             (sg0 (car (srch/search-index-segs idx)))
+             (admf (match (sseg/search-seg-encode sd sg0) ((res/Ok b) b) ((res/Err _) (error "admf encode"))))
+             (admd (match (sseg/search-del-encode sd sg0) ((res/Ok b) b) ((res/Err _) (error "admd encode"))))
+             (s-admf (match (sseg/search-seg-wrap-adms fp sver 1 1 1 1 admf)
+                       ((res/Ok b) b) ((res/Err _) (error "wrap admf"))))
+             (s-admd (match (sseg/search-del-wrap-adms fp sver 1 1 1 1 admd)
+                       ((res/Ok b) b) ((res/Err _) (error "wrap admd"))))
+             ;; 2. Build ADRS v2 row segment for the exact same nrows rows.
+             (rows (gen-search-rows vocab 1 nrows 305419896 nil))
+             (adrs (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))
+                     ((res/Ok b) b) ((res/Err _) (error "row-seg-encode-v2"))))
+             (s-rows (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp sver 0 0 1 (len adrs) 1) adrs)
+                       ((res/Ok b) b) ((res/Err _) (error "wrap adrs"))))
+             ;; 3. Build clean log-2.adml (first_lsn=2 above cut=1) and manifest.1 (gen=2).
+             (salt2 "87654321")
+             (log2 (match (lg/adml-header-encode 2 salt2 2) ((res/Ok b) b) ((res/Err _) (error "log2 header"))))
+             (se-rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len s-rows)
+                                        (bytes-crc32c s-rows 0 (fx- (len s-rows) 4)) 1 0 0))
+             (se-admf (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" (len s-admf)
+                                        (bytes-crc32c s-admf 0 (fx- (len s-admf) 4)) 1 1 1))
+             (se-admd (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-1-2.adms" (len s-admd)
+                                        (bytes-crc32c s-admd 0 (fx- (len s-admd) 4)) 1 1 1))
+             (st-srch (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t))
+             (le2 (sg/make-logentry 2 "log-2.adml" salt2 2 0))
+             (m1 (sg/make-manifest 2 (sg/manifest-dur-mode m0) (sg/manifest-dur-class m0)
+                                   (sg/manifest-heap-budget m0) fp sver 1 1 2
+                                   (list st-srch) (list gen-se se-rows se-admf se-admd) (list le2)))
+             (m1-raw (match (sg/admn-encode m1)
+                       ((res/Ok b) b)
+                       ((res/Err e) (error (cat "admn-encode m1: " (sg/seg-err-msg e)))))))
+        (write-file (sh/path-join ed-dir "seg-1-0.adms") s-rows)
+        (write-file (sh/path-join ed-dir "seg-1-1.adms") s-admf)
+        (write-file (sh/path-join ed-dir "seg-1-2.adms") s-admd)
+        (write-file (sh/path-join ed-dir "log-2.adml") log2)
+        (write-file (sh/path-join ed-dir "manifest.1") m1-raw)
+        (let ((_rm (sh/exec-cmd (list "rm" "-f" (sh/path-join ed-dir "log-1.adml")) "")))
+          (print (cat "[OK] Built 100k search edition: rows=" (str (len s-rows))
+                      " B, admf=" (str (len s-admf)) " B, admd=" (str (len s-admd)) " B"))
+          t)))))
+
 ;; Run one isolated-process arm N times (evicting page cache in a separate helper process before each evicted
 ;; trial so eviction never inflates child VmHWM) and verify mapped_segs + mincore_res == 0 on every trial.
-(def- run-arm-trials ((exe str) (dir str) (rows str) (arm str) (evict str) (i i64) (n i64)
-                      (acc (list any))) -> (? (list any)) (!io !exec)
+(def- run-arm-trials ((exe str) (mode str) (dir str) (rows str) (arm str) (evict str) (min-mapped i64)
+                      (i i64) (n i64) (acc (list any))) -> (? (list any)) (!io !exec)
   (if (fx>= i n)
     (reverse acc)
     (let ((ev-ok (if (equal evict "1")
@@ -49,7 +196,7 @@
                    t)))
       (if (not ev-ok)
         nil
-        (let ((rr (sh/exec-cmd (list exe "--mode" "run" "--dir" dir "--rows" rows "--arm" arm) "")))
+        (let ((rr (sh/exec-cmd (list exe "--mode" mode "--dir" dir "--rows" rows "--arm" arm) "")))
           (if (not (fx= (at rr 0) 0))
             (progn (print-err (cat "[FAIL] " (cat arm (cat ": " (at rr 2))))) nil)
             (let ((dec (j/decode (s/trim (at rr 1)))))
@@ -59,11 +206,12 @@
                        (m1 (put m0 "mincore_res" (if (equal evict "1") 0 -1)))
                        (msegs (j/jget-int m1 "mapped_segs" 0)))
                   (cond
-                    ((and (equal arm "alien_mmap_on") (fx< msegs 1))
-                     (progn (print-err "[FAIL] alien_mmap_on reported mapped_segs < 1") nil))
+                    ((and (equal arm "alien_mmap_on") (fx< msegs min-mapped))
+                     (progn (print-err (cat "[FAIL] alien_mmap_on reported mapped_segs=" (str msegs)
+                                            " < " (str min-mapped))) nil))
                     ((and (equal arm "alien_mmap_off") (not (fx= msegs 0)))
                      (progn (print-err "[FAIL] alien_mmap_off reported mapped_segs != 0") nil))
-                    (t (run-arm-trials exe dir rows arm evict (fx+ i 1) n (cons m1 acc)))))))))))))
+                    (t (run-arm-trials exe mode dir rows arm evict min-mapped (fx+ i 1) n (cons m1 acc)))))))))))))
 
 ;; Verify every trial map in xs has non-empty parity_hash equal to exp (100% tail-recursive).
 (def- all-hashes-match-p ((xs (list any)) (exp str)) -> bool
@@ -98,12 +246,13 @@
          (o (put o "parity_hash" (j/jget-str m0 "parity_hash" ""))))
     o))
 
-;; Run all 4 arms for one (rows, evict) scenario and verify exact parity hash across all 4 arms.
-(def- run-scenario ((exe str) (dir str) (rows str) (evict str) (trials i64)) -> any (!io !exec)
-  (let* ((a1 (run-arm-trials exe dir rows "alien_mmap_on" evict 0 trials nil))
-         (a2 (if (null a1) nil (run-arm-trials exe dir rows "alien_mmap_off" evict 0 trials nil)))
-         (a3 (if (null a2) nil (run-arm-trials exe dir rows "sqlite3_mmap_0" evict 0 trials nil)))
-         (a4 (if (null a3) nil (run-arm-trials exe dir rows "sqlite3_mmap_512m" evict 0 trials nil))))
+;; Run all 4 arms for one scenario and verify exact FNV-1a parity hash across all 4 arms.
+(def- run-scenario ((exe str) (mode str) (dir str) (rows str) (evict str) (trials i64)
+                    (sq-arm0 str) (sq-arm1 str) (min-mapped i64)) -> any (!io !exec)
+  (let* ((a1 (run-arm-trials exe mode dir rows "alien_mmap_on" evict min-mapped 0 trials nil))
+         (a2 (if (null a1) nil (run-arm-trials exe mode dir rows "alien_mmap_off" evict 0 0 trials nil)))
+         (a3 (if (null a2) nil (run-arm-trials exe mode dir rows sq-arm0 evict 0 0 trials nil)))
+         (a4 (if (null a3) nil (run-arm-trials exe mode dir rows sq-arm1 evict 0 0 trials nil))))
     (if (null a4)
       nil
       (let ((h1 (j/jget-str (car a1) "parity_hash" "")))
@@ -112,15 +261,93 @@
                       (all-hashes-match-p a2 h1)
                       (all-hashes-match-p a3 h1)
                       (all-hashes-match-p a4 h1)))
-          (progn (print-err (cat "[FAIL] parity hash mismatch across trials/arms (expected " (cat h1 ")"))) nil)
+          (progn
+            (print-err (cat "[FAIL] parity mismatch: on=" h1
+                            " off=" (j/jget-str (car a2) "parity_hash" "")
+                            " sq0=" (j/jget-str (car a3) "parity_hash" "")
+                            " sq512=" (j/jget-str (car a4) "parity_hash" "")))
+            nil)
           (let* ((o (put (map) "parity_hash" h1))
                  (o (put o "alien_mmap_on" (summarize-trials a1)))
                  (o (put o "alien_mmap_off" (summarize-trials a2)))
-                 (o (put o "sqlite3_mmap_0" (summarize-trials a3)))
-                 (o (put o "sqlite3_mmap_512m" (summarize-trials a4))))
+                 (o (put o sq-arm0 (summarize-trials a3)))
+                 (o (put o sq-arm1 (summarize-trials a4))))
             o))))))
 
-;; CLI entrypoint: build native object + benchmark binary, run 10k & 100k warm/cold, write results_r2_mmap.json.
+;; Compile native object + C benchmark binary for one profile (core or search).
+(def- build-r2-binary ((root str) (cc str) (prof-aln str) (obj str) (exe str)) -> bool (!io !exec)
+  (let ((r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
+                               "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                               "--lib-dir" (sh/path-join root "lib")
+                               "--file" (sh/path-join root prof-aln)
+                               "--out-obj" obj) "")))
+    (if (not (fx= (at r1 0) 0))
+      (progn (print-err (cat "[FAIL] compile " prof-aln ": " (at r1 2))) nil)
+      (let ((r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                   (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                                   (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                   (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                                   (sh/path-join root "bench/db_mobile/bench_r2_reopen.c")
+                                   obj "-lsqlite3" "-pthread" "-lm" "-o" exe) "")))
+        (if (not (fx= (at r2 0) 0))
+          (progn (print-err (cat "[FAIL] compile " exe ": " (at r2 2))) nil)
+          t)))))
+
+;; Execute all 6 R2 benchmark scenarios (rows 10k/100k + search 100k, warm/evicted) inside wd.
+(def- run-r2-all ((root str) (cc str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj-core (sh/path-join wd "profile_core_native.o"))
+         (exe-core (sh/path-join wd "bench_r2_reopen"))
+         (obj-srch (sh/path-join wd "profile_search_native.o"))
+         (exe-srch (sh/path-join wd "bench_r2_search"))
+         (d10k (sh/path-join wd "db10k"))
+         (d100k (sh/path-join wd "db100k"))
+         (dsrch (sh/path-join wd "dbsearch100k"))
+         (_mk1 (sh/mkdir-p d10k))
+         (_mk2 (sh/mkdir-p d100k))
+         (_mk3 (sh/mkdir-p dsrch)))
+    (if (or (not (build-r2-binary root cc "lib/db_mobile/profile_core_native.aln" obj-core exe-core))
+            (not (build-r2-binary root cc "lib/db_mobile/profile_search_native.aln" obj-srch exe-srch)))
+      1
+      (let* ((b1 (sh/exec-cmd (list exe-core "--mode" "build" "--dir" d10k "--rows" "10000") ""))
+             (b2 (if (fx= (at b1 0) 0)
+                   (sh/exec-cmd (list exe-core "--mode" "build" "--dir" d100k "--rows" "100000") "")
+                   b1))
+             (b3 (if (fx= (at b2 0) 0)
+                   (sh/exec-cmd (list exe-srch "--mode" "build-search" "--dir" dsrch "--rows" "100000") "")
+                   b2)))
+        (if (or (not (fx= (at b3 0) 0)) (not (populate-search-edition dsrch 100000)))
+          (progn (print-err (cat "[FAIL] build bench DBs: " (at b3 2))) 1)
+          (let* ((w10 (run-scenario exe-core "run" d10k "10000" "0" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1))
+                 (c10 (if (null w10) nil
+                        (run-scenario exe-core "run" d10k "10000" "1" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1)))
+                 (w100 (if (null c10) nil
+                         (run-scenario exe-core "run" d100k "100000" "0" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1)))
+                 (c100 (if (null w100) nil
+                         (run-scenario exe-core "run" d100k "100000" "1" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1)))
+                 (ws100 (if (null c100) nil
+                          (run-scenario exe-srch "run-search" dsrch "100000" "0" 5
+                                        "sqlite3_fts5_mmap_0" "sqlite3_fts5_mmap_512m" 2)))
+                 (cs100 (if (null ws100) nil
+                          (run-scenario exe-srch "run-search" dsrch "100000" "1" 5
+                                        "sqlite3_fts5_mmap_0" "sqlite3_fts5_mmap_512m" 2))))
+            (if (null cs100)
+              1
+              (let* ((o (put (map) "schema" "r2_mmap_reopen_v2"))
+                     (o (put o "workload" "row_and_search_readonly_reopen"))
+                     (o (put o "trials_per_arm" 5))
+                     (o (put o "rows_10k_warm" w10))
+                     (o (put o "rows_10k_evicted" c10))
+                     (o (put o "rows_100k_warm" w100))
+                     (o (put o "rows_100k_evicted" c100))
+                     (o (put o "search_100k_warm" ws100))
+                     (o (put o "search_100k_evicted" cs100))
+                     (out-path (sh/path-join root "bench/db_mobile/results_r2_mmap.json")))
+                (write-file out-path (cat (j/encode-pretty o) "\n"))
+                (print (cat "[PASS] wrote " out-path))
+                0))))))))
+
+;; CLI entrypoint: build native objects + benchmark binaries, run 10k/100k rows & 100k search warm/cold, clean up.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
@@ -130,48 +357,8 @@
       ((null cc) (progn (print "[SKIP] run_r2_bench: no C compiler found") 0))
       (t
        (let* ((wd (sh/mktemp-dir "dbm-r2-bench"))
-              (obj (sh/path-join wd "profile_core_native.o"))
-              (exe (sh/path-join wd "bench_r2_reopen"))
-              (d10k (sh/path-join wd "db10k"))
-              (d100k (sh/path-join wd "db100k"))
-              (_mk1 (sh/mkdir-p d10k))
-              (_mk2 (sh/mkdir-p d100k))
-              (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
-                                     "--strict-types" "--strict-c-abi" "-O2" "--lib"
-                                     "--lib-dir" (sh/path-join root "lib")
-                                     "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
-                                     "--out-obj" obj) "")))
-         (if (not (fx= (at r1 0) 0))
-           (progn (print-err (cat "[FAIL] compile profile_core_native.o: " (at r1 2))) 1)
-           (let ((r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                        (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                        (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
-                                        (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                                        (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                                        (sh/path-join root "bench/db_mobile/bench_r2_reopen.c")
-                                        obj "-lsqlite3" "-pthread" "-lm" "-o" exe) "")))
-             (if (not (fx= (at r2 0) 0))
-               (progn (print-err (cat "[FAIL] compile bench_r2_reopen: " (at r2 2))) 1)
-               (let* ((b1 (sh/exec-cmd (list exe "--mode" "build" "--dir" d10k "--rows" "10000") ""))
-                      (b2 (if (fx= (at b1 0) 0)
-                            (sh/exec-cmd (list exe "--mode" "build" "--dir" d100k "--rows" "100000") "")
-                            b1)))
-                 (if (not (fx= (at b2 0) 0))
-                   (progn (print-err (cat "[FAIL] build bench DBs: " (at b2 2))) 1)
-                   (let* ((w10 (run-scenario exe d10k "10000" "0" 5))
-                          (c10 (if (null w10) nil (run-scenario exe d10k "10000" "1" 5)))
-                          (w100 (if (null c10) nil (run-scenario exe d100k "100000" "0" 5)))
-                          (c100 (if (null w100) nil (run-scenario exe d100k "100000" "1" 5))))
-                     (if (null c100)
-                       1
-                       (let* ((o (put (map) "schema" "r2_mmap_reopen_v1"))
-                              (o (put o "workload" "row_only_readonly_reopen"))
-                              (o (put o "trials_per_arm" 5))
-                              (o (put o "rows_10k_warm" w10))
-                              (o (put o "rows_10k_evicted" c10))
-                              (o (put o "rows_100k_warm" w100))
-                              (o (put o "rows_100k_evicted" c100))
-                              (out-path (sh/path-join root "bench/db_mobile/results_r2_mmap.json")))
-                         (write-file out-path (cat (j/encode-pretty o) "\n"))
-                         (print (cat "[PASS] wrote " out-path))
-                         0)))))))))))))
+              (tr (xa-try (lambda () -> i64 (run-r2-all root cc wd))))
+              (_rm (sh/exec-cmd (list "rm" "-rf" "--" wd) "")))
+         (if (eq (at tr 0) 'ok)
+           (at tr 1)
+           (progn (print-err (cat "[FAIL] run_r2_bench: " (str (at tr 1)))) 1)))))))

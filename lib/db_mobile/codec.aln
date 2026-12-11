@@ -17,7 +17,9 @@
     admw-encode admw-encode-validated admw-decode
     admm-encode admm-decode
     adrs-encode adrs-decode
-    mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p)
+    mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
+    fast-validate-row-enc-bytes chunk-copy-mut! chunks-from-map
+    PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv put-packed-chunk)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -167,33 +169,33 @@
           (values "" off nil)
           (values (sub raw p (fx+ p n)) (fx+ p n) t)))))
 
-  ;; Strict RFC 3629 UTF-8 validation over s[i..n) (100% tail-recursive).
+  ;; Strict RFC 3629 UTF-8 validation over s[i..n) with SIMD ASCII fast-skip (100% tail-recursive).
   (def- utf8-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b0 (char-code-at s i)))
-        (cond
-          ((fx<= b0 127) (utf8-loop s (fx+ i 1) n))
-          ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
-           (let ((b1 (char-code-at s (fx+ i 1))))
-             (if (and (fx>= b1 128) (fx<= b1 191)) (utf8-loop s (fx+ i 2) n) nil)))
-          ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
-           (let ((b1 (char-code-at s (fx+ i 1))) (b2 (char-code-at s (fx+ i 2))))
-             (if (and (fx>= b2 128) (fx<= b2 191)
-                      (cond ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
-                            ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
-                            (t (and (fx>= b1 128) (fx<= b1 191)))))
-               (utf8-loop s (fx+ i 3) n)
-               nil)))
-          ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
-           (let ((b1 (char-code-at s (fx+ i 1))) (b2 (char-code-at s (fx+ i 2))) (b3 (char-code-at s (fx+ i 3))))
-             (if (and (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)
-                      (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
-                            ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
-                            (t (and (fx>= b1 128) (fx<= b1 191)))))
-               (utf8-loop s (fx+ i 4) n)
-               nil)))
-          (t nil)))))
+    (let ((j (if (fx< i n) (bytes-find-non-ascii s i) n)))
+      (if (fx>= j n)
+        t
+        (let ((b0 (char-code-at s j)))
+          (cond
+            ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ j 1) n))
+             (let ((b1 (char-code-at s (fx+ j 1))))
+               (if (and (fx>= b1 128) (fx<= b1 191)) (utf8-loop s (fx+ j 2) n) nil)))
+            ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ j 2) n))
+             (let ((b1 (char-code-at s (fx+ j 1))) (b2 (char-code-at s (fx+ j 2))))
+               (if (and (fx>= b2 128) (fx<= b2 191)
+                        (cond ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                              ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                              (t (and (fx>= b1 128) (fx<= b1 191)))))
+                 (utf8-loop s (fx+ j 3) n)
+                 nil)))
+            ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ j 3) n))
+             (let ((b1 (char-code-at s (fx+ j 1))) (b2 (char-code-at s (fx+ j 2))) (b3 (char-code-at s (fx+ j 3))))
+               (if (and (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)
+                        (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                              ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                              (t (and (fx>= b1 128) (fx<= b1 191)))))
+                 (utf8-loop s (fx+ j 4) n)
+                 nil)))
+            (t nil))))))
 
   ;; Push one canonical DbVal into sb (0=Null, 1=Int, 2=Real, 3=Bool, 4=Text, 5=Bytes).
   (def- push-dbval! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
@@ -531,7 +533,7 @@
   ;; ADMW v1 Canonical Write-Batch Frame Payload Codec (1..MAX-WRITE-BATCH-ROWS)
   ;; ---------------------------------------------------------------------------
 
-  ;; Push all WriteOps into sb (100% tail-recursive).
+  ;; Push all WriteOps into sb using named linear strbuf bindings (100% tail-recursive).
   (def- push-ops! ((sb !strbuf) (ops (list WriteOp))) -> !strbuf
     (if (null ops)
       sb
@@ -539,13 +541,17 @@
         ((OpPut tid row)
          (let* ((vs (dbt/dbrow-vals row))
                 (nc (vec-len vs))
-                ((s1 !strbuf) (push-u16! (push-i61! (strbuf-push-u32! (strbuf-push-byte! sb 1) tid)
-                                                    (dbt/dbrow-pk row)) nc))
-                ((s2 !strbuf) (push-vals! s1 vs 0 nc)))
-           (push-ops! s2 (cdr ops))))
+                ((s1 !strbuf) (strbuf-push-byte! sb 1))
+                ((s2 !strbuf) (strbuf-push-u32! s1 tid))
+                ((s3 !strbuf) (push-i61! s2 (dbt/dbrow-pk row)))
+                ((s4 !strbuf) (push-u16! s3 nc))
+                ((s5 !strbuf) (push-vals! s4 vs 0 nc)))
+           (push-ops! s5 (cdr ops))))
         ((OpDel tid pk)
-         (let* (((s1 !strbuf) (push-i61! (strbuf-push-u32! (strbuf-push-byte! sb 2) tid) pk)))
-           (push-ops! s1 (cdr ops)))))))
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb 2))
+                ((s2 !strbuf) (strbuf-push-u32! s1 tid))
+                ((s3 !strbuf) (push-i61! s2 pk)))
+           (push-ops! s3 (cdr ops)))))))
 
   ;; True iff DbVal v is valid for canonical encoding (finite f64, valid RFC 3629 UTF-8 text, <= MAX-ROW-BYTES).
   (def- valid-dbval-p ((v dbt/DbVal)) -> bool
@@ -887,4 +893,148 @@
                     (eq (val/mobileindex-unique ia) (val/mobileindex-unique ib))
                     (fx= (val/mobileindex-def-version ia) (val/mobileindex-def-version ib)))
              (mobile-idxs-eq-p (cdr a) (cdr b))
-             nil))))))
+             nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-Pass Zero-Alloc Row Validator & 64-Slot PK-Chunk Index Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate column values against cols/limits/pk in one pass without allocating a copy vector; returns exact
+  ;; encoded row byte size >= 0, -1 on any validation failure, or -2 when a DbReal needs -0.0 canonicalization.
+  (def- fast-val-cols-loop ((cols (list dbt/ColDef)) (limits (vec val/ColLimit)) (vs (vec dbt/DbVal))
+                            (pk-idx i64) (pk-col str) (pk i64) (i i64) (used i64)) -> i64
+    (if (null cols)
+      used
+      (let* ((col (car cols))
+             (is-pk (fx= i pk-idx))
+             (lim (vec-ref limits i))
+             (v (vec-ref vs i))
+             (ty (dbt/coldef-type col)))
+        (if (and is-pk (not (equal (dbt/coldef-name col) pk-col)))
+          -1
+          (let ((sz
+                 (match v
+                   (dbt/DbNull
+                    (if (or is-pk (not (dbt/coldef-nullable col)) (null (val/col-kind-of ty))) -1 1))
+                   ((dbt/DbInt n)
+                    (if (or (not (or (eq ty 'i64) (eq ty 'int)))
+                            (not (dbt/db-i61-valid-p n))
+                            (and is-pk (not (fx= n pk)))
+                            (and (val/collimit-has-int-range lim)
+                                 (or (fx< n (val/collimit-min-int lim)) (fx> n (val/collimit-max-int lim)))))
+                      -1
+                      9))
+                   ((dbt/DbReal r)
+                    (cond
+                      ((or (not (or (eq ty 'f64) (eq ty 'real))) (not (dbt/db-f64-finite-p r))) -1)
+                      ((f64= r 0.0) -2)
+                      (t 9)))
+                   ((dbt/DbBool _) (if (eq ty 'bool) 2 -1))
+                   ((dbt/DbText s)
+                    (let ((sl (len s)))
+                      (if (or (not (or (eq ty 'str) (eq ty 'text)))
+                              (and (val/collimit-has-max-bytes lim) (fx> sl (val/collimit-max-bytes lim)))
+                              (and (fx< (bytes-find-non-ascii s 0) sl) (not (utf8-loop s 0 sl))))
+                        -1
+                        (fx+ 5 sl))))
+                   ((dbt/DbBytes b)
+                    (let ((bl (len b)))
+                      (if (or (not (eq ty 'bytes))
+                              (and (val/collimit-has-max-bytes lim) (fx> bl (val/collimit-max-bytes lim))))
+                        -1
+                        (fx+ 5 bl)))))))
+            (cond
+              ((fx< sz 0) sz)
+              ((fx> sz (fx- (val/MAX-ROW-BYTES) used)) -1)
+              (t (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz)))))))))
+
+  ;; Zero-alloc single-pass validation + exact encoded byte-size computation for a row against pre-extracted table
+  ;; metadata; returns encoded size >= 0, -1 on validation error, or -2 when -0.0 canonicalization fallback is needed.
+  (def fast-validate-row-enc-bytes ((cols (list dbt/ColDef)) (limits (vec val/ColLimit)) (pk-idx i64)
+                                    (pk-col str) (ncols i64) (base i64) (row dbt/DbRow)) -> i64
+    (let ((pk (dbt/dbrow-pk row)) (vs (dbt/dbrow-vals row)))
+      (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (fx> base (val/MAX-ROW-BYTES)))
+        -1
+        (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base))))
+
+  ;; Copy 64-slot immutable chunk vector into a fresh mutable !vec for batch updates (100% tail-recursive).
+  (def- chunk-copy-loop ((src (vec (? dbt/DbRow))) (i i64) (dst (!vec (? dbt/DbRow)))) -> (!vec (? dbt/DbRow))
+    (if (fx>= i 64) dst (chunk-copy-loop src (fx+ i 1) (vec-set dst i (vec-ref src i)))))
+
+  ;; Clone an optional 64-slot chunk into a fresh mutable 64-slot !vec (returns empty chunk when src is nil).
+  (def chunk-copy-mut! ((src (? (vec (? dbt/DbRow))))) -> (!vec (? dbt/DbRow))
+    (if (null src) (vec-make 64 nil) (chunk-copy-loop src 0 (vec-make 64 nil))))
+
+  ;; Populate 64-slot PK chunk map from row keys in pks (only pk >= 0; 100% tail-recursive).
+  (def- chunks-from-pks ((pks (list i64)) (rmap (map i64 dbt/DbRow)) (cm (map i64 (vec (? dbt/DbRow)))))
+      -> (map i64 (vec (? dbt/DbRow)))
+    (if (null pks)
+      cm
+      (let ((pk (car pks)))
+        (if (fx< pk 0)
+          (chunks-from-pks (cdr pks) rmap cm)
+          (let* ((cid (fxshr pk 6))
+                 (v0 (get-or cm cid nil))
+                 (v1 (if (null v0) (vec-make 64 nil) v0)))
+            (chunks-from-pks (cdr pks) rmap (put cm cid (vec-set v1 (fxand pk 63) (get rmap pk)))))))))
+
+  ;; Build a 64-slot PK chunk index map from a row map (for migration rebuilds).
+  (def chunks-from-map ((rmap (map i64 dbt/DbRow))) -> (map i64 (vec (? dbt/DbRow)))
+    (chunks-from-pks (map-keys rmap) rmap (map)))
+
+  ;; Contiguous packed Mv wire bytes for a 64-slot PK chunk (data[offs[j]..offs[j+1]) is row j; cnts[j] is prefix
+  ;; count of non-null rows in slots 0..j-1). Enables O(1) bulk-slice range scans and single-slice point lookups.
+  (struct PackedChunk (data str) (offs i32-vec) (cnts u8-vec))
+
+  ;; Push one validated DbVal directly as ADMR Mv wire bytes into sb.
+  (def- push-mv-val-pack! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
+    (match v
+      ((dbt/DbNull) (strbuf-push-byte! sb 0))
+      ((dbt/DbBool b) (strbuf-push-byte! sb (if b 2 1)))
+      ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
+      ((dbt/DbReal f) (strbuf-push-f64! (strbuf-push-byte! sb 4) (val/canonicalize-f64 f)))
+      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))
+      ((dbt/DbBytes bs) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (len bs)) bs))))
+
+  ;; Push DbVals[i..n) directly as ADMR Mv wire bytes into sb (100% tail-recursive).
+  (def- push-mv-vals-pack! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-mv-vals-pack! (push-mv-val-pack! sb (vec-ref vs i)) vs (fx+ i 1) n)))
+
+  ;; Pack slots i..63 of 64-slot chunk cv into contiguous Mv wire bytes + offset/count prefix tables (64 KiB cap).
+  (def- pack-chunk-loop ((cv (vec (? dbt/DbRow))) (i i64) (cnt i64) (offs !i32-vec) (cnts !u8-vec) (sb !strbuf))
+      -> (? PackedChunk)
+    (if (fx>= i 64)
+      (make-packedchunk (strbuf-to-str sb) offs cnts)
+      (let ((r (vec-ref cv i)) (i1 (fx+ i 1)))
+        (if (null r)
+          (let* ((pos (strbuf-len sb))
+                 ((o1 !i32-vec) (i32-vec-set offs i1 pos))
+                 ((c1 !u8-vec) (u8-vec-set cnts i1 cnt)))
+            (pack-chunk-loop cv i1 cnt o1 c1 sb))
+          (let* ((vs (dbt/dbrow-vals r))
+                 (nc (vec-len vs))
+                 ((s1 !strbuf) (strbuf-push-u32! sb 519))
+                 ((s2 !strbuf) (strbuf-push-u16! s1 768))
+                 ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
+                 ((s4 !strbuf) (strbuf-push-byte! s3 7))
+                 ((s5 !strbuf) (strbuf-push-u32! s4 nc))
+                 ((s6 !strbuf) (push-mv-vals-pack! s5 vs 0 nc))
+                 (pos (strbuf-len s6)))
+            (if (fx> pos 65536)
+              nil
+              (let* ((ncnt (fx+ cnt 1))
+                     ((o1 !i32-vec) (i32-vec-set offs i1 pos))
+                     ((c1 !u8-vec) (u8-vec-set cnts i1 ncnt)))
+                (pack-chunk-loop cv i1 ncnt o1 c1 s6))))))))
+
+  ;; Pack a 64-slot chunk into contiguous Mv wire bytes (returns nil if chunk exceeds 64 KiB so huge BLOBs stay lean).
+  (def pack-chunk-mv ((cv (vec (? dbt/DbRow)))) -> (? PackedChunk)
+    (pack-chunk-loop cv 0 0 (i32-vec-make 65 0) (u8-vec-make 65 0) (strbuf-new 6144)))
+
+  ;; Update packed-chunks map for flushed chunk cid from chunks map (deletes cid if chunk exceeds 64 KiB cap).
+  (def put-packed-chunk ((pchunks (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow)))) (cid i64))
+      -> (map i64 PackedChunk)
+    (if (fx< cid 0)
+      pchunks
+      (let ((pc (pack-chunk-mv (get chunks cid))))
+        (if (null pc) (if (has pchunks cid) (del pchunks cid) pchunks) (put pchunks cid pc))))))
