@@ -3651,6 +3651,7 @@
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
     (vec "OsNetWlObligations" 'proof "bench/verify/os/OsNetWlObligations.lean" nil nil)
+    (vec "OsNetWlSmSafety" 'proof "bench/verify/os/OsNetWlSmSafety.lean" nil nil)
     (vec "AlienOsWlCert" 'proof "bench/verify/os/AlienOsWlCert.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
@@ -9555,6 +9556,7 @@
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
+    ((equal label "OsNetWlSmSafety.lean") (list "Init"))
     ((equal label "AlienOsWlCert.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
@@ -10729,6 +10731,28 @@
     ((equal label "OsNetWlObligations.lean")
      (append (rv-prefix-names "OsNetWlObligations.Obl_" (rv-os-wl-safety-stems))
              (rv-prefix-names "OsNetWlObligations." (rv-os-wl-witness-names))))
+    ((equal label "OsNetWlSmSafety.lean")
+     (rv-prefix-names "OsNetWlSmSafety."
+       (list "WSM1_gate_no_cut_when_closed_or_dead"
+             "WSM2_gate_terminal_blocks_all_cuts"
+             "WSM3_gate_dead_is_sticky"
+             "WSM4_gate_begin_close_closes_and_monotone"
+             "WSM5_gate_saturation_forces_terminal"
+             "WSM6_pub_seq_exhaustion_latches"
+             "WSM7_gate_enter_exit_balanced"
+             "WSM8_ble_fence_zeros_sec_gen_preserves_epoch"
+             "WSM9_ble_rearm_strict_odd_unencrypted"
+             "WSM10_ble_arm_enc_single_use"
+             "WSM11_ble_promote_strict_even_and_clears_pending"
+             "WSM12_ble_tx_gate_exhausted_is_sticky"
+             "WSM13_ble_tx_gate_saturation_blocks_rearm"
+             "WSM14_wpan_tx_counter_strictly_increasing"
+             "WSM15_wpan_tx_halt_at_max_or_non_durable"
+             "WSM16_wpan_rx_floor_blocks_replay"
+             "WSM17_wwan_session_reuse_requires_purge_and_drain"
+             "WSM18_wwan_cut_commit_epoch_and_quota_sound"
+             "WSM19_wwan_session_open_invalidates_prior_cut"
+             "WSM20_wwan_rx_one_use_blocks_replay")))
     ((equal label "AlienOsWlCert.lean")
      (rv-prefix-names "AlienOsWlCert."
        (list "cert_aoswl1_digests_pinned"

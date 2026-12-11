@@ -106,7 +106,7 @@
          "  <text x=\"16\" y=\"568\" font-size=\"14.5\" font-weight=\"600\" fill=\"" muted "\">Wired closure wireless mods</text>\n"
          "  <text x=\"370\" y=\"568\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" teal "\">" (str w-cnt) " modules (0 B)</text>\n"
          "  <text x=\"16\" y=\"592\" font-size=\"14.5\" font-weight=\"600\" fill=\"" muted "\">Lean 4.36.0 proofs</text>\n"
-         "  <text x=\"370\" y=\"592\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" fg "\">82 pub / 119 total</text>\n"
+         "  <text x=\"370\" y=\"592\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" fg "\">102 pub / 139 total</text>\n"
          "  <rect x=\"16\" y=\"608\" width=\"354\" height=\"48\" rx=\"6\" fill=\"" box-bg "\" stroke=\"" box-bd "\" stroke-width=\"1\"/>\n"
          "  <text x=\"193\" y=\"628\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" teal "\">Refs: aliennet_wireless_{c,rs}_ref (-O3)</text>\n"
          "  <text x=\"193\" y=\"646\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" teal "\">JSON: aliennet_wireless_results.json</text>\n"

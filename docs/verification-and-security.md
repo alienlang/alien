@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **167** Lean 4 proof files prove **9,298 public / 11,481 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **170** Lean 4 proof files prove **9,365 public / 11,555 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -592,10 +592,10 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 177
   - **Make Target / Notes:** `make verify-alienfs` (also run by `make verify`; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md))
 - **AlienOS Boot, Packages & Keystore:**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`, `OsBootSmExtracted`, `OsBootCtlSafety`, `OsBootCommitSafety`, `OsKeystoreSafety`, `OsInitSafety`)
-  - **Files:** 9
-  - **Public Theorems:** 569
-  - **Total Theorems:** 577
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`, `OsBootSmExtracted`, `OsBootCtlSafety`, `OsBootCommitSafety`, `OsKeystoreSafety`, `OsInitSafety`, `OsBootM5SmExtracted`, `OsBootM5Safety`)
+  - **Files:** 11
+  - **Public Theorems:** 616
+  - **Total Theorems:** 631
   - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, Appendix C pin certificate, plus stateful `lib/os_boot_sm.aln` extraction and 68 public universal/multi-step inductive theorems across `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15); see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md))
 - **AlienOS HW-HAL Proven Device Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
@@ -610,12 +610,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 750
   - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use safety, 48 Section 8 media & indicator theorems proving indicator-before-capture, revocation-before-next-frame, and single-shot trusted shutter burn, 44 Section 5 compositor geometry theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement, 55 pure session state-machine theorems covering boot nonce format and non-constant validation (randomness is a host-side requirement), sticky `framed_ro`, monotonic host clock, 2-step handoff, Root 6 overlay delay, and SAK teardown, 93 pure V2 shell state-machine theorems (`OsUiV2SmSafety`, `V2-T1..V2-T6`, 27 parallel witness mutations) composing WM 2.0 snap/fence/ingress, capability clipboard mode-0 noninterference & Root 10 provenance merge, Store `AOSA1`/`AOSPKG2` Boot Roots 13/14/15 refinement, and live camera/mic V1 Root 15 sensor-power & bounded drain lifecycle, and 11 composed end-to-end `DesktopWorld` security theorems chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Strip Non-Interference -> SAK Teardown; see [AlienOS Desktop User Guide](ALIEN-OS-DESKTOP-GUIDE.md), [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md), and [AlienOS Desktop Shell V2 Design](ALIEN-OS-DESKTOP-V2-DESIGN.md))
 - **AlienNet & Wireless Decision Kernels:**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `OsNetIpv6Extracted`, `OsNetIpv6Safety`, `OsNetTcpSrvExtracted`, `OsNetTcpSrvSafety`, `OsNetTlsNativeExtracted`, `OsNetTlsNativeSafety`, `OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
-  - **Files:** 19
-  - **Public Theorems:** 645
-  - **Total Theorems:** 842
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `OsNetIpv6Extracted`, `OsNetIpv6Safety`, `OsNetTcpSrvExtracted`, `OsNetTcpSrvSafety`, `OsNetTlsNativeExtracted`, `OsNetTlsNativeSafety`, `OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `OsNetWlSmSafety`, `AlienOsWlCert`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
+  - **Files:** 20
+  - **Public Theorems:** 665
+  - **Total Theorems:** 862
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md) and [AlienOS Wireless Networking Specification](ALIEN-OS-WIRELESS-DESIGN.md)):
-    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), dual-stack IPv6/NDP safety `V6_1..V6_6` (`OsNetIpv6Extracted` + `OsNetIpv6Safety`), native TCP server safety `NS1..NS8` (`OsNetTcpSrvExtracted` + `OsNetTcpSrvSafety`), native TLS 1.3 safety `TL1..TL8` (`OsNetTlsNativeExtracted` + `OsNetTlsNativeSafety`), freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), and the 23-root Wireless decision kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`).
+    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), dual-stack IPv6/NDP safety `V6_1..V6_6` (`OsNetIpv6Extracted` + `OsNetIpv6Safety`), native TCP server safety `NS1..NS8` (`OsNetTcpSrvExtracted` + `OsNetTcpSrvSafety`), native TLS 1.3 safety `TL1..TL8` (`OsNetTlsNativeExtracted` + `OsNetTlsNativeSafety`), freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), the 23-root Wireless decision kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`), and 20 wireless broker state-machine safety theorems `WSM1..WSM20` (`OsNetWlSmSafety`: `RadioGateWord` rundown/reopen/saturation, BLE `ble_handle_word`/`ble_tx_gate_word` monotonicity, WPAN 256-block CCM* counter non-reuse, and WWAN session purge/single-use cut-token/consumed-set RX replay defense).
     - Includes 8 AlienNet killed mutation fixtures and 4 redundant-guard fixtures (each with a Lean equivalence lemma), plus 14 Wireless killed mutation fixtures verified natively and by Lean `decide` witnesses.
 - **AlienOS Whole-OS Composed Proven Access (V1 `AOSW1`):**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsWholeSystemExtracted`, `OsWholeSystemSafety`, `OsWholeSystemObligations`, `AlienOsWholeSystemCert`)
@@ -679,9 +679,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, and 11 v2 roots of `lib/os_vault_v2_access.aln`, universal `V1..V20` blind-auth and zero-reveal safety theorems, multi-step inductive stateful `S1..S6` proofs, v2 `V2_1..V2_17` import/export, COSE hardware unlock/`UV=1` Passkey, join-semilattice sync & quorum-intersection proofs, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md) and [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **167**
-  - **Public Theorems:** **9,298**
-  - **Total Theorems:** **11,481**
+  - **Files:** **170**
+  - **Public Theorems:** **9,365**
+  - **Total Theorems:** **11,555**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
