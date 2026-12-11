@@ -1,0 +1,417 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_fuzz_test.aln -- Seeded 12-decoder adversarial wire-codec fuzzer + live C11 differential parity (Wave M12)
+;;;
+;;; Exercises ALL 11 Boot, Packages & Keystore binary wire formats (12 decoders including TPM2 session responses) with
+;;; deterministic seeded adversarial mutations + field-directed overflow/52-bit boundary attacks (> 3,100 hostile inputs
+;;; under xa-try: 0 crashes, 0 false accepts on ALL truncations/trailing-garbage/empty/all-0/all-FF/field-directed
+;;; overflows across every format, plus 0 false accepts on ANY mutation of integrity-protected AOSC/AOSUF1/AOSKW1):
+;;;   1. AOSA1         (os_boot_codec/bpk-aosa1-decode)
+;;;   2. AOSU1         (os_boot_codec/bpk-aosu1-decode)
+;;;   3. AOST1         (os_boot_codec/bpk-aost1-decode)
+;;;   4. AOSI1         (os_boot_codec/bpk-aosi1-decode)
+;;;   5. AOSC          (os_boot_ctl/bpk-aosc-decode, CRC32C corruption-protected)
+;;;   6. SigBlock      (os_boot_codec/bpk-sigblock-decode)
+;;;   7. AOSUF1        (os_keystore_user/uf-meta-decode, 160-byte FK-MAC authenticated UnlockMeta)
+;;;   8. AOSPR1        (os_pkg_install/pkg-aospr1-decode)
+;;;   9. AOSUPD1       (os_boot_codec/bpk-update-split + bpk-slot-split)
+;;;  10. AOSKW1        (os_wasm_opfs_env/opfs-open-envelope, AES-256-GCM-SIV authenticated)
+;;;  11a. TPM2-RSP     (os_keystore_tpm_wire/tpm-parse-rsp)
+;;;  11b. TPM2-SESS    (os_keystore_tpm_wire/tpm-parse-rsp + tpm-split-session-rsp)
+;;; Plus real cross-language C11/OpenSSL differential wire parity feeding identical Alien-encoded + mutated AOSA1,
+;;; BlobRef, and HKDF-SHA256 inputs to both Alien and C11 (probing gcc/OpenSSL separately so C regressions fail closed!).
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import crypto :as c)
+(import crypto_safe :as cs)
+(import crypto_mldsa :as ml)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_ctl :as ctl)
+(import os_boot_kdf :as kdf)
+(import os_keystore_user :as uf)
+(import os_pkg_install :as pi)
+(import os_wasm_opfs_env :as opfs)
+(import os_keystore_tpm_wire :as tw)
+
+;; Print failure diagnostic and propagate boolean status.
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_fuzz: " msg)) nil)))
+
+;; Deterministic 32-bit LCG step (pure, 61-bit fixnum safe).
+(def- rng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+;; Build n repeated copies of byte ch.
+(def- mk-fill ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-fill ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Overwrite bytes at offset p in w with rep (bounded cleanly to len(w)).
+(def- patch-bytes ((w str) (p i64) (rep str)) -> str
+  (let* ((n (len w)) (rlen (len rep)))
+    (if (or (fx< p 0) (fx>= p n)) w
+      (let ((end (if (fx> (fx+ p rlen) n) n (fx+ p rlen))))
+        (cat (sub w 0 p) (sub rep 0 (fx- end p)) (sub w end n))))))
+
+;; Mutate byte string w deterministically; returns (vec mutated-str next-st must-reject-always).
+;; Modes 1 (prefix truncation), 2 (trailing garbage), 7 (prepend magic-breaking byte), 8 (drop tail 1..3 B)
+;; MUST be rejected across EVERY format (not only integrity-protected formats!).
+(def- mutate-bytes ((w str) (st i64) (idx i64)) -> (vec any)
+  (let* ((n (len w)) (s1 (rng-next st)) (mode (fxmod idx 9)))
+    (cond
+      ((fx= n 0) (vec (bytes-byte (fxand s1 255)) s1 t))
+      ((fx= mode 0)
+       (let* ((p (fxmod s1 n)) (s2 (rng-next s1)) (bit (fxshl 1 (fxand s2 7))))
+         (vec (cat (sub w 0 p) (bytes-byte (fxxor (byte w p) bit)) (sub w (fx+ p 1) n)) s2 nil)))
+      ((fx= mode 1) (vec (sub w 0 (fxmod s1 n)) s1 t))
+      ((fx= mode 2)
+       (let ((s2 (rng-next s1)))
+         (vec (cat w (bytes-byte (fxand s1 255)) (bytes-byte (fxand s2 255))) s2 t)))
+      ((fx= mode 3)
+       (let ((p (if (fx<= n 4) 0 (fxmod s1 (fx- n 3)))))
+         (vec (patch-bytes w p (mk-fill 255 4 (strbuf-new 4))) s1 nil)))
+      ((fx= mode 4)
+       (let ((p (fxmod s1 n))) (vec (patch-bytes w p (bytes-byte 128)) s1 nil)))
+      ((fx= mode 5)
+       (let* ((p1 (fxmod s1 n)) (s2 (rng-next s1)) (p2 (fxmod s2 n))
+              (w1 (patch-bytes w p1 (bytes-byte (fxxor (byte w p1) 255)))))
+         (vec (patch-bytes w1 p2 (bytes-byte (fxxor (byte w1 p2) 170))) s2 nil)))
+      ((fx= mode 6)
+       (let ((p (if (fx<= n 4) 0 (fxmod s1 (fx- n 3)))))
+         (vec (patch-bytes w p (mk-fill 0 4 (strbuf-new 4))) s1 nil)))
+      ((fx= mode 7) (vec (cat (bytes-byte (fxand s1 255)) w) s1 t))
+      (t (let ((drop (fx+ 1 (fxmod s1 3))))
+           (vec (sub w 0 (if (fx> drop n) 0 (fx- n drop))) s1 t))))))
+
+;; Execute decode-fn safely under xa-try; returns 1 on Ok, 0 on Err, -1 on uncaught exception/crash.
+(def- safe-decode ((decode-fn (fn (str) bool)) (w str)) -> i64 !try
+  (let ((r (xa-try (lambda () -> bool (funcall decode-fn w)))))
+    (if (eq (at r 0) 'ok) (if (at r 1) 1 0) -1)))
+
+;; Verify every field-directed hostile sample in list fails closed without crashing; returns (vec crashes facc count).
+(def- directed-loop ((decode-fn (fn (str) bool)) (xs (list str)) (crashes i64) (facc i64) (cnt i64)) -> (vec i64) !try
+  (if (null xs) (vec crashes facc cnt)
+    (let ((rc (safe-decode decode-fn (car xs))))
+      (directed-loop decode-fn (cdr xs)
+                     (if (fx< rc 0) (fx+ crashes 1) crashes)
+                     (if (fx= rc 1) (fx+ facc 1) facc) (fx+ cnt 1)))))
+
+;; Run seeded PRNG mutations, rejecting any crash and any acceptance on must-reject or strict-integrity inputs.
+(def- fuzz-loop ((decode-fn (fn (str) bool)) (valid str) (strict-int bool) (i i64) (iters i64) (st i64)
+                 (crashes i64) (facc i64)) -> (vec i64) !try
+  (if (fx>= i iters)
+      (vec crashes facc iters)
+    (let* ((mr (mutate-bytes valid st i))
+           (mw (at mr 0)) (must-rej (at mr 2))
+           (rc (safe-decode decode-fn mw))
+           (cr2 (if (fx< rc 0) (fx+ crashes 1) crashes))
+           (bad-acc (and (or strict-int must-rej) (not (equal mw valid)) (fx= rc 1))))
+      (fuzz-loop decode-fn valid strict-int (fx+ i 1) iters (at mr 1) cr2 (if bad-acc (fx+ facc 1) facc)))))
+
+;; Check prefix truncations: ALL prefixes 0..n-1 when n <= 256, else 0..64 + (n-64)..(n-1).
+(def- trunc-range ((decode-fn (fn (str) bool)) (valid str) (k i64) (lim i64) (crashes i64) (facc i64) (cnt i64)) -> (vec i64) !try
+  (if (fx> k lim) (vec crashes facc cnt)
+    (let ((rc (safe-decode decode-fn (sub valid 0 k))))
+      (trunc-range decode-fn valid (fx+ k 1) lim
+                   (if (fx< rc 0) (fx+ crashes 1) crashes)
+                   (if (fx= rc 1) (fx+ facc 1) facc) (fx+ cnt 1)))))
+
+;; Run complete adversarial fuzz suite (exhaustive/boundary truncations + directed attacks + seeded PRNG) on one decoder.
+(def- fuzz-format ((name str) (valid str) (strict-int bool) (seed i64) (iters i64)
+                   (directed (list str)) (decode-fn (fn (str) bool))) -> (pair bool i64) (!io !try)
+  (let* ((v-rc (safe-decode decode-fn valid))
+         (e-rc (safe-decode decode-fn ""))
+         (o-rc (safe-decode decode-fn "X"))
+         (z-rc (safe-decode decode-fn (mk-fill 0 256 (strbuf-new 256))))
+         (f-rc (safe-decode decode-fn (mk-fill 255 256 (strbuf-new 256))))
+         (t-rc (safe-decode decode-fn (cat valid "Z")))
+         (n (len valid))
+         (lim1 (cond ((fx> n 256) 64) ((fx> n 0) (fx- n 1)) (t 0)))
+         (tr1 (trunc-range decode-fn valid 0 lim1 0 0 0))
+         (tr2 (if (fx> n 256) (trunc-range decode-fn valid (fx- n 64) (fx- n 1) 0 0 0) (vec 0 0 0)))
+         (dr (directed-loop decode-fn directed 0 0 0))
+         (fl (fuzz-loop decode-fn valid strict-int 0 iters seed 0 0))
+         (crashes (fx+ (if (fx< e-rc 0) 1 0) (fx+ (if (fx< o-rc 0) 1 0)
+                    (fx+ (if (fx< z-rc 0) 1 0) (fx+ (if (fx< f-rc 0) 1 0)
+                      (fx+ (if (fx< t-rc 0) 1 0)
+                        (fx+ (at tr1 0) (fx+ (at tr2 0) (fx+ (at dr 0) (at fl 0))))))))))
+         (facc (fx+ (if (fx= e-rc 1) 1 0) (fx+ (if (fx= o-rc 1) 1 0)
+                 (fx+ (if (fx= z-rc 1) 1 0) (fx+ (if (fx= f-rc 1) 1 0)
+                   (fx+ (if (fx= t-rc 1) 1 0)
+                     (fx+ (at tr1 1) (fx+ (at tr2 1) (fx+ (at dr 1) (at fl 1))))))))))
+         (tot (fx+ 5 (fx+ (at tr1 2) (fx+ (at tr2 2) (fx+ (at dr 2) (at fl 2))))))
+         (ok (chk (and (fx= v-rc 1) (fx= crashes 0) (fx= facc 0))
+                  (cat name ": valid=" (str v-rc) " crashes=" (str crashes) " false_accepts=" (str facc) " cases=" (str tot)) t)))
+    (cons ok tot)))
+
+;; Independent C11 + OpenSSL 3.5 differential verifier source reading Alien-generated fixtures + hostile AOSA1 corpus.
+(def- c11-diff-src () -> str
+  (cat
+    "#include <openssl/evp.h>\n#include <openssl/kdf.h>\n#include <openssl/core_names.h>\n"
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "static uint16_t u16(const uint8_t*p){return (uint16_t)p[0]|((uint16_t)p[1]<<8);}\n"
+    "static uint32_t u32(const uint8_t*p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}\n"
+    "static int64_t u64_52(const uint8_t*p){uint32_t hi=u32(p+4); return hi>=1048576?-1:((int64_t)u32(p)|((int64_t)hi<<32));}\n"
+    "static int print_ok(const uint8_t*s,size_t n){for(size_t i=0;i<n;i++){if(s[i]<32||s[i]>126)return 0;}return 1;}\n"
+    "static int app_id_ok(const uint8_t*s,size_t n){\n"
+    "  if(n<3||n>96){return 0;}\n"
+    "  size_t st=0,lbs=0;\n"
+    "  for(size_t i=0;i<=n;i++){\n"
+    "    if(i==n||s[i]=='.'){ if(i==st||s[st]=='-'||s[i-1]=='-'){return 0;} lbs++; st=i+1; }\n"
+    "    else if(!((s[i]>='a'&&s[i]<='z')||(s[i]>='0'&&s[i]<='9')||s[i]=='-')){return 0;}\n"
+    "  }\n"
+    "  return lbs>=2;\n"
+    "}\n"
+    "static int aosa1_ok(const uint8_t*b, size_t n){\n"
+    "  if(n<10||n>65536||memcmp(b,\"AOSA1\\0\",6)!=0||u16(b+6)!=1){return 0;}\n"
+    "  size_t idl=u16(b+8);\n"
+    "  if(10+idl+64+2>n||!app_id_ok(b+10,idl)){return 0;}\n"
+    "  size_t q=10+idl; uint32_t chk=u32(b+q+20);\n"
+    "  if(!(chk>=64&&chk<=65536&&(chk&(chk-1))==0)){return 0;}\n"
+    "  uint8_t tm=b[q+24],sp=b[q+25],tc=b[q+58],iso=b[q+59],sc=b[q+60],sk=b[q+61];\n"
+    "  if(tm>127||sp>7||iso>2||sc>1||sk>63||!(tc==1||tc==2||tc==4||tc==8)){return 0;}\n"
+    "  size_t p=q+64; uint16_t ne=u16(b+p); p+=2;\n"
+    "  if(ne!=1||p+43>n){return 0;}\n"
+    "  uint8_t k=b[p];\n"
+    "  if(!(k==1||k==2||k==4||k==8||k==16)){return 0;}\n"
+    "  int64_t sz=u64_52(b+p+33);\n"
+    "  if(sz<1){return 0;}\n"
+    "  uint16_t sl=u16(b+p+41); p+=43;\n"
+    "  if(p+sl+13>n||!print_ok(b+p,sl)){return 0;}\n"
+    "  p+=sl;\n"
+    "  for(int i=0;i<11;i++){if(b[p+i]!=0){return 0;}}\n"
+    "  p+=11; uint16_t dl=u16(b+p); p+=2;\n"
+    "  return (dl>=1&&dl<=64&&p+dl==n&&print_ok(b+p,dl))?1:0;\n"
+    "}\n"
+    "static int sha256_one(const uint8_t*b,size_t n,uint8_t o[32]){\n"
+    "  unsigned ol=0; return EVP_Digest(b,n,o,&ol,EVP_sha256(),NULL)==1&&ol==32;\n"
+    "}\n"
+    "int main(int argc,char**argv){\n"
+    "  if(argc<4) return 2;\n"
+    "  FILE*f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
+    "  uint8_t buf[65536]; size_t n=fread(buf,1,sizeof(buf),f); fclose(f);\n"
+    "  if(strcmp(argv[2],\"aosa1\")==0){ printf(\"%d\\n\", aosa1_ok(buf,n)); return 0; }\n"
+    "  if(strcmp(argv[2],\"blob4k\")==0){\n"
+    "    if(n>4096) return 4;\n"
+    "    uint8_t msg[4110], cid[32]; memcpy(msg,\"AOSB1\\0\",6);\n"
+    "    uint64_t L=(uint64_t)n; for(int i=0;i<8;i++){ msg[6+i]=(uint8_t)((L>>(8*i))&0xffu); }\n"
+    "    memcpy(msg+14,buf,n);\n"
+    "    if(!sha256_one(msg,14+n,cid)) return 4;\n"
+    "    for(int i=0;i<32;i++){ printf(\"%02x\",cid[i]); }\n    printf(\"\\n\"); return 0;\n"
+    "  }\n"
+    "  if(strcmp(argv[2],\"hkdf\")==0){\n"
+    "    EVP_KDF*k=EVP_KDF_fetch(NULL,\"HKDF\",NULL); EVP_KDF_CTX*c=k?EVP_KDF_CTX_new(k):NULL;\n"
+    "    uint8_t out[32]; const char*md=\"SHA256\"; const char*salt=\"alien.crypto_safe.v1\";\n"
+    "    const uint8_t info[17]={'g','c','m','-','s','i','v','2','5','6',0,'s','l','o','t','-','a'};\n"
+    "    OSSL_PARAM ps[5]={OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,(char*)md,0),\n"
+    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,buf,n),\n"
+    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,(void*)salt,strlen(salt)),\n"
+    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,(void*)info,17),OSSL_PARAM_construct_end()};\n"
+    "    int ok=c&&EVP_KDF_derive(c,out,32,ps)==1; EVP_KDF_CTX_free(c); EVP_KDF_free(k); if(!ok) return 5;\n"
+    "    for(int i=0;i<32;i++){ printf(\"%02x\",out[i]); }\n    printf(\"\\n\"); return 0;\n"
+    "  }\n"
+    "  return 6;\n"
+    "}\n"))
+
+;; Compare Alien vs C11 accept/reject verdict against expected verdict ("1" for case 0, "0" for every hostile case).
+(def- diff-aosa1-loop ((bin str) (td str) (xs (list str)) (i i64) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null xs) ok
+    (let* ((w (car xs))
+           (want (if (fx= i 0) "1" "0"))
+           (fp (sh/path-join td (cat "c" (str i) ".bin")))
+           (_w (write-file fp w))
+           (aln-v (if (res/ok-p (bc/bpk-aosa1-decode w)) "1" "0"))
+           (cr (sh/exec-cmd (list bin fp "aosa1" "-") ""))
+           (c-v (s/trim (at cr 1))))
+      (diff-aosa1-loop bin td (cdr xs) (fx+ i 1)
+                       (chk (and (fx= (at cr 0) 0) (equal aln-v want) (equal c-v want))
+                            (cat "C11 diff AOSA1 case #" (str i) ": want=" want " alien=" aln-v " c11=" c-v) ok)))))
+
+;; Real cross-language C11/OpenSSL differential wire parity (probes gcc/OpenSSL separately so C regressions fail closed!).
+(def- test-c11-wire-parity ((root str) (aosa1-w str) (pay4k str) (cid4k str)) -> (pair bool bool) (!io !fs !fs-ro !exec !try)
+  (let* ((gcc (sh/which "gcc"))
+         (td0 (sh/mktemp-dir "bpk-cdiff"))
+         (td (if (null td0) nil (sh/realpath-existing td0))))
+    (cond
+      ((null gcc)
+       (progn (if (not (null td)) (sh/rm-rf td) nil)
+              (print "[SKIP] C11 differential wire parity: gcc unavailable") (cons t t)))
+      ((null td)
+       (cons (chk nil "C11 differential wire parity: mktemp-dir failed" t) nil))
+      (t (let* ((probe-c (sh/path-join td "probe.c"))
+                (probe-b (sh/path-join td "probe"))
+                (_pw (write-file probe-c
+                       (cat "#include <openssl/evp.h>\n#include <openssl/kdf.h>\n#include <openssl/core_names.h>\n"
+                            "int main(void){\n"
+                            "  uint8_t d[32], o[32], k[4]={1,2,3,4}; unsigned dl=0;\n"
+                            "  int ok_sha=(EVP_Digest(k,4,d,&dl,EVP_sha256(),NULL)==1 && dl==32);\n"
+                            "  EVP_KDF*kf=EVP_KDF_fetch(NULL,\"HKDF\",NULL); EVP_KDF_CTX*kc=kf?EVP_KDF_CTX_new(kf):NULL;\n"
+                            "  const char*md=\"SHA256\"; const char*s=\"s\"; const char*info=\"i\";\n"
+                            "  OSSL_PARAM ps[5]={OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,(char*)md,0),\n"
+                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,k,4),\n"
+                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,(void*)s,1),\n"
+                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,(void*)info,1),OSSL_PARAM_construct_end()};\n"
+                            "  int ok_kdf=(kc && EVP_KDF_derive(kc,o,32,ps)==1); EVP_KDF_CTX_free(kc); EVP_KDF_free(kf);\n"
+                            "  EVP_SIGNATURE*m=EVP_SIGNATURE_fetch(NULL,\"ML-DSA-65\",NULL); int ok_ml=(m!=NULL); EVP_SIGNATURE_free(m);\n"
+                            "  return (ok_sha && ok_kdf && ok_ml)?0:77;\n"
+                            "}\n")))
+                (pr (sh/exec-cmd (list "env" "LC_ALL=C" gcc probe-c "-lcrypto" "-o" probe-b) ""))
+                (pr-err (at pr 2))
+                (pr-miss (and (not (fx= (at pr 0) 0))
+                              (or (s/contains pr-err "openssl/evp.h: No such file")
+                                  (s/contains pr-err "openssl/kdf.h: No such file")
+                                  (s/contains pr-err "openssl/core_names.h: No such file")
+                                  (s/contains pr-err "cannot find -lcrypto")
+                                  (s/contains pr-err "unable to find library -lcrypto")
+                                  (s/contains pr-err "EVP_KDF_fetch")
+                                  (s/contains pr-err "EVP_SIGNATURE_fetch"))))
+                (pr-run (if (fx= (at pr 0) 0) (sh/exec-cmd (list probe-b) "") (vec 77 "" ""))))
+           (cond
+             ((or pr-miss (and (fx= (at pr 0) 0) (fx= (at pr-run 0) 77)))
+              (progn (sh/rm-rf td)
+                     (print "[SKIP] C11 differential wire parity: OpenSSL 3.5 (HKDF+ML-DSA-65) unavailable") (cons t t)))
+             ((not (fx= (at pr 0) 0))
+              (progn (sh/rm-rf td)
+                     (cons (chk nil (cat "C11 probe compiler/linker infrastructure error (rc=" (str (at pr 0)) "): " pr-err) t) nil)))
+             ((not (fx= (at pr-run 0) 0))
+              (progn (sh/rm-rf td)
+                     (cons (chk nil (cat "C11 probe execution infrastructure error (rc=" (str (at pr-run 0)) "): " (at pr-run 2)) t) nil)))
+             (t (let* ((dsrc (sh/path-join td "diff.c")) (dbin (sh/path-join td "diff"))
+                    (cref (sh/path-join root "bench/alien_os/bpk_c_ref.c"))
+                    (cref-b (sh/path-join td "bpk_c_ref"))
+                    (_dw (write-file dsrc (c11-diff-src)))
+                    (rc1 (sh/exec-cmd (list gcc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" dsrc "-lcrypto" "-o" dbin) ""))
+                    (rc2 (sh/exec-cmd (list gcc "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror" cref "-lcrypto" "-o" cref-b) "")))
+               (if (or (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0)))
+                   (progn (sh/rm-rf td)
+                          (cons (chk nil (cat "C11 differential or bpk_c_ref.c compile regression: " (at rc1 2) (at rc2 2)) t) nil))
+                 (let* ((cases (list aosa1-w "" "X" (sub aosa1-w 0 40) (sub aosa1-w 0 (fx- (len aosa1-w) 1))
+                                     (cat aosa1-w "Z") (patch-bytes aosa1-w 0 "BAD!")
+                                     (patch-bytes aosa1-w 6 (cat (bytes-byte 2) (bytes-byte 0)))
+                                     (patch-bytes aosa1-w 10 "BAD_ID")
+                                     (patch-bytes aosa1-w 50 (cat (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                                     (patch-bytes aosa1-w 50 (cat (bytes-byte 96) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                                     (patch-bytes aosa1-w 54 (bytes-byte 128))
+                                     (patch-bytes aosa1-w 96 (bytes-byte 3))
+                                     (patch-bytes aosa1-w 135 (bytes-byte 16))
+                                     (patch-bytes aosa1-w 136 (bytes-byte 128))
+                                     (patch-bytes aosa1-w (fx- (len aosa1-w) 1) (bytes-byte 7))))
+                        (ok1 (diff-aosa1-loop dbin td cases 0 t))
+                        (p4f (sh/path-join td "p4.bin")) (_w4 (write-file p4f pay4k))
+                        (rb4 (sh/exec-cmd (list dbin p4f "blob4k" "-") ""))
+                        (ok2 (chk (and (fx= (at rb4 0) 0) (equal (s/trim (at rb4 1)) (bc/bpk-hex cid4k)))
+                                  (cat "C11 diff BlobRef 4KiB CID mismatch: got " (s/trim (at rb4 1))) ok1))
+                        (ikm (c/sha256 "DIFF-IKM")) (kf (sh/path-join td "k.bin")) (_wk (write-file kf ikm))
+                        (rk (sh/exec-cmd (list dbin kf "hkdf" "-") ""))
+                        (ak (bc/bpk-hex (res/ok-val (kdf/bpk-kdf-derive ikm "slot-a"))))
+                        (ok3 (chk (and (fx= (at rk 0) 0) (equal (s/trim (at rk 1)) ak))
+                                  (cat "C11 diff HKDF-SHA256 mismatch: alien=" ak " c11=" (s/trim (at rk 1))) ok2))
+                        (_rm (sh/rm-rf td)))
+                   (cons ok3 nil)))))))))))
+
+;; Build all 12 canonical golden fixtures + field-directed overflow vectors and fuzz every decoder + C11 differential parity.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (z32 (bc/bpk-zero32)) (ff4 (mk-fill 255 4 (strbuf-new 4)))
+         (pay4k (mk-fill 67 4096 (strbuf-new 4096))) (cid4k (bb/bpk-blob-cid pay4k 65536))
+         (aosa1-w (bc/bpk-aosa1-encode
+                    (bc/make-appmanifest "example.alienos.fuzz" 1 0 0 1 1 65536 32 0 z32 1 0 0 63 1
+                                         (list (bc/make-appentry 4 cid4k 4096 "main")) nil nil nil nil nil nil "Fuzz")))
+         (aosu1-w (bc/bpk-aosu1-encode
+                    (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 cid4k 4096 cid4k 4096
+                                             z32 z32 z32 (c/sha256 "I") z32 (c/sha256 "H") z32 z32
+                                             (list (bc/make-sysbundleref "example.alienos.fuzz" (c/sha256 aosa1-w) 8192 256)) "fz")))
+         (ed-sk1 (c/sha256 "FZ-ED1")) (ed-pk1 (res/ok-val (c/ed25519-public-key ed-sk1)))
+         (ml-x1 (c/sha256 "FZ-ML1")) (ml-pk1 (ml/keypair-pk (res/ok-val (ml/mldsa-keygen 65 ml-x1))))
+         (tk1 (bc/make-trustkey (bc/bpk-key-id ed-pk1 ml-pk1) (sg/BPK-ROLE-PLATFORM) ed-pk1 ml-pk1))
+         (ed-sk2 (c/sha256 "FZ-ED2")) (ed-pk2 (res/ok-val (c/ed25519-public-key ed-sk2)))
+         (ml-x2 (c/sha256 "FZ-ML2")) (ml-pk2 (ml/keypair-pk (res/ok-val (ml/mldsa-keygen 65 ml-x2))))
+         (tk2 (bc/make-trustkey (bc/bpk-key-id ed-pk2 ml-pk2) (sg/BPK-ROLE-RELEASE) ed-pk2 ml-pk2))
+         (tks (if (bc/bpk-bytes-lt-p (bc/trustkey-key-id tk1) (bc/trustkey-key-id tk2)) (list tk1 tk2) (list tk2 tk1)))
+         (aost1-w (bc/bpk-aost1-encode (bc/make-trustanchorset 1 1 1 1 1 0 0 z32 tks)))
+         (stmt (bc/bpk-stmt (sg/BPK-KIND-RELEASE) (c/sha256 aosu1-w)))
+         (sig-w (bc/bpk-sigblock-encode
+                  (list (bc/make-sigentry (bc/trustkey-key-id tk2)
+                          (res/ok-val (c/ed25519-sign ed-sk2 stmt))
+                          (res/ok-val (ml/mldsa-sign-deterministic 65 ml-x2 stmt (sg/bpk-sig-ctx)))))))
+         (aosi1-w (bc/bpk-aosi1-encode
+                    (bc/make-initpolicy (list (bc/make-servicespec 3 "fz" 1 "example.alienos.fuzz" 1 1 0 0 3 60000 100 1000 5000 10000 63 16 16 nil))
+                                        100 0 1048576 0 nil nil nil nil)))
+         (aosc-w (ctl/bpk-aosc-encode
+                   (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (c/sha256 aosu1-w) z32 1 0 1 0)))
+         (fk (res/ok-val (cs/gcm-siv256-key (c/sha256 "FZ-FK"))))
+         (uuid16 (sub (c/sha256 "FZ-UUID") 0 16)) (vtag16 (sub (c/sha256 "FZ-VTAG") 0 16))
+         (aosuf1-w (res/ok-val (uf/uf-meta-encode fk
+                     (uf/make-unlockmeta uuid16 1 1 0 5 0 100 1000 1 1 16384 2 1 (c/sha256 "FZ-SALT") vtag16)
+                     "fznonce00001" nil)))
+         (aospr1-w (res/ok-val (pi/pkg-aospr1-encode
+                     (pi/make-pubrotationcert "example.alienos.fuzz" 1 1 (c/sha256 "LIN") (c/sha256 "OLD") (c/sha256 "NEW")))))
+         (slot-w (bc/bpk-slot-encode aosu1-w sig-w "" "PAYLOAD"))
+         (aosupd1-w (res/ok-val (bc/bpk-update-encode slot-w "")))
+         (opfs-k (res/ok-val (opfs/opfs-derive-key (c/sha256 "FZ-OPFS") "https://fuzz.test" "s1")))
+         (aoskw1-w (res/ok-val (opfs/opfs-seal-envelope opfs-k "https://fuzz.test" "s1" 0 1 "fznonce00002" "FUZZ-SECRET")))
+         (tpm-rsp-w (cat (tw/tpm-u16 (tw/TPM-ST-NO-SESSIONS)) (tw/tpm-u32 14) (tw/tpm-u32 0) "ABCD"))
+         ;; Valid TPM_ST_SESSIONS response: 1 handle (4B) + paramSize=4 + params("PQRS") + nonceTPM(2B 16B) + attr(1B) + hmac(2B 32B)
+         (sess-body (cat (tw/tpm-u32 1) (tw/tpm-u32 4) "PQRS" (tw/tpm-2b (mk-fill 17 16 (strbuf-new 16)))
+                         (tw/tpm-u8 1) (tw/tpm-2b (mk-fill 34 32 (strbuf-new 32)))))
+         (tpm-sess-w (cat (tw/tpm-u16 (tw/TPM-ST-SESSIONS)) (tw/tpm-u32 (fx+ 10 (len sess-body))) (tw/tpm-u32 0) sess-body))
+         ;; Field-directed 0xFFFFFFFF length overflow, first-disallowed bit 52 (0x10 at +6), MSB bit 63 (0x80 at +7),
+         ;; & body-consistent TPM2 session framing attacks (valid outer responseSize so mutations reach tpm-split-session-rsp!)
+         (d-aosa1 (list (patch-bytes aosa1-w 8 (cat (bytes-byte 255) (bytes-byte 255)))
+                        (patch-bytes aosa1-w 135 (bytes-byte 16))
+                        (patch-bytes aosa1-w 136 (bytes-byte 128))))
+         (d-aosu1 (list (patch-bytes aosu1-w 24 (bytes-byte 16)) (patch-bytes aosu1-w 25 (bytes-byte 128))
+                        (patch-bytes aosu1-w 89 (bytes-byte 16)) (patch-bytes aosu1-w 90 (bytes-byte 128))))
+         ;; AOSC bit-52 overflow BOTH raw (tests CRC) AND with recomputed valid CRC32C (isolates 52-bit numeric bound check!)
+         (aosc-b52-body (sub (patch-bytes aosc-w 14 (bytes-byte 16)) 0 124))
+         (aosc-b52-valid-crc (cat aosc-b52-body (bc/bpk-u32 (ctl/bpk-crc32c aosc-b52-body))))
+         (d-aosc (list (patch-bytes aosc-w 14 (bytes-byte 16)) (patch-bytes aosc-w 15 (bytes-byte 128))
+                       aosc-b52-valid-crc
+                       (patch-bytes aosc-w 22 (bytes-byte 16)) (patch-bytes aosc-w 23 (bytes-byte 128))))
+         (d-uf1 (list (patch-bytes aosuf1-w 30 (bytes-byte 16)) (patch-bytes aosuf1-w 31 (bytes-byte 128))
+                      (patch-bytes aosuf1-w 38 (bytes-byte 16)) (patch-bytes aosuf1-w 39 (bytes-byte 128))))
+         (d-pr1 (list (patch-bytes aospr1-w 8 ff4) (patch-bytes aospr1-w 38 (bytes-byte 16))
+                      (patch-bytes aospr1-w 39 (bytes-byte 128))))
+         (d-upd (list (patch-bytes aosupd1-w 8 ff4) (patch-bytes aosupd1-w 12 ff4)))
+         (d-kw1 (list (patch-bytes aoskw1-w 14 (bytes-byte 16)) (patch-bytes aoskw1-w 15 (bytes-byte 128))
+                      (patch-bytes aoskw1-w 8 (mk-fill 0 8 (strbuf-new 8)))))
+         (sb-trunc (sub sess-body 0 (fx- (len sess-body) 1)))
+         (sb-trail (cat sess-body "Z"))
+         (d-tsess (list (patch-bytes tpm-sess-w 14 ff4)
+                        (patch-bytes tpm-sess-w 22 (cat (bytes-byte 255) (bytes-byte 255)))
+                        (cat (tw/tpm-u16 (tw/TPM-ST-SESSIONS)) (tw/tpm-u32 (fx+ 10 (len sb-trunc))) (tw/tpm-u32 0) sb-trunc)
+                        (cat (tw/tpm-u16 (tw/TPM-ST-SESSIONS)) (tw/tpm-u32 (fx+ 10 (len sb-trail))) (tw/tpm-u32 0) sb-trail)))
+         ;; Fuzz all 12 decoders
+         (f1 (fuzz-format "1.AOSA1" aosa1-w nil 101 200 d-aosa1 (lambda ((w str)) -> bool (res/ok-p (bc/bpk-aosa1-decode w)))))
+         (f2 (fuzz-format "2.AOSU1" aosu1-w nil 202 200 d-aosu1 (lambda ((w str)) -> bool (res/ok-p (bc/bpk-aosu1-decode w nil)))))
+         (f3 (fuzz-format "3.AOST1" aost1-w nil 303 200 nil (lambda ((w str)) -> bool (res/ok-p (bc/bpk-aost1-decode w)))))
+         (f4 (fuzz-format "4.AOSI1" aosi1-w nil 404 200 nil (lambda ((w str)) -> bool (res/ok-p (bc/bpk-aosi1-decode w)))))
+         (f5 (fuzz-format "5.AOSC" aosc-w t 505 250 d-aosc (lambda ((w str)) -> bool (res/ok-p (ctl/bpk-aosc-decode w)))))
+         (f6 (fuzz-format "6.SigBlock" sig-w nil 606 200 nil (lambda ((w str)) -> bool (res/ok-p (bc/bpk-sigblock-decode w)))))
+         (f7 (fuzz-format "7.AOSUF1" aosuf1-w t 707 250 d-uf1 (lambda ((w str)) -> bool (res/ok-p (uf/uf-meta-decode fk w nil)))))
+         (f8 (fuzz-format "8.AOSPR1" aospr1-w nil 808 200 d-pr1 (lambda ((w str)) -> bool (res/ok-p (pi/pkg-aospr1-decode w)))))
+         (f9 (fuzz-format "9.AOSUPD1" aosupd1-w nil 909 200 d-upd
+               (lambda ((w str)) -> bool
+                 (let ((u (bc/bpk-update-split w (bc/BPK-STR-CAP) (bc/BPK-STR-CAP))))
+                   (and (res/ok-p u) (res/ok-p (bc/bpk-slot-split (car (res/ok-val u)) (bc/BPK-STR-CAP))))))))
+         (f10 (fuzz-format "10.AOSKW1" aoskw1-w t 1010 250 d-kw1
+                (lambda ((w str)) -> bool (res/ok-p (opfs/opfs-open-envelope opfs-k "https://fuzz.test" "s1" 1 w)))))
+         (f11a (fuzz-format "11a.TPM2-RSP" tpm-rsp-w nil 1111 200 nil (lambda ((w str)) -> bool (res/ok-p (tw/tpm-parse-rsp w)))))
+         (f11b (fuzz-format "11b.TPM2-SESS" tpm-sess-w nil 1112 200 d-tsess
+                 (lambda ((w str)) -> bool
+                   (let ((r (tw/tpm-parse-rsp w)))
+                     (and (res/ok-p r) (fx= (tw/tpmrsp-tag (res/ok-val r)) (tw/TPM-ST-SESSIONS))
+                          (res/ok-p (tw/tpm-split-session-rsp (tw/tpmrsp-body (res/ok-val r)) 1)))))))
+         (c11 (test-c11-wire-parity root aosa1-w pay4k cid4k))
+         (ok (and (car f1) (car f2) (car f3) (car f4) (car f5) (car f6)
+                  (car f7) (car f8) (car f9) (car f10) (car f11a) (car f11b) (car c11)))
+         (tot (fx+ (cdr f1) (fx+ (cdr f2) (fx+ (cdr f3) (fx+ (cdr f4) (fx+ (cdr f5)
+                (fx+ (cdr f6) (fx+ (cdr f7) (fx+ (cdr f8) (fx+ (cdr f9)
+                  (fx+ (cdr f10) (fx+ (cdr f11a) (cdr f11b))))))))))))))
+    (cond
+      ((not ok) 1)
+      ((cdr c11)
+       (progn (print (cat "[PASS-WITH-SKIPS] run_os_bpk_fuzz_test: 12/12 wire decoders fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts); C11 diff parity skipped")) 0))
+      (t (progn (print (cat "[PASS] run_os_bpk_fuzz_test: 12/12 wire decoders fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts) + live C11/OpenSSL differential wire parity OK")) 0)))))

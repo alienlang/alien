@@ -1,0 +1,45 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_tcb_mir_test.aln -- Core Boot/Packages/Keystore TCB AIR/MIR verification gate (Wave M12)
+;;;
+;;; Runs build/alien-ir-verify (--lib-dir lib, full AIR-H/AIR-L CFG/SSA/P1 + post-RA MIR at -O1 and -O2)
+;;; across 11 core Boot/Packages/Keystore/Init TCB modules on x86-64 AND 6 cross-arch core leaf modules on AArch64
+;;; (17 full compiler IR/MIR verification runs), asserting non-empty MIR function counts (mir_fns > 0) on every run.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print failure banner and propagate boolean status.
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_tcb_mir: " msg)) nil)))
+
+;; Verify one module under build/alien-ir-verify for target architecture arch, asserting IR-VERIFY PASS & non-zero mir_fns.
+(def- verify-one ((root str) (rel-path str) (arch str) (ok bool)) -> bool (!io !fs-ro !exec !try)
+  (let* ((ver (sh/path-join root "build/alien-ir-verify"))
+         (libd (sh/path-join root "lib"))
+         (fp (sh/path-join root rel-path))
+         (r (sh/exec-cmd (list ver "--file" fp "--lib-dir" libd "--arch" arch) ""))
+         (out (at r 1)))
+    (chk (and (fx= (at r 0) 0) (s/contains out "IR-VERIFY PASS")
+              (s/contains out "mir_fns=") (not (s/contains out "mir_fns=0")))
+         (cat rel-path " (" arch ") alien-ir-verify failed (rc=" (str (at r 0)) "): " out (at r 2)) ok)))
+
+;; Verify all modules in list for architecture arch.
+(def- verify-list ((root str) (mods (list str)) (arch str) (ok bool)) -> bool (!io !fs-ro !exec !try)
+  (if (null mods)
+      ok
+    (verify-list root (cdr mods) arch (verify-one root (car mods) arch ok))))
+
+;; Main entrypoint auditing 11 x86-64 TCB modules + 6 AArch64 cross-arch TCB leaves via build/alien-ir-verify.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (x64-mods (list "lib/os_boot_access.aln" "lib/os_boot_sm.aln" "lib/os_boot_m5_sm.aln"
+                         "lib/os_boot_blob.aln" "lib/os_boot_kdf.aln" "lib/os_boot_sig.aln"
+                         "lib/os_boot_ctl.aln" "lib/os_keystore_be.aln" "lib/os_keystore_tpm_wire.aln"
+                         "lib/os_wasm_opfs_env.aln" "lib/os_init.aln"))
+         (a64-mods (list "lib/os_boot_access.aln" "lib/os_boot_sm.aln" "lib/os_boot_m5_sm.aln"
+                         "lib/os_boot_blob.aln" "lib/os_boot_kdf.aln" "lib/os_boot_sig.aln"))
+         (ok1 (verify-list root x64-mods "x86-64" t))
+         (ok2 (verify-list root a64-mods "aarch64" ok1)))
+    (if ok2
+        (progn (print "[PASS] run_os_bpk_tcb_mir_test: 11/11 x86-64 TCB modules + 6/6 AArch64 core leaves passed alien-ir-verify (-O1 & -O2 AIR/MIR, mir_fns>0)") 0)
+      1)))

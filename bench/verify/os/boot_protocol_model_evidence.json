@@ -1,0 +1,13 @@
+{
+  "schema": "alien-os-boot-protocol-model-v3",
+  "frontier_exhausted": true,
+  "mutants_killed": 6,
+  "mutants_total": 6,
+  "protocols": {
+    "P1_aosc_ab_powercut": {"ok": true, "goals": 127, "states": 25, "edges": 31},
+    "P2_aoshf_agg1_indet_recovery": {"ok": true, "goals": 7, "states": 55, "edges": 144},
+    "P3_unlock_fail_before_verify": {"ok": true, "goals": 7, "states": 17, "edges": 27},
+    "P4_pkg_uninstall_dom_hwm": {"ok": true, "goals": 3, "states": 34, "edges": 36},
+    "P5_aospv2_rollover_resume": {"ok": true, "goals": 3, "states": 56, "edges": 383}
+  }
+}
