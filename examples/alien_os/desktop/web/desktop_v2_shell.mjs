@@ -420,16 +420,78 @@ export class DesktopV2Shell {
     if (this._dom?.termPanel) this._dom.termPanel.hidden = true;
   }
 
-  // Isolated 64-page Worker evaluator with hard 250 ms watchdog in browser environments (step-bounded fallback in Node).
+  // Instantiate and run the real compiled alien_term.wasm TC1 (64-page max imported memory) evaluator.
+  async _evalTermWasmDirect(wasmBytes, expr) {
+    const mem = new WebAssembly.Memory({ initial: 16, maximum: 64 });
+    const imports = { env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n } };
+    const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+    const ex = instance.exports;
+    if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
+    const enc = new TextEncoder().encode(String(expr || ''));
+    const cap = Number(ex.term_buf_cap());
+    if (enc.length > cap) return { ok: false, code: 'ERR_LIMIT', out: 'ERR_LIMIT: expression too long', via: 'alien_term.wasm' };
+    const inPtr = Number(ex.term_buf_ptr());
+    new Uint8Array(mem.buffer, inPtr, enc.length).set(enc);
+    const outLen = Number(ex.term_eval_buf(BigInt(enc.length)));
+    if (outLen < 0) return { ok: false, code: 'ERR_ARG', out: 'ERR_ARG: invalid expression length', via: 'alien_term.wasm' };
+    const outPtr = Number(ex.term_out_ptr());
+    const txt = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(mem.buffer, outPtr, outLen));
+    if (txt.startsWith('ERR_')) return { ok: false, code: txt.split(':')[0], out: txt, via: 'alien_term.wasm' };
+    return { ok: true, out: txt, via: 'alien_term.wasm' };
+  }
+
+  // Lazily fetch & SHA-256-verify alien_term.wasm bytes from manifest pin (or caller-supplied bytes).
+  async _loadTermWasmBytes(opts = {}) {
+    if (opts.termWasmBytes instanceof Uint8Array) return opts.termWasmBytes;
+    if (this._termWasmBytes instanceof Uint8Array) return this._termWasmBytes;
+    const fetchFn = opts.fetchFn || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+    if (!fetchFn) return null;
+    const url = opts.termWasmUrl || './alien_term.wasm';
+    const resp = await fetchFn(url);
+    if (!resp || !resp.ok) return null;
+    const bytes = new Uint8Array((await resp.arrayBuffer()).slice(0));
+    const pin = opts.expectedTermSha256 || this.shim?.manifest?.workers?.alien_term?.cid;
+    if (pin && typeof crypto?.subtle?.digest === 'function') {
+      const dg = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      if (dg !== pin) throw new Error('ERR_CORRUPT: alien_term.wasm sha256 mismatch');
+    }
+    this._termWasmBytes = bytes;
+    return bytes;
+  }
+
+  // Isolated 64-page alien_term.wasm Worker evaluator with hard 250 ms terminate watchdog & 3-in-60s restart budget.
   async evalTermIsolatedAsync(expr, opts = {}) {
     const now = opts.nowMs ?? Date.now();
     this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
     if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
       return { ok: false, code: 'ERR_BUDGET', out: 'ERR_BUDGET: 3 restarts in 60s exceeded' };
     }
+    if (opts.simulateTimeout) {
+      this._termRestarts.push(now);
+      return { ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms' };
+    }
+    if (opts.simulateTrap) {
+      this._termRestarts.push(now);
+      return { ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated' };
+    }
+    let wasmBytes = null;
+    try { wasmBytes = await this._loadTermWasmBytes(opts); } catch (err) {
+      this._termRestarts.push(now);
+      return { ok: false, code: 'ERR_CORRUPT', out: String(err?.message || err) };
+    }
     const WorkerCtor = opts.WorkerCtor ?? (typeof Worker === 'function' ? Worker : null);
-    if (WorkerCtor && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !opts.forceSync) {
-      const code = `const F = ${evalTermSexp.toString()}; self.onmessage = (e) => { const r = F(e.data.expr, Date.now() + ${TERM_WATCHDOG_MS}); self.postMessage(r); };`;
+    if (wasmBytes && WorkerCtor && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !opts.forceSync) {
+      const code = `self.onmessage = async (e) => { try {
+        const mem = new WebAssembly.Memory({ initial: 16, maximum: 64 });
+        const { instance } = await WebAssembly.instantiate(e.data.wasm, { env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n } });
+        const ex = instance.exports; if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
+        const enc = new TextEncoder().encode(String(e.data.expr || ''));
+        if (enc.length > Number(ex.term_buf_cap())) { self.postMessage({ ok: false, err: 'ERR_LIMIT: expression too long' }); return; }
+        new Uint8Array(mem.buffer, Number(ex.term_buf_ptr()), enc.length).set(enc);
+        const outLen = Number(ex.term_eval_buf(BigInt(enc.length)));
+        const txt = outLen < 0 ? 'ERR_ARG: invalid expression length' : new TextDecoder('utf-8').decode(new Uint8Array(mem.buffer, Number(ex.term_out_ptr()), outLen));
+        self.postMessage(txt.startsWith('ERR_') ? { ok: false, err: txt } : { ok: true, val: txt });
+      } catch (err) { self.postMessage({ ok: false, err: 'ERR_TRAP: ' + String(err?.message || err) }); } };`;
       const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
       const w = new WorkerCtor(url);
       this._termWorker = w;
@@ -446,23 +508,53 @@ export class DesktopV2Shell {
         };
         const timer = setTimeout(() => {
           this._termRestarts.push(now);
-          finish({ ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms' });
+          finish({ ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms', via: 'alien_term.wasm' });
         }, opts.watchdogMs ?? TERM_WATCHDOG_MS);
         w.onmessage = (ev) => {
-          const r = ev.data || { ok: false, err: 'ERR_EVAL' };
-          if (!r.ok && String(r.err || '').startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
-          finish(r.ok ? { ok: true, out: r.val } : { ok: false, code: String(r.err || '').split(':')[0], out: r.err });
+          const r = ev.data || { ok: false, err: 'ERR_TRAP: empty reply' };
+          const codeStr = String(r.err || '').split(':')[0];
+          if (!r.ok && (codeStr === 'ERR_TIMEOUT' || codeStr === 'ERR_TRAP')) this._termRestarts.push(now);
+          finish(r.ok ? { ok: true, out: r.val, via: 'alien_term.wasm' } : { ok: false, code: codeStr, out: r.err, via: 'alien_term.wasm' });
         };
-        w.onerror = () => { this._termRestarts.push(now); finish({ ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated' }); };
-        w.postMessage({ expr });
+        w.onerror = () => { this._termRestarts.push(now); finish({ ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated', via: 'alien_term.wasm' }); };
+        w.postMessage({ wasm: wasmBytes, expr });
       });
     }
-    const ev = opts.simulateTimeout ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' } : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
-    if (!ev.ok && ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
-    return ev.ok ? { ok: true, out: ev.val } : { ok: false, code: ev.err.split(':')[0], out: ev.err };
+    if (wasmBytes) {
+      try {
+        const res = await this._evalTermWasmDirect(wasmBytes, expr);
+        if (!res.ok && (res.code === 'ERR_TIMEOUT' || res.code === 'ERR_TRAP')) this._termRestarts.push(now);
+        return res;
+      } catch (err) {
+        this._termRestarts.push(now);
+        return { ok: false, code: 'ERR_TRAP', out: `ERR_TRAP: ${String(err?.message || err)}`, via: 'alien_term.wasm' };
+      }
+    }
+    const ev = evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
+    if (!ev.ok && (ev.err.startsWith('ERR_TIMEOUT') || ev.err.startsWith('ERR_TRAP'))) this._termRestarts.push(now);
+    return ev.ok ? { ok: true, out: ev.val, via: 'js_fallback' } : { ok: false, code: ev.err.split(':')[0], out: ev.err, via: 'js_fallback' };
   }
 
-  // AlienTerm (dom=4) interactive command runner with ui_self_info, 250 ms watchdog, and enforced 3/60s restart budget.
+  // Async AlienTerm (dom=4) command runner: routes eval <expr> through compiled alien_term.wasm (64-page Worker + 250 ms watchdog).
+  async runTermCommandAsync(rawCmd, opts = {}) {
+    if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
+      const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
+      return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
+    }
+    const cmd = String(rawCmd || '').trim();
+    if (!cmd.startsWith('eval ')) return this.runTermCommand(rawCmd, opts);
+    const ev = await this.evalTermIsolatedAsync(cmd.slice(5).trim(), opts);
+    const out = [ev.out];
+    this._termLines.push(`> ${cmd.slice(0, 64)}`, ...out);
+    if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
+    this._renderTermPanel();
+    if (!ev.ok && ev.code === 'ERR_BUDGET') {
+      return { ok: false, code: 'ERR_BUDGET', out: ev.out, output: out, via: ev.via, restartsInWindow: this._termRestarts.length };
+    }
+    return { ok: true, output: out, via: ev.via, code: ev.ok ? 'OK' : ev.code, restartsInWindow: this._termRestarts.length };
+  }
+
+  // Synchronous AlienTerm (dom=4) command runner (non-eval commands & Node sync fallback; traps & timeouts both count against 3/60s budget).
   runTermCommand(rawCmd, opts = {}) {
     if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
       const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
@@ -511,11 +603,12 @@ export class DesktopV2Shell {
       const expr = cmd.slice(5).trim();
       const ev = opts.simulateTimeout
         ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' }
-        : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
+        : (opts.simulateTrap ? { ok: false, err: 'ERR_TRAP: worker terminated' }
+          : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS)));
       if (ev.ok) {
         out = [ev.val];
       } else {
-        if (ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+        if (ev.err.startsWith('ERR_TIMEOUT') || ev.err.startsWith('ERR_TRAP')) this._termRestarts.push(now);
         out = [ev.err];
       }
     } else {
@@ -965,7 +1058,7 @@ export class DesktopV2Shell {
       const execInput = () => {
         const v = inp.value;
         inp.value = '';
-        this.runTermCommand(v);
+        void this.runTermCommandAsync(v);
       };
       runBtn.addEventListener('click', execInput);
       inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') execInput(); });
