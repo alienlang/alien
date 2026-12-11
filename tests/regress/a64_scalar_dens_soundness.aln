@@ -1,0 +1,195 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; End-to-end differential regression for AArch64 scalar density optimizations:
+;; branchless select/cset (incl. IEEE-754 NaN/-0.0/Inf & non-canonical bools),
+;; suffix-aware epilogue/diamond merging (incl. !try & multi-value & GC64K),
+;; 1-bit compare merging & signed narrow-load unscaling, and multi-array idx11 sharing.
+
+;; Prevent inlining of a helper value to preserve framed call boundaries.
+(def noinl-id (x) x)
+
+;; Exercise constant-pair csel/csinc/csneg/csinv and fcsel across NaN, -0.0, +0.0, Inf.
+(def fcmp-sel-all ((a f64) (b f64)) -> list
+  (list
+    (if (f64< a b) 10 11)
+    (if (f64< a b) 11 10)
+    (if (f64< a b) 7 -7)
+    (if (f64< a b) 42 -43)
+    (if (f64< a b) 65535 65536)
+    (if (f64< a b) -65536 -65535)
+    (if (f64< a b) -65536 65536)
+    (if (f64< a b) -65536 65535)
+    (if (or (f64< a b) (f64= a b)) 10 11)
+    (if (or (f64< a b) (f64= a b)) 11 10)
+    (if (f64= a b) 10 11)
+    (if (f64= a b) 7 -7)
+    (if (f64> a b) 10 11)
+    (if (not (f64< a b)) 10 11)
+    (if (not (f64= a b)) 10 11)
+    (if (f64< a b) 1 0)
+    (if (f64< a b) 0 1)
+    (if (f64< a b) -1 0)
+    (if (f64< a b) 0 -1)
+    (f64->bits (if (f64< a b) (f64 0.0) (f64 -0.0)))
+    (f64->bits (if (or (f64< a b) (f64= a b)) (f64 -0.0) (f64 0.0)))
+    (if (f64= (if (f64= a b) a a) a) (f64->bits (if (f64= a b) a a)) 999999)))
+
+;; Exercise cross-block b1 boolean folds alongside non-canonical integer masks.
+(def bool-cross-block ((x i64) (y i64) (z i64)) -> list
+  (let* ((b1 (if (fx< x y) 1 0))
+         (b2 (if (fx= y z) 1 0))
+         (nb (if (fx= x 0) 2 3))
+         (c1 (fxand b1 (if (fx> x z) 1 0)))
+         (c2 (fxor b1 (if (fx< y z) 1 0)))
+         (c3 (fxand nb (if (fx< x y) 1 0)))
+         (c4 (fxor nb (if (fx< x y) 1 0)))
+         (c5 (if (not (fx= (fxand b1 (if (fx< y z) 1 0)) 0)) 100 200))
+         (c6 (if (fx= (fxand nb (if (fx< y z) 1 0)) 0) 300 400))
+         (c7 (if (fx= b1 0) 1 0))
+         (c8 (if (not (fx= b1 0)) 1 0))
+         (c9 (if (fx= (fxxor b1 1) 0) 1 0)))
+    (list c1 c2 c3 c4 c5 c6 c7 c8 c9 (fx+ b1 b2))))
+
+;; Mutate a loop-carried variable from 0/1 to non-boolean on the backedge.
+(def bool-loop-mutate ((n i64) (k i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((c (if (fx< n 3) 1 0))
+           (v (fxor k c))
+           (hit (if (not (fx= (fxand k c) 0)) 10 1)))
+      (bool-loop-mutate (fx- n 1) (fx+ k 2) (fx+ acc (fx+ v hit))))))
+
+;; Multi-value helper for mixed epilogue tail-merging checks.
+(def mv-worker ((x i64)) -> (values i64 i64 i64)
+  (values (fx+ x 1) (fx+ x 2) (fx+ x 3)))
+
+;; Framed multi-return function mixing !try, multi-value returns, and GC allocations.
+(def epi-complex ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (mode i64)) -> (values any i64 i64) !try
+  (let* ((p1 (cons a b))
+         (p2 (cons c d))
+         (p3 (cons e f))
+         (p4 (cons p1 p2))
+         (r (xa-try (lambda ()
+                      (if (fx= mode 99)
+                        (error "epi-boom")
+                        (list a b c d e f p3 p4))))))
+    (cond
+      ((fx= mode 0) (values r (fx+ a b) (fx+ c d)))
+      ((fx= mode 1) (values (car p4) (fx+ e f) (fx+ a f)))
+      ((fx= mode 2) (values (cdr p4) (fx- a b) (fx- c d)))
+      ((fx= mode 3) (bind (u v w) (mv-worker (fx+ a e)) (values (list u v w p3) v w)))
+      ((fx= mode 4) (values (noinl-id p3) (fx+ a 10) (fx+ b 20)))
+      (t (values (list p1 p2 p3 r) (fx+ c e) (fx+ d f))))))
+
+;; Nested diamond with identical tail and shared join.
+(def td-nested ((a i64) (b i64) (c i64)) -> i64
+  (let ((r (if (fx= a 0)
+             (if (fx< b 0) (fx+ c 7) (fx- 0 b))
+             b)))
+    (fx+ r (if (fx> a 0) (fx+ b 1) (fx+ b 1)))))
+
+;; 1-bit-difference equality merges across boundary constants and high-bit values.
+(def cmp1b-i64 ((x i64)) -> i64
+  (let* ((h1 (if (or (fx= x 0) (fx= x 1)) 1 0))
+         (h2 (if (or (fx= x 65) (fx= x 97)) 2 0))
+         (h3 (if (or (fx= x 0) (fx= x 2048)) 4 0))
+         (h4 (if (or (fx= x 2047) (fx= x 4095)) 8 0))
+         (h5 (if (not (or (fx= x 65) (fx= x 97))) 16 0)))
+    (fx+ h1 (fx+ h2 (fx+ h3 (fx+ h4 h5))))))
+
+;; Narrow-load lsl #3 unscaling with negative i32 elements and bitmask tests.
+(def cmp1b-i32vec ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((x (i32-vec-ref v i))
+           (h1 (if (or (fx= x 65) (fx= x 97)) 1 0))
+           (h2 (if (fx< x 0) 2 0))
+           (h3 (if (fx= (fxand x 192) 128) 4 0))
+           (h4 (if (fx= x -1) 8 0))
+           (h5 (if (fx= x -2147483648) 16 0)))
+      (cmp1b-i32vec v (fx+ i 1) n (fx+ (fx* acc 31) (fx+ h1 (fx+ h2 (fx+ h3 (fx+ h4 h5)))))))))
+
+;; Multi-array idx11 accesses split by live GC safepoint allocations.
+(def idx11-multi-gc ((a f64-vec) (b f64-vec) (c f64-vec) (iv i64-vec) (bv vec) (i i64) (n i64) (acc list)) -> (pair f64-vec list)
+  (if (fx>= i n)
+    (cons c acc)
+    (let* ((x (f64-vec-ref a i))
+           (y (f64-vec-ref b i))
+           (z (f64+ x y))
+           (c1 (f64-vec-set c i z))
+           (tmp (list (cons i (i64-vec-ref iv i)) (vec-ref bv i) (cons z x)))
+           (x2 (f64-vec-ref a i))
+           (y2 (f64-vec-ref b i))
+           (c2 (f64-vec-set c1 i (f64+ (f64-vec-ref c1 i) (f64- x2 y2)))))
+      (idx11-multi-gc a b c2 iv bv (fx+ i 1) n (cons tmp acc)))))
+
+;; Chained vector load that overwrites the index register between accesses.
+(def idx11-kill-idx ((a i64-vec) (b i64-vec) (i i64)) -> i64
+  (let* ((i2 (i64-vec-ref a i))
+         (v2 (i64-vec-ref b i2)))
+    (fx+ i2 v2)))
+
+;; Out-of-bounds multi-array access caught cleanly via !try.
+(def idx11-oob-trap ((a f64-vec) (b f64-vec) (i i64)) -> any !try
+  (xa-try (lambda () (f64+ (f64-vec-ref a i) (f64-vec-ref b i)))))
+
+;; Run all soundness checks and print deterministic results.
+(def main () (!io !try)
+  (let* ((nan (f64/ (f64 0.0) (f64 0.0)))
+         (pinf (f64/ (f64 1.0) (f64 0.0)))
+         (ninf (f64/ (f64 -1.0) (f64 0.0))))
+    (print (list 'fcmp
+                 (fcmp-sel-all nan (f64 1.0))
+                 (fcmp-sel-all (f64 1.0) nan)
+                 (fcmp-sel-all nan nan)
+                 (fcmp-sel-all (f64 0.0) (f64 -0.0))
+                 (fcmp-sel-all (f64 -0.0) (f64 0.0))
+                 (fcmp-sel-all ninf pinf)
+                 (fcmp-sel-all pinf ninf)
+                 (fcmp-sel-all (f64 -1.0) (f64 2.0)))))
+  (print (list 'bool
+               (bool-cross-block 0 1 2)
+               (bool-cross-block 5 5 5)
+               (bool-cross-block 9 3 1)
+               (bool-cross-block -1 0 0)
+               (bool-loop-mutate 8 1 0)
+               (bool-loop-mutate 8 0 0)))
+  (bind (r0 s0 t0) (epi-complex 1 2 3 4 5 6 0) (print (list 'e0 r0 s0 t0)))
+  (bind (r1 s1 t1) (epi-complex 1 2 3 4 5 6 1) (print (list 'e1 r1 s1 t1)))
+  (bind (r2 s2 t2) (epi-complex 1 2 3 4 5 6 2) (print (list 'e2 r2 s2 t2)))
+  (bind (r3 s3 t3) (epi-complex 1 2 3 4 5 6 3) (print (list 'e3 r3 s3 t3)))
+  (bind (r4 s4 t4) (epi-complex 1 2 3 4 5 6 4) (print (list 'e4 r4 s4 t4)))
+  (bind (r5 s5 t5) (epi-complex 1 2 3 4 5 6 99) (print (list 'e99 r5 s5 t5)))
+  (print (list 'td (td-nested 0 -5 10) (td-nested 0 5 10) (td-nested 1 -5 10) (td-nested -1 5 10)))
+  (print (list 'c1b
+               (cmp1b-i64 0) (cmp1b-i64 1) (cmp1b-i64 2)
+               (cmp1b-i64 65) (cmp1b-i64 97) (cmp1b-i64 66) (cmp1b-i64 96)
+               (cmp1b-i64 2048) (cmp1b-i64 2047) (cmp1b-i64 4095) (cmp1b-i64 4096)
+               (cmp1b-i64 -1) (cmp1b-i64 -65) (cmp1b-i64 4294967361) (cmp1b-i64 576460752303423487)))
+  (let* ((iv32 (i32-vec-set
+                 (i32-vec-set
+                   (i32-vec-set
+                     (i32-vec-set
+                       (i32-vec-set
+                         (i32-vec-set (i32-vec-make 6 0) 0 65)
+                         1 97)
+                       2 -1)
+                     3 -2147483648)
+                   4 128)
+                 5 -128)))
+    (print (list 'c1b32 (cmp1b-i32vec iv32 0 6 0))))
+  (let* ((n 64)
+         (a (f64-vec-make n (f64 1.5)))
+         (b (f64-vec-make n (f64 0.25)))
+         (c (f64-vec-make n (f64 0.0)))
+         (iv (i64-vec-set (i64-vec-set (i64-vec-make n 3) 0 2) 2 5))
+         (bv (vec-make n 'ok))
+         (res (idx11-multi-gc a b c iv bv 0 n nil)))
+    (print (list 'idx11
+                 (f64->bits (f64-vec-ref (car res) 0))
+                 (f64->bits (f64-vec-ref (car res) 63))
+                 (length (cdr res))
+                 (idx11-kill-idx iv iv 0)
+                 (vec-ref (idx11-oob-trap a b -1) 0)
+                 (vec-ref (idx11-oob-trap a b 64) 0)))))
+
+(main)
