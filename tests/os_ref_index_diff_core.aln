@@ -58,9 +58,10 @@
   (def- inc ((stats (map str i64)) (k str)) -> (map str i64)
     (add-stat stats k 1))
 
-  ;; Remove only the auxiliary `_cap_index` key so every authoritative key is compared.
+  ;; Remove the auxiliary `_cap_index` key and v3 egress/provenance extension keys absent from the pre-v3 baseline.
   (def- strip-aux ((st (map str any))) -> (map str any)
-    (del st "_cap_index"))
+    (del (del (del (del (del (del (del (del st "_cap_index") "egress_caps") "egress_slot_eps")
+                        "dom_states") "acc_ctx") "dom_ids") "next_dom_id") "ticket_events"))
 
   ;; Find a key present in `m1` but absent from `m2`, or "".
   (def- missing-key ((ks (list str)) (m2 (map str any))) -> str
