@@ -131,6 +131,24 @@ func xairePushTailRg(_ rg: Any?, _ st: Any?) -> Any? {
                     nth(10, fr),
                     nth(11, fr)
                 ], cstk.1)
+            } else if cstk.0.0 == "fold-frame" {
+                let fr = cstk.0
+                return ([
+                    "fold-frame",
+                    nth(1, fr),
+                    nth(2, fr),
+                    nth(3, fr),
+                    nth(4, fr),
+                    nth(5, fr),
+                    nth(6, fr),
+                    nth(7, fr),
+                    xaireRgAdd(rg, nth(8, fr)),
+                    nth(9, fr),
+                    nth(10, fr),
+                    nth(11, fr),
+                    nth(12, fr),
+                    nth(13, fr)
+                ], cstk.1)
             } else {
                 let fr = cstk.0
                 return ([
@@ -891,13 +909,18 @@ func xaireReturnRvals(_ rvals: XaaeAnyList, _ dsts: XaaeAnyList, _ isTail: Bool,
                     return xaireReturnRvals([okVec], nth(7, fr), nth(9, fr), stOut)
                 }
             } else if fr.0 == "fold-frame" {
-                let stOut = xaireRestoreTrySt(fr, cstk.1, xaireStAstk(st), dgen, st)
-                let accV = (pairp(rvals1) ? rvals1.0 : nil)
-                let remEs = nth(13, fr)
-                if remEs == nil {
-                    return xaireReturnRvals([accV], nth(7, fr), nth(9, fr), stOut)
+                if okrg == nil {
+                    return xaireUnwindTrap(rvals1, st)
                 } else {
-                    return xaireStepMapFold(nth(12, fr), accV, remEs, nth(7, fr), nth(9, fr), stOut)
+                    let ua = xaireUnwindArenasTo(xaireStAstk(st), nth(11, fr), dgen)
+                    let stOut = xaireRestoreTrySt(fr, cstk.1, ua.0, ua.1, st)
+                    let accV = (pairp(rvals1) ? rvals1.0 : nil)
+                    let remEs = nth(13, fr)
+                    if remEs == nil {
+                        return xaireReturnRvals([accV], nth(7, fr), nth(9, fr), stOut)
+                    } else {
+                        return xaireStepMapFold(nth(12, fr), accV, remEs, nth(7, fr), nth(9, fr), stOut)
+                    }
                 }
             } else if okrg == nil {
                 return xaireUnwindTrap(rvals1, st)

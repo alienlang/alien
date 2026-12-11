@@ -168,6 +168,27 @@ pub fn xaire_push_tail_rg(rg: Val, st: Val) -> Val {
                 ],
                 tail(cstk)
             )
+        } } else { (if al_eq(head(head(cstk)), sym("fold-frame")) { {
+            let fr = head(cstk);
+            cons(
+                vec![
+                    sym("fold-frame"),
+                    nth(1, fr),
+                    nth(2, fr),
+                    nth(3, fr),
+                    nth(4, fr),
+                    nth(5, fr),
+                    nth(6, fr),
+                    nth(7, fr),
+                    xaire_rg_add(rg, nth(8, fr)),
+                    nth(9, fr),
+                    nth(10, fr),
+                    nth(11, fr),
+                    nth(12, fr),
+                    nth(13, fr)
+                ],
+                tail(cstk)
+            )
         } } else { {
             let fr = head(cstk);
             cons(
@@ -184,7 +205,7 @@ pub fn xaire_push_tail_rg(rg: Val, st: Val) -> Val {
                 ],
                 tail(cstk)
             )
-        } }) }) });
+        } }) }) }) });
         vec![
             st[0],
             st[1],
@@ -1045,13 +1066,18 @@ pub fn xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, 
                     xaire_return_rvals(vec![ok_vec], nth(7, fr), nth(9, fr), st_out)
                 }
             } else if al_eq(head(fr), sym("fold-frame")) {
-                let st_out = xaire_restore_try_st(fr, tail(cstk), xaire_st_astk(st), dgen, st);
-                let acc_v = (if pairp(rvals1) { head(rvals1) } else { None });
-                let rem_es = nth(13, fr);
-                if rem_es.is_none() {
-                    xaire_return_rvals(vec![acc_v], nth(7, fr), nth(9, fr), st_out)
+                if okrg.is_none() {
+                    xaire_unwind_trap(rvals1, st)
                 } else {
-                    xaire_step_map_fold(nth(12, fr), acc_v, rem_es, nth(7, fr), nth(9, fr), st_out)
+                    let ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, fr), dgen);
+                    let st_out = xaire_restore_try_st(fr, tail(cstk), head(ua), tail(ua), st);
+                    let acc_v = (if pairp(rvals1) { head(rvals1) } else { None });
+                    let rem_es = nth(13, fr);
+                    if rem_es.is_none() {
+                        xaire_return_rvals(vec![acc_v], nth(7, fr), nth(9, fr), st_out)
+                    } else {
+                        xaire_step_map_fold(nth(12, fr), acc_v, rem_es, nth(7, fr), nth(9, fr), st_out)
+                    }
                 }
             } else if okrg.is_none() {
                 xaire_unwind_trap(rvals1, st)
