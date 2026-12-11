@@ -400,30 +400,45 @@
         (cdr es) ep
         (if (fx= (consumedcookieentry-secret-epoch (car es)) ep) (fx+ acc 1) acc))))
 
-  ;; Advance a listener's SYN-cookie secret epoch by 1, prune expired entries, and record now-ms.
-  (def- rotate-listener-cookie-once ((lsn TcpListener) (now-ms i64)) -> TcpListener
-    (let* ((new-prev (tcplistener-cur-cookie-epoch lsn))
-           (new-cur (fx+ new-prev 1))
-           (cc2 (prune-consumed-cookies (tcplistener-consumed-cookies lsn) new-cur new-prev nil)))
+  ;; Close a listener fail-closed when its SYN-cookie secret epoch saturates ACC_MAX_ID (2^52 - 1).
+  (def- saturate-cookie-listener ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (tcplistener-with-open
       (tcplistener-with-last-cookie-rotate-ms
         (tcplistener-with-consumed-cookies
           (tcplistener-with-prev-cookie-epoch
-            (tcplistener-with-cur-cookie-epoch lsn new-cur) new-prev) cc2) now-ms)))
+            (tcplistener-with-cur-cookie-epoch lsn 4503599627370495) 0) nil) now-ms) nil))
 
-  ;; Drive clock-based (60 s / 120 s idle expiry) and capacity-safe SYN-cookie rotation (S5).
-  ;; Idle >= 120 s advances cur by 2 and clears prev + ledger so stale epochs cannot survive.
-  ;; Time rotation and half-cap rotation never stack in the same call unless ledger is full.
+  ;; Advance a listener's SYN-cookie secret epoch by 1, prune expired entries, and record now-ms.
+  (def- rotate-listener-cookie-once ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (let ((new-prev (tcplistener-cur-cookie-epoch lsn)))
+      (if (fx>= new-prev 4503599627370495)
+        (saturate-cookie-listener lsn now-ms)
+        (let* ((new-cur (fx+ new-prev 1))
+               (cc2 (prune-consumed-cookies (tcplistener-consumed-cookies lsn) new-cur new-prev nil)))
+          (tcplistener-with-last-cookie-rotate-ms
+            (tcplistener-with-consumed-cookies
+              (tcplistener-with-prev-cookie-epoch
+                (tcplistener-with-cur-cookie-epoch lsn new-cur) new-prev) cc2) now-ms)))))
+
+  ;; Advance a listener's SYN-cookie secret epoch by 2 and wipe prev + ledger (120 s idle / clock jump).
+  (def- invalidate-cookie-epochs ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (let ((cur (tcplistener-cur-cookie-epoch lsn)))
+      (if (fx>= cur 4503599627370494)
+        (saturate-cookie-listener lsn now-ms)
+        (tcplistener-with-last-cookie-rotate-ms
+          (tcplistener-with-consumed-cookies
+            (tcplistener-with-prev-cookie-epoch
+              (tcplistener-with-cur-cookie-epoch lsn (fx+ cur 2)) 0) nil) now-ms))))
+
+  ;; Drive clock-based (60 s / 120 s idle or backwards clock jump) and capacity-safe SYN-cookie
+  ;; rotation (S5). Never wraps past ACC_MAX_ID and never stacks time + half-cap unless ledger full.
   (def- maybe-auto-rotate-cookie ((lsn TcpListener) (now-ms i64) (on-syn bool)) -> TcpListener
     (if (not (tcplistener-require-syn-cookie lsn))
       lsn
       (let* ((rot-ms (SRV-COOKIE-ROTATE-MS))
              (elapsed (fx- now-ms (tcplistener-last-cookie-rotate-ms lsn))))
-        (if (fx>= elapsed (fx* 2 rot-ms))
-          (tcplistener-with-last-cookie-rotate-ms
-            (tcplistener-with-consumed-cookies
-              (tcplistener-with-prev-cookie-epoch
-                (tcplistener-with-cur-cookie-epoch
-                  lsn (fx+ (tcplistener-cur-cookie-epoch lsn) 2)) 0) nil) now-ms)
+        (if (or (fx< elapsed 0) (fx>= elapsed (fx* 2 rot-ms)))
+          (invalidate-cookie-epochs lsn now-ms)
           (let* ((half-cap (fxshr (sa/SRV-MAX-CONSUMED-COOKIES) 1))
                  (lsn1
                    (cond
@@ -436,16 +451,21 @@
                                  half-cap))
                       (rotate-listener-cookie-once lsn now-ms))
                      (t lsn))))
-            (if (fx< (length (tcplistener-consumed-cookies lsn1)) (sa/SRV-MAX-CONSUMED-COOKIES))
+            (if (or (not (tcplistener-open lsn1))
+                    (fx< (length (tcplistener-consumed-cookies lsn1)) (sa/SRV-MAX-CONSUMED-COOKIES)))
               lsn1
               (let ((lsn2 (rotate-listener-cookie-once lsn1 now-ms)))
-                (if (fx< (length (tcplistener-consumed-cookies lsn2)) (sa/SRV-MAX-CONSUMED-COOKIES))
+                (if (or (not (tcplistener-open lsn2))
+                        (fx< (length (tcplistener-consumed-cookies lsn2)) (sa/SRV-MAX-CONSUMED-COOKIES)))
                   lsn2
-                  (tcplistener-with-last-cookie-rotate-ms
-                    (tcplistener-with-consumed-cookies
-                      (tcplistener-with-prev-cookie-epoch
-                        (tcplistener-with-cur-cookie-epoch
-                          lsn2 (fx+ (tcplistener-cur-cookie-epoch lsn2) 1)) 0) nil) now-ms)))))))))
+                  (let ((cur2 (tcplistener-cur-cookie-epoch lsn2)))
+                    (if (fx>= cur2 4503599627370495)
+                      (saturate-cookie-listener lsn2 now-ms)
+                      (tcplistener-with-last-cookie-rotate-ms
+                        (tcplistener-with-consumed-cookies
+                          (tcplistener-with-prev-cookie-epoch
+                            (tcplistener-with-cur-cookie-epoch lsn2 (fx+ cur2 1)) 0) nil)
+                        now-ms)))))))))))
 
   ;; Rotate a listener's SYN-cookie secret epoch (60 s rotation) and prune expired ledger entries.
   (def os-net-tcp-srv-rotate-cookie-secret ((tbl TcpSrvTable) (listen-id i64)) -> TcpSrvTable
@@ -474,19 +494,23 @@
     (if (not (has (tcpsrvtable-listeners tbl) listen-id))
       tbl
       (let* ((lsn (get (tcpsrvtable-listeners tbl) listen-id))
-             (new-cur (fx+ (tcplistener-cur-cookie-epoch lsn) 2))
+             (cur0 (tcplistener-cur-cookie-epoch lsn))
+             (sat (fx>= cur0 4503599627370494))
+             (new-cur (if sat 4503599627370495 (fx+ cur0 2)))
              (fq (fence-accept-loop (tcplistener-accept-queue lsn) new-ifc-ep nil 0))
              (evicted (cdr fq))
              (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted))
-             (lsn2 (tcplistener-with-reserved-conns
-                     (tcplistener-with-accept-queue
-                       (tcplistener-with-consumed-cookies
-                         (tcplistener-with-syn-backlog
-                           (tcplistener-with-prev-cookie-epoch
-                             (tcplistener-with-cur-cookie-epoch
-                               (tcplistener-with-ifc-epoch lsn new-ifc-ep) new-cur) 0) nil) nil)
-                       (car fq))
-                     (sub-clamp0 (tcplistener-reserved-conns lsn) evicted))))
+             (lsn2 (tcplistener-with-open
+                     (tcplistener-with-reserved-conns
+                       (tcplistener-with-accept-queue
+                         (tcplistener-with-consumed-cookies
+                           (tcplistener-with-syn-backlog
+                             (tcplistener-with-prev-cookie-epoch
+                               (tcplistener-with-cur-cookie-epoch
+                                 (tcplistener-with-ifc-epoch lsn new-ifc-ep) new-cur) 0) nil) nil)
+                         (car fq))
+                       (sub-clamp0 (tcplistener-reserved-conns lsn) evicted))
+                     (if sat nil (tcplistener-open lsn)))))
         (make-tcpsrvtable
           (put (tcpsrvtable-listeners tbl) listen-id lsn2)
           (tcpsrvtable-active-conns tbl) tw2
@@ -637,6 +661,7 @@
                       (tcp/os-net-tcp-tw-active-count tw) (tcp/tcptwtable-max-entries tw))))
         (cond
           ((not (tcplistener-open lsn)) (res/Err "ERR_STATE"))
+          ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)) (res/Err "ERR_ARG"))
           ((fx>= qlen (tcplistener-max-accept-queue lsn)) (res/Err "ERR_QUOTA"))
           ((fx<= (srv-conn-room tbl lsn) 0) (res/Err "ERR_QUOTA"))
           ((not tw-ok) (res/Err "ERR_QUOTA"))
@@ -705,9 +730,10 @@
       (make-tcpsrvstepout tbl nil "ERR_ENOENT")
       (let* ((lsn0 (get (tcpsrvtable-listeners tbl) listen-id))
              (lsn (maybe-auto-rotate-cookie lsn0 now-ms t))
+             (pisn32 (ta/os-net-tcp-u32 peer-isn))
              (exp-fbit (if (fx= (tcplistener-family lsn) 6) 2 1))
              (mss-floor (if (fx= (tcplistener-family lsn) 6) (sa/SRV-MIN-MSS-V6) (sa/SRV-MIN-MSS-V4))))
-        (if (or (fx< peer-port 1) (fx> peer-port 65535)
+        (if (or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)
                 (and (fx> peer-mss 0) (fx< peer-mss mss-floor)))
           (make-tcpsrvstepout tbl nil "ERR_ARG")
           (let* ((zone-ok (b01 (and (or (fx= peer-zone 1) (fx= peer-zone 2))
@@ -725,7 +751,7 @@
                           (sweep-syn-backlog (tcplistener-syn-backlog lsn) now-ms nil)))
                  (dup (if (tcplistener-require-syn-cookie lsn)
                         (cons nil nil)
-                        (find-dup-syn bl-sw peer-ip peer-port peer-isn nil)))
+                        (find-dup-syn bl-sw peer-ip peer-port pisn32 nil)))
                  (dup-ent (car dup)))
             (if (not (null dup-ent))
               ;; Duplicate (peer-ip, peer-port, peer-isn): treat as SYN+ACK retransmit.
@@ -741,7 +767,7 @@
                      (make-tcpsrvstepout tbl2
                                          (list (make-synack-cmd lsn2 peer-ip peer-port
                                                                 (srvsynentry-srv-isn dup-ent)
-                                                                peer-isn (srvsynentry-mss dup-ent)))
+                                                                pisn32 (srvsynentry-mss dup-ent)))
                                          "")))))
               (let* ((bl-eff (if (and (not (tcplistener-require-syn-cookie lsn))
                                       (fx>= (length bl-sw) (tcplistener-max-syn-backlog lsn)))
@@ -769,17 +795,17 @@
                                           (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
                                           peer-ip peer-port (tcplistener-ifc-id lsn)
                                           (tcplistener-ifc-epoch lsn) (tcplistener-listen-gen lsn)
-                                          peer-isn midx))
+                                          pisn32 midx))
                                     (lsn2 (tcplistener-with-syn-rate lsn sr2))
                                     (tbl2 (tcpsrvtable-with-listeners
                                             tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2))))
                                (make-tcpsrvstepout tbl2
                                                    (list (make-synack-cmd lsn2 peer-ip peer-port
-                                                                          (ta/os-net-tcp-u32 tag) peer-isn
+                                                                          (ta/os-net-tcp-u32 tag) pisn32
                                                                           (cookie-idx-to-mss
                                                                             (tcplistener-family lsn) midx)))
                                                    ""))))
-                         (let* ((ent (make-srvsynentry peer-ip peer-port peer-isn
+                         (let* ((ent (make-srvsynentry peer-ip peer-port pisn32
                                                        (ta/os-net-tcp-u32 srv-isn-draw) mss
                                                        (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
                                                        peer-zone peer-family-bit now-ms 0))
@@ -790,7 +816,7 @@
                            (make-tcpsrvstepout tbl2
                                                (list (make-synack-cmd lsn2 peer-ip peer-port
                                                                       (srvsynentry-srv-isn ent)
-                                                                      peer-isn mss))
+                                                                      pisn32 mss))
                                                ""))))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -875,7 +901,7 @@
                  (match (os-net-tcp-srv-adopt tbl2 (tcplistener-listen-id lsn2)
                                               peer-ip peer-port peer-isn tag mss
                                               peer-zone peer-family-bit now-ms)
-                   ((res/Err e) (make-tcpsrvstepout tbl2 nil e))
+                   ((res/Err e) (make-tcpsrvstepout tbl1 nil e))
                    ((res/Ok pair-tc)
                     (make-tcpsrvstepout (car pair-tc) nil "")))))))))))
 
@@ -897,9 +923,13 @@
   (def os-net-tcp-srv-on-ack ((tbl TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
                               (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
                               (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
-    (if (not (has (tcpsrvtable-listeners tbl) listen-id))
-      (make-tcpsrvstepout tbl nil "ERR_ENOENT")
-      (let* ((lsn0 (maybe-auto-rotate-cookie (get (tcpsrvtable-listeners tbl) listen-id) now-ms nil))
+    (cond
+      ((not (has (tcpsrvtable-listeners tbl) listen-id))
+       (make-tcpsrvstepout tbl nil "ERR_ENOENT"))
+      ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535))
+       (make-tcpsrvstepout tbl nil "ERR_ARG"))
+      (t
+       (let* ((lsn0 (maybe-auto-rotate-cookie (get (tcpsrvtable-listeners tbl) listen-id) now-ms nil))
              (bl-sw (sweep-syn-backlog (tcplistener-syn-backlog lsn0) now-ms nil))
              (lsn (tcplistener-with-syn-backlog lsn0 bl-sw))
              (tbl-sw (tcpsrvtable-with-listeners tbl (put (tcpsrvtable-listeners tbl) listen-id lsn)))
@@ -953,7 +983,7 @@
                                               (srvsynentry-peer-family-bit ent) now-ms)
                    ((res/Err e) (make-tcpsrvstepout tbl2 nil e))
                    ((res/Ok pair-tc)
-                    (make-tcpsrvstepout (car pair-tc) nil "")))))))))))
+                    (make-tcpsrvstepout (car pair-tc) nil ""))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Accept Dequeue (max_conns = 1 pre_reserved Projection), Seg & TX Cuts
