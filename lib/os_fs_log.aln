@@ -469,6 +469,14 @@
   ;; Scan dual-mirror AOSB superblock blocks 0 and 1 and classify mount recovery row.
   (def os-fs-scan-superblocks ((be FsBackend) (st any)) -> MountScanResult (scan-superblocks-impl be st))
 
+  ;; Push `rem` 0xFF padding bytes into `sb` using 4-byte word pushes + byte tail.
+  (def- push-ff-tail ((sb !strbuf) (rem i64)) -> !strbuf
+    (cond
+      ((fx>= rem 4) (push-ff-tail (strbuf-push-u32! sb 4294967295) (fx- rem 4)))
+      ((fx> rem 0) (push-ff-tail (strbuf-push-byte! sb 255) (fx- rem 1)))
+      (t sb)))
+
+  ;; Write one padded AOSB slot, flush, verify HAL clean evidence, and read back exact padded bytes.
   (def- write-verify-sb-slot ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64) (raw100 str)) -> (vec any)
     (let* ((eb (fsbackend-erase-block-size be))
            (stride (os-fs-slot-stride (fsbackend-prog-unit be)))
@@ -476,7 +484,7 @@
            (r-bl ((fsbackend-is-range-blank be) st off stride)))
       (if (or (res/err-p r-bl) (not (res/ok-val r-bl)))
         (vec st nil (res/Err "ERR_IO: target AOSB slot not blank"))
-        (let* ((padded (cat raw100 (fill-bytes 255 (fx- stride 100))))
+        (let* ((padded (strbuf-to-str (push-ff-tail (strbuf-push-str! (strbuf-new stride) raw100) (fx- stride 100))))
                (rw ((fsbackend-write-slice be) st off padded)))
           (if (res/err-p (cdr rw))
             (vec (car rw) (not (s/starts-with (res/err-err (cdr rw)) "ERR_NOT_ISSUED")) (cdr rw))
@@ -485,7 +493,9 @@
                 (vec (car rf) t (cdr rf))
                 (let* ((st2 (car rf)) (r-mt ((fsbackend-range-maybe-torn be) st2 off stride))
                        (r-pe (if (or (res/err-p r-mt) (res/ok-val r-mt)) (res/Ok t) ((fsbackend-range-pending-erase be) st2 off stride)))
-                       (r-bl2 (if (or (res/err-p r-pe) (res/ok-val r-pe)) (res/Ok t) ((fsbackend-is-range-blank be) st2 off stride)))
+                       (r-bl2 (cond ((or (res/err-p r-pe) (res/ok-val r-pe)) (res/Ok t))
+                                    ((fsbackend-nor-mode be) ((fsbackend-is-range-blank be) st2 off stride))
+                                    (t (res/Ok nil))))
                        (r-rd (if (or (res/err-p r-bl2) (res/ok-val r-bl2)) (res/Err "") ((fsbackend-read-slice be) st2 off stride))))
                   (if (and (res/ok-p r-rd) (equal (res/ok-val r-rd) padded))
                     (vec st2 t (res/Ok t))
@@ -727,26 +737,11 @@
                (res/Ok bb))))))
       (t (res/Err "ERR_CORRUPT: missing BlobRef chunk"))))
 
+  ;; Index inline blob byte ranges from already-validated 2:COMMIT payloads (encoded locally or decoded in replay).
   (def- index-commit-inlines ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64)
                                (locs (map str (vec i64))) (lcnt i64)) -> (pair (map str (vec i64)) i64)
-    (if (or (fx<= cnt 0) (fx>= off end)) (cons locs lcnt)
-      (let ((tag (at pl off)))
-        (cond
-          ((fx= tag 1)
-           (let ((rm (os-fs-decode-obj-meta pl (fx+ off 1) end)))
-             (if (res/err-p rm) (cons locs lcnt)
-               (let* ((om (car (res/ok-val rm))) (o1 (cdr (res/ok-val rm))))
-                 (if (fx>= o1 end) (cons locs lcnt)
-                   (let ((hi (at pl o1)))
-                     (cond
-                       ((fx= hi 0) (index-commit-inlines pl (fx+ o1 1) end (fx- cnt 1) rec-off locs lcnt))
-                       ((or (not (fx= hi 1)) (fx> (fx+ o1 3) end)) (cons locs lcnt))
-                       (t (let* ((ilen (fxor (at pl (fx+ o1 1)) (fxshl (at pl (fx+ o1 2)) 8))) (i0 (fx+ o1 3)) (cid (objectmeta-cid om)))
-                            (if (fx> (fx+ i0 ilen) end) (cons locs lcnt)
-                              (index-commit-inlines pl (fx+ i0 ilen) end (fx- cnt 1) rec-off
-                                (put locs cid (vec (fx+ rec-off (fx+ 28 i0)) ilen 0)) (if (has locs cid) lcnt (fx+ lcnt 1)))))))))))))
-          ((and (fx= tag 2) (fx<= (fx+ off 9) end)) (index-commit-inlines pl (fx+ off 9) end (fx- cnt 1) rec-off locs lcnt))
-          (t (cons locs lcnt))))))
+    (let ((v (sim/os-fs-sim-walk-commit-inlines pl off end cnt rec-off locs lcnt)))
+      (cons (at v 1) (at v 2))))
 
   (def os-fs-index-placed-frames ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64)
                                   (max-pad i64) (locs (map str (vec i64)))) -> (map str (vec i64))
@@ -1818,6 +1813,7 @@
 
   (def os-fs-zero-pad ((n i64)) -> str (s/repeat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)) n))
 
+  ;; Erase blocks [b0..b1) sequentially through FsBackend and flush, tracking whether any erase was issued.
   (def os-fs-erase-blocks-range ((be FsBackend) (media any) (b0 i64) (b1 i64) (issued bool)) -> (vec any)
     (if (fx>= b0 b1)
       (let ((rf ((fsbackend-flush be) media))) (vec (car rf) issued (cdr rf)))
@@ -1826,6 +1822,7 @@
           (vec m1 (or issued (not (s/starts-with (res/err-err r1) "ERR_NOT_ISSUED"))) r1)
           (os-fs-erase-blocks-range be m1 (fx+ b0 1) b1 t)))))
 
+  ;; Erase all superseded log-ring blocks outside [new-rh..new-rt) and flush.
   (def os-fs-erase-superseded-log-blocks ((be FsBackend) (media any) (ls i64) (le i64) (eb i64)
                                           (new-rh i64) (new-rt i64) (blk i64)) -> (pair any (res/Result bool str))
     (let ((b-off (fx* blk eb)))
@@ -1840,49 +1837,34 @@
               (if (res/err-p (cdr re)) re
                 (os-fs-erase-superseded-log-blocks be (car re) ls le eb new-rh new-rt (fx+ blk 1)))))))))
 
+  ;; Return active log-ring erase-block occupancy (delegates to os_fs_sim).
   (def os-fs-active-occ-blks ((sb Superblock) (eb i64)) -> i64
-    (let* ((ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc))
-           (rh (superblock-ring-head sb)) (rt (superblock-ring-tail sb)) (tot (fx/ rc eb))
-           (b-h (fx/ rh eb)) (b-t (fx/ (fx+ rt (fx- eb 1)) eb)))
-      (cond ((fx= (superblock-durable-seq sb) 0) 0)
-            ((fx< rh rt) (fx- b-t b-h))
-            ((fx< b-t b-h) (fx+ (fx- (fx/ le eb) b-h) (fx- b-t (fx/ ls eb))))
-            (t tot))))
+    (sim/os-fs-sim-active-occ-blks sb eb))
 
-  (def- erase-peer-map ((rids (list i64)) (idm (map i64 i64)) (erm (map i64 i64)) (lid i64) (lseq i64))
-      -> (pair (map i64 i64) (map i64 i64))
-    (if (null rids)
-      (cons idm erm)
-      (let ((rid (car rids)))
-        (if (fx= (get idm rid) lid)
-          (erase-peer-map (cdr rids) (del idm rid) (put erm rid lseq) lid lseq)
-          (erase-peer-map (cdr rids) idm erm lid lseq)))))
-
+  ;; Tombstone erased object ID `oid` across all SyncPeerState entries (delegates to os_fs_sim).
   (def os-fs-tombstone-sync-peers ((oid i64) (peers (map str SyncPeerState))) -> (map str SyncPeerState)
-    (map-fold (lambda ((acc (map str SyncPeerState)) (k str) (sp SyncPeerState)) -> (map str SyncPeerState)
-                (let ((pr (erase-peer-map (map-keys (syncpeerstate-id-map sp)) (syncpeerstate-id-map sp)
-                                          (syncpeerstate-erased-remote-ids sp) oid (syncpeerstate-last-remote-seq sp))))
-                  (put acc k (make-syncpeerstate (syncpeerstate-peer-id sp) (syncpeerstate-remote-space-id sp)
-                                                 (syncpeerstate-last-remote-seq sp) (car pr) (cdr pr)))))
-              peers peers))
+    (sim/os-fs-sim-tombstone-sync-peers oid peers))
 
+  ;; Overlay live PolicyFloor and policy-epoch onto ObjectMeta, returning `om` unchanged when unaffected.
   (def os-fs-overlay-read-meta ((om ObjectMeta) (sp SpaceState)) -> ObjectMeta
     (let* ((oid (objectmeta-obj-id om))
-           (pf (if (has (spacestate-policy-floors sp) oid) (get (spacestate-policy-floors sp) oid) nil))
-           (live-ep (if (has (spacestate-entries sp) oid) (objectmeta-policy-epoch (get (spacestate-entries sp) oid)) 0))
-           (cls (if (and (not (null pf)) (fx> (policyfloor-min-conf-cls pf) (objectmeta-conf-cls om)))
-                  (policyfloor-min-conf-cls pf) (objectmeta-conf-cls om)))
-           (sks (if (null pf) (objectmeta-allowed-sinks om)
-                  (fxand (objectmeta-allowed-sinks om) (policyfloor-max-allowed-sinks pf))))
-           (fgn (if (and (not (null pf)) (fx= (policyfloor-origin-foreign pf) 1)) 1 (objectmeta-origin-foreign om)))
-           (sld (if (and (not (null pf)) (fx= (policyfloor-ever-sealed pf) 1)) 1 (objectmeta-sealed om)))
-           (ep0 (if (and (not (null pf)) (fx> (policyfloor-max-policy-epoch pf) (objectmeta-policy-epoch om)))
-                  (policyfloor-max-policy-epoch pf) (objectmeta-policy-epoch om)))
+           (pf (get-or (spacestate-policy-floors sp) oid nil))
+           (lom (get-or (spacestate-entries sp) oid nil))
+           (live-ep (if (null lom) 0 (objectmeta-policy-epoch lom)))
+           (c0 (objectmeta-conf-cls om)) (s0 (objectmeta-allowed-sinks om))
+           (f0 (objectmeta-origin-foreign om)) (se0 (objectmeta-sealed om)) (p0 (objectmeta-policy-epoch om))
+           (cls (if (and (not (null pf)) (fx> (policyfloor-min-conf-cls pf) c0)) (policyfloor-min-conf-cls pf) c0))
+           (sks (if (null pf) s0 (fxand s0 (policyfloor-max-allowed-sinks pf))))
+           (fgn (if (and (not (null pf)) (fx= (policyfloor-origin-foreign pf) 1)) 1 f0))
+           (sld (if (and (not (null pf)) (fx= (policyfloor-ever-sealed pf) 1)) 1 se0))
+           (ep0 (if (and (not (null pf)) (fx> (policyfloor-max-policy-epoch pf) p0)) (policyfloor-max-policy-epoch pf) p0))
            (ep1 (if (fx> live-ep ep0) live-ep ep0)))
-      (make-objectmeta oid (objectmeta-cid om) (objectmeta-type-bit om) cls sld sks fgn ep1
-                       (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
-                       (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
-                       (objectmeta-tags om) (objectmeta-attrs om))))
+      (if (and (fx= cls c0) (fx= sks s0) (fx= fgn f0) (fx= sld se0) (fx= ep1 p0))
+        om
+        (make-objectmeta oid (objectmeta-cid om) (objectmeta-type-bit om) cls sld sks fgn ep1
+                         (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
+                         (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
+                         (objectmeta-tags om) (objectmeta-attrs om)))))
 
   (def os-fs-filter-new-nodes ((nodes (list (pair str (pair i64 str)))) (blobs (map str str))
                           (acc (list (pair str (pair i64 str))))) -> (list (pair str (pair i64 str)))
@@ -1891,29 +1873,22 @@
       ((has blobs (car (car nodes))) (os-fs-filter-new-nodes (cdr nodes) blobs acc))
       (t (os-fs-filter-new-nodes (cdr nodes) blobs (cons (car nodes) acc)))))
 
+  ;; Apply persisted PolicyFloor tightening onto ObjectMeta `om` (delegates to os_fs_sim).
   (def os-fs-apply-policy-floor ((om ObjectMeta) (flrs (map i64 PolicyFloor))) -> ObjectMeta
-    (if (not (has flrs (objectmeta-obj-id om)))
-      om
-      (let* ((pf (get flrs (objectmeta-obj-id om)))
-             (c1 (if (fx> (policyfloor-min-conf-cls pf) (objectmeta-conf-cls om)) (policyfloor-min-conf-cls pf) (objectmeta-conf-cls om)))
-             (s1 (fxand (objectmeta-allowed-sinks om) (policyfloor-max-allowed-sinks pf)))
-             (f1 (if (fx> (policyfloor-origin-foreign pf) (objectmeta-origin-foreign om)) (policyfloor-origin-foreign pf) (objectmeta-origin-foreign om)))
-             (se1 (if (fx> (policyfloor-ever-sealed pf) (objectmeta-sealed om)) (policyfloor-ever-sealed pf) (objectmeta-sealed om)))
-             (pe1 (if (fx> (policyfloor-max-policy-epoch pf) (objectmeta-policy-epoch om))
-                    (policyfloor-max-policy-epoch pf) (objectmeta-policy-epoch om))))
-        (make-objectmeta (objectmeta-obj-id om) (objectmeta-cid om) (objectmeta-type-bit om) c1 se1 s1 f1 pe1
-                         (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
-                         (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
-                         (objectmeta-tags om) (objectmeta-attrs om)))))
+    (sim/os-fs-sim-apply-policy-floor om flrs))
 
+  ;; Collect all object root CIDs referenced by live entries map `ents` (delegates to os_fs_sim).
   (def os-fs-collect-cid-set-ents ((ents (map i64 ObjectMeta)) (acc (map str bool))) -> (map str bool)
-    (map-fold (lambda ((m (map str bool)) (k i64) (om ObjectMeta)) -> (map str bool) (put m (objectmeta-cid om) t)) acc ents))
+    (sim/os-fs-sim-collect-cid-set-ents ents acc))
 
+  ;; Collect all object root CIDs referenced across retained snapshots `snps` (delegates to os_fs_sim).
   (def os-fs-collect-cid-set-snps ((snps (map i64 SnapshotRecord)) (acc (map str bool))) -> (map str bool)
-    (map-fold (lambda ((m (map str bool)) (k i64) (sr SnapshotRecord)) -> (map str bool)
-                (os-fs-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps))
+    (sim/os-fs-sim-collect-cid-set-snps snps acc))
 
-  (def os-fs-hot-key ((sid i64) (oid i64)) -> str (cat (str sid) ":" (str oid)))
+  (def os-fs-hot-key ((sid i64) (oid i64)) -> str
+    (if (and (fx>= sid 0) (fx<= sid 9) (fx>= oid 0) (fx<= oid 9))
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) (fx+ 48 sid)) 58) (fx+ 48 oid)))
+      (cat (str sid) ":" (str oid))))
   (def- entry-ctr-ok-f ((ok bool) (k i64) (om ObjectMeta)) -> bool
     (and ok (fx<= (objectmeta-policy-epoch om) 4503599627370495) (fx<= (objectmeta-rev om) 4503599627370495)
             (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
@@ -1934,15 +1909,20 @@
          (map-fold (lambda ((ok bool) (k i64) (sp SpaceState)) -> bool (space-ctr-ok-with ok k sp prev)) t new-spaces)))
   (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState))) -> bool (os-fs-pub-counters-ok-p-fast sb-seq next-seq n-recs new-nsid new-spaces nil))
 
+  ;; Read and verify all child Merkle subtrees in order.
   (def- read-merkle-children ((raw str) (off i64) (cnt i64) (get-node (fn (str) (res/Result str str))) (acc str)) -> (res/Result str str)
-    (if (fx<= cnt 0) (res/Ok acc)
+    (if (fx<= cnt 0)
+      (res/Ok acc)
       (let ((r (os-fs-read-blob-bytes-with (sub raw off (fx+ off 32)) get-node)))
         (if (res/err-p r) r (read-merkle-children raw (fx+ off 32) (fx- cnt 1) get-node (cat acc (res/ok-val r)))))))
 
+  ;; Reconstruct and SHA-256-verify full payload bytes for `cid` through node getter `get-node`.
   (def os-fs-read-blob-bytes-with ((cid str) (get-node (fn (str) (res/Result str str)))) -> (res/Result str str)
-    (if (equal cid (os-fs-leaf-cid "")) (res/Ok "")
+    (if (equal cid (os-fs-leaf-cid ""))
+      (res/Ok "")
       (let ((rb (get-node cid)))
-        (if (res/err-p rb) rb
+        (if (res/err-p rb)
+          rb
           (let ((bb (res/ok-val rb)))
             (cond
               ((equal cid (os-fs-leaf-cid bb)) (res/Ok bb))
@@ -1954,42 +1934,60 @@
                    (read-merkle-children bb 4 k get-node ""))))
               (t (res/Err "ERR_CORRUPT: BlobRef sha256 mismatch"))))))))
 
+  ;; Reconstruct and verify full payload bytes for `cid` from an in-memory blob map.
   (def os-fs-read-blob-bytes ((cid str) (blobs (map str str))) -> (res/Result str str)
     (os-fs-read-blob-bytes-with cid
-      (lambda ((c str)) -> (res/Result str str) (if (has blobs c) (res/Ok (get blobs c)) (res/Err "ERR_CORRUPT: missing BlobRef chunk")))))
+      (lambda ((c str)) -> (res/Result str str)
+        (if (has blobs c) (res/Ok (get blobs c)) (res/Err "ERR_CORRUPT: missing BlobRef chunk")))))
+
+  ;; Insert a list of `(cid . (kind . bytes))` Merkle nodes into blob map `m`.
   (def os-fs-store-put-nodes ((nodes (list (pair str (pair i64 str)))) (m (map str str))) -> (map str str)
     (if (null nodes) m (os-fs-store-put-nodes (cdr nodes) (put m (car (car nodes)) (cdr (cdr (car nodes)))))))
-
+  ;; Fallback CommitOp inline-CID collector used only if an unrecognized op tag appears in wire bytes.
   (def- collect-inline-ops-cids ((ops (list CommitOp)) (ecm (map str bool)) (n i64)) -> (pair i64 (map str bool))
-    (if (null ops) (cons n ecm)
+    (if (null ops)
+      (cons n ecm)
       (let* ((op (car ops)) (om (commitop-meta op)))
         (if (or (null om) (not (fx= (commitop-op-tag op) 1)) (not (fx= (commitop-has-inline op) 1)))
           (collect-inline-ops-cids (cdr ops) ecm n)
           (let ((c (objectmeta-cid om)))
-            (if (has ecm c) (collect-inline-ops-cids (cdr ops) ecm n)
+            (if (has ecm c)
+              (collect-inline-ops-cids (cdr ops) ecm n)
               (collect-inline-ops-cids (cdr ops) (put ecm c t) (fx+ n 1))))))))
 
+  ;; Count newly introduced blob CIDs across a list of LogRecords, falling back to full decode on unknown op tags.
   (def- collect-recs-added-cids ((recs (list LogRecord)) (ecm (map str bool)) (n i64)) -> (pair i64 (map str bool))
-    (if (null recs) (cons n ecm)
+    (if (null recs)
+      (cons n ecm)
       (let* ((r (car recs)) (rt (logrecord-rec-type r)) (pl (logrecord-payload r)))
         (cond
           ((and (fx= rt 1) (fx>= (len pl) 32))
            (let ((c (sub pl 0 32)))
-             (if (has ecm c) (collect-recs-added-cids (cdr recs) ecm n)
+             (if (has ecm c)
+               (collect-recs-added-cids (cdr recs) ecm n)
                (collect-recs-added-cids (cdr recs) (put ecm c t) (fx+ n 1)))))
-          ((and (fx= rt 2) (fx= (fxand (logrecord-flags r) 1) 0))
-           (let ((rc (os-fs-decode-commit-payload pl)))
-             (if (res/err-p rc) (collect-recs-added-cids (cdr recs) ecm n)
-               (let ((p (collect-inline-ops-cids (commitpayload-ops (res/ok-val rc)) ecm n)))
-                 (collect-recs-added-cids (cdr recs) (cdr p) (car p))))))
+          ((and (fx= rt 2) (fx= (fxand (logrecord-flags r) 1) 0) (fx>= (len pl) 102))
+           (let* ((ocnt (fxor (fxor (at pl 98) (fxshl (at pl 99) 8))
+                              (fxor (fxshl (at pl 100) 16) (fxshl (at pl 101) 24))))
+                  (v (sim/os-fs-sim-walk-commit-inlines pl 102 (len pl) ocnt -1 ecm n)))
+             (if (at v 0)
+               (collect-recs-added-cids (cdr recs) (at v 1) (at v 2))
+               (let ((rc (os-fs-decode-commit-payload pl)))
+                 (if (res/err-p rc)
+                   (collect-recs-added-cids (cdr recs) ecm n)
+                   (let ((pf (collect-inline-ops-cids (commitpayload-ops (res/ok-val rc)) ecm n)))
+                     (collect-recs-added-cids (cdr recs) (cdr pf) (car pf))))))))
           (t (collect-recs-added-cids (cdr recs) ecm n))))))
 
-  (def os-fs-count-added-cids ((blob-recs (list LogRecord)) (meta-recs (list LogRecord)) (ecm (map str bool)))
-      -> (pair i64 (map str bool))
+  ;; Count newly introduced unique blob CIDs across blob + metadata records for T1 extent-budget checks.
+  (def os-fs-count-added-cids ((blob-recs (list LogRecord)) (meta-recs (list LogRecord))
+                               (ecm (map str bool))) -> (pair i64 (map str bool))
     (let ((p1 (collect-recs-added-cids blob-recs ecm 0)))
       (collect-recs-added-cids meta-recs (cdr p1) (car p1))))
 
-  (def os-fs-blob-nodes-recs ((nodes (list (pair str (pair i64 str)))) (sid i64) (acc (list LogRecord))) -> (list LogRecord)
+  ;; Wrap Merkle blob nodes into 1:BLOB LogRecords for Space `sid`.
+  (def os-fs-blob-nodes-recs ((nodes (list (pair str (pair i64 str)))) (sid i64)
+                              (acc (list LogRecord))) -> (list LogRecord)
     (if (null nodes)
       (reverse acc)
       (let* ((nd (car nodes))

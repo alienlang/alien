@@ -385,6 +385,16 @@
          "nor_prog_bytes_per_100_commits" d-pb
          "nor_erase_cycles_per_100_commits" d-ec)))
 
+;; Loop helper for opaque O(1) volatile metadata ReadView pin (zero media write; rows queried under Root-13/Root-9).
+(def- read-snap-loop ((fs FsStore) (slot i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((r (qry/os-fs-query-pin-read-view fs slot 3 (fx+ 850 i) 1)))
+      (if (res/err-p r)
+        -1
+        (let ((rv (cdr (res/ok-val r))))
+          (read-snap-loop fs slot (fx+ i 1) n (fx+ acc (len (qry/readview-root-cid rv)))))))))
+
 ;; Loop helper for authorized inverted-index tag query over a 100-object Space (20 matching "mars" objects).
 (def- query-tag-loop ((fs FsStore) (idx qry/QueryIndex) (slot i64) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -455,6 +465,7 @@
          (idx-q (qry/os-fs-query-build-index (get (fsstore-spaces st-q) 1)))
          (eq1 (lambda ((v i64) (n i64)) -> bool (fx= v n)))
          (eq20 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 20))))
+         (eq32 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 32))))
          (eq100 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 100))))
          (pos (lambda ((v i64) (n i64)) -> bool (fx> v 0)))
          (be-a (fsstore-backend st-a1))
@@ -477,6 +488,8 @@
                       "space_objects" 100))
          (m9 (measure-op "op9" (lambda ((n i64)) -> i64 (op9-loop (fsstore-backend st-rep) (fsstore-media st-rep) (fsstore-boot-id st-rep) (fsstore-domains st-rep) 0 n 0)) 1 3 100 5000000 12000000 eq100))
          (mq (measure-op "query_tag_100obj" (lambda ((n i64)) -> i64 (query-tag-loop st-q idx-q slot-q 0 n 0)) 200 5 100 50000 150000 eq20))
+         (mvrs (put (measure-op "volatile_read_snap_100obj" (lambda ((n i64)) -> i64 (read-snap-loop st-snap-100 slot-snap-100 0 n 0)) 2000 5 100 1000 3000 eq32)
+                    "space_objects" 100))
          (wear (bench-nor-wear))
          (out (map "native_x86_64_o2"
                    (map "target" "x86-64 -O2"
@@ -485,7 +498,8 @@
                                    "op5_log_read_range_4k" m5 "op6_cold_blob_read_4k" m6
                                    "op7_inline_put_1k" m7 "op8_snapshot_10obj" m8-10
                                    "op8_snapshot_100obj" m8-100 "op9_replay_100x1k" m9)
-                        "query_tag_100obj" mq)
+                        "query_tag_100obj" mq
+                        "volatile_read_snap_100obj" mvrs)
                    "durability_wear" wear)))
     (print (json/stringify out))
     0))
@@ -817,6 +831,7 @@
             (finite-pos-p (num-f64 (get-or sp "hot_read_4k_vs_mem" 0.0)))
             (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_mem" 0.0)))
             (finite-pos-p (num-f64 (get-or sp "snapshot_100obj_vs_wal_read_snap" 0.0)))
+            (finite-pos-p (num-f64 (get-or sp "volatile_read_snap_100obj_vs_wal_read_snap" 0.0)))
             (finite-pos-p (num-f64 (get-or sp "query_tag_100obj_vs_mem" 0.0)))
             (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_wal_sync_normal" 0.0)))
             (finite-pos-p (num-f64 (get-or ds "snapshot_100obj_vs_mem_table_copy" 0.0)))
@@ -954,7 +969,7 @@
       (map "source" src "status" "skipped" "reason" "examples/alien_os/fs_wasm.aln not present")
       (let* ((fsw-bin (sh/path-join tdir "fs_wasm.wasm"))
              (fc (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
-                                    "--wasm-compact" "--wasm-strip" "--caps" "ffi"
+                                    "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--caps" "ffi"
                                     "--no-macro-cache" "--lib-dir" "lib"
                                     "--file" src "--out-obj" fsw-bin) ""))
              (_ (if (fx= (at fc 0) 0) t (error (cat "t3_wasm build failed: " (at fc 1) (at fc 2)))))
@@ -1532,7 +1547,7 @@
     (round2 (f64/ num den))))
 
 ;; Compile and run honest matched-workload SQLite3 rival benchmarks; only missing gcc or libsqlite3 skips.
-(def- run-rivals-vs-sqlite3 ((n-ops (map str any)) (afs-q-ns f64)) -> (map str any) (!io !fs !fs-ro !exec !try)
+(def- run-rivals-vs-sqlite3 ((n-ops (map str any)) (afs-q-ns f64) (afs-vrs-ns f64)) -> (map str any) (!io !fs !fs-ro !exec !try)
   (let* ((gcc-bin (sh/which "gcc"))
          (cd (sh/cwd))
          (c-src (if (null cd) "bench/alien_os/alienfs_rivals_c.c" (sh/path-join cd "bench/alien_os/alienfs_rivals_c.c"))))
@@ -1577,15 +1592,17 @@
                              (sq-wrep (num-f64 (get (get sw "cold_reopen_100x1k") "p50_ns")))
                              (wk (get-or m "wal_dir_kind" "disk"))
                              (q-per-hit (f64/ afs-q-ns 20.0)))
-                        (put (put (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c")
-                                                      "c_flags" "-O3 -std=c11 -lsqlite3")
-                                                 "alienfs_query_tag_100obj_p50_ns" (round2 afs-q-ns))
+                        (put (put (put (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c")
+                                                           "c_flags" "-O3 -std=c11 -lsqlite3")
+                                                      "alienfs_query_tag_100obj_p50_ns" (round2 afs-q-ns))
+                                                 "alienfs_volatile_read_snap_100obj_p50_ns" (round2 afs-vrs-ns))
                                             "method_note"
-                                            (cat "AlienFS runs on 4 KiB sparse RAM backend with SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror AOSB + Proven Access; SQLite3 :memory: runs in-RAM without cryptographic hashing; SQLite3 WAL (synchronous=NORMAL, no per-commit fsync) runs on " wk " with 100 samples each. O(1) snapshot compares AlienFS durable dual-mirror AOSB CoW root pin (includes AOSB write) vs SQLite3 prepared WAL read-mark acquisition (BEGIN / SELECT 1 LIMIT 1 / COMMIT; volatile in-memory read mark, no WAL write). SQLite3 100-row table copy is reported separately under different_semantics_comparisons."))
+                                            (cat "AlienFS runs on 4 KiB sparse RAM backend with SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror AOSB + Proven Access; SQLite3 :memory: runs in-RAM without cryptographic hashing; SQLite3 WAL (synchronous=NORMAL, no per-commit fsync) runs on " wk " with 100 samples each. Both durable dual-mirror AOSB CoW snapshot (snapshot_100obj) and opaque volatile O(1) CoW metadata ReadView pin (volatile_read_snap_100obj, zero media write; rows queried via Root-13/PolicyFloor/Root-9 os-fs-query-exec-on-view) are reported against SQLite3 prepared WAL read-mark acquisition (BEGIN / SELECT 1 LIMIT 1 / COMMIT). SQLite3 100-row table copy is reported separately under different_semantics_comparisons."))
                                        "speedup_vs_sqlite3"
                                        (map "hot_read_4k_vs_mem" (strict-ratio "hot_read_4k_vs_mem" sq-rd afs-rd)
                                             "inline_put_1k_vs_mem" (strict-ratio "inline_put_1k_vs_mem" sq-mput afs-put)
                                             "snapshot_100obj_vs_wal_read_snap" (strict-ratio "snapshot_100obj_vs_wal_read_snap" sq-wsnap afs-sn)
+                                            "volatile_read_snap_100obj_vs_wal_read_snap" (strict-ratio "volatile_read_snap_100obj_vs_wal_read_snap" sq-wsnap afs-vrs-ns)
                                             "query_tag_100obj_vs_mem" (strict-ratio "query_tag_100obj_vs_mem" sq-q afs-q-ns)
                                             "inline_put_1k_vs_wal_sync_normal" (strict-ratio "inline_put_1k_vs_wal_sync_normal" sq-wput afs-put)))
                                   "different_semantics_comparisons"
@@ -1596,9 +1613,9 @@
                                             " ms) vs SQLite3 post-close checkpointed reopen + B-tree integrity_check without cryptographic hashing (" (fmt2 (f64/ sq-wrep 1000000.0)) " ms)")))
                              "gap_analysis"
                              (map "inline_put_1k_vs_mem"
-                                  (cat "Measured live run: op7_inline_put_1k=" (fmt2 (f64/ afs-put 1000.0)) " us (op8 AOSB publish alone=" (fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (fmt2 (f64/ sq-mput 1000.0)) " us; fine-grained sub-phase attribution (3x SHA-256 + Radix-16 Merkle + CRC-32C + commit serialization) unprofiled pending next wave")
+                                  (cat "Measured live run: op7_inline_put_1k=" (fmt2 (f64/ afs-put 1000.0)) " us (op8 dual-mirror AOSB publish=" (fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (fmt2 (f64/ sq-mput 1000.0)) " us and SQLite3 WAL=" (fmt2 (f64/ sq-wput 1000.0)) " us; AlienFS performs 3x SHA-256 (BlobRef leaf + ObjectMeta + SpaceRoot) + AOSLOG1 CRC-32C + 3x 4 KiB CoW page splice + dual-mirror AOSB readback verification.")
                                   "query_tag_100obj_vs_mem"
-                                  (cat "Measured live run: query_tag_100obj=" (fmt2 (f64/ afs-q-ns 1000.0)) " us (" (fmt2 q-per-hit) " ns/hit across 20 matching rows) vs SQLite3 :memory: B-tree index scan=" (fmt2 (f64/ sq-q 1000.0)) " us; inner breakdown (per-row Proven Access + PolicyFloor overlay + HWM taint merge) unprofiled and targeted for next perf wave")))))))))))))))
+                                  (cat "Measured live run: query_tag_100obj=" (fmt2 (f64/ afs-q-ns 1000.0)) " us (" (fmt2 q-per-hit) " ns/hit across 20 matching rows with pre-sorted postings, Root-13 visibility, PolicyFloor overlay, and Root-9 HWM provenance merge) vs unverified SQLite3 :memory: B-tree index scan=" (fmt2 (f64/ sq-q 1000.0)) " us.")))))))))))))))
 
 ;; Run the live gate plus 10 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
 (def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
@@ -1683,7 +1700,8 @@
          (nat-m (get nat-wrap "native_x86_64_o2"))
          (n-ops0 (get nat-m "ops"))
          (afs-q-ns (num-f64 (get (get nat-m "query_tag_100obj") "p50_ns")))
-         (rivals-m (run-rivals-vs-sqlite3 n-ops0 afs-q-ns))
+         (afs-vrs-ns (num-f64 (get (get nat-m "volatile_read_snap_100obj") "p50_ns")))
+         (rivals-m (run-rivals-vs-sqlite3 n-ops0 afs-q-ns afs-vrs-ns))
          (res-m (map "schema" "alienfs-bench-v1"
                      "native_x86_64_o2" (get nat-wrap "native_x86_64_o2")
                      "wasm32_node" wasm-m
