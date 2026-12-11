@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -25,6 +25,7 @@ func alEq(a, b any) (eq bool) {
 	}()
 	return a == b
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -562,6 +563,236 @@ func xaDwaCsMark(evs any, p any, acc any) any {
 		return xaDwcRevOnto(alCons(alCons(p, xaDwcPk(4, 21, 0)), acc), evs)
 	} else {
 		return xaDwaCsMark(alTail(evs), p, alCons(alHead(evs), acc))
+	}
+}
+
+// Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
+// followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
+func xaDwaFfiFindPro(s any, off any, fnlen any, p any) any {
+	if (alWrap((p + 44)) > fnlen) {
+		return nil
+	} else {
+		w := xaDwaWord(s, alWrap((off + p)))
+		if ((w & 4286579711) == 3506439167) {
+			fsz := xaDwaAddsubImm(w)
+			if ((fsz >= 416) && ((fsz & 15) == 0)) {
+				sv := xaDwaFfiScanSaves(s, off, fnlen, alWrap((p + 4)), fsz, 0, 0, nil)
+				if (!(sv == nil)) {
+					return []any{p, fsz, sv}
+				} else {
+					return xaDwaFfiFindPro(s, off, fnlen, alWrap((p + 4)))
+				}
+			} else {
+				return xaDwaFfiFindPro(s, off, fnlen, alWrap((p + 4)))
+			}
+		} else {
+			return xaDwaFfiFindPro(s, off, fnlen, alWrap((p + 4)))
+		}
+	}
+}
+
+// True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`).
+func xaDwaFfiGprP(r any) any {
+	return ((r >= 19) && (r <= 30))
+}
+
+// True when `r` is a C callee-saved AArch64 FPR (`d8..d15`).
+func xaDwaFfiFprP(r any) any {
+	return ((r >= 8) && (r <= 15))
+}
+
+// Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
+// Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
+func xaDwaFfiScanSaves(s any, off any, fnlen any, p any, fsz any, gmask any, fmask any, acc any) any {
+	if ((gmask == 4095) && (fmask == 255)) {
+		return reverse(acc)
+	} else if (alWrap((p + 4)) >= fnlen) {
+		return nil
+	} else {
+		w := xaDwaWord(s, alWrap((off + p)))
+		hi := (w & 4290773984)
+		rt := (w & 31)
+		rt2 := (alShr(w, 10) & 31)
+		p1 := alWrap((p + 4))
+		if ((hi == 2835350496) && alTruthy(xaDwaFfiGprP(rt)) && alTruthy(xaDwaFfiGprP(rt2))) {
+			so := alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7)))
+			s1 := alWrap((fsz - so))
+			s2 := alWrap((fsz - alWrap((so + 8))))
+			if ((s2 > 0) && ((s1 & 7) == 0)) {
+				return xaDwaFfiScanSaves(
+					s,
+					off,
+					fnlen,
+					p1,
+					fsz,
+					(gmask | (alWrap(alShl(1, alWrap((rt - 19)))) | alWrap(alShl(1, alWrap((rt2 - 19)))))),
+					fmask,
+					alCons(alCons(p1, alCons(rt2, s2)), alCons(alCons(p1, alCons(rt, s1)), acc)),
+				)
+			} else {
+				return nil
+			}
+		} else if ((hi == 1828717536) && alTruthy(xaDwaFfiFprP(rt)) && alTruthy(xaDwaFfiFprP(rt2))) {
+			so := alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7)))
+			s1 := alWrap((fsz - so))
+			s2 := alWrap((fsz - alWrap((so + 8))))
+			if ((s2 > 0) && ((s1 & 7) == 0)) {
+				return xaDwaFfiScanSaves(
+					s,
+					off,
+					fnlen,
+					p1,
+					fsz,
+					gmask,
+					(fmask | (alWrap(alShl(1, alWrap((rt - 8)))) | alWrap(alShl(1, alWrap((rt2 - 8)))))),
+					alCons(alCons(p1, alCons(alWrap((64 + rt2)), s2)), alCons(alCons(p1, alCons(alWrap((64 + rt)), s1)), acc)),
+				)
+			} else {
+				return nil
+			}
+		} else if ((hi == 4177527776) && alTruthy(xaDwaFfiGprP(rt))) {
+			slot := alWrap((fsz - alWrap((8 * (alShr(w, 10) & 4095)))))
+			if ((slot > 0) && ((slot & 7) == 0)) {
+				return xaDwaFfiScanSaves(
+					s,
+					off,
+					fnlen,
+					p1,
+					fsz,
+					(gmask | alWrap(alShl(1, alWrap((rt - 19))))),
+					fmask,
+					alCons(alCons(p1, alCons(rt, slot)), acc),
+				)
+			} else {
+				return nil
+			}
+		} else if ((hi == 4244636640) && alTruthy(xaDwaFfiFprP(rt))) {
+			slot := alWrap((fsz - alWrap((8 * (alShr(w, 10) & 4095)))))
+			if ((slot > 0) && ((slot & 7) == 0)) {
+				return xaDwaFfiScanSaves(
+					s,
+					off,
+					fnlen,
+					p1,
+					fsz,
+					gmask,
+					(fmask | alWrap(alShl(1, alWrap((rt - 8))))),
+					alCons(alCons(p1, alCons(alWrap((64 + rt)), slot)), acc),
+				)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
+// Returns ascending `(after-off . dwreg)` list or nil.
+func xaDwaFfiScanLoads(s any, off any, p any, acc any) any {
+	if (p < 0) {
+		return acc
+	} else {
+		w := xaDwaWord(s, alWrap((off + p)))
+		hi := (w & 4290773984)
+		rt := (w & 31)
+		rt2 := (alShr(w, 10) & 31)
+		p1 := alWrap((p + 4))
+		if ((hi == 2839544800) && alTruthy(xaDwaFfiGprP(rt)) && alTruthy(xaDwaFfiGprP(rt2))) {
+			return xaDwaFfiScanLoads(s, off, alWrap((p - 4)), alCons(alCons(p1, rt), alCons(alCons(p1, rt2), acc)))
+		} else if ((hi == 1832911840) && alTruthy(xaDwaFfiFprP(rt)) && alTruthy(xaDwaFfiFprP(rt2))) {
+			return xaDwaFfiScanLoads(
+				s,
+				off,
+				alWrap((p - 4)),
+				alCons(alCons(p1, alWrap((64 + rt))), alCons(alCons(p1, alWrap((64 + rt2))), acc)),
+			)
+		} else if ((hi == 4181722080) && alTruthy(xaDwaFfiGprP(rt))) {
+			return xaDwaFfiScanLoads(s, off, alWrap((p - 4)), alCons(alCons(p1, rt), acc))
+		} else if ((hi == 4248830944) && alTruthy(xaDwaFfiFprP(rt))) {
+			return xaDwaFfiScanLoads(s, off, alWrap((p - 4)), alCons(alCons(p1, alWrap((64 + rt))), acc))
+		} else {
+			return acc
+		}
+	}
+}
+
+// Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
+func xaDwaFfiEmitOff(r any, slot any, ops any) any {
+	f := alWrap(alDiv(slot, 8))
+	if (r < 64) {
+		return xaDwcUleb(f, alCons((128 | r), ops))
+	} else {
+		return xaDwcUleb(f, xaDwcUleb(r, alCons(5, ops)))
+	}
+}
+
+// Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
+func xaDwaFfiEmitRes(r any, ops any) any {
+	if (r < 64) {
+		return alCons((192 | r), ops)
+	} else {
+		return xaDwcUleb(r, alCons(6, ops))
+	}
+}
+
+// Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`.
+func xaDwaFfiEmitSaves(saves any, loc any, ops any) any {
+	if (saves == nil) {
+		return alCons(loc, ops)
+	} else {
+		sv := alHead(saves)
+		p := alHead(sv)
+		ops1 := xaDwaFfiEmitOff(
+			alHead(alTail(sv)),
+			alTail(alTail(sv)),
+			xaDwcEmitAdvance(alShr(alWrap((p - loc)), 2), ops),
+		)
+		return xaDwaFfiEmitSaves(alTail(saves), p, ops1)
+	}
+}
+
+// Emit restore rows `(off . dwreg)` onto `(loc . ops)`.
+func xaDwaFfiEmitLoads(loads any, loc any, ops any) any {
+	if (loads == nil) {
+		return alCons(loc, ops)
+	} else {
+		ld := alHead(loads)
+		p := alHead(ld)
+		ops1 := xaDwaFfiEmitRes(alTail(ld), xaDwcEmitAdvance(alShr(alWrap((p - loc)), 2), ops))
+		return xaDwaFfiEmitLoads(alTail(loads), p, ops1)
+	}
+}
+
+// Reversed CFI instructions for an AArch64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+func xaDwaFfiFnOps(s any, off any, fnlen any) any {
+	if ((fnlen < 96) || (!((fnlen & 3) == 0))) {
+		return nil
+	} else {
+		pro := xaDwaFfiFindPro(s, off, fnlen, 0)
+		if (pro == nil) {
+			return nil
+		} else {
+			p0 := alAt(pro, 0)
+			fsz := alAt(pro, 1)
+			saves := alAt(pro, 2)
+			addP := alWrap((fnlen - 8))
+			wAdd := xaDwaWord(s, alWrap((off + addP)))
+			wRet := xaDwaWord(s, alWrap((off + alWrap((fnlen - 4)))))
+			epiOk := ((wRet == 3596551104) && ((wAdd & 4286579711) == 2432697343) && (xaDwaAddsubImm(wAdd) == fsz))
+			loads := func() any { if alTruthy(epiOk) { return xaDwaFfiScanLoads(s, off, alWrap((addP - 4)), nil) }; return nil }()
+			if (loads == nil) {
+				return nil
+			} else {
+				p1 := alWrap((p0 + 4))
+				o0 := xaDwcUleb(fsz, alCons(14, xaDwcEmitAdvance(alShr(p1, 2), nil)))
+				r1 := xaDwaFfiEmitSaves(saves, p1, o0)
+				r2 := xaDwaFfiEmitLoads(loads, alHead(r1), alTail(r1))
+				pEnd := alWrap((addP + 4))
+				return xaDwcUleb(0, alCons(14, xaDwcEmitAdvance(alShr(alWrap((pEnd - alHead(r2))), 2), alTail(r2))))
+			}
+		}
 	}
 }
 

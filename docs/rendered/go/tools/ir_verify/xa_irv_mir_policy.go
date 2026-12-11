@@ -1603,7 +1603,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_fd_write_ptr") ||
 			alEqual(nm, "rt_b_strbuf_push_backref") ||
 			alEqual(nm, "rt_b_secret_slot_hmac_into") ||
-			alEqual(nm, "rt_b_secret_slot_hkdf_iv12")) {
+			alEqual(nm, "rt_b_secret_slot_hkdf_iv12") ||
+			alEqual(nm, "rt_b_secret_slot_slice")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_string_ref") ||
 			alEqual(nm, "rt_b_string_join") ||
@@ -1616,6 +1617,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_slice_eq") ||
 			alEqual(nm, "rt_b_secret_slot_aes128_ecb") ||
 			alEqual(nm, "rt_b_secret_slot_ct_eq") ||
+			alEqual(nm, "rt_b_secret_slot_concat") ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_"))) {
 			return 2
 		} else if (alEqual(nm, "rt_b_symbolp") ||
@@ -1646,6 +1648,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_secret_slot_from_bytes") ||
 			alEqual(nm, "rt_b_secret_slot_random") ||
 			alEqual(nm, "rt_b_secret_slot_len") ||
+			alEqual(nm, "rt_b_secret_slot_live_p") ||
 			alEqual(nm, "rt_b_secret_slot_wipe") ||
 			alEqual(nm, "rt_b_strbuf_len") ||
 			alEqual(nm, "rt_b_strbuf_to_str") ||

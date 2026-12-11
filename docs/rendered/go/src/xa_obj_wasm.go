@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 195 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1772,18 +1772,28 @@ func xaObjWasmPpDbgOffs(ds any, total any, acc any) any {
 	}
 }
 
-// Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
-func xaObjWasmPpFixDbg(rev any, remap any, lmap any, out any, tlen any, ds any) any {
+// Like `xa-obj-wasm-pp-fix`, returning `(list forward-bytes exact-dbg-rows (cons total-bytes local-uses-map))`
+// with zero `(dbg src)` markers left in bytes and exact `(op tlen-start tlen-end)` access spans per final local.
+func xaObjWasmPpFixDbg(rev any, remap any, lmap any, out any, tlen any, ds any, luse any) any {
 	if (rev == nil) {
-		return alCons(out, xaObjWasmPpDbgOffs(ds, tlen, nil))
+		return []any{out, xaObjWasmPpDbgOffs(ds, tlen, nil), alCons(tlen, luse)}
 	} else if pairp(alHead(rev)) {
 		x := alHead(rev)
 		if alEq(alHead(x), alSym("dbg")) {
-			return xaObjWasmPpFixDbg(alTail(rev), remap, lmap, out, tlen, alCons(alCons(tlen, nth(1, x)), ds))
+			return xaObjWasmPpFixDbg(
+				alTail(rev),
+				remap,
+				lmap,
+				out,
+				tlen,
+				alCons(alCons(tlen, nth(1, x)), ds),
+				luse,
+			)
 		} else {
+			isLoc := alEq(alHead(x), alSym("loc"))
 			v := nth(2, x)
 			n := func() any {
-				if alEq(alHead(x), alSym("loc")) {
+				if alTruthy(isLoc) {
 					l := alGet(lmap, v)
 					if (l == nil) {
 						return v
@@ -1795,17 +1805,28 @@ func xaObjWasmPpFixDbg(rev any, remap any, lmap any, out any, tlen any, ds any) 
 				}
 			}()
 			ub := xaObjWasmUleb(n, nil)
+			tlen1 := alWrap((tlen + alWrap((1 + xaObjWasmLen(ub)))))
+			luse1 := func() any { if alTruthy(isLoc) { return alPut(luse, n, alCons([]any{nth(1, x), tlen1, tlen}, alGet(luse, n))) }; return luse }()
 			return xaObjWasmPpFixDbg(
 				alTail(rev),
 				remap,
 				lmap,
 				alCons(nth(1, x), xaObjWasmPpRevcat(ub, out)),
-				alWrap((tlen + alWrap((1 + xaObjWasmLen(ub))))),
+				tlen1,
 				ds,
+				luse1,
 			)
 		}
 	} else {
-		return xaObjWasmPpFixDbg(alTail(rev), remap, lmap, alCons(alHead(rev), out), alWrap((tlen + 1)), ds)
+		return xaObjWasmPpFixDbg(
+			alTail(rev),
+			remap,
+			lmap,
+			alCons(alHead(rev), out),
+			alWrap((tlen + 1)),
+			ds,
+			luse,
+		)
 	}
 }
 
@@ -2037,15 +2058,15 @@ func xaObjWasmPpKeepDbg(fs any, i any, seen any, remap any, acc any, dacc any, l
 		return xaObjWasmPpKeepDbg(alTail(fs), alWrap((i + 1)), seen, remap, acc, dacc, lacc)
 	} else {
 		f := alHead(fs)
-		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
+		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil, map[any]any{})
 		return xaObjWasmPpKeepDbg(
 			alTail(fs),
 			alWrap((i + 1)),
 			seen,
 			remap,
-			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
-			alCons(alTail(fxr), dacc),
-			alCons(nth(4, f), lacc),
+			alCons([]any{nth(0, f), nth(1, f), nth(0, fxr)}, acc),
+			alCons(nth(1, fxr), dacc),
+			alCons(alCons(nth(4, f), nth(2, fxr)), lacc),
 		)
 	}
 }
@@ -2056,13 +2077,13 @@ func xaObjWasmPpHotKeepDbg(es any, remap any, acc any, dacc any, lacc any) any {
 		return []any{reverse(acc), reverse(dacc), reverse(lacc)}
 	} else {
 		f := alTail(alTail(alHead(es)))
-		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
+		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil, map[any]any{})
 		return xaObjWasmPpHotKeepDbg(
 			alTail(es),
 			remap,
-			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
-			alCons(alTail(fxr), dacc),
-			alCons(nth(4, f), lacc),
+			alCons([]any{nth(0, f), nth(1, f), nth(0, fxr)}, acc),
+			alCons(nth(1, fxr), dacc),
+			alCons(alCons(nth(4, f), nth(2, fxr)), lacc),
 		)
 	}
 }
@@ -2129,7 +2150,7 @@ func xaObjWasmDwFl(nm any, lmap any) any {
 	}
 }
 
-// Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+// Build DWARF subprogram records `(list name file line low sz stmts lmap luse)` for resolved user functions.
 // local
 func xaObjWasmDwSubs(spans any, names any, drows any, lmaps any, userSet any, lmap any, idx any, acc any) any {
 	if (spans == nil) {
@@ -2140,7 +2161,9 @@ func xaObjWasmDwSubs(spans any, names any, drows any, lmaps any, userSet any, lm
 		sz := alTail(sp)
 		nm := func() any { if pairp(names) { return alHead(names) }; return nil }()
 		stmts := func() any { if pairp(drows) { return alHead(drows) }; return nil }()
-		lm := func() any { if pairp(lmaps) { return alHead(lmaps) }; return nil }()
+		lmRec := func() any { if pairp(lmaps) { return alHead(lmaps) }; return nil }()
+		lm := func() any { if pairp(lmRec) { return alHead(lmRec) }; return nil }()
+		luse := func() any { if pairp(lmRec) { return alTail(lmRec) }; return nil }()
 		fl := func() any { if ((!(alGet(userSet, idx) == nil)) && stringp(nm) && (sz > 0)) { return xaObjWasmDwFl(nm, lmap) }; return nil }()
 		return xaObjWasmDwSubs(
 			alTail(spans),
@@ -2150,7 +2173,7 @@ func xaObjWasmDwSubs(spans any, names any, drows any, lmaps any, userSet any, lm
 			userSet,
 			lmap,
 			alWrap((idx + 1)),
-			func() any { if (fl == nil) { return acc }; return alCons([]any{nm, alHead(fl), alTail(fl), low, sz, stmts, lm}, acc) }(),
+			func() any { if (fl == nil) { return acc }; return alCons([]any{nm, alHead(fl), alTail(fl), low, sz, stmts, lm, luse}, acc) }(),
 		)
 	}
 }
@@ -2334,6 +2357,15 @@ func xaObjWasmDwAbbrev() any {
 				11,
 				73,
 				19,
+				0,
+				0,
+				13,
+				11,
+				1,
+				17,
+				1,
+				18,
+				6,
 				0,
 				0,
 				0,
@@ -2565,9 +2597,190 @@ func xaObjWasmDwVty(vty any, lvt any) any {
 	}
 }
 
-// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+// Earliest statement relative offset `ro` in `stmts` matching `(f . l)` within `[0, sz)`, or nil.
 // local
-func xaObjWasmDwVarDies(dlocs any, vmap any, lvt any, lmap any, np any, tyMap any, seen any, st any, acc any) any {
+func xaObjWasmDwDeclRel(stmts any, f any, l any, sz any) any {
+	if (stmts == nil) {
+		return nil
+	} else {
+		r := alHead(stmts)
+		ro := alHead(r)
+		src := alTail(r)
+		if ((ro >= 0) && (ro < sz) && (xaDwsSrcFile(src) == f) && (xaDwsSrcLine(src) == l)) {
+			return ro
+		} else {
+			return xaObjWasmDwDeclRel(alTail(stmts), f, l, sz)
+		}
+	}
+}
+
+// Count defining `local.set` (33) / `local.tee` (34) records in `recs`.
+// local
+func xaObjWasmDwDefCount(recs any, cnt any) any {
+	if (recs == nil) {
+		return cnt
+	} else {
+		op := nth(0, alHead(recs))
+		return xaObjWasmDwDefCount(
+			alTail(recs),
+			func() any { if ((op == 33) || (op == 34)) { return alWrap((cnt + 1)) }; return cnt }(),
+		)
+	}
+}
+
+// Extract `(list def-end last-end next-redef-start-or-nil)` for the first definition of a Wasm local at/after
+// `min-rel` in ascending `(op tlen1 tlen)` records `recs`, stopping before any subsequent redefinition (slot reuse).
+// local
+func xaObjWasmDwLspanFrom(recs any, total any, minRel any, defEnd any, lastEnd any) any {
+	if (recs == nil) {
+		if numberp(defEnd) {
+			return []any{defEnd, lastEnd, nil}
+		} else {
+			return nil
+		}
+	} else {
+		r := alHead(recs)
+		op := nth(0, r)
+		ost := alWrap((total - nth(1, r)))
+		oend := alWrap((total - nth(2, r)))
+		isDef := ((op == 33) || (op == 34))
+		if (defEnd == nil) {
+			if (alTruthy(isDef) && (ost >= minRel)) {
+				return xaObjWasmDwLspanFrom(alTail(recs), total, minRel, oend, oend)
+			} else {
+				return xaObjWasmDwLspanFrom(alTail(recs), total, minRel, nil, nil)
+			}
+		} else if alTruthy(isDef) {
+			return []any{defEnd, lastEnd, ost}
+		} else {
+			return xaObjWasmDwLspanFrom(alTail(recs), total, minRel, defEnd, oend)
+		}
+	}
+}
+
+// Earliest statement offset `ro` in `stmts` at/after `bound` (strictly after when `strict`) within `sz`, else `sz`.
+// local
+func xaObjWasmDwNextStmt(stmts any, bound any, strict any, sz any) any {
+	if (stmts == nil) {
+		return sz
+	} else {
+		ro := alHead(alHead(stmts))
+		if ((ro <= sz) &&
+			alTruthy(func() any { if alTruthy(strict) { return (ro > bound) }; return (ro >= bound) }())) {
+			return ro
+		} else {
+			return xaObjWasmDwNextStmt(alTail(stmts), bound, strict, sz)
+		}
+	}
+}
+
+// Clamp upper relative bound `hi` before any instruction in `recs` starting at/after `bound`.
+// local
+func xaObjWasmDwClampRecs(recs any, total any, bound any, strict any, hi any) any {
+	if (recs == nil) {
+		return hi
+	} else {
+		ost := alWrap((total - nth(1, alHead(recs))))
+		if ((ost < hi) &&
+			alTruthy(func() any { if alTruthy(strict) { return (ost > bound) }; return (ost >= bound) }())) {
+			return xaObjWasmDwClampRecs(alTail(recs), total, bound, strict, ost)
+		} else {
+			return xaObjWasmDwClampRecs(alTail(recs), total, bound, strict, hi)
+		}
+	}
+}
+
+// Clamp `hi` before any post-inner access to another local (outer or sibling) sharing the same source name.
+// local
+func xaObjWasmDwClampOthers(fins any, fin any, luseM any, total any, bound any, strict any, hi any) any {
+	if (fins == nil) {
+		return hi
+	} else {
+		ofin := alHead(fins)
+		hi1 := func() any { if (ofin == fin) { return hi }; return xaObjWasmDwClampRecs(alGet(luseM, ofin), total, bound, strict, hi) }()
+		return xaObjWasmDwClampOthers(alTail(fins), fin, luseM, total, bound, strict, hi1)
+	}
+}
+
+// Compute exact non-overlapping `[lo-rel, hi-rel)` lexical-block span for shadowed local `fin` declared at `(f . l)`,
+// handling Wasm local-slot reuse across siblings and failing closed (nil) when unanchorable.
+// local
+func xaObjWasmDwShadowSpan(fin any, f any, l any, sameFins any, luse any, stmts any, sz any) any {
+	if ((!pairp(luse)) || (!mapp(alTail(luse)))) {
+		return nil
+	} else {
+		total := alHead(luse)
+		luseM := alTail(luse)
+		recs := alGet(luseM, fin)
+		drel := xaObjWasmDwDeclRel(stmts, f, l, sz)
+		minRel := func() any {
+			if numberp(drel) {
+				return drel
+			} else if (xaObjWasmDwDefCount(recs, 0) == 1) {
+				return 0
+			} else {
+				return -1
+			}
+		}()
+		if (minRel < 0) {
+			return nil
+		} else {
+			sp := xaObjWasmDwLspanFrom(recs, total, minRel, nil, nil)
+			if (sp == nil) {
+				return nil
+			} else {
+				defEnd := nth(0, sp)
+				lastEnd := nth(1, sp)
+				redef := nth(2, sp)
+				strict := (lastEnd == defEnd)
+				hi0 := xaObjWasmDwNextStmt(stmts, lastEnd, strict, sz)
+				hi1 := func() any { if (numberp(redef) && (redef < hi0)) { return redef }; return hi0 }()
+				hi := xaObjWasmDwClampOthers(sameFins, fin, luseM, total, lastEnd, strict, hi1)
+				if ((defEnd >= 0) && (hi > defEnd) && (hi <= sz)) {
+					return alCons(defEnd, hi)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Collect `var-name -> list-of-final-local-indices` across all live entries of `dlocs`.
+// local
+func xaObjWasmDwNameFins(dlocs any, vmap any, lmap any, np any, m any) any {
+	if (dlocs == nil) {
+		return m
+	} else {
+		d := alHead(dlocs)
+		vnm := alAt(d, 0)
+		ssa := alAt(d, 2)
+		pre := func() any { if mapp(vmap) { return alGet(vmap, ssa) }; return nil }()
+		fin := func() any {
+			if (!numberp(pre)) {
+				return nil
+			} else if (pre < np) {
+				return pre
+			} else if mapp(lmap) {
+				return alGet(lmap, pre)
+			} else {
+				return nil
+			}
+		}()
+		return xaObjWasmDwNameFins(
+			alTail(dlocs),
+			vmap,
+			lmap,
+			np,
+			func() any { if (fin == nil) { return m }; return alPut(m, vnm, alCons(fin, alGet(m, vnm))) }(),
+		)
+	}
+}
+
+// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`, wrapping shadowed inner
+// bindings in exact PC-scoped `DW_TAG_lexical_block` DIEs (abbrev 13): `(bytes . st1)`.
+// local
+func xaObjWasmDwVarDies(dlocs any, vmap any, lvt any, lmap any, luse any, np any, tyMap any, stmts any, low any, sz any, nameFins any, seen any, st any, acc any) any {
 	if (dlocs == nil) {
 		return alCons(xaDwJoin(reverse(acc)), st)
 	} else {
@@ -2588,36 +2801,94 @@ func xaObjWasmDwVarDies(dlocs any, vmap any, lvt any, lmap any, np any, tyMap an
 				return nil
 			}
 		}()
-		if ((fin == nil) || alHas(seen, vnm)) {
-			return xaObjWasmDwVarDies(alTail(dlocs), vmap, lvt, lmap, np, tyMap, seen, st, acc)
-		} else {
-			sr := xaDwStrtabAdd(vnm, st)
-			f := func() any { if numberp(dsrc) { return xaDwsSrcFile(dsrc) }; return 1 }()
-			l := func() any { if numberp(dsrc) { return xaDwsSrcLine(dsrc) }; return 1 }()
-			tk := xaObjWasmDwVty(vty, func() any { if mapp(lvt) { return alGet(lvt, ssa) }; return nil }())
-			t0 := alGet(tyMap, tk)
-			ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
-			die := xaDwJoin(
-				[]any{
-					xaDwU8(6),
-					xaDwU32(alHead(sr)),
-					xaDwUleb(func() any { if (f > 0) { return f }; return 1 }()),
-					xaDwUleb(func() any { if (l > 0) { return l }; return 1 }()),
-					xaDwU32(ty),
-					xaObjWasmDwLocExpr(fin),
-				},
-			)
+		if (fin == nil) {
 			return xaObjWasmDwVarDies(
 				alTail(dlocs),
 				vmap,
 				lvt,
 				lmap,
+				luse,
 				np,
 				tyMap,
-				alPut(seen, vnm, true),
-				alTail(sr),
-				alCons(die, acc),
+				stmts,
+				low,
+				sz,
+				nameFins,
+				seen,
+				st,
+				acc,
 			)
+		} else {
+			f0 := func() any { if numberp(dsrc) { return xaDwsSrcFile(dsrc) }; return 1 }()
+			l0 := func() any { if numberp(dsrc) { return xaDwsSrcLine(dsrc) }; return 1 }()
+			f := func() any { if (f0 > 0) { return f0 }; return 1 }()
+			l := func() any { if (l0 > 0) { return l0 }; return 1 }()
+			shadP := alHas(seen, vnm)
+			sp := func() any { if (alTruthy(shadP) && (sz > 0)) { return xaObjWasmDwShadowSpan(fin, f, l, alGet(nameFins, vnm), luse, stmts, sz) }; return nil }()
+			if (alTruthy(shadP) && (sp == nil)) {
+				return xaObjWasmDwVarDies(
+					alTail(dlocs),
+					vmap,
+					lvt,
+					lmap,
+					luse,
+					np,
+					tyMap,
+					stmts,
+					low,
+					sz,
+					nameFins,
+					seen,
+					st,
+					acc,
+				)
+			} else {
+				sr := xaDwStrtabAdd(vnm, st)
+				tk := xaObjWasmDwVty(vty, func() any { if mapp(lvt) { return alGet(lvt, ssa) }; return nil }())
+				t0 := alGet(tyMap, tk)
+				ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
+				vdie := xaDwJoin(
+					[]any{
+						xaDwU8(6),
+						xaDwU32(alHead(sr)),
+						xaDwUleb(f),
+						xaDwUleb(l),
+						xaDwU32(ty),
+						xaObjWasmDwLocExpr(fin),
+					},
+				)
+				die := func() any {
+					if alTruthy(shadP) {
+						return xaDwJoin(
+							[]any{
+								xaDwU8(13),
+								xaDwU32(alWrap((low + alHead(sp)))),
+								xaDwU32(alWrap((alTail(sp) - alHead(sp)))),
+								vdie,
+								xaDwU8(0),
+							},
+						)
+					} else {
+						return vdie
+					}
+				}()
+				return xaObjWasmDwVarDies(
+					alTail(dlocs),
+					vmap,
+					lvt,
+					lmap,
+					luse,
+					np,
+					tyMap,
+					stmts,
+					low,
+					sz,
+					nameFins,
+					alPut(seen, vnm, true),
+					alTail(sr),
+					alCons(die, acc),
+				)
+			}
 		}
 	}
 }
@@ -2632,7 +2903,9 @@ func xaObjWasmDwSubDies(subs any, funs any, ftypes any, dbgVmaps any, inlm any, 
 		nm := nth(0, s)
 		low := nth(3, s)
 		sz := nth(4, s)
+		stmts := nth(5, s)
 		lmap := nth(6, s)
+		luse := nth(7, s)
 		sr := xaDwStrtabAdd(nm, st)
 		vmr := func() any { if mapp(dbgVmaps) { return alGet(dbgVmaps, nm) }; return nil }()
 		pv := func() any { if vecp(vmr) { return alAt(vmr, 2) }; return nil }()
@@ -2640,6 +2913,7 @@ func xaObjWasmDwSubDies(subs any, funs any, ftypes any, dbgVmaps any, inlm any, 
 		pnames := func() any { if ((!(funs == nil)) && (np > 0)) { return xaDwlParams(xaSbGetVal(nm, funs)) }; return nil }()
 		pr := func() any { if (pnames == nil) { return alCons("", alTail(sr)) }; return xaObjWasmDwParamDies(pnames, pv, 0, tyMap, alTail(sr), nil) }()
 		dlocs := func() any { if (vecp(vmr) && (alLen(vmr) > 3)) { return alAt(vmr, 3) }; return nil }()
+		nfins := func() any { if (dlocs == nil) { return nil }; return xaObjWasmDwNameFins(dlocs, alAt(vmr, 0), lmap, np, map[any]any{}) }()
 		vr := func() any {
 			if (dlocs == nil) {
 				return alCons("", alTail(pr))
@@ -2649,8 +2923,13 @@ func xaObjWasmDwSubDies(subs any, funs any, ftypes any, dbgVmaps any, inlm any, 
 					alAt(vmr, 0),
 					alAt(vmr, 1),
 					lmap,
+					luse,
 					np,
 					tyMap,
+					stmts,
+					low,
+					sz,
+					nfins,
 					map[any]any{},
 					alTail(pr),
 					nil,
