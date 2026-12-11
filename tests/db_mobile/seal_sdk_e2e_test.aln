@@ -27,7 +27,7 @@
          (exe (sh/path-join wd "c_core_seal_e2e"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir
-                                 "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
+                                 "--file" (sh/path-join root "lib/db_mobile/profile_full_native.aln")
                                  "--out-obj" core-obj) ""))
          (rc2 (if (fx= (at rc1 0) 0)
                 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"

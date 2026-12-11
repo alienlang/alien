@@ -3,11 +3,13 @@
 (import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
 (import db_mobile.step_open :as sopen)
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
+(import db_mobile.ffi_slot :as sl)
 (import db_mobile.ffi_lib :as flib)
 (import db_mobile.ffi_ext_native :as fext)
 (import db_mobile.ffi_serve_native :as srv)
@@ -21,12 +23,18 @@
   (let ((out (fstep/full-step-raw st raw)))
     (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
 
+;; Trusted one-use C host verification of `(TC, slot_tok, db_incarnation_id, pending_import_id)` before wrap.
+(extern-c host-vec-consume-bind "adm_host_vec_consume_pending_bind"
+          ((slot-tok i64) (inc-id i64) (meta-ptr c-ptr) (meta-len i64)) -> i32)
+
 ;; Return the compiled profile level (3 = full).
 (def adm-profile-level () -> i64 (sc/PROFILE-FULL))
 
-;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN (with vector heap fallback).
 (def adm-serve-loop ((ctx int)) -> i64 !ffi
-  (srv/native-adm-serve-loop ctx full-init-cb full-step-cb))
+  (srv/native-adm-serve-loop-vec ctx full-init-cb full-step-cb fstep/full-state-bind-inc
+                                 full-owner-inc-cb full-vec-reopen-cb full-vec-rebuild-cb
+                                 full-vec-drop-cb fstep/full-vec-export-admh-with-state))
 
 ;; Open a per-thread R1 handle for the full profile; returns handle > 0 or ABI error.
 (def adm-open-r1 () -> i64 !ffi
@@ -48,9 +56,43 @@
 (def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
   (loc/fast-range-body (sstep/searchstate-core (fstep/fullstate-search st)) tid lo hi lim))
 
+;; Zero-GC read-only arena fast path for `OP-VECTOR-SEARCH` (returns `rlen > 0` on hit, or `-999` to fall back).
+(def- try-fast-vec-search-into ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (if (or (not (fixnump h)) (not (fixnump req-len)) (not (fixnump cap))
+          (fx< req-len (pr/ADMP-MIN-BYTES)) (fx> req-len (pr/ADMQ-MAX-BYTES))
+          (fx< cap (pr/ADMP-MIN-BYTES)) (ffi-ptr-null? req-ptr) (ffi-ptr-null? dst))
+    -999
+    (let ((slot (ffi-handle-get h)))
+      (if (or (null slot) (not (fx= (sl/ffislot-state slot) (sl/ADM-SLOT-IDLE))))
+        -999
+        (let* ((st (sl/ffislot-payload slot))
+               (c (sstep/searchstate-core (fstep/fullstate-search st))))
+          (if (or (not (fx= (core/corestate-phase c) (core/PHASE-READY)))
+                  (ss/r2extstate-ckpt-active (core/corestate-r2 c))
+                  (not (null (core/corestate-last-dropped-pks c))))
+            -999
+            (with-arena
+              (let ((hdr16 (ffi-read-str req-ptr 16)))
+                (if (or (not (equal (sub hdr16 0 4) "ADMQ"))
+                        (not (fx= (bytes-u32-at hdr16 12) (pr/OP-VECTOR-SEARCH))))
+                  -999
+                  (let* ((raw (ffi-read-str req-ptr req-len))
+                         (out (fstep/full-step-raw st raw))
+                         (resp (fstep/fullstepout-resp out))
+                         (rlen (len resp)))
+                    (if (or (fstep/fullstepout-poisoned out)
+                            (fx< rlen (pr/ADMP-MIN-BYTES))
+                            (fx> rlen (pr/ADMR-MAX-BYTES))
+                            (fx< cap rlen))
+                      -999
+                      (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
+
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-exec-into h req-ptr req-len dst cap full-step-cb))
+  (let ((fast (try-fast-vec-search-into h req-ptr req-len dst cap)))
+    (if (fx> fast 0)
+      fast
+      (flib/r1-adm-exec-into h req-ptr req-len dst cap full-step-cb))))
 
 ;; Direct read-only point PK lookup on per-thread R1 handle h; writes raw Mv [found, row-or-null] into dst.
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
@@ -78,9 +120,15 @@
          (st1 (fstep/full-state-with-search st ss1)))
     (cons st1 (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
 
-;; Owner-incarnation predicate verifying `inc-id` matches `FullState.owner-inc-id`.
-(def- full-owner-inc-cb ((st fstep/FullState) (inc-id i64)) -> bool
-  (and (fx> inc-id 0) (fx= (fstep/fullstate-owner-inc-id st) inc-id)))
+;; Owner-incarnation + non-duplicate `import-id` predicate verified BEFORE `ffi-handle-take` or `ffi-ext-bytes-wrap`.
+(def- full-owner-inc-cb ((st fstep/FullState) (inc-id i64) (imp-id str)) -> bool
+  (and (fx> inc-id 0)
+       (fx= (fstep/fullstate-owner-inc-id st) inc-id)
+       (not (fstep/full-state-has-import-id-p st imp-id))))
+
+;; Trusted one-use host token-owner verification callback invoked BEFORE `ffi-handle-take` or `ffi-ext-bytes-wrap`.
+(def- full-verify-tok-cb ((slot-tok i64) (inc-id i64) (meta-ptr int) (meta-len i64)) -> bool !ffi
+  (fx= (host-vec-consume-bind slot-tok inc-id meta-ptr meta-len) 1))
 
 ;; Vector reopen callback bridging `r1-adm-vec-reopen-{ext,heap}` to `full-vec-reopen-ext`.
 (def- full-vec-reopen-cb ((st fstep/FullState) (sid i64) (tid i64) (mb i64) (fl i64)
@@ -112,7 +160,8 @@
 
 ;; Attach a host-mapped standalone `ADMH v1` vector view on per-thread R1 full handle h.
 (def adm-vec-reopen-ext-r1 ((h int) (meta-ptr int) (meta-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
-  (fext/r1-adm-vec-reopen-ext h meta-ptr meta-len slot-tok dst cap full-owner-inc-cb full-vec-reopen-cb))
+  (fext/r1-adm-vec-reopen-ext h meta-ptr meta-len slot-tok dst cap
+                              full-owner-inc-cb full-verify-tok-cb full-vec-reopen-cb))
 
 ;; Attach a heap-backed standalone `ADMH v1` vector view (up to 64 MiB) on per-thread R1 full handle h.
 (def adm-vec-reopen-heap-r1 ((h int) (meta-ptr int) (meta-len int) (raw-ptr int) (raw-len int)
@@ -129,7 +178,7 @@
 
 ;; Export raw certified `ADMH v1` snapshot bytes (up to 64 MiB) for vector sidecar `sid` into dst[0..cap).
 (def adm-vec-export-r1 ((h int) (sid int) (dst int) (cap int)) -> i64 !ffi
-  (fext/r1-adm-vec-export h sid dst cap fstep/full-vec-export-admh))
+  (fext/r1-adm-vec-export h sid dst cap fstep/full-vec-export-admh-with-state))
 
 ;; Close and free per-thread R1 handle h.
 (def adm-close-r1 ((h int)) -> i64 !ffi
