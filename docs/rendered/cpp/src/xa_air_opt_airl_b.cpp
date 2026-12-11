@@ -1516,7 +1516,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           (al_equal(op, "l.store") || al_equal(op, "l.storex"))) {
           return xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl);
         } else if (al_truthy(xa_air_opt_gvn_barrier_p(op, attrs))) {
-          return xa_air_opt_gvn_filter_pure(av);
+          return xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl);
         } else {
           return av;
         }
@@ -6446,7 +6446,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return f1;
     }
   }();
-  return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))));
+  return xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))));
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {
