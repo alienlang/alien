@@ -1179,8 +1179,94 @@ static int cmd_tok_open(const char *path, const char *text, int flags) {
     return 0;
 }
 
+typedef struct {
+    _Atomic uint64_t total_count;
+    _Atomic uint64_t calls;
+    uint32_t expected_total;
+} pool_huge_ctx;
+
+static int pool_huge_task_fn(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {
+    (void)tid;
+    pool_huge_ctx *hc = (pool_huge_ctx *)ctx;
+    if (atomic_fetch_add_explicit(&hc->calls, 1u, memory_order_relaxed) > 2000u) return AMPK_ERR_ARG;
+    if (end < begin || end > hc->expected_total) return AMPK_ERR_ARG;
+    atomic_fetch_add_explicit(&hc->total_count, (uint64_t)(end - begin), memory_order_relaxed);
+    return AMPK_OK;
+}
+
+static int pool_noop_fn(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {
+    (void)tid;
+    _Atomic uint64_t *acc = (_Atomic uint64_t *)ctx;
+    if (acc) atomic_fetch_add_explicit(acc, (uint64_t)(end - begin), memory_order_relaxed);
+    return AMPK_OK;
+}
+
+/* Regression checks for ampk_pool.c: 64-bit dynamic cursor (no u32 wrap near UINT32_MAX),
+ * minimum stack size / alignment / NULL fn validation, idempotent destroy, and post-destroy run. */
+static int cmd_pool_audit(void) {
+    size_t sz = ampk_pool_struct_bytes(8u);
+    void *mem = NULL;
+    if (posix_memalign(&mem, 64u, sz + 64u) != 0 || !mem) return 1;
+    if (ampk_pool_init((uint8_t *)mem + 8u, 2u, AMPK_MIN_WORKER_STACK, 1, NULL) != AMPK_ERR_ARG) {
+        fprintf(stderr, "[FAIL] pool-audit: misaligned mem accepted\n");
+        free(mem);
+        return 1;
+    }
+    if (ampk_pool_init(mem, 2u, 16384u, 1, NULL) != AMPK_ERR_ARG) {
+        fprintf(stderr, "[FAIL] pool-audit: undersized stack accepted\n");
+        free(mem);
+        return 1;
+    }
+    if (ampk_pool_run(mem, 16u, NULL, NULL) != AMPK_ERR_ARG) {
+        fprintf(stderr, "[FAIL] pool-audit: NULL fn accepted\n");
+        free(mem);
+        return 1;
+    }
+    static const uint32_t nts[3] = {2u, 4u, 8u};
+    static const uint32_t totals[3] = {0xFFFFFFFFu, 0xFFFFFFFEu, 0xFFFFFF01u};
+    for (size_t ni = 0u; ni < 3u; ni++) {
+        uint32_t nt = nts[ni];
+        if (ampk_pool_init(mem, nt, AMPK_MIN_WORKER_STACK, 1, NULL) != AMPK_OK) {
+            fprintf(stderr, "[FAIL] pool-audit: init nt=%u failed\n", nt);
+            free(mem);
+            return 1;
+        }
+        if (ampk_pool_run(mem, 16u, NULL, NULL) != AMPK_ERR_ARG) {
+            fprintf(stderr, "[FAIL] pool-audit: NULL fn on active pool accepted\n");
+            ampk_pool_destroy(mem);
+            free(mem);
+            return 1;
+        }
+        for (size_t ti = 0u; ti < 3u; ti++) {
+            pool_huge_ctx hc = {0u, 0u, totals[ti]};
+            int rc = ampk_pool_run(mem, totals[ti], pool_huge_task_fn, &hc);
+            uint64_t got = atomic_load_explicit(&hc.total_count, memory_order_relaxed);
+            if (rc != AMPK_OK || got != (uint64_t)totals[ti]) {
+                fprintf(stderr, "[FAIL] pool-audit: nt=%u total=0x%X rc=%d got=%llu\n",
+                        nt, totals[ti], rc, (unsigned long long)got);
+                ampk_pool_destroy(mem);
+                free(mem);
+                return 1;
+            }
+        }
+        ampk_pool_destroy(mem);
+        ampk_pool_destroy(mem);
+        _Atomic uint64_t post = 0u;
+        if (ampk_pool_run(mem, 37u, pool_noop_fn, &post) != AMPK_OK ||
+            atomic_load_explicit(&post, memory_order_relaxed) != 37u) {
+            fprintf(stderr, "[FAIL] pool-audit: post-destroy fallback failed\n");
+            free(mem);
+            return 1;
+        }
+    }
+    free(mem);
+    printf("[PASS] pool-audit: u64 cursor, stack/align/fn guards, idempotent destroy\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    if (strcmp(argv[1], "pool-audit") == 0) return cmd_pool_audit();
     if (strcmp(argv[1], "sample") == 0 && argc == 3) return cmd_sample(argv[2]);
     if (strcmp(argv[1], "layout1") == 0) return cmd_layout1();
     if (strcmp(argv[1], "e2e") == 0 && argc == 6) return cmd_e2e(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]);
