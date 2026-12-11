@@ -222,12 +222,43 @@
         (append (bresp/emit-pair bdir "ml-tabular-1" tp1)
                 (bresp/emit-pair bdir "ml-tabular-2" tp2))))))
 
+;; Scans contiguous ASCII digits starting at i and returns the end index.
+(def- scan-digits ((s0 str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((b (byte s0 i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (scan-digits s0 (fx+ i 1) n)
+        i))))
+
+;; Extracts clean "major.minor" (stripping +/a/rc suffixes) or returns fallback if empty/invalid.
+(def- clean-pt-ver ((v0 str) (fallback str)) -> str
+  (let* ((v (s/trim v0))
+         (n (len v))
+         (e1 (scan-digits v 0 n)))
+    (cond
+      ((fx= e1 0) fallback)
+      ((and (fx< e1 n) (fx= (byte v e1) 46))
+       (let ((e2 (scan-digits v (fx+ e1 1) n)))
+         (if (fx> e2 (fx+ e1 1)) (sub v 0 e2) (sub v 0 e1))))
+      (t (sub v 0 e1)))))
+
+;; Extracts "major.minor" from software.pytorch_version in a benchmark JSON (fallback if absent/empty).
+(def- pt-ver-short ((path str) (fallback str)) -> str (!fs-ro)
+  (let* ((raw (j/decode (read-file path)))
+         (sw (if (and (pairp raw) (eq (car raw) 'ok) (mapp (cdr raw))) (get (cdr raw) "software") nil))
+         (v (if (mapp sw) (get sw "pytorch_version") nil)))
+    (if (not (stringp v))
+      fallback
+      (clean-pt-ver v fallback))))
+
 ;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_cross.json when present.
 (def- build-cross-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
   (let ((cpath (sh/path-join root "bench/ml/results_a100_recsys_cross.json")))
     (if (not (sh/file-p cpath))
       nil
       (let* ((src "results_a100_recsys_cross.json")
+             (ptv (pt-ver-short cpath "?"))
              (cm (load-cell-map cpath src))
              (dcn-cg (list (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_fwd" "DCN2 D1024 Fwd" "alien_us" "pt_cudagraph_us")
                            (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_train" "DCN2 D1024 Train" "alien_us" "pt_cudagraph_us")
@@ -247,17 +278,17 @@
              (sd-eg (rows-stats dcn-eg 0.0 0.0 0 0 0))
              (sb-cg (rows-stats bfm-cg 0.0 0.0 0 0 0))
              (sb-eg (rows-stats bfm-eg 0.0 0.0 0 0 0))
-             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (leg (cat "Teal: Alien-ML · Amber: PyTorch " ptv " CG"))
              (cp1 (render-panel-h
                     "A100-40GB: Low-Rank DCN-V2 (us)"
-                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph multi-layer low-rank DCN-V2 cross latency."
+                    (cat "Alien-ML CUDA Graph vs PyTorch " ptv " Manual CUDAGraph multi-layer low-rank DCN-V2 cross latency.")
                     leg dcn-cg
                     (cat (fmt-x (at sd-cg 0)) "-" (fmt-x (at sd-cg 1)) " vs PT CG (" (fmt-wtl sd-cg) ")")
                     (cat (fmt-x (at sd-eg 0)) "-" (fmt-x (at sd-eg 1)) " vs PT Eager (" (fmt-wtl sd-eg) ")")
                     330 44.5))
              (cp2 (render-panel-h
                     "A100-40GB: Bilinear-FM Cross (us)"
-                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph dense Bilinear-FM interaction latency."
+                    (cat "Alien-ML CUDA Graph vs PyTorch " ptv " Manual CUDAGraph dense Bilinear-FM interaction latency.")
                     leg bfm-cg
                     (cat (fmt-x (at sb-cg 0)) "-" (fmt-x (at sb-cg 1)) " vs PT CG (" (fmt-wtl sb-cg) ")")
                     (cat (fmt-x (at sb-eg 0)) "-" (fmt-x (at sb-eg 1)) " vs PT Eager (" (fmt-wtl sb-eg) ")")

@@ -14,7 +14,7 @@ def sync():
     torch.cuda.synchronize()
 
 
-def time_fn(fn, warmup=25, iters=100):
+def time_fn(fn, warmup=250, iters=100):
     for _ in range(warmup):
         fn()
     sync()
