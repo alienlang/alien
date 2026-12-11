@@ -2,8 +2,6 @@
 (module stiff_dae
   (import result :as r)
   (import macros)
-  (import ode_core :as oc)
-  (import ml.num :as n)
   (import stiff_core :as s)
   (import stiff_radau :as rad)
   (export stiff-dae-init stiff-dae-init-indices stiff-dae-residual
@@ -17,6 +15,43 @@
 
   ;; Reports the true stop point and event hits in integration order.
   (type EventRun (pair s/StiffRun (list StiffEvent)))
+
+  ;; IEEE finiteness (x - x is zero exactly for finite x).
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude preserving negative zero and unboxed parameter ABI.
+  (defmacro absf (x)
+    (if (symbolp x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64- ,x 0.0))
+      `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#))))
+
+  ;; Larger value (b when either operand is NaN).
+  (defmacro maxf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64> a# b#) a# b#)))
+
+  ;; Smaller value (b when either operand is NaN).
+  (defmacro minf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64< a# b#) a# b#)))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-le (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-ge (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+
+  ;; Scans lanes [i, n) for a NaN or an infinity.
+  (def- finite-from? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+      ((fin? (f64-vec-ref v i)) (finite-from? v (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff every lane is finite, fast-pathing longer vectors through one SIMD sum.
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 16) (finite-from? v 0 n) (or (fin? (f64-vec-sum v)) (finite-from? v 0 n)))))
+
+  ;; Accepts a vector only when it has exactly n finite lanes.
+  (def- rhs-ok? ((v f64-vec) (n i64)) -> bool
+    (and (fx= (f64-vec-len v) n) (vec-finite? v)))
 
   ;; Counts algebraic lanes in diagonal mass form without allocating an index buffer.
   (def- algebraic-count ((mass f64-vec) (i i64) (n i64) (k i64)) -> i64
@@ -54,7 +89,7 @@
   ;; Computes an absolute infinity norm for the user's unscaled algebraic equations.
   (def- peak ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (fx= i n) best
-      (peak v (fx+ i 1) n (oc/maxf best (oc/absf (f64-vec-ref v i))))))
+      (peak v (fx+ i 1) n (maxf best (absf (f64-vec-ref v i))))))
 
   ;; Builds a damped Newton trial without touching the previous iterate.
   (def- move ((x f64-vec) (d f64-vec) (a f64) (out !f64-vec) (i i64) (k i64)) -> f64-vec
@@ -66,7 +101,7 @@
       -> (r/Result (pair f64-vec f64-vec) str)
     (if (fx= attempt 24) (r/Err "dae: damping failed to reduce the algebraic residual")
       (let ((y (move x dx a (f64-vec-make k 0.0) 0 k)))
-        (if (not (oc/vec-finite-p y)) (damp g time x dx (f64* a 0.5) prev k (fx+ attempt 1))
+        (if (not (vec-finite? y)) (damp g time x dx (f64* a 0.5) prev k (fx+ attempt 1))
           (match (s/finite-rhs g time y)
             ((r/Err e) (r/Err e))
             ((r/Ok v)
@@ -103,13 +138,14 @@
   (def (stiff-dae-init-indices a) ((g s/Rhs) (time f64) (y f64-vec) (coords i64-vec) (limits a)) -> (r/Result f64-vec str)
     (let ((k (i64-vec-len coords)) (n (f64-vec-len y)) (cap (s/limits-lanes limits)) (steps (s/limits-steps limits)))
       (cond
-        ((not (and (oc/finite-p time) (s/finite-state? y cap) (fx<= k n) (fx<= (fx* k k) cap)
+        ((not (and (fin? time) (s/finite-state? y cap) (fx<= k n) (fx<= (fx* k k) cap)
                 (valid-indices? coords 0 k -1 n))) (r/Err "dae: invalid algebraic coordinates or workspace limit"))
         ((fx= k 0) (r/Ok y))
         (t
          (let* ((x (gather y coords (f64-vec-make k 0.0) 0 k))
                 (reduced (lambda ((tc f64) (alg f64-vec)) -> f64-vec
-                           (g tc (scatter (f64-vec-scale y 1.0) coords alg 0 k)))))
+                           (let ((out (g tc (scatter (f64-vec-scale y 1.0) coords alg 0 k))))
+                             (if (f64-vecp out) out (f64-vec-make 0 0.0))))))
            (match (s/finite-rhs reduced time x)
              ((r/Err e) (r/Err e))
              ((r/Ok gx)
@@ -120,7 +156,7 @@
   ;; Initializes the zero-mass coordinates with the corresponding rows of the ordinary RHS.
   (def (stiff-dae-init a) ((f s/Rhs) (time f64) (y f64-vec) (mass f64-vec) (limits a)) -> (r/Result f64-vec str)
     (let* ((n (f64-vec-len y)) (cap (s/limits-lanes limits)))
-      (if (not (and (oc/finite-p time) (s/finite-state? y cap) (oc/rhs-ok-p mass n)))
+      (if (not (and (fin? time) (s/finite-state? y cap) (rhs-ok? mass n)))
         (r/Err "dae: invalid state or diagonal mass")
         (let ((k (algebraic-count mass 0 n 0)))
           (if (fx> (fx* k k) cap) (r/Err "dae: algebraic Jacobian exceeds workspace limit")
@@ -135,12 +171,12 @@
   (def- residual-loop ((f f64-vec) (mass f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
       (residual-loop f mass (fx+ i 1) n
-        (if (f64= (f64-vec-ref mass i) 0.0) (oc/maxf acc (oc/absf (f64-vec-ref f i))) acc))))
+        (if (f64= (f64-vec-ref mass i) 0.0) (maxf acc (absf (f64-vec-ref f i))) acc))))
 
   ;; Reports algebraic residuals in the original equation units for a diagonal mass matrix.
   (def (stiff-dae-residual a) ((f s/Rhs) (time f64) (y f64-vec) (mass f64-vec) (limits a)) -> (r/Result f64 str)
     (let ((n (f64-vec-len y)))
-      (if (not (and (s/finite-state? y (s/limits-lanes limits)) (oc/rhs-ok-p mass n)))
+      (if (not (and (s/finite-state? y (s/limits-lanes limits)) (rhs-ok? mass n)))
         (r/Err "dae: invalid state or diagonal mass")
         (match (s/finite-rhs f time y)
           ((r/Err e) (r/Err e))
@@ -152,7 +188,7 @@
 
   ;; Uses a normalized secant or inverse quadratic interpolation to propose a Brent trial.
   (def- brent-interpolate ((a f64) (fa f64) (b f64) (fb f64) (c f64) (fc f64)) -> f64
-    (let* ((s (oc/maxf (oc/absf fa) (oc/maxf (oc/absf fb) (oc/absf fc))))
+    (let* ((s (maxf (absf fa) (maxf (absf fb) (absf fc))))
            (u (f64/ fa s)) (v (f64/ fb s)) (w (f64/ fc s)))
       (if (and (not (f64= u w)) (not (f64= v w)) (not (f64= u v)))
         (let ((wa (f64* (f64/ v (f64- u v)) (f64/ w (f64- u w))))
@@ -163,21 +199,21 @@
   ;; Chooses b as the bracket endpoint with smaller residual; c and d remember the previous b values.
   (def- brent ((event EventFn) (step rad/RadauStep) (a f64) (fa f64) (b f64) (fb f64) (c f64) (fc f64) (d f64)
                (bisect bool) (tol f64) (iteration i64)) -> (r/Result f64 str)
-    (let* ((width (oc/absf (f64- b a))) (eps (oc/maxf tol (f64* 4.440892098500626e-16 (oc/absf b))))
+    (let* ((width (absf (f64- b a))) (eps (maxf tol (f64* 4.440892098500626e-16 (absf b))))
            (mid (f64+ a (f64* 0.5 (f64- b a)))))
       (cond
-        ((or (f64= fb 0.0) (n/f64-le width eps) (f64= mid a) (f64= mid b)) (r/Ok b))
+        ((or (f64= fb 0.0) (f64-le width eps) (f64= mid a) (f64= mid b)) (r/Ok b))
         ((fx>= iteration 128) (r/Err "dae: event search iteration limit reached"))
         (t (let* ((x (brent-interpolate a fa b fb c fc)) (bound (f64+ a (f64* 0.25 (f64- b a))))
-                  (prev (oc/absf (if bisect (f64- b c) (f64- c d))))
-                  (reset (or (not (oc/finite-p x)) (n/f64-le x (oc/minf bound b)) (n/f64-ge x (oc/maxf bound b))
-                           (n/f64-ge (oc/absf (f64- x b)) (f64* 0.5 prev)) (n/f64-le prev eps)))
+                  (prev (absf (if bisect (f64- b c) (f64- c d))))
+                  (reset (or (not (fin? x)) (f64-le x (minf bound b)) (f64-ge x (maxf bound b))
+                           (f64-ge (absf (f64- x b)) (f64* 0.5 prev)) (f64-le prev eps)))
                   (q (if reset mid x)))
              (match (rad/stiff-radau-dense step q)
                ((r/Err e) (r/Err e))
                ((r/Ok y)
                 (let ((fq (event q y)))
-                  (cond ((not (oc/finite-p fq)) (r/Err "dae: nonfinite event callback"))
+                  (cond ((not (fin? fq)) (r/Err "dae: nonfinite event callback"))
                     ((f64= fq 0.0) (r/Ok q))
                     ((crosses? fa fq) (brent-order event step a fa q fq b fb c reset tol (fx+ iteration 1)))
                     (t (brent-order event step q fq b fb b fb c reset tol (fx+ iteration 1))))))))))))
@@ -185,7 +221,7 @@
   ;; Reorders the endpoints after updating the bracket, retaining the remembered interpolation history.
   (def- brent-order ((event EventFn) (step rad/RadauStep) (a f64) (fa f64) (b f64) (fb f64) (c f64) (fc f64) (d f64)
                      (bisect bool) (tol f64) (iter i64)) -> (r/Result f64 str)
-    (if (f64< (oc/absf fa) (oc/absf fb)) (brent event step b fb a fa c fc d bisect tol iter)
+    (if (f64< (absf fa) (absf fb)) (brent event step b fb a fa c fc d bisect tol iter)
       (brent event step a fa b fb c fc d bisect tol iter)))
 
   ;; Last event value, reverse hits, hit count and cap on retained state vectors.
@@ -202,7 +238,7 @@
     (let-result ((v (rad/stiff-radau-interval step)))
       (let* ((ta (at v 0)) (tb (at v 1)) (fa (at acc 0)) (fb (ev tb (at v 3))))
         (cond
-          ((not (oc/finite-p fb)) (r/Err "dae: nonfinite event callback"))
+          ((not (fin? fb)) (r/Err "dae: nonfinite event callback"))
           ((and (not (f64= fb 0.0)) (or (f64= fa 0.0) (not (crosses? fa fb))))
            (event-advance acc fb (at acc 1) (at acc 2) nil))
           ((fx>= (at acc 2) (at acc 3)) (r/Err "dae: event storage exceeds workspace limit"))
@@ -224,14 +260,14 @@
   (def- (solve-events a b) ((f s/Rhs) (jf s/Rhs) (exact bool) (ev EventFn) (terminal bool) (tol f64)
                             (t0 f64) (t1 f64) (y f64-vec) (mass f64-vec) (opts a) (limits b)) -> (r/Result EventRun str)
     (let ((cap (s/limits-lanes limits)))
-      (if (not (and (oc/finite-p tol) (f64> tol 0.0) (s/valid-span? t0 t1) (s/finite-state? y cap)))
+      (if (not (and (fin? tol) (f64> tol 0.0) (s/valid-span? t0 t1) (s/finite-state? y cap)))
         (r/Err "dae: invalid event inputs")
         (let-result ((_checked (s/checked-options opts))
                      (_start (if (f64= t0 t1) (rad/stiff-radau-check-start f jf exact t0 y mass opts limits) (r/Ok t))))
           (let* ((v (ev t0 y)) (first (f64= v 0.0))
                  ((hits (list StiffEvent)) (if first (list (cons t0 y)) nil))
                  ((start Events) (vec v hits (if first 1 0) (fx/ cap (f64-vec-len y)))))
-            (if (not (oc/finite-p v)) (r/Err "dae: nonfinite event callback")
+            (if (not (fin? v)) (r/Err "dae: nonfinite event callback")
               (let-result ((out (rad/stiff-radau-fold f jf exact t0 t1 y mass opts limits
                                    (lambda ((st rad/RadauStep) (acc Events)) -> (r/Result (pair bool Events) str)
                                      (observe-event ev terminal tol st acc)) start)))

@@ -32,13 +32,15 @@
   (def sobol-max-values () -> i64
     33554432)
 
-  ;; Joe-Kuo degree s, polynomial coefficient a and initial direction numbers m_1..m_s for dimensions 2..21.
-  (def- joe-kuo-table () -> i64-vec
-    (i64-vec-from-list
-      (list 1 0 1  2 1 1 3  3 1 1 3 1  3 2 1 1 1  4 1 1 1 3 3  4 4 1 3 5 13  5 2 1 1 5 5 17  5 4 1 1 5 5 5
-            5 7 1 1 7 11 19  5 11 1 1 5 1 1  5 13 1 1 1 3 11  5 14 1 3 5 5 31  6 1 1 3 3 9 7 49
-            6 13 1 1 1 15 21 21  6 16 1 3 1 13 27 49  6 19 1 1 1 15 7 5  6 22 1 3 1 15 13 25
-            6 25 1 1 5 5 19 61  7 1 1 3 7 11 23 15 103  7 4 1 3 7 13 13 15 69)))
+  ;; Joe-Kuo degree s, polynomial coefficient a and initial direction numbers m_1..m_s for dimensions 2..21,
+  ;; packed into 137 printable ASCII bytes (v + 35 for v in 0..69, '~' = 126 for 103).
+  (def- joe-kuo-table () -> str
+    "$#$%$$&&$$&$&%$$$'$$$&&''$&(0(%$$((4('$$((((*$$*.6(.$$($$(0$$$&.(1$&((B)$$&&,*T)0$$$288)3$&$0>T)6$$$2*()9$&$20<)<$$((6`*$$&*.:2~*'$&*002h")
+
+  ;; Decodes entry i of the packed Joe-Kuo table string.
+  (def- jk-at ((tab str) (i i64)) -> i64
+    (let ((c (byte tab i)))
+      (if (fx= c 126) 103 (fx- c 35))))
 
   ;; Fills v_1..v_32 of dimension 1 (the van der Corput sequence) at base 0: v_k = 2^(32-k).
   (def- fill-first ((v !i64-vec) (k i64)) -> !i64-vec
@@ -47,24 +49,29 @@
 
   ;; Fills v_k for k = 1..32 of one dimension at base: initial m_k << (32-k), then the Joe-Kuo recurrence
   ;; v_k = v_{k-s} ^ (v_{k-s} >> s) ^ (XOR of the a-selected v_{k-i}, i = 1..s-1), accumulated by recur-terms.
-  (def- fill-dim ((v !i64-vec) (tab i64-vec) (off i64) (base i64) (s i64) (a i64) (k i64)) -> !i64-vec
+  (def- fill-dim ((v !i64-vec) (tab str) (off i64) (base i64) (s i64) (a i64) (k i64)) -> !i64-vec
     (cond
       ((fx> k 32) v)
-      ((fx<= k s) (fill-dim (put v (fx+ base (fx- k 1)) (fxshl (at tab (fx+ off (fx- k 1))) (fx- 32 k))) tab off base s a (fx+ k 1)))
-      (t (let ((w (at v (fx+ base (fx- (fx- k s) 1)))))
-           (recur-terms v tab off base s a k 1 (fxxor w (fxshr w s)))))))
+      ((fx<= k s)
+       (fill-dim (i64-vec-set v (fx+ base (fx- k 1)) (fxshl (jk-at tab (fx+ off (fx- k 1))) (fx- 32 k))) tab off base s a (fx+ k 1)))
+      (t
+       (let* ((w (fx+ (i64-vec-ref v (fx+ base (fx- (fx- k s) 1))) 0))
+              (nv (recur-terms v base s a k 1 (fxxor w (fxshr w s)))))
+         (fill-dim (i64-vec-set v (fx+ base (fx- k 1)) nv) tab off base s a (fx+ k 1))))))
 
-  ;; Accumulates term i of v_k's recurrence, then stores v_k and resumes fill-dim at k + 1.
-  (def- recur-terms ((v !i64-vec) (tab i64-vec) (off i64) (base i64) (s i64) (a i64) (k i64) (i i64) (acc i64)) -> !i64-vec
+  ;; Accumulates the a-selected terms of v_k's recurrence and returns v_k without mutating v.
+  (def- recur-terms ((v &i64-vec) (base i64) (s i64) (a i64) (k i64) (i i64) (acc i64)) -> i64
     (if (fx>= i s)
-      (fill-dim (put v (fx+ base (fx- k 1)) acc) tab off base s a (fx+ k 1))
-      (let ((acc2 (if (fx= (fxand (fxshr a (fx- (fx- s 1) i)) 1) 1) (fxxor acc (at v (fx+ base (fx- k (fx+ i 1))))) acc)))
-        (recur-terms v tab off base s a k (fx+ i 1) acc2))))
+      acc
+      (let ((acc2 (if (fx= (fxand (fxshr a (fx- (fx- s 1) i)) 1) 1)
+                    (fxxor acc (i64-vec-ref v (fx+ base (fx- k (fx+ i 1)))))
+                    acc)))
+        (recur-terms v base s a k (fx+ i 1) acc2))))
 
   ;; Walks the Joe-Kuo table, filling dimensions 2..dim in order.
-  (def- fill-dims ((v !i64-vec) (tab i64-vec) (off i64) (j i64) (dim i64)) -> !i64-vec
+  (def- fill-dims ((v !i64-vec) (tab str) (off i64) (j i64) (dim i64)) -> !i64-vec
     (if (fx>= j dim) v
-      (let* ((s (at tab off)) (a (at tab (fx+ off 1)))
+      (let* ((s (jk-at tab off)) (a (jk-at tab (fx+ off 1)))
              ((v2 !i64-vec) (fill-dim v tab (fx+ off 2) (fx* j 32) s a 1)))
         (fill-dims v2 tab (fx+ (fx+ off 2) s) (fx+ j 1) dim))))
 
@@ -74,37 +81,35 @@
       (res/Ok (fill-dims (fill-first (i64-vec-make (fx* dim 32) 0) 1) (joe-kuo-table) 0 1 dim))
       (res/Err "sobol: dimension must be in [1, 21]")))
 
-  ;; Counts trailing one bits into acc.
-  (def- gray-bit-loop ((n i64) (acc i64)) -> i64
-    (if (fx= (fxand n 1) 1) (gray-bit-loop (fxshr n 1) (fx+ acc 1)) acc))
-
   ;; Counts the trailing one bits of n >= 0: the 0-based direction that moves point n to point n + 1 (0 for n < 0).
   (def sobol-gray-bit ((n i64)) -> i64
-    (if (fx< n 0) 0 (gray-bit-loop n 0)))
+    (let ((k (fx+ n 1)))
+      (cond
+        ((fx> k 0) (i64-ctz k))
+        ((fx< n 0) 0)
+        (t 60))))
 
-  ;; True when lane i of v is a 32-bit direction integer or coordinate: a fixnum in [0, 2^32). Packed i64 lanes can
-  ;; hold values that are not fixnums, which the bitwise operators reject.
-  (def- lane-ok? ((v i64-vec) (i i64)) -> bool
-    (let ((x (at v i)))
-      (and (fixnump x) (fx>= x 0) (fx< x 4294967296))))
+  ;; True when every lane of v in [i, n) (n a multiple of 4) is a fixnum in [0, 2^32): 4-wide OR-accumulation.
+  (def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool
+    (if (fx>= i n)
+      (fx= (fxand acc -4294967296) 0)
+      (let ((x0 (i64-vec-ref v i))
+            (x1 (i64-vec-ref v (fx+ i 1)))
+            (x2 (i64-vec-ref v (fx+ i 2)))
+            (x3 (i64-vec-ref v (fx+ i 3))))
+        (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))
+          (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))
+          nil))))
 
-  ;; Every lane of v in [i, n) passes lane-ok?.
-  (def- lanes-ok? ((v i64-vec) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (lane-ok? v i) (lanes-ok? v (fx+ i 1) n))))
-
-  ;; Direction c (lane 32 j + c) passes lane-ok? for every dimension j in [j, dim).
-  (def- column-ok? ((dirs i64-vec) (c i64) (j i64) (dim i64)) -> bool
-    (or (fx>= j dim) (and (lane-ok? dirs (fx+ (fx* j 32) c)) (column-ok? dirs c (fx+ j 1) dim))))
-
-  ;; Accumulates the XOR of the direction integers selected by the Gray code g into coordinate j.
-  (def- gray-xor ((dirs i64-vec) (base i64) (g i64) (k i64) (acc i64)) -> i64
+  ;; Accumulates the XOR of the direction integers selected by the Gray code g via hardware i64-ctz bit jumps.
+  (def- gray-xor ((dirs i64-vec) (base i64) (g i64) (acc i64)) -> i64
     (if (fx= g 0) acc
-      (gray-xor dirs base (fxshr g 1) (fx+ k 1) (if (fx= (fxand g 1) 1) (fxxor acc (at dirs (fx+ base k))) acc))))
+      (gray-xor dirs base (fxand g (fx- g 1)) (fxxor acc (i64-vec-ref dirs (fx+ base (i64-ctz g)))))))
 
   ;; Writes every coordinate of the integer state at a Gray-code index g into x.
   (def- skip-fill ((x !i64-vec) (dirs i64-vec) (g i64) (j i64) (dim i64)) -> !i64-vec
     (if (fx>= j dim) x
-      (skip-fill (put x j (gray-xor dirs (fx* j 32) g 0 0)) dirs g (fx+ j 1) dim)))
+      (skip-fill (i64-vec-set x j (gray-xor dirs (fx* j 32) g 0)) dirs g (fx+ j 1) dim)))
 
   ;; Checks a direction table, a matching state length and an index whose successor still exists.
   (def- shape-ok? ((dirs i64-vec) (dim i64)) -> bool
@@ -114,7 +119,7 @@
   ;; direction integer outside [0, 2^32)) returns it as is.
   (def sobol-state-at ((dirs i64-vec) (dim i64) (index i64) (state !i64-vec)) -> !i64-vec
     (if (and (shape-ok? dirs dim) (fx= (i64-vec-len state) dim) (fx>= index 0) (fx<= index 4294967295)
-             (lanes-ok? dirs 0 (fx* dim 32)))
+             (lanes-ok? dirs 0 (fx* dim 32) 0))
       (skip-fill state dirs (fxxor index (fxshr index 1)) 0 dim)
       state))
 
@@ -123,46 +128,86 @@
     (cond
       ((not (shape-ok? dirs dim)) (res/Err "sobol-skip-ahead: direction table does not match dimension"))
       ((not (and (fx>= index 0) (fx<= index 4294967295))) (res/Err "sobol-skip-ahead: index outside [0, 2^32)"))
-      ((not (lanes-ok? dirs 0 (fx* dim 32))) (res/Err "sobol-skip-ahead: direction integers must be in [0, 2^32)"))
-      (t (res/Ok (sobol-state-at dirs dim index (i64-vec-make dim 0))))))
-
-  ;; XORs direction c of every dimension into the state in place (internal tables only).
-  (def- advance-loop ((x !i64-vec) (dirs i64-vec) (c i64) (j i64) (dim i64)) -> !i64-vec
-    (if (fx>= j dim) x
-      (advance-loop (put x j (fxxor (at x j) (at dirs (fx+ (fx* j 32) c)))) dirs c (fx+ j 1) dim)))
+      ((not (lanes-ok? dirs 0 (fx* dim 32) 0)) (res/Err "sobol-skip-ahead: direction integers must be in [0, 2^32)"))
+      (t (res/Ok (skip-fill (i64-vec-make dim 0) dirs (fxxor index (fxshr index 1)) 0 dim)))))
 
   ;; XORs direction c into lanes j down to 0 again, undoing a partial advance (XOR is its own inverse).
   (def- undo-loop ((x !i64-vec) (dirs i64-vec) (c i64) (j i64)) -> !i64-vec
     (if (fx< j 0) x
-      (undo-loop (put x j (fxxor (at x j) (at dirs (fx+ (fx* j 32) c)))) dirs c (fx- j 1))))
+      (undo-loop (i64-vec-set x j (fxxor (i64-vec-ref x j) (i64-vec-ref dirs (fx+ (fx* j 32) c)))) dirs c (fx- j 1))))
 
-  ;; advance-loop for a caller's state: a lane outside [0, 2^32) undoes the lanes already changed and stops, so an
-  ;; invalid state comes back unchanged (the direction column is checked by the caller).
+  ;; Single-pass checked advance over a caller's state and direction column c: any lane outside [0, 2^32) undoes
+  ;; lanes 0..j-1 and stops so invalid state or direction tables come back unchanged.
   (def- checked-advance ((x !i64-vec) (dirs i64-vec) (c i64) (j i64) (dim i64)) -> !i64-vec
-    (cond
-      ((fx>= j dim) x)
-      ((let ((v (at x j))) (and (fixnump v) (fx>= v 0) (fx< v 4294967296)))
-       (checked-advance (put x j (fxxor (at x j) (at dirs (fx+ (fx* j 32) c)))) dirs c (fx+ j 1) dim))
-      (t (undo-loop x dirs c (fx- j 1)))))
+    (if (fx>= j dim) x
+      (let ((v (i64-vec-ref x j))
+            (d (i64-vec-ref dirs (fx+ (fx* j 32) c))))
+        (if (and (fixnump v) (fixnump d) (fx= (fxand (fxor v d) -4294967296) 0))
+          (checked-advance (i64-vec-set x j (fxxor v d)) dirs c (fx+ j 1) dim)
+          (undo-loop x dirs c (fx- j 1))))))
 
   ;; Moves the state of point index to point index + 1 in place with one XOR per coordinate; an invalid shape, index
   ;; (negative, or the last point), direction integer or state lane returns the state unchanged.
   (def sobol-advance ((dirs i64-vec) (dim i64) (index i64) (state !i64-vec)) -> !i64-vec
     (if (and (shape-ok? dirs dim) (fx= (i64-vec-len state) dim) (fx>= index 0) (fx< index 4294967295))
-      (let ((c (sobol-gray-bit index)))
-        (if (column-ok? dirs c 0 dim) (checked-advance state dirs c 0 dim) state))
+      (checked-advance state dirs (i64-ctz (fx+ index 1)) 0 dim)
       state))
 
   ;; Maps an integer coordinate onto [0, 1) exactly (x / 2^32).
   (def sobol-uniform ((x i64)) -> f64
     (f64* (f64 x) 2.3283064365386963e-10))
 
-  ;; Writes coordinate j of row r, then steps to the next coordinate or (after the last one) to the next point.
-  (def- fill-rows ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (start i64) (r i64) (j i64) (count i64)) -> !f64-vec
+  ;; Emits one row at out[off..off+dim); when c >= 0 also XOR-advances x by direction column c and resumes fill-tiles.
+  (def- emit-one-row ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (idx i64) (off i64) (rem i64) (c i64) (j i64)) -> !f64-vec
     (cond
-      ((fx< j dim) (fill-rows (put out (fx+ (fx* r dim) j) (sobol-uniform (at x j))) x dirs dim start r (fx+ j 1) count))
-      ((fx>= (fx+ r 1) count) out)
-      (t (fill-rows out (advance-loop x dirs (sobol-gray-bit (fx+ start r)) 0 dim) dirs dim start (fx+ r 1) 0 count))))
+      ((fx>= j dim) (if (fx< c 0) out (fill-tiles out x dirs dim (fx+ idx 1) (fx+ off dim) (fx- rem 1))))
+      ((fx< c 0)
+       (let ((v (fx+ (i64-vec-ref x j) 0)))
+         (emit-one-row (f64-vec-set out (fx+ off j) (f64* (f64 v) 2.3283064365386963e-10)) x dirs dim idx off rem c (fx+ j 1))))
+      (t
+       (let ((v (fx+ (i64-vec-ref x j) 0)))
+         (emit-one-row (f64-vec-set out (fx+ off j) (f64* (f64 v) 2.3283064365386963e-10))
+                       (i64-vec-set x j (fxxor v (i64-vec-ref dirs (fx+ (fx* j 32) c))))
+                       dirs dim idx off rem c (fx+ j 1))))))
+
+  ;; Emits and XOR-advances 4 rows per iteration for one dimension j on a 4-aligned tile (idx0 % 4 == 0, tn % 4 == 0).
+  ;; Uses constant Gray bits c=0,1,0 for rows 0..2 so only 1 i64-ctz and 1 dirs load run every 4 rows (#505 BCE).
+  (def- fill-dim-tile4 ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (j i64) (dj i64) (d0 i64) (d1 i64)
+                        (x0 i64) (idx0 i64) (r i64) (tn i64) (toff i64) (rem i64)) -> !f64-vec
+    (if (fx>= r tn)
+      (fill-tile-dims4 out (i64-vec-set x j x0) dirs dim (fx+ j 1) idx0 tn toff rem)
+      (let* ((x1 (fxxor x0 d0))
+             (x2 (fxxor x1 d1))
+             (x3 (fxxor x2 d0))
+             (x4 (fxxor x3 (i64-vec-ref dirs (fx+ dj (i64-ctz (fx+ (fx+ idx0 r) 4))))))
+             (b (fx+ (fx+ toff j) (fx* r dim)))
+             (s 2.3283064365386963e-10)
+             ((o1 !f64-vec) (f64-vec-set out b (f64* (f64 x0) s)))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ b dim) (f64* (f64 x1) s)))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ b (fxshl dim 1)) (f64* (f64 x2) s)))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ b (fx* dim 3)) (f64* (f64 x3) s))))
+        (fill-dim-tile4 o4 x dirs dim j dj d0 d1 x4 idx0 (fx+ r 4) tn toff rem))))
+
+  ;; Walks dimensions j = 0..dim-1 within a 4-aligned tn-row tile, hoisting d0 = dirs[dj] and d1 = dirs[dj+1].
+  (def- fill-tile-dims4 ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (j i64)
+                         (idx0 i64) (tn i64) (toff i64) (rem i64)) -> !f64-vec
+    (if (fx>= j dim)
+      (fill-tiles out x dirs dim (fx+ idx0 tn) (fx+ toff (fx* tn dim)) (fx- rem tn))
+      (let* ((dj (fx* j 32))
+             (xj (fx+ (i64-vec-ref x j) 0))
+             (d0 (fx+ (i64-vec-ref dirs dj) 0))
+             (d1 (fx+ (i64-vec-ref dirs (fx+ dj 1)) 0)))
+        (fill-dim-tile4 out x dirs dim j dj d0 d1 xj idx0 0 tn toff rem))))
+
+  ;; Processes rem = count - 1 rows: aligns idx to a multiple of 4, runs 128-row 4-wide L1 tiles, finishes tail + last row.
+  (def- fill-tiles ((out !f64-vec) (x !i64-vec) (dirs i64-vec) (dim i64) (idx i64) (off i64) (rem i64)) -> !f64-vec
+    (cond
+      ((fx<= rem 0) (emit-one-row out x dirs dim idx off 0 -1 0))
+      ((or (not (fx= (fxand idx 3) 0)) (fx< rem 4))
+       (emit-one-row out x dirs dim idx off rem (i64-ctz (fx+ idx 1)) 0))
+      (t
+       (let ((tn (if (fx< rem 128) (fxand rem -4) 128)))
+         (fill-tile-dims4 out x dirs dim 0 idx tn off rem)))))
 
   ;; Validates a point request against the dimension, index-space and packed-vector limits before allocating.
   (def- request-error ((dim i64) (start i64) (count i64)) -> str
@@ -174,10 +219,11 @@
       ((fx> count (fx/ 33554432 dim)) "sobol: count * dim exceeds the 33,554,432-value limit")
       (t "")))
 
-  ;; Generates a slice of points as one row-major matrix with the dimension's direction table already built.
+  ;; Generates a slice of points as one row-major matrix with the dimension's direction table already built (no lanes-ok? recheck).
   (def- slice ((dirs i64-vec) (dim i64) (start i64) (count i64)) -> f64-vec
     (if (fx= count 0) (f64-vec-make 0 0.0)
-      (fill-rows (f64-vec-make (fx* count dim) 0.0) (sobol-state-at dirs dim start (i64-vec-make dim 0)) dirs dim start 0 0 count)))
+      (let (((x0 !i64-vec) (skip-fill (i64-vec-make dim 0) dirs (fxxor start (fxshr start 1)) 0 dim)))
+        (fill-tiles (f64-vec-make (fx* count dim) 0.0) x0 dirs dim start 0 (fx- count 1)))))
 
   ;; Returns points start..start+count-1 (index 0 is the origin) as a row-major count x dim matrix on [0, 1).
   (def sobol-sequence ((dim i64) (start i64) (count i64)) -> (res/Result f64-vec str)
@@ -190,7 +236,7 @@
   ;; Copies one worker's slice into the combined matrix at value offset off.
   (def- copy-into ((out !f64-vec) (part f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (copy-into (put out (fx+ off i) (at part i)) part off (fx+ i 1) n)))
+      (copy-into (f64-vec-set out (fx+ off i) (f64-vec-ref part i)) part off (fx+ i 1) n)))
 
   ;; Joins the worker slices in index order.
   (def- join-parts ((out !f64-vec) (parts (vec f64-vec)) (k i64) (off i64)) -> !f64-vec
@@ -206,16 +252,15 @@
         (res/Err e)
         (match (sobol-directions dim)
           ((res/Ok dirs)
-            (let* ((nc
-                     (cond
-                       ((fx< chunks 1) 1)
-                       ((fx> chunks 1024) 1024)
-                       (t chunks)))
-                   (bounds (make-bounds (i64-vec-make (fx+ nc 1) 0) 0 nc count))
-                   (parts (pmap-vec (lambda ((c i64)) -> f64-vec
-                                      (slice dirs dim (fx+ start (at bounds c)) (fx- (at bounds (fx+ c 1)) (at bounds c))))
-                            (index-vec nc))))
-              (res/Ok (join-parts (f64-vec-make (fx* count dim) 0.0) parts 0 0))))
+            (let ((nc (cond ((fx< chunks 1) 1) ((fx> chunks 1024) 1024) (t chunks))))
+              (if (or (fx= nc 1) (fx= count 0))
+                (res/Ok (slice dirs dim start count))
+                (let* ((bounds (make-bounds (i64-vec-make (fx+ nc 1) 0) 0 nc count))
+                       (parts (pmap-vec (lambda ((c i64)) -> f64-vec
+                                          (slice dirs dim (fx+ start (at bounds c))
+                                                 (fx- (at bounds (fx+ c 1)) (at bounds c))))
+                                (index-vec nc))))
+                  (res/Ok (join-parts (f64-vec-make (fx* count dim) 0.0) parts 0 0))))))
           ((res/Err m) (res/Err m))))))
 
   ;; Splits count points into nc contiguous slices: bounds[c] = floor(c * count / nc), computed without overflow.

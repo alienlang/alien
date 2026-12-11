@@ -242,13 +242,170 @@
   (and (rigid-loop-ok? o 400 200 1.0e120 (s/slam-graph-default-options) 5.0 2.5e-5)
        (rigid-loop-ok? o 400 200 1.0e200 (s/slam-graph-default-options) 5.0 2.5e-5)))
 
-;; Verifies extreme-scale graph PCG, RMSE, PF covariance, and RTS smoothing regressions.
+;; Builds a full non-diagonal n-by-n SPD matrix for high-dimension Cholesky and EKF checks.
+(def- spd-mat-fill ((out !f64-vec) (n i64) (k i64) (dg f64)) -> f64-vec
+  (if (fx>= k (fx* n n)) out
+    (let* ((i (fx/ k n)) (j (fx- k (fx* i n))) (d (if (fx> i j) (fx- i j) (fx- j i))))
+      (spd-mat-fill (f64-vec-set out k (if (fx= i j) (f64+ dg (f64 n)) (f64/ 0.5 (f64+ 1.0 (f64 d))))) n (fx+ k 1) dg))))
+
+;; Builds an n-by-n bidiagonal transition Jacobian and d-by-n observation Jacobian.
+(def- mat-fill-band ((out !f64-vec) (rows i64) (cols i64) (k i64) (obs bool)) -> f64-vec
+  (if (fx>= k (fx* rows cols))
+    out
+    (let* ((i (fx/ k cols))
+           (j (fx- k (fx* i cols)))
+           (v
+             (cond
+               (obs (if (or (fx= j i) (fx= j (fx+ i 2))) 1.0 0.0))
+               ((fx= i j) 0.99)
+               ((fx= j (fx+ i 1)) 0.05)
+               (t 0.0))))
+      (mat-fill-band (f64-vec-set out k v) rows cols (fx+ k 1) obs))))
+
+;; Computes dot product of row i of dense matrix m (rows x cols) with vector x.
+(def- mat-vec-dot ((m f64-vec) (x f64-vec) (cols i64) (i i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j cols) acc
+    (mat-vec-dot m x cols i (fx+ j 1) (f64+ acc (f64* (at m (fx+ (fx* i cols) j)) (at x j))))))
+
+;; Evaluates dense matrix-vector product y = m * x.
+(def- mat-vec-loop ((m f64-vec) (x f64-vec) (rows i64) (cols i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i rows) out
+    (mat-vec-loop m x rows cols (fx+ i 1) (f64-vec-set out i (mat-vec-dot m x cols i 0 0.0)))))
+
+;; Checks bitwise symmetry and positive diagonal entries on a flat n-by-n matrix.
+(def- sym-pos-diag? ((a f64-vec) (n i64) (i i64) (j i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx>= j n) (sym-pos-diag? a n (fx+ i 1) 0))
+    ((fx= i j) (and (f64> (at a (fx+ (fx* i n) i)) 0.0) (sym-pos-diag? a n i (fx+ j 1))))
+    (t (and (f64= (at a (fx+ (fx* i n) j)) (at a (fx+ (fx* j n) i))) (sym-pos-diag? a n i (fx+ j 1))))))
+
+;; Checks n=16 Cholesky/EKF (n > 8 two-level path + d = 8 fused path + 2-way lockstep mul).
+(def- ekf-n16-regression ((o s/SlamLimits)) -> bool
+  (let* ((n 16) (d 8)
+         (p0 (spd-mat-fill (f64-vec-make 256 0.0) n 0 2.0))
+         (st (s/make-ekfstate (f64-vec-make n 0.1) p0))
+         (fm (mat-fill-band (f64-vec-make 256 0.0) n n 0 nil))
+         (qm (spd-mat-fill (f64-vec-make 256 0.0) n 0 0.1))
+         (hm (mat-fill-band (f64-vec-make 128 0.0) d n 0 t))
+         (rm (spd-mat-fill (f64-vec-make 64 0.0) d 0 0.5))
+         (f-fn (lambda ((x f64-vec)) -> f64-vec (mat-vec-loop fm x n n 0 (f64-vec-make n 0.0))))
+         (h-fn (lambda ((x f64-vec)) -> f64-vec (mat-vec-loop hm x d n 0 (f64-vec-make d 0.0)))))
+    (match (s/ekf-predict o st f-fn fm qm)
+      ((r/Err _) nil)
+      ((r/Ok pred)
+       (match (s/ekf-update o pred h-fn hm (f64-vec-make d 0.4) rm -1 -1)
+         ((r/Err _) nil)
+         ((r/Ok upd)
+          (let* ((post (s/ekfupdate-state upd)) (pc (s/ekfstate-cov post)) (pm (s/ekfstate-mean post))
+                 (iv (s/ekfupdate-innovation upd)) (d2 (s/innovation-mahalanobis2 iv)))
+            (and (sym-pos-diag? pc n 0 0) (f64< (at pc 0) (at (s/ekfstate-cov pred) 0))
+                 (f64> (at pm 0) 0.1) (f64< (at pm 0) 0.4) (f64> d2 0.0)))))))))
+
+;; Sums vector lanes in ascending order.
+(def- sum-vec ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) acc (sum-vec v (fx+ i 1) (f64+ acc (at v i)))))
+
+;; Builds a 16-particle 2D cloud with distinct positions and non-uniform weights including leading/trailing zeros.
+(def- pf2d-fill-pts ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i 16) out
+    (let* ((fi (f64 i))
+           ((o1 !f64-vec) (f64-vec-set out (fx* 2 i) (f64+ -2.0 (f64* 0.25 fi)))))
+      (pf2d-fill-pts (fx+ i 1) (f64-vec-set o1 (fx+ (fx* 2 i) 1) (f64* 0.1 fi))))))
+
+;; Checks that no resampled 2D particle came from a zero-weight sentinel coordinate.
+(def- pf2d-no-sentinel? ((xs f64-vec) (i i64)) -> bool
+  (if (fx>= i 16) t
+    (let ((x0 (at xs (fx* 2 i))))
+      (and (not (close? x0 -2.0 1.0e-9)) (not (close? x0 1.75 1.0e-9)) (pf2d-no-sentinel? xs (fx+ i 1))))))
+
+;; Checks 2D non-uniform pf-step (narrow and wide/-inf spreads) and systematic resampling with trailing zero weight.
+(def- pf-2d-nonuniform-regression ((o s/SlamLimits)) -> bool
+  (let* ((pts (pf2d-fill-pts 0 (f64-vec-make 32 0.0)))
+         (ws (f64-vec-from-list (list 0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 3.5 3.0 2.5 2.0 1.5 1.0 0.0)))
+         (st (s/make-pfstate pts 2 ws 42))
+         (mv (lambda ((p f64-vec) (_u f64)) -> f64-vec p))
+         (lk1 (lambda ((p f64-vec)) -> f64 (f64* -0.5 (f64* (at p 0) (at p 0)))))
+         (lk2 (lambda ((p f64-vec)) -> f64
+                (let ((x (at p 0))) (if (f64> x 1.0) (f64/ -1.0 0.0) (f64* -100.0 (f64* x x))))))
+         (ok1 (match (s/pf-step o st mv lk1)
+                ((r/Err _) nil)
+                ((r/Ok s1)
+                 (let* ((w1 (s/pfstate-weights s1))
+                        (want-ratio (f64* (f64/ 3.0 1.0) (m/exp (f64- (f64* -0.5 (f64* -0.5 -0.5)) (f64* -0.5 (f64* -1.5 -1.5)))))))
+                   (and (f64= (at w1 0) 0.0) (f64= (at w1 15) 0.0)
+                        (close? (sum-vec w1 0 0.0) 1.0 1.0e-13)
+                        (close? (f64/ (at w1 6) (at w1 2)) want-ratio 1.0e-12)
+                        (match (s/pf-resample-systematic o s1)
+                          ((r/Err _) nil)
+                          ((r/Ok rs)
+                           (and (pf2d-no-sentinel? (s/pfstate-particles rs) 0)
+                                (close? (at (s/pfstate-weights rs) 0) 0.0625 1.0e-14)
+                                (close? (sum-vec (s/pfstate-weights rs) 0 0.0) 1.0 1.0e-13)))))))))
+         (ok2 (match (s/pf-step o st mv lk2)
+                ((r/Err _) nil)
+                ((r/Ok s2)
+                 (let ((w2 (s/pfstate-weights s2)))
+                   (and (f64= (at w2 0) 0.0) (f64= (at w2 14) 0.0) (f64= (at w2 15) 0.0)
+                        (close? (sum-vec w2 0 0.0) 1.0 1.0e-13)))))))
+    (and ok1 ok2)))
+
+;; Builds a multi-degree graph with hub chords, anchor chords, duplicate/reversed edges, and full SPD 3x3 blocks.
+(def- multideg-edges ((ts (vec s/Se2Pose)) (n i64) (i i64) (acc (list s/Se2Edge))) -> (r/Result (vec s/Se2Edge) str)
+  (let* ((w-chain (f64-vec-from-list (list 6.0 0.4 -0.2 0.4 5.0 0.3 -0.2 0.3 14.0)))
+         (w-hub (f64-vec-from-list (list 3.0 -0.2 0.1 -0.2 3.5 0.15 0.1 0.15 10.0)))
+         (total (fx+ (fx- n 1) 14)))
+    (if (fx>= i total) (r/Ok (apply vec (reverse acc)))
+      (let* ((uv (cond
+                   ((fx< i (fx- n 1)) (cons i (fx+ i 1)))
+                   ((fx< i (fx+ (fx- n 1) 8)) (cons 1 (fx+ 3 (fx* 2 (fx- i (fx- n 1))))))
+                   ((fx= i (fx+ (fx- n 1) 8)) (cons 0 5))
+                   ((fx= i (fx+ (fx- n 1) 9)) (cons 0 12))
+                   ((fx= i (fx+ (fx- n 1) 10)) (cons 7 3))
+                   ((fx= i (fx+ (fx- n 1) 11)) (cons 3 7))
+                   ((fx= i (fx+ (fx- n 1) 12)) (cons 18 1))
+                   (t (cons (fx- n 1) 0))))
+             (u (car uv)) (v (cdr uv)) (w (if (fx< i (fx- n 1)) w-chain w-hub)))
+        (match (s/se2-relative (at ts u) (at ts v))
+          ((r/Err e) (r/Err e))
+          ((r/Ok z) (multideg-edges ts n (fx+ i 1) (cons (s/make-se2edge u v z w) acc))))))))
+
+;; Checks natural-order BSR-3 pose-graph optimization on multi-degree hub/chord/anchor graphs and Manhattan loops.
+(def- graph-multidegree-regression ((o s/SlamLimits)) -> bool
+  (let* ((n 24) (z0 (s/make-se2pose 0.0 0.0 0.0))
+         (ts (loop-truth-fill n 10.0 0 (vec-make n z0)))
+         (xs (loop-guess-fill ts 8 0.35 (m/cos 0.35) (m/sin 0.35) 0 (vec-make n z0)))
+         (ok-hub (match (multideg-edges ts n 0 nil)
+                   ((r/Err _) nil)
+                   ((r/Ok es)
+                    (match (s/slam-graph-optimize o xs es (s/slam-graph-default-options))
+                      ((r/Err _) nil)
+                      ((r/Ok res)
+                       (let ((ps (s/slamresult-poses res)))
+                         (match (s/slam-graph-chi2 o ps es)
+                           ((r/Err _) nil)
+                           ((r/Ok c2)
+                            (and (equal (at ps 0) (at xs 0))
+                                 (not (f64> (loop-max-err ps ts 0 0.0) 1.0e-9))
+                                 (f64< c2 1.0e-18))))))))))
+         (ok-man (match (s/slam-loop-scenario o 64 100 'manhattan 0.0)
+                   ((r/Err _) nil)
+                   ((r/Ok sc)
+                    (match (s/slam-graph-optimize o (s/loopscenario-initial sc) (s/loopscenario-edges sc)
+                             (s/slam-graph-default-options))
+                      ((r/Err _) nil)
+                      ((r/Ok res)
+                       (not (f64> (loop-max-err (s/slamresult-poses res) (s/loopscenario-truth sc) 0 0.0) 1.0e-9))))))))
+    (and ok-hub ok-man)))
+
+;; Verifies extreme-scale graph PCG, RMSE, PF covariance, RTS smoothing, and optimizer parity regressions.
 (def- scale-regressions ((o s/SlamLimits)) -> bool
   (and (extreme-graph-one o 1.0e-160) (extreme-graph-one o 1.0e-200) (extreme-graph-one o 1.0e-300)
        (extreme-graph-one o 1.0e200) (extreme-graph-one o 1.0e300) (extreme-graph-het o)
        (extreme-graph-chain-guard o) (extreme-graph-inexact-loop o) (extreme-graph-default-loop o)
        (extreme-rmse o 1.0e200) (extreme-rmse o 1.0e-200) (extreme-rmse o 1.0e-160)
-       (extreme-pf-cov o) (extreme-rts o)))
+       (extreme-pf-cov o) (extreme-rts o)
+       (ekf-n16-regression o) (pf-2d-nonuniform-regression o) (graph-multidegree-regression o)))
 
 ;; Reports each failing case independently to distinguish the original failure modes.
 (def- result-label ((pass bool)) -> str (if pass "PASS" "FAIL"))
