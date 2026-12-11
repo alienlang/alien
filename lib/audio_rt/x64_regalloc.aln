@@ -115,7 +115,7 @@
       (make-LocPool (LocPool-used-g lp) (fxand (LocPool-used-v lp) (fxxor -1 (fxshl 1 (fx- r 4))))
                     (LocPool-used-s lp) (LocPool-max-s lp) (LocPool-max-v lp))))
 
-  ;; Allocate a dedicated 16-byte stack spill slot for `ty` (used when evicting an outer GPR around an inner loop).
+  ;; Allocate a dedicated stack spill slot (size `slot-stride`: 16 or 32 bytes) for `ty` when evicting an outer GPR.
   (def lp-alloc-spill ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool)
     (let* ((us (LocPool-used-s lp))
            (ms (LocPool-max-s lp))

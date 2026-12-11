@@ -965,24 +965,39 @@
             (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
            (_ nil)))))
 
-  ;; True when any statement in `ss` stores into region `rn`.
-  (def- ro-stmts-store-rn-p ((ss (list ir/Stmt)) (rn str)) -> bool
-    (if (null ss) nil
-      (let ((hit (match (car ss)
-                   ((ir/SStore _ srn _ _) (equal srn rn))
-                   ((ir/SIf _ th el) (or (ro-stmts-store-rn-p th rn) (ro-stmts-store-rn-p el rn)))
-                   ((ir/SFor _ _ body) (ro-stmts-store-rn-p body rn))
-                   ((ir/SLoopExit _ _ _ body) (ro-stmts-store-rn-p body rn))
-                   (_ nil))))
-        (or hit (ro-stmts-store-rn-p (cdr ss) rn)))))
+  ;; True when any statement in `ss` writes `rn` at a non-constant index, at `idx-off` with a non-constant
+  ;; or out-of-range (`< 0` or `>= bsz`) value, or leaves clamp-mode `[0, bsz)` unproven.
+  (def- ro-stmts-bad-cursor-p ((ss (list ir/Stmt)) (rn str) (idx-off i64) (bsz i64)) -> bool
+    (if (null ss)
+      nil
+      (let ((hit
+              (match (car ss)
+                ((ir/SStore ty srn ix val)
+                  (cond
+                    ((not (equal srn rn)) nil)
+                    ((not (equal ty (ir/TI32))) t)
+                    (t
+                     (match ix
+                       ((ir/IConst off)
+                        (if (not (fx= off idx-off)) nil
+                          (match val
+                            ((ir/XInt _ c) (or (not (fixnump c)) (fx< c 0) (fx>= c bsz)))
+                            (_ t))))
+                       (_ t)))))
+                ((ir/SIf _ th el)
+                 (or (ro-stmts-bad-cursor-p th rn idx-off bsz) (ro-stmts-bad-cursor-p el rn idx-off bsz)))
+                ((ir/SFor _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                ((ir/SLoopExit _ _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                (_ nil))))
+        (or hit (ro-stmts-bad-cursor-p (cdr ss) rn idx-off bsz)))))
 
-  ;; True when any step other than `fsi` writes region `rn`.
-  (def- ro-other-step-writes-p ((sts (list ir/Step)) (fsi i64) (si i64) (rn str)) -> bool
+  ;; True when any step other than `fsi` can write an out-of-`[0, bsz)` value into `rn[idx-off]`.
+  (def- ro-other-step-bad-cursor-p ((sts (list ir/Step)) (fsi i64) (si i64) (rn str) (idx-off i64) (bsz i64)) -> bool
     (cond
       ((null sts) nil)
-      ((fx= si fsi) (ro-other-step-writes-p (cdr sts) fsi (fx+ si 1) rn))
-      ((ro-stmts-store-rn-p (ir/step-body (car sts)) rn) t)
-      (t (ro-other-step-writes-p (cdr sts) fsi (fx+ si 1) rn))))
+      ((fx= si fsi) (ro-other-step-bad-cursor-p (cdr sts) fsi (fx+ si 1) rn idx-off bsz))
+      ((ro-stmts-bad-cursor-p (ir/step-body (car sts)) rn idx-off bsz) t)
+      (t (ro-other-step-bad-cursor-p (cdr sts) fsi (fx+ si 1) rn idx-off bsz))))
 
   ;; True when any `ResetInit` targets region `rn` (clamp mode requires default zero-init in `[0, bsz)`).
   (def- ro-has-reset-p ((rs (list sc/ResetInit)) (rn str)) -> bool
@@ -1099,9 +1114,9 @@
                    nil
                    (let ((sp (ro-split-souts (cdr body) nil)))
                      (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
-                       ;; Clamp mode requires cursor provably in `[0, bsz)` (zero-initialized, never written by other steps).
+                       ;; Clamp mode requires cursor provably in `[0, bsz)` (zero-init, other steps only write in-range consts).
                        (if (and (not (cdr tm))
-                                (or (ro-other-step-writes-p sts fsi 0 idx-rn)
+                                (or (ro-other-step-bad-cursor-p sts fsi 0 idx-rn idx-off (car tm))
                                     (ro-has-reset-p (sc/program-resets p) idx-rn)))
                          nil
                          (if-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
