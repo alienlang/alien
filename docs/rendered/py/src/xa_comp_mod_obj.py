@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2432,7 +2432,12 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_obj_lower_cmod_par(cmod0, top_fn)
     hmod0 = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hmod = (xa_obj_no_loop_vec_mod(hmod0) if al_truthy(xa_obj_wasm_no_simd_p(td)) else hmod0)
+    hmod1 = (xa_obj_no_loop_vec_mod(hmod0) if al_truthy(xa_obj_wasm_no_simd_p(td)) else hmod0)
+    hmod = (
+        xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+        if al_truthy(xa_obj_wasm_compact_p(td))
+        else hmod1
+    )
     mod_data = xa_air_mod_data(hmod)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod0 = xa_air_opt_compile_hmod(None, hmod)
@@ -2573,6 +2578,46 @@ def xa_obj_wasm_no_simd_p(td):
         if (not (wo is None))
         else None
     )
+
+# True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+def xa_obj_wasm_compact_p(td):
+    wo = nth(8, td)
+    return (
+        (al_bool((not (wo.get("compact") is None))) if al_truthy(xa_tgt_wasm_p(td)) else None)
+        if (not (wo is None))
+        else None
+    )
+
+# Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+def xa_obj_add_fn_attr_mod(hmod, attr):
+    return xa_air_mk_mod(
+        xa_air_mod_name(hmod),
+        xa_air_mod_data(hmod),
+        xa_obj_add_fn_attr_fns(xa_air_mod_funcs(hmod), attr, None),
+        xa_air_mod_attrs(hmod)
+    )
+
+# `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+def xa_obj_add_fn_attr_fns(fns, attr, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        f = head(fns)
+        return xa_obj_add_fn_attr_fns(tail(fns), attr, cons(
+            xa_air_mk_fn(
+                xa_air_fn_name(f),
+                xa_air_fn_params(f),
+                xa_air_fn_rets(f),
+                xa_air_fn_effects(f),
+                xa_air_fn_caps(f),
+                xa_air_fn_blocks(f),
+                xa_air_fn_valtbl(f),
+                xa_air_fn_valord(f),
+                xa_air_fn_blkidx(f),
+                cons(attr, xa_air_fn_attrs(f))
+            ),
+            acc
+        ))
 
 # Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 # keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.

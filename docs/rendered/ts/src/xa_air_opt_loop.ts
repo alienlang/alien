@@ -542,6 +542,7 @@ export function xaAirOptLoopLenOpndP(n: unknown, lp: unknown, fx: unknown, d: bi
   } else if ((ni === null)) {
     return null;
   } else if ((al_truthy(xaAirOptLoopLenLoadP(nop, nargs, fx)) ||
+    al_truthy(xaAirOptLoopHoistedLenP(nth(1n, n), nop, nargs, lp, fx)) ||
     (!(xaAirOptLoopStableLenHp(nop, nargs, lp, fx, xaAirOptLoopIdentityAm(lp, fx)) === null)))) {
     return true;
   } else {

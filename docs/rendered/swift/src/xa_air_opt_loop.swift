@@ -498,6 +498,7 @@ func xaAirOptLoopLenOpndP(_ n: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any?
     } else if ni == nil {
         return nil
     } else if (xaAirOptLoopLenLoadP(nop, nargs, fx) != nil ||
+        xaAirOptLoopHoistedLenP(nth(1, n), nop, nargs, lp, fx) != nil ||
         (xaAirOptLoopStableLenHp(nop, nargs, lp, fx, xaAirOptLoopIdentityAm(lp, fx))) != nil) {
         return true
     } else {

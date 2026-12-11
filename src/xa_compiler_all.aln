@@ -39853,6 +39853,49 @@
     (let ((r (xa-air-vsum-try-loop fn (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl)))
       (if (not (null r)) r (xa-air-vsum-try-hdrs (cdr hdrs) fn hm preds-m rn rpo idom blocks blkidx valtbl)))))
 
+;; True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+;; or string (`off=6`).
+(def- xa-air-opt-loop-pre-kind-p (vname (off i64) hps pas valtbl)
+  (cond
+    ((or (null hps) (null pas)) nil)
+    ((and (equal (car pas) (list 'var vname))
+          (let ((f (xa-air-opt-licm-facts-of (nth 0 (car hps)) valtbl)))
+            (if (fx= off 3) (xa-air-opt-licm-pvec-kind-p f) (xa-air-opt-loop-kind-p f "string"))))
+     t)
+    (t (xa-air-opt-loop-pre-kind-p vname off (cdr hps) (cdr pas) valtbl))))
+
+;; True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`.
+(def- xa-air-licm-dom-pvec-p (vname (db i64) blocks blkidx preds-m idom valtbl)
+  (or (xa-air-licm-dom-guard-p vname -1 248 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 136 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 56 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 184 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 88 db blocks blkidx preds-m idom valtbl 32)))
+
+;; True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+;; hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+(def xa-air-opt-loop-hoisted-len-p (vn op args lp fx)
+  (if (not (and (equal op "l.load") (fx= (xa-list-len args) 3)
+                (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
+                (xa-air-opt-licm-var-p (nth 1 args))))
+    nil
+    (let ((off (xa-air-opt-loop-imm (nth 2 args)))
+          (vname (nth 1 (nth 1 args)))
+          (db (xa-air-opt-loop-dblk vn fx)))
+      (if (not (and (numberp db) (or (equal off 3) (equal off 6))))
+        nil
+        (let* ((blocks (vec-ref fx 0))
+               (blkidx (vec-ref fx 1))
+               (valtbl (vec-ref fx 2))
+               (preds-m (vec-ref fx 3))
+               (idom (vec-ref fx 5))
+               (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))))
+               (pas (vec-ref lp 7)))
+          (or (and (pairp pas) (xa-air-opt-loop-pre-kind-p vname off hps pas valtbl))
+              (if (equal off 3)
+                (xa-air-licm-dom-pvec-p vname db blocks blkidx preds-m idom valtbl)
+                (xa-air-licm-dom-guard-p vname 2 -1 db blocks blkidx preds-m idom valtbl 32))))))))
+
 ;;; xa_air_lower_h2l.aln
 ;;; Maintain AIR-L emission state and legalize fixnum and generic arithmetic.
 
@@ -39860,10 +39903,10 @@
 ;;; 8. Target-Neutral AIR-H -> AIR-L Legalization Pass (xa-air-h2l-*)
 ;;; ============================================================================
 
-;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 14-slot cold
+;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 ;; Hot slots:
 ;;  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (14 slots)
+;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 ;; Cold slots:
 ;;  0: used-vals      1: used-blks       2: subst           3: cur-src
 ;;  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -39873,9 +39916,10 @@
 ;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 ;; 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 ;; 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+;; 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map))))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map) nil)))
 
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def xa-air-h2l-st-vid (st) (vec-ref st 0))
@@ -39948,7 +39992,7 @@
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
         data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13)))))
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14)))))
 
 ;; Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
 (def xa-air-h2l-st-u64map (st) (vec-ref (vec-ref st 5) 12))
@@ -39967,6 +40011,14 @@
 (def xa-air-h2l-st-set-elideu64 (st m)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st (vec-set c 13 m))))
+
+;; Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+(def xa-air-h2l-st-o2-p (st) (vec-ref (vec-ref st 5) 14))
+
+;; Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+(def xa-air-h2l-st-set-o2 (st o2-p)
+  (let ((c (vec-ref st 5)))
+    (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
 
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
@@ -44047,23 +44099,25 @@
          (ck (xa-air-h2l-const-nonneg-idx (nth 1 args) is-i64 b-const 2147483600)))
     (xa-air-h2l-emit-str-byte (nth 0 args) (nth 1 args) is-i64 ks kfix1 ck dst st0)))
 
-;; Dispatch `h.map.get` to its specialized 1-level inline HAMT fast path (symbol, fixnum, short-string, or dynamic).
+;; Dispatch `h.map.get` to its specialized 1-level inline HAMT fast path (`-O2` non-compact: symbol, fixnum,
+;; short-string, or dynamic; `-O1`/`--wasm-compact`: symbol-only inline, delegating other keys to `rt_b_map_get_raw`).
 (def- xa-air-h2l-lower-map-get-op (orig-args args valtbl blocks st0 kmap dst has-a1 ak1)
   (let* ((a1 (if has-a1 (nth 1 args) nil))
          (oa1 (if (and (pairp orig-args) (pairp (cdr orig-args))) (nth 1 orig-args) nil))
+         (o2-p (xa-air-h2l-st-o2-p st0))
          (ksym (or (equal ak1 "symbol") (equal ak1 "sym")
                    (and (not (null oa1)) (or (xa-air-h2l-op-is-kind-p oa1 kmap "symbol") (xa-air-h2l-op-is-kind-p oa1 kmap "sym")))
                    (and has-a1 (or (xa-air-h2l-op-is-kind-p a1 kmap "symbol") (xa-air-h2l-op-is-kind-p a1 kmap "sym")))))
-         (kfix (and (not ksym) has-a1
+         (kfix (and o2-p (not ksym) has-a1
                     (or (equal ak1 "fix") (not (null (xa-air-h2l-const-fixnum a1 valtbl blocks)))
                         (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks))))
-         (kstr (and (not ksym) (not kfix) has-a1
+         (kstr (and o2-p (not ksym) (not kfix) has-a1
                     (or (equal ak1 "string") (equal ak1 "str")
                         (and (not (null oa1)) (or (xa-air-h2l-op-is-kind-p oa1 kmap "string") (xa-air-h2l-op-is-kind-p oa1 kmap "str")))
                         (xa-air-h2l-op-is-kind-p a1 kmap "string") (xa-air-h2l-op-is-kind-p a1 kmap "str"))))
-         (may-id (or (not has-a1)
-                     (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "symbol")
-                     (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "fix"))))
+         (may-id (and o2-p (or (not has-a1)
+                               (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "symbol")
+                               (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "fix")))))
     (cond
       (ksym (xa-air-h2l-emit-map-get (nth 0 args) a1 t dst st0))
       (kfix (xa-air-h2l-emit-map-get-fix (nth 0 args) a1 dst st0))
@@ -47566,9 +47620,13 @@
          (bpm (nth 2 fsel))
          (pbox (nth 2 finfo))
          (elide-m (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel)))
-         (st0a (xa-air-h2l-st-set-elidebox
-                 (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st (xa-air-h2l-reserve-params fparams valtbl) blkidx subst0) kmap1 data-map)
-                 elide-m))
+         (o2-p (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")
+                    (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))))
+         (st0a (xa-air-h2l-st-set-o2
+                 (xa-air-h2l-st-set-elidebox
+                   (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st (xa-air-h2l-reserve-params fparams valtbl) blkidx subst0) kmap1 data-map)
+                   elide-m)
+                 o2-p))
          (lc (nth 3 sr))
          (st0l (xa-air-h2l-st-set-localf st0a (if (fx= (map-len lc) 0) lc (xa-air-h2l-localf-prune blocks 0 nb lc))))
          (st0v (if (null vsr)
@@ -152686,6 +152744,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       ((xa-air-opt-loop-len-fact-p (xa-air-opt-licm-facts-of (nth 1 n) (vec-ref fx 2)) lp fx) t)
       ((null ni) nil)
       ((or (xa-air-opt-loop-len-load-p nop nargs fx)
+           (xa-air-opt-loop-hoisted-len-p (nth 1 n) nop nargs lp fx)
            (not (null (xa-air-opt-loop-stable-len-hp nop nargs lp fx (xa-air-opt-loop-identity-am lp fx)))))
        t)
       (t (and (fx= d 0) (equal nop "l.shl") (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-var-p (nth 0 nargs))
@@ -377846,7 +377905,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-         (hmod (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
+         (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
+         (hmod (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod nil hmod))
@@ -377924,6 +377984,26 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
 (def xa-obj-wasm-no-simd-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "no-simd"))))))
+
+;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+(def xa-obj-wasm-compact-p (td)
+  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
+
+;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+(def xa-obj-add-fn-attr-mod (hmod attr)
+  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
+    (xa-obj-add-fn-attr-fns (xa-air-mod-funcs hmod) attr nil) (xa-air-mod-attrs hmod)))
+
+;; `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+(def xa-obj-add-fn-attr-fns (fns attr acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((f (car fns)))
+      (xa-obj-add-fn-attr-fns (cdr fns) attr
+        (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
+                (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
+                (cons attr (xa-air-fn-attrs f)))
+              acc)))))
 
 ;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 ;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
