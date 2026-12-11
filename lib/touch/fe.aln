@@ -326,11 +326,11 @@
         ((MTI59) (res/Ok (bytes-byte 2)))
         ((MTStr) (res/Ok (bytes-byte 3)))
         ((MTList et)
-         (match (enc-sd-texpr et (+ depth 1))
+         (match (enc-sd-texpr et (fx+ depth 1))
            ((res/Err e) (res/Err e))
            ((res/Ok b) (res/Ok (cat (bytes-byte 4) b)))))
         ((MTVec et)
-         (match (enc-sd-texpr et (+ depth 1))
+         (match (enc-sd-texpr et (fx+ depth 1))
            ((res/Err e) (res/Err e))
            ((res/Ok b) (res/Ok (cat (bytes-byte 5) b)))))
         ((MTRef idx _)
@@ -418,23 +418,23 @@
       ((> depth 64) (res/Err "State schema depth exceeds 64"))
       ((<= budget 0) (res/Err "State schema complexity budget exceeded"))
       (t
-       (let ((b1 (- budget 1)))
+       (let ((b1 (fx- budget 1)))
          (match ty
            ((MTNil) (res/Ok (cons done (cons 0 (cons nil b1)))))
            ((MTBool) (res/Ok (cons done (cons 0 (cons nil b1)))))
            ((MTI59) (res/Ok (cons done (cons 0 (cons nil b1)))))
            ((MTStr) (res/Ok (cons done (cons 0 (cons nil b1)))))
            ((MTList et)
-            (match (check-state-serializable et types seen (+ depth 1) done b1)
+            (match (check-state-serializable et types seen (fx+ depth 1) done b1)
               ((res/Err e) (res/Err e))
               ((res/Ok r)
-               (let ((sd (+ 1 (car (cdr r)))))
+               (let ((sd (fx+ 1 (car (cdr r)))))
                  (res/Ok (cons (car r) (cons sd (cdr (cdr r)))))))))
            ((MTVec et)
-            (match (check-state-serializable et types seen (+ depth 1) done b1)
+            (match (check-state-serializable et types seen (fx+ depth 1) done b1)
               ((res/Err e) (res/Err e))
               ((res/Ok r)
-               (let ((sd (+ 1 (car (cdr r)))))
+               (let ((sd (fx+ 1 (car (cdr r)))))
                  (res/Ok (cons (car r) (cons sd (cdr (cdr r)))))))))
            ((MTRef idx _)
             (cond
@@ -442,7 +442,7 @@
                (res/Ok (cons done (cons 0 (cons t b1)))))
               ((has done idx)
                (let ((sd (get done idx)))
-                 (if (> (+ depth sd) 64)
+                 (if (> (fx+ depth sd) 64)
                    (res/Err "State schema depth exceeds 64")
                    (res/Ok (cons done (cons sd (cons nil b1)))))))
               (t
@@ -451,14 +451,14 @@
                  ((res/Some td)
                   (let* ((seen1 (cons idx seen))
                          (res1 (if (mirtypedef-is-adt td)
-                                 (check-ctors-serializable (mirtypedef-ctors td) types seen1 (+ depth 1) done -1 nil b1)
-                                 (check-fields-serializable (mirtypedef-fields td) types seen1 (+ depth 1) done -1 nil b1))))
+                                 (check-ctors-serializable (mirtypedef-ctors td) types seen1 (fx+ depth 1) done -1 nil b1)
+                                 (check-fields-serializable (mirtypedef-fields td) types seen1 (fx+ depth 1) done -1 nil b1))))
                     (match res1
                       ((res/Err e) (res/Err e))
                       ((res/Ok r)
                        (let* ((d1 (car r))
                               (child-max (car (cdr r)))
-                              (sd (if (< child-max 0) 0 (+ 1 child-max)))
+                              (sd (if (< child-max 0) 0 (fx+ 1 child-max)))
                               (cyc (car (cdr (cdr r))))
                               (bl (cdr (cdr (cdr r))))
                               (d2 (if cyc d1 (put d1 idx sd))))
@@ -546,7 +546,7 @@
                            ((res/Some _) (res/Err (cat "duplicate type name: " tname)))
                            ((res/None)
                             (let ((td (make-mirtypedef tname idx (equal hd "data") nil nil)))
-                              (collect-type-stubs (cdr forms) (+ idx 1) (cons td acc))))))))
+                              (collect-type-stubs (cdr forms) (fx+ idx 1) (cons td acc))))))))
                      (_ (res/Err (cat hd ": type name must be a symbol"))))))
                 (t (collect-type-stubs (cdr forms) idx acc))))
              (_ (collect-type-stubs (cdr forms) idx acc)))))
@@ -602,7 +602,7 @@
                    (match (parse-field-specs (cdr items) types nil)
                      ((res/Err e) (res/Err e))
                      ((res/Ok fs)
-                      (parse-adt-ctors (cdr clauses) (+ cid 1) types
+                      (parse-adt-ctors (cdr clauses) (fx+ cid 1) types
                                        (cons (make-mirctor cname cid fs) acc))))))))
              (_ (res/Err "ADT constructor name must be a symbol")))))
         (_ (res/Err "ADT constructor clause must be a list")))))
@@ -669,7 +669,7 @@
                   (accs1 (if (equal n2 n1)
                            (cons a1 accs)
                            (cons (bi/make-accessorinfo n2 tidx fidx) (cons a1 accs)))))
-             (register-struct-helpers tname tidx (cdr fs) (+ fidx 1) ctors preds accs1)))))))
+             (register-struct-helpers tname tidx (cdr fs) (fx+ fidx 1) ctors preds accs1)))))))
 
   ;; Register one type or constructor predicate (plus lowercase alias if distinct), rejecting collisions
   ;; against existing constructors, accessors, and predicates.
@@ -945,7 +945,7 @@
                       ((res/None)
                        (run-pass1-loop (cdr forms) stubs cap-mask
                                        types ctors accs preds
-                                       (cons sig fns) (+ fidx 1)))))))
+                                       (cons sig fns) (fx+ fidx 1)))))))
                 (t (P1Err (p/AM-ERR-INVALID) (cat "unsupported top-level form: " hd)))))
              (_ (P1Err (p/AM-ERR-INVALID) "top-level form head must be a symbol")))))
         (_ (P1Err (p/AM-ERR-INVALID) "top-level item must be a list form")))))
@@ -1070,12 +1070,12 @@
                      ((ExOk ve)
                       (if (and (null (cdr bs)) (= idx 0))
                         (lower-let-par (cdr bs) body env outer-locals (cons vnm new-locals)
-                                       in-tail (+ idx 1)
+                                       in-tail (fx+ idx 1)
                                        tmp-binds
                                        (cons (make-mirbind vnm ve) var-binds))
                         (let ((tnm (cat "__let_tmp_" (str idx) "_" vnm)))
                           (lower-let-par (cdr bs) body env outer-locals (cons vnm new-locals)
-                                         in-tail (+ idx 1)
+                                         in-tail (fx+ idx 1)
                                          (cons (make-mirbind tnm ve) tmp-binds)
                                          (cons (make-mirbind vnm (MEVar tnm)) var-binds))))))))))
              (_ (ExErr (p/AM-ERR-INVALID) "let binding name must be a symbol")))))
@@ -1239,7 +1239,7 @@
       acc
       (let ((c (byte s i)))
         (if (and (>= c 48) (<= c 57) (< acc 1000000000))
-          (plf-parse-digits s (+ i 1) end (+ (* acc 10) (- c 48)))
+          (plf-parse-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
           -1))))
 
   ;; Extract the decimal index k from a reserved `__plf_<k>_{w,ac,r}` temp name, or -1 otherwise.
@@ -1248,8 +1248,8 @@
       (if (not (sx/str-starts-with? nm "__plf_"))
         -1
         (let ((end (cond
-                     ((and (> n 8) (or (equal (sub nm (- n 2) n) "_w") (equal (sub nm (- n 2) n) "_r"))) (- n 2))
-                     ((and (> n 9) (equal (sub nm (- n 3) n) "_ac")) (- n 3))
+                     ((and (> n 8) (or (equal (sub nm (fx- n 2) n) "_w") (equal (sub nm (fx- n 2) n) "_r"))) (fx- n 2))
+                     ((and (> n 9) (equal (sub nm (fx- n 3) n) "_ac")) (fx- n 3))
                      (t -1))))
           (if (<= end 6) -1 (plf-parse-digits nm 6 end 0))))))
 
@@ -1347,7 +1347,7 @@
         ((list (MEInt w) (MEInt ac) (MEInt r))
          (let ((f (bi/pack-layout-flags-const w ac r)))
            (if (>= f 0) (ExOk (MEInt f)) (ExErr (p/AM-ERR-INVALID) "pack-layout-flags out of range"))))
-        (_ (let* ((idx (+ 1 (plf-max-idx-exprs args (plf-max-idx-strs locals -1))))
+        (_ (let* ((idx (fx+ 1 (plf-max-idx-exprs args (plf-max-idx-strs locals -1))))
                   (wn (if (= idx 0) "__plf_0_w" (cat "__plf_" (str idx) "_w")))
                   (acn (if (= idx 0) "__plf_0_ac" (cat "__plf_" (str idx) "_ac")))
                   (rn (if (= idx 0) "__plf_0_r" (cat "__plf_" (str idx) "_r"))))
@@ -1843,8 +1843,8 @@
   (def- index-forms ((forms (list sx/SExpr)) (pos i64) (fn-idx i64) (idx (map i64 i64))) -> (map i64 i64)
     (cond
       ((null forms) idx)
-      ((equal (def-head (car forms)) "") (index-forms (cdr forms) (+ pos 1) fn-idx idx))
-      (t (index-forms (cdr forms) (+ pos 1) (+ fn-idx 1) (put idx pos fn-idx)))))
+      ((equal (def-head (car forms)) "") (index-forms (cdr forms) (fx+ pos 1) fn-idx idx))
+      (t (index-forms (cdr forms) (fx+ pos 1) (fx+ fn-idx 1) (put idx pos fn-idx)))))
 
   ;; Parse, validate and lower source, retaining the declarations for incremental edits.
   (def fe-compile-env ((src str)) -> (res/Result (pair FeEnv MirMod) (pair i64 str))

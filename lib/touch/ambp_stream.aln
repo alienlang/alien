@@ -64,12 +64,12 @@
       ((or (<= max-chunk-payload 0) (< total-payload-bytes 0)) 0)
       ((= total-payload-bytes 0) 1)
       (t
-       (let ((q (/ (+ total-payload-bytes (- max-chunk-payload 1)) max-chunk-payload)))
+       (let ((q (fx/ (fx+ total-payload-bytes (fx- max-chunk-payload 1)) max-chunk-payload)))
          (if (or (<= q 0) (> q (AM-AMBS-MAX-CHUNKS))) 0 q)))))
 
   (def ambs-flags-for ((chunk-idx i64) (total-chunks i64) (full-reset bool)) -> i64
-    (+ (if full-reset (AMBS-FLAG-FULL-RESET) 0)
-       (if (< (+ chunk-idx 1) total-chunks) (AMBS-FLAG-CONTINUES) 0)))
+    (fx+ (if full-reset (AMBS-FLAG-FULL-RESET) 0)
+       (if (< (fx+ chunk-idx 1) total-chunks) (AMBS-FLAG-CONTINUES) 0)))
 
   (def ambs-validate-chunk ((c AmbsChunk)) -> bool
     (let* ((fl (ambschunk-flags c))
@@ -78,7 +78,7 @@
            (ops (ambschunk-op-count c))
            (pb (ambschunk-payload-bytes c))
            (has-cont (not (= (fxand fl (AMBS-FLAG-CONTINUES)) 0)))
-           (exp-cont (< (+ idx 1) tot))
+           (exp-cont (< (fx+ idx 1) tot))
            (has-rst (not (= (fxand fl (AMBS-FLAG-FULL-RESET)) 0))))
       (and (>= fl 0)
            (= (fxand fl (AMBS-FLAG-MASK)) fl)
@@ -118,13 +118,13 @@
                              (= tot (ambsreader-total-chunks r))
                              (= ep (ambsreader-view-epoch r))
                              (= sq (ambsreader-frame-seq r)))))
-              (ops-ok (<= ops (- (AM-MAX-PATCH-OPS) (ambsreader-total-ops r))))
-              (cap-ok (<= pb (- (ambsreader-dst-cap r) (ambsreader-dst-used r)))))
+              (ops-ok (<= ops (fx- (AM-MAX-PATCH-OPS) (ambsreader-total-ops r))))
+              (cap-ok (<= pb (fx- (ambsreader-dst-cap r) (ambsreader-dst-used r)))))
          (if (not (and seq-ok ops-ok cap-ok))
            (ambs-abort r)
-           (let* ((new-used (+ (ambsreader-dst-used r) pb))
-                  (new-ops (+ (ambsreader-total-ops r) ops))
-                  (new-exp (+ (ambsreader-expected-idx r) 1))
+           (let* ((new-used (fx+ (ambsreader-dst-used r) pb))
+                  (new-ops (fx+ (ambsreader-total-ops r) ops))
+                  (new-exp (fx+ (ambsreader-expected-idx r) 1))
                   (done (= new-exp tot))
                   (rst (if started
                          (ambsreader-full-reset r)

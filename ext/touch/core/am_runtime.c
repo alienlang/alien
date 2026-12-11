@@ -244,7 +244,13 @@ bool am_slab_config_valid(const AmSlabConfig *cfg) {
 /* Admission guards                                                          */
 /* ========================================================================= */
 
-int am_app_enter(AmApp *app) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && (defined(__GNUC__) || defined(__clang__))
+#define AM_WASM_NOINLINE __attribute__((noinline))
+#else
+#define AM_WASM_NOINLINE
+#endif
+
+AM_WASM_NOINLINE int am_app_enter(AmApp *app) {
     if (app == NULL || app->magic != AM_APP_MAGIC) return AM_ERR_INVALID;
     if (app->owner_tid != am_current_tid()) return AM_ERR_WRONG_THREAD;
     uint32_t expect = 0;
@@ -252,11 +258,11 @@ int am_app_enter(AmApp *app) {
     return AM_OK;
 }
 
-void am_app_leave(AmApp *app) {
+AM_WASM_NOINLINE void am_app_leave(AmApp *app) {
     atomic_store(&app->busy, 0U);
 }
 
-int am_app_guard_turn(AmApp *app) {
+AM_WASM_NOINLINE int am_app_guard_turn(AmApp *app) {
     if (app->turn_state != AM_TURN_IDLE) return AM_ERR_PENDING;
     if (app->unacked_effects) return AM_ERR_EFFECTS_PENDING;
     return AM_OK;
@@ -280,7 +286,7 @@ int am_app_guard_turn(AmApp *app) {
 /* fail-closed defense-in-depth check for every engine dispatch.             */
 /* ========================================================================= */
 
-void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot) {
+AM_WASM_NOINLINE void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot) {
     ctx->app = app;
     ctx->arena = &app->frame;
     uint32_t n = 0;
@@ -465,7 +471,7 @@ int am_turn_begin(AmApp *app, AmTurnKind kind) {
     return AM_OK;
 }
 
-void am_turn_rollback(AmApp *app) {
+AM_WASM_NOINLINE void am_turn_rollback(AmApp *app) {
     AmTurn *t = &app->turn;
     app->old_gen[app->old_active].used = t->old_watermark;
     if (t->compacted) am_arena_reset(&app->old_gen[1U - app->old_active]);
@@ -589,6 +595,7 @@ int am_viewport_admit(AmApp *app, const AmEvRec *r) {
     t->vp.safe_top = r->arg3;
     t->vp.safe_bot = r->arg4;
     t->measure_env_gen = gen;
+    t->fast_scroll_state = 1U;
     return AM_OK;
 }
 
@@ -635,6 +642,7 @@ int am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec) {
     t->vp.safe_right = in_rec->arg2;
     t->vp.keyboard_bot = in_rec->arg3;
     t->measure_env_gen = gen;
+    t->fast_scroll_state = 1U;
     return AM_OK;
 }
 
@@ -717,6 +725,7 @@ static int collect_effects(AmApp *app, AmVal effs) {
 static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
     if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
     AmTurn *t = &app->turn;
+    t->fast_scroll_state = 1U;
     AmExecCtx *ctx = &app->ctx;
     AmCodeSlot *slot = &app->code[t->staged_code_slot];
     int err = 0;
@@ -1117,6 +1126,86 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
     return turn_stage_patch(app, w.len, op);
 }
 
+#ifndef AM_WASM_AOT_ONLY
+/* Intra-window LazyList scroll fast path: when an unbound single-list scroll
+ * batch leaves state, viewport, code slot, and the sole live LAZY_LIST's
+ * materialized window [first_idx, end_idx) unchanged, emit only the exact
+ * OP_LIST_WINDOW (or 0-op header) and stage an in-place commit without running
+ * view(), render_row(), layout, reconcile, or copying tree_buf. Byte-identical
+ * AMBP wire output and committed tree state; falls back cleanly on any edge case. */
+AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnvelope *op, int *out_rc) {
+    AmTurn *t = &app->turn;
+    if (!app->has_tree || !t->has_old_tree || app->force_full_reset || t->want_full_reset ||
+        t->staged_scroll_count != 1U || t->staged_sv_count != 0U || t->staged_edit_count != 0U ||
+        t->effect_count != 0U || t->consumed_count != 0U ||
+        t->staged_code_slot != app->code_active ||
+        app->mcache_env_gen != t->measure_env_gen ||
+        app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT) {
+        return false;
+    }
+    uint8_t *cb = app->tree_buf[app->tree_active];
+    const AmTreeHdr *ch = am_tree_hdr(cb);
+    const AmTNode *cn = am_tree_nodes(cb);
+    uint32_t list_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < ch->node_count; ++i) {
+        uint8_t k = cn[i].kind;
+        if (k == AM_VIEW_SCROLL_VIEW && cn[i].req_jump_seq > cn[i].jump_seq) return false;
+        if (k == AM_VIEW_LAZY_LIST) {
+            if (list_idx != UINT32_MAX) return false;
+            list_idx = i;
+        }
+    }
+    if (list_idx == UINT32_MAX) return false;
+    const AmTNode *o = &cn[list_idx];
+    AmStagedScroll *ss = &app->staged_scroll[0];
+    if (o->list_id != ss->list_id) return false;
+    AmLazyIn in = {
+        .total = o->total_items, .item_h = o->item_h, .viewport_h = o->h,
+        .display_scale = t->vp.scale, .base_ov = o->base_ov, .max_ov = o->max_ov,
+        .req_jump_seq = o->req_jump_seq, .req_jump_target = o->req_jump_target,
+        .committed_eff = ss->scroll_y, .committed_max_scroll = o->max_scroll,
+        .committed_jump_seq = o->jump_seq, .velocity = ss->velocity
+    };
+    AmLazyOut lo;
+    if (am_lazy_compute_window(&in, &lo) != AM_OK ||
+        lo.first_idx != o->first_idx || lo.end_idx != o->end_idx ||
+        lo.content_h != o->content_h || lo.max_scroll != o->max_scroll ||
+        lo.staged_jump_seq != o->jump_seq || lo.new_jump) {
+        return false;
+    }
+    uint32_t sample = ss->sample_seq;
+    bool bumped = lo.gen_bumped || (sample >= AM_ROLLOVER_LIMIT);
+    uint32_t next_gen = o->scroll_gen + (bumped ? 1U : 0U);
+    if (next_gen >= AM_ROLLOVER_LIMIT) return false;
+    AmPw w;
+    am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
+    if (lo.clamped_scroll != o->eff_scroll || next_gen != o->scroll_gen) {
+        am_pw_list_window(&w, o->node_id, o->list_id, o->total_items, o->first_idx, o->end_idx,
+                          o->item_h, o->content_h, (int64_t)o->first_idx * o->item_h,
+                          lo.clamped_scroll, next_gen, o->jump_seq);
+        if (w.overflow) return false;
+    }
+    t->staged_view_epoch = app->committed_view_epoch;
+    t->staged_frame_seq = app->committed_frame_seq + 1U;
+    t->is_full_reset = false;
+    am_pw_finish(&w, 0U, t->staged_view_epoch, t->staged_frame_seq);
+    ss->list_id = list_idx;
+    ss->scroll_y = lo.clamped_scroll;
+    ss->sample_seq = bumped ? 0U : sample;
+    ss->origin_gen = next_gen;
+    t->staged_state = app->committed_state;
+    t->state_changed = false;
+    t->compacted = false;
+    t->tree_changed = true;
+    t->fast_scroll_state = 2U;
+    app->stats.last_patch_bytes = w.len;
+    app->stats.last_patch_ops = w.ops;
+    am_arena_reset(&app->frame);
+    *out_rc = turn_stage_patch(app, w.len, op);
+    return true;
+}
+#endif
+
 static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelope *op,
                       AmMeasureEnvelope *om) {
     int rc = am_app_guard_turn(app);
@@ -1217,6 +1306,14 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
         }
     }
     am_arena_reset(&app->scratch);
+#ifndef AM_WASM_AOT_ONLY
+    if (t->fast_scroll_state == 0U && state == app->committed_state) {
+        int fast_rc = AM_OK;
+        if (try_fast_intra_window_scroll(app, op, &fast_rc)) {
+            return fast_rc;
+        }
+    }
+#endif
     return am_turn_view_and_pipeline(app, state, state != app->committed_state, op, om);
 }
 
@@ -1343,7 +1440,19 @@ int am_app_commit(AmApp *app, uint64_t token) {
     app->committed_measure_env_gen = t->measure_env_gen;
     app->committed_vp = t->vp;
     if (t->tree_changed) {
+#ifndef AM_WASM_AOT_ONLY
+        if (t->fast_scroll_state == 2U) {
+            AmTNode *n = &am_tree_nodes(app->tree_buf[app->tree_active])[app->staged_scroll[0].list_id];
+            n->eff_scroll = app->staged_scroll[0].scroll_y;
+            n->velocity = app->staged_scroll[0].velocity;
+            n->last_sample_seq = app->staged_scroll[0].sample_seq;
+            n->scroll_gen = app->staged_scroll[0].origin_gen;
+        } else {
+            app->tree_active ^= 1U;
+        }
+#else
         app->tree_active ^= 1U;
+#endif
         app->has_tree = true;
         app->committed_view_epoch = t->staged_view_epoch;
         app->committed_frame_seq = t->staged_frame_seq;

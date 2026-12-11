@@ -52,7 +52,7 @@
   (def- pow2-loop ((s i64) (acc i64)) -> i64
     (if (<= s 0)
       acc
-      (pow2-loop (- s 1) (* acc 2))))
+      (pow2-loop (fx- s 1) (fx* acc 2))))
 
   ;; Return exact 2^s for non-negative shift s.
   (def- pow2 ((s i64)) -> i64
@@ -62,7 +62,7 @@
   (def mob+ ((a i64) (b i64)) -> (res/Result i64 i64)
     (if (or (not (p/am-i-mob-in-range a)) (not (p/am-i-mob-in-range b)))
       (res/Err (p/AM-ERR-OVERFLOW))
-      (let ((r (+ a b)))
+      (let ((r (fx+ a b)))
         (if (p/am-i-mob-in-range r)
           (res/Ok r)
           (res/Err (p/AM-ERR-OVERFLOW))))))
@@ -71,28 +71,37 @@
   (def mob- ((a i64) (b i64)) -> (res/Result i64 i64)
     (if (or (not (p/am-i-mob-in-range a)) (not (p/am-i-mob-in-range b)))
       (res/Err (p/AM-ERR-OVERFLOW))
-      (let ((r (- a b)))
+      (let ((r (fx- a b)))
         (if (p/am-i-mob-in-range r)
           (res/Ok r)
           (res/Err (p/AM-ERR-OVERFLOW))))))
 
-  ;; Checked sign-aware I_MOB multiplication accepting (-2^58)*1 and trapping (-2^58)*(-1).
+  ;; Checked sign-aware I_MOB multiplication accepting (-2^58)*1 and trapping (-2^58)*(-1) without BigInt.
   (def mob* ((a i64) (b i64)) -> (res/Result i64 i64)
-    (if (or (not (p/am-i-mob-in-range a)) (not (p/am-i-mob-in-range b)))
-      (res/Err (p/AM-ERR-OVERFLOW))
-      (let ((r (* a b)))
-        (if (p/am-i-mob-in-range r)
-          (res/Ok r)
-          (res/Err (p/AM-ERR-OVERFLOW))))))
+    (cond
+      ((or (not (p/am-i-mob-in-range a)) (not (p/am-i-mob-in-range b)))
+       (res/Err (p/AM-ERR-OVERFLOW)))
+      ((or (= a 0) (= b 0)) (res/Ok 0))
+      (t
+       (let* ((ua (if (< a 0) (fx- 0 a) a))
+              (ub (if (< b 0) (fx- 0 b) b)))
+         (if (> ub (fx/ 288230376151711744 ua))
+           (res/Err (p/AM-ERR-OVERFLOW))
+           (let* ((mag (fx* ua ub))
+                  (neg (not (eq (< a 0) (< b 0))))
+                  (r (if neg (fx- 0 mag) mag)))
+             (if (p/am-i-mob-in-range r)
+               (res/Ok r)
+               (res/Err (p/AM-ERR-OVERFLOW)))))))))
 
   ;; Truncating integer quotient toward zero for valid non-zero divisor.
   (def- trunc-quot ((a i64) (b i64)) -> i64
-    (let* ((ua (if (< a 0) (- 0 a) a))
-           (ub (if (< b 0) (- 0 b) b))
-           (q (/ ua ub))
+    (let* ((ua (if (< a 0) (fx- 0 a) a))
+           (ub (if (< b 0) (fx- 0 b) b))
+           (q (fx/ ua ub))
            (same-sign (or (and (>= a 0) (> b 0))
                           (and (< a 0) (< b 0)))))
-      (if same-sign q (- 0 q))))
+      (if same-sign q (fx- 0 q))))
 
   ;; Checked I_MOB truncating division trapping on zero divisor or MIN / -1.
   (def mob-div-trunc ((a i64) (b i64)) -> (res/Result i64 i64)
@@ -117,7 +126,7 @@
        (res/Ok 0))
       (t
        (let ((q (trunc-quot a b)))
-         (res/Ok (- a (* q b)))))))
+         (res/Ok (fx- a (fx* q b)))))))
 
   ;; Checked I_MOB left shift requiring s in [0, 58] and representable result.
   (def mob-shl ((a i64) (s i64)) -> (res/Result i64 i64)
@@ -129,11 +138,11 @@
       ((= s 0)
        (res/Ok a))
       (t
-       (let* ((lo (- 0 (pow2 (- 58 s))))
-              (hi (- (pow2 (- 58 s)) 1)))
+       (let* ((lo (fx- 0 (pow2 (fx- 58 s))))
+              (hi (fx- (pow2 (fx- 58 s)) 1)))
          (if (or (< a lo) (> a hi))
            (res/Err (p/AM-ERR-OVERFLOW))
-           (res/Ok (* a (pow2 s))))))))
+           (res/Ok (fx* a (pow2 s))))))))
 
   ;; Checked I_MOB arithmetic right shift (exact floor division by 2^s for s in [0, 58]).
   (def mob-shr-arith ((a i64) (s i64)) -> (res/Result i64 i64)
@@ -147,9 +156,9 @@
       (t
        (let ((p2 (pow2 s)))
          (if (>= a 0)
-           (res/Ok (/ a p2))
-           (let ((q (+ (/ (- 0 (+ a 1)) p2) 1)))
-             (res/Ok (- 0 q))))))))
+           (res/Ok (fx/ a p2))
+           (let ((q (fx+ (fx/ (fx- 0 (fx+ a 1)) p2) 1)))
+             (res/Ok (fx- 0 q))))))))
 
   ;; Checked I_MOB logical right shift on explicit 59-bit two's-complement width.
   (def mob-shr-log ((a i64) (s i64)) -> (res/Result i64 i64)
@@ -161,16 +170,31 @@
       ((= s 0)
        (res/Ok a))
       (t
-       (let* ((u59 (if (>= a 0) a (+ a 576460752303423488)))
+       (let* ((u59 (if (>= a 0) a (fx+ a 576460752303423488)))
               (p2 (pow2 s)))
-         (res/Ok (/ u59 p2))))))
+         (res/Ok (fx/ u59 p2))))))
 
-  ;; Exact floor((a * b) / d) for non-negative a, b and positive d with zero overflow.
+  ;; Exact overflow-free Russian-peasant floor((a * cur + rem) / d) + q for all 0 <= cur, rem < d <= 2^60-1.
+  (def- mob-muldiv-loop ((a i64) (cur i64) (d i64) (rem i64) (q i64)) -> i64
+    (if (= a 0)
+      q
+      (let* ((a2 (fxshr a 1))
+             (odd (not (= (fxand a 1) 0)))
+             (d-cur (fx- d cur))
+             (rem1 (if odd (if (>= rem d-cur) (fx- rem d-cur) (fx+ rem cur)) rem))
+             (q1 (if (and odd (>= rem d-cur)) (fx+ q 1) q))
+             (cur1 (if (>= cur d-cur) (fx- cur d-cur) (fx+ cur cur)))
+             (q2 (if (>= cur d-cur) (fx+ q1 a2) q1)))
+        (mob-muldiv-loop a2 cur1 d rem1 q2))))
+
+  ;; Exact floor((a * b) / d) for non-negative a, b and positive d with zero overflow and zero BigInt.
   (def mob-muldiv-floor ((a i64) (b i64) (d i64)) -> (res/Result i64 i64)
     (cond
       ((<= d 0) (res/Err (p/AM-ERR-DIV-ZERO)))
       ((or (< a 0) (< b 0)) (res/Err (p/AM-ERR-INVALID)))
-      (t (res/Ok (/ (* a b) d)))))
+      ((or (= a 0) (= b 0)) (res/Ok 0))
+      ((<= a (fx/ 1152921504606846975 b)) (res/Ok (fx/ (fx* a b) d)))
+      (t (res/Ok (mob-muldiv-loop a (fxmod b d) d 0 (fx* a (fx/ b d)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure immutable UI tree structs
@@ -597,7 +621,7 @@
   (def vnode-get-field-id ((n VNode)) -> i64
     (if (= (VNode-kind n) (p/AM-VIEW-TEXT-FIELD))
       (let ((v (vnode-get-i32 n (p/AM-PROP-FIELD-ID))))
-        (if (and (< v 0) (>= v -2147483648)) (+ v 4294967296) v))
+        (if (and (< v 0) (>= v -2147483648)) (fx+ v 4294967296) v))
       0))
 
   ;; Return list-id for LAZY_LIST nodes, or 0 for all other kinds.
@@ -633,14 +657,14 @@
     (if (and (>= wrap 0) (<= wrap 2)
              (>= align-content 0) (<= align-content 5)
              (>= rtl 0) (<= rtl 1))
-      (+ wrap (+ (* align-content 4) (* rtl 32)))
+      (fx+ wrap (fx+ (fx* align-content 4) (fx* rtl 32)))
       -1))
 
   ;; True iff f is a valid canonical 8-bit Layout v2 layout_flags value (0..63, no reserved bits).
   (def layout-flags-valid? ((f i64)) -> bool
     (and (>= f 0) (<= f 63)
          (<= (fxand f 3) 2)
-         (<= (fxand (/ f 4) 7) 5)))
+         (<= (fxand (fx/ f 4) 7) 5)))
 
   ;; Extract flex-wrap mode (0=NOWRAP, 1=WRAP, 2=WRAP_REVERSE).
   (def layout-flags-wrap ((f i64)) -> i64
@@ -648,11 +672,11 @@
 
   ;; Extract align-content mode (0..5).
   (def layout-flags-align-content ((f i64)) -> i64
-    (fxand (/ f 4) 7))
+    (fxand (fx/ f 4) 7))
 
   ;; Extract RTL direction bit (0=LTR, 1=RTL).
   (def layout-flags-rtl ((f i64)) -> i64
-    (fxand (/ f 32) 1))
+    (fxand (fx/ f 32) 1))
 
   ;; Construct a presentation stack entry.
   (def make-present-entry ((screen-id i64) (root VNode) (pres-kind i64) (title str)) -> PresentEntry
