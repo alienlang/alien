@@ -1,0 +1,36 @@
+;; Pure u64 ALU reference functions for Lean 4 extraction and kernel-checked proofs.
+;; Extracted via `build/alien --file bench/u64/u64_alu_proofs.aln --lean` and proved in
+;; `bench/u64/U64AluProofs.lean` (0 sorry, 0 sorryAx, Init-only Lean 4).
+
+(def u64-splitmix-step ((s int)) -> int
+  (let* ((z0 (u64+ s 11400714819323198485))
+         (z1 (u64* (u64-xor z0 (u64-shr z0 30)) 13787848793156543929))
+         (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+    (u64-xor z2 (u64-shr z2 31))))
+
+(def u64-rot-roundtrip ((x int)) -> int
+  (u64-rotr (u64-rotl x 31) 31))
+
+(def u64-mul128-hi ((a int) (b int)) -> int
+  (u64-mulhi a b))
+
+(def u64-add-carry-check ((a int) (b int)) -> int
+  (u64-add-carry a b))
+
+(def u64-sub-borrow-check ((a int) (b int)) -> int
+  (u64-sub-borrow a b))
+
+(def u64-sar-check ((a int) (k int)) -> int
+  (u64-sar a k))
+
+(def u64-div-check ((a int) (b int)) -> int
+  (u64-div a b))
+
+(def u64-rem-check ((a int) (b int)) -> int
+  (u64-rem a b))
+
+(def u64-shl-check ((a int) (k int)) -> int
+  (u64-shl a k))
+
+(def u64-shr-check ((a int) (k int)) -> int
+  (u64-shr a k))

@@ -726,9 +726,9 @@
 (def xa-air-l-cw-plist-k-p (k)
   (or (equal k "nil") (equal k "plist") (equal k "ppair")))
 
-;; True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself).
+;; True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
 (def xa-air-l-cw-num-k-p (k)
-  (or (equal k "fix") (equal k "bigint") (equal k "f64") (equal k "number")))
+  (or (equal k "fix") (equal k "bigint") (equal k "int") (equal k "f64") (equal k "number")))
 
 ;; True for a struct/tuple kind: `(S . desc)` for a value passing guard descriptor `desc` (`(raw-f64-struct nf tag)`,
 ;; `(raw-i64-struct nf tag)`, `(struct nf tag)`, `(adt base nvars)`, `(pvec)`, or `(tup n)`), or `(R lo hi [len])`
@@ -878,6 +878,7 @@
     ((or (not (stringp a)) (not (stringp b))) 'none)
     ((and (xa-air-l-cw-plist-k-p a) (xa-air-l-cw-plist-k-p b)) "plist")
     ((and (xa-air-l-cw-list-k-p a) (xa-air-l-cw-list-k-p b)) "list")
+    ((and (xa-air-l-int-kind-p a) (xa-air-l-int-kind-p b)) "int")
     ((and (xa-air-l-cw-num-k-p a) (xa-air-l-cw-num-k-p b)) "number")
     ((and (xa-air-l-cw-vec-k-p a) (xa-air-l-cw-vec-k-p b)) "vec")
     (t 'none)))
@@ -1003,9 +1004,7 @@
          ((eq (car kinds) 'bot) 'bot)
          ((equal (car kinds) "string") "fix")
          (t 'none)))
-      (t
-       (let ((bi (xa-air-l-rt-builtin bn)))
-         (if (null bi) 'none (xa-air-l-cw-fact-kind (xa-air-opt-h-rt-proven-fact (nth 2 bi)))))))))
+      (t (let ((bi (xa-air-l-rt-builtin bn))) (if (null bi) 'none (xa-word-u64-cw-rt-kind (nth 2 bi))))))))
 
 ;; (xa-air-l-cw-raw-ctor-kind and xa-air-l-cw-vec-lit-kind moved to src/xa_comp_rec.aln for 3000-LOC cap)
 
