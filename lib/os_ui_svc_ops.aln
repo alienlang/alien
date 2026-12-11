@@ -13,6 +13,7 @@
   (import os_ui_svc_io :as io)
   (import os_ui_svc_ops_ui :as oui)
   (import os_ui_svc_ops_media :as omed)
+  (import os_ui_svc_v2 :as v2)
   (import result :as res)
   (import os_sys :as y)
   (import os_access :as acc)
@@ -133,6 +134,7 @@
             ((not (null (member op '("ui_input_recv" "ui_media_place" "ui_media_close" "ui_media_recv" "ui_audio_play")))) (omed/dispatch-media-ops st did gen op args))
             ((not (null (member op '("ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request" "ui_consent_request" "ui_tile_export" "ui_consent_complete" "ui_focus_request"))))
              (omed/dispatch-consent-inspect-ops st did gen op args))
+            ((v2/os-ui-v2-op-p op) (v2/os-ui-v2-dispatch st did gen op args))
             (t (cons st (s/make-uioutcome (s/UI-OUT-COMMITTED) "ERR_NOSYS" "ERR_NOSYS" (y/os-err "ERR_NOSYS" (cat "unimplemented or unknown op: " op))))))))))
 
   ;; Trap adapter implementing os_sys/OsDriver: if scheduling-gap prelude fired, NEVER let os-fail roll it back!
