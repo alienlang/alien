@@ -113,72 +113,83 @@
     (let ((x (fx+ (fx- n 11) (fxmod i 3))) (y (fx/ i 3)))
       (if (fx= copy 0) (fx+ (fx* y n) x) (fx+ (fx* x n) y))))
 
-  ;; Places the alternating horizontal and vertical light/dark timing lanes.
-  (def- timing ((n i64) (i i64) (out !u8-vec)) -> !u8-vec
+  ;; Places the alternating horizontal and vertical light/dark timing lanes (out param 0 for PWF).
+  (def- timing ((out !u8-vec) (n i64) (i i64)) -> !u8-vec
     (if (fx= i n) out
       (let* ((c (fx- 3 (fxand i 1))) ((o !u8-vec) (u8-vec-set out (fx+ (fx* 6 n) i) c)))
-        (timing n (fx+ i 1) (u8-vec-set o (fx+ (fx* i n) 6) c)))))
+        (timing (u8-vec-set o (fx+ (fx* i n) 6) c) n (fx+ i 1)))))
 
   ;; Computes the Chebyshev-radius rings shared by square finder and alignment footprints.
   (def- stamp-color ((x i64) (y i64) (r i64)) -> i64
     (let* ((u (if (fx< x 0) (fx- 0 x) x)) (v (if (fx< y 0) (fx- 0 y) y)) (d (if (fx> u v) u v)))
       (if (if (fx= r 4) (or (fx= d 2) (fx= d 4)) (fx= d 1)) 2 3)))
 
-  ;; Stamps clipped concentric squares; finder radius four includes the white separator.
-  (def- stamp ((n i64) (cx i64) (cy i64) (r i64) (x i64) (y i64) (out !u8-vec)) -> !u8-vec
+  ;; Stamps clipped concentric squares; finder radius four includes the white separator (out param 0 for PWF).
+  (def- stamp ((out !u8-vec) (n i64) (cx i64) (cy i64) (r i64) (x i64) (y i64)) -> !u8-vec
     (cond
       ((fx> y r) out)
-      ((fx> x r) (stamp n cx cy r (fx- 0 r) (fx+ y 1) out))
+      ((fx> x r) (stamp out n cx cy r (fx- 0 r) (fx+ y 1)))
       (t (let ((a (fx+ cx x)) (b (fx+ cy y)))
-           (stamp n cx cy r (fx+ x 1) y
-             (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
-               (u8-vec-set out (fx+ (fx* b n) a) (stamp-color x y r)) out))))))
+           (stamp (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
+                    (u8-vec-set out (fx+ (fx* b n) a) (stamp-color x y r)) out)
+             n cx cy r (fx+ x 1) y)))))
 
   ;; Alignment centers are spaced back from the last center; the first center is fixed at six.
   (def- center ((n i64) (count i64) (step i64) (i i64)) -> i64
     (if (fx= i 0) 6 (fx- (fx- n 7) (fx* (fx- (fx- count 1) i) step))))
 
-  ;; Draws the Cartesian grid of alignment centers except at the three finder corners.
-  (def- align ((n i64) (a i64) (step i64) (x i64) (y i64) (out !u8-vec)) -> !u8-vec
+  ;; Draws the Cartesian grid of alignment centers except at the three finder corners (out param 0 for PWF).
+  (def- align ((out !u8-vec) (n i64) (a i64) (step i64) (x i64) (y i64)) -> !u8-vec
     (cond
       ((fx= y a) out)
-      ((fx= x a) (align n a step 0 (fx+ y 1) out))
+      ((fx= x a) (align out n a step 0 (fx+ y 1)))
       ((or (and (fx= x 0) (or (fx= y 0) (fx= y (fx- a 1)))) (and (fx= x (fx- a 1)) (fx= y 0)))
-       (align n a step (fx+ x 1) y out))
-      (t (align n a step (fx+ x 1) y (stamp n (center n a step x) (center n a step y) 2 -2 -2 out)))))
+       (align out n a step (fx+ x 1) y))
+      (t (align (stamp out n (center n a step x) (center n a step y) 2 -2 -2) n a step (fx+ x 1) y))))
 
-  ;; Reserves format modules and stamps both copies of the version information.
-  (def- metadata ((n i64) (v i64) (version i64) (i i64) (out !u8-vec)) -> u8-vec
+  ;; Reserves format modules and stamps both copies of the version information (out param 0 for PWF).
+  (def- metadata ((out !u8-vec) (n i64) (v i64) (version i64) (i i64)) -> u8-vec
     (cond
       ((fx< i 15)
-       (metadata n v version (fx+ i 1)
-         (u8-vec-set (u8-vec-set out (qr-format-index n 0 i) 2) (qr-format-index n 1 i) 2)))
+       (metadata (u8-vec-set (u8-vec-set out (qr-format-index n 0 i) 2) (qr-format-index n 1 i) 2)
+         n v version (fx+ i 1)))
       ((and (fx>= v 7) (fx< i 33))
        (let* ((j (fx- i 15)) (b (fx+ 2 (qr-bit version j))))
-         (metadata n v version (fx+ i 1)
-           (u8-vec-set (u8-vec-set out (qr-version-index n 0 j) b) (qr-version-index n 1 j) b))))
+         (metadata (u8-vec-set (u8-vec-set out (qr-version-index n 0 j) b) (qr-version-index n 1 j) b)
+           n v version (fx+ i 1))))
       (t (u8-vec-set out (fx+ (fx* (fx- n 8) n) 8) 3))))
 
   ;; Builds the reserved-module template: 0 writable, 2 fixed light, 3 fixed dark.
   (def qr-template ((v i64) (n i64)) -> u8-vec
     (let* ((a (fx+ (fx/ v 7) 2))
            (step (if (fx= v 32) 26 (fx* 2 (fx/ (fx+ (fx* v 4) (fx+ (fx* a 2) 1)) (fx- (fx* a 2) 2)))))
-           ((s0 !u8-vec) (timing n 0 (u8-vec-make (fx* n n) 0)))
-           ((s1 !u8-vec) (stamp n 3 3 4 -4 -4 s0))
-           ((s2 !u8-vec) (stamp n (fx- n 4) 3 4 -4 -4 s1))
-           ((s3 !u8-vec) (stamp n 3 (fx- n 4) 4 -4 -4 s2)))
-      (metadata n v (qr-version-word v) 0 (if (fx= v 1) s3 (align n a step 0 0 s3)))))
+           ((s0 !u8-vec) (timing (u8-vec-make (fx* n n) 0) n 0))
+           ((s1 !u8-vec) (stamp s0 n 3 3 4 -4 -4))
+           ((s2 !u8-vec) (stamp s1 n (fx- n 4) 3 4 -4 -4))
+           ((s3 !u8-vec) (stamp s2 n 3 (fx- n 4) 4 -4 -4)))
+      (metadata (if (fx= v 1) s3 (align s3 n a step 0 0)) n v (qr-version-word v) 0)))
 
-  ;; Follows the two-column serpentine route, bypassing the vertical timing lane.
-  (def- route ((s u8-vec) (n i64) (right i64) (row i64) (side i64) (up bool) (i i64) (out !i32-vec)) -> i32-vec
-    (cond
-      ((fx<= right 0) out)
-      ((fx= row n) (route s n (if (fx= right 8) 5 (fx- right 2)) 0 0 (not up) i out))
-      (t (let* ((y (if up (fx- (fx- n 1) row) row)) (p (fx+ (fx* n y) (fx- right side)))
-                (write (fx= (u8-vec-ref s p) 0)))
-           (route s n right (fx+ row side) (fxxor side 1) up (if write (fx+ i 1) i)
-             (if write (i32-vec-set out i p) out))))))
+  ;; Traverses one vertical two-column strip (p and p-1) stepping p by dy (-n up, +n down), then tail-calls route-cols.
+  ;; nr packs n | (right << 9) | (up << 18) so route-strip stays within 7 GPRs with out at param 0 for PWF.
+  (def- route-strip ((out !i32-vec) (s u8-vec) (p i64) (dy i64) (left i64) (i i64) (nr i64)) -> i32-vec
+    (if (fx<= left 0)
+      (let ((n (fxand nr 511)) (right (fxand (fxshr nr 9) 511)) (up (fx= (fxshr nr 18) 1)))
+        (route-cols out s n (if (fx= right 8) 5 (fx- right 2)) (not up) i))
+      (let* ((w0 (fx= (u8-vec-ref s p) 0))
+             ((o1 !i32-vec) (if w0 (i32-vec-set out i p) out))
+             (i1 (if w0 (fx+ i 1) i))
+             (p1 (fx- p 1))
+             (w1 (fx= (u8-vec-ref s p1) 0)))
+        (route-strip (if w1 (i32-vec-set o1 i1 p1) o1) s (fx+ p dy) dy (fx- left 1) (if w1 (fx+ i1 1) i1) nr))))
+
+  ;; Follows the two-column serpentine route, bypassing the vertical timing lane (out param 0 for PWF).
+  (def- route-cols ((out !i32-vec) (s u8-vec) (n i64) (right i64) (up bool) (i i64)) -> i32-vec
+    (if (fx<= right 0) out
+      (let ((p0 (if up (fx+ (fx* (fx- n 1) n) right) right))
+            (dy (if up (fx- 0 n) n))
+            (nr (fx+ n (fx+ (fxshl right 9) (if up 262144 0)))))
+        (route-strip out s p0 dy n i nr))))
 
   ;; Materializes the layout-derived order of codeword and remainder modules.
   (def qr-route ((q QrLayout) (template u8-vec)) -> i32-vec
-    (let ((n (qrlayout-size q))) (route template n (fx- n 1) 0 0 t 0 (i32-vec-make (qrlayout-bits q) 0)))))
+    (let ((n (qrlayout-size q))) (route-cols (i32-vec-make (qrlayout-bits q) 0) template n (fx- n 1) t 0))))
