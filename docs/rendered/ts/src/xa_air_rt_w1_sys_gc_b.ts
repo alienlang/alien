@@ -1247,15 +1247,15 @@ function xaAirRtW1sRtGcRunPathAForm(): unknown {
 /** Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump. */
 // local
 function xaAirRtW1sRtGcRunPathBForm(acrPoolP: unknown): unknown {
-  return [sym("if"), [sym("and"), [sym("=="), sym("maj_req"), 0n], [sym("!="), sym("ns"), 0n], [sym("!="), sym("os"), 0n], [sym("u<="), [sym("+"), sym("ob"), sym("used_n")], (
+  return [sym("if"), [sym("and"), [sym("=="), sym("maj_req"), 0n], [sym("!="), sym("ns"), 0n], [sym("!="), sym("os"), 0n]], [sym("let*"), [[sym("b_oe"), sym("i64"), (
     al_truthy(acrPoolP)
       ? [sym("call"), "rt_acr_old_soft_end", sym("tc"), sym("os"), sym("oe"), sym("nsz")]
       : sym("oe")
-  )]], [sym("let"), [[sym("to_slot"), sym("i64"), [sym("+"), sym("tc"), 56n]], [sym("scan_s"), sym("i64"), sym("ob")], [sym("nsz_cur"), sym("i64"), [sym("if"), [sym("u>"), sym("ne"), sym("ns")], [sym("-"), sym("ne"), sym("ns")], 0n]]], [sym("if"), [sym("=="), sym("ob"), sym("os")], [sym("call-void"), "rt_w1s_thp_hint_heap", sym("os"), [sym("-"), sym("oe"), sym("os")]]], [sym("call-void"), "rt_w1s_gc_scan_all_roots_minor", sym("tc"), sym("ns"), sym("nsz_cur"), sym("to_slot")], [sym("let"), [[sym("new_ob"), sym("i64"), [sym("call"), "rt_w1s_gc_scan_minor_loop", sym("scan_s"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n], sym("ns"), sym("nsz_cur")]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n, sym("new_ob")], [sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0n, 0n, 0n], [sym("call-void"), "rt_w1s_fut_weak_sweep", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 0n], [sym("tc-store"), sym("remset-count"), 0n], [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1n]], [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_ob"), sym("os")]], [sym("if"), [sym("and"), [sym("!="), sym("alt_s"), 0n], [sym("=="), [sym("and"), sym("alt_s"), 1n], 0n], [sym("!="), sym("alt_s"), sym("os")], [sym("u>"), sym("alt_e"), sym("alt_s")]], [sym("progn"), [sym("if"), [sym("u>"), [sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")], [sym("progn"), [sym("call-void"), "rt_w1s_nursery_unmap", sym("ns"), sym("ne")], [sym("set!"), sym("ns"), sym("alt_s")], [sym("set!"), sym("ne"), sym("alt_e")], [sym("tc-store"), sym("nursery-start"), sym("alt_s")], [sym("tc-store"), sym("nursery-end"), sym("alt_e")], [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("alt_e"), sym("alt_s")]]], [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]]], [sym("tc-store"), sym("old-alt-start"), 0n], [sym("tc-store"), sym("old-alt-end"), 0n]]], ...(
+  )], [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]], [sym("lim_oe"), sym("i64"), [sym("if"), [sym("and"), [sym(">"), sym("mcap"), 0n], [sym("u>"), [sym("-"), sym("b_oe"), sym("os")], sym("mcap")]], [sym("+"), sym("os"), sym("mcap")], sym("b_oe")]]], [sym("if"), [sym("u<="), [sym("+"), sym("ob"), sym("used_n")], sym("lim_oe")], [sym("let"), [[sym("to_slot"), sym("i64"), [sym("+"), sym("tc"), 56n]], [sym("scan_s"), sym("i64"), sym("ob")], [sym("nsz_cur"), sym("i64"), [sym("if"), [sym("u>"), sym("ne"), sym("ns")], [sym("-"), sym("ne"), sym("ns")], 0n]]], [sym("if"), [sym("=="), sym("ob"), sym("os")], [sym("call-void"), "rt_w1s_thp_hint_heap", sym("os"), [sym("-"), sym("oe"), sym("os")]]], [sym("call-void"), "rt_w1s_gc_scan_all_roots_minor", sym("tc"), sym("ns"), sym("nsz_cur"), sym("to_slot")], [sym("let"), [[sym("new_ob"), sym("i64"), [sym("call"), "rt_w1s_gc_scan_minor_loop", sym("scan_s"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n], sym("ns"), sym("nsz_cur")]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n, sym("new_ob")], [sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0n, 0n, 0n], [sym("call-void"), "rt_w1s_fut_weak_sweep", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 0n], [sym("tc-store"), sym("remset-count"), 0n], [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1n]], [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_ob"), sym("os")]], [sym("if"), [sym("and"), [sym("!="), sym("alt_s"), 0n], [sym("=="), [sym("and"), sym("alt_s"), 1n], 0n], [sym("!="), sym("alt_s"), sym("os")], [sym("u>"), sym("alt_e"), sym("alt_s")]], [sym("progn"), [sym("if"), [sym("u>"), [sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")], [sym("progn"), [sym("call-void"), "rt_w1s_nursery_unmap", sym("ns"), sym("ne")], [sym("set!"), sym("ns"), sym("alt_s")], [sym("set!"), sym("ne"), sym("alt_e")], [sym("tc-store"), sym("nursery-start"), sym("alt_s")], [sym("tc-store"), sym("nursery-end"), sym("alt_e")], [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("alt_e"), sym("alt_s")]]], [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]]], [sym("tc-store"), sym("old-alt-start"), 0n], [sym("tc-store"), sym("old-alt-end"), 0n]]], ...(
     al_truthy(acrPoolP)
       ? [xaAirRtW1sAcrGrowYoung([sym("-"), sym("new_ob"), sym("scan_s")])]
       : null
-  ), [sym("set!"), sym("ne"), [sym("call"), "rt_w1s_nursery_next_end", sym("ns"), sym("ne"), [sym("-"), sym("new_ob"), sym("scan_s")]]], [sym("tc-store"), sym("nursery-end"), sym("ne")], [sym("hp-set"), sym("ns")], [sym("hl-set"), sym("ne")], [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("ne")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 408n]], 0n, sym("ns")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, sym("ns")]]], [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")], [sym("ret")]]]];
+  ), [sym("set!"), sym("ne"), [sym("call"), "rt_w1s_nursery_next_end", sym("ns"), sym("ne"), [sym("-"), sym("new_ob"), sym("scan_s")]]], [sym("tc-store"), sym("nursery-end"), sym("ne")], [sym("hp-set"), sym("ns")], [sym("hl-set"), sym("ne")], [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("ne")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 408n]], 0n, sym("ns")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, sym("ns")]]], [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")], [sym("ret")]]]]]];
 }
 
 /**
@@ -1729,7 +1729,7 @@ function xaAirRtW1sRtGcRunPathCInner(acrPoolP: unknown): unknown {
         xaAirRtW1sAcrGrowYoung(0n)
       ]
       : null
-  ), [sym("if"), [sym("!="), sym("ns"), 0n], [sym("progn"), [sym("set!"), sym("ne"), [sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]], [sym("tc-store"), sym("nursery-end"), sym("ne")], [sym("hp-set"), sym("ns")], [sym("hl-set"), sym("ne")], [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("ne")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 408n]], 0n, sym("ns")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, sym("ns")]]], [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]]], [sym("let"), [[sym("ysz"), sym("i64"), [sym("if"), [sym("!="), sym("ns"), 0n], [sym("-"), sym("ne"), sym("ns")], 0n]]], [sym("if"), [sym("=="), sym("ring_use"), 0n], xaAirRtW1sRtGcRunPathCTrim(acrPoolP), [sym("progn"), [sym("tc-store"), sym("old-end"), [sym("+"), sym("new_old"), [sym("call"), "rt_w1s_old_keep", sym("new_sz"), [sym("-"), sym("final_to"), sym("new_old")], sym("extra_need"), sym("ysz")]]], [sym("if"), [sym("!="), sym("ring_keep"), 0n], [sym("progn"), [sym("tc-store"), sym("old-alt-start"), [sym("or"), sym("os"), 1n]], [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("os"), sym("ring_sz")]]], [sym("let"), [[sym("rm2"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("ring_sz"), 3n, 16418n, -1n, 0n]]], [sym("if"), [sym("and"), [sym(">"), sym("rm2"), 0n], [sym("u<="), sym("rm2"), -4096n]], [sym("progn"), [sym("tc-store"), sym("old-alt-start"), [sym("or"), sym("rm2"), 1n]], [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("rm2"), sym("ring_sz")]]], [sym("let*"), [[sym("oe0"), sym("i64"), [sym("tc-load"), sym("old-end")]], [sym("te"), sym("i64"), [sym("+"), sym("new_old"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], [sym("and"), [sym("+"), [sym("-"), sym("oe0"), sym("new_old")], 16383n], -16384n], [sym("and"), [sym("+"), [sym("-"), sym("oe0"), sym("new_old")], 4095n], -4096n]]]]], [sym("if"), [sym("u<"), sym("te"), [sym("+"), sym("new_old"), sym("ring_sz")]], [sym("sys-void"), sym("munmap"), sym("te"), [sym("-"), [sym("+"), sym("new_old"), sym("ring_sz")], sym("te")]]]]]]]]], [sym("let"), [[sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]]], [sym("if"), [sym("and"), [sym(">"), sym("mcap"), 0n], [sym("u>"), [sym("+"), [sym("-"), sym("final_to"), sym("new_old")], sym("extra_need")], sym("mcap")]], [sym("progn"), [sym("if"), [sym("u>"), [sym("-"), sym("final_to"), sym("new_old")], sym("mcap")], [sym("tc-store"), sym("old-end"), sym("final_to")]], [sym("call-void"), "rt_gc_oom"]]]]]]];
+  ), [sym("if"), [sym("!="), sym("ns"), 0n], [sym("progn"), [sym("set!"), sym("ne"), [sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]], [sym("tc-store"), sym("nursery-end"), sym("ne")], [sym("hp-set"), sym("ns")], [sym("hl-set"), sym("ne")], [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("ne")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 408n]], 0n, sym("ns")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, sym("ns")]]], [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]]], [sym("let"), [[sym("ysz"), sym("i64"), [sym("if"), [sym("!="), sym("ns"), 0n], [sym("-"), sym("ne"), sym("ns")], 0n]]], [sym("if"), [sym("=="), sym("ring_use"), 0n], xaAirRtW1sRtGcRunPathCTrim(acrPoolP), [sym("progn"), [sym("tc-store"), sym("old-end"), [sym("+"), sym("new_old"), [sym("call"), "rt_w1s_old_keep", sym("new_sz"), [sym("-"), sym("final_to"), sym("new_old")], sym("extra_need"), sym("ysz")]]], [sym("if"), [sym("!="), sym("ring_keep"), 0n], [sym("progn"), [sym("tc-store"), sym("old-alt-start"), [sym("or"), sym("os"), 1n]], [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("os"), sym("ring_sz")]]], [sym("let"), [[sym("rm2"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("ring_sz"), 3n, 16418n, -1n, 0n]]], [sym("if"), [sym("and"), [sym(">"), sym("rm2"), 0n], [sym("u<="), sym("rm2"), -4096n]], [sym("progn"), [sym("tc-store"), sym("old-alt-start"), [sym("or"), sym("rm2"), 1n]], [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("rm2"), sym("ring_sz")]]], [sym("let*"), [[sym("oe0"), sym("i64"), [sym("tc-load"), sym("old-end")]], [sym("te"), sym("i64"), [sym("+"), sym("new_old"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], [sym("and"), [sym("+"), [sym("-"), sym("oe0"), sym("new_old")], 16383n], -16384n], [sym("and"), [sym("+"), [sym("-"), sym("oe0"), sym("new_old")], 4095n], -4096n]]]]], [sym("if"), [sym("u<"), sym("te"), [sym("+"), sym("new_old"), sym("ring_sz")]], [sym("sys-void"), sym("munmap"), sym("te"), [sym("-"), [sym("+"), sym("new_old"), sym("ring_sz")], sym("te")]]]]]]]]], [sym("let"), [[sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]]], [sym("if"), [sym("and"), [sym(">"), sym("mcap"), 0n], [sym("u>"), [sym("+"), [sym("-"), sym("final_to"), sym("new_old")], sym("extra_need")], sym("mcap")]], [sym("call-void"), "rt_gc_oom"]]]]]];
 }
 
 /** Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t). */
@@ -5339,6 +5339,21 @@ function xaAirRtW1sGcArenaRoutinesBPart09(): unknown {
       [
         sym("let*"),
         [
+          [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
+          [
+            sym("req_eff"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym(">"), sym("mcap"), 0n],
+                [sym("u>"), [sym("+"), sym("live_o"), sym("req")], sym("mcap")]
+              ],
+              0n,
+              sym("req")
+            ]
+          ],
           [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
           [
             sym("yz"),
@@ -5358,7 +5373,7 @@ function xaAirRtW1sGcArenaRoutinesBPart09(): unknown {
           [
             sym("k0"),
             sym("i64"),
-            [sym("+"), [sym("+"), sym("live_k"), [sym("call"), "rt_w1s_req_room", sym("req")]], 4096n]
+            [sym("+"), [sym("+"), sym("live_k"), [sym("call"), "rt_w1s_req_room", sym("req_eff")]], 4096n]
           ],
           [sym("semi"), sym("i64"), [sym("tc-load"), sym("semi-size")]],
           [
@@ -5376,7 +5391,7 @@ function xaAirRtW1sGcArenaRoutinesBPart09(): unknown {
               [sym("and"), [sym("+"), sym("k1"), 4095n], -4096n]
             ]
           ],
-          [sym("min_raw"), sym("i64"), [sym("+"), sym("live_o"), sym("req")]],
+          [sym("min_raw"), sym("i64"), [sym("+"), sym("live_o"), sym("req_eff")]],
           [
             sym("min_k"),
             sym("i64"),
@@ -5407,7 +5422,6 @@ function xaAirRtW1sGcArenaRoutinesBPart09(): unknown {
               [sym("and"), sym("cap_raw"), -4096n]
             ]
           ],
-          [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
           [
             sym("cap1"),
             sym("i64"),
