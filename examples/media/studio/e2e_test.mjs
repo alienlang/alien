@@ -22,16 +22,23 @@ import {
   applyCameraPreset,
   encodeRgbaFrame,
   injectJpegExif,
+  injectJpegXmp,
+  computeThumbnailBounds,
+  computeCropRect,
+  formatProbeSummary,
+  sanitizeXmpPreview,
   rgbaToNv21,
   rgbaToRgb8,
   toRgba8,
   PRESETS,
+  CROP_PRESETS,
   STUDIO_WASM_OPTS,
   studioDecodeLimits,
 } from './studio.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmPath = path.join(__dirname, 'dist', 'alien_media_full.wasm');
+const distDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname, 'dist');
+const wasmPath = path.join(distDir, 'alien_media_full.wasm');
 assert.ok(fs.existsSync(wasmPath), `missing ${wasmPath}; run build_studio.aln first`);
 
 const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
@@ -74,6 +81,71 @@ try {
   const decWebp = media.decode(samples.webp.bytes, { autoOrient: true });
   assert.equal(decWebp.width, 192);
   assert.equal(decWebp.height, 144);
+
+  // 4b. Verify Studio v2 probe() across all 3 built-in samples
+  const probeExif = media.probe(samples.exif6.bytes);
+  assert.equal(probeExif.format, AMM_FMT_JPEG);
+  assert.equal(probeExif.width, 192);
+  assert.equal(probeExif.height, 128);
+  assert.equal(probeExif.orientation, 6);
+  const probeExifSum = formatProbeSummary(probeExif);
+  assert.ok(probeExifSum.pill.includes('JPEG'), 'probe pill must include JPEG');
+  assert.ok(probeExifSum.pill.includes('EXIF-6'), 'probe pill must include EXIF-6');
+
+  const probeSticker = media.probe(samples.sticker.bytes);
+  assert.equal(probeSticker.format, AMM_FMT_PNG);
+  assert.equal(probeSticker.channels, 4);
+  assert.equal(formatProbeSummary(probeSticker).hasAlpha, true);
+
+  const probeWebp = media.probe(samples.webp.bytes);
+  assert.equal(probeWebp.format, AMM_FMT_WEBP_VP8);
+  assert.equal(probeWebp.width, 192);
+  assert.equal(probeWebp.height, 144);
+
+  // 4c. Verify Studio v2 decodeThumbnail() across 1/2, 1/4, 1/8 scales (with EXIF-6 auto-orient)
+  for (const scale of [2, 4, 8]) {
+    const bAuto = computeThumbnailBounds(probeExif, scale, true);
+    const thAuto = media.decodeThumbnail(samples.exif6.bytes, bAuto.maxW, bAuto.maxH, { autoOrient: true });
+    assert.ok(thAuto.width <= bAuto.maxW && thAuto.height <= bAuto.maxH, `1/${scale} thumb exceeded bounds`);
+    assert.ok(thAuto.width > 0 && thAuto.height > 0, `1/${scale} thumb empty`);
+    assert.equal(thAuto.orientation, 6);
+    assert.equal(thAuto.orientationApplied, true);
+    assert.ok(thAuto.height > thAuto.width, `1/${scale} auto-oriented EXIF-6 thumb must be portrait`);
+
+    const thPng = media.decodeThumbnail(samples.sticker.bytes, Math.floor(160 / scale), Math.floor(160 / scale));
+    assert.equal(thPng.width, Math.floor(160 / scale));
+    assert.equal(thPng.height, Math.floor(160 / scale));
+  }
+
+  // 4d. Verify Studio v2 decodeRegion() across all crop presets on JPEG and PNG
+  for (const preset of CROP_PRESETS) {
+    const jRect = computeCropRect(probeExif.width, probeExif.height, preset.id);
+    const jCrop = media.decodeRegion(samples.exif6.bytes, jRect.x, jRect.y, jRect.w, jRect.h);
+    assert.equal(jCrop.width, jRect.w, `JPEG crop ${preset.id} width mismatch`);
+    assert.equal(jCrop.height, jRect.h, `JPEG crop ${preset.id} height mismatch`);
+
+    const pRect = computeCropRect(probeSticker.width, probeSticker.height, preset.id);
+    const pCrop = media.decodeRegion(samples.sticker.bytes, pRect.x, pRect.y, pRect.w, pRect.h);
+    assert.equal(pCrop.width, pRect.w, `PNG crop ${preset.id} width mismatch`);
+    assert.equal(pCrop.height, pRect.h, `PNG crop ${preset.id} height mismatch`);
+  }
+
+  // 4e. Verify Studio v2 extractMeta() with typed metadata properties & sanitized XMP preview
+  const exifMeta = media.extractMeta(samples.exif6.bytes);
+  assert.equal(exifMeta.hasExif, true);
+  assert.equal(exifMeta.hasXmp, true);
+  assert.equal(exifMeta.hasIcc, false);
+  assert.equal(exifMeta.totalBytes, exifMeta.exif.byteLength + exifMeta.xmp.byteLength);
+  assert.ok(exifMeta.xmpText && exifMeta.xmpText.includes('Alien Mobile Media Studio v2'));
+  assert.equal(sanitizeXmpPreview('\x00  <x:xmpmeta/>\x07 '), '<x:xmpmeta/>');
+  assert.equal(sanitizeXmpPreview(null), 'None');
+
+  const stickerMeta = media.extractMeta(samples.sticker.bytes);
+  assert.equal(stickerMeta.hasExif, false);
+  assert.equal(stickerMeta.hasIcc, false);
+  assert.equal(stickerMeta.hasXmp, false);
+  assert.equal(stickerMeta.totalBytes, 0);
+  assert.equal(stickerMeta.xmpText, null);
 
   // 5. Verify all 6 Wasm32 camera presets run and produce distinct graded pixels
   const baseRgba = toRgba8(orientedExif);
@@ -134,6 +206,9 @@ try {
   // 8. Negative validation guards on pure Studio helpers (malformed SOI, orientation, pixelFormat, truncated buffers)
   assert.throws(() => injectJpegExif(new Uint8Array([0x00, 0x01]), 6), RangeError);
   assert.throws(() => injectJpegExif(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), 9), RangeError);
+  assert.throws(() => injectJpegXmp(new Uint8Array([0x00, 0x01]), '<x/>'), RangeError);
+  assert.throws(() => computeThumbnailBounds(probeExif, 3, true), RangeError);
+  assert.throws(() => computeCropRect(160, 160, 'unknown'), RangeError);
   assert.throws(
     () => toRgba8({ pixels: new Uint8Array(16), width: 2, height: 2, pixelFormat: 99 }),
     RangeError,
@@ -148,7 +223,8 @@ try {
 
   const rtName = typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`;
   console.log(
-    `[PASS] Mobile Media Studio E2E (${rtName}): 0-import Wasm32, EXIF-6 swap 192x128->128x192, ` +
+    `[PASS] Mobile Media Studio v2 E2E (${rtName}): 0-import Wasm32, probe, thumbnails (1/2,1/4,1/8), ` +
+      `region crop, extractMeta (EXIF+XMP), EXIF-6 swap 192x128->128x192, ` +
       `2560x1920 5MP JPEG+PNG+Grade, helper guards, 6 presets, 4 encoders (${report.join(', ')})`,
   );
 } finally {
