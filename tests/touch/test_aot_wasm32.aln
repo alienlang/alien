@@ -217,6 +217,32 @@
                    "w25b compact helper bodies non-empty")
       (assert-true (wa/wasm-aot-ok? r) "w25b i32 helpers & INT32_MIN fallback compile cleanly"))))
 
+;; Wave 26A red-team regression tests:
+;; 1. u32-leb terminates on negative inputs and masks to 32-bit unsigned LEB128 (<=5 bytes).
+;; 2. s32-leb normalizes 0x80000000 to valid signed -2147483648 LEB128 (80 80 80 80 78).
+;; 3. fold-expr preserves (byte-len (MEStr ...)) so fallible string materialization traps are never erased.
+;; 4. __w_trap keeps *cur_err inside sticky guard, __w_leave guards depth underflow, __w_obj_ptr clamps nspaces<=8.
+(def- test-w26a-redteam-regressions () -> bool !io
+  (let* ((u-neg (we/u32-leb -1))
+         (u-ovf (we/u32-leb 4294967296))
+         (s-min-bit (we/s32-leb 2147483648))
+         (s-min-neg (we/s32-leb -2147483648))
+         (e-blen (wo/fold-expr (fe/MEStrOp "byte-len" (list (fe/MEStr "hello")))))
+         (blen-kept (match e-blen ((fe/MEStrOp "byte-len" _) t) (_ nil)))
+         (f-trap (ws/build-local-trap-fn))
+         (f-leave (ws/build-local-leave-fn))
+         (f-obj (ws/build-local-obj-ptr-fn)))
+    (progn
+      (assert-true (and (= (len u-neg) 5) (= (at u-neg 4) 15))
+                   "w26a u32-leb(-1) terminates cleanly as 0xFFFFFFFF")
+      (assert-true (and (= (len u-ovf) 1) (= (at u-ovf 0) 0))
+                   "w26a u32-leb(2^32) masks cleanly to 0")
+      (assert-true (and (= (len s-min-bit) 5) (equal s-min-bit s-min-neg) (= (at s-min-bit 4) 120))
+                   "w26a s32-leb(0x80000000) normalizes to valid signed -2^31 (0x78 final byte)")
+      (assert-true blen-kept "w26a fold-expr preserves fallible (byte-len (MEStr ...))")
+      (assert-true (and (fx> (len f-trap) 15) (fx> (len f-leave) 15) (fx> (len f-obj) 40))
+                   "w26a hardened trap/leave/obj_ptr stubs emitted cleanly"))))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
@@ -226,5 +252,6 @@
     (test-aot-emit)
     (test-w24b-peephole-and-stubs)
     (test-w25b-compact-helpers)
+    (test-w26a-redteam-regressions)
     (print "AOT_WASM32_TESTS_OK")
     0))
