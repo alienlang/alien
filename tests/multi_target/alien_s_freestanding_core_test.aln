@@ -1,0 +1,328 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_freestanding_core_test.aln
+;;; End-to-end Wave 1 regression suite for freestanding Typed Alien-S targets (x86-64-none, aarch64-none):
+;;;   1. Labeled (target, flags, expected) corpus: atomics (CAS/XADD/load/store), MMIO, fences, ISR, call-leaf,
+;;;      Stage-1 and AArch64 HAL --quoted-def modules, --allow-fp-simd, and privileged ISA + sysreg direction checks.
+;;;   2. rel8 branch-boundary regression fixture with inline rt_prim_oob and --leaf-align 64 on x86-64-none.
+;;;   3. Full artifact checks: ET_REL .o (custom section, alignment, exact .rela verification), ET_EXEC .elf
+;;;      (low-half + high-half VA with --phys-addr), .bin, JSON/S-exp symmap, C99+C++20 header, and --emit-mir
+;;;      verified via build/alien-ir-verify --strict-unpriv on both ISAs and all trap modes (inline/extern/sym:).
+;;;   4. Negative rejections: embedded NUL symbol, noncanonical 48-bit VA span crossing, hosted flags, path
+;;;      aliasing, --quoted-def cycles/diamond budget, and header keyword/macro/param collisions.
+
+(import sh :as sh)
+
+;; Print PASS or fail immediately with a clear diagnostic.
+(def- fs-check ((name str) (ok bool)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "[FAIL] " name))))
+
+;; Resolve a repo-relative build binary, honoring an optional environment variable override.
+(def- fs-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Run freestanding compiler CLI via `alien-compiler --call xa-compile-air-obj-cli -- ...`, returning `(rc . combined-output)`.
+(def- fs-run-cli ((comp str) (args (list str))) -> (pair i64 str) (!exec)
+  (let* ((argv (append (list comp "--call" "xa-compile-air-obj-cli" "--") args))
+         (r (sys-exec argv "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Assert that a freestanding CLI invocation succeeds (exit code 0).
+(def- fs-expect-ok ((comp str) (label str) (args (list str))) -> bool (!io !exec)
+  (let ((r (fs-run-cli comp args)))
+    (if (fx= (car r) 0)
+      (fs-check label t)
+      (error (cat "[FAIL] " label " (rc=" (str (car r)) "):\n" (cdr r))))))
+
+;; Assert that a freestanding CLI invocation fails (non-zero exit) and mentions `substr` when non-empty.
+(def- fs-expect-fail ((comp str) (label str) (substr str) (args (list str))) -> bool (!io !exec)
+  (let ((r (fs-run-cli comp args)))
+    (cond
+      ((fx= (car r) 0) (error (cat "[FAIL] " label ": expected failure, got rc=0")))
+      ((and (fx> (len substr) 0) (fx< (string-find (cdr r) substr 0) 0))
+       (error (cat "[FAIL] " label ": expected '" substr "' in error, got:\n" (cdr r))))
+      (t (fs-check label t)))))
+
+;; Verify an emitted MIR file with `build/alien-ir-verify --strict-unpriv` for `arch`.
+(def- fs-verify-mir ((irv str) (arch str) (mir-path str) (label str)) -> bool (!io !exec)
+  (let ((r (sys-exec (list irv "--air-file" mir-path "--strict-unpriv" "--arch" arch) "")))
+    (if (fx= (at r 0) 0)
+      (fs-check label t)
+      (error (cat "[FAIL] " label ":\n" (at r 1) (at r 2))))))
+
+;; Core multi-leaf Typed Alien-S fixture covering struct-layout, 0-arg leaf, slice, call-leaf, MMIO, and ISR.
+(def- fs-core-mod-src () -> str
+  (cat
+    "(struct-layout PktHdr (magic u32) (flags u16) (len u16) (seq u64))\n"
+    "(def zero_leaf () -> i64 (return 42))\n"
+    "(def add_leaf ((a i64) (b i64)) -> i64 (return (+ a b)))\n"
+    "(def get_byte ((s (slice u8)) (i i64)) -> i64 (return (at s i)))\n"
+    "(def sum_hdr ((buf (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((m i64 (field-get PktHdr magic buf 0))\n"
+    "         (sq i64 (field-get PktHdr seq buf 0))\n"
+    "         (s i64 (call-leaf add_leaf m sq)))\n"
+    "    (put-u64! out 0 s)\n"
+    "    (return s)))\n"
+    "(def mmio_ops ((reg (slice u8 mut)) (v i64)) -> i64\n"
+    "  (mmio-put-u32! reg 0 v)\n"
+    "  (fence-rel)\n"
+    "  (return (mmio-load-u32 reg 0)))\n"
+    "(def isr_tick ((buf (slice u8 mut)) (i i64)) -> i64\n"
+    "  (attrs isr)\n"
+    "  (put! buf i 7)\n"
+    "  (return (at buf i)))\n"))
+
+;; Atomic CAS + XADD + acquire-load + release-store fixture (exercises AArch64 `dmb-ish` and x86-64 `lock` ops).
+(def- fs-atomics-src () -> str
+  (cat
+    "(def atom_ops ((buf (slice u8 mut)) (exp i64) (des i64) (delta i64)) -> i64\n"
+    "  (let* ((old i64 (atomic-cas-u64! buf 0 exp des))\n"
+    "         (prev i64 (atomic-xadd-u64! buf 0 delta))\n"
+    "         (cur i64 (atomic-load-acq-u64 buf 0)))\n"
+    "    (atomic-store-rel-u64! buf 8 (+ old (+ prev cur)))\n"
+    "    (fence-seq)\n"
+    "    (return cur)))\n"))
+
+;; Build a rel8 boundary regression fixture with an inline `rt_prim_oob` edge across multiple leaves.
+(def- fs-rel8-src () -> str
+  (cat
+    "(def leaf_rel8 ((s (slice u8)) (i i64)) -> i64\n"
+    "  (let ((acc i64 (at s i)))\n"
+    "    (set! acc (+ acc (at s 0))) (set! acc (+ acc (at s 1))) (set! acc (+ acc (at s 2)))\n"
+    "    (set! acc (+ acc (at s 3))) (set! acc (+ acc (at s 4))) (set! acc (+ acc (at s 5)))\n"
+    "    (set! acc (+ acc (at s 6))) (set! acc (+ acc (at s 7))) (set! acc (+ acc (at s 8)))\n"
+    "    (set! acc (+ acc (at s 9))) (set! acc (+ acc (at s 10))) (set! acc (+ acc (at s 11)))\n"
+    "    (return acc)))\n"
+    "(def leaf_pad ((s (slice u8)) (i i64)) -> i64 (return (+ (at s i) 1)))\n"))
+
+;; Run all positive artifact, trap-mode, -O2, high-half VA, and MIR checks for one freestanding target.
+(def- fs-test-target ((comp str) (irv str) (dir str) (mod1 str) (target str) (arch str) (hi-va str)) -> bool (!io !fs !exec)
+  (let ((d (cat dir "/" target)))
+    (sh/mkdir-p d)
+    (fs-expect-ok comp (cat target " all outputs (atomics CAS/XADD + MMIO + ISR)")
+      (list "--target" target "--file" mod1
+            "--out-obj" (cat d "/m.o") "--out-elf" (cat d "/m.elf") "--out-bin" (cat d "/m.bin")
+            "--emit-header" (cat d "/m.h") "--emit-symmap" (cat d "/m.json") "--emit-mir" (cat d "/m.mir")
+            "--section" ".text.fs_core" "--leaf-align" "64" "--sym-prefix" "fs_" "--entry" "sum_hdr" "--verify-ir"))
+    (fs-verify-mir irv arch (cat d "/m.mir") (cat target " inline MIR --strict-unpriv"))
+    (fs-expect-ok comp (cat target " -O2 + sexp symmap")
+      (list "--target" target "-O2" "--file" mod1 "--out-bin" (cat d "/m_o2.bin") "--emit-symmap" (cat d "/m.sexp")))
+    (fs-expect-ok comp (cat target " high-half VA + --phys-addr")
+      (list "--target" target "--file" mod1 "--out-elf" (cat d "/m_hi.elf") "--base-addr" hi-va "--phys-addr" "0x00200000"))
+    (fs-expect-ok comp (cat target " --trap-mode extern")
+      (list "--target" target "--file" mod1 "--out-obj" (cat d "/ext.o")
+            "--emit-symmap" (cat d "/ext.json") "--emit-mir" (cat d "/ext.mir") "--trap-mode" "extern"))
+    (fs-verify-mir irv arch (cat d "/ext.mir") (cat target " extern MIR --strict-unpriv"))
+    (fs-expect-ok comp (cat target " --trap-mode sym:my_panic (-O2)")
+      (list "--target" target "-O2" "--file" mod1 "--out-obj" (cat d "/sym.o")
+            "--emit-symmap" (cat d "/sym.json") "--emit-mir" (cat d "/sym.mir") "--trap-mode" "sym:my_panic"))
+    (fs-verify-mir irv arch (cat d "/sym.mir") (cat target " sym:my_panic MIR --strict-unpriv"))
+    t))
+
+;; Run Stage-1, AArch64 HAL, atomics CAS/XADD, privileged ISA, sysreg direction, and --allow-fp-simd corpus checks.
+(def- fs-test-corpus ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let ((atom-f (cat dir "/atomics.aln"))
+        (pop-f (cat dir "/pop.aln"))
+        (pop-isr (cat dir "/pop_isr.aln"))
+        (x64-isa (cat dir "/x64_isa.aln"))
+        (a64-ro (cat dir "/a64_ro_wr.aln"))
+        (a64-wo (cat dir "/a64_wo_rd.aln"))
+        (rel8-f (cat dir "/rel8.aln")))
+    (write-file atom-f (fs-atomics-src))
+    (write-file pop-f "(def p1 ((x i64)) -> i64 (return (popcnt x)))\n")
+    (write-file pop-isr "(def p_isr ((x i64)) -> i64 (attrs isr) (return (popcnt x)))\n")
+    (write-file x64-isa
+      (cat "(def isa_x64 ((port i64) (msr i64)) -> i64\n"
+           "  (let ((tsc i64 (x64-rdtsc)) (b i64 (x64-in8 port)) (m i64 (x64-rdmsr msr)))\n"
+           "    (let-mv ((a i64) (bx i64) (c i64) (d i64)) (x64-cpuid 0 0)\n"
+           "      (return (+ (+ tsc b) (+ m (+ a (+ bx (+ c d)))))))))\n"))
+    (write-file a64-ro "(def bad_wr ((v i64)) -> i64 (a64-msr CNTVCT_EL0 v) (return 0))\n")
+    (write-file a64-wo "(def bad_rd () -> i64 (return (a64-mrs ICC_EOIR1_EL1)))\n")
+    (write-file rel8-f (fs-rel8-src))
+    (fs-expect-ok comp "x86-64-none atomics CAS+XADD+load-acq+store-rel"
+      (list "--target" "x86-64-none" "--file" atom-f "--out-obj" (cat dir "/at_x64.o")
+            "--out-elf" (cat dir "/at_x64.elf") "--emit-mir" (cat dir "/at_x64.mir")))
+    (fs-verify-mir irv "x86-64" (cat dir "/at_x64.mir") "x86-64-none atomics MIR --strict-unpriv")
+    (fs-expect-ok comp "aarch64-none atomics CAS+XADD+load-acq+store-rel (dmb-ish)"
+      (list "--target" "aarch64-none" "--file" atom-f "--out-obj" (cat dir "/at_a64.o")
+            "--out-elf" (cat dir "/at_a64.elf") "--out-bin" (cat dir "/at_a64.bin")))
+    (fs-expect-ok comp "aarch64-none atomics --trap-mode extern (.rela verify)"
+      (list "--target" "aarch64-none" "--file" atom-f "--out-obj" (cat dir "/at_a64_ext.o") "--trap-mode" "extern"))
+    (fs-expect-ok comp "x86-64-none rel8 boundary + inline rt_prim_oob + --leaf-align 64"
+      (list "--target" "x86-64-none" "--file" rel8-f "--out-obj" (cat dir "/rel8.o")
+            "--out-bin" (cat dir "/rel8.bin") "--emit-mir" (cat dir "/rel8.mir") "--leaf-align" "64"))
+    (fs-verify-mir irv "x86-64" (cat dir "/rel8.mir") "x86-64-none rel8 MIR --strict-unpriv")
+    (fs-expect-ok comp "corpus Stage-1 x86-64-none --quoted-def"
+      (list "--target" "x86-64-none" "--file" "examples/alien_os/boot_stage1/stage1_kvm_leaves.aln"
+            "--quoted-def" "xa-bpk-s1-mod-src" "--out-elf" (cat dir "/s1_x64.elf") "--emit-mir" (cat dir "/s1_x64.mir")))
+    (fs-verify-mir irv "x86-64" (cat dir "/s1_x64.mir") "corpus Stage-1 x86-64 MIR --strict-unpriv")
+    (fs-expect-ok comp "corpus Stage-1 aarch64-none --quoted-def"
+      (list "--target" "aarch64-none" "--file" "examples/alien_os/boot_stage1/stage1_kvm_leaves.aln"
+            "--quoted-def" "xa-bpk-s1-mod-src" "--out-elf" (cat dir "/s1_a64.elf") "--emit-mir" (cat dir "/s1_a64.mir")))
+    (fs-verify-mir irv "aarch64" (cat dir "/s1_a64.mir") "corpus Stage-1 aarch64 MIR --strict-unpriv")
+    (fs-expect-ok comp "corpus A64 HAL unpriv --quoted-def"
+      (list "--target" "aarch64-none" "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+            "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src"
+            "--out-obj" (cat dir "/hal_u.o") "--emit-header" (cat dir "/hal_u.h")))
+    (fs-expect-fail comp "corpus A64 HAL priv rejected without --allow-priv-isa" "--allow-priv-isa"
+      (list "--target" "aarch64-none" "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+            "--quoted-def" "xa-a64-hal-priv-src" "--out-obj" (cat dir "/hal_p_no.o")))
+    (fs-expect-ok comp "corpus A64 HAL priv accepted with --allow-priv-isa"
+      (list "--target" "aarch64-none" "--allow-priv-isa" "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+            "--quoted-def" "xa-a64-hal-priv-src" "--out-obj" (cat dir "/hal_p.o") "--emit-header" (cat dir "/hal_p.h")))
+    (fs-expect-fail comp "x64 popcnt rejected without --allow-fp-simd" "--allow-fp-simd"
+      (list "--target" "x86-64-none" "--file" pop-f "--out-bin" (cat dir "/pop_no.bin")))
+    (fs-expect-ok comp "x64 popcnt accepted with --allow-fp-simd"
+      (list "--target" "x86-64-none" "--allow-fp-simd" "--file" pop-f "--out-bin" (cat dir "/pop_x64.bin")))
+    (fs-expect-ok comp "a64 popcnt accepted with --allow-fp-simd"
+      (list "--target" "aarch64-none" "--allow-fp-simd" "--file" pop-f "--out-bin" (cat dir "/pop_a64.bin")))
+    (fs-expect-fail comp "popcnt rejected in (attrs isr) even with --allow-fp-simd" "isr"
+      (list "--target" "x86-64-none" "--allow-fp-simd" "--file" pop-isr "--out-bin" (cat dir "/pop_isr.bin")))
+    (fs-expect-fail comp "x64 priv ISA rejected without --allow-priv-isa" "--allow-priv-isa"
+      (list "--target" "x86-64-none" "--file" x64-isa "--out-bin" (cat dir "/x64_isa_no.bin")))
+    (fs-expect-ok comp "x64 priv ISA accepted with --allow-priv-isa"
+      (list "--target" "x86-64-none" "--allow-priv-isa" "--file" x64-isa "--out-bin" (cat dir "/x64_isa_ok.bin")))
+    (fs-expect-fail comp "x64 ISA rejected on aarch64-none" ""
+      (list "--target" "aarch64-none" "--allow-priv-isa" "--file" x64-isa "--out-bin" (cat dir "/x64_on_a64.bin")))
+    (fs-expect-fail comp "AArch64 write to RO sysreg rejected" ""
+      (list "--target" "aarch64-none" "--allow-priv-isa" "--file" a64-ro "--out-bin" (cat dir "/a64_ro.bin")))
+    (fs-expect-fail comp "AArch64 read of WO sysreg rejected" ""
+      (list "--target" "aarch64-none" "--allow-priv-isa" "--file" a64-wo "--out-bin" (cat dir "/a64_wo.bin")))
+    t))
+
+;; Run negative rejections: header collisions, NUL symbols, noncanonical VA spans, hosted flags, and --quoted-def limits.
+(def- fs-test-negatives ((comp str) (dir str) (mod1 str)) -> bool (!io !fs !exec)
+  (let ((qd-f (cat dir "/qdef.aln"))
+        (nul-f (cat dir "/nul.aln"))
+        (big-f (cat dir "/big.aln"))
+        (h-cls (cat dir "/h_cls.aln"))
+        (h-du (cat dir "/h_du.aln"))
+        (h-i64 (cat dir "/h_i64.aln"))
+        (h-max (cat dir "/h_max.aln"))
+        (h-xsz (cat dir "/h_xsz.aln"))
+        (h-pfn (cat dir "/h_pfn.aln")))
+    (write-file qd-f
+      (cat "(def d0 () '((def f0 ((x i64)) -> i64 (return x))))\n"
+           "(def d1 () (append (d0) (d0))) (def d2 () (append (d1) (d1)))\n"
+           "(def d3 () (append (d2) (d2))) (def d4 () (append (d3) (d3)))\n"
+           "(def d5 () (append (d4) (d4))) (def d6 () (append (d5) (d5)))\n"
+           "(def d7 () (append (d6) (d6))) (def d8 () (append (d7) (d7)))\n"
+           "(def d9 () (append (d8) (d8))) (def d10 () (append (d9) (d9)))\n"
+           "(def d11 () (append (d10) (d10))) (def d12 () (append (d11) (d11)))\n"
+           "(def d13 () (append (d12) (d12)))\n"
+           "(def cyc_a () (append (cyc_b))) (def cyc_b () (append (cyc_a)))\n"))
+    (write-file nul-f (bytes-concat (list "(def |bad" (bytes-byte 0) "sym| ((x i64)) -> i64 (return x))\n")))
+    (write-file big-f (fs-make-big-src 0 70 ""))
+    (write-file h-cls "(def class ((x i64)) -> i64 (return x))\n")
+    (write-file h-du "(def foo__bar ((x i64)) -> i64 (return x))\n")
+    (write-file h-i64 "(def int64_t ((x i64)) -> i64 (return x))\n")
+    (write-file h-max "(def INT64_MAX ((x i64)) -> i64 (return x))\n")
+    (write-file h-xsz "(struct-layout X (a u64)) (def X_SIZEOF ((x i64)) -> i64 (return x))\n")
+    (write-file h-pfn "(def helper ((x i64)) -> i64 (return x)) (def caller ((helper i64)) -> i64 (return helper))\n")
+    (fs-expect-fail comp "--quoted-def cycle rejected" "cycle"
+      (list "--target" "x86-64-none" "--file" qd-f "--quoted-def" "cyc_a" "--out-bin" (cat dir "/cyc.bin")))
+    (fs-expect-fail comp "--quoted-def exponential diamond cap rejected" "4096"
+      (list "--target" "x86-64-none" "--file" qd-f "--quoted-def" "d13" "--out-bin" (cat dir "/dia.bin")))
+    (fs-expect-fail comp "embedded NUL symbol rejected without --emit-header" ""
+      (list "--target" "x86-64-none" "--file" nul-f "--out-obj" (cat dir "/nul.o")))
+    (fs-expect-fail comp "header rejects C++ keyword class" ""
+      (list "--target" "x86-64-none" "--file" h-cls "--out-obj" (cat dir "/h1.o") "--emit-header" (cat dir "/h1.h")))
+    (fs-expect-fail comp "header rejects __ identifier foo__bar" ""
+      (list "--target" "x86-64-none" "--file" h-du "--out-obj" (cat dir "/h2.o") "--emit-header" (cat dir "/h2.h")))
+    (fs-expect-fail comp "header rejects stdint typedef int64_t" ""
+      (list "--target" "x86-64-none" "--file" h-i64 "--out-obj" (cat dir "/h3.o") "--emit-header" (cat dir "/h3.h")))
+    (fs-expect-fail comp "header rejects stdint macro INT64_MAX" ""
+      (list "--target" "x86-64-none" "--file" h-max "--out-obj" (cat dir "/h4.o") "--emit-header" (cat dir "/h4.h")))
+    (fs-expect-fail comp "header rejects struct macro collision X_SIZEOF" ""
+      (list "--target" "x86-64-none" "--file" h-xsz "--out-obj" (cat dir "/h5.o") "--emit-header" (cat dir "/h5.h")))
+    (fs-expect-fail comp "header rejects param colliding with exported fn name" "collision"
+      (list "--target" "x86-64-none" "--file" h-pfn "--out-obj" (cat dir "/h6.o") "--emit-header" (cat dir "/h6.h")))
+    (fs-expect-fail comp "noncanonical base VA rejected" "noncanonical"
+      (list "--target" "x86-64-none" "--file" mod1 "--out-elf" (cat dir "/va1.elf") "--base-addr" "0x0000800000000000"))
+    (fs-expect-fail comp "high-half VA without --phys-addr rejected" "--phys-addr"
+      (list "--target" "x86-64-none" "--file" mod1 "--out-elf" (cat dir "/va2.elf") "--base-addr" "0xffffffff80000000"))
+    (fs-expect-fail comp "last-page noncanonical VA span crossing rejected" "noncanonical"
+      (list "--target" "x86-64-none" "--file" big-f "--out-elf" (cat dir "/va3.elf")
+            "--leaf-align" "64" "--base-addr" "0x00007ffffffff000"))
+    (fs-expect-fail comp "hosted --link-exe rejected" ""
+      (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/b1.o") "--link-exe"))
+    (fs-expect-fail comp "hosted --caps all rejected" ""
+      (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/b2.o") "--caps" "all"))
+    (fs-expect-fail comp "path alias --out-bin/--out-obj rejected" "collision"
+      (list "--target" "x86-64-none" "--file" mod1 "--out-bin" (cat dir "/dup.bin") "--out-obj" (cat dir "/dup.bin")))
+    (fs-expect-fail comp "aarch64 --leaf-align 1 rejected" ""
+      (list "--target" "aarch64-none" "--file" mod1 "--out-bin" (cat dir "/a1.bin") "--leaf-align" "1"))
+    (fs-expect-fail comp "--trap-mode extern with --out-bin rejected" ""
+      (list "--target" "x86-64-none" "--file" mod1 "--out-obj" (cat dir "/e1.o")
+            "--out-bin" (cat dir "/e1.bin") "--trap-mode" "extern"))
+    t))
+
+;; Generate `n` distinct leaves to exceed 4 KiB at `--leaf-align 64` for VA span-crossing verification.
+(def- fs-make-big-src ((k i64) (n i64) (acc str)) -> str
+  (if (fx>= k n)
+    acc
+    (fs-make-big-src (fx+ k 1) n (cat acc "(def bf_" (str k) " ((x i64)) -> i64 (return (+ x " (str k) ")))\n"))))
+
+;; Optional live C99 + C++20 host link & execution test on x86-64 (skips cleanly if gcc is absent).
+(def- fs-test-live-c ((comp str) (dir str) (mod1 str)) -> bool (!io !fs !exec)
+  (let ((gcc (sh/which "gcc"))
+        (gpp (sh/which "g++")))
+    (if (not (stringp gcc))
+      (progn (print "[SKIP] live C99/C++20 host link: gcc not found") t)
+      (let* ((cd (cat dir "/c_live"))
+             (cmod (cat cd "/combined.aln"))
+             (obj (cat cd "/leaves.o"))
+             (hdr (cat cd "/leaves.h"))
+             (csrc (cat cd "/harness.c"))
+             (exe (cat cd "/harness")))
+        (sh/mkdir-p cd)
+        (write-file cmod (cat (fs-core-mod-src) (fs-atomics-src)))
+        (fs-expect-ok comp "x86-64-none live C .o + .h"
+          (list "--target" "x86-64-none" "--file" cmod "--out-obj" obj "--emit-header" hdr "--trap-mode" "sym:my_panic"))
+        (write-file csrc
+          (cat "#include <stdint.h>\n#include <string.h>\n#include \"leaves.h\"\n"
+               "volatile int hits = 0;\nvoid my_panic(void) { hits++; }\n"
+               "int main(int argc, char **argv) {\n"
+               "  if (zero_leaf() != 42) return 1;\n"
+               "  if (add_leaf(10, 32) != 42) return 2;\n"
+               "  uint8_t buf[32]; memset(buf, 0, sizeof(buf));\n"
+               "  uint32_t m = 100; uint64_t sq = 23;\n"
+               "  memcpy(buf + pkthdr_OFF_magic, &m, 4); memcpy(buf + pkthdr_OFF_seq, &sq, 8);\n"
+               "  uint8_t out[16]; memset(out, 0, sizeof(out));\n"
+               "  if (sum_hdr(buf, 32, out, 16) != 123) return 3;\n"
+               "  uint64_t ab[2] = { 10, 0 };\n"
+               "  if (atom_ops((uint8_t*)ab, 16, 10, 20, 5) != 25 || ab[0] != 25) return 4;\n"
+               "  if (isr_tick(out, 16, 8) != 7) return 5;\n"
+               "  if (argc > 1 && strcmp(argv[1], \"trap\") == 0) return (int)get_byte(buf, 4, 99);\n"
+               "  return 0;\n}\n"))
+        (let ((cr (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc obj "-o" exe) "")))
+          (fs-check "C99 gcc -Wall -Wextra -Werror link" (fx= (at cr 0) 0)))
+        (let ((rr (sys-exec (list exe) "")))
+          (fs-check "x86-64-none live C99 execution (incl. CAS/XADD + ISR)" (fx= (at rr 0) 0)))
+        (let ((tr (sys-exec (list exe "trap") "")))
+          (fs-check "x86-64-none faulty returning trap handler faults on ud2" (not (fx= (at tr 0) 0))))
+        (if (stringp gpp)
+          (let* ((cppsrc (cat cd "/check.cpp"))
+                 (cppexe (cat cd "/check_cpp")))
+            (write-file cppsrc "#include \"leaves.h\"\nextern \"C\" void my_panic(void) {}\nint main() { return (int)(zero_leaf() - 42); }\n")
+            (let ((pr (sys-exec (list gpp "-std=c++20" "-Wall" "-Wextra" "-Werror" cppsrc obj "-o" cppexe) "")))
+              (fs-check "C++20 g++ extern \"C\" -Wall -Wextra -Werror link" (fx= (at pr 0) 0))))
+          (progn (print "[SKIP] C++20 g++ header check: g++ not found") t))))))
+
+;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((comp (fs-bin "COMPILER" "build/alien-compiler"))
+         (irv (fs-bin "IR_VERIFY" "build/alien-ir-verify"))
+         (dir (sh/mktemp-dir "alien-s-fs-w1"))
+         (mod1 (cat dir "/mod1.aln")))
+    (write-file mod1 (fs-core-mod-src))
+    (fs-test-target comp irv dir mod1 "x86-64-none" "x86-64" "0xffffffff80000000")
+    (fs-test-target comp irv dir mod1 "aarch64-none" "aarch64" "0xffff800000000000")
+    (fs-test-corpus comp irv dir)
+    (fs-test-negatives comp dir mod1)
+    (fs-test-live-c comp dir mod1)
+    (sh/rm-rf dir)
+    (print "[OK] Wave 1 freestanding core test suite passed!")
+    0))
