@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 4 structs | 37 effectful]
+// [Alien pure view (go) | 147 fns, 4 structs | 37 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -171,6 +171,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -196,7 +203,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl, httprespheaders, status-no-body-p, status-interim-p, valid-http-status, headers-closes-conn-p, hdrs-closes-conn-p, canonical-content-type-line, format-simple-response, format-http-response-parts, stream-head-wire, strip-framing-loop, copy-str-headers
 
 // import acr_net as net
 
@@ -2961,5 +2968,303 @@ func tlsReadHttpRequest(conn tls.Tlsconnection, buf string, cfg HttpCfg) []any {
 		}
 	}
 	panic("non-exhaustive")
+}
+
+// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+type HttpRespHeaders = map[string]any /* string | []string */
+
+// Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+func statusNoBodyP(status int64) bool {
+	return (((status >= 100) && (status < 200)) || (status == 204) || (status == 304))
+}
+
+// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+func statusInterimP(status int64) bool {
+	return ((status >= 100) && (status < 200))
+}
+
+// Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+func validHttpStatus(status int64) int64 {
+	if ((status >= 100) && (status <= 999)) {
+		return status
+	} else {
+		return 200
+	}
+}
+
+// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+// local
+func headersCloseLoop[K any, U any](hdrs map[K]U, keys []K) bool {
+	if (keys == nil) {
+		return nil
+	} else {
+		k0 := alHead(keys)
+		name := trimOws(alStr(k0))
+		if ((alLen(name) == 10) &&
+			alTruthy(eqCiSliceP(name, 0, 10, "connection")) &&
+			alTruthy(headerHasTokenCiP(sanitizeHdrStr(alStr(hdrs[k0])), "close"))) {
+			return true
+		} else {
+			return headersCloseLoop(hdrs, alTail(keys))
+		}
+	}
+}
+
+// Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+func headersClosesConnP[K any, U any](hdrs map[K]U) bool {
+	return headersCloseLoop(hdrs, mapKeys(hdrs))
+}
+
+// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
+func hdrsClosesConnP(hdrs HttpRespHeaders) bool {
+	return ((alLen(hdrs) > 0) &&
+		(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))) &&
+		alTruthy(headersClosesConnP(hdrs)))
+}
+
+// Returns a complete wire line for either built-in media type without converting or sanitizing it.
+func canonicalContentTypeLine[U any](ct U) *string {
+	if alEqual(ct, "application/json; charset=utf-8") {
+		return "content-type: application/json; charset=utf-8\r\n"
+	} else if alEqual(ct, "text/plain; charset=utf-8") {
+		return "content-type: text/plain; charset=utf-8\r\n"
+	} else {
+		return nil
+	}
+}
+
+// Small responses can reuse decimal length strings instead of allocating a conversion per write.
+// local
+func bodyLengthText(size int64) string {
+	if (size < 100) {
+		return alAt([]any{
+			"0",
+			"1",
+			"2",
+			"3",
+			"4",
+			"5",
+			"6",
+			"7",
+			"8",
+			"9",
+			"10",
+			"11",
+			"12",
+			"13",
+			"14",
+			"15",
+			"16",
+			"17",
+			"18",
+			"19",
+			"20",
+			"21",
+			"22",
+			"23",
+			"24",
+			"25",
+			"26",
+			"27",
+			"28",
+			"29",
+			"30",
+			"31",
+			"32",
+			"33",
+			"34",
+			"35",
+			"36",
+			"37",
+			"38",
+			"39",
+			"40",
+			"41",
+			"42",
+			"43",
+			"44",
+			"45",
+			"46",
+			"47",
+			"48",
+			"49",
+			"50",
+			"51",
+			"52",
+			"53",
+			"54",
+			"55",
+			"56",
+			"57",
+			"58",
+			"59",
+			"60",
+			"61",
+			"62",
+			"63",
+			"64",
+			"65",
+			"66",
+			"67",
+			"68",
+			"69",
+			"70",
+			"71",
+			"72",
+			"73",
+			"74",
+			"75",
+			"76",
+			"77",
+			"78",
+			"79",
+			"80",
+			"81",
+			"82",
+			"83",
+			"84",
+			"85",
+			"86",
+			"87",
+			"88",
+			"89",
+			"90",
+			"91",
+			"92",
+			"93",
+			"94",
+			"95",
+			"96",
+			"97",
+			"98",
+			"99",
+		}, size)
+	} else {
+		return alStr(size)
+	}
+}
+
+// Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+func formatSimpleResponse(statusLine string, typeLine string, connLine string, body string, bodySize int64, noBody bool) string {
+	if alTruthy(noBody) {
+		return alCat(statusLine, typeLine, connLine)
+	} else {
+		return alCat(statusLine, typeLine, "content-length: ", bodyLengthText(bodySize), "\r\n", connLine, body)
+	}
+}
+
+// Serializes a complete non-chunked HTTP/1.1 response into a single wire string.
+func formatHttpResponseParts(status0 int64, hdrs HttpRespHeaders, body0 string, keepAlive bool, headP bool) string {
+	status := validHttpStatus(status0)
+	noBody := statusNoBodyP(status)
+	body := func() any { if (alTruthy(headP) || alTruthy(noBody)) { return "" }; return body0 }()
+	statusLine := formatStatusLine(status)
+	hlen := alLen(hdrs)
+	connHdr := func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n\r\n" }; return "connection: close\r\n\r\n" }()
+	if (hlen == 0) {
+		return formatSimpleResponse(statusLine, "", connHdr, body, alLen(body0), noBody)
+	} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
+		ct := alGet(hdrs, "content-type")
+		return formatSimpleResponse(
+			statusLine,
+			func() any {
+				__xar_t18_tmp529 := canonicalContentTypeLine(ct)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp529) {
+					return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n")
+				} else {
+					line := __xar_t18_tmp529
+					return line
+				}
+			}(),
+			connHdr,
+			body,
+			alLen(body0),
+			noBody,
+		)
+	} else {
+		keepCl := alOr(
+			alAnd(headP, func() any { return (!alTruthy(noBody)) }),
+			func() any {
+				return (status == 304)
+			},
+		)
+		ft := formatHeadersTracked(
+			hdrs,
+			mapKeys(hdrs),
+			[]any{statusLine},
+			nil,
+			nil,
+			nil,
+			nil,
+			(!alTruthy(keepCl)),
+			true,
+		)
+		h1 := alAt(ft, 0)
+		hasCl := alAt(ft, 1)
+		hasConn := alAt(ft, 2)
+		hasTe := alAt(ft, 3)
+		h2 := func() any { if (alTruthy(noBody) || alTruthy(hasCl) || alTruthy(hasTe)) { return h1 }; return alCons(alCat("content-length: ", alStr(alLen(body0)), "\r\n"), h1) }()
+		h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
+		parts := func() any { if (alLen(body) > 0) { return alCons(body, alCons("\r\n", h3)) }; return alCons("\r\n", h3) }()
+		return bytesConcat(reverse(parts))
+	}
+}
+
+// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
+func stripFramingLoop[K any, U any](hdrs map[K]U, keys []K) map[K]U {
+	if (keys == nil) {
+		return hdrs
+	} else {
+		k0 := alHead(keys)
+		name := trimOws(alStr(k0))
+		n := alLen(name)
+		drop := alOr(
+			alAnd((n == 14), func() any { return eqCiSliceP(name, 0, 14, "content-length") }),
+			func() any {
+				return alOr(
+					alAnd((n == 17), func() any { return eqCiSliceP(name, 0, 17, "transfer-encoding") }),
+					func() any {
+						return alAnd((n == 10), func() any { return eqCiSliceP(name, 0, 10, "connection") })
+					},
+				)
+			},
+		)
+		return stripFramingLoop(
+			func() any { if alTruthy(drop) { return alDel(hdrs, k0) }; return hdrs }(),
+			alTail(keys),
+		)
+	}
+}
+
+// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+func copyStrHeaders[K any, U any](hdrs map[K]U, keys []K, acc map[string]string) map[string]string {
+	if (keys == nil) {
+		return acc
+	} else {
+		k0 := alHead(keys)
+		return copyStrHeaders(hdrs, alTail(keys), alPut(acc, alStr(k0), alStr(hdrs[k0])))
+	}
+}
+
+// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+func streamHeadWire[K any, U any](status int64, hdrs map[K]U, noBody bool, raw bool, kaEff bool) string {
+	statusLine := formatStatusLine(status)
+	hdrsOut := func() any { if alTruthy(raw) { return stripFramingLoop(hdrs, mapKeys(hdrs)) }; return hdrs }()
+	ft := formatHeadersTracked(
+		hdrsOut,
+		mapKeys(hdrsOut),
+		[]any{statusLine},
+		nil,
+		nil,
+		nil,
+		nil,
+		true,
+		true,
+	)
+	h1 := alAt(ft, 0)
+	hasConn := alAt(ft, 2)
+	h2 := func() any { if (alTruthy(noBody) || alTruthy(raw)) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
+	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
+	return bytesConcat(reverse(alCons("\r\n", h3)))
 }
 
