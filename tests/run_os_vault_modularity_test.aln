@@ -103,7 +103,9 @@
                           "lib/os_vault_v2_access.aln"
                           "lib/os_vault_v2_sm.aln"
                           "lib/os_vault_hw_uv.aln"
-                          "lib/os_vault_sync.aln"))
+                          "lib/os_vault_sync.aln"
+                          "lib/os_vault_store_v2.aln"
+                          "lib/os_vault_sync_relay.aln"))
          (caps-mods (list "lib/os_vault_import.aln"
                           "lib/os_vault_lease.aln"
                           "lib/os_vault_broker.aln"

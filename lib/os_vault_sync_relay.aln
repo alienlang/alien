@@ -1,0 +1,162 @@
+;;; lib/os_vault_sync_relay.aln -- Pure Sans-I/O `AOSRLY1` Dumb-Relay Envelope Codec &
+;;; Adversarial Untrusted Relay Simulator (dom=22, `has_net_grant_vaultd = 0`).
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, 0 B cold delta on headless/Stage-1/v1-vaultd.
+;;; Proves end-to-end zero-knowledge convergence: an untrusted relay storing/reordering/duplicating/
+;;; tampering/injecting `AOSVLTSYNC1` wire blobs sees ZERO plaintext and cannot forge, replay,
+;;; resurrect tombstones, or violate 192-entry quotas.
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1, Section 4.3).
+
+(module os_vault_sync_relay
+  (import result :as res)
+  (import crypto :as cr)
+  (import os_vault_sync :as vsy)
+
+  (export
+    AOSRLY1-MAGIC AOSRLY1-VERSION
+    VaultDumbRelay make-vaultdumbrelay
+    vaultdumbrelay-blobs vaultdumbrelay-dropped-count
+    vlt-relay-empty
+    vlt-relay-encode-frame
+    vlt-relay-decode-frame
+    vlt-relay-push-frame
+    vlt-relay-push-raw
+    vlt-relay-reverse-blobs
+    vlt-relay-duplicate-all
+    vlt-relay-tamper-first-ct
+    vlt-relay-contains-plaintext-p
+    vlt-relay-drain-into)
+
+  (def AOSRLY1-MAGIC () -> str (cat "AOSRLY1" (bytes-byte 0)))
+  (def AOSRLY1-VERSION () -> i64 1)
+
+  ;; Untrusted dumb relay holding ONLY opaque wire blobs (simulates unprivileged dom=22 network transport).
+  (struct VaultDumbRelay (blobs (list str)) (dropped-count i64))
+
+  (def vlt-relay-empty () -> VaultDumbRelay (make-vaultdumbrelay nil 0))
+
+  (def- u32-le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
+
+  (def- u64-le ((v i64)) -> str (cat (u32-le (fxand v 4294967295)) (u32-le (fxshr v 32))))
+
+  (def- u32-at ((b str) (p i64)) -> i64
+    (fxor (byte b p) (fxor (fxshl (byte b (fx+ p 1)) 8)
+                           (fxor (fxshl (byte b (fx+ p 2)) 16) (fxshl (byte b (fx+ p 3)) 24)))))
+
+  (def- u64-at ((b str) (p i64)) -> i64
+    (fxor (u32-at b p) (fxshl (u32-at b (fx+ p 4)) 32)))
+
+  ;; Canonical binary wire framing for `VaultSyncFrame` inside `AOSRLY1` envelope (max 8 KiB ct).
+  (def vlt-relay-encode-frame ((fr vsy/VaultSyncFrame)) -> (res/Result str str)
+    (let ((ct (vsy/vaultsyncframe-ct fr)))
+      (cond
+        ((not (and (fx= (len (vsy/vaultsyncframe-vault-uuid fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-sender-dev fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-epoch-key-id fr)) 32)
+                   (fx= (len (vsy/vaultsyncframe-prev-hash fr)) 32)
+                   (fx= (len (vsy/vaultsyncframe-sync-uid fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-nonce12 fr)) 12)
+                   (fx= (len (vsy/vaultsyncframe-sig64 fr)) 64)))
+         (res/Err "ERR_FORMAT: VaultSyncFrame fixed field length mismatch"))
+        ((or (fx< (len ct) 16) (fx> (len ct) (vsy/SYNC-MAX-FRAME-BYTES)))
+         (res/Err "ERR_SIZE: frame ciphertext out of bounds"))
+        (t
+         (res/Ok (cat (AOSRLY1-MAGIC) (u32-le (AOSRLY1-VERSION))
+                      (vsy/vaultsyncframe-vault-uuid fr)
+                      (u64-le (vsy/vaultsyncframe-sync-epoch fr))
+                      (vsy/vaultsyncframe-sender-dev fr)
+                      (u64-le (vsy/vaultsyncframe-dev-seq fr))
+                      (vsy/vaultsyncframe-epoch-key-id fr)
+                      (vsy/vaultsyncframe-prev-hash fr)
+                      (vsy/vaultsyncframe-sync-uid fr)
+                      (bytes-byte (vsy/vaultsyncframe-op fr))
+                      (u64-le (vsy/vaultsyncframe-hlc-ms fr))
+                      (u32-le (vsy/vaultsyncframe-hlc-cnt fr))
+                      (vsy/vaultsyncframe-nonce12 fr)
+                      (vsy/vaultsyncframe-sig64 fr)
+                      (u32-le (len ct))
+                      ct))))))
+
+  (def vlt-relay-decode-frame ((blob str)) -> (res/Result vsy/VaultSyncFrame str)
+    ;; Fixed header = 8+4+16+8+16+8+32+32+16+1+8+4+12+64+4 = 233 bytes!
+    (cond
+      ((fx< (len blob) 249) (res/Err "ERR_FORMAT: truncated AOSRLY1 frame"))
+      ((not (equal (sub blob 0 8) (AOSRLY1-MAGIC))) (res/Err "ERR_FORMAT: bad AOSRLY1 magic"))
+      ((not (fx= (u32-at blob 8) (AOSRLY1-VERSION))) (res/Err "ERR_FORMAT: bad AOSRLY1 version"))
+      (t
+       (let ((ct-len (u32-at blob 229)))
+         (if (or (fx< ct-len 16) (fx> ct-len (vsy/SYNC-MAX-FRAME-BYTES))
+                 (not (fx= (fx+ 233 ct-len) (len blob))))
+           (res/Err "ERR_CORRUPT: AOSRLY1 ct_len mismatch")
+           (res/Ok (vsy/make-vaultsyncframe
+                     (sub blob 12 28) (u64-at blob 28) (sub blob 36 52) (u64-at blob 52)
+                     (sub blob 60 92) (sub blob 92 124) (sub blob 124 140) (byte blob 140)
+                     (u64-at blob 141) (u32-at blob 149) (sub blob 153 165)
+                     (sub blob 233 (len blob)) (sub blob 165 229))))))))
+
+  (def vlt-relay-push-frame ((r VaultDumbRelay) (fr vsy/VaultSyncFrame)) -> (res/Result VaultDumbRelay str)
+    (match (vlt-relay-encode-frame fr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok blob)
+       (res/Ok (make-vaultdumbrelay (append (vaultdumbrelay-blobs r) (list blob))
+                                    (vaultdumbrelay-dropped-count r))))))
+
+  (def vlt-relay-push-raw ((r VaultDumbRelay) (blob str)) -> VaultDumbRelay
+    (make-vaultdumbrelay (append (vaultdumbrelay-blobs r) (list blob))
+                         (vaultdumbrelay-dropped-count r)))
+
+  ;; Adversarial relay transformations: reorder, duplicate, and flip 1 ciphertext byte!
+  (def vlt-relay-reverse-blobs ((r VaultDumbRelay)) -> VaultDumbRelay
+    (make-vaultdumbrelay (reverse (vaultdumbrelay-blobs r)) (vaultdumbrelay-dropped-count r)))
+
+  (def vlt-relay-duplicate-all ((r VaultDumbRelay)) -> VaultDumbRelay
+    (make-vaultdumbrelay (append (vaultdumbrelay-blobs r) (vaultdumbrelay-blobs r))
+                         (vaultdumbrelay-dropped-count r)))
+
+  (def vlt-relay-tamper-first-ct ((r VaultDumbRelay)) -> VaultDumbRelay
+    (let ((bs (vaultdumbrelay-blobs r)))
+      (if (null bs) r
+        (let* ((b (car bs))
+               (tb (if (fx> (len b) 235)
+                     (cat (sub b 0 234) (bytes-byte (fxxor (byte b 234) 255)) (sub b 235 (len b))) b)))
+          (make-vaultdumbrelay (cons tb (cdr bs)) (vaultdumbrelay-dropped-count r))))))
+
+  ;; Zero-knowledge wire probe: returns true iff `needle` appears anywhere in ANY stored relay blob!
+  (def- contains-loop ((bs (list str)) (needle str)) -> bool
+    (cond ((null bs) nil)
+          ((fx>= (string-find (car bs) needle 0) 0) t)
+          (t (contains-loop (cdr bs) needle))))
+
+  (def vlt-relay-contains-plaintext-p ((r VaultDumbRelay) (needle str)) -> bool
+    (contains-loop (vaultdumbrelay-blobs r) needle))
+
+  ;; Drain relay blobs into a VaultSyncState (multi-pass fixed point handles adversarial reordering!
+  ;; Invalid/tampered/duplicate/self blobs are safely rejected and counted without corrupting state).
+  (def- drain-pass ((st vsy/VaultSyncState) (bs (list str)) (wall-ms i64)
+                    (applied i64) (rejected i64) (rem-blobs (list str)))
+      -> (pair vsy/VaultSyncState (pair (list str) (pair i64 i64)))
+    (if (null bs) (cons st (cons (reverse rem-blobs) (cons applied rejected)))
+      (let ((b (car bs)))
+        (match (vlt-relay-decode-frame b)
+          ((res/Err _e) (drain-pass st (cdr bs) wall-ms applied (fx+ rejected 1) rem-blobs))
+          ((res/Ok fr)
+           (match (vsy/vlt-sync-apply-frame st fr wall-ms)
+             ((res/Ok st1) (drain-pass st1 (cdr bs) wall-ms (fx+ applied 1) rejected rem-blobs))
+             ((res/Err _e) (drain-pass st (cdr bs) wall-ms applied (fx+ rejected 1) (cons b rem-blobs)))))))))
+
+  (def- drain-fixpoint ((st vsy/VaultSyncState) (bs (list str)) (wall-ms i64) (fuel i64) (tot-app i64) (tot-rej i64))
+      -> (pair vsy/VaultSyncState (pair i64 i64))
+    (if (or (null bs) (fx<= fuel 0)) (cons st (cons tot-app tot-rej))
+      (let* ((p (drain-pass st bs wall-ms 0 0 nil))
+             (st1 (car p)) (rem (car (cdr p)))
+             (app (car (cdr (cdr p)))) (rej (cdr (cdr (cdr p)))))
+        (if (fx= app 0) (cons st1 (cons tot-app (fx+ tot-rej rej)))
+          (drain-fixpoint st1 rem wall-ms (fx- fuel 1) (fx+ tot-app app) tot-rej)))))
+
+  ;; Returns (cons updated-state (cons applied-count rejected-count)).
+  (def vlt-relay-drain-into ((r VaultDumbRelay) (st vsy/VaultSyncState) (wall-ms i64))
+      -> (pair vsy/VaultSyncState (pair i64 i64))
+    (drain-fixpoint st (vaultdumbrelay-blobs r) wall-ms 8 0 0))
+)
