@@ -186,74 +186,76 @@
   (def- cols-finite-from? ((cols (vec f64-vec)) (j i64)) -> bool
     (or (fx= j (len cols)) (and (m/f64-vec-all-finite-p (at cols j)) (cols-finite-from? cols (fx+ j 1)))))
 
-  ;; Dot products of every column with v: the entries of Q^T v exactly as linalg_core/mat-vec-mul forms them
-  ;; from the rows of the transpose (one SIMD dot per column). Columns whose length differs from v give no result.
-  (def econ-col-dots ((cols (vec f64-vec)) (v f64-vec)) -> f64-vec
-    (if (cols-len? cols (len v) 0) (col-dots cols v 0 (f64-vec-make (len cols) 0.0)) (f64-vec-make 0 0.0)))
+  ;; Dot products of every column with borrowed v (one SIMD dot per column).
+  (def econ-col-dots ((cols (vec f64-vec)) (v &f64-vec)) -> f64-vec
+    (if (cols-len? cols (len v) 0) (col-dots (f64-vec-make (len cols) 0.0) cols v 0) (f64-vec-make 0 0.0)))
 
-  ;; Tail loop of econ-col-dots.
-  (def- col-dots ((cols (vec f64-vec)) (v f64-vec) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx= j (len cols)) out (col-dots cols v (fx+ j 1) (f64-vec-set out j (f64-vec-dot (at cols j) v)))))
+  ;; Tail loop of econ-col-dots (param 0 = !f64-vec).
+  (def- col-dots ((out !f64-vec) (cols (vec f64-vec)) (v &f64-vec) (j i64)) -> f64-vec
+    (if (fx>= j (len cols)) out (col-dots (f64-vec-set out j (f64-vec-dot (at cols j) v)) cols v (fx+ j 1))))
 
-  ;; X^T v for a column-split X: the values and errors of linalg_core/mat-vec-mul on the row-major transpose.
-  ;; With at least one column every lane of the columns and of v enters a dot product, and a NaN or infinite lane
-  ;; makes that dot non-finite, so finite dots prove both inputs finite and the input scans run only on failure.
-  (def econ-cols-t-mul ((cols (vec f64-vec)) (v f64-vec)) -> (r/Result f64-vec str)
+  ;; X^T v for a column-split X borrowing v (zero copy when caller reuses a !f64-vec workspace).
+  (def econ-cols-t-mul ((cols (vec f64-vec)) (v &f64-vec)) -> (r/Result f64-vec str)
     (if (and (fx> (len cols) 0) (cols-len? cols (len v) 0))
-      (let ((out (col-dots cols v 0 (f64-vec-make (len cols) 0.0))))
+      (let ((out (col-dots (f64-vec-make (len cols) 0.0) cols v 0)))
         (if (m/f64-vec-all-finite-p out) (r/Ok out) (cols-t-mul-checked cols v)))
       (cols-t-mul-checked cols v)))
 
+  ;; Checks finiteness of a borrowed f64-vec without consuming uniqueness (used only on failure paths).
+  (def- vec-finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (vec-finite-b? v (fx+ i 1) n)))))
+
   ;; econ-cols-t-mul with every input check first, in the order that picks its error.
-  (def- cols-t-mul-checked ((cols (vec f64-vec)) (v f64-vec)) -> (r/Result f64-vec str)
+  (def- cols-t-mul-checked ((cols (vec f64-vec)) (v &f64-vec)) -> (r/Result f64-vec str)
     (cond ((not (econ-cols-finite? cols)) (r/Err "linalg: matrix contains non-finite values"))
           ((not (cols-len? cols (len v) 0)) (r/Err "linalg: mat-vec-mul dimension mismatch"))
-          ((not (m/f64-vec-all-finite-p v)) (r/Err "linalg: vector contains non-finite values"))
-          (t (let ((out (col-dots cols v 0 (f64-vec-make (len cols) 0.0))))
+          ((not (vec-finite-b? v 0 (len v))) (r/Err "linalg: vector contains non-finite values"))
+          (t (let ((out (col-dots (f64-vec-make (len cols) 0.0) cols v 0)))
                (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "linalg: overflow in mat-vec-mul"))))))
 
-  ;; out[i] += col[i] * b, the j-th step of every row's ascending row-dot sum.
-  (def- gemv-col ((col f64-vec) (b f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i n) out
-      (gemv-col col b (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref col i) b))))))
-
-  ;; Steps j..j+3 of every row's sum in one pass: out[i] + c0[i] b0, then + c1[i] b1, + c2[i] b2 and + c3[i] b3,
-  ;; rounded after each operation exactly as four gemv-col passes, with a quarter of the loads and stores of out.
-  (def- gemv-col4 ((c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec) (b0 f64) (b1 f64) (b2 f64) (b3 f64)
-                   (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  ;; out[i] += col[i] * b, the j-th step of every row's ascending row-dot sum (param 0 = !f64-vec, #505 BCE).
+  (def- gemv-col ((out !f64-vec) (col f64-vec) (b f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (gemv-col4 c0 c1 c2 c3 b0 b1 b2 b3 (fx+ i 1) n
+      (gemv-col (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref col i) b))) col b (fx+ i 1) n)))
+
+  ;; Steps j..j+3 of every row's sum in one pass (param 0 = !f64-vec, #505 BCE).
+  (def- gemv-col4 ((out !f64-vec) (c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec)
+                   (b0 f64) (b1 f64) (b2 f64) (b3 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (gemv-col4
         (f64-vec-set out i (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0))
                                                 (f64* (f64-vec-ref c1 i) b1))
                                           (f64* (f64-vec-ref c2 i) b2))
-                                    (f64* (f64-vec-ref c3 i) b3))))))
+                                    (f64* (f64-vec-ref c3 i) b3)))
+        c0 c1 c2 c3 b0 b1 b2 b3 (fx+ i 1) n)))
 
-  ;; Steps j and j+1 of every row's sum in one pass: out[i] + c0[i] b0, then + c1[i] b1.
-  (def- gemv-col2 ((c0 f64-vec) (c1 f64-vec) (b0 f64) (b1 f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  ;; Steps j and j+1 of every row's sum in one pass (param 0 = !f64-vec, #505 BCE).
+  (def- gemv-col2 ((out !f64-vec) (c0 f64-vec) (c1 f64-vec) (b0 f64) (b1 f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (gemv-col2 c0 c1 b0 b1 (fx+ i 1) n
-        (f64-vec-set out i (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0)) (f64* (f64-vec-ref c1 i) b1))))))
+      (gemv-col2
+        (f64-vec-set out i (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0)) (f64* (f64-vec-ref c1 i) b1)))
+        c0 c1 b0 b1 (fx+ i 1) n)))
 
-  ;; Accumulate the columns in ascending order, four at a time while four remain, then two, then one, reproducing
-  ;; the row-dot sums of econ-gemv lane for lane.
-  (def- gemv-cols ((cols (vec f64-vec)) (b f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Accumulate the columns in ascending order, four at a time while four remain, then two, then one.
+  (def- gemv-cols ((out !f64-vec) (cols (vec f64-vec)) (b f64-vec) (j i64) (n i64)) -> f64-vec
     (cond
       ((fx<= (fx+ j 4) (len cols))
-       (gemv-cols cols b (fx+ j 4) n
-         (gemv-col4 (at cols j) (at cols (fx+ j 1)) (at cols (fx+ j 2)) (at cols (fx+ j 3)) (f64-vec-ref b j)
-           (f64-vec-ref b (fx+ j 1)) (f64-vec-ref b (fx+ j 2)) (f64-vec-ref b (fx+ j 3)) 0 n out)))
+       (gemv-cols
+         (gemv-col4 out (at cols j) (at cols (fx+ j 1)) (at cols (fx+ j 2)) (at cols (fx+ j 3)) (f64-vec-ref b j)
+           (f64-vec-ref b (fx+ j 1)) (f64-vec-ref b (fx+ j 2)) (f64-vec-ref b (fx+ j 3)) 0 n)
+         cols b (fx+ j 4) n))
       ((fx<= (fx+ j 2) (len cols))
-       (gemv-cols cols b (fx+ j 2) n
-         (gemv-col2 (at cols j) (at cols (fx+ j 1)) (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) 0 n out)))
-      ((fx< j (len cols)) (gemv-cols cols b (fx+ j 1) n (gemv-col (at cols j) (f64-vec-ref b j) 0 n out)))
+       (gemv-cols
+         (gemv-col2 out (at cols j) (at cols (fx+ j 1)) (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) 0 n)
+         cols b (fx+ j 2) n))
+      ((fx< j (len cols)) (gemv-cols (gemv-col out (at cols j) (f64-vec-ref b j) 0 n) cols b (fx+ j 1) n))
       (t out)))
 
-  ;; econ-gemv on a column-split design (same values, checks and errors; as there, a finite result proves the columns
-  ;; finite, so they are scanned only on failure).
+  ;; econ-gemv on a column-split design (same values, checks and errors; finite result proves columns finite).
   (def (econ-gemv-cols a) ((cols (vec f64-vec)) (b f64-vec) (lim a)) -> (r/Result f64-vec str)
     (let* ((k (len b)) (n (if (fx> (len cols) 0) (len (at cols 0)) 0)))
       (if (and (fx> k 0) (fx= (len cols) k) (cols-len? cols n 0) (econ-fits? n k 0 lim) (m/f64-vec-all-finite-p b))
-        (let ((out (gemv-cols cols b 0 n (f64-vec-make n 0.0))))
+        (let ((out (gemv-cols (f64-vec-make n 0.0) cols b 0 n)))
           (cond ((m/f64-vec-all-finite-p out) (r/Ok out))
                 ((econ-cols-finite? cols) (r/Err "econ: predictor overflow"))
                 (t (r/Err "econ: invalid predictor data or shape"))))
