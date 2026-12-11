@@ -2203,7 +2203,7 @@ function xaBeWasmGdMatchStruct(b_len: unknown, v: unknown, err: unknown, bmap: u
 
 /**
  * Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
- * and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+ * and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
  */
 // local
 function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unknown, uc: unknown): unknown {
@@ -2258,6 +2258,7 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
         )
         : null
     );
+    const lvU = (al_truthy(lv) ? (uc.get(lv) ?? null) : 0n);
     const lfxRes = ((!al_truthy(lenOk)) ? null : ((ni === 3n) ? (() => {
       const i1 = xaAirVInstAt(is, 1n);
       const i2 = xaAirVInstAt(is, 2n);
@@ -2278,14 +2279,18 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
         (xaListLen(a2) === 2n) &&
         al_eq(xaAirVOpTag(nth(0n, a2)), sym("var")) &&
         al_eq(xaAirVOpTag(nth(1n, a2)), sym("imm-i")) &&
-        al_equal(xaAirVOpArg1(nth(0n, ta)), cl) &&
-        ((al_equal((uc.get(lv) ?? null), 1n) &&
-            al_equal(xaAirVOpArg1(nth(0n, a2)), lfx) &&
-            al_equal(xaAirVOpArg1(nth(1n, a2)), 8n)) ||
-          (al_equal((uc.get(lv) ?? null), 2n) &&
-            al_equal(xaAirVOpArg1(nth(0n, a2)), lv) &&
-            al_equal(xaAirVOpArg1(nth(1n, a2)), 1n))))) {
-        return cons(true, lfx);
+        al_equal(xaAirVOpArg1(nth(0n, ta)), cl))) {
+        if ((al_equal(xaAirVOpArg1(nth(0n, a2)), lfx) &&
+          al_equal(xaAirVOpArg1(nth(1n, a2)), 8n) &&
+          (lvU >= 1n))) {
+          return cons(lfx, ((lvU > 1n) ? lv : null));
+        } else if ((al_equal(xaAirVOpArg1(nth(0n, a2)), lv) &&
+          al_equal(xaAirVOpArg1(nth(1n, a2)), 1n) &&
+          (lvU >= 2n))) {
+          return cons(lfx, ((lvU > 2n) ? lv : null));
+        } else {
+          return null;
+        }
       } else {
         return null;
       }
@@ -2294,7 +2299,7 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
       const cl = xaBeWasmGdDst(i1);
       const a1 = xaAirInstArgs(i1);
       if ((al_truthy(cl) &&
-        al_equal((uc.get(lv) ?? null), 1n) &&
+        (lvU >= 1n) &&
         al_equal((uc.get(cl) ?? null), 1n) &&
         al_equal(al_str(xaAirInstOp(i1)), "l.ge") &&
         (xaListLen(a1) === 2n) &&
@@ -2303,13 +2308,14 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
         al_eq(xaAirVOpTag(nth(1n, a1)), sym("imm-i")) &&
         al_equal(xaAirVOpArg1(nth(1n, a1)), 1n) &&
         al_equal(xaAirVOpArg1(nth(0n, ta)), cl))) {
-        return cons(true, null);
+        return cons(null, ((lvU > 1n) ? lv : null));
       } else {
         return null;
       }
     })()));
     if ((!(lfxRes === null))) {
-      const lfx = tail(lfxRes);
+      const lfx = head(lfxRes);
+      const liveLv = tail(lfxRes);
       const bt0 = (bmap.get(nth(1n, nth(1n, ta))) ?? null);
       if (((!(bt0 === null)) &&
         (xaAirBlkParams(bt0) === null) &&
@@ -2444,7 +2450,7 @@ function xaBeWasmGdMatchAdt(b_len: unknown, v: unknown, err: unknown, bmap: unkn
                 bmap,
                 uc
               )))) {
-              return [lfx, lo_w, hi_w, ok];
+              return [lfx, lo_w, hi_w, ok, liveLv];
             } else {
               return null;
             }
@@ -2770,6 +2776,7 @@ function xaBeWasmGdOutlineBlks(blks: unknown, bi: unknown, nb: unknown, bmap: un
         ));
       } else if ((!(adtM === null))) {
         const lfx0 = nth(0n, adtM);
+        const liveLv = nth(4n, adtM);
         const fr = ((lfx0 === null) ? xaBeWasmGdFresh("__wgd_", vt, uc, nid) : cons(lfx0, nid));
         const dvar = head(fr);
         const vt1 = ((lfx0 === null) ? mapPut(vt, dvar, [dvar, "i64", null]) : vt);
@@ -2791,12 +2798,27 @@ function xaBeWasmGdOutlineBlks(blks: unknown, bi: unknown, nb: unknown, bmap: un
           ),
           p0
         );
+        const p2 = (
+          (liveLv === null)
+            ? p1
+            : cons(
+              xaAirMkInst(
+                [[liveLv, "i64"]],
+                "l.load",
+                [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3n]],
+                null,
+                tsrc,
+                null
+              ),
+              p1
+            )
+        );
         return xaBeWasmGdOutlineBlks(blks, al_wrap((bi + 1n)), nb, bmap, uc, dm, vt1, nid1, cons(
           xaAirMkBlk(
             xaAirBlkId(b),
             bn,
             xaAirBlkParams(b),
-            xaAirListToVec(reverse(p1)),
+            xaAirListToVec(reverse(p2)),
             xaAirMkTerm("jump", [[sym("blk-ref"), nth(3n, adtM), null]], tsrc, null),
             xaAirBlkAttrs(b)
           ),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3093,6 +3093,212 @@ fn xav_a64_gc_air_fn_masks(afns: Val, acc: XaiStrIntMap) -> XaiStrIntMap {
     }
 }
 
+/// Record one incoming block-param edge `(tgt args)` into `jmap` (`nil` for bare-label edges so mixed edges fail closed).
+// local
+fn xav_a64_gc_add_bparam_edge(arm: Val, jmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if pairp(arm) {
+        let tn = xav_air_id(head(arm));
+        if stringp(tn) {
+            map_put(jmap, tn, cons(tail(arm), al_map_get_or(jmap, tn, None)))
+        } else {
+            jmap
+        }
+    } else {
+        let tn = xav_air_id(arm);
+        if stringp(tn) {
+            map_put(jmap, tn, cons(None, al_map_get_or(jmap, tn, None)))
+        } else {
+            jmap
+        }
+    }
+}
+
+/// Record all switch `(case k arm)` edges into `jmap`.
+// local
+fn xav_a64_gc_add_sw_edges(arms: Val, jmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(arms)) {
+        jmap
+    } else {
+        let a = head(arms);
+        let j1 = if (pairp(a) && (xav_list_len(a) >= 3)) {
+            xav_a64_gc_add_bparam_edge(nth(2, a), jmap)
+        } else {
+            jmap
+        };
+        xav_a64_gc_add_sw_edges(tail(arms), j1)
+    }
+}
+
+/// Collect incoming block-param edge argument lists across all `jump`/`br`/`switch` terminators in `blks`.
+// local
+fn xav_a64_gc_collect_bparam_edges(blks: Val, jmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(blks)) {
+        jmap
+    } else {
+        let b = head(blks);
+        if (!(pairp(b) && (xav_air_id(head(b)) == "block") && (xav_list_len(b) >= 4))) {
+            xav_a64_gc_collect_bparam_edges(tail(blks), jmap)
+        } else {
+            let tm = xav_a64_gc_last_elem(tail(tail(tail(b))));
+            let top = (if pairp(tm) { xav_air_id(head(tm)) } else { "" });
+            let j1 = (if ((top == "jump") && (xav_list_len(tm) >= 2)) { if pairp(nth(1, tm)) {
+                xav_a64_gc_add_bparam_edge(nth(1, tm), jmap)
+            } else {
+                {
+                    let tn = xav_air_id(nth(1, tm));
+                    if stringp(tn) {
+                        map_put(jmap, tn, cons(tail(tail(tm)), al_map_get_or(jmap, tn, None)))
+                    } else {
+                        jmap
+                    }
+                }
+            } } else { (if ((top == "br") && (xav_list_len(tm) >= 4)) { xav_a64_gc_add_bparam_edge(nth(3, tm), xav_a64_gc_add_bparam_edge(nth(2, tm), jmap)) } else { (if ((top == "switch") && (xav_list_len(tm) >= 3)) { xav_a64_gc_add_sw_edges(tail(tail(tail(tm))), xav_a64_gc_add_bparam_edge(nth(2, tm), jmap)) } else { jmap }) }) });
+            xav_a64_gc_collect_bparam_edges(tail(blks), j1)
+        }
+    }
+}
+
+/// True when every incoming edge in `edges` supplies a proven-fixnum operand (`(i ...)` or in `fvars`) at slot `idx`.
+// local
+fn xav_a64_gc_edges_all_fix_p(edges: Val, idx: i64, fvars: XaiStrSet) -> bool {
+    if (!pairp(edges)) {
+        true
+    } else {
+        let args = head(edges);
+        if (pairp(args) && (xav_list_len(args) > idx)) {
+            let arg = nth(idx, args);
+            let ok = if (pairp(arg) && (xav_air_id(head(arg)) == "i")) {
+                true
+            } else {
+                {
+                    let vn = xav_air_id(arg);
+                    (stringp(vn) && fvars.contains_key(vn))
+                }
+            };
+            if al_truthy(&(ok)) {
+                xav_a64_gc_edges_all_fix_p(tail(edges), idx, fvars)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Add block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
+// local
+fn xav_a64_gc_bparam_fix_ps(ps: Val, idx: i64, edges: Val, fvars: XaiStrSet, chg: bool) -> (XaiStrSet, bool) {
+    if (!pairp(ps)) {
+        (fvars, chg)
+    } else {
+        let p = head(ps);
+        let nm = (if pairp(p) { xav_air_id(head(p)) } else { None });
+        let add = if stringp(nm) {
+            (if (!fvars.contains_key(nm)) { xav_a64_gc_edges_all_fix_p(edges, idx, fvars) } else { None })
+        } else {
+            None
+        };
+        xav_a64_gc_bparam_fix_ps(tail(ps), al_wrap((idx + 1)), edges, (if al_truthy(&(add)) { map_put(fvars, nm, true) } else { fvars }), (if al_truthy(&(chg)) { chg } else { add }))
+    }
+}
+
+/// True when AIR-L block `b` carries a `(attrs ... handler ...)` clause.
+// local
+fn xav_a64_gc_blk_handler_p(b: Val) -> bool {
+    let body = (if (pairp(b) && (xav_list_len(b) >= 4)) { tail(tail(tail(b))) } else { None });
+    if pairp(body) {
+        if pairp(head(body)) {
+            if (xav_air_id(head(head(body))) == "attrs") {
+                xav_a64_gc_attrs_has_p(tail(head(body)), "handler")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+// local
+fn xav_a64_gc_attrs_has_p(xs: Val, want: String) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if (xav_air_id(head(xs)) == want) {
+        true
+    } else {
+        xav_a64_gc_attrs_has_p(tail(xs), want)
+    }
+}
+
+/// One monotone sweep promoting parameterized non-entry block params in `blks` whose incoming edges are all fixnum.
+// local
+fn xav_a64_gc_bparam_fix_sweep(blks: Val, jmap: HashMap<Val, Val>, fvars: XaiStrSet, chg: bool) -> (XaiStrSet, bool) {
+    if (!pairp(blks)) {
+        (fvars, chg)
+    } else {
+        let b = head(blks);
+        if (pairp(b) &&
+            (xav_air_id(head(b)) == "block") &&
+            (xav_list_len(b) >= 4) &&
+            pairp(nth(2, b)) &&
+            (!al_truthy(&(xav_a64_gc_blk_handler_p(b))))) {
+            let bn = xav_air_id(nth(1, b));
+            let edges = (if stringp(bn) { al_map_get_or(jmap, bn, None) } else { None });
+            if pairp(edges) {
+                let (fv1, c1) = xav_a64_gc_bparam_fix_ps(nth(2, b), 0, edges, fvars, chg);
+                xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, fv1, c1)
+            } else {
+                xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, fvars, chg)
+            }
+        } else {
+            xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, fvars, chg)
+        }
+    }
+}
+
+/// True when any block in `blks` declares at least one block parameter.
+// local
+fn xav_a64_gc_any_bparams_p(blks: Val) -> bool {
+    if (!pairp(blks)) {
+        None
+    } else if (pairp(head(blks)) &&
+        (xav_air_id(head(head(blks))) == "block") &&
+        (xav_list_len(head(blks)) >= 4) &&
+        pairp(nth(2, head(blks)))) {
+        true
+    } else {
+        xav_a64_gc_any_bparams_p(tail(blks))
+    }
+}
+
+/// Inductive least-fixpoint closure of `fvars` across non-entry block parameters (bounded to 8 rounds).
+// local
+fn xav_a64_gc_bparam_fix_loop(blks: Val, jmap: HashMap<Val, Val>, fvars: XaiStrSet, rem: i64) -> XaiStrSet {
+    if (rem <= 0) {
+        fvars
+    } else {
+        let (fv1, chg) = xav_a64_gc_bparam_fix_sweep(blks, jmap, fvars, None);
+        if (!al_truthy(&(chg))) {
+            fv1
+        } else {
+            xav_a64_gc_bparam_fix_loop(blks, jmap, fv1, al_wrap((rem - 1)))
+        }
+    }
+}
+
+// local
+fn xav_a64_gc_bparam_fix_close(blks: Val, fvars: XaiStrSet) -> XaiStrSet {
+    let rest = (if pairp(blks) { tail(blks) } else { None });
+    if (!al_truthy(&(xav_a64_gc_any_bparams_p(rest)))) {
+        fvars
+    } else {
+        xav_a64_gc_bparam_fix_loop(rest, xav_a64_gc_collect_bparam_edges(blks, HashMap::new()), fvars, 8)
+    }
+}
+
 /// One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
 // local
 fn xav_a64_gc_gfp_fixret_pass(afns: Val, cand: XaiStrIntMap, acc: XaiStrIntMap, chg: bool) -> (XaiStrIntMap, bool) {
@@ -3105,7 +3311,8 @@ fn xav_a64_gc_gfp_fixret_pass(afns: Val, cand: XaiStrIntMap, acc: XaiStrIntMap, 
             let old = (if stringp(fnm) { al_map_get_or(cand, fnm, 0) } else { 0 });
             if (old > 0) {
                 let blks = tail(tail(tail(tail(f))));
-                let fvars = xav_a64_gc_fn_fix_vars_blks(blks, xav_a64_gc_fn_fix_vars_params(nth(2, f), HashMap::new()));
+                let fvars0 = xav_a64_gc_fn_fix_vars_blks(blks, xav_a64_gc_fn_fix_vars_params(nth(2, f), HashMap::new()));
+                let fvars = xav_a64_gc_bparam_fix_close(blks, fvars0);
                 let nm = (old & xav_a64_gc_fn_rets_fix_mask(blks, fvars, cand, old));
                 xav_a64_gc_gfp_fixret_pass(tail(afns), cand, (if (nm > 0) { map_put(acc, fnm, nm) } else { acc }), (if al_truthy(&(chg)) { chg } else { (!(nm == old)) }))
             } else {
@@ -3845,7 +4052,10 @@ fn xav_a64_gc_step_call(ins: Vec<Val>, st: Vec<Val>, meta_ngc: i64, sn: XaiStrSe
                     (!stringp(tgt)) ||
                     (
                         (!(al_truthy(&(xav_str_starts_with_p(tgt, "rt_"))))) ||
-                        ((tgt == "rt_call_clo") || ((tgt == "rt_call_clo_vec") || (tgt == "rt_b_apply")))
+                        (
+                            (tgt == "rt_call_clo") ||
+                            ((tgt == "rt_call_clo_vec") || ((tgt == "rt_b_funcall") || (tgt == "rt_b_apply")))
+                        )
                     )
                 )
             )

@@ -3115,7 +3115,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 }
 
 /// Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 // local
 [[nodiscard]] AlVal xa_be_wasm_gd_match_adt(auto b_len, auto v, auto err, auto bmap, auto uc) {
   const auto ni = [&]() -> AlVal {
@@ -3153,6 +3153,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_is_null(al_nth(int64_t{2}, al_nth(int64_t{2}, ta))));
       }
     );
+    const auto lv_u = al_if(al_truthy(lv), [&]() { return al_get(uc, lv); }, [&]() { return int64_t{0}; });
     const auto lfx_res = [&]() -> AlVal {
       if (!al_truthy(len_ok)) {
         return nullptr;
@@ -3176,14 +3177,18 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           (xa_list_len(a2) == int64_t{2}) &&
           al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, a2)), al_sym("var")) &&
           al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, a2)), al_sym("imm-i")) &&
-          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl) &&
-          ((al_equal(al_get(uc, lv), int64_t{1}) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lfx) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{8})) ||
-            (al_equal(al_get(uc, lv), int64_t{2}) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lv) &&
-              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{1})))) {
-          return al_cons(true, lfx);
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl)) {
+          if (al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lfx) &&
+            al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{8}) &&
+            (lv_u >= int64_t{1})) {
+            return al_cons(lfx, al_if((lv_u > int64_t{1}), [&]() { return lv; }, [&]() { return nullptr; }));
+          } else if (al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, a2)), lv) &&
+            al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a2)), int64_t{1}) &&
+            (lv_u >= int64_t{2})) {
+            return al_cons(lfx, al_if((lv_u > int64_t{2}), [&]() { return lv; }, [&]() { return nullptr; }));
+          } else {
+            return nullptr;
+          }
         } else {
           return nullptr;
         }
@@ -3192,7 +3197,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         const auto cl = xa_be_wasm_gd_dst(i1);
         const auto a1 = xa_air_inst_args(i1);
         if (al_truthy(cl) &&
-          al_equal(al_get(uc, lv), int64_t{1}) &&
+          (lv_u >= int64_t{1}) &&
           al_equal(al_get(uc, cl), int64_t{1}) &&
           al_equal(al_str(xa_air_inst_op(i1)), "l.ge") &&
           (xa_list_len(a1) == int64_t{2}) &&
@@ -3201,14 +3206,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, a1)), al_sym("imm-i")) &&
           al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, a1)), int64_t{1}) &&
           al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, ta)), cl)) {
-          return al_cons(true, nullptr);
+          return al_cons(nullptr, al_if((lv_u > int64_t{1}), [&]() { return lv; }, [&]() { return nullptr; }));
         } else {
           return nullptr;
         }
       }
     }();
     if (!al_is_null(lfx_res)) {
-      const auto lfx = al_tail(lfx_res);
+      const auto lfx = al_head(lfx_res);
+      const auto live_lv = al_tail(lfx_res);
       const auto bt0 = al_get(bmap, al_nth(int64_t{1}, al_nth(int64_t{1}, ta)));
       if ((!al_is_null(bt0)) &&
         al_is_null(xa_air_blk_params(bt0)) &&
@@ -3349,7 +3355,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
                 bmap,
                 uc
               ))) {
-              return al_list(lfx, lo_w, hi_w, ok);
+              return al_list(lfx, lo_w, hi_w, ok, live_lv);
             } else {
               return nullptr;
             }
@@ -3738,6 +3744,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         );
       } else if (!al_is_null(adt_m)) {
         const auto lfx0 = al_nth(int64_t{0}, adt_m);
+        const auto live_lv = al_nth(int64_t{4}, adt_m);
         const auto fr = al_if(al_is_null(lfx0), [&]() { return xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid); }, [&]() { return al_cons(lfx0, nid); });
         const auto dvar = al_head(fr);
         const auto vt1 = al_if(al_is_null(lfx0), [&]() { return al_put(vt, dvar, al_list(dvar, "i64", nullptr)); }, [&]() { return vt; });
@@ -3764,6 +3771,24 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           tsrc,
           nullptr
         ), p0);
+        const auto p2 = [&]() -> AlVal {
+          if (al_is_null(live_lv)) {
+            return p1;
+          } else {
+            return al_cons(xa_air_mk_inst(
+              al_list(al_list(live_lv, "i64")),
+              "l.load",
+              al_list(
+                al_list(al_sym("imm-type"), "i64"),
+                al_list(al_sym("var"), v),
+                al_list(al_sym("imm-i"), int64_t{3})
+              ),
+              nullptr,
+              tsrc,
+              nullptr
+            ), p1);
+          }
+        }();
         return xa_be_wasm_gd_outline_blks(
           blks,
           al_fx_add(bi, int64_t{1}),
@@ -3777,7 +3802,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             xa_air_blk_id(b),
             bn,
             xa_air_blk_params(b),
-            xa_air_list_to_vec(al_reverse(p1)),
+            xa_air_list_to_vec(al_reverse(p2)),
             xa_air_mk_term(
               "jump",
               al_list(al_list(al_sym("blk-ref"), al_nth(int64_t{3}, adt_m), nullptr)),
