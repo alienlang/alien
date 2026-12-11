@@ -115,9 +115,10 @@
   (type VRes (values i64 i64 Ann Errs))
 
   ;; A node for the fast validator: its kind and, per instance type, the type-independent checks followed by that
-  ;; type's checks, in the order the full validator runs them, minus the type checks that type always passes.
-  (struct FNode (kind i64) (nul (vec sc/Check)) (bool (vec sc/Check)) (num (vec sc/Check)) (strs (vec sc/Check))
-    (arr (vec sc/Check)) (obj (vec sc/Check)))
+  ;; type's checks, in the order the full validator runs them, minus the type checks that type always passes (JBig keeps
+  ;; KType so malformed JBig text is still rejected identically to vnode).
+  (struct FNode (kind i64) (nul (vec sc/Check)) (bool (vec sc/Check)) (num (vec sc/Check)) (big (vec sc/Check))
+    (strs (vec sc/Check)) (arr (vec sc/Check)) (obj (vec sc/Check)))
 
   ;; Fast validation context: the fast node table, shared per-node prop-id vectors, and clamped depth/step caps.
   (struct FCx (nodes (vec FNode)) (pids (vec (? i64-vec))) (max-depth i64) (max-steps i64))
@@ -339,13 +340,13 @@
   ;; Value keywords
   ;; ---------------------------------------------------------------------------
 
-  ;; type: integer also accepts integral doubles (1.0), number accepts every number.
+  ;; type: integer also accepts integral doubles (1.0), number accepts every number (malformed JBig rejected).
   (def- type-ok? ((mask i64) (v jp/JVal)) -> bool
     (match v
       ((jp/JNull) (fx> (fxand mask 1) 0))
       ((jp/JBool _) (fx> (fxand mask 2) 0))
       ((jp/JInt _) (fx> (fxand mask 12) 0))
-      ((jp/JBig _) (fx> (fxand mask 12) 0))
+      ((jp/JBig _) (and (fx> (fxand mask 12) 0) (jpt/json-valid-number? v)))
       ((jp/JFloat _) (or (fx> (fxand mask 8) 0) (and (fx> (fxand mask 4) 0) (jpt/json-integral? v))))
       ((jp/JStr _) (fx> (fxand mask 16) 0))
       ((jp/JArr _) (fx> (fxand mask 32) 0))
@@ -417,6 +418,7 @@
     (cond
       ((not (and (> mant 0) (< mant 1099511627776))) -1)
       ((not (and (f64< x 2.0e15) (f64> x -2.0e15))) -1)
+      ((fx> ex 15) -1)
       ((fx>= ex 0)
        (let ((d (* mant (pow10 ex 1))))
          (cond
@@ -444,6 +446,7 @@
       (cond
         ((= xm 0) t)
         ((fx>= k 0) (= (mod (* (mod xm mant) (pow10-mod k mant)) mant) 0))
+        ((not (= (mod xm 10) 0)) nil)
         ((fx> (fx- 0 k) 4400) nil)
         (t (= (mod xm (* mant (pow10 (fx- 0 k) 1))) 0)))))
 
@@ -602,6 +605,20 @@
                  (if (fx= (len ss2) ns)
                    (values 0 s1)
                    (keys-unique-mixed xs (fx+ i 1) n ss2 (fx+ ns 1) so no s1))))))
+          ((jp/JFloat x)
+           (if (not (f64= x x))
+             (let ((s1 (fx- steps 1)))
+               (if (fx<= s1 0)
+                 (values -1 0)
+                 (keys-unique-mixed xs (fx+ i 1) n ss ns so no s1)))
+             (let ((k (jpt/json-canonical-key v cap)))
+               (if (null k)
+                 (values -1 0)
+                 (let* ((s1 (fx- steps (fx+ 1 (fxshr (len k) 6))))
+                        ((so2 (!map str bool)) (put so k t)))
+                   (if (fx= (len so2) no)
+                     (values 0 s1)
+                     (keys-unique-mixed xs (fx+ i 1) n ss ns so2 (fx+ no 1) s1)))))))
           (_
            (let ((k (jpt/json-canonical-key v cap)))
              (if (null k)
@@ -1056,7 +1073,7 @@
       ((jp/JArr _) (fnode-arr nd))
       ((jp/JInt _) (fnode-num nd))
       ((jp/JFloat _) (fnode-num nd))
-      ((jp/JBig _) (fnode-num nd))
+      ((jp/JBig _) (fnode-big nd))
       ((jp/JBool _) (fnode-bool nd))
       (_ (fnode-nul nd))))
 
@@ -1368,10 +1385,11 @@
       (let* ((nd (at nodes i))
              (a (sc/node-any nd)))
         (fnodes nodes (fx+ i 1) n
-          (cons (make-fnode (sc/node-kind nd) (strip a 1) (strip a 2) (strip (vcat a (sc/node-nums nd)) 8)
-                            (strip (vcat a (sc/node-strs nd)) 16) (strip (vcat a (sc/node-arrs nd)) 32)
-                            (fuse (strip (vcat a (sc/node-objs nd)) 64)))
-                acc)))))
+          (let ((nums (vcat a (sc/node-nums nd))))
+            (cons (make-fnode (sc/node-kind nd) (strip a 1) (strip a 2) (strip nums 8) nums
+                              (strip (vcat a (sc/node-strs nd)) 16) (strip (vcat a (sc/node-arrs nd)) 32)
+                              (fuse (strip (vcat a (sc/node-objs nd)) 64)))
+                  acc))))))
 
   ;; cks with each KObj (no patternProperties) directly followed by a KRequired of declared names fused into KObjReq.
   (def- fuse ((cks (vec sc/Check))) -> (vec sc/Check)
