@@ -755,8 +755,8 @@
     (let* ((n (fp/fftplan-n plan))
            (amax (cvec-max-abs re im 0 n 0.0)))
       (if (f64> amax 1.0e150)
-        (let* ((s-dn 1.3407807929942597e-154)
-               (s-up 7.458340731200207e+153)
+        (let* ((s-dn 7.458340731200207e-155)
+               (s-up 1.3407807929942597e+154)
                (res (fft-bluestein-core (f64-vec-scale re s-dn) (f64-vec-scale im s-dn) plan)))
           (fp/make-complexvec
             (f64-vec-scale (fp/complexvec-re res) s-up)

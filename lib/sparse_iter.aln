@@ -216,33 +216,59 @@
       ((fx< e 0) (pow2-mul (fx+ e 1) (f64* acc 0.5)))
       (t acc)))
 
-  ;; Power-of-two scale for a right-hand side of norm nb: 1.0 inside [2^-500, 2^500] (normal problems run unscaled
-  ;; and bit-identically), otherwise 2^e near nb with e clamped to [-1000, 1000] so 1 / scale stays finite.
-  (def- rhs-scale ((nb f64)) -> f64
+  ;; Power-of-two exponent for scaling a magnitude m: 0 inside [1e-60, 1e60] (normal problems run unscaled
+  ;; and bit-identically), otherwise floor(log2 m) clamped to [-1000, 1000] so 2^(+-e) stays finite.
+  (def- scale-exp ((m f64)) -> i64
     (cond
-      ((not (and (sc/finite-p nb) (f64> nb 0.0))) 1.0)
-      ((and (f64> nb 3.054936363499605e-151) (f64< nb 3.273390607896142e150)) 1.0)
-      (t (let ((e (exp2-of nb 0)))
-           (pow2-mul (cond ((fx> e 1000) 1000) ((fx< e -1000) -1000) (t e)) 1.0)))))
+      ((not (and (sc/finite-p m) (f64> m 0.0))) 0)
+      ((and (f64> m 1.0e-60) (f64< m 1.0e60)) 0)
+      (t (let ((e (exp2-of m 0)))
+           (cond ((fx> e 1000) 1000) ((fx< e -1000) -1000) (t e))))))
 
-  ;; Runs solve on b / s and x0 / s (atol / s) for the exact power of two s = rhs-scale(||b||), so every inner
-  ;; product of a 1e+-200 system stays in range, then maps x and the residual back (status 3 if x overflows).
-  (def- scaled-run ((b f64-vec) (xs f64-vec) (opts SolveOpts)
-                    (solve (fn (f64-vec f64-vec SolveOpts) (res/Result SolveResult str)))) -> (res/Result SolveResult str)
-    (let* ((s (rhs-scale (sc/vec-norm2 b)))
-           (inv (f64/ 1.0 s))
-           (bs (f64-vec-scale b inv))
-           (x1 (f64-vec-scale xs inv)))
-      (if (or (f64= s 1.0) (not (and (sc/vec-finite-p bs) (sc/vec-finite-p x1))))
-        (solve b xs opts)
-        (match (solve bs x1 (make-solveopts (solveopts-rtol opts) (f64* (solveopts-atol opts) inv) (solveopts-maxiter opts)
-                                            (solveopts-restart opts)))
-          ((res/Err e) (res/Err e))
-          ((res/Ok r)
-           (let ((x (f64-vec-scale (solveresult-x r) s))
-                 (rn (f64* (solveresult-residual r) s)))
-             (res/Ok (make-solveresult x (solveresult-iterations r) rn
-                                       (if (and (sc/vec-finite-p x) (sc/finite-p rn)) (solveresult-status r) 3)))))))))
+  ;; Scales v by 2^e in one or two exact power-of-two passes so |e| up to 2000 never overflows the factor.
+  (def- scale-pow2-vec ((v f64-vec) (e i64)) -> f64-vec
+    (cond
+      ((fx= e 0) v)
+      ((fx> e 1000) (f64-vec-scale (f64-vec-scale v (pow2-mul 1000 1.0)) (pow2-mul (fx- e 1000) 1.0)))
+      ((fx< e -1000) (f64-vec-scale (f64-vec-scale v (pow2-mul -1000 1.0)) (pow2-mul (fx+ e 1000) 1.0)))
+      (t (f64-vec-scale v (pow2-mul e 1.0)))))
+
+  ;; Largest absolute entry of v[i..n).
+  (def- max-abs-scan ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
+      best
+      (let ((x (sc/f64-absv (f64-vec-ref v i))))
+        (max-abs-scan v (fx+ i 1) n (if (f64> x best) x best)))))
+
+  ;; Runs solve on exact power-of-two rescaled A_s = 2^(-ea) A, b_s = 2^(-eb) b, x_s = 2^(ea - eb) x0 when either
+  ;; max|A| or ||b|| lies outside [1e-60, 1e60], then maps x = 2^(eb - ea) x_s and residual = 2^eb r_s back.
+  (def- scaled-run-ab ((a sc/CsrMatrix) (b f64-vec) (xs f64-vec) (opts SolveOpts)
+                       (solve (fn (sc/CsrMatrix f64-vec f64-vec SolveOpts) (res/Result SolveResult str))))
+      -> (res/Result SolveResult str)
+    (let* ((ad (sc/csrmatrix-data a))
+           (ea (scale-exp (max-abs-scan ad 0 (f64-vec-len ad) 0.0)))
+           (eb (scale-exp (sc/vec-norm2 b))))
+      (if (and (fx= ea 0) (fx= eb 0))
+        (solve a b xs opts)
+        (let* ((as (if (fx= ea 0)
+                     a
+                     (sc/make-csrmatrix (sc/csrmatrix-nrows a) (sc/csrmatrix-ncols a)
+                                        (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a)
+                                        (scale-pow2-vec ad (fx- 0 ea)))))
+               (bs (scale-pow2-vec b (fx- 0 eb)))
+               (x1 (scale-pow2-vec xs (fx- ea eb)))
+               (at (f64* (solveopts-atol opts) (pow2-mul (fx- 0 eb) 1.0))))
+          (if (not (and (sc/vec-finite-p (sc/csrmatrix-data as)) (sc/vec-finite-p bs)
+                        (sc/vec-finite-p x1) (sc/finite-p at)))
+            (solve a b xs opts)
+            (match (solve as bs x1 (make-solveopts (solveopts-rtol opts) at (solveopts-maxiter opts)
+                                                   (solveopts-restart opts)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok r)
+               (let ((x (scale-pow2-vec (solveresult-x r) (fx- eb ea)))
+                     (rn (f64* (solveresult-residual r) (pow2-mul eb 1.0))))
+                 (res/Ok (make-solveresult x (solveresult-iterations r) rn
+                                           (if (and (sc/vec-finite-p x) (sc/finite-p rn)) (solveresult-status r) 3)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Conjugate Gradient (optionally preconditioned, zero inner-loop allocation)
@@ -281,13 +307,12 @@
     (match (precheck a b x0 opts)
       ((res/Err e) (res/Err e))
       ((res/Ok xs)
-       (match (precond-setup a kind t)
-         ((res/Err e) (res/Err e))
-         ((res/Ok dd)
-          (let ((op (sc/build-spop a)))
-            (scaled-run b xs opts
-                        (lambda ((bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
-                          (cg-start op bs xs1 kind (car dd) (cdr dd) o)))))))))
+       (scaled-run-ab a b xs opts
+         (lambda ((as sc/CsrMatrix) (bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
+           (match (precond-setup as kind t)
+             ((res/Err e) (res/Err e))
+             ((res/Ok dd)
+              (cg-start (sc/build-spop as) bs xs1 kind (car dd) (cdr dd) o))))))))
 
   ;; Initial residual test, first preconditioned residual and zero-allocation cg-loop for a validated start xs.
   (def- cg-start ((op sc/SpOp) (b f64-vec) (xs f64-vec) (kind i64) (diag f64-vec) (dinv f64-vec) (opts SolveOpts))
@@ -388,13 +413,13 @@
     (match (precheck a b x0 opts)
       ((res/Err e) (res/Err e))
       ((res/Ok xs)
-       (match (precond-setup a (precond-kind precond) nil)
-         ((res/Err e) (res/Err e))
-         ((res/Ok dd)
-          (let ((op (sc/build-spop a)))
-            (scaled-run b xs opts
-                        (lambda ((bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
-                          (bicg-start op bs xs1 (precond-kind precond) (car dd) (cdr dd) o)))))))))
+       (let ((kind (precond-kind precond)))
+         (scaled-run-ab a b xs opts
+           (lambda ((as sc/CsrMatrix) (bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
+             (match (precond-setup as kind nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok dd)
+                (bicg-start (sc/build-spop as) bs xs1 kind (car dd) (cdr dd) o)))))))))
 
   ;; Initial residual test and zero-allocation bicg-loop (shadow residual = initial residual) for a validated start xs.
   (def- bicg-start ((op sc/SpOp) (b f64-vec) (xs f64-vec) (kind i64) (diag f64-vec) (dinv f64-vec) (opts SolveOpts))
@@ -552,18 +577,20 @@
     (match (precheck a b x0 opts)
       ((res/Err e) (res/Err e))
       ((res/Ok xs)
-       (match (precond-setup a (precond-kind precond) nil)
-         ((res/Err e) (res/Err e))
-         ((res/Ok dd)
-          (let* ((n (f64-vec-len b))
-                 (m0 (solveopts-restart opts))
-                 (m (if (fx< n m0) n m0))
-                 (op (sc/build-spop a)))
-            (cond
-              ((or (fx< m0 1) (fx> m0 1000)) (res/Err "sparse: gmres restart must be in [1, 1000]"))
-              ((fx= n 0) (finish-op op b xs 0 0))
-              ((fx> (fx* (fx+ m 1) n) (sc/sparse-max-nnz)) (res/Err "sparse: gmres basis (restart + 1) * n exceeds limit"))
-              (t (scaled-run b xs opts
-                             (lambda ((bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
-                               (gmres-cycles op bs (precond-kind precond) (car dd) (cdr dd) xs1 m (threshold bs o) 0
-                                             (solveopts-maxiter o)))))))))))))
+       (let* ((n (f64-vec-len b))
+              (m0 (solveopts-restart opts))
+              (m (if (fx< n m0) n m0))
+              (kind (precond-kind precond)))
+         (cond
+           ((fx< kind 0) (res/Err "sparse: unknown preconditioner (use 'none, 'jacobi or 'sgs)"))
+           ((or (fx< m0 1) (fx> m0 1000)) (res/Err "sparse: gmres restart must be in [1, 1000]"))
+           ((fx= n 0) (finish-op (sc/build-spop a) b xs 0 0))
+           ((fx> (fx* (fx+ m 1) n) (sc/sparse-max-nnz)) (res/Err "sparse: gmres basis (restart + 1) * n exceeds limit"))
+           (t
+            (scaled-run-ab a b xs opts
+              (lambda ((as sc/CsrMatrix) (bs f64-vec) (xs1 f64-vec) (o SolveOpts)) -> (res/Result SolveResult str)
+                (match (precond-setup as kind nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok dd)
+                   (gmres-cycles (sc/build-spop as) bs kind (car dd) (cdr dd) xs1 m (threshold bs o) 0
+                                 (solveopts-maxiter o)))))))))))))
