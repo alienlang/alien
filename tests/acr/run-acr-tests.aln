@@ -547,11 +547,13 @@
               (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
                      (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1))))
                 (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             ;; t72: Split Chase-Lev 1-element pop-vs-steal races, 100k overflow spills, rapid park/wake, concurrent kills.
+             ;; t72: Split Chase-Lev 1-element pop-vs-steal races, 100k overflow spills, rapid park/wake, concurrent kills,
+             ;; and power-of-2 + non-power-of-2 (W=3) peer offload + napping-peer wakeups.
              ((equal name "t72_acr_chaselev_steal_stress")
               (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
                      (c2 (run-acr-matrix-cell (car c1) name "O2" bin-o2 2 nil verbose (cdr c1)))
-                     (g4 (run-acr-matrix-cell (car c2) name "O2 GC64K" bin-o2 4 nil verbose (cdr c2)))
+                     (c3 (run-acr-matrix-cell (car c2) name "O2" bin-o2 3 nil verbose (cdr c2)))
+                     (g4 (run-acr-matrix-cell (car c3) name "O2 GC64K" bin-o2 4 nil verbose (cdr c3)))
                      (c8 (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4))))
                 (car (run-acr-matrix-cell (car c8) name "O2" bin-o2 16 nil verbose (cdr c8)))))
              ;; t73: 1M-slot TCP handle table (> 4,096 open sockets, fd>=65,600 epoll+uring, close/ABA) and 256-worker ceiling.
