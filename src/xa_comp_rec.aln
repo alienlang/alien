@@ -2516,9 +2516,18 @@
   (if (null fns) (reverse acc)
     (xa-air-opt-l-fns-pre-loop (cdr fns) (cons (xa-air-opt-l-fn-pre (car fns)) acc))))
 
-;; Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+;; Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+(def- xa-air-wproof-l-check-pre-ipa (fns acc)
+  (if (null fns) (reverse acc)
+    (let ((fn (car fns)))
+      (xa-air-wproof-l-check-pre-ipa (cdr fns)
+        (cons (if (null (xa-air-wproof-calls-of fn)) fn (xa-air-wproof-l-check fn)) acc)))))
+
+;; Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+;; before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 (def xa-air-ptw-post-fns-data (fns mod-data)
-  (let* ((fns1 (xa-air-ipa-len-range-l-mod fns mod-data))
+  (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil))
+         (fns1 (xa-air-ipa-len-range-l-mod fns0 mod-data))
          (fns2 (xa-air-ipa-svnm-promote-x64 fns1)))
     (xa-air-ptw-post-fns fns2 nil)))
 
