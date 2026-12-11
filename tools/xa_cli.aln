@@ -620,6 +620,7 @@
       ((get opts "check-contracts") "--check-contracts")
       ((not (null (get opts "trace"))) "--trace")
       ((get opts "profile") (if (get opts "profile-json") "--profile-json" "--profile"))
+      ((get opts "opt-size") "-Os")
       ((get opts "o2") "-O2")
       ((xac-non-x64-target-p opts) (cat "--target " (get opts "target")))
       ((get opts "no-shake") "--no-shake")

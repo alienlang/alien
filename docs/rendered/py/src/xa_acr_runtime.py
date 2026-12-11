@@ -3297,7 +3297,12 @@ def xa_acr_rt_abi_spawn_publish():
                             sym("i64"),
                             [
                                 sym("if"),
-                                [sym("or"), sym("sim_main"), [sym("=="), sym("w"), sym("cur_w")]],
+                                [
+                                    sym("or"),
+                                    sym("sim_main"),
+                                    [sym("=="), sym("w"), sym("cur_w")],
+                                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 0,
                                 [sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]
                             ]
@@ -3315,22 +3320,9 @@ def xa_acr_rt_abi_spawn_publish():
                             sym("and"),
                             [sym("or"), [sym(">"), sym("ql"), 1], [sym("=="), sym("wake"), 0]],
                             [
-                                sym("or"),
-                                [
-                                    sym("!="),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0],
-                                    0
-                                ],
-                                [
-                                    sym("if"),
-                                    [
-                                        sym(">"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0],
-                                        256
-                                    ],
-                                    [sym("or"), [sym("<="), sym("ql"), 2], [sym("=="), [sym("and"), sym("ql"), 255], 0]],
-                                    [sym("or"), [sym("<="), sym("ql"), 4], [sym("=="), [sym("and"), sym("ql"), 15], 0]]
-                                ]
+                                sym("!="),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0],
+                                0
                             ]
                         ],
                         [sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]

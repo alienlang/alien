@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2349,7 +2349,6 @@ def xa_air_opt_ll_sb_selftest(acc):
     )
 
 # True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact.
-# local
 def xa_air_opt_ll_params_ok_p(ps):
     if (ps is None):
         return True
@@ -2364,14 +2363,123 @@ def xa_air_opt_ll_params_ok_p(ps):
         else:
             return xa_air_opt_ll_params_ok_p(tail(ps))
 
-# True when instruction `ins` is pure read-only leaf AIR-H (no calls, allocs, stores, or region/special ops).
+# True when runtime helper `rtn` is a pure read-only scalar/typed-vector op lowered unboxed in H2L (safe to inline
+# inside a single-caller pure leaf loop without introducing stores, escapes, or non-leaf calls).
 # local
-def xa_air_opt_ll_inst_ok_p(ins, valtbl, data_kinds, cname):
+def xa_air_opt_ll_pure_rt_p(rtn):
+    return (
+        al_equal(rtn, "rt_b_f64_vec_ref") or
+        (
+            al_equal(rtn, "rt_b_f32_vec_ref") or
+            (
+                al_equal(rtn, "rt_b_i64_vec_ref") or
+                (
+                    al_equal(rtn, "rt_b_i32_vec_ref") or
+                    (
+                        al_equal(rtn, "rt_b_u8_vec_ref") or
+                        (
+                            al_equal(rtn, "rt_b_f64_vec_len") or
+                            (
+                                al_equal(rtn, "rt_b_f32_vec_len") or
+                                (
+                                    al_equal(rtn, "rt_b_i64_vec_len") or
+                                    (
+                                        al_equal(rtn, "rt_b_i32_vec_len") or
+                                        (
+                                            al_equal(rtn, "rt_b_u8_vec_len") or
+                                            (
+                                                al_equal(rtn, "rt_b_f64_add") or
+                                                (
+                                                    al_equal(rtn, "rt_b_f64_sub") or
+                                                    (
+                                                        al_equal(rtn, "rt_b_f64_mul") or
+                                                        (
+                                                            al_equal(rtn, "rt_b_f64_div") or
+                                                            (
+                                                                al_equal(rtn, "rt_b_f64_neg") or
+                                                                (
+                                                                    al_equal(rtn, "rt_b_f64_abs") or
+                                                                    (
+                                                                        al_equal(rtn, "rt_b_f64_sqrt") or
+                                                                        (
+                                                                            al_equal(rtn, "rt_b_f64_min") or
+                                                                            (
+                                                                                al_equal(rtn, "rt_b_f64_max") or
+                                                                                (
+                                                                                    al_equal(rtn, "rt_b_f64_lt") or
+                                                                                    (
+                                                                                        al_equal(rtn, "rt_b_f64_le") or
+                                                                                        (al_equal(rtn, "rt_b_f64_gt") or (al_equal(rtn, "rt_b_f64_ge") or al_equal(rtn, "rt_b_f64_eq")))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when instruction `ins` is pure read-only leaf AIR-H (single-caller leaf loops also admit unboxed f64/typed-vec ops).
+# local
+def xa_air_opt_ll_inst_ok_p(ins, valtbl, data_kinds, cname, single_p):
     op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
     info = xa_air_op_info(op)
+    as_ = xa_air_inst_args(ins)
+    s_f64_ok = (
+        (
+            True
+            if al_equal(op, "h.f64.box")
+            else (
+                True
+                if al_equal(op, "h.f64.unbox")
+                else (
+                    (
+                        (
+                            xa_air_opt_ll_pure_rt_p(str(xa_air_v_op_arg1(head(as_))))
+                            if al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))
+                            else None
+                        )
+                        if pairp(as_)
+                        else None
+                    )
+                    if al_equal(op, "call.rt")
+                    else None
+                )
+            )
+        )
+        if al_truthy(single_p)
+        else None
+    )
     return (
         (
             (
+                (
+                    (
+                        xa_air_opt_h_inline_data_ok_p(as_, data_kinds)
+                        if (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl)))
+                        else None
+                    )
+                    if (not al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))
+                    else None
+                )
+                if (not al_truthy(xa_air_v_is_consuming_p(ins)))
+                else None
+            )
+            if al_truthy(s_f64_ok)
+            else (
                 (
                     (
                         (
@@ -2385,69 +2493,70 @@ def xa_air_opt_ll_inst_ok_p(ins, valtbl, data_kinds, cname):
                                                         (
                                                             (
                                                                 (
-                                                                    xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, True, cname)
-                                                                    if al_num_eq((nth(5, info) & 193), 0)
+                                                                    (
+                                                                        xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, True, cname)
+                                                                        if al_num_eq((nth(5, info) & 193), 0)
+                                                                        else None
+                                                                    )
+                                                                    if al_num_eq((nth(4, info) & 158), 0)
                                                                     else None
                                                                 )
-                                                                if al_num_eq((nth(4, info) & 158), 0)
+                                                                if (not al_equal(op, "l.alloca"))
                                                                 else None
                                                             )
-                                                            if (not al_equal(op, "l.alloca"))
+                                                            if (not al_equal(op, "l.tc.store"))
                                                             else None
                                                         )
-                                                        if (not al_equal(op, "l.tc.store"))
+                                                        if (not al_equal(op, "l.store.wb"))
                                                         else None
                                                     )
-                                                    if (not al_equal(op, "l.store.wb"))
+                                                    if (not al_equal(op, "l.storex"))
                                                     else None
                                                 )
-                                                if (not al_equal(op, "l.storex"))
+                                                if (not al_equal(op, "l.store"))
                                                 else None
                                             )
-                                            if (not al_equal(op, "l.store"))
+                                            if (not al_equal(op, "l.alloc"))
                                             else None
                                         )
-                                        if (not al_equal(op, "l.alloc"))
+                                        if (not al_equal(op, "h.pvec.new"))
                                         else None
                                     )
-                                    if (not al_equal(op, "h.pvec.new"))
+                                    if (not al_equal(op, "h.vec.make"))
                                     else None
                                 )
-                                if (not al_equal(op, "h.vec.make"))
+                                if (not al_equal(op, "h.clo.new"))
                                 else None
                             )
-                            if (not al_equal(op, "h.clo.new"))
+                            if (not al_equal(op, "h.f64.box"))
                             else None
                         )
-                        if (not al_equal(op, "h.f64.box"))
+                        if (not al_equal(op, "h.vec.new"))
                         else None
                     )
-                    if (not al_equal(op, "h.vec.new"))
+                    if (not al_equal(op, "h.cons"))
                     else None
                 )
-                if (not al_equal(op, "h.cons"))
+                if (not al_truthy(xa_air_v_any_call_op_p(op)))
                 else None
             )
-            if (not al_truthy(xa_air_v_any_call_op_p(op)))
-            else None
         )
         if (not (info is None))
         else None
     )
 
 # Validates every instruction in `insts[i..n)` as pure read-only leaf AIR-H.
-# local
-def xa_air_opt_ll_insts_ok_p(insts: list[Any], i: int, n: int, valtbl, data_kinds, cname):
+def xa_air_opt_ll_insts_ok_p(insts: list[Any], i: int, n: int, valtbl, data_kinds, cname, single_p):
     if (i >= n):
         return True
-    elif (not al_truthy(xa_air_opt_ll_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, cname))):
+    elif (not al_truthy(xa_air_opt_ll_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, cname, single_p))):
         return None
     else:
-        return xa_air_opt_ll_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, cname)
+        return xa_air_opt_ll_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, cname, single_p)
 
 # Validates every block `b..nb-1` of a candidate leaf-loop callee; returns total instruction count or -1 on reject.
 # local
-def xa_air_opt_ll_blks_ok(blocks: list[Any], b: int, nb: int, valtbl, blkidx, data_kinds, cname, ni: int, nret: int, max_i: int):
+def xa_air_opt_ll_blks_ok(blocks: list[Any], b: int, nb: int, valtbl, blkidx, data_kinds, cname, single_p, ni: int, nret: int, max_i: int):
     if (b >= nb):
         if (nret >= 1):
             return ni
@@ -2503,8 +2612,8 @@ def xa_air_opt_ll_blks_ok(blocks: list[Any], b: int, nb: int, valtbl, blkidx, da
             (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) and
             al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl)) and
             al_truthy(xa_air_opt_ll_params_ok_p(xa_air_blk_params(blk))) and
-            al_truthy(xa_air_opt_ll_insts_ok_p(insts, 0, k, valtbl, data_kinds, cname))):
-            return xa_air_opt_ll_blks_ok(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, data_kinds, cname, ni1, (al_wrap((nret + 1)) if al_equal(top, "ret") else nret), max_i)
+            al_truthy(xa_air_opt_ll_insts_ok_p(insts, 0, k, valtbl, data_kinds, cname, single_p))):
+            return xa_air_opt_ll_blks_ok(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, data_kinds, cname, single_p, ni1, (al_wrap((nret + 1)) if al_equal(top, "ret") else nret), max_i)
         else:
             return -1
 
@@ -2552,7 +2661,6 @@ def xa_air_opt_ll_cnt_blks(blocks: list[Any], b: int, nb: int, acc):
         return xa_air_opt_ll_cnt_blks(blocks, al_wrap((b + 1)), nb, a2)
 
 # Counts direct calls across all functions in `fns`.
-# local
 def xa_air_opt_ll_cnt_fns(fns, acc):
     if (fns is None):
         return acc
@@ -2573,37 +2681,55 @@ def xa_air_opt_ll_build_cands(fns, data_kinds, cnts, acc):
         blocks = xa_air_fn_blocks(fn)
         nb = al_len(blocks)
         sites = (lambda c: (0 if (c is None) else c))(cnts.get(nm))
+        size_p = al_or(
+            xa_air_v_has_attr_p(attrs, "opt-size"),
+            lambda: xa_air_v_has_attr_p(attrs, "wasm-compact")
+        )
         ok0 = (
             (
-                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "wproof-body")))) and
                 (
-                    al_bool((not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)))) and
                     (
-                        al_equal(xa_air_fn_caps(fn), 0) and
                         (
-                            al_bool(al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1)) and
                             (
-                                al_bool((nb >= 2)) and
                                 (
-                                    al_bool((nb <= 8)) and
                                     (
-                                        al_bool((sites >= 1)) and
                                         (
                                             al_bool(al_num_eq(xa_list_len(xa_air_blk_params(blocks[0])), xa_list_len(xa_air_fn_params(fn)))) and
                                             al_bool((not al_truthy(xa_air_opt_h_inline_acyclic_p(blocks, xa_air_fn_blkidx(fn)))))
                                         )
+                                        if al_truthy((al_bool(al_num_eq(sites, 1)) if al_truthy(size_p) else al_bool((sites >= 1))))
+                                        else None
                                     )
+                                    if (nb <= 8)
+                                    else None
                                 )
+                                if (nb >= 2)
+                                else None
                             )
+                            if al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1)
+                            else None
                         )
+                        if al_equal(xa_air_fn_caps(fn), 0)
+                        else None
                     )
+                    if (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)))
+                    else None
                 )
+                if (not al_truthy(xa_air_v_has_attr_p(attrs, "wproof-body")))
+                else None
             )
             if al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt"))
             else None
         )
+        single_p = (
+            al_bool(al_num_eq(sites, 1)) and
+            (
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "entry")))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "ffi-export"))))
+            )
+        )
         ni = (
-            xa_air_opt_ll_blks_ok(blocks, 0, nb, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn), map_put(data_kinds, sym("trap-ok"), True), nm, 0, 0, 16)
+            xa_air_opt_ll_blks_ok(blocks, 0, nb, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn), map_put(data_kinds, sym("trap-ok"), True), nm, None, 0, 0, (24 if al_truthy(single_p) else 16))
             if al_truthy(ok0)
             else -1
         )
@@ -2630,19 +2756,13 @@ def xa_air_opt_ll_arg_facts(opnd, valtbl, blocks):
             ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, b)), idx)
             op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
             as_ = xa_air_inst_args(ins)
-            pf = ("fix" if (al_equal(op, "call.rt") and
-                pairp(as_) and
-                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
-                al_truthy((
-                    lambda rn:
-                        (
-                            al_equal(rn, "rt_b_bytes_find_byte") or
-                            (
-                                al_equal(rn, "rt_b_bytes_skip_ws") or
-                                (al_equal(rn, "rt_b_bytes_scan_atom") or al_equal(rn, "rt_b_bytes_find_json_special"))
-                            )
-                        )
-                )(str(xa_air_v_op_arg1(head(as_)))))) else xa_air_opt_h_def_proven_fact(op, as_))
+            pf = ((
+                lambda rn:
+                    ("fix" if (al_equal(rn, "rt_b_bytes_find_byte") or
+                        al_equal(rn, "rt_b_bytes_skip_ws") or
+                        al_equal(rn, "rt_b_bytes_scan_atom") or
+                        al_equal(rn, "rt_b_bytes_find_json_special")) else (["kind", "f64-vec"] if (al_equal(rn, "rt_fbip_f64_vec_set") or al_equal(rn, "rt_b_f64_vec_set")) else (["kind", "f32-vec"] if (al_equal(rn, "rt_fbip_f32_vec_set") or al_equal(rn, "rt_b_f32_vec_set")) else (["kind", "i64-vec"] if (al_equal(rn, "rt_fbip_i64_vec_set") or al_equal(rn, "rt_b_i64_vec_set")) else (["kind", "i32-vec"] if (al_equal(rn, "rt_fbip_i32_vec_set") or al_equal(rn, "rt_b_i32_vec_set")) else (["kind", "u8-vec"] if (al_equal(rn, "rt_fbip_u8_vec_set") or al_equal(rn, "rt_b_u8_vec_set")) else xa_air_opt_h_def_proven_fact(op, as_)))))))
+            )(str(xa_air_v_op_arg1(head(as_)))) if (al_equal(op, "call.rt") and pairp(as_) and al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))) else xa_air_opt_h_def_proven_fact(op, as_))
             if (pf is None):
                 return fs
             else:
@@ -2653,7 +2773,6 @@ def xa_air_opt_ll_arg_facts(opnd, valtbl, blocks):
         return None
 
 # Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
-# local
 def xa_air_opt_ll_args_ok_p(cargs, cparams, valtbl, blocks):
     if ((cargs is None) and (cparams is None)):
         return True
@@ -2693,7 +2812,6 @@ def xa_air_opt_ll_rets_cover_p(cblocks: list[Any], b: int, nb: int, cvaltbl, nee
             return xa_air_opt_ll_rets_cover_p(cblocks, al_wrap((b + 1)), nb, cvaltbl, need_facts)
 
 # Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`.
-# local
 def xa_air_opt_ll_pick_pfx(k: int, blkidx, valtbl):
     pfx = ("ll" + str(k) + "#")
     if (al_truthy(xa_air_opt_bw_pfx_free_p(map_keys(blkidx), pfx)) and
@@ -2703,7 +2821,6 @@ def xa_air_opt_ll_pick_pfx(k: int, blkidx, valtbl):
         return xa_air_opt_ll_pick_pfx(al_wrap((k + 1)), blkidx, valtbl)
 
 # Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`.
-# local
 def xa_air_opt_ll_ren_maps(cblocks: list[Any], b: int, nb: int, pfx, vren, bren):
     if (b >= nb):
         return cons(vren, bren)
@@ -2731,7 +2848,6 @@ def xa_air_opt_ll_ren_is(insts: list[Any], i: int, n: int, pfx, vren):
         return xa_air_opt_ll_ren_is(insts, al_wrap((i + 1)), n, pfx, xa_air_opt_ll_ren_ps(xa_air_inst_dsts(al_vec_ref(insts, i)), pfx, vren))
 
 # Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`.
-# local
 def xa_air_opt_ll_prep_args(cargs, cparams, pfx, j: int, src, ops_acc, ins_acc):
     if (cargs is None):
         return cons(reverse(ops_acc), reverse(ins_acc))
@@ -2783,7 +2899,6 @@ def xa_air_opt_ll_vec_slice(insts: list[Any], i: int, end: int, acc):
         return xa_air_opt_ll_vec_slice(insts, al_wrap((i + 1)), end, cons(al_vec_ref(insts, i), acc))
 
 # Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`).
-# local
 def xa_air_opt_ll_merge_eff(fn, cfn):
     fe = (lambda e: (e if numberp(e) else 0))(xa_air_fn_effects(fn))
     ce = (lambda e: (e if numberp(e) else 0))(xa_air_fn_effects(cfn))
@@ -2884,7 +2999,6 @@ def xa_air_opt_ll_find_site(b: int, nb: int, caller_nm, caller_rets, blocks: lis
             return xa_air_opt_ll_find_site(al_wrap((b + 1)), nb, caller_nm, caller_rets, blocks, valtbl, cands, budget)
 
 # Inserts `extra` blocks right after block `b` (replacing `blocks[b]` with `new-b`), preserving hot block layout.
-# local
 def xa_air_opt_ll_splice_blks(blocks: list[Any], i: int, nb: int, b: int, new_b, extra, acc):
     if (i >= nb):
         return xa_air_list_to_vec(reverse(acc))
@@ -2981,7 +3095,6 @@ def xa_air_opt_ll_fn_loop(fn, cands, rem: int, budget: int):
             return xa_air_opt_ll_fn_loop(xa_air_opt_ll_apply(fn, hit), cands, al_wrap((rem - 1)), al_wrap((budget - nth(4, hit))))
 
 # Applies leaf-loop inlining across all `-O2` (`loop-opt`) functions in `fns`.
-# local
 def xa_air_opt_ll_map_fns(fns, cands, acc):
     if (fns is None):
         return reverse(acc)
@@ -3008,13 +3121,11 @@ def xa_air_opt_ll_round(fns, data_kinds):
     else:
         return xa_air_opt_ll_map_fns(fns, cands, None)
 
-# Public `-O2` pure leaf-loop inlining pass (2 rounds so 1-block wrappers like `list-len -> list-len-loop` also inline).
+# Public `-O2` pure leaf-loop inlining + mutual-tailcall trampoline fusion pass.
 def xa_air_opt_h_inline_leaf_loops_fns(fns, data_kinds):
     f1 = xa_air_opt_ll_round(fns, data_kinds)
-    if al_eq(f1, fns):
-        return fns
-    else:
-        return xa_air_opt_ll_round(f1, data_kinds)
+    f2 = (fns if al_eq(f1, fns) else xa_air_opt_ll_round(f1, data_kinds))
+    return xa_air_opt_h_fuse_mutual_tc_fns(f2, data_kinds)
 
 # Recognizes a plain scalar instruction whose only destination is the requested SSA name.
 # local

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1650,8 +1650,7 @@ def xa_air_opt_lv_vt_eq(wl, l: int, eb: int):
             if (al_equal(nth(1, x), nth(1, y)) and
                 al_equal(nth(2, x), nth(2, y)) and
                 al_num_eq(al_wrap((nth(3, x) + al_wrap((eb * l)))), nth(3, y)) and
-                al_equal(nth(4, x), nth(4, y)) and
-                al_equal(nth(5, x), nth(5, y))):
+                al_equal(nth(4, x), nth(4, y))):
                 return xa_air_opt_lv_vt_eq(tail(wl), l, eb)
             else:
                 return None
@@ -1722,8 +1721,7 @@ def xa_air_opt_lv_slp_lanes(es, first, c0: int, g: int, eb: int, m):
             (not al_equal(nth(2, e), nth(2, first))) or
             (not al_equal(nth(3, e), nth(3, first))) or
             (not al_equal(nth(4, e), nth(4, first))) or
-            (not al_equal(nth(6, e), nth(6, first))) or
-            (not al_equal(nth(7, e), nth(7, first)))):
+            (not al_equal(nth(6, e), nth(6, first)))):
             return None
         else:
             return xa_air_opt_lv_slp_lanes(tail(es), first, c0, g, eb, map_put(m, k, e))
@@ -1801,7 +1799,7 @@ def xa_air_opt_lv_ms_alias(ls, gs, mode, cx, c: int, u: int, eb: int, chk, poss,
     else:
         x = head(ls)
         ok = (
-            al_bool((str(nth(7, x)) in chk))
+            al_bool((xa_air_opt_lv_slp_idx_key(nth(7, x), cx[3], cx[1]) in chk))
             if al_eq(mode, sym("u"))
             else al_equal(xa_air_opt_lv_dv(nth(2, x), cx, c, 0), eb)
         )
@@ -1900,21 +1898,34 @@ def xa_air_opt_lv_ms_plan(gs, ety, u: int, mode, cx, c: int, chk, lds):
             (xa_air_opt_lv_nn_scan(ts, None) if (al_equal(ety, "f64") or al_equal(ety, "f32")) else None)
         ]
 
-# Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-def xa_air_opt_lv_slp_chk(chks, pb, m):
+# Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+def xa_air_opt_lv_slp_idx_key(op, pb, fx):
+    da = (
+        xa_air_opt_loop_def_args(op, fx)
+        if al_equal(xa_air_opt_loop_def_op(op, fx), "l.val.bits")
+        else None
+    )
+    v = (xa_air_opt_lv_u_res(head(da), pb, 0) if (pairp(da) and (tail(da) is None)) else None)
+    if (al_truthy(xa_air_opt_licm_var_p(v)) and al_truthy(xa_air_opt_bw_nonptr_p(nth(1, v), fx))):
+        return ("vb:" + nth(1, v))
+    else:
+        return str(op)
+
+# Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+def xa_air_opt_lv_slp_chk(chks, pb, fx, m):
     if (chks is None):
         return m
     elif al_eq(head(head(chks)), sym("b")):
-        return xa_air_opt_lv_slp_chk(tail(chks), pb, map_put(m, str(xa_air_opt_lv_u_res(nth(1, head(chks)), pb, 0)), True))
+        return xa_air_opt_lv_slp_chk(tail(chks), pb, fx, map_put(m, xa_air_opt_lv_slp_idx_key(xa_air_opt_lv_u_res(nth(1, head(chks)), pb, 0), pb, fx), True))
     else:
-        return xa_air_opt_lv_slp_chk(tail(chks), pb, m)
+        return xa_air_opt_lv_slp_chk(tail(chks), pb, fx, m)
 
 # True when the index of every store entry of `es` is a checked index of `chk`.
-def xa_air_opt_lv_slp_st_chk_p(es, chk):
+def xa_air_opt_lv_slp_st_chk_p(es, chk, pb, fx):
     if (es is None):
         return True
-    elif (str(nth(9, head(es))) in chk):
-        return xa_air_opt_lv_slp_st_chk_p(tail(es), chk)
+    elif (xa_air_opt_lv_slp_idx_key(nth(9, head(es)), pb, fx) in chk):
+        return xa_air_opt_lv_slp_st_chk_p(tail(es), chk, pb, fx)
     else:
         return None
 
@@ -1934,7 +1945,7 @@ def xa_air_opt_lv_slp_part(es, keys, m):
         return xa_air_opt_lv_slp_part_out(keys, m, None)
     else:
         e = head(es)
-        k = str([nth(2, e), nth(3, e), nth(4, e), nth(6, e), nth(7, e)])
+        k = str([nth(2, e), nth(3, e), nth(4, e), nth(6, e)])
         return xa_air_opt_lv_slp_part(tail(es), (keys if (k in m) else cons(k, keys)), map_put(m, k, cons(e, m.get(k))))
 
 # Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
@@ -1977,11 +1988,11 @@ def xa_air_opt_lv_slp_gbuild(ps, cx, ety, lds, acc):
 # bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 def xa_air_opt_lv_slp_plan(ws, cx):
     es = xa_air_opt_lv_slp_ents(reverse(ws[4]), cx, None)
-    chk = xa_air_opt_lv_slp_chk(ws[5], ws[1], {})
+    chk = xa_air_opt_lv_slp_chk(ws[5], ws[1], cx[1], {})
     ety = (nth(2, head(es)) if pairp(es) else "")
     ps = (
         xa_air_opt_lv_slp_part(es, None, {})
-        if (pairp(es) and al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk)))
+        if (pairp(es) and al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk, ws[1], cx[1])))
         else None
     )
     gs = (

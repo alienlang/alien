@@ -2151,6 +2151,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto op = al_str(xa_air_inst_op(ins));
   if (al_truthy(xa_be_wasm_safepoint_p(ins, ng))) {
     return true;
+  } else if ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
+    (!(al_is_null(al_get(ng, xa_air_v_callee_name(xa_air_inst_args(ins))))))) {
+    return nullptr;
   } else if (al_equal(op, "call.ext.raw") ||
     al_equal(op, "l.sys") ||
     al_equal(op, "l.store.wb") ||
@@ -3296,6 +3299,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           vc
         );
       } else {
+        const auto vc1 = xa_be_wasm_lh_match_v128(
+          ins,
+          ii,
+          bi,
+          is_body,
+          iv_nm,
+          defs,
+          hpm,
+          inv_map,
+          valtbl,
+          aff,
+          sar3,
+          cands
+        );
         return xa_be_wasm_lh_collect_insts(
           insts,
           al_fx_add(ii, int64_t{1}),
@@ -3310,7 +3327,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           aff,
           sar3,
           vp_pos,
-          cands
+          al_if(al_is_null(vc1), [&]() { return cands; }, [&]() { return vc1; })
         );
       }
     } else if (!(al_equal(op, "l.loadx") || al_equal(op, "l.storex"))) {

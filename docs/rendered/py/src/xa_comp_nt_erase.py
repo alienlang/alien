@@ -686,7 +686,12 @@ def xa_nte_stage(mod1c, mres0, o2, pre_done, defer_gtyp):
     st = (None if (tt is None) else head(tail(tt)))
     if (xa_nte_needed_p(st) is None):
         mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
-        mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)) if al_truthy(o2) else mod1pre)
+        mod1t0 = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)) if al_truthy(o2) else mod1pre)
+        mod1t = (
+            xa_cmod_set_o2(mod1t0, cons(sym("size"), tail(xa_cmod_xcmo2(mod1t0))))
+            if al_eq(o2, sym("size"))
+            else mod1t0
+        )
         return xa_infer_types_mod_core(mod1t, al_bool((not al_truthy(pre_done))), True, defer_gtyp)
     else:
         notc = al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod1c)) is None)))
@@ -702,7 +707,12 @@ def xa_nte_stage(mod1c, mres0, o2, pre_done, defer_gtyp):
             else None
         )
         mod1pre = (xa_o2_precheck_mod_with(mode, mres1) if al_truthy(o2) else mode)
-        mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres1, True)) if al_truthy(o2) else mod1pre)
+        mod1t0 = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres1, True)) if al_truthy(o2) else mod1pre)
+        mod1t = (
+            xa_cmod_set_o2(mod1t0, cons(sym("size"), tail(xa_cmod_xcmo2(mod1t0))))
+            if al_eq(o2, sym("size"))
+            else mod1t0
+        )
         tr = xa_infer_types_mod_core(mod1t, None, True, None)
         return cons(xa_nte_assert_done(head(tr)), tail(tr))
 

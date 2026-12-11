@@ -4283,7 +4283,11 @@ private fun xaAcrReactorCoreEnsureRoutines(): Any? {
                                     listOf("ret")
                                 )
                             ),
-                            listOf("call", "rt_acr_madvise", "fst", 67108864L, 15L),
+                            listOf(
+                                "impl",
+                                listOf("linux-kernel", listOf("call", "rt_acr_madvise", "fst", 67108864L, 15L)),
+                                listOf("portable", listOf("progn"))
+                            ),
                             listOf(
                                 "store-rel",
                                 "i64",

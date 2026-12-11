@@ -510,7 +510,7 @@ pub fn xaire_parse_fact(form: Val) -> XaaeParseRes {
         let n = xaire_list_len(form);
         if ((hd == "kind") && (n == 2)) {
             let k = xaire_ident_str(nth(1, form));
-            if (stringp(k) && (!xaire_kind_info(k).is_none())) {
+            if (stringp(k) && ((k == "list") || (!xaire_kind_info(k).is_none()))) {
                 xaire_ok(vec!["kind", k])
             } else {
                 xaire_err("invalid kind in fact")
@@ -536,6 +536,20 @@ pub fn xaire_parse_fact(form: Val) -> XaaeParseRes {
                 xaire_ok(vec!["len-of", vn])
             } else {
                 xaire_err("invalid len-of in fact")
+            }
+        } else if ((hd == "len-is") && (n == 2)) {
+            let k = nth(1, form);
+            if (numberp(k) && (!f64p(k)) && (k >= 0) && (k <= 1048576)) {
+                xaire_ok(vec!["len-is", k])
+            } else {
+                xaire_err("invalid len-is in fact")
+            }
+        } else if ((hd == "len-class") && (n == 2)) {
+            let c = xaire_ident_str(nth(1, form));
+            if (stringp(c) && (c.len() > 0)) {
+                xaire_ok(vec!["len-class", c])
+            } else {
+                xaire_err("invalid len-class in fact")
             }
         } else if ((hd == "len-lin") && (n >= 2)) {
             xaire_parse_len_lin(form)

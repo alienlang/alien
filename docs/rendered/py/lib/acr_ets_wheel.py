@@ -1,7 +1,8 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -197,22 +198,27 @@ def acr_ets_wheel__wheel_set_ht(w: list[int], nid: int, new_ht: int) -> list[int
         bkt = acr_ets_wheel__meta_bkt(al_vec_ref(w, off))
         return i64_vec_set(w, off, acr_ets_wheel__pack_meta(bkt, new_ht))
 
-# Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow.
+# Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
 # local
 def acr_ets_wheel__bucket_for(cur: int, exp: int) -> int:
-    d = al_wrap((exp - cur))
-    if (d < 32):
-        return (exp & 31)
-    elif (d < 1024):
-        return al_wrap((32 + ((exp >> 5) & 31)))
-    elif (d < 32768):
-        return al_wrap((64 + ((exp >> 10) & 31)))
-    elif (d < 1048576):
-        return al_wrap((96 + ((exp >> 15) & 31)))
-    elif (d < 33554432):
-        return al_wrap((128 + ((exp >> 20) & 31)))
-    else:
+    if (exp <= cur):
+        return (al_wrap((cur + 1)) & 31)
+    elif ((cur < 0) and (exp > al_wrap((1152921504606846975 + cur)))):
         return acr_ets_wheel__w_bkt_ovf()
+    else:
+        d = al_wrap((exp - cur))
+        if (d < 32):
+            return (exp & 31)
+        elif (d < 1024):
+            return al_wrap((32 + ((exp >> 5) & 31)))
+        elif (d < 32768):
+            return al_wrap((64 + ((exp >> 10) & 31)))
+        elif (d < 1048576):
+            return al_wrap((96 + ((exp >> 15) & 31)))
+        elif (d < 33554432):
+            return al_wrap((128 + ((exp >> 20) & 31)))
+        else:
+            return acr_ets_wheel__w_bkt_ovf()
 
 # Copy n words from src into dst in place.
 # local
@@ -340,15 +346,50 @@ def acr_ets_wheel__wheel_free_node(w: list[int], nid: int) -> list[int]:
         nid
     )
 
-# Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0.
+# Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
+# local
+# !unique: w: !i64-vec, -> !i64-vec
+def acr_ets_wheel__wheel_unlink_exp(w: list[int], nid: int) -> list[int]:
+    nb = acr_ets_wheel__node_base(nid)
+    prev = al_vec_ref(w, al_wrap((nb + 1)))
+    nxt = al_vec_ref(w, al_wrap((nb + 2)))
+    meta = al_vec_ref(w, al_wrap((nb + 3)))
+    ec = al_vec_ref(w, acr_ets_wheel__w_off_exp_cnt())
+    w1: list[int] = (
+        i64_vec_set(w, al_wrap((acr_ets_wheel__node_base(prev) + 2)), nxt)
+        if (prev >= 0)
+        else i64_vec_set(w, acr_ets_wheel__w_off_exp_head(), nxt)
+    )  # !unique
+    w2: list[int] = (i64_vec_set(w1, al_wrap((acr_ets_wheel__node_base(nxt) + 1)), prev) if (nxt >= 0) else w1)  # !unique
+    return i64_vec_set(
+        i64_vec_set(w2, acr_ets_wheel__w_off_exp_cnt(), (al_wrap((ec - 1)) if (ec > 0) else 0)),
+        al_wrap((nb + 3)),
+        acr_ets_wheel__pack_meta(acr_ets_wheel__w_bkt_none(), acr_ets_wheel__meta_ht(meta))
+    )
+
+# Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
 # !unique: w: !i64-vec, -> !i64-vec
 def acr_ets_wheel__wheel_schedule(w: list[int], old_nid: int, ht: int, exp: int) -> list[int]:
     cur = al_vec_ref(w, acr_ets_wheel__w_off_cur())
     bkt = acr_ets_wheel__bucket_for(cur, exp)
-    if (old_nid >= 0):
+    obkt = (
+        acr_ets_wheel__meta_bkt(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(old_nid) + 3))))
+        if (old_nid >= 0)
+        else acr_ets_wheel__w_bkt_none()
+    )
+    if (obkt < 161):
         w1: list[int] = acr_ets_wheel__wheel_unlink(w, old_nid)  # !unique
         w2: list[int] = acr_ets_wheel__wheel_link(w1, old_nid, bkt, ht, exp)  # !unique
         return i64_vec_set(w2, acr_ets_wheel__w_off_ret0(), old_nid)
+    elif al_num_eq(obkt, acr_ets_wheel__w_bkt_exp()):
+        w1: list[int] = acr_ets_wheel__wheel_unlink_exp(w, old_nid)  # !unique
+        w2: list[int] = acr_ets_wheel__wheel_link(w1, old_nid, bkt, ht, exp)  # !unique
+        live = al_vec_ref(w2, acr_ets_wheel__w_off_live())
+        return i64_vec_set(
+            i64_vec_set(w2, acr_ets_wheel__w_off_live(), al_wrap((live + 1))),
+            acr_ets_wheel__w_off_ret0(),
+            old_nid
+        )
     else:
         w1: list[int] = acr_ets_wheel__wheel_alloc_node(w)  # !unique
         nid = al_vec_ref(w1, acr_ets_wheel__w_off_ret0())
@@ -360,16 +401,22 @@ def acr_ets_wheel__wheel_schedule(w: list[int], old_nid: int, ht: int, exp: int)
             nid
         )
 
-# Cancel an active TTL node in O(1) and return it to the freelist.
+# Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
 # !unique: w: !i64-vec, -> !i64-vec
 def acr_ets_wheel__wheel_cancel(w: list[int], nid: int) -> list[int]:
     if (nid < 0):
         return w
     else:
-        w1: list[int] = acr_ets_wheel__wheel_unlink(w, nid)  # !unique
-        w2: list[int] = acr_ets_wheel__wheel_free_node(w1, nid)  # !unique
-        live = al_vec_ref(w2, acr_ets_wheel__w_off_live())
-        return i64_vec_set(w2, acr_ets_wheel__w_off_live(), (al_wrap((live - 1)) if (live > 0) else 0))
+        bkt = acr_ets_wheel__meta_bkt(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(nid) + 3))))
+        if al_num_eq(bkt, acr_ets_wheel__w_bkt_none()):
+            return w
+        elif al_num_eq(bkt, acr_ets_wheel__w_bkt_exp()):
+            return acr_ets_wheel__wheel_free_node(acr_ets_wheel__wheel_unlink_exp(w, nid), nid)
+        else:
+            w1: list[int] = acr_ets_wheel__wheel_unlink(w, nid)  # !unique
+            w2: list[int] = acr_ets_wheel__wheel_free_node(w1, nid)  # !unique
+            live = al_vec_ref(w2, acr_ets_wheel__w_off_live())
+            return i64_vec_set(w2, acr_ets_wheel__w_off_live(), (al_wrap((live - 1)) if (live > 0) else 0))
 
 # Build a 32-bit cyclic inclusive mask over buckets [lo..hi] modulo 32.
 # local
@@ -381,7 +428,7 @@ def acr_ets_wheel__range_mask32(lo: int, hi: int) -> int:
         lo_mask = al_wrap((al_wrap((1 << (al_wrap((hi + 1)) & 63))) - 1))
         return (hi_mask | lo_mask)
 
-# Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now.
+# Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
 # local
 # !unique: w: !i64-vec, -> !i64-vec
 def acr_ets_wheel__drain_chain(w: list[int], nid: int, now: int) -> list[int]:
@@ -401,9 +448,10 @@ def acr_ets_wheel__drain_chain(w: list[int], nid: int, now: int) -> list[int]:
                 al_wrap((nb + 3)),
                 acr_ets_wheel__pack_meta(acr_ets_wheel__w_bkt_exp(), ht)
             )  # !unique
+            w1b: list[int] = (i64_vec_set(w1, al_wrap((acr_ets_wheel__node_base(eh) + 1)), nid) if (eh >= 0) else w1)  # !unique
             w2: list[int] = i64_vec_set(
                 i64_vec_set(
-                    i64_vec_set(w1, acr_ets_wheel__w_off_exp_head(), nid),
+                    i64_vec_set(w1b, acr_ets_wheel__w_off_exp_head(), nid),
                     acr_ets_wheel__w_off_exp_cnt(),
                     al_wrap((ec + 1))
                 ),
@@ -440,17 +488,17 @@ def acr_ets_wheel__sweep_level(w: list[int], lvl: int, cur: int, now: int) -> li
     shift = al_wrap((lvl * 5))
     c_lo = (cur >> (shift & 63))
     c_hi = (now >> (shift & 63))
-    step = al_wrap((c_hi - c_lo))
-    if (step <= 0):
+    if (c_hi <= c_lo):
         return w
     else:
         bm = al_vec_ref(w, al_wrap((acr_ets_wheel__w_off_bm0() + lvl)))
         if al_num_eq(bm, 0):
             return w
         else:
+            ovf = (al_bool((c_lo < 0)) and al_bool((c_hi > al_wrap((1152921504606846975 + c_lo)))))
             todo = (
                 bm
-                if (step >= 32)
+                if (al_truthy(ovf) or (al_wrap((c_hi - c_lo)) >= 32))
                 else (bm & acr_ets_wheel__range_mask32((al_wrap((c_lo + 1)) & 31), (c_hi & 31)))
             )
             return acr_ets_wheel__sweep_mask(w, lvl, todo, now)
@@ -497,8 +545,9 @@ def acr_ets_wheel__wheel_pop_expired(w: list[int]) -> list[int]:
         nxt = al_vec_ref(w, al_wrap((nb + 2)))
         ht = acr_ets_wheel__meta_ht(al_vec_ref(w, al_wrap((nb + 3))))
         ec = al_vec_ref(w, acr_ets_wheel__w_off_exp_cnt())
+        w0: list[int] = (i64_vec_set(w, al_wrap((acr_ets_wheel__node_base(nxt) + 1)), -1) if (nxt >= 0) else w)  # !unique
         w1: list[int] = i64_vec_set(
-            i64_vec_set(w, acr_ets_wheel__w_off_exp_head(), nxt),
+            i64_vec_set(w0, acr_ets_wheel__w_off_exp_head(), nxt),
             acr_ets_wheel__w_off_exp_cnt(),
             (al_wrap((ec - 1)) if (ec > 0) else 0)
         )  # !unique

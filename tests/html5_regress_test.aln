@@ -225,8 +225,25 @@
              (fx= (length (ids (css/css-query-all d "[title~=\"hello\"]"))) 1)))
       fails)))
 
+;; Stack-safety regressions for script-escaped runs and wide sibling lists (O(1) stack on no-tail-call Wasm32).
+(def- stack-safety ((fails (list str))) -> (list str) !try
+  (let ((script-doc (cat "<script><!--" (rep "a" 2500) "--></script>"))
+        (sibs-doc (rep "<b></b>" 2500)))
+    (->> fails
+      (probe "script-escaped 2500-byte comment parses cleanly"
+        (lambda () -> bool (match (h/html-parse script-doc) ((res/Ok _) t) ((res/Err _) nil))))
+      (probe "2500 sibling elements sanitize and serialize cleanly"
+        (lambda () -> bool
+          (match (sz/html-sanitize sibs-doc)
+            ((res/Ok out)
+             (match (h/html-parse sibs-doc)
+               ((res/Ok d) (and (fx>= (len out) 17500)
+                                (match (h/html-serialize d) ((res/Ok ser) (fx>= (len ser) 17500)) ((res/Err _) nil))))
+               ((res/Err _) nil)))
+            ((res/Err _) nil)))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5)))))
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

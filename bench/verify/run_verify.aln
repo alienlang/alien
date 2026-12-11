@@ -3660,6 +3660,7 @@
     (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/OsNetBrowserTabExtracted.lean"
          "lib/browser/net_tab_access.aln" (rv-os-net-browser-tab-access-roots))
     (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)
+    (vec "OsNetHardeningSafety" 'proof "bench/verify/os/OsNetHardeningSafety.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
@@ -9788,6 +9789,7 @@
     ((equal label "OsNetH3Safety.lean") (list "Init" "AlienPrelude" "OsNetH3Extracted"))
     ((equal label "OsNetBrowserTabExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetBrowserTabSafety.lean") (list "Init" "AlienPrelude" "OsNetBrowserTabExtracted"))
+    ((equal label "OsNetHardeningSafety.lean") (list "Init"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
@@ -11141,6 +11143,26 @@
              "BT7_ipc_provenance_sink_ipc_local_gate"
              "BT8_publication_cut_and_ipc_frame_budget"
              "BT_atomic_prov_and_budget_iff")))
+    ((equal label "OsNetHardeningSafety.lean")
+     (rv-prefix-names "OsNetHardeningSafety."
+       (list "NH1_reasm_cap_rejects_overflow"
+             "NH2_reasm_step_preserves_wellformed"
+             "NH3_reasm_step_bounded_segs_and_bytes"
+             "NH4_reasm_drain_exact_conservation"
+             "NH5_reasm_stale_or_empty_is_noop"
+             "NH6_pto_clamped_positive"
+             "NH7_huff_eos_padding_strict_iff"
+             "NH8_huff_max_out_enforced"
+             "NH9_hpack_header_list_cap_enforced"
+             "NH10_h2_forbidden_headers_rejected"
+             "NH11_h2_crlf_nul_ows_rejected"
+             "NH12_h2_hpack_reset_sync_preserves_dyn_cap"
+             "NH13_idle_120s_wipes_stale_epochs"
+             "NH14_idle_60s_rotates_once"
+             "NH15_epoch_strictly_monotonic"
+             "NH16_cap_full_forces_rotation"
+             "NH17_no_double_stack_below_full_cap"
+             "NH18_disabled_syn_cookie_is_identity")))
     ((equal label "OsNetWlSafety.lean")
      (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
     ((equal label "OsNetWlObligations.lean")

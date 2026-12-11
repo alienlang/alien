@@ -1315,7 +1315,11 @@ function xaAcrReactorTcpTableRoutines() {
                   [sym("ret"), [null]]
                 ]
               ],
-              [sym("call"), "rt_acr_madvise", sym("tbl"), 67108864n, 15n],
+              [
+                sym("impl"),
+                [sym("linux-kernel"), [sym("call"), "rt_acr_madvise", sym("tbl"), 67108864n, 15n]],
+                [sym("portable"), [sym("progn")]]
+              ],
               [
                 sym("impl"),
                 [sym("apple"), [sym("progn")]],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5792,6 +5792,7 @@ func xaBeA64PeepRtArityMask(lbl any) any {
 		alEqual(lbl, "rt_w1d_vec_writable") ||
 		alEqual(lbl, "rt_w1d_in_nursery") ||
 		alEqual(lbl, "rt_f64_unbox") ||
+		alEqual(lbl, "rt_f64_from_i64_u") ||
 		alEqual(lbl, "rt_b_string_length") ||
 		alEqual(lbl, "rt_b_vec_len") ||
 		alEqual(lbl, "rt_b_i64_vec_len") ||
@@ -7456,5 +7457,64 @@ func xaBeA64PeepPostLiveEx(ir any, refM any, flagM any) any {
 // Backward-compatible wrapper around `xa-be-a64-peep-post-live-ex` with empty `flag-m`.
 func xaBeA64PeepPostLive(ir any, refM any) any {
 	return xaBeA64PeepPostLiveEx(ir, refM, nil)
+}
+
+// Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_save` helper.
+// local
+func xaBeA64TrampSaveTcX9(specs any, acc any) any {
+	if (specs == nil) {
+		return alCons([]any{alSym("ret")}, acc)
+	} else {
+		sp := alHead(specs)
+		tcOff := nth(0, sp)
+		rel := alWrap((nth(1, sp) - 288))
+		resetVal := nth(2, sp)
+		a1 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, tcOff, 17, acc)
+		a2 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 9, rel, 17, a1)
+		a3 := func() any { if (resetVal == nil) { return a2 }; return xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, tcOff, 17, xaBeA64EmitImm64Onto(16, resetVal, a2)) }()
+		return xaBeA64TrampSaveTcX9(alTail(specs), a3)
+	}
+}
+
+// Restore the 15 reentrant TC slots from `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_rest` helper.
+// local
+func xaBeA64TrampRestTcX9(specs any, acc any) any {
+	if (specs == nil) {
+		return alCons([]any{alSym("ret")}, acc)
+	} else {
+		sp := alHead(specs)
+		tcOff := nth(0, sp)
+		rel := alWrap((nth(1, sp) - 288))
+		__th_1 := acc
+		__th_2 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 9, rel, 17, __th_1)
+		__th_3 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, tcOff, 17, __th_2)
+		return xaBeA64TrampRestTcX9(alTail(specs), __th_3)
+	}
+}
+
+// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
+func xaBeA64TrampSharedHelpers() any {
+	specs := xaBeA64TrampTcSpecs()
+	a1 := xaBeA64TrampSaveTcX9(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_save"}})
+	a2 := xaBeA64TrampRestTcX9(specs, alCons([]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}, a1))
+	return reverse(a2)
+}
+
+// Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+func xaBeA64TrampSaveTcOpt(tcSpecs any, base any, outP any, acc any) any {
+	if alTruthy(outP) {
+		return alCons([]any{alSym("bl"), "__xa_a64_tramp_tc_save"}, xaBeA64EmitAddOffOnto(9, 31, alWrap((base + 288)), 17, acc))
+	} else {
+		return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc)
+	}
+}
+
+// Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
+func xaBeA64TrampRestTcOpt(tcSpecs any, base any, outP any, acc any) any {
+	if alTruthy(outP) {
+		return alCons([]any{alSym("bl"), "__xa_a64_tramp_tc_rest"}, xaBeA64EmitAddOffOnto(9, 31, alWrap((base + 288)), 17, acc))
+	} else {
+		return xaBeA64TrampRestoreTcLoop(tcSpecs, base, acc)
+	}
 }
 

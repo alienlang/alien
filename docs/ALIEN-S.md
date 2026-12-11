@@ -360,7 +360,7 @@ Every unprivileged Typed Alien-S systems module is checked mechanically by `buil
 
 - Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls.
 - Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
-- Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 858 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
+- Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 874 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
 - For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.
 
 Verified leaf & fuzz coverage across the repository:

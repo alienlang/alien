@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5384,18 +5384,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+/// Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
 // local
-[[nodiscard]] AlVal xa_air_m4b_rmv_strip_excl(auto fns, auto excl, auto acc) {
+[[nodiscard]] AlVal xa_air_m4b_rmv_keep_cw(auto fns, auto allow, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
   } else {
     const auto fn = al_head(fns);
-    return xa_air_m4b_rmv_strip_excl(
+    return xa_air_m4b_rmv_keep_cw(
       al_tail(fns),
-      excl,
+      allow,
       al_cons([&]() -> AlVal {
-        if (al_has(excl, xa_air_fn_name(fn))) {
+        if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "closed-world")) &&
+          (!(al_has(allow, xa_air_fn_name(fn))))) {
           return xa_air_mk_fn(
             xa_air_fn_name(fn),
             xa_air_fn_params(fn),
@@ -5416,11 +5417,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-[[nodiscard]] AlVal xa_air_m4b_o1_unbox_rmv_fns_excl(auto fns, auto data_kinds, auto excl) {
-  const auto fns0 = al_if((al_is_null(excl) || (al_len(excl) == int64_t{0})), [&]() { return fns; }, [&]() { return xa_air_m4b_rmv_strip_excl(fns, excl, nullptr); });
+/// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+/// When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+/// workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+[[nodiscard]] AlVal xa_air_m4b_o1_unbox_rmv_fns_allow(auto fns, auto data_kinds, auto allow) {
+  const auto fns0 = al_if(al_is_null(allow), [&]() { return fns; }, [&]() { return xa_air_m4b_rmv_keep_cw(fns, allow, nullptr); });
   if (!al_truthy(xa_air_m4b_rmv_any_p(fns0))) {
-    return xa_air_w13b_promote_mod(fns0, data_kinds);
+    if (al_is_null(allow)) {
+      return xa_air_w13b_promote_mod(fns0, data_kinds);
+    } else {
+      return fns0;
+    }
   } else {
     const auto cands = xa_air_m4b_rmv_collect_cands(fns0, AlMap{});
     const auto fns1 = [&]() -> AlVal {
@@ -5471,7 +5478,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 [[nodiscard]] AlVal xa_air_m4b_o1_unbox_rmv_fns(auto fns, auto data_kinds) {
-  return xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, nullptr);
+  return xa_air_m4b_o1_unbox_rmv_fns_allow(fns, data_kinds, nullptr);
 }
 
 /// Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
@@ -5932,9 +5939,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+// local
+[[nodiscard]] AlVal xa_air_m4b_rmv_allow_set(auto keys, auto omap, auto rmv_excl, auto acc) {
+  if (al_is_null(keys)) {
+    return acc;
+  } else {
+    const auto w = al_get(omap, al_head(keys));
+    return xa_air_m4b_rmv_allow_set(
+      al_tail(keys),
+      omap,
+      rmv_excl,
+      al_if((al_is_str(w) && (!(al_has(rmv_excl, w)))), [&]() { return al_put(acc, w, true); }, [&]() { return acc; })
+    );
+  }
+}
+
 /// Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 /// and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-/// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+/// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 [[nodiscard]] AlVal xa_air_m4b_o1_par_prep(auto cmod0, auto fn_sigs, auto defs, auto top_defs, auto top_fn, auto pure_clo, auto nchunks) {
   const auto plan0 = xa_air_m4b_o1_inline_plan(cmod0);
   const auto plan = al_if((al_len(plan0) == int64_t{0}), [&]() { return plan0; }, [&]() { return xa_air_m4b_inline_plan_duals(al_map_keys(plan0), fn_sigs, plan0); });
@@ -5980,7 +6003,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto rmv_w = xa_air_m4b_rmv_def_workers(defs, AlMap{});
   const auto omap = al_if((al_len(rmv_w) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_m4b_rmv_owner_map(al_map_keys(fn_sigs), fn_sigs, rmv_w, AlMap{}); });
   const auto rmv_excl = al_if((al_len(omap) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_m4b_top_rmv_excl(top_defs, omap, AlMap{}); });
-  const auto sp = al_if((al_len(omap) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_m4b_split_rmv_defs(defs, omap, nullptr, nullptr); });
+  const auto rmv_allow = al_if((al_len(omap) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_m4b_rmv_allow_set(al_map_keys(omap), omap, rmv_excl, AlMap{}); });
+  const auto sp = al_if((al_len(rmv_allow) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_m4b_split_rmv_defs(defs, omap, nullptr, nullptr); });
   const auto use_rc = ((!al_is_null(sp)) &&
     (!al_is_null(al_head(sp))) &&
     (xa_list_len(al_head(sp)) <= int64_t{128}));
@@ -6007,7 +6031,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{0}, lres),
     al_nth(int64_t{1}, lres),
     al_nth(int64_t{2}, lres),
-    rmv_excl
+    rmv_allow
   );
 }
 
@@ -6016,7 +6040,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto leaves = al_nth(int64_t{0}, o1_ctx);
   const auto micro = al_nth(int64_t{1}, o1_ctx);
   const auto rmv_p = al_nth(int64_t{3}, o1_ctx);
-  const auto rmv_excl = al_nth(int64_t{4}, o1_ctx);
+  const auto rmv_allow = al_nth(int64_t{4}, o1_ctx);
   const auto h1 = [&]() -> AlVal {
     if (al_len(leaves) == int64_t{0}) {
       return hfuncs;
@@ -6054,7 +6078,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   if (al_truthy(rmv_p)) {
-    return xa_air_m4b_o1_unbox_rmv_fns_excl(h1, data_kinds, rmv_excl);
+    return xa_air_m4b_o1_unbox_rmv_fns_allow(h1, data_kinds, rmv_allow);
   } else {
     return h1;
   }

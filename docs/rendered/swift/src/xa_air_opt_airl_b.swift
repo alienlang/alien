@@ -4957,7 +4957,11 @@ func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
             return f1
         }
     }())
-    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+    if xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size") != nil {
+        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))))
+    } else {
+        return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+    }
 }
 
 func xaAirOptLFn(_ fn0: Any?) -> Any? {
@@ -5063,15 +5067,18 @@ func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
         scBlkidx,
         ((tr1.1 != nil || fd.1 != nil) ? nil : nth(3, gv))
     )
-    let dr = xaAirOptDceAfterPrune(pr, (hasHnd != nil || hasHcase != nil))
+    let dr0 = xaAirOptDceAfterPrune(pr, (hasHnd != nil || hasHcase != nil))
+    let tr2 = ((dr0.1 != nil && (tr.1 != nil || tr0.1 != nil || tr1.1 != nil)) ? xaAirOptLJumpThreadCoreOpt(dr0.0, hasHcase) : (dr0.0, nil))
+    let pr2 = (tr2.1 != nil ? xaAirOptPruneUnreachableWithRpo(tr2.0, nth(1, pr), nil) : [dr0.0, nth(1, pr), nil])
+    let dr = (nth(0, pr2), (dr0.1 != nil || tr2.1 != nil || nth(2, pr2) != nil))
     let pc = ({
         if (o2P != nil &&
             nth(2, gv) != nil &&
             dr.1 != nil &&
             xaAirOptLCanCascadeP(dr.0, 1, Int64(dr.0.count)) != nil) {
-            return xaAirOptLPostDceCascade(dr.0, nth(1, pr), nil, hasHnd, hasHcase, 2)
+            return xaAirOptLPostDceCascade(dr.0, nth(1, pr2), nil, hasHnd, hasHcase, 2)
         } else {
-            return [dr.0, nth(1, pr), nil]
+            return [dr.0, nth(1, pr2), nil]
         }
     }())
     let cr = xaAirOptLCoalesceBlks(nth(0, pc), 0, Int64((nth(0, pc)).count), nil, nil)

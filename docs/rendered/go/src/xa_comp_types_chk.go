@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3811,6 +3811,143 @@ func xaStrictCheckMod(mod any) any {
 	}
 }
 
+// Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+// closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+func xaInferTypesModChkSubset(mod any, chkNames any) any {
+	_cf := xaCheckStrictNotcConflict(mod)
+	strictP := xaCmodStrictTypesP(mod)
+	tt0 := xaCmodTyptbl(mod)
+	hasexp := alOr(strictP, func() any { return (!alTruthy(xaTypTableEmptyP(tt0))) })
+	st0pre := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
+	untyped_ho := alAnd(
+		(hasexp == nil),
+		func() any {
+			return alAnd(
+				(!(st0pre == nil)),
+				func() any {
+					return alAnd(
+						xaSbHasP(" ?has_ho_strong", st0pre),
+						func() any {
+							return ((xaCmodSandboxP(mod) == nil) && (xaSbHasP(" ?o2_transformed", st0pre) == nil))
+						},
+					)
+				},
+			)
+		},
+	)
+	if ((hasexp == nil) &&
+		(untyped_ho == nil) &&
+		(xaCmodO2P(mod) == nil) &&
+		(xaNteNeededP(st0pre) == nil)) {
+		return true
+	} else {
+		ft0 := func() any { if (tt0 == nil) { return nil }; return alHead(tt0) }()
+		st0 := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
+		names := xaCmodXcmfunord(mod)
+		funs := xaCmodXcmfuns(mod)
+		synced := xaTypSyncFixLoop(names, funs, ft0, xaCmodXcmfixparams(mod))
+		ft0s := alHead(synced)
+		notc := (!(xaNthSafe(6, xaCmodCflags(mod)) == nil))
+		_sck := func() any {
+			if (alTruthy(strictP) &&
+				(notc == nil) &&
+				((st0 == nil) || (xaSbHasP(" ?o2_transformed", st0) == nil))) {
+				return xaStrictCheckMod(mod)
+			} else {
+				return true
+			}
+		}()
+		runGtyp := alAnd(
+			(notc == nil),
+			func() any {
+				return alOr(
+					untyped_ho,
+					func() any {
+						return alAnd(
+							hasexp,
+							func() any {
+								return alAnd(
+									alOr(
+										strictP,
+										func() any {
+											return alOr(
+												xaSbHasP(" ?has_gen", st0),
+												func() any {
+													return alOr(xaSbHasP(" ?has_ho", st0), func() any { return xaSbHasP(" ?has_ho_strong", st0) })
+												},
+											)
+										},
+									),
+									func() any {
+										return ((st0 == nil) || (xaSbHasP(" ?o2_transformed", st0) == nil))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		ut0 := xaCmodUtbl(mod)
+		msets := func() any {
+			if alTruthy(notc) {
+				return map[any]any{}
+			} else if ((!(ut0 == nil)) && alTruthy(xaSbHasP(" ?saw_setq_scan", ut0))) {
+				sfns := xaSbGetVal(" ?setq_fns", ut0)
+				if (sfns == nil) {
+					return map[any]any{}
+				} else {
+					return xaTypBuildMsets(sfns, funs, map[any]any{})
+				}
+			} else {
+				return xaTypBuildMsets(names, funs, map[any]any{})
+			}
+		}()
+		ft1 := func() any { if alTruthy(notc) { return ft0s }; return xaTypInferRound(names, funs, ft0s, st0, msets) }()
+		ft2 := func() any { if (alTruthy(notc) || alEq(ft1, ft0s)) { return ft1 }; return xaTypInferRound(names, funs, ft1, st0, msets) }()
+		ftc0 := func() any {
+			if (alTruthy(notc) || alEq(ft0s, ft0)) {
+				return ft2
+			} else {
+				fc1 := xaTypInferRound(names, funs, ft0, st0, msets)
+				if alEq(fc1, ft0) {
+					return fc1
+				} else {
+					return xaTypInferRound(names, funs, fc1, st0, msets)
+				}
+			}
+		}()
+		ftc := func() any { if alTruthy(notc) { return ft2 }; return xaXifMergeExtft(ftc0, st0) }()
+		stg0 := func() any {
+			if alTruthy(runGtyp) {
+				s1 := xaSbPut(" ?xfglobs", xaCmodXcmglobs(mod), st0)
+				if alTruthy(strictP) {
+					return xaSbPut(" ?strict_tc", true, s1)
+				} else {
+					return s1
+				}
+			} else {
+				return st0
+			}
+		}()
+		if (alTruthy(hasexp) && (notc == nil)) {
+			if alTruthy(xaTypChkDefunsPar(chkNames, funs, ftc, st0, msets, xaCmodSandboxP(mod))) {
+				if alTruthy(runGtyp) {
+					return xaGtypCheckModLimSub(names, chkNames, funs, nil, ftc, stg0, msets, xaGtypWorkLim(mod))
+				} else {
+					return true
+				}
+			} else {
+				return nil
+			}
+		} else if alTruthy(runGtyp) {
+			return xaGtypCheckModLimSub(names, chkNames, funs, nil, ftc, stg0, msets, xaGtypWorkLim(mod))
+		} else {
+			return true
+		}
+	}
+}
+
 // Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 // enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
@@ -4054,6 +4191,60 @@ func xaXifMergeExtft(ft any, st any) any {
 		return ft
 	} else {
 		return xaXifMergeExtftLoop(alTail(h), ft)
+	}
+}
+
+// Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+func xaGtypCheckModLimSub(names any, chkNames any, funs any, tops any, ft2 any, st0 any, msets any, wlim any) any {
+	hasGen := xaSbHasP(" ?has_gen", st0)
+	st1 := func() any { if (st0 == nil) { return map[any]any{} }; return st0 }()
+	keys := mapKeys(st1)
+	ix := xaGtypIndexAll(keys, st1, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil)
+	gidx0 := nth(0, ix)
+	tpidx0 := nth(1, ix)
+	efidx0 := nth(2, ix)
+	hasUstd := nth(3, ix)
+	hasSd := nth(4, ix)
+	gidx := func() any { if (alTruthy(hasGen) && (alLen(gidx0) > 0)) { return gidx0 }; return nil }()
+	tpidx := func() any { if (alTruthy(hasGen) && (alLen(tpidx0) > 0)) { return tpidx0 }; return nil }()
+	efidx := func() any { if (alTruthy(hasGen) && (alLen(efidx0) > 0)) { return efidx0 }; return nil }()
+	alltp := func() any { if (gidx == nil) { return nil }; return xaSbGetVal(" ?all_tparams", st1) }()
+	midx := func() any { if (gidx == nil) { return nil }; return xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, map[any]any{}) }()
+	fnidx := func() any { if (ft2 == nil) { return nil }; return xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, map[any]any{}) }()
+	st0a := alPut(alPut(alPut(alPut(alPut(alPut(alPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd)
+	st0b := func() any {
+		if alTruthy(hasGen) {
+			return xaGtypWithFnNoms(
+				keys,
+				xaGtypWithPidNoms(
+					keys,
+					xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, alPut(st0a, " ?gtyp-msets", msets))),
+				),
+			)
+		} else {
+			return st0a
+		}
+	}()
+	evtbl := func() any { if alTruthy(hasGen) { return xaGtypEffvarTbl(keys, st0b) }; return nil }()
+	st0_2 := func() any { if (evtbl == nil) { return st0b }; return alPut(st0b, " ?effcov", evtbl) }()
+	eligible := xaGtypInferNames(names, funs, st0_2, hasGen, nil)
+	c1 := func() any { if alTruthy(hasGen) { return xaGtypFlagCands(names, funs, st0_2, nil, true, nil) }; return nil }()
+	f1 := func() any { if (c1 == nil) { return alCons(nil, 1) }; return xaGtypFlagsFix(c1, funs, ft2, st0_2, msets, xaGtypFlagsSeed(c1, nil), 0, wlim, 1) }()
+	r3 := func() any { if (eligible == nil) { return f1 }; return xaGtypInferMod(names, eligible, funs, ft2, st0_2, hasGen, msets, wlim, f1) }()
+	gr3 := alHead(r3)
+	w3 := xaGtypChkDefuns(chkNames, funs, ft2, st0_2, hasGen, msets, gr3, wlim, alTail(r3))
+	if (tops == nil) {
+		return true
+	} else {
+		tmset := xaTypScanMsetLoop(tops, nil)
+		tstate := xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, nil, nil, wlim)
+		tdyn := xaGtypChkLoop(
+			xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil),
+			tstate,
+			xaGtypWithFn("<top>", xaGtypInitDyn(st0_2, wlim, w3)),
+		)
+		_dr := xaGtypEffTpDrain(tstate, tdyn)
+		return true
 	}
 }
 

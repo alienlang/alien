@@ -4775,7 +4775,15 @@ private func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?,
             let eps = (nb > 0 ? xaAirBlkParams(xaAirVBlkAt(blks, 0)) : nil)
             let sp = xaBeWasmSeedParams(fps, eps, 0, [:], [:])
             let al = xaBeWasmAssignLocals(blks, 0, nb, sp.0, sp.1, np, nil)
-            let ntemp = ((xaBeWasmHasV128LocalP(nth(3, al)) != nil || xaBeWasmFnHasSdotP(blks, 0, nb) != nil) ? 16 : 14)
+            let ntemp = ({
+                if (xaBeWasmHasV128LocalP(nth(3, al)) != nil ||
+                    xaBeWasmFnHasSdotP(blks, 0, nb) != nil ||
+                    xaBeWasmFnHasF64LoadxP(blks, 0, nb) != nil) {
+                    return 21
+                } else {
+                    return 17
+                }
+            }())
             return xaBeWasmNativeReserve(np + (ntemp + xaListLen(nth(3, al))))
         }
     }())

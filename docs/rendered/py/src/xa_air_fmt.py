@@ -81,7 +81,7 @@ def xa_air_parse_fact(form):
         n = xa_list_len(form)
         if (al_equal(hd, "kind") and al_equal(n, 2)):
             k = xa_air_ident_str(nth(1, form))
-            if (stringp(k) and (not (xa_air_kind_info(k) is None))):
+            if (stringp(k) and (al_equal(k, "list") or (not (xa_air_kind_info(k) is None)))):
                 return xa_air_ok(["kind", k])
             else:
                 return xa_air_err("air-parse: invalid kind in fact")

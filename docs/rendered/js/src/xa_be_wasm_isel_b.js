@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -562,8 +562,13 @@ function xaBeWasmEmitRet(vals, fx, mc, acc) {
   const r1 = xaBeWasmRetExtra(((vals === null) ? null : tail(vals)), 1n, fx, tail(r0), head(r0));
   const cnt = ((vals === null) ? 1n : xaListLen(vals));
   const skipMvn = (
-    al_bool((cnt === 1n)) &&
-    (al_bool((res === null)) || (al_bool((head(res) === 124n)) || al_bool((head(res) === 125n))))
+    (cnt === 1n)
+      ? (
+        (res === null)
+          ? true
+          : ((head(res) === 124n) ? true : ((head(res) === 125n) ? true : (fx.get("sv-nomv") ?? null)))
+      )
+      : null
   );
   const e1 = (
     (al_truthy((fx.get("framed") ?? null)) &&
@@ -1196,6 +1201,147 @@ function xaBeWasmNativeReserve(nvars) {
   return xaBeWasmAlign(al_wrap((al_wrap((10n * nvars)) + 128n)), 16n);
 }
 
+/**
+ * True when instruction `ins` is a non-tail call that can grow the Wasm engine call stack (excludes bounded-depth
+ * `nat-leaf` targets and noreturn runtime traps).
+ */
+// local
+function xaBeWasmCallNeedsNatP(ins, mc) {
+  const op = al_str(xaAirInstOp(ins));
+  if ((!al_truthy(xaBeWasmCallOpP(op)))) {
+    return null;
+  } else {
+    const args = xaAirInstArgs(ins);
+    const nm = (
+      (al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"))
+        ? xaAirVCalleeName(args)
+        : null
+    );
+    const nl = (mc.get("nat-leaf") ?? null);
+    return al_bool((!(stringp(nm) &&
+      (((!(nl === null)) && (!((nl.get(nm) ?? null) === null))) ||
+        (al_equal(op, "call.rt") &&
+          (al_truthy(xaBeA64CspEvNoreturnP(nm)) ||
+            ((al_len(nm) >= 8n) &&
+              al_equal(al_sub(nm, 0n, 8n), "rt_wasm_") &&
+              (!(al_equal(nm, "rt_wasm_retguard"))))))))));
+  }
+}
+
+/**
+ * Scan blocks `i..n-1` of a `nogc` function for bounded-depth `nat-leaf` eligibility given already-proven `ok-callees`:
+ * returns `(ok-p . tail-callees)`. Every non-tail call must target a noreturn trap, `rt_wasm_*`, or `ok-callees`.
+ */
+// local
+function xaBeWasmNlBlkCallsOkP(insts, i, n, okCallees) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    if ((!al_truthy(xaBeWasmCallOpP(op)))) {
+      return xaBeWasmNlBlkCallsOkP(insts, al_wrap((i + 1n)), n, okCallees);
+    } else {
+      const nm = (
+        (al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"))
+          ? xaAirVCalleeName(xaAirInstArgs(ins))
+          : null
+      );
+      if ((stringp(nm) &&
+        (((!(okCallees === null)) && (!((okCallees.get(nm) ?? null) === null))) ||
+          (al_equal(op, "call.rt") &&
+            (al_truthy(xaBeA64CspEvNoreturnP(nm)) ||
+              ((al_len(nm) >= 8n) &&
+                al_equal(al_sub(nm, 0n, 8n), "rt_wasm_") &&
+                (!(al_equal(nm, "rt_wasm_retguard"))))))))) {
+        return xaBeWasmNlBlkCallsOkP(insts, al_wrap((i + 1n)), n, okCallees);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Scan blocks `i..n-1` of a `nogc` function for `nat-leaf` eligibility: returns `(ok-p . tail-callees)`. */
+// local
+function xaBeWasmNlScanBlks(blks, i, n, known, okCallees, ok, tc) {
+  if (((!al_truthy(ok)) || (i >= n))) {
+    return cons(ok, tc);
+  } else {
+    const b = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(b);
+    if ((!(al_truthy(xaBeWasmNlBlkCallsOkP(insts, 0n, xaAirVNinsts(insts), okCallees))))) {
+      return cons(null, null);
+    } else {
+      const tm = xaAirBlkTerm(b);
+      const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+      if ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt"))) {
+        const nm = xaAirVCalleeName(xaAirTermArgs(tm));
+        if ((!stringp(nm))) {
+          return cons(null, null);
+        } else if ((al_equal(top, "tailcall.rt") && al_truthy(xaBeA64CspEvNoreturnP(nm)))) {
+          return xaBeWasmNlScanBlks(blks, al_wrap((i + 1n)), n, known, okCallees, ok, tc);
+        } else if ((!((known.get(nm) ?? null) === null))) {
+          return xaBeWasmNlScanBlks(blks, al_wrap((i + 1n)), n, known, okCallees, ok, cons(nm, tc));
+        } else {
+          return cons(null, null);
+        }
+      } else if ((al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "br.cond") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "ret.u"))) {
+        return xaBeWasmNlScanBlks(blks, al_wrap((i + 1n)), n, known, okCallees, ok, tc);
+      } else {
+        return cons(null, null);
+      }
+    }
+  }
+}
+
+/** Seed `nat-leaf` candidate map and reverse tail-call edges over all functions `fns` for one bounded-depth layer. */
+// local
+function xaBeWasmNlSeed(fns, nogc, okCallees, bad, rev) {
+  if ((fns === null)) {
+    return cons(bad, rev);
+  } else {
+    const f = head(fns);
+    const nm = xaAirFnName(f);
+    if (((nogc.get(nm) ?? null) === null)) {
+      return xaBeWasmNlSeed(tail(fns), nogc, okCallees, cons(nm, bad), rev);
+    } else {
+      const blks = xaAirFnBlocks(f);
+      const r = xaBeWasmNlScanBlks(blks, 0n, xaAirVNblks(blks), nogc, okCallees, true, null);
+      if (al_truthy(head(r))) {
+        return xaBeWasmNlSeed(tail(fns), nogc, okCallees, bad, xaBeWasmGcAddCallers(tail(r), nm, rev));
+      } else {
+        return xaBeWasmNlSeed(tail(fns), nogc, okCallees, cons(nm, bad), rev);
+      }
+    }
+  }
+}
+
+/** Compute one bounded-depth `nat-leaf` layer from already-proven lower-layer set `ok-callees`. */
+// local
+function xaBeWasmNlLayer(fns, nogc, okCallees) {
+  const sd = xaBeWasmNlSeed(fns, nogc, okCallees, null, new Map());
+  const badM = xaBeWasmGcClose(head(sd), tail(sd), new Map());
+  return xaBeWasmGcComplement(fns, badM, new Map());
+}
+
+/**
+ * Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
+ * (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
+ */
+function xaBeWasmNatLeafSet(fns, nogc) {
+  const __th_1 = xaBeWasmNlLayer(fns, nogc, new Map());
+  const __th_2 = xaBeWasmNlLayer(fns, nogc, __th_1);
+  return xaBeWasmNlLayer(fns, nogc, __th_2);
+}
+
 /** Scan instructions of one block (see xa-be-wasm-scan-fn). */
 function xaBeWasmScanInsts(insts, i, n, mc, s, r, am, fpp, cp) {
   if ((i >= n)) {
@@ -1366,7 +1512,21 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const scan = xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null);
   const s = nth(0n, scan);
   const r = nth(1n, scan);
-  const hasV128 = al_or(xaBeWasmHasV128LocalP(nth(3n, al)), () => xaBeWasmFnHasSdotP(blks, 0n, nb));
+  const hasV128 = al_or(
+    xaBeWasmHasV128LocalP(nth(3n, al)),
+    () => al_or(
+      xaBeWasmFnHasSdotP(blks, 0n, nb),
+      () => (
+        (!(al_truthy(xaBeWasmO(mc, "no-simd"))))
+          ? (
+            (!(al_truthy(xaBeWasmO(mc, "compact"))))
+              ? ((!al_truthy(rtP)) ? xaBeWasmFnHasF64LoadxP(blks, 0n, nb) : null)
+              : null
+          )
+          : null
+      )
+    )
+  );
   const temps = (
     al_truthy(hasV128)
       ? [
@@ -1387,6 +1547,8 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
         127n,
         127n,
         127n,
+        123n,
+        123n,
         123n,
         123n
       ]
@@ -1515,36 +1677,39 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const __th_35 = xaBeWasmMput("tiv32", al_wrap((next + 16n)), __th_34);
   const __th_36 = xaBeWasmMput("tv0", (al_truthy(hasV128) ? al_wrap((next + 17n)) : null), __th_35);
   const __th_37 = xaBeWasmMput("tv1", (al_truthy(hasV128) ? al_wrap((next + 18n)) : null), __th_36);
-  const __th_38 = xaBeWasmMput("slots", head(sl), __th_37);
-  const __th_39 = xaBeWasmMput("slot-res", srm1, __th_38);
-  const __th_40 = xaBeWasmMput("K", k, __th_39);
-  const __th_41 = xaBeWasmMput("S", s, __th_40);
-  const __th_42 = xaBeWasmMput("N", al_wrap((k + s)), __th_41);
-  const __th_43 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_42);
-  const __th_44 = xaBeWasmMput("alloca", nth(2n, scan), __th_43);
-  const __th_45 = xaBeWasmMput("framed", framed, __th_44);
-  const __th_46 = xaBeWasmMput("cold-wrap", coldWrap, __th_45);
-  const __th_47 = xaBeWasmMput("has-hnd", hasHnd, __th_46);
-  const __th_48 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_47);
-  const __th_49 = xaBeWasmMput("across", across, __th_48);
-  const __th_50 = xaBeWasmMput(
+  const __th_38 = xaBeWasmMput("tv2", (al_truthy(hasV128) ? al_wrap((next + 19n)) : null), __th_37);
+  const __th_39 = xaBeWasmMput("tv3", (al_truthy(hasV128) ? al_wrap((next + 20n)) : null), __th_38);
+  const __th_40 = xaBeWasmMput("slots", head(sl), __th_39);
+  const __th_41 = xaBeWasmMput("slot-res", srm1, __th_40);
+  const __th_42 = xaBeWasmMput("K", k, __th_41);
+  const __th_43 = xaBeWasmMput("S", s, __th_42);
+  const __th_44 = xaBeWasmMput("N", al_wrap((k + s)), __th_43);
+  const __th_45 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_44);
+  const __th_46 = xaBeWasmMput("alloca", nth(2n, scan), __th_45);
+  const __th_47 = xaBeWasmMput("framed", framed, __th_46);
+  const __th_48 = xaBeWasmMput("cold-wrap", coldWrap, __th_47);
+  const __th_49 = xaBeWasmMput("has-hnd", hasHnd, __th_48);
+  const __th_50 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_49);
+  const __th_51 = xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_50);
+  const __th_52 = xaBeWasmMput("across", across, __th_51);
+  const __th_53 = xaBeWasmMput(
     "ssync",
     (
       al_truthy(coldWrap)
         ? new Map()
         : xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, head(sl))
     ),
-    __th_49
+    __th_52
   );
-  const __th_51 = xaBeWasmMput("bidx", nth(1n, cfg), __th_50);
-  const __th_52 = xaBeWasmMput("bparams", bparams, __th_51);
-  const __th_53 = xaBeWasmMput("nb", nb, __th_52);
-  const __th_54 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_53);
-  const __th_55 = xaBeWasmMput("dispatch", head(dispatch), __th_54);
-  const __th_56 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_55);
-  const __th_57 = xaBeWasmMput("label-levels", levels, __th_56);
-  const __th_58 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_57);
-  const __th_59 = xaBeWasmMput(
+  const __th_54 = xaBeWasmMput("bidx", nth(1n, cfg), __th_53);
+  const __th_55 = xaBeWasmMput("bparams", bparams, __th_54);
+  const __th_56 = xaBeWasmMput("nb", nb, __th_55);
+  const __th_57 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_56);
+  const __th_58 = xaBeWasmMput("dispatch", head(dispatch), __th_57);
+  const __th_59 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_58);
+  const __th_60 = xaBeWasmMput("label-levels", levels, __th_59);
+  const __th_61 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_60);
+  const __th_62 = xaBeWasmMput(
     "res",
     (() => {
       const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(xaAirFnName(fn), mc));
@@ -1554,13 +1719,13 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
         return xaBeWasmInfoRvts(info);
       }
     })(),
-    __th_58
+    __th_61
   );
-  const __th_60 = xaBeWasmMput("rets", rets, __th_59);
-  const __th_61 = xaBeWasmMput("dm", dm, __th_60);
-  const __th_62 = xaBeWasmMput("flm", flm, __th_61);
-  const __th_63 = xaBeWasmMput("rt-p", rtP, __th_62);
-  const __th_64 = xaBeWasmMput(
+  const __th_63 = xaBeWasmMput("rets", rets, __th_62);
+  const __th_64 = xaBeWasmMput("dm", dm, __th_63);
+  const __th_65 = xaBeWasmMput("flm", flm, __th_64);
+  const __th_66 = xaBeWasmMput("rt-p", rtP, __th_65);
+  const __th_67 = xaBeWasmMput(
     "rslot-m",
     (() => {
       const ng = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard");
@@ -1576,7 +1741,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
         return null;
       }
     })(),
-    __th_63
+    __th_66
   );
   return xaBeWasmMput(
     "wslot-m",
@@ -1594,7 +1759,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
         return null;
       }
     })(),
-    __th_64
+    __th_67
   );
 }
 
@@ -2841,6 +3006,28 @@ function xaBeWasmShakeCompact(fs, nimp, roots, allNms) {
   }
 }
 
+/** Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes. */
+function xaBeWasmShakeCompactDbg(fs, nimp, roots, allNms) {
+  const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
+  const impM = xaObjWasmPpImpMap(0n, nimp, new Map());
+  if ((al_wrap((nimp + al_len(seen))) <= 128n)) {
+    const remap = xaObjWasmPpRenum(fs, nimp, nimp, seen, impM);
+    const kr = xaObjWasmPpKeepDbg(fs, nimp, seen, remap, null, null, null);
+    return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
+  } else {
+    const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
+    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
+    const sp = xaBeWasmSplitAt(sorted, al_wrap((128n - nimp)), null);
+    const hot = head(sp);
+    const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
+    const cold = xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
+    const ordered = xaAppendFast(hot, cold);
+    const remap = xaObjWasmPpHotRenum(ordered, nimp, impM);
+    const kr = xaObjWasmPpHotKeepDbg(ordered, remap, null, null, null);
+    return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
+  }
+}
+
 /**
  * True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
  * Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
@@ -3315,5 +3502,73 @@ function xaBeWasmDietSgetRoutines() {
       ]
     ]
   ];
+}
+
+/** True when any parameter `(name . ty)` in `params` has FFI type string `want`. */
+// local
+function xaBeWasmParamsHasTyP(params, want) {
+  if ((params === null)) {
+    return null;
+  } else {
+    const p = head(params);
+    const ty = (pairp(p) ? al_str(tail(p)) : al_str(p));
+    if (al_equal(ty, want)) {
+      return true;
+    } else {
+      return xaBeWasmParamsHasTyP(tail(params), want);
+    }
+  }
+}
+
+/** True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`). */
+function xaBeWasmExpsHasTyP(exps, want) {
+  if ((exps === null)) {
+    return null;
+  } else if (al_truthy(xaBeWasmParamsHasTyP(xaFfiExpParams(head(exps)), want))) {
+    return true;
+  } else {
+    return xaBeWasmExpsHasTyP(tail(exps), want);
+  }
+}
+
+/** Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`). */
+function xaBeWasmExpParamsAt(ps, si, li, fx, mc, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const ty = al_str(tail(head(ps)));
+    if (al_equal(ty, "c-bytes")) {
+      const push = xaBeWasmAsm(
+        null,
+        lget(li),
+        op(173n),
+        lget(al_wrap((li + 1n))),
+        op(173n),
+        callFn("rt_ffi_cbytes_to_val", mc)
+      );
+      return xaBeWasmExpParamsAt(tail(ps), al_wrap((si + 1n)), al_wrap((li + 2n)), fx, mc, xaBeWasmSlotPut(si, push, fx, acc));
+    } else {
+      return xaBeWasmExpParamsAt(tail(ps), al_wrap((si + 1n)), al_wrap((li + 1n)), fx, mc, xaBeWasmSlotPut(si, xaBeWasmFfiIn(ty, mc, xaObjWasmLocalGet(li, null)), fx, acc));
+    }
+  }
+}
+
+/** Convert each export parameter into a val stored in frame slot i. */
+function xaBeWasmExpParams(ps, i, fx, mc, acc) {
+  return xaBeWasmExpParamsAt(ps, i, i, fx, mc, acc);
+}
+
+/** Wasm valtypes of FFI parameters (`c-bytes` expands to two `i32` params: ptr, len). */
+function xaBeWasmFfiPvts(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const ty = al_str(tail(head(ps)));
+    if (al_equal(ty, "c-bytes")) {
+      return xaBeWasmFfiPvts(tail(ps), cons(127n, cons(127n, acc)));
+    } else {
+      return xaBeWasmFfiPvts(tail(ps), cons(xaBeWasmFfiVt(ty), acc));
+    }
+  }
 }
 

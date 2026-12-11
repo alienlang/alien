@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 209 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_u64map/1, xa_air_h2l_st_set_u64map/2, xa_air_h2l_st_elideu64/1, xa_air_h2l_st_set_elideu64/2, xa_air_h2l_st_o2_p/1, xa_air_h2l_st_set_o2/2, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_all_fix_vec_p/3, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense/4, xa_air_wproof_dag_p/4, xa_air_wproof_h_info_opts/3, xa_air_wproof_struct_set/2, xa_air_wproof_stage_a_split/7, xa_air_wproof_has_loop_or_clo_p/2, xa_air_wproof_fn_map_u/2, xa_air_wproof_fn_map_add/2, xa_air_wproof_pick_cands/4, xa_air_wproof_free_keys/3, xa_air_wproof_merge_final/3, xa_air_wproof_unfinalized/3, xa_air_wproof_lookup_fns/3, xa_air_wproof_sl_add_twins/5, xa_air_wproof_sl_keys/2, xa_air_wproof_sl_add_extra_shape/6, xa_air_h2l_seed_blks_u/13, xa_air_h2l_scan_meta_u/12]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_u64map/1, xa_air_h2l_st_set_u64map/2, xa_air_h2l_st_elideu64/1, xa_air_h2l_st_set_elideu64/2, xa_air_h2l_st_o2_p/1, xa_air_h2l_st_set_o2/2, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_all_fix_vec_p/3, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense/4, xa_air_wproof_dag_p/4, xa_air_wproof_h_info_opts/3, xa_air_wproof_struct_set/2, xa_air_wproof_stage_a_split/7, xa_air_wproof_has_loop_or_clo_p/2, xa_air_wproof_fn_map_u/2, xa_air_wproof_fn_map_add/2, xa_air_wproof_pick_cands/4, xa_air_wproof_free_keys/3, xa_air_wproof_merge_final/3, xa_air_wproof_unfinalized/3, xa_air_wproof_lookup_fns/3, xa_air_wproof_sl_add_twins/5, xa_air_wproof_sl_keys/2, xa_air_wproof_final_h_map/3, xa_air_wproof_sl_add_extra_shape/6, xa_air_h2l_seed_blks_u/13, xa_air_h2l_scan_meta_u/12]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 %% Hot slots:
@@ -1611,7 +1611,8 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                         (Rtn =:= "rt_b_f64_fma") orelse
                                                         (Rtn =:= "rt_b_f32_fma") orelse
                                                         (Rtn =:= "rt_b_f64_sqrt") orelse
-                                                        (Rtn =:= "rt_b_f64")) of
+                                                        (Rtn =:= "rt_b_f64") orelse
+                                                        (Rtn =:= "rt_b_f64_i64")) of
                                                         true -> "f64";
                                                         false -> case ((Rtn =:= "rt_b_make_map") orelse
                                                             (Rtn =:= "rt_b_map_put") orelse
@@ -4038,52 +4039,74 @@ xa_air_wproof_role_insts(Insts, I, N, Names, SfsM, HasSt, Mask) ->
         true -> Mask;
         false ->
             Ins = al_at(Insts, I),
-            Op0 = xa_air_inst_op(Ins),
+            Isv = (is_tuple(Ins) andalso element(1, Ins) =:= al_vec),
+            Op0 = case al_truthy(Isv) of
+                true -> al_at(Ins, 2);
+                false -> xa_air_inst_op(Ins)
+            end,
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> al_str(Op0)
             end,
-            Args = xa_air_inst_args(Ins),
-            IsDir = ((Op =:= "call") orelse (Op =:= "call.u")),
-            Cn = case al_truthy(IsDir) of
-                true -> xa_air_v_callee_name(Args);
-                false -> nil
+            C0 = case (al_len(Op) > 0) of
+                true -> al_at(Op, 0);
+                false -> 0
             end,
-            IsClo = (Op =:= "call.clo"),
-            M1 = case ((not ((Mask band 1) =:= 0)) orelse
-                al_truthy(IsClo) orelse
-                (is_list(Cn) andalso al_truthy(xa_sb_has_p(Cn, Names)))) of
-                true -> (Mask bor 1);
-                false -> Mask
-            end,
-            M2 = case ((not ((M1 band 2) =:= 0)) orelse
-                (Op =:= "h.num.eq") orelse
-                (Op =:= "h.vec.new") orelse
-                ((Op =:= "call.rt") andalso
+            case (C0 =:= 99) of
+                true -> Args = case al_truthy(Isv) of
+                    true -> al_at(Ins, 3);
+                    false -> xa_air_inst_args(Ins)
+                end,
+                IsDir = ((Op =:= "call") orelse (Op =:= "call.u")),
+                IsClo = ((not al_truthy(IsDir)) andalso (Op =:= "call.clo")),
+                Cn = case al_truthy(IsDir) of
+                    true -> xa_air_v_callee_name(Args);
+                    false -> nil
+                end,
+                M1 = case ((not ((Mask band 1) =:= 0)) orelse
+                    al_truthy(IsClo) orelse
+                    (is_list(Cn) andalso al_truthy(xa_sb_has_p(Cn, Names)))) of
+                    true -> (Mask bor 1);
+                    false -> Mask
+                end,
+                M2 = case (((M1 band 2) =:= 0) andalso
+                    (not al_truthy(IsDir)) andalso
+                    (not al_truthy(IsClo)) andalso
+                    (Op =:= "call.rt") andalso
                     (is_list(Args) andalso Args =/= []) andalso
                     (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
-                    al_truthy(xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_car(Args))))))) of
-                true -> (M1 bor 2);
-                false -> M1
-            end,
-            M3 = case (al_truthy(HasSt) andalso
-                ((M2 band 4) =:= 0) andalso
-                ((Op =:= "l.tag") orelse
-                    (Op =:= "h.is") orelse
-                    (Op =:= "l.eq") orelse
-                    (Op =:= "h.fx.eq") orelse
-                    (Op =:= "h.eq") orelse
-                    (Op =:= "h.vec.new"))) of
-                true -> (M2 bor 4);
-                false -> M2
-            end,
-            M4 = case (al_truthy(HasSt) andalso
-                ((M3 band 8) =:= 0) andalso
-                (al_truthy(IsClo) orelse (is_list(Cn) andalso maps:is_key(Cn, SfsM)))) of
-                true -> (M3 bor 8);
-                false -> M3
-            end,
-            xa_air_wproof_role_insts(Insts, al_wrap((I + 1)), N, Names, SfsM, HasSt, M4)
+                    al_truthy(xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+                    true -> (M1 bor 2);
+                    false -> M1
+                end,
+                M4 = case (al_truthy(HasSt) andalso
+                    ((M2 band 8) =:= 0) andalso
+                    (al_truthy(IsClo) orelse (is_list(Cn) andalso maps:is_key(Cn, SfsM)))) of
+                    true -> (M2 bor 8);
+                    false -> M2
+                end,
+                xa_air_wproof_role_insts(Insts, al_wrap((I + 1)), N, Names, SfsM, HasSt, M4);
+                false -> case (C0 =:= 104) of
+                    true -> M2_1 = case (((Mask band 2) =:= 0) andalso ((Op =:= "h.num.eq") orelse (Op =:= "h.vec.new"))) of
+                        true -> (Mask bor 2);
+                        false -> Mask
+                    end,
+                    M3 = case (al_truthy(HasSt) andalso
+                        ((M2_1 band 4) =:= 0) andalso
+                        ((Op =:= "h.is") orelse (Op =:= "h.fx.eq") orelse (Op =:= "h.eq") orelse (Op =:= "h.vec.new"))) of
+                        true -> (M2_1 bor 4);
+                        false -> M2_1
+                    end,
+                    xa_air_wproof_role_insts(Insts, al_wrap((I + 1)), N, Names, SfsM, HasSt, M3);
+                    false -> case (al_truthy(HasSt) andalso
+                        (C0 =:= 108) andalso
+                        ((Mask band 4) =:= 0) andalso
+                        ((Op =:= "l.tag") orelse (Op =:= "l.eq"))) of
+                        true -> xa_air_wproof_role_insts(Insts, al_wrap((I + 1)), N, Names, SfsM, HasSt, (Mask bor 4));
+                        false -> xa_air_wproof_role_insts(Insts, al_wrap((I + 1)), N, Names, SfsM, HasSt, Mask)
+                    end
+                end
+            end
     end.
 
 %% Role bitmask over blocks `b..nb-1` for Stage-A selective finalization.
@@ -4335,6 +4358,88 @@ xa_air_wproof_sl_keys(Sl, M) ->
     case (Sl =:= nil orelse Sl =:= []) of
         true -> M;
         false -> xa_air_wproof_sl_keys(al_cdr(Sl), al_put(M, al_car(al_car(Sl)), true))
+    end.
+
+%% Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+%% `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+% local
+% !unique: Loads: !i64-vec, Bkts: !vec
+% -spec xa_air_wproof_lpt_pack(any(), integer(), integer(), integer(), integer(), any(), list(integer()), list()) -> any().
+xa_air_wproof_lpt_pack(Fns, Nw, I, Bi, Bv, Dk, Loads, Bkts) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> xa_air_wproof_lpt_wrap(Bkts, 0, Nw, Dk, nil);
+        false -> case (I < Nw) of
+            true -> V = al_at(Loads, I),
+            case (V < Bv) of
+                true -> xa_air_wproof_lpt_pack(Fns, Nw, al_wrap((I + 1)), I, V, Dk, Loads, Bkts);
+                false -> xa_air_wproof_lpt_pack(Fns, Nw, al_wrap((I + 1)), Bi, Bv, Dk, Loads, Bkts)
+            end;
+            false -> Fn = al_car(Fns),
+            W = al_wrap((al_len(xa_air_fn_blocks(Fn)) + 1)),
+            Loads1 = i64_vec_set(Loads, Bi, al_wrap((al_at(Loads, Bi) + W))),
+            Bkts1 = vec_set(Bkts, Bi, al_cons(Fn, al_at(Bkts, Bi))),
+            Rest = al_cdr(Fns),
+            case (Rest =:= nil orelse Rest =:= []) of
+                true -> xa_air_wproof_lpt_wrap(Bkts1, 0, Nw, Dk, nil);
+                false -> xa_air_wproof_lpt_pack(Rest, Nw, 1, 0, al_at(Loads1, 0), Dk, Loads1, Bkts1)
+            end
+        end
+    end.
+
+%% Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+% local
+% -spec xa_air_wproof_lpt_wrap(any(), integer(), integer(), any(), any()) -> any().
+xa_air_wproof_lpt_wrap(Bkts, I, Nw, Dk, Acc) ->
+    case (I >= Nw) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = al_at(Bkts, I),
+            xa_air_wproof_lpt_wrap(
+                Bkts,
+                al_wrap((I + 1)),
+                Nw,
+                Dk,
+                case (B =:= nil orelse B =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(B, Dk), Acc)
+                end
+            )
+    end.
+
+%% Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+% local
+% -spec xa_air_wproof_merge_map_res(any(), integer(), integer(), any()) -> any().
+xa_air_wproof_merge_map_res(Res, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xa_air_wproof_merge_map_res(Res, al_wrap((I + 1)), N, xa_air_wproof_fn_map_add(al_at(Res, I), Acc))
+    end.
+
+%% Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+xa_air_wproof_final_h_map(Fns, Dk, Acc) ->
+    N = xa_list_len(Fns),
+    case (N < 24) of
+        true -> xa_air_wproof_fn_map_add(xa_air_wproof_final_loop(Fns, Dk, nil), Acc);
+        false ->
+            Nw = case (N >= 128) of
+                true -> 16;
+                false -> 8
+            end,
+            Tasks = xa_air_wproof_lpt_pack(
+                Fns,
+                Nw,
+                1,
+                0,
+                0,
+                Dk,
+                al_vec(lists:duplicate(Nw, 0)),
+                case (Nw =:= 16) of
+                    true -> al_vec([nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil]);
+                    false -> al_vec([nil, nil, nil, nil, nil, nil, nil, nil])
+                end
+            ),
+            Res = pmap_vec('xa-air-wproof-final-chunk', Tasks),
+            xa_air_wproof_merge_map_res(Res, 0, al_len(Res), Acc)
     end.
 
 %% Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).

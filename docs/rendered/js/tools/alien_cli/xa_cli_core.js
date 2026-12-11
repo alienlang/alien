@@ -2858,8 +2858,6 @@ function xacBoolFlagKey(a) {
     return "no-and";
   } else if (al_equal(a, "--stats")) {
     return "stats";
-  } else if ((al_equal(a, "-O2") || al_equal(a, "--O2"))) {
-    return "o2";
   } else if (al_equal(a, "--profile")) {
     return "profile";
   } else if ((al_equal(a, "-g") || al_equal(a, "--debug-info"))) {
@@ -3151,7 +3149,11 @@ function xacParseArgsLoop(args, opts) {
     } else if (al_equal(a, "--no-shake")) {
       return xacParseArgsLoop(rest, mapPut(mapPut(opts, "shake", null), "no-shake", true));
     } else if ((al_equal(a, "-O1") || al_equal(a, "--O1"))) {
-      return xacParseArgsLoop(rest, mapPut(mapPut(opts, "o2", null), "o1-set", true));
+      return xacParseArgsLoop(rest, mapPut(mapPut(mapPut(opts, "o2", null), "opt-size", null), "o1-set", true));
+    } else if ((al_equal(a, "-O2") || al_equal(a, "--O2"))) {
+      return xacParseArgsLoop(rest, mapPut(mapPut(opts, "o2", true), "opt-size", null));
+    } else if ((al_equal(a, "-Os") || al_equal(a, "--Os"))) {
+      return xacParseArgsLoop(rest, mapPut(mapPut(opts, "o2", true), "opt-size", true));
     } else if (al_equal(a, "--profile-json")) {
       return xacParseArgsLoop(rest, mapPut(mapPut(opts, "profile", true), "profile-json", true));
     } else if (al_equal(a, "--")) {

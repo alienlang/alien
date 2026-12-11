@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 116 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -1545,5 +1546,1178 @@ export function xaObjBytesToStrs(xs: unknown, acc: unknown): unknown {
 export function xaObjWriteFile(path: unknown, byteList: unknown): unknown {
   const bin = (stringp(byteList) ? byteList : xaObjElfBlistStrLoop(byteList, null, 0n, null));
   return writeFile(path, bin);
+}
+
+/** Report whether GPR `r` is a SysV callee-saved register allowed in a framed prologue save list (excluding rbp/rsp). */
+// local
+function xaFfiCstrCsaveRegP(r: unknown): unknown {
+  return (numberp(r) ? xaBeX64LeafInP(r, [3n, 12n, 13n, 14n, 15n]) : null);
+}
+
+/** Report whether GPR `r` is volatile or saved by the function's own prologue. */
+// local
+function xaFfiCstrRegOkP(r: unknown, allowed: unknown): unknown {
+  return (numberp(r) ? al_or(xaBeX64LeafRegOkP(r), () => xaBeX64LeafInP(r, allowed)) : null);
+}
+
+/**
+ * Parse optional counted/NHR frame prologue right after entry label & stripped stack guard.
+ * Returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`.
+ */
+// local
+function xaFfiCstrParseProPush(xs: unknown, slotOff: unknown, saved: unknown, pro: unknown): unknown {
+  if ((pairp(xs) &&
+    pairp(head(xs)) &&
+    al_equal(head(head(xs)), 18n) &&
+    al_truthy(xaFfiCstrCsaveRegP(nth(1n, head(xs)))))) {
+    return xaFfiCstrParseProPush(tail(xs), al_wrap((slotOff - 8n)), cons(cons(nth(1n, head(xs)), slotOff), saved), cons(head(xs), pro));
+  } else if ((pairp(xs) && pairp(head(xs)) && al_equal(head(head(xs)), 20n) && numberp(nth(1n, head(xs))))) {
+    return xaFfiCstrParseProPush(tail(xs), al_wrap((slotOff - 8n)), saved, cons(head(xs), pro));
+  } else {
+    return [xs, saved, pro];
+  }
+}
+
+/** Parse optional `sub rsp, imm` and raw callee-saved saves `mov [rbp + neg], reg` at end of prologue. */
+// local
+function xaFfiCstrParseProRaw(xs: unknown, saved: unknown, pro: unknown): unknown {
+  if ((pairp(xs) &&
+    pairp(head(xs)) &&
+    al_equal(head(head(xs)), 3n) &&
+    al_equal(nth(1n, head(xs)), 5n) &&
+    numberp(nth(2n, head(xs))) &&
+    (nth(2n, head(xs)) < 0n) &&
+    al_truthy(xaFfiCstrCsaveRegP(nth(3n, head(xs)))))) {
+    return xaFfiCstrParseProRaw(tail(xs), cons(cons(nth(3n, head(xs)), nth(2n, head(xs))), saved), cons(head(xs), pro));
+  } else if ((pairp(xs) &&
+    pairp(head(xs)) &&
+    al_equal(head(head(xs)), 142n) &&
+    al_equal(nth(1n, head(xs)), 5n) &&
+    numberp(nth(2n, head(xs))) &&
+    (nth(2n, head(xs)) < 0n))) {
+    return xaFfiCstrParseProRaw(tail(xs), saved, cons(head(xs), pro));
+  } else {
+    return [xs, saved, pro];
+  }
+}
+
+/** Parse optional standard Alien frame prologue from `xs`; returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`. */
+// local
+function xaFfiCstrParsePrologue(xs: unknown): unknown {
+  if ((!(pairp(xs) && al_equal(head(xs), [18n, 5n])))) {
+    return [null, null, null, xs];
+  } else if ((!(pairp(tail(xs)) &&
+    al_equal(nth(1n, xs), [1n, 5n, 4n]) &&
+    pairp(tail(tail(xs))) &&
+    pairp(nth(2n, xs)) &&
+    al_equal(head(nth(2n, xs)), 20n)))) {
+    return sym("fail");
+  } else {
+    const p0 = [nth(2n, xs), nth(1n, xs), nth(0n, xs)];
+    const p1 = xaFfiCstrParseProPush(tail(tail(tail(xs))), -16n, null, p0);
+    const r1 = nth(0n, p1);
+    const hasSub = (
+      pairp(r1) &&
+      (
+        pairp(head(r1)) &&
+        (
+          al_equal(head(head(r1)), 12n) &&
+          (
+            al_equal(nth(1n, head(r1)), 4n) &&
+            (
+              numberp(nth(2n, head(r1))) &&
+              (al_bool((nth(2n, head(r1)) > 0n)) && al_bool((nth(2n, head(r1)) <= 2048n)))
+            )
+          )
+        )
+      )
+    );
+    const r2 = (al_truthy(hasSub) ? tail(r1) : r1);
+    const pro2 = (al_truthy(hasSub) ? cons(head(r1), nth(2n, p1)) : nth(2n, p1));
+    const p2 = xaFfiCstrParseProRaw(r2, nth(1n, p1), pro2);
+    return [true, reverse(nth(1n, p2)), reverse(nth(2n, p2)), nth(0n, p2)];
+  }
+}
+
+/** Extract just the register numbers from `saved-pairs` `((reg . off) ...)`. */
+// local
+function xaFfiCstrSavedRegs(pairs: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return acc;
+  } else {
+    return xaFfiCstrSavedRegs(tail(pairs), cons(head(head(pairs)), acc));
+  }
+}
+
+/** Check whether a non-entry MIR block unconditionally executes a cold bailout `call`/`jmp` before any other exit. */
+// local
+function xaFfiCstrMirBailBlkP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64LeafStackChkP(xs))) {
+    return xaFfiCstrMirBailBlkP(tail(tail(tail(xs))));
+  } else if ((!pairp(head(xs)))) {
+    return null;
+  } else {
+    const op = head(head(xs));
+    if ((al_equal(op, 9n) || al_equal(op, 7n))) {
+      return xaFfiCstrRtBailP(nth(1n, head(xs)));
+    } else if ((al_equal(op, 5n) || al_equal(op, 6n) || al_equal(op, 8n) || al_equal(op, 21n))) {
+      return null;
+    } else {
+      return xaFfiCstrMirBailBlkP(tail(xs));
+    }
+  }
+}
+
+/** Map MIR call/tail-jump target `tgt` to either a whitelisted `rt_lib_cstr_*` helper or a cloned user label in `cl-map`. */
+// local
+function xaFfiCstrMapCallee(tgt: unknown, clMap: unknown): unknown {
+  const rt = xaFfiCstrRtMap(tgt);
+  if ((!(rt === null))) {
+    return rt;
+  } else {
+    return (clMap.get(tgt) ?? null);
+  }
+}
+
+/** Report whether flags in `live` are dead starting at `xs` (supporting frame/string loads and calls). */
+// local
+function xaFfiCstrFlagsDeadP(xs: unknown, live: unknown, tails: unknown, seen: unknown): unknown {
+  if ((live === null)) {
+    return true;
+  } else if (((xs === null) || (!pairp(head(xs))))) {
+    return null;
+  } else if ((al_equal(head(head(xs)), 21n) || al_equal(head(head(xs)), 9n))) {
+    return true;
+  } else if (al_equal(head(head(xs)), 0n)) {
+    if (seen.has(nth(1n, head(xs)))) {
+      return null;
+    } else {
+      return xaFfiCstrFlagsDeadP(tail(xs), live, tails, mapPut(seen, nth(1n, head(xs)), true));
+    }
+  } else if (al_truthy(xaBeX64LeafInP(head(head(xs)), [7n, 8n]))) {
+    const tg = nth(1n, head(xs));
+    if (seen.has(tg)) {
+      return null;
+    } else if (tails.has(tg)) {
+      return xaFfiCstrFlagsDeadP((tails.get(tg) ?? null), live, tails, mapPut(seen, tg, true));
+    } else {
+      return true;
+    }
+  } else if (al_truthy(xaBeX64LeafFlagsUseP(head(xs)))) {
+    return null;
+  } else if (al_truthy(xaBeX64LeafInP(head(head(xs)), [2n, 3n, 15n, 18n, 19n, 20n, 38n, 40n, 142n]))) {
+    return xaFfiCstrFlagsDeadP(tail(xs), live, tails, seen);
+  } else if (al_truthy(xaBeX64LeafInP(
+    head(head(xs)),
+    [
+      1n,
+      4n,
+      10n,
+      11n,
+      12n,
+      13n,
+      14n,
+      16n,
+      22n,
+      23n,
+      24n,
+      25n,
+      26n,
+      27n,
+      28n,
+      31n,
+      32n,
+      33n,
+      34n,
+      35n,
+      36n,
+      37n,
+      51n,
+      191n,
+      56n,
+      57n,
+      58n,
+      61n,
+      62n,
+      67n,
+      69n,
+      77n,
+      78n,
+      79n,
+      80n,
+      83n,
+      86n,
+      87n,
+      88n,
+      89n,
+      90n,
+      91n,
+      92n,
+      94n,
+      152n,
+      168n,
+      184n,
+      185n,
+      189n,
+      195n,
+      137n,
+      183n,
+      138n,
+      207n,
+      139n,
+      141n,
+      145n,
+      148n,
+      163n
+    ]
+  ))) {
+    return xaFfiCstrFlagsDeadP(tail(xs), xaBeX64LeafMinus(live, xaBeX64LeafFlagsDef(head(xs)), null), tails, seen);
+  } else {
+    return null;
+  }
+}
+
+/** Report whether MIR instruction `ins` may read GPR `r` (supporting memory loads/stores, calls, and frame ops). */
+// local
+function xaFfiCstrReadsRegP(ins: unknown, r: unknown): unknown {
+  const op = head(ins);
+  if (al_truthy(xaBeX64LeafInP(
+    op,
+    [
+      0n,
+      4n,
+      5n,
+      6n,
+      7n,
+      8n,
+      15n,
+      16n,
+      19n,
+      20n,
+      21n,
+      51n,
+      80n,
+      83n,
+      86n,
+      87n,
+      88n,
+      89n,
+      90n,
+      91n,
+      94n,
+      152n,
+      168n,
+      184n,
+      185n,
+      191n,
+      195n
+    ]
+  ))) {
+    return null;
+  } else if (al_equal(op, 9n)) {
+    return xaBeX64LeafRegOkP(r);
+  } else if ((al_equal(op, 2n) || al_equal(op, 38n))) {
+    return al_equal(nth(2n, ins), r);
+  } else if (al_equal(op, 3n)) {
+    return (al_equal(nth(1n, ins), r) || al_equal(nth(3n, ins), r));
+  } else if ((al_equal(op, 142n) || al_equal(op, 18n))) {
+    return al_equal(nth(1n, ins), r);
+  } else if (al_equal(op, 40n)) {
+    return (al_equal(nth(2n, ins), r) || al_equal(nth(3n, ins), r));
+  } else {
+    return xaBeX64LeafReadsRegP(ins, r);
+  }
+}
+
+/** Report whether MIR instruction `ins` may write GPR `r`. */
+// local
+function xaFfiCstrWritesRegP(ins: unknown, r: unknown): unknown {
+  const op = head(ins);
+  if (al_truthy(xaBeX64LeafInP(
+    op,
+    [
+      0n,
+      3n,
+      5n,
+      6n,
+      7n,
+      8n,
+      10n,
+      13n,
+      18n,
+      20n,
+      21n,
+      22n,
+      28n,
+      51n,
+      79n,
+      83n,
+      86n,
+      87n,
+      88n,
+      89n,
+      90n,
+      91n,
+      92n,
+      94n,
+      142n,
+      152n,
+      168n,
+      184n,
+      185n,
+      191n,
+      195n
+    ]
+  ))) {
+    return null;
+  } else if (al_equal(op, 9n)) {
+    return xaBeX64LeafRegOkP(r);
+  } else if (al_truthy(xaBeX64LeafInP(op, [76n, 140n, 145n]))) {
+    return al_equal(nth(2n, ins), r);
+  } else if (al_truthy(xaBeX64LeafInP(
+    op,
+    [
+      1n,
+      2n,
+      4n,
+      11n,
+      12n,
+      14n,
+      15n,
+      16n,
+      19n,
+      23n,
+      24n,
+      25n,
+      26n,
+      27n,
+      29n,
+      30n,
+      31n,
+      32n,
+      33n,
+      34n,
+      35n,
+      36n,
+      37n,
+      38n,
+      40n,
+      56n,
+      57n,
+      58n,
+      61n,
+      62n,
+      67n,
+      69n,
+      77n,
+      78n,
+      80n,
+      137n,
+      138n,
+      139n,
+      141n,
+      148n,
+      163n,
+      183n,
+      189n,
+      207n
+    ]
+  ))) {
+    return al_equal(nth(1n, ins), r);
+  } else {
+    return true;
+  }
+}
+
+/** Report whether MIR instruction `ins` unconditionally overwrites GPR `r` without reading `r`. */
+// local
+function xaFfiCstrDefsRegP(ins: unknown, r: unknown): unknown {
+  const op = head(ins);
+  if (al_equal(op, 9n)) {
+    return (
+      al_truthy(xaBeX64LeafRegOkP(r))
+        ? (
+          al_bool((!(al_equal(r, 7n)))) &&
+          (
+            al_bool((!(al_equal(r, 6n)))) &&
+            (
+              al_bool((!(al_equal(r, 2n)))) &&
+              (
+                al_bool((!(al_equal(r, 1n)))) &&
+                (al_bool((!(al_equal(r, 8n)))) && al_bool((!(al_equal(r, 9n)))))
+              )
+            )
+          )
+        )
+        : null
+    );
+  } else if (al_equal(op, 15n)) {
+    return al_equal(nth(1n, ins), r);
+  } else if ((al_equal(op, 2n) || al_equal(op, 38n))) {
+    return (al_equal(nth(1n, ins), r) && al_bool((!(al_equal(nth(2n, ins), r)))));
+  } else if (al_equal(op, 40n)) {
+    return (
+      al_equal(nth(1n, ins), r) &&
+      (al_bool((!(al_equal(nth(2n, ins), r)))) && al_bool((!(al_equal(nth(3n, ins), r)))))
+    );
+  } else {
+    return xaBeX64LeafPureDefP(ins, r);
+  }
+}
+
+/** Worklist check proving GPR `r` is dead on every path in `wl`. */
+// local
+function xaFfiCstrRegDeadWl(wl: unknown, r: unknown, tails: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    return true;
+  } else {
+    const xs = head(wl);
+    const rest = tail(wl);
+    if ((xs === null)) {
+      return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+    } else if ((!pairp(head(xs)))) {
+      return null;
+    } else if (al_equal(head(head(xs)), 21n)) {
+      if (al_equal(r, 0n)) {
+        return null;
+      } else {
+        return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+      }
+    } else if (al_equal(head(head(xs)), 9n)) {
+      if ((al_equal(r, 10n) || al_equal(r, 11n) || al_equal(r, 0n))) {
+        return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+      } else {
+        return null;
+      }
+    } else if (al_equal(head(head(xs)), 0n)) {
+      const l = nth(1n, head(xs));
+      if (seen.has(l)) {
+        return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+      } else {
+        return xaFfiCstrRegDeadWl(cons(tail(xs), rest), r, tails, mapPut(seen, l, true));
+      }
+    } else if (al_truthy(xaBeX64LeafInP(head(head(xs)), [7n, 8n]))) {
+      const tg = nth(1n, head(xs));
+      if (seen.has(tg)) {
+        return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+      } else if (tails.has(tg)) {
+        return xaFfiCstrRegDeadWl(cons((tails.get(tg) ?? null), rest), r, tails, mapPut(seen, tg, true));
+      } else if ((al_equal(r, 0n) || al_equal(r, 10n) || al_equal(r, 11n))) {
+        return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaBeX64LeafInP(head(head(xs)), [5n, 6n]))) {
+      const tg = nth(2n, head(xs));
+      const wl1 = cons(tail(xs), rest);
+      if (seen.has(tg)) {
+        return xaFfiCstrRegDeadWl(wl1, r, tails, seen);
+      } else if (tails.has(tg)) {
+        return xaFfiCstrRegDeadWl(cons((tails.get(tg) ?? null), wl1), r, tails, mapPut(seen, tg, true));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaFfiCstrReadsRegP(head(xs), r))) {
+      return null;
+    } else if (al_truthy(xaFfiCstrDefsRegP(head(xs), r))) {
+      return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+    } else {
+      return xaFfiCstrRegDeadWl(cons(tail(xs), rest), r, tails, seen);
+    }
+  }
+}
+
+/** Prune redundant tag-2 checks (`lea tmp, [reg - 2]; test tmp, 7; jne trap`) at entry for proven `c-str` arg regs. */
+// local
+function xaFfiCstrStripTag2(xs: unknown, cregs: unknown, tails: unknown, acc: unknown): unknown {
+  if (((cregs === null) || (xs === null) || (!pairp(head(xs))))) {
+    return xaRevPrepend(acc, xs);
+  } else if ((pairp(tail(xs)) &&
+    pairp(tail(tail(xs))) &&
+    pairp(nth(1n, xs)) &&
+    pairp(nth(2n, xs)) &&
+    al_equal(head(head(xs)), 14n) &&
+    al_truthy(xaBeX64LeafInP(nth(2n, head(xs)), cregs)) &&
+    al_equal(nth(3n, head(xs)), -2n) &&
+    al_equal(head(nth(1n, xs)), 13n) &&
+    al_equal(nth(1n, nth(1n, xs)), nth(1n, head(xs))) &&
+    al_equal(nth(2n, nth(1n, xs)), 7n) &&
+    al_truthy(xaBeX64LeafInP(head(nth(2n, xs)), [5n, 6n])) &&
+    al_equal(nth(1n, nth(2n, xs)), "ne"))) {
+    const tmp = nth(1n, head(xs));
+    const rest = tail(tail(tail(xs)));
+    if (((!(al_truthy(xaBeX64LeafInP(tmp, cregs)))) &&
+      al_truthy(xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, new Map())) &&
+      al_truthy(xaFfiCstrRegDeadWl([rest], tmp, tails, new Map())))) {
+      return xaFfiCstrStripTag2(rest, cregs, tails, acc);
+    } else {
+      return xaRevPrepend(acc, xs);
+    }
+  } else if (al_equal(head(head(xs)), 1n)) {
+    const dst = nth(1n, head(xs));
+    const src = nth(2n, head(xs));
+    const cr1 = xaBeX64LeafDropReg(dst, cregs, null);
+    const cr2 = (al_truthy(xaBeX64LeafInP(src, cregs)) ? cons(dst, cr1) : cr1);
+    return xaFfiCstrStripTag2(tail(xs), cr2, tails, cons(head(xs), acc));
+  } else {
+    return xaRevPrepend(acc, xs);
+  }
+}
+
+/** Check whether a single reachable non-bailout block permits dropping an empty `rbp` frame (no rbp spills, tail calls only). */
+// local
+function xaFfiCstrEfInstsOkP(xs: unknown, clMap: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const ins = head(xs);
+    const rest = tail(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if ((al_equal(op, 9n) &&
+      (!(xaFfiCstrMapCallee(nth(1n, ins), clMap) === null)) &&
+      pairp(rest) &&
+      al_equal(head(rest), [1n, 4n, 5n]) &&
+      pairp(tail(rest)) &&
+      al_equal(nth(1n, rest), [19n, 5n]) &&
+      pairp(tail(tail(rest))) &&
+      al_equal(nth(2n, rest), [21n]))) {
+      return true;
+    } else if (al_equal(op, 9n)) {
+      return null;
+    } else if ((al_equal(ins, [1n, 4n, 5n]) && pairp(rest) && al_equal(head(rest), [19n, 5n]))) {
+      return true;
+    } else if (((al_equal(op, 2n) && al_equal(nth(2n, ins), 5n)) ||
+      ((al_equal(op, 3n) || al_equal(op, 142n)) && al_equal(nth(1n, ins), 5n)))) {
+      return null;
+    } else {
+      return xaFfiCstrEfInstsOkP(rest, clMap);
+    }
+  }
+}
+
+/** Check whether all reachable non-bailout blocks of a zero-callee-save framed function allow empty-frame elimination. */
+// local
+function xaFfiCstrEmptyFrameOkP(blks: unknown, seen: unknown, bailBm: unknown, clMap: unknown): unknown {
+  if ((blks === null)) {
+    return true;
+  } else if ((((seen.get(head(head(blks))) ?? null) === null) ||
+    al_truthy((bailBm.get(head(head(blks))) ?? null)))) {
+    return xaFfiCstrEmptyFrameOkP(tail(blks), seen, bailBm, clMap);
+  } else if (al_truthy(xaFfiCstrEfInstsOkP(tail(head(blks)), clMap))) {
+    return xaFfiCstrEmptyFrameOkP(tail(blks), seen, bailBm, clMap);
+  } else {
+    return null;
+  }
+}
+
+/** Split entry instructions into `(pre . post)` where `pre` ends at the last straight-line `(2 dst r 6)` before any branch/38/40/write-r. */
+// local
+function xaFfiCstrHoistSplit(xs: unknown, r: unknown, cur: unknown, lastPre: unknown, lastPost: unknown): unknown {
+  if ((xs === null)) {
+    return cons(lastPre, lastPost);
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (((!numberp(op)) ||
+      al_truthy(xaBeX64LeafInP(op, [5n, 6n, 7n, 8n, 9n, 21n, 38n, 40n])) ||
+      al_truthy(xaFfiCstrWritesRegP(ins, r)))) {
+      return cons(lastPre, lastPost);
+    } else if ((al_equal(op, 2n) && al_equal(nth(2n, ins), r) && al_equal(nth(3n, ins), 6n))) {
+      const cur1 = cons(ins, cur);
+      return xaFfiCstrHoistSplit(tail(xs), r, cur1, reverse(cur1), tail(xs));
+    } else {
+      return xaFfiCstrHoistSplit(tail(xs), r, cons(ins, cur), lastPre, lastPost);
+    }
+  }
+}
+
+/**
+ * Check whether instructions `xs` use `r` strictly as `base` of `38`/`40` (`disp >= 14`, never written, no calls/ext-tails).
+ * Returns `(cons ok-p saw-byte-ld-p)`.
+ */
+// local
+function xaFfiCstrHoistTailOk(xs: unknown, r: unknown, lm: unknown, saw: unknown): unknown {
+  if ((xs === null)) {
+    return cons(true, saw);
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (al_equal(op, 9n)) {
+      return cons(null, null);
+    } else if (((al_equal(op, 7n) || al_equal(op, 8n)) && (!(lm.has(nth(1n, ins)))))) {
+      return cons(null, null);
+    } else if (al_truthy(xaFfiCstrWritesRegP(ins, r))) {
+      return cons(null, null);
+    } else if ((al_equal(op, 38n) && al_equal(nth(2n, ins), r))) {
+      if ((numberp(nth(3n, ins)) && (nth(3n, ins) >= 14n))) {
+        return xaFfiCstrHoistTailOk(tail(xs), r, lm, true);
+      } else {
+        return cons(null, null);
+      }
+    } else if ((al_equal(op, 40n) && al_equal(nth(2n, ins), r))) {
+      const disp = (pairp(tail(tail(tail(tail(ins))))) ? nth(4n, ins) : 0n);
+      if (((!(al_equal(nth(3n, ins), r))) && numberp(disp) && (disp >= 14n))) {
+        return xaFfiCstrHoistTailOk(tail(xs), r, lm, true);
+      } else {
+        return cons(null, null);
+      }
+    } else if (al_truthy(xaFfiCstrReadsRegP(ins, r))) {
+      return cons(null, null);
+    } else {
+      return xaFfiCstrHoistTailOk(tail(xs), r, lm, saw);
+    }
+  }
+}
+
+/** Verify `r` satisfies loop-invariant `c_ptr` hoisting across `post` and every other reachable non-bailout block. */
+// local
+function xaFfiCstrHoistBlksOk(blks: unknown, seen: unknown, bailBm: unknown, entry: unknown, r: unknown, lm: unknown, saw: unknown): unknown {
+  if ((blks === null)) {
+    return saw;
+  } else if (al_truthy((() => {
+    const lbl = head(head(blks));
+    return (
+      al_equal(lbl, entry)
+        ? true
+        : (((seen.get(lbl) ?? null) === null) ? true : (bailBm.get(lbl) ?? null))
+    );
+  })())) {
+    return xaFfiCstrHoistBlksOk(tail(blks), seen, bailBm, entry, r, lm, saw);
+  } else {
+    const hr = xaFfiCstrHoistTailOk(tail(head(blks)), r, lm, saw);
+    if ((!al_truthy(head(hr)))) {
+      return null;
+    } else {
+      return xaFfiCstrHoistBlksOk(tail(blks), seen, bailBm, entry, r, lm, tail(hr));
+    }
+  }
+}
+
+/** Find the first arg GPR in `regs` eligible for `mov r, [r + 14]` entry hoisting; returns `(r pre post)` or nil. */
+// local
+function xaFfiCstrFindHoist(regs: unknown, entryXs: unknown, blks: unknown, seen: unknown, bailBm: unknown, entry: unknown, lm: unknown): unknown {
+  if ((regs === null)) {
+    return null;
+  } else {
+    const r = head(regs);
+    const sp = xaFfiCstrHoistSplit(entryXs, r, null, null, entryXs);
+    const pr = xaFfiCstrHoistTailOk(tail(sp), r, lm, null);
+    if ((al_truthy(head(pr)) &&
+      al_truthy(xaFfiCstrHoistBlksOk(blks, seen, bailBm, entry, r, lm, tail(pr))))) {
+      return [r, head(sp), tail(sp)];
+    } else {
+      return xaFfiCstrFindHoist(tail(regs), entryXs, blks, seen, bailBm, entry, lm);
+    }
+  }
+}
+
+/** Check one register-only scalar ALU/compare/shift/cmov/setcc instruction against `allowed` GPRs. */
+// local
+function xaFfiCstrAluOkP(ins: unknown, allowed: unknown): unknown {
+  const op = (pairp(ins) ? head(ins) : null);
+  if ((!numberp(op))) {
+    return null;
+  } else if (((op === 51n) || (op === 191n))) {
+    return true;
+  } else if (al_truthy(xaBeX64LeafInP(
+    op,
+    [1n, 14n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 37n, 56n, 69n, 77n, 78n, 189n, 139n, 163n]
+  ))) {
+    return (
+      al_truthy(xaFfiCstrRegOkP(nth(1n, ins), allowed))
+        ? xaFfiCstrRegOkP(nth(2n, ins), allowed)
+        : null
+    );
+  } else if (al_truthy(xaBeX64LeafInP(
+    op,
+    [
+      4n,
+      10n,
+      11n,
+      12n,
+      13n,
+      31n,
+      32n,
+      33n,
+      34n,
+      35n,
+      36n,
+      57n,
+      58n,
+      61n,
+      62n,
+      67n,
+      137n,
+      183n,
+      138n,
+      207n,
+      141n
+    ]
+  ))) {
+    return xaFfiCstrRegOkP(nth(1n, ins), allowed);
+  } else if ((op === 148n)) {
+    return (
+      al_truthy(xaFfiCstrRegOkP(nth(1n, ins), allowed))
+        ? (
+          al_truthy(xaFfiCstrRegOkP(nth(2n, ins), allowed))
+            ? xaFfiCstrRegOkP(nth(3n, ins), allowed)
+            : null
+        )
+        : null
+    );
+  } else if ((op === 76n)) {
+    return (
+      al_truthy(xaFfiCstrRegOkP(nth(2n, ins), allowed))
+        ? xaFfiCstrRegOkP(nth(3n, ins), allowed)
+        : null
+    );
+  } else if ((op === 140n)) {
+    return xaFfiCstrRegOkP(nth(2n, ins), allowed);
+  } else if ((op === 145n)) {
+    return (
+      al_truthy(xaBeX64LeafInP(nth(1n, ins), [8n, 16n, 32n]))
+        ? (
+          al_truthy(xaFfiCstrRegOkP(nth(2n, ins), allowed))
+            ? xaFfiCstrRegOkP(nth(3n, ins), allowed)
+            : null
+        )
+        : null
+    );
+  } else if ((op === 16n)) {
+    return (al_truthy(xaFfiCstrRegOkP(nth(1n, ins), allowed)) ? al_equal(nth(2n, ins), "rt_val_t") : null);
+  } else if ((op === 15n)) {
+    return (
+      al_truthy(xaFfiCstrRegOkP(nth(1n, ins), allowed))
+        ? (
+          stringp(nth(2n, ins))
+            ? al_or(
+              ((al_len(nth(2n, ins)) >= 5n) ? stringEqAt(nth(2n, ins), 0n, "xstr_") : null),
+              () => ((al_len(nth(2n, ins)) >= 7n) ? stringEqAt(nth(2n, ins), 0n, "xbx_db_") : null)
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Scan one non-bailout MIR block for reachable successor labels; external tail-jumps and cold bail tails are allowed. */
+// local
+function xaFfiCstrMirSuccs(xs: unknown, lm: unknown, clMap: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(acc, true);
+  } else if (al_truthy(xaFfiCstrMirBailBlkP(xs))) {
+    return cons(acc, null);
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (al_equal(op, 21n)) {
+      return cons(acc, null);
+    } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
+      const tg = nth(1n, ins);
+      if (lm.has(tg)) {
+        return cons(cons(tg, acc), null);
+      } else if ((!(xaFfiCstrMapCallee(tg, clMap) === null))) {
+        return cons(acc, null);
+      } else {
+        return sym("fail");
+      }
+    } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
+      if (lm.has(nth(2n, ins))) {
+        return xaFfiCstrMirSuccs(tail(xs), lm, clMap, cons(nth(2n, ins), acc));
+      } else {
+        return sym("fail");
+      }
+    } else {
+      return xaFfiCstrMirSuccs(tail(xs), lm, clMap, acc);
+    }
+  }
+}
+
+/** Reachability walk over MIR blocks, treating bailout blocks as terminal leaves. */
+// local
+function xaFfiCstrMirReach(wl: unknown, bm: unknown, nxt: unknown, lm: unknown, clMap: unknown, bailBm: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    return seen;
+  } else if (al_truthy((seen.get(head(wl)) ?? null))) {
+    return xaFfiCstrMirReach(tail(wl), bm, nxt, lm, clMap, bailBm, seen);
+  } else if (al_truthy((bailBm.get(head(wl)) ?? null))) {
+    return xaFfiCstrMirReach(tail(wl), bm, nxt, lm, clMap, bailBm, mapPut(seen, head(wl), true));
+  } else {
+    const sr = xaFfiCstrMirSuccs((bm.get(head(wl)) ?? null), lm, clMap, null);
+    if (al_eq(sr, sym("fail"))) {
+      return sym("fail");
+    } else if ((al_truthy(tail(sr)) && (!nxt.has(head(wl))))) {
+      return sym("fail");
+    } else {
+      return xaFfiCstrMirReach(xaRevPrepend(
+        head(sr),
+        (al_truthy(tail(sr)) ? cons((nxt.get(head(wl)) ?? null), tail(wl)) : tail(wl))
+      ), bm, nxt, lm, clMap, bailBm, mapPut(seen, head(wl), true));
+    }
+  }
+}
+
+/** Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine. */
+// local
+function xaFfiCstrMarkBailBlks(blks: unknown, entry: unknown, bm: unknown): unknown {
+  if ((blks === null)) {
+    return bm;
+  } else {
+    const b = head(blks);
+    const lbl = head(b);
+    return xaFfiCstrMarkBailBlks(tail(blks), entry, (
+      ((!(al_equal(lbl, entry))) && al_truthy(xaFfiCstrMirBailBlkP(tail(b))))
+        ? mapPut(bm, lbl, true)
+        : bm
+    ));
+  }
+}
+
+/** Emit rewritten byte load (`movzx-rm8` when `idx` is nil, `movzx-rx8` when `idx` is a GPR) onto reversed `acc`. */
+// local
+function xaFfiCstrEmitByteLd(dst: unknown, base: unknown, idx: unknown, disp: unknown, onlyBor: unknown, hreg: unknown, pfx: unknown, cnt: unknown, rest: unknown, tails: unknown, acc: unknown): unknown {
+  const nd = al_wrap((disp - 14n));
+  if ((numberp(hreg) && al_equal(base, hreg))) {
+    const ld = ((idx === null) ? [38n, dst, base, nd] : ((nd === 0n) ? [40n, dst, base, idx] : [40n, dst, base, idx, nd]));
+    return cons(cnt, cons(ld, acc));
+  } else {
+    const ld = ((idx === null) ? [38n, dst, 11n, nd] : ((nd === 0n) ? [40n, dst, 11n, idx] : [40n, dst, 11n, idx, nd]));
+    const r11Ok = (al_equal(dst, 11n) ? true : xaFfiCstrRegDeadWl([rest], 11n, tails, new Map()));
+    if ((!al_truthy(r11Ok))) {
+      return sym("fail");
+    } else if (al_truthy(onlyBor)) {
+      return cons(al_wrap((cnt + 1n)), cons(ld, cons([2n, 11n, base, 14n], acc)));
+    } else if ((!(al_truthy(xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, new Map()))))) {
+      return sym("fail");
+    } else {
+      const lDn = (pfx + ("bd_" + al_str(cnt)));
+      return cons(
+        al_wrap((cnt + 1n)),
+        xaRevPrepend(
+          [
+            [2n, 11n, base, -2n],
+            [28n, 11n, 11n],
+            [2n, 11n, base, 14n],
+            [5n, "s", lDn],
+            [14n, 11n, base, 14n],
+            [0n, lDn],
+            ld
+          ],
+          acc
+        )
+      );
+    }
+  }
+}
+
+/**
+ * Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
+ * `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+ */
+// local
+function xaFfiCstrEmitInsts(xs: unknown, cfg: unknown, cnt: unknown, ub: unknown, dead: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return [acc, cnt, ub];
+  } else {
+    const lm = nth(0n, cfg);
+    const clMap = nth(1n, cfg);
+    const allowed = nth(2n, cfg);
+    const framedP = nth(3n, cfg);
+    const dropFr = nth(4n, cfg);
+    const onlyBor = nth(5n, cfg);
+    const hreg = nth(6n, cfg);
+    const lBail = nth(7n, cfg);
+    const pfx = nth(8n, cfg);
+    const tails = nth(9n, cfg);
+    const ins = head(xs);
+    const rest = tail(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (al_truthy(dead)) {
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
+    } else if (al_truthy(xaFfiCstrMirBailBlkP(xs))) {
+      return [cons([7n, lBail], acc), cnt, true];
+    } else if ((al_truthy(dropFr) &&
+      al_equal(op, 9n) &&
+      pairp(rest) &&
+      al_equal(head(rest), [1n, 4n, 5n]) &&
+      pairp(tail(rest)) &&
+      al_equal(nth(1n, rest), [19n, 5n]) &&
+      pairp(tail(tail(rest))) &&
+      al_equal(nth(2n, rest), [21n]))) {
+      const mp = xaFfiCstrMapCallee(nth(1n, ins), clMap);
+      if ((mp === null)) {
+        return sym("fail");
+      } else {
+        return xaFfiCstrEmitInsts(tail(tail(tail(rest))), cfg, cnt, ub, true, cons([7n, mp], acc));
+      }
+    } else if ((al_truthy(framedP) &&
+      al_equal(ins, [1n, 4n, 5n]) &&
+      pairp(rest) &&
+      al_equal(head(rest), [19n, 5n]) &&
+      pairp(tail(rest)))) {
+      const ex = nth(1n, rest);
+      const eop = (pairp(ex) ? head(ex) : null);
+      const acc1 = (al_truthy(dropFr) ? acc : cons([19n, 5n], cons([1n, 4n, 5n], acc)));
+      if (al_equal(eop, 21n)) {
+        return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons(ex, acc1));
+      } else if (al_equal(eop, 7n)) {
+        const mp = xaFfiCstrMapCallee(nth(1n, ex), clMap);
+        if ((mp === null)) {
+          return sym("fail");
+        } else {
+          return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons([7n, mp], acc1));
+        }
+      } else {
+        return sym("fail");
+      }
+    } else if (((!al_truthy(framedP)) && al_equal(op, 21n))) {
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons(ins, acc));
+    } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
+      const tg = nth(1n, ins);
+      if (lm.has(tg)) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, (lm.get(tg) ?? null)], acc));
+      } else if (((!al_truthy(framedP)) && (!(xaFfiCstrMapCallee(tg, clMap) === null)))) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, xaFfiCstrMapCallee(tg, clMap)], acc));
+      } else {
+        return sym("fail");
+      }
+    } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
+      if ((stringp(nth(1n, ins)) && lm.has(nth(2n, ins)))) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
+      } else {
+        return sym("fail");
+      }
+    } else if (al_equal(op, 9n)) {
+      const mp = xaFfiCstrMapCallee(nth(1n, ins), clMap);
+      if ((mp === null)) {
+        return sym("fail");
+      } else {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, true, null, cons([5n, "e", lBail], cons([10n, 0n, 15n], cons([9n, mp], acc))));
+      }
+    } else if (al_equal(op, 2n)) {
+      const d = nth(1n, ins);
+      const b = nth(2n, ins);
+      const disp = nth(3n, ins);
+      if ((al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+        numberp(disp) &&
+        ((al_truthy(framedP) && (!al_truthy(dropFr)) && al_equal(b, 5n) && (disp < 0n)) ||
+          (al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
+            (al_equal(disp, 6n) || (al_equal(d, b) && al_equal(b, hreg) && al_equal(disp, 14n))))))) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+      } else {
+        return sym("fail");
+      }
+    } else if (al_equal(op, 3n)) {
+      if ((al_truthy(framedP) &&
+        (!al_truthy(dropFr)) &&
+        al_equal(nth(1n, ins), 5n) &&
+        numberp(nth(2n, ins)) &&
+        (nth(2n, ins) < 0n) &&
+        al_truthy(xaFfiCstrRegOkP(nth(3n, ins), allowed)))) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+      } else {
+        return sym("fail");
+      }
+    } else if (al_equal(op, 142n)) {
+      if ((al_truthy(framedP) &&
+        (!al_truthy(dropFr)) &&
+        al_equal(nth(1n, ins), 5n) &&
+        numberp(nth(2n, ins)) &&
+        (nth(2n, ins) < 0n) &&
+        numberp(nth(3n, ins)))) {
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+      } else {
+        return sym("fail");
+      }
+    } else if (al_equal(op, 38n)) {
+      const d = nth(1n, ins);
+      const b = nth(2n, ins);
+      const disp = nth(3n, ins);
+      if ((al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
+        (!(al_equal(b, 11n))) &&
+        numberp(disp) &&
+        (disp >= 14n))) {
+        const br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
+        if (al_eq(br, sym("fail"))) {
+          return sym("fail");
+        } else {
+          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
+        }
+      } else {
+        return sym("fail");
+      }
+    } else if (al_equal(op, 40n)) {
+      const d = nth(1n, ins);
+      const b = nth(2n, ins);
+      const ix = nth(3n, ins);
+      const disp = (pairp(tail(tail(tail(tail(ins))))) ? nth(4n, ins) : 0n);
+      if ((al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(ix, allowed)) &&
+        (!(al_equal(b, 11n))) &&
+        (!(al_equal(ix, 11n))) &&
+        numberp(disp) &&
+        (disp >= 14n))) {
+        const br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
+        if (al_eq(br, sym("fail"))) {
+          return sym("fail");
+        } else {
+          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
+        }
+      } else {
+        return sym("fail");
+      }
+    } else if (al_truthy(xaFfiCstrAluOkP(ins, allowed))) {
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
+    } else {
+      return sym("fail");
+    }
+  }
+}
+
+/** Emit all reachable blocks of one cloned MIR function onto reversed `acc`, replacing bailout blocks with `jmp l-bail`. */
+// local
+function xaFfiCstrEmitBlks(blks: unknown, seen: unknown, bailBm: unknown, cfg: unknown, proIr: unknown, entry: unknown, cnt: unknown, ub: unknown, acc: unknown): unknown {
+  if ((blks === null)) {
+    return [acc, ub];
+  } else if (((seen.get(head(head(blks))) ?? null) === null)) {
+    return xaFfiCstrEmitBlks(tail(blks), seen, bailBm, cfg, proIr, entry, cnt, ub, acc);
+  } else {
+    const b = head(blks);
+    const lbl = head(b);
+    const lm = nth(0n, cfg);
+    const lBail = nth(7n, cfg);
+    const acc0 = cons([0n, (lm.get(lbl) ?? null)], acc);
+    const acc1 = (al_equal(lbl, entry) ? xaRevPrepend(proIr, acc0) : acc0);
+    if (al_truthy((bailBm.get(lbl) ?? null))) {
+      return xaFfiCstrEmitBlks(tail(blks), seen, bailBm, cfg, proIr, entry, cnt, true, cons([7n, lBail], acc1));
+    } else {
+      const r = xaFfiCstrEmitInsts(tail(b), cfg, cnt, ub, null, acc1);
+      if (al_eq(r, sym("fail"))) {
+        return sym("fail");
+      } else {
+        return xaFfiCstrEmitBlks(tail(blks), seen, bailBm, cfg, proIr, entry, nth(1n, r), nth(2n, r), nth(0n, r));
+      }
+    }
+  }
+}
+
+/** Append callee-saved restores `(mov r, [rbp + off])` onto reversed `acc`. */
+// local
+function xaFfiCstrRestoreCsaves(pairs: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return acc;
+  } else {
+    return xaFfiCstrRestoreCsaves(tail(pairs), cons([2n, head(head(pairs)), 5n, tail(head(pairs))], acc));
+  }
+}
+
+/** Verify and clone one x86-64 MIR function for the zero-copy `c-str` leaf closure; returns IR list or nil. */
+export function xaFfiCstrCloneOne(hlbl: unknown, uIr: unknown, clMap: unknown, onlyBor: unknown, cregs: unknown, lCl: unknown, pfx: unknown): unknown {
+  const ir = xaNormInsts(uIr);
+  const body0 = (
+    (pairp(ir) && al_equal(head(ir), [0n, hlbl]))
+      ? xaBeX64LeafStripGs224(xaBeX64LeafStripDbg(tail(ir), null), null)
+      : sym("fail")
+  );
+  const lm = (
+    al_eq(body0, sym("fail"))
+      ? sym("fail")
+      : xaBeX64LeafLabelMap(body0, hlbl, pfx, new Map(), new Map())
+  );
+  const sd = ((!(al_eq(lm, sym("fail")))) ? xaBeX64LeafStackChkP(body0) : null);
+  const body1 = (al_eq(lm, sym("fail")) ? sym("fail") : (al_truthy(sd) ? tail(tail(tail(body0))) : body0));
+  const tails0 = (al_eq(body1, sym("fail")) ? null : xaBeX64LeafLabelTails(body1, new Map()));
+  const sgOk = (
+    (!al_truthy(sd))
+      ? true
+      : (
+        al_truthy(xaFfiCstrFlagsDeadP(body1, xaBeX64LeafAllFlags(), tails0, new Map()))
+          ? xaFfiCstrRegDeadWl([body1], 11n, tails0, new Map())
+          : null
+      )
+  );
+  const pro = (
+    (al_eq(body1, sym("fail")) || (!al_truthy(sgOk)) || al_truthy(xaBeX64LeafRefsP(body1, hlbl)))
+      ? sym("fail")
+      : xaFfiCstrParsePrologue(body1)
+  );
+  if (al_eq(pro, sym("fail"))) {
+    return null;
+  } else {
+    const framedP = nth(0n, pro);
+    const saved = nth(1n, pro);
+    const proIr0 = nth(2n, pro);
+    const rest0 = nth(3n, pro);
+    const tails1 = xaBeX64LeafLabelTails(rest0, new Map());
+    const rest = ((cregs === null) ? rest0 : xaFfiCstrStripTag2(rest0, cregs, tails1, null));
+    const allowed = xaFfiCstrSavedRegs(saved, null);
+    const blks0 = xaBeX64LeafSplit(rest, hlbl, null, null);
+    const bm0 = xaBeX64LeafBlkMap(blks0, new Map());
+    const nxt0 = xaBeX64LeafNextMap(blks0, new Map());
+    const bailBm = xaFfiCstrMarkBailBlks(blks0, hlbl, new Map());
+    const seen = xaFfiCstrMirReach([hlbl], bm0, nxt0, lm, clMap, bailBm, new Map());
+    const dropFr = (
+      al_truthy(framedP)
+        ? (
+          (saved === null)
+            ? ((!(al_eq(seen, sym("fail")))) ? xaFfiCstrEmptyFrameOkP(blks0, seen, bailBm, clMap) : null)
+            : null
+        )
+        : null
+    );
+    const proIr = (al_truthy(dropFr) ? null : proIr0);
+    const hoist = (
+      (al_truthy(onlyBor) && (!(al_eq(seen, sym("fail")))))
+        ? xaFfiCstrFindHoist([7n, 6n, 2n, 1n, 8n, 9n], tail(head(blks0)), blks0, seen, bailBm, hlbl, lm)
+        : null
+    );
+    const hreg = ((hoist === null) ? null : nth(0n, hoist));
+    const blks = (
+      (hoist === null)
+        ? blks0
+        : cons(
+          cons(hlbl, xaAppendFast(nth(1n, hoist), cons([2n, hreg, hreg, 14n], nth(2n, hoist)))),
+          tail(blks0)
+        )
+    );
+    const lBail = (pfx + "bail");
+    const tails = xaBeX64LeafLabelTails(rest, new Map());
+    const cfg = [mapPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails];
+    const er = (
+      al_eq(seen, sym("fail"))
+        ? sym("fail")
+        : xaFfiCstrEmitBlks(blks, seen, bailBm, cfg, proIr, hlbl, 0n, null, null)
+    );
+    if (al_eq(er, sym("fail"))) {
+      return null;
+    } else {
+      const racc0 = nth(0n, er);
+      const ub = nth(1n, er);
+      const racc = (
+        (!al_truthy(ub))
+          ? racc0
+          : (() => {
+            const b0 = cons([4n, 0n, 15n], cons([0n, lBail], racc0));
+            if ((al_truthy(framedP) && (!al_truthy(dropFr)))) {
+              return cons([21n], cons([19n, 5n], cons([1n, 4n, 5n], xaFfiCstrRestoreCsaves(saved, b0))));
+            } else {
+              return cons([21n], b0);
+            }
+          })()
+      );
+      if (al_truthy(xaBeX64LeafEndsP(racc))) {
+        return reverse(racc);
+      } else {
+        return null;
+      }
+    }
+  }
 }
 

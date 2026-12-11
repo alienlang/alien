@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2986,9 +2986,9 @@ function xaAirH2lEmitF64Num(numOp, dst, facts, attrs, st) {
 
 /**
  * Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
- * fixnum convert or cold `rt_b_f64` + unbox).
+ * fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
  */
-function xaAirH2lEmitF64DynUnboxed(numOp, dst, st) {
+function xaAirH2lEmitF64DynUnboxedEx(numOp, dst, numOnlyP, st) {
   const src = xaAirH2lStSrc(st);
   const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [numOp], st);
   const w = head(wr);
@@ -3008,16 +3008,364 @@ function xaAirH2lEmitF64DynUnboxed(numOp, dst, st) {
   const cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr));
   const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cvr)], src), tail(cvr));
   const st4 = xaAirH2lOpenBlk(sblk, null, ["cold"], st3);
-  const bvr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64"], numOp], st4);
-  const uvr = xaAirH2lEmitFresh(
-    "f64",
-    "call.rt",
-    [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(bvr)]],
-    tail(bvr)
+  const uvr = (
+    al_truthy(numOnlyP)
+      ? xaAirH2lEmitFresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_from_i64_u"], numOp], st4)
+      : (() => {
+        const bvr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64"], numOp], st4);
+        return xaAirH2lEmitFresh(
+          "f64",
+          "call.rt",
+          [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(bvr)]],
+          tail(bvr)
+        );
+      })()
   );
   const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(uvr)], src), tail(uvr));
   const st6 = xaAirH2lOpenBlk(jblk, [[f_res, "f64", null]], null, st5);
   return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)));
+}
+
+/** Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`. */
+function xaAirH2lEmitF64DynUnboxed(numOp, dst, st) {
+  return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, null, st);
+}
+
+/**
+ * True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+ * `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+ */
+// local
+function xaAirH2lRtNumRetP(rtn) {
+  return (
+    al_equal(rtn, "rt_add2")
+      ? true
+      : (
+        al_equal(rtn, "rt_sub2")
+          ? true
+          : (
+            al_equal(rtn, "rt_mul2")
+              ? true
+              : (
+                al_equal(rtn, "rt_div2")
+                  ? true
+                  : (
+                    al_equal(rtn, "rt_mod2")
+                      ? true
+                      : (
+                        al_equal(rtn, "rt_neg")
+                          ? true
+                          : (
+                            al_equal(rtn, "rt_i64_to_val")
+                              ? true
+                              : (
+                                al_equal(rtn, "rt_u64_to_val")
+                                  ? true
+                                  : (
+                                    al_equal(rtn, "rt_w1d_i64_to_val")
+                                      ? true
+                                      : (
+                                        al_equal(rtn, "rt_w1d_u64_to_val")
+                                          ? true
+                                          : (
+                                            al_equal(rtn, "rt_b_i64_vec_ref")
+                                              ? true
+                                              : (
+                                                al_equal(rtn, "rt_b_i32_vec_ref")
+                                                  ? true
+                                                  : (
+                                                    al_equal(rtn, "rt_b_u8_vec_ref")
+                                                      ? true
+                                                      : (
+                                                        al_equal(rtn, "rt_b_f64_vec_ref")
+                                                          ? true
+                                                          : (
+                                                            al_equal(rtn, "rt_b_f32_vec_ref")
+                                                              ? true
+                                                              : (
+                                                                al_equal(rtn, "rt_b_int")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(rtn, "rt_b_f64_to_int")
+                                                                      ? true
+                                                                      : (
+                                                                        al_equal(rtn, "rt_b_f64")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(rtn, "rt_b_f64_i64")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(rtn, "rt_b_f64_add")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(rtn, "rt_b_f64_sub")
+                                                                                      ? true
+                                                                                      : (
+                                                                                        al_equal(rtn, "rt_b_f64_mul")
+                                                                                          ? true
+                                                                                          : (
+                                                                                            al_equal(rtn, "rt_b_f64_div")
+                                                                                              ? true
+                                                                                              : (
+                                                                                                al_equal(rtn, "rt_b_f64_sqrt")
+                                                                                                  ? true
+                                                                                                  : (
+                                                                                                    al_equal(rtn, "rt_b_f64_vec_sum")
+                                                                                                      ? true
+                                                                                                      : (
+                                                                                                        al_equal(rtn, "rt_b_f64_vec_dot")
+                                                                                                          ? true
+                                                                                                          : (
+                                                                                                            al_equal(rtn, "rt_b_i64_vec_sum")
+                                                                                                              ? true
+                                                                                                              : (
+                                                                                                                al_equal(rtn, "rt_b_i32_vec_sum")
+                                                                                                                  ? true
+                                                                                                                  : (
+                                                                                                                    al_equal(rtn, "rt_b_u8_vec_sum")
+                                                                                                                      ? true
+                                                                                                                      : (
+                                                                                                                        al_equal(rtn, "rt_b_bytes_byte")
+                                                                                                                          ? true
+                                                                                                                          : (
+                                                                                                                            al_equal(rtn, "rt_b_bytes_u16_at")
+                                                                                                                              ? true
+                                                                                                                              : (
+                                                                                                                                al_equal(rtn, "rt_b_bytes_u32_at")
+                                                                                                                                  ? true
+                                                                                                                                  : (
+                                                                                                                                    al_equal(rtn, "rt_b_bytes_u56_at")
+                                                                                                                                      ? true
+                                                                                                                                      : (
+                                                                                                                                        al_equal(rtn, "rt_b_bytes_u64_at")
+                                                                                                                                          ? true
+                                                                                                                                          : (
+                                                                                                                                            al_equal(rtn, "rt_b_bytes_i64_at")
+                                                                                                                                              ? true
+                                                                                                                                              : (
+                                                                                                                                                al_equal(rtn, "rt_b_length")
+                                                                                                                                                  ? true
+                                                                                                                                                  : (
+                                                                                                                                                    al_equal(rtn, "rt_b_len")
+                                                                                                                                                      ? true
+                                                                                                                                                      : (
+                                                                                                                                                        al_equal(rtn, "rt_b_string_length")
+                                                                                                                                                          ? true
+                                                                                                                                                          : (
+                                                                                                                                                            al_equal(rtn, "rt_b_vec_len")
+                                                                                                                                                              ? true
+                                                                                                                                                              : (
+                                                                                                                                                                al_equal(rtn, "rt_b_map_len")
+                                                                                                                                                                  ? true
+                                                                                                                                                                  : (
+                                                                                                                                                                    al_equal(rtn, "rt_b_slice_len")
+                                                                                                                                                                      ? true
+                                                                                                                                                                      : (
+                                                                                                                                                                        al_equal(rtn, "rt_b_char_code")
+                                                                                                                                                                          ? true
+                                                                                                                                                                          : (
+                                                                                                                                                                            al_equal(rtn, "rt_b_char_code_at")
+                                                                                                                                                                              ? true
+                                                                                                                                                                              : (
+                                                                                                                                                                                al_equal(rtn, "rt_b_i64_popcnt")
+                                                                                                                                                                                  ? true
+                                                                                                                                                                                  : (
+                                                                                                                                                                                    al_equal(rtn, "rt_b_i64_ctz")
+                                                                                                                                                                                      ? true
+                                                                                                                                                                                      : (
+                                                                                                                                                                                        al_equal(rtn, "rt_b_i64_clz")
+                                                                                                                                                                                          ? true
+                                                                                                                                                                                          : al_or(stringEqAt(rtn, 0n, "rt_b_fx"), () => stringEqAt(rtn, 0n, "rt_b_u64"))
+                                                                                                                                                                                      )
+                                                                                                                                                                                  )
+                                                                                                                                                                              )
+                                                                                                                                                                          )
+                                                                                                                                                                      )
+                                                                                                                                                                  )
+                                                                                                                                                              )
+                                                                                                                                                          )
+                                                                                                                                                      )
+                                                                                                                                                  )
+                                                                                                                                              )
+                                                                                                                                          )
+                                                                                                                                      )
+                                                                                                                                  )
+                                                                                                                              )
+                                                                                                                          )
+                                                                                                                      )
+                                                                                                                  )
+                                                                                                              )
+                                                                                                          )
+                                                                                                      )
+                                                                                                  )
+                                                                                              )
+                                                                                          )
+                                                                                      )
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  );
+}
+
+/** Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`). */
+// local
+function xaAirH2lPhiEdgesNumP(ops, bname, pos, valtbl, blocks, kmap, fuel, seenAny) {
+  if ((ops === null)) {
+    return seenAny;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("blk-ref")) && al_equal(xaAirVOpArg1(head(ops)), bname))) {
+    const ea = xaAirVOpArg2(head(ops));
+    if (((pos < xaListLen(ea)) && al_truthy(xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel)))) {
+      return xaAirH2lPhiEdgesNumP(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, true);
+    } else {
+      return sym("fail");
+    }
+  } else if (al_eq(xaAirVOpTag(head(ops)), sym("sw-arm"))) {
+    return xaAirH2lPhiEdgesNumP(cons(nth(2n, head(ops)), tail(ops)), bname, pos, valtbl, blocks, kmap, fuel, seenAny);
+  } else {
+    return xaAirH2lPhiEdgesNumP(tail(ops), bname, pos, valtbl, blocks, kmap, fuel, seenAny);
+  }
+}
+
+/** Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`. */
+// local
+function xaAirH2lPhiBlksNumP(blocks, b, nb, bname, pos, valtbl, kmap, fuel, seenAny) {
+  if ((b >= nb)) {
+    return seenAny;
+  } else {
+    const tm = xaAirBlkTerm(al_vec_ref(blocks, b));
+    const r = (
+      (tm === null)
+        ? seenAny
+        : xaAirH2lPhiEdgesNumP(xaAirTermArgs(tm), bname, pos, valtbl, blocks, kmap, fuel, seenAny)
+    );
+    if (al_eq(r, sym("fail"))) {
+      return null;
+    } else {
+      return xaAirH2lPhiBlksNumP(blocks, al_wrap((b + 1n)), nb, bname, pos, valtbl, kmap, fuel, r);
+    }
+  }
+}
+
+/** Return 0-based index of parameter `vn` in `bparams`, or -1 if absent. */
+// local
+function xaAirH2lBparamPos(bparams, vn, i) {
+  if ((bparams === null)) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(bparams)), vn)) {
+    return i;
+  } else {
+    return xaAirH2lBparamPos(tail(bparams), vn, al_wrap((i + 1n)));
+  }
+}
+
+/** True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string). */
+// local
+function xaAirH2lOpIsNumP(opnd, valtbl, blocks, kmap, fuel) {
+  const tg = xaAirVOpTag(opnd);
+  if ((al_eq(tg, sym("imm-i")) || al_eq(tg, sym("imm-f")))) {
+    return true;
+  } else if ((!(al_eq(tg, sym("var"))))) {
+    return null;
+  } else {
+    const vn = xaAirVOpArg1(opnd);
+    const km = ((kmap === null) ? null : (kmap.get(vn) ?? null));
+    const ve = xaAirVValEntry(vn, valtbl);
+    if ((al_equal(km, "fix") || al_equal(km, "f64") || al_equal(km, "bigint"))) {
+      return true;
+    } else if ((ve === null)) {
+      return null;
+    } else if (al_truthy((() => {
+      const kk = xaAirH2lOpKnownKind(opnd, kmap, valtbl, blocks);
+      return (
+        al_equal(kk, "fix")
+          ? true
+          : (
+            al_equal(kk, "f64")
+              ? true
+              : (al_equal(kk, "bigint") ? true : xaAirVHasFactP(nth(2n, ve), "fix"))
+          )
+      );
+    })())) {
+      return true;
+    } else if ((numberp(nth(3n, ve)) &&
+      (nth(3n, ve) >= 0n) &&
+      numberp(nth(4n, ve)) &&
+      (nth(4n, ve) >= 0n) &&
+      (!(blocks === null)) &&
+      (nth(3n, ve) < al_len(blocks)))) {
+      const ins = al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, nth(3n, ve))), nth(4n, ve));
+      const op = al_str(xaAirInstOp(ins));
+      const ias = xaAirInstArgs(ins);
+      if ((al_equal(op, "h.add") ||
+        al_equal(op, "h.sub") ||
+        al_equal(op, "h.mul") ||
+        al_equal(op, "h.div") ||
+        al_equal(op, "h.mod") ||
+        al_equal(op, "h.f64.box") ||
+        al_equal(op, "l.fix.word") ||
+        al_truthy(stringEqAt(op, 0n, "h.fx.")))) {
+        return true;
+      } else if ((al_equal(op, "h.const") &&
+        pairp(ias) &&
+        (al_eq(xaAirVOpTag(head(ias)), sym("imm-i")) || al_eq(xaAirVOpTag(head(ias)), sym("imm-f"))))) {
+        return true;
+      } else if ((al_equal(op, "call.rt") && pairp(ias) && al_eq(xaAirVOpTag(head(ias)), sym("imm-sym")))) {
+        return xaAirH2lRtNumRetP(al_str(xaAirVOpArg1(head(ias))));
+      } else if ((al_equal(op, "l.select") && (fuel > 0n) && (xaListLen(ias) === 3n))) {
+        return xaAirH2lSelectNumP(nth(1n, ias), nth(2n, ias), valtbl, blocks, kmap, al_wrap((fuel - 1n)));
+      } else if (((al_equal(op, "h.refine") || al_equal(op, "h.check")) && (fuel > 0n) && pairp(ias))) {
+        return xaAirH2lOpIsNumP((al_equal(op, "h.check") ? nth(1n, ias) : nth(0n, ias)), valtbl, blocks, kmap, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if (((fuel > 0n) &&
+      numberp(nth(3n, ve)) &&
+      (nth(3n, ve) > 0n) &&
+      (nth(4n, ve) < 0n) &&
+      (!(blocks === null)) &&
+      (nth(3n, ve) < al_len(blocks)))) {
+      const blk = al_vec_ref(blocks, nth(3n, ve));
+      const pos = xaAirH2lBparamPos(xaAirBlkParams(blk), vn, 0n);
+      return (
+        (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))))
+          ? (
+            (pos >= 0n)
+              ? xaAirH2lPhiBlksNumP(blocks, 0n, al_len(blocks), xaAirBlkName(blk), pos, valtbl, kmap, al_wrap((fuel - 1n)), null)
+              : null
+          )
+          : null
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only). */
+// local
+function xaAirH2lSelectNumP(a, b, valtbl, blocks, kmap, fuel) {
+  return (
+    al_truthy(xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel))
+      ? xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel)
+      : null
+  );
 }
 
 /**
@@ -3291,12 +3639,15 @@ function xaAirH2lCheckKnownP(kind, xOp, kmap) {
 
 /** Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim. */
 function xaAirH2lInst(ins, valtbl, blocks, st) {
-  const dsts = xaAirInstDsts(ins);
-  const op0 = xaAirInstOp(ins);
+  const isv = vecp(ins);
+  const dsts = (al_truthy(isv) ? al_vec_ref(ins, 1n) : xaAirInstDsts(ins));
+  const op0 = (al_truthy(isv) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
   const op = (stringp(op0) ? op0 : al_str(op0));
-  const src = xaAirInstSrc(ins);
-  const st0 = xaAirH2lStSetSrc(st, src);
-  const action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0));
+  const src = (al_truthy(isv) ? al_vec_ref(ins, 5n) : xaAirInstSrc(ins));
+  const c0st = al_vec_ref(st, 5n);
+  const st0 = (al_eq(al_vec_ref(c0st, 3n), src) ? st : xaAirH2lStSetSrc(st, src));
+  const vs = xaAirH2lStVs(st0);
+  const action = ((vs === null) ? null : xaAirH2lVsAction(dsts, vs));
   if (al_eq(action, sym("skip"))) {
     return st0;
   } else if ((!(action === null))) {
@@ -3309,35 +3660,60 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
       st0
     );
   } else {
-    const origArgs = xaAirInstArgs(ins);
-    const subst = xaAirH2lStSubst(st0);
+    const origArgs = (al_truthy(isv) ? al_vec_ref(ins, 3n) : xaAirInstArgs(ins));
+    const subst = al_vec_ref(al_vec_ref(st0, 5n), 2n);
     const args = (
       ((origArgs === null) || (al_len(subst) === 0n))
         ? origArgs
         : xaAirH2lSubstScan(origArgs, origArgs, subst)
     );
-    if (al_equal(op, "h.const")) {
-      return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0));
-    } else if ((al_equal(op, "call") &&
-      (!(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0) === null)))) {
-      return xaAirH2lLowerGetOr(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0), dsts, args, xaAirInstAttrs(ins), st0);
-    } else if ((al_truthy(stringEqAt(op, 0n, "l.")) || al_equal(op, "call") || al_equal(op, "call.clo"))) {
-      const a0 = xaAirInstAttrs(ins);
-      const a1 = (
-        (al_equal(op, "call") && (!(xaAirVGetAttr(a0, "bmask") === null)))
-          ? xaAirH2lDropAttr(a0, "bmask")
-          : a0
-      );
+    const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
+    if (((c0 === 104n) && al_equal(op, "h.const"))) {
+      const st1 = xaAirH2lEmitInst(ins, st0);
+      if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-data")))) {
+        return xaAirH2lF64ConstRaw(dsts, args, st1);
+      } else {
+        return st1;
+      }
+    } else if (((c0 === 99n) && al_equal(op, "call"))) {
+      const a0 = (al_truthy(isv) ? al_vec_ref(ins, 6n) : xaAirInstAttrs(ins));
+      const gc = xaAirH2lGetorCallee(args, dsts, a0, valtbl, blocks, st0);
+      if ((!(gc === null))) {
+        return xaAirH2lLowerGetOr(gc, dsts, args, a0, st0);
+      } else {
+        const a1 = (
+          ((!(a0 === null)) && (!(xaAirVGetAttr(a0, "bmask") === null)))
+            ? xaAirH2lDropAttr(a0, "bmask")
+            : a0
+        );
+        return xaAirH2lEmitInst(
+          (
+            (al_eq(args, origArgs) && al_eq(a1, a0))
+              ? ins
+              : xaAirMkInst(dsts, op0, args, (al_truthy(isv) ? al_vec_ref(ins, 4n) : xaAirInstFacts(ins)), src, a1)
+          ),
+          st0
+        );
+      }
+    } else if ((((c0 === 108n) && al_truthy(stringEqAt(op, 0n, "l."))) ||
+      ((c0 === 99n) && al_equal(op, "call.clo")))) {
       return xaAirH2lEmitInst(
         (
-          (al_eq(args, origArgs) && al_eq(a1, a0))
+          al_eq(args, origArgs)
             ? ins
-            : xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1)
+            : xaAirMkInst(
+              dsts,
+              op0,
+              args,
+              (al_truthy(isv) ? al_vec_ref(ins, 4n) : xaAirInstFacts(ins)),
+              src,
+              (al_truthy(isv) ? al_vec_ref(ins, 6n) : xaAirInstAttrs(ins))
+            )
         ),
         st0
       );
     } else {
-      return xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, xaAirInstFacts(ins), src, xaAirInstAttrs(ins), subst, valtbl, blocks, st0);
+      return xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, (al_truthy(isv) ? al_vec_ref(ins, 4n) : xaAirInstFacts(ins)), src, (al_truthy(isv) ? al_vec_ref(ins, 6n) : xaAirInstAttrs(ins)), subst, valtbl, blocks, st0);
     }
   }
 }
@@ -4053,21 +4429,38 @@ function xaAirH2lLowerRtNumber(ins, dsts, origArgs, args, facts, src, attrs, val
       (!(xaAirH2lLookupUnboxedF64(nth(1n, args), st0) === null)) ||
       al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"))))) {
     return xaAirH2lEmitF64ToInt(cname, nth(1n, args), xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"), dst, st0);
-  } else if ((al_equal(cname, "rt_b_f64") &&
+  } else if (((al_equal(cname, "rt_b_f64") || al_equal(cname, "rt_b_f64_i64")) &&
     (xaListLen(args) === 2n) &&
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
     const bConst = xaAirH2lConstFixnum(nth(1n, args), valtbl, blocks);
     const kfix1 = ((!(bConst === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks));
+    const uvf = xaAirH2lLookupUnboxedF64(nth(1n, args), st0);
+    const kf64 = ((!(uvf === null)) ? true : xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"));
     const nonStr = (
       al_bool((!(al_truthy(xaAirH2lOpMayBeKindP(nth(1n, origArgs), kmap, valtbl, blocks, "string"))))) ||
       al_bool((!(al_truthy(xaAirH2lOpMayBeKindP(nth(1n, args), kmap, valtbl, blocks, "string")))))
     );
+    const numP = (
+      al_equal(cname, "rt_b_f64_i64")
+        ? true
+        : (
+          al_truthy(nonStr)
+            ? nonStr
+            : al_or(
+              xaAirH2lOpIsNumP(nth(1n, origArgs), valtbl, blocks, kmap, 3n),
+              () => xaAirH2lOpIsNumP(nth(1n, args), valtbl, blocks, kmap, 3n)
+            )
+        )
+    );
     if (al_truthy(kfix1)) {
       return xaAirH2lEmitF64FromFix(nth(1n, args), bConst, dst, facts, attrs, st0);
-    } else if (al_truthy(nonStr)) {
-      return xaAirH2lEmitF64Num(nth(1n, args), dst, facts, attrs, st0);
+    } else if (al_truthy(kf64)) {
+      const fr = xaAirH2lUnboxF64Chk(nth(1n, args), true, null, src, st0);
+      return tail(xaAirH2lBoxF64To(head(fr), dst, facts, attrs, tail(fr)));
     } else if (((!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st0))))) {
-      return xaAirH2lEmitF64DynUnboxed(nth(1n, args), dst, st0);
+      return xaAirH2lEmitF64DynUnboxedEx(nth(1n, args), dst, numP, st0);
+    } else if (al_truthy(numP)) {
+      return xaAirH2lEmitF64Num(nth(1n, args), dst, facts, attrs, st0);
     } else {
       return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0);
     }

@@ -5378,9 +5378,10 @@ xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
             Sp = xa_be_wasm_seed_params(Fps, Eps, 0, #{}, #{}),
             Al = xa_be_wasm_assign_locals(Blks, 0, Nb, al_car(Sp), al_cdr(Sp), Np, nil),
             Ntemp = case (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(3, Al))) orelse
-                al_truthy(xa_be_wasm_fn_has_sdot_p(Blks, 0, Nb))) of
-                true -> 16;
-                false -> 14
+                al_truthy(xa_be_wasm_fn_has_sdot_p(Blks, 0, Nb)) orelse
+                al_truthy(xa_be_wasm_fn_has_f64_loadx_p(Blks, 0, Nb))) of
+                true -> 21;
+                false -> 17
             end,
             xa_be_wasm_native_reserve(al_wrap((Np + al_wrap((Ntemp + xa_list_len(al_nth(3, Al)))))))
     end,

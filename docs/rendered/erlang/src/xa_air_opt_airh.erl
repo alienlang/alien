@@ -320,6 +320,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
     case (not al_null(xa_air_rt_simd_fact(Rtn))) of
         true -> xa_air_rt_simd_fact(Rtn);
         false -> case ((Rtn =:= "rt_b_f64") orelse
+            (Rtn =:= "rt_b_f64_i64") orelse
             (Rtn =:= "rt_b_f64_add") orelse
             (Rtn =:= "rt_b_f64_sub") orelse
             (Rtn =:= "rt_b_f64_mul") orelse
@@ -1184,7 +1185,7 @@ xa_air_opt_h_enrich_consumer(Opstr, Args, Attrs, Fm) ->
                                 false -> A1
                             end,
                             [A2];
-                            false -> case ((Rtn =:= "rt_b_f64") orelse (Rtn =:= "rt_b_f64_to_str")) of
+                            false -> case ((Rtn =:= "rt_b_f64") orelse (Rtn =:= "rt_b_f64_i64") orelse (Rtn =:= "rt_b_f64_to_str")) of
                                 true -> case al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(1, Args), Fm), "fix")) of
                                     true -> [xa_air_opt_attrs_set(Attrs, "k1", "fix")];
                                     false -> nil
@@ -3296,16 +3297,24 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
             Nrets = xa_list_len(xa_air_fn_rets(Fn)),
             PureP = (xa_air_fn_caps(Fn) =:= 0),
             CompactP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact"),
+            SizeP = case CompactP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size")
+            end,
             MaxInsts = case al_truthy(CompactP) of
                 true -> 10;
-                false -> case al_truthy(PureP) of
-                    true -> case (Nrets > 1) of
-                        true -> 64;
-                        false -> 720
-                    end;
-                    false -> case (Nrets > 1) of
-                        true -> 160;
-                        false -> 180
+                false -> case al_truthy(SizeP) of
+                    true -> 12;
+                    false -> case al_truthy(PureP) of
+                        true -> case (Nrets > 1) of
+                            true -> 64;
+                            false -> 720
+                        end;
+                        false -> case (Nrets > 1) of
+                            true -> 160;
+                            false -> 180
+                        end
                     end
                 end
             end,
@@ -3318,11 +3327,13 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                     true ->
                         case (al_len(Insts) =< case al_truthy(CompactP) of
                             true -> 10;
-                            false ->
-                                case al_truthy(PureP) of
-                                    true -> 20;
+                            false -> case al_truthy(SizeP) of
+                                true -> 12;
+                                false -> case al_truthy(PureP) of
+                                    true -> 120;
                                     false -> 40
                                 end
+                            end
                         end) of
                             true ->
                                 case al_truthy(xa_air_opt_h_inline_term_ok_p(Term, Nrets, Dk1, nil, xa_air_fn_name(Fn))) of
@@ -3342,7 +3353,8 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                         end;
                     false -> nil
                 end;
-                false -> case ((Nb >= 2) andalso
+                false -> case ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size"))) andalso
+                    (Nb >= 2) andalso
                     (Nrets =< 4) andalso
                     al_truthy(case al_truthy(CompactP) of
                         true -> (Nb =< 3);
@@ -5445,9 +5457,11 @@ xa_air_opt_h_inline_mod(Hmod) ->
                             xa_air_w13b_promote_mod(
                                 xa_air_ipa_ret_sroa(
                                     xa_air_opt_h_inline_leaf_loops_fns(
-                                        xa_air_opt_h_inline_local_fns(
-                                            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
-                                            DataKinds
+                                        xa_air_ipa_spec_fixnum(
+                                            xa_air_opt_h_inline_local_fns(
+                                                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                                                DataKinds
+                                            )
                                         ),
                                         DataKinds
                                     ),

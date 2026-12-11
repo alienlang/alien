@@ -485,6 +485,7 @@ private fun xavAmirRtCoreAllowP(lbl: String): Boolean {
                     lbl == "rt_f64_box_slow" ||
                     lbl == "rt_f64_to_str_raw" ||
                     lbl == "rt_f64_unbox" ||
+                    lbl == "rt_f64_from_i64_u" ||
                     lbl == "rt_fma_soft_f64" ||
                     lbl == "rt_fma_soft_f32" ||
                     lbl == "rt_fmsub_soft_f64" ||
@@ -1307,6 +1308,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_f64_vecp" ||
                     nm == "rt_b_f32_vecp" ||
                     nm == "rt_b_f64" ||
+                    nm == "rt_b_f64_i64" ||
                     nm == "rt_b_f64_to_int" ||
                     nm == "rt_b_f64_to_str" ||
                     nm == "rt_b_f64_sqrt" ||
@@ -2297,6 +2299,7 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_w1d_i64_to_val" ||
             tgt == "rt_w1d_val_to_low_u64" ||
             tgt == "rt_f64_unbox" ||
+            tgt == "rt_f64_from_i64_u" ||
             tgt == "rt_i64_to_val" ||
             tgt == "rt_u64_to_val" ||
             tgt == "rt_val_to_i64" ||
@@ -2540,6 +2543,7 @@ private fun xavAmirRtValArgN(tgt: String): Long {
             tgt == "rt_w1d_val_to_low_u64" ||
             tgt == "rt_neg" ||
             tgt == "rt_f64_unbox" ||
+            tgt == "rt_f64_from_i64_u" ||
             tgt == "rt_val_to_i64" ||
             tgt == "rt_val_to_raw_i64" ||
             tgt == "rt_fbip_reverse") -> {

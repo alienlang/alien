@@ -1,8 +1,19 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -2509,4 +2520,508 @@ def xa_be_wasm_r5_media_leaf_rec(nm):
         return xa_r5w_vp8_lpf_rec()
     else:
         return None
+
+# True when any instruction in `insts[i..n)` is an `f64` `l.loadx` (candidates for SIMD128 f64x2 pre-loop).
+# local
+def xa_be_wasm_blk_has_f64_loadx_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (al_equal(str(xa_air_inst_op(ins)), "l.loadx") and
+            pairp(ds) and
+            al_equal(str(xa_air_v_dst_type(head(ds))), "f64")):
+            return True
+        else:
+            return xa_be_wasm_blk_has_f64_loadx_p(insts, al_wrap((i + 1)), n)
+
+# True when any block in `blks[bi..nb)` contains an `f64` `l.loadx`.
+def xa_be_wasm_fn_has_f64_loadx_p(blks, bi, nb):
+    if (bi >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        if al_truthy(xa_be_wasm_blk_has_f64_loadx_p(insts, 0, xa_air_v_ninsts(insts))):
+            return True
+        else:
+            return xa_be_wasm_fn_has_f64_loadx_p(blks, al_wrap((bi + 1)), nb)
+
+# True when block named `bnm` in `blks[0..nb)` is a 0-inst block returning `(var iv-nm)` directly.
+# local
+def xa_be_wasm_f64x2_ret_iv_blk_p(blks, i, nb, bnm, iv_nm):
+    if (i >= nb):
+        return None
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        if al_equal(str(xa_air_blk_name(b)), bnm):
+            tm = xa_air_blk_term(b)
+            return (
+                al_bool(al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b)), 0)) and
+                (
+                    al_bool((not (tm is None))) and
+                    (
+                        al_equal(str(xa_air_term_op(tm)), "ret") and
+                        (
+                            al_bool(al_num_eq(xa_list_len(xa_air_term_args(tm)), 1)) and
+                            (
+                                al_eq(xa_air_v_op_tag(head(xa_air_term_args(tm))), sym("var")) and
+                                al_equal(str(xa_air_v_op_arg1(head(xa_air_term_args(tm)))), iv_nm)
+                            )
+                        )
+                    )
+                )
+            )
+        else:
+            return xa_be_wasm_f64x2_ret_iv_blk_p(blks, al_wrap((i + 1)), nb, bnm, iv_nm)
+
+# True when `ins` matches `(= (d f64) (l.loadx (type f64) base iv (i 1) (i off)))` with `iv` matching `iv-nm` and `base` in `bm`.
+# local
+def xa_be_wasm_f64x2_ld_p(ins, iv_nm, bm):
+    op = str(xa_air_inst_op(ins))
+    as_ = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    if (al_equal(op, "l.loadx") and
+        pairp(ds) and
+        al_equal(str(xa_air_v_dst_type(head(ds))), "f64") and
+        al_num_eq(xa_list_len(as_), 5) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and
+        al_eq(xa_air_v_op_tag(nth(2, as_)), sym("var")) and
+        al_equal(str(xa_air_v_op_arg1(nth(2, as_))), iv_nm) and
+        al_eq(xa_air_v_op_tag(nth(3, as_)), sym("imm-i")) and
+        al_num_eq(xa_air_v_op_arg1(nth(3, as_)), 1) and
+        al_eq(xa_air_v_op_tag(nth(4, as_)), sym("imm-i")) and
+        (xa_air_v_op_arg1(nth(4, as_)) >= 0)):
+        bnm = str(xa_air_v_op_arg1(nth(1, as_)))
+        bloc = bm.get(bnm)
+        if (bloc is None):
+            return None
+        else:
+            return [str(xa_air_v_dst_name(head(ds))), bloc, xa_air_v_op_arg1(nth(4, as_))]
+    else:
+        return None
+
+# True when `ins` matches `(= (d f64) (l.fsub (var src-nm) (var rhs)))` returning `(dst-nm . rhs-op)`.
+# local
+def xa_be_wasm_f64x2_sub_p(ins, src_nm):
+    as_ = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    if (al_equal(str(xa_air_inst_op(ins)), "l.fsub") and
+        pairp(ds) and
+        al_num_eq(xa_list_len(as_), 2) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+        al_equal(str(xa_air_v_op_arg1(nth(0, as_))), src_nm) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))):
+        return cons(str(xa_air_v_dst_name(head(ds))), nth(1, as_))
+    else:
+        return None
+
+# True when `ins` matches `(= (d f64) (l.fmul (var v) (var v)))` returning `dst-nm`.
+# local
+def xa_be_wasm_f64x2_sq_p(ins, vnm):
+    as_ = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    if (al_equal(str(xa_air_inst_op(ins)), "l.fmul") and
+        pairp(ds) and
+        al_num_eq(xa_list_len(as_), 2) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+        al_equal(str(xa_air_v_op_arg1(nth(0, as_))), vnm) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and
+        al_equal(str(xa_air_v_op_arg1(nth(1, as_))), vnm)):
+        return str(xa_air_v_dst_name(head(ds)))
+    else:
+        return None
+
+# Verify `b2`'s `jump b0` args: `iv-nm` receives `step-dst`, and every other `b0` param is passed unchanged to itself.
+# local
+def xa_be_wasm_f64x2_b2_args_ok_p(bps, jargs, iv_nm, step_dst):
+    if ((bps is None) and (jargs is None)):
+        return True
+    elif ((bps is None) or (jargs is None)):
+        return None
+    else:
+        pnm = str(xa_air_v_param_name(head(bps)))
+        a = head(jargs)
+        want = (step_dst if al_equal(pnm, iv_nm) else pnm)
+        if (al_eq(xa_air_v_op_tag(a), sym("var")) and al_equal(str(xa_air_v_op_arg1(a)), want)):
+            return xa_be_wasm_f64x2_b2_args_ok_p(tail(bps), tail(jargs), iv_nm, step_dst)
+        else:
+            return None
+
+# True when variable name `vnm` is not defined by any instruction in `insts[i..n)`.
+# local
+def xa_be_wasm_f64x2_not_def_in_p(vnm, insts, i, n):
+    if (i >= n):
+        return True
+    else:
+        ds = xa_air_inst_dsts(xa_air_v_inst_at(insts, i))
+        if (pairp(ds) and al_equal(str(xa_air_v_dst_name(head(ds))), vnm)):
+            return None
+        else:
+            return xa_be_wasm_f64x2_not_def_in_p(vnm, insts, al_wrap((i + 1)), n)
+
+# True when `op` is a loop-invariant variable (not `iv-nm` and not defined in `b0`, `b1`, or `b2`).
+# local
+def xa_be_wasm_f64x2_inv_var_p(op, iv_nm, i0, n0, i1, n1, i2, n2):
+    if (not al_eq(xa_air_v_op_tag(op), sym("var"))):
+        return None
+    else:
+        nm = str(xa_air_v_op_arg1(op))
+        return (
+            (
+                (
+                    xa_be_wasm_f64x2_not_def_in_p(nm, i2, 0, n2)
+                    if al_truthy(xa_be_wasm_f64x2_not_def_in_p(nm, i1, 0, n1))
+                    else None
+                )
+                if al_truthy(xa_be_wasm_f64x2_not_def_in_p(nm, i0, 0, n0))
+                else None
+            )
+            if (not al_equal(nm, iv_nm))
+            else None
+        )
+
+# Match canonical 3-block read-only early-exit 2D f64 distance search loop `bi..bi+2` safe for f64x2 SIMD128 pre-loop.
+# Returns `(list iv-loc end-op bx-loc by-loc off xi-op yi-op thr-op dir-ret)` or nil.
+def xa_be_wasm_f64x2_match_dist(blks, bi, le, iv_sym, bm, fx):
+    if ((not al_num_eq(al_wrap((le - bi)), 2)) or (iv_sym is None) or (bm is None)):
+        return None
+    else:
+        iv_nm = str(iv_sym)
+        iv_loc = fx.get("loc").get(iv_nm)
+        iv_slot = fx.get("slots").get(iv_nm)
+        b0 = xa_air_v_blk_at(blks, bi)
+        b1 = xa_air_v_blk_at(blks, al_wrap((bi + 1)))
+        b2 = xa_air_v_blk_at(blks, al_wrap((bi + 2)))
+        i0 = xa_air_blk_insts(b0)
+        n0 = xa_air_v_ninsts(i0)
+        i1 = xa_air_blk_insts(b1)
+        n1 = xa_air_v_ninsts(i1)
+        i2 = xa_air_blk_insts(b2)
+        n2 = xa_air_v_ninsts(i2)
+        t0 = xa_air_blk_term(b0)
+        t1 = xa_air_blk_term(b1)
+        t2 = xa_air_blk_term(b2)
+        if ((iv_loc is None) or
+            (not (iv_slot is None)) or
+            (n0 < 2) or
+            (n0 > 3) or
+            (not al_num_eq(n1, 8)) or
+            (n2 < 1) or
+            (n2 > 2) or
+            (not al_equal(str(xa_air_term_op(t0)), "br")) or
+            (not al_equal(str(xa_air_term_op(t1)), "br")) or
+            (not al_equal(str(xa_air_term_op(t2)), "jump"))):
+            return None
+        else:
+            in00 = xa_air_v_inst_at(i0, 0)
+            ivb_ok = (
+                al_equal(str(xa_air_inst_op(in00)), "l.val.bits") and
+                (
+                    al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in00))), sym("var")) and
+                    al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in00)))), iv_nm)
+                )
+            )
+            ivb_nm = (str(xa_air_v_dst_name(head(xa_air_inst_dsts(in00)))) if al_truthy(ivb_ok) else "")
+            in0c = xa_air_v_inst_at(i0, al_wrap((n0 - 1)))
+            end_r = (
+                (
+                    lambda in01:
+                        (
+                            lambda eok:
+                                (
+                                    lambda enm:
+                                        (
+                                            nth(0, xa_air_inst_args(in01))
+                                            if (al_truthy(eok) and
+                                                al_equal(str(xa_air_inst_op(in0c)), "l.lt") and
+                                                al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in0c))), sym("var")) and
+                                                al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in0c)))), ivb_nm) and
+                                                al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in0c))), sym("var")) and
+                                                al_equal(str(xa_air_v_op_arg1(nth(1, xa_air_inst_args(in0c)))), enm))
+                                            else None
+                                        )
+                                )((str(xa_air_v_dst_name(head(xa_air_inst_dsts(in01)))) if al_truthy(eok) else ""))
+                        )(al_equal(str(xa_air_inst_op(in01)), "l.val.bits"))
+                )(xa_air_v_inst_at(i0, 1))
+                if al_num_eq(n0, 3)
+                else (
+                    nth(1, xa_air_inst_args(in0c))
+                    if (al_equal(str(xa_air_inst_op(in0c)), "l.lt") and
+                        al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in0c))), sym("var")) and
+                        al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in0c)))), ivb_nm) and
+                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in0c))), sym("imm-i")))
+                    else None
+                )
+            )
+            cmp0_ok = (al_bool((not (end_r is None))) if al_truthy(ivb_ok) else None)
+            end_op = end_r
+            b0_thn = str(xa_air_v_op_arg1(nth(1, xa_air_term_args(t0))))
+            b1_els = str(xa_air_v_op_arg1(nth(2, xa_air_term_args(t1))))
+            b2_tgt = str(xa_air_v_op_arg1(nth(0, xa_air_term_args(t2))))
+            ld0 = (xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(i1, 0), ivb_nm, bm) if al_truthy(cmp0_ok) else None)
+            sub0 = (None if (ld0 is None) else xa_be_wasm_f64x2_sub_p(xa_air_v_inst_at(i1, 1), nth(0, ld0)))
+            ld1 = (None if (sub0 is None) else xa_be_wasm_f64x2_ld_p(xa_air_v_inst_at(i1, 2), ivb_nm, bm))
+            sub1 = (None if (ld1 is None) else xa_be_wasm_f64x2_sub_p(xa_air_v_inst_at(i1, 3), nth(0, ld1)))
+            sq0 = (None if (sub1 is None) else xa_be_wasm_f64x2_sq_p(xa_air_v_inst_at(i1, 4), head(sub0)))
+            sq1 = (None if (sq0 is None) else xa_be_wasm_f64x2_sq_p(xa_air_v_inst_at(i1, 5), head(sub1)))
+            in16 = xa_air_v_inst_at(i1, 6)
+            in17 = xa_air_v_inst_at(i1, 7)
+            add_ok = (
+                al_bool((not (sq1 is None))) and
+                (
+                    al_equal(str(xa_air_inst_op(in16)), "l.fadd") and
+                    (
+                        al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in16))), sym("var")) and
+                        (
+                            al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in16)))), sq0) and
+                            (
+                                al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in16))), sym("var")) and
+                                al_equal(str(xa_air_v_op_arg1(nth(1, xa_air_inst_args(in16)))), sq1)
+                            )
+                        )
+                    )
+                )
+            )
+            sum_nm = (str(xa_air_v_dst_name(head(xa_air_inst_dsts(in16)))) if al_truthy(add_ok) else "")
+            fcmp_ok = (
+                (
+                    al_equal(str(xa_air_inst_op(in17)), "l.fcmp") and
+                    (
+                        al_bool(al_num_eq(xa_list_len(xa_air_inst_args(in17)), 3)) and
+                        (
+                            al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in17)))), "olt") and
+                            (
+                                al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in17))), sym("var")) and
+                                (
+                                    al_equal(str(xa_air_v_op_arg1(nth(1, xa_air_inst_args(in17)))), sum_nm) and
+                                    al_eq(xa_air_v_op_tag(nth(2, xa_air_inst_args(in17))), sym("var"))
+                                )
+                            )
+                        )
+                    )
+                )
+                if al_truthy(add_ok)
+                else None
+            )
+            in20 = xa_air_v_inst_at(i2, 0)
+            step_ok = (
+                al_equal(str(xa_air_inst_op(in20)), "l.add") and
+                (
+                    al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in20))), sym("var")) and
+                    (
+                        al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in20)))), ivb_nm) and
+                        (
+                            al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in20))), sym("imm-i")) and
+                            al_bool(al_num_eq(xa_air_v_op_arg1(nth(1, xa_air_inst_args(in20))), 8))
+                        )
+                    )
+                )
+            )
+            step_add_nm = (
+                str(xa_air_v_dst_name(head(xa_air_inst_dsts(in20))))
+                if (al_truthy(step_ok) and pairp(xa_air_inst_dsts(in20)))
+                else ""
+            )
+            step_dst = (None if (not al_truthy(step_ok)) else (step_add_nm if al_num_eq(n2, 1) else (
+                lambda in21:
+                    (
+                        str(xa_air_v_dst_name(head(xa_air_inst_dsts(in21))))
+                        if (al_equal(str(xa_air_inst_op(in21)), "l.fix.word") and
+                            al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(in21))), sym("var")) and
+                            al_equal(str(xa_air_v_op_arg1(nth(0, xa_air_inst_args(in21)))), step_add_nm) and
+                            pairp(xa_air_inst_dsts(in21)))
+                        else None
+                    )
+            )(xa_air_v_inst_at(i2, 1))))
+            b2_jargs = xa_air_v_op_arg2(nth(0, xa_air_term_args(t2)))
+            b2_ok = (
+                xa_be_wasm_f64x2_b2_args_ok_p(xa_air_blk_params(b0), b2_jargs, iv_nm, step_dst)
+                if (not (step_dst is None))
+                else None
+            )
+            if (al_truthy(fcmp_ok) and
+                al_truthy(b2_ok) and
+                al_equal(b0_thn, str(xa_air_blk_name(b1))) and
+                al_equal(b1_els, str(xa_air_blk_name(b2))) and
+                al_equal(b2_tgt, str(xa_air_blk_name(b0))) and
+                al_num_eq(nth(2, ld0), nth(2, ld1)) and
+                al_truthy(xa_be_wasm_f64x2_inv_var_p(tail(sub0), iv_nm, i0, n0, i1, n1, i2, n2)) and
+                al_truthy(xa_be_wasm_f64x2_inv_var_p(tail(sub1), iv_nm, i0, n0, i1, n1, i2, n2)) and
+                al_truthy(xa_be_wasm_f64x2_inv_var_p(nth(2, xa_air_inst_args(in17)), iv_nm, i0, n0, i1, n1, i2, n2)) and
+                (al_eq(xa_air_v_op_tag(end_op), sym("imm-i")) or
+                    al_truthy(xa_be_wasm_f64x2_inv_var_p(end_op, iv_nm, i0, n0, i1, n1, i2, n2))) and
+                (not (fx.get("tv3") is None))):
+                hit_nm = str(xa_air_v_op_arg1(nth(1, xa_air_term_args(t1))))
+                dir_ret = (
+                    xa_be_wasm_f64x2_ret_iv_blk_p(blks, 0, fx.get("nb"), hit_nm, iv_nm)
+                    if (not al_truthy(fx.get("framed")))
+                    else None
+                )
+                return [
+                    iv_loc,
+                    end_op,
+                    nth(1, ld0),
+                    nth(1, ld1),
+                    nth(2, ld0),
+                    tail(sub0),
+                    tail(sub1),
+                    nth(2, xa_air_inst_args(in17)),
+                    dir_ret
+                ]
+            else:
+                return None
+
+# Emit `f64x2.lt(dx*dx + dy*dy, tv2)` for two contiguous f64 lanes at `bx+tiv+off` / `by+tiv+off` using `tmp`.
+# local
+def xa_be_wasm_f64x2_pair_lt(bx, by, tiv, off, tv0, tv1, tv2, tmp, acc):
+    a1 = xa_obj_wasm_simd(
+        242,
+        xa_obj_wasm_local_get(
+            tmp,
+            xa_obj_wasm_local_tee(
+                tmp,
+                xa_obj_wasm_simd(
+                    241,
+                    xa_obj_wasm_local_get(
+                        tv0,
+                        xa_obj_wasm_uleb(
+                            off,
+                            xa_obj_wasm_uleb(
+                                3,
+                                xa_obj_wasm_simd(0, xa_obj_wasm_op(106, xa_obj_wasm_local_get(tiv, xa_obj_wasm_local_get(bx, acc))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    a2 = xa_obj_wasm_simd(
+        240,
+        xa_obj_wasm_simd(
+            242,
+            xa_obj_wasm_local_get(
+                tmp,
+                xa_obj_wasm_local_tee(
+                    tmp,
+                    xa_obj_wasm_simd(
+                        241,
+                        xa_obj_wasm_local_get(
+                            tv1,
+                            xa_obj_wasm_uleb(
+                                off,
+                                xa_obj_wasm_uleb(
+                                    3,
+                                    xa_obj_wasm_simd(0, xa_obj_wasm_op(106, xa_obj_wasm_local_get(tiv, xa_obj_wasm_local_get(by, a1))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    return xa_obj_wasm_simd(73, xa_obj_wasm_local_get(tv2, a2))
+
+# Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> `return` or `br br-depth`.
+# local
+def xa_be_wasm_f64x2_hit_exit(tiv, tmsk, dir_ret, br_depth, acc):
+    ah = xa_obj_wasm_op(
+        106,
+        xa_obj_wasm_op(
+            116,
+            xa_obj_wasm_i32_const(
+                3,
+                xa_obj_wasm_op(
+                    69,
+                    xa_obj_wasm_op(
+                        113,
+                        xa_obj_wasm_i32_const(1, xa_obj_wasm_local_get(tmsk, xa_obj_wasm_local_get(tiv, acc)))
+                    )
+                )
+            )
+        )
+    )
+    if al_truthy(dir_ret):
+        return xa_obj_wasm_op(15, xa_obj_wasm_op(173, ah))
+    else:
+        return xa_obj_wasm_br(br_depth, xa_obj_wasm_local_set(tiv, ah))
+
+# Emit hoisted v128-local f64x2 SIMD128 2-wide pre-loop with i64x2.bitmask exact hit index for early-exit 2D search.
+def xa_be_wasm_emit_f64x2_dist_preloop(m, fx, mc, acc):
+    iv_loc = nth(0, m)
+    end_op = nth(1, m)
+    bx = nth(2, m)
+    by = nth(3, m)
+    off = nth(4, m)
+    xi_op = nth(5, m)
+    yi_op = nth(6, m)
+    thr_op = nth(7, m)
+    dir_ret = nth(8, m)
+    tiv = fx.get("tiv32")
+    tend = fx.get("ti2")
+    tmsk = fx.get("ti")
+    tv0 = fx.get("tv0")
+    tv1 = fx.get("tv1")
+    tv2 = fx.get("tv2")
+    tv3 = fx.get("tv3")
+    r_end = xa_be_wasm_op(end_op, 126, None, fx, mc, acc)
+    g0 = xa_obj_wasm_op(
+        88,
+        xa_obj_wasm_i64_const(2147483632, xa_obj_wasm_local_tee(fx.get("ta"), head(r_end)))
+    )
+    g1 = xa_obj_wasm_op(
+        113,
+        xa_obj_wasm_op(88, xa_obj_wasm_i64_const(2147483632, xa_obj_wasm_local_get(iv_loc, g0)))
+    )
+    a0 = xa_obj_wasm_if(64, g1)
+    a1 = xa_obj_wasm_local_set(tend, xa_obj_wasm_op(167, xa_obj_wasm_local_get(fx.get("ta"), a0)))
+    a2 = xa_obj_wasm_local_set(tiv, xa_obj_wasm_op(167, xa_obj_wasm_local_get(iv_loc, a1)))
+    a2b = xa_obj_wasm_if(
+        64,
+        xa_obj_wasm_op(
+            77,
+            xa_obj_wasm_local_get(
+                tend,
+                xa_obj_wasm_op(106, xa_obj_wasm_i32_const(16, xa_obj_wasm_local_get(tiv, a2)))
+            )
+        )
+    )
+    a2c = xa_obj_wasm_local_set(
+        tend,
+        xa_obj_wasm_op(107, xa_obj_wasm_i32_const(16, xa_obj_wasm_local_get(tend, a2b)))
+    )
+    r_xi = xa_be_wasm_op(xi_op, 124, None, fx, tail(r_end), a2c)
+    a_xi = xa_obj_wasm_local_set(tv0, xa_obj_wasm_simd(20, head(r_xi)))
+    r_yi = xa_be_wasm_op(yi_op, 124, None, fx, tail(r_xi), a_xi)
+    a_yi = xa_obj_wasm_local_set(tv1, xa_obj_wasm_simd(20, head(r_yi)))
+    r_th = xa_be_wasm_op(thr_op, 124, None, fx, tail(r_yi), a_yi)
+    a_th = xa_obj_wasm_local_set(tv2, xa_obj_wasm_simd(20, head(r_th)))
+    a3 = xa_obj_wasm_loop(64, xa_obj_wasm_block(64, a_th))
+    a4 = xa_obj_wasm_br_if(
+        1,
+        xa_obj_wasm_op(75, xa_obj_wasm_local_get(tend, xa_obj_wasm_local_get(tiv, a3)))
+    )
+    a7 = xa_obj_wasm_if(
+        64,
+        xa_obj_wasm_local_tee(
+            tmsk,
+            xa_obj_wasm_simd(196, xa_be_wasm_f64x2_pair_lt(bx, by, tiv, off, tv0, tv1, tv2, tv3, a4))
+        )
+    )
+    a8 = xa_obj_wasm_end(xa_be_wasm_f64x2_hit_exit(tiv, tmsk, dir_ret, 2, a7))
+    a10 = xa_obj_wasm_end(
+        xa_obj_wasm_end(
+            xa_obj_wasm_br(
+                0,
+                xa_obj_wasm_local_set(
+                    tiv,
+                    xa_obj_wasm_op(106, xa_obj_wasm_i32_const(16, xa_obj_wasm_local_get(tiv, a8)))
+                )
+            )
+        )
+    )
+    a11 = xa_obj_wasm_end(xa_obj_wasm_end(xa_obj_wasm_local_set(iv_loc, xa_obj_wasm_op(173, xa_obj_wasm_local_get(tiv, a10)))))
+    return cons(a11, tail(r_th))
 

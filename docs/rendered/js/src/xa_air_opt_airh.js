@@ -343,6 +343,7 @@ function xaAirOptHRtProvenFact(rtn) {
   if ((!(xaAirRtSimdFact(rtn) === null))) {
     return xaAirRtSimdFact(rtn);
   } else if ((al_equal(rtn, "rt_b_f64") ||
+    al_equal(rtn, "rt_b_f64_i64") ||
     al_equal(rtn, "rt_b_f64_add") ||
     al_equal(rtn, "rt_b_f64_sub") ||
     al_equal(rtn, "rt_b_f64_mul") ||
@@ -1028,7 +1029,7 @@ function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
               : a1
           );
           return cons(a2, null);
-        } else if ((al_equal(rtn, "rt_b_f64") || al_equal(rtn, "rt_b_f64_to_str"))) {
+        } else if ((al_equal(rtn, "rt_b_f64") || al_equal(rtn, "rt_b_f64_i64") || al_equal(rtn, "rt_b_f64_to_str"))) {
           if (al_truthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1n, args), fm), "fix"))) {
             return cons(xaAirOptAttrsSet(attrs, "k1", "fix"), null);
           } else {
@@ -2795,7 +2796,8 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
     const compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
-    const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 720n) : ((nrets > 1n) ? 160n : 180n)));
+    const sizeP = (al_truthy(compactP) ? compactP : xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size"));
+    const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 720n) : ((nrets > 1n) ? 160n : 180n))));
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2804,7 +2806,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
       return (
         (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
           ? (
-            (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(pureP) ? 20n : 40n)))
+            (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? 120n : 40n))))
               ? (
                 al_truthy(xaAirOptHInlineTermOkP(term, nrets, dk1, null, xaAirFnName(fn)))
                   ? (
@@ -2822,7 +2824,8 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
           )
           : null
       );
-    } else if (((nb >= 2n) &&
+    } else if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+      (nb >= 2n) &&
       (nrets <= 4n) &&
       al_truthy((
         al_truthy(compactP)
@@ -4401,7 +4404,7 @@ function xaAirOptHInlineMod(hmod) {
             xaAirW13bPromoteMod(
               xaAirIpaRetSroa(
                 xaAirOptHInlineLeafLoopsFns(
-                  xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+                  xaAirIpaSpecFixnum(xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds)),
                   dataKinds
                 ),
                 dataKinds

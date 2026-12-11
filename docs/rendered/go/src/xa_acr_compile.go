@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3766,11 +3766,33 @@ func xaAcrX64ShaniTrampIr(t2 any, rtMod any, optFns any, userLfuncs any) any {
 	)
 	t2b := func() any { if (!(xaAirRtInListP("rt_crc32c_hw", refs) == nil)) { return xaRtCrc32cHwOnto(t2) }; return t2 }()
 	t2c := func() any { if (!(xaAirRtInListP("rt_x64_detect_avx2_fma", refs) == nil)) { return xaRtX64DetectAvx2Onto(t2b) }; return t2b }()
-	if (!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) {
+	if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) ||
+		(!(xaAirRtInListP("rt_sha1_blocks_shani", refs) == nil))) {
 		return xaAirM4bTrampShaniOnlyIr(t2c)
 	} else {
 		return t2c
 	}
+}
+
+// Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+// local
+func xaAcrX64AppendHwLeaves(base any, rtMod any) any {
+	rtNames := xaAirRtFnNamesMap(xaAirModFuncs(rtMod), map[any]any{})
+	b1 := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(base, xaRtAeadX64Ir()) }; return base }()
+	b2 := func() any { if alTruthy(xaRtEccNeededP(rtNames)) { return xaAppendFast(b1, xaRtEccX64Ir()) }; return b1 }()
+	b3 := func() any { if alTruthy(xaRtModexpNeededP(rtNames)) { return xaAppendFast(b2, xaRtModexpX64Ir()) }; return b2 }()
+	if alTruthy(xaRtFfiBmi2NeededP(rtNames)) {
+		return xaAppendFast(b3, xaRtFfiBmi2X64Ir())
+	} else {
+		return b3
+	}
+}
+
+// Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+// local
+func xaAcrX64ObjTd(td0 any, libP any) any {
+	base := func() any { if (alTruthy(xaTgtLinuxP(td0)) && alTruthy(xaTgtX64P(td0))) { return xaTgtLookup("x86-64-linux-android") }; return td0 }()
+	return xaAcrLibTd(base, libP)
 }
 
 // Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
@@ -3788,8 +3810,8 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any, fpContract any) any {
 	td0 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
 	_tchk := func() any { if (td0 == nil) { return func() any { panic(alCat("acr-compile-x64-obj: unknown target: ", alStr(td))) }() }; return true }()
-	td1 := xaAcrLibTd(td0, libP)
-	_achk := func() any { if (alTruthy(xaTgtX64P(td1)) && alTruthy(xaTgtAndroidP(td1))) { return true }; return func() any { panic(alCat("acr-compile-x64-obj: not an x86-64 Android target: ", alStr(td))) }() }()
+	td1 := xaAcrX64ObjTd(td0, libP)
+	_achk := func() any { if (alTruthy(xaTgtX64P(td1)) && alTruthy(xaTgtAndroidP(td1))) { return true }; return func() any { panic(alCat("acr-compile-x64-obj: not an x86-64 Linux or Android target: ", alStr(td))) }() }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	s1 := xaAirM4bStage1UserMtFpc(
 		forms,
@@ -3897,7 +3919,7 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
 			t3 := xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs)
-			trampIr := xaRtFfiBmi2MaybeAppend(
+			trampIr := xaAcrX64AppendHwLeaves(
 				xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), nil, nil), alTail(pswap)),
 				rtMod,
 			)
@@ -3995,7 +4017,7 @@ func xaAcrCompileX64ObjCli() any {
 	filePath := alGet(opts, "file")
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
-	o2 := (!(alGet(opts, "o2") == nil))
+	o2 := alGet(opts, "o2")
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --file <path.aln>") }() }()
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)

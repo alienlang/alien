@@ -1289,6 +1289,10 @@ fun xaBeWasmMayGrowP(ins: Any?, ng: Any?): Any? {
         xaBeWasmSafepointP(ins, ng) != null -> {
             return true
         }
+        ((op == "call" || op == "call.u" || op == "call.rt") &&
+            ng[xaAirVCalleeName(xaAirInstArgs(ins))] != null) -> {
+            return null
+        }
         (op == "call.ext.raw" ||
             op == "l.sys" ||
             op == "l.store.wb" ||
@@ -2274,6 +2278,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                         vc
                     )
                 } else {
+                    val vc1 = xaBeWasmLhMatchV128(ins, ii, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands)
                     return xaBeWasmLhCollectInsts(
                         insts,
                         ii + 1L,
@@ -2288,7 +2293,7 @@ fun xaBeWasmLhCollectInsts(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any
                         aff,
                         sar3,
                         vpPos,
-                        cands
+                        if (vc1 == null) cands else vc1
                     )
                 }
             }

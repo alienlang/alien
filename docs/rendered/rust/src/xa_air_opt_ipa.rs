@@ -1275,7 +1275,10 @@ pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val)
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
-    if (!al_truthy(&(xa_air_opt_par_any_loop_opt_p(funcs)))) {
+    if ((!al_truthy(&(xa_air_opt_par_any_loop_opt_p(funcs)))) ||
+        (pairp(funcs) &&
+            (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact")))))) {
         funcs
     } else {
         let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
@@ -4715,7 +4718,9 @@ fn xa_air_ipa_fix_cands(funcs: Val, acc: Val) -> Val {
         let blks = xa_air_fn_blocks(fn_);
         let nb = blks.len();
         let blkidx = xa_air_fn_blkidx(fn_);
-        let nacc = if ((xa_air_fn_caps(fn_) == 0) &&
+        let nacc = if (al_truthy(&(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "loop-opt"))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact"))))) &&
                 (xa_list_len(xa_air_fn_rets(fn_)) == 1) &&
                 (nb >= 1) &&
                 (!blkidx.is_none()) &&
@@ -4725,13 +4730,14 @@ fn xa_air_ipa_fix_cands(funcs: Val, acc: Val) -> Val {
             {
                 let blk0 = blks[0];
                 let pidx_m = xa_air_ipa_fix_pidx_map(xa_air_blk_params(blk0), 0, HashMap::new());
+                let min_fix = (if (pidx_m.len() > 6) { 1 } else { 2 });
                 let insts = xa_air_blk_insts(blk0);
-                let fm = if (pidx_m.len() < 2) {
+                let fm = if (pidx_m.len() < min_fix) {
                     HashMap::new()
                 } else {
                     xa_air_ipa_fix_scan_entry(insts, 0, insts.len(), pidx_m, HashMap::new())
                 };
-                if (fm.len() >= 2) {
+                if (fm.len() >= min_fix) {
                     map_put(acc, xa_air_fn_name(fn_), cons(fn_, fm))
                 } else {
                     acc
@@ -4829,8 +4835,7 @@ fn xa_air_ipa_fix_op_p(opnd: Val, blks: Val, vt: Val, inc_m: Val, fuel: i64) -> 
 }
 
 /// True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-// local
-fn xa_air_ipa_fix_args_ok_p(cargs: Val, idx: i64, fix_idx_m: Val, blks: Val, vt: Val, inc_m: Val) -> Val {
+pub fn xa_air_ipa_fix_args_ok_p(cargs: Val, idx: i64, fix_idx_m: Val, blks: Val, vt: Val, inc_m: Val) -> Val {
     if cargs.is_none() {
         true
     } else if (fix_idx_m.contains_key(idx) &&
@@ -4861,8 +4866,7 @@ fn xa_air_ipa_fix_add_pfacts(params: Val, idx: i64, fix_idx_m: Val, acc: Val) ->
 }
 
 /// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-// local
-fn xa_air_ipa_fix_fresh_name(base: Val, id: i64, fm: Val) -> Val {
+pub fn xa_air_ipa_fix_fresh_name(base: Val, id: i64, fm: Val) -> Val {
     let cand = (if (id == 0) { concat(base, "__fx") } else { concat(base, concat("__fx_", id.to_string())) });
     if fm.contains_key(cand) {
         xa_air_ipa_fix_fresh_name(base, al_wrap((id + 1)), fm)
@@ -4872,8 +4876,7 @@ fn xa_air_ipa_fix_fresh_name(base: Val, id: i64, fm: Val) -> Val {
 }
 
 /// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-// local
-fn xa_air_ipa_fix_make_clone(fn_: Val, fix_idx_m: Val, new_name: Val) -> Val {
+pub fn xa_air_ipa_fix_make_clone(fn_: Val, fix_idx_m: Val, new_name: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     let nb = blks.len();
     let blk0 = blks[0];
@@ -4921,8 +4924,6 @@ fn xa_air_ipa_fix_rw_insts(insts: Val, i: i64, n: i64, caller_nm: Val, blks: Val
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "noinline"))))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ret-guard"))))) &&
-                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "cap"))))) &&
-                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "caps"))))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "unique")))))) {
             xa_air_v_op_arg1(head(args)).to_string()
         } else {
@@ -4978,28 +4979,31 @@ fn xa_air_ipa_fix_rw_blks(blks: Val, b: i64, nb: i64, caller_nm: Val, vt: Val, i
         let blk = al_vec_ref(blks, b);
         let insts = xa_air_blk_insts(blk);
         let r = xa_air_ipa_fix_rw_insts(insts, 0, insts.len(), caller_nm, blks, vt, inc_m, cands, st, None, None);
-        let nblk = if al_truthy(&(nth(2, r))) {
+        let rt = xa_air_ipa_fix_rw_term(xa_air_blk_term(blk), caller_nm, blks, vt, inc_m, cands, nth(1, r));
+        let bchg = al_or(nth(2, r), || nth(2, rt));
+        let nblk = if al_truthy(&(bchg)) {
             xa_air_mk_blk(
                 b,
                 xa_air_blk_name(blk),
                 xa_air_blk_params(blk),
                 nth(0, r),
-                xa_air_blk_term(blk),
+                nth(0, rt),
                 xa_air_blk_attrs(blk)
             )
         } else {
             blk
         };
-        xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, r), cons(nblk, acc), (if al_truthy(&(chg)) { chg } else { nth(2, r) }))
+        xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, rt), cons(nblk, acc), (if al_truthy(&(chg)) { chg } else { bchg }))
     }
 }
 
-/// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+/// True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 // local
 fn xa_air_ipa_fix_has_site_p(blks: Val, b: i64, nb: i64, caller_nm: Val, cands: Val) -> Val {
     if (b >= nb) {
         None
-    } else if al_truthy(&(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, (xa_air_blk_insts(al_vec_ref(blks, b))).len(), cands, caller_nm))) {
+    } else if (al_truthy(&(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, (xa_air_blk_insts(al_vec_ref(blks, b))).len(), cands, caller_nm))) ||
+        al_truthy(&(xa_air_ipa_fix_term_site_p(xa_air_blk_term(al_vec_ref(blks, b)), cands, caller_nm)))) {
         true
     } else {
         xa_air_ipa_fix_has_site_p(blks, al_wrap((b + 1)), nb, caller_nm, cands)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -511,11 +511,17 @@ def xa_be_wasm_emit_ret(vals, fx, mc, acc):
     r1 = xa_be_wasm_ret_extra((None if (vals is None) else tail(vals)), 1, fx, tail(r0), head(r0))
     cnt = (1 if (vals is None) else xa_list_len(vals))
     skip_mvn = (
-        al_bool(al_num_eq(cnt, 1)) and
         (
-            al_bool((res is None)) or
-            (al_bool(al_num_eq(head(res), 124)) or al_bool(al_num_eq(head(res), 125)))
+            True
+            if (res is None)
+            else (
+                True
+                if al_num_eq(head(res), 124)
+                else (True if al_num_eq(head(res), 125) else fx.get("sv-nomv"))
+            )
         )
+        if al_num_eq(cnt, 1)
+        else None
     )
     e1 = (
         xa_be_wasm_fn_info("__wasm_epi1", tail(r1))
@@ -1081,6 +1087,124 @@ def xa_be_wasm_call_op_p(op):
 def xa_be_wasm_native_reserve(nvars):
     return xa_be_wasm_align(al_wrap((al_wrap((10 * nvars)) + 128)), 16)
 
+# True when instruction `ins` is a non-tail call that can grow the Wasm engine call stack (excludes bounded-depth
+# `nat-leaf` targets and noreturn runtime traps).
+# local
+def xa_be_wasm_call_needs_nat_p(ins, mc):
+    op = str(xa_air_inst_op(ins))
+    if (not al_truthy(xa_be_wasm_call_op_p(op))):
+        return None
+    else:
+        args = xa_air_inst_args(ins)
+        nm = (
+            xa_air_v_callee_name(args)
+            if (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt"))
+            else None
+        )
+        nl = mc.get("nat-leaf")
+        return al_bool((not (stringp(nm) and
+            (((not (nl is None)) and (not (nl.get(nm) is None))) or
+                (al_equal(op, "call.rt") and
+                    (al_truthy(xa_be_a64_csp_ev_noreturn_p(nm)) or
+                        ((al_len(nm) >= 8) and
+                            al_equal(al_sub(nm, 0, 8), "rt_wasm_") and
+                            (not al_equal(nm, "rt_wasm_retguard")))))))))
+
+# Scan blocks `i..n-1` of a `nogc` function for bounded-depth `nat-leaf` eligibility given already-proven `ok-callees`:
+# returns `(ok-p . tail-callees)`. Every non-tail call must target a noreturn trap, `rt_wasm_*`, or `ok-callees`.
+# local
+def xa_be_wasm_nl_blk_calls_ok_p(insts, i, n, ok_callees):
+    if (i >= n):
+        return True
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        if (not al_truthy(xa_be_wasm_call_op_p(op))):
+            return xa_be_wasm_nl_blk_calls_ok_p(insts, al_wrap((i + 1)), n, ok_callees)
+        else:
+            nm = (
+                xa_air_v_callee_name(xa_air_inst_args(ins))
+                if (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt"))
+                else None
+            )
+            if (stringp(nm) and
+                (((not (ok_callees is None)) and (not (ok_callees.get(nm) is None))) or
+                    (al_equal(op, "call.rt") and
+                        (al_truthy(xa_be_a64_csp_ev_noreturn_p(nm)) or
+                            ((al_len(nm) >= 8) and
+                                al_equal(al_sub(nm, 0, 8), "rt_wasm_") and
+                                (not al_equal(nm, "rt_wasm_retguard"))))))):
+                return xa_be_wasm_nl_blk_calls_ok_p(insts, al_wrap((i + 1)), n, ok_callees)
+            else:
+                return None
+
+# Scan blocks `i..n-1` of a `nogc` function for `nat-leaf` eligibility: returns `(ok-p . tail-callees)`.
+# local
+def xa_be_wasm_nl_scan_blks(blks, i, n, known, ok_callees, ok, tc):
+    if ((not al_truthy(ok)) or (i >= n)):
+        return cons(ok, tc)
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(b)
+        if (not al_truthy(xa_be_wasm_nl_blk_calls_ok_p(insts, 0, xa_air_v_ninsts(insts), ok_callees))):
+            return cons(None, None)
+        else:
+            tm = xa_air_blk_term(b)
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u") or al_equal(top, "tailcall.rt")):
+                nm = xa_air_v_callee_name(xa_air_term_args(tm))
+                if (not stringp(nm)):
+                    return cons(None, None)
+                elif (al_equal(top, "tailcall.rt") and al_truthy(xa_be_a64_csp_ev_noreturn_p(nm))):
+                    return xa_be_wasm_nl_scan_blks(blks, al_wrap((i + 1)), n, known, ok_callees, ok, tc)
+                elif (not (known.get(nm) is None)):
+                    return xa_be_wasm_nl_scan_blks(blks, al_wrap((i + 1)), n, known, ok_callees, ok, cons(nm, tc))
+                else:
+                    return cons(None, None)
+            elif (al_equal(top, "jump") or
+                al_equal(top, "br") or
+                al_equal(top, "br.cond") or
+                al_equal(top, "switch") or
+                al_equal(top, "trap") or
+                al_equal(top, "unreachable") or
+                al_equal(top, "ret") or
+                al_equal(top, "ret.u")):
+                return xa_be_wasm_nl_scan_blks(blks, al_wrap((i + 1)), n, known, ok_callees, ok, tc)
+            else:
+                return cons(None, None)
+
+# Seed `nat-leaf` candidate map and reverse tail-call edges over all functions `fns` for one bounded-depth layer.
+# local
+def xa_be_wasm_nl_seed(fns, nogc, ok_callees, bad, rev):
+    if (fns is None):
+        return cons(bad, rev)
+    else:
+        f = head(fns)
+        nm = xa_air_fn_name(f)
+        if (nogc.get(nm) is None):
+            return xa_be_wasm_nl_seed(tail(fns), nogc, ok_callees, cons(nm, bad), rev)
+        else:
+            blks = xa_air_fn_blocks(f)
+            r = xa_be_wasm_nl_scan_blks(blks, 0, xa_air_v_nblks(blks), nogc, ok_callees, True, None)
+            if al_truthy(head(r)):
+                return xa_be_wasm_nl_seed(tail(fns), nogc, ok_callees, bad, xa_be_wasm_gc_add_callers(tail(r), nm, rev))
+            else:
+                return xa_be_wasm_nl_seed(tail(fns), nogc, ok_callees, cons(nm, bad), rev)
+
+# Compute one bounded-depth `nat-leaf` layer from already-proven lower-layer set `ok-callees`.
+# local
+def xa_be_wasm_nl_layer(fns, nogc, ok_callees):
+    sd = xa_be_wasm_nl_seed(fns, nogc, ok_callees, None, {})
+    bad_m = xa_be_wasm_gc_close(head(sd), tail(sd), {})
+    return xa_be_wasm_gc_complement(fns, bad_m, {})
+
+# Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
+# (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
+def xa_be_wasm_nat_leaf_set(fns, nogc):
+    __th_1 = xa_be_wasm_nl_layer(fns, nogc, {})
+    __th_2 = xa_be_wasm_nl_layer(fns, nogc, __th_1)
+    return xa_be_wasm_nl_layer(fns, nogc, __th_2)
+
 # Scan instructions of one block (see xa-be-wasm-scan-fn).
 def xa_be_wasm_scan_insts(insts, i, n, mc, s, r, am, fpp, cp):
     if (i >= n):
@@ -1236,9 +1360,45 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, {}, None, None)
     s = nth(0, scan)
     r = nth(1, scan)
-    has_v128 = al_or(xa_be_wasm_has_v128_local_p(nth(3, al)), lambda: xa_be_wasm_fn_has_sdot_p(blks, 0, nb))
+    has_v128 = al_or(
+        xa_be_wasm_has_v128_local_p(nth(3, al)),
+        lambda: al_or(
+            xa_be_wasm_fn_has_sdot_p(blks, 0, nb),
+            lambda: (
+                (
+                    (xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb) if (not al_truthy(rt_p)) else None)
+                    if (not al_truthy(xa_be_wasm_o(mc, "compact")))
+                    else None
+                )
+                if (not al_truthy(xa_be_wasm_o(mc, "no-simd")))
+                else None
+            )
+        )
+    )
     temps = (
-        [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127, 123, 123]
+        [
+            126,
+            126,
+            126,
+            124,
+            124,
+            125,
+            125,
+            127,
+            127,
+            127,
+            127,
+            127,
+            126,
+            126,
+            127,
+            127,
+            127,
+            123,
+            123,
+            123,
+            123
+        ]
         if al_truthy(has_v128)
         else [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127]
     )
@@ -1347,48 +1507,51 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     __th_35 = xa_be_wasm_mput("tiv32", al_wrap((next + 16)), __th_34)
     __th_36 = xa_be_wasm_mput("tv0", (al_wrap((next + 17)) if al_truthy(has_v128) else None), __th_35)
     __th_37 = xa_be_wasm_mput("tv1", (al_wrap((next + 18)) if al_truthy(has_v128) else None), __th_36)
-    __th_38 = xa_be_wasm_mput("slots", head(sl), __th_37)
-    __th_39 = xa_be_wasm_mput("slot-res", srm1, __th_38)
-    __th_40 = xa_be_wasm_mput("K", k, __th_39)
-    __th_41 = xa_be_wasm_mput("S", s, __th_40)
-    __th_42 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_41)
-    __th_43 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_42)
-    __th_44 = xa_be_wasm_mput("alloca", nth(2, scan), __th_43)
-    __th_45 = xa_be_wasm_mput("framed", framed, __th_44)
-    __th_46 = xa_be_wasm_mput("cold-wrap", cold_wrap, __th_45)
-    __th_47 = xa_be_wasm_mput("has-hnd", has_hnd, __th_46)
-    __th_48 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"), __th_47)
-    __th_49 = xa_be_wasm_mput("across", across, __th_48)
-    __th_50 = xa_be_wasm_mput(
+    __th_38 = xa_be_wasm_mput("tv2", (al_wrap((next + 19)) if al_truthy(has_v128) else None), __th_37)
+    __th_39 = xa_be_wasm_mput("tv3", (al_wrap((next + 20)) if al_truthy(has_v128) else None), __th_38)
+    __th_40 = xa_be_wasm_mput("slots", head(sl), __th_39)
+    __th_41 = xa_be_wasm_mput("slot-res", srm1, __th_40)
+    __th_42 = xa_be_wasm_mput("K", k, __th_41)
+    __th_43 = xa_be_wasm_mput("S", s, __th_42)
+    __th_44 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_43)
+    __th_45 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_44)
+    __th_46 = xa_be_wasm_mput("alloca", nth(2, scan), __th_45)
+    __th_47 = xa_be_wasm_mput("framed", framed, __th_46)
+    __th_48 = xa_be_wasm_mput("cold-wrap", cold_wrap, __th_47)
+    __th_49 = xa_be_wasm_mput("has-hnd", has_hnd, __th_48)
+    __th_50 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"), __th_49)
+    __th_51 = xa_be_wasm_mput("sv-nomv", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "sv-nomv"), __th_50)
+    __th_52 = xa_be_wasm_mput("across", across, __th_51)
+    __th_53 = xa_be_wasm_mput(
         "ssync",
         (
             {}
             if al_truthy(cold_wrap)
             else xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, head(sl))
         ),
-        __th_49
+        __th_52
     )
-    __th_51 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_50)
-    __th_52 = xa_be_wasm_mput("bparams", bparams, __th_51)
-    __th_53 = xa_be_wasm_mput("nb", nb, __th_52)
-    __th_54 = xa_be_wasm_mput("back", al_bool((al_len(back) > 0)), __th_53)
-    __th_55 = xa_be_wasm_mput("dispatch", head(dispatch), __th_54)
-    __th_56 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_55)
-    __th_57 = xa_be_wasm_mput("label-levels", levels, __th_56)
-    __th_58 = xa_be_wasm_mput("nlabels", al_len(head(layout)), __th_57)
-    __th_59 = xa_be_wasm_mput(
+    __th_54 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_53)
+    __th_55 = xa_be_wasm_mput("bparams", bparams, __th_54)
+    __th_56 = xa_be_wasm_mput("nb", nb, __th_55)
+    __th_57 = xa_be_wasm_mput("back", al_bool((al_len(back) > 0)), __th_56)
+    __th_58 = xa_be_wasm_mput("dispatch", head(dispatch), __th_57)
+    __th_59 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_58)
+    __th_60 = xa_be_wasm_mput("label-levels", levels, __th_59)
+    __th_61 = xa_be_wasm_mput("nlabels", al_len(head(layout)), __th_60)
+    __th_62 = xa_be_wasm_mput(
         "res",
         (
             lambda info:
                 (xa_be_wasm_res_vts(rets) if (info is None) else xa_be_wasm_info_rvts(info))
         )((None if (mc.get("fns") is None) else xa_be_wasm_fn_info(xa_air_fn_name(fn), mc))),
-        __th_58
+        __th_61
     )
-    __th_60 = xa_be_wasm_mput("rets", rets, __th_59)
-    __th_61 = xa_be_wasm_mput("dm", dm, __th_60)
-    __th_62 = xa_be_wasm_mput("flm", flm, __th_61)
-    __th_63 = xa_be_wasm_mput("rt-p", rt_p, __th_62)
-    __th_64 = xa_be_wasm_mput(
+    __th_63 = xa_be_wasm_mput("rets", rets, __th_62)
+    __th_64 = xa_be_wasm_mput("dm", dm, __th_63)
+    __th_65 = xa_be_wasm_mput("flm", flm, __th_64)
+    __th_66 = xa_be_wasm_mput("rt-p", rt_p, __th_65)
+    __th_67 = xa_be_wasm_mput(
         "rslot-m",
         (
             lambda ng:
@@ -1404,7 +1567,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
                     else None
                 )
         )(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard")),
-        __th_63
+        __th_66
     )
     return xa_be_wasm_mput(
         "wslot-m",
@@ -1422,7 +1585,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
                     else None
                 )
         )(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard")),
-        __th_64
+        __th_67
     )
 
 # Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
@@ -2508,6 +2671,26 @@ def xa_be_wasm_shake_compact(fs, nimp, roots, all_nms):
         remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
 
+# Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+def xa_be_wasm_shake_compact_dbg(fs, nimp, roots, all_nms):
+    seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
+    imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
+    if (al_wrap((nimp + al_len(seen))) <= 128):
+        remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
+        kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+    else:
+        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
+        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
+        sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None)
+        hot = head(sp)
+        nm_m = xa_be_wasm_nm_map(all_nms, 0, {})
+        cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None))
+        ordered = xa_append_fast(hot, cold)
+        remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
+        kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+
 # True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 # Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
 # local
@@ -2958,4 +3141,60 @@ def xa_be_wasm_diet_sget_routines():
             ]
         ]
     ]
+
+# True when any parameter `(name . ty)` in `params` has FFI type string `want`.
+# local
+def xa_be_wasm_params_has_ty_p(params, want):
+    if (params is None):
+        return None
+    else:
+        p = head(params)
+        ty = (str(tail(p)) if pairp(p) else str(p))
+        if al_equal(ty, want):
+            return True
+        else:
+            return xa_be_wasm_params_has_ty_p(tail(params), want)
+
+# True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`).
+def xa_be_wasm_exps_has_ty_p(exps, want):
+    if (exps is None):
+        return None
+    elif al_truthy(xa_be_wasm_params_has_ty_p(xa_ffi_exp_params(head(exps)), want)):
+        return True
+    else:
+        return xa_be_wasm_exps_has_ty_p(tail(exps), want)
+
+# Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
+def xa_be_wasm_exp_params_at(ps, si, li, fx, mc, acc):
+    if (ps is None):
+        return acc
+    else:
+        ty = str(tail(head(ps)))
+        if al_equal(ty, "c-bytes"):
+            push = xa_be_wasm_asm(
+                None,
+                lget(li),
+                op(173),
+                lget(al_wrap((li + 1))),
+                op(173),
+                call_fn("rt_ffi_cbytes_to_val", mc)
+            )
+            return xa_be_wasm_exp_params_at(tail(ps), al_wrap((si + 1)), al_wrap((li + 2)), fx, mc, xa_be_wasm_slot_put(si, push, fx, acc))
+        else:
+            return xa_be_wasm_exp_params_at(tail(ps), al_wrap((si + 1)), al_wrap((li + 1)), fx, mc, xa_be_wasm_slot_put(si, xa_be_wasm_ffi_in(ty, mc, xa_obj_wasm_local_get(li, None)), fx, acc))
+
+# Convert each export parameter into a val stored in frame slot i.
+def xa_be_wasm_exp_params(ps, i, fx, mc, acc):
+    return xa_be_wasm_exp_params_at(ps, i, i, fx, mc, acc)
+
+# Wasm valtypes of FFI parameters (`c-bytes` expands to two `i32` params: ptr, len).
+def xa_be_wasm_ffi_pvts(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        ty = str(tail(head(ps)))
+        if al_equal(ty, "c-bytes"):
+            return xa_be_wasm_ffi_pvts(tail(ps), cons(127, cons(127, acc)))
+        else:
+            return xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(ty), acc))
 

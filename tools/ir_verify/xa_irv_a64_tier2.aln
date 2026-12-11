@@ -852,15 +852,17 @@
                  (put (put (put t1c ck "?") "f:0" itok) "g:0" itok)))))))
       (t
        (let* ((is-air (has lbl-to-air tgt))
+              (t1a (if (and (not is-air) (equal tgt "rt_w1d_vec_writable") (has tmap "hclean"))
+                     (put t1 "hclean" "1") t1))
               (cname (if is-air (get lbl-to-air tgt) tgt))
               (ck (cat (if is-air "cc:" "rcc:") cname))
               (pfx (if is-air "call:" "rtcall:"))
-              (k (if (has t1 ck) (get t1 ck) 0)))
+              (k (if (has t1a ck) (get t1a ck) 0)))
          (if (fixnump k)
            (let ((ctok (cat pfx cname "#" (str k))))
-             (put (put (put t1 ck (fx+ k 1)) "f:0" ctok) "g:0" ctok))
+             (put (put (put t1a ck (fx+ k 1)) "f:0" ctok) "g:0" ctok))
            (let ((itok (cat "inst:" (str idx))))
-             (put (put (put t1 ck "?") "f:0" itok) "g:0" itok))))))))
+             (put (put (put t1a ck "?") "f:0" itok) "g:0" itok))))))))
 
 ;; Decode ARM64 8-bit VFP `fmov` immediate `imm8` into its exact 64-bit IEEE-754 decimal bit string.
 (def- xav-t2-a64-fmov-imm8-str ((imm8 i64)) -> str
@@ -915,7 +917,44 @@
       (xav-t2-air-blk-pnames (cdr ps)
         (cons (if (pairp p) (xav-air-id (car p)) "") acc)))))
 
-;; Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+;; Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+(def- xav-t2-air-arm-tgt (arm) -> str
+  (xav-air-id (if (pairp arm) (car arm) arm)))
+
+;; Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+(def- xav-t2-air-add-arm (arm jmap)
+  (let ((tgt (xav-t2-air-arm-tgt arm)))
+    (if (fx> (len tgt) 0)
+      (put jmap tgt (cons (if (pairp arm) (cdr arm) nil) (get-or jmap tgt nil)))
+      jmap)))
+
+;; Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+(def- xav-t2-air-add-sw-arms (cases jmap)
+  (if (not (pairp cases))
+    jmap
+    (let ((c (car cases)))
+      (xav-t2-air-add-sw-arms (cdr cases)
+        (if (and (pairp c) (fx>= (xav-list-len c) 2)) (xav-t2-air-add-arm (nth 1 c) jmap) jmap)))))
+
+;; Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+(def- xav-t2-air-add-term-jumps (term jmap)
+  (if (not (pairp term))
+    jmap
+    (let ((op (xav-air-id (car term)))
+          (n (xav-list-len term)))
+      (cond
+        ((and (equal op "jump") (fx>= n 2))
+         (if (pairp (nth 1 term))
+           (xav-t2-air-add-arm (nth 1 term) jmap)
+           (let ((tgt (xav-air-id (nth 1 term))))
+             (if (fx> (len tgt) 0) (put jmap tgt (cons (cdr (cdr term)) (get-or jmap tgt nil))) jmap))))
+        ((and (equal op "br") (fx>= n 4))
+         (xav-t2-air-add-arm (nth 3 term) (xav-t2-air-add-arm (nth 2 term) jmap)))
+        ((and (equal op "switch") (fx>= n 3))
+         (xav-t2-air-add-sw-arms (cdr (cdr (cdr term))) (xav-t2-air-add-arm (nth 2 term) jmap)))
+        (t jmap)))))
+
+;; Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 (def- xav-t2-air-collect-jumps (blks bparams jmap)
   (if (not (pairp blks))
     (values bparams jmap)
@@ -928,10 +967,7 @@
                (b0 (cdr (cdr (cdr blk))))
                (body (if (and (pairp b0) (pairp (car b0)) (equal (xav-air-id (car (car b0))) "attrs")) (cdr b0) b0))
                (term (if (pairp body) (car (reverse body)) nil))
-               (jm1 (if (and (pairp term) (equal (xav-air-id (car term)) "jump") (fx>= (xav-list-len term) 3))
-                      (let ((tgt (xav-air-id (nth 1 term))))
-                        (put jmap tgt (cons (cdr (cdr term)) (get-or jmap tgt nil))))
-                      jmap)))
+               (jm1 (xav-t2-air-add-term-jumps term jmap)))
           (xav-t2-air-collect-jumps (cdr blks) bp1 jm1))))))
 
 ;; Return the unanimous expected token for block parameter index `k` across all incoming `(jump ...)` arg lists, or nil.
@@ -975,10 +1011,10 @@
     (let ((op (xav-air-id (car term)))
           (n (xav-list-len term)))
       (cond
-        ((and (equal op "jump") (fx>= n 2)) (list (xav-air-id (nth 1 term))))
-        ((and (equal op "br") (fx>= n 4)) (list (xav-air-id (nth 2 term)) (xav-air-id (nth 3 term))))
+        ((and (equal op "jump") (fx>= n 2)) (list (xav-t2-air-arm-tgt (nth 1 term))))
+        ((and (equal op "br") (fx>= n 4)) (list (xav-t2-air-arm-tgt (nth 2 term)) (xav-t2-air-arm-tgt (nth 3 term))))
         ((and (equal op "switch") (fx>= n 3))
-         (xav-t2-air-switch-succs (cdr (cdr (cdr term))) (list (xav-air-id (nth 2 term)))))
+         (xav-t2-air-switch-succs (cdr (cdr (cdr term))) (list (xav-t2-air-arm-tgt (nth 2 term)))))
         (t nil)))))
 
 ;; Collect target block names from AIR-L `switch` case pairs `((k lbl) ...)`.
@@ -987,7 +1023,7 @@
     acc
     (let ((c (car cases)))
       (xav-t2-air-switch-succs (cdr cases)
-        (if (and (pairp c) (fx>= (xav-list-len c) 2)) (cons (xav-air-id (nth 1 c)) acc) acc)))))
+        (if (and (pairp c) (fx>= (xav-list-len c) 2)) (cons (xav-t2-air-arm-tgt (nth 1 c)) acc) acc)))))
 
 ;; True when any statement in AIR-L block body `forms` may write mutable heap memory.
 (def- xav-t2-air-blk-writes-p (forms) -> bool
@@ -1199,7 +1235,8 @@
          (equal op "call.clo") (equal op "call.ind"))
      t)
     ((and (equal op "call.rt") (pairp rhs) (fx>= (xav-list-len rhs) 2))
-     (not (equal (xav-t2-air-call-name (nth 1 rhs)) "rt_f64_unbox")))
+     (let ((cn (xav-t2-air-call-name (nth 1 rhs))))
+       (not (or (equal cn "rt_f64_unbox") (equal cn "rt_w1d_vec_writable")))))
     (t nil)))
 
 ;; Walk AIR-L blocks `blks` recording expected tokens for constants, copies, refinements, FP ops, conversions & calls

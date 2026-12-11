@@ -2635,6 +2635,9 @@
       "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))
     (run-modes repo-dir alien "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
       "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (list 'o2))
+    (run-modes repo-dir alien "dw_hashstr2_having Mode 5 HashStr2 + PlanFilter :having + format_core --strict-types"
+      "tests/dw/dw_hashstr2_having_test.aln" (list "--strict-types")
+      "DW_HASHSTR2_HAVING_OK ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "dw_r78 dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil
       "DW_R78_ROUTE_OK ALL_TESTS_PASSED" (all-modes))
     (run-dw-a64-default repo-dir alien tmp-dir "dw_r78_route" "tests/dw/dw_r78_gpu_plan_route_test.aln"

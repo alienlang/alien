@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2050,7 +2050,7 @@ func xaFevSafeAppendLoop(args any, revLists any, fuel any, mem any) any {
 	}
 }
 
-// Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+// Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 // local
 func xaFevSafeCat(args any, tot any, revAcc any, fuel any, mem any) any {
 	if (args == nil) {
@@ -2065,7 +2065,7 @@ func xaFevSafeCat(args any, tot any, revAcc any, fuel any, mem any) any {
 		return nil
 	} else {
 		nt := alWrap((tot + alLen(alHead(args))))
-		if (nt > 65536) {
+		if (nt > 262144) {
 			return nil
 		} else {
 			return xaFevSafeCat(alTail(args), nt, alCons(alHead(args), revAcc), fuel, mem)
@@ -2084,7 +2084,9 @@ func xaFevSafeEqual(stk any, fuel any) any {
 		b := alTail(alHead(stk))
 		rem := alTail(stk)
 		f1 := alWrap((fuel - 1))
-		if alEq(a, b) {
+		if (alTruthy(xaFevCloP(a)) || alTruthy(xaFevCloP(b))) {
+			return nil
+		} else if alEq(a, b) {
 			return xaFevSafeEqual(rem, f1)
 		} else if (pairp(a) && pairp(b)) {
 			return xaFevSafeEqual(
@@ -2187,14 +2189,52 @@ func xaFevFixp(x any) any {
 	)
 }
 
+// Variadic fixnum sum loop for `+` with 2+ arguments; returns `(list t sum fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+func xaFevSumLoop(xs any, acc any, fuel any, mem any) any {
+	if (xs == nil) {
+		return []any{true, acc, fuel, mem}
+	} else if (!alTruthy(xaFevFixp(alHead(xs)))) {
+		return nil
+	} else {
+		r := (acc + alHead(xs))
+		if alTruthy(xaFixnumFits(r)) {
+			return xaFevSumLoop(alTail(xs), r, fuel, mem)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Variadic fixnum product loop for `*` with 2+ arguments; returns `(list t prod fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+func xaFevMulLoop(xs any, acc any, fuel any, mem any) any {
+	if (xs == nil) {
+		return []any{true, acc, fuel, mem}
+	} else if (!alTruthy(xaFevFixp(alHead(xs)))) {
+		return nil
+	} else {
+		b := alHead(xs)
+		if ((acc >= -100000000) && (acc <= 100000000) && (b >= -100000000) && (b <= 100000000)) {
+			return xaFevMulLoop(alTail(xs), alWrap((acc * b)), fuel, mem)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
 // local
 func xaFevBiNum(hn any, args any, fuel any, mem any) any {
-	if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+	if (alEqual(hn, "+") && pairp(args) && pairp(alTail(args))) {
+		return xaFevSumLoop(args, 0, fuel, mem)
+	} else if (alEqual(hn, "*") && pairp(args) && pairp(alTail(args))) {
+		return xaFevMulLoop(args, 1, fuel, mem)
+	} else if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
 		a := alHead(args)
 		b := nth(1, args)
 		if (alTruthy(xaFevFixp(a)) && alTruthy(xaFevFixp(b))) {
-			if (alEqual(hn, "fx+") || alEqual(hn, "+")) {
+			if alEqual(hn, "fx+") {
 				r := (a + b)
 				if alTruthy(xaFixnumFits(r)) {
 					return []any{true, r, fuel, mem}
@@ -2208,7 +2248,7 @@ func xaFevBiNum(hn any, args any, fuel any, mem any) any {
 				} else {
 					return nil
 				}
-			} else if (alEqual(hn, "fx*") || alEqual(hn, "*")) {
+			} else if alEqual(hn, "fx*") {
 				if ((a >= -100000000) && (a <= 100000000) && (b >= -100000000) && (b <= 100000000)) {
 					return []any{true, alWrap((a * b)), fuel, mem}
 				} else {
@@ -2258,6 +2298,47 @@ func xaFevBiNum(hn any, args any, fuel any, mem any) any {
 	}
 }
 
+// True when `v` is an internal direct-host evaluator closure object (must never leak as a vector or AST datum).
+func xaFevCloP(v any) any {
+	return (vecp(v) && (alLen(v) == 4) && alEq(alVecRef(v, 0), alSym("__fev_clo")))
+}
+
+// True when any node in bounded worklist `stk` is an internal direct-host closure object.
+func xaFevHasCloP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if alTruthy(xaFevCloP(x)) {
+			return true
+		} else if pairp(x) {
+			return xaFevHasCloP(alCons(alHead(x), alCons(alTail(x), rem)))
+		} else {
+			return xaFevHasCloP(rem)
+		}
+	}
+}
+
+// Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
+// local
+func xaFevSafeBcatScan(xs any, tot any, fuel any, mem any) any {
+	if ((fuel <= 0) || (mem <= 0)) {
+		return nil
+	} else if (xs == nil) {
+		return alCons(tot, fuel)
+	} else if (pairp(xs) && stringp(alHead(xs))) {
+		nt := alWrap((tot + alLen(alHead(xs))))
+		if (alWrap((mem - alWrap((nt + 32)))) <= 0) {
+			return nil
+		} else {
+			return xaFevSafeBcatScan(alTail(xs), nt, alWrap((fuel - 1)), mem)
+		}
+	} else {
+		return nil
+	}
+}
+
 // Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
 // local
 func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
@@ -2273,6 +2354,54 @@ func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
 				return nil
 			} else {
 				return []any{true, s, fuel, m1}
+			}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "symbol-to-string") {
+		if ((n == 1) && symbolp(alHead(args))) {
+			s := alStr(alHead(args))
+			m1 := alWrap((mem - alWrap((alLen(s) + 32))))
+			if (m1 <= 0) {
+				return nil
+			} else {
+				return []any{true, s, fuel, m1}
+			}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "bytes-byte") {
+		if ((n == 1) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			(alHead(args) >= 0) &&
+			(alHead(args) <= 255) &&
+			(mem > 32)) {
+			return []any{true, bytesByte(alHead(args)), fuel, alWrap((mem - 32))}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "bytes-u32") {
+		if ((n == 1) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			(alHead(args) >= 0) &&
+			(alHead(args) <= 4294967295) &&
+			(mem > 32)) {
+			return []any{true, bytesU32(alHead(args)), fuel, alWrap((mem - 32))}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "bytes-concat") {
+		if (n == 1) {
+			sc := xaFevSafeBcatScan(alHead(args), 0, fuel, mem)
+			if (sc == nil) {
+				return nil
+			} else {
+				m1 := alWrap((mem - alWrap((alHead(sc) + 32))))
+				if (m1 <= 0) {
+					return nil
+				} else {
+					return []any{true, bytesConcat(alHead(args)), alTail(sc), m1}
+				}
 			}
 		} else {
 			return nil
@@ -2313,7 +2442,7 @@ func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
 			a := alHead(args)
 			if stringp(a) {
 				return []any{true, alLen(a), fuel, mem}
-			} else if ((!(alEqual(hn, "string-length"))) && vecp(a)) {
+			} else if ((!(alEqual(hn, "string-length"))) && vecp(a) && (!alTruthy(xaFevCloP(a)))) {
 				return []any{true, alLen(a), fuel, mem}
 			} else if ((!(alEqual(hn, "string-length"))) && ((a == nil) || pairp(a))) {
 				pl := xaFevPlenLim(a, 0, fuel)
@@ -2380,7 +2509,7 @@ func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
 			i := nth(1, args)
 			if (stringp(a) && (i >= 0) && (i < alLen(a))) {
 				return []any{true, alAt(a, i), fuel, mem}
-			} else if (alEqual(hn, "at") && vecp(a) && (i >= 0) && (i < alLen(a))) {
+			} else if (alEqual(hn, "at") && vecp(a) && (!alTruthy(xaFevCloP(a))) && (i >= 0) && (i < alLen(a))) {
 				return []any{true, alVecRef(a, i), fuel, mem}
 			} else if (alEqual(hn, "at") && pairp(a)) {
 				return xaFevSafeNth(i, a, fuel, mem)
@@ -2410,6 +2539,136 @@ func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
 		}
 	} else {
 		return xaFevBiNum(hn, args, fuel, mem)
+	}
+}
+
+// Fast symbol-keyed dispatch for hot pure builtins in `xa-fev-apply-call`, falling back to string-keyed `xa-fev-apply-bi`.
+func xaFevApplyBiSym(hd any, args any, fuel any, mem any) any {
+	if ((fuel <= 1) || (mem <= 0)) {
+		return nil
+	} else if alEq(hd, alSym("cons")) {
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && (mem > 32)) {
+			return []any{true, alCons(alHead(args), alHead(alTail(args))), alWrap((fuel - 3)), alWrap((mem - 32))}
+		} else {
+			return nil
+		}
+	} else if alEq(hd, alSym("car")) {
+		if (pairp(args) && (alTail(args) == nil) && pairp(alHead(args))) {
+			return []any{true, alHead(alHead(args)), alWrap((fuel - 2)), mem}
+		} else {
+			return nil
+		}
+	} else if alEq(hd, alSym("cdr")) {
+		if (pairp(args) && (alTail(args) == nil) && pairp(alHead(args))) {
+			return []any{true, alTail(alHead(args)), alWrap((fuel - 2)), mem}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym("null")) || alEq(hd, alSym("not"))) {
+		if (pairp(args) && (alTail(args) == nil)) {
+			return []any{true, (alHead(args) == nil), alWrap((fuel - 2)), mem}
+		} else {
+			return nil
+		}
+	} else if alEq(hd, alSym("byte")) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			stringp(alHead(args)) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			s := alHead(args)
+			i := alHead(alTail(args))
+			if ((i >= 0) && (i < alLen(s))) {
+				return []any{true, alAt(s, i), alWrap((fuel - 3)), mem}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym("=")) || alEq(hd, alSym("fx="))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			return []any{true, (alHead(args) == alHead(alTail(args))), alWrap((fuel - 3)), mem}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym("<")) || alEq(hd, alSym("fx<"))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			return []any{true, (alHead(args) < alHead(alTail(args))), alWrap((fuel - 3)), mem}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym(">=")) || alEq(hd, alSym("fx>="))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			return []any{true, (alHead(args) >= alHead(alTail(args))), alWrap((fuel - 3)), mem}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym("<=")) || alEq(hd, alSym("fx<="))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			return []any{true, (alHead(args) <= alHead(alTail(args))), alWrap((fuel - 3)), mem}
+		} else {
+			return nil
+		}
+	} else if (alEq(hd, alSym("+")) || alEq(hd, alSym("fx+"))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			r := (alHead(args) + alHead(alTail(args)))
+			if alTruthy(xaFixnumFits(r)) {
+				return []any{true, r, alWrap((fuel - 3)), mem}
+			} else {
+				return nil
+			}
+		} else {
+			return xaFevApplyBi(alStr(hd), args, fuel, mem)
+		}
+	} else if (alEq(hd, alSym("-")) || alEq(hd, alSym("fx-"))) {
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			alTruthy(xaFevFixp(alHead(alTail(args))))) {
+			r := (alHead(args) - alHead(alTail(args)))
+			if alTruthy(xaFixnumFits(r)) {
+				return []any{true, r, alWrap((fuel - 3)), mem}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else if alEq(hd, alSym("bytes-byte")) {
+		if (pairp(args) &&
+			(alTail(args) == nil) &&
+			alTruthy(xaFevFixp(alHead(args))) &&
+			(alHead(args) >= 0) &&
+			(alHead(args) <= 255) &&
+			(mem > 32)) {
+			return []any{true, bytesByte(alHead(args)), alWrap((fuel - 2)), alWrap((mem - 32))}
+		} else {
+			return nil
+		}
+	} else {
+		return xaFevApplyBi(alStr(hd), args, fuel, mem)
 	}
 }
 
@@ -2533,7 +2792,7 @@ func xaFevApplyBi(hn any, args any, fuel any, mem any) any {
 				return nil
 			}
 		} else if alEqual(hn, "vecp") {
-			if (n == 1) {
+			if ((n == 1) && (!alTruthy(xaFevCloP(alHead(args))))) {
 				return []any{true, vecp(alHead(args)), f1, mem}
 			} else {
 				return nil
@@ -2542,7 +2801,9 @@ func xaFevApplyBi(hn any, args any, fuel any, mem any) any {
 			if (n == 2) {
 				a := alHead(args)
 				b := nth(1, args)
-				if alEq(a, b) {
+				if (alTruthy(xaFevCloP(a)) || alTruthy(xaFevCloP(b))) {
+					return nil
+				} else if alEq(a, b) {
 					return []any{true, true, f1, mem}
 				} else if ((stringp(a) && stringp(b)) ||
 					(f64p(a) && f64p(b)) ||
@@ -2555,7 +2816,7 @@ func xaFevApplyBi(hn any, args any, fuel any, mem any) any {
 				return nil
 			}
 		} else if alEqual(hn, "equal") {
-			if (n == 2) {
+			if ((n == 2) && (!alTruthy(xaFevCloP(alHead(args)))) && (!(alTruthy(xaFevCloP(nth(1, args)))))) {
 				r := xaFevSafeEqual([]any{alCons(alHead(args), nth(1, args))}, f1)
 				if (r == nil) {
 					return nil
@@ -2886,6 +3147,231 @@ func xaUmacFchkOutL(stk any, args any, mid any, am any, hn any, ctx any, gm any,
 		} else {
 			return nil
 		}
+	}
+}
+
+// True when symbol string `s` (length `n`) spells `module`, `import`, `newtype`, or `<alias>/newtype` (case-insensitive).
+// local
+func xaUmacDeclCandP(s any, n int64) bool {
+	if (n == 6) {
+		c0 := alAt(s, 0)
+		c1 := alAt(s, 1)
+		if (((c0 == 109) || (c0 == 77)) && ((c1 == 111) || (c1 == 79))) {
+			return alEqual(stringDowncase(s), "module")
+		} else if (((c0 == 105) || (c0 == 73)) && ((c1 == 109) || (c1 == 77))) {
+			return alEqual(stringDowncase(s), "import")
+		} else {
+			return nil
+		}
+	} else if (n == 7) {
+		c0 := alAt(s, 0)
+		c1 := alAt(s, 1)
+		return (((c0 == 110) || (c0 == 78)) &&
+			((c1 == 101) || (c1 == 69)) &&
+			alEqual(stringDowncase(s), "newtype"))
+	} else if ((n > 8) && (alAt(s, alWrap((n - 8))) == 47)) {
+		c1 := alAt(s, alWrap((n - 7)))
+		c2 := alAt(s, alWrap((n - 6)))
+		return (((c1 == 110) || (c1 == 78)) &&
+			((c2 == 101) || (c2 == 69)) &&
+			alTruthy(stringEqAt(stringDowncase(s), alWrap((n - 8)), "/newtype")))
+	} else {
+		return nil
+	}
+}
+
+// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+// local
+func xaUmacPsSym(x any, inQ any, fl int64) int64 {
+	s := alStr(x)
+	n := alLen(s)
+	if ((n >= 2) && (alAt(s, 0) == 95) && (alAt(s, 1) == 95)) {
+		fl1 := func() any { if alTruthy(inQ) { return fl }; return (fl | 2) }()
+		if ((n >= 7) &&
+			(alAt(s, 4) == 95) &&
+			alTruthy(func() any {
+				c2 := alAt(s, 2)
+				c3 := alAt(s, 3)
+				return (((c2 == 109) || (c2 == 77)) && ((c3 == 103) || (c3 == 71)))
+			}())) {
+			return (fl1 | 32)
+		} else {
+			return fl1
+		}
+	} else {
+		return fl
+	}
+}
+
+// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
+// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+// atoms from masking subsequent elements.
+// local
+func xaUmacPsWalk(x any, inQ any, isHd any, stk any, fl int64) int64 {
+	if pairp(x) {
+		hd := alHead(x)
+		tl := alTail(x)
+		if (alTruthy(isHd) && (!alTruthy(inQ)) && alEq(hd, alSym("quote"))) {
+			return xaUmacPsWalk(tl, true, nil, stk, fl)
+		} else if pairp(hd) {
+			hd0 := alHead(hd)
+			isQ := ((!alTruthy(inQ)) && alEq(hd0, alSym("quote")))
+			fl1 := func() any {
+				if ((!alTruthy(inQ)) && (!alTruthy(isQ)) && symbolp(hd0) && (!(hd0 == nil))) {
+					s := alStr(hd0)
+					n := alLen(s)
+					fl0 := xaUmacPsSym(hd0, nil, fl)
+					if alTruthy(xaUmacDeclCandP(s, n)) {
+						return (fl0 | 4)
+					} else {
+						return fl0
+					}
+				} else {
+					return fl
+				}
+			}()
+			if alTruthy(isQ) {
+				return xaUmacPsWalk(
+					alTail(hd),
+					true,
+					nil,
+					func() any { if (tl == nil) { return stk }; return alCons([]any{tl, nil, nil}, stk) }(),
+					fl1,
+				)
+			} else {
+				return xaUmacPsWalk(
+					func() any { if ((!alTruthy(inQ)) && symbolp(hd0)) { return alTail(hd) }; return hd }(),
+					inQ,
+					(!((!alTruthy(inQ)) && symbolp(hd0))),
+					func() any { if (tl == nil) { return stk }; return alCons([]any{tl, inQ, nil}, stk) }(),
+					fl1,
+				)
+			}
+		} else if (symbolp(hd) && (!(hd == nil))) {
+			fl0 := xaUmacPsSym(hd, inQ, fl)
+			fl1 := func() any { if (alTruthy(isHd) && (!alTruthy(inQ)) && alTruthy(xaUmacDeclCandP(alStr(hd), alLen(alStr(hd))))) { return (fl0 | 4) }; return fl0 }()
+			return xaUmacPsWalk(tl, inQ, nil, stk, fl1)
+		} else if vecp(hd) {
+			return xaUmacPsWalk(tl, inQ, nil, xaUmacPushVecQ(hd, 0, alLen(hd), inQ, stk), (fl | 1))
+		} else if f64p(hd) {
+			return xaUmacPsWalk(tl, inQ, nil, stk, (fl | 1))
+		} else {
+			return xaUmacPsWalk(tl, inQ, nil, stk, fl)
+		}
+	} else if (symbolp(x) && (!(x == nil))) {
+		fl1 := xaUmacPsSym(x, inQ, fl)
+		if (stk == nil) {
+			return fl1
+		} else {
+			it := alHead(stk)
+			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl1)
+		}
+	} else if vecp(x) {
+		s1 := xaUmacPushVecQ(x, 0, alLen(x), inQ, stk)
+		fl1 := (fl | 1)
+		if (s1 == nil) {
+			return fl1
+		} else {
+			it := alHead(s1)
+			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(s1), fl1)
+		}
+	} else if f64p(x) {
+		fl1 := (fl | 1)
+		if (stk == nil) {
+			return fl1
+		} else {
+			it := alHead(stk)
+			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl1)
+		}
+	} else if (stk == nil) {
+		return fl
+	} else {
+		it := alHead(stk)
+		return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl)
+	}
+}
+
+// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+// local
+func xaUmacPushVecQ(v any, i int64, n int64, inQ any, stk any) any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xaUmacPushVecQ(v, alWrap((i + 1)), n, inQ, alCons([]any{alAt(v, i), inQ, true}, stk))
+	}
+}
+
+// Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
+// local
+func xaUmacPrescanTopStk(forms any, inMod any, stk any, fl int64) int64 {
+	if (!pairp(forms)) {
+		fl1 := func() any { if (forms == nil) { return fl }; return xaUmacPsWalk(forms, nil, true, nil, fl) }()
+		if (stk == nil) {
+			return fl1
+		} else {
+			return xaUmacPrescanTopStk(alHead(alHead(stk)), alTail(alHead(stk)), alTail(stk), fl1)
+		}
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
+			hd := alHead(f)
+			s := alStr(hd)
+			n := alLen(s)
+			fl0 := xaUmacPsSym(hd, nil, fl)
+			if alEq(hd, alSym("quote")) {
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), true, nil, nil, fl0))
+			} else if ((n == 6) &&
+				alTruthy(func() any {
+					c0 := alAt(s, 0)
+					return ((c0 == 109) || (c0 == 77))
+				}()) &&
+				alEqual(stringDowncase(s), "module")) {
+				fl1 := func() any { if alTruthy(inMod) { return (fl0 | 12) }; return (fl0 | 8) }()
+				if ((!alTruthy(inMod)) && pairp(alTail(f))) {
+					return xaUmacPrescanTopStk(
+						alTail(alTail(f)),
+						true,
+						alCons(alCons(rem, nil), stk),
+						xaUmacPsWalk(alHead(alTail(f)), nil, true, nil, fl1),
+					)
+				} else {
+					return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl1))
+				}
+			} else if ((n == 6) &&
+				alTruthy(func() any {
+					c0 := alAt(s, 0)
+					return ((c0 == 105) || (c0 == 73))
+				}()) &&
+				alEqual(stringDowncase(s), "import")) {
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, (fl0 | 8)))
+			} else if alTruthy(xaUmacDeclCandP(s, n)) {
+				low := stringDowncase(s)
+				fl1 := func() any { if alTruthy(xaNtHeadAnyP(low)) { return (fl0 | 16) }; return fl0 }()
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl1))
+			} else {
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl0))
+			}
+		} else {
+			return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, nil, true, nil, fl))
+		}
+	}
+}
+
+// Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
+// bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.
+func xaUmacPrescanTop(forms any, inMod any, fl int64) int64 {
+	return xaUmacPrescanTopStk(forms, inMod, nil, fl)
+}
+
+// Fast post-expansion `xa-nt-desugar-forms` skipping `xa-nt-chk-nested` when no `newtype` candidate appears anywhere.
+func xaUmacNtDesugarFast(forms any) any {
+	pf := xaUmacPrescanTop(forms, nil, 0)
+	if ((pf & 20) == 0) {
+		return forms
+	} else {
+		return xaNtDesugarForms(forms)
 	}
 }
 
