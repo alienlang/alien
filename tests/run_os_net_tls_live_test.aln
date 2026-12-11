@@ -178,7 +178,7 @@
        (let ((ctx1 (tls/make-tlscryptoctx
                      (tls/tlscryptoctx-ctx-id ctx) 0 0 0
                      (tls/tlscryptoctx-aead-limit ctx)
-                     (tls/tlscryptoctx-cipher-suite-id ctx) nil 1701)))
+                     (tls/tlscryptoctx-cipher-suite-id ctx) nil 1701 "frag1")))
          (tls/TlsProgress
            (tls/make-tlsprogressres
              ctx1 (tls/TLS-FEED-OK) (len rec) 0
@@ -194,7 +194,7 @@
               (ctx-rdy (tls/make-tlscryptoctx
                          (tls/tlscryptoctx-ctx-id ctx) 1 0 0
                          (tls/tlscryptoctx-aead-limit ctx)
-                         (tls/tlscryptoctx-cipher-suite-id ctx) nil 701))
+                         (tls/tlscryptoctx-cipher-suite-id ctx) nil 701 ""))
               (facts (tls/make-tlspeerfacts
                        13 "pk" "pk" (list (tls/tlssansioconfig-sni cfg)) nil
                        t t t t "http/1.1" nil leaf-nb leaf-na
@@ -214,7 +214,7 @@
                 (tls/make-tlscryptoctx
                   (tls/tlscryptoctx-ctx-id ctx) ep (tls/tlscryptoctx-tx-seq ctx) rx
                   (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
-                  nil sh))))
+                  nil sh ""))))
     (cond
       ((not (prov-ctx-ready-p ctx)) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
       ((or (equal pay "BAD-TAMPERED-RECORD") (equal pay "APP-BAD-TAG"))
@@ -264,14 +264,15 @@
                         (tls/tlscryptoctx-rx-seq ctx)
                         (tls/tlscryptoctx-aead-limit ctx)
                         (tls/tlscryptoctx-cipher-suite-id ctx) nil
-                        (if (testprovopts-bad-retry-slot opts) (fx+ sh 1) sh))))
+                        (if (testprovopts-bad-retry-slot opts) (fx+ sh 1) sh)
+                        (tls/tlscryptoctx-hs-state ctx))))
          (tls/TlsRetryable ret-ctx "ERR_SIZE")))
       (t
        (let ((ctx1 (tls/make-tlscryptoctx
                      (tls/tlscryptoctx-ctx-id ctx) (tls/tlscryptoctx-epoch ctx)
                      (fx+ (tls/tlscryptoctx-tx-seq ctx) 1) (tls/tlscryptoctx-rx-seq ctx)
                      (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
-                     nil sh)))
+                     nil sh "")))
          (tls/TlsProgress
            (tls/make-tlsprogressres
              ctx1 (tls/TLS-WRITE-OK) (len pt) (len wire)
@@ -291,7 +292,7 @@
                  (res/Ok (tls/make-tlsinitres
                            (tls/make-tlscryptoctx
                              101 0 0 0 (testprovopts-aead-limit opts)
-                             (testprovopts-suite-id opts) nil 701)
+                             (testprovopts-suite-id opts) nil 701 "init")
                            (tls/tls-span-write out-sp ch (len ch)) (len ch))))))))
          (hs-fn
           (lambda ((ctx tls/TlsCryptoCtx) (cfg tls/TlsSansIoConfig) (rec str)
@@ -319,7 +320,7 @@
                                (tls/tlscryptoctx-ctx-id ctx) (fx+ (tls/tlscryptoctx-epoch ctx) 1)
                                0 (tls/tlscryptoctx-rx-seq ctx)
                                (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
-                               nil sh)))
+                               nil sh "")))
                    (tls/TlsProgress
                      (tls/make-tlsprogressres
                        ctx1 (tls/TLS-WRITE-OK) 0 (len wire)
@@ -346,11 +347,11 @@
                              (tls/tlscryptoctx-ctx-id ctx) (tls/tlscryptoctx-epoch ctx)
                              (tls/tlscryptoctx-tx-seq ctx) (tls/tlscryptoctx-rx-seq ctx)
                              (tls/tlscryptoctx-aead-limit ctx) (tls/tlscryptoctx-cipher-suite-id ctx)
-                             t 0))))
+                             t 0 ""))))
               (cons ctx-w (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) t))))))
     (tls/make-tlssansioportv2
       init-fn hs-fn open-fn seal-app-fn seal-ku-fn seal-cn-fn scrub-fn
-      "test-v2-functional" (enc-rec 23 "RFC8448-VECTOR-HS-OK"))))
+      "test-v2-functional" (enc-rec 23 "RFC8448-VECTOR-HS-OK") "")))
 
 ;; Build a pure-functional os_net_tcp peer responder using seg.ack as the peer's next seq:
 ;;   SYN -> SYN-ACK, ClientHello -> ACK + middlebox CCS + encrypted HS record,
@@ -694,8 +695,8 @@
                        (fx= (tls/tlsfeedoutcome-status fo-closing) (tls/TLS-FEED-AUTH-EOF)))
                   "v2 F3: peer authenticated close_notify + FIN accepted in TLS-PHASE-CLOSING (4)" ok))
          ;; M1: Unknown cipher-suite-id refused fail-closed; GCM suite caps limit at 2^23!
-         (ctx-unk (tls/make-tlscryptoctx 9 1 0 0 100 99 nil 1))
-         (ctx-gcm-over (tls/make-tlscryptoctx 9 1 0 0 (tacc/TLS-AEAD-LIMIT-CHACHA) (tls/TLS-SUITE-GCM) nil 1))
+         (ctx-unk (tls/make-tlscryptoctx 9 1 0 0 100 99 nil 1 ""))
+         (ctx-gcm-over (tls/make-tlscryptoctx 9 1 0 0 (tacc/TLS-AEAD-LIMIT-CHACHA) (tls/TLS-SUITE-GCM) nil 1 ""))
          (ok (chk (and (fx= (tls/tls-v2-effective-limit ctx-unk) 0)
                        (fx= (tls/tls-v2-effective-limit ctx-gcm-over) (tacc/TLS-AEAD-LIMIT-GCM)))
                   "v2 M1: unknown suite refused (0) and AES-GCM capped at 2^23" ok))
@@ -857,7 +858,7 @@
                        (fx= (tls/tlsfeedoutcome-status fo-auth) (tls/TLS-FEED-AUTH-EOF)))
                   "refinement TL2: feed-ciphertext distinguishes auth close_notify from TCP FIN truncation" ok))
          ;; TL3 wrapper: tls-v2-seal-tx-checked rejects seq == eff-lim and unknown suite ID with ERR_LIMIT
-         (ctx-at-lim (tls/make-tlscryptoctx 1 1 2 0 2 (tls/TLS-SUITE-GCM) nil 1))
+         (ctx-at-lim (tls/make-tlscryptoctx 1 1 2 0 2 (tls/TLS-SUITE-GCM) nil 1 ""))
          (s-lim (tls/tls-v2-seal-tx-checked port ctx-at-lim "X" nil 0 nil (tls/tls-span-new 61 64) 64))
          (ok (chk (and (match s-lim ((tls/TlsFatal _ _ e) (equal e "ERR_LIMIT")) (_ nil))
                        (not (tacc/os-net-tls-seq-ok 0 (fx+ (tacc/TLS-AEAD-LIMIT-CHACHA) 1))))

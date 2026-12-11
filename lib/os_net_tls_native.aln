@@ -98,6 +98,7 @@
     TlsCryptoCtx make-tlscryptoctx tlscryptoctx-p
     tlscryptoctx-ctx-id tlscryptoctx-epoch tlscryptoctx-tx-seq tlscryptoctx-rx-seq
     tlscryptoctx-aead-limit tlscryptoctx-cipher-suite-id tlscryptoctx-wiped tlscryptoctx-slot-handle
+    tlscryptoctx-hs-state
     TlsWipedProof make-tlswipedproof tlswipedproof-p
     tlswipedproof-ctx-id tlswipedproof-wiped-confirmed
     TlsAppEvent TlsAppNone TlsAppPlaintext TlsAppAuthCloseNotify TlsAppPeerKeyUpdate TlsAppFatalAlert
@@ -111,7 +112,7 @@
     tlssansioportv2-init-ctx tlssansioportv2-on-hs-record tlssansioportv2-open-app
     tlssansioportv2-seal-app tlssansioportv2-seal-key-update
     tlssansioportv2-seal-close-notify tlssansioportv2-scrub-keys
-    tlssansioportv2-provider-name tlssansioportv2-self-test-hs-rec
+    tlssansioportv2-provider-name tlssansioportv2-self-test-hs-rec tlssansioportv2-self-test-pin
     tls-sans-io-port-v2-live-p tls-sans-io-port-self-test-p
     tls-sans-io-port-self-test-with-transcript-p tls-v2-fatal-valid-p
     tls-v2-seal-tx-checked tls-v2-open-app-checked tls-v2-scrub-ctx!
@@ -247,10 +248,11 @@
     (seal-close-notify (fn () str)))
 
   ;; Opaque session-owned TLS 1.3 crypto context (secret key bytes live in provider-owned storage
-  ;; referenced by slot-handle; zero secret key bytes ever reside in GC strings).
+  ;; referenced by slot-handle; zero secret key bytes ever reside in GC strings; hs-state carries
+  ;; opaque non-secret handshake transcript/reassembly metadata during handshake and is "" once READY/wiped).
   (struct TlsCryptoCtx
     (ctx-id i64) (epoch i64) (tx-seq i64) (rx-seq i64)
-    (aead-limit i64) (cipher-suite-id i64) (wiped bool) (slot-handle i64))
+    (aead-limit i64) (cipher-suite-id i64) (wiped bool) (slot-handle i64) (hs-state str))
 
   ;; Provider-confirmed key erasure witness returned on TlsFatal and scrub-keys!.
   (struct TlsWipedProof (ctx-id i64) (wiped-confirmed bool))
@@ -291,7 +293,8 @@
     (seal-close-notify (fn (TlsCryptoCtx TlsByteSpan i64) TlsPortOutcome))
     (scrub-keys (fn (TlsCryptoCtx) (pair TlsCryptoCtx TlsWipedProof)))
     (provider-name str)
-    (self-test-hs-rec str))
+    (self-test-hs-rec str)
+    (self-test-pin str))
 
   ;; One class-homogeneous sealed outbound TLS wire record with partial-drain cursor.
   (struct TlsTxChunk (record-class i64) (record-id i64) (bytes str) (offset i64))
@@ -1765,12 +1768,13 @@
          (fx= (tlscryptoctx-aead-limit a) (tlscryptoctx-aead-limit b))
          (fx= (tlscryptoctx-cipher-suite-id a) (tlscryptoctx-cipher-suite-id b))
          (equal (tlscryptoctx-wiped a) (tlscryptoctx-wiped b))
-         (fx= (tlscryptoctx-slot-handle a) (tlscryptoctx-slot-handle b))))
+         (fx= (tlscryptoctx-slot-handle a) (tlscryptoctx-slot-handle b))
+         (equal (tlscryptoctx-hs-state a) (tlscryptoctx-hs-state b))))
 
   ;; Verify calling seal-app on a pre-Ready ctx0 (before handshake completion) is REFUSED (TL1).
   (def- self-test-pre-ready-refused-p ((port TlsSansIoPortV2) (cfg TlsSansIoConfig)
                                        (seed32 str)) -> bool
-    (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 89 512) 512)
+    (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 89 2048) 2048)
       ((res/Err _) nil)
       ((res/Ok ir)
        (let ((ctx-pre (tlsinitres-ctx ir)))
@@ -1804,6 +1808,7 @@
                  (tlswipedproof-wiped-confirmed wp-fat)
                  (fx= (tlswipedproof-ctx-id wp-fat) cid)
                  (tlscryptoctx-wiped ctx-fat)
+                 (equal (tlscryptoctx-hs-state ctx-fat) "")
                  (match ((tlssansioportv2-seal-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256)
                    ((TlsFatal wp-r sp-r _) (tls-v2-fatal-valid-p wp-r sp-r cid))
                    (_ nil))
@@ -1812,11 +1817,11 @@
                    (_ nil)))))
       (if (not fatal-reuse-refused)
         nil
-        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 94 512) 512)
+        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 94 2048) 2048)
           ((res/Err _) nil)
           ((res/Ok ir2)
            (match ((tlssansioportv2-on-hs-record port)
-                   (tlsinitres-ctx ir2) cfg hs-rec iv (tls-span-new 94 512) 512)
+                   (tlsinitres-ctx ir2) cfg hs-rec iv (tls-span-new 94 2048) 2048)
              ((TlsProgress hs2)
               (let* ((ctx2 (tlsprogressres-ctx hs2))
                      (cid2 (tlscryptoctx-ctx-id ctx2))
@@ -1825,7 +1830,8 @@
                      (wp2 (cdr sc-pr))
                      (sc-flag (b01 (and (tlswipedproof-wiped-confirmed wp2)
                                         (fx= (tlswipedproof-ctx-id wp2) cid2)
-                                        (tlscryptoctx-wiped ctx2-w))))
+                                        (tlscryptoctx-wiped ctx2-w)
+                                        (equal (tlscryptoctx-hs-state ctx2-w) ""))))
                      ;; Invoke provider DIRECTLY with provider-returned ctx2-w after scrub-keys!
                      (post-refused (match ((tlssansioportv2-seal-app port)
                                            ctx2-w "after-scrub" (tls-span-new 95 256) 256)
@@ -1843,13 +1849,14 @@
   ;; (4) TlsProgress on seal-app / seal-key-update / seal-close-notify, (5) TlsFatal wipe +
   ;; zeroed out-span + direct ctx reuse refusal, and (6) direct provider post-scrub refusal.
   (def tls-sans-io-port-self-test-with-transcript-p ((port TlsSansIoPortV2) (hs-rec str)) -> bool
-    (let* ((pin (cat "0123456789abcdef" "0123456789abcdef"))
+    (let* ((p-pin (tlssansioportv2-self-test-pin port))
+           (pin (if (fx> (len p-pin) 0) p-pin (cat "0123456789abcdef" "0123456789abcdef")))
            (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
            (cfg (make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 100))
            (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000)))
       (if (or (fx<= (len hs-rec) 0) (not (self-test-pre-ready-refused-p port cfg seed32)))
         nil
-        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 90 512) 512)
+        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 90 2048) 2048)
           ((res/Err _) nil)
           ((res/Ok ir)
            (let* ((ctx0 (tlsinitres-ctx ir))
@@ -1859,10 +1866,11 @@
                nil
                ;; Drive on-hs-record with caller/provider-supplied transcript to HANDSHAKE_DONE
                (match ((tlssansioportv2-on-hs-record port)
-                       ctx0 cfg hs-rec iv (tls-span-new 90 512) 512)
+                       ctx0 cfg hs-rec iv (tls-span-new 90 2048) 2048)
                  ((TlsProgress hs-pr)
                   (let ((ctx-rdy (tlsprogressres-ctx hs-pr)))
                     (if (or (not (fx= (tlsprogressres-status hs-pr) (TLS-FEED-HANDSHAKE-DONE)))
+                            (not (equal (tlscryptoctx-hs-state ctx-rdy) ""))
                             (match (tlsprogressres-peer-facts hs-pr)
                               ((res/None) t)
                               ((res/Some _) nil)))
