@@ -1,14 +1,14 @@
 ;;; tests/ml_mobile/w7_compiler_gaps.aln -- Minimized Wave 7 compiler-gap reproducer fixtures
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7).
 ;;;
-;;; Strictly pure (--caps none --strict-types). Each function isolates one expected compiler gap
+;;; Strictly pure (--caps none --strict-types). Each function isolates one Wave 7 compiler pattern
 ;;; for compiler owners to inspect with `--emit-air-l` or target disassembly:
-;;;   1. gap-q8-u8-vsdot: unit-stride signed i8 dot over u8-vec (needs Family-4 u8->v.sdot recognition
-;;;      and AArch64 +dotprod sdot lowering instead of baseline NEON smull/saddlp/addp).
+;;;   1. gap-q8-u8-vsdot (resolved): unit-stride signed i8 dot over u8-vec (auto-vectorized to v.sdot by
+;;;      src/xa_air_opt_loop_vec_u8.aln; lowers to x86-64 pmaddwd, AArch64 --a64-dotprod sdot, Wasm32 dot_i16x8_s).
 ;;;   2. gap-q4-0-nibble-dot: Q4_0 nibble unpack (b & 15) - 8 and (b >> 4) - 8 (needs vector lane shifts).
 ;;;   3. gap-q4-k-nibble-dot: Q4_K 6-bit scale + paired unsigned 4-bit x signed 8-bit dot (needs lane shifts + v.sdot).
 ;;;   4. gap-i8mm-smmla-tile: Layout-2 2x8 x 8x2 signed int8 GEMM tile (needs v.smmla / ARMv8.6 +i8mm).
-;;;   5. gap-wasm-relaxed-u4s8-dot: unsigned-4-bit x signed-8-bit dot (needs Wasm32 relaxed_dot_i8x16_i7x16_add_s).
+;;;   5. gap-wasm-relaxed-u4s8-dot: unsigned-4-bit x signed-8-bit dot (vectorized to portable v.sdot; needs Wasm32 relaxed_dot_i8x16_i7x16_add_s).
 ;;;   6. gap-runtime-dispatch-q8: AArch64 Q8_0 dot needing runtime AT_HWCAP HWCAP_ASIMDDP/I8MM multi-versioning.
 
 (module w7_compiler_gaps

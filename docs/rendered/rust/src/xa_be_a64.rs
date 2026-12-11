@@ -1624,6 +1624,8 @@ fn xa_be_a64_inst_word_pq(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(1319110656, a1, a2, 0)
     } else if __xar_case_k == sym("v-addp-s4") {
         xa_be_a64_dproc2_word(1319156736, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sdot-s4") {
+        xa_be_a64_dproc2_word(1317049344, a1, a2, a3)
     } else if __xar_case_k == sym("v-umull-s2") {
         xa_be_a64_dproc2_word(782286848, a1, a2, a3)
     } else if __xar_case_k == sym("v-smull-s2") {

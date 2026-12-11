@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 84 effectful]
+// [Alien pure view (js) | 202 fns, 0 structs | 84 effectful]
 // effects: sys-exec=15
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -881,7 +881,9 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                 const fpc = (opts.get("fp-contract") ?? null);
                 const r8 = ((fpc === null) ? r7 : cons(("--fp-contract=" + fpc), r7));
                 const lseF = (al_truthy(xacA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
-                const cmd = reverse(((lseF === null) ? r8 : cons(lseF, r8)));
+                const dpF = (al_truthy(xacA64TargetP(opts)) ? xacA64DotprodFlag(opts) : null);
+                const r9 = ((lseF === null) ? r8 : cons(lseF, r8));
+                const cmd = reverse(((dpF === null) ? r9 : cons(dpF, r9)));
                 const ex = sysExec(cmd, "");
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
@@ -952,6 +954,20 @@ function xacA64LseFlag(opts) {
     return "--a64-lse";
   } else if (al_equal(v, "off")) {
     return "--no-a64-lse";
+  } else {
+    return null;
+  }
+}
+
+/** Return `"--a64-dotprod"`, `"--no-a64-dotprod"`, or `nil` for the effective AArch64 dotprod override in `opts`. */
+// local
+/** @param {XacOpts} opts @returns {unknown} */
+function xacA64DotprodFlag(opts) {
+  const v = (opts.get("a64-dotprod") ?? null);
+  if (al_equal(v, "on")) {
+    return "--a64-dotprod";
+  } else if (al_equal(v, "off")) {
+    return "--no-a64-dotprod";
   } else {
     return null;
   }
@@ -1350,11 +1366,13 @@ function xacRunElfCompile(opts, compiler, binPath) {
     const tail0 = ["--out-elf", binPath];
     const tail1 = (al_truthy((opts.get("no-typecheck") ?? null)) ? append(tail0, ["--no-typecheck"]) : (al_truthy((opts.get("strict-types") ?? null)) ? append(tail0, ["--strict-types"]) : tail0));
     const lseF = (al_truthy(isA64) ? xacA64LseFlag(opts) : null);
+    const dpF = (al_truthy(isA64) ? xacA64DotprodFlag(opts) : null);
     const verifyIr = (opts.get("verify-ir") ?? null);
     const fpc = (opts.get("fp-contract") ?? null);
     const extra = append(
       (al_truthy(verifyIr) ? ["--verify-ir"] : null),
       (al_truthy(lseF) ? [lseF] : null),
+      (al_truthy(dpF) ? [dpF] : null),
       ((fpc === null) ? null : [("--fp-contract=" + fpc)])
     );
     const tail_2 = (al_truthy(extra) ? append(tail1, cons("--", extra)) : tail1);
@@ -2013,7 +2031,9 @@ function xacAppleAcrObjArgv(opts, compiler, objPath) {
   const r2c = xacPushOptKv(r2b, "--emit-modulemap", (opts.get("emit-modulemap") ?? null));
   const r2s = xacPushOptFlag(r2c, "--strict-c-abi", (opts.get("strict-c-abi") ?? null));
   const lseF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
-  const r2d = ((!(lseF === null)) ? cons(lseF, r2s) : r2s);
+  const dpF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64DotprodFlag(opts) : null);
+  const r2d0 = ((!(lseF === null)) ? cons(lseF, r2s) : r2s);
+  const r2d = ((!(dpF === null)) ? cons(dpF, r2d0) : r2d0);
   const fpc = (opts.get("fp-contract") ?? null);
   const r2e = ((fpc === null) ? r2d : cons(("--fp-contract=" + fpc), r2d));
   const r3 = cons((al_truthy((opts.get("o2") ?? null)) ? "-O2" : "-O1"), r2e);
@@ -2067,7 +2087,9 @@ function xacStockObjCompileArgv(opts, compiler, objPath) {
     (opts.get("verify-ir") ?? null)
   );
   const lseF = xacA64LseFlag(opts);
-  const r10a = xacPushWasmFlags(opts, ((!(lseF === null)) ? cons(lseF, r10) : r10));
+  const dpF = xacA64DotprodFlag(opts);
+  const r10l = ((!(lseF === null)) ? cons(lseF, r10) : r10);
+  const r10a = xacPushWasmFlags(opts, ((!(dpF === null)) ? cons(dpF, r10l) : r10l));
   const fpc = (opts.get("fp-contract") ?? null);
   const r10b = ((fpc === null) ? r10a : cons(("--fp-contract=" + fpc), r10a));
   const man = (opts.get("manifest") ?? null);
@@ -3393,6 +3415,7 @@ function xacMcHashedOptKeys() {
     "sdk-version",
     "android-api",
     "a64-lse",
+    "a64-dotprod",
     "gc-size",
     "fp-contract",
     "acr",

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 210 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf_err/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_tgt/3, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_tier2_dump_ev/2, xa_be_x64_lower_isa/8, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
@@ -5622,7 +5622,61 @@ xa_be_x64_sdot_save(Xs, Off, StoreP, St) ->
 xa_be_x64_sdot_temp(Avoid) ->
     xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], Avoid).
 
+%% Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+% local
+% -spec xa_be_x64_sdot_used_xmms(any(), integer(), integer(), integer()) -> any().
+xa_be_x64_sdot_used_xmms(Xm, I, N, Mask) ->
+    case (not (is_tuple(Xm) andalso element(1, Xm) =:= al_vec)) of
+        true -> 65535;
+        false -> case (I >= N) of
+            true -> Mask;
+            false -> Xl = al_at(Xm, I),
+            xa_be_x64_sdot_used_xmms(
+                Xm,
+                al_wrap((I + 1)),
+                N,
+                case ((is_list(Xl) andalso Xl =/= []) andalso (al_car(Xl) =:= xmm)) of
+                    true -> (Mask bor al_wrap((1 bsl (al_cdr(Xl) band 63))));
+                    false -> Mask
+                end
+            )
+        end
+    end.
+
+%% Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+% local
+% -spec xa_be_x64_sdot_pick(any(), any(), integer()) -> any().
+xa_be_x64_sdot_pick(Pool, Avoid, Used) ->
+    case (Pool =:= nil orelse Pool =:= []) of
+        true -> xa_be_x64_sdot_temp(Avoid);
+        false -> case ((not al_truthy(xa_be_x64_in_list_p(al_car(Pool), Avoid))) andalso
+            ((al_car(Pool) =:= 15) orelse ((Used band al_wrap((1 bsl (al_car(Pool) band 63)))) =:= 0))) of
+            true -> al_car(Pool);
+            false -> xa_be_x64_sdot_pick(al_cdr(Pool), Avoid, Used)
+        end
+    end.
+
+%% Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+% local
+% -spec xa_be_x64_sdot_saves(any(), any(), integer(), any()) -> any().
+xa_be_x64_sdot_saves(Temps, Free15, Used, Acc) ->
+    case (Temps =:= nil orelse Temps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Temps),
+            xa_be_x64_sdot_saves(
+                al_cdr(Temps),
+                Free15,
+                Used,
+                case (al_truthy(Free15) andalso ((R =:= 15) orelse ((Used band al_wrap((1 bsl (R band 63)))) =:= 0))) of
+                    true -> Acc;
+                    false -> al_cons(R, Acc)
+                end
+            )
+    end.
+
 %% Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+%% On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 xa_be_x64_emit_vsdot(Dst, Args, Valtbl, Lm, Vm, Fr, Dm, St) ->
     Acc = al_car(Args),
     A = al_nth(1, Args),
@@ -5634,41 +5688,67 @@ xa_be_x64_emit_vsdot(Dst, Args, Valtbl, Lm, Vm, Fr, Dm, St) ->
         xa_be_x64_v_op_xid(A, Lm, Vm, Fr),
         xa_be_x64_v_op_xid(B, Lm, Vm, Fr)
     ],
-    Ra = xa_be_x64_sdot_temp(Avoid),
-    Rb = xa_be_x64_sdot_temp(al_cons(Ra, Avoid)),
+    Free15 = xa_be_x64_xmm_free_p(Fr, 15),
+    Xm = al_at(Fr, 25),
+    Used = case al_truthy(Free15) of
+        true ->
+            xa_be_x64_sdot_used_xmms(
+                Xm,
+                0,
+                case (is_tuple(Xm) andalso element(1, Xm) =:= al_vec) of
+                    true -> al_len(Xm);
+                    false -> 0
+                end,
+                0
+            );
+        false -> 65535
+    end,
+    Pool = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    Ra = xa_be_x64_sdot_pick(Pool, Avoid, Used),
+    Rb = xa_be_x64_sdot_pick(Pool, al_cons(Ra, Avoid), Used),
     Ha = case al_truthy(I8P) of
-        true -> xa_be_x64_sdot_temp([Rb | al_cons(Ra, Avoid)]);
+        true -> xa_be_x64_sdot_pick(Pool, [Rb | al_cons(Ra, Avoid)], Used);
         false -> nil
     end,
     Hb = case al_truthy(I8P) of
-        true -> xa_be_x64_sdot_temp([Ha | [Rb | al_cons(Ra, Avoid)]]);
+        true -> xa_be_x64_sdot_pick(Pool, [Ha | [Rb | al_cons(Ra, Avoid)]], Used);
         false -> nil
     end,
     Temps = case al_truthy(I8P) of
         true -> [Ra, Rb, Ha, Hb];
         false -> [Ra, Rb]
     end,
-    Nb = case al_truthy(I8P) of
-        true -> 64;
-        false -> 32
+    Saves = xa_be_x64_sdot_saves(Temps, Free15, Used, nil),
+    Nb = al_wrap((xa_list_len(Saves) * 16)),
+    S00 = case (Nb > 0) of
+        true ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_emit([12, 4, Nb], _Th1),
+            xa_be_x64_sdot_save(Saves, 0, true, _Th2);
+        false -> St
     end,
     S0 = begin
-        _Th1 = St,
-        _Th2 = xa_be_x64_emit([12, 4, Nb], _Th1),
-        _Th3 = xa_be_x64_sdot_save(Temps, 0, true, _Th2),
-        _Th4 = xa_be_x64_load_op_xmm(A, Ra, Lm, Vm, Fr, Dm, _Th3),
-        xa_be_x64_load_op_xmm(B, Rb, Lm, Vm, Fr, Dm, _Th4)
+        _Th1_1 = S00,
+        _Th2_1 = xa_be_x64_load_op_xmm(A, Ra, Lm, Vm, Fr, Dm, _Th1_1),
+        xa_be_x64_load_op_xmm(B, Rb, Lm, Vm, Fr, Dm, _Th2_1)
     end,
     S1 = case al_truthy(I8P) of
         true -> xa_be_x64_sdot_i8(Ra, Rb, Ha, Hb, S0);
         false -> xa_be_x64_emit([217, Ra, Rb], S0)
     end,
-    _Th1_1 = S1,
-    _Th2_1 = xa_be_x64_load_op_xmm(Acc, Rb, Lm, Vm, Fr, Dm, _Th1_1),
-    _Th3_1 = xa_be_x64_emit([154, Ra, Rb], _Th2_1),
-    _Th4_1 = xa_be_x64_store_xmm(Dst, Ra, Fr, _Th3_1),
-    _Th5 = xa_be_x64_sdot_save(Temps, 0, nil, _Th4_1),
-    xa_be_x64_emit([11, 4, Nb], _Th5).
+    S2 = begin
+        _Th1_2 = S1,
+        _Th2_2 = xa_be_x64_load_op_xmm(Acc, Rb, Lm, Vm, Fr, Dm, _Th1_2),
+        _Th3 = xa_be_x64_emit([154, Ra, Rb], _Th2_2),
+        xa_be_x64_store_xmm(Dst, Ra, Fr, _Th3)
+    end,
+    case (Nb > 0) of
+        true ->
+            _Th1_3 = S2,
+            _Th2_3 = xa_be_x64_sdot_save(Saves, 0, nil, _Th1_3),
+            xa_be_x64_emit([11, 4, Nb], _Th2_3);
+        false -> S2
+    end.
 
 %% Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
 xa_be_x64_mir_dump_rt_air(Lmod) ->

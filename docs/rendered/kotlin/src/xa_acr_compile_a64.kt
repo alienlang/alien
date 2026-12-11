@@ -1323,7 +1323,10 @@ fun xaAcrCompileUserFormsA64(forms: Any?, o2P: Any?, preemptP: Any?, capsStr: An
             if ((nth(0L, ver)) == null) {
                 error("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1L, ver)))
             } else {
-                val cmod0p = xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP())
+                val cmod0p = xaBeA64CmodWithDotprod(
+                    xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP()),
+                    xaBeA64CliDotprodP()
+                )
                 val fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null)
                 val raTgt = xaAirRaTargetA64()
                 val svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)

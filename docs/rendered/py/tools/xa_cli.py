@@ -121,6 +121,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
         "xa_air_opt_loop_vec.aln",
+        "xa_air_opt_loop_vec_u8.aln",
         "xa_air_opt_loop_slp.aln",
         "xa_air_opt_loop_bw.aln",
         "xa_air_opt_kb.aln",
@@ -294,6 +295,11 @@ def xac_flag_for_key(opts: XacOpts, k: str) -> str:
             return "--no-a64-lse"
         else:
             return "--a64-lse"
+    elif al_equal(k, "a64-dotprod"):
+        if al_equal(opts.get("a64-dotprod"), "off"):
+            return "--no-a64-dotprod"
+        else:
+            return "--a64-dotprod"
     else:
         return ("--" + k)
 
@@ -419,6 +425,8 @@ def xac_check_only_conflict_err(opts: XacOpts) -> Any:
         return "--check-only cannot be combined with --strict-c-abi"
     elif (not (opts.get("a64-lse") is None)):
         return ("--check-only cannot be combined with " + ("--no-a64-lse" if al_equal(opts.get("a64-lse"), "off") else "--a64-lse"))
+    elif (not (opts.get("a64-dotprod") is None)):
+        return ("--check-only cannot be combined with " + ("--no-a64-dotprod" if al_equal(opts.get("a64-dotprod"), "off") else "--a64-dotprod"))
     elif (not (opts.get("assemble") is None)):
         return "--check-only cannot be combined with --assemble"
     else:
@@ -1111,6 +1119,11 @@ def xac_first_mt_flag(opts: XacOpts) -> Any:
             return "--no-a64-lse"
         else:
             return "--a64-lse"
+    elif (not (opts.get("a64-dotprod") is None)):
+        if al_equal(opts.get("a64-dotprod"), "off"):
+            return "--no-a64-dotprod"
+        else:
+            return "--a64-dotprod"
     else:
         return None
 
@@ -1224,6 +1237,11 @@ def xac_mt_conflict_err(opts: XacOpts) -> Any:
         return cons(
             "cli",
             (("--no-a64-lse" if al_equal(opts.get("a64-lse"), "off") else "--a64-lse") + " is only supported on AArch64 targets; got " + tgt)
+        )
+    elif ((not (opts.get("a64-dotprod") is None)) and (not al_truthy(xac_any_a64_target_p(opts)))):
+        return cons(
+            "cli",
+            (("--no-a64-dotprod" if al_equal(opts.get("a64-dotprod"), "off") else "--a64-dotprod") + " is only supported on AArch64 targets; got " + tgt)
         )
     elif ((not (opts.get("emit-modulemap") is None)) and (opts.get("emit-header") is None)):
         return cons("cli", "--emit-modulemap requires --emit-header <path>")

@@ -173,7 +173,7 @@
              (g-vec (count-lines-with glines "(v." 0))
              (g-vsdot (count-lines-with glines "(v.sdot " 0))
              (g-rc (w7g/gap-verify-all)))
-        (if (and (fx> n-f16 0) (fx> n-vmul 0) (fx> n-vadd 0) (fx= n-fma 0) (fx= g-rc 0))
+        (if (and (fx> n-f16 0) (fx> n-vmul 0) (fx> n-vadd 0) (fx> n-vsdot 0) (fx>= g-vsdot 3) (fx= n-fma 0) (fx= g-rc 0))
           (progn
             (print (cat "[INFO] w7 compiler gap status: 6/6 reproducers functionally verified (gap_vec_ops="
                         (str g-vec) ", gap_vsdot=" (str g-vsdot) ", kernels_vsdot=" (str n-vsdot) ")"))
@@ -183,7 +183,7 @@
             0)
           (progn
             (print-err (cat "[FAIL] w7 air-l audit: f16=" (str n-f16) " vmul=" (str n-vmul)
-                            " fma=" (str n-fma) " gap_rc=" (str g-rc)))
+                            " vsdot=" (str n-vsdot) " g_vsdot=" (str g-vsdot) " fma=" (str n-fma) " gap_rc=" (str g-rc)))
             1))))))
 
 ;; Find an objdump binary supporting arch-tag ("elf64-x86-64" or "aarch64").
@@ -229,15 +229,15 @@
              (n-padd (count-lines-with ulines "paddd" 0))
              (n-pmaddwd (count-lines-with ulines "pmaddwd" 0))
              (n-fma (count-lines-any ulines (list "fmadd" "fmsub" "fnmadd" "fnmsub") 0)))
-        (if (and (fx= (at r 0) 0) (fx> n-f16c 0) (fx> n-pmul 0) (fx> n-padd 0) (fx= n-fma 0))
+        (if (and (fx= (at r 0) 0) (fx> n-f16c 0) (fx> n-pmul 0) (fx> n-padd 0) (fx>= n-pmaddwd 2) (fx= n-fma 0))
           (progn
             (print (cat "[PASS] w7 x86-64 instruction audit: vcvtph2ps=" (str n-f16c)
                         " pmuludq=" (str n-pmul) " paddd=" (str n-padd)
-                        " fma=0 pmaddwd=" (str n-pmaddwd) " (confirms u8->v.sdot gap)"))
+                        " fma=0 pmaddwd=" (str n-pmaddwd)))
             0)
           (progn
             (print-err (cat "[FAIL] w7 x86-64 instruction audit: f16c=" (str n-f16c)
-                            " pmul=" (str n-pmul) " fma=" (str n-fma)))
+                            " pmul=" (str n-pmul) " pmaddwd=" (str n-pmaddwd) " fma=" (str n-fma)))
             1))))))
 
 ;; True when ASCII byte c is a decimal digit '0'..'9'.
@@ -266,30 +266,36 @@
     acc
     (count-a64-vec4s (cdr lines) op-pfx (if (a64-vec4s-op? (car lines) op-pfx) (fx+ acc 1) acc))))
 
-;; Audit AArch64 --lib object disassembly for ARMv8.0 fcvt s,h, strict NEON mul/add v[0-9]+.4s, zero FMA.
-(def- audit-a64-disasm ((obj str) (gap-obj str)) -> i64 (!io !exec !fs-ro)
+;; Audit AArch64 --lib objects: baseline ARMv8.0 (sdot=0) and --a64-dotprod (sdot>=1), zero FMA.
+(def- audit-a64-disasm ((obj str) (dp-obj str) (gap-obj str)) -> i64 (!io !exec !fs-ro)
   (let ((od (find-objdump "aarch64")))
     (if (null od)
       (tc/skip "w7 aarch64 instruction audit: aarch64 objdump not found")
       (let* ((r (sh/exec-cmd (list od "-d" obj) ""))
+             (rdp (sh/exec-cmd (list od "-d" dp-obj) ""))
              (rg (sh/exec-cmd (list od "-d" gap-obj) ""))
              (ulines (filter-disasm-syms (s/split-lines (at r 1)) "<xfn_" nil nil))
+             (dplines (filter-disasm-syms (s/split-lines (at rdp 1)) "<xfn_" nil nil))
              (glines (filter-disasm-syms (s/split-lines (at rg 1)) "<xfn_" nil nil))
              (n-fcvt (count-lines-any ulines (list ", h0" ", h1" ", h2" ", h3") 0))
              (n-vmul (count-a64-vec4s ulines "\tmul\tv" 0))
              (n-vadd (count-a64-vec4s ulines "\tadd\tv" 0))
-             (n-sdot (count-lines-with ulines "\tsdot" 0))
+             (n-sdot-base (count-lines-with ulines "\tsdot" 0))
+             (n-sdot-dp (count-lines-with dplines "\tsdot" 0))
              (n-fma (count-lines-any ulines (list "\tfmadd" "\tfmsub" "\tfmla" "\tfmls" "\tfnmadd" "\tfnmsub") 0))
              (n-smmla (count-lines-with glines "\tsmmla" 0)))
-        (if (and (fx= (at r 0) 0) (fx= (at rg 0) 0) (fx> n-fcvt 0) (fx> n-vmul 0) (fx> n-vadd 0) (fx= n-fma 0))
+        (if (and (fx= (at r 0) 0) (fx= (at rdp 0) 0) (fx= (at rg 0) 0)
+                 (fx> n-fcvt 0) (fx> n-vmul 0) (fx> n-vadd 0)
+                 (fx= n-sdot-base 0) (fx>= n-sdot-dp 1) (fx= n-fma 0))
           (progn
             (print (cat "[PASS] w7 aarch64 instruction audit: fcvt_sh=" (str n-fcvt)
-                        " mul_v4s=" (str n-vmul) " add_v4s=" (str n-vadd) " fma=0 sdot=" (str n-sdot)
-                        " smmla=" (str n-smmla) " (confirms +dotprod/+i8mm gaps)"))
+                        " mul_v4s=" (str n-vmul) " add_v4s=" (str n-vadd) " fma=0 sdot_base=" (str n-sdot-base)
+                        " sdot_dotprod=" (str n-sdot-dp) " smmla=" (str n-smmla)))
             0)
           (progn
             (print-err (cat "[FAIL] w7 aarch64 instruction audit: fcvt=" (str n-fcvt)
-                            " mul_v4s=" (str n-vmul) " add_v4s=" (str n-vadd) " fma=" (str n-fma)))
+                            " mul_v4s=" (str n-vmul) " add_v4s=" (str n-vadd)
+                            " sdot_base=" (str n-sdot-base) " sdot_dp=" (str n-sdot-dp) " fma=" (str n-fma)))
             1))))))
 
 ;; Print stdout lines from a child process (preserves [BENCH] and [PASS] telemetry).
@@ -348,8 +354,8 @@
       0
       (progn (print-err (cat "[FAIL] w7 aarch64 cc " (cat src (cat ": " (at r 2))))) 1))))
 
-;; Build freestanding AArch64 w7_harness + C11 scalar/neon/dotprod + Alien --lib and run under qemu-aarch64.
-(def- run-a64-qemu ((dir str) (lib-obj str) (vec-file str)) -> i64 (!io !fs-ro !exec)
+;; Build freestanding AArch64 w7_harness + C11 scalar/neon/dotprod + Alien --lib (baseline + --a64-dotprod) under qemu-aarch64.
+(def- run-a64-qemu ((dir str) (lib-obj str) (dp-obj str) (vec-file str)) -> i64 (!io !fs-ro !exec)
   (let ((cl (or (sh/which "clang") (sh/sys-which "clang")))
         (lld (tc/find-lld))
         (qemu (sh/find-qemu-aarch64)))
@@ -375,16 +381,18 @@
          (if (fx> cf2 0)
            cf2
            (let* ((elf (cat dir "/w7_a64.elf"))
-                  (lk (sh/exec-cmd (list lld "-static" "-o" elf o-st o-h o-sc o-ne o-dp o-i8 o-ti o-cp o-fe lib-obj) "")))
-             (if (not (fx= (at lk 0) 0))
-               (progn (print-err (cat "[FAIL] w7 aarch64 link: " (at lk 2))) 1)
+                  (elf-dp (cat dir "/w7_a64_dp.elf"))
+                  (lk (sh/exec-cmd (list lld "-static" "-o" elf o-st o-h o-sc o-ne o-dp o-i8 o-ti o-cp o-fe lib-obj) ""))
+                  (lk-dp (sh/exec-cmd (list lld "-static" "-o" elf-dp o-st o-h o-sc o-ne o-dp o-i8 o-ti o-cp o-fe dp-obj) "")))
+             (if (or (not (fx= (at lk 0) 0)) (not (fx= (at lk-dp 0) 0)))
+               (progn (print-err (cat "[FAIL] w7 aarch64 link: " (cat (at lk 2) (at lk-dp 2)))) 1)
                (let* ((r1 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "scalar" "--vectors" vec-file "--hostile") ""))
                       (r2 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "neon" "--vectors" vec-file "--hostile") ""))
-                      (r3 (sh/exec-cmd (list qemu "-cpu" "max" elf "--tier" "dotprod" "--vectors" vec-file "--hostile" "--bench" "--emulated") "")))
+                      (r3 (sh/exec-cmd (list qemu "-cpu" "max" elf-dp "--tier" "dotprod" "--vectors" vec-file "--hostile" "--bench" "--emulated") "")))
                  (print-child-lines (at r3 1))
                  (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
                           (s/contains (at r1 1) "[PASS]") (s/contains (at r2 1) "[PASS]") (s/contains (at r3 1) "[PASS]"))
-                   (progn (print "[PASS] w7 aarch64 qemu parity+bench: bit-exact ULP=0 vs scalar, neon, dotprod (canonical vectors + bracketed AHP/hostile fenv restore + unbracketed RMode/FZ parity)") 0)
+                   (progn (print "[PASS] w7 aarch64 qemu parity+bench: bit-exact ULP=0 vs scalar, neon (cortex-a53 baseline), and dotprod (--a64-dotprod sdot)") 0)
                    (progn (print-err (cat "[FAIL] w7 aarch64 qemu run: " (cat (at r1 2) (cat (at r2 2) (at r3 2))))) 1)))))))))))
 
 ;; Compile C11 ampk_tier_wasm.c to standalone wasm32 SIMD128 module.
@@ -441,6 +449,7 @@
          (f-air (check-air-and-gaps dir))
          (x64-o (cat dir "/w7_lib_x64.o"))
          (a64-o (cat dir "/w7_lib_a64.o"))
+         (a64-dp-o (cat dir "/w7_lib_a64_dp.o"))
          (a64-g (cat dir "/w7_gaps_a64.o"))
          (al-w (cat dir "/w7_lib.wasm"))
          (al-wn (cat dir "/w7_lib_named.wasm"))
@@ -449,6 +458,8 @@
                                 "--target" "x86-64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" x64-o) ""))
          (ba (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
                                 "--target" "aarch64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" a64-o) ""))
+         (badp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+                                  "--target" "aarch64-linux" "--a64-dotprod" "--file" (input-of "lib-entry") "--lib" "--out-obj" a64-dp-o) ""))
          (bg (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2" "--verify-ir"
                                 "--target" "aarch64-linux" "--file" (input-of "gaps-src") "--lib" "--out-obj" a64-g) ""))
          (bw (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
@@ -461,17 +472,18 @@
                                  "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
                                  "--file" (input-of "gaps-src") "--out-obj" gap-w) "")))
     (if (or (not (fx= f-vec 0))
-            (not (and (fx= (at bx 0) 0) (fx= (at ba 0) 0) (fx= (at bg 0) 0)
+            (not (and (fx= (at bx 0) 0) (fx= (at ba 0) 0) (fx= (at badp 0) 0) (fx= (at bg 0) 0)
                       (fx= (at bw 0) 0) (fx= (at bwn 0) 0) (fx= (at bgw 0) 0))))
-      (progn (print-err (cat "[FAIL] w7 compile: " (cat (at bx 2) (cat (at ba 2) (cat (at bg 2) (cat (at bw 2) (cat (at bwn 2) (at bgw 2)))))))) 1)
+      (progn (print-err (cat "[FAIL] w7 compile: " (cat (at bx 2) (cat (at ba 2) (cat (at badp 2) (cat (at bg 2) (cat (at bw 2) (cat (at bwn 2) (at bgw 2))))))))) 1)
       (let* ((_ (print (cat "[INFO] w7 footprint: x64_lib=" (str (len (read-file x64-o)))
                             " B, a64_lib=" (str (len (read-file a64-o)))
-                            " B, wasm32_lib=" (str (len (read-file al-w)))
+                            " B (dotprod=" (str (len (read-file a64-dp-o)))
+                            " B), wasm32_lib=" (str (len (read-file al-w)))
                             " B (named=" (str (len (read-file al-wn))) " B)")))
              (f-dx (audit-x64-disasm x64-o))
-             (f-da (audit-a64-disasm a64-o a64-g))
+             (f-da (audit-a64-disasm a64-o a64-dp-o a64-g))
              (f-nx (run-x64-native dir x64-o vec-file))
-             (f-na (run-a64-qemu dir a64-o vec-file))
+             (f-na (run-a64-qemu dir a64-o a64-dp-o vec-file))
              (c11-res (build-c11-wasm dir))
              (c11-w (car c11-res))
              (f-c11 (cdr c11-res))

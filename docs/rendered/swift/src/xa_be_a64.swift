@@ -1577,6 +1577,8 @@ private func xaBeA64InstWordPq(_ op: Any?, _ a1: Any?, _ a2: Any?, _ a3: Any?, _
         return xaBeA64Dproc2Word(1319110656, a1, a2, 0)
     case "v-addp-s4":
         return xaBeA64Dproc2Word(1319156736, a1, a2, a3)
+    case "v-sdot-s4":
+        return xaBeA64Dproc2Word(1317049344, a1, a2, a3)
     case "v-umull-s2":
         return xaBeA64Dproc2Word(782286848, a1, a2, a3)
     case "v-smull-s2":

@@ -2277,6 +2277,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_loop.aln",
     "src/xa_air_opt_loop_vec.aln",
+    "src/xa_air_opt_loop_vec_u8.aln",
     "src/xa_air_opt_loop_slp.aln",
     "src/xa_air_opt_loop_bw.aln",
     "src/xa_air_opt_kb.aln",

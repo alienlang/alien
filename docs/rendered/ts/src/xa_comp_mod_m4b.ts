@@ -1002,7 +1002,7 @@ export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl
       : r0a
   );
   const __th_1 = ((xaCmodXcmbigord(cmod) === null) ? r0 : cons("rt_cstr_to_num", r0));
-  const __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), true, __th_1);
+  const __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), null, __th_1);
   return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, __th_2);
 }
 
@@ -2655,7 +2655,7 @@ export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknow
     const cquos = nth(9n, pch);
     const nqs = (al_truthy(njit) ? qsCells : xaAirM4bQsCellsSum(cquos, qsCells));
     const qrefs0 = ((al_truthy(njit) || (nth(8n, pch) === null)) ? null : ["rt_cstr_to_num"]);
-    const qrefs = (al_truthy(njit) ? null : xaAirRtScanQuosRoots(cquos, true, qrefs0));
+    const qrefs = (al_truthy(njit) ? null : xaAirRtScanQuosRoots(cquos, null, qrefs0));
     const crefs1 = ((qrefs === null) ? crefs : xaRevPrepend(qrefs, crefs));
     const br = (al_truthy(njit) ? cons(bseen, bacc) : xaAirM4bDedupRefsLoop(cbclos, bseen, bacc));
     const rr = (al_truthy(njit) ? cons(rseen, racc) : xaAirM4bDedupRefsLoop(crefs1, rseen, racc));
@@ -2697,7 +2697,7 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
     const bcloFns = xaAirM4bBcloTargetFns(bcloRefs0, bcloTbl, null);
     const initQ = xaAirRtScanQuosRoots(
       xaCmodXcmquos(cmod0b),
-      true,
+      null,
       ((xaCmodXcmbigord(cmod0b) === null) ? null : ["rt_cstr_to_num"])
     );
     const qExtra = (pairp(hasQuosP) ? hasQuosP : ((hasQuosP === null) ? null : [
@@ -2706,7 +2706,7 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
       "rt_w2p_alloc_vec_nil",
       "rt_b_cons",
       "rt_b_map_from_pairs",
-      "rt_b_f64",
+      "rt_f64_box",
       "rt_cstr_to_num"
     ]));
     const uAll = xaAppendFast(bcloFns, xaAppendFast(initQ, qExtra));
@@ -2722,7 +2722,7 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
           cons(
             "rt_cstr_to_num",
             cons(
-              "rt_b_f64",
+              "rt_f64_box",
               cons("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null))
             )
           )

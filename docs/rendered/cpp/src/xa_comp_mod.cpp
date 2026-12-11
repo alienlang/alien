@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 16 effectful]
+// [Alien pure view (cpp) | 243 fns, 0 structs | 16 effectful]
 
 #include <any>
 #include <cstddef>
@@ -946,15 +946,18 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+/// Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_mt_opts_mk_cli(auto tgt_desc, auto out_obj_p, auto lib_mode_p, auto lib_prefix, auto minos, auto sdk_ver, auto lse_mode) {
-  return xa_mt_opts_with_strict_c_abi(
-    xa_be_a64_mt_opts_with_lse(
-      xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
-      lse_mode
+  return xa_be_a64_mt_opts_with_dotprod(
+    xa_mt_opts_with_strict_c_abi(
+      xa_be_a64_mt_opts_with_lse(
+        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+        lse_mode
+      ),
+      xa_ffi_cli_strict_c_abi_p()
     ),
-    xa_ffi_cli_strict_c_abi_p()
+    xa_be_a64_cli_dotprod_p()
   );
 }
 
@@ -1435,12 +1438,7 @@ using XaCompPred = std::function<bool(A)>;
       al_if(al_equal(low, "t"), [&]() { return mod; }, [&]() { return al_tail(xa_cmod_intern_sym(low, mod)); })
     );
   } else if (al_is_f64(qv)) {
-    const auto fs = al_str(qv);
-    return al_list(
-      maxs,
-      al_fx_add(w, int64_t{2}),
-      al_if((al_len(fs) == int64_t{0}), [&]() { return mod; }, [&]() { return al_tail(xa_cmod_intern_str(fs, mod)); })
-    );
+    return al_list(maxs, al_fx_add(w, int64_t{2}), mod);
   } else if (al_is_null(al_is_pair(qv))) {
     throw std::runtime_error(al_str(al_cat("Unsupported quoted literal value: ", al_format_sexp(qv))));
   } else if (al_is_sym(al_head(qv)) && al_equal(al_str(al_head(qv)), "__xa_vec_lit")) {
@@ -1639,7 +1637,7 @@ using XaCompPred = std::function<bool(A)>;
       return al_cons(al_list(int64_t{16}, dst, lbl), acc);
     }
   } else if (al_is_f64(qv)) {
-    const auto a1 = al_cons(al_list(int64_t{9}, "rt_b_f64"), xa_init_emit_str_buf(al_str(qv), int64_t{7}, qenv, acc));
+    const auto a1 = al_cons(al_list(int64_t{9}, "rt_f64_box"), al_cons(al_list(int64_t{79}, int64_t{0}, int64_t{0}), al_cons(al_list(int64_t{4}, int64_t{0}, xa_be_a64_f64_to_bits(qv)), acc)));
     if (dst == int64_t{0}) {
       return a1;
     } else {
@@ -1844,7 +1842,7 @@ using XaCompPred = std::function<bool(A)>;
 }
 
 /// Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-/// An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+/// An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
 [[nodiscard]] AlVal xa_init_build_qval(auto qv, auto ctx, auto mod) {
   if (al_is_null(qv)) {
     return al_cons(ctx, xa_emit(mod, mov_ri(int64_t{0}, int64_t{7})));
@@ -1855,7 +1853,12 @@ using XaCompPred = std::function<bool(A)>;
   } else if (al_is_sym(qv)) {
     return al_cons(ctx, xa_cg_sym_lit(al_str(qv), mod));
   } else if (al_is_f64(qv)) {
-    return al_cons(ctx, xa_emit(xa_cg_str_into(al_str(qv), int64_t{7}, mod), call("rt_b_f64")));
+    return al_cons(ctx, xa_emit(
+      mod,
+      mov_ri(int64_t{0}, xa_be_a64_f64_to_bits(qv)),
+      movq_xr(int64_t{0}, int64_t{0}),
+      call("rt_f64_box")
+    ));
   } else if (al_is_null(al_is_pair(qv))) {
     throw std::runtime_error(al_str(al_cat("Unsupported quoted literal value: ", al_format_sexp(qv))));
   } else if (al_is_sym(al_head(qv)) && al_equal(al_str(al_head(qv)), "__xa_vec_lit")) {
@@ -2634,9 +2637,55 @@ using XaCompPred = std::function<bool(A)>;
   return xa_build_user_data_opts(mod, nullptr, true);
 }
 
+/// Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`.
+// local
+[[nodiscard]] AlVal xa_emit_data_fnclos_live(auto names, auto mod, auto live_m, auto acc) {
+  if (al_is_null(names)) {
+    return acc;
+  } else {
+    const auto fname = al_head(names);
+    const auto frec = al_tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)));
+    const auto fid = al_head(frec);
+    const auto arity = al_nth(int64_t{1}, frec);
+    const auto flbl = xa_fn_lbl_of(fid, fname, mod);
+    const auto clbl = xa_clo_lbl_of(fid, fname, mod);
+    const auto elbl = xa_obj_sym("xen_", fid, mod);
+    const auto a1 = al_if(al_truthy(xa_sb_has_p(elbl, live_m)), [&]() { return xa_rt_data_cstr(elbl, fname, acc); }, [&]() { return acc; });
+    const auto a2 = al_if(al_truthy(xa_sb_has_p(clbl, live_m)), [&]() { return xa_rt_data_bclo(clbl, flbl, arity, a1); }, [&]() { return a1; });
+    return xa_emit_data_fnclos_live(al_tail(names), mod, live_m, a2);
+  }
+}
+
 /// Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 [[nodiscard]] AlVal xa_build_user_data_pooled(auto mod) {
   return xa_build_user_data_opts(mod, true, true);
+}
+
+/// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
+[[nodiscard]] AlVal xa_build_user_data_shaken(auto mod, auto live_m) {
+  if (al_is_null(live_m) || al_truthy(xa_sb_has_p("xa_exports_table", live_m))) {
+    return xa_build_user_data_opts(mod, true, true);
+  } else {
+    const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod));
+    const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod));
+    const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"));
+    const auto d1 = xa_asm(d0, label("xa_const_globals_start"));
+    const auto d2 = xa_emit_data_bigslots(rbigs, mod, d1);
+    const auto d3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod)), mod, d2);
+    const auto d4 = xa_emit_data_symslots(rsyms, mod, d3);
+    const auto d4b = xa_asm(d4, label("xa_const_globals_end"));
+    const auto d4c = xa_asm(d4b, label("xa_mut_globals_start"));
+    const auto d4d = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod)), mod, d4c);
+    const auto d4e = xa_asm(d4d, label("xa_mut_globals_end"));
+    const auto d5 = xa_asm(d4e, label("xa_user_globals_end"));
+    const auto d6 = xa_emit_data_symstrs(rsyms, mod, d5);
+    const auto d7 = xa_emit_data_bigstrs(rbigs, mod, d6);
+    const auto d8 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, d7);
+    const auto d8b = xa_rev_prepend(xa_air_pool_raw_data(xa_cmod_xcmdata(mod)), d8);
+    const auto d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod), mod, live_m, d8b);
+    const auto d10 = al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod, d9); }, [&]() { return d9; });
+    return al_reverse(d10);
+  }
 }
 
 /// Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.

@@ -251,6 +251,7 @@ pub fn xa_be_a64_neon_enc_table() -> Val {
         vec![vec![sym("v-smull2-h8"), 0, 1, 2], 1310900256],
         vec![vec![sym("v-saddlp-s4"), 0, 1], 1314924576],
         vec![vec![sym("v-addp-s4"), 0, 1, 2], 1319287840],
+        vec![vec![sym("v-sdot-s4"), 0, 1, 2], 1317180448],
         vec![vec![sym("v-ushr"), sym("b8"), 0, 1, 1], 789513248],
         vec![vec![sym("v-ushr"), sym("b16"), 31, 30, 7], 1862862815],
         vec![vec![sym("v-ushr"), sym("h4"), 2, 3, 15], 789644386],
@@ -2588,7 +2589,12 @@ pub fn xa_be_a64_air_elf_cli() -> Val {
     } else {
         panic!("{}", concat("A64 AIR-L parse failed: ", tail(pr).to_string()))
     };
-    let res = xa_be_a64_compile_mod_opts(m, HashMap::new(), xa_cmod_new(), None, true);
+    let cmod = if ((xa_list_len(args) >= 3) && (nth(2, args) == "--a64-dotprod")) {
+        xa_be_a64_cmod_with_dotprod(xa_cmod_new(), sym("on"))
+    } else {
+        xa_cmod_new()
+    };
+    let res = xa_be_a64_compile_mod_opts(m, HashMap::new(), cmod, None, true);
     let irs = if al_truthy(&(xa_air_err_p(res))) {
         panic!("{}", tail(res).to_string())
     } else {

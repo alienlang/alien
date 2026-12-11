@@ -3005,7 +3005,10 @@ fun xaCompileXaoA64CoreFmt(forms0: Any?, objid: Any?, extalist: Any?, forcehooks
     val mod0a = xaCmodNew()
     val cflags = if (noTc != null || strictTc != null) xaCflagsWithTc(null, noTc, strictTc) else null
     val mod0b = if (o2 != null || noTc != null || strictTc != null) xaCmodUpd(mod0a, _o2, listOf(o2, null, null, cflags)) else mod0a
-    val mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
+    val mod0 = xaBeA64CmodWithDotprod(
+        xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP()),
+        xaBeA64CliDotprodP()
+    )
     val mod0e = xaXaoSeedExterns(extalist, mod0)
     val mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
     val _ffi = xaFfiValidateMod(mod1a)
@@ -3108,7 +3111,10 @@ fun xaCompileRtXaoA64Fmt(xao7P: Any?): Any? {
     val rtPr = xaAirRtFullModAndLblMap("aarch64")
     val rtMod = rtPr.first
     val rtFnLblMap = rtPr.second
-    val cmod0 = xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP())
+    val cmod0 = xaBeA64CmodWithDotprod(
+        xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP()),
+        xaBeA64CliDotprodP()
+    )
     val rtRes = xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, null, true, null, null)
     val rtPl = if (xaAirErrP(rtRes) != null) error(rtRes.second) else rtRes.second
     val rtIrs = nth(0L, rtPl)

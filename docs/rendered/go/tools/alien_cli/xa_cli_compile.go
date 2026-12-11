@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 84 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 84 effectful]
 // effects: sys-exec=15
 package alien
 
@@ -1013,7 +1013,9 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							fpc := alGet(opts, "fp-contract")
 							r8 := func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }()
 							lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
-							cmd := reverse(func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }())
+							dpF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64DotprodFlag(opts) }; return nil }()
+							r9 := func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }()
+							cmd := reverse(func() any { if (dpF == nil) { return r9 }; return alCons(dpF, r9) }())
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -1078,6 +1080,19 @@ func xacA64LseFlag(opts XacOpts) any {
 		return "--a64-lse"
 	} else if alEqual(v, "off") {
 		return "--no-a64-lse"
+	} else {
+		return nil
+	}
+}
+
+// Return `"--a64-dotprod"`, `"--no-a64-dotprod"`, or `nil` for the effective AArch64 dotprod override in `opts`.
+// local
+func xacA64DotprodFlag(opts XacOpts) any {
+	v := alGet(opts, "a64-dotprod")
+	if alEqual(v, "on") {
+		return "--a64-dotprod"
+	} else if alEqual(v, "off") {
+		return "--no-a64-dotprod"
 	} else {
 		return nil
 	}
@@ -1451,11 +1466,13 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			}
 		}()
 		lseF := func() any { if alTruthy(isA64) { return xacA64LseFlag(opts) }; return nil }()
+		dpF := func() any { if alTruthy(isA64) { return xacA64DotprodFlag(opts) }; return nil }()
 		verifyIr := alGet(opts, "verify-ir")
 		fpc := alGet(opts, "fp-contract")
 		extra := append(
 			func() any { if alTruthy(verifyIr) { return []any{"--verify-ir"} }; return nil }(),
 			func() any { if alTruthy(lseF) { return []any{lseF} }; return nil }(),
+			func() any { if alTruthy(dpF) { return []any{dpF} }; return nil }(),
 			func() any { if (fpc == nil) { return nil }; return []any{alCat("--fp-contract=", fpc)} }(),
 		)
 		tail := func() any { if alTruthy(extra) { return append(tail1, alCons("--", extra)) }; return tail1 }()
@@ -2063,7 +2080,9 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
 	r2s := xacPushOptFlag(r2c, "--strict-c-abi", alGet(opts, "strict-c-abi"))
 	lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
-	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2s) }; return r2s }()
+	dpF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64DotprodFlag(opts) }; return nil }()
+	r2d0 := func() any { if (!(lseF == nil)) { return alCons(lseF, r2s) }; return r2s }()
+	r2d := func() any { if (!(dpF == nil)) { return alCons(dpF, r2d0) }; return r2d0 }()
 	fpc := alGet(opts, "fp-contract")
 	r2e := func() any { if (fpc == nil) { return r2d }; return alCons(alCat("--fp-contract=", fpc), r2d) }()
 	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2e)
@@ -2123,9 +2142,11 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 		alGet(opts, "verify-ir"),
 	)
 	lseF := xacA64LseFlag(opts)
+	dpF := xacA64DotprodFlag(opts)
+	r10l := func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }()
 	r10a := xacPushWasmFlags(
 		opts,
-		func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }(),
+		func() any { if (!(dpF == nil)) { return alCons(dpF, r10l) }; return r10l }(),
 	)
 	fpc := alGet(opts, "fp-contract")
 	r10b := func() any { if (fpc == nil) { return r10a }; return alCons(alCat("--fp-contract=", fpc), r10a) }()
@@ -3492,6 +3513,7 @@ func xacMcHashedOptKeys() XacStrlist {
 		"sdk-version",
 		"android-api",
 		"a64-lse",
+		"a64-dotprod",
 		"gc-size",
 		"fp-contract",
 		"acr",

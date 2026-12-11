@@ -2720,7 +2720,10 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
       ? xaCmodUpd(mod0a, _o2, [o2, null, null, cflags])
       : mod0a
   );
-  const mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP());
+  const mod0 = xaBeA64CmodWithDotprod(
+    xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP()),
+    xaBeA64CliDotprodP()
+  );
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const _ffi = xaFfiValidateMod(mod1a);
@@ -2834,7 +2837,10 @@ export function xaCompileRtXaoA64Fmt(xao7P: unknown): unknown {
   const rtPr = xaAirRtFullModAndLblMap("aarch64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
-  const cmod0 = xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP());
+  const cmod0 = xaBeA64CmodWithDotprod(
+    xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP()),
+    xaBeA64CliDotprodP()
+  );
   const rtRes = xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, null, true, null, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);

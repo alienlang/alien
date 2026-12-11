@@ -2660,7 +2660,10 @@ func xaCompileXaoA64CoreFmt(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, _ f
     let mod0a = xaCmodNew()
     let cflags = ((noTc != nil || strictTc != nil) ? xaCflagsWithTc(nil, noTc, strictTc) : nil)
     let mod0b = ((o2 != nil || noTc != nil || strictTc != nil) ? xaCmodUpd(mod0a, _o2, [o2, nil, nil, cflags]) : mod0a)
-    let mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
+    let mod0 = xaBeA64CmodWithDotprod(
+        xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP()),
+        xaBeA64CliDotprodP()
+    )
     let mod0e = xaXaoSeedExterns(extalist, mod0)
     let mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
     let _ffi = xaFfiValidateMod(mod1a)
@@ -2760,7 +2763,10 @@ func xaCompileRtXaoA64Fmt(_ xao7P: Any?) -> Any? {
     let rtPr = xaAirRtFullModAndLblMap("aarch64")
     let rtMod = rtPr.0
     let rtFnLblMap = rtPr.1
-    let cmod0 = xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP())
+    let cmod0 = xaBeA64CmodWithDotprod(
+        xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP()),
+        xaBeA64CliDotprodP()
+    )
     let rtRes = xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, nil, true, nil, nil)
     let rtPl = (xaAirErrP(rtRes) != nil ? fatalError(rtRes.1) : rtRes.1)
     let rtIrs = nth(0, rtPl)

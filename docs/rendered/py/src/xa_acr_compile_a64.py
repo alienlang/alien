@@ -1000,9 +1000,12 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
         if (nth(0, ver) is None):
             raise RuntimeError(("acr-compile-a64: optional AIR verification failed: " + xa_be_a64_join_errs(nth(1, ver))))
         else:
-            cmod0p = xa_be_a64_cmod_with_lse(
-                xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
-                xa_be_a64_cli_lse_p()
+            cmod0p = xa_be_a64_cmod_with_dotprod(
+                xa_be_a64_cmod_with_lse(
+                    xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
+                    xa_be_a64_cli_lse_p()
+                ),
+                xa_be_a64_cli_dotprod_p()
             )
             f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
             ra_tgt = xa_air_ra_target_a64()

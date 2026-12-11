@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 163 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3089,7 +3089,7 @@ function xaAirOptLvFindI32SdParam(hps, k, nl, lp, iv, fx) {
           } else if (((!(t0 === null)) && (!(t1 === null)))) {
             return [sym("dot"), t0, t1, k, aval];
           } else {
-            return null;
+            return xaAirOptLvMatchU8Mul(ma, k, aval, lp, iv, fx);
           }
         } else {
           return null;
@@ -3251,6 +3251,18 @@ function xaAirOptLvI32SdBody(vbNm, vhNm, hvars, evars, xv, msa, msb, vk, iv, dot
   return cons(blk, al_vec_ref(tail(in_), 1n));
 }
 
+/** Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`. */
+function xaAirOptLvAddAcc(sm, av, aval, ms, fx) {
+  if (al_truthy(aval)) {
+    const r8 = xaAirOptLoopEmit(ms, "lv_r8", "i64", "l.shl", [sm, [sym("imm-i"), 3n]], fx);
+    const ab = xaAirOptLoopEmit(tail(r8), "lv_ab", "i64", "l.val.bits", [av], fx);
+    const ac = xaAirOptLoopEmit(tail(ab), "lv_ac", "i64", "l.add", [head(ab), head(r8)], fx);
+    return xaAirOptLoopEmit(tail(ac), "lv_af", "val", "l.fix.word", [head(ac)], fx);
+  } else {
+    return xaAirOptLoopEmit(ms, "lv_ac", "i64", "l.add", [av, sm], fx);
+  }
+}
+
 /** Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block. */
 function xaAirOptLvI32SdExit(veNm, lp, dps, spec, fx, taken) {
   const vty = [sym("vec"), "i32", 4n];
@@ -3282,16 +3294,7 @@ function xaAirOptLvI32SdExit(veNm, lp, dps, spec, fx, taken) {
   const sm = xaAirOptLvRed4I32([sym("var"), vaN], "l.add", ms0, fx);
   const aidx = al_vec_ref(spec, 3n);
   const av = nth(aidx, hvs);
-  const comb = (
-    al_truthy(al_vec_ref(spec, 4n))
-      ? (() => {
-        const r8 = xaAirOptLoopEmit(tail(sm), "lv_r8", "i64", "l.shl", [head(sm), [sym("imm-i"), 3n]], fx);
-        const ab = xaAirOptLoopEmit(tail(r8), "lv_ab", "i64", "l.val.bits", [av], fx);
-        const ac = xaAirOptLoopEmit(tail(ab), "lv_ac", "i64", "l.add", [head(ab), head(r8)], fx);
-        return xaAirOptLoopEmit(tail(ac), "lv_af", "val", "l.fix.word", [head(ac)], fx);
-      })()
-      : xaAirOptLoopEmit(tail(sm), "lv_ac", "i64", "l.add", [av, head(sm)], fx)
-  );
+  const comb = xaAirOptLvAddAcc(head(sm), av, al_vec_ref(spec, 4n), tail(sm), fx);
   const remArgs = xaAirOptLvSetNth(hvs, aidx, head(comb), 0n, null);
   const oo = xaAirOptLvRed4I32([sym("var"), voN], "l.or", tail(comb), fx);
   const om = xaAirOptLoopEmit(
@@ -4922,7 +4925,18 @@ function xaAirOptLvTryLoop(fn, fx, lp, iv) {
         } else {
           const s4 = (al_truthy(closed) ? xaAirOptLvMatchI32Sumdot(lp, iv, fx) : null);
           if ((!(s4 === null))) {
-            return xaAirOptLvEmitI32Sumdot(fn, fx, lp, iv, s4);
+            const r4 = (
+              al_eq(al_vec_ref(s4, 0n), sym("u8sdot"))
+                ? xaAirOptLvEmitU8Sdot(fn, fx, lp, iv, s4)
+                : xaAirOptLvEmitI32Sumdot(fn, fx, lp, iv, s4)
+            );
+            if ((!(r4 === null))) {
+              return r4;
+            } else if (al_truthy(noMap)) {
+              return null;
+            } else {
+              return xaAirOptLvSTry(fn, fx, lp, iv);
+            }
           } else {
             const s5 = (al_truthy(closedTrap) ? xaAirOptLvMatchIntMm(lp, iv, fx) : null);
             if ((!(s5 === null))) {

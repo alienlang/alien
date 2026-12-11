@@ -4,7 +4,7 @@
 ;;; Namespace: xa-air-opt-lv-* (helpers), xa-air-opt-loop-vec-phase (driver entry).
 ;;;
 ;;; Runs in `xa-air-opt-loop-phases` right after affine BCE versioning and core cleanup, before LSR/unrolling.
-;;; Recognizes unit-stride counted innermost loops (closed, single latch, no early exits) in six families:
+;;; Recognizes unit-stride counted innermost loops (closed, single latch, no early exits) in seven families:
 ;;;   1. Byte-equal-count reduction (`u8-vec` / `string`, 16-wide `v16i8`: `v.load` + `v.cmpeq` + `v.movemask` + `l.popcnt`).
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
 ;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
@@ -15,7 +15,9 @@
 ;;;      slow path behind guards the vector loop proves is exempt), guarded in the preheader by runtime writability
 ;;;      (`sandbox != 2` and `rt_w1d_vec_writable`), bounds checks on `dst` and all sources, and pointer-disjointness
 ;;;      (`dst != src`).
-;;;   4-5. `i32-vec` sum / exact dot-product reductions and `min`/`max` reductions (4-wide `v4i32`, `v4f32`, 2-wide).
+;;;   4. `i32-vec` sum / exact dot-product reductions (4-wide `v4i32`) and Family 4b `u8-vec` signed-byte / masked-u7
+;;;      dot reductions (16-wide `v.sdot`, `tc <= 524,272` bytes overflow guard; in `src/xa_air_opt_loop_vec_u8.aln`).
+;;;   5. `min`/`max` reductions (`i32-vec`, `i64-vec`, `f32-vec`, `f64-vec`, 4-wide `v4i32`/`v4f32`, 2-wide `v2i64`/`v2f64`).
 ;;;   6. Min/max tree maps (clamps, scalar-broadcast and elementwise min/max over `i32`/`f32`/`f64`, section 5b).
 ;;; Every target lowers the emitted `v.*` ops (x86-64 SSE2/AVX2, AArch64 NEON, wasm32 SIMD128). A family 3 map whose
 ;;; lane op has an exact 256-bit form (`f64` add/sub/mul/div/axpy, `f32` add/mul, `i64` add/xor/or, `i32` and `u8` xor/or,
@@ -1756,7 +1758,7 @@
                         (t1 (if (not (null t0)) (xa-air-opt-lv-i32-load (nth 1 ma) nil lp iv fx) nil)))
                    (cond ((and (not (null s0)) (not (null s1))) (vec 'dot s0 s1 k aval))
                          ((and (not (null t0)) (not (null t1))) (vec 'dot t0 t1 k aval))
-                         (t nil))))
+                         (t (xa-air-opt-lv-match-u8-mul ma k aval lp iv fx)))))
                 (t nil)))))))))
 
 ;; Emits the 4-wide `v4i32` sum or dot-product loop with exact signed-32 overflow fallback to scalar `H(dps)`.
@@ -1837,6 +1839,15 @@
                 (xa-air-opt-loop-jump (list 'blk-ref vh-nm (append args1 (nth 0 step)))) nil)))
     (cons blk (vec-ref (cdr in) 1))))
 
+;; Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`.
+(def xa-air-opt-lv-add-acc (sm av aval ms fx)
+  (if aval
+    (let* ((r8 (xa-air-opt-loop-emit ms "lv_r8" "i64" "l.shl" (list sm (list 'imm-i 3)) fx))
+           (ab (xa-air-opt-loop-emit (cdr r8) "lv_ab" "i64" "l.val.bits" (list av) fx))
+           (ac (xa-air-opt-loop-emit (cdr ab) "lv_ac" "i64" "l.add" (list (car ab) (car r8)) fx)))
+      (xa-air-opt-loop-emit (cdr ac) "lv_af" "val" "l.fix.word" (list (car ac)) fx))
+    (xa-air-opt-loop-emit ms "lv_ac" "i64" "l.add" (list av sm) fx)))
+
 ;; Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
 (def xa-air-opt-lv-i32-sd-exit (ve-nm lp dps spec fx taken)
   (let* ((vty (list 'vec "i32" 4))
@@ -1854,12 +1865,7 @@
          (sm (xa-air-opt-lv-red4-i32 (list 'var va-n) "l.add" ms0 fx))
          (aidx (vec-ref spec 3))
          (av (nth aidx hvs))
-         (comb (if (vec-ref spec 4)
-                 (let* ((r8 (xa-air-opt-loop-emit (cdr sm) "lv_r8" "i64" "l.shl" (list (car sm) (list 'imm-i 3)) fx))
-                        (ab (xa-air-opt-loop-emit (cdr r8) "lv_ab" "i64" "l.val.bits" (list av) fx))
-                        (ac (xa-air-opt-loop-emit (cdr ab) "lv_ac" "i64" "l.add" (list (car ab) (car r8)) fx)))
-                   (xa-air-opt-loop-emit (cdr ac) "lv_af" "val" "l.fix.word" (list (car ac)) fx))
-                 (xa-air-opt-loop-emit (cdr sm) "lv_ac" "i64" "l.add" (list av (car sm)) fx)))
+         (comb (xa-air-opt-lv-add-acc (car sm) av (vec-ref spec 4) (cdr sm) fx))
          (rem-args (xa-air-opt-lv-set-nth hvs aidx (car comb) 0 nil))
          (oo (xa-air-opt-lv-red4-i32 (list 'var vo-n) "l.or" (cdr comb) fx))
          (om (xa-air-opt-loop-emit (cdr oo) "lv_om" "i64" "l.and"
@@ -2705,7 +2711,13 @@
                   (xa-air-opt-lv-emit-i64-red fn fx lp iv s3)
                   (let ((s4 (if closed (xa-air-opt-lv-match-i32-sumdot lp iv fx) nil)))
                     (if (not (null s4))
-                      (xa-air-opt-lv-emit-i32-sumdot fn fx lp iv s4)
+                      (let ((r4 (if (eq (vec-ref s4 0) 'u8sdot)
+                                  (xa-air-opt-lv-emit-u8-sdot fn fx lp iv s4)
+                                  (xa-air-opt-lv-emit-i32-sumdot fn fx lp iv s4))))
+                        (cond
+                          ((not (null r4)) r4)
+                          (no-map nil)
+                          (t (xa-air-opt-lv-s-try fn fx lp iv))))
                       (let ((s5 (if closed-trap (xa-air-opt-lv-match-int-mm lp iv fx) nil)))
                         (if (not (null s5))
                           (xa-air-opt-lv-emit-int-mm fn fx lp iv s5)

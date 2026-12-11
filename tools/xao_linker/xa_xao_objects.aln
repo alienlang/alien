@@ -2433,8 +2433,10 @@
          (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
          (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
          (lse (xal-a64-lse-dd-flag tc-mode))
-         (b5 (if lse (append b4 (list lse)) b4)))
-    (append b5 (list in-flag in-val))))
+         (dp (xal-a64-dp-dd-flag tc-mode))
+         (b5 (if lse (append b4 (list lse)) b4))
+         (b6 (if dp (append b5 (list dp)) b5)))
+    (append b6 (list in-flag in-val))))
 
 ;; Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 (def- xal-macho-man-lines ((ps xal-StrList) (acc xal-StrList)) -> xal-StrList
