@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2805,6 +2805,8 @@ def xav_a64_ubnd_alu_val(op: str, ins: list[Any], sub0: int) -> int:
             (imms < immr) and
             (al_wrap((al_wrap((64 - immr)) + al_wrap((imms + 1)))) <= 31)):
             return al_wrap((al_wrap((al_wrap((al_wrap((1 << (al_wrap((imms + 1)) & 63))) - 1)) << (al_wrap((64 - immr)) & 63))) + 1))
+        elif (sub > 0):
+            return sub0
         else:
             return 0
     elif al_equal(__xar_case_k, sym("ubfm")):
@@ -2838,6 +2840,93 @@ def xav_a64_ubnd_alu_val(op: str, ins: list[Any], sub0: int) -> int:
             return 0
     else:
         return 0
+
+# Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+# alignment bitmask stored under key `100` via bitwise `and`.
+def xav_a64_hp_pre_merge(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap:
+    if al_eq(a, b):
+        return a
+    elif (al_num_eq(al_len(a), 0) or al_num_eq(al_len(b), 0)):
+        return {}
+    else:
+        a8 = (al_map_get_or(a, 100, 0) & al_map_get_or(b, 100, 0))
+        m0 = al_map_fold((lambda acc, k, v: (map_put(acc, k, v) if ((k < 31) and (k in b) and al_num_eq(v, b.get(k))) else acc)), {}, a)
+        if al_num_eq(a8, 0):
+            return m0
+        else:
+            return map_put(m0, 100, a8)
+
+# Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+# non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+def xav_a64_hp_pre_step(ins: list[Any], hp_pre: XaiIntIntMap, consts: XaiIntIntMap, ubnds: XaiIntIntMap, um: int, wmask: int) -> XaiIntIntMap:
+    if (not al_num_eq((wmask & (xav_bit(27) | xav_bit(26))), 0)):
+        return {}
+    else:
+        op = head(ins)
+        hp0 = (
+            hp_pre
+            if al_num_eq(al_len(hp_pre), 0)
+            else al_map_fold((lambda acc, k, _v: (map_del(acc, k) if ((k < 31) and (not al_num_eq((wmask & xav_bit(k)), 0))) else acc)), hp_pre, hp_pre)
+        )
+        a8_in = al_map_get_or(hp_pre, 100, 0)
+        a8_0 = (a8_in & (wmask ^ 2147483647))
+        rd = (xav_i1(ins) if (pairp(tail(ins)) and al_truthy(fixnump(xav_i1(ins)))) else -1)
+        a8_gen = (0 if ((rd < 0) or (rd >= 31)) else (xav_bit(rd) if (al_eq(op, sym("and-bm")) and al_equal(xav_i3(ins), 61) and al_equal(xav_i4(ins), 60)) else (xav_bit(rd) if (al_eq(op, sym("ubfm")) and
+            al_truthy(fixnump(xav_i3(ins))) and
+            al_truthy(fixnump(xav_i4(ins))) and
+            (xav_i3(ins) >= 33) and
+            (xav_i3(ins) <= 61) and
+            al_num_eq(xav_i3(ins), al_wrap((xav_i4(ins) + 1)))) else (xav_bit(rd) if (al_eq(op, sym("mov-rr")) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (xav_i2(ins) < 31) and
+            (not al_num_eq((a8_in & xav_bit(xav_i2(ins))), 0))) else (xav_bit(rd) if ((al_eq(op, sym("add-i")) or al_eq(op, sym("sub-i"))) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (xav_i2(ins) < 31) and
+            (not al_num_eq((a8_in & xav_bit(xav_i2(ins))), 0)) and
+            al_num_eq((xav_i3(ins) & 7), 0)) else (xav_bit(rd) if ((al_eq(op, sym("add-i12")) or al_eq(op, sym("sub-i12"))) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (xav_i2(ins) < 31) and
+            (not al_num_eq((a8_in & xav_bit(xav_i2(ins))), 0))) else 0))))))
+        a8_1 = (a8_0 | a8_gen)
+        hp1 = (map_put(hp0, 100, a8_1) if (not al_num_eq(a8_1, 0)) else (map_del(hp0, 100) if (100 in hp0) else hp0))
+        if ((rd < 0) or (rd >= 31)):
+            return hp1
+        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and al_num_eq(xav_i2(ins), 27)):
+            d = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
+            if ((d > 0) and al_num_eq((d & 7), 0) and (d <= 1073741824)):
+                return map_put(hp1, rd, d)
+            else:
+                return hp1
+        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
+            (xav_i2(ins) < 31) and
+            (xav_i2(ins) in hp_pre)):
+            b = hp_pre.get(xav_i2(ins))
+            d = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
+            if ((b > 0) and
+                al_num_eq((b & 7), 0) and
+                (d > 0) and
+                al_num_eq((d & 7), 0) and
+                (al_wrap((b + d)) <= 1073741824)):
+                return map_put(hp1, rd, al_wrap((b + d)))
+            else:
+                return hp1
+        elif ((al_eq(op, sym("add-r")) or al_eq(op, sym("add-ext"))) and al_num_eq(xav_i2(ins), 27)):
+            rm = xav_i3(ins)
+            if (rm in consts):
+                c = consts.get(rm)
+                if ((c > 0) and (c <= 1073741824) and al_num_eq((c & 7), 0)):
+                    return map_put(hp1, rd, c)
+                else:
+                    return hp1
+            elif ((rm < 31) and
+                (not al_num_eq((um & xav_bit(rm)), 0)) and
+                (not al_num_eq((a8_in & xav_bit(rm)), 0)) and
+                al_truthy((lambda u: (al_bool((u > 0)) and al_bool((u <= 1073741824))))((ubnds.get(rm) & 2147483647)))):
+                return map_put(hp1, rd, -1)
+            else:
+                return hp1
+        else:
+            return hp1
 
 # Drop tracked `cset` unsigned-bound keys `5000+d` from `consts` when `wmask` writes `d` or source `r` (O(1) skip via `5030`).
 def xav_a64_consts_inval_cset(consts: XaiIntIntMap, wmask: int) -> XaiIntIntMap:

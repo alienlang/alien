@@ -565,8 +565,8 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
 
 %% Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 % local
-% -spec xav_amir_step_regs_err(list(), any(), xai_amir_st(), xai_str_int_map(), integer(), integer(), integer(), integer(), any()) -> string().
-xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be) ->
+% -spec xav_amir_step_regs_err(list(), any(), xai_amir_st(), xai_str_int_map(), integer(), integer(), integer(), integer(), any(), boolean()) -> string().
+xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be, RawMvP) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
     Framed = xav_flag_pm(al_at(St, 2), 1),
@@ -586,67 +586,84 @@ xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be) ->
                 al_truthy(IsWr) andalso
                 (not (xav_amir_tc_write_err(Ins, Base, Disp, Width, Fpm, xav_amir_hlbl_p(Ins, PrevIns, L2b)) =:= ""))) of
                 true -> xav_amir_tc_write_err(Ins, Base, Disp, Width, Fpm, xav_amir_hlbl_p(Ins, PrevIns, L2b));
-                false -> case (al_truthy(FpmNe) andalso
-                    al_truthy(IsSibWr) andalso
-                    ((not al_null(xav_fpm_tc_prov(Fpm, Base))) orelse
-                        (not al_null(xav_fpm_tc_prov(Fpm, xav_i2(Ins)))))) of
-                    true -> "forbidden SIB store into the thread context";
-                    false -> case (not (xav_amir_implicit_mem_err(Ins, Fpm) =:= "")) of
-                        true -> xav_amir_implicit_mem_err(Ins, Fpm);
-                        false -> case ((al_truthy(FpmNe) andalso al_truthy(IsWr) andalso al_truthy(xav_amir_llbl_reg_p(Fpm, Base))) orelse
-                            (al_truthy(FpmNe) andalso
-                                al_truthy(IsSibWr) andalso
-                                (al_truthy(xav_amir_llbl_reg_p(Fpm, Base)) orelse
-                                    al_truthy(xav_amir_llbl_reg_p(Fpm, xav_i2(Ins))))) orelse
-                            ((Op =:= 17) andalso al_truthy(xav_amir_code_ref_p(xav_i1(Ins), L2b)))) of
-                            true -> "store through a local code label or jump-table address";
-                            false -> case (al_truthy(FpmNe) andalso
-                                ((al_truthy(IsWr) andalso al_truthy(xav_amir_elbl_reg_p(Fpm, Base))) orelse
-                                    (al_truthy(IsSibWr) andalso
-                                        (al_truthy(xav_amir_elbl_reg_p(Fpm, Base)) orelse
-                                            al_truthy(xav_amir_elbl_reg_p(Fpm, xav_i2(Ins))))))) of
-                                true -> "store through a rip-relative label address";
+                false -> case (al_truthy(RawMvP) andalso
+                    al_truthy(FpmNe) andalso
+                    al_truthy(IsBd) andalso
+                    al_truthy(IsWr) andalso
+                    al_truthy(begin
+                        Tcbp = xav_fpm_tc_prov(Fpm, Base),
+                        ((is_list(Tcbp) andalso Tcbp =/= []) andalso
+                            (al_car(Tcbp) =:= tcb) andalso
+                            is_number(al_cdr(Tcbp)) andalso
+                            is_number(Disp) andalso
+                            (Disp >= -1000000000) andalso
+                            (Disp =< 1000000000) andalso
+                            (al_wrap((al_cdr(Tcbp) + Disp)) < 264) andalso
+                            (al_wrap((al_wrap((al_cdr(Tcbp) + Disp)) + Width)) > 216))
+                    end)) of
+                    true -> "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]";
+                    false -> case (al_truthy(FpmNe) andalso
+                        al_truthy(IsSibWr) andalso
+                        ((not al_null(xav_fpm_tc_prov(Fpm, Base))) orelse
+                            (not al_null(xav_fpm_tc_prov(Fpm, xav_i2(Ins)))))) of
+                        true -> "forbidden SIB store into the thread context";
+                        false -> case (not (xav_amir_implicit_mem_err(Ins, Fpm) =:= "")) of
+                            true -> xav_amir_implicit_mem_err(Ins, Fpm);
+                            false -> case ((al_truthy(FpmNe) andalso al_truthy(IsWr) andalso al_truthy(xav_amir_llbl_reg_p(Fpm, Base))) orelse
+                                (al_truthy(FpmNe) andalso
+                                    al_truthy(IsSibWr) andalso
+                                    (al_truthy(xav_amir_llbl_reg_p(Fpm, Base)) orelse
+                                        al_truthy(xav_amir_llbl_reg_p(Fpm, xav_i2(Ins))))) orelse
+                                ((Op =:= 17) andalso al_truthy(xav_amir_code_ref_p(xav_i1(Ins), L2b)))) of
+                                true -> "store through a local code label or jump-table address";
                                 false -> case (al_truthy(FpmNe) andalso
-                                    ((((Mkind =:= 1) orelse (Mkind =:= 2)) andalso al_truthy(xav_amir_elbl_reg_p(Fpm, Base))) orelse
-                                        ((Mkind =:= 6) andalso
+                                    ((al_truthy(IsWr) andalso al_truthy(xav_amir_elbl_reg_p(Fpm, Base))) orelse
+                                        (al_truthy(IsSibWr) andalso
                                             (al_truthy(xav_amir_elbl_reg_p(Fpm, Base)) orelse
-                                                al_truthy(xav_amir_elbl_reg_p(Fpm, xav_i3(Ins))))))) of
-                                    true -> "load through a rip-relative label address";
-                                    false -> case (al_truthy(FpmNe) andalso (not (xav_amir_llbl_escape_err(Ins, PrevIns, Fpm, L2b) =:= ""))) of
-                                        true -> xav_amir_llbl_escape_err(Ins, PrevIns, Fpm, L2b);
-                                        false -> case (al_truthy(FpmNe) andalso
-                                            al_truthy(begin
-                                                Tcbp = case (al_truthy(IsBd) andalso al_truthy(IsWr)) of
-                                                    true -> xav_fpm_tc_prov(Fpm, Base);
-                                                    false -> nil
-                                                end,
-                                                (not (xav_amir_elbl_escape_err(Ins, Be, Tcbp, Fpm) =:= ""))
-                                            end)) of
-                                            true -> xav_amir_elbl_escape_err(
-                                                Ins,
-                                                Be,
-                                                case (al_truthy(IsBd) andalso al_truthy(IsWr)) of
-                                                    true -> xav_fpm_tc_prov(Fpm, Base);
-                                                    false -> nil
-                                                end,
-                                                Fpm
-                                            );
-                                            false -> case ((Op =:= 71) orelse (Op =:= 150)) of
-                                                true -> xav_amir_root_word_store_err(Ins, xav_i1(Ins), 8, Vk);
-                                                false -> case (al_truthy(FpmNe) andalso
-                                                    al_truthy(IsBd) andalso
-                                                    al_truthy(IsWr) andalso
-                                                    al_truthy(begin
-                                                        Tcbp_1 = xav_fpm_tc_prov(Fpm, Base),
-                                                        ((is_list(Tcbp_1) andalso Tcbp_1 =/= []) andalso
-                                                            (al_car(Tcbp_1) =:= tcb) andalso
-                                                            is_number(al_cdr(Tcbp_1)) andalso
-                                                            is_number(Disp) andalso
-                                                            (Disp >= -1000000000) andalso
-                                                            (Disp =< 1000000000))
-                                                    end)) of
-                                                    true -> xav_amir_root_word_store_err(Ins, al_wrap((al_cdr(xav_fpm_tc_prov(Fpm, Base)) + Disp)), Width, Vk);
-                                                    false -> ""
+                                                al_truthy(xav_amir_elbl_reg_p(Fpm, xav_i2(Ins))))))) of
+                                    true -> "store through a rip-relative label address";
+                                    false -> case (al_truthy(FpmNe) andalso
+                                        ((((Mkind =:= 1) orelse (Mkind =:= 2)) andalso al_truthy(xav_amir_elbl_reg_p(Fpm, Base))) orelse
+                                            ((Mkind =:= 6) andalso
+                                                (al_truthy(xav_amir_elbl_reg_p(Fpm, Base)) orelse
+                                                    al_truthy(xav_amir_elbl_reg_p(Fpm, xav_i3(Ins))))))) of
+                                        true -> "load through a rip-relative label address";
+                                        false -> case (al_truthy(FpmNe) andalso (not (xav_amir_llbl_escape_err(Ins, PrevIns, Fpm, L2b) =:= ""))) of
+                                            true -> xav_amir_llbl_escape_err(Ins, PrevIns, Fpm, L2b);
+                                            false -> case (al_truthy(FpmNe) andalso
+                                                al_truthy(begin
+                                                    Tcbp_1 = case (al_truthy(IsBd) andalso al_truthy(IsWr)) of
+                                                        true -> xav_fpm_tc_prov(Fpm, Base);
+                                                        false -> nil
+                                                    end,
+                                                    (not (xav_amir_elbl_escape_err(Ins, Be, Tcbp_1, Fpm) =:= ""))
+                                                end)) of
+                                                true -> xav_amir_elbl_escape_err(
+                                                    Ins,
+                                                    Be,
+                                                    case (al_truthy(IsBd) andalso al_truthy(IsWr)) of
+                                                        true -> xav_fpm_tc_prov(Fpm, Base);
+                                                        false -> nil
+                                                    end,
+                                                    Fpm
+                                                );
+                                                false -> case ((Op =:= 71) orelse (Op =:= 150)) of
+                                                    true -> xav_amir_root_word_store_err(Ins, xav_i1(Ins), 8, Vk);
+                                                    false -> case (al_truthy(FpmNe) andalso
+                                                        al_truthy(IsBd) andalso
+                                                        al_truthy(IsWr) andalso
+                                                        al_truthy(begin
+                                                            Tcbp_2 = xav_fpm_tc_prov(Fpm, Base),
+                                                            ((is_list(Tcbp_2) andalso Tcbp_2 =/= []) andalso
+                                                                (al_car(Tcbp_2) =:= tcb) andalso
+                                                                is_number(al_cdr(Tcbp_2)) andalso
+                                                                is_number(Disp) andalso
+                                                                (Disp >= -1000000000) andalso
+                                                                (Disp =< 1000000000))
+                                                        end)) of
+                                                        true -> xav_amir_root_word_store_err(Ins, al_wrap((al_cdr(xav_fpm_tc_prov(Fpm, Base)) + Disp)), Width, Vk);
+                                                        false -> ""
+                                                    end
                                                 end
                                             end
                                         end
@@ -1090,7 +1107,22 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
             (Op =:= 92) orelse
             (Op =:= 150)))) of
         true -> "";
-        false -> xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be)
+        false ->
+            xav_amir_step_regs_err(
+                Ins,
+                PrevIns,
+                St,
+                L2b,
+                Mkind,
+                Base,
+                Disp,
+                Width,
+                Be,
+                begin
+                    Rm = xav_rt_tbl(RtTbls, 16, nil),
+                    ((not (Rm =:= nil orelse Rm =:= [])) andalso maps:is_key(FnName, Rm))
+                end
+            )
     end,
     NhrRerr = case (Rerr =:= "") of
         true -> xav_amir_nhr_read_err(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave);
@@ -4816,7 +4848,7 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, AllowFpx) ->
 %% Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 %% maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 %% (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-%% bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+%% bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 %% second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 %% the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 %% frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
@@ -4842,7 +4874,7 @@ xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLb
         #{},
         Fuel,
         EqM,
-        case al_truthy(xav_rt_tbl(RtTbls, 16, nil)) of
+        case al_truthy(xav_rt_tbl(RtTbls, 17, nil)) of
             true -> (Need bor 8);
             false -> Need
         end,
@@ -5349,7 +5381,8 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                         EnvExt,
                                                         MirIpra,
                                                         DumpNoTc,
-                                                        xav_t2_in_bytes_map(al_nth(4, Form), Lmod, #{})
+                                                        xav_t2_in_bytes_map(al_nth(4, Form), Lmod, #{}),
+                                                        xav_t2_raw_mv_set(al_nth(4, Form), Lmod)
                                                     ],
                                                     {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
                                                         true -> {values, true, "OK", 0, 0};
@@ -5388,7 +5421,7 @@ end, al_wrap((NfH + NfL)), MFns, MInsts};
 
 %% The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 %% (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-%% stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+%% stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 %% accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 % local
 % -spec xav_amir_mir_fail_msg(any(), any(), list(), any(), any(), any(), string(), string()) -> string().
