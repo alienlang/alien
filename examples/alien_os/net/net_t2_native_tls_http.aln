@@ -1,0 +1,130 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t2_native_tls_http.aln -- Feature-matched T2-native-tls-http root.
+;;;
+;;; Lean native userspace TLS 1.3 + HTTP/1.1 + HTTP/2 client profile on PROFILE-T2
+;;; (BACKEND-NATIVE) composing os_net_tls_native + acr_tls_sansio + os_net_http1 +
+;;; os_net_h2 + os_net_timed + os_time with ZERO os_net_host_*, ZERO os_net_tls_host,
+;;; ZERO os_net_dns_sec, ZERO os_net_ws*, and ZERO os_net_alnr* imports.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 8.2.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_core_state :as cs)
+(import os_net_tls_native :as tls)
+(import os_net_http1 :as h1)
+(import os_net_h2 :as h2)
+(import os_net_timed :as timed)
+(import os_time :as ot)
+(import acr_tls_sansio :as atls)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_t2_native_tls_http: " msg)) nil)))
+
+;; Build a certified AOSN1 v6 T2-native-tls-http policy (PROFILE-T2, BACKEND-NATIVE, H2 ALPN).
+(def- build-t2-native-tls-http-policy () -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (ca-dig (cat "t2ca0123456789ab" "cdef0123456789ab"))
+         (doms (list (prof/make-netdomainspec 9 nil t)
+                     (prof/make-netdomainspec 33 nil t)))
+         (ifcs (list (prof/make-netinterfacespec
+                       1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 192 168 1 1) 1500)))
+         (hm (list (prof/make-nethostmapentry "api.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))
+                   (prof/make-nethostmapentry "roughtime.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 2))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 1 0 0 0 0 0 443 443 4 0
+                                               65536 262144 1 63 0 "" "api.lan")
+                       (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 2002 2002 1 0
+                                               2048 2048 0 63 0 "" "roughtime.lan")))
+         (v6-ext (v6p/make-netpolicyv6ext
+                   (fxor (v6p/V6FLAG-ALLOW-IPV4-GATEWAY) (v6p/V6FLAG-ALLOW-H2-ALPN))
+                   nil nil nil)))
+    (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 78 z32 ca-dig
+                            doms ifcs nil nil hm grants v6-ext)))
+
+;; Verify live HTTP/1.1 request/response framing and HTTP/2 client preface + stream framing.
+(def- verify-http1-and-h2 ((ok bool)) -> bool !io
+  (let* ((pu (match (url/os-net-url-parse "https://api.lan/v1/ping")
+               ((res/Ok u) u) ((res/Err _) (error "bad url"))))
+         (req-r (h1/os-net-http1-build-request "GET" pu (list (cons "Accept" "text/plain")) "" 4096))
+         (ok (chk (and (res/ok-p req-r)
+                       (fx> (len (h1/http1builtrequest-raw (res/ok-val req-r))) 0))
+                  "HTTP/1.1 GET request framing OK" ok))
+         (raw-resp (cat "HTTP/1.1 200 OK\r\n" "Content-Length: 2\r\n\r\nOK"))
+         (resp-ok (match (h1/os-net-http1-parse-response-all
+                           nil nil t 4096 (h1/os-net-http1-redirect-ctx-none) raw-resp t)
+                    ((h1/Http1Complete hd body _ _ _ _)
+                     (and (fx= (abi/netresponsehead-status hd) 200) (equal body "OK")))
+                    (_ nil)))
+         (ok (chk resp-ok "HTTP/1.1 200 OK response parsing OK" ok))
+         (h2-ok (match (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES))
+                  ((res/Err _) nil)
+                  ((res/Ok hc0)
+                   (match (h2/os-net-h2-open-request
+                            hc0 "GET" "api.lan" "/v1/ping"
+                            (list (cons "accept" "text/plain")) "" 4096)
+                     ((res/Err _) nil)
+                     ((res/Ok pr)
+                      (let ((tx (cdr (h2/os-net-h2-take-tx (car pr)))))
+                        (and (fx= (cdr pr) 1)
+                             (fx> (len tx) (len (h2/H2-CLIENT-PREFACE))))))))))
+         (ok (chk h2-ok "HTTP/2 preface + GET stream framing OK" ok)))
+    ok))
+
+;; Verify boot acr-tls-sansio-self-test-p, native TLS 1.3 open, interval cert time & alert cut.
+(def- verify-native-tls-and-time ((ok bool)) -> bool !io
+  (let* ((ok (chk (atls/acr-tls-sansio-self-test-p)
+                  "mandatory boot acr-tls-sansio-self-test-p passes" ok))
+         (cfg (tls/make-tlssansioconfig 1 1 "api.lan" "h2" (list "DER-CA") nil nil nil 100))
+         (seed (cat "0123456789abcdef" "fedcba9876543210"))
+         (open-no-port (tls/os-net-tls-native-open
+                         cfg 1 (prof/PROFILE-T2) (tls/tls-backing-bufs-new) seed 11 22 1))
+         (ok (chk (and (res/err-p open-no-port) (equal (res/err-err open-no-port) "ERR_NOSYS"))
+                  "native TLS fails closed ERR_NOSYS without live provider" ok))
+         (port (atls/acr-tls-sansio-port-v2))
+         (ok (chk (tls/tls-sans-io-port-self-test-p port)
+                  "live acr_tls_sansio TlsSansIoPortV2 self-test passes" ok))
+         (open-v2 (tls/os-net-tls-native-open-with-port-v2
+                    port cfg 1 (prof/PROFILE-T2) t (tls/tls-backing-bufs-new) seed 11 22 1))
+         (ok (chk (res/ok-p open-v2)
+                  "live native TLS opens ClientHello with ALPN h2 via acr_tls_sansio" ok))
+         (iv-ok (abi/make-nettimeinterval (ot/TQ-AUTH) 1700000100000 1700000200000))
+         (iv-bad (abi/make-nettimeinterval (ot/TQ-UNAUTH) 1700000100000 1700000200000))
+         (chain (list (cons 1700000000000 1700000500000) (cons 1699000000000 1700001000000)))
+         (ok (chk (and (tls/os-net-tls-native-verify-chain-time chain iv-ok)
+                       (not (tls/os-net-tls-native-verify-chain-time chain iv-bad))
+                       (fx= (timed/ROUGHTIME-PORT) 2002))
+                  "whole-interval cert-chain check & Roughtime port wired" ok))
+         (ok (chk (and (equal (tls/tls-native-emit-alert-cut "CN" t t t nil t) "CN")
+                       (equal (tls/tls-native-emit-alert-cut "CN" nil t t nil t) ""))
+                  "OrderlyCloseAuth alert cut enforced" ok)))
+    ok))
+
+;; Entry point for feature-matched T2-native-tls-http profile self-verification.
+(def xa-cli-main () -> i64 !io
+  (let* ((pol (build-t2-native-tls-http-policy))
+         (v-r (prof/os-net-policy-validate pol))
+         (ok (chk (res/ok-p v-r)
+                  (match v-r
+                    ((res/Ok _) "ok")
+                    ((res/Err e) (cat "T2-native-tls-http policy invalid: " e)))
+                  t)))
+    (if (not ok)
+      1
+      (match (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))
+        ((res/Err e) (progn (print-err (cat "[FAIL] net_t2_native_tls_http: boot: " e)) 1))
+        ((res/Ok _br)
+         (let* ((ok (verify-native-tls-and-time ok))
+                (ok (verify-http1-and-h2 ok)))
+           (if ok
+             (progn
+               (print "[PASS] net_t2_native_tls_http: acr-tls-sansio + native TLS 1.3 + HTTP/1.1 + HTTP/2 + timed OK")
+               0)
+             1)))))))
