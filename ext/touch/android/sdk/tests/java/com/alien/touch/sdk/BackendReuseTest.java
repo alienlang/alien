@@ -173,6 +173,25 @@ public final class BackendReuseTest extends Instrumentation {
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, (themed << 8) | (themed >>> 24));
         check(!button.getTextColors().isStateful(), "explicit color equal to the themed color replaces the state list");
         backend.destroyView(2);
+
+        // Verify buttonPool capacity (>= 64, up to MAX_VIEW_POOL=96) avoids overflow on multi-button dense rows.
+        final int denseCount = 64;
+        View[] dense = new View[denseCount];
+        for (int i = 0; i < denseCount; i++) {
+            backend.createView(100 + i, AmProtocol.VIEW_BUTTON);
+            dense[i] = backend.getMountedView(100 + i);
+        }
+        for (int i = 0; i < denseCount; i++) {
+            backend.destroyView(100 + i);
+        }
+        for (int i = 0; i < denseCount; i++) {
+            backend.createView(200 + i, AmProtocol.VIEW_BUTTON);
+            check(backend.getMountedView(200 + i) == dense[denseCount - 1 - i],
+                "buttonPool recycles 64 simultaneous buttons without overflow");
+        }
+        for (int i = 0; i < denseCount; i++) {
+            backend.destroyView(200 + i);
+        }
     }
 
     private void testImageAndLayoutGroup() {
@@ -234,6 +253,11 @@ public final class BackendReuseTest extends Instrumentation {
             && a != backend.measureText(0, 400, (1 << 30) | 224, 0, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 1, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 0, 1, "Aa"), "all measurement inputs key the cache");
+        check(AndroidViewTypes.isSimplePrintableAscii("3m \u00B7 42 likes \u2014 caf\u00E9\u2026"),
+            "fast-measure admits Latin-1 / General Punctuation metadata rows");
+        check(!AndroidViewTypes.isSimplePrintableAscii("line1\nline2")
+            && !AndroidViewTypes.isSimplePrintableAscii("a\u2028b"),
+            "fast-measure rejects line breaks");
         check(backend.refreshConfiguration(context.getResources().getConfiguration()), "restore configuration");
         check(a != backend.measureText(0, 400, 224, 0, 0, "Aa"), "invalidate cached sizes after configuration change");
     }
