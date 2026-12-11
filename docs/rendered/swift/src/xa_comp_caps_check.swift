@@ -1586,7 +1586,7 @@ func xaUqEvalFnArgs(_ args: Any?, _ idx: Any?, _ pu: Any?, _ fname: Any?, _ env:
     } else {
         let pt = (pu == nil ? nil : pu.0)
         let rpu = (pu == nil ? nil : pu.1)
-        let a0 = (xaBorSlotP(pt) != nil ? (xaNtUnprojArgs([args.0], xaNthSafe(4, state), nil)).0 : args.0)
+        let a0 = (xaBorSlotP(pt) != nil ? (xaNtUnprojArgs([args.0], xaNthSafe(4, state), xaUqEnvVars(env), nil)).0 : args.0)
         return xaUqEval(
             a0,
             (xaBorSlotP(pt) != nil && symbolp(a0)),
@@ -1645,7 +1645,7 @@ func xaUqEvalRoArgsLoop(_ args: Any?, _ env: Any?, _ dead: Any?, _ uid: Any?, _ 
 
 /// Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 func xaUqEvalRoArgs(_ args0: Any?, _ env: Any?, _ dead: Any?, _ uid: Any?, _ kstk: Any?, _ state: Any?) -> Any? {
-    let args = xaNtUnprojArgs(args0, xaNthSafe(4, state), nil)
+    let args = xaNtUnprojArgs(args0, xaNthSafe(4, state), xaUqEnvVars(env), nil)
     let bs = xaUqCollectRoBorrows(args, env, nil)
     return xaUqEvalRoArgsLoop(
         args,
@@ -1661,7 +1661,7 @@ func xaUqEvalRoArgs(_ args0: Any?, _ env: Any?, _ dead: Any?, _ uid: Any?, _ kst
 /// borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 /// `!T` owners), guards `v` against sibling consumption, and returns fresh.
 func xaUqEvalVecPush(_ bhn: Any?, _ args: Any?, _ env: Any?, _ dead: Any?, _ uid: Any?, _ kstk: Any?, _ state: Any?) -> Any? {
-    let roArg = xaNtUnprojArgs([nth(0, args)], xaNthSafe(4, state), nil)
+    let roArg = xaNtUnprojArgs([nth(0, args)], xaNthSafe(4, state), xaUqEnvVars(env), nil)
     let bs = xaUqCollectRoBorrows(roArg, env, nil)
     let rbase = xaUqVecxResBase(args, env)
     let k1 = (["ret-fresh", rbase], kstk)
@@ -1706,7 +1706,7 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
             if ((bhn == "map-get-or" || bhn == "get-or" || bhn == "vec-get-or") &&
                 xaListLen(args) == 3 &&
                 (isBi != nil || stypes == nil || (xaSbGetVal(" ?user_std:" + bhn, stypes)) == nil)) {
-                let roPair = ((xaNtUnprojArgs([nth(0, args)], stypes, nil)).0, [nth(1, args)])
+                let roPair = ((xaNtUnprojArgs([nth(0, args)], stypes, vars, nil)).0, [nth(1, args)])
                 let bs = xaUqCollectRoBorrows(roPair, env, nil)
                 let k1 = (["ret-shared"], kstk)
                 let k2 = (bs == nil ? k1 : (["chk-borrows", bs], k1))
@@ -1736,7 +1736,7 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                     let uhit = xaUqUtblGet(hn, utbl)
                     let pu = ((uhit == nil || uhit.1 == nil) ? nil : uhit.1.0)
                     let ru = ((uhit == nil || uhit.1 == nil) ? nil : uhit.1.1)
-                    let bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), nil), pu, env, nil)
+                    let bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), vars, nil), pu, env, nil)
                     let k1 = (["ret-fn", ru], kstk)
                     return xaUqEvalFnArgs(
                         args,

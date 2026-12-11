@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -374,6 +373,12 @@ export function xaMtyClasses(m: unknown, st0: unknown): unknown {
     } else {
       return ["NIL", "PAIR"];
     }
+  } else if ((pairp(m) && al_equal(head(m), "vn"))) {
+    if (al_equal(nth(1n, m), "vec")) {
+      return ["VEC"];
+    } else {
+      return [("K:" + nth(1n, m))];
+    }
   } else if ((pairp(m) && al_equal(head(m), "fn"))) {
     return ["K:fn"];
   } else {
@@ -586,6 +591,8 @@ export function xaMtyVecSymP(m: unknown, hk: unknown, cx: unknown): unknown {
     pairp(nth(2n, m)) &&
     (xaMtyNtMemberP(m, nth(1n, cx)) === null))) {
     return xaMtyHdrMemsP(xaMtyMembers(head(nth(2n, m)), nth(0n, cx)), hk, nth(1n, cx));
+  } else if ((pairp(m) && al_equal(head(m), "vn") && al_equal(nth(1n, m), "vec"))) {
+    return xaMtyHdrMemsP(xaMtyMembers(nth(2n, m), nth(0n, cx)), hk, nth(1n, cx));
   } else {
     return true;
   }
@@ -767,6 +774,12 @@ export function xaMtyTmMayP(tm: unknown, m: unknown, cls: unknown, cx: unknown):
       return xaMtyNtMayP(nm, m, cls, cx);
     } else {
       return xaMtyNomMayP(nm, m, cls, cx);
+    }
+  } else if ((pairp(tm) && al_equal(head(tm), "vn"))) {
+    if (al_equal(nth(1n, tm), "vec")) {
+      return xaMtyVecpClsP(cls);
+    } else {
+      return al_equal(cls, ("K:" + nth(1n, tm)));
     }
   } else if ((pairp(tm) && al_equal(head(tm), "fn"))) {
     return al_equal(cls, "K:fn");
@@ -1552,7 +1565,7 @@ export function xaMtyRawStructP(nm: unknown, cx: unknown): unknown {
  * classes of their own (`xa-mty-classes`).
  */
 export function xaMtyRigidP(m: unknown): unknown {
-  return (pairp(m) && al_bool((!(al_truthy(xaStrIn(head(m), "uv", "g", "m", "h", "fn"))))));
+  return (pairp(m) && al_bool((!(al_truthy(xaStrIn(head(m), "uv", "g", "m", "h", "fn", "vn"))))));
 }
 
 /**
@@ -1627,6 +1640,13 @@ export function xaMtyVecSlots(m: unknown, n: unknown, cx: unknown): unknown {
       return tail(nth(2n, m));
     } else {
       return sym("none");
+    }
+  } else if ((pairp(m) && al_equal(head(m), "vn") && al_equal(nth(1n, m), "vec"))) {
+    const ln = xaVluDerefLen(nth(3n, m), nth(0n, cx));
+    if ((numberp(ln) && (!(al_equal(ln, (n + 1n)))))) {
+      return sym("none");
+    } else {
+      return xaMtyRepN(nth(2n, m), n, null);
     }
   } else if ((pairp(m) && al_equal(head(m), "h"))) {
     return xaMtyHetSlots((pairp(tail(tail(m))) ? nth(2n, m) : null), 1n, n, null);

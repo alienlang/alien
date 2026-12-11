@@ -280077,30 +280077,37 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      (car ns))
     (t (xa-nt-affine-acc-name hn (cdr ns) st))))
 
-;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-(def xa-nt-proj-step-p (a st)
+;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+;; its head is not lexically shadowed in `vars`.
+(def xa-nt-proj-step-p (a st vars)
   (and (pairp a) (symbolp (car a)) (not (null (car a))) (pairp (cdr a)) (null (cdr (cdr a)))
-    (not (null (xa-nt-affine-acc-name (str (car a)) (xa-sb-get-val " ?nt_names" st) st)))))
+    (let* ((s (str (car a)))
+           (low (string-downcase s)))
+      (and (null (xa-sb-has-p s vars))
+        (null (xa-sb-has-p low vars))
+        (not (null (xa-nt-affine-acc-name low (xa-sb-get-val " ?nt_names" st) st)))))))
 
-;; Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-(def xa-nt-proj-root (a st)
+;; Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+;; or nil.
+(def xa-nt-proj-root (a st vars)
   (cond
-    ((null (xa-nt-proj-step-p a st)) nil)
+    ((null (xa-nt-proj-step-p a st vars)) nil)
     ((and (symbolp (nth 1 a)) (not (null (nth 1 a)))) (nth 1 a))
-    (t (xa-nt-proj-root (nth 1 a) st))))
+    (t (xa-nt-proj-root (nth 1 a) st vars))))
 
-;; True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-;; read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-(def xa-nt-proj-call-p (a st)
-  (not (null (xa-nt-proj-root a st))))
+;; True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+;; (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+(def xa-nt-proj-call-p (a st vars)
+  (not (null (xa-nt-proj-root a st vars))))
 
-;; Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-(def xa-nt-unproj-args (args st acc)
+;; Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+(def xa-nt-unproj-args (args st vars acc)
   (cond
     ((or (null st) (null (xa-sb-has-p " ?nt" st))) args)
     ((null (pairp args)) (xa-rev-prepend acc args))
-    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (xa-nt-proj-root (car args) st) acc)))
-    (t (xa-nt-unproj-args (cdr args) st (cons (car args) acc)))))
+    ((xa-nt-proj-call-p (car args) st vars)
+     (xa-nt-unproj-args (cdr args) st vars (cons (xa-nt-proj-root (car args) st vars) acc)))
+    (t (xa-nt-unproj-args (cdr args) st vars (cons (car args) acc)))))
 
 ;; Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
 ;; name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec` / `&vec` forms are kept.
@@ -323100,20 +323107,6 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-nte-helpers (ns st hm)
   (if (null ns) hm (xa-nte-helpers (cdr ns) st (xa-nte-add-helpers (car ns) st hm))))
 
-;; Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-(def xa-nte-binders (stk acc)
-  (if (null stk)
-    acc
-    (let ((e (car stk)))
-      (cond
-        ((and (symbolp e) (not (null e))) (xa-nte-binders (cdr stk) acc))
-        ((null (pairp e)) (xa-nte-binders (cdr stk) acc))
-        ((and (symbolp (car e)) (equal (str (car e)) "quote")) (xa-nte-binders (cdr stk) acc))
-        ((and (symbolp (car e)) (xa-str-in (str (car e)) "let" "let*" "lambda" "mv-let" "bind") (pairp (cdr e)))
-         (xa-nte-binders (xa-rev-prepend (cdr (cdr e)) (cdr stk)) (xa-nte-bind-names (nth 1 e) acc)))
-        ((xa-proper-list-p e) (xa-nte-binders (xa-rev-prepend e (cdr stk)) acc))
-        (t (xa-nte-binders (cdr stk) acc))))))
-
 ;; Adds the names a binding list or parameter list binds.
 (def xa-nte-bind-names (bs acc)
   (cond
@@ -323186,7 +323179,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (list 'let (list (list (sym "__xa_ntg") a)) (xa-nt-rep-test (sym "__xa_ntg") raw (nth 2 cx))))))
       (t nil))))
 
-;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+;; and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 (def xa-nte-expr (e cx)
   (cond
     ((null (pairp e)) e)
@@ -323195,8 +323189,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (t
      (let ((hn (string-downcase (str (car e)))))
        (cond
-         ((equal hn "quote") e)
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) e)
          ((and (xa-nt-cast-head-p hn) (pairp (cdr e)) (pairp (cdr (cdr e)))) (xa-nte-expr (nth 2 e) cx))
+         ((and (equal hn "case") (pairp (cdr e)))
+          (cons (car e) (cons (car (xa-nte-list (list (nth 1 e)) cx nil)) (xa-nte-case-cls (cdr (cdr e)) cx nil))))
+         ((equal hn "cond") (cons (car e) (xa-nte-cond-cls (cdr e) cx nil)))
          ((and (equal hn "let") (pairp (cdr e)) (xa-proper-list-p (nth 1 e))) (xa-nte-let e cx))
          ((and (equal hn "let*") (pairp (cdr e)) (xa-proper-list-p (nth 1 e)))
           (let ((r (xa-nte-letstar-binds (nth 1 e) cx nil)))
@@ -323211,10 +323208,29 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                    (r (if (and (pairp h) (null (xa-sb-has-p hn (nth 6 cx)))) (xa-nte-call h args cx) nil)))
               (if (null r) (cons (car e) args) r))))))))
 
-;; Context `cx` with the names a binder list binds removed from the kind environment.
+;; Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+(def xa-nte-case-cls (cls cx acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-rev-prepend acc cls))
+    ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
+     (xa-nte-case-cls (cdr cls) cx (cons (cons (car (car cls)) (xa-nte-list (cdr (car cls)) cx nil)) acc)))
+    (t (xa-nte-case-cls (cdr cls) cx (cons (car cls) acc)))))
+
+;; Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+(def xa-nte-cond-cls (cls cx acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-rev-prepend acc cls))
+    ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
+     (xa-nte-cond-cls (cdr cls) cx (cons (xa-nte-list (car cls) cx nil) acc)))
+    (t (xa-nte-cond-cls (cdr cls) cx (cons (car cls) acc)))))
+
+;; Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 (def xa-nte-cx-forget (cx bs)
-  (let ((env (xa-nte-forget-env (map-keys (xa-nte-bind-names bs (map))) (nth 4 cx))))
-    (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx))))
+  (let ((env (xa-nte-forget-env (map-keys (xa-nte-bind-names bs (map))) (nth 4 cx)))
+        (shad (xa-nte-bind-names bs (nth 6 cx))))
+    (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) shad)))
 
 ;; Removes every name of `ns` from kind environment `env`.
 (def xa-nte-forget-env (ns env)
@@ -323222,25 +323238,28 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     ((or (null ns) (null env)) env)
     (t (xa-nte-forget-env (cdr ns) (del env (car ns))))))
 
-;; Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+;; Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 ;; `(bindings . cx)` with the body context.
 (def xa-nte-letstar-binds (bs cx acc)
   (cond
     ((null (pairp bs)) (cons (xa-rev-prepend acc bs) cx))
     ((and (pairp (car bs)) (xa-proper-list-p (car bs)))
-     (let ((b (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil))))
-       (xa-nte-letstar-binds (cdr bs) (xa-nte-cx-env cx (xa-nte-let-env (list b) (nth 4 cx) cx)) (cons b acc))))
+     (let* ((b (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil)))
+            (nenv (xa-nte-let-env (list b) (nth 4 cx) cx))
+            (nshad (xa-nte-bind-names (list b) (nth 6 cx))))
+       (xa-nte-letstar-binds (cdr bs) (xa-nte-cx-env-shad cx nenv nshad) (cons b acc))))
     (t (xa-nte-letstar-binds (cdr bs) cx (cons (car bs) acc)))))
 
-;; Context `cx` with kind environment `env`.
-(def xa-nte-cx-env (cx env)
-  (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx)))
+;; Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+(def xa-nte-cx-env-shad (cx env shad)
+  (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) shad))
 
-;; Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+;; Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 (def xa-nte-let (e cx)
   (let* ((bs (xa-nte-let-binds (nth 1 e) cx nil))
          (lenv (xa-nte-let-env bs (nth 4 cx) cx))
-         (cx2 (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) lenv (nth 5 cx) (nth 6 cx))))
+         (shad (xa-nte-bind-names bs (nth 6 cx)))
+         (cx2 (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) lenv (nth 5 cx) shad)))
     (cons (car e) (cons bs (xa-nte-list (cdr (cdr e)) cx2 nil)))))
 
 ;; Erased binding list of a `let`.
@@ -323294,7 +323313,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (xa-nte-funs (cdr names) funs hm ft st notc)
         (let* ((fe (xa-sb-get-val (car names) ft))
                (penv (xa-nte-param-env (nth 2 frec) (if (pairp fe) (car fe) nil) (map)))
-               (shad (xa-nte-binders (nth 3 frec) (xa-nte-bind-names (nth 2 frec) (map))))
+               (shad (xa-nte-bind-names (nth 2 frec) (map)))
                (cx (list hm ft st nil penv notc shad))
                (nbody (xa-nte-list (nth 3 frec) cx nil))
                (nrec (cons (nth 0 frec) (cons (nth 1 frec) (cons (nth 2 frec) (cons nbody (cdr (cdr (cdr (cdr frec))))))))))
@@ -323326,7 +323345,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (funs (xa-nte-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) hm2 ft1 st notc))
          (tops (xa-cmod-xcmtops mod))
          (ntops (if (null tops) tops
-                  (xa-nte-list tops (list hm2 ft1 st nil (map) notc (xa-nte-binders tops (map))) nil)))
+                  (xa-nte-list tops (list hm2 ft1 st nil (map) notc (map)) nil)))
          (pfx (xa-cmod-xcmobjpfx mod))
          (ord (if (and (stringp pfx) (> (len pfx) 0))
                 (xa-cmod-xcmfunord mod)
@@ -336329,7 +336348,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (xa-uq-cont 'shared dead uid kstk state)
     (let* ((pt (if (null pu) nil (car pu)))
            (rpu (if (null pu) nil (cdr pu)))
-           (a0 (if (xa-bor-slot-p pt) (car (xa-nt-unproj-args (list (car args)) (xa-nth-safe 4 state) nil)) (car args))))
+           (a0 (if (xa-bor-slot-p pt)
+                 (car (xa-nt-unproj-args (list (car args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
+                 (car args))))
       (xa-uq-eval a0 (and (xa-bor-slot-p pt) (symbolp a0)) env dead uid
         (cons (list 'call-arg pt (cdr args) (+ idx 1) rpu fname env) kstk)
         state))))
@@ -336365,7 +336386,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 (def xa-uq-eval-ro-args (args0 env dead uid kstk state)
-  (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) nil))
+  (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows args env nil)))
     (xa-uq-eval-ro-args-loop args env dead uid
       (if (null bs) kstk (cons (list 'chk-borrows bs) kstk))
@@ -336375,7 +336396,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 ;; `!T` owners), guards `v` against sibling consumption, and returns fresh.
 (def xa-uq-eval-vec-push (bhn args env dead uid kstk state)
-  (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) nil))
+  (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows ro-arg env nil))
          (rbase (xa-uq-vecx-res-base args env))
          (k1 (cons (list 'ret-fresh rbase) kstk))
@@ -336411,7 +336432,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
                  (or is-bi (null stypes) (null (xa-sb-get-val (cat " ?user_std:" bhn) stypes))))
-             (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes nil)) (list (nth 1 args))))
+             (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes vars nil)) (list (nth 1 args))))
                     (bs (xa-uq-collect-ro-borrows ro-pair env nil))
                     (k1 (cons (list 'ret-shared) kstk))
                     (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
@@ -336425,7 +336446,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
-                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) nil) pu env nil))
+                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) vars nil) pu env nil))
                         (k1 (cons (list 'ret-fn ru) kstk)))
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))
@@ -345290,14 +345311,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;;; Container-element refinements
 ;;; ---------------------------------------------------------------------------
 
-;; True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+;; True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+;; compound linear length expression headed by `+`, `-` or `*`.
 (def xa-ref-len-idx-p (x)
-  (or (and (numberp x) (not (f64p x))) (and (symbolp x) (not (null x)))))
+  (or (and (numberp x) (not (f64p x)))
+    (and (symbolp x) (not (null x)))
+    (and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x)))
+      (xa-str-in (str (car x)) "+" "-" "*"))))
 
 ;; Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-;; `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-;; both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-;; including a head the unit declares itself.
+;; `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+;; `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+;; other type, including a head the unit declares itself.
 (def xa-ref-ctr-parts (rawt tnames)
   (if (and (pairp rawt) (xa-proper-list-p rawt) (symbolp (car rawt)) (not (null (car rawt))))
     (let ((h (xa-ref-low (car rawt)))
@@ -345305,21 +345330,22 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (cond
         ((not (null (xa-sb-has-p h tnames))) nil)
         ((and (equal n 2) (xa-str-in h "list" "vec" "pvec")) (list h nil (nth 1 rawt)))
-        ((and (equal n 2) (equal h "vector")) (list "vec" nil (nth 1 rawt)))
-        ((and (equal n 3) (xa-str-in h "vec" "vector") (xa-ref-len-idx-p (nth 2 rawt))) (list "vec" nil (nth 1 rawt)))
-        ((and (equal n 3) (equal h "map")) (list "map" (nth 1 rawt) (nth 2 rawt)))
+        ((and (equal n 2) (xa-str-in h "vector" "&vec")) (list "vec" nil (nth 1 rawt)))
+        ((and (equal n 3) (xa-str-in h "vec" "vector" "&vec") (xa-ref-len-idx-p (nth 2 rawt))) (list "vec" nil (nth 1 rawt)))
+        ((and (equal n 3) (xa-str-in h "map" "&map")) (list "map" (nth 1 rawt) (nth 2 rawt)))
         ((and (equal n 2) (equal h "!vec")) (list "uniq" nil (nth 1 rawt)))
         ((and (equal n 3) (equal h "!vec") (xa-ref-len-idx-p (nth 2 rawt))) (list "uniq" nil (nth 1 rawt)))
         ((and (equal n 3) (equal h "!map")) (list "uniq" (nth 1 rawt) (nth 2 rawt)))
         (t nil)))
     nil))
 
-;; True for an alias target the container-alias table follows: a container form (whose head the unit does not
-;; redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+;; True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+;; not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 (def xa-ref-talias-target-p (tgt tnames)
-  (or (not (null (xa-ref-ctr-parts tgt tnames)))
-    (and (symbolp tgt) (not (null tgt)) (not (eq tgt t)))
-    (and (pairp tgt) (xa-proper-list-p tgt) (equal (xa-list-len tgt) 2) (xa-rec-sym-is-p (car tgt) "?"))))
+  (and (null (xa-bor-type-p tgt))
+    (or (not (null (xa-ref-ctr-parts tgt tnames)))
+      (and (symbolp tgt) (not (null tgt)) (not (eq tgt t)))
+      (and (pairp tgt) (xa-proper-list-p tgt) (equal (xa-list-len tgt) 2) (xa-rec-sym-is-p (car tgt) "?")))))
 
 ;; Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
 (def xa-ref-ctr-alias-entry (f tnames acc)
@@ -345533,16 +345559,16 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      '(def- __xa_ref_all_list (xs f)
         (if (__xa_b_pairp xs) (if (__xa_b_funcall f (__xa_b_car xs)) (__xa_ref_all_list (__xa_b_cdr xs) f) nil) t)))
     ((equal nm "__xa_ref_all_vec")
-     '(def- __xa_ref_all_vec (v f i n)
-        (if (__xa_b_fx< i n) (if (__xa_b_funcall f (__xa_b_at v i)) (__xa_ref_all_vec v f (__xa_b_fx+ i 1) n) nil) t)))
+     (list 'def- '__xa_ref_all_vec (list (list 'v (sym "&vec")) 'f 'i 'n)
+       '(if (__xa_b_fx< i n) (if (__xa_b_funcall f (__xa_b_at v i)) (__xa_ref_all_vec v f (__xa_b_fx+ i 1) n) nil) t)))
     ((equal nm "__xa_ref_all_pvec")
      '(def- __xa_ref_all_pvec (v f) (__xa_ref_all_pvec_l v f 0 (xa-pvec-len v))))
     ((equal nm "__xa_ref_all_pvec_l")
      '(def- __xa_ref_all_pvec_l (v f i n)
         (if (__xa_b_fx< i n) (if (__xa_b_funcall f (xa-pvec-ref v i)) (__xa_ref_all_pvec_l v f (__xa_b_fx+ i 1) n) nil) t)))
     (t
-     '(def- __xa_ref_all_map (m ks kf vf)
-        (if (__xa_b_pairp ks)
+     (list 'def- '__xa_ref_all_map (list (list 'm (sym "&map")) 'ks 'kf 'vf)
+       '(if (__xa_b_pairp ks)
           (if (if (__xa_b_null kf) t (__xa_b_funcall kf (__xa_b_car ks)))
             (if (if (__xa_b_null vf) t (__xa_b_funcall vf (__xa_b_map-get m (__xa_b_car ks))))
               (__xa_ref_all_map m (__xa_b_cdr ks) kf vf)
@@ -345905,15 +345931,16 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      (let ((_t (xa-ref-chk-type-mark (list (nth 1 mark)) nm 0))) mark))
     (t (xa-ref-mark-err nm))))
 
-;; True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+;; True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 (def xa-ref-mark-top-type-p (x)
   (let* ((uw (xa-ref-unwrap-opt x 0))
          (t0 (car uw)))
-    (or (xa-rec-type-p t0)
-      (and (> (cdr uw) 0) (symbolp t0) (not (null t0)) (not (eq t0 t)))
-      (and (not (null (xa-ref-ctr-parts t0 nil))) (not (equal (car (xa-ref-ctr-parts t0 nil)) "uniq"))))))
+    (and (null (xa-bor-type-p t0))
+      (or (xa-rec-type-p t0)
+        (and (> (cdr uw) 0) (symbolp t0) (not (null t0)) (not (eq t0 t)))
+        (and (not (null (xa-ref-ctr-parts t0 nil))) (not (equal (car (xa-ref-ctr-parts t0 nil)) "uniq")))))))
 
-;; Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+;; Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 ;; record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 (def xa-ref-chk-type-mark (stk nm n)
   (if (null stk)
@@ -345922,6 +345949,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           (rem (cdr stk)))
       (cond
         ((> n (xa-ref-mark-lim)) (xa-ref-mark-err nm))
+        ((xa-bor-type-p x) (xa-ref-mark-err nm))
         ((or (symbolp x) (xa-ref-len-idx-p x)) (xa-ref-chk-type-mark rem nm (+ n 1)))
         ((null (and (pairp x) (xa-proper-list-p x))) (xa-ref-mark-err nm))
         ((not (null (xa-ref-ctr-parts x nil)))
@@ -346900,7 +346928,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      (let ((x (car stk)))
        (cond
          ((and (symbolp x) (not (null x)))
-          (if (xa-str-in (string-downcase (str x)) "record" "!record") t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))
+          (if (xa-str-in (string-downcase (str x)) "record" "!record" "&record") t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))
          ((pairp x) (xa-rec-forms-use-loop (cons (car x) (cons (cdr x) (cdr stk))) (+ n 1)))
          (t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))))))
 
@@ -349373,6 +349401,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          ((xa-str-in nm "pid" "future") (list (cat "K:" nm)))
          (t (xa-mty-nom-classes nm st0)))))
     ((and (pairp m) (equal (car m) "h")) (if (equal (nth 1 m) "vec") (list "VEC") (list "NIL" "PAIR")))
+    ((and (pairp m) (equal (car m) "vn"))
+     (if (equal (nth 1 m) "vec") (list "VEC") (list (cat "K:" (nth 1 m)))))
     ((and (pairp m) (equal (car m) "fn")) (list "K:fn"))
     (t (list "ANY"))))
 
@@ -349493,9 +349523,12 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
 ;; arguments, not slots, so it may hold one.
 (def xa-mty-vec-sym-p (m hk cx)
-  (if (and (pairp m) (equal (car m) "g") (pairp (nth 2 m)) (null (xa-mty-nt-member-p m (nth 1 cx))))
-    (xa-mty-hdr-mems-p (xa-mty-members (car (nth 2 m)) (nth 0 cx)) hk (nth 1 cx))
-    t))
+  (cond
+    ((and (pairp m) (equal (car m) "g") (pairp (nth 2 m)) (null (xa-mty-nt-member-p m (nth 1 cx))))
+     (xa-mty-hdr-mems-p (xa-mty-members (car (nth 2 m)) (nth 0 cx)) hk (nth 1 cx)))
+    ((and (pairp m) (equal (car m) "vn") (equal (nth 1 m) "vec"))
+     (xa-mty-hdr-mems-p (xa-mty-members (nth 2 m) (nth 0 cx)) hk (nth 1 cx)))
+    (t t)))
 
 ;; True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
 (def xa-mty-hdr-mems-p (ms hk st0)
@@ -349593,6 +349626,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          ((xa-str-in nm "pid" "future") (equal cls (cat "K:" nm)))
          ((not (null (xa-nt-rep nm (nth 1 cx)))) (xa-mty-nt-may-p nm m cls cx))
          (t (xa-mty-nom-may-p nm m cls cx)))))
+    ((and (pairp tm) (equal (car tm) "vn"))
+     (if (equal (nth 1 tm) "vec") (xa-mty-vecp-cls-p cls) (equal cls (cat "K:" (nth 1 tm)))))
     ((and (pairp tm) (equal (car tm) "fn")) (equal cls "K:fn"))
     (t t)))
 
@@ -350057,7 +350092,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 ;; classes of their own (`xa-mty-classes`).
 (def xa-mty-rigid-p (m)
-  (and (pairp m) (not (xa-str-in (car m) "uv" "g" "m" "h" "fn"))))
+  (and (pairp m) (not (xa-str-in (car m) "uv" "g" "m" "h" "fn" "vn"))))
 
 ;; True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
 ;; every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
@@ -350099,6 +350134,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      (xa-mty-rep-n (car (nth 2 m)) n nil))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "tuple") (pairp (nth 2 m)))
      (if (equal (xa-list-len (nth 2 m)) (+ n 1)) (cdr (nth 2 m)) 'none))
+    ((and (pairp m) (equal (car m) "vn") (equal (nth 1 m) "vec"))
+     (let ((ln (xa-vlu-deref-len (nth 3 m) (nth 0 cx))))
+       (if (and (numberp ln) (not (equal ln (+ n 1)))) 'none (xa-mty-rep-n (nth 2 m) n nil))))
     ((and (pairp m) (equal (car m) "h"))
      (xa-mty-het-slots (if (pairp (cdr (cdr m))) (nth 2 m) nil) 1 n nil))
     (t (xa-mty-rep-n nil n nil))))
