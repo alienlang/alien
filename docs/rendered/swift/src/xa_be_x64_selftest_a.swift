@@ -907,15 +907,16 @@ func xaBeX64SteadySelftest(_ cmod0: Any?) -> Any? {
         [1, 5, 4],
         [20, 0],
         [18, 3],
-        [9, "rt_str_range_to_sym"],
+        [9, "rt_b_cons"],
         [2, 3, 5, -16],
         [1, 4, 5],
         [19, 5],
         [21]
     ]
     let rtcOut = xaBeX64RtTailcall(rtcIn, nil)
-    let rtcOk = (reverse(rtcOut).0 == [7, "rt_str_range_to_sym"] &&
+    let rtcOk = (reverse(rtcOut).0 == [7, "rt_b_cons"] &&
         !(xaBeX64IrHasOpP(rtcOut, 9) != nil) &&
+        xaBeX64RtTailcall([[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]], nil) == [[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]] &&
         xaBeX64RtTailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], nil) == [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]] &&
         (xaBeX64SteadyPrescan(rtcIn, nil, nil, nil, 0) & 10) == 2 &&
         (xaBeX64SteadyPrescan(([14, 7, 5, -40], rtcIn), nil, nil, nil, 0) & 8) == 8)
