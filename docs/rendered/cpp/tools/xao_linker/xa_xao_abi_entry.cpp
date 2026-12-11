@@ -1532,36 +1532,53 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   return al_cat("__air_w_", al_cat(xa_xao_ae_hex(d, int64_t{0}, int64_t{8}, {}), al_cat("_", al_nth(int64_t{1}, f))));
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
 // local
-[[nodiscard]] bool xa_xao_ae_has_f64_p(auto rs) {
+[[nodiscard]] XalIntpair xa_xao_ae_cnt_reps(auto rs, int64_t ng, int64_t nf) {
   if (al_is_null(rs)) {
-    return false;
+    return al_cons(ng, nf);
   } else if (al_equal(al_str(al_head(rs)), "f64")) {
-    return true;
+    return xa_xao_ae_cnt_reps(al_tail(rs), ng, al_fx_add(nf, int64_t{1}));
   } else {
-    return xa_xao_ae_has_f64_p(al_tail(rs));
+    return xa_xao_ae_cnt_reps(al_tail(rs), al_fx_add(ng, int64_t{1}), nf);
   }
 }
 
-/// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
 // local
-[[nodiscard]] bool xa_xao_ae_worker_kind_ok_p(std::string k, auto ps, auto rs) {
+[[nodiscard]] bool xa_xao_ae_worker_kind_ok_p(std::string k, std::string tgt, auto ps, auto rs) {
   const auto nrs = al_len(rs);
   const auto nps = al_len(ps);
+  const auto rc = xa_xao_ae_cnt_reps(rs, int64_t{0}, int64_t{0});
+  const auto ng = al_head(rc);
+  const auto nf = al_tail(rc);
+  const auto win64 = ((al_string_find(tgt, "windows", int64_t{0}) >= int64_t{0}) || al_equal(tgt, "win64"));
+  const auto x64 = al_or(
+    win64,
+    [&]() -> AlVal {
+      return ((al_string_find(tgt, "x86_64", int64_t{0}) >= int64_t{0}) ||
+        (al_string_find(tgt, "x86-64", int64_t{0}) >= int64_t{0}));
+    }
+  );
+  const auto mv_ok = ((nrs >= int64_t{2}) &&
+    (nrs <= int64_t{8}) &&
+    ((!al_truthy(x64)) || (ng <= int64_t{4})) &&
+    ((!al_truthy(win64)) || (nf <= int64_t{6})));
+  const auto v2_ok = ((!al_truthy(win64)) &&
+    (nps <= int64_t{32}) &&
+    (al_tail(xa_xao_ae_cnt_reps(ps, int64_t{0}, int64_t{0})) > int64_t{0}));
   if (al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked")) {
-    return ((nrs == int64_t{1}) && (xa_xao_ae_has_f64_p(ps) || xa_xao_ae_has_f64_p(rs)));
+    return ((nrs == int64_t{1}) &&
+      ((al_tail(xa_xao_ae_cnt_reps(ps, int64_t{0}, int64_t{0})) > int64_t{0}) ||
+        (nf > int64_t{0})));
   } else if (al_equal(k, "unchecked")) {
     return (nrs == int64_t{1});
   } else if (al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked")) {
-    return ((nrs == int64_t{1}) && (nps <= int64_t{32}) && xa_xao_ae_has_f64_p(ps));
+    return ((nrs == int64_t{1}) && al_truthy(v2_ok));
   } else if (al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked")) {
-    return ((nrs >= int64_t{2}) && (nrs <= int64_t{8}));
+    return al_truthy(mv_ok);
   } else if (al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked")) {
-    return ((nrs >= int64_t{2}) &&
-      (nrs <= int64_t{8}) &&
-      (nps <= int64_t{32}) &&
-      xa_xao_ae_has_f64_p(ps));
+    return (al_truthy(mv_ok) && al_truthy(v2_ok));
   } else {
     return false;
   }
@@ -1569,7 +1586,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 
 /// True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
 /// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
-/// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
+/// its target and rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 [[nodiscard]] bool xa_xao_abi_entry_form_ok_p(auto f) {
   return (al_is_pair(f) &&
     al_truthy(xal_xif_proper_list_p(f)) &&
@@ -1582,9 +1599,12 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       const auto fs = al_tail(al_tail(al_tail(f)));
       const auto ab = xa_xao_ae_field(fs, "abi");
       const auto ob = xa_xao_ae_field(fs, "obj");
+      const auto tg = xa_xao_ae_field(fs, "target");
       const auto wk = xa_xao_ae_field(fs, "worker-kind");
-      const auto ps = al_tail(xa_xao_ae_field(fs, "params"));
-      const auto rs = al_tail(xa_xao_ae_field(fs, "rets"));
+      const auto pf = xa_xao_ae_field(fs, "params");
+      const auto rf = xa_xao_ae_field(fs, "rets");
+      const auto ps = al_if(al_is_pair(pf), [&]() { return al_tail(pf); }, [&]() { return nullptr; });
+      const auto rs = al_if(al_is_pair(rf), [&]() { return al_tail(rf); }, [&]() { return nullptr; });
       const auto k = al_if((al_is_pair(wk) && al_is_pair(al_tail(wk)) && al_is_sym(al_nth(int64_t{1}, wk))), [&]() { return al_str(al_nth(int64_t{1}, wk)); }, [&]() { return ""; });
       return (xa_xao_ae_fields_ok_p(fs, AlMap{}) &&
         al_is_pair(ab) &&
@@ -1592,14 +1612,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         al_equal(al_nth(int64_t{1}, ab), int64_t{1}) &&
         al_is_null(al_tail(al_tail(ab))) &&
         xa_xao_ae_str1_p(xa_xao_ae_field(fs, "provider")) &&
-        xa_xao_ae_str1_p(xa_xao_ae_field(fs, "target")) &&
+        xa_xao_ae_str1_p(tg) &&
         xa_xao_ae_str1_p(xa_xao_ae_field(fs, "opts")) &&
         xa_xao_ae_str1_p(ob) &&
         xa_xao_ae_hex64_p(al_nth(int64_t{1}, ob)) &&
         xa_xao_ae_reps_p(ps) &&
         xa_xao_ae_reps_p(rs) &&
         al_is_null(al_tail(al_tail(wk))) &&
-        xa_xao_ae_worker_kind_ok_p(k, ps, rs) &&
+        xa_xao_ae_worker_kind_ok_p(k, al_nth(int64_t{1}, tg), ps, rs) &&
         xa_xao_ae_guards_p(al_tail(xa_xao_ae_field(fs, "dropped-guards"))) &&
         al_equal(al_nth(int64_t{2}, f), xa_xao_ae_alias(f)));
     }()));

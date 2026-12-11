@@ -913,14 +913,14 @@ def xac_unsupported_sec_flags_err(opts: XacOpts, mode: str) -> Any:
     else:
         return None
 
-# Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-# XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+# Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+# or non-x86-64-linux --acr) unsupported by XAO linker mode.
 def xac_unsupported_xao_flags_err(opts: XacOpts, mode: str) -> Any:
     sec_err = xac_unsupported_sec_flags_err(opts, mode)
     if (not (sec_err is None)):
         return sec_err
-    elif (al_truthy(opts.get("acr")) and al_truthy(xac_a64_target_p(opts))):
-        return (mode + " does not support --acr for aarch64-linux yet")
+    elif (al_truthy(opts.get("acr")) and (not al_equal(xac_xao_link_target(opts), "x86_64-linux"))):
+        return (mode + " does not support --acr for non-x86-64-linux targets")
     elif (al_truthy(opts.get("acr")) and al_truthy(opts.get("acr-rt-qos"))):
         return (mode + " does not support --acr-rt-qos")
     elif al_truthy(opts.get("shake")):
@@ -929,6 +929,12 @@ def xac_unsupported_xao_flags_err(opts: XacOpts, mode: str) -> Any:
         return (mode + " does not support --profile / --profile-json")
     elif (not (opts.get("trace") is None)):
         return (mode + " does not support --trace")
+    elif (not (opts.get("minos") is None)):
+        return (mode + " does not support --minos")
+    elif (not (opts.get("sdk-version") is None)):
+        return (mode + " does not support --sdk-version")
+    elif (not (opts.get("lib-prefix") is None)):
+        return (mode + " does not support --lib-prefix")
     else:
         return None
 

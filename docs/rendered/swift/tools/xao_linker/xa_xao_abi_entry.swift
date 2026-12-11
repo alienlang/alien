@@ -833,31 +833,38 @@ func xaXaoAeAlias(_ f: Any?) -> String {
     return "__air_w_" + xaXaoAeHex(d, 0, 8, nil) + "_" + nth(1, f)
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
-private func xaXaoAeHasF64P(_ rs: Any?) -> Bool {
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
+private func xaXaoAeCntReps(_ rs: Any?, _ ng: Int64, _ nf: Int64) -> XalIntpair {
     if rs == nil {
-        return nil
+        return (ng, nf)
     } else if String(rs.0) == "f64" {
-        return true
+        return xaXaoAeCntReps(rs.1, ng, nf + 1)
     } else {
-        return xaXaoAeHasF64P(rs.1)
+        return xaXaoAeCntReps(rs.1, ng + 1, nf)
     }
 }
 
-/// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-private func xaXaoAeWorkerKindOkP(_ k: String, _ ps: Any?, _ rs: Any?) -> Bool {
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+private func xaXaoAeWorkerKindOkP(_ k: String, _ tgt: String, _ ps: Any?, _ rs: Any?) -> Bool {
     let nrs = Int64(rs.count)
     let nps = Int64(ps.count)
+    let rc = xaXaoAeCntReps(rs, 0, 0)
+    let ng = rc.0
+    let nf = rc.1
+    let win64 = (stringFind(tgt, "windows", 0) >= 0 || tgt == "win64")
+    let x64 = (win64 != nil || stringFind(tgt, "x86_64", 0) >= 0 || stringFind(tgt, "x86-64", 0) >= 0)
+    let mvOk = (nrs >= 2 && nrs <= 8 && (!(x64 != nil) || ng <= 4) && (!(win64 != nil) || nf <= 6))
+    let v2Ok = (!(win64 != nil) && nps <= 32 && (xaXaoAeCntReps(ps, 0, 0)).1 > 0)
     if (k == "raw-f64" || k == "raw-f64+unchecked") {
-        return (nrs == 1 && (xaXaoAeHasF64P(ps) || xaXaoAeHasF64P(rs)))
+        return (nrs == 1 && ((xaXaoAeCntReps(ps, 0, 0)).1 > 0 || nf > 0))
     } else if k == "unchecked" {
         return nrs == 1
     } else if (k == "raw-f64-v2" || k == "raw-f64-v2+unchecked") {
-        return (nrs == 1 && nps <= 32 && xaXaoAeHasF64P(ps))
+        return (nrs == 1 && v2Ok != nil)
     } else if (k == "raw-mv" || k == "raw-mv+unchecked") {
-        return (nrs >= 2 && nrs <= 8)
+        return mvOk
     } else if (k == "raw-f64-v2+raw-mv" || k == "raw-f64-v2+raw-mv+unchecked") {
-        return (nrs >= 2 && nrs <= 8 && nps <= 32 && xaXaoAeHasF64P(ps))
+        return (mvOk != nil && v2Ok != nil)
     } else {
         return nil
     }
@@ -865,7 +872,7 @@ private func xaXaoAeWorkerKindOkP(_ k: String, _ ps: Any?, _ rs: Any?) -> Bool {
 
 /// True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
 /// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
-/// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
+/// its target and rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 func xaXaoAbiEntryFormOkP(_ f: Any?) -> Bool {
     return (pairp(f) &&
         xalXifProperListP(f) != nil &&
@@ -878,9 +885,12 @@ func xaXaoAbiEntryFormOkP(_ f: Any?) -> Bool {
             let fs = f.1.1.1
             let ab = xaXaoAeField(fs, "abi")
             let ob = xaXaoAeField(fs, "obj")
+            let tg = xaXaoAeField(fs, "target")
             let wk = xaXaoAeField(fs, "worker-kind")
-            let ps = (xaXaoAeField(fs, "params")).1
-            let rs = (xaXaoAeField(fs, "rets")).1
+            let pf = xaXaoAeField(fs, "params")
+            let rf = xaXaoAeField(fs, "rets")
+            let ps = (pairp(pf) ? pf.1 : nil)
+            let rs = (pairp(rf) ? rf.1 : nil)
             let k = ((pairp(wk) && pairp(wk.1) && symbolp(nth(1, wk))) ? String(nth(1, wk)) : "")
             return (xaXaoAeFieldsOkP(fs, [:]) &&
                 pairp(ab) &&
@@ -888,14 +898,14 @@ func xaXaoAbiEntryFormOkP(_ f: Any?) -> Bool {
                 nth(1, ab) == 1 &&
                 ab.1.1 == nil &&
                 xaXaoAeStr1P(xaXaoAeField(fs, "provider")) &&
-                xaXaoAeStr1P(xaXaoAeField(fs, "target")) &&
+                xaXaoAeStr1P(tg) &&
                 xaXaoAeStr1P(xaXaoAeField(fs, "opts")) &&
                 xaXaoAeStr1P(ob) &&
                 xaXaoAeHex64P(nth(1, ob)) &&
                 xaXaoAeRepsP(ps) &&
                 xaXaoAeRepsP(rs) &&
                 wk.1.1 == nil &&
-                xaXaoAeWorkerKindOkP(k, ps, rs) &&
+                xaXaoAeWorkerKindOkP(k, nth(1, tg), ps, rs) &&
                 xaXaoAeGuardsP((xaXaoAeField(fs, "dropped-guards")).1) &&
                 nth(2, f) == xaXaoAeAlias(f))
         }()) != nil)

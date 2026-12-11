@@ -876,8 +876,8 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let r7 = (if al_truthy(&(opts.get("acr-coop"))) { cons("--acr-coop", r6) } else { (if al_truthy(&(opts.get("acr"))) { cons("--acr", r6) } else { r6 }) });
                             let fpc = opts.get("fp-contract");
                             let r8 = (if fpc.is_none() { r7 } else { cons(concat("--fp-contract=", fpc), r7) });
-                            let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
-                            let dp_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_dotprod_flag(opts) } else { None });
+                            let lse_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
+                            let dp_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_dotprod_flag(opts) } else { None });
                             let r9 = (if lse_f.is_none() { r8 } else { cons(lse_f, r8) });
                             let r9b = (if dp_f.is_none() { r9 } else { cons(dp_f, r9) });
                             let r10 = xac_push_opt_flag(r9b, "-g", opts.get("debug-info"));
@@ -889,6 +889,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let err = nth(2, ex);
                             xac_rm_temp_dir(tmp_dir);
                             if ((!(rc == 0)) &&
+                                al_truthy(&(xac_elf_exe_target_p(opts))) &&
                                 al_truthy(&(opts.get("xao-nan-fallback"))) &&
                                 man_opt.is_none() &&
                                 al_truthy(&({

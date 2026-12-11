@@ -908,6 +908,7 @@ def xa_ffi_cli_obj_val_flag_p(a):
         "--aln-manifest",
         "--wasm-min-pages",
         "--wasm-max-pages",
+        "--wasm-stack-size",
         "--debug-comp-dir",
         "--debug-src",
         "--debug-rt",

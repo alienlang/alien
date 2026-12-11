@@ -1071,33 +1071,48 @@ func xaXaoAeAlias(f any) string {
 	return alCat("__air_w_", alCat(xaXaoAeHex(d, 0, 8, nil), alCat("_", nth(1, f))))
 }
 
-// True when rep list `rs` contains at least one `f64` representation.
+// Count `(ngpr . nfp)` representations in rep list `rs`.
 // local
-func xaXaoAeHasF64P(rs any) bool {
+func xaXaoAeCntReps(rs any, ng int64, nf int64) XalIntpair {
 	if (rs == nil) {
-		return nil
+		return alCons(ng, nf)
 	} else if alEqual(alStr(alHead(rs)), "f64") {
-		return true
+		return xaXaoAeCntReps(alTail(rs), ng, alWrap((nf + 1)))
 	} else {
-		return xaXaoAeHasF64P(alTail(rs))
+		return xaXaoAeCntReps(alTail(rs), alWrap((ng + 1)), nf)
 	}
 }
 
-// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
 // local
-func xaXaoAeWorkerKindOkP(k string, ps any, rs any) bool {
+func xaXaoAeWorkerKindOkP(k string, tgt string, ps any, rs any) bool {
 	nrs := alLen(rs)
 	nps := alLen(ps)
+	rc := xaXaoAeCntReps(rs, 0, 0)
+	ng := alHead(rc)
+	nf := alTail(rc)
+	win64 := ((stringFind(tgt, "windows", 0) >= 0) || alEqual(tgt, "win64"))
+	x64 := alOr(
+		win64,
+		func() any {
+			return ((stringFind(tgt, "x86_64", 0) >= 0) || (stringFind(tgt, "x86-64", 0) >= 0))
+		},
+	)
+	mvOk := ((nrs >= 2) &&
+		(nrs <= 8) &&
+		((!alTruthy(x64)) || (ng <= 4)) &&
+		((!alTruthy(win64)) || (nf <= 6)))
+	v2Ok := ((!alTruthy(win64)) && (nps <= 32) && (alTail(xaXaoAeCntReps(ps, 0, 0)) > 0))
 	if (alEqual(k, "raw-f64") || alEqual(k, "raw-f64+unchecked")) {
-		return ((nrs == 1) && (alTruthy(xaXaoAeHasF64P(ps)) || alTruthy(xaXaoAeHasF64P(rs))))
+		return ((nrs == 1) && ((alTail(xaXaoAeCntReps(ps, 0, 0)) > 0) || (nf > 0)))
 	} else if alEqual(k, "unchecked") {
 		return (nrs == 1)
 	} else if (alEqual(k, "raw-f64-v2") || alEqual(k, "raw-f64-v2+unchecked")) {
-		return ((nrs == 1) && (nps <= 32) && alTruthy(xaXaoAeHasF64P(ps)))
+		return ((nrs == 1) && alTruthy(v2Ok))
 	} else if (alEqual(k, "raw-mv") || alEqual(k, "raw-mv+unchecked")) {
-		return ((nrs >= 2) && (nrs <= 8))
+		return mvOk
 	} else if (alEqual(k, "raw-f64-v2+raw-mv") || alEqual(k, "raw-f64-v2+raw-mv+unchecked")) {
-		return ((nrs >= 2) && (nrs <= 8) && (nps <= 32) && alTruthy(xaXaoAeHasF64P(ps)))
+		return (alTruthy(mvOk) && alTruthy(v2Ok))
 	} else {
 		return nil
 	}
@@ -1105,7 +1120,7 @@ func xaXaoAeWorkerKindOkP(k string, ps any, rs any) bool {
 
 // True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
 // nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
-// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
+// its target and rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 func xaXaoAbiEntryFormOkP(f any) bool {
 	return (pairp(f) &&
 		alTruthy(xalXifProperListP(f)) &&
@@ -1118,9 +1133,12 @@ func xaXaoAbiEntryFormOkP(f any) bool {
 			fs := alTail(alTail(alTail(f)))
 			ab := xaXaoAeField(fs, "abi")
 			ob := xaXaoAeField(fs, "obj")
+			tg := xaXaoAeField(fs, "target")
 			wk := xaXaoAeField(fs, "worker-kind")
-			ps := alTail(xaXaoAeField(fs, "params"))
-			rs := alTail(xaXaoAeField(fs, "rets"))
+			pf := xaXaoAeField(fs, "params")
+			rf := xaXaoAeField(fs, "rets")
+			ps := func() any { if pairp(pf) { return alTail(pf) }; return nil }()
+			rs := func() any { if pairp(rf) { return alTail(rf) }; return nil }()
 			k := func() any { if (pairp(wk) && pairp(alTail(wk)) && symbolp(nth(1, wk))) { return alStr(nth(1, wk)) }; return "" }()
 			return alAnd(
 				xaXaoAeFieldsOkP(fs, map[any]any{}),
@@ -1141,7 +1159,7 @@ func xaXaoAbiEntryFormOkP(f any) bool {
 														xaXaoAeStr1P(xaXaoAeField(fs, "provider")),
 														func() any {
 															return alAnd(
-																xaXaoAeStr1P(xaXaoAeField(fs, "target")),
+																xaXaoAeStr1P(tg),
 																func() any {
 																	return alAnd(
 																		xaXaoAeStr1P(xaXaoAeField(fs, "opts")),
@@ -1162,7 +1180,7 @@ func xaXaoAbiEntryFormOkP(f any) bool {
 																												(alTail(alTail(wk)) == nil),
 																												func() any {
 																													return alAnd(
-																														xaXaoAeWorkerKindOkP(k, ps, rs),
+																														xaXaoAeWorkerKindOkP(k, nth(1, tg), ps, rs),
 																														func() any {
 																															return alAnd(
 																																xaXaoAeGuardsP(alTail(xaXaoAeField(fs, "dropped-guards"))),

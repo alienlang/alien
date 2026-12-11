@@ -1500,6 +1500,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       "--aln-manifest",
       "--wasm-min-pages",
       "--wasm-max-pages",
+      "--wasm-stack-size",
       "--debug-comp-dir",
       "--debug-src",
       "--debug-rt",
