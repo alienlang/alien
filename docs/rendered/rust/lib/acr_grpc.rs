@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 26 structs | 133 effectful]
+// [Alien pure view (rust) | 231 fns, 26 structs | 134 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -582,8 +582,7 @@ pub mod acr_grpc {
         GsInState { active, buf, msgs, err, waiter }
     }
 
-    /// Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-    /// response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
+    /// Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input.
     pub struct GsStream {
         pub path: String,
         pub headers: HashMap<String, String>,
@@ -603,11 +602,13 @@ pub mod acr_grpc {
         pub waiter: Option<(Pid<GsAck>, i64)>,
         pub deadline: i64,
         pub rx_at: i64,
+        pub clen: i64,
+        pub data_bytes: i64,
         pub in_: GsInState,
     }
 
-    pub fn make_gsstream(path: String, headers: HashMap<String, String>, chunks: Vec<String>, recv_bytes: i64, recv_win: i64, unacked: i64, remote_closed: bool, watcher: Option<Pid<GsWatchMsg>>, send_win: i64, resp_started: bool, out: Vec<String>, out_off: i64, out_bytes: i64, trailers: Option<Vec<(String, String)>>, finished: bool, waiter: Option<(Pid<GsAck>, i64)>, deadline: i64, rx_at: i64, in_: GsInState) -> GsStream {
-        GsStream { path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at, in_ }
+    pub fn make_gsstream(path: String, headers: HashMap<String, String>, chunks: Vec<String>, recv_bytes: i64, recv_win: i64, unacked: i64, remote_closed: bool, watcher: Option<Pid<GsWatchMsg>>, send_win: i64, resp_started: bool, out: Vec<String>, out_off: i64, out_bytes: i64, trailers: Option<Vec<(String, String)>>, finished: bool, waiter: Option<(Pid<GsAck>, i64)>, deadline: i64, rx_at: i64, clen: i64, data_bytes: i64, in_: GsInState) -> GsStream {
+        GsStream { path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at, clen, data_bytes, in_ }
     }
 
     /// Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
@@ -1122,6 +1123,18 @@ pub mod acr_grpc {
     // !caps: (!actors !e)
     fn gs_reset(st: GsConn, sid: i64, err_code: i64) -> GsConn {
         gs_drop(gs_push(st, h2::acr_h2_frame_rst_stream(sid, err_code)), sid)
+    }
+
+    /// Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM).
+    // local
+    // !caps: (!io !actors !try !e)
+    fn gs_reset_checked(st: GsConn, sid: i64, err_code: i64) -> Option<GsConn> {
+        let fl = gc::gs_flood_reset(gsconn_flood(st));
+        if fl.is_none() {
+            gs_fatal(st, 11, "rapid reset flood")
+        } else {
+            gs_reset(gsconn_with_flood(st, fl), sid, err_code)
+        }
     }
 
     /// Send an HTTP-level error response (no gRPC status) and end the stream.
@@ -2077,15 +2090,18 @@ pub mod acr_grpc {
     /// (dispatching immediately when the HEADERS already ended the stream).
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_open_stream(st: GsConn, sid: i64, pairs: Vec<(String, String)>, es: bool, at_ns: i64) -> GsConn {
+    fn gs_open_stream(st: GsConn, sid: i64, pairs: Vec<(String, String)>, es: bool, at_ns: i64) -> Option<GsConn> {
         let r = gc::gs_req_hdrs(pairs);
         let ps = gc::gsreqhdrs_pseudo(r);
         let hs = gc::gsreqhdrs_headers(r);
         let path = al_map_get_or(ps, ":path", "");
         let tmo_s = al_map_get_or(hs, "grpc-timeout", "");
         let enc = al_map_get_or(hs, "grpc-encoding", "identity");
+        let clen = gc::gs_hdr_clen(hs);
         if (!(gc::gsreqhdrs_err(r) == "")) {
-            gs_push(st, h2::acr_h2_frame_rst_stream(sid, 1))
+            gs_reset_checked(st, sid, 1)
+        } else if (al_truthy(&(es)) && (clen > 0)) {
+            gs_reset_checked(st, sid, 1)
         } else if (!(ps.get(":method") == "POST")) {
             gs_reject_http(st, sid, es, 405)
         } else if (!(al_truthy(&(gc::grpc_content_type_p(al_map_get_or(hs, "content-type", "")))))) {
@@ -2119,10 +2135,14 @@ pub mod acr_grpc {
                 None,
                 gs_deadline(st, hs, at_ns),
                 at_ns,
+                clen,
+                0,
                 make_gsinstate(stream_in, gs::grpc_input_empty(), gs::mq_empty(), None, None)
             );
             let st1 = gs_put(st, sid, s);
-            if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {
+            if ((!al_truthy(&(stream_in))) && (clen > al_wrap((grpcserveropts_max_recv(gsconn_opts(st)) + 5)))) {
+                gs_reject(st1, sid, es, 8, "request exceeds max receive message size")
+            } else if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {
                 gs_expire(st1, sid, s)
             } else if al_truthy(&(stream_in)) {
                 if (gs_busy_handlers(st1) >= grpcserveropts_max_streams(gsconn_opts(st1))) {
@@ -2151,9 +2171,9 @@ pub mod acr_grpc {
             if ss.contains_key(sid) {
                 let s = ss.get(sid);
                 if al_truthy(&(gsstream_remote_closed(s))) {
-                    gs_reset(st1, sid, 5)
+                    gs_reset_checked(st1, sid, 5)
                 } else if (!al_truthy(&(es))) {
-                    gs_reset(st1, sid, 1)
+                    gs_reset_checked(st1, sid, 1)
                 } else if (!(gc::gsreqhdrs_err(
                     gc::gs_parse_hdrs(
                         pairs,
@@ -2163,7 +2183,9 @@ pub mod acr_grpc {
                         HashMap::new()
                     )
                 ) == "")) {
-                    gs_reset(st1, sid, 1)
+                    gs_reset_checked(st1, sid, 1)
+                } else if ((gsstream_clen(s) >= 0) && (!(gsstream_data_bytes(s) == gsstream_clen(s)))) {
+                    gs_reset_checked(st1, sid, 1)
                 } else if al_truthy(&(gsstream_finished(s))) {
                     gs_put(st1, sid, gsstream_with_remote_closed(s, true))
                 } else if al_truthy(&(gsinstate_active(gsstream_in(s)))) {
@@ -2175,14 +2197,14 @@ pub mod acr_grpc {
             } else if ((sid & 1) == 0) {
                 gs_fatal(st1, 1, "even stream id from client")
             } else if (sid <= gsconn_last_sid(st1)) {
-                gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 5))
+                gs_fatal(st1, 1, "HEADERS on closed or non-increasing stream ID")
             } else {
                 let st2 = gsconn_with_flood(gsconn_with_last_sid(st1, sid), gc::gs_flood_open(gsconn_flood(st1)));
                 if al_truthy(&(gsconn_goaway_in(st2))) {
-                    gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 7))
+                    gs_reset_checked(st2, sid, 7)
                 } else if ((gsconn_streams(st2).len() >= grpcserveropts_max_streams(gsconn_opts(st2))) ||
                     (gs_busy_handlers(st2) >= grpcserveropts_max_streams(gsconn_opts(st2)))) {
-                    gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 7))
+                    gs_reset_checked(st2, sid, 7)
                 } else {
                     gs_open_stream(st2, sid, pairs, es, at_ns)
                 }
@@ -2272,13 +2294,13 @@ pub mod acr_grpc {
     /// Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
     /// enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
     // local
-    // !caps: (!actors !e)
-    fn gs_on_data_stream(st: GsConn, sid: i64, s: GsStream, data: String, n: i64, es: bool, at_ns: i64) -> GsConn {
+    // !caps: (!io !actors !try !e)
+    fn gs_on_data_stream(st: GsConn, sid: i64, s: GsStream, data: String, n: i64, es: bool, at_ns: i64) -> Option<GsConn> {
         let in_ = gsstream_in(s);
         let pw = gsinstate_waiter(in_);
         let base_buf = gs::grpc_buf_sub(gsconn_buf_bytes(st), gsstream_recv_bytes(s));
         if (pw.is_none() && (al_wrap((gsconn_buf_bytes(st) + data.len())) > gs::grpc_max_conn_buf())) {
-            gs_reset(st, sid, 11)
+            gs_reset_checked(st, sid, 11)
         } else {
             let fr = gs::grpc_feed_frames(gsinstate_buf(in_), data, grpcserveropts_max_recv(gsconn_opts(st)), es);
             let ferr = gs::grpcfeedres_err(fr);
@@ -2295,7 +2317,7 @@ pub mod acr_grpc {
             let new_held = gs::grpc_in_buffered(gs::grpcfeedres_buf(fr), tail(pop_res));
             let nbuf = al_wrap((base_buf + new_held));
             if (nbuf > gs::grpc_max_conn_buf()) {
-                gs_reset(st, sid, 11)
+                gs_reset_checked(st, sid, 11)
             } else {
                 let in1 = make_gsinstate(
                     true,
@@ -2341,7 +2363,7 @@ pub mod acr_grpc {
     }
 
     /// Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-    /// buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+    /// buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
     // local
     // !caps: (!io !actors !e !try)
     fn gs_on_data(st: GsConn, frame: h2::H2frame, at_ns: i64) -> Option<GsConn> {
@@ -2362,53 +2384,59 @@ pub mod acr_grpc {
             } else if s0.is_none() {
                 st0
             } else if al_truthy(&(gsstream_remote_closed(s0))) {
-                gs_reset(st0, sid, 5)
+                gs_reset_checked(st0, sid, 5)
             } else if (al_wrap((gsstream_recv_win(s0) - n)) < 0) {
-                gs_reset(st0, sid, 3)
+                gs_reset_checked(st0, sid, 3)
             } else if al_truthy(&(gsstream_finished(s0))) {
                 gs_put(st0, sid, gsstream_with_remote_closed(gsstream_with_recv_win(s0, al_wrap((gsstream_recv_win(s0) - n))), es))
-            } else if al_truthy(&(gsinstate_active(gsstream_in(s0)))) {
-                gs_on_data_stream(st0, sid, s0, gc::strip_data(flags, payload), n, es, at_ns)
             } else {
-                let s = s0;
                 let data = gc::strip_data(flags, payload);
                 let dlen = data.len();
-                let total = al_wrap((gsstream_recv_bytes(s) + dlen));
-                let nbuf = al_wrap((gsconn_buf_bytes(st0) + dlen));
-                if (total > al_wrap((grpcserveropts_max_recv(gsconn_opts(st0)) + 5))) {
-                    gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
-                } else if (nbuf > gs::grpc_max_conn_buf()) {
-                    gs_reset(st0, sid, 11)
+                let dtot = al_wrap((gsstream_data_bytes(s0) + dlen));
+                let clen = gsstream_clen(s0);
+                let s = gsstream_with_data_bytes(s0, dtot);
+                if ((clen >= 0) && ((dtot > clen) || (al_truthy(&(es)) && (!(dtot == clen))))) {
+                    gs_reset_checked(st0, sid, 1)
+                } else if al_truthy(&(gsinstate_active(gsstream_in(s)))) {
+                    gs_on_data_stream(st0, sid, s, data, n, es, at_ns)
                 } else {
-                    let un = al_wrap((gsstream_unacked(s) + n));
-                    let credit = ((!al_truthy(&(es))) && (un >= al_wrap(al_div(gs_stream_window(), 4))));
-                    let s1 = gsstream_with_rx_at(
-                        gsstream_with_remote_closed(
-                            gsstream_with_unacked(
-                                gsstream_with_recv_win(
-                                    gsstream_with_recv_bytes(
-                                        gsstream_with_chunks(
-                                            s,
-                                            (if (dlen > 0) { cons(data, gsstream_chunks(s)) } else { gsstream_chunks(s) })
-                                        ),
-                                        total
-                                    ),
-                                    al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(&(credit)) { un } else { 0 })))
-                                ),
-                                (if al_truthy(&(credit)) { 0 } else { un })
-                            ),
-                            es
-                        ),
-                        (if (dlen > 0) { at_ns } else { gsstream_rx_at(s) })
-                    );
-                    let st1 = gs_put(gs_rx_credit(gsconn_with_buf_bytes(
-                        (if al_truthy(&(credit)) { gs_push(st0, h2::acr_h2_frame_window_update(sid, un)) } else { st0 }),
-                        nbuf
-                    ), dlen), sid, s1);
-                    if al_truthy(&(es)) {
-                        gs_dispatch(st1, sid, s1)
+                    let total = al_wrap((gsstream_recv_bytes(s) + dlen));
+                    let nbuf = al_wrap((gsconn_buf_bytes(st0) + dlen));
+                    if (total > al_wrap((grpcserveropts_max_recv(gsconn_opts(st0)) + 5))) {
+                        gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
+                    } else if (nbuf > gs::grpc_max_conn_buf()) {
+                        gs_reset_checked(st0, sid, 11)
                     } else {
-                        st1
+                        let un = al_wrap((gsstream_unacked(s) + n));
+                        let credit = ((!al_truthy(&(es))) && (un >= al_wrap(al_div(gs_stream_window(), 4))));
+                        let s1 = gsstream_with_rx_at(
+                            gsstream_with_remote_closed(
+                                gsstream_with_unacked(
+                                    gsstream_with_recv_win(
+                                        gsstream_with_recv_bytes(
+                                            gsstream_with_chunks(
+                                                s,
+                                                (if (dlen > 0) { cons(data, gsstream_chunks(s)) } else { gsstream_chunks(s) })
+                                            ),
+                                            total
+                                        ),
+                                        al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(&(credit)) { un } else { 0 })))
+                                    ),
+                                    (if al_truthy(&(credit)) { 0 } else { un })
+                                ),
+                                es
+                            ),
+                            (if (dlen > 0) { at_ns } else { gsstream_rx_at(s) })
+                        );
+                        let st1 = gs_put(gs_rx_credit(gsconn_with_buf_bytes(
+                            (if al_truthy(&(credit)) { gs_push(st0, h2::acr_h2_frame_window_update(sid, un)) } else { st0 }),
+                            nbuf
+                        ), dlen), sid, s1);
+                        if al_truthy(&(es)) {
+                            gs_dispatch(st1, sid, s1)
+                        } else {
+                            st1
+                        }
                     }
                 }
             }
@@ -2484,7 +2512,7 @@ pub mod acr_grpc {
         } else if ((inc == 0) && (!ss.contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st, sid)))) {
             gs_fatal(st, 1, "WINDOW_UPDATE on idle stream")
         } else if (inc == 0) {
-            gs_reset(st, sid, 1)
+            gs_reset_checked(st, sid, 1)
         } else if (sid == 0) {
             let nw = al_wrap((gsconn_conn_send_win(st) + inc));
             if (nw > 2147483647) {
@@ -2495,7 +2523,7 @@ pub mod acr_grpc {
         } else if ss.contains_key(sid) {
             let nw = al_wrap((gsstream_send_win(ss.get(sid)) + inc));
             if (nw > 2147483647) {
-                gs_reset(st, sid, 3)
+                gs_reset_checked(st, sid, 3)
             } else {
                 gs_drain(gs_put(st, sid, gsstream_with_send_win(ss.get(sid), nw)))
             }

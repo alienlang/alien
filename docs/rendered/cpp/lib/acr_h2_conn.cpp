@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 16 structs | 28 effectful]
+// [Alien pure view (cpp) | 96 fns, 16 structs | 31 effectful]
 
 #include <any>
 #include <cstddef>
@@ -561,7 +561,7 @@ using H2WriterAck = std::variant<H2WDone, H2WCloseResult>;
 struct H2MgrStopped;
 using H2SrvMgrReply = std::variant<H2MgrStopped>;
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-reset-stream-checked, srv-check-writer-flood, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
 
 // namespace net = acr_net  (import acr_net)
 // using namespace acr_h2_hpack  (import acr_h2_hpack)
@@ -1747,12 +1747,53 @@ struct ReadFrameRes;
   );
 }
 
-/// Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+/// True when cumulative client/server stream resets exceed the rapid-reset budget (streams-opened/2 + 1000).
+// local
+[[nodiscard]] bool srv_rst_flooded_p(H2SrvState ss) {
+  return (ss.rst_recv > al_fx_add(al_shr(ss.streams_opened, int64_t{1}), int64_t{1000}));
+}
+
+/// Account for one client-triggered or server-emitted error RST_STREAM (CVE-2023-44487 / CVE-2025-8671);
+/// terminates with GOAWAY(ENHANCE_YOUR_CALM) once the rapid-reset budget is exceeded.
+// local
+// effects: (!io !actors)
+[[nodiscard]] std::optional<H2SrvState> srv_count_rst(H2SrvState ss) {
+  const auto ss1 = h2srvstate_with_rst_recv(ss, al_fx_add(ss.rst_recv, int64_t{1}));
+  if (srv_rst_flooded_p(ss1)) {
+    return srv_goaway_calm(ss, "rapid reset flood");
+  } else {
+    return ss1;
+  }
+}
+
+/// Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<H2SrvState> srv_reset_stream_checked(H2SrvState ss, int64_t sid, int64_t err_code) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp494 = srv_count_rst(ss);
+  if (al_is_null(_x_xar_t18_tmp494)) {
+    return std::nullopt;
+  } else {
+    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp494);
+    return srv_reset_stream(ss1, sid, err_code);
+  }
+}
+
+/// Check whether writer-triggered stream resets (e.g. WINDOW_UPDATE overflow) pushed past the flood cap.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<H2SrvState> srv_check_writer_flood(H2SrvState ss) {
+  if (srv_rst_flooded_p(ss)) {
+    return srv_goaway_calm(ss, "rapid reset flood");
+  } else {
+    return ss;
+  }
+}
+
+/// Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state and counts reset).
 // effects: !actors
 [[nodiscard]] H2SrvState srv_apply_writer_ev(H2SrvState ss, int64_t sid, int64_t kind) {
   const auto ss1 = h2srvstate_with_active(ss, active_clear(ss.active, sid, int64_t{1}));
   if (kind == int64_t{1}) {
-    return srv_drop_stream(ss1, sid);
+    return h2srvstate_with_rst_recv(srv_drop_stream(ss1, sid), al_fx_add(ss1.rst_recv, int64_t{1}));
   } else {
     return ss1;
   }
@@ -1840,19 +1881,16 @@ struct ReadFrameRes;
 /// (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
 // effects: (!io !actors)
 [[nodiscard]] std::optional<H2SrvState> srv_on_rst(H2SrvState ss, int64_t sid) {
-  const auto rst1 = al_fx_add(ss.rst_recv, int64_t{1});
-  const auto lim = al_fx_add(al_shr(ss.streams_opened, int64_t{1}), int64_t{1000});
-  if (rst1 > lim) {
-    return srv_goaway_calm(ss, "rapid reset flood");
+  [[maybe_unused]] const auto _x_xar_t18_tmp494 = srv_count_rst(ss);
+  if (al_is_null(_x_xar_t18_tmp494)) {
+    return std::nullopt;
   } else {
-    (void)(al_send(ss.writer, H2WCancelStream{sid}));
+    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp494);
+    (void)(al_send(ss1.writer, H2WCancelStream{sid}));
     return srv_worker_cancel(
-      h2srvstate_with_rst_recv(
-        h2srvstate_with_active(
-          srv_drop_stream(ss, sid),
-          active_clear(ss.active, sid, int64_t{1})
-        ),
-        rst1
+      h2srvstate_with_active(
+        srv_drop_stream(ss1, sid),
+        active_clear(ss1.active, sid, int64_t{1})
       ),
       sid
     );
@@ -2216,11 +2254,11 @@ struct ReadFrameRes;
 // effects: !actors
 [[nodiscard]] bool srv_send_resp(AlPid<H2WriterCmd> writer, int64_t sid, int64_t status, std::unordered_map<std::string, std::string> headers, std::string body) {
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp492 = resp_early_hints_info(status, headers);
-    if (al_is_null(_x_xar_t18_tmp492)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp494 = resp_early_hints_info(status, headers);
+    if (al_is_null(_x_xar_t18_tmp494)) {
       (void)(nullptr);
     } else {
-      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp492);
+      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp494);
       (void)(al_send(writer, H2WSendInfo{sid, info}));
     }
   }

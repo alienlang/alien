@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 109 fns, 17 structs | 70 effectful]
+// [Alien pure view (ts) | 110 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -341,6 +341,26 @@ export namespace acr_http_pool {
           ? acc
           : mapPut(acc, k, (hdrs.get(k) ?? null))
       ));
+    }
+  }
+
+  /**
+   * Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+   * caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+   */
+  // local
+  function poolH1HeadersSafeP(headers: ReadonlyMap<string, string>, keys: readonly string[]): boolean {
+    if ((keys === null)) {
+      return true;
+    } else {
+      const name = hp.httpAsciiLower(hp.httpTrimOws(head(keys)));
+      return (
+        (!(al_equal(name, "transfer-encoding") ||
+          al_equal(name, "content-length") ||
+          al_equal(name, "connection")))
+          ? poolH1HeadersSafeP(headers, tail(keys))
+          : null
+      );
     }
   }
 
@@ -1015,9 +1035,11 @@ export namespace acr_http_pool {
         } else {
           return abandonH1(g[0], origin, replyTo, tok, null);
         }
-      } else {
+      } else if (al_truthy(__acr_rt_pid_alive(replyTo))) {
         const o1 = originstWithWaiters(o, append(originstWaiters(o), [cons(replyTo, tok)]));
         return poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, o1));
+      } else {
+        return st0;
       }
     }
   }
@@ -1037,24 +1059,30 @@ export namespace acr_http_pool {
       const liveCnt = h2LiveSlotCount(originstH2Slots(o), 0n);
       const acq = h2AcquireSlot(originstH2Slots(o), maxS, now, null);
       const slot = acq[0];
-      if ((!(slot === null))) {
-        const st1 = trackLease(poolstWithH2StreamsMuxed(
-          poolstWithReuses(
-            poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, originstWithH2Slots(o, acq[1]))),
-            al_wrap((poolstReuses(st0) + 1n))
-          ),
-          al_wrap((poolstH2StreamsMuxed(st0) + 1n))
-        ), replyTo, tok, LeaseH2Stream(origin, h2slotId(slot)));
-        safeSend(replyTo, CheckoutH2Use(tok, h2slotId(slot), h2slotClient(slot), true));
-        return st1;
+      if ((!al_truthy(__acr_rt_pid_alive(replyTo)))) {
+        return st0;
+      } else if ((!(slot === null))) {
+        if (al_truthy(safeSend(replyTo, CheckoutH2Use(tok, h2slotId(slot), h2slotClient(slot), true)))) {
+          return trackLease(poolstWithH2StreamsMuxed(
+            poolstWithReuses(
+              poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, originstWithH2Slots(o, acq[1]))),
+              al_wrap((poolstReuses(st0) + 1n))
+            ),
+            al_wrap((poolstH2StreamsMuxed(st0) + 1n))
+          ), replyTo, tok, LeaseH2Stream(origin, h2slotId(slot)));
+        } else {
+          return st0;
+        }
       } else if (((liveCnt === 0n) && (originstH2Connecting(o) > 0n))) {
         const o1 = originstWithH2Waiters(o, append(originstH2Waiters(o), [cons(replyTo, tok)]));
         return poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, o1));
       } else if ((al_wrap((liveCnt + originstH2Connecting(o))) < maxC)) {
-        const o1 = originstWithH2Connecting(o, al_wrap((originstH2Connecting(o) + 1n)));
-        const st1 = trackLease(poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, o1)), replyTo, tok, LeaseH2Conn(origin));
-        safeSend(replyTo, CheckoutH2Connect(tok, originstTicket(o)));
-        return st1;
+        if (al_truthy(safeSend(replyTo, CheckoutH2Connect(tok, originstTicket(o))))) {
+          const o1 = originstWithH2Connecting(o, al_wrap((originstH2Connecting(o) + 1n)));
+          return trackLease(poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, o1)), replyTo, tok, LeaseH2Conn(origin));
+        } else {
+          return st0;
+        }
       } else {
         const o1 = originstWithH2Waiters(o, append(originstH2Waiters(o), [cons(replyTo, tok)]));
         return poolstWithOrigins(st0, mapPut(poolstOrigins(st0), origin, o1));
@@ -1076,19 +1104,26 @@ export namespace acr_http_pool {
       const liveCnt = h2LiveSlotCount(originstH2Slots(o), 0n);
       const acq = h2AcquireSlot(originstH2Slots(o), maxS, now, null);
       const slot = acq[0];
-      if ((!(slot === null))) {
-        const o1 = originstWithH2Waiters(originstWithH2Slots(o, acq[1]), tail(ws));
-        const st1 = trackLease(poolstWithH2StreamsMuxed(
-          poolstWithReuses(st, al_wrap((poolstReuses(st) + 1n))),
-          al_wrap((poolstH2StreamsMuxed(st) + 1n))
-        ), head(w), tail(w), LeaseH2Stream(origin, h2slotId(slot)));
-        safeSend(head(w), CheckoutH2Use(tail(w), h2slotId(slot), h2slotClient(slot), true));
-        return h2WakeWaiters(st1, origin, o1, now);
+      if ((!al_truthy(__acr_rt_pid_alive(head(w))))) {
+        return h2WakeWaiters(st, origin, originstWithH2Waiters(o, tail(ws)), now);
+      } else if ((!(slot === null))) {
+        if (al_truthy(safeSend(head(w), CheckoutH2Use(tail(w), h2slotId(slot), h2slotClient(slot), true)))) {
+          const o1 = originstWithH2Waiters(originstWithH2Slots(o, acq[1]), tail(ws));
+          const st1 = trackLease(poolstWithH2StreamsMuxed(
+            poolstWithReuses(st, al_wrap((poolstReuses(st) + 1n))),
+            al_wrap((poolstH2StreamsMuxed(st) + 1n))
+          ), head(w), tail(w), LeaseH2Stream(origin, h2slotId(slot)));
+          return h2WakeWaiters(st1, origin, o1, now);
+        } else {
+          return h2WakeWaiters(st, origin, originstWithH2Waiters(o, tail(ws)), now);
+        }
       } else if (((originstH2Connecting(o) === 0n) && (liveCnt < maxC))) {
-        const o1 = originstWithH2Connecting(originstWithH2Waiters(o, tail(ws)), 1n);
-        const st1 = trackLease(poolstWithOrigins(st, mapPut(poolstOrigins(st), origin, o1)), head(w), tail(w), LeaseH2Conn(origin));
-        safeSend(head(w), CheckoutH2Connect(tail(w), originstTicket(o)));
-        return st1;
+        if (al_truthy(safeSend(head(w), CheckoutH2Connect(tail(w), originstTicket(o))))) {
+          const o1 = originstWithH2Connecting(originstWithH2Waiters(o, tail(ws)), 1n);
+          return trackLease(poolstWithOrigins(st, mapPut(poolstOrigins(st), origin, o1)), head(w), tail(w), LeaseH2Conn(origin));
+        } else {
+          return h2WakeWaiters(st, origin, originstWithH2Waiters(o, tail(ws)), now);
+        }
       } else {
         return poolstWithOrigins(st, mapPut(poolstOrigins(st), origin, o));
       }
@@ -1237,22 +1272,28 @@ export namespace acr_http_pool {
         return h2WakeWaiters(st0, origin, o1, now);
       } else {
         const sid = poolstNextH2Id(st0);
-        const slot = makeH2slot(sid, client, 1n, now, null);
+        const delivered = (
+          al_truthy(__acr_rt_pid_alive(replyTo))
+            ? safeSend(replyTo, CheckoutH2Use(regTok, sid, client, null))
+            : null
+        );
+        const slot = makeH2slot(sid, client, (al_truthy(delivered) ? 1n : 0n), now, null);
         const o2 = originstWithH2Slots(o1, cons(slot, originstH2Slots(o1)));
-        const st1 = trackLease(poolstWithH2StreamsMuxed(
-          poolstWithH2ConnsOpened(
-            poolstWithPskResumptions(
-              poolstWithConnects(
-                poolstWithNextH2Id(st0, al_wrap((sid + 1n))),
-                al_wrap((poolstConnects(st0) + 1n))
-              ),
-              (al_truthy(resumed) ? al_wrap((poolstPskResumptions(st0) + 1n)) : poolstPskResumptions(st0))
+        const stBase = poolstWithH2ConnsOpened(
+          poolstWithPskResumptions(
+            poolstWithConnects(
+              poolstWithNextH2Id(st0, al_wrap((sid + 1n))),
+              al_wrap((poolstConnects(st0) + 1n))
             ),
-            al_wrap((poolstH2ConnsOpened(st0) + 1n))
+            (al_truthy(resumed) ? al_wrap((poolstPskResumptions(st0) + 1n)) : poolstPskResumptions(st0))
           ),
-          al_wrap((poolstH2StreamsMuxed(st0) + 1n))
-        ), replyTo, regTok, LeaseH2Stream(origin, sid));
-        safeSend(replyTo, CheckoutH2Use(regTok, sid, client, null));
+          al_wrap((poolstH2ConnsOpened(st0) + 1n))
+        );
+        const st1 = (
+          al_truthy(delivered)
+            ? trackLease(poolstWithH2StreamsMuxed(stBase, al_wrap((poolstH2StreamsMuxed(stBase) + 1n))), replyTo, regTok, LeaseH2Stream(origin, sid))
+            : stBase
+        );
         return h2WakeWaiters(st1, origin, o2, now);
       }
     }
@@ -2191,8 +2232,13 @@ export namespace acr_http_pool {
         const tkt1 = al_at(cr, 2n);
         const tok2 = nextTok(pool);
         const rMs = msLeft(deadlineNs);
-        if (((tok2 < 0n) ||
-          (!(al_truthy(safeSend(coord, PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2))))))) {
+        if ((tok2 < 0n)) {
+          if ((!(cli === null))) {
+            closeH2Async(cli);
+          }
+          safeSend(coord, PoolH2Register(origin, null, null, "", me, tok, 0n));
+          return null;
+        } else if ((!(al_truthy(safeSend(coord, PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2)))))) {
           if ((!(cli === null))) {
             closeH2Async(cli);
           }
@@ -2201,6 +2247,8 @@ export namespace acr_http_pool {
           const reg = (() => {
             const __xar_msg = recvTimeout(((rMs > 0n) ? rMs : 500n)); // recv-match
             if (__xar_msg === null) {
+              safeSend(coord, PoolWaitCancel(origin, true, me, tok2));
+              drainCancelH2(coord, origin, me, tok2);
               return CheckoutDenied(tok2, "register timeout");
             } else {
               const __xar_m_2 = __xar_msg[1];
@@ -2372,9 +2420,17 @@ export namespace acr_http_pool {
       (port > 0n)))) {
       return null;
     } else if (al_equal(scheme, "http")) {
-      return execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+      if (al_truthy(poolH1HeadersSafeP(headers, mapKeys(headers)))) {
+        return execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+      } else {
+        return null;
+      }
     } else if (al_equal(scheme, "https")) {
-      return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+      if (al_truthy(poolH1HeadersSafeP(headers, mapKeys(headers)))) {
+        return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
+      } else {
+        return null;
+      }
     } else if (al_equal(scheme, "h2c")) {
       return execH2(pool, origin, null, host, auth, port, method, reqPath, headers, body, deadlineNs, cap, topts, true);
     } else if (al_equal(scheme, "h2")) {
@@ -2939,7 +2995,8 @@ export namespace acr_http_pool {
       return res.err(PoolErrInvalid("ERR_POOL_SCHEME"));
     } else if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
       (!(al_equal(method, "CONNECT"))) &&
-      al_truthy(hp.wireAtomP(reqPath))))) {
+      al_truthy(hp.wireAtomP(reqPath)) &&
+      al_truthy(poolH1HeadersSafeP(headers, mapKeys(headers)))))) {
       return res.err(PoolErrInvalid("ERR_POOL_REQUEST"));
     } else if (((mh < 64n) || (mh > 1048576n) || (mb0 < 0n) || (mb0 > 1073741824n) || (mb > 1073741824n))) {
       return res.err(PoolErrInvalid("ERR_POOL_LIMIT"));

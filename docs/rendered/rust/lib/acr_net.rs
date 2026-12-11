@@ -1305,20 +1305,24 @@ pub mod acr_net {
                 let ancount = dns_read_u16(pkt, 6);
                 let nscount = dns_read_u16(pkt, 8);
                 let arcount = dns_read_u16(pkt, 10);
-                let aoff = (if (qdcount == 0) { 12 } else { (if (qdcount == 1) { {
-                    let qend = dns_match_qname(pkt, 12, plen, expected_qname, 0, expected_qname.len());
-                    if ((qend < 0) || (al_wrap((qend + 4)) > plen)) {
-                        -1
-                    } else {
-                        let qtype = dns_read_u16(pkt, qend);
-                        let qclass = dns_read_u16(pkt, al_wrap((qend + 2)));
-                        if ((qclass == 1) && ((want_qtype == 0) || (qtype == want_qtype))) {
-                            al_wrap((qend + 4))
-                        } else {
+                let aoff = if (qdcount == 1) {
+                    {
+                        let qend = dns_match_qname(pkt, 12, plen, expected_qname, 0, expected_qname.len());
+                        if ((qend < 0) || (al_wrap((qend + 4)) > plen)) {
                             -1
+                        } else {
+                            let qtype = dns_read_u16(pkt, qend);
+                            let qclass = dns_read_u16(pkt, al_wrap((qend + 2)));
+                            if ((qclass == 1) && ((want_qtype == 0) || (qtype == want_qtype))) {
+                                al_wrap((qend + 4))
+                            } else {
+                                -1
+                            }
                         }
                     }
-                } } else { -1 }) });
+                } else {
+                    -1
+                };
                 let total_rrs = al_wrap((ancount + al_wrap((nscount + arcount))));
                 if ((aoff < 0) || (al_wrap((total_rrs * 11)) > al_wrap((plen - aoff)))) {
                     cons(sym("ok"), None)

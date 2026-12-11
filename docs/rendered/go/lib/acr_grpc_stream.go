@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 21 structs | 70 effectful]
+// [Alien pure view (go) | 120 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 package acr_grpc_stream
 
@@ -1191,6 +1191,13 @@ type GcSend struct {
 
 func (GcSend) isGcMsg() {}
 
+type GcSendCancel struct {
+	Sid int64
+	Tok int64
+}
+
+func (GcSendCancel) isGcMsg() {}
+
 type GcCloseSend struct {
 	Sid int64
 	ReplyTo AlPid[GcReply]
@@ -1198,6 +1205,13 @@ type GcCloseSend struct {
 }
 
 func (GcCloseSend) isGcMsg() {}
+
+type GcCloseSendCancel struct {
+	Sid int64
+	Tok int64
+}
+
+func (GcCloseSendCancel) isGcMsg() {}
 
 type GcRecv struct {
 	Sid int64
@@ -1274,6 +1288,8 @@ type GcStream struct {
 	HeadersDone bool
 	HttpStatus int64
 	Interim int64
+	Clen int64
+	RecvBytes int64
 	Headers map[string]string
 	Trailers map[string]string
 	InBuf GrpcInput
@@ -1288,8 +1304,8 @@ type GcStream struct {
 	FinishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }
 }
 
-func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, interim int64, headers map[string]string, trailers map[string]string, inBuf GrpcInput, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
-	return GcStream{SendWin: sendWin, Out: out, OutOff: outOff, OutBytes: outBytes, LocalClosing: localClosing, LocalClosed: localClosed, RecvWin: recvWin, Unacked: unacked, HeadersDone: headersDone, HttpStatus: httpStatus, Interim: interim, Headers: headers, Trailers: trailers, InBuf: inBuf, InMsgs: inMsgs, Done: done, Status: status, Message: message, Deadline: deadline, SendWaiter: sendWaiter, CloseWaiter: closeWaiter, RecvWaiter: recvWaiter, FinishWaiter: finishWaiter}
+func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, interim int64, clen int64, recvBytes int64, headers map[string]string, trailers map[string]string, inBuf GrpcInput, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
+	return GcStream{SendWin: sendWin, Out: out, OutOff: outOff, OutBytes: outBytes, LocalClosing: localClosing, LocalClosed: localClosed, RecvWin: recvWin, Unacked: unacked, HeadersDone: headersDone, HttpStatus: httpStatus, Interim: interim, Clen: clen, RecvBytes: recvBytes, Headers: headers, Trailers: trailers, InBuf: inBuf, InMsgs: inMsgs, Done: done, Status: status, Message: message, Deadline: deadline, SendWaiter: sendWaiter, CloseWaiter: closeWaiter, RecvWaiter: recvWaiter, FinishWaiter: finishWaiter}
 }
 
 // Complete state of a streaming client connection coordinator.
@@ -1656,6 +1672,8 @@ func gcOnOpen(st GcConn, path string, md map[string]string, timeoutMs int64, rep
 			nil,
 			0,
 			0,
+			-1,
+			0,
 			map[any]any{},
 			map[any]any{},
 			grpcInputEmpty(),
@@ -1807,6 +1825,40 @@ func gcOnRecvCancel(st GcConn, sid int64, tok int64) GcConn {
 	}
 }
 
+// Retract a timed-out send waiter so subsequent sends are not wedged.
+// local
+func gcOnSendCancel(st GcConn, sid int64, tok int64) GcConn {
+	ss := gcconnStreams(st)
+	if (!(alHas(ss, sid))) {
+		return st
+	} else {
+		s := alGet(ss, sid)
+		sw := gcstreamSendWaiter(s)
+		if ((!(sw == nil)) && (alTail(sw) == tok)) {
+			return gcPut(st, sid, gcstreamWithSendWaiter(s, nil))
+		} else {
+			return st
+		}
+	}
+}
+
+// Retract a timed-out close-send waiter without wedging the stream.
+// local
+func gcOnCloseSendCancel(st GcConn, sid int64, tok int64) GcConn {
+	ss := gcconnStreams(st)
+	if (!(alHas(ss, sid))) {
+		return st
+	} else {
+		s := alGet(ss, sid)
+		cw := gcstreamCloseWaiter(s)
+		if ((!(cw == nil)) && (alTail(cw) == tok)) {
+			return gcPut(st, sid, gcstreamWithCloseWaiter(s, nil))
+		} else {
+			return st
+		}
+	}
+}
+
 // Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately.
 // local
 // !caps: (!actors !try)
@@ -1911,6 +1963,7 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 				ph := h2c.parseHeaderBlock(pairs, 1)
 				perr := h2c.h2parsedheadersErr(ph)
 				hst := h2c.h2parsedheadersStatus(ph)
+				clen := h2c.h2parsedheadersClen(ph)
 				hdrs := gc.mdDecode(h2c.h2parsedheadersHeaders(ph))
 				if (!(alEqual(perr, ""))) {
 					return gcCompleteStream(
@@ -1940,15 +1993,29 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 					} else {
 						return gcPut(st1, sid, gcstreamWithInterim(s, alWrap((gcstreamInterim(s) + 1))))
 					}
+				} else if (alTruthy(es) && (clen > 0)) {
+					return gcCompleteStream(
+						gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+						sid,
+						13,
+						"content-length mismatch",
+						map[any]any{},
+					)
 				} else if alTruthy(es) {
 					stMsg := gcResolveStatus(hst, hdrs, map[any]any{}, true)
-					s1 := gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs)
+					s1 := gcstreamWithClen(
+						gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
+						clen,
+					)
 					return gcCompleteStream(gcPut(st1, sid, s1), sid, alHead(stMsg), alTail(stMsg), map[any]any{})
 				} else {
 					return gcPut(
 						st1,
 						sid,
-						gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
+						gcstreamWithClen(
+							gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
+							clen,
+						),
 					)
 				}
 			} else if (!alTruthy(es)) {
@@ -1957,6 +2024,14 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 					sid,
 					13,
 					"trailers without END_STREAM",
+					map[any]any{},
+				)
+			} else if ((gcstreamClen(s) >= 0) && (!(gcstreamRecvBytes(s) == gcstreamClen(s)))) {
+				return gcCompleteStream(
+					gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+					sid,
+					13,
+					"content-length mismatch",
 					map[any]any{},
 				)
 			} else {
@@ -2036,41 +2111,56 @@ func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 				)
 			} else {
 				data := gc.stripData(flags, payload)
-				fr := grpcFeedFrames(gcstreamInBuf(s), data, gcconnMaxRecv(st0), es)
-				ferr := grpcfeedresErr(fr)
-				mq1 := mqPushList(gcstreamInMsgs(s), grpcfeedresMsgs(fr))
-				rw := gcstreamRecvWaiter(s)
-				deliver := ((!(rw == nil)) && (!alTruthy(mqEmptyP(mq1))))
-				popRes := func() any { if alTruthy(deliver) { return mqPop(mq1) }; return alCons(nil, mq1) }()
-				popM := alHead(popRes)
-				remMq := alTail(popRes)
-				s1 := gcstreamWithRecvWaiter(
-					gcstreamWithInMsgs(
-						gcstreamWithInBuf(
-							gcstreamWithUnacked(gcstreamWithRecvWin(s, swin), alWrap((gcstreamUnacked(s) + n))),
-							grpcfeedresBuf(fr),
-						),
-						remMq,
-					),
-					func() any { if alTruthy(deliver) { return nil }; return rw }(),
-				)
-				st1 := gcCreditStream(gcPut(st0, sid, s1), sid)
-				if (alTruthy(deliver) && (!(popM == nil))) {
-					gcAckRecv(rw, GrpcRecvMsg{Payload: popM})
-				}
-				if (!(ferr == nil)) {
+				nbytes := alWrap((gcstreamRecvBytes(s) + alLen(data)))
+				clen := gcstreamClen(s)
+				if ((clen >= 0) && ((nbytes > clen) || (alTruthy(es) && (!(nbytes == clen))))) {
 					return gcCompleteStream(
-						gcPush(st1, h2.acrH2FrameRstStream(sid, 8)),
+						gcPush(st0, h2.acrH2FrameRstStream(sid, 1)),
 						sid,
-						alHead(ferr),
-						alTail(ferr),
+						13,
+						"content-length mismatch",
 						map[any]any{},
 					)
-				} else if alTruthy(es) {
-					stMsg := gcResolveStatus(gcstreamHttpStatus(s1), gcstreamHeaders(s1), map[any]any{}, true)
-					return gcCompleteStream(st1, sid, alHead(stMsg), alTail(stMsg), map[any]any{})
 				} else {
-					return st1
+					fr := grpcFeedFrames(gcstreamInBuf(s), data, gcconnMaxRecv(st0), es)
+					ferr := grpcfeedresErr(fr)
+					mq1 := mqPushList(gcstreamInMsgs(s), grpcfeedresMsgs(fr))
+					rw := gcstreamRecvWaiter(s)
+					deliver := ((!(rw == nil)) && (!alTruthy(mqEmptyP(mq1))))
+					popRes := func() any { if alTruthy(deliver) { return mqPop(mq1) }; return alCons(nil, mq1) }()
+					popM := alHead(popRes)
+					remMq := alTail(popRes)
+					s1 := gcstreamWithRecvBytes(
+						gcstreamWithRecvWaiter(
+							gcstreamWithInMsgs(
+								gcstreamWithInBuf(
+									gcstreamWithUnacked(gcstreamWithRecvWin(s, swin), alWrap((gcstreamUnacked(s) + n))),
+									grpcfeedresBuf(fr),
+								),
+								remMq,
+							),
+							func() any { if alTruthy(deliver) { return nil }; return rw }(),
+						),
+						nbytes,
+					)
+					st1 := gcCreditStream(gcPut(st0, sid, s1), sid)
+					if (alTruthy(deliver) && (!(popM == nil))) {
+						gcAckRecv(rw, GrpcRecvMsg{Payload: popM})
+					}
+					if (!(ferr == nil)) {
+						return gcCompleteStream(
+							gcPush(st1, h2.acrH2FrameRstStream(sid, 8)),
+							sid,
+							alHead(ferr),
+							alTail(ferr),
+							map[any]any{},
+						)
+					} else if alTruthy(es) {
+						stMsg := gcResolveStatus(gcstreamHttpStatus(s1), gcstreamHeaders(s1), map[any]any{}, (nbytes == 0))
+						return gcCompleteStream(st1, sid, alHead(stMsg), alTail(stMsg), map[any]any{})
+					} else {
+						return st1
+					}
 				}
 			}
 		}
@@ -2534,13 +2624,17 @@ func gcHandleMsg(st GcConn, reader AlPid[GcReadAck], until int64) *GcConn {
 			}
 		}
 		if __xar_v, ok := __xar_m.(GcInEnd); ok {
-			_code := __xar_v.Code
-			_ = _code
+			code := __xar_v.Code
+			_ = code
 			detail := __xar_v.Detail
 			_ = detail
-			st1 := gcShutdown(st, detail)
-			gcClosedLoop(st1)
-			return nil
+			if (code == 0) {
+				st1 := gcShutdown(st, detail)
+				gcClosedLoop(st1)
+				return nil
+			} else {
+				return gcFatal(st, code, detail)
+			}
 		}
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("down")) &&
@@ -2578,6 +2672,13 @@ func gcHandleMsg(st GcConn, reader AlPid[GcReadAck], until int64) *GcConn {
 			_ = tok
 			return gcOnSend(st, sid, payload, replyTo, tok)
 		}
+		if __xar_v, ok := __xar_m.(GcSendCancel); ok {
+			sid := __xar_v.Sid
+			_ = sid
+			tok := __xar_v.Tok
+			_ = tok
+			return gcOnSendCancel(st, sid, tok)
+		}
 		if __xar_v, ok := __xar_m.(GcCloseSend); ok {
 			sid := __xar_v.Sid
 			_ = sid
@@ -2586,6 +2687,13 @@ func gcHandleMsg(st GcConn, reader AlPid[GcReadAck], until int64) *GcConn {
 			tok := __xar_v.Tok
 			_ = tok
 			return gcOnCloseSend(st, sid, replyTo, tok)
+		}
+		if __xar_v, ok := __xar_m.(GcCloseSendCancel); ok {
+			sid := __xar_v.Sid
+			_ = sid
+			tok := __xar_v.Tok
+			_ = tok
+			return gcOnCloseSendCancel(st, sid, tok)
 		}
 		if __xar_v, ok := __xar_m.(GcRecv); ok {
 			sid := __xar_v.Sid
@@ -2827,12 +2935,14 @@ func streamWaitMs(cs GrpcClientStream, capMs int64) int64 {
 // !caps: (!io !actors)
 func grpcClientSend(cs GrpcClientStream, payload string) bool {
 	coord := grpcclientstreamCoord(cs)
+	sid := grpcclientstreamSid(cs)
 	tok := net.acrMonotonicNs()
 	var me AlPid[GcReply] = self()
 	wait := streamWaitMs(cs, 60000)
-	send(coord, GcSend{Sid: grpcclientstreamSid(cs), Payload: payload, ReplyTo: me, Tok: tok})
+	send(coord, GcSend{Sid: sid, Payload: payload, ReplyTo: me, Tok: tok})
 	__xar_msg := alRecvTimeout(wait) // recv-match
 	if __xar_msg == nil {
+		send(coord, GcSendCancel{Sid: sid, Tok: tok})
 		return nil
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
@@ -2853,12 +2963,14 @@ func grpcClientSend(cs GrpcClientStream, payload string) bool {
 // !caps: (!io !actors)
 func grpcClientCloseSend(cs GrpcClientStream) bool {
 	coord := grpcclientstreamCoord(cs)
+	sid := grpcclientstreamSid(cs)
 	tok := net.acrMonotonicNs()
 	var me AlPid[GcReply] = self()
 	wait := streamWaitMs(cs, 30000)
-	send(coord, GcCloseSend{Sid: grpcclientstreamSid(cs), ReplyTo: me, Tok: tok})
+	send(coord, GcCloseSend{Sid: sid, ReplyTo: me, Tok: tok})
 	__xar_msg := alRecvTimeout(wait) // recv-match
 	if __xar_msg == nil {
+		send(coord, GcCloseSendCancel{Sid: sid, Tok: tok})
 		return nil
 	} else {
 		__xar_m := alAt(__xar_msg, 1)

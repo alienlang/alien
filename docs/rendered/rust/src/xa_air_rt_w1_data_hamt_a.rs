@@ -4456,6 +4456,7 @@ fn xa_air_rt_w1d_hamt_part_08() -> Val {
                 vec![
                     sym("let*"),
                     vec![
+                        vec![sym("bm"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("rw")], 3]],
                         vec![
                             sym("seed"),
                             sym("i64"),
@@ -4636,11 +4637,8 @@ fn xa_air_rt_w1d_hamt_part_08() -> Val {
                         ]
                     ],
                     vec![
-                        sym("let*"),
-                        vec![
-                            vec![sym("cur_w"), sym("i64"), sym("rw")],
-                            vec![sym("bm"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur_w")], 3]]
-                        ],
+                        sym("let"),
+                        vec![vec![sym("cur_w"), sym("i64"), sym("rw")]],
                         vec![
                             sym("if"),
                             vec![sym("=="), vec![sym("trunc"), sym("i32"), sym("bm")], -1],
@@ -5046,6 +5044,7 @@ fn xa_air_rt_w1d_hamt_part_09() -> Val {
                 vec![
                     sym("let*"),
                     vec![
+                        vec![sym("bm"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("rw")], 3]],
                         vec![
                             sym("seed"),
                             sym("i64"),
@@ -5226,11 +5225,8 @@ fn xa_air_rt_w1d_hamt_part_09() -> Val {
                         ]
                     ],
                     vec![
-                        sym("let*"),
-                        vec![
-                            vec![sym("cur_w"), sym("i64"), sym("rw")],
-                            vec![sym("bm"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur_w")], 3]]
-                        ],
+                        sym("let"),
+                        vec![vec![sym("cur_w"), sym("i64"), sym("rw")]],
                         vec![
                             sym("if"),
                             vec![sym("=="), vec![sym("trunc"), sym("i32"), sym("bm")], -1],

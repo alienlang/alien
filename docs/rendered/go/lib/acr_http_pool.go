@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 17 structs | 70 effectful]
+// [Alien pure view (go) | 110 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 package acr_http_pool
 
@@ -531,6 +531,21 @@ func stripHostHeaders(hdrs map[string]string, ks []string, acc map[string]string
 			alTail(ks),
 			func() any { if alEqual(hp.httpAsciiLower(hp.httpTrimOws(k)), "host") { return acc }; return alPut(acc, k, hdrs[k]) }(),
 		)
+	}
+}
+
+// Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+// caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+// local
+func poolH1HeadersSafeP(headers map[string]string, keys []string) bool {
+	if (keys == nil) {
+		return true
+	} else {
+		name := hp.httpAsciiLower(hp.httpTrimOws(alHead(keys)))
+		return ((!(alEqual(name, "transfer-encoding") ||
+				alEqual(name, "content-length") ||
+				alEqual(name, "connection"))) &&
+			alTruthy(poolH1HeadersSafeP(headers, alTail(keys))))
 	}
 }
 
@@ -1418,9 +1433,11 @@ func coordCheckoutH1(st PoolSt, origin string, replyTo AlPid[PoolReply], tok int
 			} else {
 				return abandonH1(alHead(g), origin, replyTo, tok, nil)
 			}
-		} else {
+		} else if alTruthy(__acr_rt_pid_alive(replyTo)) {
 			o1 := originstWithWaiters(o, append(originstWaiters(o), []any{alCons(replyTo, tok)}))
 			return poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, o1))
+		} else {
+			return st0
 		}
 	}
 }
@@ -1440,37 +1457,43 @@ func coordCheckoutH2(st PoolSt, origin string, replyTo AlPid[PoolReply], tok int
 		liveCnt := h2LiveSlotCount(originstH2Slots(o), 0)
 		acq := h2AcquireSlot(originstH2Slots(o), maxS, now, nil)
 		slot := alHead(acq)
-		if (!(slot == nil)) {
-			st1 := trackLease(
-				poolstWithH2StreamsMuxed(
-					poolstWithReuses(
-						poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, originstWithH2Slots(o, alTail(acq)))),
-						alWrap((poolstReuses(st0) + 1)),
-					),
-					alWrap((poolstH2StreamsMuxed(st0) + 1)),
-				),
-				replyTo,
-				tok,
-				LeaseH2Stream{Origin: origin, SlotId: h2slotId(slot)},
-			)
-			safeSend(
+		if (!alTruthy(__acr_rt_pid_alive(replyTo))) {
+			return st0
+		} else if (!(slot == nil)) {
+			if alTruthy(safeSend(
 				replyTo,
 				CheckoutH2Use{Tok: tok, SlotId: h2slotId(slot), Client: h2slotClient(slot), Reused: true},
-			)
-			return st1
+			)) {
+				return trackLease(
+					poolstWithH2StreamsMuxed(
+						poolstWithReuses(
+							poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, originstWithH2Slots(o, alTail(acq)))),
+							alWrap((poolstReuses(st0) + 1)),
+						),
+						alWrap((poolstH2StreamsMuxed(st0) + 1)),
+					),
+					replyTo,
+					tok,
+					LeaseH2Stream{Origin: origin, SlotId: h2slotId(slot)},
+				)
+			} else {
+				return st0
+			}
 		} else if ((liveCnt == 0) && (originstH2Connecting(o) > 0)) {
 			o1 := originstWithH2Waiters(o, append(originstH2Waiters(o), []any{alCons(replyTo, tok)}))
 			return poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, o1))
 		} else if (alWrap((liveCnt + originstH2Connecting(o))) < maxC) {
-			o1 := originstWithH2Connecting(o, alWrap((originstH2Connecting(o) + 1)))
-			st1 := trackLease(
-				poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, o1)),
-				replyTo,
-				tok,
-				LeaseH2Conn{Origin: origin},
-			)
-			safeSend(replyTo, CheckoutH2Connect{Tok: tok, Ticket: originstTicket(o)})
-			return st1
+			if alTruthy(safeSend(replyTo, CheckoutH2Connect{Tok: tok, Ticket: originstTicket(o)})) {
+				o1 := originstWithH2Connecting(o, alWrap((originstH2Connecting(o) + 1)))
+				return trackLease(
+					poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, o1)),
+					replyTo,
+					tok,
+					LeaseH2Conn{Origin: origin},
+				)
+			} else {
+				return st0
+			}
 		} else {
 			o1 := originstWithH2Waiters(o, append(originstH2Waiters(o), []any{alCons(replyTo, tok)}))
 			return poolstWithOrigins(st0, alPut(poolstOrigins(st0), origin, o1))
@@ -1492,32 +1515,39 @@ func h2WakeWaiters(st PoolSt, origin string, o OriginSt, now int64) PoolSt {
 		liveCnt := h2LiveSlotCount(originstH2Slots(o), 0)
 		acq := h2AcquireSlot(originstH2Slots(o), maxS, now, nil)
 		slot := alHead(acq)
-		if (!(slot == nil)) {
-			o1 := originstWithH2Waiters(originstWithH2Slots(o, alTail(acq)), alTail(ws))
-			st1 := trackLease(
-				poolstWithH2StreamsMuxed(
-					poolstWithReuses(st, alWrap((poolstReuses(st) + 1))),
-					alWrap((poolstH2StreamsMuxed(st) + 1)),
-				),
-				alHead(w),
-				alTail(w),
-				LeaseH2Stream{Origin: origin, SlotId: h2slotId(slot)},
-			)
-			safeSend(
+		if (!alTruthy(__acr_rt_pid_alive(alHead(w)))) {
+			return h2WakeWaiters(st, origin, originstWithH2Waiters(o, alTail(ws)), now)
+		} else if (!(slot == nil)) {
+			if alTruthy(safeSend(
 				alHead(w),
 				CheckoutH2Use{Tok: alTail(w), SlotId: h2slotId(slot), Client: h2slotClient(slot), Reused: true},
-			)
-			return h2WakeWaiters(st1, origin, o1, now)
+			)) {
+				o1 := originstWithH2Waiters(originstWithH2Slots(o, alTail(acq)), alTail(ws))
+				st1 := trackLease(
+					poolstWithH2StreamsMuxed(
+						poolstWithReuses(st, alWrap((poolstReuses(st) + 1))),
+						alWrap((poolstH2StreamsMuxed(st) + 1)),
+					),
+					alHead(w),
+					alTail(w),
+					LeaseH2Stream{Origin: origin, SlotId: h2slotId(slot)},
+				)
+				return h2WakeWaiters(st1, origin, o1, now)
+			} else {
+				return h2WakeWaiters(st, origin, originstWithH2Waiters(o, alTail(ws)), now)
+			}
 		} else if ((originstH2Connecting(o) == 0) && (liveCnt < maxC)) {
-			o1 := originstWithH2Connecting(originstWithH2Waiters(o, alTail(ws)), 1)
-			st1 := trackLease(
-				poolstWithOrigins(st, alPut(poolstOrigins(st), origin, o1)),
-				alHead(w),
-				alTail(w),
-				LeaseH2Conn{Origin: origin},
-			)
-			safeSend(alHead(w), CheckoutH2Connect{Tok: alTail(w), Ticket: originstTicket(o)})
-			return st1
+			if alTruthy(safeSend(alHead(w), CheckoutH2Connect{Tok: alTail(w), Ticket: originstTicket(o)})) {
+				o1 := originstWithH2Connecting(originstWithH2Waiters(o, alTail(ws)), 1)
+				return trackLease(
+					poolstWithOrigins(st, alPut(poolstOrigins(st), origin, o1)),
+					alHead(w),
+					alTail(w),
+					LeaseH2Conn{Origin: origin},
+				)
+			} else {
+				return h2WakeWaiters(st, origin, originstWithH2Waiters(o, alTail(ws)), now)
+			}
 		} else {
 			return poolstWithOrigins(st, alPut(poolstOrigins(st), origin, o))
 		}
@@ -1672,27 +1702,42 @@ func coordH2Register(st PoolSt, origin string, client *h2.H2client, resumed bool
 			return h2WakeWaiters(st0, origin, o1, now)
 		} else {
 			sid := poolstNextH2Id(st0)
-			slot := makeH2slot(sid, client, 1, now, nil)
-			o2 := originstWithH2Slots(o1, alCons(slot, originstH2Slots(o1)))
-			st1 := trackLease(
-				poolstWithH2StreamsMuxed(
-					poolstWithH2ConnsOpened(
-						poolstWithPskResumptions(
-							poolstWithConnects(
-								poolstWithNextH2Id(st0, alWrap((sid + 1))),
-								alWrap((poolstConnects(st0) + 1)),
-							),
-							func() any { if alTruthy(resumed) { return alWrap((poolstPskResumptions(st0) + 1)) }; return poolstPskResumptions(st0) }(),
-						),
-						alWrap((poolstH2ConnsOpened(st0) + 1)),
-					),
-					alWrap((poolstH2StreamsMuxed(st0) + 1)),
-				),
-				replyTo,
-				regTok,
-				LeaseH2Stream{Origin: origin, SlotId: sid},
+			delivered := alAnd(
+				__acr_rt_pid_alive(replyTo),
+				func() any {
+					return safeSend(replyTo, CheckoutH2Use{Tok: regTok, SlotId: sid, Client: client, Reused: nil})
+				},
 			)
-			safeSend(replyTo, CheckoutH2Use{Tok: regTok, SlotId: sid, Client: client, Reused: nil})
+			slot := makeH2slot(
+				sid,
+				client,
+				func() any { if alTruthy(delivered) { return 1 }; return 0 }(),
+				now,
+				nil,
+			)
+			o2 := originstWithH2Slots(o1, alCons(slot, originstH2Slots(o1)))
+			stBase := poolstWithH2ConnsOpened(
+				poolstWithPskResumptions(
+					poolstWithConnects(
+						poolstWithNextH2Id(st0, alWrap((sid + 1))),
+						alWrap((poolstConnects(st0) + 1)),
+					),
+					func() any { if alTruthy(resumed) { return alWrap((poolstPskResumptions(st0) + 1)) }; return poolstPskResumptions(st0) }(),
+				),
+				alWrap((poolstH2ConnsOpened(st0) + 1)),
+			)
+			st1 := func() any {
+				if alTruthy(delivered) {
+					return trackLease(
+						poolstWithH2StreamsMuxed(stBase, alWrap((poolstH2StreamsMuxed(stBase) + 1))),
+						replyTo,
+						regTok,
+						LeaseH2Stream{Origin: origin, SlotId: sid},
+					)
+				} else {
+					return stBase
+				}
+			}()
 			return h2WakeWaiters(st1, origin, o2, now)
 		}
 	}
@@ -2809,11 +2854,19 @@ func execH2(pool HttpPool, origin string, tlsP bool, host string, auth string, p
 			tkt1 := alAt(cr, 2)
 			tok2 := nextTok(pool)
 			rMs := msLeft(deadlineNs)
-			if ((tok2 < 0) ||
-				(!(alTruthy(safeSend(
+			if (tok2 < 0) {
+				if (!(cli == nil)) {
+					closeH2Async(cli)
+				}
+				safeSend(
 					coord,
-					PoolH2Register{Origin: origin, Client: cli, Resumed: resumed, Ticket: tkt1, ReplyTo: me, ConnTok: tok, RegTok: tok2},
-				))))) {
+					PoolH2Register{Origin: origin, Client: nil, Resumed: nil, Ticket: "", ReplyTo: me, ConnTok: tok, RegTok: 0},
+				)
+				return nil
+			} else if (!(alTruthy(safeSend(
+				coord,
+				PoolH2Register{Origin: origin, Client: cli, Resumed: resumed, Ticket: tkt1, ReplyTo: me, ConnTok: tok, RegTok: tok2},
+			)))) {
 				if (!(cli == nil)) {
 					closeH2Async(cli)
 				}
@@ -2822,6 +2875,8 @@ func execH2(pool HttpPool, origin string, tlsP bool, host string, auth string, p
 				reg := func() any {
 					__xar_msg := alRecvTimeout(func() any { if (rMs > 0) { return rMs }; return 500 }()) // recv-match
 					if __xar_msg == nil {
+						safeSend(coord, PoolWaitCancel{Origin: origin, H2P: true, ReplyTo: me, Tok: tok2})
+						drainCancelH2(coord, origin, me, tok2)
 						return CheckoutDenied{Tok: tok2, Reason: "register timeout"}
 					} else {
 						__xar_m_2 := alAt(__xar_msg, 1)
@@ -3110,9 +3165,17 @@ func poolDispatch(pool HttpPool, scheme string, origin string, host string, auth
 		(port > 0))) {
 		return nil
 	} else if alEqual(scheme, "http") {
-		return execH1(pool, origin, nil, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
+		if alTruthy(poolH1HeadersSafeP(headers, mapKeys(headers))) {
+			return execH1(pool, origin, nil, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
+		} else {
+			panic("non-exhaustive")
+		}
 	} else if alEqual(scheme, "https") {
-		return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
+		if alTruthy(poolH1HeadersSafeP(headers, mapKeys(headers))) {
+			return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
+		} else {
+			panic("non-exhaustive")
+		}
 	} else if alEqual(scheme, "h2c") {
 		return execH2(
 			pool,
@@ -3874,7 +3937,8 @@ func httpPoolRequestPinnedEx(pool HttpPool, scheme string, d HttpPoolDial, port 
 		return res.err(PoolErrInvalid{Why: "ERR_POOL_SCHEME"})
 	} else if (!(alTruthy(hp.httpTokenRangeP(method, 0, alLen(method))) &&
 		(!(alEqual(method, "CONNECT"))) &&
-		alTruthy(hp.wireAtomP(reqPath)))) {
+		alTruthy(hp.wireAtomP(reqPath)) &&
+		alTruthy(poolH1HeadersSafeP(headers, mapKeys(headers))))) {
 		return res.err(PoolErrInvalid{Why: "ERR_POOL_REQUEST"})
 	} else if ((mh < 64) || (mh > 1048576) || (mb0 < 0) || (mb0 > 1073741824) || (mb > 1073741824)) {
 		return res.err(PoolErrInvalid{Why: "ERR_POOL_LIMIT"})
