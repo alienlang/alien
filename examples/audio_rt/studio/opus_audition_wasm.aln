@@ -1,8 +1,9 @@
-;;; examples/audio_rt/studio/opus_audition_wasm.aln -- Pure-Alien Wasm32 RFC 6716 Opus live bitrate
-;;; audition utility for the AlienAudio DSP Studio Web Worker (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md §6.3).
+;;; examples/audio_rt/studio/opus_audition_wasm.aln -- Lean pure-Alien Wasm32 RFC 6716 CELT-FB Opus live
+;;; bitrate audition utility for the AlienAudio DSP Studio Web Worker.
+;;; Imports ONLY the CELT-FB encoder/decoder + range coder (zero SILK/Ogg bloat).
 ;;;
 ;;; Compiles via:
-;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
+;;;   ./build/alien --target wasm32-web --lib -O1 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
 ;;;     --file examples/audio_rt/studio/opus_audition_wasm.aln --out-obj /tmp/opus_audition.wasm
 ;;;
 ;;; Executes strictly off the AudioWorklet thread inside a dedicated Web Worker (pure-Alien Wasm32 evidence class).
@@ -10,16 +11,17 @@
 ;;;   - opus_audition_init(channels, bitrate_bps) -> 0 on ok, < 0 on err
 ;;;   - opus_audition_frame(in_i16_ptr, out_i16_ptr, frame_samples) -> encoded_packet_bytes (> 0) or < 0 on err
 
-(import result :as res)
-(import audio_rt.opus_toc :as toc)
-(import audio_rt.opus :as opus)
+(import audio_rt.opus_rc :as rc)
+(import audio_rt.opus_celt_enc :as cenc)
+(import audio_rt.opus_celt_dec :as cdec)
 
-;; Convert little-endian i16 bytes in u8-vec into normalized f64-vec in [-1, 1].
-(def- i16-bytes->f64-loop ((raw u8-vec) (i i64) (n i64) (dst f64-vec)) -> f64-vec
+;; Convert little-endian i16 bytes in `raw` into normalized f64-vec in [-1, 1] in place.
+(def- i16-bytes->f64-loop ((raw u8-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
   (if (fx>= i n)
     dst
-    (let* ((lo (at raw (fx* i 2)))
-           (hi (at raw (fx+ (fx* i 2) 1)))
+    (let* ((p (fxshl i 1))
+           (lo (u8-vec-ref raw p))
+           (hi (u8-vec-ref raw (fx+ p 1)))
            (u (fxor lo (fxshl hi 8)))
            (s (if (fx>= u 32768) (fx- u 65536) u))
            (v (f64/ (f64 s) 32768.0)))
@@ -41,49 +43,50 @@
       (f64->i16-bytes-loop src (fx+ i 1) n
         (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fxand (fxshr u 8) 255))))))
 
+;; Map 48 kHz CELT frame size (`120/240/480/960`) to CELT `LM` (`0..3`), or `-1` if invalid.
+(def- frame-samples->lm ((fs i64)) -> i64
+  (case fs (120 0) (240 1) (480 2) (960 3) (else -1)))
+
 ;; Initialize fresh 48 kHz CELT-FB Opus encoder + decoder pair for `channels` (1 or 2) at `bitrate-bps`.
 (def opus-audition-init ((channels i64) (bitrate-bps i64)) -> i64 !ffi
-  (match (opus/opus-encoder-new channels (toc/ModeCelt) (toc/BwFb) bitrate-bps)
-    ((res/Err _) -1)
-    ((res/Ok enc)
-     (match (opus/opus-decoder-new channels)
-       ((res/Err _) -2)
-       ((res/Ok dec)
-        (progn
-          (ffi-state-set (vec enc dec channels))
-          0))))))
+  (cond
+    ((or (fx< channels 1) (fx> channels 2)) -1)
+    ((or (fx< bitrate-bps 6000) (fx> bitrate-bps 510000)) -1)
+    (t
+     (progn
+       (ffi-state-set (vec (cenc/celt-enc-new channels) (cdec/celt-dec-new channels) channels bitrate-bps))
+       0))))
 
-;; Encode one 48 kHz frame (120/240/480/960 samples) from `in-ptr` and decode back to `out-ptr`; returns packet bytes.
+;; Encode one 48 kHz CELT-FB frame (`120/240/480/960` samples) from `in-ptr`, frame with RFC 6716 TOC byte,
+;; decode back to `out-ptr`, and return total RFC 6716 packet length in bytes.
 (def opus-audition-frame ((in-ptr any) (out-ptr any) (frame-samples i64)) -> i64 !ffi
-  (let ((st (ffi-state-get)))
+  (let ((st (ffi-state-get))
+        (lm (frame-samples->lm frame-samples)))
     (cond
       ((or (not (vecp st)) (ffi-ptr-null? in-ptr) (ffi-ptr-null? out-ptr)) -1)
-      ((not (or (fx= frame-samples 120) (fx= frame-samples 240)
-                (fx= frame-samples 480) (fx= frame-samples 960)))
-       -2)
+      ((fx< lm 0) -2)
       (t
        (let* ((enc (at st 0))
               (dec (at st 1))
               (ch (at st 2))
+              (br (at st 3))
               (nsam (fx* frame-samples ch))
-              (nbytes (fx* nsam 2))
+              (nbytes (fxshl nsam 1))
               (raw (ffi-read-bytes in-ptr nbytes))
-              (in-f64 (i16-bytes->f64-loop raw 0 nsam (f64-vec-make nsam 0.0))))
-         (match (opus/opus-encode-packet enc in-f64 frame-samples)
-           ((res/Err _) -3)
-           ((res/Ok ep)
-            (let* ((pkt (opus/opusencodedpacket-bytes ep))
-                   (enc1 (opus/opusencodedpacket-encoder ep)))
-              (match (opus/opus-decode-packet dec pkt)
-                ((res/Err _) -4)
-                ((res/Ok dp)
-                 (let* ((out-f64 (opus/opusdecodedpacket-samples dp))
-                        (dec1 (opus/opusdecodedpacket-decoder dp))
-                        (out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
-                   (progn
-                     (ffi-write-bytes out-ptr nbytes out-bytes)
-                     (ffi-state-set (vec enc1 dec1 ch))
-                     (len pkt)))))))))))))
+              (in-f64 (i16-bytes->f64-loop raw 0 nsam (f64-vec-make nsam 0.0)))
+              (raw-b (fx/ (fx* br frame-samples) 384000))
+              (nb-bytes (cond ((fx< raw-b 8) 8) ((fx> raw-b 1275) 1275) (t raw-b)))
+              (toc-byte (fxor (fxshl (fx+ 28 lm) 3) (if (fx= ch 2) 4 0))))
+         (bind (frame enc1) (cenc/celt-encode-frame enc in-f64 lm nb-bytes 21)
+           (let* ((flen (len frame))
+                  (pkt (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ flen 1)) toc-byte) frame)))
+                  (d0 (rc/ec-dec-init-slice pkt 1 flen)))
+             (bind (out-f64 dec1 _d1) (cdec/celt-decode-frame dec d0 flen lm 0 21 ch nil)
+               (let ((out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
+                 (progn
+                   (ffi-write-bytes out-ptr nbytes out-bytes)
+                   (ffi-state-set (vec enc1 dec1 ch br))
+                   (len pkt)))))))))))
 
 (export-c "opus_audition_init" opus-audition-init ((channels i64) (bitrate-bps i64)) -> i64)
 (export-c "opus_audition_frame" opus-audition-frame ((in-ptr c-ptr) (out-ptr c-ptr) (frame-samples i64)) -> i64)
