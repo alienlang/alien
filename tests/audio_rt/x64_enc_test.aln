@@ -168,6 +168,10 @@
     (check-reject (list 197 252 174 20 36) (dec/MODE-DIRECT))        ;; VEX.256 vldmxcsr (#UD)
     (check-reject (list 196 227 117 25 224 1) (dec/MODE-DIRECT))     ;; vextractf128 non-zero vvvv (#UD)
     (check-reject (list 196 226 117 24 224) (dec/MODE-DIRECT))       ;; vbroadcastss ymm non-zero vvvv (#UD)
+    (check-reject (list 197 244 16 193) (dec/MODE-DIRECT))           ;; vmovups ymm non-zero vvvv (#UD)
+    (check-reject (list 197 244 40 193) (dec/MODE-DIRECT))           ;; vmovaps ymm non-zero vvvv (#UD)
+    (check-reject (list 197 245 111 193) (dec/MODE-DIRECT))          ;; vmovdqa ymm non-zero vvvv (#UD)
+    (check-reject (list 197 244 81 193) (dec/MODE-DIRECT))           ;; vsqrtps ymm non-zero vvvv (#UD)
     (check-reject (list 197 252 88 193) (dec/MODE-SSE2))             ;; VEX.256 YMM rejected in SSE2 mode
     (check-reject (list 72 137 68 36 248) (dec/MODE-DIRECT))         ;; red-zone [rsp - 8]
     ;; Baseline SSE2 mode rejects SSE4.1 `roundss`, VEX, `cpuid`, `mfence`, `lock`!
