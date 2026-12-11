@@ -4297,4 +4297,270 @@ theorem capstone_c13_quarantine_latch_blocks_boot
     rfl
   · rfl
 
+/-! ## C14: Dynamic `alien-pkg` Admission Proofs (`cap_dyn_pkg_admit`) -/
+
+/-- **C14.1 (Short Slice Fail-Closed)**: `cap_dyn_pkg_admit` denies any slice `< 80` bytes. -/
+theorem capstone_c14_short_slice_denied (args : Slice) (hlen : args.len.toInt < 80) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  have hlt : BitVec.slt args.len (80 : W) = true := by
+    rw [BitVec.slt_eq_decide]; exact decide_eq_true hlen
+  unfold cap_dyn_pkg_admit
+  simp only [hlt, ↓reduceIte]
+
+/-- **C14.2 (Hardware Frozen Fail-Closed)**: `cap_dyn_pkg_admit` denies whenever `hw_frozen != 0`. -/
+theorem capstone_c14_hw_frozen_denied (args : Slice) (hwf : W)
+    (hhwf : args.load (64 : W) 0 8 = some hwf) (hnz : hwf ≠ (0 : W)) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  unfold cap_dyn_pkg_admit
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨b0, hb0⟩
+    rcases slice_load8_some_of_le args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨b8, hb8⟩
+    rcases slice_load8_some_of_le args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨b16, hb16⟩
+    rcases slice_load8_some_of_le args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨b24, hb24⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨b32, hb32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨b40, hb40⟩
+    rcases slice_load8_some_of_le args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨b48, hb48⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨b56, hb56⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨b72, hb72⟩
+    have hne : (hwf != (0 : W)) = true := bne_iff_ne.mpr hnz
+    simp only [Bool.false_eq_true, ↓reduceIte, hb0, hb8, hb16, hb24, hb32, hb40, hb48, hb56, hhwf, hb72,
+      Option.bind_some, hne]
+  · rfl
+
+/-- **C14.3 (Signature / Merkle / AOSW4 Binding Required)**: missing signature, Merkle, or AOSW4 bind denies. -/
+theorem capstone_c14_sig_or_merkle_or_aosw_denied (args : Slice) (sig_ok merkle_ok aosw_ok : W)
+    (hsig : args.load (0 : W) 0 8 = some sig_ok)
+    (hmerkle : args.load (8 : W) 0 8 = some merkle_ok)
+    (haosw : args.load (72 : W) 0 8 = some aosw_ok)
+    (hbad : sig_ok ≠ (1 : W) ∨ merkle_ok ≠ (1 : W) ∨ aosw_ok ≠ (1 : W)) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  unfold cap_dyn_pkg_admit
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨b16, hb16⟩
+    rcases slice_load8_some_of_le args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨b24, hb24⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨b32, hb32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨b40, hb40⟩
+    rcases slice_load8_some_of_le args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨b48, hb48⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨b56, hb56⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨b64, hb64⟩
+    have hor : ((sig_ok != (1 : W)) || ((merkle_ok != (1 : W)) || (aosw_ok != (1 : W)))) = true := by
+      rcases hbad with h | h | h
+      · simp only [bne_iff_ne.mpr h, Bool.true_or]
+      · simp only [bne_iff_ne.mpr h, Bool.true_or, Bool.or_true]
+      · simp only [bne_iff_ne.mpr h, Bool.or_true]
+    simp only [Bool.false_eq_true, ↓reduceIte, hsig, hmerkle, hb16, hb24, hb32, hb40, hb48, hb56, hb64, haosw,
+      Option.bind_some, hor]
+    cases (b64 != (0 : W)) <;> rfl
+  · rfl
+
+/-- **C14.4 (SVN Rollback Denied)**: `pkg_svn < floor_svn` or `floor_svn < 0` unconditionally denies. -/
+theorem capstone_c14_svn_rollback_denied (args : Slice) (pkg_svn floor_svn : W)
+    (hps : args.load (16 : W) 0 8 = some pkg_svn)
+    (hfs : args.load (24 : W) 0 8 = some floor_svn)
+    (hbad : floor_svn.toInt < 0 ∨ pkg_svn.toInt < floor_svn.toInt) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  unfold cap_dyn_pkg_admit
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨b0, hb0⟩
+    rcases slice_load8_some_of_le args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨b8, hb8⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨b32, hb32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨b40, hb40⟩
+    rcases slice_load8_some_of_le args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨b48, hb48⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨b56, hb56⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨b64, hb64⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨b72, hb72⟩
+    have hor : (BitVec.slt floor_svn (0 : W) || BitVec.slt pkg_svn floor_svn) = true := by
+      rcases hbad with h | h
+      · have ht : BitVec.slt floor_svn (0 : W) = true := by rw [BitVec.slt_eq_decide]; exact decide_eq_true h
+        simp only [ht, Bool.true_or]
+      · have ht : BitVec.slt pkg_svn floor_svn = true := by rw [BitVec.slt_eq_decide]; exact decide_eq_true h
+        simp only [ht, Bool.or_true]
+    simp only [Bool.false_eq_true, ↓reduceIte, hb0, hb8, hps, hfs, hb32, hb40, hb48, hb56, hb64, hb72,
+      Option.bind_some, hor]
+    cases (b64 != (0 : W)) <;> cases ((b0 != (1 : W)) || ((b8 != (1 : W)) || (b72 != (1 : W)))) <;> rfl
+  · rfl
+
+/-- **C14.5 (Unauthorized Capability Denied)**: any requested capability bit outside `policy_allowed_caps` denies. -/
+theorem capstone_c14_unauth_cap_denied (args : Slice) (req_caps allowed_caps : W)
+    (hreq : args.load (32 : W) 0 8 = some req_caps)
+    (hall : args.load (40 : W) 0 8 = some allowed_caps)
+    (hunauth : (req_caps &&& (~~~allowed_caps)) ≠ (0 : W)) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  unfold cap_dyn_pkg_admit
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨b0, hb0⟩
+    rcases slice_load8_some_of_le args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨b8, hb8⟩
+    rcases slice_load8_some_of_le args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨b16, hb16⟩
+    rcases slice_load8_some_of_le args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨b24, hb24⟩
+    rcases slice_load8_some_of_le args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨b48, hb48⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨b56, hb56⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨b64, hb64⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨b72, hb72⟩
+    have hne : ((req_caps &&& (~~~allowed_caps)) != (0 : W)) = true := bne_iff_ne.mpr hunauth
+    simp only [Bool.false_eq_true, ↓reduceIte, hb0, hb8, hb16, hb24, hreq, hall, hb48, hb56, hb64, hb72,
+      Option.bind_some, hne, Bool.or_true]
+    cases (b64 != (0 : W)) <;> cases ((b0 != (1 : W)) || ((b8 != (1 : W)) || (b72 != (1 : W)))) <;>
+      cases (BitVec.slt b24 (0 : W) || BitVec.slt b16 b24) <;> rfl
+  · rfl
+
+/-- **C14.6 (Classification Escalation Denied)**: `pkg_cls > max_dom_cls` denies. -/
+theorem capstone_c14_cls_escalation_denied (args : Slice) (pkg_cls max_cls : W)
+    (hp : args.load (48 : W) 0 8 = some pkg_cls)
+    (hm : args.load (56 : W) 0 8 = some max_cls)
+    (hesc : max_cls.toInt < pkg_cls.toInt) :
+    cap_dyn_pkg_admit args = some (0 : W) := by
+  unfold cap_dyn_pkg_admit
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨b0, hb0⟩
+    rcases slice_load8_some_of_le args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨b8, hb8⟩
+    rcases slice_load8_some_of_le args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨b16, hb16⟩
+    rcases slice_load8_some_of_le args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨b24, hb24⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨b32, hb32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨b40, hb40⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨b64, hb64⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨b72, hb72⟩
+    have hgt : BitVec.slt max_cls pkg_cls = true := by
+      rw [BitVec.slt_eq_decide]; exact decide_eq_true hesc
+    simp only [Bool.false_eq_true, ↓reduceIte, hb0, hb8, hb16, hb24, hb32, hb40, hp, hm, hb64, hb72,
+      Option.bind_some, hgt, Bool.or_true]
+    cases (b64 != (0 : W)) <;> cases ((b0 != (1 : W)) || ((b8 != (1 : W)) || (b72 != (1 : W)))) <;>
+      cases (BitVec.slt b24 (0 : W) || BitVec.slt b16 b24) <;>
+      cases (BitVec.slt b32 (0 : W) || (BitVec.slt b40 (0 : W) || ((b32 &&& ~~~b40) != (0 : W)))) <;> rfl
+  · rfl
+
+/-- **C14.7 (Admission Soundness / Necessity)**: `cap_dyn_pkg_admit args = some 1` guarantees all
+security invariants (slice >= 80 B, healthy hardware, verified signature + Merkle + AOSW4 bind,
+monotonic SVN >= floor >= 0, subset capabilities, and bounded classification <= max_dom_cls). -/
+theorem capstone_c14_admit_implies_sound (args : Slice)
+    (sig_ok merkle_ok pkg_svn floor_svn req_caps allowed_caps pkg_cls max_cls hw_frozen aosw_ok : W)
+    (h0 : args.load (0 : W) 0 8 = some sig_ok)
+    (h8 : args.load (8 : W) 0 8 = some merkle_ok)
+    (h16 : args.load (16 : W) 0 8 = some pkg_svn)
+    (h24 : args.load (24 : W) 0 8 = some floor_svn)
+    (h32 : args.load (32 : W) 0 8 = some req_caps)
+    (h40 : args.load (40 : W) 0 8 = some allowed_caps)
+    (h48 : args.load (48 : W) 0 8 = some pkg_cls)
+    (h56 : args.load (56 : W) 0 8 = some max_cls)
+    (h64 : args.load (64 : W) 0 8 = some hw_frozen)
+    (h72 : args.load (72 : W) 0 8 = some aosw_ok)
+    (hadm : cap_dyn_pkg_admit args = some (1 : W)) :
+    (80 : Int) ≤ args.len.toInt ∧ hw_frozen = (0 : W) ∧
+    sig_ok = (1 : W) ∧ merkle_ok = (1 : W) ∧ aosw_ok = (1 : W) ∧
+    (0 : Int) ≤ floor_svn.toInt ∧ floor_svn.toInt ≤ pkg_svn.toInt ∧
+    (req_caps &&& (~~~allowed_caps)) = (0 : W) ∧
+    (0 : Int) ≤ pkg_cls.toInt ∧ pkg_cls.toInt ≤ max_cls.toInt ∧ max_cls.toInt ≤ 3 := by
+  unfold cap_dyn_pkg_admit at hadm
+  cases hlen : BitVec.slt args.len (80 : W)
+  · have hge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    simp only [hlen, Bool.false_eq_true, ↓reduceIte, h0, h8, h16, h24, h32, h40, h48, h56, h64, h72,
+      Option.bind_some] at hadm
+    have hhw0 : hw_frozen = (0 : W) := by
+      cases h : (hw_frozen == (0 : W))
+      · have hne : (hw_frozen != (0 : W)) = true := by simp only [bne, h, Bool.not_false]
+        simp only [hne, ↓reduceIte] at hadm; cases hadm
+      · exact eq_of_beq h
+    have hhw_f : (hw_frozen != (0 : W)) = false := by simp only [hhw0, bne_self_eq_false]
+    simp only [hhw_f, Bool.false_eq_true, ↓reduceIte] at hadm
+    have hsig1 : sig_ok = (1 : W) := by
+      cases h : (sig_ok == (1 : W))
+      · have hne : (sig_ok != (1 : W)) = true := by simp only [bne, h, Bool.not_false]
+        simp only [hne, Bool.true_or, ↓reduceIte] at hadm; cases hadm
+      · exact eq_of_beq h
+    have hmerkle1 : merkle_ok = (1 : W) := by
+      cases h : (merkle_ok == (1 : W))
+      · have hne : (merkle_ok != (1 : W)) = true := by simp only [bne, h, Bool.not_false]
+        simp only [hne, Bool.true_or, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+      · exact eq_of_beq h
+    have haosw1 : aosw_ok = (1 : W) := by
+      cases h : (aosw_ok == (1 : W))
+      · have hne : (aosw_ok != (1 : W)) = true := by simp only [bne, h, Bool.not_false]
+        simp only [hne, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+      · exact eq_of_beq h
+    have hbind_f : ((sig_ok != (1 : W)) || ((merkle_ok != (1 : W)) || (aosw_ok != (1 : W)))) = false := by
+      simp only [hsig1, hmerkle1, haosw1, bne_self_eq_false, Bool.or_false]
+    simp only [hbind_f, Bool.false_eq_true, ↓reduceIte] at hadm
+    have hfl_f : BitVec.slt floor_svn (0 : W) = false := by
+      cases h : BitVec.slt floor_svn (0 : W)
+      · rfl
+      · simp only [h, Bool.true_or, ↓reduceIte] at hadm; cases hadm
+    have hps_f : BitVec.slt pkg_svn floor_svn = false := by
+      cases h : BitVec.slt pkg_svn floor_svn
+      · rfl
+      · simp only [h, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+    simp only [hfl_f, hps_f, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at hadm
+    have hsub : (req_caps &&& (~~~allowed_caps)) = (0 : W) := by
+      cases h : ((req_caps &&& (~~~allowed_caps)) == (0 : W))
+      · have hne : ((req_caps &&& (~~~allowed_caps)) != (0 : W)) = true := by simp only [bne, h, Bool.not_false]
+        simp only [hne, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+      · exact eq_of_beq h
+    have hreq_f : BitVec.slt req_caps (0 : W) = false := by
+      cases h : BitVec.slt req_caps (0 : W)
+      · rfl
+      · simp only [h, Bool.true_or, ↓reduceIte] at hadm; cases hadm
+    have hall_f : BitVec.slt allowed_caps (0 : W) = false := by
+      cases h : BitVec.slt allowed_caps (0 : W)
+      · rfl
+      · simp only [h, Bool.true_or, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+    simp only [hreq_f, hall_f, hsub, bne_self_eq_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at hadm
+    have hp0_f : BitVec.slt pkg_cls (0 : W) = false := by
+      cases h : BitVec.slt pkg_cls (0 : W)
+      · rfl
+      · simp only [h, Bool.true_or, ↓reduceIte] at hadm; cases hadm
+    have hm3_f : BitVec.slt (3 : W) max_cls = false := by
+      cases h : BitVec.slt (3 : W) max_cls
+      · rfl
+      · simp only [h, Bool.true_or, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+    have hpm_f : BitVec.slt max_cls pkg_cls = false := by
+      cases h : BitVec.slt max_cls pkg_cls
+      · rfl
+      · simp only [h, Bool.or_true, ↓reduceIte] at hadm; cases hadm
+    exact ⟨hge, hhw0, hsig1, hmerkle1, haosw1,
+      (slt_eq_false_iff _ _).mp hfl_f, (slt_eq_false_iff _ _).mp hps_f, hsub,
+      (slt_eq_false_iff _ _).mp hp0_f, (slt_eq_false_iff _ _).mp hpm_f, (slt_eq_false_iff _ _).mp hm3_f⟩
+  · simp only [hlen, ↓reduceIte] at hadm; cases hadm
+
+/-- **C14.8 (Valid Package Admitted / Sufficiency)**: any well-formed signed, Merkle-verified,
+AOSW4-bound package meeting SVN, capability, and classification bounds is admitted (`some 1`). -/
+theorem capstone_c14_valid_admitted (args : Slice)
+    (pkg_svn floor_svn req_caps allowed_caps pkg_cls max_cls : W)
+    (hlen : (80 : Int) ≤ args.len.toInt)
+    (h0 : args.load (0 : W) 0 8 = some (1 : W))
+    (h8 : args.load (8 : W) 0 8 = some (1 : W))
+    (h16 : args.load (16 : W) 0 8 = some pkg_svn)
+    (h24 : args.load (24 : W) 0 8 = some floor_svn)
+    (h32 : args.load (32 : W) 0 8 = some req_caps)
+    (h40 : args.load (40 : W) 0 8 = some allowed_caps)
+    (h48 : args.load (48 : W) 0 8 = some pkg_cls)
+    (h56 : args.load (56 : W) 0 8 = some max_cls)
+    (h64 : args.load (64 : W) 0 8 = some (0 : W))
+    (h72 : args.load (72 : W) 0 8 = some (1 : W))
+    (hfl : (0 : Int) ≤ floor_svn.toInt)
+    (hps : floor_svn.toInt ≤ pkg_svn.toInt)
+    (hreq0 : (0 : Int) ≤ req_caps.toInt)
+    (hall0 : (0 : Int) ≤ allowed_caps.toInt)
+    (hsub : (req_caps &&& (~~~allowed_caps)) = (0 : W))
+    (hp0 : (0 : Int) ≤ pkg_cls.toInt)
+    (hpm : pkg_cls.toInt ≤ max_cls.toInt)
+    (hm3 : max_cls.toInt ≤ 3) :
+    cap_dyn_pkg_admit args = some (1 : W) := by
+  have hlen_f : BitVec.slt args.len (80 : W) = false := (slt_eq_false_iff _ _).mpr hlen
+  have hfl_f : BitVec.slt floor_svn (0 : W) = false := (slt_eq_false_iff _ _).mpr hfl
+  have hps_f : BitVec.slt pkg_svn floor_svn = false := (slt_eq_false_iff _ _).mpr hps
+  have hreq_f : BitVec.slt req_caps (0 : W) = false := (slt_eq_false_iff _ _).mpr hreq0
+  have hall_f : BitVec.slt allowed_caps (0 : W) = false := (slt_eq_false_iff _ _).mpr hall0
+  have hp0_f : BitVec.slt pkg_cls (0 : W) = false := (slt_eq_false_iff _ _).mpr hp0
+  have hp3_f : BitVec.slt (3 : W) pkg_cls = false := (slt_eq_false_iff _ _).mpr (by change pkg_cls.toInt ≤ (3 : Int); omega)
+  have hm0_f : BitVec.slt max_cls (0 : W) = false := (slt_eq_false_iff _ _).mpr (by change (0 : Int) ≤ max_cls.toInt; omega)
+  have hm3_f : BitVec.slt (3 : W) max_cls = false := (slt_eq_false_iff _ _).mpr hm3
+  have hpm_f : BitVec.slt max_cls pkg_cls = false := (slt_eq_false_iff _ _).mpr hpm
+  unfold cap_dyn_pkg_admit
+  simp only [hlen_f, Bool.false_eq_true, ↓reduceIte, h0, h8, h16, h24, h32, h40, h48, h56, h64, h72,
+    Option.bind_some, hfl_f, hps_f, hreq_f, hall_f, hsub, hp0_f, hp3_f, hm0_f, hm3_f, hpm_f,
+    Bool.or_false, bne_self_eq_false]
+
 end AlienOSCapstoneBridge

@@ -1792,6 +1792,10 @@ test-os-capstone-aosw4: build/alien build/alien-compiler build/alien-ir-verify b
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	./build/alien-run --lib-dir lib tests/run_os_capstone_aosw4_test.aln --require-kvm
 
+test-os-capstone-dyn-pkg: build/alien build/alien-compiler build/alien-ir-verify build/alien-run build/alien-pkg
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	./build/alien-run --lib-dir lib tests/run_os_capstone_dyn_pkg_test.aln --require-kvm
+
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
 verify-interlock: build/alien-compiler build/alien build/alien-run
