@@ -2429,7 +2429,17 @@
                   "wm2-reg: ptr-fence frees 16 slots; drain prunes retired-ptrs; UP retires under secure-mode" ok))
          (ok (chk (and (res/ok-p lg-inst-ok) (equal (code-of lg-inst-clip) "ERR_ARG")
                        (equal (code-of lg-inst-hid) "ERR_ARG"))
-                  "wm2-reg: CONSENT-INSTALL requires SYSTGT-STAGING and refuses SYSTGT-CLIPBOARD/HID" ok)))
+                  "wm2-reg: CONSENT-INSTALL requires SYSTGT-STAGING and refuses SYSTGT-CLIPBOARD/HID" ok))
+         (inv-pid0 (wm/os-wm-ingress-stamp w0 (wm/WM-EV-DOWN) 0 (wm/WM-PTR-MOUSE) 0 10 10 1000))
+         (inv-pidn (wm/os-wm-ingress-stamp w0 (wm/WM-EV-DOWN) -1 (wm/WM-PTR-MOUSE) 0 10 10 1000))
+         (inv-pidhi (wm/os-wm-ingress-stamp w0 (wm/WM-EV-DOWN) 4503599627370496 (wm/WM-PTR-MOUSE) 0 10 10 1000))
+         (inv-ptyp (wm/os-wm-ingress-stamp w0 (wm/WM-EV-DOWN) 1 3 0 10 10 1000))
+         (ok (chk (and (wm/uiwmingressout-dropped inv-pid0) (null (wm/uiwmingressout-events inv-pid0))
+                       (wm/uiwmingressout-dropped inv-pidn) (wm/uiwmingressout-dropped inv-pidhi)
+                       (wm/uiwmingressout-dropped inv-ptyp)
+                       (fx= (wm/uiwm-next-press-seq (wm/uiwmingressout-wm inv-pid0)) (wm/uiwm-next-press-seq w0))
+                       (fx= (len (map-keys (wm/uiwm-ingress-contacts (wm/uiwmingressout-wm inv-pid0)))) 0))
+                  "wm2-reg: invalid pid (0/-1/>V2-MAX-ID) and invalid ptr-type drop cleanly without consuming slots" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
