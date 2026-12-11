@@ -71,20 +71,23 @@
   (def pf-interactive? ((pf PresentedFrame)) -> bool
     (let* ((vp (presentedframe-vp pf))
            (sc-n (len (presentedframe-scrollers pf)))
-           (bx-n (len (presentedframe-boxes pf)))
-           (rbud (imax 16777216 (fx* 16 (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp))))))
-      (and (presentedframe-complete pf)
-           (w17/viewportdesc-ok vp)
-           (fx> (presentedframe-frame-id pf) 0)
-           (fx<= sc-n 64)
-           (fx<= bx-n 65536)
-           (w17/v17-live-fx-budget-ok?
-             64 256 sc-n
-             (count-xform-boxes (presentedframe-boxes pf) 0 bx-n 0)
-             (count-filt-boxes (presentedframe-boxes pf) 0 bx-n 0)
-             0 0 (imin rbud 141557760)
-             (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp))
-             bx-n t t))))
+           (bx-n (len (presentedframe-boxes pf))))
+      (if (not (and (presentedframe-complete pf)
+                    (w17/viewportdesc-ok vp)
+                    (fx> (presentedframe-frame-id pf) 0)
+                    (fx<= sc-n 64)
+                    (fx<= bx-n 65536)
+                    (fx>= (w17/viewportdesc-backing-w vp) 1) (fx<= (w17/viewportdesc-backing-w vp) 2560)
+                    (fx>= (w17/viewportdesc-backing-h vp) 1) (fx<= (w17/viewportdesc-backing-h vp) 1600)))
+        nil
+        (let* ((rpx (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp)))
+               (rbud (imax 16777216 (fx* 16 rpx))))
+          (w17/v17-live-fx-budget-ok?
+            64 256 sc-n
+            (count-xform-boxes (presentedframe-boxes pf) 0 bx-n 0)
+            (count-filt-boxes (presentedframe-boxes pf) 0 bx-n 0)
+            0 0 (imin rbud 141557760)
+            rpx bx-n t t)))))
 
   (def- count-xform-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
@@ -253,12 +256,13 @@
   (def v17-blit-object-fit-rgba! ((buf !u8-vec) (bw i64) (bh i64) (src u8-vec) (sw0 i64) (sh0 i64)
                                   (bx i64) (by i64) (dw0 i64) (dh0 i64) (fit-mode i64)
                                   (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
-    (let* ((fr (w17/v17-object-fit-rect fit-mode sw0 sh0 dw0 dh0))
-           (slen (u8-vec-len src))
-           (blen (imin (u8-vec-len buf) (fx* (fx* (imax 0 bw) (imax 0 bh)) 4))))
-      (if (or (not (w17/objfitrect-ok fr)) (fx<= bw 0) (fx<= bh 0) (fx< slen (fx* (fx* sw0 sh0) 4)))
+    (let ((fr (w17/v17-object-fit-rect fit-mode sw0 sh0 dw0 dh0)))
+      (if (or (not (w17/objfitrect-ok fr)) (fx<= bw 0) (fx> bw 8192) (fx<= bh 0) (fx> bh 8192)
+              (fx< (u8-vec-len src) (fx* (fx* sw0 sh0) 4)))
         buf
-        (let* ((dx (fx+ bx (w17/objfitrect-dx fr))) (dy (fx+ by (w17/objfitrect-dy fr)))
+        (let* ((slen (u8-vec-len src))
+               (blen (imin (u8-vec-len buf) (fx* (fx* bw bh) 4)))
+               (dx (fx+ bx (w17/objfitrect-dx fr))) (dy (fx+ by (w17/objfitrect-dy fr)))
                (dw (w17/objfitrect-dw fr)) (dh (w17/objfitrect-dh fr))
                (cx0 (imax (imax 0 clip-x0) dx)) (cy0 (imax (imax 0 clip-y0) dy))
                (cx1 (imin (imin bw clip-x1) (fx+ dx dw))) (cy1 (imin (imin bh clip-y1) (fx+ dy dh))))
@@ -305,11 +309,12 @@
   (def v17-paint-transformed-box! ((buf !u8-vec) (bw i64) (bh i64) (box-w i64) (box-h i64) (m w16fx/Mat2D)
                                    (dq i64) (rgba i64) (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
     (let* ((sa (fxand (fxshr rgba 24) 255))
-           (blen (imin (u8-vec-len buf) (fx* (fx* (imax 0 bw) (imax 0 bh)) 4)))
            (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
-      (if (or (and (fx< det 16777216) (fx> det -16777216)) (fx<= sa 0) (fx<= bw 0) (fx<= bh 0) (fx<= box-w 0) (fx<= box-h 0) (fx< dq 8))
+      (if (or (and (fx< det 16777216) (fx> det -16777216)) (fx<= sa 0)
+              (fx<= bw 0) (fx> bw 8192) (fx<= bh 0) (fx> bh 8192) (fx<= box-w 0) (fx<= box-h 0) (fx< dq 8))
         buf
-        (let* ((bb (w16fx/v16-box-raster-aabb m box-w box-h dq bw bh))
+        (let* ((blen (imin (u8-vec-len buf) (fx* (fx* bw bh) 4)))
+               (bb (w16fx/v16-box-raster-aabb m box-w box-h dq bw bh))
                (x0 (imax (imax 0 clip-x0) (w16fx/aabbv16-x0 bb)))
                (y0 (imax (imax 0 clip-y0) (w16fx/aabbv16-y0 bb)))
                (x1 (imin (imin bw clip-x1) (w16fx/aabbv16-x1 bb)))
@@ -325,11 +330,11 @@
                                 (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
     (let* ((fl (w16fx/v16-parse-filter filter-css))
            (sa (fxand (fxshr rgba 24) 255)))
-      (if (or (not (w16fx/filterspecv16-active fl)) (fx<= sa 0) (fx<= w 0) (fx<= h 0))
+      (if (or (not (w16fx/filterspecv16-active fl)) (fx<= sa 0) (fx<= w 0) (fx> w 4096) (fx<= h 0) (fx> h 4096))
         buf
         (let* ((pad (w16fx/filterspecv16-blur-r fl))
                (lw (fx+ w (fx* pad 2))) (lh (fx+ h (fx* pad 2))))
-          (if (fx> (fx* lw lh) 524288)
+          (if (or (fx> lw 4096) (fx> lh 4096) (fx> (fx* lw lh) 524288))
             buf
             (let* ((lay0 (w16fx/v16-filter-layer-new (fx- x pad) (fx- y pad) lw lh fl 0)))
               (if (not (w16fx/filterlayerv16-valid lay0))
@@ -409,6 +414,6 @@
                                                    (lp/legacydoc-styles orig) (lp/legacydoc-scripts orig)
                                                    (lp/legacydoc-blocked-sinks orig) (lp/legacydoc-external-urls orig)
                                                    (lp/legacydoc-raw-doc orig)))
-                       (nd (lp/legacydoc-with-normalized-ids raw-doc))
-                       (sd (wsel/seldoc-from-legacy nd)))
+                       (sd (wsel/seldoc-from-legacy raw-doc))
+                       (nd (lp/legacydoc-with-normalized-ids raw-doc)))
                   (cons nd sd))))))))))
