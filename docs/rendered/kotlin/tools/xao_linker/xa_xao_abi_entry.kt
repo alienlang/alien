@@ -1011,40 +1011,47 @@ fun xaXaoAeAlias(f: Any?): String {
     return "__air_w_" + xaXaoAeHex(d, 0L, 8L, null) + "_" + nth(1L, f)
 }
 
-// True when rep list `rs` contains at least one `f64` representation.
-private fun xaXaoAeHasF64P(rs: Any?): Boolean {
+// Count `(ngpr . nfp)` representations in rep list `rs`.
+private fun xaXaoAeCntReps(rs: Any?, ng: Long, nf: Long): XalIntpair {
     when {
         rs == null -> {
-            return null
+            return Pair(ng, nf)
         }
         rs.first.toString() == "f64" -> {
-            return true
+            return xaXaoAeCntReps(rs.second, ng, nf + 1L)
         }
         else -> {
-            return xaXaoAeHasF64P(rs.second)
+            return xaXaoAeCntReps(rs.second, ng + 1L, nf)
         }
     }
 }
 
-// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-private fun xaXaoAeWorkerKindOkP(k: String, ps: Any?, rs: Any?): Boolean {
+// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+private fun xaXaoAeWorkerKindOkP(k: String, tgt: String, ps: Any?, rs: Any?): Boolean {
     val nrs = rs.size
     val nps = ps.size
+    val rc = xaXaoAeCntReps(rs, 0L, 0L)
+    val ng = rc.first
+    val nf = rc.second
+    val win64 = (stringFind(tgt, "windows", 0L) >= 0L || tgt == "win64")
+    val x64 = (win64 != null || stringFind(tgt, "x86_64", 0L) >= 0L || stringFind(tgt, "x86-64", 0L) >= 0L)
+    val mvOk = (nrs >= 2L && nrs <= 8L && (!(x64 != null) || ng <= 4L) && (!(win64 != null) || nf <= 6L))
+    val v2Ok = (!(win64 != null) && nps <= 32L && (xaXaoAeCntReps(ps, 0L, 0L)).second > 0L)
     when {
         (k == "raw-f64" || k == "raw-f64+unchecked") -> {
-            return (nrs == 1L && (xaXaoAeHasF64P(ps) || xaXaoAeHasF64P(rs)))
+            return (nrs == 1L && ((xaXaoAeCntReps(ps, 0L, 0L)).second > 0L || nf > 0L))
         }
         k == "unchecked" -> {
             return nrs == 1L
         }
         (k == "raw-f64-v2" || k == "raw-f64-v2+unchecked") -> {
-            return (nrs == 1L && nps <= 32L && xaXaoAeHasF64P(ps))
+            return (nrs == 1L && v2Ok != null)
         }
         (k == "raw-mv" || k == "raw-mv+unchecked") -> {
-            return (nrs >= 2L && nrs <= 8L)
+            return mvOk
         }
         (k == "raw-f64-v2+raw-mv" || k == "raw-f64-v2+raw-mv+unchecked") -> {
-            return (nrs >= 2L && nrs <= 8L && nps <= 32L && xaXaoAeHasF64P(ps))
+            return (mvOk != null && v2Ok != null)
         }
         else -> {
             return null
@@ -1054,7 +1061,7 @@ private fun xaXaoAeWorkerKindOkP(k: String, ps: Any?, rs: Any?): Boolean {
 
 // True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
 // nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
-// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
+// its target and rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 fun xaXaoAbiEntryFormOkP(f: Any?): Boolean {
     return (pairp(f) &&
         xalXifProperListP(f) != null &&
@@ -1067,9 +1074,12 @@ fun xaXaoAbiEntryFormOkP(f: Any?): Boolean {
             val fs = f.second.second.second
             val ab = xaXaoAeField(fs, "abi")
             val ob = xaXaoAeField(fs, "obj")
+            val tg = xaXaoAeField(fs, "target")
             val wk = xaXaoAeField(fs, "worker-kind")
-            val ps = (xaXaoAeField(fs, "params")).second
-            val rs = (xaXaoAeField(fs, "rets")).second
+            val pf = xaXaoAeField(fs, "params")
+            val rf = xaXaoAeField(fs, "rets")
+            val ps = if (pairp(pf)) pf.second else null
+            val rs = if (pairp(rf)) rf.second else null
             val k = if (pairp(wk) && pairp(wk.second) && symbolp(nth(1L, wk))) (nth(1L, wk)).toString() else ""
             (xaXaoAeFieldsOkP(fs, emptyMap()) &&
                 pairp(ab) &&
@@ -1077,14 +1087,14 @@ fun xaXaoAbiEntryFormOkP(f: Any?): Boolean {
                 nth(1L, ab) == 1L &&
                 ab.second.second == null &&
                 xaXaoAeStr1P(xaXaoAeField(fs, "provider")) &&
-                xaXaoAeStr1P(xaXaoAeField(fs, "target")) &&
+                xaXaoAeStr1P(tg) &&
                 xaXaoAeStr1P(xaXaoAeField(fs, "opts")) &&
                 xaXaoAeStr1P(ob) &&
                 xaXaoAeHex64P(nth(1L, ob)) &&
                 xaXaoAeRepsP(ps) &&
                 xaXaoAeRepsP(rs) &&
                 wk.second.second == null &&
-                xaXaoAeWorkerKindOkP(k, ps, rs) &&
+                xaXaoAeWorkerKindOkP(k, nth(1L, tg), ps, rs) &&
                 xaXaoAeGuardsP((xaXaoAeField(fs, "dropped-guards")).second) &&
                 nth(2L, f) == xaXaoAeAlias(f))
         } != null)

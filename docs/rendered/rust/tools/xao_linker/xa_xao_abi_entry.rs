@@ -893,37 +893,47 @@ pub fn xa_xao_ae_alias(f: Val) -> String {
     concat("__air_w_", concat(xa_xao_ae_hex(d, 0, 8, None), concat("_", nth(1, f))))
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
 // local
-fn xa_xao_ae_has_f64_p(rs: Val) -> bool {
+fn xa_xao_ae_cnt_reps(rs: Val, ng: i64, nf: i64) -> XalIntpair {
     if rs.is_none() {
-        None
+        cons(ng, nf)
     } else if (head(rs).to_string() == "f64") {
-        true
+        xa_xao_ae_cnt_reps(tail(rs), ng, al_wrap((nf + 1)))
     } else {
-        xa_xao_ae_has_f64_p(tail(rs))
+        xa_xao_ae_cnt_reps(tail(rs), al_wrap((ng + 1)), nf)
     }
 }
 
-/// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
 // local
-fn xa_xao_ae_worker_kind_ok_p(k: String, ps: Val, rs: Val) -> bool {
+fn xa_xao_ae_worker_kind_ok_p(k: String, tgt: String, ps: Val, rs: Val) -> bool {
     let nrs = rs.len();
     let nps = ps.len();
+    let rc = xa_xao_ae_cnt_reps(rs, 0, 0);
+    let ng = head(rc);
+    let nf = tail(rc);
+    let win64 = ((string_find(tgt, "windows", 0) >= 0) || (tgt == "win64"));
+    let x64 = if al_truthy(&(win64)) {
+        win64
+    } else {
+        ((string_find(tgt, "x86_64", 0) >= 0) || (string_find(tgt, "x86-64", 0) >= 0))
+    };
+    let mv_ok = (
+        (nrs >= 2) &&
+        ((nrs <= 8) && (((!al_truthy(&(x64))) || (ng <= 4)) && ((!al_truthy(&(win64))) || (nf <= 6))))
+    );
+    let v2_ok = ((!al_truthy(&(win64))) && ((nps <= 32) && (tail(xa_xao_ae_cnt_reps(ps, 0, 0)) > 0)));
     if ((k == "raw-f64") || (k == "raw-f64+unchecked")) {
-        (if (nrs == 1) { al_or(xa_xao_ae_has_f64_p(ps), || xa_xao_ae_has_f64_p(rs)) } else { None })
+        ((nrs == 1) && ((tail(xa_xao_ae_cnt_reps(ps, 0, 0)) > 0) || (nf > 0)))
     } else if (k == "unchecked") {
         (nrs == 1)
     } else if ((k == "raw-f64-v2") || (k == "raw-f64-v2+unchecked")) {
-        (if (nrs == 1) { (if (nps <= 32) { xa_xao_ae_has_f64_p(ps) } else { None }) } else { None })
+        (if (nrs == 1) { v2_ok } else { None })
     } else if ((k == "raw-mv") || (k == "raw-mv+unchecked")) {
-        ((nrs >= 2) && (nrs <= 8))
+        mv_ok
     } else if ((k == "raw-f64-v2+raw-mv") || (k == "raw-f64-v2+raw-mv+unchecked")) {
-        if (nrs >= 2) {
-            (if (nrs <= 8) { (if (nps <= 32) { xa_xao_ae_has_f64_p(ps) } else { None }) } else { None })
-        } else {
-            None
-        }
+        (if al_truthy(&(mv_ok)) { v2_ok } else { None })
     } else {
         None
     }
@@ -931,7 +941,7 @@ fn xa_xao_ae_worker_kind_ok_p(k: String, ps: Val, rs: Val) -> bool {
 
 /// True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
 /// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
-/// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
+/// its target and rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
     if pairp(f) {
         if al_truthy(&(xal_xif_proper_list_p(f))) {
@@ -944,9 +954,12 @@ pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
                                     let fs = tail(tail(tail(f)));
                                     let ab = xa_xao_ae_field(fs, "abi");
                                     let ob = xa_xao_ae_field(fs, "obj");
+                                    let tg = xa_xao_ae_field(fs, "target");
                                     let wk = xa_xao_ae_field(fs, "worker-kind");
-                                    let ps = tail(xa_xao_ae_field(fs, "params"));
-                                    let rs = tail(xa_xao_ae_field(fs, "rets"));
+                                    let pf = xa_xao_ae_field(fs, "params");
+                                    let rf = xa_xao_ae_field(fs, "rets");
+                                    let ps = (if pairp(pf) { tail(pf) } else { None });
+                                    let rs = (if pairp(rf) { tail(rf) } else { None });
                                     let k = if (pairp(wk) && pairp(tail(wk)) && symbolp(nth(1, wk))) {
                                         (nth(1, wk)).to_string()
                                     } else {
@@ -958,14 +971,14 @@ pub fn xa_xao_abi_entry_form_ok_p(f: Val) -> bool {
                                                 if (nth(1, ab) == 1) {
                                                     if tail(tail(ab)).is_none() {
                                                         if al_truthy(&(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "provider")))) {
-                                                            if al_truthy(&(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "target")))) {
+                                                            if al_truthy(&(xa_xao_ae_str1_p(tg))) {
                                                                 if al_truthy(&(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "opts")))) {
                                                                     if al_truthy(&(xa_xao_ae_str1_p(ob))) {
                                                                         if al_truthy(&(xa_xao_ae_hex64_p(nth(1, ob)))) {
                                                                             if al_truthy(&(xa_xao_ae_reps_p(ps))) {
                                                                                 if al_truthy(&(xa_xao_ae_reps_p(rs))) {
                                                                                     if tail(tail(wk)).is_none() {
-                                                                                        if al_truthy(&(xa_xao_ae_worker_kind_ok_p(k, ps, rs))) {
+                                                                                        if al_truthy(&(xa_xao_ae_worker_kind_ok_p(k, nth(1, tg), ps, rs))) {
                                                                                             if al_truthy(&(xa_xao_ae_guards_p(tail(xa_xao_ae_field(fs, "dropped-guards"))))) {
                                                                                                 (nth(2, f) == xa_xao_ae_alias(f))
                                                                                             } else {

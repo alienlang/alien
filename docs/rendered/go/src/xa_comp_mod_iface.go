@@ -4482,58 +4482,53 @@ func xaXifAbiGuardsP(xs any) any {
 	}
 }
 
-// True when rep list `rs` contains at least one `f64` representation.
-func xaXifAbiHasF64P(rs any) any {
+// Count `(ngpr . nfp)` representations in rep list `rs`.
+func xaXifAbiCntReps(rs any, ng any, nf any) any {
 	if (rs == nil) {
-		return nil
+		return alCons(ng, nf)
 	} else if alEqual(alStr(alHead(rs)), "f64") {
-		return true
+		return xaXifAbiCntReps(alTail(rs), ng, alWrap((nf + 1)))
 	} else {
-		return xaXifAbiHasF64P(alTail(rs))
+		return xaXifAbiCntReps(alTail(rs), alWrap((ng + 1)), nf)
 	}
 }
 
-// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-func xaXifAbiWorkerKindOkP(k any, ps any, rs any) any {
+// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+func xaXifAbiWorkerKindOkP(k any, tgt any, ps any, rs any) any {
 	nrs := xaListLen(rs)
 	nps := xaListLen(ps)
+	rc := xaXifAbiCntReps(rs, 0, 0)
+	ng := alHead(rc)
+	nf := alTail(rc)
+	win64 := ((stringFind(tgt, "windows", 0) >= 0) || alEqual(tgt, "win64"))
+	x64 := alOr(
+		win64,
+		func() any {
+			return ((stringFind(tgt, "x86_64", 0) >= 0) || (stringFind(tgt, "x86-64", 0) >= 0))
+		},
+	)
+	mvOk := ((nrs >= 2) &&
+		(nrs <= 8) &&
+		((!alTruthy(x64)) || (ng <= 4)) &&
+		((!alTruthy(win64)) || (nf <= 6)))
+	v2Ok := ((!alTruthy(win64)) && (nps <= 32) && (alTail(xaXifAbiCntReps(ps, 0, 0)) > 0))
 	if (alEqual(k, "raw-f64") || alEqual(k, "raw-f64+unchecked")) {
-		return alAnd(
-			(nrs == 1),
-			func() any {
-				return alOr(xaXifAbiHasF64P(ps), func() any { return xaXifAbiHasF64P(rs) })
-			},
-		)
+		return ((nrs == 1) && ((alTail(xaXifAbiCntReps(ps, 0, 0)) > 0) || (nf > 0)))
 	} else if alEqual(k, "unchecked") {
 		return (nrs == 1)
 	} else if (alEqual(k, "raw-f64-v2") || alEqual(k, "raw-f64-v2+unchecked")) {
-		return alAnd(
-			(nrs == 1),
-			func() any {
-				return alAnd((nps <= 32), func() any { return xaXifAbiHasF64P(ps) })
-			},
-		)
+		return alAnd((nrs == 1), func() any { return v2Ok })
 	} else if (alEqual(k, "raw-mv") || alEqual(k, "raw-mv+unchecked")) {
-		return ((nrs >= 2) && (nrs <= 8))
+		return mvOk
 	} else if (alEqual(k, "raw-f64-v2+raw-mv") || alEqual(k, "raw-f64-v2+raw-mv+unchecked")) {
-		return alAnd(
-			(nrs >= 2),
-			func() any {
-				return alAnd(
-					(nrs <= 8),
-					func() any {
-						return alAnd((nps <= 32), func() any { return xaXifAbiHasF64P(ps) })
-					},
-				)
-			},
-		)
+		return alAnd(mvOk, func() any { return v2Ok })
 	} else {
 		return nil
 	}
 }
 
 // True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+// `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 func xaXifAbiEntryValidP(m any) any {
 	ab := xaXifAbiField(m, "abi")
 	pv := xaXifAbiField(m, "provider")
@@ -4614,9 +4609,24 @@ func xaXifAbiEntryValidP(m any) any {
 																																														pairp(wk),
 																																														func() any {
 																																															return alAnd(
-																																																xaXifAbiWorkerKindOkP(alStr(nth(1, wk)), alTail(ps), alTail(rs)),
+																																																pairp(alTail(wk)),
 																																																func() any {
-																																																	return alEqual(nth(2, m), xaXifAbiEntryWsym(m))
+																																																	return alAnd(
+																																																		(alTail(alTail(wk)) == nil),
+																																																		func() any {
+																																																			return alAnd(
+																																																				symbolp(nth(1, wk)),
+																																																				func() any {
+																																																					return alAnd(
+																																																						xaXifAbiWorkerKindOkP(alStr(nth(1, wk)), nth(1, tg), alTail(ps), alTail(rs)),
+																																																						func() any {
+																																																							return alEqual(nth(2, m), xaXifAbiEntryWsym(m))
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
 																																																},
 																																															)
 																																														},
@@ -4740,6 +4750,51 @@ func xaXifAbiEntrySelftest() any {
 	)
 	badName := alCons(alSym("abi-entry"), alCons("other", alTail(alTail(r))))
 	badAbi := xaXifAbiStSet(r, "abi", []any{alSym("abi"), 2})
+	badW64V2 := xaXifAbiEntryMk(
+		"k",
+		"m1",
+		"raw-f64-v2",
+		[]any{alSym("f64"), alSym("f64")},
+		[]any{alSym("f64")},
+		nil,
+		"x86_64-pc-windows-msvc",
+		"o2",
+		obj,
+	)
+	badX64Mv := xaXifAbiEntryMk(
+		"k",
+		"m1",
+		"raw-mv",
+		[]any{alSym("i64")},
+		[]any{alSym("i64"), alSym("i64"), alSym("i64"), alSym("i64"), alSym("i64")},
+		nil,
+		"x86_64-linux",
+		"o2",
+		obj,
+	)
+	badW64Mvf := xaXifAbiEntryMk(
+		"k",
+		"m1",
+		"raw-mv",
+		[]any{alSym("f64")},
+		[]any{
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+			alSym("f64"),
+		},
+		nil,
+		"x86_64-pc-windows-msvc",
+		"o2",
+		obj,
+	)
+	wkStr0 := xaXifAbiStSet(r, "worker-kind", []any{alSym("worker-kind"), "unchecked"})
+	wkStr := alCons(alSym("abi-entry"), alCons("rows", alCons(xaXifAbiEntryWsym(wkStr0), alTail(alTail(alTail(wkStr0))))))
+	wkExt0 := xaXifAbiStSet(r, "worker-kind", []any{alSym("worker-kind"), alSym("unchecked"), alSym("extra")})
+	wkExt := alCons(alSym("abi-entry"), alCons("rows", alCons(xaXifAbiEntryWsym(wkExt0), alTail(alTail(alTail(wkExt0))))))
 	items := []any{
 		[]any{alSym("xif-meta"), r},
 		[]any{alSym("xif-sig"), "f", 1, nil},
@@ -4764,6 +4819,11 @@ func xaXifAbiEntrySelftest() any {
 		alCons("no-provider", (!(alTruthy(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", []any{alSym("provider"), ""})))))),
 		alCons("tampered", (!alTruthy(xaXifAbiEntryValidP(badName)))),
 		alCons("version", (!alTruthy(xaXifAbiEntryValidP(badAbi)))),
+		alCons("win64-v2", (!alTruthy(xaXifAbiEntryValidP(badW64V2)))),
+		alCons("x64-mv5g", (!alTruthy(xaXifAbiEntryValidP(badX64Mv)))),
+		alCons("win64-mv7f", (!alTruthy(xaXifAbiEntryValidP(badW64Mvf)))),
+		alCons("wk-str", (!alTruthy(xaXifAbiEntryValidP(wkStr)))),
+		alCons("wk-extra", (!alTruthy(xaXifAbiEntryValidP(wkExt)))),
 		alCons("stale", alEqual(xaXifAbiEntryStaleItems(items), []any{alHead(items), nth(1, items)})),
 		alCons("no-records-eq", func() any {
 			xs := []any{[]any{alSym("xif-sig"), "f", 1, nil}}

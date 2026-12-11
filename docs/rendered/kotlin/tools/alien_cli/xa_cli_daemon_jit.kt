@@ -927,16 +927,16 @@ fun xacUnsupportedSecFlagsErr(opts: XacOpts, mode: String): Any? {
     }
 }
 
-// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+// or non-x86-64-linux --acr) unsupported by XAO linker mode.
 fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
     val secErr = xacUnsupportedSecFlagsErr(opts, mode)
     when {
         secErr != null -> {
             return secErr
         }
-        (opts["acr"] != null && xacA64TargetP(opts) != null) -> {
-            return mode + " does not support --acr for aarch64-linux yet"
+        (opts["acr"] != null && !(xacXaoLinkTarget(opts) == "x86_64-linux")) -> {
+            return mode + " does not support --acr for non-x86-64-linux targets"
         }
         (opts["acr"] != null && opts["acr-rt-qos"] != null) -> {
             return mode + " does not support --acr-rt-qos"
@@ -949,6 +949,15 @@ fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
         }
         opts["trace"] != null -> {
             return mode + " does not support --trace"
+        }
+        opts["minos"] != null -> {
+            return mode + " does not support --minos"
+        }
+        opts["sdk-version"] != null -> {
+            return mode + " does not support --sdk-version"
+        }
+        opts["lib-prefix"] != null -> {
+            return mode + " does not support --lib-prefix"
         }
         else -> {
             return null

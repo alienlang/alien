@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 77 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1056,45 +1056,75 @@ pub fn xac_warn_analyze_unreachable(src: String) -> Vec<Vec<Val>> {
     }
 }
 
-/// Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+/// Extract declared lowercased field type names (`""` when untyped or non-atomic) from variant field specs `fs`.
+// local
+fn xac_wne_field_types(fs: Vec<Vec<Val>>, acc: Vec<String>) -> Vec<String> {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fs);
+        let ft = if (al_eq(al_at(f, 0), sym("list")) && pairp(al_at(f, 1)) && pairp(tail(al_at(f, 1)))) {
+            xac_wu_sym_low(nth(1, al_at(f, 1)))
+        } else {
+            ""
+        };
+        xac_wne_field_types(tail(fs), cons(ft, acc))
+    }
+}
+
+/// Extract constructor descriptors `(vec low-name orig-name arity ftypes)` from `(data TypeName (Ctor ...) ...)`,
 /// skipping `:keyword` option pairs (e.g. `:derive (...)`).
 // local
-fn xac_wne_data_ctors(vs: Vec<Vec<Val>>, acc: Vec<String>) -> Vec<String> {
+fn xac_wne_data_ctors(vs: Vec<Vec<Val>>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if vs.is_none() {
         reverse(acc)
     } else {
         let v = head(vs);
         let k = al_at(v, 0);
-        if (al_eq(k, sym("sym")) && ((al_at(v, 1)).len() > 0) && (al_at(al_at(v, 1), 0) == 58)) {
+        if ((al_eq(k, sym("sym")) || al_eq(k, sym("bsym"))) &&
+            ((al_at(v, 1)).len() > 0) &&
+            (al_at(al_at(v, 1), 0) == 58)) {
             xac_wne_data_ctors((if pairp(tail(vs)) { tail(tail(vs)) } else { None }), acc)
         } else if (al_eq(k, sym("list")) &&
             pairp(al_at(v, 1)) &&
-            al_eq(al_at(head(al_at(v, 1)), 0), sym("sym")) &&
+            (al_eq(al_at(head(al_at(v, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(v, 1)), 0), sym("bsym"))) &&
             ((al_at(head(al_at(v, 1)), 1)).len() > 0) &&
             (al_at(al_at(head(al_at(v, 1)), 1), 0) == 58)) {
             xac_wne_data_ctors(tail(vs), acc)
+        } else if (al_eq(k, sym("sym")) || al_eq(k, sym("bsym"))) {
+            let orig = al_at(v, 1);
+            xac_wne_data_ctors(tail(vs), (if (orig.len() > 0) { cons(vec![string_downcase(orig), orig, 0, None], acc) } else { acc }))
+        } else if (al_eq(k, sym("list")) &&
+            pairp(al_at(v, 1)) &&
+            (al_eq(al_at(head(al_at(v, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(v, 1)), 0), sym("bsym")))) {
+            let elems = al_at(v, 1);
+            let orig = al_at(head(elems), 1);
+            let ar = tail(elems).len();
+            let fts = xac_wne_field_types(tail(elems), None);
+            xac_wne_data_ctors(tail(vs), (if (orig.len() > 0) { cons(vec![string_downcase(orig), orig, ar, fts], acc) } else { acc }))
         } else {
-            let cn = (if al_eq(k, sym("sym")) { al_at(v, 1) } else { (if (al_eq(k, sym("list")) && pairp(al_at(v, 1)) && al_eq(al_at(head(al_at(v, 1)), 0), sym("sym"))) { al_at(head(al_at(v, 1)), 1) } else { "" }) });
-            xac_wne_data_ctors(tail(vs), (if (cn.len() > 0) { cons(cn, acc) } else { acc }))
+            xac_wne_data_ctors(tail(vs), acc)
         }
     }
 }
 
-/// Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+/// Register lowercased constructor names from `ctors` for `tlow` into `ctor-adt` (marking collisions as `""`).
 // local
-fn xac_wne_reg_ctors(ctors: Vec<String>, tname: String, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+fn xac_wne_reg_ctors(ctors: Vec<Vec<Val>>, tlow: String, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ctors.is_none() {
         m
     } else {
-        let c = head(ctors);
+        let c = al_at(head(ctors), 0);
         let prev = m.get(c);
-        let val = (if prev.is_none() { tname } else { (if (prev == tname) { tname } else { "" }) });
-        xac_wne_reg_ctors(tail(ctors), tname, map_put(m, c, val))
+        let val = (if prev.is_none() { tlow } else { (if (prev == tlow) { tlow } else { "" }) });
+        xac_wne_reg_ctors(tail(ctors), tlow, map_put(m, c, val))
     }
 }
 
-/// Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
-/// duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+/// Collect `(cons adt-m c2a)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+/// `adt-m` maps lowercased type name -> `(vec orig-tname ctors)` (or `nil` on cross-module duplicate).
 // local
 fn xac_wne_collect_adts(forms: Vec<Vec<Val>>, adt_m: HashMap<Val, Val>, c2a: HashMap<Val, Val>) -> (HashMap<Val, Val>, HashMap<Val, Val>) {
     if forms.is_none() {
@@ -1110,13 +1140,15 @@ fn xac_wne_collect_adts(forms: Vec<Vec<Val>>, adt_m: HashMap<Val, Val>, c2a: Has
             pairp(tail(al_at(nd, 1))) &&
             pairp(tail(tail(al_at(nd, 1))))) {
             let tn_nd = nth(1, al_at(nd, 1));
-            let tname = (if al_eq(al_at(tn_nd, 0), sym("sym")) { al_at(tn_nd, 1) } else { (if (al_eq(al_at(tn_nd, 0), sym("list")) &&
+            let orig = (if (al_eq(al_at(tn_nd, 0), sym("sym")) || al_eq(al_at(tn_nd, 0), sym("bsym"))) { al_at(tn_nd, 1) } else { (if (al_eq(al_at(tn_nd, 0), sym("list")) &&
                 pairp(al_at(tn_nd, 1)) &&
-                al_eq(al_at(head(al_at(tn_nd, 1)), 0), sym("sym"))) { al_at(head(al_at(tn_nd, 1)), 1) } else { "" }) });
+                (al_eq(al_at(head(al_at(tn_nd, 1)), 0), sym("sym")) ||
+                    al_eq(al_at(head(al_at(tn_nd, 1)), 0), sym("bsym")))) { al_at(head(al_at(tn_nd, 1)), 1) } else { "" }) });
+            let tlow = string_downcase(orig);
             let ctors = xac_wne_data_ctors(tail(tail(al_at(nd, 1))), None);
-            if ((tname.len() > 0) && pairp(ctors)) {
-                let dup = adt_m.contains_key(tname);
-                xac_wne_collect_adts(tail(forms), map_put(adt_m, tname, (if al_truthy(&(dup)) { None } else { ctors })), xac_wne_reg_ctors(ctors, (if al_truthy(&(dup)) { "" } else { tname }), c2a))
+            if ((tlow.len() > 0) && pairp(ctors)) {
+                let dup = adt_m.contains_key(tlow);
+                xac_wne_collect_adts(tail(forms), map_put(adt_m, tlow, (if al_truthy(&(dup)) { None } else { vec![orig, ctors] })), xac_wne_reg_ctors(ctors, (if al_truthy(&(dup)) { "" } else { tlow }), c2a))
             } else {
                 xac_wne_collect_adts(tail(forms), adt_m, c2a)
             }
@@ -1126,76 +1158,448 @@ fn xac_wne_collect_adts(forms: Vec<Vec<Val>>, adt_m: HashMap<Val, Val>, c2a: Has
     }
 }
 
-/// True when match arm `elems` carries a `:when` guard keyword at position 1.
+/// True when match arm `elems` carries a `:when` guard keyword (case-insensitive) at position 1.
 // local
 fn xac_wne_guarded_p(elems: Vec<Vec<Val>>) -> bool {
-    (
-        pairp(tail(elems)) &&
-        (al_eq(al_at(nth(1, elems), 0), sym("sym")) && (al_at(nth(1, elems), 1) == ":when"))
-    )
+    (pairp(tail(elems)) && (xac_wu_sym_low(nth(1, elems)) == ":when"))
 }
 
-/// Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+/// True when spanned pattern `pat` is an irrefutable wildcard or variable binder (not a literal, keyword, bool, or ADT ctor).
 // local
-fn xac_wne_scan_pats(pats: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, wild: bool, seen: HashMap<Val, Val>) -> (bool, HashMap<Val, Val>) {
-    if (pats.is_none() || al_truthy(&(wild))) {
-        cons(wild, seen)
+fn xac_wne_irrefut_p(pat: Vec<Val>, c2a: HashMap<Val, Val>) -> bool {
+    let pk = al_at(pat, 0);
+    if (!(al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym")))) {
+        None
+    } else {
+        let nm = string_downcase(al_at(pat, 1));
+        if ((nm == "_") || (nm == "else") || (nm == "otherwise")) {
+            true
+        } else if (!c2a.get(nm).is_none()) {
+            None
+        } else if ((nm == "nil") ||
+            (nm == "t") ||
+            (nm == "true") ||
+            (nm == "false") ||
+            ((nm.len() > 0) && (al_at(nm, 0) == 58))) {
+            None
+        } else {
+            true
+        }
+    }
+}
+
+/// True when every subpattern in `ps` is irrefutable.
+// local
+fn xac_wne_all_irrefut_p(ps: Vec<Vec<Val>>, c2a: HashMap<Val, Val>) -> bool {
+    if ps.is_none() {
+        true
+    } else if al_truthy(&(xac_wne_irrefut_p(head(ps), c2a))) {
+        xac_wne_all_irrefut_p(tail(ps), c2a)
+    } else {
+        None
+    }
+}
+
+/// Prepend a field-pattern row `row` onto constructor `cn`'s row list in `rows-m`.
+// local
+fn xac_wne_add_row(rows_m: HashMap<Val, Val>, cn: String, row: Vec<Vec<Val>>) -> HashMap<Val, Val> {
+    map_put(rows_m, cn, cons(row, al_map_get_or(rows_m, cn, None)))
+}
+
+/// Fold pattern worklist `pats` (expanding `(or ...)` case-insensitively) into `(vec wild refs seen rows-m)`.
+/// When `guarded` is true, only `refs` is updated so guarded arms identify the ADT without claiming coverage.
+// local
+fn xac_wne_scan_pats(pats: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, guarded: bool, wild: bool, refs: HashMap<Val, Val>, seen: HashMap<Val, Val>, rows_m: HashMap<Val, Val>) -> Vec<Val> {
+    if (pats.is_none() || ((!al_truthy(&(guarded))) && al_truthy(&(wild)))) {
+        vec![wild, refs, seen, rows_m]
     } else {
         let pat = head(pats);
         let pk = al_at(pat, 0);
-        if al_eq(pk, sym("sym")) {
-            let nm = al_at(pat, 1);
+        if (al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym"))) {
+            let nm = string_downcase(al_at(pat, 1));
             if ((nm == "_") || (nm == "else") || (nm == "otherwise")) {
-                xac_wne_scan_pats(tail(pats), c2a, true, seen)
+                xac_wne_scan_pats(tail(pats), c2a, guarded, (if al_truthy(&(guarded)) { wild } else { true }), refs, seen, rows_m)
             } else if (!c2a.get(nm).is_none()) {
-                xac_wne_scan_pats(tail(pats), c2a, wild, map_put(seen, nm, true))
+                xac_wne_scan_pats(tail(pats), c2a, guarded, wild, map_put(refs, nm, true), (if al_truthy(&(guarded)) { seen } else { map_put(seen, nm, true) }), rows_m)
             } else if ((nm == "nil") ||
                 (nm == "t") ||
                 (nm == "true") ||
                 (nm == "false") ||
                 ((nm.len() > 0) && (al_at(nm, 0) == 58))) {
-                xac_wne_scan_pats(tail(pats), c2a, wild, seen)
+                xac_wne_scan_pats(tail(pats), c2a, guarded, wild, refs, seen, rows_m)
             } else {
-                xac_wne_scan_pats(tail(pats), c2a, true, seen)
+                xac_wne_scan_pats(tail(pats), c2a, guarded, (if al_truthy(&(guarded)) { wild } else { true }), refs, seen, rows_m)
             }
         } else if (al_eq(pk, sym("list")) &&
             pairp(al_at(pat, 1)) &&
-            al_eq(al_at(head(al_at(pat, 1)), 0), sym("sym"))) {
-            let cn = al_at(head(al_at(pat, 1)), 1);
+            (al_eq(al_at(head(al_at(pat, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(pat, 1)), 0), sym("bsym")))) {
+            let elems = al_at(pat, 1);
+            let cn = string_downcase(al_at(head(elems), 1));
+            let fargs = tail(elems);
             if (cn == "or") {
-                xac_wne_scan_pats(append(tail(al_at(pat, 1)), tail(pats)), c2a, wild, seen)
+                xac_wne_scan_pats(append(fargs, tail(pats)), c2a, guarded, wild, refs, seen, rows_m)
+            } else if (!c2a.get(cn).is_none()) {
+                let refs1 = map_put(refs, cn, true);
+                let irref = (if (!al_truthy(&(guarded))) { xac_wne_all_irrefut_p(fargs, c2a) } else { None });
+                let seen1 = (if al_truthy(&(irref)) { map_put(seen, cn, true) } else { seen });
+                let rows1 = if (al_truthy(&(guarded)) || al_truthy(&(irref))) {
+                    rows_m
+                } else {
+                    xac_wne_add_row(rows_m, cn, fargs)
+                };
+                xac_wne_scan_pats(tail(pats), c2a, guarded, wild, refs1, seen1, rows1)
             } else {
-                xac_wne_scan_pats(tail(pats), c2a, wild, (if (!c2a.get(cn).is_none()) { map_put(seen, cn, true) } else { seen }))
+                xac_wne_scan_pats(tail(pats), c2a, guarded, wild, refs, seen, rows_m)
             }
         } else {
-            xac_wne_scan_pats(tail(pats), c2a, wild, seen)
+            xac_wne_scan_pats(tail(pats), c2a, guarded, wild, refs, seen, rows_m)
         }
     }
 }
 
-/// Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+/// Scan match arms `(pat [:when g] body...)` returning `(vec has-catchall refs seen rows-m)`.
 // local
-fn xac_wne_scan_arms(arms: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, wild: bool, seen: HashMap<Val, Val>) -> (bool, HashMap<Val, Val>) {
+fn xac_wne_scan_arms(arms: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, wild: bool, refs: HashMap<Val, Val>, seen: HashMap<Val, Val>, rows_m: HashMap<Val, Val>) -> Vec<Val> {
     if (arms.is_none() || al_truthy(&(wild))) {
-        cons(wild, seen)
+        vec![wild, refs, seen, rows_m]
     } else {
         let arm = head(arms);
         if ((!(al_eq(al_at(arm, 0), sym("list")))) || (al_at(arm, 1)).is_none()) {
-            xac_wne_scan_arms(tail(arms), c2a, wild, seen)
+            xac_wne_scan_arms(tail(arms), c2a, wild, refs, seen, rows_m)
         } else {
             let elems = al_at(arm, 1);
-            let pat = head(elems);
-            if al_truthy(&(xac_wne_guarded_p(elems))) {
-                xac_wne_scan_arms(tail(arms), c2a, wild, seen)
+            let st = xac_wne_scan_pats(vec![head(elems)], c2a, xac_wne_guarded_p(elems), wild, refs, seen, rows_m);
+            xac_wne_scan_arms(tail(arms), c2a, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3))
+        }
+    }
+}
+
+/// Return element at 0-based index `idx` of pattern row `row`, or nil.
+// local
+fn xac_wne_row_at(row: Vec<Vec<Val>>, idx: i64) -> Val {
+    if row.is_none() {
+        None
+    } else if (idx == 0) {
+        head(row)
+    } else {
+        xac_wne_row_at(tail(row), al_wrap((idx - 1)))
+    }
+}
+
+/// Find the first column index in `row` holding a refutable pattern, or -1 if all irrefutable.
+// local
+fn xac_wne_row_refut_col(row: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, idx: i64) -> i64 {
+    if row.is_none() {
+        -1
+    } else if (!(al_truthy(&(xac_wne_irrefut_p(head(row), c2a))))) {
+        idx
+    } else {
+        xac_wne_row_refut_col(tail(row), c2a, al_wrap((idx + 1)))
+    }
+}
+
+/// True when any row in `rows` has all irrefutable patterns.
+// local
+fn xac_wne_any_wild_row_p(rows: Vec<Vec<Vec<Val>>>, c2a: HashMap<Val, Val>) -> bool {
+    if rows.is_none() {
+        None
+    } else if al_truthy(&(xac_wne_all_irrefut_p(head(rows), c2a))) {
+        true
+    } else {
+        xac_wne_any_wild_row_p(tail(rows), c2a)
+    }
+}
+
+/// Find the smallest column index across `rows` holding a refutable pattern, or -1.
+// local
+fn xac_wne_first_refut_col(rows: Vec<Vec<Vec<Val>>>, c2a: HashMap<Val, Val>, best: i64) -> i64 {
+    if rows.is_none() {
+        best
+    } else {
+        let c = xac_wne_row_refut_col(head(rows), c2a, 0);
+        xac_wne_first_refut_col(tail(rows), c2a, (if ((c >= 0) && ((best < 0) || (c < best))) { c } else { best }))
+    }
+}
+
+/// Inspect pattern `p` (expanding `(or ...)`) to update `(vec adt-name has-bool has-other)` for column classification.
+// local
+fn xac_wne_pat_col_info(ps: Vec<Vec<Val>>, c2a: HashMap<Val, Val>, adt: String, hbool: bool, hoth: bool) -> Vec<Val> {
+    if (ps.is_none() || al_truthy(&(hoth))) {
+        vec![adt, hbool, hoth]
+    } else {
+        let p = head(ps);
+        let pk = al_at(p, 0);
+        if al_truthy(&(xac_wne_irrefut_p(p, c2a))) {
+            xac_wne_pat_col_info(tail(ps), c2a, adt, hbool, hoth)
+        } else if (al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym"))) {
+            let nm = string_downcase(al_at(p, 1));
+            if ((nm == "t") || (nm == "true") || (nm == "nil") || (nm == "false")) {
+                xac_wne_pat_col_info(tail(ps), c2a, adt, true, hoth)
+            } else if (!c2a.get(nm).is_none()) {
+                let tn = al_map_get_or(c2a, nm, "");
+                if ((tn == "") || ((!(adt == "")) && (!(adt == tn)))) {
+                    vec!["", hbool, true]
+                } else {
+                    xac_wne_pat_col_info(tail(ps), c2a, tn, hbool, hoth)
+                }
             } else {
-                let pr = xac_wne_scan_pats(vec![pat], c2a, wild, seen);
-                xac_wne_scan_arms(tail(arms), c2a, head(pr), tail(pr))
+                vec!["", hbool, true]
+            }
+        } else if (al_eq(pk, sym("list")) &&
+            pairp(al_at(p, 1)) &&
+            (al_eq(al_at(head(al_at(p, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(p, 1)), 0), sym("bsym")))) {
+            let cn = string_downcase(al_at(head(al_at(p, 1)), 1));
+            if (cn == "or") {
+                xac_wne_pat_col_info(append(tail(al_at(p, 1)), tail(ps)), c2a, adt, hbool, hoth)
+            } else if (!c2a.get(cn).is_none()) {
+                let tn = al_map_get_or(c2a, cn, "");
+                if ((tn == "") || ((!(adt == "")) && (!(adt == tn)))) {
+                    vec!["", hbool, true]
+                } else {
+                    xac_wne_pat_col_info(tail(ps), c2a, tn, hbool, hoth)
+                }
+            } else {
+                vec!["", hbool, true]
+            }
+        } else {
+            vec!["", hbool, true]
+        }
+    }
+}
+
+/// Classify column `col` across all `rows` as `(vec adt-name has-bool has-other)`.
+// local
+fn xac_wne_col_info(rows: Vec<Vec<Vec<Val>>>, col: i64, c2a: HashMap<Val, Val>, adt: String, hbool: bool, hoth: bool) -> Vec<Val> {
+    if (rows.is_none() || al_truthy(&(hoth))) {
+        vec![adt, hbool, hoth]
+    } else {
+        let p = xac_wne_row_at(head(rows), col);
+        if p.is_none() {
+            xac_wne_col_info(tail(rows), col, c2a, adt, hbool, hoth)
+        } else {
+            let st = xac_wne_pat_col_info(vec![p], c2a, adt, hbool, hoth);
+            xac_wne_col_info(tail(rows), col, c2a, al_at(st, 0), al_at(st, 1), al_at(st, 2))
+        }
+    }
+}
+
+/// Build `n` synthetic wildcard pattern nodes.
+// local
+fn xac_wne_wild_n(n: i64, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if (n <= 0) {
+        acc
+    } else {
+        xac_wne_wild_n(al_wrap((n - 1)), cons(vec![sym("sym"), "_", 0, 0, 0, 0], acc))
+    }
+}
+
+/// Replace column `col` in `row` with replacement pattern list `rep`.
+// local
+fn xac_wne_splice_col(row: Vec<Vec<Val>>, col: i64, rep: Vec<Vec<Val>>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if row.is_none() {
+        reverse(acc)
+    } else if (col == 0) {
+        append(reverse(acc), append(rep, tail(row)))
+    } else {
+        xac_wne_splice_col(tail(row), al_wrap((col - 1)), rep, cons(head(row), acc))
+    }
+}
+
+/// Collect all subpattern lists matching constructor `(clow, arity)` from pattern worklist `ps` (expanding `(or ...)`).
+// local
+fn xac_wne_match_ctor_pats(ps: Vec<Vec<Val>>, clow: String, arity: i64, c2a: HashMap<Val, Val>, acc: Vec<Vec<Vec<Val>>>) -> Vec<Vec<Vec<Val>>> {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let pk = al_at(p, 0);
+        if al_truthy(&(xac_wne_irrefut_p(p, c2a))) {
+            xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, cons(xac_wne_wild_n(arity, None), acc))
+        } else if (al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym"))) {
+            let nm = string_downcase(al_at(p, 1));
+            if ((nm == clow) && (arity == 0)) {
+                xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, cons(None, acc))
+            } else {
+                xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, acc)
+            }
+        } else if (al_eq(pk, sym("list")) &&
+            pairp(al_at(p, 1)) &&
+            (al_eq(al_at(head(al_at(p, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(p, 1)), 0), sym("bsym")))) {
+            let elems = al_at(p, 1);
+            let cn = string_downcase(al_at(head(elems), 1));
+            let fargs = tail(elems);
+            if (cn == "or") {
+                xac_wne_match_ctor_pats(append(fargs, tail(ps)), clow, arity, c2a, acc)
+            } else if ((cn == clow) && (fargs.len() == arity)) {
+                xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, cons(fargs, acc))
+            } else {
+                xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, acc)
+            }
+        } else {
+            xac_wne_match_ctor_pats(tail(ps), clow, arity, c2a, acc)
+        }
+    }
+}
+
+/// Append spliced rows for each replacement subpattern list in `reps`.
+// local
+fn xac_wne_push_spliced(row: Vec<Vec<Val>>, col: i64, reps: Vec<Vec<Vec<Val>>>, acc: Vec<Vec<Vec<Val>>>) -> Vec<Vec<Vec<Val>>> {
+    if reps.is_none() {
+        acc
+    } else {
+        xac_wne_push_spliced(row, col, tail(reps), cons(xac_wne_splice_col(row, col, head(reps), None), acc))
+    }
+}
+
+/// Specialize pattern matrix `rows` on column `col` for ADT constructor `(clow, arity)`.
+// local
+fn xac_wne_spec_ctor(rows: Vec<Vec<Vec<Val>>>, col: i64, clow: String, arity: i64, c2a: HashMap<Val, Val>, acc: Vec<Vec<Vec<Val>>>) -> Vec<Vec<Vec<Val>>> {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        let row = head(rows);
+        let p = xac_wne_row_at(row, col);
+        let reps = (if p.is_none() { None } else { xac_wne_match_ctor_pats(vec![p], clow, arity, c2a, None) });
+        xac_wne_spec_ctor(tail(rows), col, clow, arity, c2a, xac_wne_push_spliced(row, col, reps, acc))
+    }
+}
+
+/// True when pattern worklist `ps` (expanding `(or ...)`) matches boolean value `want-t`.
+// local
+fn xac_wne_match_bool_p(ps: Vec<Vec<Val>>, want_t: bool, c2a: HashMap<Val, Val>) -> bool {
+    if ps.is_none() {
+        None
+    } else {
+        let p = head(ps);
+        let pk = al_at(p, 0);
+        if al_truthy(&(xac_wne_irrefut_p(p, c2a))) {
+            true
+        } else if (al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym"))) {
+            let nm = string_downcase(al_at(p, 1));
+            if al_truthy(&(if al_truthy(&(want_t)) {
+                ((nm == "t") || (nm == "true"))
+            } else {
+                ((nm == "nil") || (nm == "false"))
+            })) {
+                true
+            } else {
+                xac_wne_match_bool_p(tail(ps), want_t, c2a)
+            }
+        } else if (al_eq(pk, sym("list")) && pairp(al_at(p, 1)) && (xac_wu_sym_low(head(al_at(p, 1))) == "or")) {
+            xac_wne_match_bool_p(append(tail(al_at(p, 1)), tail(ps)), want_t, c2a)
+        } else {
+            xac_wne_match_bool_p(tail(ps), want_t, c2a)
+        }
+    }
+}
+
+/// Specialize pattern matrix `rows` on column `col` for boolean `want-t`.
+// local
+fn xac_wne_spec_bool(rows: Vec<Vec<Vec<Val>>>, col: i64, want_t: bool, c2a: HashMap<Val, Val>, acc: Vec<Vec<Vec<Val>>>) -> Vec<Vec<Vec<Val>>> {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        let row = head(rows);
+        let p = xac_wne_row_at(row, col);
+        if ((!p.is_none()) && al_truthy(&(xac_wne_match_bool_p(vec![p], want_t, c2a)))) {
+            xac_wne_spec_bool(tail(rows), col, want_t, c2a, cons(xac_wne_splice_col(row, col, None, None), acc))
+        } else {
+            xac_wne_spec_bool(tail(rows), col, want_t, c2a, acc)
+        }
+    }
+}
+
+/// Return string element at 0-based index `idx` of `xs`, or "".
+// local
+fn xac_wne_str_at(xs: Vec<String>, idx: i64) -> String {
+    if xs.is_none() {
+        ""
+    } else if (idx == 0) {
+        head(xs)
+    } else {
+        xac_wne_str_at(tail(xs), al_wrap((idx - 1)))
+    }
+}
+
+/// Replace column `col` in field-type list `fts` with replacement type list `rep`.
+// local
+fn xac_wne_splice_fts(fts: Vec<String>, col: i64, rep: Vec<String>, acc: Vec<String>) -> Vec<String> {
+    if fts.is_none() {
+        reverse(acc)
+    } else if (col == 0) {
+        append(reverse(acc), append(rep, tail(fts)))
+    } else {
+        xac_wne_splice_fts(tail(fts), al_wrap((col - 1)), rep, cons(head(fts), acc))
+    }
+}
+
+/// Check whether all ADT constructors `ctors` are exhausted by `rows` at column `col`.
+// local
+fn xac_wne_ctors_exhaust_p(ctors: Vec<Vec<Val>>, rows: Vec<Vec<Vec<Val>>>, fts: Vec<String>, col: i64, adt_m: HashMap<Val, Val>, c2a: HashMap<Val, Val>, depth: i64) -> bool {
+    if ctors.is_none() {
+        true
+    } else {
+        let cd = head(ctors);
+        let spec = xac_wne_spec_ctor(rows, col, al_at(cd, 0), al_at(cd, 2), c2a, None);
+        let fts1 = xac_wne_splice_fts(fts, col, al_at(cd, 3), None);
+        if pairp(spec) {
+            if al_truthy(&(xac_wne_rows_exhaust_p(spec, fts1, adt_m, c2a, al_wrap((depth - 1))))) {
+                xac_wne_ctors_exhaust_p(tail(ctors), rows, fts, col, adt_m, c2a, depth)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Bounded Maranget matrix exhaustiveness check over unguarded refutable field-pattern rows for one variant.
+// local
+fn xac_wne_rows_exhaust_p(rows: Vec<Vec<Vec<Val>>>, fts: Vec<String>, adt_m: HashMap<Val, Val>, c2a: HashMap<Val, Val>, depth: i64) -> bool {
+    if rows.is_none() {
+        None
+    } else if al_truthy(&(xac_wne_any_wild_row_p(rows, c2a))) {
+        true
+    } else if (depth <= 0) {
+        None
+    } else {
+        let col = xac_wne_first_refut_col(rows, c2a, -1);
+        if (col < 0) {
+            true
+        } else {
+            let ci = xac_wne_col_info(rows, col, c2a, "", None, None);
+            let adt = al_at(ci, 0);
+            let hbool = al_at(ci, 1);
+            let hoth = al_at(ci, 2);
+            let ft = xac_wne_str_at(fts, col);
+            if al_truthy(&(hoth)) {
+                None
+            } else if ((!(adt == "")) && (!al_truthy(&(hbool))) && (ft == adt)) {
+                let rec = al_map_get_or(adt_m, adt, None);
+                if rec.is_none() {
+                    None
+                } else {
+                    xac_wne_ctors_exhaust_p(al_at(rec, 1), rows, fts, col, adt_m, c2a, depth)
+                }
+            } else if (al_truthy(&(hbool)) && (adt == "") && (ft == "bool")) {
+                let fts1 = xac_wne_splice_fts(fts, col, None, None);
+                if al_truthy(&(xac_wne_rows_exhaust_p(xac_wne_spec_bool(rows, col, true, c2a, None), fts1, adt_m, c2a, al_wrap((depth - 1))))) {
+                    xac_wne_rows_exhaust_p(xac_wne_spec_bool(rows, col, None, c2a, None), fts1, adt_m, c2a, al_wrap((depth - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         }
     }
 }
 
-/// Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+/// Resolve referenced constructor keys to a single unambiguous lowercased ADT type name, or "".
 // local
 fn xac_wne_match_adt(ks: Vec<String>, c2a: HashMap<Val, Val>, cur: String) -> String {
     if ks.is_none() {
@@ -1214,13 +1618,24 @@ fn xac_wne_match_adt(ks: Vec<String>, c2a: HashMap<Val, Val>, cur: String) -> St
     }
 }
 
-/// Filter `ctors` keeping those absent from `seen`.
+/// Filter ADT constructor descriptors `ctors` keeping original names of variants not exhausted by `seen` or `rows-m`.
 // local
-fn xac_wne_missing(ctors: Vec<String>, seen: HashMap<Val, Val>, acc: Vec<String>) -> Vec<String> {
+fn xac_wne_missing(ctors: Vec<Vec<Val>>, seen: HashMap<Val, Val>, rows_m: HashMap<Val, Val>, adt_m: HashMap<Val, Val>, c2a: HashMap<Val, Val>, acc: Vec<String>) -> Vec<String> {
     if ctors.is_none() {
         reverse(acc)
     } else {
-        xac_wne_missing(tail(ctors), seen, (if seen.get(head(ctors)).is_none() { cons(head(ctors), acc) } else { acc }))
+        let cd = head(ctors);
+        let clow = al_at(cd, 0);
+        let orig = al_at(cd, 1);
+        let cov = if (!seen.get(clow).is_none()) {
+            true
+        } else {
+            {
+                let rs = al_map_get_or(rows_m, clow, None);
+                (if pairp(rs) { xac_wne_rows_exhaust_p(rs, al_at(cd, 3), adt_m, c2a, 8) } else { None })
+            }
+        };
+        xac_wne_missing(tail(ctors), seen, rows_m, adt_m, c2a, (if al_truthy(&(cov)) { acc } else { cons(orig, acc) }))
     }
 }
 
@@ -1243,16 +1658,24 @@ fn xac_wne_walk(stk: Vec<Vec<Val>>, adt_m: HashMap<Val, Val>, c2a: HashMap<Val, 
             } else {
                 let ws1 = if ((h == "match") && pairp(tail(elems)) && pairp(tail(tail(elems)))) {
                     {
-                        let sr = xac_wne_scan_arms(tail(tail(elems)), c2a, None, HashMap::new());
-                        let tname = (if al_truthy(&(head(sr))) { "" } else { xac_wne_match_adt(map_keys(tail(sr)), c2a, "") });
-                        let ctors = (if (tname == "") { None } else { al_map_get_or(adt_m, tname, None) });
-                        let miss = (if ctors.is_none() { None } else { xac_wne_missing(ctors, tail(sr), None) });
+                        let sr = xac_wne_scan_arms(tail(tail(elems)), c2a, None, HashMap::new(), HashMap::new(), HashMap::new());
+                        let tlow = if al_truthy(&(al_at(sr, 0))) {
+                            ""
+                        } else {
+                            xac_wne_match_adt(map_keys(al_at(sr, 1)), c2a, "")
+                        };
+                        let rec = (if (tlow == "") { None } else { al_map_get_or(adt_m, tlow, None) });
+                        let miss = if rec.is_none() {
+                            None
+                        } else {
+                            xac_wne_missing(al_at(rec, 1), al_at(sr, 2), al_at(sr, 3), adt_m, c2a, None)
+                        };
                         if pairp(miss) {
                             cons(
                                 vec![
                                     "non-exhaustive",
-                                    tname,
-                                    concat("non-exhaustive match on ", tname, ": missing ", string_join(miss, ", ")),
+                                    al_at(rec, 0),
+                                    concat("non-exhaustive match on ", al_at(rec, 0), ": missing ", string_join(miss, ", ")),
                                     al_at(nd, 2),
                                     al_at(nd, 3)
                                 ],
@@ -1302,7 +1725,7 @@ pub fn xac_warn_analyze_non_exhaustive(src: String) -> Vec<Vec<Val>> {
     }
 }
 
-/// Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+/// Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters (case-insensitive).
 // local
 fn xac_wia_params(ps: Vec<Vec<Val>>, fname: String, ws: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if ps.is_none() {
@@ -1310,12 +1733,13 @@ fn xac_wia_params(ps: Vec<Vec<Val>>, fname: String, ws: Vec<Vec<Val>>) -> Vec<Ve
     } else {
         let p = head(ps);
         let pk = al_at(p, 0);
-        if al_eq(pk, sym("sym")) {
+        if (al_eq(pk, sym("sym")) || al_eq(pk, sym("bsym"))) {
             let nm = al_at(p, 1);
-            if ((nm == "&rest") ||
-                (nm == "&optional") ||
-                (nm == "&key") ||
-                (nm == "&body") ||
+            let low = string_downcase(nm);
+            if ((low == "&rest") ||
+                (low == "&optional") ||
+                (low == "&key") ||
+                (low == "&body") ||
                 ((nm.len() > 0) && (al_at(nm, 0) == 95))) {
                 xac_wia_params(tail(ps), fname, ws)
             } else {
@@ -1333,10 +1757,11 @@ fn xac_wia_params(ps: Vec<Vec<Val>>, fname: String, ws: Vec<Vec<Val>>) -> Vec<Ve
         } else if (al_eq(pk, sym("list")) &&
             pairp(al_at(p, 1)) &&
             pairp(tail(al_at(p, 1))) &&
-            al_eq(al_at(head(al_at(p, 1)), 0), sym("sym"))) {
+            (al_eq(al_at(head(al_at(p, 1)), 0), sym("sym")) ||
+                al_eq(al_at(head(al_at(p, 1)), 0), sym("bsym")))) {
             let nm = al_at(head(al_at(p, 1)), 1);
             let ty = nth(1, al_at(p, 1));
-            let is_any = (al_eq(al_at(ty, 0), sym("sym")) && (al_at(ty, 1) == "any"));
+            let is_any = (xac_wu_sym_low(ty) == "any");
             xac_wia_params(tail(ps), fname, if al_truthy(&(is_any)) {
                 cons(
                     vec![
@@ -1370,30 +1795,22 @@ fn xac_wia_walk(forms: Vec<Vec<Val>>, ws: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
         } else if (((h == "def") || (h == "def-")) &&
             al_eq(al_at(nd, 0), sym("list")) &&
             pairp(tail(al_at(nd, 1))) &&
-            pairp(tail(tail(al_at(nd, 1))))) {
+            pairp(tail(tail(al_at(nd, 1)))) &&
+            pairp(tail(tail(tail(al_at(nd, 1)))))) {
             let elems = al_at(nd, 1);
             let nm_nd = nth(1, elems);
-            let fname = (if al_eq(al_at(nm_nd, 0), sym("sym")) { al_at(nm_nd, 1) } else { (if (al_eq(al_at(nm_nd, 0), sym("list")) &&
+            let fname = (if (al_eq(al_at(nm_nd, 0), sym("sym")) || al_eq(al_at(nm_nd, 0), sym("bsym"))) { al_at(nm_nd, 1) } else { (if (al_eq(al_at(nm_nd, 0), sym("list")) &&
                 pairp(al_at(nm_nd, 1)) &&
-                al_eq(al_at(head(al_at(nm_nd, 1)), 0), sym("sym"))) { al_at(head(al_at(nm_nd, 1)), 1) } else { "" }) });
+                (al_eq(al_at(head(al_at(nm_nd, 1)), 0), sym("sym")) ||
+                    al_eq(al_at(head(al_at(nm_nd, 1)), 0), sym("bsym")))) { al_at(head(al_at(nm_nd, 1)), 1) } else { "" }) });
             let p_nd = nth(2, elems);
             let after = tail(tail(tail(elems)));
             if ((fname == "") || (al_at(fname, 0) == 95) || (!(al_eq(al_at(p_nd, 0), sym("list"))))) {
                 xac_wia_walk(tail(forms), ws)
             } else {
                 let ws1 = xac_wia_params(al_at(p_nd, 1), fname, ws);
-                let has_arrow = (
-                    pairp(after) &&
-                    (
-                        pairp(tail(after)) &&
-                        (al_eq(al_at(head(after), 0), sym("sym")) && (al_at(head(after), 1) == "->"))
-                    )
-                );
-                let ret_any = if al_truthy(&(has_arrow)) {
-                    (al_eq(al_at(nth(1, after), 0), sym("sym")) && (al_at(nth(1, after), 1) == "any"))
-                } else {
-                    None
-                };
+                let has_arrow = (pairp(after) && (pairp(tail(after)) && (xac_wu_sym_low(head(after)) == "->")));
+                let ret_any = (if al_truthy(&(has_arrow)) { (xac_wu_sym_low(nth(1, after)) == "any") } else { None });
                 let ws2 = (if (!al_truthy(&(has_arrow))) { cons(
                     vec![
                         "implicit-any",

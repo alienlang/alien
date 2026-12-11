@@ -5796,58 +5796,58 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
-[[nodiscard]] AlVal xa_xif_abi_has_f64_p(auto rs) {
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
+[[nodiscard]] AlVal xa_xif_abi_cnt_reps(auto rs, auto ng, auto nf) {
   if (al_is_null(rs)) {
-    return nullptr;
+    return al_cons(ng, nf);
   } else if (al_equal(al_str(al_head(rs)), "f64")) {
-    return true;
+    return xa_xif_abi_cnt_reps(al_tail(rs), ng, al_fx_add(nf, int64_t{1}));
   } else {
-    return xa_xif_abi_has_f64_p(al_tail(rs));
+    return xa_xif_abi_cnt_reps(al_tail(rs), al_fx_add(ng, int64_t{1}), nf);
   }
 }
 
-/// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-[[nodiscard]] AlVal xa_xif_abi_worker_kind_ok_p(auto k, auto ps, auto rs) {
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+[[nodiscard]] AlVal xa_xif_abi_worker_kind_ok_p(auto k, auto tgt, auto ps, auto rs) {
   const auto nrs = xa_list_len(rs);
   const auto nps = xa_list_len(ps);
+  const auto rc = xa_xif_abi_cnt_reps(rs, int64_t{0}, int64_t{0});
+  const auto ng = al_head(rc);
+  const auto nf = al_tail(rc);
+  const auto win64 = ((al_string_find(tgt, "windows", int64_t{0}) >= int64_t{0}) || al_equal(tgt, "win64"));
+  const auto x64 = al_or(
+    win64,
+    [&]() -> AlVal {
+      return ((al_string_find(tgt, "x86_64", int64_t{0}) >= int64_t{0}) ||
+        (al_string_find(tgt, "x86-64", int64_t{0}) >= int64_t{0}));
+    }
+  );
+  const auto mv_ok = ((nrs >= int64_t{2}) &&
+    (nrs <= int64_t{8}) &&
+    ((!al_truthy(x64)) || (ng <= int64_t{4})) &&
+    ((!al_truthy(win64)) || (nf <= int64_t{6})));
+  const auto v2_ok = ((!al_truthy(win64)) &&
+    (nps <= int64_t{32}) &&
+    (al_tail(xa_xif_abi_cnt_reps(ps, int64_t{0}, int64_t{0})) > int64_t{0}));
   if (al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked")) {
-    return al_and(
-      (nrs == int64_t{1}),
-      [&]() -> AlVal {
-        return al_or(xa_xif_abi_has_f64_p(ps), [&]() -> AlVal { return xa_xif_abi_has_f64_p(rs); });
-      }
-    );
+    return ((nrs == int64_t{1}) &&
+      ((al_tail(xa_xif_abi_cnt_reps(ps, int64_t{0}, int64_t{0})) > int64_t{0}) ||
+        (nf > int64_t{0})));
   } else if (al_equal(k, "unchecked")) {
     return (nrs == int64_t{1});
   } else if (al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked")) {
-    return al_and(
-      (nrs == int64_t{1}),
-      [&]() -> AlVal {
-        return al_and((nps <= int64_t{32}), [&]() -> AlVal { return xa_xif_abi_has_f64_p(ps); });
-      }
-    );
+    return al_and((nrs == int64_t{1}), [&]() -> AlVal { return v2_ok; });
   } else if (al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked")) {
-    return ((nrs >= int64_t{2}) && (nrs <= int64_t{8}));
+    return mv_ok;
   } else if (al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked")) {
-    return al_and(
-      (nrs >= int64_t{2}),
-      [&]() -> AlVal {
-        return al_and(
-          (nrs <= int64_t{8}),
-          [&]() -> AlVal {
-            return al_and((nps <= int64_t{32}), [&]() -> AlVal { return xa_xif_abi_has_f64_p(ps); });
-          }
-        );
-      }
-    );
+    return al_and(mv_ok, [&]() -> AlVal { return v2_ok; });
   } else {
     return nullptr;
   }
 }
 
 /// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-/// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+/// `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 [[nodiscard]] AlVal xa_xif_abi_entry_valid_p(auto m) {
   const auto ab = xa_xif_abi_field(m, "abi");
   const auto pv = xa_xif_abi_field(m, "provider");
@@ -5928,9 +5928,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                                                                                             al_is_pair(wk),
                                                                                             [&]() -> AlVal {
                                                                                               return al_and(
-                                                                                                xa_xif_abi_worker_kind_ok_p(al_str(al_nth(int64_t{1}, wk)), al_tail(ps), al_tail(rs)),
+                                                                                                al_is_pair(al_tail(wk)),
                                                                                                 [&]() -> AlVal {
-                                                                                                  return al_equal(al_nth(int64_t{2}, m), xa_xif_abi_entry_wsym(m));
+                                                                                                  return al_and(
+                                                                                                    al_is_null(al_tail(al_tail(wk))),
+                                                                                                    [&]() -> AlVal {
+                                                                                                      return al_and(
+                                                                                                        al_is_sym(al_nth(int64_t{1}, wk)),
+                                                                                                        [&]() -> AlVal {
+                                                                                                          return al_and(
+                                                                                                            xa_xif_abi_worker_kind_ok_p(
+                                                                                                              al_str(al_nth(int64_t{1}, wk)),
+                                                                                                              al_nth(int64_t{1}, tg),
+                                                                                                              al_tail(ps),
+                                                                                                              al_tail(rs)
+                                                                                                            ),
+                                                                                                            [&]() -> AlVal {
+                                                                                                              return al_equal(al_nth(int64_t{2}, m), xa_xif_abi_entry_wsym(m));
+                                                                                                            }
+                                                                                                          );
+                                                                                                        }
+                                                                                                      );
+                                                                                                    }
+                                                                                                  );
                                                                                                 }
                                                                                               );
                                                                                             }
@@ -6069,6 +6089,55 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
   const auto bad_name = al_cons(al_sym("abi-entry"), al_cons("other", al_tail(al_tail(r))));
   const auto bad_abi = xa_xif_abi_st_set(r, "abi", al_list(al_sym("abi"), int64_t{2}));
+  const auto bad_w64_v2 = xa_xif_abi_entry_mk(
+    "k",
+    "m1",
+    "raw-f64-v2",
+    al_list(al_sym("f64"), al_sym("f64")),
+    al_list(al_sym("f64")),
+    nullptr,
+    "x86_64-pc-windows-msvc",
+    "o2",
+    obj
+  );
+  const auto bad_x64_mv = xa_xif_abi_entry_mk(
+    "k",
+    "m1",
+    "raw-mv",
+    al_list(al_sym("i64")),
+    al_list(al_sym("i64"), al_sym("i64"), al_sym("i64"), al_sym("i64"), al_sym("i64")),
+    nullptr,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const auto bad_w64_mvf = xa_xif_abi_entry_mk(
+    "k",
+    "m1",
+    "raw-mv",
+    al_list(al_sym("f64")),
+    al_list(
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64"),
+      al_sym("f64")
+    ),
+    nullptr,
+    "x86_64-pc-windows-msvc",
+    "o2",
+    obj
+  );
+  const auto wk_str0 = xa_xif_abi_st_set(r, "worker-kind", al_list(al_sym("worker-kind"), "unchecked"));
+  const auto wk_str = al_cons(al_sym("abi-entry"), al_cons("rows", al_cons(xa_xif_abi_entry_wsym(wk_str0), al_tail(al_tail(al_tail(wk_str0))))));
+  const auto wk_ext0 = xa_xif_abi_st_set(
+    r,
+    "worker-kind",
+    al_list(al_sym("worker-kind"), al_sym("unchecked"), al_sym("extra"))
+  );
+  const auto wk_ext = al_cons(al_sym("abi-entry"), al_cons("rows", al_cons(xa_xif_abi_entry_wsym(wk_ext0), al_tail(al_tail(al_tail(wk_ext0))))));
   const auto items = al_list(
     al_list(al_sym("xif-meta"), r),
     al_list(al_sym("xif-sig"), "f", int64_t{1}, nullptr),
@@ -6101,6 +6170,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_cons("no-provider", (!(al_truthy(xa_xif_abi_entry_valid_p(xa_xif_abi_st_set(r, "provider", al_list(al_sym("provider"), ""))))))),
     al_cons("tampered", (!al_truthy(xa_xif_abi_entry_valid_p(bad_name)))),
     al_cons("version", (!al_truthy(xa_xif_abi_entry_valid_p(bad_abi)))),
+    al_cons("win64-v2", (!al_truthy(xa_xif_abi_entry_valid_p(bad_w64_v2)))),
+    al_cons("x64-mv5g", (!al_truthy(xa_xif_abi_entry_valid_p(bad_x64_mv)))),
+    al_cons("win64-mv7f", (!al_truthy(xa_xif_abi_entry_valid_p(bad_w64_mvf)))),
+    al_cons("wk-str", (!al_truthy(xa_xif_abi_entry_valid_p(wk_str)))),
+    al_cons("wk-extra", (!al_truthy(xa_xif_abi_entry_valid_p(wk_ext)))),
     al_cons("stale", al_equal(xa_xif_abi_entry_stale_items(items), al_list(al_head(items), al_nth(int64_t{1}, items)))),
     al_cons("no-records-eq", [&]() -> AlVal {
       const auto xs = al_list(al_list(al_sym("xif-sig"), "f", int64_t{1}, nullptr));

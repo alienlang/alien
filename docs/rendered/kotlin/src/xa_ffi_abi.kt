@@ -998,7 +998,8 @@ fun xaFfiCliObjValFlagP(a: Any?): Any? {
             "--target", "--out-obj", "--gc-size", "--lib-prefix", "--emit-header",
             "--emit-modulemap", "--minos", "--sdk-version", "--caps", "--file",
             "--aln-manifest", "--wasm-min-pages", "--wasm-max-pages",
-            "--debug-comp-dir", "--debug-src", "--debug-rt", "--debug-rt-root"
+            "--wasm-stack-size", "--debug-comp-dir", "--debug-src", "--debug-rt",
+            "--debug-rt-root"
         )
     )
 }
