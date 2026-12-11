@@ -98,6 +98,12 @@
           ((or (fx= b 47) (fx= b 63) (fx= b 35) (fx= b 92)) -1)
           (t (find-colon-before-slash s (fx+ i 1) n))))))
 
+  ;; True when `s[i..n)` contains any ASCII C0 control byte or DEL.
+  (def- has-c0-or-del? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-c0-or-del? s (fx+ i 1) n)))))
+
   ;; Classify and canonicalize URL attribute value against base-url.
   ;; Returns (cons scheme-id canonical-url): 1=http, 2=https, 3=mailto (href only!), 4=safe-relative, 0=REJECTED.
   ;; Unconditionally rejects javascript:, vbscript:, data:, blob:, file:, canvas:, and SSRF hosts!
@@ -112,7 +118,7 @@
              (let ((sch (bytes-ascii-downcase (sub cl 0 cp))))
                (cond
                  ((equal sch "mailto")
-                  (if (and allow-mailto (fx> n (fx+ cp 1))) (cons 3 cl) (cons 0 "")))
+                  (if (and allow-mailto (fx> n (fx+ cp 1)) (not (has-c0-or-del? cl 0 n))) (cons 3 cl) (cons 0 "")))
                  ((or (equal sch "http") (equal sch "https"))
                   (match (u/sec-url-parse cl (u/url-default-policy))
                     ((res/Err _) (cons 0 ""))
@@ -133,14 +139,15 @@
                   ((res/Err _) (cons 0 ""))
                   ((res/Ok su) (cons 4 (u/safeurl-canonical su))))))))))))
 
-  ;; Sanitize style="..." attribute value (rejects url(), @import, expression(), javascript:).
+  ;; Sanitize style="..." attribute value (rejects url(), image-set(), src(), @import, expression(), javascript:, comments, escapes).
   (def v16-sanitize-style-val ((raw str)) -> (res/Result str str)
     (let* ((lo (bytes-ascii-downcase (trim raw))) (n (len lo)))
       (cond
         ((fx> n 2048) (res/Err "ERR_LIMIT: style attribute > 2048 B"))
-        ((or (str-has? lo "url(" 0 n 4) (str-has? lo "@import" 0 n 7)
-             (str-has? lo "expression(" 0 n 11) (str-has? lo "javascript:" 0 n 11)
-             (str-has? lo "\\" 0 n 1))
+        ((or (str-has? lo "url(" 0 n 4) (str-has? lo "image-set(" 0 n 10)
+             (str-has? lo "src(" 0 n 4) (str-has? lo "/*" 0 n 2)
+             (str-has? lo "@import" 0 n 7) (str-has? lo "expression(" 0 n 11)
+             (str-has? lo "javascript:" 0 n 11) (str-has? lo "\\" 0 n 1))
          (res/Err "ERR_SECURITY: disallowed construct in style attribute"))
         (t (res/Ok (trim raw))))))
 
