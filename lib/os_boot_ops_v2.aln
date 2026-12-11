@@ -236,6 +236,8 @@
         ((not (fx= (m5sm/m5-roll-begin-ok pv s1 ag pg dm) 1))
          (res/Err (sys/os-err "ERR_STATE" "resumed rollover pending_gen must equal active_gen + 1")))
         ((not (fx= pg 0)) (res/Ok st))
+        ((not (fx= dm 0))
+         (res/Err (sys/os-err "ERR_STATE" "converged rollover state with pending_gen=0 must have done_mask=0")))
         (t (let ((st1 (make-credrolloverstate (CRED-POLICY-AOSPV2) t ag (fx+ ag 1) 0)))
              (if (not (funcall persist-fn st1))
                  (res/Err (sys/os-err "ERR_IO" "failed to durably persist AOSPV2 rollover pending_gen"))
