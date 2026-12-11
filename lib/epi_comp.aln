@@ -41,16 +41,24 @@
           (r/Ok (vec a0 a1 a2 a3))
           (r/Err "epi: malformed limits fields")))))
 
+  ;; Inline zero-alloc scalar helpers avoiding cross-module boxing on hot loops.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+  (defmacro maxf (a b) `(let ((x# ,a) (y# ,b)) (if (f64> x# y#) x# y#)))
+  (defmacro minf (a b) `(let ((x# ,a) (y# ,b)) (if (f64< x# y#) x# y#)))
+
   ;; An arithmetic finiteness check avoids accepting either sign of infinity.
   (def epi-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
   ;; Shared public numeric boundary check, including signed zero.
   (def epi-nonnegative? ((x f64)) -> bool
-    (and (epi-finite? x) (not (f64< x 0.0))))
+    (and (f64= (f64- x x) 0.0) (not (f64< x 0.0))))
 
   ;; Walk validated extents with no boxed lanes or intermediate allocation.
   (def- scan ((v f64-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (epi-nonnegative? (f64-vec-ref v i)) (scan v (fx+ i 1) n))))
+    (or (fx= i n)
+      (let ((x (f64-vec-ref v i)))
+        (and (fin? x) (not (f64< x 0.0)) (scan v (fx+ i 1) n)))))
 
   ;; Scans an entire packed vector after the caller has checked its work budget.
   (def epi-scan-nonnegative? ((v f64-vec)) -> bool (scan v 0 (f64-vec-len v)))
@@ -60,10 +68,13 @@
     (let* ((u (f64/ (f64* term x) (f64 k))) (z (f64+ s u)))
       (if (or (f64= s z) (fx= k 20)) z (exp-series x (fx+ k 1) u z))))
 
-  ;; Stable for small positive cumulative hazards; used by scalar and vector roots.
-  (def epi-one-minus-exp ((x f64)) -> f64
-    (if (f64< (oc/absf x) 0.125) (exp-series (f64- 0.0 x) 2 x x)
+  ;; Private unboxed 1-exp(-x) avoiding cross-module boxed epi-one-minus-exp calls in hot loops.
+  (def- one-minus-exp-u ((x f64)) -> f64
+    (if (f64< (absf x) 0.125) (exp-series (f64- 0.0 x) 2 x x)
       (f64- 1.0 (m/exp (f64- 0.0 x)))))
+
+  ;; Stable for small positive cumulative hazards; used by scalar and vector roots.
+  (def epi-one-minus-exp ((x f64)) -> f64 (one-minus-exp-u x))
 
   ;; Evaluate x-log1p(x) directly near the threshold, preserving the quadratic term.
   (def- log-gap ((x f64) (k i64) (term f64) (s f64)) -> f64
@@ -384,7 +395,7 @@
                    (f64* 0.05086379716981132 (f64-vec-ref kv 23))) (f64* -0.0419047619047619 (f64-vec-ref kv 27)))
                    (f64* 0.025 (f64-vec-ref kv 31))) h))
              (ss (f64+ ss2 (rk-q2-pos e3 (f64-vec-ref kv 3) (f64-vec-ref kv 40) atol))))
-        (if (or (and (epi-finite? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+        (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
           (f64* (f64sqrt ss) 0.5) (step-err-cold kv h)))))
 
   ;; Unrolled 4-lane advance copying yn=kv[37..40] -> y=kv[0..3] and k6=kv[28..31] -> k0=kv[4..7] in place.
@@ -463,7 +474,7 @@
   ;; Exact Dormand-Prince reject factor for beta=0, short-circuiting the clamped floor err >= 4.5^5.
   (def- rk-reject-fac ((err f64)) -> f64
     (cond
-      ((or (not (epi-finite? err)) (not (f64< err 1845.28125))) 0.2)
+      ((or (not (fin? err)) (not (f64< err 1845.28125))) 0.2)
       (t (let ((f (f64* 0.9 (inv-fifth-mid err)))) (if (f64> f 0.2) f 0.2)))))
 
   ;; Writes four raw state lanes into out[4*ti .. 4*ti+3].
@@ -748,7 +759,7 @@
   (def- residual-b ((v &f64-vec) (w &f64-vec) (rho f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) (f64- acc 0.0)
       (residual-b v w rho (fx+ i 1) n
-        (oc/maxf acc (oc/absf (f64- (f64-vec-ref w i) (f64* rho (f64-vec-ref v i))))))))
+        (maxf acc (absf (f64- (f64-vec-ref w i) (f64* rho (f64-vec-ref v i))))))))
 
   ;; Updates v[i] <- (v[i] + w[i]) / d in place with zero per-iteration allocation.
   (def- shifted-in ((v !f64-vec) (w &f64-vec) (d f64) (i i64) (n i64)) -> !f64-vec
@@ -760,9 +771,9 @@
   (def- perron-in ((k f64-vec) (v !f64-vec) (w !f64-vec) (n i64) (scale f64) (left i64)) -> (r/Result EpiPerron str)
     (let* (((w1 !f64-vec) (matvec-in k v 0 n w))
            (rho (f64-vec-sum w1)) (rad (f64* rho scale)))
-      (cond ((and (epi-finite? rad) (not (f64> (residual-b v w1 rho 0 n 0.0) (f64* 5e-16 rho))))
+      (cond ((and (fin? rad) (not (f64> (residual-b v w1 rho 0 n 0.0) (f64* 5e-16 rho))))
              (r/Ok (make-epiperron rad v)))
-        ((or (fx<= left 1) (not (epi-finite? rad))) (r/Err "ngm: Perron iteration failed to converge or overflowed"))
+        ((or (fx<= left 1) (not (fin? rad))) (r/Err "ngm: Perron iteration failed to converge or overflowed"))
         (t (let ((d (f64+ (f64-vec-sum v) rho)))
              (perron-in k (shifted-in v w1 d 0 n) w1 n scale (fx- left 1)))))))
 
@@ -1349,17 +1360,16 @@
         (and (or (not (f64< uj 40.0)) (not (f64> (oc/absf (f64-vec-ref dx j)) (f64* 1e-10 uj))))
              (step-small? dx u (fx+ j 1) n)))))
 
-  ;; Computes ey[j] = 1 - exp(-y[j]) into eybuf and checks relative convergence against cached ex[j] = 1 - exp(-x[j]).
-  ;; Eliminates 2 of 3 redundant epi-one-minus-exp sweeps per final-groups iteration (100% bit-exact).
+  ;; Computes ey[j] = 1 - exp(-y[j]) into eybuf using unboxed one-minus-exp-u (zero boxing per element).
   (def- fill-ex-check ((ex &f64-vec) (y &f64-vec) (ey !f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) ey
-      (fill-ex-check ex y (f64-vec-set ey j (epi-one-minus-exp (f64-vec-ref y j))) (fx+ j 1) n)))
+      (fill-ex-check ex y (f64-vec-set ey j (one-minus-exp-u (f64-vec-ref y j))) (fx+ j 1) n)))
 
   ;; Checks relative convergence between precomputed ex[j] = 1-exp(-x[j]) and ey[j] = 1-exp(-y[j]).
   (def- ex-close? ((ex &f64-vec) (ey &f64-vec) (j i64) (n i64)) -> bool
     (or (fx>= j n)
       (let ((a (f64-vec-ref ex j)) (b (f64-vec-ref ey j)))
-        (and (not (f64> (oc/absf (f64- a b)) (f64* 4e-16 b))) (ex-close? ex ey (fx+ j 1) n)))))
+        (and (not (f64> (absf (f64- a b)) (f64* 4e-16 b))) (ex-close? ex ey (fx+ j 1) n)))))
 
   ;; Builds attacks a[j] = i0[j] + s[j] * ex[j] in place reusing precomputed ex[j] = 1 - exp(-x[j]).
   (def- attacks-ex ((s f64-vec) (i0 f64-vec) (ex &f64-vec) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
