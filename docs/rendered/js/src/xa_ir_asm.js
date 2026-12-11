@@ -1279,26 +1279,27 @@ function xaRtActShaKList() {
 
 /**
  * Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
- * Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+ * Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
+ * xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
+ * Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
  */
 function xaRtActEmitShaniGroupOnto(g, acc) {
   const m0 = (3n + (g & 3n));
   const m1 = (3n + ((g + 1n) & 3n));
   const m3 = (3n + ((g + 3n) & 3n));
   const koff = (g * 16n);
-  const a1 = ((g < 4n) ? xaAsm(acc, movdquXm(m0, 6n, koff), pshufbXx(m0, 8n)) : acc);
-  const a2 = xaAsm(a1, movdquXm(0n, 8n, koff), padddXx(0n, m0), sha256rnds2Xx(2n, 1n));
+  const a2 = (
+    (g < 4n)
+      ? xaAsm(acc, movdqaXx(0n, (11n + g)), padddXx(0n, m0), sha256rnds2Xx(2n, 1n), pshufdXxi(0n, 0n, 14n))
+      : xaAsm(acc, movdquXm(0n, 8n, koff), padddXx(0n, m0), sha256rnds2Xx(2n, 1n), pshufdXxi(0n, 0n, 14n))
+  );
   const a3 = (
     ((g >= 3n) && (g <= 14n))
       ? xaAsm(a2, movdqaXx(7n, m0), palignrXxi(7n, m3, 4n), padddXx(m1, 7n), sha256msg2Xx(m1, m0))
       : a2
   );
-  const a4 = xaAsm(a3, pshufdXxi(0n, 0n, 14n), sha256rnds2Xx(1n, 2n));
-  if (((g >= 1n) && (g <= 12n))) {
-    return xaAsm(a4, sha256msg1Xx(m3, m0));
-  } else {
-    return a4;
-  }
+  const a4 = (((g >= 1n) && (g <= 12n)) ? xaAsm(a3, sha256msg1Xx(m3, m0)) : a3);
+  return xaAsm(a4, sha256rnds2Xx(1n, 2n));
 }
 
 /** Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63). */
@@ -1311,11 +1312,12 @@ function xaRtActEmitShaniGroupsLoop(g, acc) {
 }
 
 /**
- * Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
- * Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+ * Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
+ * saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
+ * and accumulates back into xmm1/xmm2. Preserves GPRs, xmm8, and xmm11..xmm14; clobbers xmm0, xmm3..7, xmm9..10.
  */
 function xaRtActEmitShani64roundsOnto(acc) {
-  const __th_1 = xaAsm(acc, movdqaXx(9n, 1n), movdqaXx(10n, 2n));
+  const __th_1 = xaAsm(acc, movdquXm(3n, 6n, 0n), movdquXm(4n, 6n, 16n), movdquXm(5n, 6n, 32n), movdquXm(6n, 6n, 48n), pshufbXx(3n, 8n), pshufbXx(4n, 8n), pshufbXx(5n, 8n), pshufbXx(6n, 8n), movdqaXx(9n, 1n), movdqaXx(10n, 2n));
   const __th_2 = xaRtActEmitShaniGroupsLoop(0n, __th_1);
   const __th_3 = xaOp2("paddd-xx", 1n, 9n, __th_2);
   return xaOp2("paddd-xx", 2n, 10n, __th_3);
@@ -1347,7 +1349,7 @@ function xaRtCrc32cHwOnto(acc) {
  * (SSE4.2) is set and `ALIEN_NO_SSE42=1` is absent from the environment, else to 2 (portable CRC32C loop). Keeps rbx.
  */
 function xaRtCrc32cDetectOnto(acc) {
-  return xaAsm(acc, label("m4b_detect_sse42"), push(3n), movRi(0n, 1n), xorRr(1n, 1n), cpuid(), pop(3n), movRi(0n, 2n), testRi(1n, 1048576n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_set"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_env_key"), movRi(11n, 15n), label(".Lrt_sse42_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_env_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), movRi(0n, 2n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), movRi(0n, 1n), testRi(1n, 2n), jcc("e", ".Lrt_sse42_store"), movRi(0n, 3n), movRr(10n, 1n), andRi(10n, 402653184n), cmpRi(10n, 402653184n), jcc("ne", ".Lrt_sse42_store"), movRrip(8n, "rt_has_sse42"), cmpRi(8n, 4n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_vpchk"), label(".Lrt_sse42_noavx_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_vpchk"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_noavx_key"), movRi(11n, 14n), label(".Lrt_sse42_noavx_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_noavx_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_noavx_cmp"), label(".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_noavx_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_cap3"), jmp(".Lrt_sse42_noavx_lp"), label(".Lrt_sse42_cap3"), movRi(0n, 3n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_vpchk"), push(3n), movRi(0n, 0n), cpuid(), cmpRi(0n, 7n), jcc("b", ".Lrt_sse42_novp"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_sse42_novp"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_sse42_novp"), testRi(1n, 1024n), jcc("e", ".Lrt_sse42_novp"), pop(3n), movRi(0n, 7n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_novp"), pop(3n), movRi(0n, 3n), label(".Lrt_sse42_store"), movRipr("rt_has_sse42", 0n), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="), label(".Lrt_sse42_noavx_key"), ascii("ALIEN_NO_AVX2="));
+  return xaAsm(acc, label("m4b_detect_sse42"), push(3n), movRi(0n, 1n), xorRr(1n, 1n), cpuid(), pop(3n), movRi(0n, 2n), testRi(1n, 1048576n), jcc("e", ".Lrt_sse42_store"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_set"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_env_key"), movRi(11n, 15n), label(".Lrt_sse42_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_env_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), movRi(0n, 2n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), movRi(0n, 1n), testRi(1n, 2n), jcc("e", ".Lrt_sse42_store"), movRi(0n, 3n), movRr(10n, 1n), andRi(10n, 402653184n), cmpRi(10n, 402653184n), jcc("ne", ".Lrt_sse42_store"), movRrip(8n, "rt_has_sse42"), testRi(8n, 8n), jcc("ne", ".Lrt_sse42_cap3_sticky"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lrt_sse42_vpchk"), label(".Lrt_sse42_noavx_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lrt_sse42_vpchk"), addRi(8n, 8n), leaRip(10n, ".Lrt_sse42_noavx_key"), movRi(11n, 14n), label(".Lrt_sse42_noavx_cmp"), cmpRi(11n, 0n), jcc("e", ".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lrt_sse42_noavx_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lrt_sse42_noavx_cmp"), label(".Lrt_sse42_noavx_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lrt_sse42_noavx_lp"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lrt_sse42_cap3"), jmp(".Lrt_sse42_noavx_lp"), label(".Lrt_sse42_cap3"), movRi(0n, 3n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_vpchk"), push(3n), movRi(0n, 0n), cpuid(), cmpRi(0n, 7n), jcc("b", ".Lrt_sse42_novp"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_sse42_novp"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_sse42_novp"), testRi(1n, 1024n), jcc("e", ".Lrt_sse42_novp"), pop(3n), movRi(0n, 7n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_novp"), pop(3n), movRi(0n, 3n), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_cap3_sticky"), movRi(0n, 11n), label(".Lrt_sse42_store"), movRipr("rt_has_sse42", 0n), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="), label(".Lrt_sse42_noavx_key"), ascii("ALIEN_NO_AVX2="));
 }
 
 /**

@@ -291,7 +291,7 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                             "if",
                             ["!=", "no_sse", 0],
                             ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 2],
-                            ["if", ["!=", "no_avx", 0], ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 4]]
+                            ["if", ["!=", "no_avx", 0], ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 8]]
                         ],
                         [
                             "if",

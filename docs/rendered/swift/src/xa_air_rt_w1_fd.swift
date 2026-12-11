@@ -818,11 +818,7 @@ func xaAirRtW1fCrc32cRawRoutine() -> Any? {
         [
             "let",
             [["f", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0]]],
-            [
-                "if",
-                ["or", ["==", "f", 0], ["==", "f", 4]],
-                ["set!", "f", ["call", "rt_crc32c_hw", 0, 0, -1]]
-            ],
+            ["if", ["==", ["and", "f", 3], 0], ["set!", "f", ["call", "rt_crc32c_hw", 0, 0, -1]]],
             [
                 "if",
                 ["!=", ["and", "f", 1], 0],
