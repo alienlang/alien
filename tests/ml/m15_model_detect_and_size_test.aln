@@ -252,7 +252,7 @@
          (_mk (sh/write-atomic (sh/path-join d "Makefile") "all:\n" 420))
          (names (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_attn.h" "rt_cuda_flash_attn.h"
                       "rt_cuda_jagged_bmm_attn.h" "rt_cuda_conv1d_direct.h" "rt_cuda_nvfp4.h" "rt_cuda_serve_ext.h"
-                      "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h")))
+                      "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h" "rt_cuda_flash_det.h")))
     (write-headers! ml names drop)
     (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h")
                      (if big (s/repeat "    \"ld.global.u32 %r1, [%rd1];\\n\"\n" 7000) "/* .version 8.0 */\n") 420)))
@@ -420,7 +420,7 @@
            (_p (write-plain-headers! ml
                  (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_attn.h" "rt_cuda_flash_attn.h"
                        "rt_cuda_jagged_bmm_attn.h" "rt_cuda_conv1d_direct.h" "rt_cuda_nvfp4.h" "rt_cuda_serve_ext.h"
-                       "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h")))
+                       "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h" "rt_cuda_flash_det.h")))
            (_c1 (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h") "  \"not ptx\" /* .version 8.0 \"quoted\" */\n" 420))
            (r-cmt (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
            (_c2 (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h") "static const char *p = \".version 8.0\\n\";\n" 420))
