@@ -353,9 +353,11 @@
                   ((and (not is2) (fx= vvvv 0) (fx= rx-r 0) (fx= rx-x 0) (fx= rx-b 0) (fx= w 0))
                    (res/Ok (mk-insn off 4 (OP-VZEROUPPER) t t -1 -1 -1 0 -1 0 0 -1 opc)))
                   (t (res/Err (cat "x64_dec: malformed vzeroupper at " (str off))))))
-               ;; `#UD` guards for VEX instructions requiring `vvvv == 0` (`vbroadcastss/d`, `vpermilps`, `vextractf128`)
+               ;; `#UD` guards for 256-bit VEX ops requiring `vvvv == 0` (`vmov*`, `vsqrt*`, `vbroadcast*`, `vpermilps`, `vextractf128`)
                ((and (fx= vl 1) (not (fx= vvvv 0))
-                     (or (and (fx= mp 2) (or (fx= opc 24) (fx= opc 88)))
+                     (or (and (fx= mp 1) (or (fx= opc 16) (fx= opc 17) (fx= opc 40) (fx= opc 41)
+                                             (fx= opc 81) (fx= opc 111) (fx= opc 127)))
+                         (and (fx= mp 2) (or (fx= opc 24) (fx= opc 88)))
                          (and (fx= mp 3) (or (fx= opc 4) (fx= opc 25)))))
                 (res/Err (cat "x64_dec: non-zero vvvv (#UD) on 256-bit VEX op at " (str off))))
                (t

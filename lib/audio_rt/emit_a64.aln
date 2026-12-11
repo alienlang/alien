@@ -975,6 +975,27 @@
         (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
         nil)))
 
+  ;; True when any channel in `cs` reads input port `c`.
+  (def- cas-has-in-port-p ((cs (list opt/CascadeChan)) (c i64)) -> bool
+    (cond
+      ((null cs) nil)
+      ((fx= (opt/cc-in-port (car cs)) c) t)
+      (t (cas-has-in-port-p (cdr cs) c))))
+
+  ;; Record `io_in[c][w25]` -> `hist[c][w1]` for any input channel `c < ci` not covered by `cs` (`hw > 0`).
+  (def- emit-a64-cas-hist-missing ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan))
+                                   (hoff i64) (hw i64) (c i64) (ci i64)) -> buf/A64Buf
+    (cond
+      ((or (fx<= hw 0) (fx>= c ci)) b)
+      ((cas-has-in-port-p cs c) (emit-a64-cas-hist-missing b p cs hoff hw (fx+ c 1) ci))
+      (t
+       (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+              (io-in (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* c maxf) 4)))
+              (ho (fx+ hoff (fx* (fx* c hw) 4)))
+              (b1 (buf/buf-emit (buf/b-add-off b 16 19 io-in 16) (enc/enc-ldr-fp-reg 4 0 16 17)))
+              (b2 (buf/buf-emit (buf/b-add-off b1 16 19 ho 16) (enc/enc-str-fp-reg 4 0 16 15))))
+         (emit-a64-cas-hist-missing b2 p cs hoff hw (fx+ c 1) ci)))))
+
   ;; Load `io_in[ip][w25]` -> `io_out[op][w25]` (and optional `hist[ip][w1]` when `hw > 0` and `ip < ci`),
   ;; reusing precomputed `x17 = w25 << 2`, `x15 = w1 << 2`, and hoisted channel base registers in `bmap`.
   (def- emit-a64-cas-seed-chans ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan))
@@ -1437,7 +1458,8 @@
            (b7 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b6 l-sd) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-sdd))
            (b7a (buf/buf-emit b7 (enc/enc-lsl-imm 1 17 25 2)))
            (b7b (if (fx<= hw 0) b7a (buf/buf-emit b7a (enc/enc-lsl-imm 1 15 1 2))))
-           (b8 (emit-a64-cas-seed-chans b7b p chans hoff hw ci (cdr shp)))
+           (b8a (emit-a64-cas-seed-chans b7b p chans hoff hw ci (cdr shp)))
+           (b8 (emit-a64-cas-hist-missing b8a p chans hoff hw 0 ci))
            (b9 (if (fx<= hw 0) b8
                  (emit-and-mask-w (buf/buf-emit b8 (enc/enc-add-imm 0 1 1 1 0)) 1 (fx- hw 1) 2)))
            (b10 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b9 (enc/enc-add-imm 0 25 25 1 0)) l-sd) l-sdd))

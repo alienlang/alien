@@ -42,24 +42,77 @@
       ((ir/IMask _ a) (ix-free-of-p a vn))
       ((ir/IClamp _ _ a) (ix-free-of-p a vn))))
 
-  ;; Rewrite contiguous `4 * vn + c` (or `c + 4 * vn` or `4 * vn`) into `8 * vn + c`, or return `nil` if non-contiguous.
-  (def- rewrite-vec8-ix ((ix ir/IExpr) (vn str)) -> (? ir/IExpr)
+  ;; Rewrite strictly linear `4 * vn + c` (`c >= 0`) into `(8 * vn + c . c)`, rejecting loop-invariant or strided indices.
+  (def- rewrite-vec8-ix-lin ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr i64))
+    (if (equal vn "") nil
+      (match ix
+        ((ir/IMulc 4 (ir/IVar nm))
+         (if (equal nm vn) (cons (ir/IMulc 8 (ir/IVar vn)) 0) nil))
+        ((ir/IAdd (ir/IMulc 4 (ir/IVar nm)) (ir/IConst c))
+         (if (and (equal nm vn) (fx>= c 0)) (cons (ir/IAdd (ir/IMulc 8 (ir/IVar vn)) (ir/IConst c)) c) nil))
+        ((ir/IAdd (ir/IConst c) (ir/IMulc 4 (ir/IVar nm)))
+         (if (and (equal nm vn) (fx>= c 0)) (cons (ir/IAdd (ir/IConst c) (ir/IMulc 8 (ir/IVar vn))) c) nil))
+        (_ nil))))
+
+  ;; Collect `(region . offset)` pairs for all `XLoad`s in `e` (`offset = -1` marks scalar `TF32` invariant load).
+  (def- collect-expr-loads ((e ir/Expr) (vn str) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (match e
+      ((ir/XLoad ty rn ix)
+        (if (equal ty (ir/TF32))
+          (cons (cons rn -1) acc)
+          (if-some (pr (rewrite-vec8-ix-lin ix vn))
+            (cons (cons rn (cdr pr)) acc)
+            (cons (cons rn -1) acc))))
+      ((ir/XFBin _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
+      ((ir/XFUn _ _ a) (collect-expr-loads a vn acc))
+      ((ir/XFma _ a b c) (collect-expr-loads c vn (collect-expr-loads b vn (collect-expr-loads a vn acc))))
+      ((ir/XFCmp _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
+      ((ir/XSelect _ m a b) (collect-expr-loads b vn (collect-expr-loads a vn (collect-expr-loads m vn acc))))
+      ((ir/XGuard _ a r) (collect-expr-loads r vn (collect-expr-loads a vn acc)))
+      ((ir/XSplat _ a) (collect-expr-loads a vn acc))
+      (_ acc)))
+
+  ;; Collect `(writes . all-accesses)` across `ss` as `(region . base-offset)` pairs for loop-carried dependence checking.
+  (def- collect-stmts-mem ((ss (list ir/Stmt)) (vn str) (wrs (list (pair str i64))) (all (list (pair str i64))))
+      -> (pair (list (pair str i64)) (list (pair str i64)))
+    (if (null ss) (cons wrs all)
+      (match (car ss)
+        ((ir/SLet _ _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
+        ((ir/SSet _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
+        ((ir/SStore _ rn ix v)
+         (let* ((c (if-some (pr (rewrite-vec8-ix-lin ix vn)) (cdr pr) -1))
+                (w1 (cons (cons rn c) wrs))
+                (a1 (collect-expr-loads v vn (cons (cons rn c) all))))
+           (collect-stmts-mem (cdr ss) vn w1 a1)))
+        ((ir/SOut _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
+        (_ (collect-stmts-mem (cdr ss) vn wrs all)))))
+
+  ;; True when `(rn . cw)` has no cross-iteration overlap with any `(rn2 . ca)` in `all` across `n` 4-lane trips.
+  (def- write-indep-of-all-p ((rn str) (cw i64) (span i64) (all (list (pair str i64)))) -> bool
     (cond
-      ((ix-free-of-p ix vn) ix)
-      (t (match ix
-           ((ir/IMulc 4 (ir/IVar nm))
-            (if (equal nm vn) (ir/IMulc 8 (ir/IVar vn)) nil))
-           ((ir/IAdd (ir/IMulc 4 (ir/IVar nm)) (ir/IConst c))
-            (if (and (equal nm vn) (fx>= c 0)) (ir/IAdd (ir/IMulc 8 (ir/IVar vn)) (ir/IConst c)) nil))
-           ((ir/IAdd (ir/IConst c) (ir/IMulc 4 (ir/IVar nm)))
-            (if (and (equal nm vn) (fx>= c 0)) (ir/IAdd (ir/IConst c) (ir/IMulc 8 (ir/IVar vn))) nil))
-           (_ nil)))))
+      ((null all) t)
+      ((not (equal rn (car (car all)))) (write-indep-of-all-p rn cw span (cdr all)))
+      (t (let ((ca (cdr (car all))))
+           (if (or (fx< cw 0) (fx< ca 0))
+             nil
+             (let ((diff (if (fx>= cw ca) (fx- cw ca) (fx- ca cw))))
+               (and (or (fx= diff 0) (fx>= diff span))
+                    (write-indep-of-all-p rn cw span (cdr all)))))))))
+
+  ;; True when every write in `wrs` is loop-carried-dependence-free against `all` across `n` 4-lane iterations.
+  (def- mem-dep-free-p ((wrs (list (pair str i64))) (all (list (pair str i64))) (span i64)) -> bool
+    (cond
+      ((null wrs) t)
+      ((write-indep-of-all-p (car (car wrs)) (cdr (car wrs)) span all)
+       (mem-dep-free-p (cdr wrs) all span))
+      (t nil)))
 
   ;; True when `ty` is a widenable 32-bit lane type (`TF32x4` or `TMask4`) or scalar float/mask invariant.
   (def- v8-ok-ty-p ((ty ir/Ty)) -> bool
     (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TF32))))
 
   ;; Rewrite expression `e` inside a widened `vn` loop (`4 * vn` -> `8 * vn`), rejecting unsupported ops/uses of `vn`.
+  ;; Vector `XLoad` (`TF32x4`/`TMask4`) requires strictly linear `4 * vn + c` indexing (never loop-invariant 16B loads!).
   (def- rewrite-vec8-expr ((e ir/Expr) (vn str) (forbid (map str bool))) -> (? ir/Expr)
     (match e
       ((ir/XF32 _) e)
@@ -69,10 +122,13 @@
           e))
       ((ir/XIn _) e)
       ((ir/XLoad ty rn ix)
-       (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))
-                    (and (equal ty (ir/TF32)) (ix-free-of-p ix vn))))
-         nil
-         (if-some (ix1 (rewrite-vec8-ix ix vn)) (ir/XLoad ty rn ix1) nil)))
+        (cond
+          ((and (equal ty (ir/TF32)) (ix-free-of-p ix vn)) e)
+          ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
+           (if-some (pr (rewrite-vec8-ix-lin ix vn))
+             (ir/XLoad ty rn (car pr))
+             nil))
+          (t nil)))
       ((ir/XFBin op ty a b)
         (if (not (v8-ok-ty-p ty))
           nil
@@ -134,35 +190,40 @@
       ((ir/XHadd (ir/TF32x4) (ir/XVar v0)) (not (equal v0 vn)))
       (_ nil)))
 
-  ;; Rewrite statement list `ss` for YMM SFI (`allow-out=t` permits supported `SOut` reductions).
-  (def- rewrite-sfi-stmts ((ss (list ir/Stmt)) (vn str) (allow-out bool) (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+  ;; Rewrite statement list `ss` for YMM SFI (`allow-out=t` permits at most one supported `SOut` per port).
+  (def- rewrite-sfi-stmts ((ss (list ir/Stmt)) (vn str) (allow-out bool) (seen-pts (list i64)) (acc (list ir/Stmt)))
+      -> (? (list ir/Stmt))
     (if (null ss) (reverse acc)
       (match (car ss)
         ((ir/SLet nm ty e)
          (if (or (equal nm vn) (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))) nil
            (if-some (e1 (rewrite-vec8-expr e vn (map)))
-             (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SLet nm ty e1) acc)) nil)))
+             (rewrite-sfi-stmts (cdr ss) vn allow-out seen-pts (cons (ir/SLet nm ty e1) acc)) nil)))
         ((ir/SSet nm e)
          (if (equal nm vn) nil
            (if-some (e1 (rewrite-vec8-expr e vn (map)))
-             (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SSet nm e1) acc)) nil)))
+             (rewrite-sfi-stmts (cdr ss) vn allow-out seen-pts (cons (ir/SSet nm e1) acc)) nil)))
         ((ir/SStore ty rn ix v)
          (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
-           (if-some (ix1 (rewrite-vec8-ix ix vn))
+           (if-some (pr (rewrite-vec8-ix-lin ix vn))
              (if-some (v1 (rewrite-vec8-expr v vn (map)))
-               (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SStore ty rn ix1 v1) acc)) nil) nil)))
+               (rewrite-sfi-stmts (cdr ss) vn allow-out seen-pts (cons (ir/SStore ty rn (car pr) v1) acc)) nil) nil)))
         ((ir/SOut pt e)
-         (if (and allow-out (sfi-ymm-out-ok-p e vn))
-           (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SOut pt e) acc))
+         (if (and allow-out (null (member pt seen-pts)) (sfi-ymm-out-ok-p e vn))
+           (rewrite-sfi-stmts (cdr ss) vn allow-out (cons pt seen-pts) (cons (ir/SOut pt e) acc))
            nil))
         (_ nil))))
 
-  ;; Check that every `SLet` in `hoist` has widenable float/vector type (no `TI32x4`/`TF64x2`/`TI16x8` conflicts).
+  ;; Check that every `SLet` in `hoist` is YMM-safe: scalar `TF32`/`TI32` or uniform splat/lane-wise `TF32x4`/`TMask4`
+  ;; (no non-splat 16B `XLoad TF32x4`, `XInsert`, or `TI32x4`/`TF64x2`/`TI16x8` conflicts).
   (def- hoist-v8-ok-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) t
       (match (car ss)
-        ((ir/SLet _ ty _)
-         (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TI32)))
+        ((ir/SLet _ ty e)
+         (and (cond
+                ((or (equal ty (ir/TF32)) (equal ty (ir/TI32))) t)
+                ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))) (not (null (rewrite-vec8-expr e "" (map)))))
+                (t nil))
               (hoist-v8-ok-p (cdr ss))))
         (_ nil))))
 
@@ -181,11 +242,15 @@
 
   ;; Try widening an even-trip `SForInterPlan` (e.g. W3 `synth64`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
   (def sfi-widen-ymm ((hoist (list ir/Stmt)) (plan opt/SForInterPlan)) -> (? YmmSfi)
-    (let ((n (opt/sfi-n plan)) (vn (opt/sfi-vn plan)))
-      (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (hoist-v8-ok-p hoist))) nil
-        (if-some (vgh1 (rewrite-sfi-stmts (opt/sfi-vg-hoist plan) vn nil nil))
-          (if-some (frb1 (rewrite-sfi-stmts (opt/sfi-fr-body plan) vn t nil))
-            (if-some (vgf1 (rewrite-sfi-stmts (opt/sfi-vg-flush plan) vn nil nil))
+    (let* ((n (opt/sfi-n plan)) (vn (opt/sfi-vn plan))
+           (vgh (opt/sfi-vg-hoist plan)) (frb (opt/sfi-fr-body plan)) (vgf (opt/sfi-vg-flush plan))
+           (mem (collect-stmts-mem (append vgh (append frb vgf)) vn nil nil)))
+      (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (hoist-v8-ok-p hoist))
+              (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
+        nil
+        (if-some (vgh1 (rewrite-sfi-stmts vgh vn nil nil nil))
+          (if-some (frb1 (rewrite-sfi-stmts frb vn t nil nil))
+            (if-some (vgf1 (rewrite-sfi-stmts vgf vn nil nil nil))
               (make-YmmSfi (fxshr n 1) vgh1 frb1 vgf1)
               nil)
             nil)
@@ -200,12 +265,15 @@
         ((ir/SLet nm (ir/TF32x4) _) (collect-outer-v4s (cdr ss) (map-put acc nm t)))
         (_ (collect-outer-v4s (cdr ss) acc)))))
 
-  ;; Collect `SSet acc (FAdd TF32x4 (XVar acc) term)` outer accumulators inside `lbody`.
+  ;; Collect `SSet acc (FAdd TF32x4 (XVar acc) term)` outer accumulators inside `lbody` (at most one `SSet` per
+  ;; accumulator and zero inner `SLet` shadowing of outer `TF32x4` names to preserve exact 0-ULP reduction order).
   (def- scan-loop-accums ((ss (list ir/Stmt)) (outer (map str bool)) (acc (map str bool))) -> (? (map str bool))
     (if (null ss) acc
       (match (car ss)
+        ((ir/SLet nm _ _)
+         (if (or (map-get outer nm) nil) nil (scan-loop-accums (cdr ss) outer acc)))
         ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar nm2) _))
-         (if (and (equal nm nm2) (or (map-get outer nm) nil))
+         (if (and (equal nm nm2) (or (map-get outer nm) nil) (not (or (map-get acc nm) nil)))
            (scan-loop-accums (cdr ss) outer (map-put acc nm t))
            nil))
         ((ir/SSet _ _) nil)
@@ -226,9 +294,9 @@
                                  (cons (ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar nm) t1)) acc)) nil)))
         ((ir/SStore ty rn ix v)
          (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
-           (if-some (ix1 (rewrite-vec8-ix ix vn))
+           (if-some (pr (rewrite-vec8-ix-lin ix vn))
              (if-some (v1 (rewrite-vec8-expr v vn accums))
-               (rewrite-frame-loop (cdr ss) vn accums (cons (ir/SStore ty rn ix1 v1) acc)) nil) nil)))
+               (rewrite-frame-loop (cdr ss) vn accums (cons (ir/SStore ty rn (car pr) v1) acc)) nil) nil)))
         (_ nil))))
 
   ;; Check tail statements after the widened `SFor`: only `SOut pt (XHadd TF32x4 (XVar acc))` or scalar ops on `accums`.
@@ -239,7 +307,7 @@
          (and (or (map-get accums nm) nil) (tail-v8-ok-p (cdr ss) accums)))
         (_ nil))))
 
-  ;; Check pre-loop statements are simple scalar/splat `SLet`s (no `SFor`/`SIf`/`SStore`/`XLoad` of non-param).
+  ;; Check pre-loop statements are simple scalar/splat `SLet`s (no `SFor`/`SIf`/`SStore`/vector `XLoad`).
   (def- pre-v8-ok-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) t
       (match (car ss)
@@ -262,17 +330,20 @@
         (let ((pre (car sp)) (sf (car (cdr sp))) (post (cdr (cdr sp))))
           (match sf
             ((ir/SFor vn n lbody)
-             (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (pre-v8-ok-p pre))) nil
-               (let ((outer (collect-outer-v4s pre (map))))
-                 (if-some (accums (scan-loop-accums lbody outer (map)))
-                   (if (not (tail-v8-ok-p post accums)) nil
-                     (if-some (lb1 (rewrite-frame-loop lbody vn accums nil))
-                       (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
-                              (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
-                                                 (ir/step-ins st) (ir/step-outs st) body1)))
-                         (cons st1 accums))
-                       nil))
-                   nil))))
+             (let ((mem (collect-stmts-mem lbody vn nil nil)))
+               (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (pre-v8-ok-p pre))
+                       (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
+                 nil
+                 (let ((outer (collect-outer-v4s pre (map))))
+                   (if-some (accums (scan-loop-accums lbody outer (map)))
+                     (if (not (tail-v8-ok-p post accums)) nil
+                       (if-some (lb1 (rewrite-frame-loop lbody vn accums nil))
+                         (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
+                                (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
+                                                   (ir/step-ins st) (ir/step-outs st) body1)))
+                           (cons st1 accums))
+                         nil))
+                     nil)))))
             (_ nil)))
         nil)))
 

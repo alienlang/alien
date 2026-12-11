@@ -463,31 +463,40 @@
   (def- audit-direct-relocs ((rels (list od/DecReloc)) (rip-map (map i64 dec/DecInsn))
                              (win-map (map i64 (pair (? dec/DecInsn) (pair (? dec/DecInsn) (pair (? dec/DecInsn) (? dec/DecInsn))))))
                              (ro-map (map str oe/ObjSym)) (ro-idx i64) (seen (list i64)) (errs (list str))) -> (list str)
-    (if (null rels) errs
+    (if (null rels)
+      errs
       (let* ((r (car rels))
              (off (od/decreloc-off r))
              (rt (od/decreloc-rtype r))
              (ad (od/decreloc-addend r))
              (snm (od/decreloc-sym-name r))
              (ins (map-get rip-map off))
-             (e (cond
-                  ((not (null (member off seen))) (cat "x64_audit: duplicate relocation at " (str off)))
-                  ((not (fx= rt (oe/R-X86-64-PC32))) (cat "x64_audit: forbidden reloc type " (str rt) " at " (str off)))
-                  ((not (fx= (od/decreloc-sym-shndx r) ro-idx))
-                   (cat "x64_audit: relocation must target .rodata, got " snm))
-                  ((null (map-get ro-map snm)) (cat "x64_audit: relocation targets uncertified symbol " snm))
-                  ((null ins) (cat "x64_audit: relocation not on decoded RIP disp32 at " (str off)))
-                  (t
-                   (let* ((want-ad (fx- off (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins))))
-                          (w (map-get win-map (dec/decinsn-off ins))))
-                     (if (not (fx= ad want-ad))
-                       (cat "x64_audit: wrong R_X86_64_PC32 addend at " (str off) " (got " (str ad) ", want " (str want-ad) ")")
+             (e
+               (cond
+                 ((not (null (member off seen))) (cat "x64_audit: duplicate relocation at " (str off)))
+                 ((not (fx= rt (oe/R-X86-64-PC32))) (cat "x64_audit: forbidden reloc type " (str rt) " at " (str off)))
+                 ((not (fx= (od/decreloc-sym-shndx r) ro-idx))
+                  (cat "x64_audit: relocation must target .rodata, got " snm))
+                 ((null (map-get ro-map snm)) (cat "x64_audit: relocation targets uncertified symbol " snm))
+                 ((null ins) (cat "x64_audit: relocation not on decoded RIP disp32 at " (str off)))
+                 (t
+                  (let* ((want-ad (fx- off (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins))))
+                         (w (map-get win-map (dec/decinsn-off ins))))
+                    (cond
+                      ((not (fx= ad want-ad))
+                       (cat "x64_audit: wrong R_X86_64_PC32 addend at " (str off) " (got " (str ad) ", want " (str want-ad) ")"))
+                      ((and (aligned-ymm-mem-p ins)
+                         (if-some (sy (map-get ro-map snm))
+                           (not (fx= (fxand (oe/objsym-offset sy) 31) 0))
+                           t))
+                       (cat "x64_audit: aligned 32B YMM RIP load from unaligned symbol " snm))
+                      (t
                        (check-reloc-sym-binding ins snm
                                                 (if (null w) nil (car w))
                                                 (if (null w) nil (car (cdr w)))
                                                 (if (null w) nil (car (cdr (cdr w))))
                                                 (if (null w) nil (cdr (cdr (cdr w))))
-                                                ro-map)))))))
+                                                ro-map))))))))
         (audit-direct-relocs (cdr rels) rip-map win-map ro-map ro-idx (cons off seen) (add-err errs e)))))
 
   ;; Verify every decoded RIP-relative instruction in direct `.text` carries a matching relocation!
@@ -743,8 +752,36 @@
                  (and (fx= op (dec/OP-VCVT)) (fx= opc 42))
                  (and (fx= op (dec/OP-VSHUF)) (or (fx= opc 196) (fx= opc 34))))))))
 
+  ;; True when `i` is a 32-byte aligned YMM memory op (`vmovaps`/`vmovapd`/`vmovdqa`) requiring 32-byte alignment (`#GP` otherwise).
+  (def- aligned-ymm-mem-p ((i dec/DecInsn)) -> bool
+    (and (dec/decinsn-has-mem i) (fx= (dec/decinsn-op i) (dec/OP-VMOV)) (fx= (dec/decinsn-width i) 32)
+         (let ((opc (dec/decinsn-subop i)) (pp (dec/decinsn-cc i)))
+           (or (fx= opc 40) (fx= opc 41) (and (fx= pp 1) (or (fx= opc 111) (fx= opc 127)))))))
+
+  ;; Audit pinned `xmm14/15` vs YMM width consistency: if `Lx64_abs_f32`/`Lx64_span_f32` are pinned with 16-byte
+  ;; `vmovdqa`, reject any 32-byte YMM instruction in `insns` reading `ymm14`/`ymm15` (upper 128b would be zeroed!).
+  (def- audit-ymm-pin-loop ((nm str) (insns (list dec/DecInsn)) (rel-map (map i64 od/DecReloc))
+                            (pin16 bool) (ymm-rd-pin bool)) -> (list str)
+    (if (null insns)
+      (if (and pin16 ymm-rd-pin)
+        (list (cat "x64_audit: 16B pinned xmm14/15 read by 32B YMM op in " nm " (upper 128b zeroed)"))
+        nil)
+      (let* ((i (car insns))
+             (op (dec/decinsn-op i))
+             (wd (dec/decinsn-width i))
+             (r (if (and (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-base i) -2))
+                  (map-get rel-map (dec/decinsn-disp-off i)) nil))
+             (snm (if (null r) "" (od/decreloc-sym-name r)))
+             (is-p16 (and (fx= op (dec/OP-VMOV)) (fx= wd 16)
+                          (or (and (equal snm "Lx64_abs_f32") (fx= (dec/decinsn-dst i) 14))
+                              (and (equal snm "Lx64_span_f32") (fx= (dec/decinsn-dst i) 15)))))
+             (s1 (dec/decinsn-src1 i)) (s2 (dec/decinsn-src2 i))
+             (is-yrd (and (fx= wd 32) (dec/decinsn-is-vex i)
+                          (or (fx= s1 14) (fx= s1 15) (fx= s2 14) (fx= s2 15)))))
+        (audit-ymm-pin-loop nm (cdr insns) rel-map (or pin16 is-p16) (or ymm-rd-pin is-yrd)))))
+
   ;; Full stack safety audit (M5):
-  ;; - Rejects `[rsp - k]` red-zone, `lea` through `rsp`, and out-of-frame `[rsp + d]`.
+  ;; - Rejects `[rsp - k]` red-zone, `lea` through `rsp`, aligned 32B YMM `[rsp + d]` (`#GP` on 16B ABI stack), and OOB `[rsp + d]`.
   ;; - Rejects writes into protected `[rsp + 0..47]` outside prologue/`vstmxcsr@40`.
   ;; - Rejects ANY memory access through `rbp` (`mem-base == 5` or `mem-idx == 5`) and ANY SIB-indexed stack access.
   ;; - Rejects ANY mid-body `push`/`pop`, writes to `rsp`/`rbp`, or reads of `rsp`/`rbp` outside prologue/epilogue!
@@ -797,6 +834,8 @@
                        ((not (fx= (dec/decinsn-mem-idx i) -1))
                         (cat "x64_audit: forbidden SIB-indexed [rsp+idx*s] stack access in " nm " at " (str (dec/decinsn-off i))))
                        ((fx< d 0) (cat "x64_audit: red-zone access in " nm " at " (str (dec/decinsn-off i))))
+                       ((aligned-ymm-mem-p i)
+                        (cat "x64_audit: aligned 32B YMM stack access (#GP on 16B ABI stack) in " nm " at " (str (dec/decinsn-off i))))
                        ((fx> (fx+ d w) fbytes) (cat "x64_audit: out-of-frame stack access in " nm " at " (str (dec/decinsn-off i))))
                        ((and wr (fx>= idx 8) (fx< d 48)
                              (not (and is-fp (fx= idx 8) (fx= op (dec/OP-VSTMXCSR)) (fx= d (rt/MXCSR-OFF)))))
@@ -1566,7 +1605,8 @@
                  (fb (car pr)) (e0 (cdr pr))
                  (ret-idxs (find-ret-indices insns 0 nil))
                  (e1 (audit-stack-safety nm insns 0 fb is-fp ret-idxs nil nil nil))
-                 (e2 (if is-fp (audit-fp-mxcsr nm insns rel-map fb ret-idxs)
+                 (e2 (if is-fp
+                       (append (audit-ymm-pin-loop nm insns rel-map nil nil) (audit-fp-mxcsr nm insns rel-map fb ret-idxs))
                        (append (audit-no-fp nm insns) (audit-nonfp-exits nm insns 0 (len insns) fb ret-idxs nil))))
                  (is-proc (or (equal sfx "_process") (equal sfx "_process_interleaved")))
                  (max-be (if is-proc (proc-max-back-edges p (equal sfx "_process_interleaved")) -1))
