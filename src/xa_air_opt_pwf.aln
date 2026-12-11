@@ -2609,12 +2609,16 @@
          (cb-set (xa-air-l-cb-fn-set (xa-obj-cb-fn-names (xa-ffi-collect-callbacks cmod) nil) (map))))
     (xa-air-l-tag-mod-locals-loop fns locals exports expc-m cb-set tfn nil)))
 
-;; Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+;; Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 (def- xa-air-opt-kd-mark-esc-ops (stk esc-m)
   (if (null stk) esc-m
     (let* ((a (car stk)) (r (cdr stk)) (tg (xa-air-v-op-tag a)))
       (cond
-        ((eq tg 'imm-sym) (xa-air-opt-kd-mark-esc-ops r (put esc-m (str (xa-air-v-op-arg1 a)) t)))
+        ((eq tg 'imm-sym)
+         (let* ((s (str (xa-air-v-op-arg1 a)))
+                (pt (xa-air-wproof-partner s))
+                (e1 (put esc-m s t)))
+           (xa-air-opt-kd-mark-esc-ops r (if (null pt) e1 (put e1 pt t)))))
         ((eq tg 'blk-ref) (xa-air-opt-kd-mark-esc-ops (xa-append-fast (xa-air-v-op-arg2 a) r) esc-m))
         ((eq tg 'sw-arm) (xa-air-opt-kd-mark-esc-ops (cons (nth 2 a) r) esc-m))
         (t (xa-air-opt-kd-mark-esc-ops r esc-m))))))
@@ -2672,12 +2676,18 @@
                 (cons (if (< (car x) (car y)) (car x) (car y)) (if (> (cdr x) (cdr y)) (cdr x) (cdr y))))))
       (xa-air-opt-kd-join-tuples (cdr a) (cdr b) (cons j acc)))))
 
-;; Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
-(def- xa-air-opt-kd-add-seed (tgt tup seed-m)
+;; Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
+(def- xa-air-opt-kd-add-one (tgt tup seed-m)
   (if (not (has seed-m tgt)) (put seed-m tgt tup)
     (let ((old (get seed-m tgt)))
-      (if (fx= (xa-list-len old) (xa-list-len tup))
+      (if (and (not (eq old 'bad)) (fx= (xa-list-len old) (xa-list-len tup)))
         (put seed-m tgt (xa-air-opt-kd-join-tuples old tup nil)) (put seed-m tgt 'bad)))))
+
+;; Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+(def- xa-air-opt-kd-add-seed (tgt tup seed-m)
+  (let ((sm1 (xa-air-opt-kd-add-one tgt tup seed-m))
+        (pt (xa-air-wproof-partner tgt)))
+    (if (null pt) sm1 (xa-air-opt-kd-add-one pt tup sm1))))
 
 ;; Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
 (def- xa-air-opt-kd-scan-call-insts ((insts vec) (i i64) (n i64) self cm esc-m seed-m)

@@ -1735,12 +1735,16 @@
          (xa-air-ipa2-scan-data r (xa-air-ipa2-scan-names (list (nth 2 x)) esc-m)))
         (t (xa-air-ipa2-scan-data (cons (car x) (cons (cdr x) r)) esc-m))))))
 
-;; Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+;; Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 (def- xa-air-ipa2-esc-ops (ops esc-m)
   (if (null ops) esc-m
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
-        ((eq tg 'imm-sym) (xa-air-ipa2-esc-ops (cdr ops) (put esc-m (str (nth 1 op)) t)))
+        ((eq tg 'imm-sym)
+         (let* ((s (str (nth 1 op)))
+                (pt (xa-air-wproof-partner s))
+                (e1 (put esc-m s t)))
+           (xa-air-ipa2-esc-ops (cdr ops) (if (null pt) e1 (put e1 pt t)))))
         ((eq tg 'blk-ref) (xa-air-ipa2-esc-ops (xa-append-fast (nth 2 op) (cdr ops)) esc-m))
         ((eq tg 'sw-arm) (xa-air-ipa2-esc-ops (cons (nth 2 op) (cdr ops)) esc-m))
         (t (xa-air-ipa2-esc-ops (cdr ops) esc-m))))))
@@ -1866,6 +1870,17 @@
         (if (and was (not ok)) (del m k) m)
         (or chg (and was (not ok)))))))
 
+;; Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+(def- xa-air-ipa-pl-check-site (tgt args cands lm nppl chg)
+  (let* ((cfn (get cands tgt))
+         (pr1 (if (null cfn) (cons nppl chg)
+                (xa-air-ipa-pl-check-args args (cat tgt ":") 0 (xa-list-len (xa-air-fn-params cfn)) lm nppl chg)))
+         (pt (xa-air-wproof-partner tgt))
+         (pfn (if (null pt) nil (get cands pt))))
+    (if (null pfn)
+      pr1
+      (xa-air-ipa-pl-check-args args (cat pt ":") 0 (xa-list-len (xa-air-fn-params pfn)) lm (car pr1) (cdr pr1)))))
+
 ;; Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 (def- xa-air-ipa-pl-insts (insts (i i64) (n i64) cands rpl lm nppl chg)
   (if (fx>= i n) (list lm nppl chg)
@@ -1879,9 +1894,8 @@
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
            (tgt (if is-call (str (xa-air-v-op-arg1 (car args))) nil))
            (cfn (if (null tgt) nil (get cands tgt)))
-           (pr (if (null cfn) (cons nppl chg)
-                 (xa-air-ipa-pl-check-args (cdr args) (cat tgt ":") 0
-                   (xa-list-len (xa-air-fn-params cfn)) lm nppl chg)))
+           (pr (if (null tgt) (cons nppl chg)
+                 (xa-air-ipa-pl-check-site tgt (cdr args) cands lm nppl chg)))
            (is-pl (cond
                     ((not one) nil)
                     ((and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil)) t)
@@ -1937,9 +1951,8 @@
                      (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)))
          (tgt (if is-tc (str (xa-air-v-op-arg1 (car targs))) nil))
          (cfn (if (null tgt) nil (get cands tgt)))
-         (tc-pr (if (null cfn) (cons np2 ch2)
-                  (xa-air-ipa-pl-check-args (cdr targs) (cat tgt ":") 0
-                    (xa-list-len (xa-air-fn-params cfn)) lm1 np2 ch2)))
+         (tc-pr (if (null tgt) (cons np2 ch2)
+                  (xa-air-ipa-pl-check-site tgt (cdr targs) cands lm1 np2 ch2)))
          (was-r (not (null (get nrpl nm))))
          (bad-r (and was-r
                      (cond
@@ -2315,6 +2328,19 @@
         (if r-chg (put nprng k new-r) nprng)
         widen-p (or chg l-chg r-chg)))))
 
+;; Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+;; later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+(def- xa-air-ipa-lr-merge-site (tgt args cands lm vrm nplen nprng widen-p chg)
+  (let* ((cfn (get cands tgt))
+         (mr1 (if (null cfn) (list nplen nprng chg)
+                (xa-air-ipa-lr-merge-call tgt nil args (xa-air-fn-params cfn) 0 lm vrm nplen nprng widen-p chg)))
+         (pt (xa-air-wproof-partner tgt))
+         (pfn (if (null pt) nil (get cands pt))))
+    (if (null pfn)
+      mr1
+      (xa-air-ipa-lr-merge-call pt nil args (xa-air-fn-params pfn) 0 lm vrm
+        (nth 0 mr1) (nth 1 mr1) widen-p (nth 2 mr1)))))
+
 ;; Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 (def- xa-air-ipa-lr-insts (insts (i i64) (n i64) valtbl cands rlen-m lm rm vrm vbits-m addk-m cmp-m nplen nprng widen-p chg)
   (if (fx>= i n) (list lm rm vrm vbits-m addk-m cmp-m nplen nprng chg)
@@ -2326,8 +2352,8 @@
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
            (tgt (if is-call (str (xa-air-v-op-arg1 (car args))) nil))
            (cfn (if (null tgt) nil (get cands tgt)))
-           (mr (if (null cfn) (list nplen nprng chg)
-                 (xa-air-ipa-lr-merge-call tgt nil (cdr args) (xa-air-fn-params cfn) 0 lm vrm nplen nprng widen-p chg)))
+           (mr (if (null tgt) (list nplen nprng chg)
+                 (xa-air-ipa-lr-merge-site tgt (cdr args) cands lm vrm nplen nprng widen-p chg)))
            (lm1 (cond
                   ((not one) lm)
                   ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
@@ -2541,8 +2567,7 @@
         ((and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
          (let* ((tgt (str (xa-air-v-op-arg1 (car targs))))
                 (cfn (get cands tgt))
-                (mr (if (null cfn) (list np1 npr1 ch1)
-                      (xa-air-ipa-lr-merge-call tgt nil (cdr targs) (xa-air-fn-params cfn) 0 lm1 vrm1 np1 npr1 widen-p ch1)))
+                (mr (xa-air-ipa-lr-merge-site tgt (cdr targs) cands lm1 vrm1 np1 npr1 widen-p ch1))
                 (old-rl (get nrlen nm))
                 (new-rl (if (has cands nm)
                           (xa-air-ipa-lr-len-meet old-rl (if (null cfn) 'bot (get rlen tgt)))
@@ -2774,6 +2799,11 @@
       (equal rtn "rt_prim_oob") (equal rtn "rt_err_i32_rng") (equal rtn "rt_err_u8_rng")
       (equal rtn "rt_err_type") (equal rtn "rt_err_pair") (equal rtn "rt_w1d_vec_writable")))
 
+;; Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+(def- xa-air-ipa-svnm-add-dep (tgt deps)
+  (let ((pt (xa-air-wproof-partner tgt)))
+    (if (null pt) (cons tgt deps) (cons pt (cons tgt deps)))))
+
 ;; Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 ;; non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 (def- xa-air-ipa-svnm-x64-insts (insts (i i64) (n i64) deps)
@@ -2782,7 +2812,8 @@
       (cond
         ((or (equal op "call") (equal op "call.u"))
          (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-           (xa-air-ipa-svnm-x64-insts insts (fx+ i 1) n (cons (str (xa-air-v-op-arg1 (car args))) deps))
+           (xa-air-ipa-svnm-x64-insts insts (fx+ i 1) n
+             (xa-air-ipa-svnm-add-dep (str (xa-air-v-op-arg1 (car args))) deps))
            'bad))
         ((equal op "call.rt")
          (let ((rtn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
@@ -2809,7 +2840,7 @@
                  ((eq d1 'bad) 'bad)
                  ((or (equal top "tailcall") (equal top "tailcall.u"))
                   (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
-                    (cons (str (xa-air-v-op-arg1 (car targs))) d1) 'bad))
+                    (xa-air-ipa-svnm-add-dep (str (xa-air-v-op-arg1 (car targs))) d1) 'bad))
                  ((and (equal top "ret") (fx<= (xa-list-len targs) 1)) d1)
                  ((or (equal top "jump") (equal top "br") (equal top "switch")
                       (equal top "trap") (equal top "unreachable")) d1)
