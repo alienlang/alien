@@ -4301,7 +4301,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       check_p
     );
   } else if (al_equal(isa, "wasm32")) {
-    return xa_be_wasm_compile_mod_opts(
+    return xa_be_wasm_compile_mod_opts_v(
       al_nth(int64_t{0}, prep),
       al_nth(int64_t{1}, prep),
       al_nth(int64_t{2}, prep),
@@ -4313,7 +4313,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_nth(int64_t{6}, prep),
       td,
       nursery_bytes,
-      shk
+      shk,
+      check_p
     );
   } else {
     throw std::runtime_error(al_str(al_cat("xa-compile-air-obj: unsupported target ISA: ", al_str(isa))));
@@ -4398,13 +4399,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
-  [[maybe_unused]] const auto _vchk = [&]() -> AlVal {
-    if (al_truthy(check_p) && al_truthy(xa_tgt_wasm_p(td))) {
-      throw std::runtime_error(al_str("--verify-ir is not supported for Wasm"));
-    } else {
-      return true;
-    }
-  }();
   const auto prep = xa_obj_prep_lmod_fpc(
     forms,
     td,

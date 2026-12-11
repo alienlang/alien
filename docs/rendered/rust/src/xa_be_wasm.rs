@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 260 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 261 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4114,10 +4114,10 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     }
 }
 
-/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
-pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val) -> Val {
+pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val, check_p: Val) -> Val {
     let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
     let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
     let _ = if al_truthy(&(head(check))) {
@@ -4343,7 +4343,17 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
             )
         )
     ];
-    xa_obj_wasm_emit(spec)
+    let out_bytes = xa_obj_wasm_emit(spec);
+    if al_truthy(&(check_p)) {
+        xa_be_wasm_verify_ir_mod(ufns, out_bytes, mc6);
+    }
+    out_bytes
+}
+
+/// Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
+// !caps: (!fs-ro !exec !try)
+pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val) -> Val {
+    xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p, None)
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.

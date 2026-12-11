@@ -1806,8 +1806,8 @@
        (xa-obj-finish-a64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
          lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes check-p))
       ((equal isa "wasm32")
-       (xa-be-wasm-compile-mod-opts (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
-         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk))
+       (xa-be-wasm-compile-mod-opts-v (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk check-p))
       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
 
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
@@ -1834,7 +1834,6 @@
                   (error "Target error: --emit-modulemap requires --emit-header <path>")
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (_vchk (if (and check-p (xa-tgt-wasm-p td)) (error "--verify-ir is not supported for Wasm") t))
          (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
          (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
          (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))

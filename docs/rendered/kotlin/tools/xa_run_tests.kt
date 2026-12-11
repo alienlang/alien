@@ -3916,6 +3916,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "m8-irv-parity-wasm",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "m8t1",
+                xrtAlnScript(repo, "tests/compiler/m8_irv_parity_wasm_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "o2-licm-loopsroa-soundness",
             "",
             listOf(

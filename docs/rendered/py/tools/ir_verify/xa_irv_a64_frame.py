@@ -1293,11 +1293,9 @@ def xav_a64_inst_policy_err(ins: list[Any], st: list[Any], fn_entries: XaiStrSet
         return ""
 
 # Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-# mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
-# or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
-# published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
-# `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
-# `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+# mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+# `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+# `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
 def xav_a64_exit_ptr_err(st: list[Any], what: str, ret_m: int) -> str:
     if (not al_equal(what, "ret")):
         if al_num_eq((al_at(st, 20) & 98336), 0):
@@ -1314,7 +1312,7 @@ def xav_a64_exit_ptr_err(st: list[Any], what: str, ret_m: int) -> str:
         mv_m = (pub_m | fwd_m)
         chk_m = ((1 | (ret_m & 255)) | mv_m)
         pm = (chk_m & xav_a64_all_ptr_mask(st))
-        cm = ((1 | mv_m) & al_at(st, 33))
+        cm = (chk_m & al_at(st, 33))
         if (not al_num_eq(pm, 0)):
             return (what + " returns a frame/stack/TC pointer in x" + str(xav_first_bit_loop(pm, 0)))
         elif (not al_num_eq(cm, 0)):

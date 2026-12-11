@@ -2676,7 +2676,7 @@ def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, 
     elif al_equal(isa, "aarch64"):
         return xa_obj_finish_a64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, minos, sdk, nth(5, prep), nth(6, prep), td, nursery_bytes, check_p)
     elif al_equal(isa, "wasm32"):
-        return xa_be_wasm_compile_mod_opts(
+        return xa_be_wasm_compile_mod_opts_v(
             nth(0, prep),
             nth(1, prep),
             nth(2, prep),
@@ -2688,7 +2688,8 @@ def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, 
             nth(6, prep),
             td,
             nursery_bytes,
-            shk
+            shk,
+            check_p
         )
     else:
         raise RuntimeError(("xa-compile-air-obj: unsupported target ISA: " + str(isa)))
@@ -2722,11 +2723,6 @@ def xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx
         else True
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    _vchk = (
-        raise_err("--verify-ir is not supported for Wasm")
-        if (al_truthy(check_p) and al_truthy(xa_tgt_wasm_p(td)))
-        else True
-    )
     prep = xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, fp_contract)
     ffi = (cons(nth(5, prep), nth(6, prep)) if al_truthy(has_hdr) else None)
     _verify = (xa_air_m4b_verify_user(nth(1, prep)) if al_truthy(check_p) else True)

@@ -3931,6 +3931,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "m8-irv-parity-wasm",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "m8t1",
+                xrt_aln_script(Repo, "tests/compiler/m8_irv_parity_wasm_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

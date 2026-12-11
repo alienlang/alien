@@ -270888,9 +270888,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           (list "wasi_snapshot_preview1" "proc_exit" (list 127) nil))
     nil))
 
-;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
-(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p) (!fs-ro !exec !try)
+(def xa-be-wasm-compile-mod-opts-v (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p check-p) (!fs-ro !exec !try)
   (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
          (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
@@ -271026,8 +271026,14 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                      (cons 'datas segs)
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows dbg-lmaps nimp
-                                      (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps"))))))
-    (xa-obj-wasm-emit spec)))
+                                      (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps")))))
+         (out-bytes (xa-obj-wasm-emit spec)))
+    (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
+    out-bytes))
+
+;; Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
+(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p) (!fs-ro !exec !try)
+  (xa-be-wasm-compile-mod-opts-v cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p nil))
 
 ;; Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
 (def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes) (!fs-ro !exec !try)
@@ -277260,6 +277266,397 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
     (xa-be-wasm-diet-guards-fns (xa-air-mod-funcs lmod) dm dbg-p nil)
     (xa-air-mod-attrs lmod)))
+
+;;; ============================================================================
+;;; Independent Wasm32 `--verify-ir` Post-Lowering Verifier (Binary + Shadow Stack)
+;;; ============================================================================
+
+;; Map Wasm section ID to its canonical Wasm spec order rank (0 for custom, -1 for unknown).
+(def- xa-be-wasm-v-sec-rank (id)
+  (cond
+    ((fx= id 0) 0)
+    ((and (fx>= id 1) (fx<= id 5)) id)
+    ((fx= id 13) 6)
+    ((and (fx>= id 6) (fx<= id 9)) (fx+ id 1))
+    ((fx= id 12) 11)
+    ((fx= id 10) 12)
+    ((fx= id 11) 13)
+    (t -1)))
+
+;; Decode an unsigned LEB128 integer (up to 5 bytes, <= 2^32-1) from byte vector `bv[pos..end)`; returns `(val . next-pos)` or error string.
+(def- xa-be-wasm-v-uleb (bv pos end sh acc)
+  (cond
+    ((fx>= pos end) "truncated ULEB128")
+    ((fx> sh 28) "overlong ULEB128 (>5 bytes)")
+    (t
+     (let* ((b (vec-ref bv pos))
+            (lo (fxand b 127))
+            (v (fxor acc (fxshl lo sh))))
+       (cond
+         ((and (fx= sh 28) (fx>= lo 16)) "ULEB128 exceeds u32")
+         ((fx= (fxand b 128) 0) (cons v (fx+ pos 1)))
+         (t (xa-be-wasm-v-uleb bv (fx+ pos 1) end (fx+ sh 7) v)))))))
+
+;; Decode a signed LEB128 i32 immediate (up to 5 bytes, validating 5th-byte sign bits) from `bv[pos..end)`.
+(def- xa-be-wasm-v-sleb32 (bv pos end sh acc)
+  (cond
+    ((fx>= pos end) "truncated SLEB128")
+    ((fx> sh 28) "overlong SLEB128 (>5 bytes)")
+    (t
+     (let* ((b (vec-ref bv pos))
+            (lo (fxand b 127))
+            (v (fxor acc (fxshl lo sh))))
+       (cond
+         ((and (fx= sh 28) (not (fx= (fxand b 128) 0))) "overlong SLEB128 (>5 bytes)")
+         ((and (fx= sh 28) (not (or (fx= (fxand b 120) 0) (fx= (fxand b 120) 120))))
+          "SLEB128 5th byte has invalid sign extension bits")
+         ((fx= (fxand b 128) 0)
+          (let* ((ns (fx+ sh 7))
+                 (sv (cond
+                       ((fx= sh 28)
+                        (let ((u32 (fxand v 4294967295)))
+                          (if (not (fx= (fxand b 8) 0)) (- u32 4294967296) u32)))
+                       ((and (fx< ns 32) (not (fx= (fxand b 64) 0)))
+                        (fx- v (fxshl 1 ns)))
+                       (t v))))
+            (cons sv (fx+ pos 1))))
+         (t (xa-be-wasm-v-sleb32 bv (fx+ pos 1) end (fx+ sh 7) v)))))))
+
+;; True when `vt` is a valid Wasm value type byte (i32/i64/f32/f64/v128/funcref/externref).
+(def- xa-be-wasm-v-valtype-p (vt)
+  (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124) (fx= vt 123) (fx= vt 112) (fx= vt 111)))
+
+;; Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; validates each valtype byte.
+(def- xa-be-wasm-v-skip-locals (bv pos end rem)
+  (if (fx<= rem 0)
+    pos
+    (let ((cr (xa-be-wasm-v-uleb bv pos end 0 0)))
+      (if (stringp cr)
+        cr
+        (let ((p1 (cdr cr)))
+          (cond
+            ((fx>= p1 end) "truncated local valtype in Code body")
+            ((not (xa-be-wasm-v-valtype-p (vec-ref bv p1)))
+             (cat "invalid local valtype byte " (str (vec-ref bv p1))))
+            (t (xa-be-wasm-v-skip-locals bv (fx+ p1 1) end (fx- rem 1)))))))))
+
+;; Skip `rem` ULEB128 type indices inside the Wasm Function section and verify exact section boundary.
+(def- xa-be-wasm-v-func-sec (bv pos end rem)
+  (if (fx<= rem 0)
+    (if (fx= pos end) nil "trailing bytes in Function section")
+    (let ((tr (xa-be-wasm-v-uleb bv pos end 0 0)))
+      (if (stringp tr) (cat "Function section type index: " tr)
+        (xa-be-wasm-v-func-sec bv (cdr tr) end (fx- rem 1))))))
+
+;; Verify Wasm limits `(flag min [max])` at `bv[pos..end)` with upper bound `max-lim`; returns `(min . next-pos)` or error string.
+(def- xa-be-wasm-v-limits (bv pos end allow-shared max-lim)
+  (if (fx>= pos end)
+    "truncated limits flag"
+    (let* ((fl (vec-ref bv pos))
+           (has-max (or (fx= fl 1) (and allow-shared (fx= fl 3))))
+           (ok-fl (or (fx= fl 0) (fx= fl 1) (and allow-shared (fx= fl 3)))))
+      (if (not ok-fl)
+        (cat "invalid limits flag " (str fl))
+        (let ((rmin (xa-be-wasm-v-uleb bv (fx+ pos 1) end 0 0)))
+          (cond
+            ((stringp rmin) (cat "limits min: " rmin))
+            ((> (car rmin) max-lim) (cat "limits min exceeds " (str max-lim)))
+            ((not has-max) (cons (car rmin) (cdr rmin)))
+            (t
+             (let ((rmax (xa-be-wasm-v-uleb bv (cdr rmin) end 0 0)))
+               (cond
+                 ((stringp rmax) (cat "limits max: " rmax))
+                 ((> (car rmax) max-lim) (cat "limits max exceeds " (str max-lim)))
+                 ((fx> (car rmin) (car rmax)) "limits min exceeds max")
+                 (t (cons (car rmin) (cdr rmax))))))))))))
+
+;; Skip a UTF-8 length-prefixed name in `bv[pos..end)`; returns next offset or error string.
+(def- xa-be-wasm-v-skip-name (bv pos end)
+  (let ((lr (xa-be-wasm-v-uleb bv pos end 0 0)))
+    (if (stringp lr)
+      (cat "import name: " lr)
+      (let ((p1 (fx+ (cdr lr) (car lr))))
+        (if (fx> p1 end) "import name overruns section" p1)))))
+
+;; Parse `rem` Import section entries (`id == 2`), extracting imported memory `min-pages` when kind == 2.
+(def- xa-be-wasm-v-imports (bv pos end rem imp-min)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (cons imp-min nil) "trailing bytes in Import section")
+    (let ((p1 (xa-be-wasm-v-skip-name bv pos end)))
+      (if (stringp p1)
+        p1
+        (let ((p2 (xa-be-wasm-v-skip-name bv p1 end)))
+          (cond
+            ((stringp p2) p2)
+            ((fx>= p2 end) "truncated import descriptor")
+            (t
+             (let ((kind (vec-ref bv p2)) (p3 (fx+ p2 1)))
+               (cond
+                 ((fx= kind 0)
+                  (let ((tr (xa-be-wasm-v-uleb bv p3 end 0 0)))
+                    (if (stringp tr) tr (xa-be-wasm-v-imports bv (cdr tr) end (fx- rem 1) imp-min))))
+                 ((fx= kind 1)
+                  (if (fx>= p3 end) "truncated table import"
+                    (let ((lr (xa-be-wasm-v-limits bv (fx+ p3 1) end nil 4294967295)))
+                      (if (stringp lr) lr (xa-be-wasm-v-imports bv (cdr lr) end (fx- rem 1) imp-min)))))
+                 ((fx= kind 2)
+                  (let ((lr (xa-be-wasm-v-limits bv p3 end t 65536)))
+                    (if (stringp lr) lr (xa-be-wasm-v-imports bv (cdr lr) end (fx- rem 1) (car lr)))))
+                 ((fx= kind 3)
+                  (cond
+                    ((fx> (fx+ p3 2) end) "truncated global import")
+                    ((not (xa-be-wasm-v-valtype-p (vec-ref bv p3))) "invalid global import valtype")
+                    ((and (not (fx= (vec-ref bv (fx+ p3 1)) 0)) (not (fx= (vec-ref bv (fx+ p3 1)) 1)))
+                     "invalid global import mutability flag")
+                    (t (xa-be-wasm-v-imports bv (fx+ p3 2) end (fx- rem 1) imp-min))))
+                 ((fx= kind 4)
+                  (if (fx>= p3 end) "truncated tag import"
+                    (let ((tr (xa-be-wasm-v-uleb bv (fx+ p3 1) end 0 0)))
+                      (if (stringp tr) tr (xa-be-wasm-v-imports bv (cdr tr) end (fx- rem 1) imp-min)))))
+                 (t (cat "unknown import kind " (str kind))))))))))))
+
+;; Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: exact framing, valid locals, trailing `0x0B` (`end`).
+(def- xa-be-wasm-v-code-bodies (bv pos end rem idx)
+  (if (fx<= rem 0)
+    (if (fx= pos end) nil "trailing bytes in Wasm Code section")
+    (let ((sr (xa-be-wasm-v-uleb bv pos end 0 0)))
+      (if (stringp sr)
+        (cat "Code body " (cat (str idx) (cat ": " sr)))
+        (let* ((bsz (car sr))
+               (bstart (cdr sr))
+               (bend (fx+ bstart bsz)))
+          (cond
+            ((or (fx<= bsz 0) (fx> bend end))
+             (cat "Code body " (cat (str idx) " size out of section bounds")))
+            ((not (fx= (vec-ref bv (fx- bend 1)) 11))
+             (cat "Code body " (cat (str idx) " missing trailing 0x0B end opcode")))
+            (t
+             (let ((lr (xa-be-wasm-v-uleb bv bstart bend 0 0)))
+               (if (stringp lr)
+                 (cat "Code body " (cat (str idx) (cat " locals: " lr)))
+                 (let ((pcode (xa-be-wasm-v-skip-locals bv (cdr lr) bend (car lr))))
+                   (cond
+                     ((stringp pcode) (cat "Code body " (cat (str idx) (cat ": " pcode))))
+                     ((fx>= pcode bend) (cat "Code body " (cat (str idx) " has empty instruction stream")))
+                     (t (xa-be-wasm-v-code-bodies bv bend end (fx- rem 1) (fx+ idx 1))))))))))))))
+
+;; Verify Wasm Memory section (`id == 5`) limits: returns `(min-pages . nil)` or error string.
+(def- xa-be-wasm-v-memory (bv pos end)
+  (let ((cr (xa-be-wasm-v-uleb bv pos end 0 0)))
+    (cond
+      ((stringp cr) (cat "Memory section: " cr))
+      ((not (fx= (car cr) 1)) "Memory section must declare exactly 1 memory")
+      (t
+       (let ((lr (xa-be-wasm-v-limits bv (cdr cr) end t 65536)))
+         (cond
+           ((stringp lr) (cat "Memory section: " lr))
+           ((not (fx= (cdr lr) end)) "trailing bytes in Memory section")
+           (t (cons (car lr) nil))))))))
+
+;; Verify active Data segments (`id == 11`) stay within initial memory `min-bytes` (`min-pages * 65536`); returns nil or error string.
+(def- xa-be-wasm-v-datas (bv pos end rem min-bytes idx)
+  (if (fx<= rem 0)
+    (if (fx= pos end) nil "trailing bytes in Data section")
+    (let ((fr (xa-be-wasm-v-uleb bv pos end 0 0)))
+      (cond
+        ((stringp fr) (cat "Data segment " (cat (str idx) (cat ": " fr))))
+        ((not (fx= (car fr) 0)) (cat "Data segment " (cat (str idx) " unsupported non-active flag")))
+        ((or (fx>= (cdr fr) end) (not (fx= (vec-ref bv (cdr fr)) 65)))
+         (cat "Data segment " (cat (str idx) " expected i32.const offset expression")))
+        (t
+         (let ((or1 (xa-be-wasm-v-sleb32 bv (fx+ (cdr fr) 1) end 0 0)))
+           (cond
+             ((stringp or1) (cat "Data segment " (cat (str idx) (cat " offset: " or1))))
+             ((or (fx>= (cdr or1) end) (not (fx= (vec-ref bv (cdr or1)) 11)))
+              (cat "Data segment " (cat (str idx) " offset expr missing 0x0B end")))
+             (t
+              (let ((lr (xa-be-wasm-v-uleb bv (fx+ (cdr or1) 1) end 0 0)))
+                (if (stringp lr)
+                  (cat "Data segment " (cat (str idx) (cat " len: " lr)))
+                  (let* ((off (car or1))
+                         (dlen (car lr))
+                         (dend (fx+ (cdr lr) dlen)))
+                    (cond
+                      ((fx< off 0)
+                       (cat "Data segment " (cat (str idx) " has negative i32 offset")))
+                      ((fx> dend end)
+                       (cat "Data segment " (cat (str idx) " payload out of section bounds")))
+                      ((and (fx>= min-bytes 0) (> (+ off dlen) min-bytes))
+                       (cat "Data segment " (cat (str idx) " exceeds initial memory min-pages limit")))
+                      (t (xa-be-wasm-v-datas bv dend end (fx- rem 1) min-bytes (fx+ idx 1)))))))))))))))
+
+;; Walk all Wasm sections in `bv[pos..n)` checking canonical order, Function/Code count parity, Code bodies, Imports, Memory, and Data.
+(def- xa-be-wasm-v-secs (bv pos n prev-rk nfunc ncode min-pages)
+  (cond
+    ((fx= pos n)
+     (cond
+       ((and (fx> nfunc 0) (not (fx= nfunc ncode)))
+        (cat "Function section count (" (cat (str nfunc) (cat ") != Code section count (" (cat (str ncode) ")")))))
+       ((and (fx<= nfunc 0) (fx> ncode 0)) "Code section present without Function section")
+       (t nil)))
+    (t
+     (let* ((id (vec-ref bv pos))
+            (rk (xa-be-wasm-v-sec-rank id))
+            (sr (xa-be-wasm-v-uleb bv (fx+ pos 1) n 0 0)))
+       (cond
+         ((fx< rk 0) (cat "unknown Wasm section id " (str id)))
+         ((and (fx> rk 0) (fx<= rk prev-rk))
+          (cat "Wasm section id " (cat (str id) " violates canonical section order")))
+         ((stringp sr) (cat "section " (cat (str id) (cat " size: " sr))))
+         (t
+          (let* ((sz (car sr))
+                 (p0 (cdr sr))
+                 (p1 (fx+ p0 sz))
+                 (nrk (if (fx> rk 0) rk prev-rk)))
+            (cond
+              ((fx> p1 n) (cat "section " (cat (str id) " overruns EOF")))
+              ((fx= id 2)
+               (let ((ir (xa-be-wasm-v-uleb bv p0 p1 0 0)))
+                 (if (stringp ir) (cat "Import section: " ir)
+                   (let ((imr (xa-be-wasm-v-imports bv (cdr ir) p1 (car ir) min-pages)))
+                     (if (stringp imr) imr
+                       (xa-be-wasm-v-secs bv p1 n nrk nfunc ncode (car imr)))))))
+              ((fx= id 3)
+               (let ((fr (xa-be-wasm-v-uleb bv p0 p1 0 0)))
+                 (if (stringp fr) (cat "Function section: " fr)
+                   (let ((ferr (xa-be-wasm-v-func-sec bv (cdr fr) p1 (car fr))))
+                     (if (not (null ferr)) ferr
+                       (xa-be-wasm-v-secs bv p1 n nrk (car fr) ncode min-pages))))))
+              ((fx= id 5)
+               (let ((mr (xa-be-wasm-v-memory bv p0 p1)))
+                 (if (stringp mr) mr
+                   (xa-be-wasm-v-secs bv p1 n nrk nfunc ncode (car mr)))))
+              ((fx= id 10)
+               (let ((cr (xa-be-wasm-v-uleb bv p0 p1 0 0)))
+                 (if (stringp cr) (cat "Code section: " cr)
+                   (let ((berr (xa-be-wasm-v-code-bodies bv (cdr cr) p1 (car cr) 0)))
+                     (if (not (null berr)) berr
+                       (xa-be-wasm-v-secs bv p1 n nrk nfunc (car cr) min-pages))))))
+              ((fx= id 11)
+               (let ((dr (xa-be-wasm-v-uleb bv p0 p1 0 0)))
+                 (if (stringp dr) (cat "Data section: " dr)
+                   (let ((derr (xa-be-wasm-v-datas bv (cdr dr) p1 (car dr)
+                                 (if (fx>= min-pages 0) (* min-pages 65536) -1) 0)))
+                     (if (not (null derr)) derr
+                       (xa-be-wasm-v-secs bv p1 n nrk nfunc ncode min-pages))))))
+              (t (xa-be-wasm-v-secs bv p1 n nrk nfunc ncode min-pages))))))))))
+
+;; Convert string bytes `s[i..n)` into a byte vector for `xa-be-wasm-verify-bin`.
+(def- xa-be-wasm-v-str->vec (s i n acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (xa-be-wasm-v-str->vec s (fx+ i 1) n (cons (byte s i) acc))))
+
+;; Independently verify a Wasm32 binary byte list or string; returns nil on pass or an error description string.
+(def xa-be-wasm-verify-bin (bytes)
+  (let* ((bv (if (stringp bytes)
+               (let ((n (len bytes))) (xa-be-wasm-v-str->vec bytes 0 n nil))
+               (xa-air-list-to-vec bytes)))
+         (n (vec-len bv)))
+    (cond
+      ((fx< n 8) "Wasm binary shorter than 8-byte header")
+      ((not (and (fx= (vec-ref bv 0) 0) (fx= (vec-ref bv 1) 97) (fx= (vec-ref bv 2) 115) (fx= (vec-ref bv 3) 109)
+                 (fx= (vec-ref bv 4) 1) (fx= (vec-ref bv 5) 0) (fx= (vec-ref bv 6) 0) (fx= (vec-ref bv 7) 0)))
+       "invalid Wasm magic/version header")
+      (t (xa-be-wasm-v-secs bv 8 n 0 -1 -1 -1)))))
+
+;; Independently bound every lowered user AIR-L function's total `val` SSA defs against target shadow-stack `max-slots`.
+(def- xa-be-wasm-v-count-vals (ks vt n)
+  (cond
+    ((null ks) n)
+    ((xa-be-wasm-val-p (car ks) vt) (xa-be-wasm-v-count-vals (cdr ks) vt (fx+ n 1)))
+    (t (xa-be-wasm-v-count-vals (cdr ks) vt n))))
+
+;; Verify every lowered user AIR-L function's worst-case shadow-stack demand fits within `max-slots`.
+(def- xa-be-wasm-v-shadow-fns (fns max-slots)
+  (if (null fns)
+    nil
+    (let* ((f (car fns))
+           (vt (xa-air-fn-valtbl f))
+           (nv (xa-be-wasm-v-count-vals (map-keys vt) vt 0)))
+      (if (fx> nv max-slots)
+        (let* ((blks (xa-air-fn-blocks f))
+               (nb (xa-air-v-nblks blks))
+               (cfg (xa-be-wasm-cfg-info blks vt))
+               (livein (xa-be-wasm-live-fix (nth 2 cfg) (map) nb))
+               (across (xa-be-wasm-across-all blks (nth 2 cfg) livein 0 nb vt (map) (map)))
+               (sr (xa-be-wasm-assign-slots (map-keys across) across (map) 0)))
+          (if (fx> (cdr sr) max-slots)
+            (cat "function " (cat (str (xa-air-fn-name f))
+               (cat " requires " (cat (str (cdr sr)) (cat " shadow slots exceeding target cap " (str max-slots))))))
+            (xa-be-wasm-v-shadow-fns (cdr fns) max-slots)))
+        (xa-be-wasm-v-shadow-fns (cdr fns) max-slots)))))
+
+;; Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+(def xa-be-wasm-v-max-slots (mc)
+  (fx- (fxshr (fx- (xa-be-wasm-shadow-hi mc) (xa-be-wasm-shadow-soft)) 4) 2))
+
+;; Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames against the target's actual shadow stack and independently verifies emitted `.wasm` binary structure.
+(def xa-be-wasm-verify-ir-mod (ufns wasm-bytes mc)
+  (let* ((max-slots (xa-be-wasm-v-max-slots mc))
+         (serr (xa-be-wasm-v-shadow-fns ufns max-slots))
+         (berr (if (null serr) (xa-be-wasm-verify-bin wasm-bytes) serr)))
+    (if (not (null berr))
+      (error (cat "Wasm --verify-ir failed: " berr))
+      t)))
+
+;; CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 10 binary mutants, and shadow-slot cap enforcement.
+(def xa-be-wasm-verify-bin-selftest-cli () (!io !try)
+  (let* ((valid (list 0 97 115 109 1 0 0 0
+                      1 4 1 96 0 0
+                      3 2 1 0
+                      5 4 1 1 2 4
+                      10 4 1 2 0 11
+                      11 7 1 0 65 16 11 1 42))
+         (bad-magic (list 0 97 115 108 1 0 0 0))
+         (bad-trunc (list 0 97 115 109 1 0 0 0 1 10 1 96))
+         (bad-order (list 0 97 115 109 1 0 0 0 3 2 1 0 1 4 1 96 0 0))
+         (bad-count (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 3 2 0 0 10 4 1 2 0 11))
+         (bad-end (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 4 1 2 0 1))
+         (bad-mem (list 0 97 115 109 1 0 0 0 5 4 1 1 8 4))
+         (bad-sleb5 (list 0 97 115 109 1 0 0 0 5 4 1 1 2 4 11 11 1 0 65 255 255 255 255 64 11 1 42))
+         (bad-dmin (list 0 97 115 109 1 0 0 0 5 4 1 1 1 4 11 9 1 0 65 128 128 4 11 1 42))
+         (bad-ftrail (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 3 1 0 99 10 4 1 2 0 11))
+         (bad-ltype (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 6 1 4 1 1 99 11))
+         (cap-def (xa-be-wasm-v-max-slots (put (map) "wo" (map))))
+         (cap-cmp (xa-be-wasm-v-max-slots (put (map) "wo" (put (map) "compact" t))))
+         (pr-sh (xa-air-parse-mod
+                  '(air-module m
+                     (func live4 ((a val) (b val) (c val) (d val)) -> (val)
+                       (attrs (effects alloc))
+                       (block entry ((a val) (b val) (c val) (d val))
+                         (= (r val) (call.rt (sym rt_b_cons) a b))
+                         (= (r2 val) (call.rt (sym rt_b_cons) r c))
+                         (= (r3 val) (call.rt (sym rt_b_cons) r2 d))
+                         (ret r3))))))
+         (fns-sh (if (xa-air-err-p pr-sh) nil (xa-air-mod-funcs (cdr pr-sh))))
+         (sh-rej (if (null fns-sh) nil (xa-be-wasm-v-shadow-fns fns-sh 1)))
+         (sh-ok (if (null fns-sh) "parse-err" (xa-be-wasm-v-shadow-fns fns-sh 2)))
+         (irv-bad (xa-try (lambda () (xa-be-wasm-verify-ir-mod nil bad-end (put (map) "wo" (map))))))
+         (ok
+           (and (null (xa-be-wasm-verify-bin valid))
+             (stringp (xa-be-wasm-verify-bin bad-magic))
+             (stringp (xa-be-wasm-verify-bin bad-trunc))
+             (stringp (xa-be-wasm-verify-bin bad-order))
+             (stringp (xa-be-wasm-verify-bin bad-count))
+             (stringp (xa-be-wasm-verify-bin bad-end))
+             (stringp (xa-be-wasm-verify-bin bad-mem))
+             (stringp (xa-be-wasm-verify-bin bad-sleb5))
+             (stringp (xa-be-wasm-verify-bin bad-dmin))
+             (stringp (xa-be-wasm-verify-bin bad-ftrail))
+             (stringp (xa-be-wasm-verify-bin bad-ltype))
+             (fx< cap-cmp cap-def)
+             (stringp sh-rej)
+             (fx>= (string-find sh-rej "shadow slots exceeding target cap" 0) 0)
+             (null sh-ok)
+             (eq (at irv-bad 0) 'err))))
+    (if ok
+      (progn (print "[PASS] xa-be-wasm-verify-bin positive + 10 binary mutants + shadow-slot cap reject/fallback") 0)
+      (progn (print (cat "[FAIL] xa-be-wasm-verify-bin self-test failed: "
+                         (format-sexp (list 'v (xa-be-wasm-verify-bin valid) 'dmin (xa-be-wasm-verify-bin bad-dmin)
+                                            'sleb (xa-be-wasm-verify-bin bad-sleb5) 'ft (xa-be-wasm-verify-bin bad-ftrail)
+                                            'lt (xa-be-wasm-verify-bin bad-ltype) 'pr (car pr-sh)
+                                            'rej sh-rej 'ok sh-ok 'irv irv-bad))))
+             1))))
 
 ;;; src/xa_be_wasm_diet.aln -- Wasm32 Diet Runtime Overrides, Single-Pass Shaking & String-Print Specialization
 ;;;
@@ -387664,8 +388061,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
        (xa-obj-finish-a64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
          lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes check-p))
       ((equal isa "wasm32")
-       (xa-be-wasm-compile-mod-opts (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
-         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk))
+       (xa-be-wasm-compile-mod-opts-v (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk check-p))
       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
 
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
@@ -387692,7 +388089,6 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                   (error "Target error: --emit-modulemap requires --emit-header <path>")
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (_vchk (if (and check-p (xa-tgt-wasm-p td)) (error "--verify-ir is not supported for Wasm") t))
          (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
          (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
          (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))

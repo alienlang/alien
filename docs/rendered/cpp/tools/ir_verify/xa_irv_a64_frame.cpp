@@ -1978,11 +1978,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
-/// or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
-/// published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
-/// `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
-/// `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+/// `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+/// `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
 [[nodiscard]] std::string xav_a64_exit_ptr_err(std::vector<AlVal> st, std::string what, int64_t ret_m) {
   if (!(al_equal(what, "ret"))) {
     if ((al_at_c<20>(st) & int64_t{98336}) == int64_t{0}) {
@@ -2008,7 +2006,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto mv_m = (pub_m | fwd_m);
     const auto chk_m = ((int64_t{1} | (ret_m & int64_t{255})) | mv_m);
     const auto pm = (chk_m & xav_a64_all_ptr_mask(st));
-    const auto cm = ((int64_t{1} | mv_m) & al_at_c<33>(st));
+    const auto cm = (chk_m & al_at_c<33>(st));
     if (!(pm == int64_t{0})) {
       return al_cat(what, " returns a frame/stack/TC pointer in x", al_str(xav_first_bit_loop(pm, int64_t{0})));
     } else if (!(cm == int64_t{0})) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 20 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2124,6 +2124,254 @@ fn xat_sl_selfcheck_scan() -> Val {
     )
 }
 
+/// Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+// local
+fn xat_irvp_defs(forms: Val, names: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        xat_irvp_defs(tail(forms), names, if (pairp(f) &&
+                pairp(tail(f)) &&
+                symbolp(head(f)) &&
+                symbolp(head(tail(f))) &&
+                ((head(f).to_string() == "def") || (head(f).to_string() == "def-")) &&
+                al_truthy(&(xat_member_str_p(head(tail(f)).to_string(), names)))) {
+            cons(f, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+// local
+fn xat_irvp_strs(todo: Val, pred: Val, acc: Val) -> Val {
+    if todo.is_none() {
+        acc
+    } else {
+        let x = head(todo);
+        let r = tail(todo);
+        if stringp(x) {
+            xat_irvp_strs(r, pred, (if al_truthy(&(pred(x))) { map_put(acc, x, true) } else { acc }))
+        } else if pairp(x) {
+            xat_irvp_strs(cons(head(x), cons(tail(x), r)), pred, acc)
+        } else {
+            xat_irvp_strs(r, pred, acc)
+        }
+    }
+}
+
+/// True when string `s` is an `rt_*` runtime symbol literal.
+// local
+fn xat_irvp_rt_p(s: Val) -> Val {
+    (
+        (s.len() > 3) &&
+        ((&s[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_")
+    )
+}
+
+/// Return the first key in list `ks` absent from map `have`, or nil.
+// local
+fn xat_irvp_first_missing(ks: Val, have: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if have.get(head(ks)).is_none() {
+        head(ks)
+    } else {
+        xat_irvp_first_missing(tail(ks), have)
+    }
+}
+
+/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+// local
+fn xat_irvp_bi_pairs(todo: Val, acc: Val) -> Val {
+    if todo.is_none() {
+        acc
+    } else {
+        let x = head(todo);
+        let r = tail(todo);
+        if (!pairp(x)) {
+            xat_irvp_bi_pairs(r, acc)
+        } else {
+            let hit = if pairp(head(x)) {
+                if pairp(tail(x)) {
+                    if pairp(head(tail(x))) {
+                        if tail(tail(x)).is_none() {
+                            {
+                                let tst = head(x);
+                                let res = head(tail(x));
+                                (
+                                    al_eq(head(tst), sym("equal")) &&
+                                    (
+                                        pairp(tail(tst)) &&
+                                        (
+                                            al_eq(head(tail(tst)), sym("name")) &&
+                                            (
+                                                pairp(tail(tail(tst))) &&
+                                                (
+                                                    stringp(nth(2, tst)) &&
+                                                    (
+                                                        al_eq(head(res), sym("list")) &&
+                                                        (
+                                                            (xat_list_len(res) == 4) &&
+                                                            (
+                                                                stringp(nth(3, res)) &&
+                                                                (
+                                                                    ((nth(3, res)).len() > 7) &&
+                                                                    ((&(nth(3, res))[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            xat_irvp_bi_pairs(cons(head(x), cons(tail(x), r)), (if al_truthy(&(hit)) { cons(cons(nth(2, head(x)), nth(3, head(tail(x)))), acc) } else { acc }))
+        }
+    }
+}
+
+/// Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+// local
+fn xat_irvp_bclo_descs(todo: Val, acc: Val) -> Val {
+    if todo.is_none() {
+        acc
+    } else {
+        let x = head(todo);
+        let r = tail(todo);
+        if (!pairp(x)) {
+            xat_irvp_bclo_descs(r, acc)
+        } else {
+            let acc1 = if (stringp(head(x)) && pairp(tail(x)) && numberp(head(tail(x)))) {
+                map_put(acc, concat("rt_clo_", head(x)), true)
+            } else {
+                acc
+            };
+            xat_irvp_bclo_descs(cons(head(x), cons(tail(x), r)), acc1)
+        }
+    }
+}
+
+/// Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+// local
+fn xat_irvp_bclo_missing(pairs: Val, descs: Val, have: Val) -> Val {
+    if pairs.is_none() {
+        None
+    } else {
+        let p = head(pairs);
+        if ((!descs.get(tail(p)).is_none()) && have.get(head(p)).is_none()) {
+            head(p)
+        } else {
+            xat_irvp_bclo_missing(tail(pairs), descs, have)
+        }
+    }
+}
+
+/// Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+// local
+// !caps: !fs-ro
+fn xat_irvp_read_defs(root: Val, rel: Val, names: Val) -> Val {
+    xat_irvp_defs(xa_std_parse_lisp(read_file(xat_path_join(root, rel))), names, None)
+}
+
+/// Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+// local
+fn xat_irvp_selfcheck() -> Val {
+    let src_m = xat_irvp_strs(xat_irvp_defs(xa_std_parse_lisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"), vec!["f"], None), xat_irvp_rt_p, HashMap::new());
+    let irv_ok = map_put(map_put(HashMap::new(), "rt_a", true), "rt_b", true);
+    let irv_miss = map_put(HashMap::new(), "rt_a", true);
+    let irv_extra = map_put(map_put(map_put(HashMap::new(), "rt_a", true), "rt_b", true), "rt_stale", true);
+    xat_first_err(
+        vec![
+            if (xat_irvp_first_missing(map_keys(src_m), irv_ok)).is_none() {
+                None
+            } else {
+                "irv-parity false positive"
+            },
+            if (xat_irvp_first_missing(map_keys(src_m), irv_miss) == "rt_b") {
+                None
+            } else {
+                "irv-parity missed dropped rt_b"
+            },
+            if (xat_irvp_first_missing(map_keys(irv_extra), src_m) == "rt_stale") {
+                None
+            } else {
+                "irv-parity missed stale verifier helper"
+            },
+            if (xat_irvp_bclo_missing(vec![cons("foo", "rt_clo_foo")], map_put(HashMap::new(), "rt_clo_foo", true), HashMap::new()) == "foo") {
+                None
+            } else {
+                "irv-parity missed dropped builtin closure"
+            }
+        ]
+    )
+}
+
+/// Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+/// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+// !caps: !fs-ro
+pub fn xat_phase0_irv_parity(root: Val) -> Val {
+    if ((!(al_truthy(&(xat_stat_exists(xat_path_join(root, "tools/ir_verify/xa_irv_a64_csp.aln")))))) ||
+        (!(al_truthy(&(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln"))))))) {
+        None
+    } else {
+        let a64_src = xat_irvp_strs(append(
+            xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", vec!["xa-be-a64-rt-nogc-p"]),
+            append(
+                xat_irvp_read_defs(root, "src/xa_air.aln", vec!["xa-air-ffi-nogc-p"]),
+                xat_irvp_read_defs(root, "src/xa_comp_word.aln", vec!["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+            )
+        ), xat_irvp_rt_p, HashMap::new());
+        let a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", vec!["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, HashMap::new());
+        let m_a64 = xat_irvp_first_missing(map_keys(a64_src), a64_irv);
+        let x_a64 = xat_irvp_first_missing(map_keys(a64_irv), a64_src);
+        let fpx_src = xat_irvp_strs(xat_irvp_read_defs(root, "src/xa_be_x64.aln", vec!["xa-be-x64-fpx-soft-nogc-p"]), xat_irvp_rt_p, HashMap::new());
+        let fpx_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_core.aln", vec!["xav-rt-strict-noalloc-set"]), xat_irvp_rt_p, HashMap::new());
+        let m_fpx = xat_irvp_first_missing(map_keys(fpx_src), fpx_irv);
+        let bi_pairs = xat_irvp_bi_pairs(xa_std_parse_lisp(read_file(xat_path_join(root, "src/xa_comp_mac.aln"))), None);
+        let bclo_descs = xat_irvp_bclo_descs(xat_irvp_read_defs(root, "src/xa_air_rt_link.aln", vec!["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]), HashMap::new());
+        let bclo_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_air.aln", vec!["xav-air-builtin-clo-names"]), (|s| {
+            stringp(s)
+        }), HashMap::new());
+        let m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv);
+        if (a64_src.len() < 150) {
+            "failed to extract AArch64 nogc helpers from src/ (check predicate names)"
+        } else if (fpx_src.len() < 8) {
+            "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln"
+        } else if (xat_list_len(bi_pairs) < 100) {
+            "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln"
+        } else if (bclo_descs.len() < 100) {
+            "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln"
+        } else if (!m_a64.is_none()) {
+            concat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: ", m_a64)
+        } else if (!x_a64.is_none()) {
+            concat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: ", x_a64)
+        } else if (!m_fpx.is_none()) {
+            concat("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: ", m_fpx)
+        } else if (!m_bclo.is_none()) {
+            concat("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: ", m_bclo)
+        } else {
+            None
+        }
+    }
+}
+
 /// Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 pub fn xat_phase0_size_lint_selfcheck() -> Val {
     let mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n";
@@ -2173,7 +2421,8 @@ pub fn xat_phase0_size_lint_selfcheck() -> Val {
             },
             xat_sl_selfcheck_schema(),
             xat_sl_selfcheck_caps(),
-            xat_sl_selfcheck_scan()
+            xat_sl_selfcheck_scan(),
+            xat_irvp_selfcheck()
         ]
     )
 }
@@ -2415,6 +2664,25 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     } else {
                         xat_phase0_r2_lint(root)
                     };
+                    let irvp_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err)) ||
+                            al_truthy(&(embed_err)) ||
+                            al_truthy(&(rg_err)) ||
+                            al_truthy(&(ml_err)) ||
+                            al_truthy(&(t18_err)) ||
+                            al_truthy(&(size_err)) ||
+                            al_truthy(&(r2_err))) {
+                        None
+                    } else {
+                        xat_phase0_irv_parity(root)
+                    };
                     let sl_ms = xat_ms_since(t_sl);
                     let ip = if (al_truthy(&(dups)) ||
                             al_truthy(&(w12_sc)) ||
@@ -2430,7 +2698,8 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                             al_truthy(&(ml_err)) ||
                             al_truthy(&(t18_err)) ||
                             al_truthy(&(size_err)) ||
-                            al_truthy(&(r2_err))) {
+                            al_truthy(&(r2_err)) ||
+                            al_truthy(&(irvp_err))) {
                         None
                     } else {
                         xat_phase0_init_prefix(comp)
@@ -2466,6 +2735,8 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", size_err)
                     } else if al_truthy(&(r2_err)) {
                         concat("Phase 0 R2 kind-64 / TC-offset lint: ", r2_err)
+                    } else if al_truthy(&(irvp_err)) {
+                        concat("Phase 0 compiler<->ir-verify helper-table parity: ", irvp_err)
                     } else if stringp(ip) {
                         concat("Phase 0 init-prefix budget (docs/internals.md): ", ip)
                     } else if (fcnt < 8) {

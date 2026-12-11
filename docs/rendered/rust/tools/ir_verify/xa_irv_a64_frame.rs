@@ -1398,11 +1398,9 @@ pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSe
 }
 
 /// Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
-/// or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
-/// published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
-/// `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
-/// `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+/// mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+/// `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+/// `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
 pub fn xav_a64_exit_ptr_err(st: Vec<Val>, what: String, ret_m: i64) -> String {
     if (!(what == "ret")) {
         if ((al_at(st, 20) & 98336) == 0) {
@@ -1420,7 +1418,7 @@ pub fn xav_a64_exit_ptr_err(st: Vec<Val>, what: String, ret_m: i64) -> String {
         let mv_m = (pub_m | fwd_m);
         let chk_m = ((1 | (ret_m & 255)) | mv_m);
         let pm = (chk_m & xav_a64_all_ptr_mask(st));
-        let cm = ((1 | mv_m) & al_at(st, 33));
+        let cm = (chk_m & al_at(st, 33));
         if (!(pm == 0)) {
             concat(what, " returns a frame/stack/TC pointer in x", (xav_first_bit_loop(pm, 0)).to_string())
         } else if (!(cm == 0)) {

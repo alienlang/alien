@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 41 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5295,6 +5295,207 @@ fn xav_a64_neg_r181b_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative AArch64 fixtures: inter-procedural live-in argument-mask leaks across `bl` and tail `b`,
+/// call-clobbered dead argument leaks into user callees, and `raw-mv` `ret` returning a call-clobbered dead `x1`.
+// local
+fn xav_a64_neg_m8_interproc_cases() -> Vec<Val> {
+    let callee_x1 = vec![
+        "xfn_m8_c1",
+        0,
+        0,
+        None,
+        vec![vec![sym("lbl"), "xfn_m8_c1"], vec![sym("mov-rr"), 0, 1], vec![sym("ret")]]
+    ];
+    let callee_x2 = vec![
+        "xfn_m8_c2",
+        0,
+        0,
+        None,
+        vec![vec![sym("lbl"), "xfn_m8_c2"], vec![sym("mov-rr"), 0, 2], vec![sym("ret")]]
+    ];
+    let clob = vec![
+        "xfn_m8_w",
+        0,
+        0,
+        None,
+        vec![vec![sym("lbl"), "xfn_m8_w"], vec![sym("movz"), 0, 8, 0], vec![sym("ret")]]
+    ];
+    vec![
+        vec![
+            "a64-neg-m8-interproc-bl-ptr",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_m8_01",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_m8_01"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 0, 8, 0],
+                            vec![sym("mov-rr"), 1, 29],
+                            vec![sym("bl"), "xfn_m8_c1"],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    callee_x1
+                ]
+            ],
+            "frame/stack/TC pointer passed in x1 to xfn_m8_c1"
+        ],
+        vec![
+            "a64-neg-m8-interproc-tail-b-ptr",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_m8_02",
+                        0,
+                        0,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_m8_02"],
+                            vec![sym("movz"), 0, 8, 0],
+                            vec![sym("mov-rr"), 2, 28],
+                            vec![sym("b"), "xfn_m8_c2"]
+                        ]
+                    ],
+                    callee_x2
+                ]
+            ],
+            "frame/stack/TC pointer passed in x2 to xfn_m8_c2"
+        ],
+        vec![
+            "a64-neg-m8-interproc-bl-cd",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_m8_03",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_m8_03"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 0, 8, 0],
+                            vec![sym("bl"), "xfn_m8_w"],
+                            vec![sym("mov-rr"), 1, 3],
+                            vec![sym("bl"), "xfn_m8_c1"],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    clob,
+                    callee_x1
+                ]
+            ],
+            "call-clobbered dead register passed in x1 to xfn_m8_c1"
+        ],
+        vec![
+            "a64-neg-m8-raw-mv-ret-cd",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-o2",
+                None,
+                vec![
+                    sym("air-module"),
+                    sym("module"),
+                    vec![sym("attrs"), sym("target-independent")],
+                    vec![
+                        sym("func"),
+                        sym("rmv_leak"),
+                        None,
+                        sym("->"),
+                        vec![sym("val"), sym("val")],
+                        vec![sym("attrs"), sym("raw-mv"), sym("closed-world")],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            None,
+                            vec![sym("="), vec![sym("v0"), sym("val")], vec![sym("h.const"), vec![sym("i"), 1]]],
+                            vec![sym("="), vec![sym("v1"), sym("val")], vec![sym("h.const"), vec![sym("i"), 2]]],
+                            vec![sym("ret"), sym("v0"), sym("v1")]
+                        ]
+                    ],
+                    vec![
+                        sym("func"),
+                        sym("helper"),
+                        None,
+                        sym("->"),
+                        vec![sym("val")],
+                        vec![sym("attrs"), sym("loop-opt")],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            None,
+                            vec![sym("="), vec![sym("v0"), sym("val")], vec![sym("h.const"), vec![sym("i"), 1]]],
+                            vec![sym("ret"), sym("v0")]
+                        ]
+                    ]
+                ],
+                vec![
+                    vec![
+                        "xfn_m8_04",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_m8_04"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("bl"), "xfn_m8_w"],
+                            vec![sym("movz"), 0, 8, 0],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ],
+                        None,
+                        vec![
+                            sym("ev"),
+                            1,
+                            vec![sym("air-fn"), "rmv_leak"],
+                            vec![
+                                sym("tier2-v1"),
+                                vec![
+                                    sym("sig"),
+                                    vec![sym("params")],
+                                    vec![sym("rets"), sym("val"), sym("val")],
+                                    vec![sym("raw-mv")]
+                                ],
+                                vec![sym("layout")],
+                                0,
+                                0,
+                                vec![sym("entry-copy"), 0, 0],
+                                vec![sym("calls")]
+                            ]
+                        ]
+                    ],
+                    clob
+                ]
+            ],
+            "ret returns a call-clobbered dead register in x1"
+        ]
+    ]
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -5402,7 +5603,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                                                                                                                                             xav_a64_neg_r191h_cases_a(),
                                                                                                                                                                                                             append(
                                                                                                                                                                                                                 xav_a64_neg_r191h_cases_b(),
-                                                                                                                                                                                                                append(xav_a64_neg_r191h_cases_c(), append(xav_a64_neg_r191i_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                                                                                                append(
+                                                                                                                                                                                                                    xav_a64_neg_r191h_cases_c(),
+                                                                                                                                                                                                                    append(xav_a64_neg_r191i_cases(), append(xav_a64_neg_m8_interproc_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                                                                                                )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
