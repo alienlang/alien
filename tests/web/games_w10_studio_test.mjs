@@ -248,13 +248,80 @@ function verify100kRollbackAndPacketFuzzer() {
   return deliveredBundles;
 }
 
+async function verify2000AgmpV2DifferentialOracle() {
+  const livecBytes = fs.readFileSync(path.join(SITE, 'assets', 'alien_games_livec.wasm'));
+  const eng = new AgmpLiveEngine();
+  await eng.init(livecBytes);
+  let rng = 0x20261211 >>> 0;
+  const nextU = () => { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return rng >>> 0; };
+  const nextF = (lo, hi) => Math.round((lo + (nextU() % 1000) / 1000 * (hi - lo)) * 100) / 100;
+  const ALIASES = [['tick', 0], ['score', 1], ['combo', 2], ['lives', 2], ['wave', 3], ['rings', 3], ['x', 4], ['y', 5], ['gen', 6]];
+  const tel = new Float64Array(64);
+  const prm = new Float64Array(64);
+  const N = 2000;
+  for (let i = 0; i < N; i++) {
+    for (let k = 0; k < 8; k++) tel[k] = nextF(0, 120);
+    for (let k = 0; k < 16; k++) prm[k] = nextF(0.5, 5.0);
+    const [aName, aSlot] = ALIASES[nextU() % ALIASES.length];
+    const [bName, bSlot] = ALIASES[nextU() % ALIASES.length];
+    const thrA = nextF(5, 95);
+    const thrB = nextF(5, 95);
+    const v0 = nextF(0.25, 12.0);
+    const v1 = nextF(0.25, 12.0);
+    const v2 = nextF(0.25, 12.0);
+    const tLerp = nextF(-0.5, 1.5);
+    const freq = nextF(0.01, 0.25);
+    const s0 = nextU() % 8;
+    const s1 = (s0 + 1) % 8;
+    const s2 = (s0 + 2) % 8;
+    const s3 = (s0 + 3) % 8;
+    const kind = i % 4;
+    let src = '';
+    const exp = Float64Array.from(prm);
+    if (kind === 0) {
+      src = `(begin (when (>= (tel ${aName}) ${thrA}) (set-param ${s0} ${v0})) (unless (< (tel ${bName}) ${thrB}) (set-param ${s1} ${v1})))`;
+      if (tel[aSlot] >= thrA) exp[s0] = v0;
+      if (!(tel[bSlot] < thrB)) exp[s1] = v1;
+    } else if (kind === 1) {
+      src = `(set-param ${s0} (cond ((and (> (tel ${aName}) ${thrA}) (not (< (tel ${bName}) ${thrB}))) ${v0}) ((or (<= (tel ${aName}) ${thrB}) (>= (tel ${bName}) ${thrA})) ${v1}) (else ${v2})))`;
+      if (tel[aSlot] > thrA && !(tel[bSlot] < thrB)) exp[s0] = v0;
+      else if (tel[aSlot] <= thrB || tel[bSlot] >= thrA) exp[s0] = v1;
+      else exp[s0] = v2;
+    } else if (kind === 2) {
+      src = `(begin (set-param ${s2} (lerp ${v0} ${v1} ${tLerp})) (set-param ${s3} (+ (param ${s2}) ${v2})))`;
+      const tc = Math.max(0, Math.min(1, tLerp));
+      exp[s2] = v0 + (v1 - v0) * tc;
+      exp[s3] = exp[s2] + v2;
+    } else {
+      src = `(set-param ${s0} (pulse ${freq} ${v0} ${v1}))`;
+      const phase = 0.5 + 0.5 * Math.sin(tel[0] * freq);
+      exp[s0] = v0 + (v1 - v0) * phase;
+    }
+    const c = await eng.compileSource(src);
+    assert.ok(c.ok, `AGMP v2 diff case ${i} failed compile: ${c.error} src=${src}`);
+    assert.strictEqual(eng.auditRawWasm(c.wasmBytes), 0, `AGMP v2 diff case ${i} failed audit`);
+    const r = eng.runActive(tel, prm, (i + 1) >>> 0);
+    assert.ok(r.ok && r.agov, `AGMP v2 diff case ${i} failed Wasm exec: rc=${r.code}`);
+    const dv = new DataView(r.agov.buffer, r.agov.byteOffset, r.agov.byteLength);
+    for (let slot = 0; slot < 8; slot++) {
+      const got = dv.getFloat64(16 + slot * 8, true);
+      const diff = Math.abs(got - exp[slot]);
+      const tol = kind === 3 ? 2e-5 : 1e-12;
+      assert.ok(Number.isFinite(got) && diff <= tol,
+        `AGMP v2 diff mismatch case=${i} kind=${kind} slot=${slot} got=${got} exp=${exp[slot]} diff=${diff} src=${src}`);
+    }
+  }
+  return N;
+}
+
 async function main() {
   await verifyStudioPageAndShareLinks();
   verifyCanvas2DHardening();
   const hashes = await verifyAll9GamesBootAndDeterministicHash();
   const xisa = await verifyCrossIsaLockstep();
   const fuzzed = verify100kRollbackAndPacketFuzzer();
-  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + AGMP v2 + PWA + Auto-Sliders + AudioWorklet Patch + 9/9 games lockstep (${Object.keys(hashes).length}/9) + Z-buf + 100k net fuzzer (${fuzzed} pkts) + cross-ISA ${xisa} verified`);
+  const diffN = await verify2000AgmpV2DifferentialOracle();
+  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + AGMP v2 + PWA + Auto-Sliders + Telemetry/Scrubber + 9/9 games lockstep (${Object.keys(hashes).length}/9) + Z-buf + 100k net fuzzer (${fuzzed} pkts) + ${diffN} AGMP v2 Wasm==Ref diff oracle + cross-ISA ${xisa} verified`);
 }
 
 main().catch((err) => {
