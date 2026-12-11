@@ -82,9 +82,14 @@ static void check_blocks(const ampk_tier *t) {
             size_t m = ms[mi];
             const uint8_t **ap = (const uint8_t **)hx_guarded(m * sizeof(const uint8_t *));
             float *go8 = hx_guarded(4u * 8u * m), *go4 = hx_guarded(4u * 8u * m);
-            float ro8[72], ro4[72];
-            if (!ap || !go8 || !go4) { fail("l2 alloc", m); return; }
+            float *gl1 = hx_guarded(4u * 4u * m);
+            float ro8[72], ro4[72], rl1[36];
+            if (!ap || !go8 || !go4 || !gl1) { fail("l2 alloc", m); return; }
             for (size_t j = 0; j < m; j++) ap[j] = toks[j];
+            t->dot_q8_0_l1_mt(l1q8, l1s, ap, m, nb, gl1); ampk_tier_scalar.dot_q8_0_l1_mt(l1q8, l1s, ap, m, nb, rl1);
+            for (size_t j = 0; j < 4u * m; j++) {
+                if (ampk_f32_bits(gl1[j]) != ampk_f32_bits(rl1[j])) { fail("dot_q8_0_l1_mt", m); break; }
+            }
             t->dot_q8_0_l2(l2q8, l2s, ap, m, nb, go8); ampk_tier_scalar.dot_q8_0_l2(l2q8, l2s, ap, m, nb, ro8);
             t->dot_q4_0_l2(l2q4, l2s, ap, m, nb, go4); ampk_tier_scalar.dot_q4_0_l2(l2q4, l2s, ap, m, nb, ro4);
             for (size_t j = 0; j < 8u * m; j++) {
@@ -127,6 +132,29 @@ static void check_kquants(const ampk_tier *t) {
         if (ampk_f32_bits(t->dot_q4_k_l3(w4kq, w4kh, out, nb)) != ampk_f32_bits(ampk_tier_scalar.dot_q4_k(w4k, ref, nb))) fail("dot_q4_k_l3", nb);
         if (ampk_f32_bits(t->dot_q6_k(w6k, out, nb)) != ampk_f32_bits(ampk_tier_scalar.dot_q6_k(w6k, ref, nb))) fail("dot_q6_k", nb);
         if (ampk_f32_bits(t->dot_q6_k_l3(w6kq, w6kh, out, nb)) != ampk_f32_bits(ampk_tier_scalar.dot_q6_k(w6k, ref, nb))) fail("dot_q6_k_l3", nb);
+        uint8_t *ktoks[7];
+        for (size_t tk = 0; tk < 7; tk++) {
+            ktoks[tk] = hx_guarded(AMPK_A8_256_BYTES * nb);
+            if (!ktoks[tk]) { fail("kq mt alloc", tk); return; }
+            for (size_t i = 0; i < k; i++) x[i] = val(i, nb * 19 + tk + 3);
+            ampk_tier_scalar.quant_a8_256(x, k, ktoks[tk]);
+        }
+        static const size_t kms[5] = {1, 2, 3, 4, 7};
+        for (size_t mi = 0; mi < 5; mi++) {
+            size_t m = kms[mi];
+            const uint8_t **ap = (const uint8_t **)hx_guarded(m * sizeof(const uint8_t *));
+            float *g4 = hx_guarded(4u * m), *g6 = hx_guarded(4u * m), r4[7], r6[7];
+            if (!ap || !g4 || !g6) { fail("kq mt out", m); return; }
+            for (size_t j = 0; j < m; j++) ap[j] = ktoks[j];
+            t->dot_q4_k_mt(w4kh, AMPK_Q4_K_HDR_BYTES, w4kq, AMPK_Q4_K_Q_BYTES, ap, m, nb, g4);
+            ampk_tier_scalar.dot_q4_k_mt(w4kh, AMPK_Q4_K_HDR_BYTES, w4kq, AMPK_Q4_K_Q_BYTES, ap, m, nb, r4);
+            t->dot_q6_k_mt(w6kh, AMPK_Q6_K_HDR_BYTES, w6kq, AMPK_Q6_K_Q_BYTES, ap, m, nb, g6);
+            ampk_tier_scalar.dot_q6_k_mt(w6kh, AMPK_Q6_K_HDR_BYTES, w6kq, AMPK_Q6_K_Q_BYTES, ap, m, nb, r6);
+            for (size_t j = 0; j < m; j++) {
+                if (ampk_f32_bits(g4[j]) != ampk_f32_bits(r4[j])) { fail("dot_q4_k_mt", m); break; }
+                if (ampk_f32_bits(g6[j]) != ampk_f32_bits(r6[j])) { fail("dot_q6_k_mt", m); break; }
+            }
+        }
     }
 }
 
@@ -167,6 +195,16 @@ static void check_zero_len(const ampk_tier *t) {
     if (ampk_f32_bits(t->dot_q6_k(0, 0, 0)) != 0u) fail("dot_q6_k null nb=0", 0);
     if (ampk_f32_bits(t->dot_q6_k_l3((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q6_k_l3 nb=0", 0);
     if (ampk_f32_bits(t->dot_q6_k_l3(0, 0, 0, 0)) != 0u) fail("dot_q6_k_l3 null nb=0", 0);
+    t->dot_q8_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
+    t->dot_q8_0_l1_mt(0, 0, 0, 0, 2, 0);
+    t->dot_q8_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *const *)guard, 2, 0, o8);
+    t->dot_q4_k_mt((const uint8_t *)guard, 16, (const uint8_t *)guard, 128, ap, 0, 2, (float *)guard);
+    t->dot_q4_k_mt(0, 16, 0, 128, 0, 2, 0, o4);
+    t->dot_q6_k_mt((const uint8_t *)guard, 18, (const uint8_t *)guard, 192, ap, 0, 2, (float *)guard);
+    t->dot_q6_k_mt(0, 18, 0, 192, 0, 2, 0, o4 + 2);
+    for (int i = 0; i < 8; i++) if (ampk_f32_bits(o8[i]) != 0u) fail("l1_mt nb=0", (size_t)i);
+    for (int i = 0; i < 4; i++) if (ampk_f32_bits(o4[i]) != 0u) fail("qk_mt nb=0", (size_t)i);
+    for (int i = 0; i < 16; i++) { o8[i] = 1.0f; o4[i] = 1.0f; }
     t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q8_0_l2(0, 0, 0, 0, 2, 0);
