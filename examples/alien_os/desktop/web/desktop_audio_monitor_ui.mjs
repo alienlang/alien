@@ -58,9 +58,10 @@ export function computeAudioMonitorModel(state = {}) {
     rawBands[i] = lv;
     if (lv > bandPeak) bandPeak = lv;
   }
+  const instPeak = cleared ? 0 : bandPeak;
   const peakLinear = cleared
     ? 0
-    : Math.max(bandPeak, Number.isFinite(state.peakHold) ? Math.max(0, Math.min(1, state.peakHold)) : 0);
+    : Math.max(instPeak, Number.isFinite(state.peakHold) ? Math.max(0, Math.min(1, state.peakHold)) : 0);
   const rmsDb = linearToDb(rmsLinear);
   const peakDb = linearToDb(peakLinear);
   const vadKind = cleared ? 'silent' : classifyVadKind(vadScore, rawBands);
@@ -79,6 +80,7 @@ export function computeAudioMonitorModel(state = {}) {
     cleared,
     rmsLinear,
     rmsDb,
+    instPeak,
     peakLinear,
     peakDb,
     vadScore,
@@ -243,9 +245,9 @@ export function mountAudioMonitorPanel(container, opts = {}) {
   container.appendChild(root);
 
   function render(state = {}) {
-    if (state.slotState !== 2 || !state.meter) peakHold = 0;
-    const m = computeAudioMonitorModel({ ...state, peakHold });
-    peakHold = m.cleared ? 0 : Math.max(peakHold * 0.92, m.peakLinear);
+    const decayedHold = (state.slotState !== 2 || !state.meter) ? 0 : peakHold * 0.92;
+    const m = computeAudioMonitorModel({ ...state, peakHold: decayedHold });
+    peakHold = m.cleared ? 0 : Math.max(decayedHold, m.instPeak);
     lastModel = m;
 
     slotBadge.textContent = m.slotLabel;
@@ -276,11 +278,12 @@ export function mountAudioMonitorPanel(container, opts = {}) {
     return m;
   }
 
-  function clear() {
+  function clear(slotState = lastModel.slotState) {
     peakHold = 0;
+    const nextSlot = Number.isInteger(slotState) ? slotState : lastModel.slotState;
     return render({
       mode: lastModel.mode,
-      slotState: 0,
+      slotState: nextSlot,
       dspStatus: lastModel.dspStatus === 'unavailable' ? 'unavailable' : 'idle',
       dspBanner: lastModel.dspStatus === 'unavailable' ? lastModel.dspBanner : '',
       meter: null,

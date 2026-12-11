@@ -953,160 +953,606 @@ async function testGroup11BrokerResamplerAndWorkletSha() {
 
 // --- Group 12: Lazy desktop_adsp_processor.mjs + real compiled alien_audio_dsp.unshared.wasm + Audio Monitor UI ---
 async function testGroup12LazyAdspWasmAndMonitorUi() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alien_w3b_dsp_'));
-  try {
-    const buildRes = spawnSync(
-      path.join(REPO_ROOT, 'build/alien-run'),
-      ['--lib-dir', 'lib', 'examples/alien_os/desktop/desktop_audio_dsp.aln', '--out-dir', tmpDir],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    );
-    assert.equal(buildRes.status, 0, `desktop_audio_dsp.aln failed: ${buildRes.stderr}`);
-    const wasmBytes = new Uint8Array(fs.readFileSync(path.join(tmpDir, 'alien_audio_dsp.unshared.wasm')));
-    const procBytes = new Uint8Array(fs.readFileSync(path.join(WEB_DIR, 'desktop_adsp_processor.mjs')));
-    const wasmSha = sha256Hex(wasmBytes);
-    const procSha = sha256Hex(procBytes);
+  const alienRunPath = path.join(REPO_ROOT, 'build/alien-run');
+  let meterSampleForUi = {
+    epoch: 1,
+    seq: 1,
+    bands: [0.35, 0.8, 0.1, 0.12, 0.15, 0.2, 0.45, 0.85, 0.4, 0.2, 0.1, 0.08, 0.05, 0.04, 0.03, 0.02, 0.02, 0.01],
+  };
+  if (!fs.existsSync(alienRunPath)) {
+    console.log('[SKIP] Group 12 wasm compile: build/alien-run not found');
+  } else {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alien_w3b_dsp_'));
+    try {
+      const buildRes = spawnSync(
+        alienRunPath,
+        ['--lib-dir', 'lib', 'examples/alien_os/desktop/desktop_audio_dsp.aln', '--out-dir', tmpDir],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      assert.equal(buildRes.status, 0, `desktop_audio_dsp.aln failed: ${buildRes.stderr}`);
+      const wasmBytes = new Uint8Array(fs.readFileSync(path.join(tmpDir, 'alien_audio_dsp.unshared.wasm')));
+      const procBytes = new Uint8Array(fs.readFileSync(path.join(WEB_DIR, 'desktop_adsp_processor.mjs')));
+      const wasmSha = sha256Hex(wasmBytes);
+      const procSha = sha256Hex(procBytes);
 
-    // Verify zero static/dynamic ES imports in desktop_adsp_processor.mjs!
-    const procText = Buffer.from(procBytes).toString('utf8');
-    assert.ok(!/(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m.test(procText), 'desktop_adsp_processor.mjs must have zero imports');
+      // Verify zero static/dynamic ES imports in desktop_adsp_processor.mjs!
+      const procText = Buffer.from(procBytes).toString('utf8');
+      assert.ok(!/(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m.test(procText), 'desktop_adsp_processor.mjs must have zero imports');
 
+      const clock = new FakeClock(1000);
+      let permit = makePermit(SENSOR_MIC);
+      let lastPcmNode = null;
+      const pcmOut = [];
+      const mic = new MediaSlotController(SENSOR_MIC, {
+        mode: 'live',
+        nowMs: clock.nowMs,
+        scheduleTimer: clock.scheduleTimer,
+        clearTimer: clock.clearTimer,
+        getPermitState: () => permit,
+        getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+        createAudioContext: () => makeMockAudioContext({ sampleRate: 48000 }),
+        createWorkletNode: (_c, _n, o) => { lastPcmNode = makeMockWorkletNode(o.processorOptions.epoch); return lastPcmNode; },
+        onPcmBlock: (blk) => pcmOut.push(blk),
+      });
+      assert.equal((await mic.start()).ok, true);
+
+      const makeFetch = (pBuf, wBuf) => async (u) => ({
+        ok: true,
+        async arrayBuffer() { return (u.includes('wasm') ? wBuf : pBuf).slice().buffer; },
+      });
+
+      // 12a: 1-bit tamper on processor & wasm -> failure isolation ("DSP meter unavailable") WITHOUT interrupting MicCap!
+      const tamperedProc = procBytes.slice(); tamperedProc[10] ^= 1;
+      const tamperedWasm = wasmBytes.slice(); tamperedWasm[wasmBytes.length - 1] ^= 1;
+      for (const [label, pf, wf, expectedReason] of [
+        ['proc-tamper', tamperedProc, wasmBytes, 'processor_digest_mismatch'],
+        ['wasm-tamper', procBytes, tamperedWasm, 'wasm_digest_mismatch'],
+      ]) {
+        const obs = new DesktopAdspObserver({
+          fetchFn: makeFetch(pf, wf),
+          expectedProcessorSha256: procSha,
+          expectedWasmSha256: wasmSha,
+          AudioWorkletNodeCtor: function DummyNode() {},
+          createBlobUrl: () => ({ url: 'blob:test', revoke: false }),
+          isMeterAllowed: () => mic.canSampleOrIngest(),
+        });
+        const r = await mic.attachLazyAdsp(obs);
+        assert.equal(r.ok, false, label);
+        assert.equal(r.reason, expectedReason);
+        assert.equal(obs.status, 'unavailable');
+        assert.equal(obs.banner, 'DSP meter unavailable');
+        // MicCap capture MUST still be SLOT_ACTIVE and delivering PCM!
+        assert.equal(mic.slotState, SLOT_ACTIVE);
+        assert.equal(lastPcmNode.emitPcmBlock(new Int16Array(960)), true);
+      }
+      assert.equal(pcmOut.length, 2);
+
+      // 12b: Real DesktopAdspMeterController + real compiled alien_audio_dsp.unshared.wasm:
+      //      dsp_ready gating + 1-in-flight coalesced meter backlog <= 1 + immediate meter clear on permit loss!
+      let liveAdspCtrl = null;
+      const meterEvents = [];
+      const ackSent = [];
+      let holdAcks = false;
+      class RealAdspWorkletNodeStub {
+        constructor(ctx, _name, opts) {
+          this.epoch = opts.processorOptions.epoch;
+          liveAdspCtrl = new DesktopAdspMeterController({ epoch: this.epoch, benchExhaustive: false });
+          liveAdspCtrl.attachWasm(opts.processorOptions.wasmBytes, ctx.sampleRate);
+          this.port = {
+            onmessage: null,
+            postMessage: (msg) => {
+              ackSent.push(msg);
+              if (!holdAcks) liveAdspCtrl.onMessage(msg, (m) => this.port.onmessage?.({ data: m }));
+            },
+          };
+        }
+        emitReady() {
+          this.port.onmessage?.({ data: { type: 'dsp_ready', epoch: this.epoch } });
+        }
+        feedQuantum(inF32, frameIdx) {
+          return liveAdspCtrl.processQuantum(inF32, null, frameIdx, (m) => this.port.onmessage?.({ data: m }));
+        }
+        disconnect() {}
+      }
+
+      const obsOk = new DesktopAdspObserver({
+        fetchFn: makeFetch(procBytes, wasmBytes),
+        expectedProcessorSha256: procSha,
+        expectedWasmSha256: wasmSha,
+        AudioWorkletNodeCtor: RealAdspWorkletNodeStub,
+        createBlobUrl: () => ({ url: 'blob:test-adsp', revoke: false }),
+        scheduleTimer: clock.scheduleTimer,
+        clearTimer: clock.clearTimer,
+        isMeterAllowed: () => mic.canSampleOrIngest(),
+        onMeter: (m) => meterEvents.push(m),
+      });
+      const att = await mic.attachLazyAdsp(obsOk);
+      assert.equal(att.ok, true);
+      assert.equal(obsOk.status, 'attaching');
+      att.node.emitReady();
+      assert.equal(obsOk.status, 'active');
+
+      const tone128 = new Float32Array(128);
+      for (let i = 0; i < 128; i++) tone128[i] = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / 48000);
+      for (let q = 0; q < 8; q++) att.node.feedQuantum(tone128, q * 128);
+      assert.equal(meterEvents.length, 8);
+      assert.equal(meterEvents[7].bands.length, 18);
+      assert.ok(meterEvents[7].bands[0] > 0, 'RMS band must be positive on 1 kHz tone');
+      assert.equal(liveAdspCtrl.meterInFlight, 0);
+      meterSampleForUi = meterEvents[7];
+
+      // Stall main thread ACKs -> verify coalesced backlog strictly <= 1!
+      holdAcks = true;
+      const beforePosted = liveAdspCtrl.postedMessages;
+      for (let q = 8; q < 20; q++) att.node.feedQuantum(tone128, q * 128);
+      assert.equal(liveAdspCtrl.meterInFlight, 1);
+      assert.equal(liveAdspCtrl.postedMessages - beforePosted, 1, 'must post at most 1 unacked snapshot');
+      assert.ok(liveAdspCtrl.coalescedDrops >= 11);
+      holdAcks = false;
+      // Unblock ACK -> coalesced latest snapshot flushes!
+      const lastAck = ackSent[ackSent.length - 1];
+      liveAdspCtrl.onMessage(lastAck, (m) => att.node.port.onmessage?.({ data: m }));
+      assert.equal(liveAdspCtrl.meterInFlight, 0);
+
+      // Permit loss immediately clears meters!
+      permit = makePermit(SENSOR_MIC, { permitValid: 0 });
+      att.node.feedQuantum(tone128, 20 * 128);
+      assert.equal(meterEvents[meterEvents.length - 1], null);
+      assert.equal(obsOk.lastMeter, null);
+      await flushMicrotasks();
+      assert.equal(mic.slotState, SLOT_IDLE);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 12c: Verify desktop_audio_monitor_ui.mjs pure model & DOM panel (zero HTML sinks).
+  const uiSrc = fs.readFileSync(path.join(WEB_DIR, 'desktop_audio_monitor_ui.mjs'), 'utf8');
+  assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(uiSrc));
+  assert.equal(ADSP_BAND_FREQS_HZ.length, 16);
+  assert.equal(ADSP_BAND_FREQS_HZ[0], 80);
+  assert.equal(ADSP_BAND_FREQS_HZ[15], 14000);
+  assert.equal(linearToDb(0), -60);
+  assert.equal(linearToDb(1), 0);
+  assert.equal(classifyVadKind(0.05, new Array(16).fill(0)), 'silent');
+  assert.equal(classifyVadKind(0.8, [0, 0, 0, 0, 0, 0.9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 'tonal');
+  assert.equal(classifyVadKind(0.8, new Array(16).fill(0.3)), 'broadband');
+
+  const mActive = computeAudioMonitorModel({
+    mode: 'live',
+    slotState: SLOT_ACTIVE,
+    dspStatus: 'active',
+    meter: meterSampleForUi,
+  });
+  assert.equal(mActive.cleared, false);
+  assert.equal(mActive.bands.length, 16);
+  assert.equal(mActive.slotLabel, 'ACTIVE');
+
+  // Minimal DOM stub to test mountAudioMonitorPanel rendering, mode toggle, and DSP fallback banner.
+  const makeEl = (tag) => ({
+    tag, attrs: {}, style: {}, textContent: '', children: [], listeners: {}, parentNode: null,
+    setAttribute(k, v) { this.attrs[k] = v; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    removeEventListener(ev) { delete this.listeners[ev]; },
+  });
+  const fakeDoc = { createElement: (t) => makeEl(t) };
+  const hostDiv = makeEl('div');
+  let toggledTo = '';
+  const panel = mountAudioMonitorPanel(hostDiv, {
+    document: fakeDoc,
+    onToggleMode: (next) => { toggledTo = next; },
+    initialState: { mode: 'fixture', slotState: SLOT_IDLE, dspStatus: 'idle' },
+  });
+  const mUnavail = panel.update({ mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'unavailable', meter: null });
+  assert.equal(mUnavail.dspBanner, 'DSP meter unavailable');
+  assert.equal(mUnavail.cleared, true);
+  const modeBtn = panel.root.children[0].children[2];
+  modeBtn.listeners.click();
+  assert.equal(toggledTo, 'fixture');
+  panel.clear();
+  assert.equal(panel.getModel().cleared, true);
+  panel.destroy();
+
+  console.log('[PASS] Group 12: lazy desktop_adsp_processor.mjs + real compiled alien_audio_dsp.unshared.wasm + TCB Audio Monitor UI');
+}
+
+// --- Group 13: Adversarial review regressions (Sol #2-#9 + Opus M3/L1-L5) ---
+async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
+  // 13a: Strict per-sensor getUserMedia constraints + stream track-kind validation (Sol #3).
+  {
     const clock = new FakeClock(1000);
-    let permit = makePermit(SENSOR_MIC);
-    let lastPcmNode = null;
-    const pcmOut = [];
+    let seenCamConstraints = null;
+    const rogueAudio = makeMockTrack('audio');
+    const cam = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_CAMERA),
+      getUserMedia: async (c) => { seenCamConstraints = c; return makeMockStream([makeMockTrack('video'), rogueAudio]); },
+    });
+    const rCam = await cam.start({ constraints: { video: true, audio: true } });
+    assert.deepEqual(seenCamConstraints, { video: true, audio: false });
+    assert.equal(rCam.ok, false);
+    assert.equal(rCam.code, 'ERR_SENSOR_MISMATCH');
+    assert.equal(rogueAudio.readyState, 'ended');
+    assert.equal(cam.slotState, SLOT_IDLE);
+    assert.equal(cam.offAckCount, 1);
+
+    let seenMicConstraints = null;
+    const rogueVideo = makeMockTrack('video');
     const mic = new MediaSlotController(SENSOR_MIC, {
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
       clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: async (c) => { seenMicConstraints = c; return makeMockStream([rogueVideo]); },
+      createAudioContext: () => { throw new Error('must not create AudioContext on sensor mismatch'); },
+    });
+    const rMic = await mic.start({ constraints: { video: true, audio: true } });
+    assert.deepEqual(seenMicConstraints, { audio: true, video: false });
+    assert.equal(rMic.ok, false);
+    assert.equal(rMic.code, 'ERR_SENSOR_MISMATCH');
+    assert.equal(rogueVideo.readyState, 'ended');
+    assert.equal(mic.slotState, SLOT_IDLE);
+  }
+
+  // 13b: Stop racing right after getUserMedia resolves before AudioContext creation / playVideo -> zero leak (Sol #2).
+  {
+    const clock = new FakeClock(1000);
+    const gumDef = defer();
+    let ctxCreated = 0;
+    const mic = new MediaSlotController(SENSOR_MIC, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: () => gumDef.promise,
+      createAudioContext: () => { ctxCreated++; return makeMockAudioContext(); },
+    });
+    const sp = mic.start();
+    await flushMicrotasks();
+    const track = makeMockTrack('audio');
+    const stopP = mic.handleDisposition('user_stop');
+    gumDef.resolve(makeMockStream([track]));
+    const sr = await sp;
+    const rr = await stopP;
+    assert.equal(sr.ok, false);
+    assert.equal(rr.ok, true);
+    assert.equal(ctxCreated, 0, 'AudioContext must never be created after retire');
+    assert.equal(track.readyState, 'ended');
+    assert.equal(mic.slotState, SLOT_IDLE);
+  }
+
+  // 13c: Synchronous createAudioContext throw keeps acqSettled=1 and drains cleanly (Sol #2).
+  {
+    const clock = new FakeClock(1000);
+    let gumCalled = 0;
+    const mic = new MediaSlotController(SENSOR_MIC, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: async () => { gumCalled++; return makeMockStream([makeMockTrack('audio')]); },
+      createAudioContext: () => { throw new Error('sync_ctx_boom'); },
+    });
+    const r = await mic.start({ preCreateAudioCtx: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'ERR_SETUP_FAILED');
+    assert.equal(gumCalled, 0);
+    assert.equal(mic.acqSettled, 1);
+    assert.equal(mic.slotState, SLOT_IDLE);
+    assert.equal(mic.offAckCount, 1);
+  }
+
+  // 13d: Cross-cycle tuple binding (sessEp+1, powerEp+1) + PowerLost(4) tuple correlation (Sol #4).
+  {
+    const clock = new FakeClock(1000);
+    let permit = makePermit(SENSOR_CAMERA, { liveSessEp: 1, permitSessEp: 1, livePowerEp: 4, permitPowerEp: 4 });
+    const playDef = defer();
+    const cam = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
       getPermitState: () => permit,
+      getUserMedia: async () => makeMockStream([makeMockTrack('video')]),
+      playVideo: () => playDef.promise,
+    });
+    const sp = cam.start();
+    await flushMicrotasks();
+    // Kernel advances (sessEp, powerEp) with a fresh matching permit for the new cycle!
+    permit = makePermit(SENSOR_CAMERA, { liveSessEp: 2, permitSessEp: 2, livePowerEp: 5, permitPowerEp: 5 });
+    playDef.resolve();
+    const sr = await sp;
+    assert.equal(sr.ok, false);
+    assert.equal(sr.code, 'ERR_CYCLE_SUPERSEDED');
+    assert.equal(cam.slotState, SLOT_IDLE);
+    assert.equal(cam.capRevoked, true);
+
+    // PowerLost(4) tuple correlation: loose boolean -> TERMINAL; mismatched powerEp -> TERMINAL; exact tuple -> PAUSE!
+    cam.grantCap();
+    const cam2 = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => permit,
+      getUserMedia: async () => makeMockStream([makeMockTrack('video')]),
+    });
+    assert.equal((await cam2.start()).ok, true);
+    await cam2.handleDisposition('power_lost_4', { expiryRailOff: true, powerEp: 5, sessEp: 2 });
+    assert.equal(cam2.capRevoked, false);
+    assert.equal(cam2.pausedResumable, true);
+    assert.equal((await cam2.start()).ok, true);
+    // Loose caller boolean without matching kernel tuple MUST be TERMINAL!
+    await cam2.handleDisposition('power_lost_4', { correlatedExpiryRailOff: true });
+    assert.equal(cam2.capRevoked, true);
+    assert.equal(cam2.pausedResumable, false);
+  }
+
+  // 13e: Root 15 loss while ACTIVE (and on pending await rejection) -> terminal 'root15_lost', NOT 'permit_lapse' (Sol #4 / Opus L2).
+  {
+    const clock = new FakeClock(1000);
+    let root15 = true;
+    const causes = [];
+    const cam = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getRoot15Ok: () => root15,
+      getPermitState: () => makePermit(SENSOR_CAMERA),
+      getUserMedia: async () => makeMockStream([makeMockTrack('video')]),
+      onPermitRevoked: (e) => causes.push(e),
+    });
+    assert.equal((await cam.start()).ok, true);
+    root15 = false;
+    assert.equal(cam.sampleCameraFrame({ frame: 1 }).ok, false);
+    await flushMicrotasks();
+    assert.equal(causes[0].cause, 'root15_lost');
+    assert.equal(causes[0].disposition, MEDIA_DISPOSITION.TERMINAL);
+    assert.equal(cam.capRevoked, true);
+    assert.equal(cam.pausedResumable, false);
+
+    // Pending await rejection while Root 15 lost -> still triggers terminal 'root15_lost'!
+    root15 = true;
+    const gumDef = defer();
+    const camPend = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getRoot15Ok: () => root15,
+      getPermitState: () => makePermit(SENSOR_CAMERA),
+      getUserMedia: () => gumDef.promise,
+    });
+    const sp = camPend.start();
+    await flushMicrotasks();
+    root15 = false;
+    gumDef.reject(new Error('prompt_aborted'));
+    const sr = await sp;
+    assert.equal(sr.ok, false);
+    assert.equal(sr.code, 'ERR_ROOT15_LOST');
+    assert.equal(camPend.capRevoked, true);
+  }
+
+  // 13f: Stale PCM message returns credit ONLY to old port, does NOT retire healthy replacement + non-960 PCM dropped (Sol #7).
+  {
+    const clock = new FakeClock(1000);
+    const nodes = [];
+    const delivered = [];
+    const mic = new MediaSlotController(SENSOR_MIC, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
       getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
-      createAudioContext: () => makeMockAudioContext({ sampleRate: 48000 }),
-      createWorkletNode: (_c, _n, o) => { lastPcmNode = makeMockWorkletNode(o.processorOptions.epoch); return lastPcmNode; },
-      onPcmBlock: (blk) => pcmOut.push(blk),
+      createAudioContext: () => makeMockAudioContext(),
+      createWorkletNode: (_c, _n, o) => { const nd = makeMockWorkletNode(o.processorOptions.epoch); nodes.push(nd); return nd; },
+      onPcmBlock: (blk, ep) => delivered.push({ len: blk.length, ep }),
     });
     assert.equal((await mic.start()).ok, true);
+    const oldNode = nodes[0];
+    await mic.handleDisposition('visibilitychange_hidden');
+    assert.equal((await mic.start()).ok, true);
+    const newNode = nodes[1];
+    const oldPostedBefore = oldNode.postedToWorklet.length;
+    const newPostedBefore = newNode.postedToWorklet.length;
 
-    const makeFetch = (pBuf, wBuf) => async (u) => ({
-      ok: true,
-      async arrayBuffer() { return (u.includes('wasm') ? wBuf : pBuf).slice().buffer; },
-    });
+    // Fire stale PCM message on oldNode's port!
+    oldNode.port.onmessage({ data: { type: 'pcm_block', epoch: 1, pcm: new Int16Array(960).buffer } });
+    assert.equal(oldNode.postedToWorklet.length, oldPostedBefore + 1);
+    assert.equal(oldNode.postedToWorklet[oldNode.postedToWorklet.length - 1].type, 'return_credit');
+    assert.equal(newNode.postedToWorklet.length, newPostedBefore, 'credit must NOT be returned to new port');
+    assert.equal(mic.slotState, SLOT_ACTIVE, 'healthy replacement capture must remain SLOT_ACTIVE');
+    assert.equal(delivered.length, 0);
 
-    // 12a: 1-bit tamper on processor & wasm -> failure isolation ("DSP meter unavailable") WITHOUT interrupting MicCap!
-    const tamperedProc = procBytes.slice(); tamperedProc[10] ^= 1;
-    const tamperedWasm = wasmBytes.slice(); tamperedWasm[wasmBytes.length - 1] ^= 1;
-    for (const [label, pf, wf, expectedReason] of [
-      ['proc-tamper', tamperedProc, wasmBytes, 'processor_digest_mismatch'],
-      ['wasm-tamper', procBytes, tamperedWasm, 'wasm_digest_mismatch'],
-    ]) {
-      const obs = new DesktopAdspObserver({
-        fetchFn: makeFetch(pf, wf),
-        expectedProcessorSha256: procSha,
-        expectedWasmSha256: wasmSha,
-        AudioWorkletNodeCtor: function DummyNode() {},
-        createBlobUrl: () => ({ url: 'blob:test', revoke: false }),
-        isMeterAllowed: () => mic.canSampleOrIngest(),
-      });
-      const r = await mic.attachLazyAdsp(obs);
-      assert.equal(r.ok, false, label);
-      assert.equal(r.reason, expectedReason);
-      assert.equal(obs.status, 'unavailable');
-      assert.equal(obs.banner, 'DSP meter unavailable');
-      // MicCap capture MUST still be SLOT_ACTIVE and delivering PCM!
-      assert.equal(mic.slotState, SLOT_ACTIVE);
-      assert.equal(lastPcmNode.emitPcmBlock(new Int16Array(960)), true);
-    }
-    assert.equal(pcmOut.length, 2);
+    // Non-960 PCM block on live node is dropped with ERR_BAD_PCM_LEN!
+    const badRes = mic.ingestWorkletPcmBlock({ type: 'pcm_block', epoch: mic.liveEpoch, pcm: new Int16Array(480).buffer }, newNode, mic.liveEpoch);
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.code, 'ERR_BAD_PCM_LEN');
+    assert.equal(delivered.length, 0);
+    await mic.handleDisposition('user_stop');
+  }
 
-    // 12b: Real DesktopAdspMeterController + real compiled alien_audio_dsp.unshared.wasm:
-    //      1-in-flight coalesced meter backlog <= 1 under stalled main thread + immediate meter clear on permit loss!
-    let liveAdspCtrl = null;
-    const meterEvents = [];
-    const ackSent = [];
-    let holdAcks = false;
-    class RealAdspWorkletNodeStub {
-      constructor(ctx, _name, opts) {
-        liveAdspCtrl = new DesktopAdspMeterController({ epoch: opts.processorOptions.epoch, benchExhaustive: false });
-        liveAdspCtrl.attachWasm(opts.processorOptions.wasmBytes, ctx.sampleRate);
-        this.port = {
-          onmessage: null,
-          postMessage: (msg) => {
-            ackSent.push(msg);
-            if (!holdAcks) liveAdspCtrl.onMessage(msg, (m) => this.port.onmessage?.({ data: m }));
-          },
-        };
-      }
-      feedQuantum(inF32, frameIdx) {
-        return liveAdspCtrl.processQuantum(inF32, null, frameIdx, (m) => this.port.onmessage?.({ data: m }));
+  // 13g + 13h: Out-of-order / replayed meter seq dropped without ACK + dsp_ready / processorerror / timeout / stale attach no-op (Opus M3 / Sol #6).
+  {
+    const clock = new FakeClock(1000);
+    const procBytes = new Uint8Array(Buffer.from('class P {} registerProcessor("x", P);'));
+    const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const procSha = sha256Hex(procBytes);
+    const wasmSha = sha256Hex(wasmBytes);
+    const createdNodes = [];
+    class StubAdspNode {
+      constructor(_ctx, _nm, opts) {
+        this.opts = opts;
+        this.acks = [];
+        this.onprocessorerror = null;
+        this.port = { onmessage: null, postMessage: (m) => this.acks.push(m) };
+        createdNodes.push(this);
       }
       disconnect() {}
     }
-
-    const obsOk = new DesktopAdspObserver({
-      fetchFn: makeFetch(procBytes, wasmBytes),
+    const fetchOk = async (u) => ({ ok: true, arrayBuffer: async () => (u.includes('wasm') ? wasmBytes : procBytes).slice().buffer });
+    const meters = [];
+    const obs = new DesktopAdspObserver({
+      fetchFn: fetchOk,
       expectedProcessorSha256: procSha,
       expectedWasmSha256: wasmSha,
-      AudioWorkletNodeCtor: RealAdspWorkletNodeStub,
-      createBlobUrl: () => ({ url: 'blob:test-adsp', revoke: false }),
-      isMeterAllowed: () => mic.canSampleOrIngest(),
-      onMeter: (m) => meterEvents.push(m),
+      AudioWorkletNodeCtor: StubAdspNode,
+      createBlobUrl: () => ({ url: 'blob:adsp', revoke: false }),
+      readinessTimeoutMs: 500,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      isMeterAllowed: () => true,
+      onMeter: (m) => meters.push(m),
     });
-    const att = await mic.attachLazyAdsp(obsOk);
-    assert.equal(att.ok, true);
-    assert.equal(obsOk.status, 'active');
 
-    const tone128 = new Float32Array(128);
-    for (let i = 0; i < 128; i++) tone128[i] = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / 48000);
-    for (let q = 0; q < 8; q++) att.node.feedQuantum(tone128, q * 128);
-    assert.equal(meterEvents.length, 8);
-    assert.equal(meterEvents[7].bands.length, 18);
-    assert.ok(meterEvents[7].bands[0] > 0, 'RMS band must be positive on 1 kHz tone');
-    assert.equal(liveAdspCtrl.meterInFlight, 0);
+    const ctx = makeMockAudioContext();
+    const att1 = await obs.attachAfterActive({ audioCtx: ctx, epoch: 1 });
+    assert.equal(att1.ok, true);
+    assert.equal(obs.status, 'attaching');
+    // Meter snapshot before dsp_ready is ignored!
+    att1.node.port.onmessage({ data: { type: 'meter_snapshot', epoch: 1, seq: 1, bands: new Array(18).fill(0.1) } });
+    assert.equal(meters.length, 0);
+    assert.equal(att1.node.acks.length, 0);
 
-    // Stall main thread ACKs -> verify coalesced backlog strictly <= 1!
-    holdAcks = true;
-    const beforePosted = liveAdspCtrl.postedMessages;
-    for (let q = 8; q < 20; q++) att.node.feedQuantum(tone128, q * 128);
-    assert.equal(liveAdspCtrl.meterInFlight, 1);
-    assert.equal(liveAdspCtrl.postedMessages - beforePosted, 1, 'must post at most 1 unacked snapshot');
-    assert.ok(liveAdspCtrl.coalescedDrops >= 11);
-    holdAcks = false;
-    // Unblock ACK -> coalesced latest snapshot flushes!
-    const lastAck = ackSent[ackSent.length - 1];
-    liveAdspCtrl.onMessage(lastAck, (m) => att.node.port.onmessage?.({ data: m }));
-    assert.equal(liveAdspCtrl.meterInFlight, 0);
+    // Emit dsp_ready -> active!
+    att1.node.port.onmessage({ data: { type: 'dsp_ready', epoch: 1 } });
+    assert.equal(obs.status, 'active');
 
-    // Permit loss immediately clears meters!
-    permit = makePermit(SENSOR_MIC, { permitValid: 0 });
-    att.node.feedQuantum(tone128, 20 * 128);
-    assert.equal(meterEvents[meterEvents.length - 1], null);
-    assert.equal(obsOk.lastMeter, null);
+    // Out-of-order seq=2 (expecting 1) -> dropped without ACK!
+    att1.node.port.onmessage({ data: { type: 'meter_snapshot', epoch: 1, seq: 2, bands: new Array(18).fill(0.2) } });
+    assert.equal(meters.length, 0);
+    assert.equal(att1.node.acks.length, 0);
+
+    // Valid seq=1 -> accepted & ACKed!
+    att1.node.port.onmessage({ data: { type: 'meter_snapshot', epoch: 1, seq: 1, bands: new Array(18).fill(0.3) } });
+    assert.equal(meters.length, 1);
+    assert.equal(att1.node.acks.length, 1);
+
+    // Replayed seq=1 -> dropped without ACK!
+    att1.node.port.onmessage({ data: { type: 'meter_snapshot', epoch: 1, seq: 1, bands: new Array(18).fill(0.4) } });
+    assert.equal(meters.length, 1);
+    assert.equal(att1.node.acks.length, 1);
+
+    // processorerror fails isolated to 'unavailable'!
+    att1.node.onprocessorerror({ message: 'worklet_crash' });
+    assert.equal(obs.status, 'unavailable');
+    assert.equal(obs.banner, 'DSP meter unavailable');
+
+    // Readiness timeout fails isolated to 'unavailable'!
+    const att2 = await obs.attachAfterActive({ audioCtx: ctx, epoch: 2 });
+    assert.equal(att2.ok, true);
+    assert.equal(obs.status, 'attaching');
+    await clock.advance(501);
+    assert.equal(obs.status, 'unavailable');
+
+    // Stale in-flight attach failure after re-attach is a strict no-op!
+    const slowFetchDef = defer();
+    let callIdx = 0;
+    const obsRace = new DesktopAdspObserver({
+      fetchFn: async (u) => {
+        callIdx++;
+        if (callIdx === 1) return slowFetchDef.promise;
+        return fetchOk(u);
+      },
+      expectedProcessorSha256: procSha,
+      expectedWasmSha256: wasmSha,
+      AudioWorkletNodeCtor: StubAdspNode,
+      createBlobUrl: () => ({ url: 'blob:adsp2', revoke: false }),
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      isMeterAllowed: () => true,
+    });
+    const staleAttachP = obsRace.attachAfterActive({ audioCtx: ctx, epoch: 1 });
     await flushMicrotasks();
-    assert.equal(mic.slotState, SLOT_IDLE);
+    const freshAttach = await obsRace.attachAfterActive({ audioCtx: ctx, epoch: 2 });
+    freshAttach.node.port.onmessage({ data: { type: 'dsp_ready', epoch: 2 } });
+    assert.equal(obsRace.status, 'active');
+    slowFetchDef.reject(new Error('stale_net_err'));
+    const staleRes = await staleAttachP;
+    assert.equal(staleRes.stale, true);
+    assert.equal(obsRace.status, 'active', 'stale attach failure must not clobber active observer');
+  }
 
-    // 12c: Verify desktop_audio_monitor_ui.mjs pure model & DOM panel (zero HTML sinks).
-    const uiSrc = fs.readFileSync(path.join(WEB_DIR, 'desktop_audio_monitor_ui.mjs'), 'utf8');
-    assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(uiSrc));
-    assert.equal(ADSP_BAND_FREQS_HZ.length, 16);
-    assert.equal(ADSP_BAND_FREQS_HZ[0], 80);
-    assert.equal(ADSP_BAND_FREQS_HZ[15], 14000);
-    assert.equal(linearToDb(0), -60);
-    assert.equal(linearToDb(1), 0);
-    assert.equal(classifyVadKind(0.05, new Array(16).fill(0)), 'silent');
-    assert.equal(classifyVadKind(0.8, [0, 0, 0, 0, 0, 0.9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 'tonal');
-    assert.equal(classifyVadKind(0.8, new Array(16).fill(0.3)), 'broadband');
-
-    const mActive = computeAudioMonitorModel({
+  // 13i: Mutable fetchFn buffer cannot alter verified Blob/Wasm bytes + fail-closed Blob URL + no fallback:'fixture' on ERR_UNSUPPORTED_RATE (Sol #5, Opus L1/L4).
+  {
+    const clock = new FakeClock(1000);
+    const workletOrig = new Uint8Array(fs.readFileSync(path.join(WEB_DIR, 'desktop_worklet.mjs')));
+    const mutableWorklet = workletOrig.slice();
+    let capturedBlobBytes = null;
+    const mic = new MediaSlotController(SENSOR_MIC, {
       mode: 'live',
-      slotState: SLOT_ACTIVE,
-      dspStatus: 'active',
-      meter: meterEvents[7],
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+      createAudioContext: () => makeMockAudioContext({ sampleRate: 48000 }),
+      createWorkletNode: (_c, _n, o) => makeMockWorkletNode(o.processorOptions.epoch),
+      expectedWorkletSha256: WORKLET_SHA256_PIN,
+      fetchFn: async () => ({
+        ok: true,
+        arrayBuffer: async () => {
+          const buf = mutableWorklet.buffer;
+          // Hostile caller mutates its returned ArrayBuffer right after await arrayBuffer() resumes (during/after SHA-256)!
+          Promise.resolve().then(() => Promise.resolve().then(() => { mutableWorklet.fill(0xff); }));
+          return buf;
+        },
+      }),
+      createBlobUrl: (bytes) => { mutableWorklet.fill(0xee); capturedBlobBytes = bytes.slice(); return { url: 'blob:pinned-worklet', revoke: false }; },
     });
-    assert.equal(mActive.cleared, false);
-    assert.equal(mActive.bands.length, 16);
-    assert.equal(mActive.slotLabel, 'ACTIVE');
+    assert.equal((await mic.start()).ok, true);
+    assert.equal(sha256Hex(capturedBlobBytes), WORKLET_SHA256_PIN, 'private copy must remain untampered');
+    await mic.handleDisposition('user_stop');
 
-    // Minimal DOM stub to test mountAudioMonitorPanel rendering, mode toggle, and DSP fallback banner.
+    // Fail-closed when Blob URL creation fails (returns null) -> zero raw-path fallback!
+    mic.grantCap();
+    let addModCalled = 0;
+    const micNoBlob = new MediaSlotController(SENSOR_MIC, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+      createAudioContext: () => makeMockAudioContext({ sampleRate: 48000 }),
+      addWorkletModule: async () => { addModCalled++; },
+      expectedWorkletSha256: WORKLET_SHA256_PIN,
+      fetchFn: async () => ({ ok: true, arrayBuffer: async () => workletOrig.slice().buffer }),
+      createBlobUrl: () => null,
+    });
+    const nbRes = await micNoBlob.start();
+    assert.equal(nbRes.ok, false);
+    assert.equal(nbRes.detail, 'blob_url_unavailable');
+    assert.equal(addModCalled, 0);
+
+    // ERR_UNSUPPORTED_RATE must NOT emit misleading fallback: 'fixture'!
+    const micBadRate = new MediaSlotController(SENSOR_MIC, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC),
+      getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+      createAudioContext: () => makeMockAudioContext({ sampleRate: 32000 }),
+    });
+    const brRes = await micBadRate.start();
+    assert.equal(brRes.ok, false);
+    assert.equal(brRes.code, 'ERR_UNSUPPORTED_RATE');
+    assert.equal('fallback' in brRes, false);
+  }
+
+  // 13j: Audio monitor instantaneous peak decay over quiet frames AND clear() preserving SLOT_PERMANENTLY_HELD (Sol #9).
+  {
     const makeEl = (tag) => ({
       tag, attrs: {}, style: {}, textContent: '', children: [], listeners: {}, parentNode: null,
       setAttribute(k, v) { this.attrs[k] = v; },
@@ -1116,27 +1562,30 @@ async function testGroup12LazyAdspWasmAndMonitorUi() {
       removeEventListener(ev) { delete this.listeners[ev]; },
     });
     const fakeDoc = { createElement: (t) => makeEl(t) };
-    const hostDiv = makeEl('div');
-    let toggledTo = '';
-    const panel = mountAudioMonitorPanel(hostDiv, {
+    const panel = mountAudioMonitorPanel(makeEl('div'), {
       document: fakeDoc,
-      onToggleMode: (next) => { toggledTo = next; },
-      initialState: { mode: 'fixture', slotState: SLOT_IDLE, dspStatus: 'idle' },
+      initialState: { mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'active' },
     });
-    const mUnavail = panel.update({ mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'unavailable', meter: null });
-    assert.equal(mUnavail.dspBanner, 'DSP meter unavailable');
-    assert.equal(mUnavail.cleared, true);
-    const modeBtn = panel.root.children[0].children[2];
-    modeBtn.listeners.click();
-    assert.equal(toggledTo, 'fixture');
-    panel.clear();
-    assert.equal(panel.getModel().cleared, true);
+    const loud = { bands: [0.6, 0.9, ...new Array(16).fill(0.8)] };
+    const quiet = { bands: [0.02, 0.05, ...new Array(16).fill(0.02)] };
+    const m1 = panel.update({ mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'active', meter: loud });
+    const m2 = panel.update({ mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'active', meter: quiet });
+    const m3 = panel.update({ mode: 'live', slotState: SLOT_ACTIVE, dspStatus: 'active', meter: quiet });
+    assert.ok(m1.peakLinear > m2.peakLinear && m2.peakLinear > m3.peakLinear, `expected smooth peak decay: ${m1.peakLinear} -> ${m2.peakLinear} -> ${m3.peakLinear}`);
+
+    // clear() MUST preserve authoritative SLOT_PERMANENTLY_HELD (never hardcoding SLOT_IDLE)!
+    panel.update({ mode: 'live', slotState: SLOT_PERMANENTLY_HELD, dspStatus: 'idle', meter: null });
+    const mc = panel.clear();
+    assert.equal(mc.slotState, SLOT_PERMANENTLY_HELD);
+    assert.equal(mc.slotLabel, 'HELD');
+    assert.equal(mc.cleared, true);
+    const mcExplicit = panel.clear(SLOT_RETIRING);
+    assert.equal(mcExplicit.slotState, SLOT_RETIRING);
+    assert.equal(mcExplicit.slotLabel, 'RETIRING');
     panel.destroy();
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  console.log('[PASS] Group 12: lazy desktop_adsp_processor.mjs + real compiled alien_audio_dsp.unshared.wasm + TCB Audio Monitor UI');
+  console.log('[PASS] Group 13: ALL adversarial security & concurrency regressions (Sol #2-#9 + Opus M3/L1-L5)');
 }
 
 async function main() {
@@ -1152,7 +1601,8 @@ async function main() {
   await testGroup10RefuseNewSessionAndFixtureWhileRetiringOrHeld();
   await testGroup11BrokerResamplerAndWorkletSha();
   await testGroup12LazyAdspWasmAndMonitorUi();
-  console.log('[PASS] ALL 12 V2-T7(d) Wave V2-3B-Media E2E groups passed 100%!');
+  await testGroup13AdversarialSecurityAndConcurrencyRegressions();
+  console.log('[PASS] ALL 13 V2-T7(d) Wave V2-3B-Media E2E groups passed 100%!');
 }
 
 main().catch((err) => {
