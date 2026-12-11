@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 234 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 236 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1996,7 +1996,7 @@ func xacPrintHelp() int64 {
 	print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
 	print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
 	print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-	print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)")
+	print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
 	print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
 	print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
 	print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -2810,18 +2810,47 @@ func xacTakeWasmPages(flag string, rest XacStrList, opts XacOpts, key string) Xa
 	}
 }
 
-// Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+// Map one --warn category token to its bitmask (0 on unknown).
+// local
+func xacWarnCatBit(val string) int64 {
+	if alEqual(val, "unused") {
+		return 1
+	} else if alEqual(val, "shadow") {
+		return 2
+	} else if alEqual(val, "unreachable") {
+		return 4
+	} else if alEqual(val, "all") {
+		return 7
+	} else {
+		return 0
+	}
+}
+
+// Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+// local
+func xacWarnParseList(val string, i int64, n int64, cur int64) XacResult[any] {
+	cm := stringFind(val, ",", i)
+	end := func() any { if (cm < 0) { return n }; return cm }()
+	tok := alSub(val, i, end)
+	bit := xacWarnCatBit(tok)
+	if (bit == 0) {
+		return alCons(nil, alCat("unknown --warn category (expected unused, shadow, unreachable, or all): ", tok))
+	} else if (cm < 0) {
+		return alCons(true, (cur | bit))
+	} else {
+		return xacWarnParseList(val, alWrap((cm + 1)), n, (cur | bit))
+	}
+}
+
+// Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
 // local
 func xacSetWarn(val string, rest XacStrList, opts XacOpts) XacResult[any] {
 	cur := alMapGetOr(opts, "warn-mask", 0)
-	if alEqual(val, "unused") {
-		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 1)))
-	} else if alEqual(val, "shadow") {
-		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 2)))
-	} else if alEqual(val, "all") {
-		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 3)))
+	r := xacWarnParseList(val, 0, alLen(val), cur)
+	if alTruthy(alHead(r)) {
+		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", alTail(r)))
 	} else {
-		return alCons(nil, alCat("unknown --warn category (expected unused, shadow, or all): ", val))
+		return r
 	}
 }
 
@@ -2829,7 +2858,7 @@ func xacSetWarn(val string, rest XacStrList, opts XacOpts) XacResult[any] {
 // local
 func xacTakeWarn(rest XacStrList, opts XacOpts) XacResult[any] {
 	if (rest == nil) {
-		return alCons(nil, "missing value for --warn (expected unused, shadow, or all)")
+		return alCons(nil, "missing value for --warn (expected unused, shadow, unreachable, or all)")
 	} else {
 		return xacSetWarn(alHead(rest), alTail(rest), opts)
 	}
@@ -4202,29 +4231,37 @@ func xacWarnAttachLocs(src string, ws [][]any, acc [][]any) [][]any {
 	}
 }
 
-// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 // !caps: !try
 func xacWarnAnalyzeSrc(src string, mask int64) [][]any {
 	if (mask == 0) {
 		return nil
 	} else {
-		pr := xaTry(
-			func() any {
-				return xaStdParseLisp(src)
-			},
-		)
-		if (!(alEq(alAt(pr, 0), alSym("ok")))) {
-			return nil
-		} else {
-			fl := xacWarnFlattenTop(alAt(pr, 1), nil, map[any]any{})
-			forms := alHead(fl)
-			exps := alTail(fl)
-			macs := xacWarnCollectLocalMacros(forms, map[any]any{})
-			ctors := xacWarnCollectCtors(forms, map[any]any{})
-			topWs := func() any { if (!((mask & 1) == 0)) { return xacWarnTopUnused(forms, xacWarnCountForms(forms, map[any]any{}), exps, nil) }; return nil }()
-			fnWs := xacWarnWalkDefs(forms, mask, alCons(macs, ctors), nil)
-			return xacWarnAttachLocs(src, append(topWs, fnWs), nil)
-		}
+		baseWs := func() any {
+			if ((mask & 3) == 0) {
+				return nil
+			} else {
+				pr := xaTry(
+					func() any {
+						return xaStdParseLisp(src)
+					},
+				)
+				if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+					return nil
+				} else {
+					fl := xacWarnFlattenTop(alAt(pr, 1), nil, map[any]any{})
+					forms := alHead(fl)
+					exps := alTail(fl)
+					macs := xacWarnCollectLocalMacros(forms, map[any]any{})
+					ctors := xacWarnCollectCtors(forms, map[any]any{})
+					topWs := func() any { if (!((mask & 1) == 0)) { return xacWarnTopUnused(forms, xacWarnCountForms(forms, map[any]any{}), exps, nil) }; return nil }()
+					fnWs := xacWarnWalkDefs(forms, mask, alCons(macs, ctors), nil)
+					return xacWarnAttachLocs(src, append(topWs, fnWs), nil)
+				}
+			}
+		}()
+		unreachWs := func() any { if (!((mask & 4) == 0)) { return xacWarnAnalyzeUnreachable(src) }; return nil }()
+		return append(baseWs, unreachWs)
 	}
 }
 
@@ -4284,8 +4321,10 @@ func xacWarnFormatText(file string, src string, ws [][]any, plain bool, acc XacS
 				nlInSym := stringFind(sym, "\n", 0)
 				w0 := func() any { if (nlInSym >= 0) { return alWrap((nlInSym + 1)) }; return alLen(sym) }()
 				wlen := func() any { if (w0 > 0) { return w0 }; return 1 }()
-				w1 := func() any { if (wlen > 64) { return 64 }; return wlen }()
-				return alCat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xacWarnRep(" ", alLen(lstr), nil), " | ", xacWarnRep(" ", c1, nil), xacWarnRep("^", w1, nil), "\n")
+				avail := func() any { if (alLen(lt) > c1) { return alWrap((alLen(lt) - c1)) }; return 1 }()
+				w1 := func() any { if (wlen > avail) { return avail }; return wlen }()
+				w2 := func() any { if (w1 > 64) { return 64 }; return w1 }()
+				return alCat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xacWarnRep(" ", alLen(lstr), nil), " | ", xacWarnRep(" ", c1, nil), xacWarnRep("^", w2, nil), "\n")
 			}
 		}()
 		return xacWarnFormatText(file, src, alTail(ws), plain, alCons(txt, acc))

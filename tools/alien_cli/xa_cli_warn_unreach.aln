@@ -1,0 +1,622 @@
+;;; tools/alien_cli/xa_cli_warn_unreach.aln -- Spanned One-Reader S-expression parser & --warn=unreachable analyzer
+;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_core.aln).
+
+;; True when byte `c` is a Lisp delimiter matching `xa-std-is-delim` in `src/xa_stdlib.aln`.
+(def- xac-wu-delim-p ((c i64)) -> bool
+  (or (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 32)
+      (fx= c 34) (fx= c 39) (fx= c 40) (fx= c 41)
+      (fx= c 44) (fx= c 59) (fx= c 96)))
+
+;; Advance to the end of a bare atom starting at `i` in `s`, matching `xa-std-scan-atom`.
+(def- xac-wu-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (xac-wu-delim-p (at s i)))) (xac-wu-tok-end s (fx+ i 1) n) i))
+
+;; Skip a double-quoted string literal starting right after `"`, returning `(vec next-i next-ln next-ls)` or nil on EOF.
+(def- xac-wu-skip-str ((s str) (i i64) (n i64) (ln i64) (ls i64)) -> any
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (at s i) 92)
+     (if (fx>= (fx+ i 1) n)
+       nil
+       (let ((nc (at s (fx+ i 1))))
+         (xac-wu-skip-str s (fx+ i 2) n (if (fx= nc 10) (fx+ ln 1) ln) (if (fx= nc 10) (fx+ i 2) ls)))))
+    ((fx= (at s i) 34) (vec (fx+ i 1) ln ls))
+    ((fx= (at s i) 10) (xac-wu-skip-str s (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+    (t (xac-wu-skip-str s (fx+ i 1) n ln ls))))
+
+;; Decode a single backslash escape character inside a `|...|` bar-quoted symbol, matching `xa-std-unesc`.
+(def- xac-wu-unesc ((c i64)) -> str
+  (cond
+    ((fx= c 110) "\n")
+    ((fx= c 116) "\t")
+    ((fx= c 114) "\r")
+    ((fx= c 34) "\"")
+    ((fx= c 92) "\\")
+    (t (bytes-byte c))))
+
+;; Scan a `|...|` bar-quoted symbol starting right after `|`, returning `(vec next-i next-ln next-ls text)` or nil on EOF.
+(def- xac-wu-read-bar ((s str) (i i64) (n i64) (ln i64) (ls i64) (acc xac-StrList)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 92)
+         (if (fx>= (fx+ i 1) n)
+           nil
+           (let* ((nc (at s (fx+ i 1)))
+                  (nln (if (fx= nc 10) (fx+ ln 1) ln))
+                  (nls (if (fx= nc 10) (fx+ i 2) ls)))
+             (xac-wu-read-bar s (fx+ i 2) n nln nls (cons (xac-wu-unesc nc) acc)))))
+        ((fx= c 124) (vec (fx+ i 1) ln ls (bytes-concat (reverse acc))))
+        ((fx= c 10) (xac-wu-read-bar s (fx+ i 1) n (fx+ ln 1) (fx+ i 1) (cons "\n" acc)))
+        (t (xac-wu-read-bar s (fx+ i 1) n ln ls (cons (bytes-byte c) acc)))))))
+
+;; Advance past contiguous ASCII decimal digits in `s` starting at `i`.
+(def- xac-wu-scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57))
+    (xac-wu-scan-digits s (fx+ i 1) n)
+    i))
+
+;; True when bare token `tok` matches Alien's base-10 integer or f64 literal grammar (`xa-std-parse-atom`).
+(def- xac-wu-num-tok-p ((tok str)) -> bool
+  (let ((n (len tok)))
+    (if (fx= n 0)
+      nil
+      (let* ((c0 (at tok 0))
+             (signed (or (fx= c0 45) (fx= c0 43)))
+             (i1 (if signed 1 0))
+             (e1 (xac-wu-scan-digits tok i1 n)))
+        (cond
+          ((fx= e1 i1) nil)
+          ((fx= e1 n) (not (fx= c0 43)))
+          (t
+           (let* ((dot (and (fx< e1 n) (fx= (at tok e1) 46)))
+                  (e2 (if dot (xac-wu-scan-digits tok (fx+ e1 1) n) e1)))
+             (if (and dot (fx= e2 (fx+ e1 1)))
+               nil
+               (let ((e3 (if (and (fx< e2 n) (or (fx= (at tok e2) 101) (fx= (at tok e2) 69)))
+                           (let* ((j (if (and (fx< (fx+ e2 1) n)
+                                              (or (fx= (at tok (fx+ e2 1)) 45) (fx= (at tok (fx+ e2 1)) 43)))
+                                       (fx+ e2 2)
+                                       (fx+ e2 1)))
+                                  (k (xac-wu-scan-digits tok j n)))
+                             (if (fx= k j) -1 k))
+                           e2)))
+                 (and (fx= e3 n) (or dot (fx> e3 e2))))))))))))
+
+;; Convert any stray `'dot` marker node back to an ordinary `'sym` `"."` node.
+(def- xac-wu-undot ((nd vec)) -> vec
+  (if (eq (at nd 0) 'dot)
+    (vec 'sym "." (at nd 2) (at nd 3) (at nd 4) (at nd 5))
+    nd))
+
+;; Reverse accumulated frame elements while normalizing any stray `'dot` markers to `'sym` `"."`.
+(def- xac-wu-fix-dots ((rxs (list vec)) (acc (list vec))) -> (list vec)
+  (if (null rxs) acc (xac-wu-fix-dots (cdr rxs) (cons (xac-wu-undot (car rxs)) acc))))
+
+;; True when reversed frame elements `rxs` have a bare `'dot` marker in penultimate position.
+(def- xac-wu-dot-penult-p ((rxs (list vec))) -> bool
+  (and (pairp rxs) (pairp (cdr rxs)) (pairp (cdr (cdr rxs))) (eq (at (nth 1 rxs) 0) 'dot)))
+
+;; Attach finished spanned node `nd` onto pending prefix frames and the enclosing list/vector or top-level list.
+(def- xac-wu-attach ((nd vec) (open (list vec)) (tops (list vec))) -> (pair (list vec) (list vec))
+  (cond
+    ((null open) (cons nil (cons nd tops)))
+    ((eq (at (car open) 0) 'pfx)
+     (let ((pf (car open)))
+       (xac-wu-attach (vec (at pf 1) nd (at pf 2) (at pf 3) (at pf 4) (at nd 5)) (cdr open) tops)))
+    (t
+     (let ((fr (car open)))
+       (cons (cons (vec (at fr 0) (cons nd (at fr 1)) (at fr 2) (at fr 3) (at fr 4)) (cdr open)) tops)))))
+
+;; Close the active `'list` or `'vec` frame on `)` at byte `i`, returning `(cons open tops)` or nil on syntax error.
+(def- xac-wu-close-paren ((i i64) (open (list vec)) (tops (list vec))) -> any
+  (if (or (null open) (eq (at (car open) 0) 'pfx))
+    nil
+    (let* ((fr (car open))
+           (fkind (at fr 0))
+           (ritems (at fr 1))
+           (ln (at fr 2))
+           (col (at fr 3))
+           (s0 (at fr 4)))
+      (cond
+        ((eq fkind 'vec)
+         (if (xac-wu-dot-penult-p ritems)
+           nil
+           (xac-wu-attach (vec 'vec (xac-wu-fix-dots ritems nil) ln col s0 (fx+ i 1)) (cdr open) tops)))
+        ((xac-wu-dot-penult-p ritems)
+         (let ((nd (vec 'dlist
+                     (cons (xac-wu-fix-dots (cdr (cdr ritems)) nil) (xac-wu-undot (car ritems)))
+                     ln col s0 (fx+ i 1))))
+           (xac-wu-attach nd (cdr open) tops)))
+        (t
+         (xac-wu-attach (vec 'list (xac-wu-fix-dots ritems nil) ln col s0 (fx+ i 1)) (cdr open) tops))))))
+
+;; Explicit-stack spanned S-expression reader matching `xa-std-parse-lisp` (shebang, `#(...)`, `|...|`, dotted pairs).
+(def- xac-wu-parse-loop ((s str) (i i64) (n i64) (ln i64) (ls i64) (open (list vec)) (tops (list vec))) -> (list vec)
+  (if (fx>= i n)
+    (if (null open) (xac-wu-fix-dots tops nil) nil)
+    (let ((c (at s i)))
+      (cond
+        ((and (fx= i 0) (fx= c 35) (fx< 1 n) (fx= (at s 1) 33))
+         (let ((nl (string-find s "\n" 0)))
+           (if (fx< nl 0) nil
+             (xac-wu-parse-loop s (fx+ nl 1) n 2 (fx+ nl 1) open tops))))
+        ((fx= c 10) (xac-wu-parse-loop s (fx+ i 1) n (fx+ ln 1) (fx+ i 1) open tops))
+        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (xac-wu-parse-loop s (fx+ i 1) n ln ls open tops))
+        ((fx= c 59)
+         (let ((nl (string-find s "\n" i)))
+           (if (fx< nl 0) (if (null open) (xac-wu-fix-dots tops nil) nil)
+             (xac-wu-parse-loop s (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) open tops))))
+        ((fx= c 40)
+         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'list nil ln (fx+ (fx- i ls) 1) i) open) tops))
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
+         (xac-wu-parse-loop s (fx+ i 2) n ln ls (cons (vec 'vec nil ln (fx+ (fx- i ls) 1) i) open) tops))
+        ((fx= c 41)
+         (let ((at-r (xac-wu-close-paren i open tops)))
+           (if (null at-r) nil (xac-wu-parse-loop s (fx+ i 1) n ln ls (car at-r) (cdr at-r)))))
+        ((fx= c 39)
+         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'pfx 'quote ln (fx+ (fx- i ls) 1) i) open) tops))
+        ((fx= c 96)
+         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'pfx 'qq ln (fx+ (fx- i ls) 1) i) open) tops))
+        ((fx= c 44)
+         (let ((sp (and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))))
+           (xac-wu-parse-loop s (fx+ i (if sp 2 1)) n ln ls
+             (cons (vec 'pfx (if sp 'unqs 'unq) ln (fx+ (fx- i ls) 1) i) open) tops)))
+        ((fx= c 34)
+         (let ((r (xac-wu-skip-str s (fx+ i 1) n ln ls)))
+           (if (null r)
+             nil
+             (let ((at-r (xac-wu-attach (vec 'str "" ln (fx+ (fx- i ls) 1) i (at r 0)) open tops)))
+               (xac-wu-parse-loop s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r))))))
+        ((fx= c 124)
+         (let ((r (xac-wu-read-bar s (fx+ i 1) n ln ls nil)))
+           (if (null r)
+             nil
+             (let ((at-r (xac-wu-attach (vec 'bsym (at r 3) ln (fx+ (fx- i ls) 1) i (at r 0)) open tops)))
+               (xac-wu-parse-loop s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r))))))
+        (t
+         (let* ((e (xac-wu-tok-end s (fx+ i 1) n))
+                (tok (sub s i e))
+                (pfx-p (and (pairp open) (eq (at (car open) 0) 'pfx)))
+                (kind (cond
+                        ((and (not pfx-p) (equal tok ".")) 'dot)
+                        ((xac-wu-num-tok-p tok) 'num)
+                        (t 'sym)))
+                (at-r (xac-wu-attach (vec kind tok ln (fx+ (fx- i ls) 1) i e) open tops)))
+           (xac-wu-parse-loop s e n ln ls (car at-r) (cdr at-r))))))))
+
+;; Push paired `(cons span-elem real-elem)` entries for a proper list, returning updated worklist or nil on mismatch.
+(def- xac-wu-pair-list ((ses (list vec)) (r any) (stk list)) -> any
+  (cond
+    ((null ses) (if (null r) (cons t stk) nil))
+    ((not (pairp r)) nil)
+    (t (xac-wu-pair-list (cdr ses) (cdr r) (cons (cons (car ses) (car r)) stk)))))
+
+;; Push paired `(cons span-elem real-elem)` entries for a dotted list, returning `(cons t stk)` or nil on mismatch.
+(def- xac-wu-pair-dlist ((ses (list vec)) (tl vec) (r any) (stk list)) -> any
+  (cond
+    ((null ses) (cons t (cons (cons tl r) stk)))
+    ((not (pairp r)) nil)
+    (t (xac-wu-pair-dlist (cdr ses) tl (cdr r) (cons (cons (car ses) (car r)) stk)))))
+
+;; Push paired `(cons span-elem real-elem)` entries for a vector literal, returning `(cons t stk)` or nil on mismatch.
+(def- xac-wu-pair-vec ((ses (list vec)) (rv any) (idx i64) (stk list)) -> any
+  (if (null ses)
+    (cons t stk)
+    (xac-wu-pair-vec (cdr ses) rv (fx+ idx 1) (cons (cons (car ses) (vec-ref rv idx)) stk))))
+
+;; Iterative fail-closed structural parity check verifying a spanned AST matches `xa-std-parse-lisp` output exactly.
+(def- xac-wu-parity-stk ((stk list)) -> bool
+  (if (null stk)
+    t
+    (let* ((it (car stk))
+           (nd (car it))
+           (r (cdr it))
+           (rest (cdr stk))
+           (k (at nd 0)))
+      (cond
+        ((eq k 'sym)
+         (let ((low (string-downcase (at nd 1))))
+           (if (equal low "nil")
+             (and (null r) (xac-wu-parity-stk rest))
+             (and (symbolp r) (not (null r)) (equal (symbol-to-string r) low) (xac-wu-parity-stk rest)))))
+        ((eq k 'bsym)
+         (let ((low (string-downcase (at nd 1))))
+           (and (symbolp r) (not (null r)) (equal (symbol-to-string r) low) (xac-wu-parity-stk rest))))
+        ((eq k 'str) (and (stringp r) (xac-wu-parity-stk rest)))
+        ((eq k 'num) (and (or (numberp r) (f64p r)) (xac-wu-parity-stk rest)))
+        ((or (eq k 'quote) (eq k 'qq) (eq k 'unq) (eq k 'unqs))
+         (let ((qsym (cond ((eq k 'quote) 'quote) ((eq k 'qq) 'quasiquote) ((eq k 'unq) 'unquote) (t 'unquote-splicing))))
+           (and (pairp r) (eq (car r) qsym) (pairp (cdr r)) (null (cdr (cdr r)))
+                (xac-wu-parity-stk (cons (cons (at nd 1) (nth 1 r)) rest)))))
+        ((eq k 'vec)
+         (and (vecp r) (fx= (len (at nd 1)) (vec-len r))
+              (let ((pr (xac-wu-pair-vec (at nd 1) r 0 rest)))
+                (and (not (null pr)) (xac-wu-parity-stk (cdr pr))))))
+        ((eq k 'list)
+         (let ((pr (xac-wu-pair-list (at nd 1) r rest)))
+           (and (not (null pr)) (xac-wu-parity-stk (cdr pr)))))
+        ((eq k 'dlist)
+         (let ((pr (xac-wu-pair-dlist (car (at nd 1)) (cdr (at nd 1)) r rest)))
+           (and (not (null pr)) (xac-wu-parity-stk (cdr pr)))))
+        (t nil)))))
+
+;; Keep only top-level spanned forms whose structure agrees 100% with the corresponding `xa-std-parse-lisp` form.
+(def- xac-wu-filter-parity ((sfs (list vec)) (rfs list) (acc (list vec))) -> (list vec)
+  (cond
+    ((and (null sfs) (null rfs)) (reverse acc))
+    ((or (null sfs) (null rfs)) nil)
+    ((xac-wu-parity-stk (list (cons (car sfs) (car rfs))))
+     (xac-wu-filter-parity (cdr sfs) (cdr rfs) (cons (car sfs) acc)))
+    (t (xac-wu-filter-parity (cdr sfs) (cdr rfs) acc))))
+
+;; Back up byte index `e` past any UTF-8 continuation bytes (`0x80..0xBF`) so truncation never splits a character.
+(def- xac-wu-trim-utf8 ((src str) (s0 i64) (e i64)) -> i64
+  (if (and (fx> e s0) (fx>= (at src e) 128) (fx< (at src e) 192))
+    (xac-wu-trim-utf8 src s0 (fx- e 1))
+    e))
+
+;; Extract a UTF-8-safe single-line source snippet (at most 64 bytes) for spanned node `nd`.
+(def- xac-wu-snippet ((src str) (nd vec)) -> str
+  (let* ((s0 (at nd 4))
+         (e0 (at nd 5))
+         (nl (string-find src "\n" s0))
+         (e1 (if (and (fx>= nl 0) (fx< nl e0)) nl e0))
+         (e2 (if (and (fx> e1 s0) (fx= (at src (fx- e1 1)) 13)) (fx- e1 1) e1))
+         (e3 (if (fx> (fx- e2 s0) 64) (xac-wu-trim-utf8 src s0 (fx+ s0 64)) e2)))
+    (if (fx> e3 s0) (sub src s0 e3) "")))
+
+;; Lowercased symbol name of spanned node `nd`, or "" if not a `'sym` or `'bsym` node.
+(def- xac-wu-sym-low ((nd vec)) -> str
+  (if (or (eq (at nd 0) 'sym) (eq (at nd 0) 'bsym)) (string-downcase (at nd 1)) ""))
+
+;; Lowercased head symbol of spanned `'list` node `nd`, or "".
+(def- xac-wu-head ((nd vec)) -> str
+  (if (and (eq (at nd 0) 'list) (pairp (at nd 1))) (xac-wu-sym-low (car (at nd 1))) ""))
+
+;; Extract lowercased binder name from a spanned parameter or let-binding LHS node.
+(def- xac-wu-binder-name ((nd vec)) -> str
+  (cond
+    ((or (eq (at nd 0) 'sym) (eq (at nd 0) 'bsym)) (string-downcase (at nd 1)))
+    ((and (eq (at nd 0) 'list) (pairp (at nd 1))) (xac-wu-sym-low (car (at nd 1))))
+    (t "")))
+
+;; Bind all parameter names of a spanned parameter list node into `env`.
+(def- xac-wu-bind-params ((ps any) (env xac-StrSet)) -> xac-StrSet
+  (if (not (pairp ps))
+    env
+    (let ((nm (xac-wu-binder-name (car ps))))
+      (xac-wu-bind-params (cdr ps) (if (or (equal nm "") (equal nm "_")) env (put env nm t))))))
+
+;; Skip optional `-> Type` and effect tag clauses at the start of a spanned body list.
+(def- xac-wu-skip-ret-eff ((body (list vec))) -> (list vec)
+  (let* ((b1 (if (and (pairp body) (equal (xac-wu-sym-low (car body)) "->") (pairp (cdr body)))
+               (cdr (cdr body))
+               body))
+         (h (if (pairp b1) (car b1) nil))
+         (hs (if h (xac-wu-sym-low h) ""))
+         (hcs (if h (xac-wu-head h) "")))
+    (if (and (pairp b1) (pairp (cdr b1))
+             (or (xac-starts-with-p hs "!") (xac-starts-with-p hcs "!")))
+      (cdr b1)
+      b1)))
+
+;; Insert variant constructor names from one `(data ...)` variant list into `acc`.
+(def- xac-wu-add-data-variants ((vs (list vec)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null vs)
+    acc
+    (let* ((v (car vs))
+           (nm (cond
+                 ((or (eq (at v 0) 'sym) (eq (at v 0) 'bsym)) (string-downcase (at v 1)))
+                 ((and (eq (at v 0) 'list) (pairp (at v 1))) (xac-wu-sym-low (car (at v 1))))
+                 (t ""))))
+      (xac-wu-add-data-variants (cdr vs) (if (equal nm "") acc (put acc nm t))))))
+
+;; Insert symbol names from an `(import mod :only (...))` list into `acc`.
+(def- xac-wu-add-only-syms ((xs (list vec)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null xs)
+    acc
+    (let ((nm (xac-wu-sym-low (car xs))))
+      (xac-wu-add-only-syms (cdr xs) (if (equal nm "") acc (put acc nm t))))))
+
+;; Scan `(import mod opts...)` clauses, adding `:only` names to `dvars` and flagging unqualified imports.
+(def- xac-wu-scan-import-opts ((opts (list vec)) (dvars xac-StrSet) (has-as bool) (has-only bool)) -> (pair xac-StrSet bool)
+  (if (null opts)
+    (cons dvars (not (or has-as has-only)))
+    (let ((kw (xac-wu-sym-low (car opts))))
+      (cond
+        ((and (equal kw ":as") (pairp (cdr opts)))
+         (xac-wu-scan-import-opts (cdr (cdr opts)) dvars t has-only))
+        ((and (equal kw ":only") (pairp (cdr opts)) (eq (at (nth 1 opts) 0) 'list))
+         (xac-wu-scan-import-opts (cdr (cdr opts))
+           (xac-wu-add-only-syms (at (nth 1 opts) 1) dvars) has-as t))
+        (t (cons dvars t))))))
+
+;; Collect `(vec dvars has-unqual-imp macs)` across top-level and `(module ...)` forms.
+(def- xac-wu-collect-top-info ((forms (list vec)) (dvars xac-StrSet) (unqual bool) (macs xac-StrSet)) -> vec
+  (if (null forms)
+    (vec dvars unqual macs)
+    (let* ((f (car forms))
+           (h (xac-wu-head f)))
+      (cond
+        ((and (equal h "module") (pairp (at f 1)) (pairp (cdr (at f 1))))
+         (xac-wu-collect-top-info (append (cdr (cdr (at f 1))) (cdr forms)) dvars unqual macs))
+        ((and (equal h "data") (pairp (at f 1)) (pairp (cdr (at f 1))))
+         (xac-wu-collect-top-info (cdr forms) (xac-wu-add-data-variants (cdr (cdr (at f 1))) dvars) unqual macs))
+        ((and (equal h "import") (pairp (at f 1)) (pairp (cdr (at f 1))))
+         (let ((ir (xac-wu-scan-import-opts (cdr (cdr (at f 1))) dvars nil nil)))
+           (xac-wu-collect-top-info (cdr forms) (car ir) (or unqual (cdr ir)) macs)))
+        ((and (equal h "defmacro") (pairp (at f 1)) (pairp (cdr (at f 1))))
+         (let ((mn (xac-wu-sym-low (nth 1 (at f 1)))))
+           (xac-wu-collect-top-info (cdr forms) dvars unqual (if (equal mn "") macs (put macs mn t)))))
+        (t (xac-wu-collect-top-info (cdr forms) dvars unqual macs))))))
+
+;; Bind pattern variables from a spanned `match` pattern (list, dotted pair, or vector) into `env`.
+(def- xac-wu-bind-pat-stk ((stk (list vec)) (env xac-StrSet)) -> xac-StrSet
+  (if (null stk)
+    env
+    (let ((p (car stk)) (rest (cdr stk)))
+      (cond
+        ((or (eq (at p 0) 'sym) (eq (at p 0) 'bsym))
+         (let ((nm (string-downcase (at p 1))))
+           (xac-wu-bind-pat-stk rest
+             (if (or (equal nm "_") (equal nm "nil") (equal nm "t") (equal nm ".") (xac-starts-with-p nm ":"))
+               env
+               (put env nm t)))))
+        ((eq (at p 0) 'list)
+         (let ((h (xac-wu-head p)))
+           (if (or (equal h "quote") (equal h "quasiquote"))
+             (xac-wu-bind-pat-stk rest env)
+             (xac-wu-bind-pat-stk (if (pairp (at p 1)) (append (cdr (at p 1)) rest) rest) env))))
+        ((eq (at p 0) 'dlist)
+         (xac-wu-bind-pat-stk (append (car (at p 1)) (cons (cdr (at p 1)) rest)) env))
+        ((eq (at p 0) 'vec)
+         (xac-wu-bind-pat-stk (append (at p 1) rest) env))
+        (t (xac-wu-bind-pat-stk rest env))))))
+
+;; True when spanned `cond` test node `tst` is an unshadowed unconditional catch-all (`t`, `else`, or `otherwise`).
+(def- xac-wu-cond-catchall-p ((tst vec) (env xac-StrSet)) -> bool
+  (if (not (or (eq (at tst 0) 'sym) (eq (at tst 0) 'bsym)))
+    nil
+    (let ((nm (string-downcase (at tst 1))))
+      (and (or (equal nm "t") (equal nm "else") (equal nm "otherwise"))
+           (not (has env nm))))))
+
+;; True when a spanned `match` pattern is an unconditional catch-all (`_`, `else`, safe bare variable, or `or` with one).
+(def- xac-wu-match-catchall-p ((pat vec) (dvars xac-StrSet) (unqual bool)) -> bool
+  (cond
+    ((or (eq (at pat 0) 'sym) (eq (at pat 0) 'bsym))
+     (let* ((raw (at pat 1))
+            (low (string-downcase raw))
+            (c0 (if (fx> (len raw) 0) (at raw 0) 0)))
+       (cond
+         ((or (equal low "_") (equal low "else")) t)
+         ((or (equal low "nil") (equal low "t") (equal low ".")) nil)
+         ((or (xac-starts-with-p low ":") (fx>= (string-find raw "/" 0) 0)) nil)
+         ((has dvars low) nil)
+         ((and (fx>= c0 65) (fx<= c0 90)) nil)
+         (unqual nil)
+         (t t))))
+    ((and (eq (at pat 0) 'list) (equal (xac-wu-head pat) "or"))
+     (xac-wu-any-catchall-p (cdr (at pat 1)) dvars unqual))
+    (t nil)))
+
+;; True when any pattern in `ps` is an unconditional catch-all.
+(def- xac-wu-any-catchall-p ((ps (list vec)) (dvars xac-StrSet) (unqual bool)) -> bool
+  (cond
+    ((null ps) nil)
+    ((xac-wu-match-catchall-p (car ps) dvars unqual) t)
+    (t (xac-wu-any-catchall-p (cdr ps) dvars unqual))))
+
+;; Push `(vec node env qq)` frames for reversed spanned nodes `rxs` onto `stk`.
+(def- xac-wu-push-nodes-rev ((rxs (list vec)) (env xac-StrSet) (qq i64) (stk (list vec))) -> (list vec)
+  (if (null rxs) stk (xac-wu-push-nodes-rev (cdr rxs) env qq (cons (vec (car rxs) env qq) stk))))
+
+;; Push `(vec node env qq)` frames for spanned nodes `xs` onto `stk` preserving source order.
+(def- xac-wu-push-nodes ((xs (list vec)) (env xac-StrSet) (qq i64) (stk (list vec))) -> (list vec)
+  (xac-wu-push-nodes-rev (reverse xs) env qq stk))
+
+;; Check `cond` clauses for arms after an unconditional catch-all, pushing reachable arms onto `stk`.
+(def- xac-wu-check-cond ((cls (list vec)) (seen bool) (src str) (env xac-StrSet) (stk (list vec)) (ws (list vec))) -> vec
+  (if (null cls)
+    (vec stk ws)
+    (let ((cl (car cls)))
+      (cond
+        (seen
+         (let ((w (vec "unreachable" (xac-wu-snippet src cl)
+                    "unreachable cond arm after unconditional catch-all" (at cl 2) (at cl 3))))
+           (xac-wu-check-cond (cdr cls) t src env stk (cons w ws))))
+        ((and (eq (at cl 0) 'list) (pairp (at cl 1)))
+         (let* ((elems (at cl 1))
+                (tst (car elems))
+                (ca (xac-wu-cond-catchall-p tst env))
+                (stk2 (xac-wu-push-nodes elems env 0 stk)))
+           (xac-wu-check-cond (cdr cls) ca src env stk2 ws)))
+        (t (xac-wu-check-cond (cdr cls) nil src env stk ws))))))
+
+;; Check `match` clauses for arms after an unguarded catch-all, pushing reachable guards/bodies onto `stk`.
+(def- xac-wu-check-match ((cls (list vec)) (seen bool) (src str) (env xac-StrSet) (dvars xac-StrSet) (unqual bool)
+                          (stk (list vec)) (ws (list vec))) -> vec
+  (if (null cls)
+    (vec stk ws)
+    (let ((cl (car cls)))
+      (cond
+        (seen
+         (let ((w (vec "unreachable" (xac-wu-snippet src cl)
+                    "unreachable match arm after unguarded catch-all pattern" (at cl 2) (at cl 3))))
+           (xac-wu-check-match (cdr cls) t src env dvars unqual stk (cons w ws))))
+        ((and (eq (at cl 0) 'list) (pairp (at cl 1)))
+         (let* ((elems (at cl 1))
+                (pat (car elems))
+                (crest (cdr elems))
+                (guarded (and (pairp crest) (equal (xac-wu-sym-low (car crest)) ":when")))
+                (env2 (if (equal (xac-wu-sym-low pat) "else") env (xac-wu-bind-pat-stk (list pat) env)))
+                (body-nodes (if guarded (cdr crest) crest))
+                (stk2 (xac-wu-push-nodes body-nodes env2 0 stk))
+                (ca (and (not guarded) (xac-wu-match-catchall-p pat dvars unqual))))
+           (xac-wu-check-match (cdr cls) ca src env dvars unqual stk2 ws)))
+        (t (xac-wu-check-match (cdr cls) nil src env dvars unqual stk ws))))))
+
+;; Check `(if test then [else])` for constant `nil`/`t` conditions with dead branches.
+(def- xac-wu-check-if ((args (list vec)) (src str) (env xac-StrSet) (stk (list vec)) (ws (list vec))) -> vec
+  (if (or (null args) (null (cdr args)))
+    (vec (xac-wu-push-nodes args env 0 stk) ws)
+    (let* ((tst (car args))
+           (thn (nth 1 args))
+           (has-els (pairp (cdr (cdr args))))
+           (els (if has-els (nth 2 args) nil))
+           (tlow (xac-wu-sym-low tst)))
+      (cond
+        ((and (eq (at tst 0) 'sym) (equal tlow "nil") (not (has env "nil")))
+         (let ((w (vec "unreachable" (xac-wu-snippet src thn)
+                    "dead then-branch in constant (if nil ...)" (at thn 2) (at thn 3))))
+           (vec (if has-els (cons (vec els env 0) stk) stk) (cons w ws))))
+        ((and (or (eq (at tst 0) 'sym) (eq (at tst 0) 'bsym)) (equal tlow "t") (not (has env "t")))
+         (let ((stk2 (cons (vec thn env 0) stk)))
+           (if has-els
+             (vec stk2 (cons (vec "unreachable" (xac-wu-snippet src els)
+                               "dead else-branch in constant (if t ...)" (at els 2) (at els 3)) ws))
+             (vec stk2 ws))))
+        (t (vec (xac-wu-push-nodes args env 0 stk) ws))))))
+
+;; Push `let` binding init expressions and body onto `stk` with bound names added to `benv`.
+(def- xac-wu-push-let ((bnds (list vec)) (body (list vec)) (env xac-StrSet) (benv xac-StrSet) (stk (list vec))) -> (list vec)
+  (if (null bnds)
+    (xac-wu-push-nodes body benv 0 stk)
+    (let ((b (car bnds)))
+      (if (and (eq (at b 0) 'list) (pairp (at b 1)) (pairp (cdr (at b 1))))
+        (let* ((nm (xac-wu-binder-name (car (at b 1))))
+               (benv2 (if (or (equal nm "") (equal nm "_")) benv (put benv nm t))))
+          (xac-wu-push-let (cdr bnds) body env benv2 (cons (vec (nth 1 (at b 1)) env 0) stk)))
+        (xac-wu-push-let (cdr bnds) body env benv stk)))))
+
+;; Push `let*` (or `let-some`/`let-result`) binding init expressions sequentially and body onto `stk`.
+(def- xac-wu-push-letstar ((bnds (list vec)) (body (list vec)) (env xac-StrSet) (stk (list vec))) -> (list vec)
+  (if (null bnds)
+    (xac-wu-push-nodes body env 0 stk)
+    (let ((b (car bnds)))
+      (if (and (eq (at b 0) 'list) (pairp (at b 1)) (pairp (cdr (at b 1))))
+        (let* ((nm (xac-wu-binder-name (car (at b 1))))
+               (env2 (if (or (equal nm "") (equal nm "_")) env (put env nm t))))
+          (xac-wu-push-letstar (cdr bnds) body env2 (cons (vec (nth 1 (at b 1)) env 0) stk)))
+        (xac-wu-push-letstar (cdr bnds) body env stk)))))
+
+;; Dispatch one live (`qq == 0`) spanned `'list` node for unreachable-branch analysis.
+(def- xac-wu-step-list ((nd vec) (src str) (env xac-StrSet) (info vec) (rest (list vec)) (ws (list vec))) -> vec
+  (let* ((elems (at nd 1))
+         (h (if (pairp elems) (xac-wu-sym-low (car elems)) ""))
+         (args (if (pairp elems) (cdr elems) nil))
+         (dvars (at info 0))
+         (unqual (at info 1))
+         (macs (at info 2)))
+    (cond
+      ((or (equal h "quote") (equal h "type") (equal h "struct") (equal h "data")
+           (equal h "import") (equal h "export") (equal h "trait") (has macs h))
+       (vec rest ws))
+      ((equal h "quasiquote") (vec (xac-wu-push-nodes args env 1 rest) ws))
+      ((equal h "cond") (xac-wu-check-cond args nil src env rest ws))
+      ((and (equal h "match") (pairp args))
+       (xac-wu-check-match (cdr args) nil src env dvars unqual (cons (vec (car args) env 0) rest) ws))
+      ((equal h "if") (xac-wu-check-if args src env rest ws))
+      ((and (equal h "module") (pairp args)) (vec (xac-wu-push-nodes (cdr args) env 0 rest) ws))
+      ((and (equal h "impl") (pairp args)) (vec (xac-wu-push-nodes (cdr args) env 0 rest) ws))
+      ((and (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local") (equal h "defmacro"))
+            (pairp args) (pairp (cdr args)) (eq (at (nth 1 args) 0) 'list))
+       (let* ((env2 (xac-wu-bind-params (at (nth 1 args) 1) (map)))
+              (body (xac-wu-skip-ret-eff (cdr (cdr args)))))
+         (vec (xac-wu-push-nodes body env2 0 rest) ws)))
+      ((and (equal h "lambda") (pairp args) (eq (at (car args) 0) 'list))
+       (let* ((env2 (xac-wu-bind-params (at (car args) 1) env))
+              (body (xac-wu-skip-ret-eff (cdr args))))
+         (vec (xac-wu-push-nodes body env2 0 rest) ws)))
+      ((and (equal h "let") (pairp args))
+       (let* ((named (and (or (eq (at (car args) 0) 'sym) (eq (at (car args) 0) 'bsym))
+                          (pairp (cdr args)) (eq (at (nth 1 args) 0) 'list)))
+              (bnds-nd (if named (nth 1 args) (car args)))
+              (body (if named (cdr (cdr args)) (cdr args)))
+              (benv0 (if named (put env (xac-wu-sym-low (car args)) t) env)))
+         (if (eq (at bnds-nd 0) 'list)
+           (vec (xac-wu-push-let (at bnds-nd 1) body env benv0 rest) ws)
+           (vec (xac-wu-push-nodes args env 0 rest) ws))))
+      ((and (or (equal h "let*") (equal h "and-let*"))
+            (pairp args) (eq (at (car args) 0) 'list))
+       (vec (xac-wu-push-letstar (at (car args) 1) (cdr args) env rest) ws))
+      ((and (or (equal h "let-some") (equal h "let-result")) (pairp args) (eq (at (car args) 0) 'list))
+       (let* ((a0 (at (car args) 1))
+              (has-ctors (and (pairp a0) (not (eq (at (car a0) 0) 'list))
+                              (pairp (cdr args)) (eq (at (nth 1 args) 0) 'list)))
+              (bnds (if has-ctors (at (nth 1 args) 1) a0))
+              (body (if has-ctors (cdr (cdr args)) (cdr args))))
+         (vec (xac-wu-push-letstar bnds body env rest) ws)))
+      ((and (or (equal h "if-some") (equal h "if-let") (equal h "when-let")) (pairp args) (pairp (cdr args))
+            (eq (at (car args) 0) 'list) (pairp (at (car args) 1)) (pairp (cdr (at (car args) 1))))
+       (let* ((spec (at (car args) 1))
+              (nm (xac-wu-binder-name (car spec)))
+              (env2 (if (or (equal nm "") (equal nm "_")) env (put env nm t)))
+              (s1 (if (pairp (cdr (cdr args))) (cons (vec (nth 2 args) env 0) rest) rest)))
+         (vec (cons (vec (nth 1 spec) env 0) (cons (vec (nth 1 args) env2 0) s1)) ws)))
+      ((and (or (equal h "dolist") (equal h "dotimes")) (pairp args)
+            (eq (at (car args) 0) 'list) (pairp (at (car args) 1)) (pairp (cdr (at (car args) 1))))
+       (let* ((spec (at (car args) 1))
+              (nm (xac-wu-binder-name (car spec)))
+              (env2 (if (or (equal nm "") (equal nm "_")) env (put env nm t))))
+         (vec (cons (vec (nth 1 spec) env 0) (xac-wu-push-nodes (cdr args) env2 0 rest)) ws)))
+      ((and (or (equal h "bind") (equal h "mv-let")) (pairp args) (pairp (cdr args)) (eq (at (car args) 0) 'list))
+       (let ((env2 (xac-wu-bind-params (at (car args) 1) env)))
+         (vec (cons (vec (nth 1 args) env 0) (xac-wu-push-nodes (cdr (cdr args)) env2 0 rest)) ws)))
+      (t (vec (xac-wu-push-nodes elems env 0 rest) ws)))))
+
+;; Explicit-stack walker collecting located unreachable warnings across spanned AST nodes.
+(def- xac-wu-walk ((stk (list vec)) (src str) (info vec) (ws (list vec))) -> (list vec)
+  (if (null stk)
+    (reverse ws)
+    (let* ((fr (car stk))
+           (nd (at fr 0))
+           (env (at fr 1))
+           (qq (at fr 2))
+           (rest (cdr stk))
+           (k (at nd 0)))
+      (cond
+        ((or (eq k 'sym) (eq k 'bsym) (eq k 'str) (eq k 'num) (eq k 'quote))
+         (xac-wu-walk rest src info ws))
+        ((eq k 'vec)
+         (if (fx> qq 0)
+           (xac-wu-walk (xac-wu-push-nodes (at nd 1) env qq rest) src info ws)
+           (xac-wu-walk rest src info ws)))
+        ((eq k 'dlist)
+         (if (fx> qq 0)
+           (xac-wu-walk (xac-wu-push-nodes (car (at nd 1)) env qq (cons (vec (cdr (at nd 1)) env qq) rest)) src info ws)
+           (xac-wu-walk rest src info ws)))
+        ((eq k 'qq)
+         (xac-wu-walk (cons (vec (at nd 1) env (fx+ qq 1)) rest) src info ws))
+        ((or (eq k 'unq) (eq k 'unqs))
+         (if (fx> qq 0)
+           (xac-wu-walk (cons (vec (at nd 1) env (fx- qq 1)) rest) src info ws)
+           (xac-wu-walk rest src info ws)))
+        ((fx> qq 0)
+         (let ((h (xac-wu-head nd)))
+           (cond
+             ((equal h "quasiquote")
+              (xac-wu-walk (xac-wu-push-nodes (cdr (at nd 1)) env (fx+ qq 1) rest) src info ws))
+             ((or (equal h "unquote") (equal h "unquote-splicing"))
+              (xac-wu-walk (xac-wu-push-nodes (cdr (at nd 1)) env (fx- qq 1) rest) src info ws))
+             (t (xac-wu-walk (xac-wu-push-nodes (at nd 1) env qq rest) src info ws)))))
+        (t
+         (let ((r (xac-wu-step-list nd src env info rest ws)))
+           (xac-wu-walk (at r 0) src info (at r 1))))))))
+
+;; Run `--warn=unreachable` analysis directly on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+(def xac-warn-analyze-unreachable ((src str)) -> (list vec) !try
+  (let ((pr (xa-try (lambda () (xa-std-parse-lisp src)))))
+    (if (not (eq (at pr 0) 'ok))
+      nil
+      (let* ((rtops (at pr 1))
+             (stops (xac-wu-parse-loop src 0 (len src) 1 0 nil nil))
+             (verified (if (or (null stops) (not (fx= (len stops) (len rtops))))
+                         nil
+                         (xac-wu-filter-parity stops rtops nil))))
+        (if (null verified)
+          nil
+          (let ((info (xac-wu-collect-top-info stops (map) nil (map))))
+            (xac-wu-walk (xac-wu-push-nodes verified (map) 0 nil) src info nil)))))))

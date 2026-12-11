@@ -1,0 +1,1536 @@
+;;; src/xa_comp_mac_expand_b.aln -- Sandbox AST validation, --pure syntax validation, and macro-expansion tail helpers (companion shard of src/xa_comp_mac_expand.aln)
+
+;; Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
+(def xa-sb-std-or-int-name-p (s)
+  (let ((low (string-downcase s)))
+    (or
+      (and (>= (len low) 7) (equal (sub low 0 7) "xa-std-"))
+      (and (>= (len low) 8) (equal (sub low 0 8) "xa-pvec-"))
+      (and (>= (len low) 5) (equal (sub low 0 5) "__xa_")))))
+
+;; Sandbox preflight rejecting top-level definitions that attempt to shadow `xa-std-*` or `__xa_*` names.
+(def xa-sb-check-no-std-redef (forms)
+  (if (null forms)
+    t
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (if (or (equal hn "defun")
+                (equal hn "defun-local")
+                (equal hn "def")
+                (equal hn "def-")
+                (equal hn "defvar"))
+            (let ((nm (if (pairp (cdr f)) (xa-def-hdr-name (nth 1 f)) nil)))
+              (if (and (not (null nm))
+                    (xa-sb-std-or-int-name-p (str nm)))
+                (error "Sandbox forbids redefining stdlib/internal functions")
+                (xa-sb-check-no-std-redef (cdr forms))))
+            (xa-sb-check-no-std-redef (cdr forms))))
+        (xa-sb-check-no-std-redef (cdr forms))))))
+
+;; Verifies a list is proper and bounded by `lim` elements under sandbox AST resource limits.
+(def xa-sb-check-proper-list (xs lim)
+  (cond
+    ((null xs) t)
+    ((<= lim 0) (error "Sandbox quoted literal too large"))
+    ((pairp xs) (xa-sb-check-proper-list (cdr xs) (- lim 1)))
+    (t (error "Sandbox improper list in code position"))))
+
+;; Explicit-stack quota checker bounding quoted-datum size (<=4096 conses) and nesting depth (<=128) in sandbox mode.
+(def xa-sb-check-quoted-loop (qstk qcnt)
+  (cond
+    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
+    ((null qstk) qcnt)
+    (t
+     (let* ((top (car qstk))
+            (rem (cdr qstk))
+            (val (car top))
+            (d (cdr top)))
+       (cond
+         ((> d 128) (error "Sandbox AST depth limit exceeded"))
+         ((pairp val)
+          (let ((s1 (cons (cons (cdr val) d) rem)))
+            (xa-sb-check-quoted-loop (cons (cons (car val) (+ d 1)) s1) (+ qcnt 1))))
+         (t (xa-sb-check-quoted-loop rem qcnt)))))))
+
+;; Validates a quoted literal against sandbox depth/size caps and charges its nodes to the 32,768 total AST budget.
+(def xa-sb-check-quoted (datum depth nodes)
+  (let* ((qcnt (xa-sb-check-quoted-loop (list (cons datum depth)) 0))
+         (nn (+ nodes (+ qcnt 1))))
+    (if (> nn 32768)
+      (error "Sandbox AST node limit exceeded")
+      nn)))
+
+;; Walks a quasiquoted `__xa_vec_lit` element list under sandbox quotas, queueing depth-0 `,@` splices as code
+;; and other elements individually without treating tail sublists as dotted unquote/quasiquote forms.
+(def xa-sb-check-qq-vec (xs d qqd qstk astk nodes qcnt)
+  (cond
+    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null xs) (xa-sb-check-qq-loop qstk astk nodes qcnt))
+    ((null (pairp xs)) (error "Malformed vector literal"))
+    (t
+     (let ((el (car xs))
+           (rest (cdr xs)))
+       (if (and (equal qqd 0)
+                (pairp el)
+                (symbolp (car el))
+                (equal (string-downcase (str (car el))) "unquote-splicing"))
+         (if (null (xa-qq-one-arg-p (cdr el)))
+           (error "Sandbox improper list in code position")
+           (xa-sb-check-qq-vec rest d qqd qstk (cons (cons (nth 1 el) (+ d 1)) astk) (+ nodes 2) (+ qcnt 1)))
+         (xa-sb-check-qq-vec rest d qqd (cons (list el (+ d 1) qqd) qstk) astk (+ nodes 1) (+ qcnt 1)))))))
+
+;; Sandbox AST quota validator for `quasiquote` templates that bounds literal nodes while queueing depth-0 unquotes.
+(def xa-sb-check-qq-loop (qstk astk nodes qcnt)
+  (cond
+    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null qstk) (cons astk nodes))
+    (t
+     (let* ((top (car qstk))
+            (rem (cdr qstk))
+            (val (nth 0 top))
+            (d (nth 1 top))
+            (qqd (nth 2 top)))
+       (cond
+         ((> d 128) (error "Sandbox AST depth limit exceeded"))
+         ((null (pairp val))
+          (xa-sb-check-qq-loop rem astk (+ nodes 1) qcnt))
+         (t
+          (let ((hd (car val))
+                (tl (cdr val)))
+            (cond
+              ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+               (xa-sb-check-qq-vec tl d qqd rem astk (+ nodes 1) (+ qcnt 1)))
+              ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote"))
+               (cond
+                 ((null (xa-qq-one-arg-p tl))
+                  (error "Sandbox improper list in code position"))
+                 ((equal qqd 0)
+                  (xa-sb-check-qq-loop rem (cons (cons (car tl) (+ d 1)) astk) (+ nodes 2) qcnt))
+                 (t
+                  (xa-sb-check-qq-loop (cons (list (car tl) (+ d 1) (- qqd 1)) rem) astk (+ nodes 1) (+ qcnt 1)))))
+              ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote-splicing"))
+               (cond
+                 ((null (xa-qq-one-arg-p tl))
+                  (error "Sandbox improper list in code position"))
+                 ((equal qqd 0)
+                  (error "unquote-splicing (,@) only valid inside list quasiquote"))
+                 (t
+                  (xa-sb-check-qq-loop (cons (list (car tl) (+ d 1) (- qqd 1)) rem) astk (+ nodes 1) (+ qcnt 1)))))
+              ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote"))
+               (if (null (xa-qq-one-arg-p tl))
+                 (error "Sandbox improper list in code position")
+                 (xa-sb-check-qq-loop (cons (list (car tl) (+ d 1) (+ qqd 1)) rem) astk (+ nodes 1) (+ qcnt 1))))
+              ((and (equal qqd 0)
+                    (pairp hd)
+                    (symbolp (car hd))
+                    (equal (string-downcase (str (car hd))) "unquote-splicing"))
+               (if (null (xa-qq-one-arg-p (cdr hd)))
+                 (error "Sandbox improper list in code position")
+                 (xa-sb-check-qq-loop (cons (list tl d 0) rem) (cons (cons (nth 1 hd) (+ d 1)) astk) (+ nodes 2) (+ qcnt 1))))
+              (t
+               (let ((s1 (cons (list tl d qqd) rem)))
+                 (xa-sb-check-qq-loop (cons (list hd (+ d 1) qqd) s1) astk (+ nodes 1) (+ qcnt 1))))))))))))
+
+;; Pushes a proper list's elements onto the sandbox AST check stack while enforcing the 32,768-node budget.
+(def xa-sb-push-list-checked (xs depth stk nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null xs) (cons stk nodes))
+    ((null (pairp xs)) (error "Sandbox improper list in code position"))
+    (t
+     (xa-sb-push-list-checked (cdr xs) depth (cons (cons (car xs) depth) stk) (+ nodes 1)))))
+
+;; Validates type/struct declaration subtrees against sandbox proper-list, depth (<=128), and total node limits.
+(def xa-sb-check-decl-loop (dstk nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null dstk) nodes)
+    (t
+     (let* ((top (car dstk))
+            (rem (cdr dstk))
+            (node (car top))
+            (d (cdr top)))
+       (cond
+         ((> d 128) (error "Sandbox AST depth limit exceeded"))
+         ((null (pairp node)) (xa-sb-check-decl-loop rem (+ nodes 1)))
+         (t
+          (let ((pr (xa-sb-push-list-checked node (+ d 1) rem (+ nodes 1))))
+            (xa-sb-check-decl-loop (car pr) (cdr pr)))))))))
+
+;; Validates `let`/`let*` bindings and optional type annotations under sandbox AST depth and node caps.
+(def xa-sb-check-let-bnds (bnds depth stk nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null bnds) (cons stk nodes))
+    ((null (pairp bnds)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((b (car bnds)))
+       (if (or (null (pairp b))
+             (null (pairp (cdr b)))
+             (not (null (cdr (cdr b)))))
+         (error "Sandbox improper list in code position")
+         (let* ((lhs (car b))
+                (rhs (nth 1 b)))
+           (cond
+             ((symbolp lhs)
+              (xa-sb-check-let-bnds (cdr bnds) depth (cons (cons rhs (+ depth 2)) stk) (+ nodes 2)))
+             ((and (pairp lhs)
+                (symbolp (car lhs))
+                (pairp (cdr lhs))
+                (null (cdr (cdr lhs))))
+              (let ((nn (xa-sb-check-decl-loop (list (cons (nth 1 lhs) (+ depth 2))) (+ nodes 2))))
+                (xa-sb-check-let-bnds (cdr bnds) depth (cons (cons rhs (+ depth 2)) stk) nn)))
+             (t (error "Sandbox improper list in code position")))))))))
+
+;; Validates `cond` clause shapes and charges their subexpressions to the sandbox AST node budget.
+(def xa-sb-check-cond-cls (cls depth stk nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null cls) (cons stk nodes))
+    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((cl (car cls)))
+       (if (null (pairp cl))
+         (error "Sandbox improper list in code position")
+         (let ((pr (xa-sb-push-list-checked cl (+ depth 2) stk (+ nodes 1))))
+           (xa-sb-check-cond-cls (cdr cls) depth (car pr) (cdr pr))))))))
+
+;; Validates `case` key datums as quoted literals and queues clause bodies under sandbox AST caps.
+(def xa-sb-check-case-cls (cls depth stk nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null cls) (cons stk nodes))
+    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((cl (car cls)))
+       (if (null (pairp cl))
+         (error "Sandbox improper list in code position")
+         (let* ((nn (xa-sb-check-quoted (car cl) (+ depth 2) (+ nodes 1)))
+                (pr (xa-sb-push-list-checked (cdr cl) (+ depth 2) stk nn)))
+           (xa-sb-check-case-cls (cdr cls) depth (car pr) (cdr pr))))))))
+
+;; Pushes pattern constructor arguments onto the sandbox pattern-complexity stack while counting `or` arity.
+(def xa-sb-push-pat-args (xs depth ordepth pstk nodes arms)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null xs) (list pstk nodes arms))
+    ((null (pairp xs)) (error "Sandbox improper list in code position"))
+    (t
+     (xa-sb-push-pat-args (cdr xs) depth ordepth (cons (list (car xs) depth ordepth) pstk) (+ nodes 1) (+ arms 1)))))
+
+;; Enforces sandbox limits on match patterns: depth <=128, `or` arity <=16, `or` nesting <=4, and Cartesian
+;; product <=64.
+(def xa-sb-check-pat-loop (pstk nodes orprod)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null pstk) (cons nodes orprod))
+    (t
+     (let* ((top (car pstk))
+            (rem (cdr pstk))
+            (pat (nth 0 top))
+            (d (nth 1 top))
+            (od (nth 2 top)))
+       (cond
+         ((> d 128) (error "Sandbox AST depth limit exceeded"))
+         ((null (pairp pat)) (xa-sb-check-pat-loop rem (+ nodes 1) orprod))
+         (t
+          (let ((hd (car pat)))
+            (if (symbolp hd)
+              (let ((hn (string-downcase (str hd))))
+                (cond
+                  ((equal hn "quote")
+                   (if (or (null (pairp (cdr pat))) (not (null (cdr (cdr pat)))))
+                     (error "Sandbox improper list in code position")
+                     (let ((nn (xa-sb-check-quoted (nth 1 pat) (+ d 1) (+ nodes 1))))
+                       (xa-sb-check-pat-loop rem nn orprod))))
+                  ((equal hn "__xa_vec_lit")
+                   (let* ((_ok (xa-sb-check-proper-list (cdr pat) 4096))
+                          (nn (xa-sb-check-quoted (cdr pat) (+ d 1) (+ nodes 1))))
+                     (xa-sb-check-pat-loop rem nn orprod)))
+                  ((equal hn "or")
+                   (let* ((nod (+ od 1))
+                          (pr (xa-sb-push-pat-args (cdr pat) (+ d 1) nod rem (+ nodes 1) 0))
+                          (arms (nth 2 pr))
+                          (mult (if (> arms 1) arms 1))
+                          (nprod (* orprod mult)))
+                     (if (or (> arms 16) (> nod 4) (> nprod 64))
+                       (error "Sandbox match complexity limit exceeded: pattern or-expansion limit exceeded")
+                       (xa-sb-check-pat-loop (car pr) (nth 1 pr) nprod))))
+                  (t
+                   (let ((pr (xa-sb-push-pat-args (cdr pat) (+ d 1) od rem (+ nodes 1) 0)))
+                     (xa-sb-check-pat-loop (car pr) (nth 1 pr) orprod)))))
+              (let ((pr (xa-sb-push-pat-args pat (+ d 1) od rem (+ nodes 1) 0)))
+                (xa-sb-check-pat-loop (car pr) (nth 1 pr) orprod))))))))))
+
+;; Validates all `match` clauses under sandbox pattern-expansion (total product <=256) and AST node caps.
+(def xa-sb-check-match-cls (cls depth stk nodes ormult)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null cls) (list stk nodes ormult))
+    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((cl (car cls)))
+       (if (null (pairp cl))
+         (error "Sandbox improper list in code position")
+         (let* ((ppr (xa-sb-check-pat-loop (list (list (car cl) (+ depth 2) 0)) (+ nodes 1) 1))
+                (nn (car ppr))
+                (nm (if (> (cdr ppr) 1) (+ ormult (cdr ppr)) ormult)))
+           (if (> nm 256)
+             (error "Sandbox match complexity limit exceeded")
+             (let ((pr (xa-sb-push-list-checked (cdr cl) (+ depth 2) stk nn)))
+               (xa-sb-check-match-cls (cdr cls) depth (car pr) (cdr pr) nm)))))))))
+
+;; Validates `recv-match` patterns, `:when` guards, bodies, and `:after` arms under sandbox complexity limits.
+(def xa-sb-check-recv-cls (cls depth stk nodes ormult)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null cls) (list stk nodes ormult))
+    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((cl (car cls)))
+       (if (null (pairp cl))
+         (error "Sandbox improper list in code position")
+         (let ((pat (car cl)))
+           (if (and (pairp pat)
+                 (symbolp (car pat))
+                 (equal (string-downcase (str (car pat))) ":after"))
+             (let* ((pr1 (xa-sb-push-list-checked (cdr pat) (+ depth 2) stk (+ nodes 1)))
+                    (pr2 (xa-sb-push-list-checked (cdr cl) (+ depth 2) (car pr1) (cdr pr1))))
+               (xa-sb-check-recv-cls (cdr cls) depth (car pr2) (cdr pr2) ormult))
+             (let* ((ppr (xa-sb-check-pat-loop (list (list pat (+ depth 2) 0)) (+ nodes 1) 1))
+                    (nn (car ppr))
+                    (nm (if (> (cdr ppr) 1) (+ ormult (cdr ppr)) ormult)))
+               (if (> nm 256)
+                 (error "Sandbox match complexity limit exceeded")
+                 (let* ((rest (cdr cl))
+                        (exprs
+                          (if (and (pairp rest)
+                                (symbolp (car rest))
+                                (equal (string-downcase (str (car rest))) ":when"))
+                            (cdr rest)
+                            rest))
+                        (pr (xa-sb-push-list-checked exprs (+ depth 2) stk nn)))
+                   (xa-sb-check-recv-cls (cdr cls) depth (car pr) (cdr pr) nm)))))))))))
+
+;; Validates typed `lambda`/`bind`/`mv-let` binders (bare symbols or 2-element `(sym Type)` pairs) under sandbox AST limits.
+(def xa-sb-check-lam-params (ps depth nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null ps) nodes)
+    ((null (pairp ps)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((symbolp p) (xa-sb-check-lam-params (cdr ps) depth (+ nodes 1)))
+         ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cdr (cdr p))))
+          (let ((nn (xa-sb-check-decl-loop (list (cons (nth 1 p) (+ depth 2))) (+ nodes 1))))
+            (xa-sb-check-lam-params (cdr ps) depth nn)))
+         (t (error "Sandbox improper list in code position")))))))
+
+;; Validates typed `defun` parameters (including optional type expressions and refinement predicates) under
+;; sandbox caps.
+(def xa-sb-check-typed-params (ps depth nodes)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null ps) nodes)
+    ((null (pairp ps)) (error "Sandbox improper list in code position"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((symbolp p) (xa-sb-check-typed-params (cdr ps) depth (+ nodes 1)))
+         ((and (pairp p) (symbolp (car p)) (pairp (cdr p)))
+          (cond
+            ((null (cdr (cdr p)))
+             (let ((nn (xa-sb-check-decl-loop (list (cons (nth 1 p) (+ depth 2))) (+ nodes 1))))
+               (xa-sb-check-typed-params (cdr ps) depth nn)))
+            ((null (cdr (cdr (cdr p))))
+             (let* ((nn (xa-sb-check-decl-loop (list (cons (nth 1 p) (+ depth 2))) (+ nodes 1)))
+                    (nn2 (xa-sb-ast-loop (list (cons (nth 2 p) (+ depth 2))) nn 0)))
+               (xa-sb-check-typed-params (cdr ps) depth nn2)))
+            (t (error "Sandbox improper list in code position"))))
+         (t (error "Sandbox improper list in code position")))))))
+
+;; Ensures sandboxed `data` declarations do not define ADT variants shadowing `xa-std-*` or `__xa_*` names.
+(def xa-sb-check-data-vars (vs)
+  (cond
+    ((null vs) t)
+    ((null (pairp vs)) (error "Sandbox improper list in code position"))
+    (t
+     (let* ((v (car vs))
+            (vn
+              (cond
+                ((symbolp v) (str v))
+                ((and (pairp v) (symbolp (car v))) (str (car v)))
+                (t ""))))
+       (if (and (> (len vn) 0) (xa-sb-std-or-int-name-p vn))
+         (error "Sandbox forbids redefining stdlib/internal functions")
+         (xa-sb-check-data-vars (cdr vs)))))))
+
+;; Per-special-form sandbox AST validator checking proper-list shapes, stdlib redefinition bans, and complexity caps.
+(def xa-sb-ast-form (hd hn args depth rem nodes ormult)
+  (cond
+    ((equal hn "quote")
+     (if (or (null (pairp args)) (not (null (cdr args))))
+       (error "Sandbox improper list in code position")
+       (let ((nn (xa-sb-check-quoted (car args) (+ depth 1) nodes)))
+         (xa-sb-ast-loop rem nn ormult))))
+    ((equal hn "quasiquote")
+     (if (or (null (pairp args)) (not (null (cdr args))))
+       (error "Sandbox improper list in code position")
+       (let ((qpr (xa-sb-check-qq-loop (list (list (car args) (+ depth 1) 0)) rem (+ nodes 1) 0)))
+         (xa-sb-ast-loop (car qpr) (cdr qpr) ormult))))
+    ((equal hn "__xa_vec_lit")
+     (let* ((_ok (xa-sb-check-proper-list args 4096))
+            (nn (xa-sb-check-quoted args (+ depth 1) nodes)))
+       (xa-sb-ast-loop rem nn ormult)))
+    ((or (equal hn "let") (equal hn "let*"))
+     (if (null (pairp args))
+       (error "Sandbox improper list in code position")
+       (let* ((bpr (xa-sb-check-let-bnds (car args) depth rem nodes))
+              (pr (xa-sb-push-list-checked (cdr args) (+ depth 1) (car bpr) (cdr bpr))))
+         (xa-sb-ast-loop (car pr) (cdr pr) ormult))))
+    ((equal hn "cond")
+     (let ((pr (xa-sb-check-cond-cls args depth rem nodes)))
+       (xa-sb-ast-loop (car pr) (cdr pr) ormult)))
+    ((equal hn "case")
+     (if (null (pairp args))
+       (error "Sandbox improper list in code position")
+       (let ((cpr (xa-sb-check-case-cls (cdr args) depth (cons (cons (car args) (+ depth 1)) rem) (+ nodes 1))))
+         (xa-sb-ast-loop (car cpr) (cdr cpr) ormult))))
+    ((equal hn "match")
+     (if (null (pairp args))
+       (error "Sandbox improper list in code position")
+       (let ((mpr (xa-sb-check-match-cls (cdr args) depth (cons (cons (car args) (+ depth 1)) rem) (+ nodes 1) ormult)))
+         (xa-sb-ast-loop (nth 0 mpr) (nth 1 mpr) (nth 2 mpr)))))
+    ((equal hn "recv-match")
+     (let ((rpr (xa-sb-check-recv-cls args depth rem (+ nodes 1) ormult)))
+       (xa-sb-ast-loop (nth 0 rpr) (nth 1 rpr) (nth 2 rpr))))
+    ((equal hn "lambda")
+     (if (null (pairp args))
+       (error "Sandbox improper list in code position")
+       (let* ((nn (xa-sb-check-lam-params (car args) depth nodes))
+              (lh (xa-parse-lambda-hdr args))
+              (rn (if (nth 2 lh) (xa-sb-check-decl-loop (list (cons (nth 3 lh) (+ depth 1))) nn) nn))
+              (pr (xa-sb-push-list-checked (nth 4 lh) (+ depth 1) rem rn)))
+         (xa-sb-ast-loop (car pr) (cdr pr) ormult))))
+    ((or (equal hn "mv-let") (equal hn "bind"))
+     (if (null (pairp args))
+       (error "Sandbox improper list in code position")
+       (let* ((nn (xa-sb-check-lam-params (car args) depth nodes))
+              (pr (xa-sb-push-list-checked (cdr args) (+ depth 1) rem nn)))
+         (xa-sb-ast-loop (car pr) (cdr pr) ormult))))
+    ((or (equal hn "defun")
+       (equal hn "def")
+       (equal hn "def-")
+       (equal hn "defun-local"))
+     (let ((fn0 (if (pairp args) (xa-def-hdr-name (car args)) nil)))
+       (cond
+         ((or (null (pairp args))
+            (null fn0)
+            (null (pairp (cdr args))))
+          (error "Sandbox improper list in code position"))
+         ((xa-sb-std-or-int-name-p (str fn0))
+          (error "Sandbox forbids redefining stdlib/internal functions"))
+         (t
+          (let* ((hn0 (if (pairp (car args)) (xa-sb-check-decl-loop (list (cons (car args) (+ depth 1))) (+ nodes 1)) (+ nodes 1)))
+                 (pn (xa-sb-check-typed-params (nth 1 args) depth hn0))
+                 (rest (cdr (cdr args))))
+            (if (xa-defun-has-ret-p rest)
+              (let* ((rn (xa-sb-check-decl-loop (list (cons (nth 1 rest) (+ depth 1))) pn))
+                     (pr (xa-sb-push-list-checked (cdr (cdr rest)) (+ depth 1) rem rn)))
+                (xa-sb-ast-loop (car pr) (cdr pr) ormult))
+              (let ((pr (xa-sb-push-list-checked rest (+ depth 1) rem pn)))
+                (xa-sb-ast-loop (car pr) (cdr pr) ormult))))))))
+    ((equal hn "defvar")
+     (cond
+       ((or (null (pairp args)) (null (symbolp (car args))))
+        (error "Sandbox improper list in code position"))
+       ((xa-sb-std-or-int-name-p (str (car args)))
+        (error "Sandbox forbids redefining stdlib/internal functions"))
+       (t
+        (let ((pr (xa-sb-push-list-checked (cdr args) (+ depth 1) rem (+ nodes 1))))
+          (xa-sb-ast-loop (car pr) (cdr pr) ormult)))))
+    ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type"))
+     (if (or (null (pairp args))
+             (and (null (symbolp (car args)))
+                  (not (and (pairp (car args)) (symbolp (car (car args)))))))
+       (error "Sandbox improper list in code position")
+       (let ((tn0 (if (symbolp (car args)) (car args) (car (car args)))))
+         (if (xa-sb-std-or-int-name-p (str tn0))
+           (error "Sandbox forbids redefining stdlib/internal functions")
+           (let* ((_dok (if (equal hn "data") (xa-sb-check-data-vars (cdr args)) t))
+                  (dpr (xa-sb-push-list-checked (if (pairp (car args)) args (cdr args)) (+ depth 1) nil (+ nodes 1)))
+                  (nn (xa-sb-check-decl-loop (car dpr) (cdr dpr))))
+             (xa-sb-ast-loop rem nn ormult))))))
+    (t
+     (let ((pr (xa-sb-push-list-checked args (+ depth 1) rem nodes)))
+       (xa-sb-ast-loop (car pr) (cdr pr) ormult)))))
+
+;; Explicit-stack sandbox AST validation driver enforcing max depth (128), max nodes (32,768), and match expansion caps.
+(def xa-sb-ast-loop (stk nodes ormult)
+  (cond
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null stk) nodes)
+    (t
+     (let* ((top (car stk))
+            (rem (cdr stk))
+            (node (car top))
+            (depth (cdr top)))
+       (cond
+         ((> depth 128) (error "Sandbox AST depth limit exceeded"))
+         ((null (pairp node)) (xa-sb-ast-loop rem nodes ormult))
+         (t
+          (let ((hd (car node)))
+            (if (symbolp hd)
+              (xa-sb-ast-form hd (string-downcase (str hd)) (cdr node) depth rem nodes ormult)
+              (let ((pr (xa-sb-push-list-checked node (+ depth 1) rem nodes)))
+                (xa-sb-ast-loop (car pr) (cdr pr) ormult))))))))))
+
+;; Entry point validating raw user forms against all sandbox AST resource and redefinition invariants.
+(def xa-sb-validate-ast (forms)
+  (let ((init (xa-sb-push-list-checked forms 0 nil 0)))
+    (xa-sb-ast-loop (car init) (cdr init) 0)))
+
+;; Pushes expressions tagged with lexical bound-var set and top-level flag onto the `--pure` syntax check stack.
+(def xa-pure-push-items (xs bnd istop stk)
+  (if (null xs)
+    stk
+    (xa-pure-push-items (cdr xs) bnd istop (cons (list (car xs) bnd istop) stk))))
+
+;; Extracts parameter symbol names (from bare or typed specs) to extend lexical scope during `--pure` checking.
+(def xa-pure-param-names (ps acc)
+  (if (null (pairp ps))
+    (reverse acc)
+    (let* ((p (car ps))
+           (sym0 (if (pairp p) (car p) p))
+           (nacc (if (symbolp sym0) (cons sym0 acc) acc)))
+      (xa-pure-param-names (cdr ps) nacc))))
+
+;; Queues parameter refinement predicates onto the `--pure` syntax check stack under the function's parameter scope.
+(def xa-pure-push-param-preds (ps bnd stk)
+  (if (null ps)
+    stk
+    (let* ((p (car ps))
+           (ns
+             (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p))))
+               (cons (list (nth 2 p) bnd nil) stk)
+               stk)))
+      (xa-pure-push-param-preds (cdr ps) bnd ns))))
+
+;; Queues `let`/`par-let` initializer RHSs under outer scope and body forms under the extended lexical scope.
+(def xa-pure-push-let (bnds bnd body stk acc)
+  (if (null bnds)
+    (xa-pure-push-items body (xa-sym-set-add-list acc bnd) nil stk)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (pairp (cdr b)))
+        (let* ((bv (xa-mac-bnd-var b))
+               (nacc (if (symbolp bv) (cons bv acc) acc)))
+          (xa-pure-push-let (cdr bnds) bnd body (cons (list (nth 1 b) bnd nil) stk) nacc))
+        (xa-pure-push-let (cdr bnds) bnd body stk acc)))))
+
+;; Queues `let*` initializer RHSs sequentially with incrementally extended lexical scope before checking the body.
+(def xa-pure-push-letstar (bnds bnd body stk)
+  (if (null bnds)
+    (xa-pure-push-items body bnd nil stk)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (pairp (cdr b)))
+        (let* ((bv (xa-mac-bnd-var b))
+               (nbnd (if (symbolp bv) (xa-avl-put (str bv) t bnd) bnd)))
+          (xa-pure-push-letstar (cdr bnds) nbnd body (cons (list (nth 1 b) bnd nil) stk)))
+        (xa-pure-push-letstar (cdr bnds) bnd body stk)))))
+
+;; Queues all test and body subforms of `cond` clauses onto the `--pure` syntax check stack.
+(def xa-pure-push-cond (cls bnd stk)
+  (if (null cls)
+    stk
+    (let* ((cl (car cls))
+           (ns (if (pairp cl) (xa-pure-push-items cl bnd nil stk) stk)))
+      (xa-pure-push-cond (cdr cls) bnd ns))))
+
+;; Queues `case` clause body expressions for `--pure` syntax checking while skipping datum keys.
+(def xa-pure-push-case (cls bnd stk)
+  (if (null cls)
+    stk
+    (let* ((cl (car cls))
+           (ns (if (pairp cl) (xa-pure-push-items (cdr cl) bnd nil stk) stk)))
+      (xa-pure-push-case (cdr cls) bnd ns))))
+
+;; Queues `match`/`recv-match` clause guards, bodies, and `:after` timeouts with pattern-bound variables in scope.
+(def xa-pure-push-match (cls bnd isrecv stk)
+  (if (null cls)
+    stk
+    (let ((cl (car cls)))
+      (if (null (pairp cl))
+        (xa-pure-push-match (cdr cls) bnd isrecv stk)
+        (let* ((pat (car cl))
+               (crest (cdr cl)))
+          (if (and isrecv
+                (pairp pat)
+                (symbolp (car pat))
+                (equal (string-downcase (str (car pat))) ":after"))
+            (let ((s1 (if (pairp (cdr pat)) (cons (list (nth 1 pat) bnd nil) stk) stk)))
+              (xa-pure-push-match (cdr cls) bnd isrecv (xa-pure-push-items crest bnd nil s1)))
+            (let* ((pvs (xa-mac-avl-vals-stk (list (xa-mac-pat-flat-vars-loop (list pat) nil nil nil)) nil))
+                   (pbnd (xa-sym-set-add-list pvs bnd))
+                   (exprs
+                     (if (and (pairp crest)
+                           (symbolp (car crest))
+                           (equal (string-downcase (str (car crest))) ":when"))
+                       (cdr crest)
+                       crest)))
+              (xa-pure-push-match (cdr cls) bnd isrecv (xa-pure-push-items exprs pbnd nil stk)))))))))
+
+;; Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
+;; `--pure` checking.
+(def xa-pure-top-skip-p (hn)
+  (or (equal hn "import")
+    (equal hn "export")
+    (equal hn "extern-c")
+    (equal hn "export-c")
+    (equal hn "defstruct")
+    (equal hn "struct")
+    (equal hn "data")
+    (equal hn "type")
+    (equal hn "__xa_struct_meta")
+    (equal hn "__xa_data_meta")
+    (equal hn "__xa_type_meta")
+    (equal hn "__xa_newtype_meta")
+    (equal hn "__xa_mod_priv_meta")))
+
+;; Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed
+;; `lambda`/`bind` params.
+(def xa-pure-syntax-loop (stk)
+  (if (null stk)
+    t
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (expr (nth 0 it))
+           (bnd (nth 1 it))
+           (istop (nth 2 it)))
+      (if (null (pairp expr))
+        (xa-pure-syntax-loop rem)
+        (let* ((hd (car expr))
+               (args (cdr expr)))
+          (if (null (symbolp hd))
+            (xa-pure-syntax-loop (xa-pure-push-items expr bnd nil rem))
+            (let* ((raw (str hd))
+                   (hn (string-downcase raw)))
+              (cond
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+                 (xa-pure-syntax-loop rem))
+                ((equal hn "quasiquote")
+                 (if (and (pairp args) (null (cdr args)))
+                   (xa-pure-syntax-loop (cons (list (xa-qq-expand-args args) bnd nil) rem))
+                   (xa-pure-syntax-loop rem)))
+                ((and istop (equal hn "defmacro"))
+                 (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                   (xa-pure-syntax-loop rem)
+                   (xa-pure-syntax-loop (xa-pure-push-items (cdr (cdr args)) bnd nil rem))))
+                ((and istop (equal hn "module"))
+                 (if (and (pairp args) (pairp (cdr args)))
+                   (xa-pure-syntax-loop (xa-pure-push-items (cdr args) bnd t rem))
+                   (xa-pure-syntax-loop rem)))
+                ((and istop (equal hn "__xa_mod_top"))
+                 (if (and (pairp args) (pairp (cdr args)))
+                   (xa-pure-syntax-loop (cons (list (nth 1 args) bnd t) rem))
+                   (xa-pure-syntax-loop rem)))
+                ((and istop (xa-pure-top-skip-p hn))
+                 (xa-pure-syntax-loop rem))
+                ((equal hn "defvar")
+                 (error "Pure error: Alien is strictly pure; defvar is not supported"))
+                ((equal hn "setq")
+                 (error "Pure error: Alien is strictly pure; setq is not supported"))
+                ((equal hn "while")
+                 (error "Pure error: Alien is strictly pure; while is not supported"))
+                ((or (equal hn "defun")
+                   (equal hn "defun-local")
+                   (equal hn "def")
+                   (equal hn "def-"))
+                 (if (or (null (pairp args))
+                       (null (pairp (cdr args)))
+                       (null (pairp (cdr (cdr args)))))
+                   (xa-pure-syntax-loop rem)
+                   (let* ((ps (nth 1 args))
+                          (fntps (if (pairp (car args)) (xa-str-list-to-avl (nth 2 (xa-parse-fn-hdr (car args) "Function error")) nil) nil))
+                          (nbnd (xa-sym-set-add-list (xa-pure-param-names ps nil) bnd))
+                          (sig (xa-split-defun-sig (cdr (cdr args))))
+                          (s1 (xa-pure-push-items (nth 4 sig) nbnd nil (xa-pure-push-param-preds ps nbnd rem)))
+                          (sp (if (and (car sig) (pairp (nth 1 sig))) (xa-split-ret-refinement-tp (nth 1 sig) nil nil fntps) (cons nil nil)))
+                          (s2 (if (null (cdr sp)) s1 (cons (list (cdr sp) (xa-avl-put "result" t nbnd) nil) s1))))
+                     (xa-pure-syntax-loop s2))))
+                ((or (equal hn "let") (equal hn "par-let"))
+                 (cond
+                   ((null (pairp args)) (xa-pure-syntax-loop rem))
+                   ((xa-proper-list-p (car args))
+                    (xa-pure-syntax-loop (xa-pure-push-let (car args) bnd (cdr args) rem nil)))
+                   (t
+                    (xa-pure-syntax-loop (xa-pure-push-items args bnd nil rem)))))
+                ((equal hn "let*")
+                 (if (null (pairp args))
+                   (xa-pure-syntax-loop rem)
+                   (xa-pure-syntax-loop (xa-pure-push-letstar (car args) bnd (cdr args) rem))))
+                ((or (equal hn "mv-let") (equal hn "bind"))
+                 (if (or (null (pairp args)) (null (pairp (cdr args))))
+                   (xa-pure-syntax-loop rem)
+                   (let ((nbnd (xa-sym-set-add-list (xa-pure-param-names (xa-pure-id-chk (car args)) nil) bnd)))
+                     (xa-pure-syntax-loop (cons (list (nth 1 args) bnd nil) (xa-pure-push-items (cdr (cdr args)) nbnd nil rem))))))
+                ((equal hn "lambda")
+                 (if (null (pairp args))
+                   (xa-pure-syntax-loop rem)
+                   (let* ((_idok (xa-pure-id-chk (xa-ref-lam-strip-preds (car args))))
+                          (lh (xa-parse-lambda-hdr args))
+                          (_retok (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+                                    (error "Type error: uniqueness annotation ! is not supported in lambda return type")
+                                    t))
+                          (nbnd (xa-sym-set-add-list (nth 1 lh) bnd)))
+                     (xa-pure-syntax-loop (xa-pure-push-items (nth 4 lh) nbnd nil rem)))))
+                ((equal hn "cond")
+                 (xa-pure-syntax-loop (xa-pure-push-cond args bnd rem)))
+                ((equal hn "case")
+                 (if (null (pairp args))
+                   (xa-pure-syntax-loop rem)
+                   (xa-pure-syntax-loop (cons (list (car args) bnd nil) (xa-pure-push-case (cdr args) bnd rem)))))
+                ((equal hn "match")
+                 (if (null (pairp args))
+                   (xa-pure-syntax-loop rem)
+                   (xa-pure-syntax-loop (cons (list (car args) bnd nil) (xa-pure-push-match (cdr args) bnd nil rem)))))
+                ((equal hn "recv-match")
+                 (xa-pure-syntax-loop (xa-pure-push-match args bnd t rem)))
+                (t
+                 (xa-pure-syntax-loop (xa-pure-push-items args bnd nil rem)))))))))))
+
+;; Reports whether any binder in a `lambda`/`bind`/`mv-let` binder list carries a `(var Type)` annotation.
+(def xa-pure-typed-binder-p (ps)
+  (if (pairp ps)
+    (if (pairp (car ps)) t (xa-pure-typed-binder-p (cdr ps)))
+    nil))
+
+;; Tail-recursive validator for `lambda`/`bind`/`mv-let` binder lists accepting bare non-nil symbols or 2-elem `(sym Type)` without `!` unique types.
+(def xa-pure-id-chk-loop (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) (error "Malformed lambda/bind parameter specification"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (null (null p))) (xa-pure-id-chk-loop (cdr ps)))
+         ((and (pairp p)
+            (xa-proper-list-p p)
+            (symbolp (car p))
+            (null (null (car p)))
+            (pairp (cdr p))
+            (null (cdr (cdr p))))
+          (if (xa-type-is-unique-p (nth 1 p))
+            (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
+              (xa-pure-id-chk-loop (cdr ps)))))
+         (t (error "Malformed lambda/bind parameter specification")))))))
+
+;; Validates `lambda`/`bind`/`mv-let` binder lists, allowing optional 2-elem `(var Type)` annotations while rejecting `!` unique types and malformed binders.
+(def xa-pure-id-chk (ps)
+  (let ((_ok (xa-pure-id-chk-loop ps)))
+    ps))
+
+;; Post-alias-expansion twin of the `!` check in `xa-pure-id-chk-loop` for `lambda`/`bind`/`mv-let` binders, so a binder
+;; typed through `(type UV (!vec i64))` is rejected at every optimization level (and on every target) with the same message.
+(def xa-chk-binder-uniq-loop (ps)
+  (cond
+    ((null (pairp ps)) t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-type-is-unique-p (nth 1 (car ps))))
+     (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)"))
+    ((and (pairp (car ps)) (pairp (cdr (car ps)))) (let ((_b (xa-bor-chk-lambda-param (nth 1 (car ps))))) (xa-chk-binder-uniq-loop (cdr ps))))
+    (t (xa-chk-binder-uniq-loop (cdr ps)))))
+
+;; Post-alias-expansion check rejecting `(values ...)` annotations on `lambda`/`bind`/`mv-let` binders even under
+;; `--no-typecheck`.
+(def xa-chk-binder-not-values-loop (ps)
+  (cond
+    ((null (pairp ps)) t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))))
+     (let ((_ok (xa-chk-not-values-type (nth 1 (car ps)))))
+       (xa-chk-binder-not-values-loop (cdr ps))))
+    (t (xa-chk-binder-not-values-loop (cdr ps)))))
+
+;; Post-alias-expansion validation for `lambda` headers: rejects `!` unique parameter or return annotations and
+;; `(values ...)` parameter annotations uniformly across optimization levels and `--no-typecheck`.
+(def xa-chk-lam-hdr-types (lh)
+  (let* ((ps (nth 0 lh))
+         (_uq (xa-chk-binder-uniq-loop ps))
+         (_nv (xa-chk-binder-not-values-loop ps)))
+    (cond
+      ((and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+       (error "Type error: uniqueness annotation ! is not supported in lambda/bind"))
+      ((nth 2 lh) (xa-bor-chk-not-here (nth 3 lh)))
+      (t t))))
+
+;; Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).
+(def xa-check-pure-syntax (forms)
+  (xa-pure-syntax-loop (xa-pure-push-items forms nil t nil)))
+
+;;; ============================================================================
+;;; Pure Bounded Direct Host Macro Evaluator (Fast Path for Pure Stage-0 Macros)
+;;; ============================================================================
+
+;; True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
+;; so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+(def- xa-fev-has-veclit-p (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((vecp x) t)
+        ((symbolp x) (if (equal (string-downcase (str x)) "__xa_vec_lit") t (xa-fev-has-veclit-p rem)))
+        ((pairp x) (xa-fev-has-veclit-p (cons (car x) (cons (cdr x) rem))))
+        (t (xa-fev-has-veclit-p rem))))))
+
+;; Verify a quasiquote template is structurally valid (and contains no vector literals) before calling `xa-qq-expand-args`.
+(def- xa-fev-qq-ok-p (stk)
+  (if (null stk)
+    t
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (e (car it))
+           (d (cdr it)))
+      (cond
+        ((vecp e) nil)
+        ((not (pairp e)) (xa-fev-qq-ok-p rem))
+        (t
+         (let ((hd (car e)) (tl (cdr e)))
+           (cond
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit")) nil)
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote"))
+              (if (and (pairp tl) (null (cdr tl)))
+                (if (fx= d 0) (xa-fev-qq-ok-p rem) (xa-fev-qq-ok-p (cons (cons (car tl) (fx- d 1)) rem)))
+                nil))
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote-splicing"))
+              (if (and (pairp tl) (null (cdr tl)) (fx> d 0))
+                (xa-fev-qq-ok-p (cons (cons (car tl) (fx- d 1)) rem))
+                nil))
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote"))
+              (if (and (pairp tl) (null (cdr tl)))
+                (xa-fev-qq-ok-p (cons (cons (car tl) (fx+ d 1)) rem))
+                nil))
+             ((and (fx= d 0) (pairp hd) (symbolp (car hd)) (equal (string-downcase (str (car hd))) "unquote-splicing"))
+              (if (and (pairp (cdr hd)) (null (cdr (cdr hd))))
+                (xa-fev-qq-ok-p (cons (cons tl 0) rem))
+                nil))
+             (t (xa-fev-qq-ok-p (cons (cons hd d) (cons (cons tl d) rem)))))))))))
+
+;; Lower a `->>` pipeline `(x step1 ...)` into nested calls; returns `(t . lowered)` or `nil` on malformed step.
+(def- xa-fev-thread-loop (cur steps)
+  (if (null steps)
+    (cons t cur)
+    (let ((st (car steps)))
+      (cond
+        ((and (symbolp st) (not (null st)) (not (eq st t)))
+         (xa-fev-thread-loop (list st cur) (cdr steps)))
+        ((and (pairp st) (fx>= (xa-fev-plen st 0) 1))
+         (xa-fev-thread-loop (xa-append-fast st (list cur)) (cdr steps)))
+        (t nil)))))
+
+;; True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
+(def- xa-fev-bi-arity-ok-p (hn argc)
+  (cond
+    ((xa-str-in hn "list" "append" "cat" "string-append") t)
+    ((xa-str-in hn "car" "cdr" "caar" "cadr" "cdar" "cddr" "reverse" "null" "not"
+                "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "str" "sym" "string-to-symbol"
+                "string-downcase" "len" "length" "string-length" "format-sexp" "error"
+                "__xam_spl" "xa-std-proper-list-p")
+     (fx= argc 1))
+    ((xa-str-in hn "cons" "nth" "eq" "equal" "member" "assoc" "char-code-at" "at" "byte"
+                "fx+" "fx-" "fx*" "fx/" "fxmod" "fx=" "fx<" "fx>" "fx<=" "fx>="
+                "+" "-" "*" "/" "mod" "=" "<" ">" "<=" ">=" "__xam_mg" "__xam_len" "__xam_drop")
+     (fx= argc 2))
+    ((xa-str-in hn "sub" "substring" "string-find" "string-eq-at") (fx= argc 3))
+    (t nil)))
+
+;; True when every binding in a `let`/`let*` header is a plain `(sym init)` form (rejecting duplicate binders in `let`).
+(def- xa-fev-let-bnds-ok-p (bs is-star seen)
+  (cond
+    ((null bs) t)
+    ((and (pairp bs) (pairp (car bs)) (fx= (xa-fev-plen (car bs) 0) 2)
+          (symbolp (car (car bs))) (not (null (car (car bs)))) (not (eq (car (car bs)) t)))
+     (let ((bn (string-downcase (str (car (car bs))))))
+       (if (or (xa-chk-bad-bind-p bn nil) (and (not is-star) (has seen bn)))
+         nil
+         (xa-fev-let-bnds-ok-p (cdr bs) is-star (if is-star seen (put seen bn t))))))
+    (t nil)))
+
+;; Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on duplicates.
+(def- xa-fev-put-names (xs lex)
+  (cond
+    ((null xs) lex)
+    ((has lex (car xs)) nil)
+    (t (xa-fev-put-names (cdr xs) (put lex (car xs) t)))))
+
+;; Record one atomic `case` datum key into `seen`, returning `nil` on duplicate or unsupported key so the sandbox handles it.
+(def- xa-fev-case-add-atom (k seen)
+  (cond
+    ((or (null k) (pairp k) (vecp k)) nil)
+    ((or (symbolp k) (numberp k) (f64p k) (stringp k))
+     (let ((nk (if (symbolp k) (sym (string-downcase (str k))) k)))
+       (if (has seen nk) nil (put seen nk t))))
+    (t nil)))
+
+;; Record a list of `case` datum keys into `seen`, returning updated `seen` or `nil` on duplicate/malformed key.
+(def- xa-fev-case-add-list (ks seen)
+  (cond
+    ((null ks) seen)
+    ((not (pairp ks)) nil)
+    (t (let ((s1 (xa-fev-case-add-atom (car ks) seen))) (if (null s1) nil (xa-fev-case-add-list (cdr ks) s1))))))
+
+;; Validate one `case` clause key spec (atom, proper key list, or last-only `t`/`else`) and update duplicate-key set `seen`.
+(def- xa-fev-case-key-add (k is-last seen)
+  (cond
+    ((null k) seen)
+    ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (if is-last seen nil))
+    ((pairp k) (xa-fev-case-add-list k seen))
+    (t (xa-fev-case-add-atom k seen))))
+
+;; Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
+;; bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+(def- xa-fev-prep-ev (e lex harity kstk)
+  (cond
+    ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-prep-co e harity kstk))
+    ((symbolp e)
+     (if (has lex (string-downcase (str e))) (xa-fev-prep-co e harity kstk) nil))
+    ((not (pairp e)) nil)
+    ((or (not (symbolp (car e))) (null (car e)) (fx< (xa-fev-plen e 0) 1)) nil)
+    (t
+     (let ((hd (car e)) (args (cdr e)) (hn (string-downcase (str (car e)))))
+       (cond
+         ((equal hn "quote")
+          (if (and (pairp args) (null (cdr args)) (not (xa-fev-has-veclit-p (list (car args)))))
+            (xa-fev-prep-co e harity kstk) nil))
+         ((equal hn "quasiquote")
+          (if (and (pairp args) (null (cdr args)) (xa-fev-qq-ok-p (list (cons (car args) 0))))
+            (xa-fev-prep-ev (xa-qq-expand-args args) lex harity kstk)
+            nil))
+         ((equal hn "->>")
+          (if (pairp args)
+            (let ((th (xa-fev-thread-loop (car args) (cdr args))))
+              (if (null th) nil (xa-fev-prep-ev (cdr th) lex harity kstk)))
+            nil))
+         ((equal hn "if")
+          (let ((n (xa-fev-plen args 0)))
+            (if (or (fx= n 2) (fx= n 3)) (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)) nil)))
+         ((or (equal hn "and") (equal hn "or") (equal hn "progn"))
+          (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
+         ((or (equal hn "let") (equal hn "let*"))
+          (let ((is-st (equal hn "let*")))
+            (if (and (pairp args) (pairp (cdr args)) (xa-fev-let-bnds-ok-p (car args) is-st (map)))
+              (xa-fev-prep-bnds (car args) nil (cdr args) hd lex lex is-st harity kstk)
+              nil)))
+         ((equal hn "cond") (xa-fev-prep-cond args nil hd lex harity kstk))
+         ((equal hn "case")
+          (if (pairp args) (xa-fev-prep-ev (car args) lex harity (cons (list 4 hd (cdr args) lex) kstk)) nil))
+         ((has lex hn) nil)
+         ((has harity hn)
+          (if (fx= (xa-fev-plen args 0) (get harity hn))
+            (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk))
+            nil))
+         ((xa-fev-bi-arity-ok-p hn (xa-fev-plen args 0))
+          (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
+         (t nil))))))
+
+;; Pre-pass a list of argument/body expressions under `lex` onto continuation stack `kstk`.
+(def- xa-fev-prep-list (xs lex harity kstk)
+  (if (null xs)
+    (xa-fev-prep-co nil harity kstk)
+    (xa-fev-prep-ev (car xs) lex harity (cons (list 0 nil (cdr xs) lex) kstk))))
+
+;; Pre-pass `let`/`let*` binding initializers then body expressions tracking static lexical bindings.
+(def- xa-fev-prep-bnds (bs done body hd olex blex is-st harity kstk)
+  (if (null bs)
+    (xa-fev-prep-list body blex harity (cons (list 2 hd (reverse done)) kstk))
+    (let* ((b (car bs))
+           (bn (string-downcase (str (car b))))
+           (ilev (if is-st blex olex)))
+      (xa-fev-prep-ev (nth 1 b) ilev harity (cons (list 3 hd (car b) done (cdr bs) body olex (put blex bn t) is-st) kstk)))))
+
+;; Pre-pass `cond` clauses validating non-empty clauses and honoring lexical shadowing of `else`.
+(def- xa-fev-prep-cond (cls done hd lex harity kstk)
+  (if (null cls)
+    (xa-fev-prep-co (cons hd (reverse done)) harity kstk)
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (fx>= (xa-fev-plen cl 0) 1))
+        (let ((ct (car cl)))
+          (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has lex "else")))
+            (if (null (cdr cl))
+              nil
+              (xa-fev-prep-list (cdr cl) lex harity (cons (list 1 ct) (cons (list 5 hd done (cdr cls) lex) kstk))))
+            (xa-fev-prep-list cl lex harity (cons (list 5 hd done (cdr cls) lex) kstk))))
+        nil))))
+
+;; Pre-pass `case` clauses validating key specs (rejecting duplicates) and pre-passing clause body forms under `lex`.
+(def- xa-fev-prep-case (cls done hd scrut lex harity seen kstk)
+  (if (null cls)
+    (xa-fev-prep-co (cons hd (cons scrut (reverse done))) harity kstk)
+    (let ((cl (car cls)) (rest (cdr cls)))
+      (if (and (pairp cl) (fx>= (xa-fev-plen cl 0) 2))
+        (let ((s1 (xa-fev-case-key-add (car cl) (null rest) seen)))
+          (if (null s1)
+            nil
+            (xa-fev-prep-list (cdr cl) lex harity (cons (list 6 hd scrut (car cl) done rest lex s1) kstk))))
+        nil))))
+
+;; Continuation dispatcher for `xa-fev-prep-ev`.
+(def- xa-fev-prep-co (val harity kstk)
+  (if (null kstk)
+    (cons t val)
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+      (cond
+        ((fx= k 0)
+         (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr)))
+           (if (null td) (xa-fev-prep-co (reverse nd) harity rem) (xa-fev-prep-ev (car td) (nth 3 fr) harity (cons (list 0 nd (cdr td) (nth 3 fr)) rem)))))
+        ((fx= k 1) (xa-fev-prep-co (cons (nth 1 fr) val) harity rem))
+        ((fx= k 2) (xa-fev-prep-co (cons (nth 1 fr) (cons (nth 2 fr) val)) harity rem))
+        ((fx= k 3) (xa-fev-prep-bnds (nth 4 fr) (cons (list (nth 2 fr) val) (nth 3 fr)) (nth 5 fr) (nth 1 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) harity rem))
+        ((fx= k 4) (xa-fev-prep-case (nth 2 fr) nil (nth 1 fr) val (nth 3 fr) harity (map) rem))
+        ((fx= k 5) (xa-fev-prep-cond (nth 3 fr) (cons val (nth 2 fr)) (nth 1 fr) (nth 4 fr) harity rem))
+        (t (xa-fev-prep-case (nth 5 fr) (cons (cons (nth 3 fr) val) (nth 4 fr)) (nth 1 fr) (nth 2 fr) (nth 6 fr) harity (nth 7 fr) rem))))))
+
+;; Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+(def- xa-fev-scalar-ty (rawt)
+  (if (and (symbolp rawt) (not (null rawt)))
+    (let ((s (string-downcase (str rawt))))
+      (if (or (equal s "i64") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list")) s nil))
+    nil))
+
+;; Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
+(def- xa-fev-parse-hparams (ps nacc tacc)
+  (cond
+    ((null ps) (cons (reverse nacc) (reverse tacc)))
+    ((not (pairp ps)) nil)
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (not (null p)) (not (eq p t)) (not (equal (string-downcase (str p)) "&rest")))
+          (let ((bn (string-downcase (str p))))
+            (if (xa-chk-bad-bind-p bn nil) nil (xa-fev-parse-hparams (cdr ps) (cons bn nacc) (cons nil tacc)))))
+         ((and (pairp p) (fx= (xa-fev-plen p 0) 2) (symbolp (car p)) (not (null (car p))) (not (eq (car p) t)))
+          (let ((bn (string-downcase (str (car p))))
+                (ty (xa-fev-scalar-ty (nth 1 p))))
+            (if (or (null ty) (xa-chk-bad-bind-p bn nil))
+              nil
+              (xa-fev-parse-hparams (cdr ps) (cons bn nacc) (cons ty tacc)))))
+         (t nil))))))
+
+;; True when helper form head `hhd` is a type/data/struct declaration ignored unless its ops are actually called.
+(def- xa-fev-type-decl-p (hhd)
+  (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
+
+;; Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+;; (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
+(def- xa-fev-collect-hnames (helpers harity)
+  (if (or (null helpers) (null harity))
+    harity
+    (let ((hf (car helpers)))
+      (if (and (pairp hf) (symbolp (car hf)))
+        (let ((hhd (string-downcase (str (car hf)))))
+          (cond
+            ((xa-fev-type-decl-p hhd) (xa-fev-collect-hnames (cdr helpers) (xa-umac-fev-add-tdecl hhd hf harity)))
+            ((and (fx>= (xa-fev-plen hf 0) 4) (symbolp (nth 1 hf)) (not (null (nth 1 hf)))
+                  (or (equal hhd "def") (equal hhd "defun") (equal hhd "def-") (equal hhd "defun-local")))
+             (let ((hnm (string-downcase (str (nth 1 hf))))
+                   (np (xa-fev-plen (nth 2 hf) 0)))
+               (if (or (fx< np 0) (has harity hnm)) nil (xa-fev-collect-hnames (cdr helpers) (put harity hnm np)))))
+            (t nil)))
+        nil))))
+
+;; True when any helper parameter type list contains an explicit non-nil type annotation.
+(def- xa-fev-any-ty-p (tys)
+  (cond ((null tys) nil) ((not (null (car tys))) t) (t (xa-fev-any-ty-p (cdr tys)))))
+
+;; Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
+(def- xa-fev-index-helpers (helpers harity fn-map typed-p)
+  (if (null helpers)
+    (cons fn-map typed-p)
+    (let* ((hf (car helpers))
+           (hhd (string-downcase (str (car hf)))))
+      (if (xa-fev-type-decl-p hhd)
+        (xa-fev-index-helpers (cdr helpers) harity fn-map typed-p)
+        (let* ((hnm (string-downcase (str (nth 1 hf))))
+               (pinfo (xa-fev-parse-hparams (nth 2 hf) nil nil))
+               (lex0 (if (null pinfo) nil (xa-fev-put-names (car pinfo) (map))))
+               (sig (xa-split-defun-sig (cdr (cdr (cdr hf)))))
+               (cs (xa-split-defun-contracts (nth 4 sig) nil nil nil))
+               (rty (if (car sig) (xa-fev-scalar-ty (nth 1 sig)) 'none))
+               (body (nth 4 sig)))
+          (if (or (null lex0) (null rty) (nth 2 sig) (xa-fev-has-veclit-p body)
+                  (not (null (nth 0 cs))) (not (null (nth 1 cs))) (not (null (nth 2 cs))) (null body))
+            nil
+            (let* ((b0 (if (null (cdr body)) (car body) (cons 'progn body)))
+                   (bp (xa-fev-prep-ev b0 lex0 harity nil)))
+              (if (null bp)
+                nil
+                (let ((rty1 (if (eq rty 'none) nil rty)))
+                  (xa-fev-index-helpers (cdr helpers) harity
+                    (put fn-map hnm (list (car pinfo) (cdr pinfo) rty1 (cdr bp)))
+                    (or typed-p (not (null rty1)) (xa-fev-any-ty-p (cdr pinfo)))))))))))))
+
+;; Lower symbolic names in a `defmacro` fixed parameter list to lowercase strings.
+(def- xa-fev-sym-names (xs acc)
+  (if (null xs) (reverse acc) (xa-fev-sym-names (cdr xs) (cons (string-downcase (str (car xs))) acc))))
+
+;; Index eligible ready `defmacro` definitions into `mac-map`, rejecting empty macro names and vector literals.
+(def- xa-fev-index-macros (ready harity mac-map)
+  (if (null ready)
+    mac-map
+    (let* ((mf (car ready))
+           (mname (string-downcase (str (nth 1 mf))))
+           (ps (xa-umac-parse-params-loop (nth 2 mf) nil nil mname))
+           (fixed (xa-fev-sym-names (car ps) nil))
+           (rname (if (null (cdr ps)) nil (string-downcase (str (cdr ps)))))
+           (lex0 (xa-fev-put-names fixed (if (null rname) (put (map) "__xam_mid" t) (put (put (map) "__xam_mid" t) rname t))))
+           (raw-body (cdr (cdr (cdr mf))))
+           (b0 (if (null (cdr raw-body)) (car raw-body) (cons 'progn raw-body)))
+           (b1 (xa-umac-rw-gs-eval b0 nil 0 nil))
+           (bp (if (or (fx= (len mname) 0) (null lex0) (xa-fev-has-veclit-p raw-body))
+                 nil
+                 (xa-fev-prep-ev b1 lex0 harity nil))))
+      (if (null bp)
+        nil
+        (xa-fev-index-macros (cdr ready) harity
+          (put mac-map mname (list fixed rname (xa-fev-plen fixed 0) (cdr bp))))))))
+
+;; True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+(def- xa-fev-ty-compat-p (act exp)
+  (cond
+    ((or (null exp) (equal exp "any") (equal act "any") (equal act "bot") (equal act exp)) t)
+    ((and (equal act "nil") (or (equal exp "bool") (equal exp "list"))) t)
+    ((and (equal act "pair") (equal exp "list")) t)
+    (t nil)))
+
+;; Join two branch static types conservatively.
+(def- xa-fev-ty-join (t1 t2)
+  (cond
+    ((equal t1 "bot") t2)
+    ((equal t2 "bot") t1)
+    ((equal t1 t2) t1)
+    ((or (equal t1 "unk") (equal t2 "unk")) "unk")
+    ((and (or (equal t1 "pair") (equal t1 "list")) (or (equal t2 "pair") (equal t2 "list"))) "list")
+    ((and (equal t1 "nil") (or (equal t2 "bool") (equal t2 "list"))) t2)
+    ((and (equal t2 "nil") (or (equal t1 "bool") (equal t1 "list"))) t1)
+    (t "any")))
+
+;; Join a list of branch static types conservatively into `acc`.
+(def- xa-fev-ty-join-all (ts acc)
+  (if (null ts) acc (xa-fev-ty-join-all (cdr ts) (xa-fev-ty-join acc (car ts)))))
+
+;; Check every argument type in `atys` against helper parameter types `ptys`.
+(def- xa-fev-tchk-args-p (atys ptys)
+  (cond
+    ((and (null atys) (null ptys)) t)
+    ((or (null atys) (null ptys)) nil)
+    ((xa-fev-ty-compat-p (car atys) (car ptys)) (xa-fev-tchk-args-p (cdr atys) (cdr ptys)))
+    (t nil)))
+
+;; Check every argument type in `atys` against a uniform expected type `exp`.
+(def- xa-fev-tchk-all-p (atys exp)
+  (cond ((null atys) t) ((xa-fev-ty-compat-p (car atys) exp) (xa-fev-tchk-all-p (cdr atys) exp)) (t nil)))
+
+;; Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
+(def- xa-fev-bi-tchk (hn atys)
+  (cond
+    ((equal hn "error") "bot")
+    ((xa-str-in hn "cat" "string-append" "string-downcase") (if (xa-fev-tchk-all-p atys "str") "str" nil))
+    ((xa-str-in hn "sub" "substring") (if (xa-fev-tchk-args-p atys (list "str" "i64" "i64")) "str" nil))
+    ((equal hn "string-find") (if (xa-fev-tchk-args-p atys (list "str" "str" "i64")) "i64" nil))
+    ((equal hn "string-eq-at") (if (xa-fev-tchk-args-p atys (list "str" "i64" "str")) "bool" nil))
+    ((xa-str-in hn "char-code-at" "byte") (if (xa-fev-tchk-args-p atys (list "str" "i64")) "i64" nil))
+    ((equal hn "string-length") (if (xa-fev-tchk-args-p atys (list "str")) "i64" nil))
+    ((xa-str-in hn "len" "length") "i64")
+    ((equal hn "at") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") (cond ((equal (car atys) "str") "i64") ((equal (car atys) "unk") "unk") (t "any")) nil))
+    ((xa-str-in hn "str" "format-sexp") "str")
+    ((xa-str-in hn "sym" "string-to-symbol") "sym")
+    ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "+" "-" "*" "/" "mod") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "i64" nil))
+    ((xa-str-in hn "fx=" "fx<" "fx>" "fx<=" "fx>=" "=" "<" ">" "<=" ">=") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "bool" nil))
+    ((xa-str-in hn "null" "not" "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "eq" "equal" "xa-std-proper-list-p") "bool")
+    ((equal hn "nth") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
+    ((equal hn "__xam_mg") (if (xa-fev-tchk-args-p atys (list "i64" "str")) "sym" nil))
+    ((equal hn "__xam_len") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") "i64" nil))
+    ((equal hn "__xam_drop") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
+    ((xa-str-in hn "list" "reverse") "list")
+    ((equal hn "cons") "pair")
+    (t "any")))
+
+;; Tail-recursive conservative static type checker over pre-passed expressions (invoked only when typed helpers exist
+;; so dead-branch call/return mismatches fall back cleanly to the sandbox compiler).
+(def- xa-fev-tchk-ev (e tenv fn-map req kstk)
+  (cond
+    ((null e) (xa-fev-tchk-co "nil" fn-map req kstk))
+    ((eq e t) (xa-fev-tchk-co "bool" fn-map req kstk))
+    ((f64p e) (xa-fev-tchk-co "f64" fn-map req kstk))
+    ((numberp e) (xa-fev-tchk-co (let ((d (xa-typ-int-lit-type e))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int"))) fn-map req kstk))
+    ((stringp e) (xa-fev-tchk-co "str" fn-map req kstk))
+    ((symbolp e) (xa-fev-tchk-co (let ((v (get tenv (string-downcase (str e))))) (if (null v) "any" v)) fn-map req kstk))
+    (t
+     (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
+       (cond
+         ((equal hn "quote")
+          (let ((q (car args)))
+            (xa-fev-tchk-co
+              (cond ((null q) "nil") ((eq q t) "bool") ((symbolp q) "sym") ((stringp q) "str") ((f64p q) "f64") ((numberp q) (let ((d (xa-typ-int-lit-type q))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int")))) ((pairp q) "list") (t "any"))
+              fn-map req kstk)))
+         ((equal hn "if")
+          (xa-fev-tchk-ev (car args) tenv fn-map nil
+            (cons (list 0 (nth 1 args) (if (pairp (cdr (cdr args))) (nth 2 args) nil) tenv req) kstk)))
+         ((equal hn "progn") (xa-fev-tchk-seq args tenv fn-map req kstk))
+         ((or (equal hn "and") (equal hn "or"))
+          (if (null args)
+            (xa-fev-tchk-co "bool" fn-map req kstk)
+            (xa-fev-tchk-list args tenv fn-map (cons (list 7 (equal hn "or") req) kstk))))
+         ((or (equal hn "let") (equal hn "let*"))
+          (let ((bs (car args)) (body (cdr args)))
+            (if (null bs)
+              (xa-fev-tchk-seq body tenv fn-map req kstk)
+              (xa-fev-tchk-ev (nth 1 (car bs)) tenv fn-map nil
+                (cons (list 2 (string-downcase (str (car (car bs)))) (cdr bs) body tenv tenv (equal hn "let*") req) kstk)))))
+         ((equal hn "cond")
+          (if (null args) (xa-fev-tchk-co "nil" fn-map req kstk) (xa-fev-tchk-cond args "bot" nil tenv fn-map req kstk)))
+         ((equal hn "case")
+          (xa-fev-tchk-ev (car args) tenv fn-map nil (cons (list 4 (cdr args) tenv req) kstk)))
+         ((null args) (xa-fev-tchk-call hn nil fn-map req kstk))
+         (t (xa-fev-tchk-list args tenv fn-map (cons (list 6 hn req) kstk))))))))
+
+;; Type-check a sequence of body expressions, enforcing `req` only on the tail expression.
+(def- xa-fev-tchk-seq (xs tenv fn-map req kstk)
+  (cond
+    ((null xs) (xa-fev-tchk-co "nil" fn-map req kstk))
+    ((null (cdr xs)) (xa-fev-tchk-ev (car xs) tenv fn-map req kstk))
+    (t (xa-fev-tchk-ev (car xs) tenv fn-map nil (cons (list 8 (cdr xs) tenv req) kstk)))))
+
+;; Type-check a list of expressions under `tenv`, delivering reversed types to `kstk`.
+(def- xa-fev-tchk-list (xs tenv fn-map kstk)
+  (if (null xs)
+    (xa-fev-tchk-co nil fn-map nil kstk)
+    (xa-fev-tchk-ev (car xs) tenv fn-map nil (cons (list 5 nil (cdr xs) tenv) kstk))))
+
+;; Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
+(def- xa-fev-tchk-cond (cls acc-ty has-def tenv fn-map req kstk)
+  (if (null cls)
+    (if (and (not has-def) (not (null req)) (not (xa-fev-ty-compat-p "nil" req)))
+      nil
+      (xa-fev-tchk-co (if has-def (if (equal acc-ty "bot") "nil" acc-ty) (xa-fev-ty-join acc-ty "nil")) fn-map req kstk))
+    (let* ((cl (car cls)) (ct (car cl)) (cb (cdr cl)))
+      (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has tenv "else")))
+        (xa-fev-tchk-seq cb tenv fn-map req (cons (list 3 (cdr cls) acc-ty t tenv req) kstk))
+        (xa-fev-tchk-ev ct tenv fn-map nil (cons (list 9 cb (cdr cls) acc-ty (or has-def (eq ct t)) tenv req) kstk))))))
+
+;; Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
+(def- xa-fev-tchk-case (cls acc-ty has-def tenv fn-map req kstk)
+  (if (null cls)
+    (if (and (not has-def) (not (null req)) (not (xa-fev-ty-compat-p "nil" req)))
+      nil
+      (xa-fev-tchk-co (if has-def (if (equal acc-ty "bot") "nil" acc-ty) (xa-fev-ty-join acc-ty "nil")) fn-map req kstk))
+    (let* ((cl (car cls))
+           (ck (car cl))
+           (def-p (or has-def (and (symbolp ck) (or (eq ck t) (equal (string-downcase (str ck)) "else"))))))
+      (xa-fev-tchk-seq (cdr cl) tenv fn-map req (cons (list 10 (cdr cls) acc-ty def-p tenv req) kstk)))))
+
+;; Verify call `(hn . atys)` against helper signature or builtin table.
+(def- xa-fev-tchk-call (hn atys fn-map req kstk)
+  (if (has fn-map hn)
+    (let ((hf (get fn-map hn)))
+      (if (xa-fev-tchk-args-p atys (nth 1 hf))
+        (xa-fev-tchk-co (let ((rt (nth 2 hf))) (if (null rt) (let ((it (nth 4 hf))) (if (null it) "bot" it)) rt)) fn-map req kstk)
+        nil))
+    (let ((rt (xa-fev-bi-tchk hn atys)))
+      (if (null rt) nil (xa-fev-tchk-co rt fn-map req kstk)))))
+
+;; Continuation dispatcher for `xa-fev-tchk-ev`, failing closed (`nil`) on any type mismatch against `req`.
+(def- xa-fev-tchk-co (ty fn-map req kstk)
+  (cond
+    ((and (not (null req)) (not (xa-fev-ty-compat-p ty req))) nil)
+    ((null kstk) ty)
+    (t
+     (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+       (cond
+         ((fx= k 0) (xa-fev-tchk-ev (nth 1 fr) (nth 3 fr) fn-map (nth 4 fr) (cons (list 1 (nth 2 fr) (nth 3 fr) (nth 4 fr)) rem)))
+         ((fx= k 1) (xa-fev-tchk-ev (nth 1 fr) (nth 2 fr) fn-map (nth 3 fr) (cons (list 11 ty (nth 3 fr)) rem)))
+         ((fx= k 2)
+          (let* ((is-st (nth 6 fr)) (td (nth 2 fr)) (nenv (put (nth 5 fr) (nth 1 fr) ty)))
+            (if (null td)
+              (xa-fev-tchk-seq (nth 3 fr) nenv fn-map (nth 7 fr) rem)
+              (xa-fev-tchk-ev (nth 1 (car td)) (if is-st nenv (nth 4 fr)) fn-map nil
+                (cons (list 2 (string-downcase (str (car (car td)))) (cdr td) (nth 3 fr) (nth 4 fr) nenv is-st (nth 7 fr)) rem)))))
+         ((fx= k 3) (xa-fev-tchk-cond (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
+         ((fx= k 4) (xa-fev-tchk-case (nth 1 fr) "bot" nil (nth 2 fr) fn-map (nth 3 fr) rem))
+         ((fx= k 5)
+          (let ((nd (cons ty (nth 1 fr))) (td (nth 2 fr)))
+            (if (null td) (xa-fev-tchk-co (reverse nd) fn-map nil rem) (xa-fev-tchk-ev (car td) (nth 3 fr) fn-map nil (cons (list 5 nd (cdr td) (nth 3 fr)) rem)))))
+         ((fx= k 6) (xa-fev-tchk-call (nth 1 fr) ty fn-map (nth 2 fr) rem))
+         ((fx= k 7) (xa-fev-tchk-co (cond ((nth 1 fr) (xa-fev-ty-join-all ty "bot")) ((equal (car (reverse ty)) "bool") "bool") (t "any")) fn-map (nth 2 fr) rem))
+         ((fx= k 8) (xa-fev-tchk-seq (nth 1 fr) (nth 2 fr) fn-map (nth 3 fr) rem))
+         ((fx= k 9)
+          (if (null (nth 1 fr))
+            (xa-fev-tchk-cond (nth 2 fr) (xa-fev-ty-join (nth 3 fr) ty) (nth 4 fr) (nth 5 fr) fn-map (nth 6 fr) rem)
+            (xa-fev-tchk-seq (nth 1 fr) (nth 5 fr) fn-map (nth 6 fr) (cons (list 3 (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem))))
+         ((fx= k 10) (xa-fev-tchk-case (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
+         (t (xa-fev-tchk-co (xa-fev-ty-join (nth 1 fr) ty) fn-map (nth 2 fr) rem)))))))
+
+;; Build initial parameter type map for `xa-fev-tchk-ev`.
+(def- xa-fev-tchk-penv (pnames ptys env)
+  (if (null pnames)
+    env
+    (xa-fev-tchk-penv (cdr pnames) (if (null ptys) nil (cdr ptys)) (put env (car pnames) (if (or (null ptys) (null (car ptys))) "any" (car ptys))))))
+
+;; Type-check every indexed helper body in `fn-map`.
+(def- xa-fev-tchk-helpers (ks fn-map)
+  (if (null ks)
+    t
+    (let* ((hf (get fn-map (car ks)))
+           (tenv (xa-fev-tchk-penv (nth 0 hf) (nth 1 hf) (map))))
+      (if (null (xa-fev-tchk-ev (nth 3 hf) tenv fn-map (nth 2 hf) nil))
+        nil
+        (xa-fev-tchk-helpers (cdr ks) fn-map)))))
+
+;; Type-check every indexed macro body in `mac-map` against `fn-map`.
+(def- xa-fev-tchk-macros (ks mac-map fn-map)
+  (if (null ks)
+    t
+    (let* ((mf (get mac-map (car ks)))
+           (t0 (put (map) "__xam_mid" "i64"))
+           (t1 (if (null (nth 1 mf)) t0 (put t0 (nth 1 mf) "list")))
+           (tenv (xa-fev-tchk-penv (nth 0 mf) nil t1)))
+      (if (null (xa-fev-tchk-ev (nth 3 mf) tenv fn-map nil nil))
+        nil
+        (xa-fev-tchk-macros (cdr ks) mac-map fn-map)))))
+
+;; One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+(def- xa-fev-infer-pass (ks src fm chg)
+  (if (null ks)
+    (cons fm chg)
+    (let* ((hf (get src (car ks)))
+           (ty (if (null (nth 2 hf)) (xa-fev-tchk-ev (nth 3 hf) (xa-fev-tchk-penv (nth 0 hf) (nth 1 hf) (map)) src nil nil) t))
+           (it (if (null ty) "unk" ty)))
+      (if (eq ty t)
+        (xa-fev-infer-pass (cdr ks) src fm chg)
+        (xa-fev-infer-pass (cdr ks) src (put fm (car ks) (list (nth 0 hf) (nth 1 hf) nil (nth 3 hf) it)) (or chg (not (equal it (nth 4 hf)))))))))
+
+;; Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+(def- xa-fev-infer-rtys (fm n)
+  (let ((r (xa-fev-infer-pass (map-keys fm) fm fm nil)))
+    (cond ((not (cdr r)) (car r)) ((fx> n 0) (xa-fev-infer-rtys (car r) (fx- n 1))) (t nil))))
+
+;; Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
+;; helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
+(def xa-fev-build-env (ready helpers forms)
+  (if (not (null (xa-prep-shadow-names forms nil)))
+    nil
+    (let ((hset (xa-fev-collect-hnames helpers (map))))
+      (if (null hset)
+        nil
+        (let ((hres (xa-fev-index-helpers helpers hset (map) nil)))
+          (if (null hres)
+            nil
+            (let* ((typed-p (cdr hres))
+                   (fn-map (if typed-p (xa-fev-infer-rtys (car hres) 6) (car hres)))
+                   (mac-map (xa-fev-index-macros ready hset (map))))
+              (cond
+                ((or (null fn-map) (null mac-map)) nil)
+                ((and typed-p
+                      (or (null (xa-fev-tchk-helpers (map-keys fn-map) fn-map))
+                          (null (xa-fev-tchk-macros (map-keys mac-map) mac-map fn-map))))
+                 nil)
+                (t (cons fn-map mac-map))))))))))
+
+;; Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+(def- xa-fev-val-ty-fuel (v ty fuel)
+  (cond
+    ((or (null ty) (equal ty "any")) fuel)
+    ((equal ty "bool") (if (or (null v) (eq v t)) fuel -1))
+    ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) fuel -1))
+    ((equal ty "str") (if (stringp v) fuel -1))
+    ((equal ty "sym") (if (symbolp v) fuel -1))
+    ((equal ty "list") (let ((pl (xa-fev-plen-lim v 0 fuel))) (if (fx>= pl 0) (fx- fuel (fx+ pl 1)) -1)))
+    (t -1)))
+
+;; Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
+(def- xa-fev-bind-hargs (pnames ptys vals env fuel)
+  (cond
+    ((and (null pnames) (null vals)) (cons env fuel))
+    ((or (null pnames) (null vals)) nil)
+    (t
+     (let ((f1 (xa-fev-val-ty-fuel (car vals) (car ptys) fuel)))
+       (if (fx<= f1 0) nil (xa-fev-bind-hargs (cdr pnames) (cdr ptys) (cdr vals) (put env (car pnames) (car vals)) f1))))))
+
+;; Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+(def- xa-fev-bind-margs (fixed rest-name args env)
+  (cond
+    ((null fixed)
+     (cond
+       ((not (null rest-name)) (put env rest-name args))
+       ((null args) env)
+       (t nil)))
+    ((null (pairp args)) nil)
+    (t (xa-fev-bind-margs (cdr fixed) rest-name (cdr args) (put env (car fixed) (car args))))))
+
+;; Fuel-charged `case` key match: returns `(list t matched-bool rem-fuel)` or `nil` on fuel exhaustion (NEVER silently returns miss!).
+(def- xa-fev-case-match (k v fuel)
+  (cond
+    ((fx<= fuel 0) nil)
+    ((null k) (list t nil (fx- fuel 1)))
+    ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (list t t (fx- fuel 1)))
+    ((pairp k) (let ((m (xa-fev-safe-member v k fuel))) (if (null m) nil (list t (not (null (nth 1 m))) (nth 2 m)))))
+    (t (xa-fev-safe-equal (list (cons k v)) fuel))))
+
+;; Dispatch a `case` scrutinee value `v` against `clauses` in the CESK evaluator, bailing to sandbox on fuel exhaustion.
+(def- xa-fev-case-step (v cls env fn-map fuel mem depth kstk)
+  (if (null cls)
+    (xa-fev-co nil fn-map fuel mem depth kstk)
+    (let* ((cl (car cls)) (mr (xa-fev-case-match (car cl) v fuel)))
+      (cond
+        ((null mr) nil)
+        ((nth 1 mr) (xa-fev-eval-seq (cdr cl) env fn-map (nth 2 mr) mem depth kstk))
+        (t (xa-fev-case-step v (cdr cls) env fn-map (nth 2 mr) mem depth kstk))))))
+
+;; Evaluate a non-empty sequence of body expressions in tail position (only the last expression is in tail position).
+(def- xa-fev-eval-seq (xs env fn-map fuel mem depth kstk)
+  (cond
+    ((null xs) (xa-fev-co nil fn-map fuel mem depth kstk))
+    ((null (cdr xs)) (xa-fev-eval (car xs) env fn-map fuel mem depth kstk))
+    (t (xa-fev-eval (car xs) env fn-map fuel mem depth (cons (list 4 (cdr xs) env) kstk)))))
+
+;; Tail-recursive fuel- and memory-bounded CESK expression evaluator for pure Stage-0 macro bodies and helpers.
+(def- xa-fev-eval (e env fn-map fuel mem depth kstk)
+  (if (or (fx<= fuel 0) (fx<= mem 0))
+    nil
+    (let ((f1 (fx- fuel 1)))
+      (cond
+        ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-co e fn-map f1 mem depth kstk))
+        ((symbolp e)
+         (let ((nm (string-downcase (str e))))
+           (if (has env nm) (xa-fev-co (get env nm) fn-map f1 mem depth kstk) nil)))
+        ((not (pairp e)) nil)
+        (t
+         (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
+           (cond
+             ((equal hn "quote") (xa-fev-co (car args) fn-map f1 mem depth kstk))
+             ((equal hn "if")
+              (xa-fev-eval (car args) env fn-map f1 mem depth
+                (cons (list 0 (nth 1 args) (if (pairp (cdr (cdr args))) (nth 2 args) nil) env) kstk)))
+             ((equal hn "cond")
+              (if (null args)
+                (xa-fev-co nil fn-map f1 mem depth kstk)
+                (let ((ct (car (car args))) (cb (cdr (car args))))
+                  (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has env "else")))
+                    (xa-fev-eval-seq cb env fn-map f1 mem depth kstk)
+                    (xa-fev-eval ct env fn-map f1 mem depth (cons (list 1 cb (cdr args) env) kstk))))))
+             ((equal hn "and")
+              (cond
+                ((null args) (xa-fev-co t fn-map f1 mem depth kstk))
+                ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
+                (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 2 (cdr args) env) kstk)))))
+             ((equal hn "or")
+              (cond
+                ((null args) (xa-fev-co nil fn-map f1 mem depth kstk))
+                ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
+                (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 3 (cdr args) env) kstk)))))
+             ((equal hn "progn") (xa-fev-eval-seq args env fn-map f1 mem depth kstk))
+             ((or (equal hn "let") (equal hn "let*"))
+              (let ((bs (car args)) (body (cdr args)))
+                (if (null bs)
+                  (xa-fev-eval-seq body env fn-map f1 mem depth kstk)
+                  (xa-fev-eval (nth 1 (car bs)) env fn-map f1 (fx- mem 64) depth
+                    (cons (list 5 (string-downcase (str (car (car bs)))) nil (cdr bs) body env env (equal hn "let*")) kstk)))))
+             ((equal hn "case")
+              (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 6 (cdr args) env) kstk)))
+             ((null args) (xa-fev-apply-call hn nil fn-map f1 mem depth kstk))
+             (t (xa-fev-eval (car args) env fn-map f1 mem depth (cons (list 7 hn nil (cdr args) env) kstk))))))))))
+
+;; Bind parallel `let` results `(name . val)` onto `env`.
+(def- xa-fev-bind-pairs (ps env)
+  (if (null ps) env (xa-fev-bind-pairs (cdr ps) (put env (car (car ps)) (cdr (car ps))))))
+
+;; Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
+(def- xa-fev-apply-call (hn vals fn-map fuel mem depth kstk)
+  (if (has fn-map hn)
+    (let* ((hf (get fn-map hn))
+           (br (xa-fev-bind-hargs (nth 0 hf) (nth 1 hf) vals (map) fuel)))
+      (if (null br)
+        nil
+        (let* ((nenv (car br))
+               (f1 (cdr br))
+               (m1 (fx- mem 64))
+               (rty (nth 2 hf))
+               (tail-ok (or (null rty) (and (pairp kstk) (fx= (car (car kstk)) 8) (equal (nth 1 (car kstk)) rty)))))
+          (cond
+            ((fx<= m1 0) nil)
+            ((and tail-ok (or (null kstk) (fx= (car (car kstk)) 8)))
+             (xa-fev-eval (nth 3 hf) nenv fn-map f1 m1 depth kstk))
+            ((fx>= depth 64) nil)
+            (t (xa-fev-eval (nth 3 hf) nenv fn-map f1 m1 (fx+ depth 1) (cons (list 8 rty depth) kstk)))))))
+    (let ((r (xa-fev-apply-bi hn vals fuel mem)))
+      (if (null r) nil (xa-fev-co (nth 1 r) fn-map (nth 2 r) (nth 3 r) depth kstk)))))
+
+;; Continuation dispatcher for `xa-fev-eval`; returns `(list t val rem-fuel rem-mem)` on success or `nil` on fallback.
+(def- xa-fev-co (val fn-map fuel mem depth kstk)
+  (if (null kstk)
+    (list t val fuel mem)
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+      (cond
+        ((fx= k 0) (xa-fev-eval (if (null val) (nth 2 fr) (nth 1 fr)) (nth 3 fr) fn-map fuel mem depth rem))
+        ((fx= k 1)
+         (if (not (null val))
+           (let ((cb (nth 1 fr)))
+             (if (null cb) (xa-fev-co val fn-map fuel mem depth rem) (xa-fev-eval-seq cb (nth 3 fr) fn-map fuel mem depth rem)))
+           (let ((rc (nth 2 fr)))
+             (if (null rc)
+               (xa-fev-co nil fn-map fuel mem depth rem)
+               (let ((ct (car (car rc))) (cb (cdr (car rc))))
+                 (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has (nth 3 fr) "else")))
+                   (xa-fev-eval-seq cb (nth 3 fr) fn-map fuel mem depth rem)
+                   (xa-fev-eval ct (nth 3 fr) fn-map fuel mem depth (cons (list 1 cb (cdr rc) (nth 3 fr)) rem))))))))
+        ((fx= k 2)
+         (if (null val)
+           (xa-fev-co nil fn-map fuel mem depth rem)
+           (let ((rs (nth 1 fr)))
+             (if (null (cdr rs))
+               (xa-fev-eval (car rs) (nth 2 fr) fn-map fuel mem depth rem)
+               (xa-fev-eval (car rs) (nth 2 fr) fn-map fuel mem depth (cons (list 2 (cdr rs) (nth 2 fr)) rem))))))
+        ((fx= k 3)
+         (if (not (null val))
+           (xa-fev-co val fn-map fuel mem depth rem)
+           (let ((rs (nth 1 fr)))
+             (if (null (cdr rs))
+               (xa-fev-eval (car rs) (nth 2 fr) fn-map fuel mem depth rem)
+               (xa-fev-eval (car rs) (nth 2 fr) fn-map fuel mem depth (cons (list 3 (cdr rs) (nth 2 fr)) rem))))))
+        ((fx= k 4) (xa-fev-eval-seq (nth 1 fr) (nth 2 fr) fn-map fuel mem depth rem))
+        ((fx= k 5)
+         (let* ((is-st (nth 7 fr))
+                (td (nth 3 fr))
+                (nenv (if is-st (put (nth 6 fr) (nth 1 fr) val) (nth 6 fr)))
+                (nd (if is-st nil (cons (cons (nth 1 fr) val) (nth 2 fr)))))
+           (if (null td)
+             (xa-fev-eval-seq (nth 4 fr) (if is-st nenv (xa-fev-bind-pairs (reverse nd) (nth 5 fr))) fn-map fuel mem depth rem)
+             (let ((b (car td)))
+               (xa-fev-eval (nth 1 b) (if is-st nenv (nth 5 fr)) fn-map fuel mem depth
+                 (cons (list 5 (string-downcase (str (car b))) nd (cdr td) (nth 4 fr) (nth 5 fr) nenv is-st) rem))))))
+        ((fx= k 6) (xa-fev-case-step val (nth 1 fr) (nth 2 fr) fn-map fuel mem depth rem))
+        ((fx= k 7)
+         (let ((nd (cons val (nth 2 fr))) (td (nth 3 fr)))
+           (if (null td)
+             (xa-fev-apply-call (nth 1 fr) (reverse nd) fn-map fuel mem depth rem)
+             (xa-fev-eval (car td) (nth 4 fr) fn-map fuel mem depth (cons (list 7 (nth 1 fr) nd (cdr td) (nth 4 fr)) rem)))))
+        (t
+         (let ((f1 (xa-fev-val-ty-fuel val (nth 1 fr) fuel)))
+           (if (fx<= f1 0) nil (xa-fev-co val fn-map f1 mem (nth 2 fr) rem))))))))
+
+;; Invoke macro `mname` directly on raw unevaluated `args` at gensym id `mid` under step budget `fuel` and allocation
+;; byte cap `mem`; returns `(list t expanded-form rem-fuel rem-mem)` on success or `nil` to fall back to sandbox JIT.
+(def xa-fev-call-macro (mname args mid fenv fuel mem)
+  (let* ((fn-map (car fenv))
+         (mac-map (cdr fenv))
+         (mspec (get mac-map mname)))
+    (if (null mspec)
+      nil
+      (let ((menv (xa-fev-bind-margs (nth 0 mspec) (nth 1 mspec) args (put (map) "__xam_mid" mid))))
+        (if (null menv)
+          nil
+          (xa-fev-eval (nth 3 mspec) menv fn-map fuel mem 0 nil))))))

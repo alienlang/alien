@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -377,7 +377,9 @@ fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
 pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
     if (rt_name.len() < 6) {
         None
-    } else if ((rt_name == "rt_w1d_in_nursery") || (rt_name == "rt_w1d_vec_writable")) {
+    } else if ((rt_name == "rt_w1d_in_nursery") ||
+        (rt_name == "rt_w1d_vec_writable") ||
+        (rt_name == "rt_w1d_hash_seed")) {
         true
     } else if al_truthy(&(xa_be_x64_fpx_soft_nogc_p(rt_name))) {
         true
@@ -533,7 +535,13 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                                     (rt_name == "rt_b_map_get_raw") ||
                                     (
                                         (rt_name == "rt_b_map_has_raw") ||
-                                        ((rt_name == "rt_b_map_get_sym_raw") || (rt_name == "rt_b_map_has_sym_raw"))
+                                        (
+                                            (rt_name == "rt_b_map_get_sym_raw") ||
+                                            (
+                                                (rt_name == "rt_b_map_has_sym_raw") ||
+                                                ((rt_name == "rt_b_map_get_id_sub") || (rt_name == "rt_b_map_get_str_sub"))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -860,7 +868,10 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_member") ||
                 (rt_name == "rt_b_make_pid")) {
                 2
-            } else if ((rt_name == "rt_b_map_put") || (rt_name == "rt_b_map_fold")) {
+            } else if ((rt_name == "rt_b_map_put") ||
+                (rt_name == "rt_b_map_fold") ||
+                (rt_name == "rt_b_map_get_id_sub") ||
+                (rt_name == "rt_b_map_get_str_sub")) {
                 3
             } else if ((rt_name == "rt_b_mapp") ||
                 (rt_name == "rt_b_map_len") ||
@@ -3942,6 +3953,14 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         } else {
             None
         };
+        let seed_p = if al_truthy(&(rt_call_p)) {
+            (
+                (rt_callee == "rt_w1d_hash_seed") &&
+                ((xa_list_len(raw_args) == 1) && (xa_list_len(def_vids) == 1))
+            )
+        } else {
+            None
+        };
         let in_nurs_p = if al_truthy(&(rt_call_p)) {
             (
                 ((rt_callee == "rt_w1d_in_nursery") || (rt_callee == "rt_w1d_vec_writable")) &&
@@ -3950,7 +3969,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         } else {
             None
         };
-        let call_p = (if al_truthy(&(in_nurs_p)) { None } else { (if (c0 == 99) { (
+        let call_p = (if (al_truthy(&(in_nurs_p)) || al_truthy(&(seed_p))) { None } else { (if (c0 == 99) { (
             (opstr == "call") ||
             (
                 (opstr == "call.u") ||
@@ -4685,5 +4704,51 @@ fn xa_be_x64_fpx_soft_nogc_p(nm: Val) -> Val {
             )
         )
     )
+}
+
+/// Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+/// consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+/// redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+pub fn xa_be_x64_peep_145_skip(w: Val, d: Val, s: Val, r1: Val, acc: Val, ref_m: Val) -> Val {
+    if ((!(d == s)) || r1.is_none()) {
+        None
+    } else {
+        let nx = head(r1);
+        let nop = head(nx);
+        let prev = (if pairp(acc) { head(acc) } else { None });
+        let pop = (if pairp(prev) { head(prev) } else { -1 });
+        if ((w == 32) &&
+            (nop == 56) &&
+            (nth(1, nx) == d) &&
+            (nth(2, nx) == d) &&
+            ((pop == 138) || (pop == 135) || (pop == 42) || (pop == 247)) &&
+            (nth(1, prev) == d)) {
+            sym("drop2")
+        } else if ((w == 16) &&
+            (nop == 31) &&
+            (nth(1, nx) == d) &&
+            (nth(2, nx) == 65535) &&
+            (pop == 35) &&
+            (nth(1, prev) == d) &&
+            (nth(2, prev) == 16) &&
+            pairp(tail(acc)) &&
+            (head(tail(acc)) == vec![138, d]) &&
+            al_truthy(&(xa_be_x64_peep_flags_dead_next_p(tail(r1), tail(ref_m), 16)))) {
+            sym("drop2")
+        } else if (((w == 8) && (nop == 31) && (nth(1, nx) == d) && (nth(2, nx) == 255)) ||
+            ((w == 16) && (nop == 31) && (nth(1, nx) == d) && (nth(2, nx) == 65535)) ||
+            ((w == 32) && (nop == 138) && (nth(1, nx) == d)) ||
+            ((w == 32) && (nop == 56) && (nth(1, nx) == d) && (nth(2, nx) == d)) ||
+            ((w == 32) &&
+                ((nop == 43) || (nop == 248)) &&
+                (nth(3, nx) == d) &&
+                (!(nth(1, nx) == d)) &&
+                (!(nth(2, nx) == d)) &&
+                al_truthy(&(xa_be_x64_peep_dead_after_p(d, tail(r1), 4))))) {
+            sym("drop1")
+        } else {
+            None
+        }
+    }
 }
 

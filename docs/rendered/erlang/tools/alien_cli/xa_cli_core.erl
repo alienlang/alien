@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 234 fns, 0 structs | 53 effectful]
+% [Alien pure view (erlang) | 236 fns, 0 structs | 53 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
 -export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_print_help_wasm/0, xac_print_help_run/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_fp_contract/3, xac_set_diag_format/3, xac_take_diag_format/2, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_any_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_wasm_flags_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_take_mod_cache/2, xac_take_wasm_pages/4, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_warn_analyze_src/2, xac_warn_format_text/5, xac_warn_json_array/3]).
@@ -1815,7 +1815,7 @@ xac_print_help() ->
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md"),
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)"),
     print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)"),
-    print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)"),
+    print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)"),
     print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error"),
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run"),
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run"),
@@ -2768,20 +2768,52 @@ xac_take_wasm_pages(Flag, Rest, Opts, Key) ->
             end
     end.
 
-%% Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+%% Map one --warn category token to its bitmask (0 on unknown).
+% local
+% -spec xac_warn_cat_bit(string()) -> integer().
+xac_warn_cat_bit(Val) ->
+    case (Val =:= "unused") of
+        true -> 1;
+        false -> case (Val =:= "shadow") of
+            true -> 2;
+            false -> case (Val =:= "unreachable") of
+                true -> 4;
+                false -> case (Val =:= "all") of
+                    true -> 7;
+                    false -> 0
+                end
+            end
+        end
+    end.
+
+%% Merge a comma-separated --warn list into `cur`, returning `(cons t mask)` or `(cons nil err)`.
+% local
+% -spec xac_warn_parse_list(string(), integer(), integer(), integer()) -> xac_result(any()).
+xac_warn_parse_list(Val, I, N, Cur) ->
+    Cm = string_find(Val, ",", I),
+    End = case (Cm < 0) of
+        true -> N;
+        false -> Cm
+    end,
+    Tok = al_sub(Val, I, End),
+    Bit = xac_warn_cat_bit(Tok),
+    case (Bit =:= 0) of
+        true -> al_cons(nil, ("unknown --warn category (expected unused, shadow, unreachable, or all): " ++ Tok));
+        false -> case (Cm < 0) of
+            true -> al_cons(true, (Cur bor Bit));
+            false -> xac_warn_parse_list(Val, al_wrap((Cm + 1)), N, (Cur bor Bit))
+        end
+    end.
+
+%% Validate and merge one or more comma-separated --warn categories into the options warn-mask bitset.
 % local
 % -spec xac_set_warn(string(), xac_strlist(), xac_opts()) -> xac_result(any()).
 xac_set_warn(Val, Rest, Opts) ->
     Cur = al_map_get_or(Opts, "warn-mask", 0),
-    case (Val =:= "unused") of
-        true -> xac_parse_args_loop(Rest, al_put(Opts, "warn-mask", (Cur bor 1)));
-        false -> case (Val =:= "shadow") of
-            true -> xac_parse_args_loop(Rest, al_put(Opts, "warn-mask", (Cur bor 2)));
-            false -> case (Val =:= "all") of
-                true -> xac_parse_args_loop(Rest, al_put(Opts, "warn-mask", (Cur bor 3)));
-                false -> al_cons(nil, ("unknown --warn category (expected unused, shadow, or all): " ++ Val))
-            end
-        end
+    R = xac_warn_parse_list(Val, 0, al_len(Val), Cur),
+    case al_truthy(al_car(R)) of
+        true -> xac_parse_args_loop(Rest, al_put(Opts, "warn-mask", al_cdr(R)));
+        false -> R
     end.
 
 %% Consume the argument following --warn and merge it into the options warn-mask bitset.
@@ -2789,7 +2821,7 @@ xac_set_warn(Val, Rest, Opts) ->
 % -spec xac_take_warn(xac_strlist(), xac_opts()) -> xac_result(any()).
 xac_take_warn(Rest, Opts) ->
     case (Rest =:= nil orelse Rest =:= []) of
-        true -> al_cons(nil, "missing value for --warn (expected unused, shadow, or all)");
+        true -> al_cons(nil, "missing value for --warn (expected unused, shadow, unreachable, or all)");
         false -> xac_set_warn(al_car(Rest), al_cdr(Rest), Opts)
     end.
 
@@ -4357,29 +4389,38 @@ xac_warn_attach_locs(Src, Ws, Acc) ->
             )
     end.
 
-%% Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+%% Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 % !caps: !try
 % -spec xac_warn_analyze_src(string(), integer()) -> list(list()).
 xac_warn_analyze_src(Src, Mask) ->
     case (Mask =:= 0) of
         true -> nil;
         false ->
-            Pr = al_try(fun() -> xa_std_parse_lisp(Src) end),
-            case (not (al_at(Pr, 0) =:= ok)) of
+            BaseWs = case ((Mask band 3) =:= 0) of
                 true -> nil;
                 false ->
-                    Fl = xac_warn_flatten_top(al_at(Pr, 1), nil, #{}),
-                    Forms = al_car(Fl),
-                    Exps = al_cdr(Fl),
-                    Macs = xac_warn_collect_local_macros(Forms, #{}),
-                    Ctors = xac_warn_collect_ctors(Forms, #{}),
-                    TopWs = case (not ((Mask band 1) =:= 0)) of
-                        true -> xac_warn_top_unused(Forms, xac_warn_count_forms(Forms, #{}), Exps, nil);
-                        false -> nil
-                    end,
-                    FnWs = xac_warn_walk_defs(Forms, Mask, al_cons(Macs, Ctors), nil),
-                    xac_warn_attach_locs(Src, (TopWs ++ FnWs), nil)
-            end
+                    Pr = al_try(fun() -> xa_std_parse_lisp(Src) end),
+                    case (not (al_at(Pr, 0) =:= ok)) of
+                        true -> nil;
+                        false ->
+                            Fl = xac_warn_flatten_top(al_at(Pr, 1), nil, #{}),
+                            Forms = al_car(Fl),
+                            Exps = al_cdr(Fl),
+                            Macs = xac_warn_collect_local_macros(Forms, #{}),
+                            Ctors = xac_warn_collect_ctors(Forms, #{}),
+                            TopWs = case (not ((Mask band 1) =:= 0)) of
+                                true -> xac_warn_top_unused(Forms, xac_warn_count_forms(Forms, #{}), Exps, nil);
+                                false -> nil
+                            end,
+                            FnWs = xac_warn_walk_defs(Forms, Mask, al_cons(Macs, Ctors), nil),
+                            xac_warn_attach_locs(Src, (TopWs ++ FnWs), nil)
+                    end
+            end,
+            UnreachWs = case (not ((Mask band 4) =:= 0)) of
+                true -> xac_warn_analyze_unreachable(Src);
+                false -> nil
+            end,
+            (BaseWs ++ UnreachWs)
     end.
 
 %% Extract 1-based line `target` from `text` for warning caret rendering.
@@ -4459,11 +4500,19 @@ xac_warn_format_text(File, Src, Ws, Plain, Acc) ->
                         true -> W0;
                         false -> 1
                     end,
-                    W1 = case (Wlen > 64) of
-                        true -> 64;
+                    Avail = case (al_len(Lt) > C1) of
+                        true -> al_wrap((al_len(Lt) - C1));
+                        false -> 1
+                    end,
+                    W1 = case (Wlen > Avail) of
+                        true -> Avail;
                         false -> Wlen
                     end,
-                    ("warning[" ++ Kind ++ "]: " ++ Msg ++ "\n" ++ "  --> " ++ File ++ ":" ++ Lstr ++ ":" ++ Cstr ++ "\n" ++ "  " ++ Lstr ++ " | " ++ Lt ++ "\n" ++ "  " ++ xac_warn_rep(" ", al_len(Lstr), nil) ++ " | " ++ xac_warn_rep(" ", C1, nil) ++ xac_warn_rep("^", W1, nil) ++ "\n")
+                    W2 = case (W1 > 64) of
+                        true -> 64;
+                        false -> W1
+                    end,
+                    ("warning[" ++ Kind ++ "]: " ++ Msg ++ "\n" ++ "  --> " ++ File ++ ":" ++ Lstr ++ ":" ++ Cstr ++ "\n" ++ "  " ++ Lstr ++ " | " ++ Lt ++ "\n" ++ "  " ++ xac_warn_rep(" ", al_len(Lstr), nil) ++ " | " ++ xac_warn_rep(" ", C1, nil) ++ xac_warn_rep("^", W2, nil) ++ "\n")
             end,
             xac_warn_format_text(File, Src, al_cdr(Ws), Plain, al_cons(Txt, Acc))
     end.

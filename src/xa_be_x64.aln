@@ -2,9 +2,9 @@
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-x64- namespace)
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
 ;;; Shards (concatenated in this order): xa_be_x64.aln (sections 0-4: pure helpers, runtime ABI,
-;;; registers/frame, low-level emitter, MIR builder), xa_be_x64_isel_a.aln and xa_be_x64_isel_b.aln (5),
+;;; registers/frame, low-level emitter, MIR builder), xa_be_x64_isel_a.aln, xa_be_x64_isel_b.aln and xa_be_x64_isel_c.aln (5),
 ;;; xa_be_x64_term.aln (6-7), xa_be_x64_peep.aln, xa_be_x64_opts_a.aln and xa_be_x64_opts_b.aln (8a-8c),
-;;; xa_be_x64_api.aln (8d + 8b-jit), xa_be_x64_selftest_a.aln and xa_be_x64_selftest_b.aln (9),
+;;; xa_be_x64_api.aln and xa_be_x64_api_b.aln (8d + 8b-jit), xa_be_x64_selftest_a.aln and xa_be_x64_selftest_b.aln (9),
 ;;; xa_be_x64_leaf.aln (9b).
 
 ;;; ============================================================================
