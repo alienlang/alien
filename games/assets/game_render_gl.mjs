@@ -125,30 +125,38 @@ void main() {
 
 const TRI_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec2 aPos;
+layout(location=0) in vec3 aPos;
 layout(location=1) in vec4 aColor;
 layout(location=2) in vec3 aBary;
 uniform vec2 uViewport;
 out vec4 vColor;
 out vec3 vBary;
+out vec2 vScreen;
 void main() {
-  vec2 ndc = (aPos / uViewport) * 2.0 - 1.0;
-  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+  vec2 ndc = (aPos.xy / uViewport) * 2.0 - 1.0;
+  gl_Position = vec4(ndc.x, -ndc.y, aPos.z, 1.0);
   vColor = aColor;
   vBary = aBary;
+  vScreen = aPos.xy / uViewport;
 }`;
 
 const TRI_FS = `#version 300 es
 precision highp float;
 in vec4 vColor;
 in vec3 vBary;
+in vec2 vScreen;
+uniform vec2 uLightPos;
+uniform vec3 uLightCol;
 out vec4 oColor;
 void main() {
-  // Subtle neon wireframe edge rim on 3D faceted geometry (barycentric edge highlight)
+  // Neon wireframe edge rim + dynamic 3D point-light illumination
   float edge = min(min(vBary.x, vBary.y), vBary.z);
   float rim = 1.0 - smoothstep(0.0, 0.065, edge);
-  vec3 rgb = mix(vColor.rgb, min(vec3(1.0), vColor.rgb * 1.45 + vec3(0.14)), rim * 0.32);
-  oColor = vec4(rgb, vColor.a);
+  float d = length((vScreen - uLightPos) * vec2(1.0, 1.35));
+  float pt = exp(-d * d * 5.2) * 0.28;
+  vec3 lit = vColor.rgb + uLightCol * pt;
+  vec3 rgb = mix(lit, min(vec3(1.0), lit * 1.45 + vec3(0.14)), rim * 0.34);
+  oColor = vec4(min(vec3(1.0), rgb), vColor.a);
 }`;
 
 const BLUR_FS = `#version 300 es
@@ -204,7 +212,7 @@ void main() {
 const MAX_INSTANCES = 8192;
 const FLOATS_PER_INST = 12; // cx, cy, hw, hh, r, g, b, a, shape, cosR, sinR, innerRatio
 const MAX_TRI_VERTS = 12288; // 4096 triangles
-const FLOATS_PER_TRIV = 9; // x, y, r, g, b, a, b0, b1, b2
+const FLOATS_PER_TRIV = 10; // x, y, depth, r, g, b, a, b0, b1, b2
 
 function unpackRgba(rgba) {
   return [
@@ -235,15 +243,24 @@ export class AlienWebGL2Renderer {
     this.data = new Float32Array(MAX_INSTANCES * FLOATS_PER_INST);
     this.addData = new Float32Array(MAX_INSTANCES * FLOATS_PER_INST);
     this.triData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
+    this.depthTriData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
     this.addTriData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
     this.count = 0;
     this.addCount = 0;
     this.triCount = 0;
+    this.depthTriCount = 0;
     this.addTriCount = 0;
     this.fboW = 0;
     this.fboH = 0;
     this.sceneFbo = null;
     this.sceneTex = null;
+    this.sceneDepthRb = null;
+    this.hasDepthTris = false;
+    this.lightX = 0.5;
+    this.lightY = 0.38;
+    this.lightR = 0.2;
+    this.lightG = 0.92;
+    this.lightB = 0.72;
     this.blurFboA = null;
     this.blurTexA = null;
     this.blurFboB = null;
@@ -288,7 +305,7 @@ export class AlienWebGL2Renderer {
     return p;
   }
 
-  _makeFbo(gl, w, h) {
+  _makeFbo(gl, w, h, withDepth = false) {
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -299,24 +316,35 @@ export class AlienWebGL2Renderer {
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    let depthRb = null;
+    if (withDepth) {
+      depthRb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    }
     const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
     if (!ok) {
+      if (depthRb) gl.deleteRenderbuffer(depthRb);
       gl.deleteFramebuffer(fbo);
       gl.deleteTexture(tex);
       return null;
     }
-    return { fbo, tex };
+    return { fbo, tex, depthRb };
   }
 
   _freeFbos() {
     const gl = this.gl;
     if (!gl) return;
+    if (this.sceneDepthRb) gl.deleteRenderbuffer(this.sceneDepthRb);
     for (const f of [this.sceneFbo, this.blurFboA, this.blurFboB]) if (f) gl.deleteFramebuffer(f);
     for (const t of [this.sceneTex, this.blurTexA, this.blurTexB]) if (t) gl.deleteTexture(t);
     this.sceneFbo = this.blurFboA = this.blurFboB = null;
     this.sceneTex = this.blurTexA = this.blurTexB = null;
+    this.sceneDepthRb = null;
     this.fboW = 0; this.fboH = 0; this.fboReady = false;
   }
 
@@ -327,17 +355,17 @@ export class AlienWebGL2Renderer {
     const gl = this.gl;
     const hw = Math.max(8, (w >> 1));
     const hh = Math.max(8, (h >> 1));
-    const s = this._makeFbo(gl, w, h);
-    const a = s ? this._makeFbo(gl, hw, hh) : null;
-    const b = a ? this._makeFbo(gl, hw, hh) : null;
+    const s = this._makeFbo(gl, w, h, true);
+    const a = s ? this._makeFbo(gl, hw, hh, false) : null;
+    const b = a ? this._makeFbo(gl, hw, hh, false) : null;
     if (!s || !a || !b) {
-      if (s) { gl.deleteFramebuffer(s.fbo); gl.deleteTexture(s.tex); }
+      if (s) { if (s.depthRb) gl.deleteRenderbuffer(s.depthRb); gl.deleteFramebuffer(s.fbo); gl.deleteTexture(s.tex); }
       if (a) { gl.deleteFramebuffer(a.fbo); gl.deleteTexture(a.tex); }
       if (b) { gl.deleteFramebuffer(b.fbo); gl.deleteTexture(b.tex); }
       this.fboReady = false;
       return false;
     }
-    this.sceneFbo = s.fbo; this.sceneTex = s.tex;
+    this.sceneFbo = s.fbo; this.sceneTex = s.tex; this.sceneDepthRb = s.depthRb;
     this.blurFboA = a.fbo; this.blurTexA = a.tex;
     this.blurFboB = b.fbo; this.blurTexB = b.tex;
     this.fboW = w; this.fboH = h; this.fboReady = true;
@@ -387,7 +415,7 @@ export class AlienWebGL2Renderer {
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 32);
     gl.vertexAttribDivisor(3, 1);
 
-    // Triangle VAO (3D/2D shaded polygons)
+    // Triangle VAO (3D/2D hardware depth-buffered shaded polygons)
     const triVao = gl.createVertexArray();
     gl.bindVertexArray(triVao);
     const triBuf = gl.createBuffer();
@@ -395,11 +423,11 @@ export class AlienWebGL2Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, this.triData.byteLength, gl.DYNAMIC_DRAW);
     const tStride = FLOATS_PER_TRIV * 4;
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, tStride, 0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, tStride, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, tStride, 8);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, tStride, 12);
     gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, tStride, 24);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, tStride, 28);
     gl.bindVertexArray(null);
 
     this.gl = gl;
@@ -415,6 +443,8 @@ export class AlienWebGL2Renderer {
     this.uBgTime = gl.getUniformLocation(bgProg, 'uTime');
     this.uViewport = gl.getUniformLocation(instProg, 'uViewport');
     this.uTriViewport = gl.getUniformLocation(triProg, 'uViewport');
+    this.uTriLightPos = gl.getUniformLocation(triProg, 'uLightPos');
+    this.uTriLightCol = gl.getUniformLocation(triProg, 'uLightCol');
     this.uBlurTex = gl.getUniformLocation(blurProg, 'uTex');
     this.uBlurDir = gl.getUniformLocation(blurProg, 'uDir');
     this.uBlurThresh = gl.getUniformLocation(blurProg, 'uThresh');
@@ -458,19 +488,25 @@ export class AlienWebGL2Renderer {
     if (additive) this.addCount++; else this.count++;
   }
 
-  _pushTri(additive, x0, y0, x1, y1, x2, y2, rgba) {
-    const arr = additive ? this.addTriData : this.triData;
-    const idx = additive ? this.addTriCount : this.triCount;
+  _pushTri(additive, x0, y0, x1, y1, x2, y2, rgba, z16 = 0) {
+    const aByte = rgba & 255;
+    const isDepthOpaque = !additive && z16 > 0 && aByte >= 252;
+    const arr = additive ? this.addTriData : (isDepthOpaque ? this.depthTriData : this.triData);
+    const idx = additive ? this.addTriCount : (isDepthOpaque ? this.depthTriCount : this.triCount);
     if (idx + 3 > MAX_TRI_VERTS) return;
     const r = ((rgba >>> 24) & 255) / 255;
     const g = ((rgba >>> 16) & 255) / 255;
     const b = ((rgba >>> 8) & 255) / 255;
-    const a = (rgba & 255) / 255;
+    const a = aByte / 255;
+    const depth = isDepthOpaque ? ((Math.min(65535, z16) / 65535.0) * 1.96 - 0.98) : 0.0;
+    if (isDepthOpaque) this.hasDepthTris = true;
     const o = idx * FLOATS_PER_TRIV;
-    arr[o] = x0; arr[o + 1] = y0; arr[o + 2] = r; arr[o + 3] = g; arr[o + 4] = b; arr[o + 5] = a; arr[o + 6] = 1; arr[o + 7] = 0; arr[o + 8] = 0;
-    arr[o + 9] = x1; arr[o + 10] = y1; arr[o + 11] = r; arr[o + 12] = g; arr[o + 13] = b; arr[o + 14] = a; arr[o + 15] = 0; arr[o + 16] = 1; arr[o + 17] = 0;
-    arr[o + 18] = x2; arr[o + 19] = y2; arr[o + 20] = r; arr[o + 21] = g; arr[o + 22] = b; arr[o + 23] = a; arr[o + 24] = 0; arr[o + 25] = 0; arr[o + 26] = 1;
-    if (additive) this.addTriCount += 3; else this.triCount += 3;
+    arr[o] = x0; arr[o + 1] = y0; arr[o + 2] = depth; arr[o + 3] = r; arr[o + 4] = g; arr[o + 5] = b; arr[o + 6] = a; arr[o + 7] = 1; arr[o + 8] = 0; arr[o + 9] = 0;
+    arr[o + 10] = x1; arr[o + 11] = y1; arr[o + 12] = depth; arr[o + 13] = r; arr[o + 14] = g; arr[o + 15] = b; arr[o + 16] = a; arr[o + 17] = 0; arr[o + 18] = 1; arr[o + 19] = 0;
+    arr[o + 20] = x2; arr[o + 21] = y2; arr[o + 22] = depth; arr[o + 23] = r; arr[o + 24] = g; arr[o + 25] = b; arr[o + 26] = a; arr[o + 27] = 0; arr[o + 28] = 0; arr[o + 29] = 1;
+    if (additive) this.addTriCount += 3;
+    else if (isDepthOpaque) this.depthTriCount += 3;
+    else this.triCount += 3;
   }
 
   renderAgdl(frame) {
@@ -483,7 +519,12 @@ export class AlienWebGL2Renderer {
     this.count = 0;
     this.addCount = 0;
     this.triCount = 0;
+    this.depthTriCount = 0;
     this.addTriCount = 0;
+    this.hasDepthTris = false;
+    let bestLightScore = 0;
+    this.lightX = 0.5; this.lightY = 0.36;
+    this.lightR = 0.16; this.lightG = 0.88; this.lightB = 0.72;
 
     let clearRgba = 0x060A16FF;
     let themeTop = 0x060A16FF;
@@ -527,6 +568,14 @@ export class AlienWebGL2Renderer {
           this._push(additive, cx, cy, r + 1.2, r + 1.2, stroke, 1);
         }
         this._push(additive, cx, cy, r, r, rgba, additive ? 4 : 1);
+        if (additive && r > bestLightScore && r < vw * 0.45) {
+          bestLightScore = r;
+          this.lightX = cx / vw;
+          this.lightY = cy / vh;
+          this.lightR = ((rgba >>> 24) & 255) / 255;
+          this.lightG = ((rgba >>> 16) & 255) / 255;
+          this.lightB = ((rgba >>> 8) & 255) / 255;
+        }
         off += 24;
       } else if (op === 4) {
         if (off + 28 > end) break;
@@ -541,11 +590,12 @@ export class AlienWebGL2Renderer {
         off += 28;
       } else if (op === 5) {
         if (off + 32 > end) break;
+        const z16 = (hdr >>> 16) & 65535;
         const x0 = dv.getFloat32(off + 4, true), y0 = dv.getFloat32(off + 8, true);
         const x1 = dv.getFloat32(off + 12, true), y1 = dv.getFloat32(off + 16, true);
         const x2 = dv.getFloat32(off + 20, true), y2 = dv.getFloat32(off + 24, true);
         const rgba = dv.getUint32(off + 28, true);
-        this._pushTri(additive, x0, y0, x1, y1, x2, y2, rgba);
+        this._pushTri(additive, x0, y0, x1, y1, x2, y2, rgba, z16);
         off += 32;
       } else if (op === 6) {
         const tlen = (hdr >>> 16) & 65535;
@@ -618,16 +668,38 @@ export class AlienWebGL2Renderer {
     } else {
       const c = unpackRgba(clearRgba);
       gl.clearColor(c[0], c[1], c[2], 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     }
 
     gl.enable(gl.BLEND);
 
-    // Pass 1a: Shaded alpha-blended 3D/2D triangles (depth-sorted by Alien game core)
+    // Pass 1a-Z: Opaque 3D triangles with hardware 16-bit Z-buffer + dynamic point light
+    if (this.depthTriCount > 0) {
+      gl.clearDepth(1.0);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.depthFunc(gl.LEQUAL);
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.triProg);
+      gl.uniform2f(this.uTriViewport, vw, vh);
+      gl.uniform2f(this.uTriLightPos, this.lightX, this.lightY);
+      gl.uniform3f(this.uTriLightCol, this.lightR, this.lightG, this.lightB);
+      gl.bindVertexArray(this.triVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.triBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.depthTriData.subarray(0, this.depthTriCount * FLOATS_PER_TRIV));
+      gl.drawArrays(gl.TRIANGLES, 0, this.depthTriCount);
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+    }
+
+    // Pass 1a-2D: Legacy depth-less & translucent 3D/2D triangles (exact painter's order)
     if (this.triCount > 0) {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.triProg);
       gl.uniform2f(this.uTriViewport, vw, vh);
+      gl.uniform2f(this.uTriLightPos, this.lightX, this.lightY);
+      gl.uniform3f(this.uTriLightCol, this.lightR, this.lightG, this.lightB);
       gl.bindVertexArray(this.triVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.triBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.triData.subarray(0, this.triCount * FLOATS_PER_TRIV));
@@ -650,6 +722,8 @@ export class AlienWebGL2Renderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       gl.useProgram(this.triProg);
       gl.uniform2f(this.uTriViewport, vw, vh);
+      gl.uniform2f(this.uTriLightPos, this.lightX, this.lightY);
+      gl.uniform3f(this.uTriLightCol, this.lightR, this.lightG, this.lightB);
       gl.bindVertexArray(this.triVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.triBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.addTriData.subarray(0, this.addTriCount * FLOATS_PER_TRIV));
