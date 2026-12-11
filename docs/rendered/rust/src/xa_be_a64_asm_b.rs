@@ -3153,6 +3153,17 @@ fn xa_be_a64_peep_run_r6_g7(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
         );
         xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, None, None, None, None, None, xa_be_a64_peep_kt_bl(kt), None, mv1, edge_m, cons(ins, acc))
+    } else if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") {
+        if (al_eq(op, sym("fmov-dd")) && (nth(1, ins) == nth(2, ins))) {
+            xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else {
+            let fret = xa_be_a64_peep_try_fp_retarget(ins, r1);
+            if (!fret.is_none()) {
+                xa_be_a64_peep_run_r6(cons(fret, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+            } else {
+                xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, cons(ins, acc))
+            }
+        }
     } else {
         xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, None, None, None, None, None, cons(None, None), None, None, edge_m, cons(ins, acc))
     }

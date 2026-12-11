@@ -205,6 +205,8 @@ export class DesktopV2Shell {
     this.wirelessBridge = null; // Strictly lazy (V2-COLD-0): 0 cold fetches on boot!
     this._wirelessMod = null;
     this._wirelessMounted = false;
+    this._wirelessPanel = null;
+    this._wirelessRunning = false;
     this._wirelessUi = null;
     this.audioMonitorUi = null;
     this.viewportSuspended = false;
@@ -973,6 +975,7 @@ export class DesktopV2Shell {
     void this.micSlot.handleDisposition('lock_fence');
     this._syncAudioMonitorUi();
     this._wirelessOpenSeq = (this._wirelessOpenSeq || 0) + 1;
+    if (this._wirelessPanel) this._wirelessPanel.hidden = true;
     if (this._dom) {
       if (this._dom.drawer) this._dom.drawer.hidden = true;
       if (this._dom.audioPanel) this._dom.audioPanel.hidden = true;
@@ -990,6 +993,7 @@ export class DesktopV2Shell {
       return { ok: false, code: 'ERR_LOCKED' };
     }
     const seq = (this._wirelessOpenSeq = (this._wirelessOpenSeq || 0) + 1);
+    const panel = opts.container || this._dom?.wirelessPanel || null;
     try {
       if (!this._wirelessMod) {
         this._wirelessMod = await import('./desktop_wireless_bridge.mjs');
@@ -1003,28 +1007,40 @@ export class DesktopV2Shell {
           fetchFn: opts.fetchFn || this.opts.fetchImpl || undefined,
         });
       }
-      const panel = opts.container || this._dom?.wirelessPanel || null;
-      if (panel && !this._wirelessMounted) {
+      if (panel && (!this._wirelessMounted || this._wirelessPanel !== panel)) {
+        while (panel.firstChild) panel.removeChild(panel.firstChild);
+        panel.textContent = '';
         this._mountWirelessControlPanel(panel, this._wirelessMod);
         this._wirelessMounted = true;
       }
+      this._wirelessPanel = panel;
       if (this._dom?.drawer) this._dom.drawer.hidden = true;
       if (panel) panel.hidden = false;
       if (this._dom?.btnWireless) this._dom.btnWireless.setAttribute('aria-expanded', 'true');
       if (opts.preloadWasm === true) {
         await this.wirelessBridge.ensureLoaded();
-        if (seq !== this._wirelessOpenSeq || (opts.allowWhenLocked !== true && this._isFenced())) {
-          if (panel) panel.hidden = true;
+        const fenced = opts.allowWhenLocked !== true && this._isFenced();
+        if (seq !== this._wirelessOpenSeq || fenced) {
+          if (fenced) {
+            if (panel) panel.hidden = true;
+            if (this._dom?.btnWireless) this._dom.btnWireless.setAttribute('aria-expanded', 'false');
+          }
           return { ok: false, code: 'ERR_CANCELLED' };
         }
       }
       this._syncWirelessUi();
       return { ok: true, bridge: this.wirelessBridge, loaded: this.wirelessBridge.loaded, mounted: this._wirelessMounted };
     } catch (err) {
-      const panel = opts.container || this._dom?.wirelessPanel || null;
-      if (panel && seq === this._wirelessOpenSeq && !this._isFenced()) {
+      if (panel && seq === this._wirelessOpenSeq && (opts.allowWhenLocked === true || !this._isFenced())) {
         panel.hidden = false;
-        panel.textContent = `Wireless panel failed to load: ${err?.message || err}`;
+        const msg = `Wireless panel failed to load: ${err?.message || err}`;
+        if (this._wirelessMounted && this._wirelessPanel === panel && this._wirelessUi?.labStatus) {
+          this._wirelessUi.labStatus.textContent = msg;
+        } else {
+          this._wirelessMounted = false;
+          this._wirelessUi = null;
+          panel.textContent = msg;
+        }
       }
       return { ok: false, code: 'ERR_LOAD', error: String(err?.message || err) };
     }
@@ -1032,6 +1048,7 @@ export class DesktopV2Shell {
 
   closeWirelessPanel() {
     this._wirelessOpenSeq = (this._wirelessOpenSeq || 0) + 1;
+    if (this._wirelessPanel) this._wirelessPanel.hidden = true;
     if (this._dom?.wirelessPanel) this._dom.wirelessPanel.hidden = true;
     if (this._dom?.btnWireless) this._dom.btnWireless.setAttribute('aria-expanded', 'false');
   }
@@ -1049,7 +1066,7 @@ export class DesktopV2Shell {
       st.className = dead ? 'wl-card-state wl-card-state-dead' : 'wl-card-state';
     }
     if (btnAll) {
-      btnAll.disabled = dead;
+      btnAll.disabled = dead || this._wirelessRunning;
       if (dead) btnAll.textContent = 'RFKILL Latched (GATE_DEAD until reboot)';
     }
   }
@@ -1091,13 +1108,18 @@ export class DesktopV2Shell {
     actions.appendChild(btnAll);
 
     const labHost = el(doc, 'div', null, 'wl-lab-host');
-    const labWrap = mod.mountWirelessLabPanel(labHost, this.wirelessBridge);
+    const labWrap = mod.mountWirelessLabPanel(labHost, this.wirelessBridge, {
+      isFenced: () => this._isFenced(),
+      onUpdate: () => this._syncWirelessUi(),
+    });
     const labStatus = labWrap?.firstChild || null;
     const labPre = labWrap?.lastChild || null;
 
     btnAll.addEventListener('click', async () => {
-      if (this._isFenced()) return;
+      if (this._isFenced() || this._wirelessRunning) return;
       const runSeq = this._wirelessOpenSeq;
+      this._wirelessRunning = true;
+      btnAll.disabled = true;
       try {
         const results = [];
         for (const s of mod.WIRELESS_SCENARIOS) {
@@ -1107,30 +1129,26 @@ export class DesktopV2Shell {
         }
         if (this._isFenced() || runSeq !== this._wirelessOpenSeq) return;
         const rf = await this.wirelessBridge.latchRfkill();
+        if (this._isFenced() || runSeq !== this._wirelessOpenSeq) return;
         results.push({ id: 4, label: 'Terminal RFKILL Kill-Switch', ok: rf.ok, rfkillLatched: rf.rfkillLatched });
         const passed = results.filter((x) => x.ok).length;
         if (labStatus) labStatus.textContent = `Suite: ${passed}/8 PASS | RFKILL=${rf.rfkillLatched ? 'GATE_DEAD' : 'CLEAR'}`;
         if (labPre) labPre.textContent = JSON.stringify({ passed, total: results.length, results }, null, 2);
       } catch (err) {
-        if (labStatus) labStatus.textContent = `Suite error: ${err?.message || err}`;
+        if (!this._isFenced() && runSeq === this._wirelessOpenSeq && labStatus) {
+          labStatus.textContent = `Suite error: ${err?.message || err}`;
+        }
       } finally {
+        this._wirelessRunning = false;
         this._syncWirelessUi();
       }
     });
-
-    if (typeof labHost.addEventListener === 'function') {
-      labHost.addEventListener('click', () => {
-        Promise.resolve().then(() => this.wirelessBridge?.ensureLoaded?.()).catch(() => {}).finally(() => {
-          this._syncWirelessUi();
-        });
-      });
-    }
 
     panel.appendChild(hdr);
     panel.appendChild(grid);
     panel.appendChild(actions);
     panel.appendChild(labHost);
-    this._wirelessUi = { badge, cardStates, labHost, btnAll };
+    this._wirelessUi = { badge, cardStates, labHost, labStatus, btnAll };
   }
 
   _clearDrawer() {

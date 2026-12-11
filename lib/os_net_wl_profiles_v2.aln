@@ -806,25 +806,37 @@
            (vbuf-wwans w nxt n (fx+ i 1) nww))))))
 
   ;; Walk and validate dense WlRadioExt rows (6 B each, big-endian, bounds pre-checked).
-  (def- vbuf-radio-exts-ok ((w &u8-vec) (off i64) (i i64) (cnt i64)) -> bool
+  ;; Returns -1 on error, 0 if all default, or 1 if any row has non-zero v4_qual_flags.
+  (def- vbuf-radio-exts-ok ((w &u8-vec) (off i64) (i i64) (cnt i64) (nd i64)) -> i64
     (if (fx>= i cnt)
-      t
+      nd
       (let* ((w0 (u8-vec-u32-at w off))
              (ridx (fxor (fxshl (fxand w0 255) 8) (fxand (fxshr w0 8) 255)))
              (qf (fxor (fxshl (fxand (fxshr w0 16) 255) 8) (fxshr w0 24)))
              (rsv (u8-vec-u16-at w (fx+ off 4))))
         (if (or (not (fx= ridx i)) (not (fx= (fxand qf 65520) 0)) (not (fx= rsv 0)))
-          nil
-          (vbuf-radio-exts-ok w (fx+ off 6) (fx+ i 1) cnt)))))
+          -1
+          (vbuf-radio-exts-ok w (fx+ off 6) (fx+ i 1) cnt (if (fx= qf 0) nd 1))))))
 
   ;; Walk and validate dense WlanProfExt rows (8 B each, big-endian, bounds pre-checked).
-  (def- vbuf-wlan-exts-ok ((w &u8-vec) (off i64) (i i64) (cnt i64)) -> bool
-    (cond
-      ((fx>= i cnt) t)
-      ((or (not (fx= (uv-u16-be w off) i))
-           (not (fx= (u8-vec-u16-at w (fx+ off 6)) 0)))
-       nil)
-      (t (vbuf-wlan-exts-ok w (fx+ off 8) (fx+ i 1) cnt))))
+  ;; Enforces dense prof_idx, v4_auth_mode in [0..3], owe_ipv4 in [0..1], reserved == 0.
+  ;; Returns -1 on error, 0 if all default, or 1 if any row carries non-default v4 fields.
+  (def- vbuf-wlan-exts-ok ((w &u8-vec) (off i64) (i i64) (cnt i64) (nd i64)) -> i64
+    (if (fx>= i cnt)
+      nd
+      (let* ((w0 (u8-vec-u32-at w off))
+             (pidx (fxor (fxshl (fxand w0 255) 8) (fxand (fxshr w0 8) 255)))
+             (am (fxand (fxshr w0 16) 255))
+             (o4 (fxshr w0 24))
+             (w4 (u8-vec-u32-at w (fx+ off 4)))
+             (md (fxand w4 65535))
+             (rsv (fxshr w4 16)))
+        (if (or (not (fx= pidx i))
+                (not (or (fx= am 0) (fx= am 3) (fx= am 4)))
+                (fx> o4 1) (not (fx= rsv 0)))
+          -1
+          (let ((nd2 (if (and (fx= am 0) (fx= o4 0) (fx= md 0)) nd 1)))
+            (vbuf-wlan-exts-ok w (fx+ off 8) (fx+ i 1) cnt nd2))))))
 
   ;; Validate v2 trailing extension block starting at off (non-default canonical v2 only), returning n or 0.
   (def- vbuf-v2-tail ((w &u8-vec) (off i64) (n i64) (nr i64) (nw i64)) -> i64
@@ -840,17 +852,17 @@
              (bpr (fxshr w4 24))
              (nre (uv-u16-be w (fx+ off 8))))
         (if (or (not (fx= (fxand vf 240) 0)) (fx< mbc 1) (fx> mbc 4) (not (fx= nre nr))
-                (and (fx= vf 0) (fx= mbc 1) (fx= pifc 0) (fx= bifc 0) (fx= ppr 0) (fx= bpr 0))
                 (and (not (fx= (fxand vf 4) 0))
                      (or (fx= pifc 0) (fx= bifc 0) (fx= pifc bifc) (fx>= ppr bpr))))
           0
           (let* ((o1 (fx+ (fx+ off 10) (fx* 6 nr)))
-                 (want-bw (fxor (fxshl (fxand (fxshr nw 8) 255) 16) (fxshl (fxand nw 255) 24))))
-            (if (and (vbuf-radio-exts-ok w (fx+ off 10) 0 nre)
-                     (fx= (u8-vec-u32-at w o1) want-bw)
-                     (vbuf-wlan-exts-ok w (fx+ o1 4) 0 nw))
-              n
-              0))))))
+                 (want-bw (fxor (fxshl (fxand (fxshr nw 8) 255) 16) (fxshl (fxand nw 255) 24)))
+                 (hdr-nd (if (and (fx= vf 0) (fx= mbc 1) (fx= pifc 0) (fx= bifc 0) (fx= ppr 0) (fx= bpr 0)) 0 1))
+                 (r-nd (vbuf-radio-exts-ok w (fx+ off 10) 0 nre hdr-nd)))
+            (if (or (fx< r-nd 0) (not (fx= (u8-vec-u32-at w o1) want-bw)))
+              0
+              (let ((w-nd (vbuf-wlan-exts-ok w (fx+ o1 4) 0 nw r-nd)))
+                (if (fx> w-nd 0) n 0))))))))
 
   ;; Zero-alloc full structural wire validator for canonical AOSWL1 v2 binary in w[0..n).
   ;; Enforces magic/version, WV1..WV16 bounds/dense indices/reserved zeros, returning n on valid or 0 on error.
@@ -879,283 +891,249 @@
                          (o4 (vbuf-wwans w (fx+ o3 6) n 0 nww)))
                     (if (fx< o4 0) 0 (vbuf-v2-tail w o4 n nr nw)))))))))))
 
-  ;; Pre-compute total end offset for firmware rows; returns -1 on bad sha256/nops or cap (> 508) overflow.
-  (def- fws-wire-end ((fws (list wlp/WlFwRow)) (off i64)) -> i64
-    (if (null fws)
-      off
-      (let* ((fw (car fws))
-             (nops (len (wlp/wlfwrow-init-ops fw)))
-             (nxt (fx+ (fx+ off 46) (fx* nops 5))))
-        (if (or (not (fx= (len (wlp/wlfwrow-sha256 fw)) 32)) (fx> nops 255) (fx> nxt 508))
-          -1
-          (fws-wire-end (cdr fws) nxt)))))
-
-  ;; Pre-compute total end offset for WLAN rows; returns -1 on SSID > 255 B or cap (> 508) overflow.
-  (def- wlans-wire-end ((ws (list wlp/WlanProfRow)) (off i64)) -> i64
-    (if (null ws)
-      off
-      (let* ((sl (len (wlp/wlanprofrow-ssid (car ws))))
-             (nxt (fx+ (fx+ off 12) sl)))
-        (if (or (fx> sl 255) (fx> nxt 508))
-          -1
-          (wlans-wire-end (cdr ws) nxt)))))
-
-  ;; Pre-compute total end offset for WWAN rows; returns -1 on APN > 255 B or cap (> 508) overflow.
-  (def- wwans-wire-end ((ws (list wlp/WwanApnRow)) (off i64)) -> i64
-    (if (null ws)
-      off
-      (let* ((al (len (wlp/wwanapnrow-apn (car ws))))
-             (nxt (fx+ (fx+ off 25) al)))
-        (if (or (fx> al 255) (fx> nxt 508))
-          -1
-          (wwans-wire-end (cdr ws) nxt)))))
-
-  ;; Encode WlRadioRow list directly into out at off (33 B per row; caller pre-checked bounds).
-  (def- enc-radios-buf ((rs (list wlp/WlRadioRow)) (off i64) (out !u8-vec)) -> !u8-vec
+  ;; Single-pass check+encode for WlRadioRow list (33 B each, max 4 rows, wire <= 508).
+  ;; On success writes cursor to out[512..514) and row count to out[514..516); on error writes 65535 to out[512..514).
+  (def- enc-radios-buf1 ((rs (list wlp/WlRadioRow)) (off i64) (cnt i64) (out !u8-vec)) -> !u8-vec
     (if (null rs)
-      out
+      (if (fx<= cnt 0)
+        (u8-vec-set-u16 out 512 65535)
+        (u8-vec-set-u16 (u8-vec-set-u16 out 512 off) 514 cnt))
       (let* ((r (car rs))
-             (tail4 (fxor (fxshl (fxand (wlp/wlradiorow-qual-flags r) 255) 8)
-                          (fxor (fxshl (fxand (wlp/wlradiorow-led-class r) 255) 16)
-                                (fxshl (fxand (wlp/wlradiorow-max-scan-entries r) 255) 24))))
-             ((out !u8-vec) (u8-vec-set-u32 out off (wlp/wlradiorow-radio-id r)))
-             ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 4) (wlp/wlradiorow-dev-class r)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 6) (wlp/wlradiorow-aosh1-grant-id r)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 10) (wlp/wlradiorow-rfkill-gpio-grant-id r)))
-             ((out !u8-vec) (u8-vec-set-u56 out (fx+ off 14) (wlp/wlradiorow-driver-dom-id r)))
-             ((out !u8-vec) (u8-vec-set out (fx+ off 21) 0))
-             ((out !u8-vec) (u8-vec-set-u56 out (fx+ off 22) (wlp/wlradiorow-broker-dom-id r)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 29) tail4)))
-        (enc-radios-buf (cdr rs) (fx+ off 33) out))))
+             (rid (wlp/wlradiorow-radio-id r)) (dc (wlp/wlradiorow-dev-class r))
+             (ag (wlp/wlradiorow-aosh1-grant-id r)) (rg (wlp/wlradiorow-rfkill-gpio-grant-id r))
+             (dd (wlp/wlradiorow-driver-dom-id r)) (bd (wlp/wlradiorow-broker-dom-id r))
+             (qf (wlp/wlradiorow-qual-flags r)) (lc (wlp/wlradiorow-led-class r))
+             (ms (wlp/wlradiorow-max-scan-entries r))
+             (nxt (fx+ off 33)))
+        (if (or (fx>= cnt 4) (fx> nxt 508)
+                (fx< rid 1) (fx> rid 4294967295) (fx< dc 21) (fx> dc 24)
+                (fx< ag 1) (fx> ag 4294967295) (fx< rg 1) (fx> rg 4294967295)
+                (fx< dd 0) (fx> dd 4503599627370495) (fx< bd 0) (fx> bd 4503599627370495)
+                (fx< qf 0) (fx> qf 255) (fx< lc 0) (fx> lc 255) (fx< ms 0) (fx> ms 255))
+          (u8-vec-set-u16 out 512 65535)
+          (let* ((tail4 (fxor (fxshl qf 8) (fxor (fxshl lc 16) (fxshl ms 24))))
+                 ((out !u8-vec) (u8-vec-set-u32 out off rid))
+                 ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 4) dc))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 6) ag))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 10) rg))
+                 ((out !u8-vec) (u8-vec-set-u56 out (fx+ off 14) dd))
+                 ((out !u8-vec) (u8-vec-set out (fx+ off 21) 0))
+                 ((out !u8-vec) (u8-vec-set-u56 out (fx+ off 22) bd))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 29) tail4)))
+            (enc-radios-buf1 (cdr rs) nxt (fx+ cnt 1) out))))))
 
-  ;; Encode WlRadioExt list directly into out at off (6 B big-endian per row).
-  (def- enc-rexts-buf ((xs (list WlRadioExt)) (off i64) (out !u8-vec)) -> !u8-vec
+  ;; Single-pass check+encode for WlInitOp list (5 B each, max 255 ops, wire <= 508).
+  ;; Writes end cursor to out[512..514) (65535 on error) and op count to out[514..516).
+  (def- enc-init-ops-buf1 ((ops (list wlp/WlInitOp)) (off i64) (cnt i64) (out !u8-vec)) -> !u8-vec
+    (if (null ops)
+      (u8-vec-set-u16 (u8-vec-set-u16 out 512 off) 514 cnt)
+      (let* ((op (car ops))
+             (cid (wlp/wlinitop-cmd-id op))
+             (am (wlp/wlinitop-arg-mode op))
+             (nxt (fx+ off 5)))
+        (if (or (fx>= cnt 255) (fx> nxt 508) (fx< cid 0) (fx> cid 4294967295) (fx< am 0) (fx> am 255))
+          (u8-vec-set-u16 out 512 65535)
+          (let* (((out !u8-vec) (u8-vec-set-u32 out off cid))
+                 ((out !u8-vec) (u8-vec-set out (fx+ off 4) am)))
+            (enc-init-ops-buf1 (cdr ops) nxt (fx+ cnt 1) out))))))
+
+  ;; Single-pass check+encode for WlFwRow list (max 2 rows, wire <= 508).
+  ;; Writes end cursor to out[512..514) (65535 on error) and row count to out[514..516).
+  (def- enc-fws-buf1 ((fws (list wlp/WlFwRow)) (off i64) (cnt i64) (out !u8-vec)) -> !u8-vec
+    (if (null fws)
+      (u8-vec-set-u16 (u8-vec-set-u16 out 512 off) 514 cnt)
+      (let* ((fw (car fws))
+             (rid (wlp/wlfwrow-radio-id fw)) (fid (wlp/wlfwrow-fw-id fw))
+             (fm (wlp/wlfwrow-fw-mode fw)) (mb (wlp/wlfwrow-max-bytes fw))
+             (sha (wlp/wlfwrow-sha256 fw))
+             (ops-off (fx+ off 46)))
+        (if (or (fx>= cnt 2) (fx> ops-off 508) (not (fx= (len sha) 32))
+                (fx< rid 1) (fx> rid 4294967295) (fx< fid 1) (fx> fid 4294967295)
+                (fx< fm 0) (fx> fm 255) (fx< mb 1) (fx> mb 4294967295))
+          (u8-vec-set-u16 out 512 65535)
+          (let* (((out !u8-vec) (u8-vec-set-u32 out off rid))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) fid))
+                 ((out !u8-vec) (u8-vec-set out (fx+ off 8) fm))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 9) mb))
+                 ((out !u8-vec) (u8-vec-copy-str out (fx+ off 13) sha))
+                 ((out !u8-vec) (enc-init-ops-buf1 (wlp/wlfwrow-init-ops fw) ops-off 0 out))
+                 (end (u8-vec-u16-at out 512))
+                 (nops (u8-vec-u16-at out 514)))
+            (if (fx= end 65535)
+              out
+              (enc-fws-buf1 (cdr fws) end (fx+ cnt 1) (u8-vec-set out (fx+ off 45) nops))))))))
+
+  ;; Single-pass check+encode for WlanProfRow list (max 4 rows, wire <= 508).
+  ;; Writes end cursor to out[512..514) (65535 on error) and row count to out[514..516).
+  (def- enc-wlans-buf1 ((ws (list wlp/WlanProfRow)) (off i64) (cnt i64) (out !u8-vec)) -> !u8-vec
+    (if (null ws)
+      (u8-vec-set-u16 (u8-vec-set-u16 out 512 off) 514 cnt)
+      (let* ((w (car ws))
+             (pid (wlp/wlanprofrow-prof-id w)) (rid (wlp/wlanprofrow-radio-id w))
+             (iid (wlp/wlanprofrow-ifc-id w)) (am (wlp/wlanprofrow-auth-mode w))
+             (fl (wlp/wlanprofrow-flags w)) (ssid (wlp/wlanprofrow-ssid w))
+             (sl (len ssid)) (nxt (fx+ (fx+ off 12) sl)))
+        (if (or (fx>= cnt 4) (fx> sl 255) (fx> nxt 508)
+                (fx< pid 1) (fx> pid 4294967295) (fx< rid 1) (fx> rid 4294967295)
+                (fx< iid 0) (fx> iid 255) (fx< am 0) (fx> am 255) (fx< fl 0) (fx> fl 255))
+          (u8-vec-set-u16 out 512 65535)
+          (let* ((meta4 (fxor iid (fxor (fxshl am 8) (fxor (fxshl fl 16) (fxshl sl 24)))))
+                 ((out !u8-vec) (u8-vec-set-u32 out off pid))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) rid))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 8) meta4))
+                 ((out !u8-vec) (u8-vec-copy-str out (fx+ off 12) ssid)))
+            (enc-wlans-buf1 (cdr ws) nxt (fx+ cnt 1) out))))))
+
+  ;; Single-pass check+encode for WwanApnRow list (max 2 rows, wire <= 508).
+  ;; Writes end cursor to out[512..514) (65535 on error) and row count to out[514..516).
+  (def- enc-wwans-buf1 ((ws (list wlp/WwanApnRow)) (off i64) (cnt i64) (out !u8-vec)) -> !u8-vec
+    (if (null ws)
+      (u8-vec-set-u16 (u8-vec-set-u16 out 512 off) 514 cnt)
+      (let* ((w (car ws))
+             (aid (wlp/wwanapnrow-apn-id w)) (rid (wlp/wwanapnrow-radio-id w))
+             (iid (wlp/wwanapnrow-ifc-id w)) (ipf (wlp/wwanapnrow-ip-family w))
+             (fl (wlp/wwanapnrow-flags w)) (mcc (wlp/wwanapnrow-mcc w))
+             (mnc (wlp/wwanapnrow-mnc w)) (md (wlp/wwanapnrow-mnc-digits w))
+             (apn (wlp/wwanapnrow-apn w)) (mq (wlp/wwanapnrow-metered-byte-quota w))
+             (al (len apn)) (qoff (fx+ (fx+ off 17) al)) (nxt (fx+ qoff 8)))
+        (if (or (fx>= cnt 2) (fx> al 255) (fx> nxt 508)
+                (fx< aid 1) (fx> aid 4294967295) (fx< rid 1) (fx> rid 4294967295)
+                (fx< iid 0) (fx> iid 255) (fx< ipf 0) (fx> ipf 255) (fx< fl 0) (fx> fl 255)
+                (fx< mcc 0) (fx> mcc 65535) (fx< mnc 0) (fx> mnc 65535)
+                (fx< md 0) (fx> md 255) (fx< mq 0) (fx> mq 4503599627370495))
+          (u8-vec-set-u16 out 512 65535)
+          (let* ((h2 (fxor iid (fxshl ipf 8)))
+                 (mccmnc (fxor mcc (fxshl mnc 16)))
+                 (dlen (fxor md (fxshl al 8)))
+                 ((out !u8-vec) (u8-vec-set-u32 out off aid))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) rid))
+                 ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 8) h2))
+                 ((out !u8-vec) (u8-vec-set out (fx+ off 10) fl))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 11) mccmnc))
+                 ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 15) dlen))
+                 ((out !u8-vec) (u8-vec-copy-str out (fx+ off 17) apn))
+                 ((out !u8-vec) (u8-vec-set-u56 out qoff mq))
+                 ((out !u8-vec) (u8-vec-set out (fx+ qoff 7) 0)))
+            (enc-wwans-buf1 (cdr ws) nxt (fx+ cnt 1) out))))))
+
+  ;; Single-pass check+encode for WlRadioExt list (6 B BE per row); verifies exact count == want and tracks non-default flag.
+  ;; Writes end cursor to out[512..514) (65535 on error) and non-default flag (0|1) to out[516].
+  (def- enc-rexts-buf1 ((xs (list WlRadioExt)) (off i64) (cnt i64) (want i64) (nondef i64) (out !u8-vec)) -> !u8-vec
     (if (null xs)
-      out
+      (if (fx= cnt want)
+        (u8-vec-set (u8-vec-set-u16 out 512 off) 516 nondef)
+        (u8-vec-set-u16 out 512 65535))
       (let* ((e (car xs))
              (ri (wlradioext-radio-idx e))
              (qf (wlradioext-v4-qual-flags e))
-             (w0 (fxor (fxand (fxshr ri 8) 255)
-                       (fxor (fxshl (fxand ri 255) 8)
-                             (fxor (fxshl (fxand (fxshr qf 8) 255) 16)
-                                   (fxshl (fxand qf 255) 24)))))
-             ((out !u8-vec) (u8-vec-set-u32 out off w0))
-             ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 4) 0)))
-        (enc-rexts-buf (cdr xs) (fx+ off 6) out))))
+             (nxt (fx+ off 6)))
+        (if (or (fx>= cnt want) (fx> nxt 508) (not (fx= ri cnt)) (fx< qf 0) (fx> qf 15))
+          (u8-vec-set-u16 out 512 65535)
+          (let* ((w0 (fxor (fxshr ri 8)
+                           (fxor (fxshl (fxand ri 255) 8)
+                                 (fxor (fxshl (fxshr qf 8) 16) (fxshl (fxand qf 255) 24)))))
+                 (nd2 (if (fx= qf 0) nondef 1))
+                 ((out !u8-vec) (u8-vec-set-u32 out off w0))
+                 ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 4) 0)))
+            (enc-rexts-buf1 (cdr xs) nxt (fx+ cnt 1) want nd2 out))))))
 
-  ;; Encode WlanProfExt list directly into out at off (8 B big-endian per row).
-  (def- enc-wexts-buf ((xs (list WlanProfExt)) (off i64) (out !u8-vec)) -> !u8-vec
+  ;; Single-pass check+encode for WlanProfExt list (8 B BE per row); verifies exact count == want and tracks non-default flag.
+  ;; Writes end cursor to out[512..514) (65535 on error) and non-default flag (0|1) to out[516].
+  (def- enc-wexts-buf1 ((xs (list WlanProfExt)) (off i64) (cnt i64) (want i64) (nondef i64) (out !u8-vec)) -> !u8-vec
     (if (null xs)
-      out
+      (if (fx= cnt want)
+        (u8-vec-set (u8-vec-set-u16 out 512 off) 516 nondef)
+        (u8-vec-set-u16 out 512 65535))
       (let* ((e (car xs))
-             (pi (wlanprofext-prof-idx e))
-             (md (wlanprofext-ft-mdid e))
-             (w0 (fxor (fxand (fxshr pi 8) 255)
-                       (fxor (fxshl (fxand pi 255) 8)
-                             (fxor (fxshl (fxand (wlanprofext-v4-auth-mode e) 255) 16)
-                                   (fxshl (fxand (wlanprofext-owe-ipv4 e) 255) 24)))))
-             (w4 (fxor (fxand (fxshr md 8) 255) (fxshl (fxand md 255) 8)))
-             ((out !u8-vec) (u8-vec-set-u32 out off w0))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) w4)))
-        (enc-wexts-buf (cdr xs) (fx+ off 8) out))))
+             (pi (wlanprofext-prof-idx e)) (am (wlanprofext-v4-auth-mode e))
+             (oi (wlanprofext-owe-ipv4 e)) (md (wlanprofext-ft-mdid e))
+             (nxt (fx+ off 8)))
+        (if (or (fx>= cnt want) (fx> nxt 508) (not (fx= pi cnt))
+                (not (or (fx= am 0) (fx= am 3) (fx= am 4)))
+                (fx< oi 0) (fx> oi 1) (fx< md 0) (fx> md 65535))
+          (u8-vec-set-u16 out 512 65535)
+          (let* ((w0 (fxor (fxshr pi 8)
+                           (fxor (fxshl (fxand pi 255) 8)
+                                 (fxor (fxshl am 16) (fxshl oi 24)))))
+                 (w4 (fxor (fxshr md 8) (fxshl (fxand md 255) 8)))
+                 (nd2 (if (and (fx= am 0) (fx= oi 0) (fx= md 0)) nondef 1))
+                 ((out !u8-vec) (u8-vec-set-u32 out off w0))
+                 ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) w4)))
+            (enc-wexts-buf1 (cdr xs) nxt (fx+ cnt 1) want nd2 out))))))
 
-  ;; Encode WlInitOp list (5 B each) directly into out starting at off (caller pre-checked bounds).
-  (def- enc-init-ops-buf ((ops (list wlp/WlInitOp)) (off i64) (out !u8-vec)) -> !u8-vec
-    (if (null ops)
-      out
-      (let* ((op (car ops))
-             ((out !u8-vec) (u8-vec-set-u32 out off (wlp/wlinitop-cmd-id op)))
-             ((out !u8-vec) (u8-vec-set out (fx+ off 4) (wlp/wlinitop-arg-mode op))))
-        (enc-init-ops-buf (cdr ops) (fx+ off 5) out))))
+  ;; Encode canonical v2 tail (header + radio-exts + wlan-exts) at v2-off; writes final length (or 0) to out[510..512).
+  (def- enc-v2-tail-buf1 ((p WlPolicyV2) (v2-off i64) (nr i64) (nw i64) (nd0 i64) (out !u8-vec)) -> !u8-vec
+    (if (fx> (fx+ v2-off 14) 508)
+      (u8-vec-set-u16 out 510 0)
+      (let* ((pid (wlpolicyv2-primary-ifc-id p)) (bid (wlpolicyv2-backup-ifc-id p))
+             (v2w0 (fxor (wlpolicyv2-v4-flags p)
+                         (fxor (fxshl (wlpolicyv2-max-ble-conns p) 8)
+                               (fxor (fxshl (fxshr pid 8) 16) (fxshl (fxand pid 255) 24)))))
+             (v2w4 (fxor (fxshr bid 8)
+                         (fxor (fxshl (fxand bid 255) 8)
+                               (fxor (fxshl (wlpolicyv2-primary-priority p) 16)
+                                     (fxshl (wlpolicyv2-backup-priority p) 24)))))
+             (nr-be (fxor (fxshl (fxand nr 255) 8) (fxshr nr 8)))
+             ((out !u8-vec) (u8-vec-set-u32 out v2-off v2w0))
+             ((out !u8-vec) (u8-vec-set-u32 out (fx+ v2-off 4) v2w4))
+             ((out !u8-vec) (u8-vec-set-u16 out (fx+ v2-off 8) nr-be))
+             ((out !u8-vec) (enc-rexts-buf1 (wlpolicyv2-radio-exts p) (fx+ v2-off 10) 0 nr nd0 out))
+             (b-off (u8-vec-u16-at out 512)))
+        (if (or (fx= b-off 65535) (fx> (fx+ b-off 4) 508))
+          (u8-vec-set-u16 out 510 0)
+          (let* ((nd1 (u8-vec-ref out 516))
+                 (bw (fxor (fxshl (fxshr nw 8) 16) (fxshl (fxand nw 255) 24)))
+                 ((out !u8-vec) (u8-vec-set-u32 out b-off bw))
+                 ((out !u8-vec) (enc-wexts-buf1 (wlpolicyv2-wlan-exts p) (fx+ b-off 4) 0 nw nd1 out))
+                 (tot (u8-vec-u16-at out 512)))
+            (if (or (fx= tot 65535) (fx= (u8-vec-ref out 516) 0))
+              (u8-vec-set-u16 out 510 0)
+              (u8-vec-set-u16 out 510 tot)))))))
 
-  ;; Encode WlFwRow list directly into out starting at off (caller pre-checked bounds).
-  (def- enc-fws-buf ((fws (list wlp/WlFwRow)) (off i64) (out !u8-vec)) -> !u8-vec
-    (if (null fws)
-      out
-      (let* ((fw (car fws))
-             (ops (wlp/wlfwrow-init-ops fw))
-             (nops (len ops))
-             ((out !u8-vec) (u8-vec-set-u32 out off (wlp/wlfwrow-radio-id fw)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) (wlp/wlfwrow-fw-id fw)))
-             ((out !u8-vec) (u8-vec-set out (fx+ off 8) (wlp/wlfwrow-fw-mode fw)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 9) (wlp/wlfwrow-max-bytes fw)))
-             ((out !u8-vec) (u8-vec-copy-str out (fx+ off 13) (wlp/wlfwrow-sha256 fw)))
-             ((out !u8-vec) (u8-vec-set out (fx+ off 45) nops))
-             ((out !u8-vec) (enc-init-ops-buf ops (fx+ off 46) out)))
-        (enc-fws-buf (cdr fws) (fx+ (fx+ off 46) (fx* nops 5)) out))))
-
-  ;; Encode WlanProfRow list directly into out starting at off (caller pre-checked bounds).
-  (def- enc-wlans-buf ((ws (list wlp/WlanProfRow)) (off i64) (out !u8-vec)) -> !u8-vec
-    (if (null ws)
-      out
-      (let* ((w (car ws))
-             (ssid (wlp/wlanprofrow-ssid w))
-             (sl (len ssid))
-             (meta4 (fxor (fxand (wlp/wlanprofrow-ifc-id w) 255)
-                          (fxor (fxshl (fxand (wlp/wlanprofrow-auth-mode w) 255) 8)
-                                (fxor (fxshl (fxand (wlp/wlanprofrow-flags w) 255) 16)
-                                      (fxshl sl 24)))))
-             ((out !u8-vec) (u8-vec-set-u32 out off (wlp/wlanprofrow-prof-id w)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) (wlp/wlanprofrow-radio-id w)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 8) meta4))
-             ((out !u8-vec) (u8-vec-copy-str out (fx+ off 12) ssid)))
-        (enc-wlans-buf (cdr ws) (fx+ (fx+ off 12) sl) out))))
-
-  ;; Encode WwanApnRow list directly into out starting at off (caller pre-checked bounds).
-  (def- enc-wwans-buf ((ws (list wlp/WwanApnRow)) (off i64) (out !u8-vec)) -> !u8-vec
-    (if (null ws)
-      out
-      (let* ((w (car ws))
-             (apn (wlp/wwanapnrow-apn w))
-             (al (len apn))
-             (qoff (fx+ (fx+ off 17) al))
-             (h2 (fxor (fxand (wlp/wwanapnrow-ifc-id w) 255)
-                       (fxshl (fxand (wlp/wwanapnrow-ip-family w) 255) 8)))
-             (mccmnc (fxor (fxand (wlp/wwanapnrow-mcc w) 65535)
-                           (fxshl (fxand (wlp/wwanapnrow-mnc w) 65535) 16)))
-             (dlen (fxor (fxand (wlp/wwanapnrow-mnc-digits w) 255) (fxshl al 8)))
-             ((out !u8-vec) (u8-vec-set-u32 out off (wlp/wwanapnrow-apn-id w)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 4) (wlp/wwanapnrow-radio-id w)))
-             ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 8) h2))
-             ((out !u8-vec) (u8-vec-set out (fx+ off 10) (wlp/wwanapnrow-flags w)))
-             ((out !u8-vec) (u8-vec-set-u32 out (fx+ off 11) mccmnc))
-             ((out !u8-vec) (u8-vec-set-u16 out (fx+ off 15) dlen))
-             ((out !u8-vec) (u8-vec-copy-str out (fx+ off 17) apn))
-             ((out !u8-vec) (u8-vec-set-u56 out qoff (wlp/wwanapnrow-metered-byte-quota w)))
-             ((out !u8-vec) (u8-vec-set out (fx+ qoff 7) 0)))
-        (enc-wwans-buf (cdr ws) (fx+ qoff 8) out))))
-
-  ;; Validate scalar widths of every radio row before writing into out (prevents silent truncation or traps).
-  (def- radios-widths-ok ((rs (list wlp/WlRadioRow))) -> bool
-    (if (null rs)
-      t
-      (let ((r (car rs)))
-        (if (or (fx< (wlp/wlradiorow-radio-id r) 1) (fx> (wlp/wlradiorow-radio-id r) 4294967295)
-                (fx< (wlp/wlradiorow-dev-class r) 21) (fx> (wlp/wlradiorow-dev-class r) 24)
-                (fx< (wlp/wlradiorow-aosh1-grant-id r) 1) (fx> (wlp/wlradiorow-aosh1-grant-id r) 4294967295)
-                (fx< (wlp/wlradiorow-rfkill-gpio-grant-id r) 1) (fx> (wlp/wlradiorow-rfkill-gpio-grant-id r) 4294967295)
-                (fx< (wlp/wlradiorow-driver-dom-id r) 0) (fx> (wlp/wlradiorow-driver-dom-id r) 4503599627370495)
-                (fx< (wlp/wlradiorow-broker-dom-id r) 0) (fx> (wlp/wlradiorow-broker-dom-id r) 4503599627370495)
-                (fx< (wlp/wlradiorow-qual-flags r) 0) (fx> (wlp/wlradiorow-qual-flags r) 255)
-                (fx< (wlp/wlradiorow-led-class r) 0) (fx> (wlp/wlradiorow-led-class r) 255)
-                (fx< (wlp/wlradiorow-max-scan-entries r) 0) (fx> (wlp/wlradiorow-max-scan-entries r) 255))
-          nil
-          (radios-widths-ok (cdr rs))))))
-
-  ;; Validate scalar widths of init-op rows before writing into out.
-  (def- init-ops-widths-ok ((ops (list wlp/WlInitOp))) -> bool
-    (if (null ops)
-      t
-      (let ((op (car ops)))
-        (if (or (fx< (wlp/wlinitop-cmd-id op) 0) (fx> (wlp/wlinitop-cmd-id op) 4294967295)
-                (fx< (wlp/wlinitop-arg-mode op) 0) (fx> (wlp/wlinitop-arg-mode op) 255))
-          nil
-          (init-ops-widths-ok (cdr ops))))))
-
-  ;; Validate scalar widths of firmware rows before writing into out.
-  (def- fws-widths-ok ((fws (list wlp/WlFwRow))) -> bool
-    (if (null fws)
-      t
-      (let ((fw (car fws)))
-        (if (or (fx< (wlp/wlfwrow-radio-id fw) 1) (fx> (wlp/wlfwrow-radio-id fw) 4294967295)
-                (fx< (wlp/wlfwrow-fw-id fw) 1) (fx> (wlp/wlfwrow-fw-id fw) 4294967295)
-                (fx< (wlp/wlfwrow-fw-mode fw) 0) (fx> (wlp/wlfwrow-fw-mode fw) 255)
-                (fx< (wlp/wlfwrow-max-bytes fw) 1) (fx> (wlp/wlfwrow-max-bytes fw) 4294967295)
-                (not (init-ops-widths-ok (wlp/wlfwrow-init-ops fw))))
-          nil
-          (fws-widths-ok (cdr fws))))))
-
-  ;; Validate scalar widths of WLAN and WWAN rows before writing into out.
-  (def- wlans-wwans-widths-ok ((ws (list wlp/WlanProfRow)) (wws (list wlp/WwanApnRow))) -> bool
-    (cond
-      ((not (null ws))
-       (let ((w (car ws)))
-         (if (or (fx< (wlp/wlanprofrow-prof-id w) 1) (fx> (wlp/wlanprofrow-prof-id w) 4294967295)
-                 (fx< (wlp/wlanprofrow-radio-id w) 1) (fx> (wlp/wlanprofrow-radio-id w) 4294967295)
-                 (fx< (wlp/wlanprofrow-ifc-id w) 0) (fx> (wlp/wlanprofrow-ifc-id w) 255)
-                 (fx< (wlp/wlanprofrow-auth-mode w) 0) (fx> (wlp/wlanprofrow-auth-mode w) 255)
-                 (fx< (wlp/wlanprofrow-flags w) 0) (fx> (wlp/wlanprofrow-flags w) 255))
-           nil
-           (wlans-wwans-widths-ok (cdr ws) wws))))
-      ((not (null wws))
-       (let ((ww (car wws)))
-         (if (or (fx< (wlp/wwanapnrow-apn-id ww) 1) (fx> (wlp/wwanapnrow-apn-id ww) 4294967295)
-                 (fx< (wlp/wwanapnrow-radio-id ww) 1) (fx> (wlp/wwanapnrow-radio-id ww) 4294967295)
-                 (fx< (wlp/wwanapnrow-ifc-id ww) 0) (fx> (wlp/wwanapnrow-ifc-id ww) 255)
-                 (fx< (wlp/wwanapnrow-ip-family ww) 0) (fx> (wlp/wwanapnrow-ip-family ww) 255)
-                 (fx< (wlp/wwanapnrow-flags ww) 0) (fx> (wlp/wwanapnrow-flags ww) 255)
-                 (fx< (wlp/wwanapnrow-mcc ww) 0) (fx> (wlp/wwanapnrow-mcc ww) 65535)
-                 (fx< (wlp/wwanapnrow-mnc ww) 0) (fx> (wlp/wwanapnrow-mnc ww) 65535)
-                 (fx< (wlp/wwanapnrow-mnc-digits ww) 0) (fx> (wlp/wwanapnrow-mnc-digits ww) 255)
-                 (fx< (wlp/wwanapnrow-metered-byte-quota ww) 0)
-                 (fx> (wlp/wwanapnrow-metered-byte-quota ww) 4503599627370495))
-           nil
-           (wlans-wwans-widths-ok nil (cdr wws)))))
-      (t t)))
-
-  ;; Self-contained zero-alloc encoder for canonical non-default WlPolicyV2 (empty BLE/WPAN subset) into !u8-vec out (>= 520 B).
-  ;; Pre-checks all scalar widths, canonical non-default v2 fields, and exact wire length <= 508 BEFORE any write.
+  ;; Self-contained zero-alloc single-pass encoder for canonical non-default WlPolicyV2 (empty BLE/WPAN subset) into !u8-vec out (>= 520 B).
+  ;; Validates all scalar widths, canonical non-default v2 fields, and exact wire length <= 508 BEFORE each write; scratch lives at out[512..517).
   ;; Writes encoded length at out[510..512) (0 on validation/capacity error; clears out[510] if 512 <= len < 520).
   (def os-wl-policy-v2-encode-buf! ((p WlPolicyV2) (out !u8-vec)) -> !u8-vec
     (if (fx< (u8-vec-len out) 520)
       (if (fx>= (u8-vec-len out) 512) (u8-vec-set-u16 out 510 0) out)
       (let* ((base (wlpolicyv2-base p))
-             (rs (wlp/wlpolicy-radios base)) (fws (wlp/wlpolicy-fws base))
-             (ws (wlp/wlpolicy-wlans base)) (wws (wlp/wlpolicy-wwans base))
-             (re (wlpolicyv2-radio-exts p)) (be (wlpolicyv2-ble-exts p)) (we (wlpolicyv2-wlan-exts p))
-             (nr (len rs)) (nf (len fws)) (nw (len ws)) (nww (len wws))
              (wlf (wlp/wlpolicy-wl-flags base)) (rfk (wlp/wlpolicy-rfkill-default base))
              (v4f (wlpolicyv2-v4-flags p)) (mbc (wlpolicyv2-max-ble-conns p))
              (pid (wlpolicyv2-primary-ifc-id p)) (bid (wlpolicyv2-backup-ifc-id p))
              (ppr (wlpolicyv2-primary-priority p)) (bpr (wlpolicyv2-backup-priority p)))
         (if (or (not (null (wlp/wlpolicy-bles base))) (not (null (wlp/wlpolicy-wpans base)))
-                (not (null be)) (not (fx= (len re) nr)) (not (fx= (len we) nw))
-                (fx<= nr 0) (fx> nr 4) (fx> nf 2) (fx> nw 4) (fx> nww 2)
+                (not (null (wlpolicyv2-ble-exts p)))
                 (fx< wlf 1) (fx> wlf 65535) (fx< rfk 0) (fx> rfk 1)
                 (fx< v4f 0) (fx> v4f 15) (fx< mbc 1) (fx> mbc 4)
                 (fx< pid 0) (fx> pid 65535) (fx< bid 0) (fx> bid 65535)
-                (fx< ppr 0) (fx> ppr 255) (fx< bpr 0) (fx> bpr 255)
-                (not (fx= (os-wl-policy-v2-canonical-ver p) 2))
-                (not (radios-widths-ok rs)) (not (fws-widths-ok fws))
-                (not (wlans-wwans-widths-ok ws wws)))
+                (fx< ppr 0) (fx> ppr 255) (fx< bpr 0) (fx> bpr 255))
           (u8-vec-set-u16 out 510 0)
-          (let* ((o1 (fx+ 13 (fx* 33 nr)))
-                 (o2 (fws-wire-end fws (fx+ o1 2)))
-                 (o3 (if (fx< o2 0) -1 (wlans-wire-end ws (fx+ o2 2))))
-                 (v2-off (if (fx< o3 0) -1 (wwans-wire-end wws (fx+ o3 6))))
-                 (tot (if (fx< v2-off 0) -1 (fx+ v2-off (fx+ 14 (fx+ (fx* 6 nr) (fx* 8 nw)))))))
-            (if (or (fx< tot 0) (fx> tot 508))
+          (let* (((out !u8-vec) (u8-vec-set-u32 out 0 1465077569)) ;; "AOSW"
+                 ((out !u8-vec) (u8-vec-set-u32 out 4 33567052))   ;; "L1\0\2"
+                 ((out !u8-vec) (u8-vec-set-u16 out 8 wlf))
+                 ((out !u8-vec) (u8-vec-set out 10 rfk))
+                 ((out !u8-vec) (enc-radios-buf1 (wlp/wlpolicy-radios base) 13 0 out))
+                 (o1 (u8-vec-u16-at out 512)) (nr (u8-vec-u16-at out 514)))
+            (if (or (fx= o1 65535) (fx> (fx+ o1 2) 508))
               (u8-vec-set-u16 out 510 0)
-              (let* ((pid (wlpolicyv2-primary-ifc-id p))
-                     (bid (wlpolicyv2-backup-ifc-id p))
-                     (v2w0 (fxor (fxand (wlpolicyv2-v4-flags p) 255)
-                                 (fxor (fxshl (fxand (wlpolicyv2-max-ble-conns p) 255) 8)
-                                       (fxor (fxshl (fxand (fxshr pid 8) 255) 16)
-                                             (fxshl (fxand pid 255) 24)))))
-                     (v2w4 (fxor (fxand (fxshr bid 8) 255)
-                                 (fxor (fxshl (fxand bid 255) 8)
-                                       (fxor (fxshl (fxand (wlpolicyv2-primary-priority p) 255) 16)
-                                             (fxshl (fxand (wlpolicyv2-backup-priority p) 255) 24)))))
-                     (b-off (fx+ (fx+ v2-off 10) (fx* 6 nr)))
-                     (bw (fxor (fxshl (fxand (fxshr nw 8) 255) 16) (fxshl (fxand nw 255) 24)))
-                     (nr-be (fxor (fxshl (fxand nr 255) 8) (fxshr nr 8)))
-                     ((out !u8-vec) (u8-vec-set-u32 out 0 1465077569)) ;; "AOSW"
-                     ((out !u8-vec) (u8-vec-set-u32 out 4 33567052))   ;; "L1\0\2"
-                     ((out !u8-vec) (u8-vec-set-u16 out 8 (wlp/wlpolicy-wl-flags base)))
-                     ((out !u8-vec) (u8-vec-set out 10 (wlp/wlpolicy-rfkill-default base)))
-                     ((out !u8-vec) (u8-vec-set-u16 out 11 nr))
-                     ((out !u8-vec) (enc-radios-buf rs 13 out))
-                     ((out !u8-vec) (u8-vec-set-u16 out o1 nf))
-                     ((out !u8-vec) (enc-fws-buf fws (fx+ o1 2) out))
-                     ((out !u8-vec) (u8-vec-set-u16 out o2 nw))
-                     ((out !u8-vec) (enc-wlans-buf ws (fx+ o2 2) out))
-                     ((out !u8-vec) (u8-vec-set-u32 out o3 0))
-                     ((out !u8-vec) (u8-vec-set-u16 out (fx+ o3 4) nww))
-                     ((out !u8-vec) (enc-wwans-buf wws (fx+ o3 6) out))
-                     ((out !u8-vec) (u8-vec-set-u32 out v2-off v2w0))
-                     ((out !u8-vec) (u8-vec-set-u32 out (fx+ v2-off 4) v2w4))
-                     ((out !u8-vec) (u8-vec-set-u16 out (fx+ v2-off 8) nr-be))
-                     ((out !u8-vec) (enc-rexts-buf re (fx+ v2-off 10) out))
-                     ((out !u8-vec) (u8-vec-set-u32 out b-off bw))
-                     ((out !u8-vec) (enc-wexts-buf we (fx+ b-off 4) out)))
-                (u8-vec-set-u16 out 510 tot)))))))))
+              (let* (((out !u8-vec) (u8-vec-set-u16 out 11 nr))
+                     ((out !u8-vec) (enc-fws-buf1 (wlp/wlpolicy-fws base) (fx+ o1 2) 0 out))
+                     (o2 (u8-vec-u16-at out 512)) (nf (u8-vec-u16-at out 514)))
+                (if (or (fx= o2 65535) (fx> (fx+ o2 2) 508))
+                  (u8-vec-set-u16 out 510 0)
+                  (let* (((out !u8-vec) (u8-vec-set-u16 out o1 nf))
+                         ((out !u8-vec) (enc-wlans-buf1 (wlp/wlpolicy-wlans base) (fx+ o2 2) 0 out))
+                         (o3 (u8-vec-u16-at out 512)) (nw (u8-vec-u16-at out 514)))
+                    (if (or (fx= o3 65535) (fx> (fx+ o3 6) 508))
+                      (u8-vec-set-u16 out 510 0)
+                      (let* (((out !u8-vec) (u8-vec-set-u16 out o2 nw))
+                             ((out !u8-vec) (u8-vec-set-u32 out o3 0))
+                             ((out !u8-vec) (enc-wwans-buf1 (wlp/wlpolicy-wwans base) (fx+ o3 6) 0 out))
+                             (v2-off (u8-vec-u16-at out 512)) (nww (u8-vec-u16-at out 514)))
+                        (if (fx= v2-off 65535)
+                          (u8-vec-set-u16 out 510 0)
+                          (let ((nd0 (if (and (fx= v4f 0) (fx= mbc 1) (fx= pid 0) (fx= bid 0)
+                                              (fx= ppr 0) (fx= bpr 0)) 0 1)))
+                            (enc-v2-tail-buf1 p v2-off nr nw nd0
+                              (u8-vec-set-u16 out (fx+ o3 4) nww)))))))))))))))
+)

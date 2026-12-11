@@ -1,7 +1,7 @@
-/* AMPK I8MM tier: ARMv8.2-A smmla 8x4 prefill kernels over Layout 2 (R=8, C=8) for Q8_0 and XOR-0x88
- * Q4_0 (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.1, 8.1 and 8.2). Built with
+/* AMPK I8MM tier: ARMv8.2-A smmla 8x4 prefill & single-pass 8x1 decode kernels over Layout 2 (R=8, C=8)
+ * for Q8_0 and XOR-0x88 Q4_0 (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.1, 8.1 and 8.2). Built with
  * -march=armv8.2-a+dotprod+i8mm; dispatch selects it only when the CPU reports BOTH DotProd and I8MM.
- * Decode (m == 1) and non-Layout-2 kernels delegate to ampk_tier_dotprod (sdot) / ampk_tier_neon. */
+ * Non-Layout-2 kernels delegate to ampk_tier_dotprod (sdot) / ampk_tier_neon. */
 #include "ampk_kernels.h"
 
 #if defined(__aarch64__)
@@ -58,11 +58,13 @@ void i8mm_q8_block4(float32x4_t *alo0, float32x4_t *alo1, float32x4_t *alo2, flo
     float32x4_t dw_lo = ampk_neon_f16x4_to_f32x4(ws_b);
     float32x4_t dw_hi = ampk_neon_f16x4_to_f32x4(ws_b + 8u);
     float da0 = ampk_neon_f16_to_f32(ampk_load_u16(ab0));
-    float da1 = ampk_neon_f16_to_f32(ampk_load_u16(ab1));
     *alo0 = i8mm_add_vec4(*alo0, vuzp1q_s32(a00, a10), dw_lo, da0, 0);
     *ahi0 = i8mm_add_vec4(*ahi0, vuzp1q_s32(a20, a30), dw_hi, da0, 0);
-    *alo1 = i8mm_add_vec4(*alo1, vuzp2q_s32(a00, a10), dw_lo, da1, 0);
-    *ahi1 = i8mm_add_vec4(*ahi1, vuzp2q_s32(a20, a30), dw_hi, da1, 0);
+    if (__builtin_expect(mt > 1u, 1)) {
+        float da1 = ampk_neon_f16_to_f32(ampk_load_u16(ab1));
+        *alo1 = i8mm_add_vec4(*alo1, vuzp2q_s32(a00, a10), dw_lo, da1, 0);
+        *ahi1 = i8mm_add_vec4(*ahi1, vuzp2q_s32(a20, a30), dw_hi, da1, 0);
+    }
     if (__builtin_expect(mt == 4u, 1)) {
         float da2 = ampk_neon_f16_to_f32(ampk_load_u16(ab2));
         float da3 = ampk_neon_f16_to_f32(ampk_load_u16(ab3));
@@ -116,11 +118,13 @@ void i8mm_q4_block4(float32x4_t *alo0, float32x4_t *alo1, float32x4_t *alo2, flo
     float32x4_t dw_lo = ampk_neon_f16x4_to_f32x4(ws_b);
     float32x4_t dw_hi = ampk_neon_f16x4_to_f32x4(ws_b + 8u);
     float da0 = ampk_neon_f16_to_f32(ampk_load_u16(ab0));
-    float da1 = ampk_neon_f16_to_f32(ampk_load_u16(ab1));
     *alo0 = i8mm_add_vec4(*alo0, vuzp1q_s32(a00, a10), dw_lo, da0, 1);
     *ahi0 = i8mm_add_vec4(*ahi0, vuzp1q_s32(a20, a30), dw_hi, da0, 1);
-    *alo1 = i8mm_add_vec4(*alo1, vuzp2q_s32(a00, a10), dw_lo, da1, 1);
-    *ahi1 = i8mm_add_vec4(*ahi1, vuzp2q_s32(a20, a30), dw_hi, da1, 1);
+    if (__builtin_expect(mt > 1u, 1)) {
+        float da1 = ampk_neon_f16_to_f32(ampk_load_u16(ab1));
+        *alo1 = i8mm_add_vec4(*alo1, vuzp2q_s32(a00, a10), dw_lo, da1, 1);
+        *ahi1 = i8mm_add_vec4(*ahi1, vuzp2q_s32(a20, a30), dw_hi, da1, 1);
+    }
     if (__builtin_expect(mt == 4u, 1)) {
         float da2 = ampk_neon_f16_to_f32(ampk_load_u16(ab2));
         float da3 = ampk_neon_f16_to_f32(ampk_load_u16(ab3));
@@ -145,12 +149,8 @@ void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
     }
     for (size_t t0 = 0; t0 < m; t0 += 4u) {
         size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
-        if (mt == 1u) {
-            ampk_dot_q8_0_l2_a8_32_dotprod(wq, ws, a_ptrs + t0, 1u, nb, out + t0 * 8u);
-            continue;
-        }
         const uint8_t *ap0 = a_ptrs[t0];
-        const uint8_t *ap1 = a_ptrs[t0 + 1u];
+        const uint8_t *ap1 = (mt > 1u) ? a_ptrs[t0 + 1u] : ap0;
         const uint8_t *ap2 = (mt > 2u) ? a_ptrs[t0 + 2u] : ap0;
         const uint8_t *ap3 = (mt > 3u) ? a_ptrs[t0 + 3u] : ap2;
         float32x4_t zf = vdupq_n_f32(0.0f);
@@ -172,8 +172,10 @@ void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
         float *dst = out + t0 * 8u;
         vst1q_f32(dst + 0u, vaddq_f32(e_lo0, o_lo0));
         vst1q_f32(dst + 4u, vaddq_f32(e_hi0, o_hi0));
-        vst1q_f32(dst + 8u, vaddq_f32(e_lo1, o_lo1));
-        vst1q_f32(dst + 12u, vaddq_f32(e_hi1, o_hi1));
+        if (mt > 1u) {
+            vst1q_f32(dst + 8u, vaddq_f32(e_lo1, o_lo1));
+            vst1q_f32(dst + 12u, vaddq_f32(e_hi1, o_hi1));
+        }
         if (mt > 2u) {
             vst1q_f32(dst + 16u, vaddq_f32(e_lo2, o_lo2));
             vst1q_f32(dst + 20u, vaddq_f32(e_hi2, o_hi2));
@@ -196,12 +198,8 @@ void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
     const uint8x16_t hi_mask = vdupq_n_u8(0xF0u);
     for (size_t t0 = 0; t0 < m; t0 += 4u) {
         size_t mt = (m - t0 < 4u) ? (m - t0) : 4u;
-        if (mt == 1u) {
-            ampk_dot_q4_0_l2_a8_32_dotprod(wq, ws, a_ptrs + t0, 1u, nb, out + t0 * 8u);
-            continue;
-        }
         const uint8_t *ap0 = a_ptrs[t0];
-        const uint8_t *ap1 = a_ptrs[t0 + 1u];
+        const uint8_t *ap1 = (mt > 1u) ? a_ptrs[t0 + 1u] : ap0;
         const uint8_t *ap2 = (mt > 2u) ? a_ptrs[t0 + 2u] : ap0;
         const uint8_t *ap3 = (mt > 3u) ? a_ptrs[t0 + 3u] : ap2;
         float32x4_t zf = vdupq_n_f32(0.0f);
@@ -223,8 +221,10 @@ void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
         float *dst = out + t0 * 8u;
         vst1q_f32(dst + 0u, vaddq_f32(e_lo0, o_lo0));
         vst1q_f32(dst + 4u, vaddq_f32(e_hi0, o_hi0));
-        vst1q_f32(dst + 8u, vaddq_f32(e_lo1, o_lo1));
-        vst1q_f32(dst + 12u, vaddq_f32(e_hi1, o_hi1));
+        if (mt > 1u) {
+            vst1q_f32(dst + 8u, vaddq_f32(e_lo1, o_lo1));
+            vst1q_f32(dst + 12u, vaddq_f32(e_hi1, o_hi1));
+        }
         if (mt > 2u) {
             vst1q_f32(dst + 16u, vaddq_f32(e_lo2, o_lo2));
             vst1q_f32(dst + 20u, vaddq_f32(e_hi2, o_hi2));
@@ -243,13 +243,16 @@ const ampk_tier ampk_tier_i8mm = {
     ampk_dot_q8_0_a8_32_dotprod,
     ampk_dot_q4_0_a8_32_dotprod,
     ampk_dot_q8_0_l1_a8_32_dotprod,
+    ampk_dot_q8_0_l1_mt_a8_32_dotprod,
     ampk_dot_q4_0_l1_a8_32_dotprod,
     ampk_dot_q8_0_l2_a8_32_i8mm,
     ampk_dot_q4_0_l2_a8_32_i8mm,
     ampk_dot_q4_k_a8_256_dotprod,
     ampk_dot_q4_k_l3_a8_256_dotprod,
+    ampk_dot_q4_k_mt_a8_256_dotprod,
     ampk_dot_q6_k_a8_256_dotprod,
     ampk_dot_q6_k_l3_a8_256_dotprod,
+    ampk_dot_q6_k_mt_a8_256_dotprod,
     ampk_dot_f32_neon,
 };
 #else

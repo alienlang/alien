@@ -7,71 +7,84 @@
   ;; Row zero is always the empty suffix. Keeping it makes the same order usable by the FM-index.
   (struct SuffixArray (text str) (order i32-vec) (limits lim/AutomataLimits))
 
-  ;; Shifts all real bytes by one to reserve zero for the unique end marker.
-  (def- symbols ((s str) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len s)) out
-      (symbols s (fx+ i 1) (i32-vec-set out i (fx+ (byte s i) 1)))))
+  ;; Fills a uniquely owned i32-vec with val in a compact loop (param 0 enables __pwf and #505 BCE).
+  (def- fill-i32 ((out !i32-vec) (i i64) (n i64) (val i64)) -> !i32-vec
+    (if (fx= i n) out (fill-i32 (i32-vec-set out i val) (fx+ i 1) n val)))
 
-  ;; Carries the next symbol and type so each position is written just once, with its LMS tag.
-  (def- classify ((s i32-vec) (i i64) (b i64) (next i64) (out !i32-vec)) -> i32-vec
-    (if (fx< i 0) (i32-vec-set out 0 (fxor (fxshl b 2) next))
+  ;; Classifies raw text bytes directly into packed (sym<<2 | tag), counts LMS positions, and hands off to sais-finish.
+  (def- classify-bytes ((out !i32-vec) (s str) (cnt i32-vec) (i i64) (b i64) (next i64) (m i64)) -> !i32-vec
+    (if (fx< i 0)
+      (let ((n (len out))) (sais-finish (i32-vec-set out 0 (fxor (fxshl b 2) next)) n m cnt))
+      (let* ((a (fx+ (byte s i) 1)) (k (if (or (fx< a b) (and (fx= a b) (fx= next 1))) 1 0))
+             (lms (and (fx= k 0) (fx= next 1))) (tag (if lms 2 next)))
+        (classify-bytes (i32-vec-set out (fx+ i 1) (fxor (fxshl b 2) tag)) s cnt (fx- i 1) a k (if lms (fx+ m 1) m)))))
+
+  ;; Counts byte frequencies into cnt[1..256] directly from text without allocating an i32 symbol copy.
+  (def- histogram-bytes ((cnt !i32-vec) (s str) (i i64) (n i64)) -> i32-vec
+    (if (fx= i n) cnt
+      (let ((c (fx+ (byte s i) 1)))
+        (histogram-bytes (i32-vec-set cnt c (fx+ (i32-vec-ref cnt c) 1)) s (fx+ i 1) n))))
+
+  ;; Carries the next symbol and type for reduced levels, counts LMS positions, and hands off to sais-finish.
+  (def- classify ((out !i32-vec) (s i32-vec) (cnt i32-vec) (i i64) (b i64) (next i64) (m i64)) -> !i32-vec
+    (if (fx< i 0)
+      (let ((n (len out))) (sais-finish (i32-vec-set out 0 (fxor (fxshl b 2) next)) n m cnt))
       (let* ((a (i32-vec-ref s i)) (k (if (or (fx< a b) (and (fx= a b) (fx= next 1))) 1 0))
-             (tag (if (and (fx= k 0) (fx= next 1)) 2 next)))
-        (classify s (fx- i 1) a k (i32-vec-set out (fx+ i 1) (fxor (fxshl b 2) tag))))))
-
-  ;; At most half the positions are LMS, because no two can be adjacent.
-  (def- lms-size ((st i32-vec) (i i64) (n i64)) -> i64
-    (if (fx= i (len st)) n (lms-size st (fx+ i 1) (if (fx= (fxand (i32-vec-ref st i) 3) 2) (fx+ n 1) n))))
+             (lms (and (fx= k 0) (fx= next 1))) (tag (if lms 2 next)))
+        (classify (i32-vec-set out (fx+ i 1) (fxor (fxshl b 2) tag)) s cnt (fx- i 1) a k (if lms (fx+ m 1) m)))))
 
   ;; Records the sample positions in original text order for the reduced problem.
-  (def- lms-positions ((st i32-vec) (i i64) (j i64) (out !i32-vec)) -> i32-vec
-    (cond ((fx= i (len st)) out)
-          ((fx= (fxand (i32-vec-ref st i) 3) 2) (lms-positions st (fx+ i 1) (fx+ j 1) (i32-vec-set out j i)))
-          (t (lms-positions st (fx+ i 1) j out))))
+  (def- lms-positions ((out !i32-vec) (st i32-vec) (i i64) (n i64) (j i64)) -> i32-vec
+    (cond ((fx= i n) out)
+          ((fx= (fxand (i32-vec-ref st i) 3) 2) (lms-positions (i32-vec-set out j i) st (fx+ i 1) n (fx+ j 1)))
+          (t (lms-positions out st (fx+ i 1) n j))))
 
   ;; One histogram per recursion level supports both inclusive and exclusive cursors.
-  (def- histogram ((s i32-vec) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len s)) out
+  (def- histogram ((out !i32-vec) (s i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx= i n) out
       (let ((c (i32-vec-ref s i)))
-        (histogram s (fx+ i 1) (i32-vec-set out c (fx+ (i32-vec-ref out c) 1))))))
+        (histogram (i32-vec-set out c (fx+ (i32-vec-ref out c) 1)) s (fx+ i 1) n))))
 
-  ;; Converts counts to writable heads or exclusive tails without sharing the cursors.
-  (def- cursors ((cnt i32-vec) (i i64) (sum i64) (tail bool) (out !i32-vec)) -> !i32-vec
-    (if (fx= i (len cnt)) out
+  ;; Converts counts into reusable writable heads or exclusive tails in place.
+  (def- cursors ((out !i32-vec) (cnt i32-vec) (i i64) (k i64) (sum i64) (tail bool)) -> !i32-vec
+    (if (fx= i k) out
       (let ((n (fx+ sum (i32-vec-ref cnt i))))
-        (cursors cnt (fx+ i 1) n tail (i32-vec-set out i (if tail n sum))))))
+        (cursors (i32-vec-set out i (if tail n sum)) cnt (fx+ i 1) k n tail))))
 
-  ;; Places the LMS seeds at bucket tails in reverse traversal order for stability.
-  (def- seed ((st i32-vec) (lms i32-vec) (i i64) (cur !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< i 0) sa
+  ;; Places LMS seeds at bucket tails, then directly runs L and S induction reusing one cur buffer.
+  (def- seed-and-induce ((sa !i32-vec) (cur !i32-vec) (st i32-vec) (lms i32-vec) (cnt i32-vec) (i i64)) -> !i32-vec
+    (if (fx< i 0)
+      (induce-l sa (cursors cur cnt 0 (len cnt) 0 nil) st cnt 0 (len st))
       (let* ((p (i32-vec-ref lms i)) (c (fxshr (i32-vec-ref st p) 2)) (j (fx- (i32-vec-ref cur c) 1)))
-        (seed st lms (fx- i 1) (i32-vec-set cur c j) (i32-vec-set sa j p)))))
+        (seed-and-induce (i32-vec-set sa j p) (i32-vec-set cur c j) st lms cnt (fx- i 1)))))
 
-  ;; Specialize direction and type at expansion time; one packed load gives the bucket and type.
-  (defmacro induce-sweep (again direction)
-    `(if (fx= i end) sa
-       (let ((p# (fx- (i32-vec-ref sa i) 1)) (next# (fx+ i ,direction)))
-         (if (fx< p# 0) (,again st next# end cur sa)
-           (let ((word# (i32-vec-ref st p#)))
-             (if (,(if (= direction 1) 'fx= 'fx>) (fxand word# 3) 0)
-               (let* ((c# (fxshr word# 2)) (k# (i32-vec-ref cur c#)) (j# (fx+ k# ,(if (= direction 1) 0 -1))))
-                 (,again st next# end (i32-vec-set cur c# (fx+ k# ,direction)) (i32-vec-set sa j# p#)))
-               (,again st next# end cur sa)))))))
-
-  ;; Induce L suffixes left to right from bucket heads.
-  (def- induce-l ((st i32-vec) (i i64) (end i64) (cur !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (induce-sweep induce-l 1))
+  ;; Induce L suffixes left to right from bucket heads, then transition directly to S induction.
+  (def- induce-l ((sa !i32-vec) (cur !i32-vec) (st i32-vec) (cnt i32-vec) (i i64) (end i64)) -> !i32-vec
+    (if (fx= i end)
+      (induce-s sa (cursors cur cnt 0 (len cnt) 0 t) st (fx- end 1) -1)
+      (let ((p (fx- (i32-vec-ref sa i) 1)) (next (fx+ i 1)))
+        (if (fx< p 0) (induce-l sa cur st cnt next end)
+          (let ((word (i32-vec-ref st p)))
+            (if (fx= (fxand word 3) 0)
+              (let* ((c (fxshr word 2)) (k (i32-vec-ref cur c)))
+                (induce-l (i32-vec-set sa k p) (i32-vec-set cur c (fx+ k 1)) st cnt next end))
+              (induce-l sa cur st cnt next end)))))))
 
   ;; Induce S suffixes right to left from exclusive bucket tails.
-  (def- induce-s ((st i32-vec) (i i64) (end i64) (cur !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (induce-sweep induce-s -1))
+  (def- induce-s ((sa !i32-vec) (cur !i32-vec) (st i32-vec) (i i64) (end i64)) -> !i32-vec
+    (if (fx= i end) sa
+      (let ((p (fx- (i32-vec-ref sa i) 1)) (next (fx- i 1)))
+        (if (fx< p 0) (induce-s sa cur st next end)
+          (let ((word (i32-vec-ref st p)))
+            (if (fx> (fxand word 3) 0)
+              (let* ((c (fxshr word 2)) (j (fx- (i32-vec-ref cur c) 1)))
+                (induce-s (i32-vec-set sa j p) (i32-vec-set cur c j) st next end))
+              (induce-s sa cur st next end)))))))
 
-  ;; Each sweep visits already established rows and appends stable predecessor rows.
-  (def- induced-order ((st i32-vec) (lms i32-vec) (cnt i32-vec)) -> i32-vec
-    (let* ((k (len cnt)) (n (len st))
-           ((a !i32-vec) (seed st lms (fx- (len lms) 1) (cursors cnt 0 0 t (i32-vec-make k 0)) (i32-vec-make n -1)))
-           ((b !i32-vec) (induce-l st 0 n (cursors cnt 0 0 nil (i32-vec-make k 0)) a)))
-      (induce-s st (fx- n 1) -1 (cursors cnt 0 0 t (i32-vec-make k 0)) b)))
+  ;; Runs seed, induce-l, and induce-s while reusing a single cursor buffer and sa buffer in place.
+  (def- induced-order ((sa !i32-vec) (st i32-vec) (lms i32-vec) (cnt i32-vec)) -> !i32-vec
+    (let ((k (len cnt)))
+      (seed-and-induce sa (cursors (i32-vec-make k 0) cnt 0 k 0 t) st lms cnt (fx- (len lms) 1))))
 
   ;; LMS substrings include the next LMS position. Ending at different boundaries is unequal.
   (def- lms-equal ((st i32-vec) (p i64) (q i64) (start bool)) -> bool
@@ -80,50 +93,62 @@
             ((or (and (not start) (fx= (fxand a 3) 2)) (fx= a 2)) t)
             (t (lms-equal st (fx+ p 1) (fx+ q 1) nil)))))
 
-  ;; Adjacent LMS comparisons cost linear work in total; p/2 uniquely indexes each LMS position.
-  (def- name-lms ((st i32-vec) (sa i32-vec) (i i64) (prev i64) (name i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len sa)) (i32-vec-set out (fx- (len out) 1) (fx+ name 1))
+  ;; Adjacent LMS comparisons cost linear work in total; hands sa linearly into the final induction.
+  (def- name-and-finish ((out !i32-vec) (sa !i32-vec) (st i32-vec) (lms i32-vec) (cnt i32-vec)
+                         (i i64) (n i64) (m i64) (prev i64) (name i64)) -> !i32-vec
+    (if (fx= i n)
+      (let* ((classes (fx+ name 1))
+             (r (reduced (i32-vec-make m 0) lms out 0 m))
+             ((o !i32-vec) (if (fx= classes m) (invert-names (i32-vec-make m 0) r 0 m) (sais r classes)))
+             (lifted (lift-inplace o lms 0 m)))
+        (induced-order (fill-i32 sa 0 n -1) st lifted cnt))
       (let ((p (i32-vec-ref sa i)))
-        (if (not (fx= (fxand (i32-vec-ref st p) 3) 2)) (name-lms st sa (fx+ i 1) prev name out)
+        (if (not (fx= (fxand (i32-vec-ref st p) 3) 2)) (name-and-finish out sa st lms cnt (fx+ i 1) n m prev name)
           (let ((k (if (and (fx>= prev 0) (lms-equal st prev p t)) name (fx+ name 1))))
-            (name-lms st sa (fx+ i 1) p k (i32-vec-set out (fxshr p 1) k)))))))
+            (name-and-finish (i32-vec-set out (fxshr p 1) k) sa st lms cnt (fx+ i 1) n m p k))))))
 
   ;; The reduced string ends in name zero, so recursion has the same sentinel invariant.
-  (def- reduced ((lms i32-vec) (names i32-vec) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len lms)) out
-      (reduced lms names (fx+ i 1) (i32-vec-set out i (i32-vec-ref names (fxshr (i32-vec-ref lms i) 1))))))
+  (def- reduced ((out !i32-vec) (lms i32-vec) (names i32-vec) (i i64) (m i64)) -> i32-vec
+    (if (fx= i m) out
+      (reduced (i32-vec-set out i (i32-vec-ref names (fxshr (i32-vec-ref lms i) 1))) lms names (fx+ i 1) m)))
 
   ;; Unique LMS names are already suffix ranks: invert them without recursion.
-  (def- invert-names ((names i32-vec) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len names)) out
-      (invert-names names (fx+ i 1) (i32-vec-set out (i32-vec-ref names i) i))))
+  (def- invert-names ((out !i32-vec) (names i32-vec) (i i64) (m i64)) -> !i32-vec
+    (if (fx= i m) out
+      (invert-names (i32-vec-set out (i32-vec-ref names i) i) names (fx+ i 1) m)))
 
-  ;; Lifts a sorted reduced row back to its original text position for the final induction.
-  (def- lift ((order i32-vec) (lms i32-vec) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len lms)) out
-      (lift order lms (fx+ i 1) (i32-vec-set out i (i32-vec-ref lms (i32-vec-ref order i))))))
+  ;; Lifts a sorted reduced order back to original text offsets in place without a second m-element buffer.
+  (def- lift-inplace ((order !i32-vec) (lms i32-vec) (i i64) (m i64)) -> i32-vec
+    (if (fx= i m) order
+      (lift-inplace (i32-vec-set order i (i32-vec-ref lms (i32-vec-ref order i))) lms (fx+ i 1) m)))
+
+  ;; Completes SA-IS once st, m, and cnt are computed, reusing sa across both inductions.
+  (def- sais-finish ((st i32-vec) (n i64) (m i64) (cnt i32-vec)) -> !i32-vec
+    (let* ((lms (lms-positions (i32-vec-make m 0) st 1 n 0))
+           ((sa0 !i32-vec) (induced-order (i32-vec-make n -1) st lms cnt))
+           (slots (fxshr (fx+ n 1) 1)))
+      (name-and-finish (i32-vec-make slots 0) sa0 st lms cnt 0 n m -1 -1)))
 
   ;; Each recursion level has at most half as many suffixes; all other passes are linear.
-  (def- sais ((s i32-vec) (alphabet i64)) -> i32-vec
+  (def- sais ((s i32-vec) (alphabet i64)) -> !i32-vec
     (let ((n (len s)))
       (if (fx= n 1) (i32-vec-make 1 0)
-        (let* ((st (classify s (fx- n 2) 0 1 (i32-vec-make n 0)))
-               (m (lms-size st 1 0)) (lms (lms-positions st 1 0 (i32-vec-make m 0)))
-               (cnt (histogram s 0 (i32-vec-make alphabet 0)))
-               (initial (induced-order st lms cnt))
-               (slots (fx+ (fxshr (fx+ n 1) 1) 1))
-               (names (name-lms st initial 0 -1 -1 (i32-vec-make slots 0)))
-               (classes (i32-vec-ref names (fx- slots 1)))
-               (r (reduced lms names 0 (i32-vec-make m 0)))
-               (o (if (fx= classes m) (invert-names r 0 (i32-vec-make m 0)) (sais r classes))))
-          (induced-order st (lift o lms 0 (i32-vec-make m 0)) cnt)))))
+        (let ((cnt (histogram (i32-vec-make alphabet 0) s 0 n)))
+          (classify (i32-vec-make n 0) s cnt (fx- n 2) 0 1 0)))))
+
+  ;; Top-level SA-IS directly over text bytes without materializing a 4x i32 symbol array.
+  (def- sais-bytes ((text str)) -> i32-vec
+    (let ((n (len text)))
+      (if (fx= n 0) (i32-vec-make 1 0)
+        (let ((cnt (histogram-bytes (i32-vec-set (i32-vec-make 257 0) 0 1) text 0 n)))
+          (classify-bytes (i32-vec-make (fx+ n 1) 0) text cnt (fx- n 1) 0 1 0)))))
 
   ;; Checks the text and widest work vector bound before constructing the suffix order.
   (def sa-build-with-limits ((text str) (limits lim/AutomataLimits)) -> (res/Result SuffixArray str)
     (let ((n (len text)))
       (if (or (fx> n (lim/automatalimits-text limits)) (fx>= n (lim/automatalimits-lanes limits)))
         (res/Err "sa: text limit")
-        (res/Ok (make-suffixarray text (sais (symbols text 0 (i32-vec-make (fx+ n 1) 0)) 257) limits)))))
+        (res/Ok (make-suffixarray text (sais-bytes text) limits)))))
 
   ;; Builds the suffix array with the default policy, including the empty suffix.
   (def sa-build ((text str)) -> (res/Result SuffixArray str)
@@ -132,28 +157,46 @@
   ;; Exposes the shared order; the first row points just past the last text byte.
   (def sa-order ((idx SuffixArray)) -> i32-vec (suffixarray-order idx))
 
+  ;; 7-byte SWAR common prefix extension using bytes-u56-at and hardware i64-ctz for long repeats.
+  (def- common-prefix-swar ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
+    (cond
+      ((fx<= (fx+ h 7) n)
+       (let ((diff (fxxor (bytes-u56-at a (fx+ ai h)) (bytes-u56-at b (fx+ bi h)))))
+         (if (fx= diff 0)
+           (common-prefix-swar a ai b bi n (fx+ h 7))
+           (fx+ h (fxshr (i64-ctz diff) 3)))))
+      ((and (fx< h n) (fx= (byte a (fx+ ai h)) (byte b (fx+ bi h))))
+       (common-prefix-swar a ai b bi n (fx+ h 1)))
+      (t h)))
+
+  ;; Fast-rejects 0-byte LCP extension with a single byte check before entering 7-byte SWAR.
+  (def- common-prefix-fast ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
+    (if (and (fx< h n) (fx= (byte a (fx+ ai h)) (byte b (fx+ bi h))))
+      (common-prefix-swar a ai b bi n (fx+ h 1))
+      h))
+
   ;; Pack each suffix's row and predecessor offset, eliminating a dependent random load in Kasai.
-  (def- inverse ((sa i32-vec) (i i64) (prev i64) (out !i64-vec)) -> i64-vec
-    (if (fx= i (len sa)) out
+  (def- inverse ((out !i64-vec) (sa i32-vec) (i i64) (n i64) (prev i64)) -> i64-vec
+    (if (fx= i n) out
       (let ((p (i32-vec-ref sa i)))
-        (inverse sa (fx+ i 1) p (i64-vec-set out p (fxor (fxshl i 25) prev))))))
+        (inverse (i64-vec-set out p (fxor (fxshl i 25) prev)) sa (fx+ i 1) n p))))
 
   ;; Removing a leading byte preserves at least h-1 common bytes for the next offset.
-  (def- kasai ((s str) (inv i64-vec) (size i64) (i i64) (h i64) (out !i32-vec)) -> i32-vec
+  (def- kasai ((out !i32-vec) (s str) (inv i64-vec) (size i64) (i i64) (h i64)) -> i32-vec
     (if (fx= i size) out
-      (let* ((slot (i64-vec-ref inv i)) (r (fxshr slot 25)) (j (fxand slot 33554431))
-             (n (fx- size (if (fx> i j) i j))) (k (lim/common-prefix s i s j n h)))
-        (kasai s inv size (fx+ i 1) (if (fx= k 0) 0 (fx- k 1)) (i32-vec-set out r k)))))
+      (let* ((slot (fx+ (i64-vec-ref inv i) 0)) (r (fxshr slot 25)) (j (fxand slot 33554431))
+             (n (fx- size (if (fx> i j) i j))) (k (common-prefix-fast s i s j n h)))
+        (kasai (i32-vec-set out r k) s inv size (fx+ i 1) (if (fx= k 0) 0 (fx- k 1))))))
 
   ;; Row i describes the LCP with row i-1; row zero has LCP zero.
   (def sa-lcp ((idx SuffixArray)) -> i32-vec
     (let* ((sa (sa-order idx)) (n (len sa)) (size (fx- n 1)))
-      (kasai (suffixarray-text idx) (inverse sa 1 size (i64-vec-make size 0)) size 0 0 (i32-vec-make n 0))))
+      (kasai (i32-vec-make n 0) (suffixarray-text idx) (inverse (i64-vec-make size 0) sa 1 n size) size 0 0)))
 
   ;; A suffix that starts with the entire pattern compares equal to it.
   (def- compare-pattern ((s str) (p i64) (pat str)) -> i64
     (let* ((tail (fx- (len s) p)) (m (len pat))
-           (h (lim/common-prefix s p pat 0 (if (fx< tail m) tail m) 0)))
+           (h (common-prefix-fast s p pat 0 (if (fx< tail m) tail m) 0)))
       (cond ((fx= h m) 0) ((fx= h tail) -1) (t (fx- (byte s (fx+ p h)) (byte pat h))))))
 
   ;; Two monotone searches isolate the entire matching interval without materializing suffixes.
@@ -170,25 +213,25 @@
       (fx- (bound sa s pat lo n t) lo)))
 
   ;; Copies just the matched rows; the result cap is checked before allocating it.
-  (def- copy-range ((sa i32-vec) (lo i64) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len out)) out
-      (copy-range sa lo (fx+ i 1) (i32-vec-set out i (i32-vec-ref sa (fx+ lo i))))))
+  (def- copy-range ((out !i32-vec) (sa i32-vec) (lo i64) (i i64) (k i64)) -> i32-vec
+    (if (fx= i k) out
+      (copy-range (i32-vec-set out i (i32-vec-ref sa (fx+ lo i))) sa lo (fx+ i 1) k)))
 
   ;; Returns ascending byte offsets or a pure error if the result limit would be exceeded.
   (def sa-locate ((idx SuffixArray) (pat str)) -> (res/Result i32-vec str)
     (let* ((sa (sa-order idx)) (s (suffixarray-text idx)) (n (len sa)) (lo (bound sa s pat 0 n nil))
            (k (fx- (bound sa s pat lo n t) lo)))
       (if (fx> k (lim/automatalimits-results (suffixarray-limits idx))) (res/Err "sa: result limit")
-        (res/Ok (lim/sort-offsets (copy-range sa lo 0 (i32-vec-make k 0)) (len s))))))
+        (res/Ok (lim/sort-offsets (copy-range (i32-vec-make k 0) sa lo 0 k) (len s))))))
 
   ;; The first maximum in suffix order breaks ties lexicographically.
-  (def- max-row ((lcp i32-vec) (i i64) (best i64)) -> i64
-    (if (fx= i (len lcp)) best
-      (max-row lcp (fx+ i 1) (if (fx> (i32-vec-ref lcp i) (i32-vec-ref lcp best)) i best))))
+  (def- max-row ((lcp i32-vec) (i i64) (n i64) (best i64)) -> i64
+    (if (fx= i n) best
+      (max-row lcp (fx+ i 1) n (if (fx> (i32-vec-ref lcp i) (i32-vec-ref lcp best)) i best))))
 
   ;; The greatest adjacent LCP is the longest repeat; overlapping repeats are allowed.
   (def sa-longest-repeated-substring ((idx SuffixArray)) -> (res/Result str str)
-    (let* ((lcp (sa-lcp idx)) (row (max-row lcp 1 0)) (n (i32-vec-ref lcp row))
+    (let* ((lcp (sa-lcp idx)) (row (max-row lcp 1 (len lcp) 0)) (n (i32-vec-ref lcp row))
            (p (i32-vec-ref (sa-order idx) row)))
       (if (fx> n (lim/automatalimits-bytes (suffixarray-limits idx))) (res/Err "sa: result byte limit")
         (res/Ok (sub (suffixarray-text idx) p (fx+ p n)))))))

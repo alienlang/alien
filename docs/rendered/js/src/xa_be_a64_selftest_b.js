@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 62 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1629,6 +1629,188 @@ function xaBeA64R16BranchSelftest() {
 }
 
 /**
+ * Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+ * when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+ */
+function xaBeA64CcswEcClobberSelftest() {
+  const fr2 = [
+    sym("a64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    0n,
+    null,
+    [cons("x19", -16n), cons("x20", -24n)],
+    null,
+    null,
+    null,
+    -48n,
+    -64n,
+    -80n,
+    -96n,
+    32n,
+    null,
+    null,
+    null,
+    null,
+    0n,
+    0n,
+    null,
+    24n,
+    null,
+    0n,
+    null
+  ];
+  const fr3 = [
+    sym("a64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    0n,
+    null,
+    [cons("x19", -16n), cons("x20", -24n), cons("x21", -32n)],
+    null,
+    null,
+    null,
+    -48n,
+    -64n,
+    -80n,
+    -96n,
+    32n,
+    null,
+    null,
+    null,
+    null,
+    0n,
+    0n,
+    null,
+    32n,
+    null,
+    0n,
+    null
+  ];
+  const body = [
+    [sym("add-i"), 8n, 1n, 1n],
+    [sym("add-i"), 9n, 2n, 1n],
+    [sym("add-i"), 10n, 3n, 1n],
+    [sym("add-i"), 11n, 4n, 1n],
+    [sym("add-i"), 12n, 4n, 2n],
+    [sym("add-r"), 13n, 8n, 9n],
+    [sym("add-r"), 14n, 10n, 11n],
+    [sym("add-r"), 15n, 12n, 13n],
+    [sym("add-r"), 0n, 14n, 15n],
+    [sym("cbnz"), 1n, 99n]
+  ];
+  const ir2 = xaAppendFast(
+    [
+      [sym("lbl"), "ccsw_ec2"],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 32n],
+      [sym("stur-x"), 31n, 29n, -8n],
+      [sym("stur-x"), 19n, 29n, -16n],
+      [sym("stur-x"), 20n, 29n, -24n],
+      [sym("mov-rr"), 19n, 0n],
+      [sym("mov-rr"), 20n, 7n]
+    ],
+    xaAppendFast(
+      body,
+      [
+        [sym("add-r"), 0n, 19n, 20n],
+        [sym("str-x"), 31n, 28n, 224n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("ldur-x"), 20n, 29n, -24n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")],
+        [sym("lbl"), 99n],
+        [sym("mov-rr"), 0n, 19n],
+        [sym("mov-rr"), 1n, 20n],
+        [sym("bl"), "rt_add2"],
+        [sym("add-r"), 0n, 0n, 19n],
+        [sym("add-r"), 0n, 0n, 20n],
+        [sym("str-x"), 31n, 28n, 224n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("ldur-x"), 20n, 29n, -24n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]
+    )
+  );
+  const out2 = xaBeA64ColdCallSw(ir2, fr2, null, null, null, xaCmodNew());
+  const ok2 = (
+    al_truthy(xaBeA64IrHasExactOpP(out2, [sym("mov-rr"), 6n, 0n]))
+      ? (
+        (!(al_truthy(xaBeA64IrHasExactOpP(out2, [sym("mov-rr"), 7n, 0n]))))
+          ? (
+            (!(al_truthy(xaBeA64IrHasExactOpP(out2, [sym("mov-rr"), 6n, 7n]))))
+              ? xaBeA64IrHasExactOpP(out2, [sym("add-r"), 0n, 6n, 7n])
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const ir3 = xaAppendFast(
+    [
+      [sym("lbl"), "ccsw_ec3"],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 32n],
+      [sym("stur-x"), 31n, 29n, -8n],
+      [sym("stur-x"), 19n, 29n, -16n],
+      [sym("stur-x"), 20n, 29n, -24n],
+      [sym("stur-x"), 21n, 29n, -32n],
+      [sym("mov-rr"), 19n, 0n],
+      [sym("mov-rr"), 20n, 7n],
+      [sym("mov-rr"), 21n, 7n]
+    ],
+    xaAppendFast(
+      body,
+      [
+        [sym("add-r"), 0n, 19n, 20n],
+        [sym("add-r"), 0n, 0n, 21n],
+        [sym("str-x"), 31n, 28n, 224n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("ldur-x"), 20n, 29n, -24n],
+        [sym("ldur-x"), 21n, 29n, -32n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")],
+        [sym("lbl"), 99n],
+        [sym("mov-rr"), 0n, 19n],
+        [sym("mov-rr"), 1n, 20n],
+        [sym("bl"), "rt_add2"],
+        [sym("add-r"), 0n, 0n, 21n],
+        [sym("str-x"), 31n, 28n, 224n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("ldur-x"), 20n, 29n, -24n],
+        [sym("ldur-x"), 21n, 29n, -32n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]
+    )
+  );
+  const out3 = xaBeA64ColdCallSw(ir3, fr3, null, null, null, xaCmodNew());
+  const ok3 = (
+    (!(al_truthy(xaBeA64IrHasExactOpP(out3, [sym("mov-rr"), 7n, 0n]))))
+      ? (
+        al_truthy(xaBeA64IrHasExactOpP(out3, [sym("mov-rr"), 6n, 0n]))
+          ? xaBeA64IrHasExactOpP(out3, [sym("mov-rr"), 5n, 7n])
+          : null
+      )
+      : null
+  );
+  return (al_truthy(ok2) ? ok3 : null);
+}
+
+/**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
  */
@@ -1717,6 +1899,7 @@ function xaBeA64Selftest() {
     al_truthy(xaBeA64Cmp0TstSelftest()) &&
     al_truthy(xaBeA64ShcmpReuseSelftest()) &&
     al_truthy(xaBeA64R12Selftest()) &&
+    al_truthy(xaBeA64CcswEcClobberSelftest()) &&
     stringp(xaBeA64LeafSelftest()) &&
     (head(badChk) === null) &&
     (head(badBig) === null) &&

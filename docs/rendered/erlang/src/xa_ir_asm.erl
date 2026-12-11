@@ -1265,26 +1265,27 @@ xa_rt_act_sha_k_list() ->
     ].
 
 %% Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-%% Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+%% Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
+%% xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
+%% Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
 xa_rt_act_emit_shani_group_onto(G, Acc) ->
     M0 = (3 + (G band 3)),
     M1 = (3 + ((G + 1) band 3)),
     M3 = (3 + ((G + 3) band 3)),
     Koff = (G * 16),
-    A1 = case (G < 4) of
-        true -> xa_asm(Acc, [movdqu_xm(M0, 6, Koff), pshufb_xx(M0, 8)]);
-        false -> Acc
+    A2 = case (G < 4) of
+        true -> xa_asm(Acc, [movdqa_xx(0, (11 + G)), paddd_xx(0, M0), sha256rnds2_xx(2, 1), pshufd_xxi(0, 0, 14)]);
+        false -> xa_asm(Acc, [movdqu_xm(0, 8, Koff), paddd_xx(0, M0), sha256rnds2_xx(2, 1), pshufd_xxi(0, 0, 14)])
     end,
-    A2 = xa_asm(A1, [movdqu_xm(0, 8, Koff), paddd_xx(0, M0), sha256rnds2_xx(2, 1)]),
     A3 = case ((G >= 3) andalso (G =< 14)) of
         true -> xa_asm(A2, [movdqa_xx(7, M0), palignr_xxi(7, M3, 4), paddd_xx(M1, 7), sha256msg2_xx(M1, M0)]);
         false -> A2
     end,
-    A4 = xa_asm(A3, [pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2)]),
-    case ((G >= 1) andalso (G =< 12)) of
-        true -> xa_asm(A4, [sha256msg1_xx(M3, M0)]);
-        false -> A4
-    end.
+    A4 = case ((G >= 1) andalso (G =< 12)) of
+        true -> xa_asm(A3, [sha256msg1_xx(M3, M0)]);
+        false -> A3
+    end,
+    xa_asm(A4, [sha256rnds2_xx(1, 2)]).
 
 %% Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
 xa_rt_act_emit_shani_groups_loop(G, Acc) ->
@@ -1293,10 +1294,14 @@ xa_rt_act_emit_shani_groups_loop(G, Acc) ->
         false -> xa_rt_act_emit_shani_groups_loop((G + 1), xa_rt_act_emit_shani_group_onto(G, Acc))
     end.
 
-%% Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-%% Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+%% Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
+%% saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
+%% and accumulates back into xmm1/xmm2. Preserves GPRs, xmm8, and xmm11..xmm14; clobbers xmm0, xmm3..7, xmm9..10.
 xa_rt_act_emit_shani_64rounds_onto(Acc) ->
-    _Th1 = xa_asm(Acc, [movdqa_xx(9, 1), movdqa_xx(10, 2)]),
+    _Th1 = xa_asm(
+        Acc,
+        [movdqu_xm(3, 6, 0), movdqu_xm(4, 6, 16), movdqu_xm(5, 6, 32), movdqu_xm(6, 6, 48), pshufb_xx(3, 8), pshufb_xx(4, 8), pshufb_xx(5, 8), pshufb_xx(6, 8), movdqa_xx(9, 1), movdqa_xx(10, 2)]
+    ),
     _Th2 = xa_rt_act_emit_shani_groups_loop(0, _Th1),
     _Th3 = xa_op2("paddd-xx", 1, 9, _Th2),
     xa_op2("paddd-xx", 2, 10, _Th3).
@@ -1328,7 +1333,7 @@ xa_rt_crc32c_hw_onto(Acc) ->
 xa_rt_crc32c_detect_onto(Acc) ->
     xa_asm(
         Acc,
-        [label("m4b_detect_sse42"), push(3), mov_ri(0, 1), xor_rr(1, 1), cpuid(), pop(3), mov_ri(0, 2), test_ri(1, 1048576), jcc("e", ".Lrt_sse42_store"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lrt_sse42_set"), add_ri(8, 8), lea_rip(10, ".Lrt_sse42_env_key"), mov_ri(11, 15), label(".Lrt_sse42_env_cmp"), cmp_ri(11, 0), jcc("e", ".Lrt_sse42_env_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lrt_sse42_env_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lrt_sse42_env_lp"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), mov_ri(0, 2), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), mov_ri(0, 1), test_ri(1, 2), jcc("e", ".Lrt_sse42_store"), mov_ri(0, 3), mov_rr(10, 1), and_ri(10, 402653184), cmp_ri(10, 402653184), jcc("ne", ".Lrt_sse42_store"), mov_rrip(8, "rt_has_sse42"), cmp_ri(8, 4), jcc("e", ".Lrt_sse42_store"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lrt_sse42_vpchk"), label(".Lrt_sse42_noavx_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lrt_sse42_vpchk"), add_ri(8, 8), lea_rip(10, ".Lrt_sse42_noavx_key"), mov_ri(11, 14), label(".Lrt_sse42_noavx_cmp"), cmp_ri(11, 0), jcc("e", ".Lrt_sse42_noavx_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lrt_sse42_noavx_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lrt_sse42_noavx_cmp"), label(".Lrt_sse42_noavx_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lrt_sse42_noavx_lp"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lrt_sse42_cap3"), jmp(".Lrt_sse42_noavx_lp"), label(".Lrt_sse42_cap3"), mov_ri(0, 3), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_vpchk"), push(3), mov_ri(0, 0), cpuid(), cmp_ri(0, 7), jcc("b", ".Lrt_sse42_novp"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_sse42_novp"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lrt_sse42_novp"), test_ri(1, 1024), jcc("e", ".Lrt_sse42_novp"), pop(3), mov_ri(0, 7), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_novp"), pop(3), mov_ri(0, 3), label(".Lrt_sse42_store"), mov_ripr("rt_has_sse42", 0), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="), label(".Lrt_sse42_noavx_key"), ascii("ALIEN_NO_AVX2=")]
+        [label("m4b_detect_sse42"), push(3), mov_ri(0, 1), xor_rr(1, 1), cpuid(), pop(3), mov_ri(0, 2), test_ri(1, 1048576), jcc("e", ".Lrt_sse42_store"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lrt_sse42_set"), label(".Lrt_sse42_env_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lrt_sse42_set"), add_ri(8, 8), lea_rip(10, ".Lrt_sse42_env_key"), mov_ri(11, 15), label(".Lrt_sse42_env_cmp"), cmp_ri(11, 0), jcc("e", ".Lrt_sse42_env_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lrt_sse42_env_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lrt_sse42_env_cmp"), label(".Lrt_sse42_env_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lrt_sse42_env_lp"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lrt_sse42_no"), jmp(".Lrt_sse42_env_lp"), label(".Lrt_sse42_no"), mov_ri(0, 2), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_set"), mov_ri(0, 1), test_ri(1, 2), jcc("e", ".Lrt_sse42_store"), mov_ri(0, 3), mov_rr(10, 1), and_ri(10, 402653184), cmp_ri(10, 402653184), jcc("ne", ".Lrt_sse42_store"), mov_rrip(8, "rt_has_sse42"), test_ri(8, 8), jcc("ne", ".Lrt_sse42_cap3_sticky"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lrt_sse42_vpchk"), label(".Lrt_sse42_noavx_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lrt_sse42_vpchk"), add_ri(8, 8), lea_rip(10, ".Lrt_sse42_noavx_key"), mov_ri(11, 14), label(".Lrt_sse42_noavx_cmp"), cmp_ri(11, 0), jcc("e", ".Lrt_sse42_noavx_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lrt_sse42_noavx_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lrt_sse42_noavx_cmp"), label(".Lrt_sse42_noavx_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lrt_sse42_noavx_lp"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lrt_sse42_cap3"), jmp(".Lrt_sse42_noavx_lp"), label(".Lrt_sse42_cap3"), mov_ri(0, 3), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_vpchk"), push(3), mov_ri(0, 0), cpuid(), cmp_ri(0, 7), jcc("b", ".Lrt_sse42_novp"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_sse42_novp"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lrt_sse42_novp"), test_ri(1, 1024), jcc("e", ".Lrt_sse42_novp"), pop(3), mov_ri(0, 7), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_novp"), pop(3), mov_ri(0, 3), jmp(".Lrt_sse42_store"), label(".Lrt_sse42_cap3_sticky"), mov_ri(0, 11), label(".Lrt_sse42_store"), mov_ripr("rt_has_sse42", 0), ret(), label(".Lrt_sse42_env_key"), ascii("ALIEN_NO_SSE42="), label(".Lrt_sse42_noavx_key"), ascii("ALIEN_NO_AVX2=")]
     ).
 
 %% Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries

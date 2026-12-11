@@ -403,29 +403,56 @@ typedef struct {
     uint32_t pad;
 } conv1d_ctx;
 
-/* CONV1D worker across output frames [begin, end): gathers patch into Region-4 per-thread scratch
- * (taps outside [0, in_len) read zero when padded) and evaluates exact 8-partial dot over
- * e = k * c_in + c via tier->dot_f32. exec_conv1d has already checked every input row finite. */
+/* Gather one CONV1D input patch for output frame `t` into `patch[0..k_w*c_in-1]`. */
+AMPK_SP_COLD
+static void conv1d_gather(const conv1d_ctx *c, uint32_t t, float *patch) {
+    for (uint32_t k = 0u; k < c->k_w; k++) {
+        uint32_t r = t * c->stride + k;
+        float *dst = patch + (uint64_t)k * c->c_in;
+        if (r < c->pad || r - c->pad >= c->in_len) {
+            for (uint32_t ch = 0u; ch < c->c_in; ch++) dst[ch] = 0.0f;
+            continue;
+        }
+        AMPK_MEMCPY(dst, ampk_view_buf_row(c->m, c->v_in, r - c->pad), (size_t)c->c_in * sizeof(float));
+    }
+}
+
+/* CONV1D worker across output frames [begin, end): gathers up to 4 frames when Region-4 scratch fits
+ * so every weight row is reused 4x via ampk_dot_f32_mt (0-ULP bit-exact with tier->dot_f32). */
 static int conv1d_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const conv1d_ctx *c = (const conv1d_ctx *)p;
     float *patch = (float *)(void *)(c->m->r4_scratch + (uint64_t)tid * c->m->lay.per_thread_scratch);
     uint32_t kdim = c->k_w * c->c_in;
-    for (uint32_t t = begin; t < end; t++) {
-        for (uint32_t k = 0u; k < c->k_w; k++) {
-            uint32_t r = t * c->stride + k;
-            float *dst = patch + (uint64_t)k * c->c_in;
-            if (r < c->pad || r - c->pad >= c->in_len) {
-                for (uint32_t ch = 0u; ch < c->c_in; ch++) dst[ch] = 0.0f;
-                continue;
+    uint32_t max_mt = (kdim > 0u && c->m->lay.per_thread_scratch >= 4ull * kdim * sizeof(float)) ? 4u : 1u;
+    for (uint32_t t0 = begin; t0 < end; t0 += max_mt) {
+        uint32_t mt = (end - t0 < max_mt) ? (end - t0) : max_mt;
+        if (mt == 1u) {
+            conv1d_gather(c, t0, patch);
+            float *out = (float *)(void *)ampk_view_buf_row(c->m, c->v_out, t0);
+            for (uint32_t o = 0u; o < c->c_out; o++) {
+                float acc = c->m->tier->dot_f32(c->w + (uint64_t)o * kdim, patch, kdim);
+                if (c->bias) acc = acc + c->bias[o];
+                if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                out[o] = acc;
             }
-            AMPK_MEMCPY(dst, ampk_view_buf_row(c->m, c->v_in, r - c->pad), (size_t)c->c_in * sizeof(float));
-        }
-        float *out = (float *)(void *)ampk_view_buf_row(c->m, c->v_out, t);
-        for (uint32_t o = 0u; o < c->c_out; o++) {
-            float acc = c->m->tier->dot_f32(c->w + (uint64_t)o * kdim, patch, kdim);
-            if (c->bias) acc = acc + c->bias[o];
-            if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
-            out[o] = acc;
+        } else {
+            const float *pptrs[4];
+            float *outs[4];
+            for (uint32_t tk = 0u; tk < mt; tk++) {
+                float *pt = patch + (uint64_t)tk * kdim;
+                conv1d_gather(c, t0 + tk, pt);
+                pptrs[tk] = pt;
+                outs[tk] = (float *)(void *)ampk_view_buf_row(c->m, c->v_out, t0 + tk);
+            }
+            for (uint32_t o = 0u; o < c->c_out; o++) {
+                float y4[4];
+                ampk_dot_f32_mt(c->w + (uint64_t)o * kdim, pptrs, mt, kdim, y4);
+                for (uint32_t tk = 0u; tk < mt; tk++) {
+                    float acc = c->bias ? (y4[tk] + c->bias[o]) : y4[tk];
+                    if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                    outs[tk][o] = acc;
+                }
+            }
         }
     }
     return AMPK_OK;
@@ -532,6 +559,36 @@ static void enc_kv_strides(const ampk_model *m, uint64_t *row_b, uint64_t *head_
     *layer_s = 2ull * (*side_s);
 }
 
+typedef struct {
+    const ampk_model *m;
+    uint32_t v_k;
+    uint32_t v_v;
+    uint8_t *k_layer;
+    uint8_t *v_layer;
+    uint32_t kvh;
+    uint32_t hd;
+    uint32_t kv_fmt;
+    uint64_t head_s;
+    uint64_t row_b;
+} cross_kv_ctx;
+
+static int cross_kv_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
+    (void)tid;
+    const cross_kv_ctx *c = (const cross_kv_ctx *)p;
+    for (uint32_t pos = begin; pos < end; pos++) {
+        const float *krow = (const float *)(const void *)ampk_view_buf_row(c->m, c->v_k, pos);
+        const float *vrow = (const float *)(const void *)ampk_view_buf_row(c->m, c->v_v, pos);
+        for (uint32_t h = 0u; h < c->kvh; h++) {
+            uint64_t off = (uint64_t)h * c->head_s + (uint64_t)pos * c->row_b;
+            int rc = ampk_store_kv_row(c->m, krow + (uint64_t)h * c->hd, c->k_layer + off, c->hd, c->kv_fmt);
+            if (rc != AMPK_OK) return rc;
+            rc = ampk_store_kv_row(c->m, vrow + (uint64_t)h * c->hd, c->v_layer + off, c->hd, c->kv_fmt);
+            if (rc != AMPK_OK) return rc;
+        }
+    }
+    return AMPK_OK;
+}
+
 /* Op 27: CROSS_KV (writes ENCODER_KV role at (layer, K/V, kv_head, src_pos) in F16 or Q8_0). */
 AMPK_SP_COLD
 static int exec_cross_kv(const ampk_model *m, const uint32_t *v, uint32_t layer) {
@@ -544,19 +601,8 @@ static int exec_cross_kv(const ampk_model *m, const uint32_t *v, uint32_t layer)
     uint64_t row_b = 0u, head_s = 0u, side_s = 0u, layer_s = 0u;
     enc_kv_strides(m, &row_b, &head_s, &side_s, &layer_s);
     uint8_t *k_layer = enc_kv + (uint64_t)layer * layer_s;
-    uint8_t *v_layer = k_layer + side_s;
-    for (uint32_t p = 0u; p < t_src; p++) {
-        const float *krow = (const float *)(const void *)ampk_view_buf_row(m, v[0], p);
-        const float *vrow = (const float *)(const void *)ampk_view_buf_row(m, v[1], p);
-        for (uint32_t h = 0u; h < kvh; h++) {
-            uint64_t off = (uint64_t)h * head_s + (uint64_t)p * row_b;
-            int rc = ampk_store_kv_row(m, krow + (uint64_t)h * hd, k_layer + off, hd, kv_fmt);
-            if (rc != AMPK_OK) return rc;
-            rc = ampk_store_kv_row(m, vrow + (uint64_t)h * hd, v_layer + off, hd, kv_fmt);
-            if (rc != AMPK_OK) return rc;
-        }
-    }
-    return AMPK_OK;
+    cross_kv_ctx c = {m, v[0], v[1], k_layer, k_layer + side_s, kvh, hd, kv_fmt, head_s, row_b};
+    return ampk_run_par(m, t_src, cross_kv_worker, &c);
 }
 
 /* Op 28: CROSS_ATTN (reads ENCODER_KV role for decoder layer `layer` across T_src positions). */

@@ -34,30 +34,47 @@
       (seg-stats (cdr segs) (fx+ cnt 1) (fx+ bytes (len (cdr (car segs)))))))
 
   ;; Insert (off, data) into sorted non-overlapping segment list segs WITHOUT eager adjacent cat
-  ;; coalescing (O(segs <= 64), zero quadratic edge-extension copying). Only exact overlapping
-  ;; bytes are trimmed against existing entries.
+  ;; coalescing (O(segs <= 64), zero quadratic edge-extension copying). Verifies overlapping byte
+  ;; equality (RFC 9000 Section 2.2) and collapses strictly subsumed segments in O(1).
   (def- insert-seg ((segs (list (pair i64 str))) (off i64) (data str)
-                    (acc (list (pair i64 str)))) -> (list (pair i64 str))
+                    (acc (list (pair i64 str)))) -> (res/Result (list (pair i64 str)) str)
     (if (null segs)
-      (reverse (cons (cons off data) acc))
+      (res/Ok (reverse (cons (cons off data) acc)))
       (let* ((head (car segs))
              (s-off (car head))
              (s-data (cdr head))
-             (s-end (fx+ s-off (len s-data)))
-             (d-end (fx+ off (len data))))
+             (s-len (len s-data))
+             (s-end (fx+ s-off s-len))
+             (d-len (len data))
+             (d-end (fx+ off d-len)))
         (cond
           ((fx<= s-end off)
            (insert-seg (cdr segs) off data (cons head acc)))
           ((fx<= d-end s-off)
-           (append (reverse (cons (cons off data) acc)) segs))
+           (res/Ok (append (reverse (cons (cons off data) acc)) segs)))
+          ((and (fx<= off s-off) (fx>= d-end s-end))
+           (let ((ov (sub data (fx- s-off off) (fx- s-end off))))
+             (if (not (equal ov s-data))
+               (res/Err "ERR_PROTO")
+               (insert-seg (cdr segs) off data acc))))
+          ((and (fx>= off s-off) (fx<= d-end s-end))
+           (let ((ov (sub s-data (fx- off s-off) (fx- d-end s-off))))
+             (if (not (equal ov data))
+               (res/Err "ERR_PROTO")
+               (res/Ok (append (reverse acc) segs)))))
+          ((fx< off s-off)
+           (let ((ov-in (sub data (fx- s-off off) d-len))
+                 (ov-ex (sub s-data 0 (fx- d-end s-off))))
+             (if (not (equal ov-in ov-ex))
+               (res/Err "ERR_PROTO")
+               (let ((left (sub data 0 (fx- s-off off))))
+                 (res/Ok (append (reverse (cons (cons off left) acc)) segs))))))
           (t
-           (let* ((acc1 (if (fx< off s-off)
-                          (cons (cons off (sub data 0 (fx- s-off off))) acc)
-                          acc))
-                  (acc2 (cons head acc1)))
-             (if (fx> d-end s-end)
-               (insert-seg (cdr segs) s-end (sub data (fx- s-end off) (len data)) acc2)
-               (append (reverse acc2) (cdr segs)))))))))
+           (let ((ov-in (sub data 0 (fx- s-end off)))
+                 (ov-ex (sub s-data (fx- off s-off) s-len)))
+             (if (not (equal ov-in ov-ex))
+               (res/Err "ERR_PROTO")
+               (insert-seg (cdr segs) s-end (sub data (fx- s-end off) d-len) (cons head acc)))))))))
 
   ;; Measure contiguous prefix starting at cur-off, returning (total-bytes . (count . rem-segs)).
   (def- drain-prefix-scan ((segs (list (pair i64 str))) (expect-off i64)
@@ -80,6 +97,7 @@
     (let ((dlen (len data)))
       (cond
         ((or (fx< cur-off 0) (fx< highest-off cur-off) (fx< off 0) (fx< cap 0)
+             (fx> cur-off cap) (fx> highest-off cap)
              (fx> off cap) (fx> dlen (fx- cap off)))
          (res/Err "ERR_PROTO"))
         (t
@@ -88,21 +106,23 @@
            (if (or (fx= dlen 0) (fx<= end-off cur-off))
              (res/Ok (make-quicreasmstep cur-off new-hi "" ooo))
              (let* ((adj-off (if (fx< off cur-off) cur-off off))
-                    (adj-data (if (fx< off cur-off) (sub data (fx- cur-off off) dlen) data))
-                    (segs1 (insert-seg ooo adj-off adj-data nil))
-                    (scan (drain-prefix-scan segs1 cur-off 0 0))
-                    (dr-bytes (car scan))
-                    (dr-cnt (car (cdr scan)))
-                    (rem (cdr (cdr scan)))
-                    (fresh (cond
-                             ((fx= dr-cnt 0) "")
-                             ((fx= dr-cnt 1) (cdr (car segs1)))
-                             (t (strbuf-to-str (drain-prefix-copy segs1 dr-cnt (strbuf-new dr-bytes))))))
-                    (next-off (fx+ cur-off dr-bytes))
-                    (st (seg-stats rem 0 0)))
-               (if (or (fx> (car st) (QUIC-REASM-MAX-SEGS)) (fx> (cdr st) cap))
-                 (res/Err "ERR_PROTO")
-                 (res/Ok (make-quicreasmstep next-off new-hi fresh rem))))))))))
+                    (adj-data (if (fx< off cur-off) (sub data (fx- cur-off off) dlen) data)))
+               (match (insert-seg ooo adj-off adj-data nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok segs1)
+                  (let* ((scan (drain-prefix-scan segs1 cur-off 0 0))
+                         (dr-bytes (car scan))
+                         (dr-cnt (car (cdr scan)))
+                         (rem (cdr (cdr scan)))
+                         (fresh (cond
+                                  ((fx= dr-cnt 0) "")
+                                  ((fx= dr-cnt 1) (cdr (car segs1)))
+                                  (t (strbuf-to-str (drain-prefix-copy segs1 dr-cnt (strbuf-new dr-bytes))))))
+                         (next-off (fx+ cur-off dr-bytes))
+                         (st (seg-stats rem 0 0)))
+                    (if (or (fx> (car st) (QUIC-REASM-MAX-SEGS)) (fx> (cdr st) cap))
+                      (res/Err "ERR_PROTO")
+                      (res/Ok (make-quicreasmstep next-off new-hi fresh rem)))))))))))))
 
   ;; Constant-time byte equality over fixed length n (used for reset tokens and CIDs).
   (def- ct-eq-bytes ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
@@ -131,14 +151,16 @@
 
   ;; Compute clamped RFC 9002 PTO duration in [1, max-pto-ms] with 25 ms max_ack_delay & backoff.
   (def os-net-quic-compute-pto-from-rtt ((srtt i64) (rvar i64) (probes i64) (max-pto-ms i64)) -> i64
-    (let* ((s (cond ((fx< srtt 0) 0) ((fx> srtt max-pto-ms) max-pto-ms) (t srtt)))
-           (rv (cond ((fx< rvar 0) 0) ((fx> rvar max-pto-ms) max-pto-ms) (t rvar)))
-           (var4 (fx* 4 rv))
-           (base0 (fx+ s (fx+ (if (fx> var4 1) var4 1) 25)))
-           (base (if (fx> base0 max-pto-ms) max-pto-ms base0))
-           (sh (cond ((fx< probes 0) 0) ((fx> probes 6) 6) (t probes)))
-           (raw (fxshl base sh)))
-      (cond
-        ((fx< raw 1) 1)
-        ((fx> raw max-pto-ms) max-pto-ms)
-        (t raw)))))
+    (if (fx< max-pto-ms 1)
+      1
+      (let* ((s (cond ((fx< srtt 0) 0) ((fx> srtt max-pto-ms) max-pto-ms) (t srtt)))
+             (rv (cond ((fx< rvar 0) 0) ((fx> rvar max-pto-ms) max-pto-ms) (t rvar)))
+             (var4 (fx* 4 rv))
+             (base0 (fx+ s (fx+ (if (fx> var4 1) var4 1) 25)))
+             (base (if (fx> base0 max-pto-ms) max-pto-ms base0))
+             (sh (cond ((fx< probes 0) 0) ((fx> probes 6) 6) (t probes)))
+             (raw (fxshl base sh)))
+        (cond
+          ((fx< raw 1) 1)
+          ((fx> raw max-pto-ms) max-pto-ms)
+          (t raw))))))

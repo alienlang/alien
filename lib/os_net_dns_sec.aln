@@ -504,14 +504,20 @@
           (dot-feed-loop (car step) buf next-off live-net-ep live-ifc-epoch v6-norm-fn
                          (cons (cdr step) acc)))))))
 
-  ;; Feed raw TLS bytes into DotConnState, decoding and validating all complete DoT responses.
+  ;; Feed raw TLS bytes into DotConnState, decoding and validating all complete DoT responses
+  ;; while enforcing the bounded DoT receive buffer ceiling (4 pipelined max-size frames = 16,392 B).
   (def os-net-dns-sec-dot-feed ((st DotConnState) (chunk str) (live-net-ep i64)
                                 (live-ifc-epoch i64) (v6-norm-fn (? (fn (str) i64))))
     -> (res/Result (pair DotConnState (list DotValidatedResp)) (pair DotConnState str))
-    (if (dotconnstate-closed st)
-      (res/Err (cons st "ERR_STATE"))
-      (let ((buf (if (fx= (len (dotconnstate-rx-buf st)) 0) chunk (cat (dotconnstate-rx-buf st) chunk))))
-        (dot-feed-loop (dotconnstate-with-rx-buf st "") buf 0 live-net-ep live-ifc-epoch v6-norm-fn nil))))
+    (let ((max-buf (fx* (DNS-SEC-MAX-DOT-INFLIGHT) (fx+ 2 (DNS-SEC-DOT-MAX-MSG)))))
+      (cond
+        ((dotconnstate-closed st)
+         (res/Err (cons st "ERR_STATE")))
+        ((fx> (fx+ (len (dotconnstate-rx-buf st)) (len chunk)) max-buf)
+         (res/Err (cons (dotconnstate-close st) (abi/net-err-proto))))
+        (t
+         (let ((buf (if (fx= (len (dotconnstate-rx-buf st)) 0) chunk (cat (dotconnstate-rx-buf st) chunk))))
+           (dot-feed-loop (dotconnstate-with-rx-buf st "") buf 0 live-net-ep live-ifc-epoch v6-norm-fn nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Immutable 9-Field DnsSourceTicket & Joint Deadline Composition (Section 6.3)

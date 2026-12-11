@@ -819,6 +819,39 @@
         (cons (car ins) (cons rd2 (cdr (cdr ins))))
         nil))))
 
+;; True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
+(def xa-be-a64-peep-kills-fpr-p (ins d)
+  (let ((op (car ins)))
+    (case op
+      ((fmov-di fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s) (equal (nth 1 ins) d))
+      ((fmov-dd fmov-ss fsqrt-d fsqrt-s fcvt-ds fcvt-sd)
+       (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d))))
+      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s)
+       (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d))))
+      ((fmadd-d fmsub-d fmadd-s fmsub-s)
+       (and (equal (nth 1 ins) d) (not (equal (nth 2 ins) d)) (not (equal (nth 3 ins) d)) (not (equal (nth 4 ins) d))))
+      (else nil))))
+
+;; Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+(def xa-be-a64-peep-try-fp-retarget (ins r1)
+  (if (not (and (pairp r1) (pairp (cdr r1))))
+    nil
+    (let* ((op (car ins))
+           (mv (car r1))
+           (mop (car mv))
+           (is-d (case op ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcvt-ds) t) (else nil)))
+           (is-s (case op ((fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcvt-sd) t) (else nil)))
+           (ok-mv (or (and is-d (eq mop 'fmov-dd)) (and is-s (eq mop 'fmov-ss)))))
+      (if (not ok-mv)
+        nil
+        (let ((rd (nth 1 ins))
+              (rd2 (nth 1 mv))
+              (ms (nth 2 mv)))
+          (if (and (equal ms rd) (not (equal rd2 rd))
+                   (xa-be-a64-peep-kills-fpr-p (car (cdr r1)) rd))
+            (cons op (cons rd2 (cdr (cdr ins))))
+            nil))))))
+
 ;; Fold two consecutive `add-i`/`sub-i` instructions writing GPR `d < 29` when their combined delta fits in `[-4095, 4095]`.
 (def xa-be-a64-peep-fold-add-add (ins ins1)
   (let ((op2 (car ins1)))

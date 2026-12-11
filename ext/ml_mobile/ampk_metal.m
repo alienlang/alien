@@ -22,6 +22,8 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipes[AMPK_MTL_PIPELINE_COUNT];
     id<MTLBuffer> slab_buf;
+    uint32_t cached_argmax_valid;
+    uint32_t cached_argmax_idx;
     uint32_t nspans;
     id<MTLBuffer> span_bufs[];
 } ampk_metal_ctx;
@@ -1268,16 +1270,22 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
 }
 
-/* Execute all STEP ops serially in ONE command buffer + ONE compute encoder (Section 6.3, 8.4). */
+/* Execute all STEP ops serially in ONE command buffer + ONE compute encoder (Section 6.3, 8.4).
+ * When run_terminal is set and no logit mask is active, fuses terminal greedy ARGMAX into the same
+ * command buffer so ampk_metal_sample_argmax avoids a second GPU round-trip on every decode token. */
 int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
     if (!m || !m->metal_ctx) return AMPK_ERR_BACKEND;
     ampk_metal_ctx *ctx = (ampk_metal_ctx *)m->metal_ctx;
+    ctx->cached_argmax_valid = 0u;
     ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
     AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
     if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_STEP)) return AMPK_ERR_BACKEND;
 
     uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
     uint32_t nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
+    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
+    int fuse_argmax = (run_terminal && m->role_ptr[AMPK_ROLE_LOGIT_MASK] == NULL &&
+                       m->role_ptr[AMPK_ROLE_LOGITS_OUT] != NULL);
     const uint8_t *views = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np;
     const uint8_t *ops = views + 32ull * nv;
     uint64_t fp0 = 0u, fp1 = 0u;
@@ -1294,6 +1302,18 @@ int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_termin
             for (uint32_t idx = 0u; idx < m->step_op_count; idx++) {
                 mtl_encode_op(m, ctx, enc, views, ops + 64ull * (m->step_first_op + idx), pos, n, run_terminal);
             }
+            if (fuse_argmax) {
+                ampk_mtl_op_args aa;
+                AMPK_MEMSET(&aa, 0, sizeof(aa));
+                aa.status_off = m->lay.r0_gpu_off;
+                aa.in0_off = (uint64_t)(m->role_ptr[AMPK_ROLE_LOGITS_OUT] - m->slab_base);
+                aa.dim0 = vocab;
+                NSUInteger max_t = [ctx->pipes[AMPK_MTL_PIPE_ARGMAX] maxTotalThreadsPerThreadgroup];
+                NSUInteger tx = (max_t >= 256u) ? 256u : 32u;
+                [enc setComputePipelineState:ctx->pipes[AMPK_MTL_PIPE_ARGMAX]];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:AMPK_MTL_BUF_ARGS];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+            }
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -1306,18 +1326,26 @@ int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_termin
     }
     if (!cmd_ok) return AMPK_ERR_BACKEND;
     uint32_t st = ctrl->status;
-    return st ? (int)st : AMPK_OK;
+    if (st != 0u) return (int)st;
+    if (fuse_argmax && ctrl->argmax_idx < vocab) {
+        ctx->cached_argmax_valid = 1u;
+        ctx->cached_argmax_idx = ctrl->argmax_idx;
+    }
+    return AMPK_OK;
 }
 
 /* Dispatch greedy GPU argmax over LOGITS_OUT without modifying model state on error (Section 8.4). */
 int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
     if (!m || !m->metal_ctx || !out_token) return AMPK_ERR_BACKEND;
     ampk_metal_ctx *ctx = (ampk_metal_ctx *)m->metal_ctx;
+    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
+    if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_SAMPLE)) return AMPK_ERR_BACKEND;
+    if (ctx->cached_argmax_valid && ctx->cached_argmax_idx < vocab) {
+        *out_token = (int32_t)ctx->cached_argmax_idx;
+        return AMPK_OK;
+    }
     ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
     AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-    if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_SAMPLE)) return AMPK_ERR_BACKEND;
-
-    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
     ampk_mtl_op_args a;
     AMPK_MEMSET(&a, 0, sizeof(a));
     a.status_off = m->lay.r0_gpu_off;

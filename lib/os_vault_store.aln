@@ -85,7 +85,8 @@
     vlt-passkey-assert
     vlt-passkey-assert-ex
     vlt-passkey-assert-ed25519
-    vlt-ssh-sign)
+    vlt-ssh-sign
+    vlt-ssh-sign-ed25519)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constants & Core Types
@@ -687,6 +688,30 @@
        (res/Err "ERR_STATE: vault backend not STORE-READY"))
       (t (res/Ok t))))
 
+  ;; Single-pass record serialization + per-record SHA-256 hashing (avoids double-encoding recs on every CAS!).
+  (def- encode-records-and-hashes-loop ((recs (list abi/VaultWireRecord))
+                                        (h-acc (list str)) (b-acc (list str)))
+      -> (res/Result (pair str str) str)
+    (if (null recs)
+      (res/Ok (cons (bytes-concat (reverse h-acc)) (bytes-concat (reverse b-acc))))
+      (match (abi/vlt-encode-record (car recs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok rb)
+         (encode-records-and-hashes-loop (cdr recs) (cons (cr/sha256 rb) h-acc) (cons rb b-acc))))))
+
+  ;; CS-V4: Compute 16-byte SecretSlot-native header_tag directly from pre-encoded canonical hdr/dir/rec hashes.
+  (def- compute-header-tag-raw ((vmk cs/GcmSiv256SlotKey) (hnonce str)
+                                (hb str) (dir-ct str) (rec-hashes str)) -> (res/Result str str)
+    (let ((aad (cat hb (cr/sha256 dir-ct) rec-hashes)))
+      (match (cs/gcm-siv256-slot-key-derive vmk "AOSVLT1-HDR-AUTH")
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: hdr derive: " e)))
+        ((res/Ok hslot)
+         (let* ((sealed (cs/gcm-siv256-slot-seal hslot hnonce aad ""))
+                (_w (cs/gcm-siv256-slot-key-wipe! hslot)))
+           (match sealed
+             ((res/Err e) (res/Err (cat "ERR_CRYPTO: hdr tag: " e)))
+             ((res/Ok tag) (res/Ok tag))))))))
+
   ;; Commit updated (next-entry-id, recs, rows, audit-head) via digest-bound A/B CAS preserving STORE-UNCERTAIN.
   (def- commit-ab-cas-ex ((be VaultSlotBackend) (sess VaultUnlockedSession) (next-eid i64)
                           (recs (list abi/VaultWireRecord)) (rows (list ui/VaultEntrySummary))
@@ -699,32 +724,36 @@
         ((fx>= old-gen (ui/VLT-MAX-ID))
          (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: vault_gen exhausted")))
         (t
-         (match (rng-exact rng 12 (cat "cas-hn:" (u64-le old-gen) ":" audit-tag))
+         ;; Single 24-byte RNG draw supplies both hdr_nonce (0..12) and dir_nonce (12..24).
+         (match (rng-exact rng 24 (cat "cas-n24:" (u64-le old-gen) ":" audit-tag))
            ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
-           ((res/Ok hnonce)
-            (match (rng-exact rng 12 (cat "cas-dn:" (u64-le old-gen) ":" audit-tag))
-              ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
-              ((res/Ok dnonce)
-               (let* ((new-gen (fx+ old-gen 1))
-                      (new-audit (cr/sha256 (cat (abi/vaultheader-audit-head oh) audit-tag)))
-                      (vslot (vaultunlockedsession-vmk-slot sess)))
-                 (match (seal-dir-ct vslot (abi/vaultheader-vault-uuid oh) new-gen dnonce rows)
-                   ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
-                   ((res/Ok dct)
-                    (let ((nh (abi/make-vaultheader
-                                (abi/vaultheader-flags oh) (abi/vaultheader-vault-uuid oh)
-                                new-gen next-eid
-                                (abi/vaultheader-kdf-mem-kib oh) (abi/vaultheader-kdf-passes oh)
-                                (abi/vaultheader-kdf-lanes oh) (abi/vaultheader-kdf-salt oh)
-                                (abi/vaultheader-vmk-wrap-nonce oh) (abi/vaultheader-wrapped-vmk oh)
-                                hnonce (len recs) new-audit dnonce (len dct))))
-                      (match (compute-header-tag vslot nh dct recs)
+           ((res/Ok n24)
+            (let* ((hnonce (sub n24 0 12))
+                   (dnonce (sub n24 12 24))
+                   (new-gen (fx+ old-gen 1))
+                   (new-audit (cr/sha256 (cat (abi/vaultheader-audit-head oh) audit-tag)))
+                   (vslot (vaultunlockedsession-vmk-slot sess)))
+              (match (seal-dir-ct vslot (abi/vaultheader-vault-uuid oh) new-gen dnonce rows)
+                ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+                ((res/Ok dct)
+                 (let ((nh (abi/make-vaultheader
+                             (abi/vaultheader-flags oh) (abi/vaultheader-vault-uuid oh)
+                             new-gen next-eid
+                             (abi/vaultheader-kdf-mem-kib oh) (abi/vaultheader-kdf-passes oh)
+                             (abi/vaultheader-kdf-lanes oh) (abi/vaultheader-kdf-salt oh)
+                             (abi/vaultheader-vmk-wrap-nonce oh) (abi/vaultheader-wrapped-vmk oh)
+                             hnonce (len recs) new-audit dnonce (len dct))))
+                   (match (abi/vlt-canonical-hdr-bytes nh)
+                     ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+                     ((res/Ok hb)
+                      (match (encode-records-and-hashes-loop recs nil nil)
                         ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
-                        ((res/Ok tag)
-                         (let ((nimg (abi/make-vaultwireimage nh dct recs tag)))
-                           (match (abi/vlt-encode-image nimg)
-                             ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
-                             ((res/Ok raw)
+                        ((res/Ok rh-rb)
+                         (match (compute-header-tag-raw vslot hnonce hb dct (car rh-rb))
+                           ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+                           ((res/Ok tag)
+                            (let ((nimg (abi/make-vaultwireimage nh dct recs tag))
+                                  (raw (cat hb dct (cdr rh-rb) tag)))
                               (apply-ab-cas-ex be sess old-gen new-gen nimg rows raw))))))))))))))))))
 
   ;; Execute inactive-slot write + anchor CAS preserving authoritative STORE-UNCERTAIN backend on indeterminate ack.
@@ -1678,4 +1707,23 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok sig)
                      (res/Ok (cons (cs/mldsa65-verify-key-bytes (cs/mldsa65-verify-key-of sk)) sig)))))))))
-           (t (res/Err "ERR_FORMAT: unsupported ssh_alg"))))))))
+           (t (res/Err "ERR_FORMAT: unsupported ssh_alg")))))))
+
+  ;; Slim Ed25519-only SSH signing (zero ML-DSA-65 codegen for T3-Wasm vaultd_v2.wasm!).
+  (def vlt-ssh-sign-ed25519 ((sess VaultUnlockedSession) (eid i64) (msg str))
+      -> (res/Result (pair str str) str)
+    (match (vlt-store-open-entry sess eid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok re)
+       (let ((ent (cdr re)))
+         (cond
+           ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH)))
+            (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
+           ((not (fx= (abi/vaultplainentry-ssh-alg ent) (abi/VLT-SSH-ED25519)))
+            (res/Err "ERR_ARG: entry is not Ed25519 SSH key"))
+           (t
+            (match (cs/ed25519-sign-key (abi/vaultplainentry-secret ent))
+              ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+              ((res/Ok sk)
+               (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))
+                             (cs/sign-ed25519 sk msg))))))))))))

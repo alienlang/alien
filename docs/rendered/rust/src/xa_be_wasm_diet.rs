@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -8160,7 +8160,159 @@ fn xa_be_wasm_num_vec_params(fn_: Val, cmod: Val) -> Val {
     }
 }
 
-/// Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+/// Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`.
+// local
+fn xa_be_wasm_adt_params_loop(aps: Val, rts: Val, st0: Val, acc: Val) -> Val {
+    if (aps.is_none() || rts.is_none()) {
+        acc
+    } else {
+        let ap = xa_air_v_param_name(head(aps));
+        let rt = head(rts);
+        let tn = (if stringp(rt) { string_downcase(rt) } else { (if (symbolp(rt) && (!rt.is_none())) { string_downcase(rt.to_string()) } else { None }) });
+        let is_adt = ((!tn.is_none()) && (!(xa_sb_get_val(concat("data:", tn), st0)).is_none()));
+        xa_be_wasm_adt_params_loop(tail(aps), tail(rts), st0, (if al_truthy(&(is_adt)) { map_put(acc, ap, concat("struct:", tn)) } else { acc }))
+    }
+}
+
+/// Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`.
+// local
+fn xa_be_wasm_adt_params(fn_: Val, cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
+    let grec = if ((!st0.is_none()) && al_truthy(&(xa_cmod_strict_types_p(cmod)))) {
+        xa_sb_get_val(concat(" ?gfn:", string_downcase(xa_air_fn_name(fn_))), st0)
+    } else {
+        None
+    };
+    if (pairp(grec) && pairp(head(grec))) {
+        xa_be_wasm_adt_params_loop(xa_air_fn_params(fn_), head(grec), st0, HashMap::new())
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Propagate static ADT var types through `h.refine` within block instructions `i..n-1`.
+// local
+fn xa_be_wasm_prop_adt_insts(insts: Val, i: Val, n: Val, adtp: Val) -> Val {
+    if (i >= n) {
+        adtp
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let adtp1 = if (pairp(ds) &&
+                tail(ds).is_none() &&
+                (xa_air_inst_op(ins).to_string() == "h.refine") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+            {
+                let tkey = adtp.get(xa_air_v_op_arg1(head(args)));
+                if tkey.is_none() {
+                    adtp
+                } else {
+                    map_put(adtp, xa_air_v_dst_name(head(ds)), tkey)
+                }
+            }
+        } else {
+            adtp
+        };
+        xa_be_wasm_prop_adt_insts(insts, al_wrap((i + 1)), n, adtp1)
+    }
+}
+
+/// Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`.
+// local
+fn xa_be_wasm_common_adt_key(iedges: Val, k: Val, pn: Val, adtp: Val, acc: Val) -> Val {
+    if iedges.is_none() {
+        acc
+    } else {
+        let op = nth(k, tail(head(iedges)));
+        if (!(pairp(op) && al_eq(xa_air_v_op_tag(op), sym("var")))) {
+            None
+        } else {
+            let vn = xa_air_v_op_arg1(op);
+            if (vn == pn) {
+                xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, acc)
+            } else {
+                let tk = adtp.get(vn);
+                if tk.is_none() {
+                    None
+                } else if acc.is_none() {
+                    xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, tk)
+                } else if (acc == tk) {
+                    xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, acc)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key.
+// local
+fn xa_be_wasm_bparam_adt_loop(ps: Val, k: Val, iedges: Val, adtp: Val) -> Val {
+    if ps.is_none() {
+        adtp
+    } else {
+        let pn = xa_air_v_param_name(head(ps));
+        let tk = if adtp.get(pn).is_none() {
+            xa_be_wasm_common_adt_key(iedges, k, pn, adtp, None)
+        } else {
+            None
+        };
+        xa_be_wasm_bparam_adt_loop(tail(ps), al_wrap((k + 1)), iedges, (if tk.is_none() { adtp } else { map_put(adtp, pn, tk) }))
+    }
+}
+
+/// One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks.
+// local
+fn xa_be_wasm_prop_adt_pass(blks: Val, bi: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, adtp: Val) -> Val {
+    if (bi >= nb) {
+        adtp
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        if reach.get(bn).is_none() {
+            xa_be_wasm_prop_adt_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, adtp)
+        } else {
+            let ps = xa_air_blk_params(b);
+            let ic = in_cnt.get(bn);
+            let iedges = if ((bi == 0) ||
+                    ps.is_none() ||
+                    ic.is_none() ||
+                    al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
+                None
+            } else {
+                {
+                    let es = rincs.get(bn);
+                    if ((!es.is_none()) && (xa_list_len(es) == ic)) {
+                        es
+                    } else {
+                        None
+                    }
+                }
+            };
+            let adtp1 = (if iedges.is_none() { adtp } else { xa_be_wasm_bparam_adt_loop(ps, 0, iedges, adtp) });
+            let is = xa_air_blk_insts(b);
+            let adtp2 = xa_be_wasm_prop_adt_insts(is, 0, xa_air_v_ninsts(is), adtp1);
+            xa_be_wasm_prop_adt_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, adtp2)
+        }
+    }
+}
+
+/// Propagate static ADT var types to fixed point across reachable blocks.
+// local
+fn xa_be_wasm_prop_adt_vars(blks: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, adtp: Val) -> Val {
+    let adtp1 = xa_be_wasm_prop_adt_pass(blks, 0, nb, reach, in_cnt, rincs, adtp);
+    if (adtp1.len() > adtp.len()) {
+        xa_be_wasm_prop_adt_vars(blks, nb, reach, in_cnt, rincs, adtp1)
+    } else {
+        adtp1
+    }
+}
+
+/// Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
 // local
 fn xa_be_wasm_adt_ftypes(tag_w: Val, st0: Val) -> Val {
     if (st0.is_none() || (!((tag_w & 7) == 0))) {
@@ -8181,7 +8333,7 @@ fn xa_be_wasm_adt_ftypes(tag_w: Val, st0: Val) -> Val {
                 let idx = al_wrap((tagk - head(dhit)));
                 let vmeta = nth(1, dhit);
                 if ((idx >= 0) && (idx < xa_list_len(vmeta))) {
-                    nth(3, nth(idx, vmeta))
+                    cons(dstr, nth(3, nth(idx, vmeta)))
                 } else {
                     None
                 }
@@ -8190,8 +8342,8 @@ fn xa_be_wasm_adt_ftypes(tag_w: Val, st0: Val) -> Val {
     }
 }
 
-/// Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
-/// (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+/// Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
+/// and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
 // local
 fn xa_be_wasm_collect_tag_loads_insts(insts: Val, i: Val, n: Val, lm: Val, km: Val) -> Val {
     if (i >= n) {
@@ -8215,7 +8367,7 @@ fn xa_be_wasm_collect_tag_loads_insts(insts: Val, i: Val, n: Val, lm: Val, km: V
                         let off = xa_air_v_op_arg1(nth(2, args));
                         ((off == 11) || (off == 3))
                     }))) {
-                map_put(lm, dn, xa_air_v_op_arg1(nth(1, args)))
+                map_put(lm, dn, cons(xa_air_v_op_arg1(nth(1, args)), (if (xa_air_v_op_arg1(nth(2, args)) == 3) { 11 } else { 19 })))
             } else {
                 lm
             };
@@ -8316,10 +8468,10 @@ fn xa_be_wasm_bparam_tag_loads(blks: Val, bi: Val, nb: Val, reach: Val, in_cnt: 
 }
 
 /// Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
-/// (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
-/// `(cons 'adt (cons sv ftypes))` or nil.
+/// (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
+/// `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
 // local
-fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, lm: Val, bm: Val, am: Val, em: Val) -> Val {
+fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, lm: Val, adtp: Val, bm: Val, am: Val, em: Val) -> Val {
     if (i >= n) {
         em.get(cond_nm)
     } else {
@@ -8355,6 +8507,7 @@ fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, 
             (xa_air_v_op_arg1(nth(1, args)) == 0) &&
             al_truthy(&(am1.get(xa_air_v_op_arg1(head(args)))))) { map_put(em, dn, cons(sym("fix"), am1.get(xa_air_v_op_arg1(head(args))))) } else { (if (al_truthy(&(dn)) &&
             (!st0.is_none()) &&
+            (!adtp.is_none()) &&
             (op == "l.eq") &&
             pairp(tail(args)) &&
             al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
@@ -8364,15 +8517,22 @@ fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, 
                 ((!bv.is_none()) && (!lm.get(bv).is_none()))
             }))) { {
             let bv = bm1.get(xa_air_v_op_arg1(head(args)));
-            let sv = lm.get(bv);
-            let fts = xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0);
-            if fts.is_none() {
-                em
+            let lp = lm.get(bv);
+            let sv = head(lp);
+            let boff = tail(lp);
+            let sv_ty = adtp.get(sv);
+            let aft = if sv_ty.is_none() {
+                None
             } else {
-                map_put(em, dn, cons(sym("adt"), cons(sv, fts)))
+                xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0)
+            };
+            if ((!aft.is_none()) && (head(aft) == sv_ty)) {
+                map_put(em, dn, cons(sym("adt"), cons(sv, cons(boff, tail(aft)))))
+            } else {
+                em
             }
         } } else { em }) });
-        xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, bm1, am1, em1)
+        xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, adtp, bm1, am1, em1)
     }
 }
 
@@ -8434,14 +8594,14 @@ fn xa_be_wasm_seed_succ_fx(fg: Val, sn: Val, entry: Val, bn: Val, in_cnt: Val, f
 /// Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
 /// plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
 // local
-fn xa_be_wasm_seed_num_guards(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val, in_cnt: Val, st0: Val, lm: Val, fg: Val, ag: Val) -> Val {
+fn xa_be_wasm_seed_num_guards(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val, in_cnt: Val, st0: Val, lm: Val, adtp: Val, fg: Val, ag: Val) -> Val {
     if (bi >= nb) {
         cons(fg, ag)
     } else {
         let b = xa_air_v_blk_at(blks, bi);
         let bn = xa_air_blk_name(b);
         if reach.get(bn).is_none() {
-            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, fg, ag)
+            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, adtp, fg, ag)
         } else {
             let insts = xa_air_blk_insts(b);
             let ni = xa_air_v_ninsts(insts);
@@ -8466,7 +8626,7 @@ fn xa_be_wasm_seed_num_guards(blks: Val, bi: Val, nb: Val, entry: Val, reach: Va
                 };
                 let pr0 = if ((!(tn == entry)) && (!(tn == bn)) && (!(tn == fn_)) && (ic == 1)) {
                     {
-                        let g = xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, HashMap::new(), HashMap::new(), HashMap::new());
+                        let g = xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, adtp, HashMap::new(), HashMap::new(), HashMap::new());
                         if g.is_none() {
                             cons(fg, ag)
                         } else if al_eq(head(g), sym("fix")) {
@@ -8482,7 +8642,7 @@ fn xa_be_wasm_seed_num_guards(blks: Val, bi: Val, nb: Val, entry: Val, reach: Va
                 let fg2 = xa_be_wasm_seed_succ_fx(fg1, fn_, entry, bn, in_cnt, fxv);
                 cons(fg2, tail(pr0))
             } } else { (if ((top == "jmp") && pairp(targs) && al_eq(head(head(targs)), sym("blk-ref"))) { cons(xa_be_wasm_seed_succ_fx(fg, nth(1, head(targs)), entry, bn, in_cnt, fxv), ag) } else { cons(fg, ag) }) });
-            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, head(res), tail(res))
+            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, adtp, head(res), tail(res))
         }
     }
 }
@@ -8535,22 +8695,26 @@ fn xa_be_wasm_nm_insts(insts: Val, i: Val, n: Val, nvp: Val, km: Val, agm: Val, 
                                                     } else {
                                                         if (!agm.is_none()) {
                                                             if (!agm.get(srcv).is_none()) {
-                                                                if (off >= 19) {
-                                                                    if ((al_wrap((off - 19)) & 7) == 0) {
-                                                                        {
-                                                                            let fts = agm.get(srcv);
-                                                                            let k = (al_wrap((off - 19)) >> 3);
-                                                                            if (k >= 0) {
-                                                                                (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
-                                                                            } else {
-                                                                                None
+                                                                {
+                                                                    let age = agm.get(srcv);
+                                                                    let boff = head(age);
+                                                                    let fts = tail(age);
+                                                                    if (off >= boff) {
+                                                                        if ((al_wrap((off - boff)) & 7) == 0) {
+                                                                            {
+                                                                                let k = (al_wrap((off - boff)) >> 3);
+                                                                                if (k >= 0) {
+                                                                                    (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
+                                                                                } else {
+                                                                                    None
+                                                                                }
                                                                             }
+                                                                        } else {
+                                                                            None
                                                                         }
                                                                     } else {
                                                                         None
                                                                     }
-                                                                } else {
-                                                                    None
                                                                 }
                                                             } else {
                                                                 None
@@ -8589,22 +8753,26 @@ fn xa_be_wasm_nm_insts(insts: Val, i: Val, n: Val, nvp: Val, km: Val, agm: Val, 
                                                         } else {
                                                             if (!agm.is_none()) {
                                                                 if (!agm.get(srcv).is_none()) {
-                                                                    if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) {
-                                                                        {
-                                                                            let iv = km.get(xa_air_v_op_arg1(nth(2, args)));
-                                                                            if numberp(iv) {
-                                                                                if (iv >= 1) {
-                                                                                    {
-                                                                                        let fts = agm.get(srcv);
-                                                                                        let k = al_wrap((iv - 1));
-                                                                                        (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
+                                                                    if (head(agm.get(srcv)) == 19) {
+                                                                        if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) {
+                                                                            {
+                                                                                let iv = km.get(xa_air_v_op_arg1(nth(2, args)));
+                                                                                if numberp(iv) {
+                                                                                    if (iv >= 1) {
+                                                                                        {
+                                                                                            let fts = tail(agm.get(srcv));
+                                                                                            let k = al_wrap((iv - 1));
+                                                                                            (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
                                                                                     }
                                                                                 } else {
                                                                                     None
                                                                                 }
-                                                                            } else {
-                                                                                None
                                                                             }
+                                                                        } else {
+                                                                            None
                                                                         }
                                                                     } else {
                                                                         None
@@ -8930,7 +9098,13 @@ fn xa_be_wasm_spec_f64_fns(fns: Val, cmod: Val, st0: Val, acc: Val) -> Val {
                     let tl = xa_be_wasm_collect_tag_loads_blks(blks, 0, nb, reach, HashMap::new(), HashMap::new());
                     let lm = xa_be_wasm_bparam_tag_loads(blks, 0, nb, reach, nth(0, rcfg), nth(2, rcfg), head(tl));
                     let km = tail(tl);
-                    let gs = xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, HashMap::new(), HashMap::new());
+                    let adtp0 = xa_be_wasm_adt_params(fn_, cmod);
+                    let adtp = if (adtp0.len() == 0) {
+                        adtp0
+                    } else {
+                        xa_be_wasm_prop_adt_vars(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), adtp0)
+                    };
+                    let gs = xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, adtp, HashMap::new(), HashMap::new());
                     let fg_eff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), head(gs));
                     let ag_eff = if (tail(gs).len() == 0) {
                         HashMap::new()

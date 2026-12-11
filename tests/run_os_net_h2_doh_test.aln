@@ -80,6 +80,44 @@
 ;; 1. Pure HTTP/2 HPACK, Framing, CONTINUATION, Rate Limits & Flow Control
 ;; ---------------------------------------------------------------------------
 
+;; Convert a lowercase hex string (even length, no spaces) to raw bytes.
+(def- hex-nibble ((c i64)) -> i64
+  (if (and (fx>= c 48) (fx<= c 57)) (fx- c 48) (fx+ 10 (fx- c 97))))
+
+;; Decode even-length lowercase hex string into raw bytes.
+(def- hex->bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))
+      (hex->bytes-loop s (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Decode lowercase hex string s to raw bytes.
+(def- hex->bytes ((s str)) -> str
+  (hex->bytes-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Verify all 256 byte values 0..255 individually round-trip through RFC 7541 Huffman encode -> decode.
+(def- check-huff-all256 ((i i64)) -> bool
+  (if (fx>= i 256)
+    t
+    (let* ((raw (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) i)))
+           (enc (h2/os-net-h2-hpack-huffman-encode raw)))
+      (match (h2/os-net-h2-hpack-huffman-decode enc 4)
+        ((res/Ok dec) (if (equal dec raw) (check-huff-all256 (fx+ i 1)) nil))
+        (_ nil)))))
+
+;; Build a 256-byte string containing every byte 0..255 in order.
+(def- mk-all256 ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (mk-all256 (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Check that an RFC 7541 Huffman known-answer vector matches both encode and decode.
+(def- check-huff-kat ((plain str) (hex-exp str) (label str) (passed bool)) -> bool !io
+  (let* ((exp (hex->bytes hex-exp))
+         (enc (h2/os-net-h2-hpack-huffman-encode plain))
+         (dec (h2/os-net-h2-hpack-huffman-decode exp 128))
+         (ok1 (chk (equal enc exp) (cat "HPACK Huffman encode KAT: " label) passed)))
+    (chk (match dec ((res/Ok s) (equal s plain)) (_ nil))
+         (cat "HPACK Huffman decode KAT: " label) ok1)))
+
 ;; Verify HPACK static/dynamic table, Huffman valid + invalid padding/EOS, and 16 KiB cap.
 (def- test-h2-hpack () -> bool !io
   (let* ((st2 (h2/os-net-h2-hpack-static-get 2))
@@ -92,34 +130,57 @@
          (ok (chk (res/ok-p rs-ok) "HPACK dyn resize <= 4096 succeeds" ok))
          (rs-bad (h2/os-net-h2-hpack-dyn-resize dt1 4097))
          (ok (chk (res/err-p rs-bad) "HPACK dyn resize > 4096 rejected" ok))
-         ;; Valid Huffman: "www.example.com" = f1e3 c2e5 f23a 6ba0 ab90 f4ff (RFC 7541 C.4.1)
-         (huf-bytes (let* ((sb (strbuf-new 12))
-                           (sb (strbuf-push-byte! sb 241)) (sb (strbuf-push-byte! sb 227))
-                           (sb (strbuf-push-byte! sb 194)) (sb (strbuf-push-byte! sb 229))
-                           (sb (strbuf-push-byte! sb 242)) (sb (strbuf-push-byte! sb 58))
-                           (sb (strbuf-push-byte! sb 107)) (sb (strbuf-push-byte! sb 160))
-                           (sb (strbuf-push-byte! sb 171)) (sb (strbuf-push-byte! sb 144))
-                           (sb (strbuf-push-byte! sb 244)) (sb (strbuf-push-byte! sb 255)))
-                      (strbuf-to-str sb)))
-         (huf-ok (h2/os-net-h2-hpack-huffman-decode huf-bytes 64))
-         (ok (chk (match huf-ok ((res/Ok s) (equal s "www.example.com")) (_ nil))
-                  "HPACK Huffman decodes RFC 7541 C.4.1 www.example.com" ok))
-         ;; Invalid Huffman padding (0x00 has non-1 trailing padding bits) -> Err
-         (huf-bad-pad (h2/os-net-h2-hpack-huffman-decode (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 240)) 64))
-         (ok (chk (res/err-p huf-bad-pad) "HPACK Huffman rejects non-1 padding" ok))
-         ;; Explicit EOS symbol (30 consecutive 1-bits: 0xff 0xff 0xff 0xff) -> Err
+         ;; RFC 7541 Appendix C.4.1 / C.4.2 / C.4.3 known-answer vectors (encode + decode)
+         (ok (check-huff-kat "www.example.com" "f1e3c2e5f23a6ba0ab90f4ff" "C.4.1 www.example.com" ok))
+         (ok (check-huff-kat "no-cache" "a8eb10649cbf" "C.4.2 no-cache" ok))
+         (ok (check-huff-kat "custom-key" "25a849e95ba97d7f" "C.4.3 custom-key" ok))
+         (ok (check-huff-kat "custom-value" "25a849e95bb8e8b4bf" "C.4.3 custom-value" ok))
+         (ok (check-huff-kat "302" "6402" "C.6.1 302" ok))
+         (ok (check-huff-kat "private" "aec3771a4b" "C.6.1 private" ok))
+         ;; Full 0..255 all-byte round-trip (individually and concatenated)
+         (ok (chk (check-huff-all256 0) "HPACK Huffman 0..255 individual byte round-trip" ok))
+         (all256 (mk-all256 0 (strbuf-new 256)))
+         (all256-dec (h2/os-net-h2-hpack-huffman-decode (h2/os-net-h2-hpack-huffman-encode all256) 256))
+         (ok (chk (match all256-dec ((res/Ok s) (equal s all256)) (_ nil))
+                  "HPACK Huffman 0..255 concatenated round-trip" ok))
+         ;; Invalid Huffman padding: non-1 trailing bit, >7 trailing 1-bits, truncated code, explicit EOS
+         (huf-bad-pad (h2/os-net-h2-hpack-huffman-decode (hex->bytes "f0") 64))
+         (ok (chk (res/err-p huf-bad-pad) "HPACK Huffman rejects non-1 padding (0xf0)" ok))
+         (huf-pad8 (h2/os-net-h2-hpack-huffman-decode (hex->bytes "ff") 64))
+         (ok (chk (res/err-p huf-pad8) "HPACK Huffman rejects >7 trailing 1-bits (0xff)" ok))
+         (huf-pad8-after (h2/os-net-h2-hpack-huffman-decode (hex->bytes "6402ff") 64))
+         (ok (chk (res/err-p huf-pad8-after) "HPACK Huffman rejects >7 trailing 1-bits after valid prefix" ok))
+         (huf-trunc (h2/os-net-h2-hpack-huffman-decode (hex->bytes "fe") 64))
+         (ok (chk (res/err-p huf-trunc) "HPACK Huffman rejects truncated code (0xfe)" ok))
          (huf-eos (h2/os-net-h2-hpack-huffman-decode (repeat-byte 255 4 (strbuf-new 4)) 64))
          (ok (chk (res/err-p huf-eos) "HPACK Huffman rejects explicit EOS" ok))
-         ;; Request encode + decode round-trip
-         (enc-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/v1"
-                                                   (list (cons "accept" "application/json"))))
+         ;; Request encode sets H-bit (0x80) on literal strings and round-trips bit-exact
+         (enc-r (h2/os-net-h2-hpack-encode-request "GET" "www.example.com" "/v1/items"
+                                                   (list (cons "accept" "application/json")
+                                                         (cons "cache-control" "no-cache")
+                                                         (cons "custom-key" "custom-value"))))
          (ok (chk (match enc-r
                     ((res/Ok blk)
-                     (match (h2/os-net-h2-hpack-decode-block dt0 blk)
-                       ((res/Ok pair-r) (fx>= (len (cdr pair-r)) 4))
-                       (_ nil)))
+                     (and
+                       ;; Byte 0=0x82 (:method GET), Byte 1=0x87 (:scheme https), Byte 2=0x01 (:authority idx 1),
+                       ;; Byte 3=0x8c (H-bit 0x80 | len 12 for "www.example.com")
+                       (fx= (byte blk 0) 130)
+                       (fx= (byte blk 1) 135)
+                       (fx= (byte blk 2) 1)
+                       (fx= (byte blk 3) 140)
+                       (match (h2/os-net-h2-hpack-decode-block dt0 blk)
+                         ((res/Ok pair-r)
+                          (equal (cdr pair-r)
+                                 (list (cons ":method" "GET")
+                                       (cons ":scheme" "https")
+                                       (cons ":authority" "www.example.com")
+                                       (cons ":path" "/v1/items")
+                                       (cons "accept" "application/json")
+                                       (cons "cache-control" "no-cache")
+                                       (cons "custom-key" "custom-value"))))
+                         (_ nil))))
                     (_ nil))
-                  "HPACK request encode/decode round-trip" ok))
+                  "HPACK request encode emits H-bit 0x80 Huffman literals & round-trips bit-exact" ok))
          ;; > 16 KiB header list rejected fail-closed
          (big-val (repeat-byte 97 17000 (strbuf-new 17000)))
          (big-r (h2/os-net-h2-hpack-encode-request "GET" "api.example" "/"

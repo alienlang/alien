@@ -4873,6 +4873,65 @@ private func xaBeA64PeepRunR6G7(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
             edgeM,
             (ins, acc)
         )
+    case "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fmov-ss", "fcvt-ds", "fcvt-sd":
+        if (op == "fmov-dd" && nth(1, ins) == nth(2, ins)) {
+            return xaBeA64PeepRunR6(
+                r1,
+                cfg,
+                safeSlotMin,
+                fpdEnv,
+                fpd1,
+                copyM,
+                andM,
+                slotM,
+                nil,
+                extM,
+                kt,
+                cmpSig,
+                mvclrP,
+                edgeM,
+                acc
+            )
+        } else {
+            let fret = xaBeA64PeepTryFpRetarget(ins, r1)
+            if fret != nil {
+                return xaBeA64PeepRunR6(
+                    (fret, r1.1),
+                    cfg,
+                    safeSlotMin,
+                    fpdEnv,
+                    fpd1,
+                    copyM,
+                    andM,
+                    slotM,
+                    nil,
+                    extM,
+                    kt,
+                    cmpSig,
+                    mvclrP,
+                    edgeM,
+                    acc
+                )
+            } else {
+                return xaBeA64PeepRunR6(
+                    r1,
+                    cfg,
+                    safeSlotMin,
+                    fpdEnv,
+                    fpd1,
+                    copyM,
+                    andM,
+                    slotM,
+                    nil,
+                    extM,
+                    kt,
+                    cmpSig,
+                    mvclrP,
+                    edgeM,
+                    (ins, acc)
+                )
+            }
+        }
     default:
         return xaBeA64PeepRunR6(
             r1,

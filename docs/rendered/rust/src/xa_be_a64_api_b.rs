@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1090,7 +1090,7 @@ pub fn xa_be_a64_ccsw_insns_mask(xs: Val, call_use_m: Val, mask: Val) -> Val {
     }
 }
 
-/// Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+/// Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 /// `items`, returning `(cons entry-copy-alist remaining-items)`.
 pub fn xa_be_a64_ccsw_entry_copies(items: Val, acc: Val) -> Val {
     if items.is_none() {
@@ -1101,8 +1101,9 @@ pub fn xa_be_a64_ccsw_entry_copies(items: Val, acc: Val) -> Val {
             (nth(1, it) >= 19) &&
             (nth(1, it) <= 25) &&
             (nth(2, it) >= 0) &&
-            (nth(2, it) <= 7)) {
-            xa_be_a64_ccsw_entry_copies(tail(items), (if (nth(2, it) >= 1) { cons(cons(nth(1, it), nth(2, it)), acc) } else { acc }))
+            (nth(2, it) <= 7) &&
+            (xa_be_a64_peep_al_get(nth(1, it), acc)).is_none()) {
+            xa_be_a64_ccsw_entry_copies(tail(items), cons(cons(nth(1, it), nth(2, it)), acc))
         } else {
             cons(reverse(acc), items)
         }
@@ -1120,33 +1121,55 @@ pub fn xa_be_a64_ccsw_cs_list(m: Val, r: Val, acc: Val) -> Val {
     }
 }
 
-/// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
-/// preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
-pub fn xa_be_a64_ccsw_assign(cs_list: Val, ec_al: Val, rest_mask: Val, used_m: Val, remap_m: Val) -> Val {
+/// Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`.
+// local
+fn xa_be_a64_ccsw_ec_src_mask(ec_al: Val, m: Val) -> Val {
+    if ec_al.is_none() {
+        m
+    } else {
+        let r = tail(head(ec_al));
+        xa_be_a64_ccsw_ec_src_mask(tail(ec_al), (if (r >= 1) { (m | al_wrap((1 << (r & 63)))) } else { m }))
+    }
+}
+
+/// Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`.
+// local
+fn xa_be_a64_ccsw_assign_prefs(cs_list: Val, ec_al: Val, rest_mask: Val, used_m: Val, remap_m: Val) -> Val {
     if cs_list.is_none() {
-        remap_m
+        cons(used_m, remap_m)
     } else {
         let cs = head(cs_list);
         let ec = xa_be_a64_peep_al_get(cs, ec_al);
-        let pref = if ((!ec.is_none()) && (((rest_mask | used_m) & al_wrap((1 << (ec & 63)))) == 0)) {
-            ec
-        } else {
-            -1
-        };
-        let tr = if (pref >= 0) {
-            pref
-        } else {
-            xa_be_a64_rcs_pick_free(
-                (rest_mask | used_m),
-                vec![9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1]
-            )
-        };
+        let ok = ((!ec.is_none()) && ((ec >= 1) && (((rest_mask | used_m) & al_wrap((1 << (ec & 63)))) == 0)));
+        xa_be_a64_ccsw_assign_prefs(tail(cs_list), ec_al, rest_mask, (if al_truthy(&(ok)) { (used_m | al_wrap((1 << (ec & 63)))) } else { used_m }), (if al_truthy(&(ok)) { map_put(remap_m, cs, ec) } else { remap_m }))
+    }
+}
+
+/// Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources).
+// local
+fn xa_be_a64_ccsw_assign_rest(cs_list: Val, forbid_m: Val, used_m: Val, remap_m: Val) -> Val {
+    if cs_list.is_none() {
+        remap_m
+    } else if remap_m.contains_key(head(cs_list)) {
+        xa_be_a64_ccsw_assign_rest(tail(cs_list), forbid_m, used_m, remap_m)
+    } else {
+        let tr = xa_be_a64_rcs_pick_free(
+            (forbid_m | used_m),
+            vec![9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
         if (tr < 0) {
             None
         } else {
-            xa_be_a64_ccsw_assign(tail(cs_list), ec_al, rest_mask, (used_m | al_wrap((1 << (tr & 63)))), map_put(remap_m, cs, tr))
+            xa_be_a64_ccsw_assign_rest(tail(cs_list), forbid_m, (used_m | al_wrap((1 << (tr & 63)))), map_put(remap_m, head(cs_list), tr))
         }
     }
+}
+
+/// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+/// coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+pub fn xa_be_a64_ccsw_assign(cs_list: Val, ec_al: Val, rest_mask: Val, used_m: Val, remap_m: Val) -> Val {
+    let p1 = xa_be_a64_ccsw_assign_prefs(cs_list, ec_al, rest_mask, used_m, remap_m);
+    xa_be_a64_ccsw_assign_rest(cs_list, (rest_mask | xa_be_a64_ccsw_ec_src_mask(ec_al, 0)), head(p1), tail(p1))
 }
 
 /// Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
