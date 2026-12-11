@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
+(import os_sys :as y)
 (import os_ui_session_sm :as ssm)
 (import os_ui_svc_wm :as dwm)
 (import os_ui_profiles :as prof)
@@ -451,12 +452,81 @@
              (ok (if ok (run-mutations-parallel root src odir lean-bin tdir) nil)))
         (if ok 1 -1)))))
 
+;; Gate 1c: SAK during UNLOCKING-DISPLAY(4) clears pending neutral handoff (no recompose deadlock / lock-screen leak),
+;; and host_report_present enforces Root 6 1000 ms scheduling-gap disarm on active TCB overlays.
+(def- test-sak-neutral-and-overlay-gap-regressions () -> bool !io
+  (let* ((nonce "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (g0 (car (dwm/boot-desktop-state nil 1 0 (map "host_nonce" nonce "now_ms" 1000))))
+         (g1 (car (dwm/exec-host-ctrl g0 (map "op" "host_report_present" "sub_id" 1 "auth_gen" 1 "frame_class" "lock" "verified" t "now_ms" 1010))))
+         (g2 (car (dwm/exec-host-ctrl g1 (map "op" "host_unlock" "passphrase" "alien-demo-unlock" "now_ms" 1020))))
+         (env-sak (uisvc/make-uienvelope "host" 1 (y/make-principal 1 "host" 1) 10 "{\"op\":\"ui_host_sak\",\"args\":[1,1]}" 0 nil))
+         (ex-sak (uisvc/os-ui-service-k-exec (get g2 "svc") env-sak))
+         (g3 (dwm/run-sak-lock-barrier g2 (uisvc/uiexecout-svc ex-sak) 4))
+         (rc-lk (dwm/exec-host-ctrl g3 (map "op" "host_recompose" "lock_handoff" t "w" 512 "h" 300)))
+         (g4 (car rc-lk))
+         (rc-js (get (get g4 "host_resps") (cdr rc-lk)))
+         (g5 (car (dwm/exec-host-ctrl g4 (map "op" "host_report_present" "sub_id" (get g4 "handoff_sub_id")
+                                              "auth_gen" (get g4 "handoff_auth_gen") "frame_class" "lock" "verified" t "now_ms" 1030))))
+         (kst5 (uisvc/uiservicestate-kst (get g5 "svc")))
+         ;; Overlay scheduling-gap (>1000 ms) disarm via host_report_present:
+         (gu (car (dwm/exec-host-ctrl g2 (map "op" "host_report_present" "sub_id" (get g2 "handoff_sub_id")
+                                              "auth_gen" (get g2 "handoff_auth_gen") "frame_class" "neutral" "verified" t "now_ms" 1030))))
+         (go0 (car (dwm/exec-host-ctrl gu (map "op" "host_overlay_open" "mode" "consent_cam" "now_ms" 1100))))
+         (go1 (car (dwm/exec-host-ctrl go0 (map "op" "host_report_present" "sub_id" (get go0 "sub_id")
+                                                "auth_gen" (get go0 "auth_gen") "view_epoch" 1 "verified" t "now_ms" 1110))))
+         (go2 (car (dwm/exec-host-ctrl go1 (map "op" "host_report_present" "sub_id" (get go1 "sub_id")
+                                                "auth_gen" (get go1 "auth_gen") "view_epoch" 1 "verified" t "now_ms" 6110))))
+         (act-r (dwm/exec-host-ctrl go2 (map "op" "host_overlay_action" "action" "allow" "view_epoch" 1 "now_ms" 6120)))
+         (act-js (get (get (car act-r) "host_resps") (cdr act-r)))
+         (ok t)
+         (ok (chk (equal (get g3 "pending_handoff") "none")
+                  "SAK during UNLOCKING-DISPLAY must clear pending_handoff to none" ok))
+         (ok (chk (s/contains rc-js "\"ok\":true")
+                  "host_recompose(lock_handoff:t) after SAK during UNLOCKING-DISPLAY must succeed" ok))
+         (ok (chk (and (not (null kst5)) (fx= (con/scanoutauthority-lock-state (dwm/kst-sa kst5)) 2))
+                  "lock handoff after SAK during UNLOCKING-DISPLAY must reach LOCKED(2)" ok))
+         (ok (chk (and (s/contains act-js "ERR_STATE") (not (s/contains act-js "\"allowed\"")))
+                  "host_report_present after >1000 ms scheduling gap must disarm overlay before host_overlay_action" ok)))
+    (if ok (print "[PASS] Gate 1c: SAK-during-UNLOCKING handoff clear & Root 6 >1000ms gap disarm verified") nil)
+    ok))
+
+;; R577 Gate 1c pins: Root 6 gap arm in host_report_present, one property per check (strict > 1000 ms boundary,
+;; open-sub bump that forbids re-arming from the stale submission, alive-time refresh that lets a fresh frame re-arm).
+(def- r577-ctl ((g any) (m any)) -> (pair any str)
+  (let* ((r (dwm/exec-host-ctrl g m)) (g1 (car r))) (cons g1 (str (get (get g1 "host_resps") (cdr r))))))
+(def- r577-presents ((g any) (ts (list i64))) -> any
+  (if (null ts) g
+    (r577-presents (car (r577-ctl g (map "op" "host_report_present" "sub_id" (get g "sub_id") "auth_gen" (get g "auth_gen")
+                                         "view_epoch" 1 "verified" t "now_ms" (car ts))))
+                   (cdr ts))))
+(def- r577-allowed-p ((g any) (now i64)) -> bool
+  (s/contains (cdr (r577-ctl g (map "op" "host_overlay_action" "action" "allow" "view_epoch" 1 "now_ms" now))) "\"allowed\""))
+(def- test-r577-overlay-gap-pins () -> bool !io
+  (let* ((nonce "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (g0 (car (dwm/boot-desktop-state nil 1 0 (map "host_nonce" nonce "now_ms" 1000))))
+         (g1 (car (dwm/exec-host-ctrl g0 (map "op" "host_report_present" "sub_id" 1 "auth_gen" 1 "frame_class" "lock" "verified" t "now_ms" 1010))))
+         (g2 (car (dwm/exec-host-ctrl g1 (map "op" "host_unlock" "passphrase" "alien-demo-unlock" "now_ms" 1020))))
+         (gu (car (dwm/exec-host-ctrl g2 (map "op" "host_report_present" "sub_id" (get g2 "handoff_sub_id")
+                                              "auth_gen" (get g2 "handoff_auth_gen") "frame_class" "neutral" "verified" t "now_ms" 1030))))
+         (go (car (dwm/exec-host-ctrl gu (map "op" "host_overlay_open" "mode" "consent_cam" "now_ms" 1100))))
+         (g-gap (r577-presents go (list 1110 6110)))
+         (g-re (r577-presents (car (r577-ctl g-gap (map "op" "host_recompose" "w" 512 "h" 300))) (list 6130)))
+         (ok t)
+         (ok (chk (r577-allowed-p (r577-presents go (list 1110 2110)) 2115) "Root 6: a present exactly 1000 ms after the last alive keeps exposure" ok))
+         (ok (chk (not (r577-allowed-p (r577-presents go (list 1110 2111)) 2116)) "Root 6: a present 1001 ms after the last alive disarms" ok))
+         (ok (chk (not (r577-allowed-p (r577-presents g-gap (list 6115)) 6600)) "Root 6: after a gap the stale submission must not re-arm" ok))
+         (ok (chk (not (r577-allowed-p g-re 6140)) "Root 6: a fresh frame presented after a gap restarts the 400 ms delay" ok))
+         (ok (chk (r577-allowed-p g-re 6540) "Root 6: a fresh frame presented after a gap re-arms after 400 ms" ok)))
+    (if ok (print "[PASS] Gate 1c (R577): Root 6 gap boundary, stale-sub re-arm refusal & fresh-frame re-arm pinned") nil)
+    ok))
+
 ;; Entry point: run Gates 1-4 (honors --require-lean).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cli-args))
          (req-lean (not (null (member "--require-lean" args))))
          (root (sys-getcwd))
-         (ok1 (and (test-runtime-witnesses) (test-watchdog-and-framed-media-revocation))))
+         (ok1 (and (test-runtime-witnesses) (test-watchdog-and-framed-media-revocation)
+                   (test-sak-neutral-and-overlay-gap-regressions) (test-r577-overlay-gap-pins))))
     (sh/with-temp-dir "os_ui_e2e_"
       (lambda ((tdir str)) -> i64
         (let* ((ok2 (test-extraction-freshness root tdir))
