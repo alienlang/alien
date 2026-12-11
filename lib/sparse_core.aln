@@ -380,12 +380,21 @@
   (def csr-to-dense ((a CsrMatrix)) -> (res/Result f64-vec str)
     (match (csr-check a)
       ((res/Err e) (res/Err e))
-      ((res/Ok _nnz)
+      ((res/Ok nnz)
        (let ((rows (csrmatrix-nrows a)) (cols (csrmatrix-ncols a)))
-         (if (and (fx> cols 0) (fx> rows (fx/ (sparse-max-nnz) cols)))
-           (res/Err "sparse: dense size exceeds limit")
-           (res/Ok (dense-scatter (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-data a)
-                                  (f64-vec-make (fx* rows cols) 0.0) 0 rows 0 cols)))))))
+         (cond
+           ((not (minor-in-range (csrmatrix-indices a) 0 nnz cols))
+            (res/Err "sparse: column index out of range"))
+           ((not (vec-finite-p (csrmatrix-data a)))
+            (res/Err "sparse: matrix contains non-finite values"))
+           ((and (fx> cols 0) (fx> rows (fx/ (sparse-max-nnz) cols)))
+            (res/Err "sparse: dense size exceeds limit"))
+           (t
+            (let ((out (dense-scatter (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-data a)
+                                      (f64-vec-make (fx* rows cols) 0.0) 0 rows 0 cols)))
+              (if (vec-finite-p out)
+                (res/Ok out)
+                (res/Err "sparse: numeric overflow in csr-to-dense")))))))))
 
   ;; Fills identity lanes indptr[i] = i, indices[i] = i.
   (def- eye-fill ((p !i32-vec) (ind !i32-vec) (i i64) (n i64)) -> (pair i32-vec i32-vec)
