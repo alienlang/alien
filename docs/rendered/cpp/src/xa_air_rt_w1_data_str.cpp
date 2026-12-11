@@ -13911,26 +13911,63 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               int64_t{2064}
             ),
             sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("send")),
-              int64_t{-8},
+              al_sym("let"),
               sexp(
-                al_sym("and"),
+                sexp(al_sym("rem"), al_sym("i64"), sexp(al_sym("and"), al_sym("n"), int64_t{7})),
+                sexp(al_sym("sp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("send")))
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("rem"), int64_t{0}),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("sp"), int64_t{-8}, int64_t{0}),
                 sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("send")),
-                  int64_t{-8}
-                ),
-                sexp(
-                  al_sym("-"),
+                  al_sym("if"),
+                  sexp(al_sym("<="), al_sym("rem"), int64_t{4}),
                   sexp(
-                    al_sym("shl"),
-                    int64_t{1},
-                    sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("n"), int64_t{7}), int64_t{3})
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("store"),
+                      al_sym("i32"),
+                      sexp(al_sym("ptr+"), al_sym("sp"), sexp(al_sym("-"), al_sym("rem"), int64_t{8})),
+                      int64_t{0},
+                      sexp(al_sym("trunc"), al_sym("i32"), int64_t{0})
+                    ),
+                    sexp(
+                      al_sym("store"),
+                      al_sym("i32"),
+                      al_sym("sp"),
+                      int64_t{-4},
+                      sexp(al_sym("trunc"), al_sym("i32"), int64_t{0})
+                    )
                   ),
-                  int64_t{1}
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<="), al_sym("rem"), int64_t{6}),
+                    sexp(
+                      al_sym("progn"),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i16"),
+                        sexp(al_sym("ptr+"), al_sym("sp"), sexp(al_sym("-"), al_sym("rem"), int64_t{8})),
+                        int64_t{0},
+                        sexp(al_sym("trunc"), al_sym("i16"), int64_t{0})
+                      ),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i16"),
+                        al_sym("sp"),
+                        int64_t{-2},
+                        sexp(al_sym("trunc"), al_sym("i16"), int64_t{0})
+                      )
+                    ),
+                    sexp(
+                      al_sym("store"),
+                      al_sym("i8"),
+                      al_sym("sp"),
+                      int64_t{-1},
+                      sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
+                    )
+                  )
                 )
               )
             ),

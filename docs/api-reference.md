@@ -1062,23 +1062,23 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/xa_air_rt_w1_data_poly.aln#L2823):**
+- **[`f64-beam-reset`](../src/xa_air_rt_w1_data_poly.aln#L2831):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/xa_air_rt_w1_data_poly.aln#L2838):**
+- **[`f64-beam-merge`](../src/xa_air_rt_w1_data_poly.aln#L2846):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/xa_air_rt_w1_data_poly.aln#L2855):**
+- **[`f64-beam-pop`](../src/xa_air_rt_w1_data_poly.aln#L2863):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/xa_air_rt_w1_data_poly.aln#L2869):**
+- **[`f64-beam-sort`](../src/xa_air_rt_w1_data_poly.aln#L2877):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/xa_air_rt_w1_data_poly.aln#L2974):**
+- **[`f32-beam-step`](../src/xa_air_rt_w1_data_poly.aln#L2982):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
@@ -1363,7 +1363,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2771):**
+- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2776):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.

@@ -3303,7 +3303,23 @@ private fun xaAirRtW1dPolyPart05(): Any? {
             "->",
             listOf("val"),
             listOf("attrs", "noguard"),
-            listOf("memcpy", listOf("i64->ptr", listOf("+", "cur", 16L)), listOf("i64->ptr", "src"), "n"),
+            listOf(
+                "if",
+                listOf("u>=", "n", 64L),
+                listOf(
+                    "impl",
+                    listOf("x86-64", listOf("call-void", "rt_w1f_u8_copy_avx", listOf("+", "cur", 16L), "src", "n")),
+                    listOf(
+                        "aarch64",
+                        listOf("call-void", "rt_w1f_u8_copy_avx", listOf("+", "cur", 16L), "src", "n")
+                    ),
+                    listOf(
+                        "portable",
+                        listOf("memcpy", listOf("i64->ptr", listOf("+", "cur", 16L)), listOf("i64->ptr", "src"), "n")
+                    )
+                ),
+                listOf("memcpy", listOf("i64->ptr", listOf("+", "cur", 16L)), listOf("i64->ptr", "src"), "n")
+            ),
             listOf("ret", listOf("i64->val", listOf("or", "cur", 2L)))
         ),
         listOf(
@@ -3320,10 +3336,46 @@ private fun xaAirRtW1dPolyPart05(): Any? {
                     listOf("os", "i64", listOf("-", listOf("val->i64", "s"), 2L))
                 ),
                 listOf(
-                    "memcpy",
-                    listOf("i64->ptr", listOf("+", "oo", 16L)),
-                    listOf("i64->ptr", listOf("+", listOf("+", "os", 16L), "si")),
-                    "sub_len"
+                    "if",
+                    listOf("u>=", "sub_len", 64L),
+                    listOf(
+                        "impl",
+                        listOf(
+                            "x86-64",
+                            listOf(
+                                "call-void",
+                                "rt_w1f_u8_copy_avx",
+                                listOf("+", "oo", 16L),
+                                listOf("+", listOf("+", "os", 16L), "si"),
+                                "sub_len"
+                            )
+                        ),
+                        listOf(
+                            "aarch64",
+                            listOf(
+                                "call-void",
+                                "rt_w1f_u8_copy_avx",
+                                listOf("+", "oo", 16L),
+                                listOf("+", listOf("+", "os", 16L), "si"),
+                                "sub_len"
+                            )
+                        ),
+                        listOf(
+                            "portable",
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "oo", 16L)),
+                                listOf("i64->ptr", listOf("+", listOf("+", "os", 16L), "si")),
+                                "sub_len"
+                            )
+                        )
+                    ),
+                    listOf(
+                        "memcpy",
+                        listOf("i64->ptr", listOf("+", "oo", 16L)),
+                        listOf("i64->ptr", listOf("+", listOf("+", "os", 16L), "si")),
+                        "sub_len"
+                    )
                 ),
                 listOf("ret", "out")
             )
@@ -7563,7 +7615,12 @@ private fun xaAirRtW1dPolyPart19(): Any? {
                 listOf(
                     "if",
                     listOf("u>=", "count", 2048L),
-                    listOf("memcpy", "dp", "sp", "count"),
+                    listOf(
+                        "impl",
+                        listOf("x86-64", listOf("call-void", "rt_w1f_u8_copy_avx", "dst_i", "src_i", "count")),
+                        listOf("aarch64", listOf("call-void", "rt_w1f_u8_copy_avx", "dst_i", "src_i", "count")),
+                        listOf("portable", listOf("memcpy", "dp", "sp", "count"))
+                    ),
                     listOf(
                         "let",
                         listOf(listOf("off", "i64", 0L), listOf("lim", "i64", listOf("-", "count", 32L))),

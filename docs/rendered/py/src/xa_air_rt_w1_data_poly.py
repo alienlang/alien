@@ -3582,10 +3582,34 @@ def xa_air_rt_w1d_poly_part_05():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("memcpy"),
-                [sym("i64->ptr"), [sym("+"), sym("cur"), 16]],
-                [sym("i64->ptr"), sym("src")],
-                sym("n")
+                sym("if"),
+                [sym("u>="), sym("n"), 64],
+                [
+                    sym("impl"),
+                    [
+                        sym("x86-64"),
+                        [sym("call-void"), "rt_w1f_u8_copy_avx", [sym("+"), sym("cur"), 16], sym("src"), sym("n")]
+                    ],
+                    [
+                        sym("aarch64"),
+                        [sym("call-void"), "rt_w1f_u8_copy_avx", [sym("+"), sym("cur"), 16], sym("src"), sym("n")]
+                    ],
+                    [
+                        sym("portable"),
+                        [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("cur"), 16]],
+                            [sym("i64->ptr"), sym("src")],
+                            sym("n")
+                        ]
+                    ]
+                ],
+                [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), [sym("+"), sym("cur"), 16]],
+                    [sym("i64->ptr"), sym("src")],
+                    sym("n")
+                ]
             ],
             [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2]]]
         ],
@@ -3603,10 +3627,46 @@ def xa_air_rt_w1d_poly_part_05():
                     [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2]]
                 ],
                 [
-                    sym("memcpy"),
-                    [sym("i64->ptr"), [sym("+"), sym("oo"), 16]],
-                    [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16], sym("si")]],
-                    sym("sub_len")
+                    sym("if"),
+                    [sym("u>="), sym("sub_len"), 64],
+                    [
+                        sym("impl"),
+                        [
+                            sym("x86-64"),
+                            [
+                                sym("call-void"),
+                                "rt_w1f_u8_copy_avx",
+                                [sym("+"), sym("oo"), 16],
+                                [sym("+"), [sym("+"), sym("os"), 16], sym("si")],
+                                sym("sub_len")
+                            ]
+                        ],
+                        [
+                            sym("aarch64"),
+                            [
+                                sym("call-void"),
+                                "rt_w1f_u8_copy_avx",
+                                [sym("+"), sym("oo"), 16],
+                                [sym("+"), [sym("+"), sym("os"), 16], sym("si")],
+                                sym("sub_len")
+                            ]
+                        ],
+                        [
+                            sym("portable"),
+                            [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), sym("oo"), 16]],
+                                [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16], sym("si")]],
+                                sym("sub_len")
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("oo"), 16]],
+                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16], sym("si")]],
+                        sym("sub_len")
+                    ]
                 ],
                 [sym("ret"), sym("out")]
             ]
@@ -8157,7 +8217,12 @@ def xa_air_rt_w1d_poly_part_19():
                 [
                     sym("if"),
                     [sym("u>="), sym("count"), 2048],
-                    [sym("memcpy"), sym("dp"), sym("sp"), sym("count")],
+                    [
+                        sym("impl"),
+                        [sym("x86-64"), [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]],
+                        [sym("aarch64"), [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]],
+                        [sym("portable"), [sym("memcpy"), sym("dp"), sym("sp"), sym("count")]]
+                    ],
                     [
                         sym("let"),
                         [[sym("off"), sym("i64"), 0], [sym("lim"), sym("i64"), [sym("-"), sym("count"), 32]]],

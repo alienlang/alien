@@ -1608,6 +1608,8 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --audit-lean-file bench/verify/os/OsNetHardeningSafety.lean; \
+	lean -DwarningAsError=true bench/verify/os/OsNetHardeningSafety.lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \

@@ -7948,14 +7948,46 @@ fun xaAirRtW1dStrbufFreezeRoutines(): Any? {
                         listOf("store", "i64", listOf("i64->ptr", "w"), 11L, "n"),
                         listOf("store", "i64", listOf("i64->ptr", "w"), -5L, 2064L),
                         listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", "send"),
-                            -8L,
+                            "let",
                             listOf(
-                                "and",
-                                listOf("load", "i64", listOf("i64->ptr", "send"), -8L),
-                                listOf("-", listOf("shl", 1L, listOf("shl", listOf("and", "n", 7L), 3L)), 1L)
+                                listOf("rem", "i64", listOf("and", "n", 7L)),
+                                listOf("sp", "ptr", listOf("i64->ptr", "send"))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("==", "rem", 0L),
+                                listOf("store", "i64", "sp", -8L, 0L),
+                                listOf(
+                                    "if",
+                                    listOf("<=", "rem", 4L),
+                                    listOf(
+                                        "progn",
+                                        listOf(
+                                            "store",
+                                            "i32",
+                                            listOf("ptr+", "sp", listOf("-", "rem", 8L)),
+                                            0L,
+                                            listOf("trunc", "i32", 0L)
+                                        ),
+                                        listOf("store", "i32", "sp", -4L, listOf("trunc", "i32", 0L))
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf("<=", "rem", 6L),
+                                        listOf(
+                                            "progn",
+                                            listOf(
+                                                "store",
+                                                "i16",
+                                                listOf("ptr+", "sp", listOf("-", "rem", 8L)),
+                                                0L,
+                                                listOf("trunc", "i16", 0L)
+                                            ),
+                                            listOf("store", "i16", "sp", -2L, listOf("trunc", "i16", 0L))
+                                        ),
+                                        listOf("store", "i8", "sp", -1L, listOf("trunc", "i8", 0L))
+                                    )
+                                )
                             )
                         ),
                         listOf("ret", listOf("i64->val", listOf("+", "w", 5L)))
