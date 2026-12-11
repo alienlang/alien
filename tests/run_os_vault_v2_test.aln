@@ -18,6 +18,8 @@
 (import os_vault_import :as vimp)
 (import os_vault_hw_uv :as vhw)
 (import os_vault_sync :as vsy)
+(import os_vault_store_v2 :as vs2)
+(import os_vault_sync_relay :as vrl)
 
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
   (if ok (cons (fx+ (car b) 1) (cdr b))
@@ -424,6 +426,92 @@
                   "Track B V2C-03/09/10/11 + V2S-03/05: 2/3 real Ed25519 finality cert, double-ACK block, idempotent finalize & revoke OK")))
     t3))
 
+;; 6. Track C: Persistent AOSVLT2 on-disk store (header_tag + A/B anti-rollback + v1->v2 migration)
+;;    & Adversarial Dumb Relay (zero-plaintext wire, reorder + duplicate + byte-flip tamper convergence!).
+(def- run-v2-store-and-relay-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av2-trackc"))
+         (uuid "0123456789abcdef")
+         (vmk32 (cr/sha256 "trackc-vmk32"))
+         (vmk-slot (res/ok-val (cs/gcm-siv256-slot-key vmk32)))
+         (rk-str (cdr (res/ok-val (vimp/vlt-rk1-generate rng))))
+         (rk-wrap (res/ok-val (vhw/vlt-hw-rk1-wrap-vmk uuid 1 rk-str vmk32 rng)))
+         (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "trackc-hw-ed"))))
+         (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 uuid "vault.alien.local" "cred-tc-1"
+                           (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "TrackCPass!9" (cr/sha256 "prf-tc") vmk32 64 1 1 t rng)))
+         ;; Lossless v1->v2 migration + full AOSVLT2 seal/open + outer header_tag tamper rejection!
+         (v1-blob "AOSVLT1-MIGRATED-PAYLOAD-BYTES-0123456789")
+         (img1 (res/ok-val (vs2/vlt-v2-migrate-v1-to-v2 vmk-slot v1-blob uuid 1 rk-wrap rng)))
+         (meta2 (vs2/make-vaultv2meta t (list f0) rk-wrap))
+         (ext2 (vs2/make-vaultv2extsummary 3 t t nil 7 12345 2 (cr/sha256 "sync-dig-2")))
+         (img2 (res/ok-val (vs2/vlt-v2-seal-image vmk-slot uuid 2 meta2 v1-blob ext2 rng)))
+         ;; Tamper 1 byte in v2_hdr_unwrapped (offset 84 = hw_required flag!) -> header_tag MUST fail closed!
+         (img2-tamp-hdr (cat (sub img2 0 84) (bytes-byte (fxxor (byte img2 84) 1)) (sub img2 85 (len img2))))
+         ;; Tamper last byte (v2_ext_ct) -> header_tag/AEAD MUST fail closed!
+         (img2-tamp-ext (cat (sub img2 0 (fx- (len img2) 1)) (bytes-byte (fxxor (byte img2 (fx- (len img2) 1)) 1))))
+         (open2 (res/ok-val (vs2/vlt-v2-open-image vmk-slot img2)))
+         (be0 (vs2/vlt-v2-backend-empty))
+         (be1 (res/ok-val (vs2/vlt-v2-commit-ab be0 img1)))
+         (be2 (res/ok-val (vs2/vlt-v2-commit-ab be1 img2)))
+         (be2-unc (vs2/vlt-v2-mark-uncertain be2))
+         (loaded2 (res/ok-val (vs2/vlt-v2-load-verified be2)))
+         (_wv (cs/gcm-siv256-slot-key-wipe! vmk-slot))
+         (t1 (chk t0 (and (res/ok-p (vs2/vlt-v2-open-image (res/ok-val (cs/gcm-siv256-slot-key vmk32)) img1))
+                          (equal (vs2/vaultv2image-v1-blob (car open2)) v1-blob)
+                          (vs2/vaultv2meta-hw-required (vs2/vaultv2image-meta (car open2)))
+                          (fx= (vs2/vaultv2extsummary-min-sync-epoch (cdr open2)) 3)
+                          (fx= (vs2/vaultv2extsummary-own-seq (cdr open2)) 7)
+                          (res/err-p (vs2/vlt-v2-open-image (res/ok-val (cs/gcm-siv256-slot-key vmk32)) img2-tamp-hdr))
+                          (res/err-p (vs2/vlt-v2-open-image (res/ok-val (cs/gcm-siv256-slot-key vmk32)) img2-tamp-ext))
+                          (res/err-p (vs2/vlt-v2-commit-ab be2 img1))
+                          (res/err-p (vs2/vlt-v2-commit-ab be2-unc img2))
+                          (cr/ct-eq loaded2 img2))
+                  "Track C AOSVLT2 Store: v1->v2 migration, outer header_tag tamper block, A/B anti-rollback & STORE-UNCERTAIN OK"))
+         ;; Adversarial Dumb Relay (dom=22, 0 plaintext leak, reorder + duplicate + ciphertext tamper + convergence!)
+         (dev-a "device-A-0000001") (dev-b "device-B-0000002")
+         (ed-a (cr/sha256 "tc-ed-a")) (x-a (cr/sha256 "tc-x-a"))
+         (ed-b (cr/sha256 "tc-ed-b")) (x-b (cr/sha256 "tc-x-b"))
+         (ep-a (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ed-a)))))
+         (ep-b (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ed-b)))))
+         (xp-a (res/ok-val (cr/x25519-base x-a))) (xp-b (res/ok-val (cr/x25519-base x-b)))
+         (sa0 (res/ok-val (vsy/vlt-sync-genesis uuid dev-a ed-a x-a 192 rng)))
+         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000))
+         (pr1 (res/ok-val (vsy/vlt-sync-propose-epoch-ctrl sa0
+                            (list (vsy/make-vaultsyncmember dev-a ep-a xp-a t 96 0)
+                                  (vsy/make-vaultsyncmember dev-b ep-b xp-b t 96 0)) 19 nil t rcpt 1000 rng)))
+         (sa1 (car pr1))
+         (sb1 (res/ok-val (vsy/vlt-sync-apply-epoch-ctrl (res/ok-val (vsy/vlt-sync-join-pending-peer sa0 dev-b ed-b x-b)) (cdr pr1) nil rng)))
+         (e1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 2000
+               0 0 0 0 0 0 0 0 0 "Bank" "alice@bank.example" "https://bank.example" "/login" "" "" "" "SuperSecretRelay#9"))
+         (e2 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 2100
+               0 0 0 0 0 0 0 0 0 "Mail" "bob@mail.example" "https://mail.example" "/auth" "" "" "" "SecondSecret!42"))
+         (em1 (res/ok-val (vsy/vlt-sync-emit-upsert sa1 "uid-relay-000001" e1 2000 rng)))
+         (em2 (res/ok-val (vsy/vlt-sync-emit-upsert (car em1) "uid-relay-000002" e2 2100 rng)))
+         (em3 (res/ok-val (vsy/vlt-sync-emit-upsert sb1 "uid-relay-000003" e2 2200 rng)))
+         (sa2 (car em2)) (sb2 (car em3))
+         (r0 (vrl/vlt-relay-empty))
+         (r1 (res/ok-val (vrl/vlt-relay-push-frame r0 (cdr em1))))
+         (r2 (res/ok-val (vrl/vlt-relay-push-frame r1 (cdr em2))))
+         (r3 (res/ok-val (vrl/vlt-relay-push-frame r2 (cdr em3))))
+         ;; Verify ZERO plaintext ever hits the relay wire!
+         (zero-leak (and (not (vrl/vlt-relay-contains-plaintext-p r3 "SuperSecretRelay#9"))
+                         (not (vrl/vlt-relay-contains-plaintext-p r3 "SecondSecret!42"))
+                         (not (vrl/vlt-relay-contains-plaintext-p r3 "alice@bank.example"))))
+         ;; Hostile relay: duplicate all, reverse order (seq=2 before seq=1!), tamper 1 copy & inject forged blob!
+         (r-hostile (vrl/vlt-relay-push-raw
+                      (vrl/vlt-relay-tamper-first-ct (vrl/vlt-relay-reverse-blobs (vrl/vlt-relay-duplicate-all r3)))
+                      "AOSRLY1-FORGED-GARBAGE-BLOB"))
+         (dr-a (vrl/vlt-relay-drain-into r-hostile sa2 2500))
+         (dr-b (vrl/vlt-relay-drain-into r-hostile sb2 2500))
+         (t2 (chk t1 (and zero-leak
+                          (fx= (car (cdr dr-a)) 1) (fx> (cdr (cdr dr-a)) 0)
+                          (fx= (car (cdr dr-b)) 2) (fx> (cdr (cdr dr-b)) 0)
+                          (cr/ct-eq (vsy/vlt-sync-state-digest (car dr-a))
+                                    (vsy/vlt-sync-state-digest (car dr-b))))
+                  "Track C Adversarial Dumb Relay: 0 plaintext leak, reorder/duplicate/tamper/forged rejected & byte-exact convergence OK")))
+    t2))
+
 (def- has-flag-p ((args (list str)) (f str)) -> bool
   (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
 
@@ -435,8 +523,9 @@
          (t3 (run-v2-import-export-tests t2))
          (t4 (run-v2-hw-uv-and-interop-tests t3))
          (t5 (run-v2-sync-tests t4))
-         (pass (car t5))
-         (fail (cdr t5)))
+         (t6 (run-v2-store-and-relay-tests t5))
+         (pass (car t6))
+         (fail (cdr t6)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
