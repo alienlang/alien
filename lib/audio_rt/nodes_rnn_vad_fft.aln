@@ -8,7 +8,11 @@
   (export
     fft480-const-regions fft480-const-inits
     emit-rfft480
-    fft480-test-program)
+    fft480-test-program
+    fft960-const-regions fft960-const-inits fft960-qcos-vals
+    emit-unpack-fft960-tables
+    emit-cfft480 emit-rfft960 emit-irfft960
+    fft960-test-program fft960-roundtrip-program)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
@@ -360,4 +364,543 @@
       (sc/program-build kern 480 nil nil nil nil
                         (list (list (sc/WireIn 0)) nil)
                         (list (sc/WireOut 1 0))
-                        nil (fft480-const-inits "f480") nil))))
+                        nil (fft480-const-inits "f480") nil)))
+
+  ;; ---- 960-pt Real Forward & Inverse FFT via 480 = 4 * 4 * 2 * 3 * 5 Complex DIT FFT ----
+
+  ;; Mixed-radix `(4, 4, 2, 3, 5)` DIT digit-reversal source index for output position `idx` in `0..479`.
+  (def- perm480-at ((idx i64)) -> i64
+    (let* ((n0 (fxand idx 3))
+           (t1 (fxshr idx 2))
+           (n1 (fxand t1 3))
+           (t2 (fxshr t1 2))
+           (n2 (fxand t2 1))
+           (t3 (fxshr t2 1))
+           (n3 (fxmod t3 3))
+           (n4 (fx/ t3 3)))
+      (fx+ n4 (fx* 5 (fx+ n3 (fx* 3 (fx+ n2 (fx* 2 (fx+ n1 (fx* 4 n0))))))))))
+
+  ;; Build `EI32` 480-entry mixed-radix permutation table.
+  (def- perm480-loop ((i i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i 480)
+      (reverse acc)
+      (perm480-loop (fx+ i 1) (cons (ev/VI (perm480-at i)) acc))))
+
+  ;; Build flat 952-float twiddle table for 480-pt stages `(q=4,r=4)`, `(q=16,r=2)`, `(q=32,r=3)`, `(q=96,r=5)`.
+  (def- tw480-values () -> (list ev/Val)
+    (let* ((a1 (tw-radix-loop 1 4 4 (f64/ (two-pi) 16.0) nil))
+           (a2 (tw-radix-loop 1 2 16 (f64/ (two-pi) 32.0) a1))
+           (a3 (tw-radix-loop 1 3 32 (f64/ (two-pi) 96.0) a2))
+           (a4 (tw-radix-loop 1 5 96 (f64/ (two-pi) 480.0) a3)))
+      (reverse a4)))
+
+  ;; Build 480-float real-unpack twiddle table: `cos(2*pi*k/960)` (`0..239`) then `sin(2*pi*k/960)` (`240..479`).
+  (def- unp960-values () -> (list ev/Val)
+    (let* ((step (f64/ (two-pi) 960.0))
+           (a1 (tw-vec-loop 0 240 step nil nil))
+           (a2 (tw-vec-loop 0 240 step t a1)))
+      (reverse a2)))
+
+  ;; Build 241-float quarter-wave cosine table `cos(2*pi*m/960)` for `m = 0..240` (`964 B`).
+  (def fft960-qcos-vals () -> (list ev/Val)
+    (reverse (tw-vec-loop 0 241 (f64/ (two-pi) 960.0) nil nil)))
+
+  ;; `KConst` region declarations (`<pfx>_perm`, `<pfx>_tw`, `<pfx>_unp`) for standalone 960-pt real FFT.
+  (def fft960-const-regions ((pfx str)) -> (list ir/Region)
+    (list (ir/make-region (cat pfx "_perm") (ir/EI32) 480 16 (ir/KConst) "")
+          (ir/make-region (cat pfx "_tw") (ir/EF32) 952 16 (ir/KConst) "")
+          (ir/make-region (cat pfx "_unp") (ir/EF32) 480 16 (ir/KConst) "")))
+
+  ;; `ConstInit` payloads matching `fft960-const-regions`.
+  (def fft960-const-inits ((pfx str)) -> (list sc/ConstInit)
+    (list (sc/make-constinit (cat pfx "_perm") (perm480-loop 0 nil))
+          (sc/make-constinit (cat pfx "_tw") (tw480-values))
+          (sc/make-constinit (cat pfx "_unp") (unp960-values))))
+
+  ;; Evaluate `cos` or `sin` of `2*pi*ang/960` (`ang` in `0..959`) from 241-float `qcos-rn` and store at `dst-rn[dst-ix]`.
+  (def- emit-qcos960-store ((qcos-rn str) (dst-rn str) (dst-ix ir/IExpr) (ang-var str) (is-sin bool)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (k (lambda ((n i64)) (ir/XInt i32 n))))
+      (if is-sin
+        (list
+          (ir/SLet "sneg" (ir/TMask) (ir/XICmp (ir/ILeS) i32 (k 480) (ir/XVar ang-var)))
+          (ir/SLet "sa" i32 (ir/XSelect i32 (ir/XVar "sneg")
+                                        (ir/XIBin (ir/ISubW) i32 (ir/XVar ang-var) (k 480))
+                                        (ir/XVar ang-var)))
+          (ir/SLet "six" i32 (ir/XSelect i32 (ir/XICmp (ir/ILeS) i32 (ir/XVar "sa") (k 240))
+                                         (ir/XIBin (ir/ISubW) i32 (k 240) (ir/XVar "sa"))
+                                         (ir/XIBin (ir/ISubW) i32 (ir/XVar "sa") (k 240))))
+          (ir/SLet "sv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 240 (ir/IVar "six"))))
+          (ir/SStore f32 dst-rn dst-ix
+                     (ir/XFUn (ir/FFlush) f32
+                              (ir/XGuard f32 (ir/XSelect f32 (ir/XVar "sneg")
+                                                         (ir/XFUn (ir/FNeg) f32 (ir/XVar "sv0"))
+                                                         (ir/XVar "sv0"))
+                                         (kf32 0.0)))))
+        (list
+          (ir/SLet "cb" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar ang-var) (k 480))
+                                        (ir/XVar ang-var)
+                                        (ir/XIBin (ir/ISubW) i32 (k 960) (ir/XVar ang-var))))
+          (ir/SLet "cneg" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (k 240) (ir/XVar "cb")))
+          (ir/SLet "cix" i32 (ir/XSelect i32 (ir/XVar "cneg")
+                                         (ir/XIBin (ir/ISubW) i32 (k 480) (ir/XVar "cb"))
+                                         (ir/XVar "cb")))
+          (ir/SLet "cv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 240 (ir/IVar "cix"))))
+          (ir/SStore f32 dst-rn dst-ix
+                     (ir/XFUn (ir/FFlush) f32
+                              (ir/XGuard f32 (ir/XSelect f32 (ir/XVar "cneg")
+                                                         (ir/XFUn (ir/FNeg) f32 (ir/XVar "cv0"))
+                                                         (ir/XVar "cv0"))
+                                         (kf32 0.0))))))))
+
+  ;; Emit unpack loop for one radix-`r` stage (`q` butterflies, base angle step `step960` in units of `2*pi/960`)
+  ;; writing into `tw-rn` starting at `off`.
+  (def- emit-unpack-tw960-stage ((qcos-rn str) (tw-rn str) (off i64) (r i64) (q i64) (step960 i64)) -> ir/Stmt
+    (let* ((i32 (ir/TI32)) (k (lambda ((n i64)) (ir/XInt i32 n)))
+           (k-1 (fx- r 1)))
+      (ir/SFor "tk" k-1
+        (list
+          (ir/SLet "tang" i32 (k 0))
+          (ir/SLet "tstp" i32 (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "tk")) (k 1)) (k step960)))
+          (ir/SFor "tj" q
+            (let* ((c-ix (ir/IAdd (ir/IAdd (ir/IConst off) (ir/IMulc (fx* 2 q) (ir/IVar "tk"))) (ir/IVar "tj")))
+                   (s-ix (ir/IAdd c-ix (ir/IConst q))))
+              (append (emit-qcos960-store qcos-rn tw-rn c-ix "tang" nil)
+                (append (emit-qcos960-store qcos-rn tw-rn s-ix "tang" t)
+                  (list
+                    (ir/SLet "ta1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "tang") (ir/XVar "tstp")))
+                    (ir/SSet "tang" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "ta1") (k 960))
+                                                (ir/XVar "ta1") (ir/XIBin (ir/ISubW) i32 (ir/XVar "ta1") (k 960)))))))))))))
+
+  ;; Unpack `perm480[480]`, `tw480[952]`, and `unp960[480]` into `KState` from 241-float `qcos-rn` on frame 0.
+  (def emit-unpack-fft960-tables ((qcos-rn str) (pfx str)) -> (list ir/Stmt)
+    (let* ((i32 (ir/TI32)) (k (lambda ((n i64)) (ir/XInt i32 n)))
+           (perm-rn (cat pfx "_perm")) (tw-rn (cat pfx "_tw")) (unp-rn (cat pfx "_unp")))
+      (list
+        (ir/SLet "p0" i32 (k 0)) (ir/SLet "p1" i32 (k 0)) (ir/SLet "p2" i32 (k 0))
+        (ir/SLet "p3" i32 (k 0)) (ir/SLet "p4" i32 (k 0))
+        (ir/SFor "pi" 480
+          (list
+            (ir/SStore i32 perm-rn (ir/IVar "pi")
+                       (ir/XIBin (ir/IAddW) i32 (ir/XVar "p4")
+                                 (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IMulW) i32 (k 5) (ir/XVar "p3"))
+                                           (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IMulW) i32 (k 15) (ir/XVar "p2"))
+                                                     (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IMulW) i32 (k 30) (ir/XVar "p1"))
+                                                               (ir/XIBin (ir/IMulW) i32 (k 120) (ir/XVar "p0")))))))
+            (ir/SSet "p0" (ir/XIBin (ir/IAddW) i32 (ir/XVar "p0") (k 1)))
+            (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "p0") (k 4))
+              (list
+                (ir/SSet "p0" (k 0))
+                (ir/SSet "p1" (ir/XIBin (ir/IAddW) i32 (ir/XVar "p1") (k 1)))
+                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "p1") (k 4))
+                  (list
+                    (ir/SSet "p1" (k 0))
+                    (ir/SSet "p2" (ir/XIBin (ir/IAddW) i32 (ir/XVar "p2") (k 1)))
+                    (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "p2") (k 2))
+                      (list
+                        (ir/SSet "p2" (k 0))
+                        (ir/SSet "p3" (ir/XIBin (ir/IAddW) i32 (ir/XVar "p3") (k 1)))
+                        (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "p3") (k 3))
+                          (list (ir/SSet "p3" (k 0))
+                                (ir/SSet "p4" (ir/XIBin (ir/IAddW) i32 (ir/XVar "p4") (k 1))))
+                          nil))
+                      nil))
+                  nil))
+              nil)))
+        (emit-unpack-tw960-stage qcos-rn tw-rn 0 4 4 60)
+        (emit-unpack-tw960-stage qcos-rn tw-rn 24 2 16 30)
+        (emit-unpack-tw960-stage qcos-rn tw-rn 56 3 32 10)
+        (emit-unpack-tw960-stage qcos-rn tw-rn 184 5 96 2)
+        (ir/SFor "uk" 240
+          (list
+            (ir/SStore (ir/TF32) unp-rn (ir/IVar "uk")
+                       (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XLoad (ir/TF32) qcos-rn (ir/IVar "uk")) (kf32 0.0))))
+            (ir/SStore (ir/TF32) unp-rn (ir/IAdd (ir/IConst 240) (ir/IVar "uk"))
+                       (ir/XFUn (ir/FFlush) (ir/TF32)
+                                (ir/XGuard (ir/TF32)
+                                           (ir/XLoad (ir/TF32) qcos-rn (ir/IAdd (ir/IConst 240) (ir/IMulc -1 (ir/IVar "uk"))))
+                                           (kf32 0.0)))))))))
+
+  ;; Stage 0 (480-pt): `q = 1` radix-4 (120 groups, zero twiddles).
+  (def- emit-480-s0-r4 ((re-rn str) (im-rn str)) -> ir/Stmt
+    (let* ((f32 (ir/TF32))
+           (b (ir/IMulc 4 (ir/IVar "g")))
+           (i0 b) (i1 (ir/IAdd b (ir/IConst 1)))
+           (i2 (ir/IAdd b (ir/IConst 2))) (i3 (ir/IAdd b (ir/IConst 3))))
+      (ir/SFor "g" 120
+        (append
+          (list
+            (ir/SLet "t0r" f32 (ir/XLoad f32 re-rn i0)) (ir/SLet "t0m" f32 (ir/XLoad f32 im-rn i0))
+            (ir/SLet "t1r" f32 (ir/XLoad f32 re-rn i1)) (ir/SLet "t1m" f32 (ir/XLoad f32 im-rn i1))
+            (ir/SLet "t2r" f32 (ir/XLoad f32 re-rn i2)) (ir/SLet "t2m" f32 (ir/XLoad f32 im-rn i2))
+            (ir/SLet "t3r" f32 (ir/XLoad f32 re-rn i3)) (ir/SLet "t3m" f32 (ir/XLoad f32 im-rn i3)))
+          (emit-r4-finish f32 re-rn im-rn i0 i1 i2 i3)))))
+
+  ;; Stage 1 (480-pt): `q = 4` radix-4 SIMD128 (30 groups x 1 `TF32x4`, twiddle offset 0).
+  (def- emit-480-s1-r4 ((fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4))
+           (i0 (ir/IMulc 16 (ir/IVar "g")))
+           (i1 (ir/IAdd i0 (ir/IConst 4)))
+           (i2 (ir/IAdd i0 (ir/IConst 8)))
+           (i3 (ir/IAdd i0 (ir/IConst 12))))
+      (ir/SFor "g" 30
+        (append
+          (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0))
+                (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+          (append
+            (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1 (ir/IConst 0) (ir/IConst 4))
+            (append
+              (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2 (ir/IConst 8) (ir/IConst 12))
+              (append
+                (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3 (ir/IConst 16) (ir/IConst 20))
+                (emit-r4-finish v4 re-rn im-rn i0 i1 i2 i3))))))))
+
+  ;; Stage 2 (480-pt): `q = 16` radix-2 SIMD128 (15 groups x 4 `TF32x4`, twiddle offset 24).
+  (def- emit-480-s2-r2 ((fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4))
+           (j4 (ir/IMulc 4 (ir/IVar "jv")))
+           (i0 (ir/IAdd (ir/IMulc 32 (ir/IVar "g")) j4))
+           (i1 (ir/IAdd i0 (ir/IConst 16))))
+      (ir/SFor "g" 15
+        (list
+          (ir/SFor "jv" 4
+            (append
+              (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0))
+                    (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+              (append
+                (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                              (ir/IAdd (ir/IConst 24) j4) (ir/IAdd (ir/IConst 40) j4))
+                (list
+                  (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "t1r")))
+                  (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "t1m")))
+                  (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0r") (ir/XVar "t1r")))
+                  (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0m") (ir/XVar "t1m")))))))))))
+
+  ;; Stage 3 (480-pt): `q = 32` radix-3 SIMD128 (5 groups x 8 `TF32x4`, twiddle offset 56).
+  (def- emit-480-s3-r3 ((fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4))
+           (j4 (ir/IMulc 4 (ir/IVar "jv")))
+           (i0 (ir/IAdd (ir/IMulc 96 (ir/IVar "g")) j4))
+           (i1 (ir/IAdd i0 (ir/IConst 32)))
+           (i2 (ir/IAdd i0 (ir/IConst 64)))
+           (half (kf32x4 0.5))
+           (s3 (kf32x4 0.8660254037844386)))
+      (ir/SFor "g" 5
+        (list
+          (ir/SFor "jv" 8
+            (append
+              (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0))
+                    (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+              (append
+                (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                              (ir/IAdd (ir/IConst 56) j4) (ir/IAdd (ir/IConst 88) j4))
+                (append
+                  (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
+                                (ir/IAdd (ir/IConst 120) j4) (ir/IAdd (ir/IConst 152) j4))
+                  (list
+                    (ir/SLet "sr" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
+                    (ir/SLet "sm" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
+                    (ir/SLet "dr" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
+                    (ir/SLet "dm" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
+                    (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "sr")))
+                    (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "sm")))
+                    (ir/SLet "mr" v4 (fmac fused v4 t half (ir/XVar "sr") (ir/XVar "t0r")))
+                    (ir/SLet "mm" v4 (fmac fused v4 t half (ir/XVar "sm") (ir/XVar "t0m")))
+                    (ir/SLet "qr" v4 (ir/XFBin (ir/FMul) v4 s3 (ir/XVar "dm")))
+                    (ir/SLet "qm" v4 (ir/XFBin (ir/FMul) v4 s3 (ir/XVar "dr")))
+                    (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FAdd) v4 (ir/XVar "mr") (ir/XVar "qr")))
+                    (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "mm") (ir/XVar "qm")))
+                    (ir/SStore v4 re-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "mr") (ir/XVar "qr")))
+                    (ir/SStore v4 im-rn i2 (ir/XFBin (ir/FAdd) v4 (ir/XVar "mm") (ir/XVar "qm"))))))))))))
+
+  ;; Stage 4 (480-pt): `q = 96` radix-5 SIMD128 (1 group x 24 `TF32x4`, twiddle offset 184).
+  (def- emit-480-s4-r5 ((fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4))
+           (j4 (ir/IMulc 4 (ir/IVar "jv")))
+           (i0 j4)
+           (i1 (ir/IAdd j4 (ir/IConst 96)))
+           (i2 (ir/IAdd j4 (ir/IConst 192)))
+           (i3 (ir/IAdd j4 (ir/IConst 288)))
+           (i4 (ir/IAdd j4 (ir/IConst 384)))
+           (c51 (kf32x4 0.30901699437494742))
+           (s51 (kf32x4 0.95105651629515357))
+           (c52 (kf32x4 -0.80901699437494742))
+           (s52 (kf32x4 0.58778525229247313)))
+      (ir/SFor "jv" 24
+        (append
+          (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0))
+                (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+          (append
+            (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                          (ir/IAdd (ir/IConst 184) j4) (ir/IAdd (ir/IConst 280) j4))
+            (append
+              (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
+                            (ir/IAdd (ir/IConst 376) j4) (ir/IAdd (ir/IConst 472) j4))
+              (append
+                (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3
+                              (ir/IAdd (ir/IConst 568) j4) (ir/IAdd (ir/IConst 664) j4))
+                (append
+                  (emit-cmul-v4 fused "4" re-rn im-rn tw-rn i4
+                                (ir/IAdd (ir/IConst 760) j4) (ir/IAdd (ir/IConst 856) j4))
+                  (list
+                    (ir/SLet "u1r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
+                    (ir/SLet "u1m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
+                    (ir/SLet "u2r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
+                    (ir/SLet "u2m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
+                    (ir/SLet "u3r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
+                    (ir/SLet "u3m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
+                    (ir/SLet "u4r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
+                    (ir/SLet "u4m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
+                    (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r")
+                                                     (ir/XFBin (ir/FAdd) v4 (ir/XVar "u1r") (ir/XVar "u2r"))))
+                    (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m")
+                                                     (ir/XFBin (ir/FAdd) v4 (ir/XVar "u1m") (ir/XVar "u2m"))))
+                    (ir/SLet "m1r" v4 (fmac fused v4 nil c52 (ir/XVar "u2r")
+                                            (fmac fused v4 nil c51 (ir/XVar "u1r") (ir/XVar "t0r"))))
+                    (ir/SLet "m1m" v4 (fmac fused v4 nil c52 (ir/XVar "u2m")
+                                            (fmac fused v4 nil c51 (ir/XVar "u1m") (ir/XVar "t0m"))))
+                    (ir/SLet "m2r" v4 (fmac fused v4 nil c51 (ir/XVar "u2r")
+                                            (fmac fused v4 nil c52 (ir/XVar "u1r") (ir/XVar "t0r"))))
+                    (ir/SLet "m2m" v4 (fmac fused v4 nil c51 (ir/XVar "u2m")
+                                            (fmac fused v4 nil c52 (ir/XVar "u1m") (ir/XVar "t0m"))))
+                    (ir/SLet "n1r" v4 (fmac fused v4 nil s52 (ir/XVar "u4r") (ir/XFBin (ir/FMul) v4 s51 (ir/XVar "u3r"))))
+                    (ir/SLet "n1m" v4 (fmac fused v4 nil s52 (ir/XVar "u4m") (ir/XFBin (ir/FMul) v4 s51 (ir/XVar "u3m"))))
+                    (ir/SLet "n2r" v4 (fmac fused v4 t s51 (ir/XVar "u4r") (ir/XFBin (ir/FMul) v4 s52 (ir/XVar "u3r"))))
+                    (ir/SLet "n2m" v4 (fmac fused v4 t s51 (ir/XVar "u4m") (ir/XFBin (ir/FMul) v4 s52 (ir/XVar "u3m"))))
+                    (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m1r") (ir/XVar "n1m")))
+                    (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "m1m") (ir/XVar "n1r")))
+                    (ir/SStore v4 re-rn i4 (ir/XFBin (ir/FSub) v4 (ir/XVar "m1r") (ir/XVar "n1m")))
+                    (ir/SStore v4 im-rn i4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m1m") (ir/XVar "n1r")))
+                    (ir/SStore v4 re-rn i2 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2r") (ir/XVar "n2m")))
+                    (ir/SStore v4 im-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "m2m") (ir/XVar "n2r")))
+                    (ir/SStore v4 re-rn i3 (ir/XFBin (ir/FSub) v4 (ir/XVar "m2r") (ir/XVar "n2m")))
+                    (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2m") (ir/XVar "n2r"))))))))))))
+
+  ;; Emit in-place unscaled 480-pt complex DIT FFT stages (`4 * 4 * 2 * 3 * 5`) on digit-reversed `re-rn`/`im-rn`.
+  (def emit-cfft480 ((fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> (list ir/Stmt)
+    (list
+      (emit-480-s0-r4 re-rn im-rn)
+      (emit-480-s1-r4 fused re-rn im-rn tw-rn)
+      (emit-480-s2-r2 fused re-rn im-rn tw-rn)
+      (emit-480-s3-r3 fused re-rn im-rn tw-rn)
+      (emit-480-s4-r5 fused re-rn im-rn tw-rn)))
+
+  ;; Unpack 480-pt complex spectrum (`re-rn`, `im-rn`) into `1/960`-scaled `481` unique bins `out-re[0..480]`/`out-im[0..480]`.
+  (def- emit-real-unpack960 ((fused bool) (unp-rn str) (re-rn str) (im-rn str) (out-re str) (out-im str))
+      -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (s960 (kf32 (f64/ 1.0 960.0)))
+           (h960 (kf32 (f64/ 0.5 960.0)))
+           (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
+           (mk (ir/IAdd (ir/IConst 479) (ir/IMulc -1 (ir/IVar "k0")))))
+      (list
+        (ir/SLet "z0r" f32 (ir/XLoad f32 re-rn (ir/IConst 0)))
+        (ir/SLet "z0m" f32 (ir/XLoad f32 im-rn (ir/IConst 0)))
+        (ir/SStore f32 out-re (ir/IConst 0)
+                   (ir/XFBin (ir/FMul) f32 s960 (ir/XFBin (ir/FAdd) f32 (ir/XVar "z0r") (ir/XVar "z0m"))))
+        (ir/SStore f32 out-im (ir/IConst 0) (kf32 0.0))
+        (ir/SStore f32 out-re (ir/IConst 480)
+                   (ir/XFBin (ir/FMul) f32 s960 (ir/XFBin (ir/FSub) f32 (ir/XVar "z0r") (ir/XVar "z0m"))))
+        (ir/SStore f32 out-im (ir/IConst 480) (kf32 0.0))
+        (ir/SStore f32 out-re (ir/IConst 240) (ir/XFBin (ir/FMul) f32 s960 (ir/XLoad f32 re-rn (ir/IConst 240))))
+        (ir/SStore f32 out-im (ir/IConst 240)
+                   (ir/XFUn (ir/FNeg) f32 (ir/XFBin (ir/FMul) f32 s960 (ir/XLoad f32 im-rn (ir/IConst 240)))))
+        (ir/SFor "k0" 239
+          (list
+            (ir/SLet "ar" f32 (ir/XLoad f32 re-rn k))
+            (ir/SLet "am" f32 (ir/XLoad f32 im-rn k))
+            (ir/SLet "br" f32 (ir/XLoad f32 re-rn mk))
+            (ir/SLet "bm" f32 (ir/XLoad f32 im-rn mk))
+            (ir/SLet "er" f32 (ir/XFBin (ir/FMul) f32 h960 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ar") (ir/XVar "br"))))
+            (ir/SLet "em" f32 (ir/XFBin (ir/FMul) f32 h960 (ir/XFBin (ir/FSub) f32 (ir/XVar "am") (ir/XVar "bm"))))
+            (ir/SLet "orv" f32 (ir/XFBin (ir/FMul) f32 h960 (ir/XFBin (ir/FAdd) f32 (ir/XVar "am") (ir/XVar "bm"))))
+            (ir/SLet "omv" f32 (ir/XFBin (ir/FMul) f32 h960 (ir/XFBin (ir/FSub) f32 (ir/XVar "br") (ir/XVar "ar"))))
+            (ir/SLet "ck" f32 (ir/XLoad f32 unp-rn k))
+            (ir/SLet "sk" f32 (ir/XLoad f32 unp-rn (ir/IAdd (ir/IConst 240) k)))
+            (ir/SLet "tr" f32 (fmac fused f32 nil (ir/XVar "sk") (ir/XVar "omv")
+                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "ck") (ir/XVar "orv"))))
+            (ir/SLet "tm" f32 (fmac fused f32 t (ir/XVar "sk") (ir/XVar "orv")
+                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "ck") (ir/XVar "omv"))))
+            (ir/SStore f32 out-re k (ir/XFBin (ir/FAdd) f32 (ir/XVar "er") (ir/XVar "tr")))
+            (ir/SStore f32 out-im k (ir/XFBin (ir/FAdd) f32 (ir/XVar "em") (ir/XVar "tm")))
+            (ir/SStore f32 out-re mk (ir/XFBin (ir/FSub) f32 (ir/XVar "er") (ir/XVar "tr")))
+            (ir/SStore f32 out-im mk (ir/XFBin (ir/FSub) f32 (ir/XVar "tm") (ir/XVar "em"))))))))
+
+  ;; Emit complete `1/960`-scaled 960-pt real forward FFT: reads `in-rn[0..959]`, uses 480-float scratch
+  ;; `re-rn`/`im-rn`, and writes `481` unique complex bins to `out-re[0..480]`/`out-im[0..480]`.
+  (def emit-rfft960 ((fused bool) (pfx str) (in-rn str) (re-rn str) (im-rn str) (out-re str) (out-im str))
+      -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (perm-rn (cat pfx "_perm"))
+           (tw-rn (cat pfx "_tw"))
+           (unp-rn (cat pfx "_unp"))
+           (pidx (ir/IClamp 0 479 (ir/IVar "p")))
+           (e-ix (ir/IMulc 2 pidx))
+           (o-ix (ir/IAdd e-ix (ir/IConst 1))))
+      (list
+        (ir/SFor "r960" 1
+          (append
+            (cons
+              (ir/SFor "i" 480
+                (list
+                  (ir/SLet "p" i32 (ir/XLoad i32 perm-rn (ir/IVar "i")))
+                  (ir/SStore f32 re-rn (ir/IVar "i") (ir/XGuard f32 (ir/XLoad f32 in-rn e-ix) (kf32 0.0)))
+                  (ir/SStore f32 im-rn (ir/IVar "i") (ir/XGuard f32 (ir/XLoad f32 in-rn o-ix) (kf32 0.0)))))
+              (emit-cfft480 fused re-rn im-rn tw-rn))
+            (emit-real-unpack960 fused unp-rn re-rn im-rn out-re out-im))))))
+
+  ;; Inverse real pre-butterfly: packs `481` bins `in-re`/`in-im` into `2 * conj(Z[0..479])` in `zre-rn`/`zim-rn`
+  ;; so running forward `emit-cfft480` + `(re, -im)` unpack yields exact `960x`-matched inverse real samples.
+  (def- emit-real-pack960 ((fused bool) (unp-rn str) (in-re str) (in-im str) (zre-rn str) (zim-rn str))
+      -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
+           (mk (ir/IAdd (ir/IConst 479) (ir/IMulc -1 (ir/IVar "k0")))))
+      (list
+        (ir/SLet "x0r" f32 (ir/XGuard f32 (ir/XLoad f32 in-re (ir/IConst 0)) (kf32 0.0)))
+        (ir/SLet "xnr" f32 (ir/XGuard f32 (ir/XLoad f32 in-re (ir/IConst 480)) (kf32 0.0)))
+        (ir/SStore f32 zre-rn (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0r") (ir/XVar "xnr")))
+        (ir/SStore f32 zim-rn (ir/IConst 0) (ir/XFBin (ir/FSub) f32 (ir/XVar "xnr") (ir/XVar "x0r")))
+        (ir/SStore f32 zre-rn (ir/IConst 240)
+                   (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XGuard f32 (ir/XLoad f32 in-re (ir/IConst 240)) (kf32 0.0))))
+        (ir/SStore f32 zim-rn (ir/IConst 240)
+                   (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XGuard f32 (ir/XLoad f32 in-im (ir/IConst 240)) (kf32 0.0))))
+        (ir/SFor "k0" 239
+          (list
+            (ir/SLet "ar" f32 (ir/XGuard f32 (ir/XLoad f32 in-re k) (kf32 0.0)))
+            (ir/SLet "am" f32 (ir/XGuard f32 (ir/XLoad f32 in-im k) (kf32 0.0)))
+            (ir/SLet "br" f32 (ir/XGuard f32 (ir/XLoad f32 in-re mk) (kf32 0.0)))
+            (ir/SLet "bm" f32 (ir/XGuard f32 (ir/XLoad f32 in-im mk) (kf32 0.0)))
+            (ir/SLet "sr" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ar") (ir/XVar "br")))
+            (ir/SLet "sm" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "am") (ir/XVar "bm")))
+            (ir/SLet "dr" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "ar") (ir/XVar "br")))
+            (ir/SLet "dm" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "am") (ir/XVar "bm")))
+            (ir/SLet "ck" f32 (ir/XLoad f32 unp-rn k))
+            (ir/SLet "sk" f32 (ir/XLoad f32 unp-rn (ir/IAdd (ir/IConst 240) k)))
+            (ir/SLet "pr" f32 (ir/XFUn (ir/FNeg) f32
+                                       (fmac fused f32 nil (ir/XVar "sk") (ir/XVar "dr")
+                                             (ir/XFBin (ir/FMul) f32 (ir/XVar "ck") (ir/XVar "dm")))))
+            (ir/SLet "pm" f32 (fmac fused f32 t (ir/XVar "sk") (ir/XVar "dm")
+                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "ck") (ir/XVar "dr"))))
+            (ir/SStore f32 zre-rn k (ir/XFBin (ir/FAdd) f32 (ir/XVar "sr") (ir/XVar "pr")))
+            (ir/SStore f32 zim-rn k (ir/XFUn (ir/FNeg) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm") (ir/XVar "pm"))))
+            (ir/SStore f32 zre-rn mk (ir/XFBin (ir/FSub) f32 (ir/XVar "sr") (ir/XVar "pr")))
+            (ir/SStore f32 zim-rn mk (ir/XFBin (ir/FSub) f32 (ir/XVar "sm") (ir/XVar "pm"))))))))
+
+  ;; Emit complete `960x`-matched inverse real FFT: reads `481` complex bins `in-re`/`in-im`, uses 480-float
+  ;; scratch `zre-rn`/`zim-rn`/`re-rn`/`im-rn`, and writes `960` time-domain samples to `out-rn[0..959]`.
+  (def emit-irfft960 ((fused bool) (pfx str) (in-re str) (in-im str)
+                      (zre-rn str) (zim-rn str) (re-rn str) (im-rn str) (out-rn str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (perm-rn (cat pfx "_perm"))
+           (tw-rn (cat pfx "_tw"))
+           (unp-rn (cat pfx "_unp"))
+           (pidx (ir/IClamp 0 479 (ir/IVar "p")))
+           (i2 (ir/IMulc 2 (ir/IVar "i"))))
+      (list
+        (ir/SFor "ir960" 1
+          (append
+            (emit-real-pack960 fused unp-rn in-re in-im zre-rn zim-rn)
+            (append
+              (cons
+                (ir/SFor "i" 480
+                  (list
+                    (ir/SLet "p" i32 (ir/XLoad i32 perm-rn (ir/IVar "i")))
+                    (ir/SStore f32 re-rn (ir/IVar "i") (ir/XLoad f32 zre-rn pidx))
+                    (ir/SStore f32 im-rn (ir/IVar "i") (ir/XLoad f32 zim-rn pidx))))
+                (emit-cfft480 fused re-rn im-rn tw-rn))
+              (list
+                (ir/SFor "i" 480
+                  (list
+                    (ir/SStore f32 out-rn i2 (ir/XLoad f32 re-rn (ir/IVar "i")))
+                    (ir/SStore f32 out-rn (ir/IAdd i2 (ir/IConst 1))
+                               (ir/XFUn (ir/FNeg) f32 (ir/XLoad f32 im-rn (ir/IVar "i")))))))))))))
+
+  ;; Standalone certified 960-pt real forward FFT test Program (`1 in -> 2 out` `[re, im]` over 481+479 slots,
+  ;; 960-frame `SKBlock`). Outputs `X_re[0..480]` on ch 0 and `X_im[0..480]` on ch 1 (0 for indices `481..959`).
+  (def fft960-test-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (kname (cat "adsp_rfft960" (if fused "_f" "_u")))
+           (regs (append (fft960-const-regions "f960")
+                         (list (ir/make-region "in_b" (ir/EF32) 960 16 (ir/KScratch) "fft")
+                               (ir/make-region "re" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "im" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "ore" (ir/EF32) 960 16 (ir/KState) "fft")
+                               (ir/make-region "oim" (ir/EF32) 960 16 (ir/KState) "fft")
+                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))
+           (blk-body
+             (append
+               (list (ir/SFor "i" 960
+                       (list (ir/SStore f32 "in_b" (ir/IVar "i")
+                                        (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))
+                             (ir/SStore f32 "ore" (ir/IVar "i") (kf32 0.0))
+                             (ir/SStore f32 "oim" (ir/IVar "i") (kf32 0.0)))))
+               (append (emit-rfft960 fused "f960" "in_b" "re" "im" "ore" "oim")
+                       (list (ir/SFor "i" 481
+                               (list (ir/SStore f32 "ore" (ir/IVar "i")
+                                                (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XLoad f32 "ore" (ir/IVar "i")) (kf32 0.0))))
+                                     (ir/SStore f32 "oim" (ir/IVar "i")
+                                                (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XLoad f32 "oim" (ir/IVar "i")) (kf32 0.0))))))
+                             (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))))
+           (fr-body
+             (list
+               (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
+               (ir/SOut 0 (ir/XLoad f32 "ore" (ir/IClamp 0 959 (ir/IVar "ri"))))
+               (ir/SOut 1 (ir/XLoad f32 "oim" (ir/IClamp 0 959 (ir/IVar "ri"))))
+               (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+               (ir/SStore i32 "rd_idx" (ir/IConst 0)
+                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 960))
+                                      (ir/XVar "rn") (ir/XInt i32 0)))))
+           (st-blk (ir/make-step "fft" (ir/SKBlock 960) 1 0 blk-body))
+           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 2 fr-body))
+           (kern (ir/make-kernel kname 960 1 2 (list 48000) 6 8 4 fused 33554432 regs (list st-blk st-fr))))
+      (sc/program-build kern 960 nil nil nil nil
+                        (list (list (sc/WireIn 0)) nil)
+                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
+                        nil (fft960-const-inits "f960") nil)))
+
+  ;; Standalone certified 960-pt unwindowed `forward -> inverse` round-trip identity Program (`1 in -> 1 out`, 960-fr).
+  (def fft960-roundtrip-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (kname (cat "adsp_rfft960_rt" (if fused "_f" "_u")))
+           (regs (append (fft960-const-regions "f960")
+                         (list (ir/make-region "in_b" (ir/EF32) 960 16 (ir/KScratch) "fft")
+                               (ir/make-region "re" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "im" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "zre" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "zim" (ir/EF32) 480 16 (ir/KScratch) "fft")
+                               (ir/make-region "xre" (ir/EF32) 484 16 (ir/KScratch) "fft")
+                               (ir/make-region "xim" (ir/EF32) 484 16 (ir/KScratch) "fft")
+                               (ir/make-region "out_b" (ir/EF32) 960 16 (ir/KState) "fft")
+                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))
+           (blk-body
+             (append
+               (list (ir/SFor "i" 960
+                       (list (ir/SStore f32 "in_b" (ir/IVar "i")
+                                        (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0)))))
+                     (ir/SFor "z" 121
+                       (list (ir/SStore (ir/TF32x4) "xre" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))
+                             (ir/SStore (ir/TF32x4) "xim" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))))
+                     (ir/SFor "z" 120
+                       (list (ir/SStore (ir/TF32x4) "zre" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))
+                             (ir/SStore (ir/TF32x4) "zim" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0)))))
+               (append (emit-rfft960 fused "f960" "in_b" "re" "im" "xre" "xim")
+                 (append (emit-irfft960 fused "f960" "xre" "xim" "zre" "zim" "re" "im" "in_b")
+                         (list (ir/SFor "i" 960
+                                 (list (ir/SStore f32 "out_b" (ir/IVar "i")
+                                                  (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XLoad f32 "in_b" (ir/IVar "i")) (kf32 0.0))))))
+                               (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0)))))))
+           (fr-body
+             (list
+               (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
+               (ir/SOut 0 (ir/XLoad f32 "out_b" (ir/IClamp 0 959 (ir/IVar "ri"))))
+               (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+               (ir/SStore i32 "rd_idx" (ir/IConst 0)
+                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 960))
+                                      (ir/XVar "rn") (ir/XInt i32 0)))))
+           (st-blk (ir/make-step "fft" (ir/SKBlock 960) 1 0 blk-body))
+           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 1 fr-body))
+           (kern (ir/make-kernel kname 960 1 1 (list 48000) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
+      (sc/program-build kern 960 nil nil nil nil
+                        (list (list (sc/WireIn 0)) nil)
+                        (list (sc/WireOut 1 0))
+                        nil (fft960-const-inits "f960") nil))))
