@@ -555,11 +555,13 @@
                      (and (staticrankspec-has-col rk)
                           (not (eq (sa/searchsegview-rank-desc v) (staticrankspec-desc rk)))))
                (values nil live-n sums)
-               (bind (ok seen-pks1 live-n1 sums1) (sa/mseg-reopen-stats att nf seen-pks live-n sums)
-                 (if (not ok)
-                   (values nil live-n sums)
-                   (reopen-segs-loop (cdr segs) nf rk next-seg-id (put seen-sids sid t)
-                                     seen-pks1 live-n1 sums1))))))
+               (if (and (null (cdr segs)) (fx= live-n 0))
+                 (sa/mseg-reopen-stats-single att nf)
+                 (bind (ok seen-pks1 live-n1 sums1) (sa/mseg-reopen-stats att nf seen-pks live-n sums)
+                   (if (not ok)
+                     (values nil live-n sums)
+                     (reopen-segs-loop (cdr segs) nf rk next-seg-id (put seen-sids sid t)
+                                       seen-pks1 live-n1 sums1)))))))
           (_
            (let* ((dvec (searchseg-docs sg)) (dtvec (searchseg-doc-terms sg)) (p2o (searchseg-pk-to-ord sg))
                   (tvec (searchseg-terms sg)) (pvec (searchseg-postings sg)) (del-m (searchseg-deleted sg))
@@ -1516,15 +1518,25 @@
           (cseg-slice-to-sds cs ords (fx+ i 1) hi acc cnt)
           (cseg-slice-to-sds cs ords (fx+ i 1) hi (cons (make-scoreddoc (cseg-doc-at cs ord) 0.0) acc) (fx+ cnt 1))))))
 
-  ;; Collect live DocEntries from a segment's ordinal list into zero-scored ScoredDocs (100% tail-recursive).
-  (def- seg-live-ords-to-sds ((sg SearchSeg) (ords (list i64)) (acc (list ScoredDoc)) (cnt i64))
+  ;; Collect up to k live DocEntries from a segment's pre-sorted static-rank ordinal list (stops at k; tail-rec).
+  (def- seg-live-ords-to-sds ((sg SearchSeg) (ords (list i64)) (k i64) (acc (list ScoredDoc)) (cnt i64))
+      -> (pair (list ScoredDoc) i64)
+    (if (or (null ords) (fx>= cnt k))
+      (cons acc cnt)
+      (let ((ord (car ords)))
+        (if (seg-ord-deleted-p sg ord)
+          (seg-live-ords-to-sds sg (cdr ords) k acc cnt)
+          (seg-live-ords-to-sds sg (cdr ords) k (cons (make-scoreddoc (seg-doc-at sg ord) 0.0) acc) (fx+ cnt 1))))))
+
+  ;; Collect ALL live DocEntries from a segment's unsorted ordinal list (used only on top-200 depletion fallback).
+  (def- seg-all-live-ords-to-sds ((sg SearchSeg) (ords (list i64)) (acc (list ScoredDoc)) (cnt i64))
       -> (pair (list ScoredDoc) i64)
     (if (null ords)
       (cons acc cnt)
       (let ((ord (car ords)))
         (if (seg-ord-deleted-p sg ord)
-          (seg-live-ords-to-sds sg (cdr ords) acc cnt)
-          (seg-live-ords-to-sds sg (cdr ords) (cons (make-scoreddoc (seg-doc-at sg ord) 0.0) acc) (fx+ cnt 1))))))
+          (seg-all-live-ords-to-sds sg (cdr ords) acc cnt)
+          (seg-all-live-ords-to-sds sg (cdr ords) (cons (make-scoreddoc (seg-doc-at sg ord) 0.0) acc) (fx+ cnt 1))))))
 
   ;; Collect top-k short-prefix matches across segments using pref12-top200 with automatic fallback to pref12-postings
   ;; whenever deletes deplete a segment's top-200 list below k while additional matches remain (section 7.6, tail-rec).
@@ -1538,13 +1550,13 @@
                   (top-ords (sa/search-seg-view-pref12-top200 v pref)))
              (if (null top-ords)
                (short-prefix-segs (cdr segs) pref k acc)
-               (let ((top-r (seg-live-ords-to-sds sg top-ords acc 0)))
+               (let ((top-r (seg-live-ords-to-sds sg top-ords k acc 0)))
                  (if (fx>= (cdr top-r) k)
                    (short-prefix-segs (cdr segs) pref k (car top-r))
                    (let ((all-ords (sa/search-seg-view-pref12-postings v pref)))
                      (if (or (null all-ords) (fx= (len top-ords) (len all-ords)))
                        (short-prefix-segs (cdr segs) pref k (car top-r))
-                       (short-prefix-segs (cdr segs) pref k (car (seg-live-ords-to-sds sg all-ords acc 0))))))))))
+                       (short-prefix-segs (cdr segs) pref k (car (seg-all-live-ords-to-sds sg all-ords acc 0))))))))))
           ((SegCompact bx)
            (let* ((cs (compactsegbox-cs bx)) (pi (sv/cseg-find-p12 cs pref)))
              (if (fx< pi 0)
@@ -1563,10 +1575,10 @@
                (short-prefix-segs (cdr segs) pref k acc)
                (let* ((all-ords (get pm pref))
                       (top-ords (if (has tm pref) (get tm pref) nil))
-                      (top-r (seg-live-ords-to-sds sg top-ords acc 0)))
+                      (top-r (seg-live-ords-to-sds sg top-ords k acc 0)))
                  (if (or (fx>= (cdr top-r) k) (fx= (len top-ords) (len all-ords)))
                    (short-prefix-segs (cdr segs) pref k (car top-r))
-                   (short-prefix-segs (cdr segs) pref k (car (seg-live-ords-to-sds sg all-ords acc 0))))))))))))
+                   (short-prefix-segs (cdr segs) pref k (car (seg-all-live-ords-to-sds sg all-ords acc 0))))))))))))
 
   ;; Append matching delta DocEntries for short-prefix fast path into ScoredDoc accumulator (100% tail-recursive).
   (def- short-prefix-delta ((d SearchDelta) (pks (list i64)) (acc (list ScoredDoc))) -> (list ScoredDoc)
