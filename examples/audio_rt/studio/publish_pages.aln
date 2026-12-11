@@ -27,6 +27,19 @@
 (def- required-assets () -> (list str)
   (list "index.html" "studio.css" "studio_app.mjs" "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
 
+;; True when every byte of `s` at index `>= i` is a lowercase hexadecimal digit (`0-9`, `a-f`).
+(def- lower-hex-loop ((src str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (byte src i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+        (lower-hex-loop src (fx+ i 1) n)
+        nil))))
+
+;; True when `src` is a 64-character lowercase SHA-256 hex digest.
+(def- sha256-hex-str-p ((src str)) -> bool
+  (and (fx= (len src) 64) (lower-hex-loop src 0 64)))
+
 ;; Strictly parse CLI flags (`--out-dir <dir>`, `--check-only`, `--expected-manifest-sha <hex>`).
 (def- parse-args ((args (list str)) (seen-out bool) (out-dir str) (chk bool)
                   (seen-sha bool) (exp-sha str)) -> (res/Result PubOpts str)
@@ -48,7 +61,7 @@
          (cond
            ((null rest) (res/Err "dangling --expected-manifest-sha flag"))
            (seen-sha (res/Err "duplicate --expected-manifest-sha flag"))
-           ((not (fx= (len (car rest)) 64)) (res/Err "--expected-manifest-sha must be 64 hex chars"))
+           ((not (sha256-hex-str-p (car rest))) (res/Err "--expected-manifest-sha must be 64 lowercase hex chars"))
            (t (parse-args (cdr rest) seen-out out-dir chk t (car rest)))))
         (t (res/Err (cat "unknown or unexpected argument: " a)))))))
 
@@ -159,24 +172,27 @@
     (scan-unquoted-end src (fx+ i 1) n)))
 
 ;; Parse all attributes inside an HTML open tag body `body` (`<tag body>`) into `(list (pair lower-name value))`.
+;; Treats `/` as an HTML5 attribute separator (matching browser tokenizers) so `<tag / onclick=...>` cannot hide attrs.
 (def- parse-attrs ((body str) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
   (let ((p (skip-ws body i n)))
-    (if (or (fx>= p n) (fx= (byte body p) 47))
-      (reverse acc)
-      (let* ((ne (scan-name-end body p n))
-             (_ok (need (fx> ne p) (cat "malformed HTML attribute in tag: " body)))
-             (aname (ascii-lower (sub body p ne)))
-             (p1 (skip-ws body ne n)))
-        (if (and (fx< p1 n) (fx= (byte body p1) 61))
-          (let ((p2 (skip-ws body (fx+ p1 1) n)))
-            (if (and (fx< p2 n) (or (fx= (byte body p2) 34) (fx= (byte body p2) 39)))
-              (let* ((q (byte body p2))
-                     (qe (find-quote body (fx+ p2 1) n q)))
-                (need (fx>= qe 0) (cat "unclosed attribute quote for " aname))
-                (parse-attrs body (fx+ qe 1) n (cons (cons aname (sub body (fx+ p2 1) qe)) acc)))
-              (let ((ve (scan-unquoted-end body p2 n)))
-                (parse-attrs body ve n (cons (cons aname (sub body p2 ve)) acc)))))
-          (parse-attrs body p1 n (cons (cons aname "") acc)))))))
+    (cond
+      ((fx>= p n) (reverse acc))
+      ((fx= (byte body p) 47) (parse-attrs body (fx+ p 1) n acc))
+      (t
+       (let* ((ne (scan-name-end body p n))
+              (_ok (need (fx> ne p) (cat "malformed HTML attribute in tag: " body)))
+              (aname (ascii-lower (sub body p ne)))
+              (p1 (skip-ws body ne n)))
+         (if (and (fx< p1 n) (fx= (byte body p1) 61))
+           (let ((p2 (skip-ws body (fx+ p1 1) n)))
+             (if (and (fx< p2 n) (or (fx= (byte body p2) 34) (fx= (byte body p2) 39)))
+               (let* ((q (byte body p2))
+                      (qe (find-quote body (fx+ p2 1) n q)))
+                 (need (fx>= qe 0) (cat "unclosed attribute quote for " aname))
+                 (parse-attrs body (fx+ qe 1) n (cons (cons aname (sub body (fx+ p2 1) qe)) acc)))
+               (let ((ve (scan-unquoted-end body p2 n)))
+                 (parse-attrs body ve n (cons (cons aname (sub body p2 ve)) acc)))))
+           (parse-attrs body p1 n (cons (cons aname "") acc))))))))
 
 ;; Find the closing `>` of a tag starting at `i`, respecting single/double quoted attribute values.
 (def- find-tag-end ((html str) (i i64) (n i64) (in-q i64)) -> i64
@@ -198,14 +214,40 @@
     ((equal (car (car attrs)) nm) (cdr (car attrs)))
     (t (attr-get (cdr attrs) nm))))
 
-;; Reject any `style` or `on*` event handler attribute on any HTML element.
+;; True when `s` starts with `pfx`.
+(def- starts-with-p ((src str) (pfx str)) -> bool
+  (and (fx>= (len src) (len pfx)) (equal (sub src 0 (len pfx)) pfx)))
+
+;; Reject external, protocol-relative, or scriptable URLs in HTML URL attributes (`src`, `href`, `action`, etc.).
+(def- check-safe-url-attr ((tag str) (nm str) (val str)) -> bool
+  (let ((lo (ascii-lower (s/trim val))))
+    (need (not (starts-with-p lo "//")) (cat "forbidden protocol-relative URL in " nm "= on <" tag ">: " val))
+    (need (not (starts-with-p lo "javascript:")) (cat "forbidden javascript: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "vbscript:")) (cat "forbidden vbscript: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "data:")) (cat "forbidden data: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "blob:")) (cat "forbidden blob: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "http:")) (cat "forbidden http: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "https:")) (cat "forbidden https: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "ws:")) (cat "forbidden ws: URL in " nm "= on <" tag ">"))
+    (need (not (starts-with-p lo "wss:")) (cat "forbidden wss: URL in " nm "= on <" tag ">"))
+    t))
+
+;; True when `nm` is an HTML URL-bearing attribute that must stay strictly local and non-scriptable.
+(def- url-attr-p ((nm str)) -> bool
+  (or (equal nm "src") (equal nm "href") (equal nm "action") (equal nm "formaction")
+      (equal nm "xlink:href") (equal nm "poster") (equal nm "data")))
+
+;; Reject any `style`, `srcdoc`, `on*` event handler, or unsafe URL attribute on any HTML element.
 (def- check-safe-attrs ((attrs (list (pair str str))) (tag str)) -> bool
   (if (null attrs)
     t
-    (let ((nm (car (car attrs))))
+    (let ((nm (car (car attrs)))
+          (val (cdr (car attrs))))
       (need (not (equal nm "style")) (cat "forbidden inline style= attribute on <" tag ">"))
+      (need (not (equal nm "srcdoc")) (cat "forbidden srcdoc= attribute on <" tag ">"))
       (need (not (and (fx>= (len nm) 2) (equal (sub nm 0 2) "on")))
             (cat "forbidden inline event handler '" nm "=' on <" tag ">"))
+      (if (url-attr-p nm) (check-safe-url-attr tag nm val) t)
       (check-safe-attrs (cdr attrs) tag))))
 
 ;; Split a string by single ASCII delimiter byte `delim`, trimming each non-empty piece.
@@ -246,18 +288,21 @@
       (need (not (has acc dname)) (cat "duplicate CSP directive: " dname))
       (parse-csp-dirs (cdr parts) (put acc dname vals)))))
 
-;; True when two lists of strings contain the exact same set of elements (same length, every item present).
+;; True when two lists of strings contain the exact same set of elements without duplicate masking.
 (def- str-set-eq-p ((a (list str)) (b (list str))) -> bool
-  (and (fx= (len a) (len b)) (all-in-list-p a b)))
+  (and (fx= (len a) (len b)) (all-in-list-p a b) (all-in-list-p b a)))
 
 ;; True when every string in `xs` is a member of `ys`.
 (def- all-in-list-p ((xs (list str)) (ys (list str))) -> bool
   (if (null xs) t (and (not (null (member (car xs) ys))) (all-in-list-p (cdr xs) ys))))
 
-;; Verify parsed CSP directives match the strict offline AudioWorklet policy.
+;; Verify parsed CSP directives match the exact strict offline AudioWorklet policy (zero extra directives).
 (def- verify-csp-content ((csp str)) -> bool
   (let* ((parts (split-byte csp 59 0 (len csp) 0 nil))
-         (dm (parse-csp-dirs parts (map))))
+         (dm (parse-csp-dirs parts (map)))
+         (allowed-dirs (list "default-src" "script-src" "style-src" "connect-src"
+                             "img-src" "worker-src" "base-uri" "form-action")))
+    (need (str-set-eq-p (map-keys dm) allowed-dirs) "CSP must contain only the exact 8 allowed directives")
     (need (str-set-eq-p (or (get dm "default-src") nil) (list "'none'")) "CSP default-src must be 'none'")
     (need (str-set-eq-p (or (get dm "script-src") nil) (list "'self'" "'wasm-unsafe-eval'"))
           "CSP script-src must be 'self' 'wasm-unsafe-eval'")
@@ -269,7 +314,7 @@
     (need (str-set-eq-p (or (get dm "form-action") nil) (list "'none'")) "CSP form-action must be 'none'")
     t))
 
-;; Scan all tags in comment-stripped HTML, rejecting inline scripts/styles/handlers and collecting CSP metas.
+;; Scan all tags in comment-stripped HTML, rejecting inline scripts/styles/handlers/embeds and collecting CSP metas.
 (def- scan-html-tags ((html str) (pos i64) (n i64) (csps (list str))) -> (list str)
   (if (fx>= pos n)
     (reverse csps)
@@ -289,6 +334,9 @@
                    (attrs (parse-attrs (sub html te gt) 0 (fx- gt te) nil))
                    (_sa (check-safe-attrs attrs tname)))
               (cond
+                ((or (equal tname "style") (equal tname "iframe") (equal tname "object")
+                     (equal tname "embed") (equal tname "base"))
+                 (error (cat "audio_rt publish_pages: forbidden <" tname "> tag in index.html")))
                 ((equal tname "meta")
                  (let ((he (attr-get attrs "http-equiv"))
                        (ct (attr-get attrs "content")))
@@ -302,9 +350,9 @@
                         (lo-html (ascii-lower html))
                         (close-idx (string-find lo-html "</script" (fx+ gt 1))))
                    (if-some (src-str src)
-                     (progn
-                       (need (not (equal (s/trim src-str) ""))
-                             "inline <script> without src= attribute is forbidden")
+                     (let ((st (s/trim src-str)))
+                       (need (not (equal st "")) "inline <script> without src= attribute is forbidden")
+                       (need (not (s/contains st "..")) (cat "forbidden parent traversal in <script src>: " st))
                        (need (fx>= close-idx 0) "unclosed <script> tag")
                        (need (equal (s/trim (sub html (fx+ gt 1) close-idx)) "")
                              "non-empty inline <script> body is forbidden")
