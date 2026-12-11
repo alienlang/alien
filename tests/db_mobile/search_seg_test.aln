@@ -1009,7 +1009,57 @@
                             ((not (res/ok-p (sseg/search-seg-open raw-b))) 913)
                             (t 0))))))))))))))))))
 
-;; Run all 9 verification groups; return 0 on full pass or non-zero group failure code.
+;; Append a list of byte values into strbuf `sb` (100% tail-recursive).
+(def- push-byte-list! ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-byte-list! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Build the exact 208-byte `admfCanonicalLiveFixture` pinned in `bench/verify/db_mobile/DbMobileProofs.lean`.
+(def- lean-admf-canonical-fixture () -> str
+  (let* (((sb0 !strbuf) (strbuf-new 208))
+         ((sb1 !strbuf)
+          (push-byte-list! sb0
+            (list 65 68 77 70 1 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0
+                  88 0 0 0 120 0 0 0 128 0 0 0 140 0 0 0 144 0 0 0)))
+         ((sb2 !strbuf)
+          (push-byte-list! sb1
+            (list 200 0 0 0 0 0 0 0 208 0 0 0 7 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0
+                  0 0 0 0 42 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0)))
+         ((sb3 !strbuf)
+          (push-byte-list! sb2
+            (list 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 2 104 105 1 0 3 0 0 0 0 0 0 2 0 0 0
+                  1 1 0 0 0 1 0 0 1 0 0 0 104 0 0 0 0 0 0 0)))
+         ((sb4 !strbuf)
+          (push-byte-list! sb3
+            (list 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 104 105 0 0 0 0 0 0 2 0 0 0
+                  1 0 0 0 3 0 0 0 1 0 0 0 0 0 0 0 126 191 123 63))))
+    (strbuf-to-str sb4)))
+
+;; Group 10: Pin live `search-seg-open-ext` parity with Lean `admfCanonicalLiveFixture` + negative flags/tid mutations.
+(def- g10-lean-admf-fixture-parity () -> i64
+  (let* ((raw (lean-admf-canonical-fixture))
+         (bad-flags (re-crc (patch-u32 raw 12 2)))
+         (bad-tid (re-crc (patch-u32 raw 64 0))))
+    (if (not (fx= (len raw) 208))
+      1001
+      (match (sseg/search-seg-open-ext (ext-bytes-from-str raw) nil)
+        ((res/Err _) 1002)
+        ((res/Ok v)
+         (cond
+           ((not (fx= (sseg/search-seg-view-tid v) 7)) 1003)
+           ((not (fx= (sseg/search-seg-view-def-version v) 1)) 1004)
+           ((not (fx= (sseg/search-seg-view-seg-id v) 1)) 1005)
+           ((not (fx= (sseg/search-seg-view-nfields v) 1)) 1006)
+           ((not (fx= (sseg/search-seg-view-doc-count v) 1)) 1007)
+           ((not (fx= (sseg/search-seg-view-term-count v) 1)) 1008)
+           ((not (fx= (sseg/search-seg-view-block-count v) 1)) 1009)
+           ((not (fx= (sseg/search-seg-view-pref12-count v) 2)) 1010)
+           ((match (sseg/search-seg-open-view-ext (ext-bytes-from-str bad-flags) nil)
+              ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 6))) (_ t)) 1011)
+           ((match (sseg/search-seg-open-view-ext (ext-bytes-from-str bad-tid) nil)
+              ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 6))) (_ t)) 1012)
+           (t 0)))))))
+
+;; Run all 10 verification groups; return 0 on full pass or non-zero group failure code.
 (def main () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
     (if (not (fx= r1 0))
@@ -1036,4 +1086,7 @@
                                 (if (not (fx= r7 0))
                                   r7
                                   (let ((r8 (g8-open-view-and-compact-encode-parity)))
-                                    (if (not (fx= r8 0)) r8 (g9-hostile-view-and-multiblock-m3))))))))))))))))))))
+                                    (if (not (fx= r8 0))
+                                      r8
+                                      (let ((r9 (g9-hostile-view-and-multiblock-m3)))
+                                        (if (not (fx= r9 0)) r9 (g10-lean-admf-fixture-parity))))))))))))))))))))))
