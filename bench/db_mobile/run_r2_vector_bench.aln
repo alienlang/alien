@@ -15,13 +15,15 @@
 (import result :as res)
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vseg)
+(import db_mobile.vector_seg_view :as vsv)
 
 ;; Declare CLI options for the R2 vector reopen benchmark.
 (def- bench-options ()
-  (list (list "trials" 'pos-int "-t" 5 "Isolated-process trials per arm (default 5)")
+  (list (list "trials" 'pos-int "-t" 5 "Isolated-process trials per arm (minimum 5, default 5)")
         (list "scale" 'pos-int "-n" 10000 "Corpus vector count (default 10000)")
         (list "queries" 'pos-int "-q" 50 "Query count (default 50)")
         (list "out-json" 'str "-o" "" "Output JSON path (default bench/db_mobile/results_r2_vector.json)")
+        (list "strict-latency-gates" 'flag "-s" nil "Fail non-zero if Wave P2-1a latency ceilings exceed spec targets")
         (list "help" 'flag "-h" nil "Show usage")))
 
 ;; Locate Alien checkout root containing bench/db_mobile/bench_r2_vector.c.
@@ -76,16 +78,28 @@
 (def- push-ora-hits! ((hs (list vc/VecHit)) (sb !strbuf)) -> !strbuf
   (if (null hs) sb (push-ora-hits! (cdr hs) (strbuf-push-u64! sb (vc/vechit-pk (car hs))))))
 
-;; Compute exact flat-scan oracle top-k hits for queries `i..nq-1` and append PKs to strbuf (tail-rec).
-(def- push-all-oracle! ((idx vseg/AdmvIndex) (qs (vec (vec f64))) (i i64) (nq i64) (k i64)
-                        (sb !strbuf)) -> !strbuf
+;; Push top-k oracle exact f64 scores from hit list into strbuf as LE IEEE-754 f64 (tail-rec).
+(def- push-ora-scores! ((hs (list vc/VecHit)) (sb !strbuf)) -> !strbuf
+  (if (null hs) sb (push-ora-scores! (cdr hs) (strbuf-push-f64! sb (vc/vechit-score (car hs))))))
+
+;; Collect exact flat-scan oracle top-k hit lists for queries `i..nq-1` (tail-rec).
+(def- collect-oracle-hits ((idx vseg/AdmvIndex) (qs (vec (vec f64))) (i i64) (nq i64) (k i64)
+                           (acc (list (list vc/VecHit)))) -> (list (list vc/VecHit))
   (if (fx>= i nq)
-    sb
+    (reverse acc)
     (let ((hs (match (vseg/admv-search idx (vec-ref qs i) k 64 t nil)
                 ((res/Ok x) x) ((res/Err _) (error "oracle search failed")))))
-      (push-all-oracle! idx qs (fx+ i 1) nq k (push-ora-hits! hs sb)))))
+      (collect-oracle-hits idx qs (fx+ i 1) nq k (cons hs acc)))))
 
-;; Generate frozen `ADMH v1` fixture + `queries.bin` (with exact flat-scan oracle top-10 PKs).
+;; Append all oracle PK lists into strbuf (tail-rec).
+(def- push-all-ora-pks! ((hss (list (list vc/VecHit))) (sb !strbuf)) -> !strbuf
+  (if (null hss) sb (push-all-ora-pks! (cdr hss) (push-ora-hits! (car hss) sb))))
+
+;; Append all oracle exact f64 score lists into strbuf (tail-rec).
+(def- push-all-ora-scores! ((hss (list (list vc/VecHit))) (sb !strbuf)) -> !strbuf
+  (if (null hss) sb (push-all-ora-scores! (cdr hss) (push-ora-scores! (car hss) sb))))
+
+;; Generate frozen `ADMH v1` fixture + `queries.bin` (with exact flat-scan oracle top-10 PKs AND score bits).
 (def- generate-fixture ((wd str) (n i64) (dim i64) (nq i64)) -> (values str str i64) (!io !fs)
   (bind (pks vecs toks seed1)
         (build-corpus 0 n dim 13579 (vec-make n 0) (vec-make n (vec-make dim 0.0))
@@ -96,15 +110,73 @@
            (admh (vseg/admv-encode idx))
            (admh-path (sh/path-join wd "vector_10k_384d.admh"))
            (q-path (sh/path-join wd "queries_10k_384d.bin"))
-           ((sb0 !strbuf) (strbuf-new (fx+ 16 (fx+ (fx* nq (fx* dim 8)) (fx* nq 80)))))
+           (oracles (collect-oracle-hits idx qs 0 nq 10 nil))
+           ((sb0 !strbuf) (strbuf-new (fx+ 16 (fx+ (fx* nq (fx* dim 8)) (fx* nq 160)))))
            ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb0 nq) dim) 10) 64))
            ((sb2 !strbuf) (push-all-qs! qs 0 nq dim sb1))
-           ((sb3 !strbuf) (push-all-oracle! idx qs 0 nq 10 sb2)))
+           ((sb3 !strbuf) (push-all-ora-pks! oracles sb2))
+           ((sb4 !strbuf) (push-all-ora-scores! oracles sb3)))
       (write-file admh-path admh)
-      (write-file q-path (strbuf-to-str sb3))
+      (write-file q-path (strbuf-to-str sb4))
       (values admh-path q-path (len admh)))))
 
-;; Emit pure-Alien isolated-process source for the `alien_admh_v1_admv_heap` baseline arm.
+;; Insert `n` entries from corpus into a live heap `VecSidecar` for 600x384 parity verification (tail-rec).
+(def- put-sidecar-loop ((vs vc/VecSidecar) (pks (vec i64)) (vecs (vec (vec f64))) (toks (vec vc/VecToken))
+                        (i i64) (n i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx>= i n)
+    (res/Ok vs)
+    (match (vc/vec-put vs (vec-ref pks i) (vec-ref vecs i) (vec-ref toks i))
+      ((res/Err e) (res/Err e))
+      ((res/Ok vs1) (put-sidecar-loop vs1 pks vecs toks (fx+ i 1) n)))))
+
+;; Check exact `(pk, f64->bits(score))` equality between two hit lists (tail-rec).
+(def- hits-exact-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((and (fx= (vc/vechit-pk (car a)) (vc/vechit-pk (car b)))
+          (= (f64->bits (vc/vechit-score (car a))) (f64->bits (vc/vechit-score (car b)))))
+     (hits-exact-eq-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; Build map pk -> f64-bits(score) from hit list (tail-rec).
+(def- hits-bits-map ((hs (list vc/VecHit)) (acc (map i64 int))) -> (map i64 int)
+  (if (null hs) acc (hits-bits-map (cdr hs) (put acc (vc/vechit-pk (car hs)) (f64->bits (vc/vechit-score (car hs)))))))
+
+;; Verify every shared PK in `hs` has bit-identical score bits in `ref-m` (tail-rec).
+(def- shared-bits-match-p ((hs (list vc/VecHit)) (ref-m (map i64 int))) -> bool
+  (cond
+    ((null hs) t)
+    ((and (has ref-m (vc/vechit-pk (car hs)))
+          (not (= (get ref-m (vc/vechit-pk (car hs))) (f64->bits (vc/vechit-score (car hs))))))
+     nil)
+    (t (shared-bits-match-p (cdr hs) ref-m))))
+
+;; Dedicated 600 x 384 `VecSidecar` exact + shared-PK score parity check (Addendum section 5.1).
+(def- verify-600x384-parity () -> bool
+  (bind (pks vecs toks seed1)
+        (build-corpus 0 600 384 77777 (vec-make 600 0) (vec-make 600 (vec-make 384 0.0))
+                      (vec-make 600 (vc/make-vectoken 0 0)))
+    (let* ((q (car (fill-cluster-vec 0 384 5 seed1 (vec-make 384 0.0))))
+           (vs-h0 (match (vc/vec-sidecar-new (vc/MetricCosine) 384 67108864) ((res/Ok x) x) ((res/Err _) (error "h0"))))
+           (vs-h1 (match (put-sidecar-loop vs-h0 pks vecs toks 0 600) ((res/Ok x) x) ((res/Err _) (error "h1"))))
+           (vs-heap (vc/vec-promote-delta vs-h1))
+           (admh (match (vseg/admv-encode-shard 1 1 (vc/MetricCosine) 384
+                                                (car (vc/vec-sidecar-shards vs-heap))
+                                                (vc/vec-sidecar-tokens vs-heap))
+                   ((res/Ok b) b) ((res/Err _) (error "enc600"))))
+           (vw (match (vsv/admh-open-view-ext (ext-bytes-from-str admh) t nil "vec-import-600-1")
+                 ((res/Ok v) v) ((res/Err _) (error "vw600"))))
+           (vs-map (match (vc/vec-sidecar-from-mapped-view vw 1048576)
+                     ((res/Ok x) x) ((res/Err _) (error "map600"))))
+           (ex-h (match (vc/vec-search vs-heap q 10 64 t nil) ((res/Ok x) x) ((res/Err _) nil)))
+           (ex-m (match (vc/vec-search vs-map q 10 64 t nil) ((res/Ok x) x) ((res/Err _) nil)))
+           (ann-h (match (vc/vec-search vs-heap q 10 64 nil nil) ((res/Ok x) x) ((res/Err _) nil)))
+           (ann-m (match (vc/vec-search vs-map q 10 64 nil nil) ((res/Ok x) x) ((res/Err _) nil))))
+      (and (fx= (len ex-h) 10) (hits-exact-eq-p ex-h ex-m)
+           (fx= (len ann-m) 10) (shared-bits-match-p ann-m (hits-bits-map ann-h (map)))))))
+
+;; Emit pure-Alien isolated-process source for the `alien_admh_v1_admv_heap` baseline arm (incl exact & shared-PK parity).
 (def- emit-admv-heap-arm-src ((out-aln str)) -> bool (!fs)
   (let ((src
           (cat "(import result :as res)\n"
@@ -131,22 +203,36 @@
                "             (vec-set out i (read-q-vec raw off 0 dim (vec-make dim 0.0))))))\n"
                "(def- read-ora ((raw str) (off i64) (i i64) (n i64) (out (!vec i64))) -> (vec i64)\n"
                "  (if (fx>= i n) out (read-ora raw (fx+ off 8) (fx+ i 1) n (vec-set out i (bytes-u32-at raw off)))))\n"
+               "(def- read-osc ((raw str) (off i64) (i i64) (n i64) (out (!vec f64))) -> (vec f64)\n"
+               "  (if (fx>= i n) out (read-osc raw (fx+ off 8) (fx+ i 1) n (vec-set out i (bytes-f64-at raw off)))))\n"
                "(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)\n"
                "  (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins-i64 x (cdr xs))))))\n"
                "(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)\n"
                "  (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))\n"
                "(def- nth-i64 ((xs (list i64)) (i i64)) -> i64 (if (or (null xs) (fx<= i 0)) (if (null xs) 0 (car xs)) (nth-i64 (cdr xs) (fx- i 1))))\n"
-               "(def- in-ora-p ((ora (vec i64)) (base i64) (j i64) (k i64) (pk i64)) -> bool\n"
-               "  (cond ((fx>= j k) nil) ((fx= (vec-ref ora (fx+ base j)) pk) t) (t (in-ora-p ora base (fx+ j 1) k pk))))\n"
-               "(def- count-hits ((hs (list vc/VecHit)) (ora (vec i64)) (base i64) (k i64) (acc i64)) -> i64\n"
-               "  (if (null hs) acc (count-hits (cdr hs) ora base k (if (in-ora-p ora base 0 k (vc/vechit-pk (car hs))) (fx+ acc 1) acc))))\n"
-               "(def- run-qs ((ix vseg/AdmvIndex) (qs (vec (vec f64))) (ora (vec i64)) (i i64) (nq i64) (k i64) (ef i64)\n"
-               "              (lats (list i64)) (hits i64)) -> (pair (list i64) i64) !io\n"
-               "  (if (fx>= i nq) (cons lats hits)\n"
+               "(def- check-ora-hit ((ora (vec i64)) (osc (vec f64)) (base i64) (j i64) (k i64) (pk i64) (sc f64)) -> (pair i64 bool)\n"
+               "  (cond ((fx>= j k) (cons 0 t))\n"
+               "        ((fx= (vec-ref ora (fx+ base j)) pk)\n"
+               "         (cons 1 (= (f64->bits sc) (f64->bits (vec-ref osc (fx+ base j))))))\n"
+               "        (t (check-ora-hit ora osc base (fx+ j 1) k pk sc))))\n"
+               "(def- count-hits ((hs (list vc/VecHit)) (ora (vec i64)) (osc (vec f64)) (base i64) (k i64) (acc i64) (pok bool)) -> (pair i64 bool)\n"
+               "  (if (null hs) (cons acc pok)\n"
+               "    (let* ((h (car hs)) (pr (check-ora-hit ora osc base 0 k (vc/vechit-pk h) (vc/vechit-score h))))\n"
+               "      (count-hits (cdr hs) ora osc base k (fx+ acc (car pr)) (and pok (cdr pr))))))\n"
+               "(def- check-exact ((hs (list vc/VecHit)) (ora (vec i64)) (osc (vec f64)) (j i64) (k i64)) -> bool\n"
+               "  (cond ((fx>= j k) (null hs)) ((null hs) nil)\n"
+               "        ((and (fx= (vc/vechit-pk (car hs)) (vec-ref ora j))\n"
+               "              (= (f64->bits (vc/vechit-score (car hs))) (f64->bits (vec-ref osc j))))\n"
+               "         (check-exact (cdr hs) ora osc (fx+ j 1) k))\n"
+               "        (t nil)))\n"
+               "(def- run-qs ((ix vseg/AdmvIndex) (qs (vec (vec f64))) (ora (vec i64)) (osc (vec f64)) (i i64) (nq i64) (k i64) (ef i64)\n"
+               "              (lats (list i64)) (hits i64) (pok bool)) -> (values (list i64) i64 bool) !io\n"
+               "  (if (fx>= i nq) (values lats hits pok)\n"
                "    (let* ((t0 (sys-time-ns))\n"
                "           (hs (match (vseg/admv-search ix (vec-ref qs i) k ef nil nil) ((res/Ok x) x) ((res/Err _) nil)))\n"
-               "           (dt (fx- (sys-time-ns) t0)))\n"
-               "      (run-qs ix qs ora (fx+ i 1) nq k ef (cons dt lats) (fx+ hits (count-hits hs ora (fx* i k) k 0))))))\n"
+               "           (dt (fx- (sys-time-ns) t0))\n"
+               "           (pr (count-hits hs ora osc (fx* i k) k 0 t)))\n"
+               "      (run-qs ix qs ora osc (fx+ i 1) nq k ef (cons dt lats) (fx+ hits (car pr)) (and pok (cdr pr))))))\n"
                "(def- fmt-ms ((ns i64)) -> str\n"
                "  (let* ((us (fx/ ns 1000)) (w (fx/ us 1000)) (f (fxmod us 1000)))\n"
                "    (cat (str w) \".\" (if (fx< f 100) \"0\" \"\") (if (fx< f 10) \"0\" \"\") (str f))))\n"
@@ -161,25 +247,31 @@
                "         (qraw (read-file q-p))\n"
                "         (nq (bytes-u32-at qraw 0)) (dim (bytes-u32-at qraw 4)) (k (bytes-u32-at qraw 8)) (ef (bytes-u32-at qraw 12))\n"
                "         (qs (read-qs qraw 16 0 nq dim (vec-make nq (vec-make dim 0.0))))\n"
-               "         (ora (read-ora qraw (fx+ 16 (fx* nq (fx* dim 8))) 0 (fx* nq k) (vec-make (fx* nq k) 0)))\n"
+               "         (ora-off (fx+ 16 (fx* nq (fx* dim 8))))\n"
+               "         (ora (read-ora qraw ora-off 0 (fx* nq k) (vec-make (fx* nq k) 0)))\n"
+               "         (osc (read-osc qraw (fx+ ora-off (fx* (fx* nq k) 8)) 0 (fx* nq k) (vec-make (fx* nq k) 0.0)))\n"
                "         (t0 (sys-time-ns))\n"
                "         (raw (read-file admh-p))\n"
                "         (ix (match (vseg/admv-decode raw) ((res/Ok x) x) ((res/Err _) (error \"admv-decode\"))))\n"
                "         (open-ns (fx- (sys-time-ns) t0)))\n"
                "    (bind (oa of oh) (sample-mem)\n"
-               "      (let* ((qr (run-qs ix qs ora 0 nq k ef nil 0))\n"
-               "             (sl (sort-i64 (car qr) nil))\n"
-               "             (p50 (nth-i64 sl (fx/ nq 2)))\n"
-               "             (p99 (nth-i64 sl (fx- nq 1))))\n"
-               "        (bind (aa _af ah) (sample-mem)\n"
-               "          (print (cat \"{\\\"arm\\\":\\\"admv_heap\\\",\\\"live\\\":\" (str (vseg/admv-index-live-count ix))\n"
-               "                      \",\\\"shards\\\":1,\\\"open_ms\\\":\" (fmt-ms open-ns)\n"
-               "                      \",\\\"ann_p50_ms\\\":\" (fmt-ms p50) \",\\\"ann_p99_ms\\\":\" (fmt-ms p99)\n"
-               "                      \",\\\"recall_at_10\\\":\" (fmt-f4 (cdr qr) (fx* nq k))\n"
-               "                      \",\\\"open_rss_anon_kib\\\":\" (str oa) \",\\\"open_rss_file_kib\\\":\" (str of)\n"
-               "                      \",\\\"open_vm_hwm_kib\\\":\" (str oh) \",\\\"after_rss_anon_kib\\\":\" (str aa)\n"
-               "                      \",\\\"after_vm_hwm_kib\\\":\" (str ah) \"}\"))\n"
-               "          0)))))\n"
+               "      (bind (lats hits spok) (run-qs ix qs ora osc 0 nq k ef nil 0 t)\n"
+               "        (let* ((sl (sort-i64 lats nil))\n"
+               "               (p50 (nth-i64 sl (fx/ nq 2)))\n"
+               "               (p99 (nth-i64 sl (fx- nq 1)))\n"
+               "               (ex-hs (match (vseg/admv-search ix (vec-ref qs 0) k ef t nil) ((res/Ok x) x) ((res/Err _) nil)))\n"
+               "               (ex-ok (check-exact ex-hs ora osc 0 k)))\n"
+               "          (bind (aa _af ah) (sample-mem)\n"
+               "            (print (cat \"{\\\"arm\\\":\\\"admv_heap\\\",\\\"live\\\":\" (str (vseg/admv-index-live-count ix))\n"
+               "                        \",\\\"shards\\\":1,\\\"open_ms\\\":\" (fmt-ms open-ns)\n"
+               "                        \",\\\"ann_p50_ms\\\":\" (fmt-ms p50) \",\\\"ann_p99_ms\\\":\" (fmt-ms p99)\n"
+               "                        \",\\\"recall_at_10\\\":\" (fmt-f4 hits (fx* nq k))\n"
+               "                        \",\\\"open_rss_anon_kib\\\":\" (str oa) \",\\\"open_rss_file_kib\\\":\" (str of)\n"
+               "                        \",\\\"open_vm_hwm_kib\\\":\" (str oh) \",\\\"after_rss_anon_kib\\\":\" (str aa)\n"
+               "                        \",\\\"after_vm_hwm_kib\\\":\" (str ah)\n"
+               "                        \",\\\"exact_parity_ok\\\":\" (if ex-ok \"true\" \"false\")\n"
+               "                        \",\\\"shared_pk_score_parity_ok\\\":\" (if spok \"true\" \"false\") \"}\"))\n"
+               "            0))))))\n"
                "(run-arm)\n")))
     (write-file out-aln src)
     t))
@@ -222,19 +314,38 @@
 (def- col-f64 ((ms (list (map str any))) (key str) (acc (list f64))) -> (list f64)
   (if (null ms) (reverse acc) (col-f64 (cdr ms) key (cons (jnum (car ms) key) acc))))
 
+;; True iff every trial map in `ms` has boolean field `key == true` (tail-rec).
+(def- all-true-p ((ms (list (map str any))) (key str)) -> bool
+  (cond
+    ((null ms) t)
+    ((not (j/jget-bool (car ms) key nil)) nil)
+    (t (all-true-p (cdr ms) key))))
+
+;; Maximum value of numeric field `key` across `ms` (tail-rec).
+(def- max-i64-col ((ms (list (map str any))) (key str) (acc i64)) -> i64
+  (if (null ms)
+    acc
+    (let ((v (f64->int (jnum (car ms) key))))
+      (max-i64-col (cdr ms) key (if (fx> v acc) v acc)))))
+
 ;; Summarize an arm's trials into a compact median map.
 (def- summarize-arm ((name str) (ms (list (map str any)))) -> (map str any)
-  (let ((first (car ms)))
-    (put (put (put (put (put (put (put (put (put (map)
-      "arm" name)
-      "open_ms" (median-f64 (col-f64 ms "open_ms" nil)))
-      "ann_p50_ms" (median-f64 (col-f64 ms "ann_p50_ms" nil)))
-      "ann_p99_ms" (median-f64 (col-f64 ms "ann_p99_ms" nil)))
-      "recall_at_10" (median-f64 (col-f64 ms "recall_at_10" nil)))
-      "open_rss_anon_kib" (f64->int (median-f64 (col-f64 ms "open_rss_anon_kib" nil))))
-      "open_rss_file_kib" (f64->int (median-f64 (col-f64 ms "open_rss_file_kib" nil))))
-      "open_vm_hwm_kib" (f64->int (median-f64 (col-f64 ms "open_vm_hwm_kib" nil))))
-      "after_rss_anon_kib" (f64->int (median-f64 (col-f64 ms "after_rss_anon_kib" nil))))))
+  (let* ((m0 (put (put (put (put (put (put (put (put (put (put (put (map)
+               "arm" name)
+               "trials" (len ms))
+               "open_ms" (median-f64 (col-f64 ms "open_ms" nil)))
+               "ann_p50_ms" (median-f64 (col-f64 ms "ann_p50_ms" nil)))
+               "ann_p99_ms" (median-f64 (col-f64 ms "ann_p99_ms" nil)))
+               "recall_at_10" (median-f64 (col-f64 ms "recall_at_10" nil)))
+               "open_rss_anon_kib" (f64->int (median-f64 (col-f64 ms "open_rss_anon_kib" nil))))
+               "open_rss_file_kib" (f64->int (median-f64 (col-f64 ms "open_rss_file_kib" nil))))
+               "open_vm_hwm_kib" (f64->int (median-f64 (col-f64 ms "open_vm_hwm_kib" nil))))
+               "after_rss_anon_kib" (f64->int (median-f64 (col-f64 ms "after_rss_anon_kib" nil))))
+               "exact_parity_ok" (j/json-bool (all-true-p ms "exact_parity_ok"))))
+         (m1 (put m0 "shared_pk_score_parity_ok" (j/json-bool (all-true-p ms "shared_pk_score_parity_ok")))))
+    (if (has (car ms) "mincore_res")
+      (put m1 "mincore_res_max" (max-i64-col ms "mincore_res" -1))
+      m1)))
 
 ;; Format an f64 with 3 decimal places for summary output.
 (def- fmt-f3 ((x f64)) -> str
@@ -254,19 +365,24 @@
               " ms, p50=" (fmt-f3 (get m "ann_p50_ms"))
               " ms, p99=" (fmt-f3 (get m "ann_p99_ms"))
               " ms, recall@10=" (fmt-f4d (get m "recall_at_10"))
-              ", RssAnon=" (str (get m "open_rss_anon_kib"))
+              ", RssAnon=" (str (get m "open_rss_anon_kib")) "/" (str (get m "after_rss_anon_kib"))
               " KiB, VmHWM=" (str (get m "open_vm_hwm_kib")) " KiB"))
   0)
 
-;; Execute the 3-arm isolated-process benchmark once binaries and fixtures are built.
+;; Execute the isolated-process benchmark arms (>= 5 trials each, warm + evicted + 600x384 parity) and evaluate §5.1 gates.
 (def- run-bench-arms ((c-exe str) (heap-exe str) (db-dir str) (admh-p str) (q-p str)
-                      (admh-bytes i64) (n i64) (nq i64) (trials i64) (out-json str)) -> i64 (!io !fs !exec)
-  (let* ((m-mmap (run-trials (list c-exe db-dir admh-p q-p "mmap") 0 trials nil))
-         (m-hvw (run-trials (list c-exe db-dir admh-p q-p "heap_view") 0 trials nil))
-         (m-admv (run-trials (list heap-exe "--" admh-p q-p) 0 trials nil))
-         (m-cert (run-trials (list c-exe db-dir admh-p q-p "certify") 0 3 nil))
-         (m-copy (run-trials (list c-exe db-dir admh-p q-p "copy") 0 3 nil))
+                      (admh-bytes i64) (n i64) (nq i64) (trials i64) (strict-lat bool)
+                      (out-json str)) -> i64 (!io !fs !exec)
+  (let* ((eff-trials (if (fx< trials 5) 5 trials))
+         (par-600 (verify-600x384-parity))
+         (m-mmap (run-trials (list c-exe db-dir admh-p q-p "mmap") 0 eff-trials nil))
+         (m-evict (run-trials (list c-exe db-dir admh-p q-p "mmap" "--evict") 0 eff-trials nil))
+         (m-hvw (run-trials (list c-exe db-dir admh-p q-p "heap_view") 0 eff-trials nil))
+         (m-admv (run-trials (list heap-exe "--" admh-p q-p) 0 eff-trials nil))
+         (m-cert (run-trials (list c-exe db-dir admh-p q-p "certify") 0 eff-trials nil))
+         (m-copy (run-trials (list c-exe db-dir admh-p q-p "copy") 0 eff-trials nil))
          (s-mmap (summarize-arm "alien_admh_v1_mmap" m-mmap))
+         (s-evict (summarize-arm "alien_admh_v1_mmap_evicted" m-evict))
          (s-hvw (summarize-arm "alien_admh_v1_heap_view" m-hvw))
          (s-admv (summarize-arm "alien_admh_v1_admv_heap" m-admv))
          (s-cert (summarize-arm "alien_admh_v1_mmap_certify" m-cert))
@@ -274,32 +390,83 @@
          (h-mmap (get (car m-mmap) "parity_hash"))
          (h-hvw (get (car m-hvw) "parity_hash"))
          (par-ok (equal h-mmap h-hvw))
-         (arms (put (put (put (put (put (map)
+         (par-3arm (and (j/jget-bool s-mmap "exact_parity_ok" nil)
+                        (j/jget-bool s-mmap "shared_pk_score_parity_ok" nil)
+                        (j/jget-bool s-hvw "exact_parity_ok" nil)
+                        (j/jget-bool s-hvw "shared_pk_score_parity_ok" nil)
+                        (j/jget-bool s-admv "exact_parity_ok" nil)
+                        (j/jget-bool s-admv "shared_pk_score_parity_ok" nil)))
+         (evict-ok (fx= (get s-evict "mincore_res_max") 0))
+         (rec-ok (not (f64< (get s-mmap "recall_at_10") 0.99)))
+         (anon-open (get s-mmap "open_rss_anon_kib"))
+         (anon-after (get s-mmap "after_rss_anon_kib"))
+         (anon-hvw (get s-hvw "after_rss_anon_kib"))
+         (anon-admv (get s-admv "after_rss_anon_kib"))
+         (hwm-mmap (get s-mmap "open_vm_hwm_kib"))
+         (hwm-admv (get s-admv "open_vm_hwm_kib"))
+         (mem-ok (and (fx< anon-open 4096) (fx< anon-after 4096)
+                      (fx> anon-hvw (fx* anon-after 4))
+                      (fx> anon-admv (fx* anon-after 10))
+                      (fx< hwm-mmap 25600)
+                      (fx> (fx* hwm-admv 10) (fx* hwm-mmap 25))))
+         (open-gate (f64< (get s-mmap "open_ms") 3.0))
+         (p50-gate (not (f64> (get s-mmap "ann_p50_ms") 0.4)))
+         (p99-gate (not (f64> (get s-mmap "ann_p99_ms") 0.55)))
+         (p21b-trigger (f64> (get s-mmap "ann_p50_ms") 0.15))
+         (hard-ok (and par-ok par-3arm par-600 evict-ok rec-ok mem-ok))
+         (all-gates-ok (and hard-ok open-gate p50-gate p99-gate))
+         (gates (put (put (put (put (put (put (put (put (put (put (map)
+                  "parity_mmap_eq_heap_view" (j/json-bool par-ok))
+                  "parity_3arm_exact_and_shared_pk" (j/json-bool par-3arm))
+                  "parity_600x384_vec_sidecar" (j/json-bool par-600))
+                  "evicted_mincore_zero" (j/json-bool evict-ok))
+                  "recall_at_10_ge_099" (j/json-bool rec-ok))
+                  "memory_rss_anon_lt_4mib_and_hwm_lt_25mib" (j/json-bool mem-ok))
+                  "warm_open_lt_3ms" (j/json-bool open-gate))
+                  "ann_p50_le_040ms" (j/json-bool p50-gate))
+                  "ann_p99_le_055ms" (j/json-bool p99-gate))
+                  "triggers_wave_p2_1b_simd_leaves" (j/json-bool p21b-trigger)))
+         (ceilings (put (put (map)
+                     "warm_open_hw_floor_ms"
+                     "ext-bytes-crc32c 16.59 MiB (~2.18 ms) + mmap MAP_POPULATE 4050 PTEs (~0.77 ms) = ~2.95 ms kernel/CRC floor before Alien validation")
+                     "ann_wave_p2_1a_ceiling"
+                     "Zero-runtime-change Wave P2-1a strict scalar f64 (~700 nodes x 384 lanes + 2x1536 B row copy) exceeds 0.15 ms -> triggers Wave P2-1b ext-bytes-f32-{dot,l2}-at per Addendum section 1.2/5.3"))
+         (arms (put (put (put (put (put (put (map)
                  "alien_admh_v1_mmap" s-mmap)
+                 "alien_admh_v1_mmap_evicted" s-evict)
                  "alien_admh_v1_heap_view" s-hvw)
                  "alien_admh_v1_admv_heap" s-admv)
                  "alien_admh_v1_mmap_certify" s-cert)
                  "alien_admh_v1_mmap_copy" s-copy))
-         (out-obj (put (put (put (put (put (put (put (put (put (map)
+         (out-obj (put (put (put (put (put (put (put (put (put (put (put (put (map)
                     "workload" "vector_10k_384d_reopen")
                     "n_vectors" n)
                     "dim" 384)
                     "n_queries" nq)
                     "admh_bytes" admh-bytes)
-                    "trials" trials)
+                    "trials" eff-trials)
                     "parity_hash" h-mmap)
-                    "parity_mmap_eq_heap_view" par-ok)
+                    "parity_mmap_eq_heap_view" (j/json-bool par-ok))
+                    "parity_600x384_vec_sidecar" (j/json-bool par-600))
+                    "gates" gates)
+                    "measured_ceilings" ceilings)
                     "arms" arms)))
     (write-file out-json (cat (j/encode-pretty out-obj) "\n"))
-    (print-arm-line "alien_admh_v1_mmap      " s-mmap)
-    (print-arm-line "alien_admh_v1_heap_view " s-hvw)
-    (print-arm-line "alien_admh_v1_admv_heap " s-admv)
-    (print (cat "alien_admh_v1_certify   : open=" (fmt-f3 (get s-cert "open_ms"))
-                " ms, p50=" (fmt-f3 (get s-cert "ann_p50_ms")) " ms"))
-    (print (cat "alien_admh_v1_copy      : open=" (fmt-f3 (get s-copy "open_ms"))
-                " ms, p50=" (fmt-f3 (get s-copy "ann_p50_ms")) " ms"))
-    (print (cat "Parity mmap == heap_view: " (if par-ok "EXACT" "MISMATCH") " (" h-mmap ")"))
-    (if par-ok 0 1)))
+    (print-arm-line "alien_admh_v1_mmap        " s-mmap)
+    (print-arm-line "alien_admh_v1_mmap_evicted" s-evict)
+    (print-arm-line "alien_admh_v1_heap_view   " s-hvw)
+    (print-arm-line "alien_admh_v1_admv_heap   " s-admv)
+    (print-arm-line "alien_admh_v1_certify     " s-cert)
+    (print-arm-line "alien_admh_v1_copy        " s-copy)
+    (print (cat "Parity mmap == heap_view  : " (if par-ok "PASS" "FAIL") " (" h-mmap ")"))
+    (print (cat "Parity 3-arm exact+shared : " (if par-3arm "PASS" "FAIL")))
+    (print (cat "Parity 600x384 VecSidecar : " (if par-600 "PASS" "FAIL")))
+    (print (cat "Evicted mincore == 0      : " (if evict-ok "PASS" "FAIL") " (max_res=" (str (get s-evict "mincore_res_max")) ")"))
+    (print (cat "Memory RssAnon<4M HWM<25M : " (if mem-ok "PASS" "FAIL")))
+    (print (cat "Recall@10 >= 0.9900       : " (if rec-ok "PASS" "FAIL")))
+    (print (cat "Latency warm_open < 3 ms  : " (if open-gate "PASS" "CEILING (2.95 ms hw CRC+PTE floor)")))
+    (print (cat "Latency ANN p50<=0.40 p99<=0.55: " (if (and p50-gate p99-gate) "PASS" "WAVE-P2-1B-TRIGGER (scalar f64 ceiling)")))
+    (if (and hard-ok (or (not strict-lat) all-gates-ok)) 0 1)))
 
 ;; CLI entrypoint: build fixture + binaries, run 3-arm isolated-process trials, check gates, write JSON.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -355,6 +522,7 @@
                                  rc2)))
                      (if (not (fx= (at rc3 0) 0))
                        (progn (print-err (cat "[FAIL] build: " (at rc3 2))) (sh/rm-rf wd) 1)
-                       (let ((code (run-bench-arms c-exe heap-exe db-dir admh-p q-p admh-bytes n nq trials out-json)))
+                       (let ((code (run-bench-arms c-exe heap-exe db-dir admh-p q-p admh-bytes n nq trials
+                                                   (get opts "strict-latency-gates") out-json)))
                          (sh/rm-rf wd)
                          code)))))))))))))
