@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2619,25 +2619,6 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         else:
             return None
 
-# Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
-def xa_air_opt_h_inline_build_data_kinds(data_list, acc):
-    if (data_list is None):
-        return acc
-    else:
-        d = head(data_list)
-        name = str(nth(0, d))
-        kind = str(nth(1, d))
-        payload = nth(2, d)
-        next = map_put(acc, name, kind)
-        return xa_air_opt_h_inline_build_data_kinds(tail(data_list), (
-            (
-                lambda old:
-                    map_put(next, sym("literal-vecs"), map_put(({} if (old is None) else old), name, payload))
-            )(acc.get(sym("literal-vecs")))
-            if (al_equal(kind, "vec") and vecp(payload))
-            else next
-        ))
-
 # Indexes each module function name to its declared AIR return-type list.
 # local
 def xa_air_opt_h_inline_build_rets_map(fns, acc):
@@ -3939,7 +3920,7 @@ def xa_air_opt_h_known_clo_local(funcs):
 # Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 # This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
-    return xa_air_opt_h_mv_stamp_fns(
+    return xa_air_opt_h_mv_stamp_fns_dk(
         xa_air_w13b_promote_mod(
             xa_air_ipa_ret_sroa(
                 xa_air_opt_h_inline_leaf_loops_fns(
@@ -3954,7 +3935,8 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
                 data_kinds
             ),
             data_kinds
-        )
+        ),
+        data_kinds
     )
 
 # Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
@@ -3966,7 +3948,7 @@ def xa_air_opt_h_inline_mod(hmod):
     else:
         funcs = xa_air_mod_funcs(hmod)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
-        nfuns = xa_air_opt_h_mv_stamp_fns(
+        nfuns = xa_air_opt_h_mv_stamp_fns_dk(
             xa_air_w13b_promote_mod(
                 xa_air_ipa_ret_sroa(
                     xa_air_opt_h_inline_leaf_loops_fns(
@@ -3976,7 +3958,8 @@ def xa_air_opt_h_inline_mod(hmod):
                     data_kinds
                 ),
                 data_kinds
-            )
+            ),
+            data_kinds
         )
         if al_eq(nfuns, funcs):
             return hmod

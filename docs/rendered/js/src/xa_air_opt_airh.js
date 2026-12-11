@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2844,27 +2844,6 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
   }
 }
 
-/** Indexes static data kinds for cloning and retains boxed literal payloads for read folding. */
-function xaAirOptHInlineBuildDataKinds(dataList, acc) {
-  if ((dataList === null)) {
-    return acc;
-  } else {
-    const d = head(dataList);
-    const name = al_str(nth(0n, d));
-    const kind = al_str(nth(1n, d));
-    const payload = nth(2n, d);
-    const next = mapPut(acc, name, kind);
-    return xaAirOptHInlineBuildDataKinds(tail(dataList), (
-      (al_equal(kind, "vec") && vecp(payload))
-        ? (() => {
-          const old = (acc.get(sym("literal-vecs")) ?? null);
-          return mapPut(next, sym("literal-vecs"), mapPut(((old === null) ? new Map() : old), name, payload));
-        })()
-        : next
-    ));
-  }
-}
-
 /** Indexes each module function name to its declared AIR return-type list. */
 // local
 function xaAirOptHInlineBuildRetsMap(fns, acc) {
@@ -4364,7 +4343,7 @@ function xaAirOptHKnownCloLocal(funcs) {
  * This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
  */
 function xaAirOptHInlineM4bFns(funcs, dataKinds) {
-  return xaAirOptHMvStampFns(
+  return xaAirOptHMvStampFnsDk(
     xaAirW13bPromoteMod(
       xaAirIpaRetSroa(
         xaAirOptHInlineLeafLoopsFns(
@@ -4374,7 +4353,8 @@ function xaAirOptHInlineM4bFns(funcs, dataKinds) {
         dataKinds
       ),
       dataKinds
-    )
+    ),
+    dataKinds
   );
 }
 
@@ -4389,7 +4369,7 @@ function xaAirOptHInlineMod(hmod) {
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirOptHMvStampFns(
+    const nfuns = xaAirOptHMvStampFnsDk(
       xaAirW13bPromoteMod(
         xaAirIpaRetSroa(
           xaAirOptHInlineLeafLoopsFns(
@@ -4399,7 +4379,8 @@ function xaAirOptHInlineMod(hmod) {
           dataKinds
         ),
         dataKinds
-      )
+      ),
+      dataKinds
     );
     if (al_eq(nfuns, funcs)) {
       return hmod;

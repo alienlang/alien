@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3215,30 +3215,6 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	}
 }
 
-// Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
-func xaAirOptHInlineBuildDataKinds(dataList any, acc any) any {
-	if (dataList == nil) {
-		return acc
-	} else {
-		d := alHead(dataList)
-		name := alStr(nth(0, d))
-		kind := alStr(nth(1, d))
-		payload := nth(2, d)
-		next := alPut(acc, name, kind)
-		return xaAirOptHInlineBuildDataKinds(
-			alTail(dataList),
-			func() any {
-				if (alEqual(kind, "vec") && vecp(payload)) {
-					old := alGet(acc, alSym("literal-vecs"))
-					return alPut(next, alSym("literal-vecs"), alPut(func() any { if (old == nil) { return map[any]any{} }; return old }(), name, payload))
-				} else {
-					return next
-				}
-			}(),
-		)
-	}
-}
-
 // Indexes each module function name to its declared AIR return-type list.
 // local
 func xaAirOptHInlineBuildRetsMap(fns any, acc any) any {
@@ -5171,7 +5147,7 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 // Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 // This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
-	return xaAirOptHMvStampFns(
+	return xaAirOptHMvStampFnsDk(
 		xaAirW13bPromoteMod(
 			xaAirIpaRetSroa(
 				xaAirOptHInlineLeafLoopsFns(
@@ -5187,6 +5163,7 @@ func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 			),
 			dataKinds,
 		),
+		dataKinds,
 	)
 }
 
@@ -5199,7 +5176,7 @@ func xaAirOptHInlineMod(hmod any) any {
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
-		nfuns := xaAirOptHMvStampFns(
+		nfuns := xaAirOptHMvStampFnsDk(
 			xaAirW13bPromoteMod(
 				xaAirIpaRetSroa(
 					xaAirOptHInlineLeafLoopsFns(
@@ -5213,6 +5190,7 @@ func xaAirOptHInlineMod(hmod any) any {
 				),
 				dataKinds,
 			),
+			dataKinds,
 		)
 		if alEq(nfuns, funcs) {
 			return hmod
