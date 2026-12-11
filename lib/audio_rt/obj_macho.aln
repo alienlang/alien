@@ -1,12 +1,13 @@
-;;; audio_rt.obj_macho -- freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) writer for macOS 14+,
-;;; iOS 17+, and iOS 17+ Simulator (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4; TOUCH-WAVE3 B.2/B.5).
+;;; audio_rt.obj_macho -- freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) writer for macOS 11+,
+;;; iOS 12+, and iOS 12+ Simulator (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4; TOUCH-WAVE3 B.2/B.5).
 ;;; Pure (--caps none --strict-types).
 ;;; Canonical structure (4 load commands, 2 sections, zero unwind, zero undefined symbols):
 ;;; - Header: `CPU_TYPE_ARM64` (`0x0100000C`), `CPU_SUBTYPE_ARM64_ALL` (`0`, never `arm64e`), `MH_OBJECT` (`1`),
 ;;;   flags = `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`).
 ;;; - Load commands: (1) `LC_SEGMENT_64` containing `__TEXT,__text` (`align=2`) and `__TEXT,__const`
-;;;   (`align=log2(const-align) >= 4`), (2) `LC_BUILD_VERSION` (platform 1 macOS 14.0, 2 iOS 17.0, or 7 iOS Sim 17.0;
-;;;   `sdk=0`, `ntools=0`), (3) `LC_SYMTAB`, (4) `LC_DYSYMTAB` (`nundefsym=0`).
+;;;   (`align=log2(const-align) >= 4`), (2) `LC_BUILD_VERSION` (default platform 1 macOS 11.0, 2 iOS 12.0,
+;;;   or 7 iOS Sim 12.0, configurable via `emit-macho64-reloc-minos`; `sdk=0`, `ntools=0`),
+;;;   (3) `LC_SYMTAB`, (4) `LC_DYSYMTAB` (`nundefsym=0`).
 ;;; - Symbol/atom discipline under `MH_SUBSECTIONS_VIA_SYMBOLS`: every `__TEXT,__text` symbol must be an exported
 ;;;   top-level ABI entry (no interior local labels), every symbol has positive non-overlapping size within its
 ;;;   section, any non-empty symbolized section anchors offset 0, and `PAGE21`/`PAGEOFF12` pairs must be adjacent
@@ -19,8 +20,9 @@
 (module audio_rt.obj_macho
   (export
     PLAT-MACOS PLAT-IOS PLAT-IOSSIM
-    MINOS-MACOS-14 MINOS-IOS-17
-    emit-macho64-reloc)
+    MINOS-MACOS-11 MINOS-IOS-12 MINOS-MACOS-14 MINOS-IOS-17
+    encode-minos parse-minos default-minos
+    emit-macho64-reloc emit-macho64-reloc-minos)
 
   (import result :as res)
   (import audio_rt.a64_enc :as enc)
@@ -35,11 +37,71 @@
   ;; Mach-O `LC_BUILD_VERSION` platform: iOS Simulator (`7`).
   (def PLAT-IOSSIM () -> i64 7)
 
+  ;; Encode Mach-O `LC_BUILD_VERSION` version word `(major << 16) | (minor << 8) | patch`.
+  (def encode-minos ((major i64) (minor i64) (patch i64)) -> i64
+    (fxor (fxshl major 16) (fxor (fxshl minor 8) patch)))
+
+  ;; Encoded `minos` version `11.0.0` (`0x000B0000`, freestanding Apple Silicon macOS default).
+  (def MINOS-MACOS-11 () -> i64 (encode-minos 11 0 0))
+
+  ;; Encoded `minos` version `12.0.0` (`0x000C0000`, freestanding iOS / iOS Simulator default).
+  (def MINOS-IOS-12 () -> i64 (encode-minos 12 0 0))
+
   ;; Encoded `minos` version `14.0.0` (`0x000E0000`).
-  (def MINOS-MACOS-14 () -> i64 917504)
+  (def MINOS-MACOS-14 () -> i64 (encode-minos 14 0 0))
 
   ;; Encoded `minos` version `17.0.0` (`0x00110000`).
-  (def MINOS-IOS-17 () -> i64 1114112)
+  (def MINOS-IOS-17 () -> i64 (encode-minos 17 0 0))
+
+  ;; Return freestanding default `minos` for valid `platform` (`1` -> macOS 11.0, `2`/`7` -> iOS 12.0), or `-1`.
+  (def default-minos ((plat i64)) -> i64
+    (cond
+      ((fx= plat (PLAT-MACOS)) (MINOS-MACOS-11))
+      ((fx= plat (PLAT-IOS)) (MINOS-IOS-12))
+      ((fx= plat (PLAT-IOSSIM)) (MINOS-IOS-12))
+      (t -1)))
+
+  ;; Parse non-empty ASCII decimal integer from `s[i..end)` capped at `max-v`, returning `-1` on invalid syntax/range.
+  (def- parse-dec-u ((s str) (i i64) (end i64) (max-v i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          -1
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nxt max-v) -1 (parse-dec-u s (fx+ i 1) end max-v nxt)))))))
+
+  ;; Find next `.` byte in `s[i..n)`, or `n` if none.
+  (def- find-dot ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 46) i)
+      (t (find-dot s (fx+ i 1) n))))
+
+  ;; Parse `"major.minor"` or `"major.minor.patch"` into a packed Mach-O `minos` word, rejecting malformed strings.
+  (def parse-minos ((s str)) -> (res/Result i64 str)
+    (let* ((n (len s))
+           (d1 (find-dot s 0 n)))
+      (if (or (fx<= d1 0) (fx>= d1 (fx- n 1)))
+        (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s))
+        (let* ((d2 (find-dot s (fx+ d1 1) n))
+               (maj (parse-dec-u s 0 d1 65535 0)))
+          (cond
+            ((fx< maj 0) (res/Err (cat "invalid --minos major version: " s)))
+            ((fx= d2 n)
+             (let ((mn (parse-dec-u s (fx+ d1 1) n 255 0)))
+               (if (fx< mn 0)
+                 (res/Err (cat "invalid --minos minor version: " s))
+                 (res/Ok (encode-minos maj mn 0)))))
+            ((or (fx<= d2 (fx+ d1 1)) (fx>= d2 (fx- n 1)))
+             (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s)))
+            (t
+             (let* ((d3 (find-dot s (fx+ d2 1) n))
+                    (mn (parse-dec-u s (fx+ d1 1) d2 255 0))
+                    (pt (parse-dec-u s (fx+ d2 1) n 255 0)))
+               (if (or (not (fx= d3 n)) (fx< mn 0) (fx< pt 0))
+                 (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s))
+                 (res/Ok (encode-minos maj mn pt))))))))))
 
   ;; Maximum safe single-object byte budget (32 MiB, well below Mach-O 32-bit offsets and strbuf cap).
   (def- MAX-OBJ-BYTES () -> i64 33554432)
@@ -97,14 +159,6 @@
       (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
 
   ;; ---- Validation & deterministic sorting ----
-
-  ;; Return default `minos` for valid `platform` (`1`, `2`, `7`), or `-1` if invalid.
-  (def- platform-minos ((plat i64)) -> i64
-    (cond
-      ((fx= plat (PLAT-MACOS)) (MINOS-MACOS-14))
-      ((fx= plat (PLAT-IOS)) (MINOS-IOS-17))
-      ((fx= plat (PLAT-IOSSIM)) (MINOS-IOS-17))
-      (t -1)))
 
   ;; True when every byte of `s` is printable non-whitespace ASCII (`0x21..0x7E`, no embedded NUL).
   (def- ascii-ident-loop ((s str) (i i64) (n i64)) -> bool
@@ -385,13 +439,16 @@
       0))
 
   ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` (`PLAT-MACOS`,
-  ;; `PLAT-IOS`, or `PLAT-IOSSIM`). `const-align` must be a power of two in `[16, 4096]`.
-  (def emit-macho64-reloc ((platform i64) (text str) (rodata str) (const-align i64)
-                           (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
-    (let* ((minos (platform-minos platform))
+  ;; `PLAT-IOS`, or `PLAT-IOSSIM`) with explicit packed `minos` version word. `const-align` must be a
+  ;; power of two in `[16, 4096]`.
+  (def emit-macho64-reloc-minos ((platform i64) (minos i64) (text str) (rodata str) (const-align i64)
+                                 (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
+    (let* ((dflt (default-minos platform))
            (al-log2 (exact-log2 const-align 0))
            (err (or (if (fx> (fx+ (len text) (len rodata)) (MAX-OBJ-BYTES)) "object exceeds 32 MiB size limit" nil)
-                    (if (fx< minos 0) (cat "unsupported Mach-O platform: " (str platform)) nil)
+                    (if (fx< dflt 0) (cat "unsupported Mach-O platform: " (str platform)) nil)
+                    (if (or (fx< minos 65536) (fx> minos 4294967295))
+                      (cat "invalid Mach-O minos word: " (str minos)) nil)
                     (enc/a64-text-forbidden-err text)
                     (if (or (fx< al-log2 4) (fx> al-log2 12))
                       "const-align must be power of two in [16, 4096]" nil)
@@ -447,4 +504,10 @@
                    ((p3 !strbuf) (strbuf-push-str! (pad-to! p2 rel-off) relbytes))
                    ((p4 !strbuf) (strbuf-push-str! (pad-to! p3 sym-off) nlists))
                    ((p5 !strbuf) (strbuf-push-str! p4 strtab)))
-              (res/Ok (strbuf-to-str p5)))))))))
+              (res/Ok (strbuf-to-str p5))))))))
+
+  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` using freestanding
+  ;; defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 12.0`).
+  (def emit-macho64-reloc ((platform i64) (text str) (rodata str) (const-align i64)
+                           (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
+    (emit-macho64-reloc-minos platform (default-minos platform) text rodata const-align syms rels)))
