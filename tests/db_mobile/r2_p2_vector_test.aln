@@ -629,11 +629,28 @@
                  (m-p2 (mk-range-map 1 40 (map)))
                  (h-p2 (match (vc/vec-search pvs-m (vec 0.1 0.0 0.0 0.0) 5 6 nil m-p2)
                          ((res/Ok x) x) ((res/Err _) nil)))
-                 (ok-p2-br (and (fx= (len h-p2) 5) (fx= (vc/vechit-pk (car h-p2)) 1))))
+                 (ok-p2-br (and (fx= (len h-p2) 5) (fx= (vc/vechit-pk (car h-p2)) 1)))
+                 ;; 6h. Dimension mismatch & overlay bounds fail closed VSEG-ERR-BAD-ARG in vseg-score-node / vseg-search.
+                 (bad-qv (f32-vec-make 2 0.0))
+                 (good-qv (f32-vec-make 4 0.0))
+                 (ok-bm (u8-vec-make 25 0))
+                 (short-bm (u8-vec-make 1 0))
+                 (ok-vseg-bounds
+                   (and (match (vsv/vseg-score-node pvw bad-qv 0)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-ARG))) ((res/Ok _) nil))
+                        (match (vsv/vseg-search pvw ok-bm 0 bad-qv 5 8 nil nil)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-ARG))) ((res/Ok _) nil))
+                        (match (vsv/vseg-search pvw ok-bm -1 good-qv 5 8 nil nil)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-ARG))) ((res/Ok _) nil))
+                        (match (vsv/vseg-search pvw ok-bm 201 good-qv 5 8 nil nil)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-ARG))) ((res/Ok _) nil))
+                        (match (vsv/vseg-search pvw short-bm 0 good-qv 5 8 nil nil)
+                          ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-ARG))) ((res/Ok _) nil)))))
             (cond
               ((not ok-oob) 1) ((not ok-tid-rw) 2) ((not ok-big-tid) 3)
               ((not ok-dup-imp) 4) ((not ok-preflight) 5) ((not ok-ser) 6)
-              ((not ok-corrupt-get) 7) ((not ok-ties) 8) ((not ok-p2-br) 9) (t 0))))))))
+              ((not ok-corrupt-get) 7) ((not ok-ties) 8) ((not ok-p2-br) 9)
+              ((not ok-vseg-bounds) 10) (t 0))))))))
 
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
