@@ -181,31 +181,40 @@
       (let ((row (mp0-row ad xrows (fx* r width) 0 width (f64-vec-make block 0.0))))
         (mp0-loop ad xrows out-dim width block (fx+ r 1) (copy-f64 row 0 (fx* r block) 0 block dst)))))
 
-  ;; Single-IV 4x-unrolled contiguous dot product: both x[xo+k] and a[ao+k] are linear in k for full #505 BCE.
-  (def- dot-slice4 ((acc f64) (x f64-vec) (a f64-vec) (xo i64) (ao i64) (k i64) (w4 i64)) -> f64
-    (if (fx>= k w4) acc
-      (let* ((xi (fx+ xo k)) (ai (fx+ ao k))
-             (p0 (f64* (f64-vec-ref x xi) (f64-vec-ref a ai)))
-             (p1 (f64* (f64-vec-ref x (fx+ xi 1)) (f64-vec-ref a (fx+ ai 1))))
-             (p2 (f64* (f64-vec-ref x (fx+ xi 2)) (f64-vec-ref a (fx+ ai 2))))
-             (p3 (f64* (f64-vec-ref x (fx+ xi 3)) (f64-vec-ref a (fx+ ai 3)))))
-        (dot-slice4 (f64+ acc (f64+ (f64+ p0 p1) (f64+ p2 p3))) x a xo ao (fx+ k 4) w4))))
-
-  ;; Scalar tail for contiguous dot product over remaining 0..3 elements.
+  ;; Scalar tail for contiguous dot product over the <4 remainder rows of mplast-row.
   (def- dot-slice1 ((acc f64) (x f64-vec) (a f64-vec) (xo i64) (ao i64) (k i64) (width i64)) -> f64
     (if (fx>= k width) acc
       (dot-slice1 (f64+ acc (f64* (f64-vec-ref x (fx+ xo k)) (f64-vec-ref a (fx+ ao k)))) x a xo ao (fx+ k 1) width)))
 
-  ;; Dispatches single-IV 4x-unrolled contiguous dot product + tail for last-mode contraction.
+  ;; Dispatches scalar contiguous dot product for the <4 tail rows of last-mode contraction.
   (def- dot-slice ((x f64-vec) (a f64-vec) (xo i64) (ao i64) (width i64)) -> f64
-    (let* ((w4 (fxand width -4)) (acc (dot-slice4 0.0 x a xo ao 0 w4)))
-      (dot-slice1 acc x a xo ao w4 width)))
+    (dot-slice1 0.0 x a xo ao 0 width))
 
-  ;; Computes one row of last-mode contraction Y[o, r] = dot(X[o, :], A[r, :]) without transposing X or A.
+  ;; 4-row-blocked last-mode dot product: loads xd[xo+k] once for 4 output rows A[r..r+3, k] (4x fewer xd loads, 4x ILP).
+  (def- dot4-rows ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (xd f64-vec) (ad f64-vec)
+                   (xo i64) (ao0 i64) (width i64) (k i64) (yo i64) (r i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k width)
+      (let ((y0 (fx+ yo r)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst y0 a0) (fx+ y0 1) a1) (fx+ y0 2) a2) (fx+ y0 3) a3))
+      (let* ((xv (f64-vec-ref xd (fx+ xo k)))
+             (i0 (fx+ ao0 k)) (i1 (fx+ i0 width)) (i2 (fx+ i1 width)) (i3 (fx+ i2 width)))
+        (dot4-rows
+          (f64+ a0 (f64* xv (f64-vec-ref ad i0)))
+          (f64+ a1 (f64* xv (f64-vec-ref ad i1)))
+          (f64+ a2 (f64* xv (f64-vec-ref ad i2)))
+          (f64+ a3 (f64* xv (f64-vec-ref ad i3)))
+          xd ad xo ao0 width (fx+ k 1) yo r dst))))
+
+  ;; Computes one row of last-mode contraction Y[o, r] = dot(X[o, :], A[r, :]) in 4-output blocks + scalar tail.
   (def- mplast-row ((xd f64-vec) (ad f64-vec) (xo i64) (yo i64) (out-dim i64) (width i64) (r i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= r out-dim) dst
-      (let ((v (dot-slice xd ad xo (fx* r width) width)))
-        (mplast-row xd ad xo yo out-dim width (fx+ r 1) (f64-vec-set dst (fx+ yo r) v)))))
+    (cond
+      ((fx>= r out-dim) dst)
+      ((fx<= (fx+ r 4) out-dim)
+       (mplast-row xd ad xo yo out-dim width (fx+ r 4)
+         (dot4-rows 0.0 0.0 0.0 0.0 xd ad xo (fx* r width) width 0 yo r dst)))
+      (t
+       (let ((v (dot-slice xd ad xo (fx* r width) width)))
+         (mplast-row xd ad xo yo out-dim width (fx+ r 1) (f64-vec-set dst (fx+ yo r) v))))))
 
   ;; Last-mode contraction Y[outer, out] = X[outer, width] * A[out, width]^T (zero unfold/fold/transpose).
   (def- mplast-loop ((xd f64-vec) (ad f64-vec) (outer i64) (out-dim i64) (width i64) (o i64) (dst !f64-vec)) -> f64-vec
@@ -213,15 +222,16 @@
       (mplast-loop xd ad outer out-dim width (fx+ o 1)
         (mplast-row xd ad (fx* o width) (fx* o out-dim) out-dim width 0 dst))))
 
-  ;; Single-IV 4x-unrolled in-place slice AXPY dst[yo+k..+4) += c * xd[xo+k..+4) (full #505 BCE + writable versioning).
+  ;; Single-IV 4x-unrolled in-place slice AXPY with unbroken set chain (full #505 BCE + lv-wdisp).
   (def- axpy-slice4 ((c f64) (xd f64-vec) (xo i64) (yo i64) (k i64) (b4 i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= k b4) dst
       (let* ((xi (fx+ xo k)) (yi (fx+ yo k))
-             ((d1 !f64-vec) (f64-vec-set dst yi (f64+ (f64-vec-ref dst yi) (f64* c (f64-vec-ref xd xi)))))
-             ((d2 !f64-vec) (f64-vec-set d1 (fx+ yi 1) (f64+ (f64-vec-ref d1 (fx+ yi 1)) (f64* c (f64-vec-ref xd (fx+ xi 1))))))
-             ((d3 !f64-vec) (f64-vec-set d2 (fx+ yi 2) (f64+ (f64-vec-ref d2 (fx+ yi 2)) (f64* c (f64-vec-ref xd (fx+ xi 2))))))
-             ((d4 !f64-vec) (f64-vec-set d3 (fx+ yi 3) (f64+ (f64-vec-ref d3 (fx+ yi 3)) (f64* c (f64-vec-ref xd (fx+ xi 3)))))))
-        (axpy-slice4 c xd xo yo (fx+ k 4) b4 d4))))
+             (v0 (f64+ (f64-vec-ref dst yi) (f64* c (f64-vec-ref xd xi))))
+             (v1 (f64+ (f64-vec-ref dst (fx+ yi 1)) (f64* c (f64-vec-ref xd (fx+ xi 1)))))
+             (v2 (f64+ (f64-vec-ref dst (fx+ yi 2)) (f64* c (f64-vec-ref xd (fx+ xi 2)))))
+             (v3 (f64+ (f64-vec-ref dst (fx+ yi 3)) (f64* c (f64-vec-ref xd (fx+ xi 3))))))
+        (axpy-slice4 c xd xo yo (fx+ k 4) b4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst yi v0) (fx+ yi 1) v1) (fx+ yi 2) v2) (fx+ yi 3) v3)))))
 
   ;; Scalar tail for in-place slice AXPY over remaining 0..3 elements.
   (def- axpy-slice1 ((c f64) (xd f64-vec) (xo i64) (yo i64) (k i64) (block i64) (dst !f64-vec)) -> !f64-vec
@@ -401,16 +411,20 @@
           (let ((v (f64-vec-dot (tensor-data x) (tensor-data y))))
             (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: dot overflow")))))))
 
-  ;; Computes a scale-safe Frobenius norm including subnormal entries.
+  ;; Computes a scale-safe Frobenius norm using AVX2 dot on normal tensors and 2-step scaling only at extreme scales.
   (def tensor-norm ((x Tensor) (lim TensorLimits)) -> (r/Result f64 str)
     (m/let-result (r/Ok r/Err) ((n (tensor-size (tensor-shape x) lim)))
       (let ((data (tensor-data x)))
         (if (or (not (fx= n (len data))) (not (l/f64-vec-all-finite-p data)))
           (r/Err "tensor: invalid norm input")
-          (let* ((peak (max-abs-fast data n)) (sf (l/pow2-scale-factors peak))
-                 (scaled (l/scale-f64-vec-2step data (at sf 0) (at sf 1)))
-                 (v (l/scale-f64-2step (f64sqrt (f64-vec-dot scaled scaled)) (at sf 2) (at sf 3))))
-            (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: norm overflow")))))))
+          (let ((ss (f64-vec-dot data data)))
+            (if (and (l/f64-finite-p ss) (f64> ss 1.0e-280))
+              (r/Ok (f64sqrt ss))
+              (let* ((peak (max-abs-fast data n)) (sf (l/pow2-scale-factors peak))
+                     (scaled (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0)) data
+                               (l/scale-f64-vec-2step data (at sf 0) (at sf 1))))
+                     (v (l/scale-f64-2step (f64sqrt (f64-vec-dot scaled scaled)) (at sf 2) (at sf 3))))
+                (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: norm overflow")))))))))
 
   ;; Checks the Jacobi/Householder panel work before either backend allocates workspace: cost per k*rows*cols for the
   ;; Householder panel, plus cube per k^3 for the Jacobi sweeps on the k x k core (about ten sweeps of 6k^3 flops).
@@ -436,15 +450,16 @@
   (def- eye-col ((i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (eye-col (fx+ i 1) n (f64-vec-set dst (fx* i (fx+ n 1)) 1.0))))
 
-  ;; Single-IV 2x-unrolled Givens rotation in place on columns po and qo (compact #505 prologue, BCE threshold m >= 16).
+  ;; Single-IV 2x-unrolled Givens rotation with unbroken set chain (full #505 BCE + lv-wdisp, zero extra ref guards).
   (def- rot-cols2 ((c f64) (s f64) (po i64) (qo i64) (k i64) (m2 i64) (a !f64-vec)) -> !f64-vec
     (if (fx>= k m2) a
       (let* ((pi (fx+ po k)) (qi (fx+ qo k))
              (xp0 (f64-vec-ref a pi)) (xq0 (f64-vec-ref a qi))
-             (xp1 (f64-vec-ref a (fx+ pi 1))) (xq1 (f64-vec-ref a (fx+ qi 1)))
-             ((a1 !f64-vec) (f64-vec-set (f64-vec-set a pi (f64- (f64* c xp0) (f64* s xq0))) qi (f64+ (f64* s xp0) (f64* c xq0))))
-             ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ pi 1) (f64- (f64* c xp1) (f64* s xq1))) (fx+ qi 1) (f64+ (f64* s xp1) (f64* c xq1)))))
-        (rot-cols2 c s po qo (fx+ k 2) m2 a2))))
+             (xp1 (f64-vec-ref a (fx+ pi 1))) (xq1 (f64-vec-ref a (fx+ qi 1))))
+        (rot-cols2 c s po qo (fx+ k 2) m2
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a
+            pi (f64- (f64* c xp0) (f64* s xq0))) qi (f64+ (f64* s xp0) (f64* c xq0)))
+            (fx+ pi 1) (f64- (f64* c xp1) (f64* s xq1))) (fx+ qi 1) (f64+ (f64* s xp1) (f64* c xq1)))))))
 
   ;; Applies a Givens rotation in place to columns starting at po and qo of length m (zero allocations).
   (def- rot-cols ((c f64) (s f64) (po i64) (qo i64) (m i64) (a !f64-vec)) -> !f64-vec
@@ -469,56 +484,107 @@
     (if (fx>= k m) acc
       (col-dot1 (f64+ acc (f64* (f64-vec-ref w (fx+ po k)) (f64-vec-ref w (fx+ qo k)))) w po qo (fx+ k 1) m)))
 
-  ;; Evaluates Jacobi rotation for column pair (p, q) using borrowed single-IV dot and 4x-unrolled rotation.
-  (def- jac-pair ((w !f64-vec) (po i64) (qo i64) (m i64)
-                  (p i64) (q i64) (n i64) (sweep i64) (rot bool) (v !f64-vec) (norms !f64-vec)
-                  (need-v? bool)) -> (values f64-vec f64-vec f64-vec)
-    (let* ((m4 (fxand m -4))
-           (acc0 (col-dot4 0.0 w po qo 0 m4))
-           (acc (if (fx= m4 m) acc0 (col-dot1 acc0 w po qo m4 m)))
-           (app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
-           (thr (f64* 1.0e-15 (f64sqrt (f64* app aqq)))))
-      (if (or (not (f64> (fabsv acc) thr)) (f64= app 0.0) (f64= aqq 0.0))
-        (jac-next p q n m sweep rot w v norms need-v?)
-        (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 acc)))
-               (tval (if (f64< tau 0.0)
-                       (f64/ -1.0 (f64- (f64sqrt (f64+ 1.0 (f64* tau tau))) tau))
-                       (f64/ 1.0 (f64+ tau (f64sqrt (f64+ 1.0 (f64* tau tau)))))))
-               (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tval tval)))))
-               (s (f64* tval c))
-               ((w2 !f64-vec) (rot-cols c s po qo m w))
-               ((v1 !f64-vec) (if need-v? (rot-cols c s (fx* p n) (fx* q n) n v) v))
-               (npp (f64- app (f64* tval acc))) (nqq (f64+ aqq (f64* tval acc)))
-               ((n1 !f64-vec) (f64-vec-set (f64-vec-set norms p (if (f64< npp 0.0) 0.0 npp))
-                                           q (if (f64< nqq 0.0) 0.0 nqq))))
-          (jac-next p q n m sweep t w2 v1 n1 need-v?)))))
-
-  ;; Advances the Jacobi pair (p, q) and sweep counter in CPS while preserving affine ownership of w, v, norms.
-  (def- jac-next ((p i64) (q i64) (n i64) (m i64) (sweep i64) (rot bool)
-                  (w !f64-vec) (v !f64-vec) (norms !f64-vec) (need-v? bool)) -> (values f64-vec f64-vec f64-vec)
-    (let ((q1 (fx+ q 1)))
-      (if (fx< q1 n)
-        (jac-pair w (fx* p m) (fx* q1 m) m p q1 n sweep rot v norms need-v?)
-        (let ((p1 (fx+ p 1)))
-          (cond
-            ((fx< (fx+ p1 1) n)
-             (jac-pair w (fx* p1 m) (fx* (fx+ p1 1) m) m p1 (fx+ p1 1) n sweep rot v norms need-v?))
-            ((or (not rot) (fx>= (fx+ sweep 1) 40)) (values w v norms))
-            (t (jac-init-norms 0 n m (fx+ sweep 1) w v norms need-v?)))))))
-
   ;; Single-latch #505-BCE squared norm of column w[co..co+m) over borrowed &f64-vec (zero spills).
   (def- col-sq-sum ((acc f64) (w &f64-vec) (co i64) (k i64) (m i64)) -> f64
     (if (fx>= k m) acc
       (let ((x (f64-vec-ref w (fx+ co k)))) (col-sq-sum (f64+ acc (f64* x x)) w co (fx+ k 1) m))))
 
-  ;; Initializes squared column norms before launching sweep pairs (0, 1)..(n-2, n-1).
-  (def- jac-init-norms ((j i64) (n i64) (m i64) (sweep i64)
-                        (w !f64-vec) (v !f64-vec) (norms !f64-vec) (need-v? bool)) -> (values f64-vec f64-vec f64-vec)
-    (if (fx>= j n)
-      (if (fx< n 2) (values w v norms)
-        (jac-pair w 0 m m 0 1 n sweep nil v norms need-v?))
-      (let ((sq (col-sq-sum 0.0 w (fx* j m) 0 m)))
-        (jac-init-norms (fx+ j 1) n m sweep w v (f64-vec-set norms j sq) need-v?))))
+  ;; Recomputes exact squared column norms into norms[0..n) and resets rot flag norms[n] = 0.0 before each sweep.
+  (def- fill-norms ((w &f64-vec) (j i64) (n i64) (m i64) (norms !f64-vec)) -> !f64-vec
+    (if (fx>= j n) (f64-vec-set norms n 0.0)
+      (fill-norms w (fx+ j 1) n m (f64-vec-set norms j (col-sq-sum 0.0 w (fx* j m) 0 m)))))
+
+  ;; Cold overflow/underflow-safe Jacobi tangent tval for extreme scales (keeps hot sweep compact in Wasm32).
+  (def- jac-slow-tval ((a f64) (b f64)) -> f64
+    (let* ((tau (f64/ a b)) (hyp (f64sqrt (f64+ 1.0 (f64* tau tau)))))
+      (if (f64< tau 0.0) (f64/ -1.0 (f64- hyp tau)) (f64/ 1.0 (f64+ tau hyp)))))
+
+  ;; Fast 2-sqrtsd / 1-divsd Jacobi Givens rotation on normal scale, with cold out-of-line extreme-scale fallback.
+  (defmacro with-jac-rot (app aqq acc c s npp nqq body)
+    `(let* ((_a (f64- ,aqq ,app)) (_aa (fabsv _a)) (_b (f64* 2.0 ,acc)) (_ab (fabsv _b))
+            (_mx (if (f64> _aa _ab) _aa _ab)))
+       (if (and (f64> _mx 1.0e-120) (f64< _mx 1.0e120))
+         (let* ((_r (f64sqrt (f64+ (f64* _a _a) (f64* _b _b))))
+                (_u (f64+ _r _aa))
+                (_invd (f64/ 1.0 (f64sqrt (f64* (f64* 2.0 _r) _u))))
+                (,c (f64* _u _invd))
+                (_neg (or (and (f64< _a 0.0) (f64> ,acc 0.0)) (and (f64> _a 0.0) (f64< ,acc 0.0))))
+                (,s (f64* (if _neg (f64- 0.0 _ab) _ab) _invd))
+                (_c2 (f64* ,c ,c)) (_s2 (f64* ,s ,s)) (_cs2 (f64* (f64* 2.0 ,c) (f64* ,s ,acc)))
+                (_np (f64- (f64+ (f64* _c2 ,app) (f64* _s2 ,aqq)) _cs2))
+                (_nq (f64+ (f64+ (f64* _s2 ,app) (f64* _c2 ,aqq)) _cs2))
+                (,npp (if (f64< _np 0.0) 0.0 _np))
+                (,nqq (if (f64< _nq 0.0) 0.0 _nq)))
+           ,body)
+         (let* ((_tval (jac-slow-tval _a _b))
+                (,c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* _tval _tval)))))
+                (,s (f64* _tval ,c))
+                (_np (f64- ,app (f64* _tval ,acc))) (_nq (f64+ ,aqq (f64* _tval ,acc)))
+                (,npp (if (f64< _np 0.0) 0.0 _np))
+                (,nqq (if (f64< _nq 0.0) 0.0 _nq)))
+           ,body))))
+
+  ;; Zero-CPS 5-GPR one-sided Jacobi loop (no V accumulation): nm = (n << 32) | m, norms[n]=rot, norms[n+1]=sweep.
+  ;; Avoids sqrt(app*aqq) on normal pairs and uses the 2-sqrtsd/1-divsd Givens formula + direct rot-cols2 on even m.
+  (def- jac-sweep-nov ((w !f64-vec) (norms !f64-vec) (p i64) (q i64) (nm i64)) -> f64-vec
+    (let* ((n (fxshr nm 32)) (m (fxand nm 4294967295)))
+      (cond
+        ((fx>= q n)
+         (let ((p1 (fx+ p 1)))
+           (cond
+             ((fx< (fx+ p1 1) n) (jac-sweep-nov w norms p1 (fx+ p1 1) nm))
+             ((f64= (f64-vec-ref norms n) 0.0) w)
+             (t (let ((sw (f64+ (f64-vec-ref norms (fx+ n 1)) 1.0)))
+                  (if (not (f64< sw 40.0)) w
+                    (let (((n1 !f64-vec) (f64-vec-set (fill-norms w 0 n m norms) (fx+ n 1) sw)))
+                      (jac-sweep-nov w n1 0 1 nm))))))))
+        (t
+         (let* ((po (fx* p m)) (qo (fx* q m)) (m4 (fxand m -4))
+                (acc0 (col-dot4 0.0 w po qo 0 m4))
+                (acc (if (fx= m4 m) acc0 (col-dot1 acc0 w po qo m4 m)))
+                (app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
+                (prod (f64* app aqq))
+                (skip (or (f64= app 0.0) (f64= aqq 0.0)
+                        (if (f64> prod 1.0e-250)
+                          (not (f64> (f64* acc acc) (f64* 1.0e-30 prod)))
+                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64sqrt prod))))))))
+           (if skip
+             (jac-sweep-nov w norms p (fx+ q 1) nm)
+             (with-jac-rot app aqq acc c s npp nqq
+               (let* (((w1 !f64-vec) (if (fx= (fxand m 1) 0) (rot-cols2 c s po qo 0 m w) (rot-cols c s po qo m w)))
+                      ((n1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set norms p npp) q nqq) n 1.0)))
+                 (jac-sweep-nov w1 n1 p (fx+ q 1) nm)))))))))
+
+  ;; Zero-CPS 6-GPR one-sided Jacobi loop accumulating V: returns (cons w v) once at convergence (zero CPS closures!).
+  (def- jac-sweep-v ((w !f64-vec) (v !f64-vec) (norms !f64-vec) (p i64) (q i64) (nm i64)) -> (pair f64-vec f64-vec)
+    (let* ((n (fxshr nm 32)) (m (fxand nm 4294967295)))
+      (cond
+        ((fx>= q n)
+         (let ((p1 (fx+ p 1)))
+           (cond
+             ((fx< (fx+ p1 1) n) (jac-sweep-v w v norms p1 (fx+ p1 1) nm))
+             ((f64= (f64-vec-ref norms n) 0.0) (cons w v))
+             (t (let ((sw (f64+ (f64-vec-ref norms (fx+ n 1)) 1.0)))
+                  (if (not (f64< sw 40.0)) (cons w v)
+                    (let (((n1 !f64-vec) (f64-vec-set (fill-norms w 0 n m norms) (fx+ n 1) sw)))
+                      (jac-sweep-v w v n1 0 1 nm))))))))
+        (t
+         (let* ((po (fx* p m)) (qo (fx* q m)) (m4 (fxand m -4))
+                (acc0 (col-dot4 0.0 w po qo 0 m4))
+                (acc (if (fx= m4 m) acc0 (col-dot1 acc0 w po qo m4 m)))
+                (app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
+                (prod (f64* app aqq))
+                (skip (or (f64= app 0.0) (f64= aqq 0.0)
+                        (if (f64> prod 1.0e-250)
+                          (not (f64> (f64* acc acc) (f64* 1.0e-30 prod)))
+                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64sqrt prod))))))))
+           (if skip
+             (jac-sweep-v w v norms p (fx+ q 1) nm)
+             (with-jac-rot app aqq acc c s npp nqq
+               (let* (((w1 !f64-vec) (if (fx= (fxand m 1) 0) (rot-cols2 c s po qo 0 m w) (rot-cols c s po qo m w)))
+                      ((v1 !f64-vec) (if (fx= (fxand n 1) 0) (rot-cols2 c s (fx* p n) (fx* q n) 0 n v) (rot-cols c s (fx* p n) (fx* q n) n v)))
+                      ((n1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set norms p npp) q nqq) n 1.0)))
+                 (jac-sweep-v w1 v1 n1 p (fx+ q 1) nm)))))))))
 
   ;; Computes exact column norms s[j] = sqrt(sum_k w[j*m + k]^2) after Jacobi convergence.
   (def- final-s-col ((acc f64) (w f64-vec) (co i64) (k i64) (m i64)) -> f64
@@ -606,23 +672,31 @@
         (pack-sv-vt s v perm sf2 sf3 n (fx+ j 1) (f64-vec-set sout j sv)
           (copy-f64 v (fx* src n) (fx* j n) 0 n vt)))))
 
-  ;; Zero-allocation flat one-sided Jacobi SVD on scaled tall/square m x n (m >= n) matrix.
+  ;; Zero-allocation flat one-sided Jacobi SVD on scaled tall/square m x n (m >= n) matrix (zero CPS in hot sweeps).
   (def- jacobi-svd-tall ((data f64-vec) (m i64) (n i64) (sf2 f64) (sf3 f64) (want i64) (need-vt? bool))
     -> (values f64-vec f64-vec f64-vec)
     (let* (((w0 !f64-vec) (to-col-major data 0 m n (f64-vec-make (fx* m n) 0.0)))
-           ((v0 !f64-vec) (if need-vt? (eye-col 0 n (f64-vec-make (fx* n n) 0.0)) (f64-vec-make 0 0.0))))
-      (bind ((w f64-vec) (v f64-vec) (_ f64-vec))
-        (jac-init-norms 0 n m 0 w0 v0 (f64-vec-make n 0.0) need-vt?)
-        (let* ((s (final-s w m 0 n (f64-vec-make n 0.0)))
+           ((n0 !f64-vec) (fill-norms w0 0 n m (f64-vec-make (fx+ n 2) 0.0)))
+           (nm (fxor (fxshl n 32) m)))
+      (if (not need-vt?)
+        (let* ((w (if (fx< n 2) w0 (jac-sweep-nov w0 n0 0 1 nm)))
+               (s (final-s w m 0 n (f64-vec-make n 0.0)))
                (perm (sort-perm s 0 n (i64-vec-make n 0)))
                (smax (if (fx> n 0) (f64-vec-ref s (at perm 0)) 0.0))
                (tol (f64* (f64* (f64 (if (fx> m n) m n)) 2.220446049250313e-16) smax))
                (u (build-u-cols w s perm m want 0 tol smax (f64-vec-make (fx* m want) 0.0))))
-          (if need-vt?
-            (bind ((s-out f64-vec) (vt-out f64-vec))
-              (pack-sv-vt s v perm sf2 sf3 n 0 (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0))
-              (values u s-out vt-out))
-            (values u s (f64-vec-make 0 0.0)))))))
+          (values u s (f64-vec-make 0 0.0)))
+        (let* (((v0 !f64-vec) (eye-col 0 n (f64-vec-make (fx* n n) 0.0)))
+               (wv (if (fx< n 2) (cons w0 v0) (jac-sweep-v w0 v0 n0 0 1 nm)))
+               (w (car wv)) (v (cdr wv))
+               (s (final-s w m 0 n (f64-vec-make n 0.0)))
+               (perm (sort-perm s 0 n (i64-vec-make n 0)))
+               (smax (if (fx> n 0) (f64-vec-ref s (at perm 0)) 0.0))
+               (tol (f64* (f64* (f64 (if (fx> m n) m n)) 2.220446049250313e-16) smax))
+               (u (build-u-cols w s perm m want 0 tol smax (f64-vec-make (fx* m want) 0.0))))
+          (bind ((s-out f64-vec) (vt-out f64-vec))
+            (pack-sv-vt s v perm sf2 sf3 n 0 (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0))
+            (values u s-out vt-out))))))
 
   ;; Zeroes row[0..i) in place so row itself becomes the Householder reflector vector v_i (zero extra allocation).
   (def- zero-prefix ((k i64) (i i64) (v !f64-vec)) -> !f64-vec
@@ -693,8 +767,9 @@
                  (peak (max-abs-fast ad (len ad))))
             (if (f64= peak 0.0)
               (r/Ok (l/make-matrix m take (zero-u-panel 0 take (f64-vec-make (fx* m take) 0.0))))
-              (let* ((sf (l/pow2-scale-factors peak))
-                     (scaled (l/scale-f64-vec-2step ad (at sf 0) (at sf 1)))
+              (let* ((normal? (and (not (f64< peak 1.0e-50)) (f64< peak 1.0e50)))
+                     (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-scale-factors peak)))
+                     (scaled (if normal? ad (l/scale-f64-vec-2step ad (at sf 0) (at sf 1))))
                      (u (if (fx>= m n)
                           (bind ((u0 f64-vec) (_ f64-vec) (__ f64-vec))
                             (jacobi-svd-tall scaled m n (at sf 2) (at sf 3) take nil)
@@ -727,8 +802,9 @@
                   (l/make-matrix m k (zero-u-panel 0 k (f64-vec-make (fx* m k) 0.0)))
                   (f64-vec-make k 0.0)
                   (l/make-matrix k n (zero-vt-panel 0 k n (f64-vec-make (fx* k n) 0.0)))))
-          (let* ((sf (l/pow2-scale-factors peak))
-                 (scaled (l/scale-f64-vec-2step ad (at sf 0) (at sf 1))))
+          (let* ((normal? (and (not (f64< peak 1.0e-50)) (f64< peak 1.0e50)))
+                 (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-scale-factors peak)))
+                 (scaled (if normal? ad (l/scale-f64-vec-2step ad (at sf 0) (at sf 1)))))
             (if (fx>= m n)
               (bind ((u f64-vec) (s f64-vec) (vt f64-vec)) (jacobi-svd-tall scaled m n (at sf 2) (at sf 3) n t)
                 (checked-svd-pack m n n u s vt))
