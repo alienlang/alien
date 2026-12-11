@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3357,8 +3357,35 @@ func xaBeX64DclSibLoadP(ins any, r any) any {
 	)
 }
 
+// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+func xaBeX64DclErrTgtOkP(tgt any) any {
+	return alOr(
+		xaBeX64PeepLocalLblP(tgt),
+		func() any {
+			return alAnd(
+				stringp(tgt),
+				func() any {
+					return alAnd(
+						(alLen(tgt) >= 4),
+						func() any {
+							return alAnd(
+								stringEqAt(tgt, 0, "rt_"),
+								func() any {
+									return ((!(alEqual(tgt, "rt_tail_guard"))) && (!(alEqual(tgt, "rt_tail_guard_chk"))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM any) any {
 	if (xs == nil) {
@@ -3391,7 +3418,8 @@ func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM
 				alHas(seenM, tgt) &&
 				alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
 				pairp(r1) &&
-				(alHead(alHead(r1)) == 7)) {
+				(alHead(alHead(r1)) == 7) &&
+				alTruthy(xaBeX64DclErrTgtOkP(alHead(alTail(alHead(r1)))))) {
 				return xaBeX64DclScan(
 					alTail(r1),
 					coldFirst,
@@ -3418,6 +3446,7 @@ func xaBeX64DclScan(xs any, coldFirst any, seenM any, badM any, cjmpM any, candM
 				(!(s == 4)) &&
 				(!(s == 5)) &&
 				alTruthy(xaBeX64PeepLocalLblP(lbl)) &&
+				(!(alEqual(alHead(r1), coldFirst))) &&
 				(!(alEqual(lbl, coldFirst))) &&
 				alTruthy(xaBeX64DclSibLoadP(ld, r))) {
 				return xaBeX64DclScan(
@@ -3460,7 +3489,7 @@ func xaBeX64DclKeep(ks any, badM any, cjmpM any, candM any, keepM any) any {
 }
 
 // Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 func xaBeX64DclRw(xs any, keepM any, acc any) any {
 	if (xs == nil) {
@@ -3489,6 +3518,10 @@ func xaBeX64DclRw(xs any, keepM any, acc any) any {
 				keepM,
 				alCons([]any{7, alTail(ent)}, alCons(alHead(ent), alCons(inv, acc))),
 			)
+		} else if (op == 6) {
+			return xaBeX64DclRw(r1, keepM, alCons([]any{5, nth(1, ins), nth(2, ins)}, acc))
+		} else if (op == 8) {
+			return xaBeX64DclRw(r1, keepM, alCons([]any{7, alHead(alTail(ins))}, acc))
 		} else {
 			return xaBeX64DclRw(r1, keepM, alCons(ins, acc))
 		}
