@@ -3165,6 +3165,14 @@ static bool rt_smp_slot_ok(const RtSlot *s, int64_t min_numel) {
     return s && s->is_cuda && s->dev_ptr && s->numel >= min_numel;
 }
 
+static bool rt_smp_overlap(const RtSlot *a, int64_t na, const RtSlot *b, int64_t nb) {
+    if (!a || !b || na <= 0 || nb <= 0) return false;
+    uint64_t ab = (uint64_t)na * (uint64_t)rt_dtype_size(a->dtype);
+    uint64_t bb = (uint64_t)nb * (uint64_t)rt_dtype_size(b->dtype);
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
+}
+
 static bool rt_smp_check_logits(const RtSlot *x, int32_t B, int32_t V, int *dti,
                                 char *errcode, char *errbuf, size_t errsz) {
     if (B <= 0 || B > SMP_MAX_B || V <= 0 || V > SMP_MAX_V) {
@@ -3191,8 +3199,11 @@ static bool rt_sampling_argmax(RtState *st, RtSlot *x, RtSlot *out, int32_t B, i
     int dti = 0;
     CUdeviceptr ws = 0;
     if (!cx || !rt_smp_check_logits(x, B, V, &dti, errcode, errbuf, errsz) ||
-        !rt_smp_check_i32_out(out, B, errcode, errbuf, errsz) ||
-        !rt_smp_ws_reserve(st, cx, 0, &ws, errcode, errbuf, errsz)) return false;
+        !rt_smp_check_i32_out(out, B, errcode, errbuf, errsz)) return false;
+    if (rt_smp_overlap(out, B, x, (int64_t)B * V)) {
+        return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "SAMPLE_ARGMAX: output must not overlap logits");
+    }
+    if (!rt_smp_ws_reserve(st, cx, 0, &ws, errcode, errbuf, errsz)) return false;
     int32_t L = (B >= 32) ? 8192 : 2048;
     int32_t C = (int32_t)(((int64_t)V + L - 1) / L);
     CUdeviceptr px = x->dev_ptr, po = out->dev_ptr;
@@ -3332,6 +3343,18 @@ static bool rt_sampling_topk_topp(RtState *st, RtSlot *x, RtSlot *out, RtSlot *s
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "probs (f32) / ids (i32) need numel >= B * width (width = top_k, or 128 for top-p-only)");
     }
+    {
+        int64_t nlog = (int64_t)B * V, nbk = (int64_t)B * K;
+        if (rt_smp_overlap(out, B, x, nlog) || rt_smp_overlap(out, B, step, 1) ||
+            (advance && rt_smp_overlap(step, 1, x, nlog)) ||
+            (probs && (rt_smp_overlap(probs, nbk, x, nlog) || rt_smp_overlap(probs, nbk, out, B) ||
+                       rt_smp_overlap(probs, nbk, step, 1) || rt_smp_overlap(probs, nbk, ids, nbk) ||
+                       rt_smp_overlap(ids, nbk, x, nlog) || rt_smp_overlap(ids, nbk, out, B) ||
+                       rt_smp_overlap(ids, nbk, step, 1)))) {
+            return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                               "SAMPLE_TOPK_TOPP: outputs must not overlap inputs or each other");
+        }
+    }
     size_t dyn = 0;
     size_t nk = (mode == 0 || mode == 1) ? (size_t)B * (size_t)C * (size_t)K : 0;
     size_t nms = (mode == 1 || mode == 2) ? (size_t)B * (size_t)C : 0;
@@ -3409,6 +3432,10 @@ static bool rt_sampling_rep_penalty(RtState *st, RtSlot *x, RtSlot *hist, int32_
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "need finite penalties and repetition_penalty > 0");
     }
     if (H == 0) return true;
+    if (rt_smp_overlap(x, (int64_t)B * V, hist, (int64_t)B * H)) {
+        return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                           "SAMPLE_REP_PENALTY: logits must not overlap history");
+    }
     CUdeviceptr px = x->dev_ptr, ph = hist->dev_ptr;
     void *params[7] = { &px, &ph, &V, &H, &rep, &presence, &frequency };
     unsigned gx = (unsigned)(((int64_t)V + 8191) / 8192);
@@ -3429,6 +3456,21 @@ static bool rt_sampling_swiglu(RtState *st, bool bwd, RtSlot *gu, RtSlot *dout, 
         (bwd && (!dout || dout->dtype != gu->dtype || !rt_smp_slot_ok(dout, (int64_t)M * H)))) {
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "SWIGLU_SPLIT: gate_up [M,2H], out/dout same CUDA f32|bf16 dtype, layout 0|1");
+    }
+    {
+        int64_t nmh = (int64_t)M * H, nm2h = nmh * 2;
+        if (!bwd) {
+            if (rt_smp_overlap(out, nmh, gu, nm2h)) {
+                return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                                   "SWIGLU_SPLIT_FWD: out must not overlap gate_up");
+            }
+        } else {
+            if (rt_smp_overlap(out, nm2h, dout, nmh) ||
+                (out->dev_ptr != gu->dev_ptr && rt_smp_overlap(out, nm2h, gu, nm2h))) {
+                return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                                   "SWIGLU_SPLIT_BWD: dgate_up must not overlap dout or partially overlap gate_up");
+            }
+        }
     }
     CUdeviceptr pg = gu->dev_ptr, pd = bwd ? dout->dev_ptr : 0, po = out->dev_ptr;
     int32_t vw = dti == 0 ? 4 : 8;
