@@ -61,17 +61,22 @@ static void emit_metric(const char *name, const int64_t *srt, int n, int64_t div
 #define BA_MAX_ID  4503599627370495LL
 #define BA_MAX_U32 4294967295LL
 
-static inline int ba_id_ok(int64_t x) { return x >= 0 && x <= BA_MAX_ID; }
+#if defined(__GNUC__) && !defined(__clang__)
+#define BPK_NOINLINE __attribute__((noinline, noipa))
+#else
+#define BPK_NOINLINE __attribute__((noinline))
+#endif
+
 static inline int ba_u32_ok(int64_t x) { return x >= 0 && x <= BA_MAX_U32; }
 static inline int ba_bool_ok(int64_t x) { return x == 0 || x == 1; }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int root5_slot_bootable(int64_t st, int64_t tr, int64_t ok) {
     if (st < 0 || st > 3 || tr < 0 || tr > 7 || !ba_bool_ok(ok)) return 0;
     return ok == 1 && (st == 1 || st == 2) && tr >= 1;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int root8_confirm_ok(int64_t st_run, int64_t n_crit, int64_t n_ready, int64_t exits_since,
                             int64_t now, int64_t ready_since, int64_t settle) {
     if (st_run < 0 || st_run > 3 || n_crit < 1 || n_crit > 4096 || n_ready < 0 || n_ready > 4096 ||
@@ -87,7 +92,7 @@ static inline int64_t ba_tier_bit(int64_t code) {
     return 1LL << code;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int root14_launch_ok(int64_t dig_ok, int64_t cid_ok, int64_t sig_ok, int64_t reg_st,
                             int64_t app_svn, int64_t app_floor, int64_t min_os_svn, int64_t os_svn,
                             int64_t arch_bit, int64_t entry_mask, int64_t iso, int64_t sip_verified,
@@ -114,7 +119,7 @@ static int root14_launch_ok(int64_t dig_ok, int64_t cid_ok, int64_t sig_ok, int6
     return 1;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int64_t root16_svc_step(int64_t st, int64_t ev, int64_t act) {
     if (st < 0 || st > 6 || ev < 1 || ev > 7 || act < 0 || act > 3) return -1;
     if (st == 5) return 5;
@@ -135,7 +140,7 @@ static int64_t root16_svc_step(int64_t st, int64_t ev, int64_t act) {
     return -1;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int64_t root17_restart_action(int64_t pol, int64_t ek, int64_t crit, int64_t trial,
                                      int64_t n_after, int64_t max_r) {
     if (pol < 0 || pol > 2 || ek < 0 || ek > 4 || !ba_bool_ok(crit) || !ba_bool_ok(trial) ||
@@ -241,7 +246,7 @@ static int printable_ascii_ok(const uint8_t *p, size_t n) {
     return 1;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int aosa1_decode_and_pin(EVP_MD_CTX *ctx, const uint8_t *buf, size_t len,
                                 const uint8_t exp_dig[32], Aosa1Decoded *out) {
     uint8_t dig[32];
@@ -408,7 +413,7 @@ static int init_hybrid_fixture(HybridFixture *fx, EVP_MD_CTX *sha_ctx) {
     return 1;
 }
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int verify_hybrid_once(const HybridFixture *fx, EVP_MD_CTX *ed_ctx, EVP_SIGNATURE *ml_alg) {
     /* 1. Ed25519 verify */
     if (EVP_DigestVerifyInit_ex(ed_ctx, NULL, NULL, NULL, NULL, fx->ed_pkey, NULL) != 1 ||
@@ -449,7 +454,7 @@ typedef struct {
     int64_t reqs[2];
 } CInitSvc;
 
-__attribute__((noinline, noipa))
+BPK_NOINLINE
 static int kahn_64svc(const CInitSvc *svcs, int n, int64_t *out) {
     int64_t doms[64];
     int indeg[64], head[64], heap[64], eto[128], enext[128];
