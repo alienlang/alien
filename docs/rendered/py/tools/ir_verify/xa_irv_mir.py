@@ -719,7 +719,10 @@ def xav_amir_rt_data_global_p(lbl: str, c3: int) -> bool:
                                 al_equal(lbl, "rt_msg_slab_lock") or
                                 (
                                     al_equal(lbl, "rt_msg_slab_head") or
-                                    (al_equal(lbl, "rt_msg_slab_cnt") or al_equal(lbl, "rt_mmap_tab"))
+                                    (
+                                        al_equal(lbl, "rt_msg_slab_cnt") or
+                                        (al_equal(lbl, "rt_mmap_tab") or al_equal(lbl, "rt_media_hw_flags"))
+                                    )
                                 )
                             )
                         )

@@ -455,6 +455,8 @@ private fun xaBeA64RtDataGlobalsBaseCore(): Any? {
         listOf("u64", 0L),
         listOf("lbl", "rt_rl_stdin_poison"),
         listOf("u64", 0L),
+        listOf("lbl", "rt_media_hw_flags"),
+        listOf("u64", 0L),
         listOf("lbl", "rt_proc_tab"),
         listOf("zeros", 2048L),
         listOf("lbl", "rt_mmap_tab"),

@@ -2875,6 +2875,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             120L
         ),
         xrtCmdJob(
+            "p6-wasm-exact-liveness-size",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", null),
+            env,
+            wd,
+            120L
+        ),
+        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null),
