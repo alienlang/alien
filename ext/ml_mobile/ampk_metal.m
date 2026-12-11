@@ -182,7 +182,7 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
             out_u[2] != 0x00000001u || out_u[3] != 0x00000001u) return 0;
     }
 
-    /* 5. Pure no-arithmetic float round-trip (device float -> threadgroup float -> device float). */
+    /* 5. Pure no-arithmetic float round-trip (device -> threadgroup -> simd_shuffle_xor -> device). */
     static const uint32_t rt_in[6] = {
         0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u
     };
@@ -193,6 +193,32 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
         ctrl->status != 0u) return 0;
     for (uint32_t i = 0u; i < 6u; i++) {
         if (out_u[i] != rt_in[i]) return 0;
+    }
+
+    /* 6. Buffer-loaded Metal-only primitives probe (ld16/ld32/ld64/d4/u4/s4 at odd 18/34/210 B offsets). */
+    uint8_t *ib = (uint8_t *)in_u;
+    for (uint32_t k = 0u; k < 256u; k++) ib[k] = (uint8_t)((k * 73u + 19u) & 0xFFu);
+    ib[34] = 0x80u; ib[35] = 0xFFu; ib[36] = 0x7Fu; ib[37] = 0x01u;
+    ib[18] = 0xFFu; ib[19] = 0x80u; ib[20] = 0x02u; ib[21] = 0x7Fu;
+    ib[210] = 0xFEu; ib[211] = 0x81u; ib[212] = 0x7Eu; ib[213] = 0x00u;
+    ib[214] = 0x03u; ib[215] = 0x80u; ib[216] = 0xFFu; ib[217] = 0x40u;
+    AMPK_MEMSET(out_u, 0x5A, 40u);
+    pa.mode = AMPK_MTL_PROBE_PRIMS; pa.count = 256u;
+    if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_PROBE_MATH, cbuf, ibuf, obuf, &pa, sizeof(pa), 1u, 32u) ||
+        ctrl->status != 0u) return 0;
+    uint32_t w0 = (uint32_t)ampk_load_u16(ib + 34u) | ((uint32_t)ampk_load_u16(ib + 18u) << 16);
+    if (out_u[0] != w0 || out_u[1] != ampk_load_u32(ib + 34u) ||
+        out_u[2] != ampk_load_u32(ib + 34u) || out_u[3] != ampk_load_u32(ib + 38u)) return 0;
+    static const uint32_t o0[2] = {34u, 210u}, o1[2] = {18u, 214u};
+    for (uint32_t k = 0u; k < 2u; k++) {
+        int32_t sd = 0, ud = 0, ss = 0;
+        for (uint32_t j = 0u; j < 4u; j++) {
+            int32_t wb0 = (int32_t)(int8_t)ib[o0[k] + j], ub0 = (int32_t)ib[o0[k] + j];
+            int32_t ab0 = (int32_t)(int8_t)ib[o1[k] + j];
+            sd += wb0 * ab0; ud += ub0 * ab0; ss += wb0;
+        }
+        if (out_u[4u + k * 3u] != (uint32_t)sd || out_u[5u + k * 3u] != (uint32_t)ud ||
+            out_u[6u + k * 3u] != (uint32_t)ss) return 0;
     }
     return 1;
 }
@@ -406,7 +432,7 @@ static int mtl_probe_attn_kv(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *q
         aa.kv_base_off = kv_off; aa.kv_side_stride = side_str; aa.kv_head_stride = side_str;
         aa.kv_row_bytes = kv_rb; aa.op = AMPK_OP_ATTN; aa.n_rows = 1u; aa.pos = vs - 1u;
         aa.dim0 = 1u; aa.dim1 = 1u; aa.dim2 = hd; aa.dt = q8 ? AMPK_DT_Q8_0 : AMPK_DT_F16; aa.f0 = scale;
-        if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_ATTN, sbuf, wbuf, wbuf, &aa, sizeof(aa), 1u, 64u) ||
+        if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_ATTN, sbuf, wbuf, wbuf, &aa, sizeof(aa), 1u, 128u) ||
             ctrl->status != 0u) return 0;
 
         /* Bit-exact multi-tile CPU reference. */
@@ -587,7 +613,72 @@ static int mtl_probe_class2_witnesses(ampk_metal_ctx *ctx, const ampk_metal_qual
     return 1;
 }
 
-/* Open-time Class 3 compact decode (Q4_0) and simdgroup_float8x8 prefill check against Section 5.3 bound. */
+/* Open-time Class 3 decode probe for Q8_0 (34 B stride), Q4_K (144 B) and Q6_K (210 B) covering
+ * packed ld16/ld32/ld64 + d4/u4/s4/m6/Z4 paths at odd-block offsets against scalar reference. */
+static int mtl_probe_matmul_extra(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffer> wbuf) {
+    uint8_t *sb = (uint8_t *)[sbuf contents], *wb = (uint8_t *)[wbuf contents];
+    ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)sb;
+    const float *got = (const float *)(const void *)(sb + 4096u);
+    const uint32_t N = 4u;
+    ampk_mtl_op_args a;
+
+    /* 1. Q8_0 L0 decode (K=32, N=4, 34-byte stride). */
+    AMPK_MEMSET(wb, 0, 256u);
+    for (uint32_t row = 0u; row < N; row++) {
+        uint8_t *wr = wb + row * 34u;
+        ampk_store_u16(wr, ampk_f32_to_f16(0.0625f + (float)row * 0.03125f));
+        for (uint32_t j = 0u; j < 32u; j++) wr[2u + j] = (uint8_t)(int8_t)((int32_t)((row * 17u + j * 9u) & 127u) - 64);
+    }
+    AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
+    AMPK_MEMSET(&a, 0, sizeof(a));
+    a.in0_off = 256u; a.out_off = 4096u; a.in0_stride = 36u; a.out_stride = N * 4u;
+    a.op = AMPK_OP_MATMUL; a.flags = AMPK_MTL_F_CHECK_FINITE;
+    a.n_rows = 1u; a.dim0 = 32u; a.dim1 = N; a.dt = AMPK_DT_Q8_0; a.layout = AMPK_LAYOUT_GGUF;
+    if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_MATMUL_DECODE, sbuf, wbuf, wbuf, &a, sizeof(a), 1u, 128u) ||
+        ctrl->status != 0u) return 0;
+    for (uint32_t col = 0u; col < N; col++) {
+        float yc = ampk_dot_q8_0_a8_32_scalar(wb + col * 34u, sb + 256u, 1u);
+        if (ampk_f32_bits(got[col]) != ampk_f32_bits(yc)) return 0;
+    }
+
+    /* 2. Q4_K (144 B) and Q6_K (210 B) L0 decode (K=256, N=4) using A8_256 input. */
+    float xk[256];
+    for (uint32_t j = 0u; j < 256u; j++) xk[j] = ((j & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(j & 7u) * 0.125f);
+    if (ampk_quant_a8_256_scalar(xk, 256u, sb + 512u) != AMPK_OK) return 0;
+    for (uint32_t ki = 0u; ki < 2u; ki++) {
+        uint32_t dt = ki ? AMPK_DT_Q6_K : AMPK_DT_Q4_K;
+        uint32_t bs = ki ? 210u : 144u;
+        AMPK_MEMSET(wb, 0, 1024u);
+        for (uint32_t row = 0u; row < N; row++) {
+            uint8_t *wr = wb + row * bs;
+            if (!ki) {
+                ampk_store_u16(wr, ampk_f32_to_f16(0.0625f));
+                ampk_store_u16(wr + 2u, ampk_f32_to_f16(0.03125f));
+                for (uint32_t j = 0u; j < 12u; j++) wr[4u + j] = (uint8_t)(5u + ((row * 7u + j * 3u) & 63u));
+                for (uint32_t j = 0u; j < 128u; j++) wr[16u + j] = (uint8_t)(((row * 13u + j * 5u) & 0xFFu));
+            } else {
+                for (uint32_t j = 0u; j < 192u; j++) wr[j] = (uint8_t)((row * 19u + j * 29u + 7u) & 0xFFu);
+                for (uint32_t j = 0u; j < 16u; j++) wr[192u + j] = (uint8_t)(int8_t)((int32_t)((row * 5u + j * 7u) & 63u) - 32);
+                ampk_store_u16(wr + 208u, ampk_f32_to_f16(0.0625f));
+            }
+        }
+        AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
+        AMPK_MEMSET(&a, 0, sizeof(a));
+        a.in0_off = 512u; a.out_off = 4096u; a.in0_stride = AMPK_A8_256_BYTES; a.out_stride = N * 4u;
+        a.op = AMPK_OP_MATMUL; a.flags = AMPK_MTL_F_CHECK_FINITE;
+        a.n_rows = 1u; a.dim0 = 256u; a.dim1 = N; a.dt = dt; a.layout = AMPK_LAYOUT_GGUF;
+        if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_MATMUL_DECODE, sbuf, wbuf, wbuf, &a, sizeof(a), 1u, 128u) ||
+            ctrl->status != 0u) return 0;
+        for (uint32_t col = 0u; col < N; col++) {
+            float yc = ki ? ampk_dot_q6_k_a8_256_scalar(wb + col * bs, sb + 512u, 1u)
+                          : ampk_dot_q4_k_a8_256_scalar(wb + col * bs, sb + 512u, 1u);
+            if (ampk_f32_bits(got[col]) != ampk_f32_bits(yc)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Open-time Class 3 compact decode (Q4_0/Q8_0/Q4_K/Q6_K) and simdgroup_float8x8 prefill check. */
 static int mtl_probe_matmul(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
                             id<MTLBuffer> sbuf, id<MTLBuffer> wbuf) {
     uint8_t *sb = (uint8_t *)[sbuf contents];
@@ -648,7 +739,7 @@ static int mtl_probe_matmul(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe
             }
         }
     }
-    return 1;
+    return mtl_probe_matmul_extra(ctx, sbuf, wbuf);
 }
 
 static int mtl_probe_exact_kernels(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
@@ -1045,7 +1136,7 @@ static void mtl_encode_logits(const ampk_model *m, const ampk_metal_ctx *ctx,
     [enc setComputePipelineState:ctx->pipes[AMPK_MTL_PIPE_MATMUL_DECODE]];
     [enc setBuffer:ctx->span_bufs[w_sp] offset:0 atIndex:AMPK_MTL_BUF_WSPAN];
     [enc setBytes:&a length:sizeof(a) atIndex:AMPK_MTL_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake((a.dim1 + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((a.dim1 + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 /* Encode one validated STEP op onto the single active compute encoder. */
@@ -1108,7 +1199,7 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
             mtl_buf_view(m, views, v[2], &a.out_off, &a.out_stride);
             if (fl & AMPK_OPF_BIAS) mtl_ten_view(m, views, v[3], &aux_sp, &a.aux_off, NULL, NULL, NULL, NULL, NULL);
             tx = 128u;
-            if (n == 1u) { pipe = AMPK_MTL_PIPE_MATMUL_DECODE; gx = (a.dim1 + 3u) / 4u; }
+            if (n == 1u) { pipe = AMPK_MTL_PIPE_MATMUL_DECODE; gx = (a.dim1 + 15u) / 16u; }
             else { pipe = AMPK_MTL_PIPE_MATMUL_PREFILL; gx = (a.dim1 + 31u) / 32u; gy = (n + 31u) / 32u; }
             break;
         case AMPK_OP_ADD:
@@ -1165,7 +1256,7 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
             a.kv_row_bytes = (uint32_t)m->lay.kv_row_bytes;
             a.dim0 = heads; a.dim1 = kvh; a.dim2 = hd;
             a.dt = ampk_meta32(&m->pi, AMPK_M_KV_FORMAT); a.f0 = f0;
-            pipe = AMPK_MTL_PIPE_ATTN; gx = n * heads;
+            pipe = AMPK_MTL_PIPE_ATTN; gx = n * heads; tx = 128u;
             break;
         default: return;
     }

@@ -531,7 +531,7 @@ static int plan_op_demand(const ampk_model *m, const uint8_t *o, const uint8_t *
             if (k > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
             *dispatches += 1u;
             *bindings += (fl & AMPK_OPF_BIAS) ? 4u : 3u;
-            gx = ((uint64_t)rows + 3u) / 4u;
+            gx = ((uint64_t)rows + 15u) / 16u;
             *pipe_mask |= (1u << AMPK_MTL_PIPE_MATMUL_DECODE);
             if (p_cap > 1u) *pipe_mask |= (1u << AMPK_MTL_PIPE_MATMUL_PREFILL);
             break;
@@ -576,7 +576,7 @@ static int plan_op_demand(const ampk_model *m, const uint8_t *o, const uint8_t *
             if (!is_quant_matrix_dt(dt)) { *out_reason = AMPK_MTL_REJ_MATRIX_DTYPE; return 0; }
             if (k > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
             *dispatches += 2u; *bindings += 5u;
-            gx = ((uint64_t)vocab + 3u) / 4u;
+            gx = ((uint64_t)vocab + 15u) / 16u;
             *pipe_mask |= (1u << AMPK_MTL_PIPE_QUANT_A8) | (1u << AMPK_MTL_PIPE_MATMUL_DECODE);
             break;
         }
@@ -615,7 +615,7 @@ int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env
     uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
     uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
+    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM || (hd & 15u) != 0u || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
         if (out_reason) *out_reason = AMPK_MTL_REJ_REDUCTION_LEN;
         return 0;
     }
