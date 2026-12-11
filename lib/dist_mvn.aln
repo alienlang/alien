@@ -1522,10 +1522,10 @@
     (if (fx>= j dim) v
       (next-state32 (put v j (fxxor (at v j) (at dirs (fx+ (fxshl j 5) c)))) dirs c (fx+ j 1) dim)))
 
-  ;; Fills one !i32-vec digital shift vector and returns next PRNG state.
-  (def- make-shift32 ((v !i32-vec) (d i64) (j i64) (seed i64)) -> (values i32-vec i64)
-    (if (fx= j d) (values v seed)
-      (let ((x (next-mask seed))) (make-shift32 (put v j (u32->s32 x)) d (fx+ j 1) x))))
+  ;; Fills one !i32-vec digital shift vector and returns next PRNG state (non-!param first avoids _rmv__pwf ABI collision).
+  (def- make-shift32 ((d i64) (j i64) (seed i64) (v !i32-vec)) -> (values i32-vec i64)
+    (if (fx>= j d) (values v seed)
+      (let ((x (next-mask seed))) (make-shift32 d (fx+ j 1) x (put v j (u32->s32 x))))))
 
   ;; Maps shifted signed 32-bit i32-vec lanes to cell midpoints inline with zero call overhead and zero fixnump checks.
   (defmacro coord32 (state shift j)
@@ -1765,7 +1765,7 @@
     -> (r/Result DistEstimate str)
     (if (fx> k shifts)
       (r/Ok (make-distestimate (clmp mean 0.0 1.0) (f64sqrt (f64/ (mx 0.0 m2) (f64 (fx* shifts (fx- shifts 1)))))))
-      (bind ((shift i32-vec) (next i64)) (make-shift32 (i32-vec-make d 0) d 0 seed)
+      (bind ((shift i32-vec) (next i64)) (make-shift32 d 0 seed (i32-vec-make d 0))
         (let* (((st0 !i32-vec) (i32-vec-make d 0)) ((z0 !f64-vec) (f64-vec-make (fx+ n 1) 0.0))
                (p (if (f64= df 0.0)
                     (integrate-rows-mvn l lo hi a0 mass0 anc0 dirs shift st0 z0 n d 0 count 0.0)
