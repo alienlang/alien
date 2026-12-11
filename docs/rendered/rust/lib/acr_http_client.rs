@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 2 structs | 15 effectful]
+// [Alien pure view (rust) | 31 fns, 2 structs | 19 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_client {
-    // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+    // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
     use acr_net as net;
 
@@ -797,6 +797,87 @@ pub mod acr_http_client {
                 dlres_rest(br),
                 dlres_src(br)
             )
+        }
+    }
+
+    /// Each origin has a bounded list of truly idle sockets with monotonic expiries.
+    pub type HttpPoolIdle = HashMap<String, Vec<(i64, i64)>>;
+
+    /// Closes expired entries without probing TCP or waiting for network activity.
+    // !caps: !io
+    pub fn pool_expire_entries(entries: Vec<(i64, i64)>, now: i64, stop: bool) -> Vec<(i64, i64)> {
+        if entries.is_none() {
+            None
+        } else if (al_truthy(&(stop)) || (tail(head(entries)) <= now)) {
+            net::acr_tcp_close(head(head(entries)));
+            pool_expire_entries(tail(entries), now, stop)
+        } else {
+            cons(head(entries), pool_expire_entries(tail(entries), now, stop))
+        }
+    }
+
+    /// Counts sockets rather than origins for the public idle statistic.
+    pub fn pool_idle_count(idle: HttpPoolIdle, keys: Vec<String>) -> i64 {
+        if keys.is_none() {
+            0
+        } else {
+            al_wrap((idle.get(head(keys)).len() + pool_idle_count(idle, tail(keys))))
+        }
+    }
+
+    /// Releases expired sockets during a sweep, or all sockets on graceful stop.
+    // !caps: !io
+    pub fn pool_expire_idle(idle: HttpPoolIdle, keys: Vec<String>, now_ns: i64, stop: bool) -> HttpPoolIdle {
+        if keys.is_none() {
+            idle
+        } else {
+            let key = head(keys);
+            let entries = pool_expire_entries(idle.get(key), now_ns, stop);
+            pool_expire_idle((if entries.is_none() { map_del(idle, key) } else { map_put(idle, key, entries) }), tail(keys), now_ns, stop)
+        }
+    }
+
+    /// Reports write completion separately so stale-cache failures are not counted as hits.
+    // !caps: !io
+    pub fn pool_exchange(fd: i64, wire: String, method: String, timeout_ms: i64) -> (Option<HttpClientResp>, bool, bool) {
+        let __xar_t18_tmp304 = net::acr_tcp_write_opt(fd, wire, timeout_ms);
+        if (__xar_t18_tmp304).is_none() {
+            vec![None, None, None]
+        } else {
+            let nw = __xar_t18_tmp304;
+            if (nw == wire.len()) {
+                let result = read_http_response_loop(fd, "", method, timeout_ms, 16);
+                vec![head(result), tail(result), true]
+            } else {
+                vec![None, None, None]
+            }
+        }
+    }
+
+    /// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+    // !caps: !io
+    pub fn pool_pop_live(entries: Vec<(i64, i64)>, now: i64) -> (Option<i64>, Vec<(i64, i64)>) {
+        if entries.is_none() {
+            cons(None, None)
+        } else if (tail(head(entries)) <= now) {
+            net::acr_tcp_close(head(head(entries)));
+            pool_pop_live(tail(entries), now)
+        } else {
+            cons(head(head(entries)), tail(entries))
+        }
+    }
+
+    /// Rejects caller-controlled framing and connection headers, including case aliases and lists.
+    pub fn pool_headers_safe_p<K, U>(headers: HashMap<K, U>, keys: Vec<K>) -> bool {
+        if keys.is_none() {
+            true
+        } else {
+            let name = http_ascii_lower(http_trim_ows(head(keys).to_string()));
+            if (!((name == "transfer-encoding") || (name == "content-length") || (name == "connection"))) {
+                pool_headers_safe_p(headers, tail(keys))
+            } else {
+                None
+            }
         }
     }
 
