@@ -2238,7 +2238,18 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 		},
 	)
 	defs := xaAirRaBridgeBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, tied0Ok, x64P, 0, 0, nil)
-	return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags)
+	mop := func() any {
+		if (alEqual(opstr, "l.fix.word") &&
+			alTruthy(func() any {
+				ta := xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")
+				return ((!(ta == nil)) && (!(alTail(ta) == nil)))
+			}())) {
+			return "l.fix.word.t0"
+		} else {
+			return opstr
+		}
+	}()
+	return xaAirRaMkMinst(mop, uses, defs, clobbers, flags)
 }
 
 // Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -2529,7 +2540,7 @@ func xaAirRaBridgeBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vma
 		blk := xaAirVBlkAt(blocks, i)
 		bname := xaAirBlkName(blk)
 		battrs := xaAirBlkAttrs(blk)
-		coldP := xaAirVHasAttrP(battrs, "cold")
+		coldP := alOr(xaAirVHasAttrP(battrs, "cold"), func() any { return xaAirVHasAttrP(battrs, "pwf-cold") })
 		handlerP := xaAirVHasAttrP(battrs, "handler")
 		params := alVecRef(bpvids, i)
 		insts := xaAirBlkInsts(blk)

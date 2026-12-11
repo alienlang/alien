@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1156,18 +1156,54 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
             nsdefs = tail(streamed)
             return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
 
-# Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-# 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
-    if (xa_list_len(hfuncs) > 32):
-        return xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
+# Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+# local
+def xa_air_m4b_union_sets(a, b):
+    if (a is None):
+        return b
+    elif (b is None):
+        return a
+    else:
+        return xa_air_m4b_union_keys(map_keys(b), a)
+
+# local
+def xa_air_m4b_union_keys(ks, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_m4b_union_keys(tail(ks), map_put(acc, head(ks), True))
+
+# Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+# local
+def xa_air_m4b_merge_nhr_ctx(nhr_ctx, ptw_nhr, target):
+    if (ptw_nhr is None):
+        return nhr_ctx
+    elif (pairp(nhr_ctx) and al_truthy(xa_cmod_map_p(head(nhr_ctx)))):
+        return cons(xa_air_m4b_union_sets(head(nhr_ctx), ptw_nhr), tail(nhr_ctx))
+    else:
+        return cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
+
+# Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+def xa_air_m4b_par_fused_chunk_loop_ex(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, ptw_facts):
+    ptw_nogc = (head(ptw_facts) if pairp(ptw_facts) else None)
+    ptw_nhr = (tail(ptw_facts) if pairp(ptw_facts) else None)
+    if (xa_list_len(hfuncs) > 128):
+        return xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, (
+            cons(sym("local"), xa_air_ra_target_x64_for_nhr(target))
+            if (ptw_nhr is None)
+            else cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
+        ), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
     else:
         lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None)
         lfuncs = nth(0, lr)
-        nogc_fns = xa_be_x64_compute_nogc_fns(lfuncs)
-        nhr_ctx = xa_be_x64_mk_nhr_ctx(lfuncs, target)
+        nogc_fns = xa_air_m4b_union_sets(xa_be_x64_compute_nogc_fns(lfuncs), ptw_nogc)
+        nhr_ctx = xa_air_m4b_merge_nhr_ctx(xa_be_x64_mk_nhr_ctx(lfuncs, target), ptw_nhr, target)
         br = xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, target, nogc_fns, nhr_ctx)
         return [nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)]
+
+# Fused M4b worker inner loop (wrapper without precomputed PTW facts).
+def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
+    return xa_air_m4b_par_fused_chunk_loop_ex(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None)
 
 # Whether source-level instrumentation requires preserving M4b calls as written.
 def xa_air_m4b_no_inline_p(cmod, prof):
