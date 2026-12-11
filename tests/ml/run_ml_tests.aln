@@ -1801,7 +1801,8 @@
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m22_gbdt_test.aln" "--run" "main") nil
         "M22_GBDT_OK")
       (run-marker-check repo-dir "MSL-13 4-GPU live HTTP/SSE serving parity, radix prefix cache & schema check (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln") nil
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln")
+        (list (cons "ALIEN_ML_SHM" "0"))
         "m15_msl_4gpu_live_serving_oss")
       (run-marker-check repo-dir "MSL-14 2x H100 NV18 (sm_90a) artifact & live parity (JSON audit + GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_2xh100_sm90a_oss_parity_test.aln") nil
@@ -1809,11 +1810,17 @@
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
         (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
         "M15_TP4_OAI_HARDENING_PASS")
+      (run-marker-check repo-dir "MSL-13 TP4 OpenAI fuzz, staggered-arrival abort-storm soak & live multi-row dec-DMA parity (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_oai_fuzz_soak_test.aln")
+        (list (cons "ALIEN_ML_SHM" "0"))
+        "M15_TP4_OAI_FUZZ_SOAK_PASS")
       (run-marker-check repo-dir "MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln") nil
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln")
+        (list (cons "ALIEN_ML_SHM" "0"))
         "m15_msl_4gpu_235b_live_serving_oss")
       (run-marker-check repo-dir "MSL-16 4-GPU single-process 70B GRPO/DPO RL parity & schema check (GPU / CPU-SKIP)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln") nil
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln")
+        (list (cons "ALIEN_ML_SHM" "0"))
         "m15_msl_4gpu_70b_grpo_oss")
       (run-marker-check repo-dir "MSL-15 4x B300 Blackwell Ultra sm_103 + Grace aarch64 parity & schema gate (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4xgb300_blackwell_oss_parity_test.aln") nil

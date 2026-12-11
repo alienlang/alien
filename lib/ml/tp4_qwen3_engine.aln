@@ -375,7 +375,8 @@
                        (nth r fnorm) (nth r (get ah 'h)) (nth r (get ah 'xn)) 0 rows d eps))) 60000)
     t)
 
-  ;; Emits full unified Qwen3-MoE step for bucket tt (pure-decode uses FlashDecoding; T>=32 prefill uses dense attn).
+  ;; Emits full unified Qwen3-MoE step for bucket tt: T < 12 single-stream, T >= 12 mb=2 halves (hb = T/2);
+  ;; pure decode uses FlashDecoding, and non-decode hb >= 24 (T >= 48) uses the BF16 dense attention cache.
   (def- emit-q3-forward! ((ss (list rt/RtSession)) (e any) (tt i64) (seq0 i64) (cap-p bool) (dec-p bool))
     -> i64 (!io !net !try)
     (let* ((md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
@@ -472,7 +473,8 @@
           (q3-batch-lin a4 e (get ah 'attn) (if (null dw) nil (get dw 'o))
                         (get ly 'o-p) (get ly 'o-s) (get ah 'proj) rows d ql)))))
 
-  ;; Appends one Qwen3 MoE half (rows >= 128) onto batch acc.
+  ;; Appends one Qwen3 MoE half onto batch acc for the T >= 48 DMA buckets (rows = hb >= 24): XFORM_GEMM router,
+  ;; top-K, and DSTC grouped W4 experts (valid for rows >= 6).
   (def- q3-batch-moe ((acc (list (list str))) (e any) (ah any) (ly any) (rows i64)) -> (list (list str))
     (let* ((c (get e 'cfg)) (d (get c 'dim)) (eps (get c 'eps)) (ne (get c 'n-experts))
            (tk (get c 'top-k)) (ntk (get c 'norm-topk)) (el (get c 'el)) (il (get c 'il)) (etp (get c 'etp))
