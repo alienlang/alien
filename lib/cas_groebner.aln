@@ -391,7 +391,7 @@
     (if (fx< i j) (fx+ (fx* i 256) j) (fx+ (fx* j 256) i)))
 
   ;; Buchberger chain criterion: both links must already have standard representations.
-  (def- chain-criterion? ((bs (vec Entry)) (done (map i64 bool)) (job Job) (k i64) (n i64)) -> bool
+  (def- chain-criterion? ((bs (vec Entry)) (done (&map i64 bool)) (job Job) (k i64) (n i64)) -> bool
     (if (fx= n (len bs)) nil
       (or (and (not (fx= n (job-i job))) (not (fx= n (job-j job)))
                (has done (key-pair n (job-i job))) (has done (key-pair n (job-j job)))
@@ -439,7 +439,7 @@
     (r/Ok (vec (publish g (list (cons lead (q/rat-one)))))))
 
   ;; Installs an irreducible remainder and reserves its entire batch of pair slots first.
-  (def- install ((g Ring) (bs (vec Entry)) (qs (list Job)) (done (map i64 bool)) (slots i64)
+  (def- install ((g Ring) (bs (vec Entry)) (qs (list Job)) (done (!map i64 bool)) (slots i64)
                  (ts Terms) (sugar i64) (fuel i64)) -> (r/Result (vec MPoly) str)
     (let* ((k (fx- (ring-vars g) 1)) (j (len bs)) (m (car (car ts))))
       (cond ((fx= (md m k 0) 0) (unit-basis g m))
@@ -448,13 +448,14 @@
                  (let ((next (append-entry bs (fx- j 1) (list (make-entry prim sugar)))))
                    (buchberger next (schedule next 0 j qs k) done g (fx- slots j) fuel)))))))
 
-  ;; Consumes one sugar-prioritized pair. Product and chain skips are recorded as certified pairs.
-  (def- buchberger ((bs (vec Entry)) (qs (list Job)) (done (map i64 bool)) (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
+  ;; Consumes one sugar-prioritized pair using an affine !map for certified pairs (in-place FBIP updates).
+  (def- buchberger ((bs (vec Entry)) (qs (list Job)) (done (!map i64 bool)) (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
     (cond ((null qs) (reduced (minimal bs (fx- (len bs) 1) (fx- (ring-vars g) 1) nil) 0 g fuel nil))
           ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
           (t (let* ((j (car qs)) (k (fx- (ring-vars g) 1)) (x (entry-terms (at bs (job-i j)))) (y (entry-terms (at bs (job-j j))))
-                    (next (put done (key-pair (job-i j) (job-j j)) t)) (left (fx- fuel 1)))
-               (if (or (product-criterion? (car (car x)) (car (car y)) (job-lcm j) k) (chain-criterion? bs done j k 0))
+                    (skip (or (product-criterion? (car (car x)) (car (car y)) (job-lcm j) k) (chain-criterion? bs done j k 0)))
+                    ((next (!map i64 bool)) (put done (key-pair (job-i j) (job-j j)) t)) (left (fx- fuel 1)))
+               (if skip
                  (buchberger bs (cdr qs) next g slots left)
                  (ok-let ((s (spoly x y (job-lcm j) g k))
                           (d (divide s bs -1 g (vec) nil (ring-cap g) (job-sugar j) left)))

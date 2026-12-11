@@ -111,18 +111,27 @@
     (or (equal s "sin") (equal s "cos") (equal s "tan") (equal s "exp") (equal s "ln") (equal s "abs")
         (equal s "sqrt") (equal s "log")))
 
+  ;; Inline private accessors so hot comparison and builder loops avoid leaf call frames.
+  (defmacro bad-m (e) `(match ,e ((EBad _w) t) (_ nil)))
+  (defmacro num-m (e) `(match ,e ((ENum _v) t) (_ nil)))
+  (defmacro rat-m (e) `(match ,e ((ENum v#) v#) (_ (q/rat-zero))))
+  (defmacro size-m (e) `(match ,e ((EAdd _t n# _d) n#) ((EMul _f n# _d) n#) ((EPow _b _x n# _d) n#) ((EFun _f _a n# _d) n#) (_ 1)))
+  (defmacro depth-m (e) `(match ,e ((EAdd _t _n d#) d#) ((EMul _f _n d#) d#) ((EPow _b _x _n d#) d#) ((EFun _f _a _n d#) d#) (_ 1)))
+  (defmacro rank-m (e) `(match ,e ((ENum _v) 0) ((EVar _s) 1) ((EPow _b _x _n _d) 2) ((EFun _f _a _n _d) 3) ((EMul _f _n _d) 4) ((EAdd _t _n _d) 5) ((EBad _w) 6)))
+
   ;; ---------------------------------------------------------------------------
   ;; Raw node builders with size and depth checks
   ;; ---------------------------------------------------------------------------
 
-  ;; (size sum . max depth) of a child list.
-  (def- list-nd ((xs (list Expr)) (n i64) (d i64)) -> (pair i64 i64)
-    (if (null xs) (cons n d)
-      (let ((e (car xs))) (list-nd (cdr xs) (fx+ n (expr-size e)) (if (fx> (expr-depth e) d) (expr-depth e) d)))))
+  ;; Returns (values size-sum max-depth) of a child list without allocating a pair.
+  (def- list-nd ((xs (list Expr)) (n i64) (d i64)) -> (values i64 i64)
+    (if (null xs) (values n d)
+      (let* ((e (car xs)) (ed (depth-m e)))
+        (list-nd (cdr xs) (fx+ n (size-m e)) (if (fx> ed d) ed d)))))
 
   ;; The first error node of a list, or nil.
   (def- first-bad ((xs (list Expr))) -> (? Expr)
-    (cond ((null xs) nil) ((bad-p (car xs)) (car xs)) (t (first-bad (cdr xs)))))
+    (cond ((null xs) nil) ((bad-m (car xs)) (car xs)) (t (first-bad (cdr xs)))))
 
   ;; An error node when a size or depth is past the limits, else nil.
   (def- over ((lim CasLimits) (n i64) (d i64)) -> (? Expr)
@@ -132,23 +141,24 @@
 
   ;; A raw sum node.
   (def- raw-add ((lim CasLimits) (ts (list Expr))) -> Expr
-    (let* ((nd (list-nd ts 1 0)) (o (over lim (car nd) (fx+ (cdr nd) 1))))
-      (if (null o) (EAdd ts (car nd) (fx+ (cdr nd) 1)) o)))
+    (mv-let (n d) (list-nd ts 1 0)
+      (let* ((d1 (fx+ d 1)) (o (over lim n d1))) (if (null o) (EAdd ts n d1) o))))
 
   ;; A raw product node.
   (def- raw-mul ((lim CasLimits) (fs (list Expr))) -> Expr
-    (let* ((nd (list-nd fs 1 0)) (o (over lim (car nd) (fx+ (cdr nd) 1))))
-      (if (null o) (EMul fs (car nd) (fx+ (cdr nd) 1)) o)))
+    (mv-let (n d) (list-nd fs 1 0)
+      (let* ((d1 (fx+ d 1)) (o (over lim n d1))) (if (null o) (EMul fs n d1) o))))
 
   ;; A raw power node.
   (def- raw-pow ((lim CasLimits) (b Expr) (x Expr)) -> Expr
-    (let* ((n (fx+ 1 (fx+ (expr-size b) (expr-size x)))) (d (fx+ 1 (if (fx> (expr-depth b) (expr-depth x)) (expr-depth b) (expr-depth x))))
+    (let* ((db (depth-m b)) (dx (depth-m x))
+           (n (fx+ 1 (fx+ (size-m b) (size-m x)))) (d (fx+ 1 (if (fx> db dx) db dx)))
            (o (over lim n d)))
       (if (null o) (EPow b x n d) o)))
 
   ;; A raw function node.
   (def- raw-fun ((lim CasLimits) (f str) (a Expr)) -> Expr
-    (let* ((n (fx+ 1 (expr-size a))) (d (fx+ 1 (expr-depth a))) (o (over lim n d)))
+    (let* ((n (fx+ 1 (size-m a))) (d (fx+ 1 (depth-m a))) (o (over lim n d)))
       (if (null o) (EFun f a n d) o)))
 
   ;; ---------------------------------------------------------------------------
@@ -156,17 +166,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Bytewise string order: -1, 0 or 1.
-  (def str-cmp ((a str) (b str)) -> i64 (str-cmp-at a b 0))
+  (def str-cmp ((a str) (b str)) -> i64 (if (eq a b) 0 (str-cmp-at a b 0)))
 
   ;; Bytewise order from index i.
   (def- str-cmp-at ((a str) (b str) (i i64)) -> i64
     (cond ((fx>= i (len a)) (if (fx>= i (len b)) 0 -1)) ((fx>= i (len b)) 1)
           ((fx< (byte a i) (byte b i)) -1) ((fx> (byte a i) (byte b i)) 1) (t (str-cmp-at a b (fx+ i 1)))))
-
-  ;; The kind rank used by the order: constants, variables, functions, products, sums, errors.
-  (def- rank ((e Expr)) -> i64
-    (match e ((ENum _v) 0) ((EVar _s) 1) ((EPow _b _x _n _d) 2) ((EFun _f _a _n _d) 3) ((EMul _f _n _d) 4)
-           ((EAdd _t _n _d) 5) ((EBad _w) 6)))
 
   ;; The base of a power (the expression itself otherwise).
   (def- pbase ((e Expr)) -> Expr (match e ((EPow b _x _n _d) b) (_ e)))
@@ -176,22 +181,33 @@
 
   ;; A total order: powers compare as (base, exponent) with plain expressions as (e, 1).
   (def expr-cmp ((a Expr) (b Expr)) -> i64
-    (if (or (fx= (rank a) 2) (fx= (rank b) 2))
-      (let ((c (expr-cmp (pbase a) (pbase b)))) (if (fx= c 0) (expr-cmp (pexp a) (pexp b)) c))
-      (cmp-core a b)))
+    (if (eq a b) 0
+      (let ((ra (rank-m a)) (rb (rank-m b)))
+        (if (or (fx= ra 2) (fx= rb 2))
+          (let ((c (expr-cmp (pbase a) (pbase b)))) (if (fx= c 0) (expr-cmp (pexp a) (pexp b)) c))
+          (cmp-core a b ra rb)))))
 
-  ;; The order of two non-power expressions: by rank, then contents.
-  (def- cmp-core ((a Expr) (b Expr)) -> i64
-    (let ((ra (rank a)) (rb (rank b)))
-      (if (not (fx= ra rb)) (if (fx< ra rb) -1 1)
-        (match a
-          ((ENum v) (q/rat-cmp v (rat-of b)))
-          ((EVar s) (match b ((EVar s2) (str-cmp s s2)) (_ 0)))
-          ((EFun f x _n _d) (match b ((EFun f2 x2 _n2 _d2) (let ((c (str-cmp f f2))) (if (fx= c 0) (expr-cmp x x2) c))) (_ 0)))
-          ((EMul fs _n _d) (match b ((EMul fs2 _n2 _d2) (cmp-list (reverse fs) (reverse fs2))) (_ 0)))
-          ((EAdd ts _n _d) (match b ((EAdd ts2 _n2 _d2) (cmp-list (reverse ts) (reverse ts2))) (_ 0)))
-          ((EBad w) (match b ((EBad w2) (str-cmp w w2)) (_ 0)))
-          (_ 0)))))
+  ;; Zero-alloc reverse-order comparison for 2-element lists (common 2-factor products and 2-term sums),
+  ;; falling back to reverse + cmp-list for longer lists.
+  (def- cmp-rev ((xs (list Expr)) (ys (list Expr))) -> i64
+    (cond ((eq xs ys) 0)
+          ((and (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs)))
+                (pairp ys) (pairp (cdr ys)) (null (cdr (cdr ys))))
+           (let ((c (expr-cmp (car (cdr xs)) (car (cdr ys)))))
+             (if (fx= c 0) (expr-cmp (car xs) (car ys)) c)))
+          (t (cmp-list (reverse xs) (reverse ys)))))
+
+  ;; The order of two non-power expressions: by precomputed rank, then contents.
+  (def- cmp-core ((a Expr) (b Expr) (ra i64) (rb i64)) -> i64
+    (if (not (fx= ra rb)) (if (fx< ra rb) -1 1)
+      (match a
+        ((ENum v) (q/rat-cmp v (rat-m b)))
+        ((EVar s) (match b ((EVar s2) (str-cmp s s2)) (_ 0)))
+        ((EFun f x _n _d) (match b ((EFun f2 x2 _n2 _d2) (let ((c (str-cmp f f2))) (if (fx= c 0) (expr-cmp x x2) c))) (_ 0)))
+        ((EMul fs _n _d) (match b ((EMul fs2 _n2 _d2) (cmp-rev fs fs2)) (_ 0)))
+        ((EAdd ts _n _d) (match b ((EAdd ts2 _n2 _d2) (cmp-rev ts ts2)) (_ 0)))
+        ((EBad w) (match b ((EBad w2) (str-cmp w w2)) (_ 0)))
+        (_ 0))))
 
   ;; Lexicographic order of two lists.
   (def- cmp-list ((xs (list Expr)) (ys (list Expr))) -> i64
@@ -199,15 +215,16 @@
           (t (let ((c (expr-cmp (car xs) (car ys)))) (if (fx= c 0) (cmp-list (cdr xs) (cdr ys)) c)))))
 
   ;; Structural equality of canonical expressions.
-  (def expr-eq ((a Expr) (b Expr)) -> bool (fx= (expr-cmp a b) 0))
+  (def expr-eq ((a Expr) (b Expr)) -> bool (or (eq a b) (fx= (expr-cmp a b) 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Sorting (stable merge sort on pairs keyed by an expression)
   ;; ---------------------------------------------------------------------------
 
-  ;; Splits xs into two halves (alternating).
-  (def- split-alt ((xs (list (pair Expr Expr))) (a (list (pair Expr Expr))) (b (list (pair Expr Expr)))) -> (pair (list (pair Expr Expr)) (list (pair Expr Expr)))
-    (if (null xs) (cons a b) (split-alt (cdr xs) b (cons (car xs) a))))
+  ;; Splits xs into two halves (alternating), zero pair allocation.
+  (def- split-alt ((xs (list (pair Expr Expr))) (a (list (pair Expr Expr))) (b (list (pair Expr Expr))))
+    -> (values (list (pair Expr Expr)) (list (pair Expr Expr)))
+    (if (null xs) (values a b) (split-alt (cdr xs) b (cons (car xs) a))))
 
   ;; Merges two lists sorted by key.
   (def- merge-keyed ((a (list (pair Expr Expr))) (b (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
@@ -218,7 +235,7 @@
   ;; Sorts pairs by their key (car).
   (def- sort-keyed ((xs (list (pair Expr Expr)))) -> (list (pair Expr Expr))
     (if (or (null xs) (null (cdr xs))) xs
-      (let ((h (split-alt xs nil nil))) (merge-keyed (sort-keyed (car h)) (sort-keyed (cdr h)) nil))))
+      (mv-let (lo hi) (split-alt xs nil nil) (merge-keyed (sort-keyed lo) (sort-keyed hi) nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Sums
@@ -250,7 +267,7 @@
   (def- merge-terms ((xs (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
     (cond ((null xs) (reverse acc))
           ((and (pairp acc) (expr-eq (car (car acc)) (car (car xs))))
-           (merge-terms (cdr xs) (cons (cons (car (car xs)) (ENum (q/rat-add (rat-of (cdr (car acc))) (rat-of (cdr (car xs)))))) (cdr acc))))
+           (merge-terms (cdr xs) (cons (cons (car (car xs)) (ENum (q/rat-add (rat-m (cdr (car acc))) (rat-m (cdr (car xs)))))) (cdr acc))))
           (t (merge-terms (cdr xs) (cons (car xs) acc)))))
 
   ;; True when a constant has more digits in its numerator or denominator than the limits allow.
@@ -261,14 +278,14 @@
   ;; Rebuilds coefficient * monomial (an error node when the coefficient is past the digit limit).
   (def- rebuild-term ((lim CasLimits) (mono Expr) (c q/Rat)) -> Expr
     (cond ((big-const-p lim c) (EBad "cas: limit: constant has too many digits"))
-          ((num-p mono) (ENum c))
+          ((num-m mono) (ENum c))
           ((q/rat-eq c (q/rat-one)) mono)
           (t (match mono ((EMul fs _n _d) (raw-mul lim (cons (ENum c) fs))) (_ (raw-mul lim (list (ENum c) mono)))))))
 
   ;; Rebuilds the nonzero terms in order.
   (def- rebuild-terms ((lim CasLimits) (xs (list (pair Expr Expr))) (acc (list Expr))) -> (list Expr)
     (if (null xs) (reverse acc)
-      (let ((c (rat-of (cdr (car xs)))))
+      (let ((c (rat-m (cdr (car xs)))))
         (rebuild-terms lim (cdr xs) (if (q/rat-zero-p c) acc (cons (rebuild-term lim (car (car xs)) c) acc))))))
 
   ;; The canonical sum of xs.
@@ -284,8 +301,21 @@
   ;; a + b.
   (def mk-add2 ((lim CasLimits) (a Expr) (b Expr)) -> Expr (mk-add lim (list a b)))
 
-  ;; -a.
-  (def mk-neg ((lim CasLimits) (a Expr)) -> Expr (mk-mul2 lim (e-int -1) a))
+  ;; -a (direct canonical negation without flatten/sort/rebuild for constants, atoms and products).
+  (def mk-neg ((lim CasLimits) (a Expr)) -> Expr
+    (match a
+      ((EBad _w) a)
+      ((ENum v) (if (big-const-p lim v) (EBad "cas: limit: constant has too many digits") (ENum (q/rat-neg v))))
+      ((EMul fs n d)
+       (match (car fs)
+         ((ENum v)
+          (let ((nv (q/rat-neg v)) (rest (cdr fs)))
+            (cond ((big-const-p lim nv) (EBad "cas: limit: constant has too many digits"))
+                  ((q/rat-eq nv (q/rat-one)) (if (null (cdr rest)) (car rest) (raw-mul lim rest)))
+                  (t (let ((o (over lim n d))) (if (null o) (EMul (cons (ENum nv) rest) n d) o))))))
+         (_ (raw-mul lim (cons (e-int -1) fs)))))
+      ((EAdd _ts _n _d) (mk-mul2 lim (e-int -1) a))
+      (_ (raw-mul lim (list (e-int -1) a)))))
 
   ;; a - b.
   (def mk-sub ((lim CasLimits) (a Expr) (b Expr)) -> Expr (mk-add2 lim a (mk-neg lim b)))
@@ -338,7 +368,7 @@
   ;; (base . exponent) pairs of the non-constant factors.
   (def- keyed-factors ((xs (list Expr)) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
     (if (null xs) acc
-      (keyed-factors (cdr xs) (if (num-p (car xs)) acc (cons (base-exp (car xs)) acc)))))
+      (keyed-factors (cdr xs) (if (num-m (car xs)) acc (cons (base-exp (car xs)) acc)))))
 
   ;; Merges adjacent pairs with equal bases by adding exponents.
   (def- merge-bases ((lim CasLimits) (xs (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
@@ -369,7 +399,7 @@
 
   ;; The number of non-constant factors.
   (def- count-nonnum ((fs (list Expr)) (n i64)) -> i64
-    (if (null fs) n (count-nonnum (cdr fs) (if (num-p (car fs)) n (fx+ n 1)))))
+    (if (null fs) n (count-nonnum (cdr fs) (if (num-m (car fs)) n (fx+ n 1)))))
 
   ;; Replaces every bare sum factor by its primitive part, moving its content out as a constant factor.
   (def- primitive-sums ((lim CasLimits) (fs (list Expr)) (acc (list Expr))) -> (list Expr)
@@ -453,14 +483,14 @@
   ;; The canonical power b^x.
   (def mk-pow ((lim CasLimits) (b Expr) (x Expr)) -> Expr
     (cond
-      ((bad-p b) b) ((bad-p x) x)
-      ((and (num-p x) (q/rat-zero-p (rat-of x))) (e-one))
-      ((and (num-p x) (q/rat-eq (rat-of x) (q/rat-one))) b)
-      ((and (num-p b) (q/rat-eq (rat-of b) (q/rat-one))) (e-one))
-      ((and (num-p b) (q/rat-zero-p (rat-of b)))
-       (if (num-p x) (if (fx> (q/rat-sign (rat-of x)) 0) (e-zero) (EBad "cas: ZeroDivisionError: zero to a negative power"))
+      ((bad-m b) b) ((bad-m x) x)
+      ((and (num-m x) (q/rat-zero-p (rat-m x))) (e-one))
+      ((and (num-m x) (q/rat-eq (rat-m x) (q/rat-one))) b)
+      ((and (num-m b) (q/rat-eq (rat-m b) (q/rat-one))) (e-one))
+      ((and (num-m b) (q/rat-zero-p (rat-m b)))
+       (if (num-m x) (if (fx> (q/rat-sign (rat-m x)) 0) (e-zero) (EBad "cas: ZeroDivisionError: zero to a negative power"))
          (raw-pow lim b x)))
-      ((and (num-p b) (num-p x)) (let ((v (rat-power lim (rat-of b) (rat-of x)))) (if (null v) (raw-pow lim b x) v)))
+      ((and (num-m b) (num-m x)) (let ((v (rat-power lim (rat-m b) (rat-m x)))) (if (null v) (raw-pow lim b x) v)))
       ((int-value-p x) (pow-int lim b x))
       (t (raw-pow lim b x))))
 
