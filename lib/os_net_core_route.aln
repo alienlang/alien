@@ -302,6 +302,17 @@
                (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0) (fx= (v6-hextet b 3) 0)
                (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0) (fx= (v6-hextet b 6) 0) (fx= (v6-hextet b 7) 0)))))
 
+  ;; True iff 16-byte IPv6 gateway is unicast and not ::, ::1, multicast, ::ffff:0:0/96, or NAT64.
+  (def- v6-gw-usable-p ((b str)) -> bool
+    (and (fx= (len b) 16)
+         (not (v6-unspec-or-mcast-p b))
+         (not (v6-is-mapped-p b))
+         (not (v6-is-nat64-p b))
+         (not (and (fx= (v6-hextet b 0) 0) (fx= (v6-hextet b 1) 0)
+                   (fx= (v6-hextet b 2) 0) (fx= (v6-hextet b 3) 0)
+                   (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0)
+                   (fx= (v6-hextet b 6) 0) (fx= (v6-hextet b 7) 1)))))
+
   ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
   (def- v6-prefix-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
     (cond
@@ -432,15 +443,16 @@
                  (is-nb (and on-link (ifc/net-ipv4-network-or-bcast-p src-ip own-ip plen))))
             (if is-nb
               0
-              (let* ((has-gw (and (os-net-v4-gw-usable-p gw-ip own-ip plen) (fx= (len gw-mac) 6)))
+              (let* ((gw-cfg (os-net-v4-gw-usable-p gw-ip own-ip plen))
+                     (has-gw (and gw-cfg (fx= (len gw-mac) 6)))
                      (from-gw-mac (and has-gw (equal src-mac gw-mac)))
-                     (is-gw-ip (and has-gw (equal src-ip gw-ip))))
+                     (is-gw-ip (and gw-cfg (equal src-ip gw-ip))))
                 (cond
                   ;; Case 1: gateway-originated on-link traffic
                   ((and is-gw-ip from-gw-mac) 2)
                   ;; Case 2: gateway-forwarded off-link ZONE-PUBLIC traffic
                   ((and has-gw (not on-link) (fx= raw-z 3) from-gw-mac) 3)
-                  ;; Case 3: direct on-link peer traffic (never from gateway MAC)
+                  ;; Case 3: direct on-link peer traffic (never from gateway MAC or configured gateway IP)
                   ((and on-link (not is-gw-ip) (not from-gw-mac)) 2)
                   ;; Default: silent L3 drop
                   (t 0)))))))))
@@ -584,7 +596,7 @@
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k plen (cs/netinterfacestate-ifc-epoch is)
                                     ip6 own6 2)
              (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
-          ((and (not is-wwan) (fx= eff-z 3) (fx= (len gw6) 16) (not (v6-unspec-or-mcast-p gw6)))
+          ((and (not is-wwan) (fx= eff-z 3) (v6-gw-usable-p gw6))
            (if (or (fx<= best-id 0) (fx< k best-id))
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k 0 (cs/netinterfacestate-ifc-epoch is)
                                     gw6 own6 3)
