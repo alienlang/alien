@@ -2343,3 +2343,46 @@
     fn
     (let ((r (xa-air-vsum-try-loop fn (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl)))
       (if (not (null r)) r (xa-air-vsum-try-hdrs (cdr hdrs) fn hm preds-m rn rpo idom blocks blkidx valtbl)))))
+
+;; True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+;; or string (`off=6`).
+(def- xa-air-opt-loop-pre-kind-p (vname (off i64) hps pas valtbl)
+  (cond
+    ((or (null hps) (null pas)) nil)
+    ((and (equal (car pas) (list 'var vname))
+          (let ((f (xa-air-opt-licm-facts-of (nth 0 (car hps)) valtbl)))
+            (if (fx= off 3) (xa-air-opt-licm-pvec-kind-p f) (xa-air-opt-loop-kind-p f "string"))))
+     t)
+    (t (xa-air-opt-loop-pre-kind-p vname off (cdr hps) (cdr pas) valtbl))))
+
+;; True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`.
+(def- xa-air-licm-dom-pvec-p (vname (db i64) blocks blkidx preds-m idom valtbl)
+  (or (xa-air-licm-dom-guard-p vname -1 248 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 136 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 56 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 184 db blocks blkidx preds-m idom valtbl 32)
+      (xa-air-licm-dom-guard-p vname -1 88 db blocks blkidx preds-m idom valtbl 32)))
+
+;; True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+;; hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+(def xa-air-opt-loop-hoisted-len-p (vn op args lp fx)
+  (if (not (and (equal op "l.load") (fx= (xa-list-len args) 3)
+                (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
+                (xa-air-opt-licm-var-p (nth 1 args))))
+    nil
+    (let ((off (xa-air-opt-loop-imm (nth 2 args)))
+          (vname (nth 1 (nth 1 args)))
+          (db (xa-air-opt-loop-dblk vn fx)))
+      (if (not (and (numberp db) (or (equal off 3) (equal off 6))))
+        nil
+        (let* ((blocks (vec-ref fx 0))
+               (blkidx (vec-ref fx 1))
+               (valtbl (vec-ref fx 2))
+               (preds-m (vec-ref fx 3))
+               (idom (vec-ref fx 5))
+               (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))))
+               (pas (vec-ref lp 7)))
+          (or (and (pairp pas) (xa-air-opt-loop-pre-kind-p vname off hps pas valtbl))
+              (if (equal off 3)
+                (xa-air-licm-dom-pvec-p vname db blocks blkidx preds-m idom valtbl)
+                (xa-air-licm-dom-guard-p vname 2 -1 db blocks blkidx preds-m idom valtbl 32))))))))

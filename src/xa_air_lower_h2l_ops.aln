@@ -2134,23 +2134,25 @@
          (ck (xa-air-h2l-const-nonneg-idx (nth 1 args) is-i64 b-const 2147483600)))
     (xa-air-h2l-emit-str-byte (nth 0 args) (nth 1 args) is-i64 ks kfix1 ck dst st0)))
 
-;; Dispatch `h.map.get` to its specialized 1-level inline HAMT fast path (symbol, fixnum, short-string, or dynamic).
+;; Dispatch `h.map.get` to its specialized 1-level inline HAMT fast path (`-O2` non-compact: symbol, fixnum,
+;; short-string, or dynamic; `-O1`/`--wasm-compact`: symbol-only inline, delegating other keys to `rt_b_map_get_raw`).
 (def- xa-air-h2l-lower-map-get-op (orig-args args valtbl blocks st0 kmap dst has-a1 ak1)
   (let* ((a1 (if has-a1 (nth 1 args) nil))
          (oa1 (if (and (pairp orig-args) (pairp (cdr orig-args))) (nth 1 orig-args) nil))
+         (o2-p (xa-air-h2l-st-o2-p st0))
          (ksym (or (equal ak1 "symbol") (equal ak1 "sym")
                    (and (not (null oa1)) (or (xa-air-h2l-op-is-kind-p oa1 kmap "symbol") (xa-air-h2l-op-is-kind-p oa1 kmap "sym")))
                    (and has-a1 (or (xa-air-h2l-op-is-kind-p a1 kmap "symbol") (xa-air-h2l-op-is-kind-p a1 kmap "sym")))))
-         (kfix (and (not ksym) has-a1
+         (kfix (and o2-p (not ksym) has-a1
                     (or (equal ak1 "fix") (not (null (xa-air-h2l-const-fixnum a1 valtbl blocks)))
                         (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks))))
-         (kstr (and (not ksym) (not kfix) has-a1
+         (kstr (and o2-p (not ksym) (not kfix) has-a1
                     (or (equal ak1 "string") (equal ak1 "str")
                         (and (not (null oa1)) (or (xa-air-h2l-op-is-kind-p oa1 kmap "string") (xa-air-h2l-op-is-kind-p oa1 kmap "str")))
                         (xa-air-h2l-op-is-kind-p a1 kmap "string") (xa-air-h2l-op-is-kind-p a1 kmap "str"))))
-         (may-id (or (not has-a1)
-                     (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "symbol")
-                     (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "fix"))))
+         (may-id (and o2-p (or (not has-a1)
+                               (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "symbol")
+                               (xa-air-h2l-op-may-be-kind-p a1 kmap valtbl blocks "fix")))))
     (cond
       (ksym (xa-air-h2l-emit-map-get (nth 0 args) a1 t dst st0))
       (kfix (xa-air-h2l-emit-map-get-fix (nth 0 args) a1 dst st0))
