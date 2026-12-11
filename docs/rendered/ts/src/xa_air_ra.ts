@@ -1803,22 +1803,28 @@ export function xaAirRaBridgeIsX642addrP(opstr: unknown): unknown {
                     (
                       al_equal(opstr, "l.sub.ovf") ||
                       (
-                        al_equal(opstr, "h.fx.add") ||
+                        al_equal(opstr, "l.add.c") ||
                         (
-                          al_equal(opstr, "h.fx.sub") ||
+                          al_equal(opstr, "l.sub.c") ||
                           (
-                            al_equal(opstr, "h.fx.and") ||
+                            al_equal(opstr, "h.fx.add") ||
                             (
-                              al_equal(opstr, "h.fx.or") ||
+                              al_equal(opstr, "h.fx.sub") ||
                               (
-                                al_equal(opstr, "h.fx.xor") ||
+                                al_equal(opstr, "h.fx.and") ||
                                 (
-                                  al_equal(opstr, "l.fadd") ||
+                                  al_equal(opstr, "h.fx.or") ||
                                   (
-                                    al_equal(opstr, "l.fsub") ||
+                                    al_equal(opstr, "h.fx.xor") ||
                                     (
-                                      al_equal(opstr, "l.fmul") ||
-                                      (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
+                                      al_equal(opstr, "l.fadd") ||
+                                      (
+                                        al_equal(opstr, "l.fsub") ||
+                                        (
+                                          al_equal(opstr, "l.fmul") ||
+                                          (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
+                                        )
+                                      )
                                     )
                                   )
                                 )
@@ -3180,7 +3186,7 @@ export function xaAirRaTgtColdCallsP(target: unknown): unknown {
 
 /**
  * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
- * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+ * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
  * handler, catch or arena region.
  */
 export function xaAirRaXcMarkExitCalls(airFn: unknown, target: unknown): unknown {

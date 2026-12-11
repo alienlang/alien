@@ -5006,6 +5006,9 @@ private fun xaAirOptKdCallerConsts(insts: List<Any?>, i: Long, n: Long, cm: Any?
                     cm.containsKey(xaAirVOpArg1(args.first))) -> {
                     (cm + (dn to cm[xaAirVOpArg1(args.first)]))
                 }
+                op == "call.rt" -> {
+                    xaWordKdCallerU64Const(dn, args, cm)
+                }
                 else -> {
                     cm
                 }

@@ -1874,6 +1874,8 @@ func xaAirRaBridgeIsX642addrP(opstr any) any {
 		alEqual(opstr, "l.sar") ||
 		alEqual(opstr, "l.add.ovf") ||
 		alEqual(opstr, "l.sub.ovf") ||
+		alEqual(opstr, "l.add.c") ||
+		alEqual(opstr, "l.sub.c") ||
 		alEqual(opstr, "h.fx.add") ||
 		alEqual(opstr, "h.fx.sub") ||
 		alEqual(opstr, "h.fx.and") ||
@@ -3728,7 +3730,7 @@ func xaAirRaTgtColdCallsP(target any) any {
 }
 
 // `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 // handler, catch or arena region.
 func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 	blocks := xaAirFnBlocks(airFn)

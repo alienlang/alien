@@ -1021,12 +1021,12 @@ def xa_air_m4b_any_full_rt_until_p(cur, stop):
 # Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 # collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
 # local
-def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, acc):
+def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, acc):
     if (hfuncs is None):
         return [reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
         afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
-        afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
+        afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx)
         afn3 = xa_air_opt_l_fn(afn2)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
@@ -1055,7 +1055,7 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
             if al_truthy(jit1)
             else xa_air_m4b_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
         )
-        return xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, cons(afn4, acc))
+        return xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx, cons(afn4, acc))
 
 # Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
 # local
@@ -1092,12 +1092,12 @@ def xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, 
 # Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 # codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
 # local
-def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, nhr_ctx, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx):
+def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, nhr_ctx, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
     if (hfuncs is None):
         return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
         afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
-        afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
+        afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx)
         afn3 = xa_air_opt_l_fn(afn2)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
@@ -1150,15 +1150,15 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
             streamed = xa_par_stream_fn(opt, sst, sdefs)
             nsst = head(streamed)
             nsdefs = tail(streamed)
-            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx)
+            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
 
 # Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 # 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx):
+def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
     if (xa_list_len(hfuncs) > 32):
-        return xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx)
+        return xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
     else:
-        lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, None)
+        lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None)
         lfuncs = nth(0, lr)
         nogc_fns = xa_be_x64_compute_nogc_fns(lfuncs)
         nhr_ctx = xa_be_x64_mk_nhr_ctx(lfuncs, target)
@@ -2317,7 +2317,7 @@ def xa_air_m4b_par_fused_chunk(task):
         bclo_tbl = ({} if al_truthy(init_jit_p) else (hoist_bclo if (not (hoist_bclo is None)) else xa_air_rt_bclo_table()))
         target = (xa_air_ra_target_x64() if (hoist_tgt is None) else hoist_tgt)
         pctx = (None if (prof is None) else cons(xa_cmod_xcmfuns(m0), top_fn))
-        res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx)
+        res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx, None)
         mf = nth(0, res)
         csst = nth(1, res)
         sdefs = nth(2, res)
@@ -3205,6 +3205,11 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
     wt2 = tail(tail(wopts))
     hoist_bclo = (head(wt2) if pairp(wt2) else None)
     hoist_tgt = (head(tail(wt2)) if (pairp(wt2) and pairp(tail(wt2))) else None)
+    kd_ctx = (
+        head(tail(tail(wt2)))
+        if (pairp(wt2) and pairp(tail(wt2)) and pairp(tail(tail(wt2))))
+        else None
+    )
     m0 = xa_cmod_upd(
         cmodw,
         _code,
@@ -3231,7 +3236,7 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
     bclo_tbl = ({} if al_truthy(init_jit_p) else (hoist_bclo if (not (hoist_bclo is None)) else xa_air_rt_bclo_table()))
     target = (xa_air_ra_target_x64() if (hoist_tgt is None) else hoist_tgt)
     pctx = (None if (prof is None) else cons(xa_cmod_xcmfuns(m0), top_fn))
-    res = xa_air_m4b_par_fused_chunk_loop(chunk_hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx)
+    res = xa_air_m4b_par_fused_chunk_loop(chunk_hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx, kd_ctx)
     mf = nth(0, res)
     csst = nth(1, res)
     sdefs = nth(2, res)
@@ -3641,6 +3646,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     data_map = xa_air_build_data_map_loop(mod_data, {})
     wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
     data_kinds = tail(wcr)
+    kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data)
     cmodp = xa_air_preintern_data_loop(mod_data, cmod0b)
     f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
     u_hfns = head(f_sp)
@@ -3661,7 +3667,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     u_chunks = xa_air_lpt_partition(u_weighted, nchunks)
     k_user = xa_list_len(u_chunks)
     target = xa_air_ra_target_x64()
-    wopts = [pre_jit_p, prof, bclo_tbl, target]
+    wopts = [pre_jit_p, prof, bclo_tbl, target, kd_ctx]
     if al_truthy(pre_jit_p):
         u_tasks = xa_air_m4b_mk_hfn_tasks(u_chunks, 0, id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, sym("hfn"), None)
         top_task = (
@@ -3933,7 +3939,7 @@ def xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn):
     defs = nth(1, tail(sr))
     pure_clo = xa_air_l_cmod_pure_clo_p(cmod, True)
     hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo)
-    fns = head(hd)
+    fns = xa_air_l_tag_mod_locals(head(hd), cmod, top_fn, None)
     data = tail(hd)
     kinds = xa_air_opt_h_inline_build_data_kinds(data, {})
     ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(fns, plan, sigs, kinds, xa_air_l_build_fn_map(fns, {}), {}), plan)

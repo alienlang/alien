@@ -3195,6 +3195,7 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
     val s = nth(2L, ins)
     val sc = if (constM == null) null else xaBeX64PeepAlGet(s, constM)
     val fcl = if (pairp(r1) && !(d == 4L) && !(d == 5L) && !(d == s)) xaBeX64PeepFoldLeaLoad(listOf(14L, d, s, 0L), r1.first) else null
+    val cs = if (fcl == null) xaBeX64PeepTryCommSwap(d, s, r1, refM) else null
     when {
         d == s -> {
             return xaBeX64PeepRunEx(
@@ -3205,6 +3206,22 @@ fun xaBeX64PeepArm1(ins: Any?, r1: Any?, refM: Any?, safeSlotMin: Any?, hasJtblP
         fcl != null -> {
             return xaBeX64PeepRunEx(
                 Pair(fcl, r1.second),
+                refM,
+                safeSlotMin,
+                hasJtblP,
+                copyM,
+                andM,
+                slotM,
+                constM,
+                lastFlags,
+                backM,
+                edgeCm,
+                acc
+            )
+        }
+        cs != null -> {
+            return xaBeX64PeepRunEx(
+                Pair(cs, r1.second.second),
                 refM,
                 safeSlotMin,
                 hasJtblP,

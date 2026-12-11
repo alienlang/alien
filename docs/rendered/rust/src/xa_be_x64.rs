@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -379,7 +379,9 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
         None
     } else if ((rt_name == "rt_w1d_in_nursery") ||
         (rt_name == "rt_w1d_vec_writable") ||
-        (rt_name == "rt_w1d_hash_seed")) {
+        (rt_name == "rt_w1d_hash_seed") ||
+        (rt_name == "rt_err_i32_rng") ||
+        (rt_name == "rt_err_u8_rng")) {
         true
     } else if al_truthy(&(xa_be_x64_fpx_soft_nogc_p(rt_name))) {
         true
@@ -1136,6 +1138,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
         101 => {
             if (rt_name == "rt_equal_bool") {
                 2
+            } else if ((rt_name == "rt_err_i32_rng") || (rt_name == "rt_err_u8_rng")) {
+                0
             } else {
                 -1
             }
@@ -3541,7 +3545,7 @@ pub fn xa_be_x64_move_op_to_xloc(dst_xloc: Val, op: Val, loc_map: Val, vmap: Val
 fn xa_be_x64_mir_l_constraints(op: Val, c2: Val) -> Val {
     match c2 {
         97 => {
-            if ((op == "l.add") || (op == "l.and") || (op == "l.add.ovf")) {
+            if ((op == "l.add") || (op == "l.and") || (op == "l.add.ovf") || (op == "l.add.c")) {
                 8
             } else {
                 0
@@ -3556,7 +3560,7 @@ fn xa_be_x64_mir_l_constraints(op: Val, c2: Val) -> Val {
                 21
             } else if ((op == "l.shl") || (op == "l.shr") || (op == "l.sar")) {
                 10
-            } else if ((op == "l.sub") || (op == "l.sub.ovf")) {
+            } else if ((op == "l.sub") || (op == "l.sub.ovf") || (op == "l.sub.c")) {
                 8
             } else {
                 0
@@ -4099,6 +4103,83 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
     }
 }
 
+/// Match adjacent fusible `(l.mul a b)` + `(l.umulh|l.mulh a b)` (same condition as `xa-be-x64-try-mul-mulh`) and
+/// emit a 1-to-1 two-instruction MIR pair: `i` uses `(a, b)` and clobbers `rax`/`rdx` while `i+1` defines both
+/// `lo` (any -> `%rax`) and `hi` (`fixed "rdx"`) with zero clobbers, so `lo` never steals a non-clobbered GPR.
+// local
+fn xa_be_x64_mir_try_mul_mulh(ins0: Val, op0: Val, ins1: Val, vmap: Val) -> Val {
+    let op1_raw = xa_air_inst_op(ins1);
+    let op1 = (if stringp(op1_raw) { op1_raw } else { op1_raw.to_string() });
+    let fwd_p = ((op0 == "l.mul") && ((op1 == "l.umulh") || (op1 == "l.mulh")));
+    let rev_p = ((!al_truthy(&(fwd_p))) && ((op1 == "l.mul") && ((op0 == "l.umulh") || (op0 == "l.mulh"))));
+    if (!(al_truthy(&(fwd_p)) || al_truthy(&(rev_p)))) {
+        None
+    } else {
+        let d0s = xa_air_inst_dsts(ins0);
+        let d1s = xa_air_inst_dsts(ins1);
+        if (!(pairp(d0s) &&
+            tail(d0s).is_none() &&
+            pairp(d1s) &&
+            tail(d1s).is_none() &&
+            al_truthy(&(xa_be_x64_w64_p(xa_air_v_dst_type(head(d0s)).to_string()))) &&
+            al_truthy(&(xa_be_x64_w64_p(xa_air_v_dst_type(head(d1s)).to_string()))))) {
+            None
+        } else {
+            let a0s = xa_air_inst_args(ins0);
+            let a1s = xa_air_inst_args(ins1);
+            let x0 = nth(0, a0s);
+            let y0 = nth(1, a0s);
+            let x1 = nth(0, a1s);
+            let y1 = nth(1, a1s);
+            if (!(((x0 == x1) && (y0 == y1)) || ((x0 == y1) && (y0 == x1)))) {
+                None
+            } else {
+                let lo_d = (if al_truthy(&(fwd_p)) { head(d0s) } else { head(d1s) });
+                let hi_d = (if al_truthy(&(fwd_p)) { head(d1s) } else { head(d0s) });
+                let lo_v = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(lo_d));
+                let hi_v = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(hi_d));
+                if (lo_v.is_none() || hi_v.is_none() || (lo_v == hi_v)) {
+                    None
+                } else {
+                    let u0 = if al_eq(xa_air_v_op_tag(x0), sym("var")) {
+                        {
+                            let v = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(x0));
+                            if v.is_none() {
+                                None
+                            } else {
+                                vec![xa_air_ra_mk_use(v, vec![sym("fixed"), "rax"])]
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let u1 = if al_eq(xa_air_v_op_tag(y0), sym("var")) {
+                        {
+                            let v = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(y0));
+                            if v.is_none() {
+                                u0
+                            } else {
+                                xa_append_fast(u0, vec![xa_air_ra_mk_use(v, sym("any"))])
+                            }
+                        }
+                    } else {
+                        u0
+                    };
+                    let mi0 = xa_air_ra_mk_minst(op0, u1, None, vec!["rax", "rdx"], 0);
+                    let mi1 = xa_air_ra_mk_minst(
+                        op1,
+                        None,
+                        vec![xa_air_ra_mk_def(lo_v, sym("any")), xa_air_ra_mk_def(hi_v, vec![sym("fixed"), "rdx"])],
+                        None,
+                        0
+                    );
+                    cons(mi0, mi1)
+                }
+            }
+        }
+    }
+}
+
 /// Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 /// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
 /// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
@@ -4112,18 +4193,29 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
         let op0 = xa_air_inst_op(ins);
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
-        let mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
-        let mi = (if ((fmask & 13312) == 1024) { xa_be_x64_mir_cold_call(op, mi0, None) } else { (if ((fmask & 13312) == 9216) { xa_be_x64_mir_cold_call(op, mi0, true) } else { mi0 }) });
-        let extra = (if ((c0 == 104) && (op == "h.case")) { 512 } else { (if ((c0 == 99) &&
-            ((fmask & 3072) == 0) &&
-            ((op == "call.rt") || (op == "call") || (op == "call.u")) &&
-            al_truthy(&(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins)))))) { 1024 } else { 0 }) });
-        let clo1 = if ((c0 == 108) && (op == "l.clo.self")) {
-            xa_rev_prepend(xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None), clo_rev)
+        let mm = if ((c0 == 108) &&
+                (al_wrap((i + 1)) < n) &&
+                ((op == "l.mul") || (op == "l.umulh") || (op == "l.mulh"))) {
+            xa_be_x64_mir_try_mul_mulh(ins, op, xa_air_v_inst_at(insts, al_wrap((i + 1))), vmap)
         } else {
-            clo_rev
+            None
         };
-        xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+        if (!mm.is_none()) {
+            xa_be_x64_mir_insts_rev(insts, al_wrap((i + 2)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(tail(mm), cons(head(mm), acc)), fmask, clo_rev)
+        } else {
+            let mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
+            let mi = (if ((fmask & 13312) == 1024) { xa_be_x64_mir_cold_call(op, mi0, None) } else { (if ((fmask & 13312) == 9216) { xa_be_x64_mir_cold_call(op, mi0, true) } else { mi0 }) });
+            let extra = (if ((c0 == 104) && (op == "h.case")) { 512 } else { (if ((c0 == 99) &&
+                ((fmask & 3072) == 0) &&
+                ((op == "call.rt") || (op == "call") || (op == "call.u")) &&
+                al_truthy(&(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins)))))) { 1024 } else { 0 }) });
+            let clo1 = if ((c0 == 108) && (op == "l.clo.self")) {
+                xa_rev_prepend(xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None), clo_rev)
+            } else {
+                clo_rev
+            };
+            xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+        }
     }
 }
 
@@ -4749,6 +4841,447 @@ pub fn xa_be_x64_peep_145_skip(w: Val, d: Val, s: Val, r1: Val, acc: Val, ref_m:
         } else {
             None
         }
+    }
+}
+
+/// Emit flag-preserving `h2 = hi + phi + CF` via `adc-rr` (opcode 29) after `add` left CF live; returns updated state
+/// or nil when both operands and destination are memory slots (falling back to regular lowering).
+// local
+fn xa_be_x64_emit_adc_pair(h2_xloc: Val, hi_xloc: Val, phi_xloc: Val, st: Val) -> Val {
+    let dg = xa_be_x64_op_gpr_id(h2_xloc);
+    let hg = xa_be_x64_op_gpr_id(hi_xloc);
+    let pg = xa_be_x64_op_gpr_id(phi_xloc);
+    if ((dg >= 0) && (dg == hg) && (pg >= 0)) {
+        xa_be_x64_emit(vec![29, dg, pg], st)
+    } else if ((dg >= 0) && (dg == hg)) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(phi_xloc, 11, __th_1);
+        xa_be_x64_emit(vec![29, dg, 11], __th_2)
+    } else if ((dg >= 0) && (dg == pg) && (hg >= 0)) {
+        xa_be_x64_emit(vec![29, dg, hg], st)
+    } else if ((dg >= 0) && (dg == pg)) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(hi_xloc, 11, __th_1);
+        xa_be_x64_emit(vec![29, dg, 11], __th_2)
+    } else if ((dg >= 0) && (pg >= 0)) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(hi_xloc, dg, __th_1);
+        xa_be_x64_emit(vec![29, dg, pg], __th_2)
+    } else if (dg >= 0) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(hi_xloc, dg, __th_1);
+        let __th_3 = xa_be_x64_load_gpr(phi_xloc, 11, __th_2);
+        xa_be_x64_emit(vec![29, dg, 11], __th_3)
+    } else if (pg >= 0) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(hi_xloc, 11, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![29, 11, pg], __th_2);
+        xa_be_x64_store_gpr(h2_xloc, 11, __th_3)
+    } else if (hg >= 0) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_gpr(phi_xloc, 11, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![29, 11, hg], __th_2);
+        xa_be_x64_store_gpr(h2_xloc, 11, __th_3)
+    } else {
+        None
+    }
+}
+
+/// True when `xloc` is a resolved GPR or i32-displacement rbp-relative memory slot (mov-only, preserves RFLAGS).
+// local
+fn xa_be_x64_addc_xloc_ok_p(xloc: Val) -> Val {
+    if pairp(xloc) {
+        if al_eq(head(xloc), sym("gpr")) {
+            true
+        } else {
+            (if al_eq(head(xloc), sym("mem")) { xa_be_x64_i32_fits(tail(xloc)) } else { None })
+        }
+    } else {
+        None
+    }
+}
+
+/// Fuse the 4-instruction 128-bit carry-add idiom (`l.add.c` + `l.zext` + `l.add hi phi` + `l.add h1 cz`) at `i..i+3`
+/// into `add` + `adc` directly on CF without `setb`/`movzx`/`and`. Returns updated state or nil.
+pub fn xa_be_x64_try_addc_adc(insts: Val, i: Val, n: Val, ctx: Val, st: Val) -> Val {
+    if (al_wrap((i + 3)) >= n) {
+        None
+    } else {
+        let ins0 = xa_air_v_inst_at(insts, i);
+        let ins1 = xa_air_v_inst_at(insts, al_wrap((i + 1)));
+        let ins2 = xa_air_v_inst_at(insts, al_wrap((i + 2)));
+        let ins3 = xa_air_v_inst_at(insts, al_wrap((i + 3)));
+        if (!((xa_air_inst_op(ins0).to_string() == "l.add.c") &&
+            (xa_air_inst_op(ins1).to_string() == "l.zext") &&
+            (xa_air_inst_op(ins2).to_string() == "l.add") &&
+            (xa_air_inst_op(ins3).to_string() == "l.add"))) {
+            None
+        } else {
+            let d0s = xa_air_inst_dsts(ins0);
+            let d1s = xa_air_inst_dsts(ins1);
+            let d2s = xa_air_inst_dsts(ins2);
+            let d3s = xa_air_inst_dsts(ins3);
+            let a0s = xa_air_inst_args(ins0);
+            let a1s = xa_air_inst_args(ins1);
+            let a2s = xa_air_inst_args(ins2);
+            let a3s = xa_air_inst_args(ins3);
+            if (!(pairp(d0s) &&
+                pairp(tail(d0s)) &&
+                tail(tail(d0s)).is_none() &&
+                pairp(d1s) &&
+                tail(d1s).is_none() &&
+                pairp(d2s) &&
+                tail(d2s).is_none() &&
+                pairp(d3s) &&
+                tail(d3s).is_none() &&
+                ((xa_air_v_dst_type(nth(0, d0s))).to_string() == "i64") &&
+                ((xa_air_v_dst_type(nth(0, d1s))).to_string() == "i64") &&
+                ((xa_air_v_dst_type(nth(0, d2s))).to_string() == "i64") &&
+                ((xa_air_v_dst_type(nth(0, d3s))).to_string() == "i64") &&
+                (xa_list_len(a0s) == 2) &&
+                (xa_list_len(a1s) == 2) &&
+                (xa_list_len(a2s) == 2) &&
+                (xa_list_len(a3s) == 2))) {
+                None
+            } else {
+                let sn = xa_air_v_dst_name(nth(0, d0s));
+                let cfn = xa_air_v_dst_name(nth(1, d0s));
+                let czn = xa_air_v_dst_name(nth(0, d1s));
+                let h1n = xa_air_v_dst_name(nth(0, d2s));
+                let h2n = xa_air_v_dst_name(nth(0, d3s));
+                let uc = al_at(ctx, 8);
+                let hi = nth(0, a2s);
+                let phi = nth(1, a2s);
+                let u30 = nth(0, a3s);
+                let u31 = nth(1, a3s);
+                if (!(al_eq(xa_air_v_op_tag(nth(1, a1s)), sym("var")) &&
+                    (xa_air_v_op_arg1(nth(1, a1s)) == cfn) &&
+                    (xa_be_x64_use_cnt(uc, cfn) == 1) &&
+                    (xa_be_x64_use_cnt(uc, h1n) == 1) &&
+                    (xa_be_x64_use_cnt(uc, czn) == 1) &&
+                    al_eq(xa_air_v_op_tag(hi), sym("var")) &&
+                    al_eq(xa_air_v_op_tag(phi), sym("var")) &&
+                    (!(xa_air_v_op_arg1(hi) == sn)) &&
+                    (!(xa_air_v_op_arg1(phi) == sn)) &&
+                    (!(xa_air_v_op_arg1(hi) == czn)) &&
+                    (!(xa_air_v_op_arg1(phi) == czn)) &&
+                    ((al_eq(xa_air_v_op_tag(u30), sym("var")) &&
+                            (xa_air_v_op_arg1(u30) == h1n) &&
+                            al_eq(xa_air_v_op_tag(u31), sym("var")) &&
+                            (xa_air_v_op_arg1(u31) == czn)) ||
+                        (al_eq(xa_air_v_op_tag(u30), sym("var")) &&
+                            (xa_air_v_op_arg1(u30) == czn) &&
+                            al_eq(xa_air_v_op_tag(u31), sym("var")) &&
+                            (xa_air_v_op_arg1(u31) == h1n))))) {
+                    None
+                } else {
+                    let data_map = al_at(ctx, 1);
+                    let loc_map = al_at(ctx, 2);
+                    let vmap = al_at(ctx, 3);
+                    let fr = al_at(ctx, 4);
+                    let s_xloc = xa_be_x64_vreg_loc(sn, loc_map, vmap, fr);
+                    let hi_xloc = xa_be_x64_vreg_loc(xa_air_v_op_arg1(hi), loc_map, vmap, fr);
+                    let phi_xloc = xa_be_x64_vreg_loc(xa_air_v_op_arg1(phi), loc_map, vmap, fr);
+                    let h2_xloc = xa_be_x64_vreg_loc(h2n, loc_map, vmap, fr);
+                    let dg = xa_be_x64_op_gpr_id(s_xloc);
+                    let hg = xa_be_x64_op_gpr_id(hi_xloc);
+                    let pg = xa_be_x64_op_gpr_id(phi_xloc);
+                    let dg2 = xa_be_x64_op_gpr_id(h2_xloc);
+                    if ((!al_truthy(&(xa_be_x64_addc_xloc_ok_p(s_xloc)))) ||
+                        (!al_truthy(&(xa_be_x64_addc_xloc_ok_p(hi_xloc)))) ||
+                        (!al_truthy(&(xa_be_x64_addc_xloc_ok_p(phi_xloc)))) ||
+                        (!al_truthy(&(xa_be_x64_addc_xloc_ok_p(h2_xloc)))) ||
+                        (s_xloc == hi_xloc) ||
+                        (s_xloc == phi_xloc) ||
+                        ((dg2 < 0) && (hg < 0) && (pg < 0))) {
+                        None
+                    } else {
+                        let op_a0 = nth(0, a0s);
+                        let op_b0 = nth(1, a0s);
+                        let ag = if al_eq(xa_air_v_op_tag(op_a0), sym("var")) {
+                            xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_a0), loc_map, vmap, fr))
+                        } else {
+                            -1
+                        };
+                        let bg = if al_eq(xa_air_v_op_tag(op_b0), sym("var")) {
+                            xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_b0), loc_map, vmap, fr))
+                        } else {
+                            -1
+                        };
+                        let sw = ((dg >= 0) && ((bg == dg) && (!(ag == dg))));
+                        let st1 = xa_be_x64_emit_alu_ovf_core(
+                            23,
+                            "b",
+                            s_xloc,
+                            None,
+                            None,
+                            (if al_truthy(&(sw)) { op_b0 } else { op_a0 }),
+                            (if al_truthy(&(sw)) { op_a0 } else { op_b0 }),
+                            loc_map,
+                            vmap,
+                            fr,
+                            data_map,
+                            st
+                        );
+                        xa_be_x64_emit_adc_pair(h2_xloc, hi_xloc, phi_xloc, st1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Straight-line GPR liveness proof supporting `add`/`sub`/`adc`/`sbb`/`and`/`or`/`xor`/`imul` and unreferenced labels.
+// local
+fn xa_be_x64_peep_dead_rr_p(d: Val, xs: Val, ref_m: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 0) {
+            if ((!ref_m.is_none()) && (!(head(ref_m).contains_key(nth(1, ins))))) {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, fuel)
+            } else {
+                None
+            }
+        } else if ((op == 51) || (op == 191)) {
+            xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, fuel)
+        } else if (op == 21) {
+            xa_be_x64_peep_dead_at_ret_p(d)
+        } else if (op == 4) {
+            if (head(tail(ins)) == d) {
+                true
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == nth(2, ins))) {
+            if (head(tail(ins)) == d) {
+                true
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 1) ||
+            (op == 2) ||
+            (op == 14) ||
+            (op == 38) ||
+            (op == 135) ||
+            (op == 143) ||
+            (op == 245)) {
+            if ((head(tail(ins)) == d) && (!(nth(2, ins) == d))) {
+                true
+            } else if (nth(2, ins) == d) {
+                None
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 40) ||
+            (op == 42) ||
+            (op == 44) ||
+            (op == 148) ||
+            (op == 187) ||
+            (op == 246) ||
+            (op == 247)) {
+            if ((head(tail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
+                true
+            } else if ((nth(2, ins) == d) || (nth(3, ins) == d)) {
+                None
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 22) ||
+            (op == 23) ||
+            (op == 24) ||
+            (op == 25) ||
+            (op == 26) ||
+            (op == 27) ||
+            (op == 28) ||
+            (op == 29) ||
+            (op == 30) ||
+            (op == 37)) {
+            if ((head(tail(ins)) == d) || (nth(2, ins) == d)) {
+                None
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 10) ||
+            (op == 11) ||
+            (op == 12) ||
+            (op == 13) ||
+            (op == 31) ||
+            (op == 32) ||
+            (op == 33) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36)) {
+            if ((head(tail(ins)) == d) || (!(numberp(nth(2, ins))))) {
+                None
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 39) || (op == 136) || (op == 144) || (op == 3)) {
+            if ((head(tail(ins)) == d) || (nth(3, ins) == d)) {
+                None
+            } else {
+                xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Fold `(1 tmp dst) (1 dst src) (23/25/26/27/37 dst tmp)` -> `(op dst src)` when `tmp` is dead after the ALU op
+/// (exact value and RFLAGS identity by commutativity of add/or/and/xor/imul). Returns rewritten instruction or nil.
+pub fn xa_be_x64_peep_try_comm_swap(tmp: Val, dst: Val, r1: Val, ref_m: Val) -> Val {
+    if ((tmp == 4) ||
+        (tmp == 5) ||
+        (dst == 4) ||
+        (dst == 5) ||
+        (tmp == dst) ||
+        (!pairp(r1)) ||
+        (!pairp(tail(r1)))) {
+        None
+    } else {
+        let i1 = head(r1);
+        let i2 = head(tail(r1));
+        if ((head(i1) == 1) &&
+            (head(tail(i1)) == dst) &&
+            al_truthy(&({
+                let src = nth(2, i1);
+                ((!(src == dst)) && (!(src == tmp)))
+            })) &&
+            al_truthy(&({
+                let op2 = head(i2);
+                ((op2 == 23) || ((op2 == 25) || ((op2 == 26) || ((op2 == 27) || (op2 == 37)))))
+            })) &&
+            (head(tail(i2)) == dst) &&
+            (nth(2, i2) == tmp) &&
+            al_truthy(&(xa_be_x64_peep_dead_rr_p(tmp, tail(tail(r1)), ref_m, 12)))) {
+            vec![head(i2), dst, nth(2, i1)]
+        } else {
+            None
+        }
+    }
+}
+
+/// True when conditional-jump code `cc` reads only SF or ZF (never OF or CF), matching `add`/`sub` identically to `test r, r`.
+// local
+fn xa_be_x64_pp_sf_zf_cc_p(cc: Val) -> Val {
+    ((cc == "s") || ((cc == "ns") || ((cc == "e") || (cc == "ne"))))
+}
+
+/// Like `xa-be-x64-pp-flags-dead-p`, also counting `mul`/`imul` (`63`/`64`) as flag-clobbering and following `jmp` (`7`).
+// local
+fn xa_be_x64_pp_flags_dead_jmp_p(xs: Val, lt_m: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 63) || (op == 64)) {
+            true
+        } else if (op == 7) {
+            xa_be_x64_pp_flags_dead_jmp_p(lt_m.get(head(tail(ins))), lt_m, al_wrap((fuel - 1)))
+        } else if al_truthy(&(xa_be_x64_pp_flags_dead_p(vec![ins], 2))) {
+            true
+        } else if ((op == 0) ||
+            (op == 1) ||
+            (op == 2) ||
+            (op == 3) ||
+            (op == 4) ||
+            (op == 14) ||
+            (op == 38) ||
+            (op == 39) ||
+            (op == 51) ||
+            (op == 186) ||
+            (op == 191) ||
+            (op == 148)) {
+            xa_be_x64_pp_flags_dead_jmp_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Fuse `(lea/add/sub d d k) (test d d) (jcc s|ns|e|ne tgt)` into `(add/sub d k) (jcc tgt)` when flags die after `jcc`.
+// local
+fn xa_be_x64_pp_add_jcc_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 11) ||
+                (op == 12) ||
+                ((op == 14) &&
+                    (head(tail(ins)) == nth(2, ins)) &&
+                    (!(nth(3, ins) == 0)) &&
+                    al_truthy(&(xa_be_x64_i32_fits(nth(3, ins)))))) &&
+            al_truthy(&({
+                let d = head(tail(ins));
+                if (!(d == 4)) {
+                    if (!(d == 5)) {
+                        if pairp(r1) {
+                            if pairp(tail(r1)) {
+                                {
+                                    let i1 = head(r1);
+                                    let i2 = head(tail(r1));
+                                    if (head(i1) == 28) {
+                                        if (head(tail(i1)) == d) {
+                                            if (nth(2, i1) == d) {
+                                                if ((head(i2) == 5) || (head(i2) == 6)) {
+                                                    if al_truthy(&(xa_be_x64_pp_sf_zf_cc_p(head(tail(i2))))) {
+                                                        if al_truthy(&(xa_be_x64_pp_flags_dead_jmp_p(tail(tail(r1)), lt_m, 16))) {
+                                                            xa_be_x64_pp_flags_dead_jmp_p(lt_m.get(nth(2, i2)), lt_m, 16)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }))) {
+            let d = head(tail(ins));
+            let nins = (if (op == 14) { vec![11, d, nth(3, ins)] } else { ins });
+            xa_be_x64_pp_add_jcc_loop(tail(tail(r1)), lt_m, cons(head(tail(r1)), cons(nins, acc)))
+        } else {
+            xa_be_x64_pp_add_jcc_loop(r1, lt_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir`.
+pub fn xa_be_x64_pp_add_jcc_pass(ir: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        xa_be_x64_pp_add_jcc_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), None)
     }
 }
 

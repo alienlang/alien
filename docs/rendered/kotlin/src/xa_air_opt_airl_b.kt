@@ -3945,21 +3945,11 @@ fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo
         val pty = xaAirVParamType(p)
         val pfacts = xaAirVParamFacts(p)
         val vfacts = xaAirVValFacts(pname, valtbl)
-        val rep = if (xaAirOptLScProtectedFactP(pfacts) != null || xaAirOptLScProtectedFactP(vfacts) != null) null else xaAirOptLScCheckParam(edges, j, pname, null)
-        val rootOp = if (rep != null && !bpSet.containsKey(rep)) xaAirOptSubstResolve(listOf("var", rep), subst, 0L) else null
-        val rootNm = if (pairp(rootOp) && rootOp.first == "var") cadr(rootOp) else null
-        val ve = if (rootNm != null && !bpSet.containsKey(rootNm)) valtbl[rootNm] else null
-        val defRpo = if (ve == null) null else xaAirOptRnGet(rpoNum, nth(3L, ve))
-        val ok = (ve != null &&
-            defRpo != null &&
-            defRpo < bRpo &&
-            xaAirTypeEqP(pty, nth(1L, ve)) != null &&
-            xaAirOptLScFactsCompatP(pfacts, nth(2L, ve)) != null &&
-            xaAirOptLScFactsCompatP(vfacts, nth(2L, ve)) != null &&
-            !(xaAirOptTagsHasP(nth(2L, ve), "unique") != null) &&
-            !(xaAirOptTagsHasP(nth(2L, ve), "young") != null) &&
-            !(xaAirVValImmutableP(rootNm, valtbl, origBlocks) != null))
-        if (ok != null) {
+        val rootOp = xaWordLScResolveParam(
+            pname, pty, pfacts, vfacts, edges, j, bpSet, bRpo, rpoNum, valtbl,
+            origBlocks, subst
+        )
+        if (rootOp != null) {
             return xaAirOptLScParamsLoop(
                 bparams.second,
                 j + 1L,
@@ -5540,7 +5530,7 @@ fun xaAirOptLFn(fn0: Any?): Any? {
 // strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 // reduction folds the branches they decide.
 fun xaAirOptLFnCore(fn0: Any?): Any? {
-    val fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
+    val fn = xaWordLCseAddcFn(xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))))
     val blocks0 = xaAirFnBlocks(fn)
     val valtbl0 = xaAirFnValtbl(fn)
     val blkidx0 = xaAirFnBlkidx(fn)

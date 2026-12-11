@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -297,7 +296,10 @@ function xaAirOptBwLsetP(o) {
               "rt_fbip_i64_vec_set",
               "rt_fbip_i32_vec_set",
               "rt_fbip_f32_vec_set",
-              "rt_fbip_u8_vec_set"
+              "rt_fbip_u8_vec_set",
+              "rt_fbip_u8_vec_set_u16",
+              "rt_fbip_u8_vec_set_u32",
+              "rt_fbip_u8_vec_set_u56"
             ]
           )
           : null
@@ -4480,7 +4482,8 @@ function xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entr
   if ((al_len(backM) === 0n)) {
     return wr;
   } else {
-    const cr = xaAirOptKdCheckHdrs(mapKeys(backM), blocks, nth(4n, wr), nth(5n, wr), nth(6n, wr), entrySeed, step, new Map(), true);
+    const initM = ((entrySeed === null) ? new Map() : mapPut(new Map(), 0n, entrySeed));
+    const cr = xaAirOptKdCheckHdrs(mapKeys(backM), blocks, nth(4n, wr), nth(5n, wr), nth(6n, wr), entrySeed, step, initM, true);
     if (al_truthy(head(cr))) {
       return wr;
     } else if ((step >= 9n)) {
@@ -4530,7 +4533,7 @@ function xaAirOptKdRwInsts(insts, i, n, rngM, foldM, divRwM, acc, chg) {
       pairp(rv) &&
       (head(rv) === tail(rv)) &&
       al_truthy(xaAirLFixnumFits(head(rv))) &&
-      al_truthy(xaAirOptKbIntOpP(opstr)) &&
+      (al_truthy(xaAirOptKbIntOpP(opstr)) || al_equal(opstr, "l.val.bits")) &&
       (!(al_truthy(xaAirOptKbConstFormP(ins, head(rv)))))) ? xaAirMkInst(
       dsts,
       "l.add",
@@ -4581,7 +4584,9 @@ function xaAirOptKdRwBlks(rpo, blocks, liveM, rngM, foldM, divRwM, blksM, folded
 function xaAirOptKdFnSeeded(fn, entrySeed) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  if (((nb === 0n) || (!(al_truthy(xaAirOptKdHasDivBlks(blocks, 0n, nb)))))) {
+  if (((nb === 0n) ||
+    ((!(al_truthy(xaAirOptKdHasDivBlks(blocks, 0n, nb)))) &&
+      ((entrySeed === null) || (!al_truthy(xaAirOptLoopEnabledP(fn))) || (nb > 128n))))) {
     return fn;
   } else {
     const valtbl = xaAirFnValtbl(fn);
@@ -4595,7 +4600,8 @@ function xaAirOptKdFnSeeded(fn, entrySeed) {
     const predM = xaAirOptKdPreds(rpo, blocks, blkidx, new Map());
     const hdr0 = ((entrySeed === null) ? new Map() : mapPut(new Map(), 0n, entrySeed));
     const wr = xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entrySeed, hdr0, 1n);
-    if (((wr === null) || ((al_len(nth(1n, wr)) === 0n) && (al_len(nth(2n, wr)) === 0n)))) {
+    if (((wr === null) ||
+      ((entrySeed === null) && (al_len(nth(1n, wr)) === 0n) && (al_len(nth(2n, wr)) === 0n)))) {
       return fn;
     } else {
       const rw = xaAirOptKdRwBlks(rpo, blocks, nth(3n, wr), nth(0n, wr), nth(1n, wr), nth(2n, wr), new Map(), null);
@@ -4769,12 +4775,21 @@ function xaAirOptLhLoopSafeP(bids, bm) {
 }
 
 /**
- * Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
- * on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+ * Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+ * 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
  */
 // local
 function xaAirOptLhOpOkP(op) {
-  return (al_equal(op, "l.umulh") || (al_equal(op, "l.mulh") || al_equal(op, "l.mul")));
+  return (
+    al_equal(op, "l.umulh") ||
+    (
+      al_equal(op, "l.mulh") ||
+      (
+        al_equal(op, "l.mul") ||
+        (al_equal(op, "l.add") || (al_equal(op, "l.sub") || al_equal(op, "l.xor")))
+      )
+    )
+  );
 }
 
 // local
@@ -4796,7 +4811,7 @@ function xaAirOptLhCountInsts(insts, i, n, cntM, ks) {
       al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")))) {
       const c = xaAirVOpArg1(nth(1n, args));
       if ((numberp(c) && (!f64p(c)) && (!al_truthy(xaAirOptKbImm32P(c))))) {
-        const w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? 6n : 1n);
+        const w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? 6n : 2n);
         const prev = (cntM.has(c) ? (cntM.get(c) ?? null) : 0n);
         const nks = ((prev === 0n) ? cons(c, ks) : ks);
         return xaAirOptLhCountInsts(insts, al_wrap((i + 1n)), n, mapPut(cntM, c, al_wrap((prev + w))), nks);
@@ -5021,11 +5036,13 @@ function xaAirOptLhLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, 
     const li = xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl);
     const bids = nth(1n, li);
     const pre = nth(2n, li);
-    if (((pre === null) || (!(al_truthy(xaAirOptLhLoopSafeP(bids, bm)))))) {
+    if (((pre === null) ||
+      (numberp(pre) && hm.has(pre)) ||
+      (!(al_truthy(xaAirOptLhLoopSafeP(bids, bm)))))) {
       return xaAirOptLhLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg);
     } else {
       const cr = xaAirOptLhCountBlks(bids, bm, new Map(), null);
-      const pr = xaAirOptLhPickN(tail(cr), head(cr), valtbl, 2n, id, new Map(), null);
+      const pr = xaAirOptLhPickN(tail(cr), head(cr), valtbl, 4n, id, new Map(), null);
       const km = nth(0n, pr);
       const pins = nth(1n, pr);
       if ((pins === null)) {
