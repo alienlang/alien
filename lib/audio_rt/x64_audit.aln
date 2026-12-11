@@ -5,7 +5,7 @@
 (module audio_rt.x64_audit
   (export
     C11-MODE-KERNEL C11-MODE-DISP C11-MODE-WRAP C11-MODE-COMBINED
-    audit-x64-elf audit-x64-c11-elf)
+    audit-x64-elf audit-x64-c11-elf audit-x64-coff)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -19,6 +19,7 @@
   (import audio_rt.emit_x64_rt :as rt)
   (import audio_rt.emit_x64_vec :as vec)
   (import audio_rt.x64_audit_c11 :as ac11)
+  (import audio_rt.x64_audit_coff :as acoff)
 
   ;; Re-export section 6.5 C11 / dispatcher / wrapper / combined audit modes and entrypoint.
   (def C11-MODE-KERNEL () -> i64 (ac11/C11-MODE-KERNEL))
@@ -27,6 +28,10 @@
   (def C11-MODE-COMBINED () -> i64 (ac11/C11-MODE-COMBINED))
   (def audit-x64-c11-elf ((p sc/Program) (bs str) (mode i64) (prefix str)) -> (list str)
     (ac11/audit-x64-c11-elf p bs mode prefix))
+
+  ;; Re-export Phase 3 section 4.1 Windows x64 COFF decoded object auditor.
+  (def audit-x64-coff ((p sc/Program) (bs str)) -> (list str)
+    (acoff/audit-x64-coff p bs))
 
   ;; Exact ordered list of the 18 C ABI function suffixes.
   (def- abi-suffixes () -> (list str)

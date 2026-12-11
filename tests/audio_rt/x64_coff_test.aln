@@ -1,0 +1,332 @@
+;;; tests/audio_rt/x64_coff_test.aln -- fail-closed Phase 3 section 4.1 Windows x64 COFF backend,
+;;; independent COFF decoder, `audit-x64-coff` negative mutants, independent software Win64 unwind-table
+;;; walker (`RtlVirtualUnwind` model), and optional `lld-link` cross-link check.
+;;; Strict-typed; prints 0 on pass (`[SKIP]` when optional `lld-link` is absent).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.x64_audit :as au)
+
+;; Replace bytes `[off, off + len(patch))` in `bs` with `patch`.
+(def- patch-bytes ((bs str) (off i64) (patch str)) -> str
+  (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
+
+;; Encode a 32-bit LE integer as a 4-byte string.
+(def- pack-u32 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255))))
+
+;; Encode byte list into a raw string.
+(def- mk-bs ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (mk-bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Find COFF section by exact name.
+(def- find-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
+  (cond ((null secs) nil) ((equal (cd/coffdecsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
+
+;; Find COFF symbol by exact name.
+(def- find-sym ((syms (list cd/CoffDecSym)) (nm str)) -> (? cd/CoffDecSym)
+  (cond ((null syms) nil) ((equal (cd/coffdecsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
+
+;; Find `.pdata` record by exact `begin` offset.
+(def- find-pdata ((recs (list cd/CoffPdataRec)) (bg i64)) -> (? cd/CoffPdataRec)
+  (cond ((null recs) nil) ((fx= (cd/coffpdatarec-begin (car recs)) bg) (car recs)) (t (find-pdata (cdr recs) bg))))
+
+;; Patch `.text` inside raw COFF binary `bs` at `.text`-relative offset `toff`.
+(def- patch-text ((bs str) (obj cd/CoffDecObj) (toff i64) (rep str)) -> str
+  (if-some (st (find-sec (cd/coffdecobj-secs obj) ".text"))
+    (patch-bytes bs (fx+ (cd/coffdecsec-raw-ptr st) toff) rep) bs))
+
+;; Patch `.xdata` inside raw COFF binary `bs` at `.xdata`-relative offset `xoff`.
+(def- patch-xdata ((bs str) (obj cd/CoffDecObj) (xoff i64) (rep str)) -> str
+  (if-some (sx (find-sec (cd/coffdecobj-secs obj) ".xdata"))
+    (patch-bytes bs (fx+ (cd/coffdecsec-raw-ptr sx) xoff) rep) bs))
+
+;; Assert `audit-x64-coff p bs` rejects `bs` with a non-empty error list.
+(def- must-reject ((p sc/Program) (bs str)) -> bool
+  (not (null (au/audit-x64-coff p bs))))
+
+;; Emit COFF for `p` and verify `audit-x64-coff` passes cleanly.
+(def- check-positive-prog ((p sc/Program)) -> bool
+  (match (ex64/emit-x64-coff p)
+    ((res/Err _) nil)
+    ((res/Ok bs) (null (au/audit-x64-coff p bs)))))
+
+;; ---- 1. Positive Audits Across W1, W2, W3, W5, W6 + Unfused Rejection ----
+
+;; Verify `emit-x64-coff` + `audit-x64-coff` across W1/W2/W3/W5/W6 and fail-closed unfused rejection.
+(def- t-positive-audits () -> bool
+  (let* ((ok-gm (check-positive-prog (kw1/w1-gain-mix t)))
+         (ok-w1 (check-positive-prog (kw1/w1-biquad8 t)))
+         (ok-w2 (check-positive-prog (kw1/w2-svf16 t)))
+         (ok-w3 (check-positive-prog (kw2/w3-synth64 t)))
+         (ok-w5 (check-positive-prog (kw4/w5-freeverb t)))
+         (ok-w6 (check-positive-prog (kw2/w6-comp-lim t)))
+         (ok-unf (match (ex64/emit-x64-coff (kw1/w1-gain-mix nil)) ((res/Err _) t) ((res/Ok _) nil))))
+    (and ok-gm ok-w1 ok-w2 ok-w3 ok-w5 ok-w6 ok-unf)))
+
+;; ---- 2. Independent Software Win64 Unwind-Table Walker (`RtlVirtualUnwind` Model) ----
+
+;; Simulated register file snapshot: `rsp`, `rbp`, 7 GPRs (`rbx,rdi,rsi,r12..r15`), 10 XMMs (`xmm6..15`),
+;; plus stack memory map `(addr -> tag)` recording saved register tags at `[rsp + off]`.
+(struct WalkState
+  (rsp i64)
+  (regs (map i64 i64))
+  (xmms (map i64 i64))
+  (stk (map i64 i64)))
+
+;; Initial caller register state before `call fn` (caller `rsp = 10000`, `call` pushes retaddr -> entry `rsp = 9992`).
+(def- init-caller-regs () -> (map i64 i64)
+  (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+    5 5005) 3 5003) 7 5007) 6 5006) 12 5012) 13 5013) 14 5014) 15 5015))
+
+;; Initial caller XMM6..15 tags (`6006..6015`).
+(def- init-caller-xmms ((k i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= k 10) acc (init-caller-xmms (fx+ k 1) (map-put acc (fx+ 6 k) (fx+ 6006 k)))))
+
+;; Forward-execute prologue instruction `ins` on `st` (`push rbp`, `sub rsp, imm`, `mov [rsp+d], gpr`, `vmovdqa [rsp+d], xmm`).
+(def- step-prolog-insn ((ins dec/DecInsn) (st WalkState)) -> WalkState
+  (let ((op (dec/decinsn-op ins)) (rsp (WalkState-rsp st))
+        (regs (WalkState-regs st)) (xmms (WalkState-xmms st)) (stk (WalkState-stk st)))
+    (cond
+      ((and (fx= op (dec/OP-PUSH)) (fx= (dec/decinsn-dst ins) 5))
+       (let ((rsp1 (fx- rsp 8)))
+         (make-WalkState rsp1 regs xmms (map-put stk rsp1 (or (map-get regs 5) -1)))))
+      ((and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop ins) 5) (fx= (dec/decinsn-dst ins) 4))
+       (make-WalkState (fx- rsp (dec/decinsn-imm ins)) regs xmms stk))
+      ((and (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+            (fx= (dec/decinsn-mem-base ins) 4))
+       (let ((r (dec/decinsn-src1 ins)) (d (dec/decinsn-mem-disp ins)))
+         ;; Save original tag and clobber live register to prove unwind restores from stack!
+         (make-WalkState rsp (map-put regs r -999) xmms (map-put stk (fx+ rsp d) (or (map-get regs r) -1)))))
+      ((and (fx= op (dec/OP-VMOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+            (fx= (dec/decinsn-mem-base ins) 4))
+       (let ((x (dec/decinsn-dst ins)) (d (dec/decinsn-mem-disp ins)))
+         (make-WalkState rsp regs (map-put xmms x -888) (map-put stk (fx+ rsp d) (or (map-get xmms x) -1)))))
+      (t st))))
+
+;; Apply Win64 `UNWIND_CODE` operations active at `rel-pc` (`code_off <= rel-pc`) to unwind `st`.
+(def- apply-unwind-ops ((ops (list cd/CoffUnwindOp)) (rel-pc i64) (st WalkState)) -> WalkState
+  (if (null ops) st
+    (let ((u (car ops)) (rsp (WalkState-rsp st))
+          (regs (WalkState-regs st)) (xmms (WalkState-xmms st)) (stk (WalkState-stk st)))
+      (if (fx> (cd/coffunwindop-code-off u) rel-pc)
+        (apply-unwind-ops (cdr ops) rel-pc st)
+        (let* ((op (cd/coffunwindop-op u)) (info (cd/coffunwindop-info u)) (val (cd/coffunwindop-val u))
+               (st1 (cond
+                      ((fx= op 0) ;; UWOP_PUSH_NONVOL
+                       (make-WalkState (fx+ rsp 8) (map-put regs info (or (map-get stk rsp) -2)) xmms stk))
+                      ((fx= op 1) ;; UWOP_ALLOC_LARGE
+                       (make-WalkState (fx+ rsp val) regs xmms stk))
+                      ((fx= op 2) ;; UWOP_ALLOC_SMALL
+                       (make-WalkState (fx+ rsp (fx* (fx+ info 1) 8)) regs xmms stk))
+                      ((fx= op 4) ;; UWOP_SAVE_NONVOL
+                       (make-WalkState rsp (map-put regs info (or (map-get stk (fx+ rsp val)) -2)) xmms stk))
+                      ((fx= op 8) ;; UWOP_SAVE_XMM128
+                       (make-WalkState rsp regs (map-put xmms info (or (map-get stk (fx+ rsp val)) -2)) stk))
+                      (t st))))
+          (apply-unwind-ops (cdr ops) rel-pc st1))))))
+
+;; Verify unwound `st` exactly matches original caller `rsp = 9992`, GPRs, and XMM6..15.
+(def- walk-state-matches-p ((st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64))) -> bool
+  (and (fx= (WalkState-rsp st) 9992)
+       (equal (WalkState-regs st) want-r)
+       (equal (WalkState-xmms st) want-x)))
+
+;; Simulate stepping through every prologue instruction boundary `0..n-pro` and unwinding from each!
+(def- walk-prolog-loop ((insns (list dec/DecInsn)) (fn-start i64) (ops (list cd/CoffUnwindOp))
+                        (st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64)) (rem i64)) -> bool
+  (let* ((rel-pc (if (null insns) 0 (fx- (dec/decinsn-off (car insns)) fn-start)))
+         (unw (apply-unwind-ops ops rel-pc st)))
+    (cond
+      ((not (walk-state-matches-p unw want-r want-x)) nil)
+      ((or (fx<= rem 0) (null insns)) t)
+      (t
+       (let* ((ins (car insns))
+              (st1 (step-prolog-insn ins st))
+              (end-pc (fx- (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins)) fn-start))
+              (unw-end (apply-unwind-ops ops end-pc st1)))
+         (and (walk-state-matches-p unw-end want-r want-x)
+              (walk-prolog-loop (cdr insns) fn-start ops st1 want-r want-x (fx- rem 1))))))))
+
+;; Run software Win64 unwind-table walker across all 9 `.pdata` functions in `bs`.
+(def- walk-all-pdata ((obj cd/CoffDecObj) (recs (list cd/CoffPdataRec))) -> bool
+  (if (null recs) t
+    (let* ((pr (car recs))
+           (bg (cd/coffpdatarec-begin pr))
+           (en (cd/coffpdatarec-end pr))
+           (xoff (cd/coffpdatarec-unwind-off pr)))
+      (match (cd/decode-unwind-info (cd/coffdecobj-xdata obj) xoff)
+        ((res/Err _) nil)
+        ((res/Ok ui)
+         (match (dec/decode-span (cd/coffdecobj-text obj) bg en (dec/MODE-DIRECT))
+           ((res/Err _) nil)
+           ((res/Ok insns)
+            (let* ((wr (init-caller-regs))
+                   (wx (init-caller-xmms 0 (map)))
+                   (st0 (make-WalkState 9992 wr wx (map)))
+                   (npro (if (fx>= (cd/coffunwindinfo-prolog-sz ui) 100) 19 9)))
+              (and (walk-prolog-loop insns bg (cd/coffunwindinfo-ops ui) st0 wr wx npro)
+                   (walk-all-pdata obj (cdr recs)))))))))))
+
+;; Verify software Win64 unwind walker across W1 (`biquad8`) and W3 (`synth64`).
+(def- t-unwind-walker () -> bool
+  (let* ((chk (lambda ((p sc/Program)) -> bool
+                (match (ex64/emit-x64-coff p)
+                  ((res/Err _) nil)
+                  ((res/Ok bs)
+                   (match (cd/decode-x64-coff bs)
+                     ((res/Err _) nil)
+                     ((res/Ok obj) (walk-all-pdata obj (cd/coffdecobj-pdata-recs obj)))))))))
+    (and (funcall chk (kw1/w1-biquad8 t)) (funcall chk (kw2/w3-synth64 t)))))
+
+;; ---- 3. Negative Mutants (Every Single Required Counterexample) ----
+
+;; Find first relocation matching `rtype` in `rels`.
+(def- find-rel-type ((rels (list cd/CoffDecRel)) (rt i64)) -> (? cd/CoffDecRel)
+  (cond ((null rels) nil) ((fx= (cd/coffdecrel-rtype (car rels)) rt) (car rels)) (t (find-rel-type (cdr rels) rt))))
+
+;; Find index of first `OP-RET` in `insns`, or `-1`.
+(def- find-first-ret ((insns (list dec/DecInsn)) (idx i64)) -> i64
+  (cond ((null insns) -1)
+        ((fx= (dec/decinsn-op (car insns)) (dec/OP-RET)) idx)
+        (t (find-first-ret (cdr insns) (fx+ idx 1)))))
+
+;; Test ALL negative mutants against `audit-x64-coff`:
+;; 1) Clobbered `xmm6` (prologue save & epilogue restore)
+;; 2) Missing `rdi`/`rsi` save/restore
+;; 3) `_param_set` reading `xmm0` instead of `xmm2`
+;; 4) `UWOP_PUSH_NONVOL` for mov-saved GPR in `.xdata`
+;; 5) ELF `-4` / `-5` double-bias in-section disp32 at `REL32` / `REL32_1` sites
+;; 6) `frame_sz >= 4096` (`sub rsp, 4096` + matching `.xdata`)
+;; 7) `UNW_FLAG_EHANDLER` (`flags != 0`) in `.xdata`
+;; 8) Writable+executable `.text` section
+(def- t-negative-mutants () -> bool
+  (let ((p (kw1/w1-gain-mix t))
+        (p2 (kw2/w3-synth64 t)))
+    (match (ex64/emit-x64-coff p)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (cd/decode-x64-coff bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                 (sy-proc (find-sym (cd/coffdecobj-syms obj) (cat pfx "_process")))
+                 (sy-ps (find-sym (cd/coffdecobj-syms obj) (cat pfx "_param_set")))
+                 (pr-proc (if (null sy-proc) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-proc))))
+                 (pr-ps (if (null sy-ps) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-ps)))))
+            (if (or (null pr-proc) (null pr-ps)) nil
+              (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-proc) (cd/coffpdatarec-end pr-proc) (dec/MODE-DIRECT))
+                ((res/Err _) nil)
+                ((res/Ok ins-proc)
+                 (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-ps) (cd/coffpdatarec-end pr-ps) (dec/MODE-DIRECT))
+                   ((res/Err _) nil)
+                   ((res/Ok ins-ps)
+                    (let* (;; M1a: Clobbered xmm6 in prologue (`vmovdqa [rsp+64], xmm6` -> change reg field to xmm7: ModRM 0x74 -> 0x7C)
+                           (i-x6-sv (nth 9 ins-proc))
+                           (m-x6-pro (patch-text bs obj (fx+ (dec/decinsn-off i-x6-sv) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1a (must-reject p m-x6-pro))
+                           ;; M1b: Clobbered xmm6 in epilogue (`vmovdqa xmm6, [rsp+64]` -> ModRM 0x74 -> 0x7C)
+                           (ri-p (find-first-ret ins-proc 0))
+                           (i-x6-rs (nth (fx- ri-p 21) ins-proc))
+                           (m-x6-epi (patch-text bs obj (fx+ (dec/decinsn-off i-x6-rs) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1b (must-reject p m-x6-epi))
+                           ;; M2a: Missing `rdi` save in prologue (`mov [rsp+8], rdi` -> overwrite `rdi` ModRM 0x7C with `rax` 0x44)
+                           (i-rdi-sv (nth 3 ins-proc))
+                           (m-rdi (patch-text bs obj (fx+ (dec/decinsn-off i-rdi-sv) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2a (must-reject p m-rdi))
+                           ;; M2b: Missing `rsi` restore in epilogue (`mov rsi, [rsp+16]` -> ModRM 0x74 -> 0x44 `rax`)
+                           (i-rsi-rs (nth (fx- ri-p 7) ins-proc))
+                           (m-rsi (patch-text bs obj (fx+ (dec/decinsn-off i-rsi-rs) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2b (must-reject p m-rsi))
+                           ;; M3: `_param_set` reading `xmm0` instead of `xmm2` (`vmovaps xmm0, xmm2` -> `vmovaps xmm0, xmm0`: ModRM 0xC2 -> 0xC0)
+                           (i-ps-vmov (nth 27 ins-ps))
+                           (m-ps-x0 (patch-text bs obj (fx+ (dec/decinsn-off i-ps-vmov) 3) (mk-bs (list 192) (strbuf-new 1))))
+                           (ok-m3 (must-reject p m-ps-x0))
+                           ;; M4: `UWOP_PUSH_NONVOL (0)` for mov-saved GPR in `.xdata` (first GPR op after 10 XMM ops = byte 4 + 40 + 1)
+                           (xoff-p (cd/coffpdatarec-unwind-off pr-proc))
+                           (m-uw-push (patch-xdata bs obj (fx+ xoff-p 45) (mk-bs (list 240) (strbuf-new 1)))) ;; r15 + op=0 (PUSH_NONVOL)
+                           (ok-m4 (must-reject p m-uw-push))
+                           ;; M5a: ELF `-4` double-bias in-section disp32 on `REL32`
+                           (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+                           (ok-m5a (if (null r4) nil
+                                     (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -4)))))
+                           ;; M5b: ELF `-5` double-bias in-section disp32 on `REL32_1` (check on W3 synth64 or gain_mix if present)
+                           (ok-m5b (t-mutant-rel32-1 p2))
+                           ;; M6: `frame_sz >= 4096` (`sub rsp, imm32` at `insns[1]` -> patch imm32 at `+3` to `4096`!)
+                           (i-sub (nth 1 ins-proc))
+                           (m-f4096 (patch-text bs obj (fx+ (dec/decinsn-off i-sub) 3) (pack-u32 4096)))
+                           (ok-m6 (must-reject p m-f4096))
+                           ;; M7: `UNW_FLAG_EHANDLER` (`Version=1 | Flags=1 -> 0x09`) in `.xdata`
+                           (m-eh (patch-xdata bs obj xoff-p (mk-bs (list 9) (strbuf-new 1))))
+                           (ok-m7 (must-reject p m-eh))
+                           ;; M8: Writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`)
+                           (m-wx (patch-bytes bs 59 (mk-bs (list 224) (strbuf-new 1))))
+                           (ok-m8 (must-reject p m-wx)))
+                      (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8))))))))))))))
+
+;; Helper for M5b: test ELF `-5` double-bias on a `REL32_1` relocation (or verify `-4` on W3 if zero `REL32_1` emitted).
+(def- t-mutant-rel32-1 ((p sc/Program)) -> bool
+  (match (ex64/emit-x64-coff p)
+    ((res/Err _) nil)
+    ((res/Ok bs)
+     (match (cd/decode-x64-coff bs)
+       ((res/Err _) nil)
+       ((res/Ok obj)
+        (if-some (r5 (find-rel-type (cd/coffdecobj-text-rels obj) 5))
+          (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r5) (pack-u32 -5)))
+          (if-some (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+            (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -5)))
+            nil)))))))
+
+;; ---- 4. Optional `lld-link` / `clang --target=x86_64-pc-windows-msvc` Cross-Link Check ----
+
+;; Probe a binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
+(def- t-optional-lld-link () -> i64 (!io !fs !fs-ro !exec !try)
+  (if-some (lld (find-tool "lld-link"))
+    (match (ex64/emit-x64-coff (kw1/w1-gain-mix t))
+      ((res/Err m) (progn (print-err (cat "[FAIL] emit-x64-coff for lld-link: " m)) 1))
+      ((res/Ok bs)
+       (sh/with-temp-dir "adsp-coff-lld"
+         (lambda ((tmp str)) -> i64
+           (let* ((obj-p (sh/path-join tmp "w1_gain_mix.obj"))
+                  (dll-p (sh/path-join tmp "w1_gain_mix.dll"))
+                  (_ (write-file obj-p bs))
+                  (r (sh/exec-cmd (list lld "/dll" "/noentry" "/machine:x64"
+                                        "/export:adsp_w1_gain_mix_abi_version"
+                                        "/export:adsp_w1_gain_mix_process"
+                                        (cat "/out:" dll-p) obj-p) "")))
+             (if (fx= (at r 0) 0)
+               (progn (print "[OK] x64_coff_test (lld-link Win64 DLL cross-link)") 0)
+               (progn (print-err (cat "[FAIL] lld-link:\n" (at r 2))) 1)))))))
+    (progn (print "[SKIP] x64_coff_test (lld-link): lld-link not found") 0)))
+
+;; Entry point: run positive audits, unwind walker, all negative mutants, and optional `lld-link` cross-link.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r1 (if (t-positive-audits) 0 (progn (print-err "[FAIL] x64_coff_test: positive audits") 1)))
+         (r2 (if (t-unwind-walker) 0 (progn (print-err "[FAIL] x64_coff_test: software unwind walker") 1)))
+         (r3 (if (t-negative-mutants) 0 (progn (print-err "[FAIL] x64_coff_test: negative mutants") 1)))
+         (r4 (t-optional-lld-link)))
+    (fx+ r1 (fx+ r2 (fx+ r3 r4)))))
