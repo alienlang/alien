@@ -185,6 +185,21 @@ export function createInProcVaultExec(wasmModule) {
             BigInt(safeIntArg(msg.entryId)), al.p, BigInt(al.len), au.p, BigInt(au.len),
             ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
       }
+      if (msg.op === 'IMPORT_ENTRY') {
+        const range = (v, d, mx) => { const n = safeIntArg(v, d); if (n > mx) throw new Error('ERR_ARG: import metadata out of range'); return BigInt(n); };
+        const mb = range(msg.catId, 3, 15)
+          | (range(msg.kind, 8, 15) << 4n)
+          | (range(msg.totpAlg, 0, 15) << 8n)
+          | (range(msg.totpPeriod, 0, 255) << 12n)
+          | (range(msg.totpDigits, 0, 15) << 20n)
+          | (range(msg.methodMask, 0, 255) << 24n)
+          | (range(msg.headerKind, 0, 15) << 32n)
+          | (BigInt(msg.secretIsHex ? 1 : 0) << 36n);
+        return withA([msg.label || '', msg.username || '', msg.target || '', msg.path || '', msg.secret || '', msg.seedHex], ([al, au, at, ap, as0, asd]) =>
+          callJson((op, oc) => e.vlt_wasm_import_entry(
+            mb, al.p, BigInt(al.len), au.p, BigInt(au.len), at.p, BigInt(at.len), ap.p, BigInt(ap.len),
+            as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
+      }
       if (msg.op === 'DELETE_ENTRY') {
         return withA([msg.seedHex], ([asd]) =>
           callJson((op, oc) => e.vlt_wasm_delete_entry(
