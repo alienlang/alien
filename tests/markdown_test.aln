@@ -611,7 +611,15 @@
       (check-err (md/md-parse strong-250001) "too many emphasis delimiters" "MEDIUM-4 md-parse **a** delimiter cap")
       ;; LOW-6: lazy blockquote continuation line does not form a GFM table delimiter row (matches cmark-gfm).
       (check-html "> a | b\n---|---\n" "<blockquote>\n<p>a | b\n---|---</p>\n</blockquote>\n"
-        "LOW-6 lazy blockquote line stays paragraph"))))
+        "LOW-6 lazy blockquote line stays paragraph")
+      ;; Simple-link (autolink / shortcut ref link) max-depth parity between md-parse-opts and md-to-html-opts.
+      (let ((o1 (md/make-mdopts 65536 1 65536 nil nil)))
+        (and
+          (check-err (md/md-parse-opts "> <https://a.com>\n" o1) "max depth exceeded" "md-parse autolink depth cap")
+          (check-err (md/md-to-html-opts "> <https://a.com>\n" o1) "max depth exceeded" "md-to-html autolink depth cap")
+          (check-err (md/md-parse-opts "> [r]\n\n[r]: https://a.com\n" o1) "max depth exceeded" "md-parse reflink depth cap")
+          (check-err (md/md-parse-opts "> *x* <https://a.com>\n" o1) "max depth exceeded" "md-parse delim+autolink depth cap")
+          (check (r/ok-p (md/md-parse-opts "<https://a.com>\n" o1)) "md-parse top-level autolink within depth 1"))))))
 
 ;; Runs every test group and returns "ALL_TESTS_PASSED" on complete success.
 (def main () -> str
