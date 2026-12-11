@@ -260,27 +260,35 @@ await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All
   }
 });
 
-// 7. Track D+3+4: Lazy zero-import vaultd_v2.wasm (0 cold fetch, SHA-256 tamper block, live RK1/HW-UV1/Sync-Relay,
-//    real user-driven Import/Export AND live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 PQ Hybrid sync!).
-await test('7. Lazy 0-import vaultd_v2.wasm (<= 384 KiB gz9, 0 cold fetch, tamper reject & live RK1/HW-UV1/Sync-Relay demos)', async () => {
+// 7. Track M3: Split lazy zero-import vaultd_v2.wasm (<= 220 KiB gz9) & vaultd_pq.wasm (<= 160 KiB gz9)
+//    with 0 cold fetches, SHA-256 tamper reject, live RK1/HW-UV1/Sync-Relay/Import/Backup & PQ ML-KEM/DSA!
+await test('7. Split lazy 0-import vaultd_v2.wasm (<= 220 KiB) & vaultd_pq.wasm (<= 160 KiB) + tamper reject', async () => {
   const v2Spec = manifest.vaultd_v2;
   assert.ok(v2Spec && v2Spec.file === 'vaultd_v2.wasm' && v2Spec.lazy === true, 'manifest missing lazy vaultd_v2');
-  assert.ok(v2Spec.gzip_bytes > 0 && v2Spec.gzip_bytes <= 393216, `vaultd_v2.wasm gz9 ${v2Spec.gzip_bytes} > 384 KiB`);
-  const v2Path = path.join(DIST_DIR, 'vaultd_v2.wasm');
-  const v2Buf = fs.readFileSync(v2Path);
-  assert.equal(crypto.createHash('sha256').update(v2Buf).digest('hex'), v2Spec.cid, 'vaultd_v2.wasm SHA-256 mismatch');
-  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(v2Buf)).length, 0, 'vaultd_v2.wasm must have 0 imports');
+  assert.ok(v2Spec.gzip_bytes > 0 && v2Spec.gzip_bytes <= 225280, `vaultd_v2.wasm gz9 ${v2Spec.gzip_bytes} > 220 KiB`);
+  const pqSpec = manifest.vaultd_pq;
+  assert.ok(pqSpec && pqSpec.file === 'vaultd_pq.wasm' && pqSpec.lazy === true, 'manifest missing lazy vaultd_pq');
+  assert.ok(pqSpec.gzip_bytes > 0 && pqSpec.gzip_bytes <= 163840, `vaultd_pq.wasm gz9 ${pqSpec.gzip_bytes} > 160 KiB`);
 
-  let v2Fetches = 0;
-  const fetchDual = async (url) => {
+  const v2Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm'));
+  const pqBuf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_pq.wasm'));
+  assert.equal(crypto.createHash('sha256').update(v2Buf).digest('hex'), v2Spec.cid, 'vaultd_v2.wasm SHA-256 mismatch');
+  assert.equal(crypto.createHash('sha256').update(pqBuf).digest('hex'), pqSpec.cid, 'vaultd_pq.wasm SHA-256 mismatch');
+  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(v2Buf)).length, 0, 'vaultd_v2.wasm must have 0 imports');
+  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(pqBuf)).length, 0, 'vaultd_pq.wasm must have 0 imports');
+
+  let v2Fetches = 0, pqFetches = 0;
+  const fetchAll = async (url) => {
     if (url.includes('vaultd_v2.wasm')) { v2Fetches++; return { ok: true, status: 200, arrayBuffer: async () => v2Buf.buffer.slice(v2Buf.byteOffset, v2Buf.byteOffset + v2Buf.byteLength) }; }
+    if (url.includes('vaultd_pq.wasm')) { pqFetches++; return { ok: true, status: 200, arrayBuffer: async () => pqBuf.buffer.slice(pqBuf.byteOffset, pqBuf.byteOffset + pqBuf.byteLength) }; }
     const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
     return { ok: true, status: 200, arrayBuffer: async () => v1Buf.buffer.slice(v1Buf.byteOffset, v1Buf.byteOffset + v1Buf.byteLength) };
   };
-  const v = new AlienVaultBridge({ manifest, fetchFn: fetchDual, bootId: 7 });
+  const v = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 7 });
   const u7 = await v.unlockVault('AlienKey-Demo-2026!', { freshDemo: true, prodKdf: false });
   assert.equal(u7.ok, true, `v2 test unlock failed: ${u7.error}`);
   assert.equal(v2Fetches, 0, 'v1 unlock must perform ZERO vaultd_v2.wasm fetches');
+  assert.equal(pqFetches, 0, 'v1 unlock must perform ZERO vaultd_pq.wasm fetches');
 
   const r1 = await v.runV2Lab('rk1');
   assert.equal(r1.ok, true, `rk1 failed: ${r1.error}`);
@@ -288,6 +296,8 @@ await test('7. Lazy 0-import vaultd_v2.wasm (<= 384 KiB gz9, 0 cold fetch, tampe
   assert.equal(r2.ok, true, `hw_uv1 failed: ${r2.error}`);
   const r3 = await v.runV2Lab('sync_relay');
   assert.equal(r3.ok, true, `sync_relay failed: ${r3.error}`);
+  assert.equal(pqFetches, 0, 'non-PQ v2 demos must perform ZERO vaultd_pq.wasm fetches');
+
   const r4 = await v.runV2Lab('pq_hybrid');
   assert.equal(r4.ok, true, `pq_hybrid failed: ${r4.error}`);
   assert.equal(r4.mlkem768_ek_bytes, 1184);
@@ -295,24 +305,27 @@ await test('7. Lazy 0-import vaultd_v2.wasm (<= 384 KiB gz9, 0 cold fetch, tampe
   assert.equal(r4.downgrade_blocked, true);
   assert.equal(r4.split_key_blocked, true);
   assert.equal(r4.data_frame_verified, true);
-  const rImp = await v.runV2Lab('import_user', {
-    importFormat: 'csv',
-    importText: 'label,username,url,password,totp_uri\nGitLab,alice,https://gitlab.example/login,Pw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256\n',
-  });
+  assert.equal(pqFetches, 1, 'vaultd_pq.wasm must be fetched exactly once on PQ request');
+
+  const csvSample = 'label,username,url,password,totp_uri\nGitLab,alice,https://gitlab.example/login,Pw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256\n';
+  const rImp = await v.runV2Lab('import_user', { importFormat: 'csv', importText: csvSample });
   assert.equal(rImp.ok, true, `import_user failed: ${rImp.error}`);
   assert.equal(rImp.count, 2);
   assert.equal(rImp.entries[0].delegable, false);
-  const rExp = await v.runV2Lab('backup_export', { backupPass: 'BkPass#2026', importText: '' });
+  // Empty backup passphrase MUST fail closed (no hardcoded default passphrase!).
+  const rExpEmpty = await v.runV2Lab('backup_export', { backupPass: '', importText: csvSample });
+  assert.equal(rExpEmpty.ok, false, 'empty backup passphrase must fail closed');
+  const rExp = await v.runV2Lab('backup_export', { backupPass: 'UserBkPass#2026', importText: csvSample });
   assert.equal(rExp.ok, true, `backup_export failed: ${rExp.error}`);
   assert.ok(rExp.rk1_kit.startsWith('AOSVLT-RK1-'));
   assert.equal(rExp.restored_count, rExp.exported_count);
   assert.equal(v2Fetches, 1, 'vaultd_v2.wasm must be fetched exactly once and cached');
   await v.onLockFence();
-  assert.equal(r1.ok, true); assert.equal(r1.typo_blocked, true); assert.equal(r1.cat_os_blocked, true); assert.equal(r1.delegable_zero, true);
-  assert.equal(r2.ok, true); assert.equal(r2.header_tag_verified, true); assert.equal(r2.passkey_flags, 5); assert.equal(r2.uv_copy_replay_blocked, true);
-  assert.equal(r3.ok, true); assert.equal(r3.relay_zero_plaintext, true); assert.equal(r3.converged, true); assert.equal(r3.x25519_revoke_blocked, true);
+  assert.equal(r1.typo_blocked, true); assert.equal(r1.cat_os_blocked, true); assert.equal(r1.delegable_zero, true);
+  assert.equal(r2.header_tag_verified, true); assert.equal(r2.passkey_flags, 5); assert.equal(r2.uv_copy_replay_blocked, true);
+  assert.equal(r3.relay_zero_plaintext, true); assert.equal(r3.converged, true); assert.equal(r3.x25519_revoke_blocked, true);
 
-  // Tampered vaultd_v2.wasm MUST fail SHA-256 check closed!
+  // Tampered vaultd_v2.wasm & vaultd_pq.wasm MUST both fail SHA-256 check closed!
   const badBuf = Buffer.from(v2Buf); badBuf[badBuf.length - 1] ^= 0xff;
   const vBad = new AlienVaultBridge({
     manifest,
@@ -321,7 +334,10 @@ await test('7. Lazy 0-import vaultd_v2.wasm (<= 384 KiB gz9, 0 cold fetch, tampe
   });
   let badErr = '';
   try { await vBad.ensureV2Loaded(); } catch (e) { badErr = String(e.message || e); }
-  assert.ok(badErr.includes('SHA-256 mismatch'), `expected SHA-256 tamper rejection, got: ${badErr}`);
+  assert.ok(badErr.includes('SHA-256 mismatch'), `expected v2 SHA-256 tamper rejection, got: ${badErr}`);
+  let badPqErr = '';
+  try { await vBad.ensurePqLoaded(); } catch (e) { badPqErr = String(e.message || e); }
+  assert.ok(badPqErr.includes('SHA-256 mismatch'), `expected pq SHA-256 tamper rejection, got: ${badPqErr}`);
 });
 
 // 8. Adversarial v2 Lab races: single-flight ensureV2Loaded, unknown demoKind before fetch, lock-fence mid-fetch & worker wipe.
@@ -379,6 +395,65 @@ await test('8. Adversarial v2 Lab hardening (single-flight fetch, unknown demoKi
   assert.ok(String(rCancelled.error).includes('ERR_REVOKED'), `expected ERR_REVOKED, got ${rCancelled.error}`);
   assert.equal(vRace.locked, true);
   assert.equal(vRace.v2Results.rk1, null, 'locked vault must not retain v2Results after lock fence');
+});
+
+// 9. Track M4 Production CRUD + Awaited Persistence Across Reload + Generator + Health + Master Pass Rotation + Web Red-Team Regressions!
+await test('9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen, health, pass rotation & red-team fences', async () => {
+  const store = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  try {
+    const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
+    const fetchV1 = async () => ({ ok: true, status: 200, arrayBuffer: async () => v1Buf.buffer.slice(v1Buf.byteOffset, v1Buf.byteOffset + v1Buf.byteLength) });
+
+    // Session 1: genesis + generate password + add entry + health audit + rotate passphrase + lock!
+    const v1 = new AlienVaultBridge({ manifest, fetchFn: fetchV1, bootId: 11, testHarness: true });
+    const u1 = await v1.unlockVault('InitialPass#1', { prodKdf: false });
+    assert.equal(u1.ok, true, `init failed: ${u1.error}`);
+    const gpw = await v1.generatePassword(24);
+    assert.equal(gpw.ok, true); assert.equal(gpw.password.length, 24);
+    const added = await v1.addEntry({ catId: 3, label: 'Stripe Prod', username: 'ops@alien.dev', url: 'https://stripe.com', secret: gpw.password });
+    assert.equal(added.ok, true, `addEntry failed: ${added.error}`);
+    assert.ok(added.vaultGen > u1.vaultGen, 'vaultGen must advance on addEntry');
+    const hlth = await v1.runHealthAudit();
+    assert.equal(hlth.ok, true); assert.equal(hlth.total, 7);
+    // OS Wi-Fi entry #1 MUST NOT be deletable; added entry MUST be persisted across reload!
+    const delOs = await v1.deleteEntry(1);
+    assert.equal(delOs.ok, false, 'CAT-OS entry must not be deletable');
+    // Rotate master passphrase: wrong old pass fails, right old pass succeeds!
+    const rotBad = await v1.rotatePassphrase('WrongOldPass', 'RotatedPass#2026!');
+    assert.equal(rotBad.ok, false);
+    const rotOk = await v1.rotatePassphrase('InitialPass#1', 'RotatedPass#2026!');
+    assert.equal(rotOk.ok, true, `rotatePassphrase failed: ${rotOk.error}`);
+    await v1.onLockFence();
+
+    // Session 2 (simulating FULL PAGE RELOAD): fresh AlienVaultBridge loads persisted A/B store!
+    const v2 = new AlienVaultBridge({ manifest, fetchFn: fetchV1, bootId: 12, testHarness: true });
+    const oldFail = await v2.unlockVault('InitialPass#1');
+    assert.equal(oldFail.ok, false, 'old master passphrase must fail after rotation');
+    const u2 = await v2.unlockVault('RotatedPass#2026!');
+    assert.equal(u2.ok, true, `reload unlock failed: ${u2.error}`);
+    const found = u2.entries.find((e) => e.label === 'Stripe Prod');
+    assert.ok(found, 'added entry MUST survive full page reload!');
+    const delOk = await v2.deleteEntry(found.id);
+    assert.equal(delOk.ok, true, `deleteEntry failed: ${delOk.error}`);
+    assert.ok(!delOk.entries.find((e) => e.label === 'Stripe Prod'), 'deleted entry removed');
+
+    // Red-team regression: setAuthEpoch MUST reject ABA (decreasing epoch) and strictly fence!
+    const epBefore = v2.authEpoch;
+    v2.setAuthEpoch(epBefore + 1);
+    assert.equal(v2.authEpoch, epBefore + 1);
+    assert.equal(v2.locked, true, 'setAuthEpoch must fence immediately');
+    v2.setAuthEpoch(epBefore);
+    assert.equal(v2.authEpoch, epBefore + 1, 'setAuthEpoch must reject ABA downgrade');
+    await v2.onLockFence();
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
 });
 
 console.log(`[PASS] desktop_vault_e2e_test: ${passed}/${passed} checks passed`);

@@ -27,7 +27,7 @@
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
         "alien_os_desktop.wasm" "alien_browser_v16.wasm" "alien_audio_dsp.unshared.wasm"
-        "vaultd.wasm" "vaultd_v2.wasm" "alien_fs_sync.wasm"
+        "vaultd.wasm" "vaultd_v2.wasm" "vaultd_pq.wasm" "alien_fs_sync.wasm"
         "alien_pkg_verify.wasm" "alien_calc.wasm" "alien_calc.aospkg2" "store_anchor.json" "store_cids.json"
         "alien_files.wasm" "alien_term.wasm" "alien_browser.wasm"
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm" "alien_key.wasm"
@@ -341,7 +341,7 @@
   (let ((sc (scan-wasm-secs raw 8 0 0 0)))
     (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm")
             (equal fname "alien_audio_dsp.unshared.wasm")
-            (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "alien_fs_sync.wasm")
+            (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "vaultd_pq.wasm") (equal fname "alien_fs_sync.wasm")
             (equal fname "alien_pkg_verify.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
             (cat fname " must have 0 import sections and 1 defined memory"))
@@ -521,6 +521,12 @@
          (_vf2 (need (equal (get vlt2 "file") "vaultd_v2.wasm") "desktop_manifest.json vaultd_v2.file mismatch"))
          (_vc2 (need (equal (get vlt2 "cid") (get vrec2 "sha256")) "desktop_manifest.json vaultd_v2.cid mismatch"))
          (_vb2 (need (equal (get vlt2 "bytes") (get vrec2 "bytes")) "desktop_manifest.json vaultd_v2.bytes mismatch"))
+         (vltpq (get dman "vaultd_pq"))
+         (_vmpq (need (mapp vltpq) "desktop_manifest.json missing vaultd_pq object"))
+         (vrecpq (get files "vaultd_pq.wasm"))
+         (_vfpq (need (equal (get vltpq "file") "vaultd_pq.wasm") "desktop_manifest.json vaultd_pq.file mismatch"))
+         (_vcpq (need (equal (get vltpq "cid") (get vrecpq "sha256")) "desktop_manifest.json vaultd_pq.cid mismatch"))
+         (_vbpq (need (equal (get vltpq "bytes") (get vrecpq "bytes")) "desktop_manifest.json vaultd_pq.bytes mismatch"))
          (fsy (get dman "fs_sync"))
          (_fm (need (mapp fsy) "desktop_manifest.json missing fs_sync object"))
          (frec (get files "alien_fs_sync.wasm"))

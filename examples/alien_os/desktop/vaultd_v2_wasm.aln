@@ -17,7 +17,6 @@
 (import os_vault_sync :as vsy)
 (import os_vault_store_v2 :as vs2)
 (import os_vault_sync_relay :as vrl)
-(import os_vault_pq_sync :as pqs)
 
 (def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
@@ -146,7 +145,7 @@
                            (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
                            "HwDemo#2026" prf32 vmk32 64 1 1 t rng)))
          (ch1 (res/ok-val (vhw/vlt-hw-begin-unlock 1 1 1 1 rng)))
-         (u1 (res/ok-val (vhw/vlt-hw-complete-unlock f0 uuid16 ch1
+         (u1 (res/ok-val (vhw/vlt-hw-complete-unlock-ed25519 f0 uuid16 ch1
                            (mk-hw-asrt hw-sk "vault.alien.local" 1 (vhw/vaulthwunlockchallenge-challenge32 ch1) prf32)
                            "HwDemo#2026" t 1000 0 0 1 1 1 1 1 1 1 1 1 1 2 0 0)))
          (vslot (vhw/vaulthwunlockout-vmk-slot u1))
@@ -160,25 +159,26 @@
          ;; Single-use VaultUvRegistry + split-cut UV=1 (flags=0x05) Passkey assertion + replay block!
          (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
          (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "UvDemo#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
-         (pk (res/ok-val (vs/vlt-passkey-create (car ir) (cdr ir) "Bank UV1" "alice"
-                           "https://bank.example" "bank.example" "uid-uv1" (abi/VLT-PK-ED25519) nil 2000 rng)))
+         (pk (res/ok-val (vs/vlt-passkey-create-ed25519 (car ir) (cdr ir) "Bank UV1" "alice"
+                           "https://bank.example" "bank.example" "uid-uv1" nil 2000 rng)))
          (cr0 (car (car pk)))
          (beg (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "bank.example" 1 1 19 10000 rng)))
          (uv-ch (vhw/vaultuvpending-chal32 (car beg)))
-         (uv-v (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg) f1 uv-ch (mk-hw-asrt hw-sk "vault.alien.local" 2 uv-ch prf32) 1 1 19 10500 rng)))
+         (uv-v (res/ok-val (vhw/vlt-hw-verify-rp-uv-ed25519 (cdr beg) f1 uv-ch (mk-hw-asrt hw-sk "vault.alien.local" 2 uv-ch prf32) 1 1 19 10500 rng)))
          (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t t t t t 60000))
-         (u-uv (res/ok-val (vhw/vlt-hw-passkey-assert-uv1 (cdr (car pk)) (cdr pk) (vhw/vaultuvverifyout-registry uv-v)
+         (u-uv (res/ok-val (vhw/vlt-hw-passkey-assert-uv1-ed25519 (cdr (car pk)) (cdr pk) (vhw/vaultuvverifyout-registry uv-v)
                              1 19 nil nil "bank.example" "https://bank.example" "0123456789abcdef0123456789abcdef"
                              (vs/vaultwebauthncreateresult-cred-id cr0) t (vhw/vaultuvverifyout-evidence uv-v)
                              rcpt 1 1 15000 1 15100 rng)))
          (ar (vhw/vaultuv1assertout-assertion u-uv))
-         (rep-blocked (res/err-p (vhw/vlt-hw-passkey-assert-uv1 (vhw/vaultuv1assertout-backend u-uv)
+         (rep-blocked (res/err-p (vhw/vlt-hw-passkey-assert-uv1-ed25519 (vhw/vaultuv1assertout-backend u-uv)
                                    (vhw/vaultuv1assertout-session u-uv) (vhw/vaultuv1assertout-registry u-uv)
                                    1 19 nil nil "bank.example" "https://bank.example" "0123456789abcdef0123456789abcdef"
                                    (vs/vaultwebauthncreateresult-cred-id cr0) t (vhw/vaultuvverifyout-evidence uv-v)
                                    rcpt 1 1 15200 1 15300 rng)))
          (_ws (vs/vlt-store-lock-wipe! (vhw/vaultuv1assertout-session u-uv)))
-         (flags (byte (vs/vaultwebauthnassertresult-authenticator-data ar) 32)))
+         (ad-ar (vs/vaultwebauthnassertresult-authenticator-data ar))
+         (flags (if (fx>= (len ad-ar) 33) (byte ad-ar 32) -1)))
     (write-out
       (cat "{\"ok\":true,\"hw_sc_after\":" (i64-str (vhw/vaulthwfactor-last-hw-sc (vhw/vaultuvverifyout-factor uv-v))) ","
            "\"aosvlt2_bytes\":" (i64-str (len img2)) ","
@@ -260,115 +260,78 @@
         (if first (strbuf-push-str! sb row) (strbuf-push-str! (strbuf-push-byte! sb 44) row))))))
 
 ;; 4. Live User-Driven Multi-Format Import (CSV / Bitwarden JSON / 1PUX / KeePass XML / otpauth://)!
+;; Fail-closed size validation (never silently truncates > 64 KiB user data!).
 (def vlt-v2-wasm-import-user ((fmt-ptr any) (fmt-len i64) (txt-ptr any) (txt-len i64)
                               (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((fmt (read-bounded fmt-ptr fmt-len 32))
-         (txt (read-bounded txt-ptr txt-len 65536))
-         (parsed
-           (cond
-             ((equal fmt "csv") (vimp/vlt-import-csv txt 1000))
-             ((equal fmt "bitwarden") (vimp/vlt-import-bitwarden-json txt 1000))
-             ((equal fmt "1pux") (vimp/vlt-import-1pux-json txt 1000))
-             ((equal fmt "keepass") (vimp/vlt-import-keepass-xml txt 1000))
-             ((equal fmt "otpauth")
-              (match (vimp/vlt-parse-otpauth-uri txt "https://totp.local" 1000)
-                ((res/Err e) (res/Err e))
-                ((res/Ok ent) (res/Ok (list ent)))))
-             (t (res/Err (cat "ERR_ARG: unknown import format " fmt))))))
-    (match parsed
-      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-      ((res/Ok es)
-       (write-out
-         (cat "{\"ok\":true,\"format\":\"" (json-esc fmt) "\","
-              "\"count\":" (i64-str (len es)) ","
-              "\"entries\":[" (entries-json-loop es t (strbuf-new 512)) "]}")
-         out-ptr out-cap)))))
+  (cond
+    ((or (ffi-ptr-null? fmt-ptr) (fx<= fmt-len 0) (fx> fmt-len 32))
+     (write-out "{\"ok\":false,\"error\":\"ERR_ARG: invalid import format\"}" out-ptr out-cap))
+    ((or (ffi-ptr-null? txt-ptr) (fx<= txt-len 0) (fx> txt-len 65536))
+     (write-out "{\"ok\":false,\"error\":\"ERR_LIMIT: import payload must be 1..65536 B\"}" out-ptr out-cap))
+    (t
+     (let* ((fmt (ffi-read-str fmt-ptr fmt-len))
+            (txt (ffi-read-str txt-ptr txt-len))
+            (parsed
+              (cond
+                ((equal fmt "csv") (vimp/vlt-import-csv txt 1000))
+                ((equal fmt "bitwarden") (vimp/vlt-import-bitwarden-json txt 1000))
+                ((equal fmt "1pux") (vimp/vlt-import-1pux-json txt 1000))
+                ((equal fmt "keepass") (vimp/vlt-import-keepass-xml txt 1000))
+                ((equal fmt "otpauth")
+                 (match (vimp/vlt-parse-otpauth-uri txt "https://totp.local" 1000)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ent) (res/Ok (list ent)))))
+                (t (res/Err (cat "ERR_ARG: unknown import format " fmt))))))
+       (match parsed
+         ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+         ((res/Ok es)
+          (write-out
+            (cat "{\"ok\":true,\"format\":\"" (json-esc fmt) "\","
+                 "\"count\":" (i64-str (len es)) ","
+                 "\"entries\":[" (entries-json-loop es t (strbuf-new 512)) "]}")
+            out-ptr out-cap)))))))
 
-;; 5. Live User-Driven Encrypted AOSVLTBK1 Export + 56-char AOSVLT-RK1 Generation & Verified Restore!
+;; 5. Live User-Driven Encrypted AOSVLTBK1 Export (sealed with the returned 56-char AOSVLT-RK1 kit!)
+;; Fail-closed on missing/short seed (< 32 B), empty/oversized passphrase or CSV (zero public default fallbacks!).
 (def vlt-v2-wasm-backup-export-restore ((pass-ptr any) (pass-len i64) (seed-ptr any) (seed-len i64)
                                         (csv-ptr any) (csv-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((pass (read-bounded pass-ptr pass-len 128))
-         (seed (read-seed seed-ptr seed-len "default-bk-seed"))
-         (csv (read-bounded csv-ptr csv-len 65536))
-         (rng (mk-rng seed))
-         (uuid16 (sub (cr/sha256 (cat "bk-uuid:" seed)) 0 16))
-         (imp-r (if (fx> (len csv) 0) (vimp/vlt-import-csv csv 1000)
-                  (vimp/vlt-import-csv "label,username,url,password\nAlienMail,alice,https://mail.alien.local,DemoPw#2026!\n" 1000))))
-    (match imp-r
-      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-      ((res/Ok es)
-       (match (vimp/vlt-rk1-generate rng)
+  (cond
+    ((or (ffi-ptr-null? seed-ptr) (fx< seed-len 32) (fx> seed-len 256))
+     (write-out "{\"ok\":false,\"error\":\"ERR_RNG: backup export requires 32..256 B host CSPRNG seed\"}" out-ptr out-cap))
+    ((or (ffi-ptr-null? pass-ptr) (fx< pass-len 1) (fx> pass-len 128))
+     (write-out "{\"ok\":false,\"error\":\"ERR_ARG: backup passphrase must be 1..128 B\"}" out-ptr out-cap))
+    ((or (ffi-ptr-null? csv-ptr) (fx<= csv-len 0) (fx> csv-len 65536))
+     (write-out "{\"ok\":false,\"error\":\"ERR_LIMIT: backup CSV must be 1..65536 B\"}" out-ptr out-cap))
+    (t
+     (let* ((_pass (ffi-read-str pass-ptr pass-len))
+            (seed (ffi-read-str seed-ptr seed-len))
+            (csv (ffi-read-str csv-ptr csv-len))
+            (rng (mk-rng seed))
+            (uuid16 (sub (cr/sha256 (cat "bk-uuid:" seed)) 0 16)))
+       (match (vimp/vlt-import-csv csv 1000)
          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-         ((res/Ok rkp)
-          (match (vimp/vlt-backup-export-passphrase uuid16 es (if (fx> (len pass) 0) pass "BackupPass#2026") 64 1 1 t rng)
+         ((res/Ok es)
+          (match (vimp/vlt-rk1-generate rng)
             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-            ((res/Ok bk)
-             (match (vimp/vlt-backup-restore-passphrase bk (if (fx> (len pass) 0) pass "BackupPass#2026") t)
-               ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-               ((res/Ok rest)
-                (write-out
-                  (cat "{\"ok\":true,\"rk1_kit\":\"" (cdr rkp) "\","
-                       "\"backup_bytes\":" (i64-str (len bk)) ","
-                       "\"backup_hex\":\"" (to-hex bk) "\","
-                       "\"exported_count\":" (i64-str (len es)) ","
-                       "\"restored_count\":" (i64-str (len rest)) "}")
-                  out-ptr out-cap)))))))))))
-
-;; 6. Live Post-Quantum Hybrid v2.1 (AOSVLTSYNC2: FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65) Demo!
-(def vlt-v2-wasm-pq-hybrid-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((seed (read-seed seed-ptr seed-len "default-pq-seed"))
-         (rng (mk-rng seed))
-         (uuid16 (sub (cr/sha256 (cat "pq-uuid:" seed)) 0 16))
-         (rcpt (vhw/make-vaultactionrcptv2 t t 18 7 4096 t t t t t t 90000)))
-    (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-A-0000001" 64 rng)
-      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-      ((res/Ok ka)
-       (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-B-0000002" 64 rng)
-         ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-         ((res/Ok kb)
-          (match (pqs/vlt-pq-device-keygen uuid16 "pq-dev-C-0000003" 64 rng)
-            ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-            ((res/Ok kc)
-             (let* ((ma (pqs/vaultpqdevicekeys-member ka))
-                    (mb (pqs/vaultpqdevicekeys-member kb))
-                    (mc (pqs/vaultpqdevicekeys-member kc))
-                    (sa0 (res/ok-val (pqs/vlt-pq-genesis uuid16 ka rcpt 1000 rng)))
-                    (p1 (res/ok-val (pqs/vlt-pq-propose-epoch sa0 (list ma mb mc) t rcpt 2000 rng)))
-                    (c1 (car p1))
-                    (v1a (res/ok-val (pqs/vlt-pq-cast-vote sa0 c1 rng)))
-                    (sa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)))
-                    ;; Device B verifies c1 & unwraps its OWN ML-KEM-768 + X25519 hybrid wrap (zero shortcut!).
-                    (sb1 (res/ok-val (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
-                    (p2 (res/ok-val (pqs/vlt-pq-propose-epoch sa1 (list ma mb) t rcpt 3000 rng)))
-                    (c2 (car p2))
-                    (v2a (res/ok-val (pqs/vlt-pq-cast-vote sa1 c2 rng)))
-                    (v2b (res/ok-val (pqs/vlt-pq-cast-vote sb1 c2 rng)))
-                    (sa2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
-                    (sb2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2b) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
-                    (down-blk (res/err-p (pqs/vlt-pq-propose-epoch sa1 (list ma mb mc) nil rcpt 3000 rng)))
-                    (rng-split (mk-rng (cat seed ":split-key-test")))
-                    (split-w (res/ok-val (pqs/vlt-pq-wrap-epoch-key uuid16 2 mb (cr/sha256 "bad-key")
-                                           (pqs/vaultpqepochctrl-key-commit c2) rng-split)))
-                    (split-blk (res/err-p (pqs/vlt-pq-unwrap-epoch-key uuid16 2 kb split-w
-                                            (pqs/vaultpqepochctrl-key-commit c2))))
-                    (df (res/ok-val (pqs/vlt-pq-seal-data-frame sa2 1 3200 1 "pq-u1" "pq-live-msg" rng)))
-                    (open-r (res/ok-val (pqs/vlt-pq-open-data-frame sb2 (cdr df))))
-                    (pt-ok (and (equal (cdr open-r) "pq-live-msg")
-                                (res/err-p (pqs/vlt-pq-open-data-frame (car open-r) (cdr df))))))
-               (write-out
-                 (cat "{\"ok\":true,\"mlkem768_ek_bytes\":" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma))) ","
-                      "\"mldsa65_pk_bytes\":" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma))) ","
-                      "\"quorum_epoch\":" (i64-str (pqs/vaultpqstate-epoch sa2)) ","
-                      "\"min_sync_epoch\":" (i64-str (pqs/vaultpqstate-min-sync-epoch sa2)) ","
-                      "\"downgrade_blocked\":" (jbool down-blk) ","
-                      "\"split_key_blocked\":" (jbool split-blk) ","
-                      "\"data_frame_verified\":" (jbool pt-ok) ","
-                      "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) "}")
-                 out-ptr out-cap))))))))))
+            ((res/Ok rkp)
+             (let ((rk-str (cdr rkp)))
+               ;; Seal with the exact returned AOSVLT-RK1 kit so the displayed kit genuinely restores the backup!
+               (match (vimp/vlt-backup-export-rk1 uuid16 es rk-str rng)
+                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+                 ((res/Ok bk)
+                  (match (vimp/vlt-backup-restore-rk1 bk rk-str)
+                    ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+                    ((res/Ok rest)
+                     (write-out
+                       (cat "{\"ok\":true,\"rk1_kit\":\"" (json-esc rk-str) "\","
+                            "\"backup_bytes\":" (i64-str (len bk)) ","
+                            "\"backup_hex\":\"" (to-hex bk) "\","
+                            "\"exported_count\":" (i64-str (len es)) ","
+                            "\"restored_count\":" (i64-str (len rest)) "}")
+                       out-ptr out-cap))))))))))))))
 
 (export-c "vlt_v2_wasm_rk1_backup_demo" vlt-v2-wasm-rk1-backup-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_hw_uv1_demo" vlt-v2-wasm-hw-uv1-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_sync_relay_demo" vlt-v2-wasm-sync-relay-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_import_user" vlt-v2-wasm-import-user ((fp c-ptr) (fl i64) (tp c-ptr) (tl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_backup_export_restore" vlt-v2-wasm-backup-export-restore ((pp c-ptr) (pl i64) (sp c-ptr) (sl i64) (cp c-ptr) (cl i64) (op c-ptr) (oc i64)) -> i64)
-(export-c "vlt_v2_wasm_pq_hybrid_demo" vlt-v2-wasm-pq-hybrid-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)

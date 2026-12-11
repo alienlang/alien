@@ -207,7 +207,7 @@
          (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
     (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
 
-;; Compile the opt-in lazy-loaded AlienKey v2+v2.1 PQ Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 384 KiB gz9).
+;; Compile the opt-in lazy-loaded AlienKey v2 Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 220 KiB gz9).
 (def- build-vaultd-v2 ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "vaultd_v2.wasm"))
          (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
@@ -222,8 +222,26 @@
          (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
          (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd_v2.wasm"))
          (gzb (int (s/trim (at gz 1))))
-         (_gcap (need (fx<= gzb 393216) (cat "vaultd_v2.wasm gz9 exceeds 384 KiB budget: " (str gzb)))))
+         (_gcap (need (fx<= gzb 225280) (cat "vaultd_v2.wasm gz9 exceeds 220 KiB budget: " (str gzb)))))
     (map "file" "vaultd_v2.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 512 "lazy" t)))
+
+;; Compile the opt-in lazy-loaded AlienKey v2.1 PQ Hybrid engine (vaultd_pq.wasm: 0 imports, 1 memory, max 512 pages, <= 160 KiB gz9).
+(def- build-vaultd-pq ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "vaultd_pq.wasm"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "512" "--lib-dir" "lib"
+                               "--file" "examples/alien_os/desktop/vaultd_pq_wasm.aln" "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for vaultd_pq.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "vaultd_pq.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd_pq.wasm"))
+         (gzb (int (s/trim (at gz 1))))
+         (_gcap (need (fx<= gzb 163840) (cat "vaultd_pq.wasm gz9 exceeds 160 KiB budget: " (str gzb)))))
+    (map "file" "vaultd_pq.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 512 "lazy" t)))
 
 ;; True iff string want appears in exps[i..n).
 (def- vec-has-str-p ((want str) (exps (vec str)) (i i64) (n i64)) -> bool
@@ -369,6 +387,7 @@
          (v16-map (build-browser-v16 out-dir))
          (vlt-map (build-vaultd out-dir))
          (vlt2-map (build-vaultd-v2 out-dir))
+         (vltpq-map (build-vaultd-pq out-dir))
          (fsync-map (build-fs-sync out-dir))
          (pv-map (build-pkg-verify out-dir))
          (spkg-map (build-store-pkg out-dir))
@@ -427,6 +446,7 @@
                    "audio_dsp" adsp-map
                    "vaultd" vlt-map
                    "vaultd_v2" vlt2-map
+                   "vaultd_pq" vltpq-map
                    "fs_sync" fsync-map
                    "pkg_verify" pv-map
                    "store_pkg" spkg-map
@@ -443,6 +463,7 @@
     (print (cat "  lazy alien_browser_v16.wasm:  " (str (get v16-map "bytes")) " B raw / " (str (get v16-map "gzip_bytes")) " B gzip (0 imports)"))
     (print (cat "  lazy alien_fs_sync.wasm:      " (str (get fsync-map "bytes")) " B raw / " (str (get fsync-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  lazy vaultd_v2.wasm:          " (str (get vlt2-map "bytes")) " B raw / " (str (get vlt2-map "gzip_bytes")) " B gz9 (0 imports)"))
+    (print (cat "  lazy vaultd_pq.wasm:          " (str (get vltpq-map "bytes")) " B raw / " (str (get vltpq-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  desktop_host.mjs sha256:      " h-host))
     (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
     (print (cat "  desktop_media_bridge sha256:  " h-med))
