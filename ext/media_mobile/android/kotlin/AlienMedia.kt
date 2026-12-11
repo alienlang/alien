@@ -54,7 +54,15 @@ object AlienMedia {
         fun xmpUtf8OrNull(): String? {
             val bytes = xmp
             if (bytes == null || bytes.isEmpty()) return null
-            return bytes.toString(Charsets.UTF_8)
+            return try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes))
+                    .toString()
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                null
+            }
         }
     }
 
