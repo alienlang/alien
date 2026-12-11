@@ -1203,8 +1203,66 @@
                      "--file" src "--out-obj" (cat dir "/bad_mh.wasm"))))
          (n4 (emb-reject "--gc-max-heap rejected with --out-obj" "applies to native ELF"
                (list "./build/alien" "--target" "x86-64-linux" "--lib" "--gc-max-heap" "262144"
-                     "--file" src "--out-obj" (cat dir "/bad_mh.o")))))
-    (+ n1 n2 n3 n4)))
+                     "--file" src "--out-obj" (cat dir "/bad_mh.o"))))
+         (n5 (run-c1-max-heap-hardening dir bin-a64 w-cap)))
+    (+ n1 n2 n3 n4 n5)))
+
+;; Hardening pins for `--gc-max-heap`: live AArch64 QEMU parity, LOS promotion cap, `with-arena` growth cap,
+;; and post-caught-OOM `old-end` cap (both stock and `--acr`).
+(def- run-c1-max-heap-hardening ((dir str) (bin-a64 str) (w-cap str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((q (sh/which "qemu-aarch64"))
+         (n-q (if (null q)
+                (progn (print "[SKIP] c1 --gc-max-heap aarch64 live run: qemu-aarch64 not found") 0)
+                (let ((oa (trim-ws (emb-run "run baked aarch64 --gc-max-heap 262144" (list q bin-a64)))))
+                  (if (equal oa w-cap)
+                    (progn (print "[PASS] c1 --gc-max-heap baked aarch64 live (qemu-aarch64)") 1)
+                    (error (cat "c1 aarch64 max-heap mismatch: got=" oa " want=" w-cap))))))
+         (lsrc (cat dir "/c1_mh_los.aln")) (lbin (cat dir "/c1_mh_los")) (lbin-a64 (cat dir "/c1_mh_los_a64"))
+         (asrc (cat dir "/c1_mh_arena.aln")) (abin (cat dir "/c1_mh_arena"))
+         (osrc (cat dir "/c1_mh_oe.aln")) (obin (cat dir "/c1_mh_oe")) (obin-acr (cat dir "/c1_mh_oe_acr"))
+         (_wl (write-file lsrc
+                (cat "(def- mk-los ((n i64) (acc any)) -> any\n"
+                     "  (if (fx<= n 0) acc (mk-los (fx- n 1) (cons (u8-vec-make 300000 7) acc))))\n"
+                     "(def xa-cli-main () -> i64 (!io !try)\n"
+                     "  (let ((r (xa-try (lambda () (length (mk-los 20 nil))))))\n"
+                     "    (print (cat \"los=\" (str (at r 0)))) 0))\n")))
+         (_wa (write-file asrc
+                (cat "(def- mk ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
+                     "(def xa-cli-main () -> i64 (!io !try)\n"
+                     "  (let ((r (xa-try (lambda () (with-arena (length (mk 30000 nil)))))))\n"
+                     "    (print (cat \"arena=\" (str (at r 0)))) 0))\n")))
+         (_wo (write-file osrc
+                (cat "(def- hold ((n i64) (acc any)) -> any\n"
+                     "  (if (fx<= n 0) acc (hold (fx- n 1) (cons (u8-vec-make 64000 1) acc))))\n"
+                     "(def- mk ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
+                     "(def xa-cli-main () -> i64 (!io !try)\n"
+                     "  (let* ((base (hold 3 nil))\n"
+                     "         (r1 (xa-try (lambda () (u8-vec-len (u8-vec-make 200000 2)))))\n"
+                     "         (r2 (xa-try (lambda () (length (mk 7000 base))))))\n"
+                     "    (print (cat \"b=\" (str (length base)) \" r1=\" (str (at r1 0)) \" r2=\" (str (at r2 0)))) 0))\n")))
+         (_bl (emb-run "build c1 los cap x64" (list "./build/alien" "-O2" "--gc-max-heap" "524288" "--file" lsrc "--out-elf" lbin)))
+         (_ba (emb-run "build c1 arena cap x64" (list "./build/alien" "-O2" "--gc-max-heap" "262144" "--file" asrc "--out-elf" abin)))
+         (_bo (emb-run "build c1 oe cap x64"
+                (list "./build/alien" "-O2" "--gc-size" "65536" "--gc-max-heap" "262144" "--file" osrc "--out-elf" obin)))
+         (_bo2 (emb-run "build c1 oe cap acr"
+                 (list "./build/alien" "--acr" "-O2" "--gc-size" "65536" "--gc-max-heap" "262144" "--file" osrc "--out-elf" obin-acr)))
+         (ol (trim-ws (emb-run "run c1 los cap x64" (list lbin))))
+         (oa (trim-ws (emb-run "run c1 arena cap x64" (list abin))))
+         (oo (trim-ws (emb-run "run c1 oe cap stock" (list obin))))
+         (oo2 (trim-ws (emb-run "run c1 oe cap acr" (list obin-acr))))
+         (n-l (if (and (equal ol "los=err") (equal oa "arena=err") (equal oo "b=3 r1=err r2=err") (equal oo2 "b=3 r1=err r2=err"))
+                (progn (print "[PASS] c1 --gc-max-heap hardening (LOS cap, with-arena cap, post-OOM old-end stock+ACR)") 1)
+                (error (cat "c1 max-heap hardening failed: los=" ol " arena=" oa " oe=" oo " acr=" oo2))))
+         (n-la (if (null q)
+                 0
+                 (let* ((_bla (emb-run "build c1 los cap a64"
+                                (list "./build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "524288"
+                                      "--file" lsrc "--out-elf" lbin-a64)))
+                        (ola (trim-ws (emb-run "run c1 los cap a64" (list q lbin-a64)))))
+                   (if (equal ola "los=err")
+                     (progn (print "[PASS] c1 --gc-max-heap LOS cap aarch64 live (qemu-aarch64)") 1)
+                     (error (cat "c1 aarch64 LOS cap failed: " ola)))))))
+    (+ n-q n-l n-la)))
 
 ;; Source exercising closed-world tag-pruned `equal` across all subtypes (NaN, BigInt, map, slice, typed vecs, structs, depth).
 (def- c2-eq-all-src () -> str
