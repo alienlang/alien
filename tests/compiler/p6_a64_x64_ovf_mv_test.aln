@@ -215,11 +215,18 @@
          (f2
            (if (null objdump)
              (progn (print "[SKIP] Mach-O 64 & Android x86-64 disasm: llvm-objdump not found") 0)
-             (let* ((dm (run-cmd (list objdump "-d" o-mac)))
+             (let* ((dm (run-cmd (list objdump "-dr" o-mac)))
                     (da (run-cmd (list objdump "-d" o-x64-and)))
-                    (fm (chk "Mach-O 64 .o emits direct [x28, #0x2..] reads"
-                          (and (fx= (car dm) 0) (fx> (count-sub (cdr dm) "x28, #0x2") 10))
-                          "missing direct [x28, #0x2..] in Mach-O 64"))
+                    (dmt (cdr dm))
+                    (mp (string-find dmt "ARM64_RELOC_BRANCH26\t_mmap" 0))
+                    (mwin (if (fx< mp 0) "" (sub dmt (if (fx> mp 600) (fx- mp 600) 0)
+                                              (if (fx< (fx+ mp 450) (len dmt)) (fx+ mp 450) (len dmt)))))
+                    (fm (chk "Mach-O 64 .o emits direct [x28, #0x2..] reads and preserves x29/x30 frame across bl _mmap"
+                          (and (fx= (car dm) 0) (fx> (count-sub dmt "x28, #0x2") 10)
+                               (fx>= mp 0)
+                               (has-sub-p mwin "stp\tx29, x30, [sp, #-0x10]!")
+                               (has-sub-p mwin "ldp\tx29, x30, [sp], #0x10"))
+                          "missing direct [x28, #0x2..] or stripped ldp x29/x30 around bl _mmap in Mach-O 64"))
                     (fa (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
                           (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:")))
                           "unexpected %gs: in Android tc-r15 .o")))
