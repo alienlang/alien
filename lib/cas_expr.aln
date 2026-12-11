@@ -547,27 +547,60 @@
   ;; Traversals
   ;; ---------------------------------------------------------------------------
 
-  ;; True when e does not mention the variable v.
-  (def free-of ((e Expr) (v str)) -> bool
-    (match e
-      ((EVar s) (not (equal s v)))
-      ((EAdd ts _n _d) (all-free ts v)) ((EMul fs _n _d) (all-free fs v))
-      ((EPow b x _n _d) (and (free-of b v) (free-of x v))) ((EFun _f a _n _d) (free-of a v))
-      (_ t)))
+  ;; Explicit continuation frames for O(1)-call-stack substitution.
+  (data SubstK
+    (SKAdd (rest (list Expr)) (acc (list Expr)))
+    (SKMul (rest (list Expr)) (acc (list Expr)))
+    (SKPowL (ex Expr))
+    (SKPowR (b Expr))
+    (SKFun (f str)))
 
-  ;; True when no element of xs mentions v.
-  (def- all-free ((xs (list Expr)) (v str)) -> bool (or (null xs) (and (free-of (car xs) v) (all-free (cdr xs) v))))
+  ;; Self-tail-recursive worklist check: true when no expression in wl mentions v.
+  (def- free-of-loop ((wl (list Expr)) (v str)) -> bool
+    (if (null wl) t
+      (let ((e (car wl)) (rest (cdr wl)))
+        (match e
+          ((EVar s) (if (equal s v) nil (free-of-loop rest v)))
+          ((EAdd ts _n _d) (free-of-loop (append ts rest) v))
+          ((EMul fs _n _d) (free-of-loop (append fs rest) v))
+          ((EPow b x _n _d) (free-of-loop (cons b (cons x rest)) v))
+          ((EFun _f a _n _d) (free-of-loop (cons a rest) v))
+          (_ (free-of-loop rest v))))))
+
+  ;; True when e does not mention the variable v.
+  (def free-of ((e Expr) (v str)) -> bool (free-of-loop (list e) v))
+
+  ;; Self-tail-recursive substitution machine: mode 0=descend into cur, mode 1=return cur to ks.
+  (def- subst-loop ((lim CasLimits) (v str) (val Expr) (mode i64) (cur Expr) (ks (list SubstK))) -> Expr
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((EVar s) (subst-loop lim v val 1 (if (equal s v) val cur) ks))
+         ((EAdd ts _n _d)
+          (if (null ts) (subst-loop lim v val 1 (mk-add lim nil) ks)
+            (subst-loop lim v val 0 (car ts) (cons (SKAdd (cdr ts) nil) ks))))
+         ((EMul fs _n _d)
+          (if (null fs) (subst-loop lim v val 1 (mk-mul lim nil) ks)
+            (subst-loop lim v val 0 (car fs) (cons (SKMul (cdr fs) nil) ks))))
+         ((EPow b x _n _d) (subst-loop lim v val 0 b (cons (SKPowL x) ks)))
+         ((EFun f a _n _d) (subst-loop lim v val 0 a (cons (SKFun f) ks)))
+         (_ (subst-loop lim v val 1 cur ks))))
+      ((null ks) cur)
+      (t
+       (let ((k (car ks)) (rest (cdr ks)))
+         (match k
+           ((SKAdd ts acc)
+            (let ((acc2 (cons cur acc)))
+              (if (null ts) (subst-loop lim v val 1 (mk-add lim acc2) rest)
+                (subst-loop lim v val 0 (car ts) (cons (SKAdd (cdr ts) acc2) rest)))))
+           ((SKMul fs acc)
+            (let ((acc2 (cons cur acc)))
+              (if (null fs) (subst-loop lim v val 1 (mk-mul lim acc2) rest)
+                (subst-loop lim v val 0 (car fs) (cons (SKMul (cdr fs) acc2) rest)))))
+           ((SKPowL ex) (subst-loop lim v val 0 ex (cons (SKPowR cur) rest)))
+           ((SKPowR b) (subst-loop lim v val 1 (mk-pow lim b cur) rest))
+           ((SKFun f) (subst-loop lim v val 1 (mk-fun lim f cur) rest)))))))
 
   ;; e with the variable v replaced by val, rebuilt canonically.
   (def subst ((lim CasLimits) (e Expr) (v str) (val Expr)) -> Expr
-    (match e
-      ((EVar s) (if (equal s v) val e))
-      ((EAdd ts _n _d) (mk-add lim (map-subst lim ts v val nil)))
-      ((EMul fs _n _d) (mk-mul lim (map-subst lim fs v val nil)))
-      ((EPow b x _n _d) (mk-pow lim (subst lim b v val) (subst lim x v val)))
-      ((EFun f a _n _d) (mk-fun lim f (subst lim a v val)))
-      (_ e)))
-
-  ;; subst over a list.
-  (def- map-subst ((lim CasLimits) (xs (list Expr)) (v str) (val Expr) (acc (list Expr))) -> (list Expr)
-    (if (null xs) acc (map-subst lim (cdr xs) v val (cons (subst lim (car xs) v val) acc)))))
+    (subst-loop lim v val 0 e nil)))
