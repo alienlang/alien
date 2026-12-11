@@ -25,6 +25,8 @@
 (import os_boot_ctl :as ctl)
 (import os_boot_commit :as bcm)
 (import os_boot_policy :as bp)
+(import os_boot_m5_sm :as m5sm)
+(import os_pkg_install :as pi)
 (import os_init :as ini)
 (import os_init_pkg :as pkg)
 
@@ -255,18 +257,83 @@
     (let ((r (ini/init-topo-order svcs)))
       (k-plan64 svcs (fx+ i 1) n (if (and (res/ok-p r) (fx= (length (res/ok-val r)) 64)) (fx+ acc 1) acc)))))
 
-;; Measure all 5 individual scalar roots + 64-service start plan cleanly (keeps xa-cli-main under 150 LOC).
+;; Kernel 12: All 16 Lean-proven post-v1 state-machine roots (os_boot_m5_sm.aln), runtime-salted & multi-state to prevent folding.
+(def- k-m5-sm16 ((salt i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((st (fxand (fx+ i salt) 3))
+           (b (fxand st 1))
+           (hwm-in (if (fx= b 0) (fx+ 63 (fxand (fx+ i salt) 15)) 1048575))
+           (bit-in (if (fx= b 0) (fxand (fx+ i salt) 15) 19))
+           (s1 (m5sm/m5-agg-begin-ok b 1 0 (fx+ 1 (fx/ st 2)) (fx+ 5 st)))
+           (s2 (m5sm/m5-agg-finish-ok 0 2 2 (fx- 1 b)))
+           (s3 (m5sm/m5-agg-persist-next-frozen 0 (if (fx= b 0) 0 2)))
+           (s4 (m5sm/m5-agg-persist-next-rec 1 b))
+           (s5 (m5sm/m5-uf-unlock-admit (if (fx= b 0) 0 1) 1 0))
+           (s6 (m5sm/m5-uf-display-ack-next (if (fx= b 0) 4 0) 1 1 1))
+           (s7 (m5sm/m5-uf-begin-lock-next (if (fx= b 0) 1 0)))
+           (s8 (m5sm/m5-uf-finish-lock-next (if (fx= b 0) 3 1) 1 1 1))
+           (s9 (m5sm/m5-uf-aead-class-ok 4 (if (fx= b 0) 1 2) 1 1))
+           (s10 (m5sm/m5-uf-fails-next (if (fx= b 0) st 3) 3 0))
+           (s11 (m5sm/m5-pkg-reserve-next-hwm hwm-in 0))
+           (s12 (m5sm/m5-pkg-rot-admit 1 1 (fx- 1 b) 1 0))
+           (s13 (m5sm/m5-pkg-uninstall-next 4 2 b 1))
+           (s14 (m5sm/m5-roll-begin-ok (if (fx= b 0) 2 1) 1 1 0 0))
+           (s15 (m5sm/m5-roll-step-mask 2 1 1 2 0 bit-in))
+           (s16 (m5sm/m5-roll-complete-next-gen 2 1 1 2 (if (fx= b 0) 524287 524286)))
+           (ok (if (fx= b 0)
+                   (and (fx= s1 1) (fx= s2 1) (fx= s3 0) (fx= s4 1) (fx= s5 1) (fx= s6 1) (fx= s7 3) (fx= s8 2)
+                        (fx= s9 1) (fx= s10 (fx+ st 1)) (fx= s11 (fx+ hwm-in 1)) (fx= s12 1) (fx= s13 5)
+                        (fx= s14 1) (fx> s15 0) (fx= s16 2))
+                 (and (fx= s1 0) (fx= s2 0) (fx= s3 1) (fx= s4 0) (fx= s5 0) (fx= s6 -1) (fx= s7 -1) (fx= s8 -1)
+                      (fx= s9 0) (fx= s10 -1) (fx= s11 -1) (fx= s12 0) (fx= s13 -1) (fx= s14 0) (fx= s15 -1) (fx= s16 -1)))))
+      (k-m5-sm16 salt (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Kernel 13: Tri-signed AOSPR1 publisher rotation verify (old-pub + new-pub + STORE Ed25519+ML-DSA-65).
+;; Alternates between two distinct runtime-selected signed rotation fixtures (rot_seq=1 and rot_seq=2) so LICM cannot hoist the verify call.
+(def- k-m5-aospr1 ((salt i64) (sks (list pi/PkgSigKey)) (lin str) (pin1 str) (otks (list bc/TrustKey)) (ntks (list bc/TrustKey))
+                   (fx (vec str)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((sel (fxand (fx+ i salt) 1))
+           (r (if (fx= sel 0)
+                  (pi/pkg-verify-pub-rotation sks 1 1 lin "example.alienos.svc" pin1 0 otks 1 ntks 1
+                                              (at fx 0) (at fx 1) (at fx 2) (at fx 3))
+                (pi/pkg-verify-pub-rotation sks 1 1 lin "example.alienos.svc" pin1 1 otks 1 ntks 1
+                                            (at fx 4) (at fx 5) (at fx 6) (at fx 7)))))
+      (k-m5-aospr1 salt sks lin pin1 otks ntks fx (fx+ i 1) n (if (res/ok-p r) (fx+ acc 1) acc)))))
+
+;; Measure all 5 individual scalar roots + 64-service start plan + post-v1 kernels cleanly (keeps xa-cli-main under 150 LOC).
 (def- run-extra-meas () -> (vec any) !io
-  (let* ((r5 (run-meas (lambda ((n i64)) -> i64 (k-root5 0 n 0)) 20000 5 60))
+  (let* ((salt (fxand (sys-time-ns) 1023))
+         (r5 (run-meas (lambda ((n i64)) -> i64 (k-root5 0 n 0)) 20000 5 60))
          (r8 (run-meas (lambda ((n i64)) -> i64 (k-root8 0 n 0)) 20000 5 60))
          (r14 (run-meas (lambda ((n i64)) -> i64 (k-root14 0 n 0)) 20000 5 60))
          (r16 (run-meas (lambda ((n i64)) -> i64 (k-root16 0 n 0)) 20000 5 60))
          (r17 (run-meas (lambda ((n i64)) -> i64 (k-root17 0 n 0)) 20000 5 60))
          (svcs64 (mk-64-svcs 0 nil))
          (p64 (run-meas (lambda ((n i64)) -> i64 (k-plan64 svcs64 0 n 0)) 20 3 40))
+         (m5sm (run-meas (lambda ((n i64)) -> i64 (k-m5-sm16 salt 0 n 0)) 10000 5 60))
+         ;; Build two distinct deterministic tri-signed AOSPR1 rotation fixtures (rot_seq=1 & rot_seq=2) for m5_aospr1_verify_us
+         (ks-st (mk-demo-key (pi/PKG-ROLE-STORE) "M5S"))
+         (ks-o (mk-demo-key (pi/PKG-ROLE-PUBLISHER) "M5O"))
+         (ks-n (mk-demo-key (pi/PKG-ROLE-PUBLISHER) "M5N"))
+         (sks (res/ok-val (pi/pkg-sig-prepare-list (list (at ks-st 0)))))
+         (otks (list (at ks-o 0))) (ntks (list (at ks-n 0)))
+         (pin1 (res/ok-val (pi/pkg-pub-set-digest 1 otks))) (pin2 (res/ok-val (pi/pkg-pub-set-digest 1 ntks)))
+         (lin (sha256 "M5-BENCH-LIN"))
+         (rw1 (res/ok-val (pi/pkg-aospr1-encode (pi/make-pubrotationcert "example.alienos.svc" 1 1 lin pin1 pin2))))
+         (os1 (bc/bpk-sigblock-encode (list (sign-entry ks-o (pi/PKG-KIND-PUB-ROT) rw1))))
+         (ns1 (bc/bpk-sigblock-encode (list (sign-entry ks-n (pi/PKG-KIND-PUB-ROT) rw1))))
+         (ss1 (bc/bpk-sigblock-encode (list (sign-entry ks-st (pi/PKG-KIND-PUB-ROT) rw1))))
+         (rw2 (res/ok-val (pi/pkg-aospr1-encode (pi/make-pubrotationcert "example.alienos.svc" 2 1 lin pin1 pin2))))
+         (os2 (bc/bpk-sigblock-encode (list (sign-entry ks-o (pi/PKG-KIND-PUB-ROT) rw2))))
+         (ns2 (bc/bpk-sigblock-encode (list (sign-entry ks-n (pi/PKG-KIND-PUB-ROT) rw2))))
+         (ss2 (bc/bpk-sigblock-encode (list (sign-entry ks-st (pi/PKG-KIND-PUB-ROT) rw2))))
+         (rot-fx (vec rw1 os1 ns1 ss1 rw2 os2 ns2 ss2))
+         (m5rot (run-meas (lambda ((n i64)) -> i64 (k-m5-aospr1 salt sks lin pin1 otks ntks rot-fx 0 n 0)) 2 2 30))
          (ok (and (fx> (at r5 2) 0) (fx> (at r8 2) 0) (fx> (at r14 2) 0)
-                  (fx> (at r16 2) 0) (fx> (at r17 2) 0) (fx> (at p64 2) 0))))
-    (vec ok r5 r8 r14 r16 r17 p64)))
+                  (fx> (at r16 2) 0) (fx> (at r17 2) 0) (fx> (at p64 2) 0)
+                  (fx> (at m5sm 2) 0) (fx> (at m5rot 2) 0))))
+    (vec ok r5 r8 r14 r16 r17 p64 m5sm m5rot)))
 
 ;; Kernel 2: AOSA1 decode + v1 check + exact SHA-256 digest verification.
 (def- k-aosa1 ((w str) (exp-dig str) (i i64) (n i64) (acc i64)) -> i64
@@ -598,7 +665,9 @@
         (print (cat (fmt-metric "stage1_ram_2m_e2e_ms" (at m9 0) (at m9 1) 1000000 15 1) ","))
         (print (cat (fmt-metric "os_init_launch_us" (at m10 0) (at m10 1) 1000 40 50) ","))
         (print (cat (fmt-metric "os_init_64svc_plan_us" (at (at ex 6) 0) (at (at ex 6) 1) 1000 40 20) ","))
-        (print (fmt-metric "boot_commit_c2_c6_us" (at m11 0) (at m11 1) 1000 40 50))
+        (print (cat (fmt-metric "boot_commit_c2_c6_us" (at m11 0) (at m11 1) 1000 40 50) ","))
+        (print (cat (fmt-metric "m5_sm_16roots_ns" (at (at ex 7) 0) (at (at ex 7) 1) 1 60 10000) ","))
+        (print (fmt-metric "m5_aospr1_verify_us" (at (at ex 8) 0) (at (at ex 8) 1) 1000 30 2))
         (print "  }")
         (print "}")
         0))))
