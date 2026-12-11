@@ -91,13 +91,14 @@ this.drain();
 enqueue(r) { this.queue.push(r); if (!this.sched) { this.sched = 1; queueMicrotask(() => { this.sched = 0; this.drain(); }); } }
 drain(c) {
 while (this.ready() && !this.busy && (this.cancelQ.length || (!c && this.queue.length))) {
-const b = this.cancelQ.length ? this.cancelQ.splice(0) : this.queue.splice(0, 64);
+let n = 0; while (n < 64 && n < this.queue.length && this.queue[n].kind !== 19) n++;
+const b = this.cancelQ.length ? this.cancelQ.splice(0) : this.queue.splice(0, n || 1);
 this.guard(() => this.turn(b, null)); for (const r of b) r.done?.();
 }
 }
 live(r) {
 if (r.kind === 1 || r.kind === 7 || r.kind === 8) return true;
-if (r.kind === 9) return r.arg3 === this.call("committed_code_epoch");
+if (r.kind === 9 || r.kind === 19) return r.arg3 === this.call("committed_code_epoch");
 if (r.arg3 !== this.epoch() || !this.node(r.target)) return false;
 const n = r.nat, h = this.bound(r.target, r.kind);
 return n ? n.mount === r.snap[0] && n.bind === r.snap[1] && h && r.handler === h : r.handler === h && (h || r.kind === 6);
@@ -110,6 +111,10 @@ const vp = this.rec.vp = { wQ4: Math.round((m?.clientWidth || v?.width || w.inne
 this.enqueue({ kind: 1, arg0: cl(Math.round((w.devicePixelRatio || 1) * 16), 16, 128), arg1: vp.wQ4, arg2: vp.hQ4, aux: this.envGen });
 }
 navPop(done) { this.enqueue({ kind: 7, arg1: Math.max(0, this.rec.committed.stack.length - 1), arg3: this.epoch(), done }); }
+lifecycle(k) {
+if (!this.ready() || !this.hasTree || (k | 0) !== k || k < 0 || k > 4) return false;
+this.enqueue({ kind: 19, arg0: k, arg3: this.call("committed_code_epoch") }); return true;
+}
 modalChanged(a, b) { this.modal?.changed(a, b); }
 native(id, nat, m, code, a1, a2, s, ev) {
 const str = String(s ?? "");

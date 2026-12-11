@@ -35,7 +35,7 @@ static int send_event(AmIosHost *h, uint8_t kind, uint32_t node,
 static const ShadowNode *event_node(AmIosHost *h, uint32_t id, uint8_t ev,
                                     uint32_t handler, uint32_t epoch) {
   if (!h || epoch != h->committed_view_epoch ||
-      !am_profile_event_admitted(h->profile, ev))
+      ev > AM_EV_KIND_MAX_UI || !am_profile_event_admitted(h->profile, ev))
     return NULL;
   const ShadowNode *n = node_find_c(&h->live, id);
   return n && n->handlers[ev] == handler ? n : NULL;
@@ -286,6 +286,15 @@ int am_ios_host_send_deep_link(AmIosHost *h, const uint8_t *route_utf8,
   uint32_t cep = h->app ? h->app->committed_code_epoch : 0U;
   return send_event(h, AM_EV_DEEP_LINK, 0, 0, ts, 0, 0, 0, am_u32_to_i32(cep),
                     0, 0, route_utf8, route_len);
+}
+
+int am_ios_host_send_lifecycle(AmIosHost *h, uint32_t kind, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  if (kind > (uint32_t)AM_LIFECYCLE_THEME_DARK) return AM_ERR_INVALID;
+  uint32_t cep = h->app ? h->app->committed_code_epoch : 0U;
+  return send_event(h, AM_EV_LIFECYCLE, 0, 0, ts, (int64_t)kind, 0, 0,
+                    am_u32_to_i32(cep), 0, 0, NULL, 0);
 }
 
 static void dl_evict_stale(AmIosHost *h) {

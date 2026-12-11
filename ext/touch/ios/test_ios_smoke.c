@@ -623,8 +623,21 @@ static void test_compact_slab_tiers(AmMockUIKit *m, const char *counter_path,
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "ios feed pulse viewport");
   need(m->root_id != 0, "ios feed pulse mounted");
+  /* Wave 26D: am_ios_host_send_lifecycle rejects invalid code 5 and works under UI_V1. */
+  need(am_ios_host_send_lifecycle(h, 5U, 100U) == AM_ERR_INVALID, "ios lifecycle invalid code rejected");
   am_ios_host_destroy(h);
-  puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + fail-closed");
+  /* UI_V1 lifecycle delivery smoke */
+  am_mock_uikit_init(m);
+  n = read_file(counter_path, bc, sizeof(bc));
+  AmIosHost *hu = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NONE, &o, m, &AM_SLAB_COMPACT);
+  need(hu != NULL, "ios ui_v1 host create");
+  need(am_ios_host_load_bytecode(hu, bc, n) == AM_OK, "ios ui_v1 load counter");
+  need(am_ios_host_send_viewport(hu, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK, "ios ui_v1 viewport");
+  need(am_ios_host_send_lifecycle(hu, AM_LIFECYCLE_BACKGROUND, 2) == AM_OK, "ios ui_v1 lifecycle background ok");
+  need(am_ios_host_send_lifecycle(hu, AM_LIFECYCLE_THEME_DARK, 3) == AM_OK, "ios ui_v1 lifecycle theme_dark ok");
+  need(am_ios_host_send_lifecycle(hu, 5U, 4) == AM_ERR_INVALID, "ios ui_v1 lifecycle out-of-range rejected");
+  am_ios_host_destroy(hu);
+  puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + fail-closed");
 }
 
 int main(int argc, char **argv) {
