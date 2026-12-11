@@ -602,9 +602,9 @@ static void test_profile_full(void) {
             'I','C','C','_','P','R','O','F','I','L','E',0,1,1
         };
         static const uint8_t xmp_hdr[29] = "http://ns.adobe.com/xap/1.0/";
-        static const uint8_t xmp_body[13] = "<x:xmpmeta/>";
+        static const uint8_t xmp_body[12] = {'<','x',':','x','m','p','m','e','t','a','/','>'};
         size_t icc_seg = 2u + 2u + 14u + 16u;
-        size_t xmp_seg = 2u + 2u + 29u + 13u;
+        size_t xmp_seg = 2u + 2u + 29u + 12u;
         uint8_t *j3 = (uint8_t *)malloc(o6_len + icc_seg + xmp_seg);
         CHECK(j3 != NULL);
         size_t p3 = 0u;
@@ -612,9 +612,9 @@ static void test_profile_full(void) {
         j3[p3++] = 0xFFu; j3[p3++] = 0xE2u; j3[p3++] = 0u; j3[p3++] = (uint8_t)(2u + 14u + 16u);
         memcpy(j3 + p3, icc_hdr, 14u); p3 += 14u;
         memset(j3 + p3, 0x41, 16u); p3 += 16u;
-        j3[p3++] = 0xFFu; j3[p3++] = 0xE1u; j3[p3++] = 0u; j3[p3++] = (uint8_t)(2u + 29u + 13u);
+        j3[p3++] = 0xFFu; j3[p3++] = 0xE1u; j3[p3++] = 0u; j3[p3++] = (uint8_t)(2u + 29u + 12u);
         memcpy(j3 + p3, xmp_hdr, 29u); p3 += 29u;
-        memcpy(j3 + p3, xmp_body, 13u); p3 += 13u;
+        memcpy(j3 + p3, xmp_body, 12u); p3 += 12u;
         memcpy(j3 + p3, o6 + 2u, o6_len - 2u);
         size_t j3_len = p3 + (o6_len - 2u);
 
@@ -634,7 +634,7 @@ static void test_profile_full(void) {
         CHECK(amm_extract_meta(j3, j3_len, &m3) == AMM_OK);
         CHECK(m3.icc_data != NULL && m3.icc_len == 16u);
         CHECK(m3.exif_data != NULL && m3.exif_len == 26u);
-        CHECK(m3.xmp_data != NULL && m3.xmp_len == 13u);
+        CHECK(m3.xmp_data != NULL && m3.xmp_len == 12u);
         amm_meta_free(&m3);
         free(j3);
 #endif
