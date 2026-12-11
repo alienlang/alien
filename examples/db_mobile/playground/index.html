@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
   <title>AlienDB Mobile Playground (Wasm32 + OPFS)</title>
   <link rel="stylesheet" href="./playground.css">
 </head>
@@ -46,6 +46,12 @@
       </div>
     </section>
 
+    <noscript>
+      <div class="noscript-banner" role="alert">
+        JavaScript and WebAssembly are required to run the AlienDB Mobile Interactive Playground. Serve this directory over HTTP(S) in a modern browser.
+      </div>
+    </noscript>
+
     <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
     <main class="pg-grid">
@@ -57,27 +63,27 @@
             <h2 id="p1-heading">Instant Keystroke BM25 Search</h2>
           </div>
           <div class="head-actions">
-            <button type="button" id="btn-scale-10k" class="btn btn-accent">Seed 10,000 Docs</button>
+            <button type="button" id="btn-scale-10k" class="btn btn-accent" disabled>Seed 10,000 Docs</button>
           </div>
         </div>
         <p class="card-desc">Every keystroke runs live <code>pref12</code> prefix + BM25 search inside <code>profile_full.wasm</code>.</p>
 
         <div class="search-row">
           <label class="sr-only" for="search-input">Search catalog</label>
-          <input id="search-input" class="text-input" type="search" value="al" placeholder="Type to search (e.g. al, wasm, sync, encrypt, vector)..." autocomplete="off" spellcheck="false">
+          <input id="search-input" class="text-input" type="search" value="al" placeholder="Type to search (e.g. al, wasm, sync, encrypt, vector)..." autocomplete="off" spellcheck="false" disabled>
         </div>
 
         <div class="chip-row" role="group" aria-label="Sample search queries">
-          <button type="button" class="chip active" data-query="al">al</button>
-          <button type="button" class="chip" data-query="wasm">wasm</button>
-          <button type="button" class="chip" data-query="sync">sync</button>
-          <button type="button" class="chip" data-query="encrypt">encrypt</button>
-          <button type="button" class="chip" data-query="vector">vector</button>
+          <button type="button" class="chip active" data-query="al" disabled>al</button>
+          <button type="button" class="chip" data-query="wasm" disabled>wasm</button>
+          <button type="button" class="chip" data-query="sync" disabled>sync</button>
+          <button type="button" class="chip" data-query="encrypt" disabled>encrypt</button>
+          <button type="button" class="chip" data-query="vector" disabled>vector</button>
         </div>
 
         <div class="metric-bar" aria-live="polite">
           <span>Query: <strong id="p1-query-echo">"al"</strong></span>
-          <span>Hits: <strong id="p1-hit-count">0</strong></span>
+          <span>Top-k: <strong id="p1-hit-count">0</strong></span>
           <span>Latency: <strong id="p1-latency" class="mono">--</strong></span>
         </div>
 
@@ -99,19 +105,19 @@
 
         <div class="search-row">
           <label class="sr-only" for="hybrid-input">Semantic or hybrid query</label>
-          <input id="hybrid-input" class="text-input" type="search" value="offline encrypted sync" placeholder="Enter semantic query..." autocomplete="off" spellcheck="false">
+          <input id="hybrid-input" class="text-input" type="search" value="offline encrypted sync" placeholder="Enter semantic query..." autocomplete="off" spellcheck="false" disabled>
         </div>
 
         <div class="mode-toggle" role="group" aria-label="Search ranking mode">
-          <button type="button" class="btn mode-btn" data-mode="bm25">BM25 Only</button>
-          <button type="button" class="btn mode-btn" data-mode="vector">Vector ANN (HNSW)</button>
-          <button type="button" class="btn mode-btn active" data-mode="hybrid">Hybrid RRF</button>
+          <button type="button" class="btn mode-btn" data-mode="bm25" disabled>BM25 Only</button>
+          <button type="button" class="btn mode-btn" data-mode="vector" disabled>Vector ANN (HNSW)</button>
+          <button type="button" class="btn mode-btn active" data-mode="hybrid" disabled>Hybrid RRF</button>
         </div>
 
         <div class="chip-row" role="group" aria-label="Semantic presets">
-          <button type="button" class="chip hybrid-chip" data-hquery="offline encrypted sync">offline encrypted sync</button>
-          <button type="button" class="chip hybrid-chip" data-hquery="fast semantic vector index">semantic vector index</button>
-          <button type="button" class="chip hybrid-chip" data-hquery="compact wasm opfs storage">compact wasm storage</button>
+          <button type="button" class="chip hybrid-chip" data-hquery="offline encrypted sync" disabled>offline encrypted sync</button>
+          <button type="button" class="chip hybrid-chip" data-hquery="fast semantic vector index" disabled>semantic vector index</button>
+          <button type="button" class="chip hybrid-chip" data-hquery="compact wasm opfs storage" disabled>compact wasm storage</button>
         </div>
 
         <div class="metric-bar" aria-live="polite">
@@ -133,11 +139,12 @@
           </div>
           <div class="head-actions">
             <label class="inline-toggle" for="offline-toggle">
-              <input id="offline-toggle" type="checkbox" checked>
+              <input id="offline-toggle" type="checkbox" checked disabled>
               <span class="toggle-track" aria-hidden="true"></span>
               <span>Offline Edits</span>
             </label>
-            <button type="button" id="btn-sync-replicas" class="btn btn-primary">Sync Replicas (ADMC v1)</button>
+            <button type="button" id="btn-sync-replicas" class="btn btn-primary" disabled>Sync Replicas (ADMC v1)</button>
+            <button type="button" id="btn-reset-playground" class="btn btn-danger" disabled>Reset Data</button>
           </div>
         </div>
         <p class="card-desc">Edit notes independently on Replica A and Replica B, then run live cell-level CRDT Merkle reconciliation.</p>
@@ -157,10 +164,10 @@
             </div>
             <form id="form-rep-a" class="replica-form">
               <label class="sr-only" for="rep-a-title">Replica A note title</label>
-              <input id="rep-a-title" class="text-input" type="text" placeholder="Note title on Replica A..." maxlength="120" required>
+              <input id="rep-a-title" class="text-input" type="text" placeholder="Note title on Replica A (max 256 UTF-8 B)..." maxlength="120" required disabled>
               <label class="sr-only" for="rep-a-body">Replica A note text</label>
-              <input id="rep-a-body" class="text-input" type="text" placeholder="Short note details..." maxlength="200">
-              <button type="submit" class="btn btn-secondary">Write to Replica A</button>
+              <input id="rep-a-body" class="text-input" type="text" placeholder="Short note details (max 512 UTF-8 B)..." maxlength="200" disabled>
+              <button type="submit" id="btn-rep-a-submit" class="btn btn-secondary" disabled>Write to Replica A</button>
             </form>
             <ul id="rep-a-list" class="note-list" aria-live="polite"></ul>
           </div>
@@ -172,10 +179,10 @@
             </div>
             <form id="form-rep-b" class="replica-form">
               <label class="sr-only" for="rep-b-title">Replica B note title</label>
-              <input id="rep-b-title" class="text-input" type="text" placeholder="Note title on Replica B..." maxlength="120" required>
+              <input id="rep-b-title" class="text-input" type="text" placeholder="Note title on Replica B (max 256 UTF-8 B)..." maxlength="120" required disabled>
               <label class="sr-only" for="rep-b-body">Replica B note text</label>
-              <input id="rep-b-body" class="text-input" type="text" placeholder="Short note details..." maxlength="200">
-              <button type="submit" class="btn btn-secondary">Write to Replica B</button>
+              <input id="rep-b-body" class="text-input" type="text" placeholder="Short note details (max 512 UTF-8 B)..." maxlength="200" disabled>
+              <button type="submit" id="btn-rep-b-submit" class="btn btn-secondary" disabled>Write to Replica B</button>
             </form>
             <ul id="rep-b-list" class="note-list" aria-live="polite"></ul>
           </div>
@@ -191,21 +198,21 @@
           </div>
           <span id="p4-module-badge" class="pill pill-info">0 B Loaded</span>
         </div>
-        <p class="card-desc">Pay-as-you-go XChaCha20-Poly1305 encryption: <code>profile_seal.wasm</code> is lazy-loaded only when enabled.</p>
+        <p class="card-desc">Ephemeral demo-only XChaCha20-Poly1305 encryption: <code>profile_seal.wasm</code> is lazy-loaded only when enabled, using random in-memory session keys wiped on OFF or close (never enter real secrets).</p>
 
         <label class="seal-switch" for="seal-toggle">
-          <input id="seal-toggle" type="checkbox">
+          <input id="seal-toggle" type="checkbox" disabled>
           <span class="toggle-track" aria-hidden="true"></span>
-          <span class="seal-switch-label">Enable ADME v1 Seal (Lazy-Load profile_seal.wasm)</span>
+          <span class="seal-switch-label">Enable ADME v1 Ephemeral Seal Demo (Lazy-Load profile_seal.wasm)</span>
         </label>
 
         <div id="seal-controls" class="seal-panel" hidden>
           <form id="seal-form" class="seal-form">
-            <label class="sr-only" for="seal-secret-input">Secret record text</label>
-            <input id="seal-secret-input" class="text-input" type="text" value="Top-secret local-first medical note #42" maxlength="160">
+            <label class="sr-only" for="seal-secret-input">Ephemeral demo text (never persisted)</label>
+            <input id="seal-secret-input" class="text-input" type="text" value="Demo encrypted sample payload #42 (ephemeral in-memory)" placeholder="Demo text only (in-memory, never persisted)..." maxlength="160" disabled>
             <div class="seal-btn-row">
-              <button type="submit" class="btn btn-primary">Write &amp; Seal Record</button>
-              <button type="button" id="btn-tamper-test" class="btn btn-danger">Test Tamper Rejection</button>
+              <button type="submit" id="btn-seal-write" class="btn btn-primary" disabled>Write &amp; Seal Demo Record</button>
+              <button type="button" id="btn-tamper-test" class="btn btn-danger" disabled>Test Tamper Rejection</button>
             </div>
           </form>
 
@@ -249,9 +256,9 @@
             <span class="panel-tag">Panel 5</span>
             <h2 id="p5-heading">Wasm Footprint &amp; Device Latency Scorecard</h2>
           </div>
-          <button type="button" id="btn-run-bench" class="btn btn-accent">Run Live Bench</button>
+          <button type="button" id="btn-run-bench" class="btn btn-accent" disabled>Run Live Bench</button>
         </div>
-        <p class="card-desc">Verified <code>gzip -9</code> Wasm32 footprints vs <code>sql.js</code> (328.5 KiB) plus live timings from this device.</p>
+        <p class="card-desc">Verified <code>gzip -9</code> Wasm32 footprints vs <code>sql.js</code> (from checked-in benchmark records) plus live timings from this device.</p>
 
         <h3 class="sub-heading">Wasm32 Bundle Footprint (gzip -9)</h3>
         <div id="footprint-bars" class="bar-list" aria-live="polite"></div>

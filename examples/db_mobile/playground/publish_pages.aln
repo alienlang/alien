@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/publish_pages.aln -- Reproducible GitHub Pages verifier for /db-mobile/.
-;;; Runs build_playground.aln into --out-dir (default build/db-mobile-pages) unless --check-only is set,
-;;; enforcing strict offline CSP, zero external URLs, non-symlink regular files, exact SHA-256 digests
-;;; in playground_manifest.json, and Wasm32 magic header (\0asm\x01\0\0\0) on every deployed module.
+;;; Runs build_playground.aln into --out-dir unless --check-only is set, enforcing the exact 11-file regular-file
+;;; inventory, strict ^[a-z0-9_.-]+$ filenames, zero symlinks/subdirs, parsed meta CSP without frame-ancestors,
+;;; zero inline scripts/styles/on*= handlers, zero external URLs, exact SHA-256 digests, and Wasm32 magic headers.
 
 (import cli :as cli)
 (import json :as json)
@@ -27,6 +27,22 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "db_mobile publish_pages: " msg))))
 
+;; Return the exact 8 required offline static text asset filenames.
+(def- required-assets () -> (list str)
+  (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
+        "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"))
+
+;; Return the exact 2 required module key -> filename pairs.
+(def- required-modules () -> (list (pair str str))
+  (list (cons "profile_full" "profile_full.wasm")
+        (cons "profile_seal" "profile_seal.wasm")))
+
+;; Return the exact 11 filenames permitted inside the deployed bundle directory.
+(def- expected-inventory () -> (list str)
+  (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
+        "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
+        "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
+
 ;; Convert raw 32-byte SHA-256 string to 64-char lowercase hex.
 (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
   (if (fx>= i n)
@@ -42,7 +58,7 @@
   (let ((h (sha256 raw)))
     (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
 
-;; Lowercase ASCII copy of string s.
+;; Lowercase ASCII copy of string src.
 (def- ascii-lower-loop ((src str) (i i64) (n i64) (sb any)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
@@ -54,12 +70,94 @@
 (def- ascii-lower ((src str)) -> str
   (ascii-lower-loop src 0 (len src) (strbuf-new (len src))))
 
-;; Verify path exists as a regular non-symlink file.
-(def- verify-regular-file ((fp str) (label str)) -> bool (!fs-ro)
-  (need (and (sh/file-p fp) (not (sh/symlink-p fp)))
-        (cat "missing or symlinked file: " label)))
+;; Check whether byte c matches [a-z0-9_.-].
+(def- safe-fname-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 46) (fx= c 45)))
 
-;; Reject any forbidden external URL or CDN pattern inside text asset lo.
+;; Verify every byte of s[i..n) satisfies safe-fname-byte-p.
+(def- safe-fname-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((safe-fname-byte-p (byte s i)) (safe-fname-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Validate filename matches ^[a-z0-9_.-]+$ with no leading dot or ".." traversal.
+(def- valid-bundle-filename-p ((name str)) -> bool
+  (and (fx> (len name) 0)
+       (not (fx= (byte name 0) 46))
+       (not (s/contains name ".."))
+       (safe-fname-loop name 0 (len name))))
+
+;; Check membership of string x in list xs.
+(def- str-member-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-member-p x (cdr xs)))))
+
+;; Walk every prefix of absolute path p[pos..n) and reject any existing symlink component.
+(def- reject-symlink-prefix-loop ((p str) (pos i64) (n i64)) -> bool !fs-ro
+  (if (fx>= pos n)
+    t
+    (let* ((sl (bytes-find-byte p pos 47))
+           (end (if (fx< sl 0) n sl))
+           (nxt (if (fx< sl 0) n (fx+ sl 1)))
+           (pref (if (fx> end 0) (sub p 0 end) "/"))
+           (st (sys-lstat pref)))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+        (error (cat "db_mobile publish_pages: symlink component forbidden in path: " pref))
+        (reject-symlink-prefix-loop p nxt n)))))
+
+;; Verify output directory exists as a regular non-symlink directory with no symlinked ancestors.
+(def- verify-out-dir ((raw-out str)) -> str !fs-ro
+  (let ((abs-out (sh/abs-path raw-out)))
+    (need (and (stringp abs-out) (fx> (len abs-out) 1)) (cat "invalid output directory: " raw-out))
+    (reject-symlink-prefix-loop abs-out 1 (len abs-out))
+    (let ((st (sys-lstat abs-out)))
+      (need (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))
+            (cat "output path is missing or not a regular directory: " abs-out)))
+    abs-out))
+
+;; Verify path exists strictly as a regular non-symlink file via sys-lstat (S_IFREG).
+(def- verify-regular-file ((fp str) (label str)) -> bool !fs-ro
+  (let ((st (sys-lstat fp)))
+    (need (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+          (cat "missing, symlinked, or non-regular file: " label))))
+
+;; Verify every non-dot entry in sys-readdir matches ^[a-z0-9_.-]+$, is in expected-inventory, and is S_IFREG.
+(def- check-dir-entries-loop ((out-dir str) (ents (list str)) (exp (list str)) (cnt i64)) -> i64 !fs-ro
+  (if (null ents)
+    cnt
+    (let ((e (car ents)))
+      (if (or (equal e ".") (equal e ".."))
+        (check-dir-entries-loop out-dir (cdr ents) exp cnt)
+        (progn
+          (need (valid-bundle-filename-p e) (cat "invalid filename in bundle: " e))
+          (need (str-member-p e exp) (cat "stray file or directory in bundle: " e))
+          (verify-regular-file (sh/path-join out-dir e) e)
+          (check-dir-entries-loop out-dir (cdr ents) exp (fx+ cnt 1)))))))
+
+;; Verify every expected filename is present in the directory listing.
+(def- check-all-expected-present ((ents (list str)) (exp (list str))) -> bool
+  (if (null exp)
+    t
+    (progn
+      (need (str-member-p (car exp) ents) (cat "missing required bundle file: " (car exp)))
+      (check-all-expected-present ents (cdr exp)))))
+
+;; Enforce exact 11-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
+(def- verify-exact-inventory ((out-dir str)) -> bool !fs-ro
+  (let* ((ents (sys-readdir out-dir))
+         (exp (expected-inventory)))
+    (need (not (null ents)) (cat "cannot read directory: " out-dir))
+    (let ((n (check-dir-entries-loop out-dir ents exp 0)))
+      (check-all-expected-present ents exp)
+      (need (fx= n 11) (cat "expected exact 11 bundle files, found " (str n)))
+      t)))
+
+;; Reject any forbidden external URL or CDN pattern inside lowercased text asset lo.
 (def- reject-needles ((lo str) (needles (list str)) (label str)) -> bool
   (if (null needles)
     t
@@ -67,23 +165,165 @@
       (need (not (s/contains lo nd)) (cat "forbidden external pattern '" nd "' in " label))
       (reject-needles lo (cdr needles) label))))
 
-;; Verify strict offline CSP directives and zero inline styles/scripts in index.html.
-(def- verify-csp ((html str)) -> bool
-  (let ((lo (ascii-lower html)))
-    (need (s/contains lo "content-security-policy") "missing CSP meta tag in index.html")
-    (need (s/contains lo "default-src 'none'") "missing default-src 'none'")
-    (need (s/contains lo "script-src 'self' 'wasm-unsafe-eval'") "missing script-src 'self' 'wasm-unsafe-eval'")
-    (need (s/contains lo "style-src 'self'") "missing style-src 'self'")
-    (need (s/contains lo "connect-src 'self'") "missing connect-src 'self'")
-    (need (s/contains lo "worker-src 'self'") "missing worker-src 'self'")
-    (need (s/contains lo "base-uri 'none'") "missing base-uri 'none'")
-    (need (s/contains lo "frame-ancestors 'none'") "missing frame-ancestors 'none'")
-    (need (not (s/contains lo "<style")) "inline <style> tag forbidden under strict CSP")
-    (need (not (s/contains lo "style=\"")) "inline style attribute forbidden under strict CSP")
-    t))
+;; Check whether byte c is ASCII whitespace (space, tab, LF, CR).
+(def- ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
 
-;; Verify a text asset contains zero external URLs or CDN references (plus CSP on index.html).
-(def- verify-text-offline ((out-dir str) (fname str) (raw str)) -> bool
+;; Check whether byte c is an ASCII lowercase letter [a-z].
+(def- lower-alpha-p ((c i64)) -> bool
+  (and (fx>= c 97) (fx<= c 122)))
+
+;; Collapse runs of ASCII whitespace in s[i..n) into single spaces, trimming ends.
+(def- norm-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb any)) -> str
+  (if (fx>= i n)
+    (s/trim (strbuf-to-str sb))
+    (let ((c (byte s i)))
+      (if (ws-byte-p c)
+        (norm-ws-loop s (fx+ i 1) n t (if in-ws sb (strbuf-push-byte! sb 32)))
+        (norm-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb c))))))
+
+;; Normalize internal whitespace in s.
+(def- norm-ws ((s str)) -> str
+  (norm-ws-loop (s/trim s) 0 (len (s/trim s)) nil (strbuf-new (len s))))
+
+;; Extract an HTML attribute value (quoted with " or ') from tag string tag-raw using lowercased tag-lo, or "".
+(def- extract-html-attr ((tag-raw str) (tag-lo str) (attr-name str)) -> str
+  (let* ((needle (cat " " attr-name "="))
+         (idx (string-find tag-lo needle 0)))
+    (if (fx< idx 0)
+      ""
+      (let ((val-start (fx+ idx (len needle))))
+        (if (fx>= val-start (len tag-raw))
+          ""
+          (let ((q (byte tag-raw val-start)))
+            (if (or (fx= q 34) (fx= q 39))
+              (let ((close-i (bytes-find-byte tag-raw (fx+ val-start 1) q)))
+                (if (fx< close-i 0) "" (sub tag-raw (fx+ val-start 1) close-i)))
+              "")))))))
+
+;; Collect all <meta ...> CSP content values from html into acc.
+(def- find-csp-metas-loop ((html str) (lo str) (pos i64) (acc (list str))) -> (list str)
+  (let ((m (string-find lo "<meta" pos)))
+    (if (fx< m 0)
+      acc
+      (let ((gt (bytes-find-byte lo m 62)))
+        (if (fx< gt 0)
+          (error "db_mobile publish_pages: unclosed <meta> tag in index.html")
+          (let* ((tag-raw (sub html m (fx+ gt 1)))
+                 (tag-lo (sub lo m (fx+ gt 1)))
+                 (heq (extract-html-attr tag-raw tag-lo "http-equiv"))
+                 (acc2 (if (equal (ascii-lower (s/trim heq)) "content-security-policy")
+                         (let ((cv (extract-html-attr tag-raw tag-lo "content")))
+                           (need (fx> (len (s/trim cv)) 0)
+                                 "CSP <meta> tag missing non-empty content attribute")
+                           (cons cv acc))
+                         acc)))
+            (find-csp-metas-loop html lo (fx+ gt 1) acc2)))))))
+
+;; Parse semicolon-separated CSP directives into a map of name -> normalized value, rejecting duplicates.
+(def- parse-csp-directives ((parts (list str)) (acc (map str str))) -> (map str str)
+  (if (null parts)
+    acc
+    (let ((item (norm-ws (car parts))))
+      (if (equal item "")
+        (parse-csp-directives (cdr parts) acc)
+        (let* ((sp (bytes-find-byte item 0 32))
+               (_ok (need (fx> sp 0) (cat "malformed CSP directive: " item)))
+               (dname (ascii-lower (sub item 0 sp)))
+               (dval (s/trim (sub item (fx+ sp 1) (len item)))))
+          (need (not (has acc dname)) (cat "duplicate CSP directive: " dname))
+          (parse-csp-directives (cdr parts) (put acc dname dval)))))))
+
+;; Scan tag-lo[i..n) for forbidden inline event handlers (on[a-z]+=) or style= attributes.
+(def- check-tag-attrs-loop ((tag-lo str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (ws-byte-p (byte tag-lo i)))
+     (check-tag-attrs-loop tag-lo (fx+ i 1) n))
+    (t
+     (let ((j (skip-ws tag-lo (fx+ i 1) n)))
+       (cond
+         ((fx>= j n) t)
+         ((and (fx<= (fx+ j 6) n) (string-eq-at tag-lo j "style"))
+          (let ((k (skip-ws tag-lo (fx+ j 5) n)))
+            (need (not (and (fx< k n) (fx= (byte tag-lo k) 61)))
+                  "inline style= attribute forbidden under strict CSP")
+            (check-tag-attrs-loop tag-lo j n)))
+         ((and (fx<= (fx+ j 4) n) (string-eq-at tag-lo j "on") (lower-alpha-p (byte tag-lo (fx+ j 2))))
+          (let* ((k1 (skip-alpha tag-lo (fx+ j 2) n))
+                 (k2 (skip-ws tag-lo k1 n)))
+            (need (not (and (fx< k2 n) (fx= (byte tag-lo k2) 61)))
+                  (cat "inline event handler attribute forbidden under strict CSP: " (sub tag-lo j k1)))
+            (check-tag-attrs-loop tag-lo k1 n)))
+         (t (check-tag-attrs-loop tag-lo j n)))))))
+
+;; Advance index past ASCII whitespace bytes.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+;; Advance index past ASCII lowercase letters [a-z].
+(def- skip-alpha ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (lower-alpha-p (byte s i))) (skip-alpha s (fx+ i 1) n) i))
+
+;; Scan all HTML tags in lo for style= and on*= attributes.
+(def- verify-html-tags-loop ((lo str) (pos i64)) -> bool
+  (let ((lt (bytes-find-byte lo pos 60)))
+    (if (fx< lt 0)
+      t
+      (let ((gt (bytes-find-byte lo lt 62)))
+        (if (fx< gt 0)
+          (error "db_mobile publish_pages: unclosed HTML tag in index.html")
+          (progn
+            (check-tag-attrs-loop (sub lo lt gt) 0 (fx- gt lt))
+            (verify-html-tags-loop lo (fx+ gt 1))))))))
+
+;; Verify every <script ...>...</script> in html uses a local ./ src and has an empty body.
+(def- verify-scripts-loop ((html str) (lo str) (pos i64)) -> bool
+  (let ((sc (string-find lo "<script" pos)))
+    (if (fx< sc 0)
+      t
+      (let* ((gt (bytes-find-byte lo sc 62))
+             (_ok1 (need (fx> gt sc) "unclosed <script> opening tag"))
+             (tag-raw (sub html sc (fx+ gt 1)))
+             (tag-lo (sub lo sc (fx+ gt 1)))
+             (src-val (extract-html-attr tag-raw tag-lo "src"))
+             (_ok2 (need (and (s/starts-with src-val "./")
+                              (valid-bundle-filename-p (sub src-val 2 (len src-val))))
+                         "every <script> tag must reference a local ./ bundle file"))
+             (end-sc (string-find lo "</script>" (fx+ gt 1)))
+             (_ok3 (need (fx> end-sc gt) "unclosed </script> tag"))
+             (body (s/trim (sub html (fx+ gt 1) end-sc))))
+        (need (equal body "") "inline <script> body forbidden under strict CSP")
+        (verify-scripts-loop html lo (fx+ end-sc 9))))))
+
+;; Parse and validate exact <meta http-equiv="Content-Security-Policy" content="..."> and HTML hygiene.
+(def- verify-csp ((html str)) -> bool
+  (let* ((lo (ascii-lower html))
+         (metas (find-csp-metas-loop html lo 0 nil)))
+    (need (fx= (len metas) 1) "index.html must contain exactly one Content-Security-Policy <meta> tag")
+    (let* ((csp-raw (car metas))
+           (csp-lo (ascii-lower csp-raw)))
+      (reject-needles csp-lo (list "'unsafe-inline'" "'unsafe-eval'" "*" "blob:" "data:") "index.html CSP")
+      (let ((dirs (parse-csp-directives (s/split-str csp-raw ";") (make-map))))
+        (need (not (has dirs "frame-ancestors"))
+              "frame-ancestors is ignored in <meta> CSP (enforce via HTTP header only)")
+        (need (fx= (len (map-keys dirs)) 8) "unexpected CSP directive count in index.html")
+        (need (equal (get-or dirs "default-src" "") "'none'") "CSP default-src must be 'none'")
+        (need (equal (get-or dirs "script-src" "") "'self' 'wasm-unsafe-eval'")
+              "CSP script-src must be 'self' 'wasm-unsafe-eval'")
+        (need (equal (get-or dirs "style-src" "") "'self'") "CSP style-src must be 'self'")
+        (need (equal (get-or dirs "img-src" "") "'self'") "CSP img-src must be 'self'")
+        (need (equal (get-or dirs "connect-src" "") "'self'") "CSP connect-src must be 'self'")
+        (need (equal (get-or dirs "worker-src" "") "'self'") "CSP worker-src must be 'self'")
+        (need (equal (get-or dirs "base-uri" "") "'none'") "CSP base-uri must be 'none'")
+        (need (equal (get-or dirs "form-action" "") "'none'") "CSP form-action must be 'none'")
+        (need (not (s/contains lo "<style")) "inline <style> tag forbidden under strict CSP")
+        (verify-html-tags-loop lo 0)
+        (verify-scripts-loop html lo 0)
+        t))))
+
+;; Verify a text asset contains zero external URLs or CDN references (plus parsed CSP on index.html).
+(def- verify-text-offline ((fname str) (raw str)) -> bool
   (let ((lo (ascii-lower raw)))
     (reject-needles lo
                     (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis"
@@ -92,7 +332,8 @@
     (if (equal fname "index.html") (verify-csp raw) t)))
 
 ;; Verify Wasm32 magic header (\0asm\x01\0\0\0), regular file status, byte size, and SHA-256 digest.
-(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool (!fs-ro)
+(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool !fs-ro
+  (need (valid-bundle-filename-p fname) (cat "invalid wasm filename: " fname))
   (let ((fp (sh/path-join out-dir fname)))
     (verify-regular-file fp fname)
     (let ((raw (read-file fp)))
@@ -106,11 +347,12 @@
             (cat "invalid wasm32 magic header in " fname))
       t)))
 
-;; Verify all static text assets listed in playground_manifest.json.
-(def- verify-assets ((out-dir str) (ks (list str)) (assets any)) -> i64 (!fs-ro)
-  (if (null ks)
+;; Verify exact required asset entries in manifest against deployed files.
+(def- verify-assets-loop ((out-dir str) (req (list str)) (assets any)) -> i64 !fs-ro
+  (if (null req)
     0
-    (let* ((k (car ks))
+    (let* ((k (car req))
+           (_has (need (and (mapp assets) (has assets k)) (cat "manifest missing required asset: " k)))
            (ent (get assets k))
            (exp-b (json/get-int ent "bytes" -1))
            (exp-s (json/get-str ent "sha256" ""))
@@ -119,20 +361,23 @@
       (let ((raw (read-file fp)))
         (need (fx= (len raw) exp-b) (cat "asset byte mismatch: " k))
         (need (equal (sha256-hex raw) exp-s) (cat "asset sha256 mismatch: " k))
-        (verify-text-offline out-dir k raw)
-        (fx+ 1 (verify-assets out-dir (cdr ks) assets))))))
+        (verify-text-offline k raw)
+        (fx+ 1 (verify-assets-loop out-dir (cdr req) assets))))))
 
-;; Verify all Wasm32 modules listed in playground_manifest.json.
-(def- verify-modules ((out-dir str) (ks (list str)) (mods any)) -> i64 (!fs-ro)
-  (if (null ks)
+;; Verify exact required Wasm32 module entries in manifest against deployed files.
+(def- verify-modules-loop ((out-dir str) (req (list (pair str str))) (mods any)) -> i64 !fs-ro
+  (if (null req)
     0
-    (let* ((k (car ks))
+    (let* ((k (car (car req)))
+           (exp-fname (cdr (car req)))
+           (_has (need (and (mapp mods) (has mods k)) (cat "manifest missing required module: " k)))
            (ent (get mods k))
            (fname (json/get-str ent "file" ""))
+           (_fn (need (equal fname exp-fname) (cat "module " k " must map to " exp-fname)))
            (exp-b (json/get-int ent "bytes" -1))
            (exp-s (json/get-str ent "sha256" "")))
       (verify-wasm-file out-dir fname exp-b exp-s)
-      (fx+ 1 (verify-modules out-dir (cdr ks) mods)))))
+      (fx+ 1 (verify-modules-loop out-dir (cdr req) mods)))))
 
 ;; Run build_playground.aln into out-dir when --check-only is not set.
 (def- run-build-step ((root str) (out-dir str)) -> bool (!io !exec !try)
@@ -146,7 +391,30 @@
     (need (fx= rc 0) (cat "build_playground failed:\n" (at r 2)))
     t))
 
-;; CLI entrypoint: optionally build bundle, then verify CSP, digests, offline purity, and Wasm32 magic.
+;; Verify manifest schema, exact module/asset sets, exact 11-file directory inventory, CSP, and Wasm32 magic.
+(def- verify-bundle ((out-dir str)) -> i64 (!io !fs-ro !try)
+  (let ((abs-out (verify-out-dir out-dir)))
+    (verify-exact-inventory abs-out)
+    (let ((mfp (sh/path-join abs-out "playground_manifest.json")))
+      (verify-regular-file mfp "playground_manifest.json")
+      (let* ((pr (json/parse (read-file mfp)))
+             (_ok (need (car pr) (cat "invalid playground_manifest.json: " (str (cdr pr)))))
+             (doc (cdr pr))
+             (_sc (need (equal (json/get-str doc "schema" "") "alien.db_mobile.playground.v1")
+                        "unexpected manifest schema"))
+             (mods (get doc "modules"))
+             (assets (get doc "assets"))
+             (_mk (need (and (mapp mods) (fx= (len (map-keys mods)) 2))
+                        "manifest modules must contain exact 2 entries"))
+             (_ak (need (and (mapp assets) (fx= (len (map-keys assets)) 8))
+                        "manifest assets must contain exact 8 entries"))
+             (nm (verify-modules-loop abs-out (required-modules) mods))
+             (na (verify-assets-loop abs-out (required-assets) assets)))
+        (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
+                    (str na) " offline CSP-clean assets (exact 11-file inventory) in " abs-out))
+        0))))
+
+;; CLI entrypoint: optionally build bundle, then run strict directory/manifest/CSP/Wasm verification.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (specs (publish-options))
@@ -168,19 +436,4 @@
                              raw-out))
                   (check-only (get opts "check-only")))
              (if (not check-only) (run-build-step root out-dir) t)
-             (let ((mfp (sh/path-join out-dir "playground_manifest.json")))
-               (verify-regular-file mfp "playground_manifest.json")
-               (let* ((pr (json/parse (read-file mfp)))
-                      (_ok (need (car pr) (cat "invalid playground_manifest.json: " (str (cdr pr)))))
-                      (doc (cdr pr))
-                      (_sc (need (equal (json/get-str doc "schema" "") "alien.db_mobile.playground.v1")
-                                 "unexpected manifest schema"))
-                      (mods (get doc "modules"))
-                      (assets (get doc "assets"))
-                      (nm (verify-modules out-dir (map-keys mods) mods))
-                      (na (verify-assets out-dir (map-keys assets) assets)))
-                 (need (fx>= nm 2) "expected profile_full.wasm and profile_seal.wasm modules")
-                 (need (fx>= na 8) "expected at least 8 offline CSP-clean web/SDK assets")
-                 (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
-                             (str na) " offline CSP-clean assets in " out-dir))
-                 0)))))))))
+             (verify-bundle out-dir))))))))
