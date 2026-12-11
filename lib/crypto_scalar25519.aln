@@ -58,7 +58,7 @@
   ;; Fold one upper limb j (j >= 12) modulo L using balanced signed limbs of L - 2^252.
   (def- fold-one ((v (!i64-vec 25)) (j i64)) -> (!i64-vec 25)
     (let* ((sj (at v j))
-           (b (fx- j 12))
+           (b (fxand (fx- j 12) 15))
            (v0 (fx- (at v b) (fx* sj -666643)))
            (v1 (fx- (at v (fx+ b 1)) (fx* sj -470296)))
            (v2 (fx- (at v (fx+ b 2)) (fx* sj -654183)))

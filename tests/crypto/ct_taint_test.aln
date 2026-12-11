@@ -731,7 +731,7 @@
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
        "    (progn (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))\n"
-       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal-span k n k k 0 (len k)))\n"
+       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal-sw k n k k 0 (len k)))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
        "           (print (dsa/dsa-fused-probe k)) (print (dsa/dsa-w-high-probe k))\n"
@@ -970,19 +970,27 @@
         (cs (read-file (cat repo "/lib/crypto_safe.aln")))
         (tls (read-file (cat repo "/lib/acr_tls_sansio_core.aln")))
         (qc (read-file (cat repo "/lib/acr_quic_sansio_core.aln")))
-        (hp (read-file (cat repo "/lib/crypto_hpke.aln"))))
+        (hp (read-file (cat repo "/lib/crypto_hpke.aln")))
+        (ns (read-file (cat repo "/lib/noise.aln"))))
     (cat
       (extract-defs a2 (list "blake2b-512" "xor-pad128"))
       (extract-defs cs (list "rev-into" "padded" "rev-blocks" "mulx-ghash" "mulx-loop"))
       (extract-defs tls (list "strip-inner-ct-loop" "sansio-strip-inner-ct"))
-      (extract-defs qc (list "pn-nonce"))
+      (extract-defs qc (list "bswap32" "pn-nonce"))
       (extract-defs hp (list "xor-bytes-loop" "xor-bytes"))
+      (extract-defs ns (list "byte1" "make-aead-nonce" "make-aesgcm-nonce"))
       "(def- noise-hkdf2-sha256 ((ck str) (ikm str)) -> (pair str str)\n"
       "  (let* ((tk (bytes-hmac-sha256-mac (bytes-hmac-sha256-init ck) ikm))\n"
       "         (st (bytes-hmac-sha256-init tk))\n"
-      "         (o1 (bytes-hmac-sha256-mac st \"\\x01\"))\n"
-      "         (o2 (bytes-hmac-sha256-mac st (cat o1 \"\\x02\"))))\n"
+      "         (o1 (bytes-hmac-sha256-mac st (byte1 1)))\n"
+      "         (o2 (bytes-hmac-sha256-mac st (cat o1 (byte1 2)))))\n"
       "    (cons o1 o2)))\n"
+      "(def ct-noise-aesgcm-seal ((k str) (hi i64) (lo i64) (ad str) (pt str)) -> str\n"
+      "  (bytes-aes256-gcm-seal k (make-aesgcm-nonce hi lo) ad pt))\n"
+      "(def ct-noise-aesgcm-open ((k str) (hi i64) (lo i64) (ad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes256-gcm-open k (make-aesgcm-nonce hi lo) ad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def neg-noise-aesgcm-br ((k str) (hi i64) (lo i64) (ad str) (pt str)) -> i64\n"
+      "  (if (fx= (byte (bytes-aes256-gcm-seal k (make-aesgcm-nonce hi lo) ad pt) 0) 0) 1 2))\n"
       "(def ct-aes128-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes128-gcm-seal-iv k iv aad pt))\n"
       "(def ct-aes128-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
       "  (let ((pt (bytes-aes128-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
@@ -1035,6 +1043,8 @@
       "           (print (neg-sha1-br k16)) (print (neg-hmac-sha1-br k16 k16)) (print (neg-mulx-br k16))\n"
       "           (print (car (ct-tls13-unpad k16))) (print (len (ct-quic-nonce iv 7)))\n"
       "           (print (len (ct-hpke-xor iv iv))) (print (len (car (ct-noise-hkdf2 k32 k32))))\n"
+      "           (print (len (ct-noise-aesgcm-seal k32 0 1 \"\" k16))) (print (ct-noise-aesgcm-open k32 0 1 \"\" k32))\n"
+      "           (print (neg-noise-aesgcm-br k32 0 1 \"\" k16))\n"
       "           (print (neg-tls13-unpad-br k16)) (print (neg-quic-nonce-br iv 7))\n"
       "           (print (neg-hpke-xor-br iv iv)) (print (neg-noise-hkdf2-br k32 k32)) 0)))\n")))
 
@@ -1046,7 +1056,8 @@
         "ct-blake2b:0s,1s" "ct-blake2b-p:0s,1s,2s,3s"
         "ct-sha1:0s" "ct-hmac-sha1:0s,1s"
         "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"
-        "ct-tls13-unpad:0s" "ct-quic-nonce:0s" "ct-hpke-xor:0s,1s" "ct-noise-hkdf2:0s,1s"))
+        "ct-tls13-unpad:0s" "ct-quic-nonce:0s" "ct-hpke-xor:0s,1s" "ct-noise-hkdf2:0s,1s"
+        "ct-noise-aesgcm-seal:0s,4s" "ct-noise-aesgcm-open:0s,4s"))
 
 ;; Negative controls for the newly landed builtins and pure-Alien helpers (MUST FAIL on both targets).
 (def- newb-findings () -> (list (list str))
@@ -1062,7 +1073,8 @@
         (list "neg-tls13-unpad-br:0s" "secret branch")
         (list "neg-quic-nonce-br:0s" "secret branch")
         (list "neg-hpke-xor-br:0s,1s" "secret branch")
-        (list "neg-noise-hkdf2-br:0s,1s" "secret branch")))
+        (list "neg-noise-hkdf2-br:0s,1s" "secret branch")
+        (list "neg-noise-aesgcm-br:0s,4s" "secret branch")))
 
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)

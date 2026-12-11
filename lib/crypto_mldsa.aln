@@ -90,7 +90,7 @@
     (let* (((w !i64-vec) (compact (small-pack (i64-vec-make 1025 0) buf eta 0 0) 1024 4 0 10))
            (cursor (i64-vec-ref w 1024))
            ((v !i64-vec) (small-emit v o w eta 0))
-           (status (fx- (i64-vec-len v) 1)))
+           (status (fxand (fx- (i64-vec-len v) 1) 8191)))
       (put v status (fxor (i64-vec-ref v status) (fx- 256 cursor)))))
 
   ;; Testable ExpandS polynomial sampler from a fixed 512-byte SHAKE prefix; fail closed on exhaustion.

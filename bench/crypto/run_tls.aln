@@ -1,0 +1,143 @@
+#!/usr/bin/env alien-run
+;;; bench/crypto/run_tls.aln -- Pinned, interleaved, verified head-to-head benchmark of
+;;; Alien -O2 vs OpenSSL 3.5.9 libssl/libcrypto across all 10 RFC 8446 TLS 1.3 SansIO
+;;; (1-RTT, PQ hybrid X25519MLKEM768, HRR+cookie, mTLS, 16KiB records), RFC 9001 QUIC 1-RTT
+;;; packet protection + HP, and Noise rev 34 AESGCM workloads.
+;;; Usage: ./bench/crypto/run_tls.aln <scratch-dir> <cpu-pin> [rounds]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run a checked command and return trimmed stdout, aborting on nonzero exit.
+(def- step ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat "tls bench command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Strip surrounding Lisp quotes from Alien --call main output.
+(def- unquote-str ((raw str)) -> str
+  (let ((n (len raw)))
+    (if (and (fx>= n 2) (fx= (byte raw 0) 34) (fx= (byte raw (fx- n 1)) 34))
+      (let ((p (car (parse-lisp raw)))) (if (stringp p) p raw))
+      raw)))
+
+;; Run one arm pinned with taskset and return trimmed unquoted stdout.
+(def- run-arm ((taskset str) (cpu str) (bin str) (is-alien bool) (act str)) -> str !exec
+  (let ((argv (if is-alien
+                (list taskset "-c" cpu bin "--call" "main" "--args" (cat "(\"" act "\")"))
+                (list taskset "-c" cpu bin act))))
+    (s/trim (unquote-str (step argv)))))
+
+;; Parse a positive f64 millisecond measurement.
+(def- parse-ms ((raw str)) -> f64
+  (let ((v (car (parse-lisp raw))))
+    (cond ((f64p v) v) ((integerp v) (f64 v)) (t (error (cat "invalid ms: " raw))))))
+
+;; Ordered list of all 11 TLS/QUIC/Noise workloads.
+(def- all-workloads () -> (list str)
+  (list "tls13_hs_x25519_aes128" "tls13_hs_pq_aes256" "tls13_hs_hrr_cookie" "tls13_hs_mtls_pq"
+        "tls13_rec_aes128gcm_16k" "tls13_rec_aes128gcm_1200b" "tls13_rec_aes256gcm_16k" "tls13_rec_chacha20_16k"
+        "quic_1rtt_1200b" "quic_1rtt_16k" "noise_xx_aesgcm_10m"))
+
+;; Fixed iteration count per workload.
+(def- iters-of ((w str)) -> i64
+  (cond
+    ((or (equal w "tls13_hs_x25519_aes128") (equal w "tls13_hs_pq_aes256")
+         (equal w "tls13_hs_hrr_cookie") (equal w "tls13_hs_mtls_pq")) 200)
+    ((or (equal w "tls13_rec_aes128gcm_16k") (equal w "tls13_rec_aes256gcm_16k") (equal w "quic_1rtt_16k")) 20000)
+    ((equal w "tls13_rec_chacha20_16k") 10000)
+    ((or (equal w "tls13_rec_aes128gcm_1200b") (equal w "quic_1rtt_1200b")) 50000)
+    (t 20)))
+
+;; Bytes per iteration for throughput rows (MB/s), or 0 for ops/s rows.
+(def- bytes-of ((w str)) -> i64
+  (cond
+    ((or (equal w "tls13_rec_aes128gcm_16k") (equal w "tls13_rec_aes256gcm_16k")
+         (equal w "tls13_rec_chacha20_16k") (equal w "quic_1rtt_16k")) 16384)
+    ((or (equal w "tls13_rec_aes128gcm_1200b") (equal w "quic_1rtt_1200b")) 1200)
+    ((equal w "noise_xx_aesgcm_10m") 10485760)
+    (t 0)))
+
+;; Sample map keyed "<arm>-<workload>" -> list of ms readings.
+(type Samples (map str (list f64)))
+
+;; Sample all workloads for one round, alternating which arm runs first.
+(def- sample-round ((ts str) (cpu str) (abin str) (obin str) (ws (list str))
+                    (r i64) (flip bool) (out Samples)) -> Samples (!io !exec)
+  (if (null ws)
+    out
+    (let* ((w (car ws))
+           (m1 (if flip (parse-ms (run-arm ts cpu obin nil w)) (parse-ms (run-arm ts cpu abin t w))))
+           (m2 (if flip (parse-ms (run-arm ts cpu abin t w)) (parse-ms (run-arm ts cpu obin nil w))))
+           (ma (if flip m2 m1))
+           (mo (if flip m1 m2))
+           (ka (cat "alien-" w))
+           (ko (cat "openssl-" w)))
+      (print (cat "round " (str r) " " w " alien=" (s/fmt-f64-2 ma) "ms openssl=" (s/fmt-f64-2 mo) "ms"))
+      (sample-round ts cpu abin obin (cdr ws) r (not flip)
+        (put (put out ka (cons ma (get-or out ka nil))) ko (cons mo (get-or out ko nil)))))))
+
+;; Run n-rounds interleaved rounds.
+(def- run-rounds ((ts str) (cpu str) (abin str) (obin str) (r i64) (n-rounds i64) (out Samples)) -> Samples (!io !exec)
+  (if (fx> r n-rounds)
+    out
+    (run-rounds ts cpu abin obin (fx+ r 1) n-rounds
+      (sample-round ts cpu abin obin (all-workloads) r (fx= (fxand r 1) 0) out))))
+
+;; Median of a non-empty list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((sv (s/sort-f64s xs)) (n (len sv)))
+    (if (fx= (fxand n 1) 1)
+      (nth (fxshr n 1) sv)
+      (f64* 0.5 (f64+ (nth (fx- (fxshr n 1) 1) sv) (nth (fxshr n 1) sv))))))
+
+;; Throughput (MB/s or ops/s) from median ms.
+(def- tp-of ((w str) (ms f64)) -> f64
+  (let ((b (bytes-of w))
+        (per-s (f64/ (f64 (iters-of w)) (f64/ ms 1000.0))))
+    (if (fx> b 0) (f64/ (f64* per-s (f64 b)) 1000000.0) per-s)))
+
+;; Print one bullet-formatted summary row and count Alien #1 wins.
+(def- report-rows ((ws (list str)) (s Samples) (wins i64)) -> i64 !io
+  (if (null ws)
+    wins
+    (let* ((w (car ws))
+           (ma (median (get-or s (cat "alien-" w) nil)))
+           (mo (median (get-or s (cat "openssl-" w) nil)))
+           (ta (tp-of w ma))
+           (to (tp-of w mo))
+           (rat (f64/ ta to))
+           (unit (if (fx> (bytes-of w) 0) "MB/s" "ops/s"))
+           (win (not (f64< rat 1.0))))
+      (print (cat "- " w " (" unit "): Alien=" (s/fmt-f64-1 ta) " (" (s/fmt-f64-2 ma) "ms) vs OpenSSL="
+                  (s/fmt-f64-1 to) " (" (s/fmt-f64-2 mo) "ms) -> " (s/fmt-f64-2 rat) "x"
+                  (if win " [#1 WIN]" " [GAP]")))
+      (report-rows (cdr ws) s (if win (fx+ wins 1) wins)))))
+
+;; Entry point: compile both arms, verify all 10 workloads, run pinned interleaved rounds, print summary.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (nargs (len args)))
+    (if (or (fx< nargs 2) (fx> nargs 3))
+      (progn (print "usage: ./bench/crypto/run_tls.aln <scratch-dir> <cpu-pin> [rounds]") 2)
+      (let* ((dir (nth 0 args))
+             (cpu (nth 1 args))
+             (n-rounds (if (fx= nargs 3) (or (s/parse-uint (nth 2 args)) 5) 5))
+             (alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
+             (gcc (or (sh/which "gcc") (error "gcc not found")))
+             (ts (or (sh/which "taskset") (error "taskset not found")))
+             (abin (sh/path-join dir "tls-alien"))
+             (obin (sh/path-join dir "tls-openssl")))
+        (step (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                    "--file" "bench/crypto/tls_arm.aln" "--bin" abin))
+        (step (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+                    "bench/crypto/tls_baseline_openssl.c" "-o" obin "-lssl" "-lcrypto"))
+        (let* ((va (run-arm ts cpu abin t "verify"))
+               (vo (run-arm ts cpu obin nil "verify")))
+          (print "[VERIFY] alien tls_arm:\n" ) (print va)
+          (print "[VERIFY] openssl tls_baseline:\n") (print vo)
+          (let* ((samples (run-rounds ts cpu abin obin 1 n-rounds (map)))
+                 (wins (report-rows (all-workloads) samples 0)))
+            (print (cat "\nTLS/QUIC/Noise Summary: Alien #1 on " (str wins) "/11 rows vs OpenSSL 3.5.9 (cpu=" cpu ", rounds=" (str n-rounds) ")"))
+            0))))))

@@ -156,7 +156,7 @@
      (r/Ok (if (fx= (len k) 16) (bytes-aes128-gcm-seal k iv aad pt) (bytes-aes256-gcm-seal k iv aad pt))))
     ((eq impl 'gcm-sw) (if (fx= (len k) 16) (hpke/aes128-gcm-seal k iv aad pt) (hpke/aes256-gcm-seal k iv aad pt)))
     ((eq impl 'cc-hw) (r/Ok (bytes-chacha20-poly1305-seal k iv aad pt)))
-    (t (c/chacha20-poly1305-seal-span k iv aad pt 0 (len pt)))))
+    (t (c/chacha20-poly1305-seal-sw k iv aad pt 0 (len pt)))))
 
 ;; Open under the selected implementation; every failure is an Err.
 (def- aead-open ((impl sym) (k str) (iv str) (aad str) (ct str)) -> (r/Result str str)
@@ -165,7 +165,7 @@
      (opt-res (if (fx= (len k) 16) (bytes-aes128-gcm-open k iv aad ct) (bytes-aes256-gcm-open k iv aad ct))))
     ((eq impl 'gcm-sw) (if (fx= (len k) 16) (hpke/aes128-gcm-open k iv aad ct) (hpke/aes256-gcm-open k iv aad ct)))
     ((eq impl 'cc-hw) (opt-res (bytes-chacha20-poly1305-open k iv aad ct)))
-    (t (c/chacha20-poly1305-open-span k iv aad ct 0 (len ct)))))
+    (t (c/chacha20-poly1305-open-sw k iv aad ct 0 (len ct)))))
 
 ;; Each known answer seals to the pinned digest and opens back to the plaintext.
 (def- run-kats ((impl sym) (tag str) (cases (list Kat)) (tl Tally)) -> Tally

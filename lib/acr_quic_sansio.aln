@@ -13,6 +13,13 @@
     acr-quic-sansio-discard-hs-keys!
     acr-quic-sansio-ku-retire-prev!
     acr-quic-sansio-slots-live-p
+    ;; Cached per-epoch 1-RTT packet protection re-exports (zero per-packet HKDF)
+    acr-quic-sansio-epoch-keys-open
+    acr-quic-sansio-epoch-keys-live-p
+    acr-quic-sansio-epoch-seal-1rtt
+    acr-quic-sansio-epoch-open-1rtt
+    acr-quic-sansio-epoch-hp-mask
+    acr-quic-sansio-epoch-keys-wipe!
     ;; Deterministic RFC 9001 server flight re-exports for zero-I/O loopback and boot qualification
     acr-quic-sansio-build-server-flight
     acr-quic-sansio-srv-seal-1rtt
@@ -109,6 +116,30 @@
   ;; True iff cr is unwiped and its SecretSlot opaque-handle is live.
   (def acr-quic-sansio-slots-live-p ((cr qv1/QuicCryptoCtx)) -> bool
     (core/qso-slots-live-p (to-core-ctx cr)))
+
+  ;; Derive a persistent per-epoch Qso1RttKeys cache from an established os_net_quic_v1 QuicCryptoCtx.
+  (def acr-quic-sansio-epoch-keys-open ((cr qv1/QuicCryptoCtx)) -> (res/Result core/Qso1RttKeys str)
+    (core/qso-epoch-keys-open (to-core-ctx cr)))
+
+  ;; True iff every SecretSlot inside Qso1RttKeys k is live and unwiped.
+  (def acr-quic-sansio-epoch-keys-live-p ((k core/Qso1RttKeys)) -> bool
+    (core/qso-epoch-keys-live-p k))
+
+  ;; Seal a 1-RTT QUIC packet using cached TX AES-128-GCM key slot.
+  (def acr-quic-sansio-epoch-seal-1rtt ((k core/Qso1RttKeys) (pn i64) (hdr str) (pt str)) -> (res/Result str str)
+    (core/qso-epoch-seal-1rtt k pn hdr pt))
+
+  ;; Open a 1-RTT QUIC packet using cached RX AES-128-GCM key slot.
+  (def acr-quic-sansio-epoch-open-1rtt ((k core/Qso1RttKeys) (pn i64) (hdr str) (ct str)) -> (res/Result str str)
+    (core/qso-epoch-open-1rtt k pn hdr ct))
+
+  ;; Compute 5-byte 1-RTT AES-128-ECB header protection mask using cached HP key slot.
+  (def acr-quic-sansio-epoch-hp-mask ((k core/Qso1RttKeys) (tx-p bool) (sample16 str)) -> (res/Result str str)
+    (core/qso-epoch-hp-mask k tx-p sample16))
+
+  ;; Deterministically wipe every SecretSlot in Qso1RttKeys k.
+  (def acr-quic-sansio-epoch-keys-wipe! ((k core/Qso1RttKeys)) -> core/Qso1RttKeys
+    (core/qso-epoch-keys-wipe! k))
 
   ;; Construct a pure (--caps none --strict-types) os_net_quic_v1/QuicCryptoPort backed by SecretSlot.
   ;; Supports both pre-initialized contexts (acr-quic-sansio-init-ctx) and drop-in bootstrap from

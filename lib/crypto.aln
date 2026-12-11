@@ -27,6 +27,7 @@
           poly1305-mac
           chacha20-poly1305-seal chacha20-poly1305-open
           chacha20-poly1305-seal-span chacha20-poly1305-open-span
+          chacha20-poly1305-seal-sw chacha20-poly1305-open-sw
           x25519 x25519-base
           ed25519-public-key ed25519-sign ed25519-verify ed25519-point-status
           Ed25519Key ed25519key-pub ed25519-expand-key ed25519-sign-expanded)
@@ -1144,7 +1145,8 @@
         t)))
 
   ;; Encrypt and authenticate plaintext[start..end) with RFC 8439 ChaCha20-Poly1305 without copying the slice.
-  (def chacha20-poly1305-seal-span ((key str) (nonce str) (aad str) (plaintext str) (start i64) (end i64))
+  ;; Pure-Alien software RFC 8439 ChaCha20-Poly1305 seal over plaintext[start..end) (reference/CT path).
+  (def chacha20-poly1305-seal-sw ((key str) (nonce str) (aad str) (plaintext str) (start i64) (end i64))
     -> (res/Result str str)
     (cond
       ((or (fx< start 0) (fx< end start) (fx> end (len plaintext)))
@@ -1159,6 +1161,19 @@
                    (ct (chacha20-stream key 1 nonce plaintext start end)))
               (res/Ok (cat ct (aead-tag-span poly-key aad ct 0 pt-len))))))))))
 
+  ;; Encrypt and authenticate plaintext[start..end) with hardware-dispatched RFC 8439 ChaCha20-Poly1305.
+  (def chacha20-poly1305-seal-span ((key str) (nonce str) (aad str) (plaintext str) (start i64) (end i64))
+    -> (res/Result str str)
+    (cond
+      ((or (fx< start 0) (fx< end start) (fx> end (len plaintext)))
+       (res/Err "crypto: aead plaintext span out of bounds"))
+      ((fx> (fx- end start) 67108848) (res/Err "crypto: aead output exceeds string limit"))
+      ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+      (t
+       (let ((chunk (if (and (fx= start 0) (fx= end (len plaintext))) plaintext (sub plaintext start end))))
+         (res/Ok (bytes-chacha20-poly1305-seal key nonce aad chunk))))))
+
   ;; Encrypt and authenticate plaintext with RFC 8439 ChaCha20-Poly1305 (`bytes-chacha20-poly1305-seal` runtime
   ;; builtin: fused 8-block AVX2/AVX-512VL on x86-64, NEON on AArch64, portable fallback), returning ct || tag16.
   (def chacha20-poly1305-seal ((key str) (nonce str) (aad str) (plaintext str)) -> (res/Result str str)
@@ -1168,8 +1183,8 @@
       ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
       (t (res/Ok (bytes-chacha20-poly1305-seal key nonce aad plaintext)))))
 
-  ;; Verify the 16-byte tag in constant time and decrypt ciphertext-tag[start..end) without slicing the input.
-  (def chacha20-poly1305-open-span ((key str) (nonce str) (aad str) (ciphertext-tag str) (start i64) (end i64))
+  ;; Pure-Alien software RFC 8439 ChaCha20-Poly1305 open over ciphertext-tag[start..end) (reference/CT path).
+  (def chacha20-poly1305-open-sw ((key str) (nonce str) (aad str) (ciphertext-tag str) (start i64) (end i64))
     -> (res/Result str str)
     (cond
       ((or (fx< start 0) (fx< end start) (fx> end (len ciphertext-tag)))
@@ -1188,6 +1203,22 @@
               (if (ct-eq (sub ciphertext-tag ct-end end) expected)
                 (res/Ok (chacha20-stream key 1 nonce ciphertext-tag start ct-end))
                 (res/Err "crypto: aead authentication failed")))))))))
+
+  ;; Verify the 16-byte tag in constant time and decrypt ciphertext-tag[start..end) via hardware-dispatched AEAD.
+  (def chacha20-poly1305-open-span ((key str) (nonce str) (aad str) (ciphertext-tag str) (start i64) (end i64))
+    -> (res/Result str str)
+    (cond
+      ((or (fx< start 0) (fx< end start) (fx> end (len ciphertext-tag)))
+       (res/Err "crypto: aead ciphertext span out of bounds"))
+      ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+      ((fx< (fx- end start) 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
+      (t
+       (let* ((chunk (if (and (fx= start 0) (fx= end (len ciphertext-tag))) ciphertext-tag (sub ciphertext-tag start end)))
+              (pt (bytes-chacha20-poly1305-open key nonce aad chunk)))
+         (if (null pt)
+           (res/Err "crypto: aead authentication failed")
+           (res/Ok pt))))))
 
   ;; Verify the 16-byte tag in constant time and decrypt RFC 8439 ChaCha20-Poly1305 ciphertext || tag16
   ;; (`bytes-chacha20-poly1305-open` runtime builtin).

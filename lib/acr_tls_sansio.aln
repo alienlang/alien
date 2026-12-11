@@ -9,7 +9,10 @@
 (module acr_tls_sansio
   (export
     acr-tls-sansio-port-v2
+    acr-tls-sansio-port-v2-mtls
     acr-tls-sansio-port-v2-with-fixture
+    acr-tls-sansio-port-v2-with-fixture-mtls
+    acr-tls-sansio-make-client-cred
     acr-tls-sansio-self-test-p
     acr-tls-sansio-pubkey-pin
     acr-tls-sansio-build-server-flight)
@@ -125,8 +128,13 @@
            (tls/make-tlsprogressres
              (from-core-ctx ctx1) st1 consumed w sp1 (res/None) (from-core-ev ev)))))))
 
-  ;; Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures.
-  (def acr-tls-sansio-port-v2-with-fixture ((hs-rec str) (pin str)) -> tls/TlsSansIoPortV2
+  ;; Construct an opt-in Ed25519 mTLS client credential (leaf DER + 32-byte seed) for TlsSansIoPortV2.
+  (def acr-tls-sansio-make-client-cred ((cert-der str) (ed25519-seed32 str)) -> core/SansIoClientCred
+    (core/make-sansioclientcred cert-der ed25519-seed32))
+
+  ;; Construct a live affine TlsSansIoPortV2 provider with explicit self-test fixtures and optional mTLS client cred.
+  (def acr-tls-sansio-port-v2-with-fixture-mtls ((hs-rec str) (pin str) (cred (? core/SansIoClientCred)))
+    -> tls/TlsSansIoPortV2
     (let* ((init-fn
             (lambda ((cfg tls/TlsSansIoConfig) (seed32 str)
                      (out-sp tls/TlsByteSpan) (out-cap i64)) -> (res/Result tls/TlsInitRes str)
@@ -146,8 +154,8 @@
               -> tls/TlsPortOutcome
               (let ((cap (eff-out-cap out-sp out-cap)))
                 (map-step-outcome
-                  (core/sansio-on-hs-record
-                    (to-core-ctx ctx) (to-core-cfg cfg) rec
+                  (core/sansio-on-hs-record-mtls
+                    (to-core-ctx ctx) (to-core-cfg cfg) cred rec
                     (abi/nettimeinterval-quality iv)
                     (abi/nettimeinterval-lo-ms iv)
                     (abi/nettimeinterval-hi-ms iv) cap)
@@ -188,11 +196,19 @@
         init-fn hs-fn open-fn seal-app-fn seal-ku-fn seal-cn-fn scrub-fn
         "acr_tls_sansio_v1" hs-rec pin)))
 
+  ;; Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures.
+  (def acr-tls-sansio-port-v2-with-fixture ((hs-rec str) (pin str)) -> tls/TlsSansIoPortV2
+    (acr-tls-sansio-port-v2-with-fixture-mtls hs-rec pin nil))
+
+  ;; Construct the production live affine TlsSansIoPortV2 provider with opt-in Ed25519 mTLS client auth.
+  (def acr-tls-sansio-port-v2-mtls ((cred (? core/SansIoClientCred))) -> tls/TlsSansIoPortV2
+    (let ((fx (core/sansio-self-test-fixture)))
+      (acr-tls-sansio-port-v2-with-fixture-mtls (cdr fx) (car fx) cred)))
+
   ;; Construct the production crypto-owned live affine TlsSansIoPortV2 provider with its
   ;; deterministic RFC 8446 + X25519MLKEM768 boot self-test transcript and AOSN1-PK-V1 pin.
   (def acr-tls-sansio-port-v2 () -> tls/TlsSansIoPortV2
-    (let ((fx (core/sansio-self-test-fixture)))
-      (acr-tls-sansio-port-v2-with-fixture (cdr fx) (car fx))))
+    (acr-tls-sansio-port-v2-mtls nil))
 
   ;; Run os_net_tls_native's mandatory boot-time qualification gate against acr-tls-sansio-port-v2.
   (def acr-tls-sansio-self-test-p () -> bool
