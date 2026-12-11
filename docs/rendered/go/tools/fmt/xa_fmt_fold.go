@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -720,58 +720,18 @@ func xafBinderModUnsafeP(v any, fctx any) any {
 	}
 }
 
-// Check that all sub-patterns in a list avoid module-unsafe binder shadowing.
-func xafPatBindersModOkItems(items any, fctx any) any {
-	if (items == nil) {
-		return true
-	} else if alTruthy(xafPatBindersModOkP(xafItemNode(alHead(items)), fctx)) {
-		return xafPatBindersModOkItems(alTail(items), fctx)
-	} else {
-		return nil
-	}
-}
-
-// Verify a `match` pattern binds no symbol that collides with module-local or imported names.
+// Verify a `match` pattern binds no symbol (including Wave-T18 record puns and typed patterns)
+// that collides with module-local or imported names.
 func xafPatBindersModOkP(patNd any, fctx any) any {
 	if (fctx == nil) {
 		return true
 	} else {
-		k := alAt(patNd, 0)
-		if alEq(k, alSym("atom")) {
-			if alTruthy(xafIsSymNode(patNd)) {
-				low := alAt(patNd, 2)
-				if (alEqual(low, "_") ||
-					alEqual(low, "nil") ||
-					alEqual(low, "t") ||
-					((alLen(low) > 0) && (alAt(low, 0) == 58))) {
-					return true
-				} else {
-					return (!(alTruthy(xafBinderModUnsafeP(low, fctx))))
-				}
-			} else {
-				return true
-			}
-		} else if alEq(k, alSym("quote")) {
-			return true
-		} else if alEq(k, alSym("vec")) {
-			return xafPatBindersModOkItems(alAt(patNd, 1), fctx)
-		} else if alEq(k, alSym("dot")) {
-			return alAnd(
-				xafPatBindersModOkItems(alAt(patNd, 1), fctx),
-				func() any {
-					return xafPatBindersModOkP(xafItemNode(alAt(patNd, 2)), fctx)
-				},
-			)
-		} else if alEq(k, alSym("list")) {
-			items := alAt(patNd, 1)
-			if ((items == nil) || alEqual(xafSymLow(xafItemNode(alHead(items))), "quote")) {
-				return true
-			} else {
-				return xafPatBindersModOkItems(alTail(items), fctx)
-			}
-		} else {
-			return true
-		}
+		return xafAllP(
+			mapKeys(xafBindPatVars(patNd, map[any]any{})),
+			func(v any) any {
+				return (alEqual(v, "t") || (!(alTruthy(xafBinderModUnsafeP(v, fctx)))))
+			},
+		)
 	}
 }
 

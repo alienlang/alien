@@ -964,6 +964,11 @@ def xaf_st_t18_forms_and_discovery():
             ("(def f (v)\n" + "  (match v\n" + "    ((record (:and)) (and (and 1 2) 3))))\n"),
             all
         ),
+        xaf_st_unchanged(
+            "t18-fold-record-pun-shadows-import-blocked",
+            ("(module foo (export bar) (def bar () -> i64 999))\n" + "(import foo)\n" + "(defmacro match-bar (x b)\n" + "  `(match ,x\n" + "     ((record (:bar)) ,b)))\n" + "(def main (r)\n" + "  (match r\n" + "    ((record (:bar)) (+ bar 1))))\n"),
+            [True, True, True, True, True, None]
+        ),
         xaf_st_t18_bool("t18-disc-alpha-default-uses-outer-binder", (
             lambda _ok, its, _tr:
                 (
