@@ -2280,7 +2280,7 @@ func xaBeX64ShrinkWrapEx(_ ir: Any?, _ airLFn: Any?, _ fr: Any?, _ fnLbl: Any?, 
             let spillM = nth(3, sp)
             let forbidWm = 61496 | spillM
             let candM = xaBeX64SwPrefixCands(rest, [:], forbidWm, 0, nil)
-            if candM == nil {
+            if (candM == nil || (cmod != nil && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != nil)) {
                 return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
             } else {
                 let allowEt = (noguardP != nil &&
@@ -3736,6 +3736,7 @@ func xaBeX64ColdCallWrap(_ ir: Any?, _ airLFn: Any?, _ fr: Any?, _ gcdColdM: Any
         xaBeX64FrAllocaBase(fr) < 0 ||
         pairp(cloSelfVids) ||
         (airLFn != nil && xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2) ||
+        (cmod != nil && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != nil) ||
         xaCmodSandboxP(cmod) != nil) {
         return (ir, cmod)
     } else {

@@ -3140,7 +3140,7 @@ export function xaBeX64ShrinkWrapEx(ir: unknown, airLFn: unknown, fr: unknown, f
       const spillM = nth(3n, sp);
       const forbidWm = (61496n | spillM);
       const candM = xaBeX64SwPrefixCands(rest, new Map(), forbidWm, 0n, null);
-      if ((candM === null)) {
+      if (((candM === null) || ((!(cmod === null)) && al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))))) {
         return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
       } else {
         const allowEt = (
@@ -4446,6 +4446,7 @@ export function xaBeX64ColdCallWrap(ir: unknown, airLFn: unknown, fr: unknown, g
     (xaBeX64FrAllocaBase(fr) < 0n) ||
     pairp(cloSelfVids) ||
     ((!(airLFn === null)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n)) ||
+    ((!(cmod === null)) && al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) ||
     al_truthy(xaCmodSandboxP(cmod)))) {
     return cons(ir, cmod);
   } else {
