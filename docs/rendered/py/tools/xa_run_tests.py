@@ -2912,6 +2912,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/compiler/m8_irv_parity_wasm_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "m8-xao-wasm-stack-warn", "", [
+            repo,
+            need_cd,
+            "m8t3",
+            xrt_aln_script(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
             repo,
             need_cd,

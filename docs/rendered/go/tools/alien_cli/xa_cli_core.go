@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1996,7 +1996,7 @@ func xacPrintHelp() int64 {
 	print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
 	print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
 	print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
-	print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)")
+	print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, non-exhaustive, implicit-any, or all (off by default; comma-list or repeatable)")
 	print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
 	print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
 	print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
@@ -2030,6 +2030,7 @@ func xacPrintHelpWasm() int64 {
 	print("  --wasm-strip              wasm32: omit the custom name section")
 	print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
 	print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+	print("  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)")
 	print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
 	print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
 	print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
@@ -2334,7 +2335,7 @@ func xacWasmTargetP(opts XacOpts) bool {
 }
 
 // Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-// -import-memory/-min-pages/-max-pages) is set.
+// -import-memory/-min-pages/-max-pages/-stack-size) is set.
 func xacWasmFlagsP(opts XacOpts) bool {
 	return (alTruthy(alGet(opts, "wasm-no-eh")) ||
 		alTruthy(alGet(opts, "wasm-no-simd")) ||
@@ -2344,7 +2345,33 @@ func xacWasmFlagsP(opts XacOpts) bool {
 		alTruthy(alGet(opts, "wasm-embedded")) ||
 		alTruthy(alGet(opts, "wasm-import-memory")) ||
 		(!(alGet(opts, "wasm-min-pages") == nil)) ||
-		(!(alGet(opts, "wasm-max-pages") == nil)))
+		(!(alGet(opts, "wasm-max-pages") == nil)) ||
+		(!(alGet(opts, "wasm-stack-size") == nil)))
+}
+
+// Canonical `alien-link --target` triple for the 6 XAO-capable targets (Linux, Apple Silicon, Win64), or nil.
+func xacXaoLinkTarget(opts XacOpts) any {
+	tgt := xacTargetName(opts)
+	if alEqual(tgt, "x86-64-linux") {
+		return "x86_64-linux"
+	} else if alEqual(tgt, "aarch64-linux") {
+		return "aarch64-linux"
+	} else if alEqual(tgt, "aarch64-apple-darwin") {
+		return "aarch64-apple-darwin"
+	} else if alEqual(tgt, "aarch64-apple-ios") {
+		return "aarch64-apple-ios"
+	} else if alEqual(tgt, "aarch64-apple-ios-sim") {
+		return "aarch64-apple-ios-sim"
+	} else if alEqual(tgt, "x86-64-pc-windows-msvc") {
+		return "x86_64-pc-windows-msvc"
+	} else {
+		return nil
+	}
+}
+
+// True when the selected target is supported by `alien-link` (`--xao-cache` / `--auto-xao`).
+func xacXaoTargetP(opts XacOpts) bool {
+	return (!(xacXaoLinkTarget(opts) == nil))
 }
 
 // Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2813,6 +2840,21 @@ func xacTakeWasmPages(flag string, rest XacStrList, opts XacOpts, key string) Xa
 	}
 }
 
+// Consume and validate --wasm-stack-size as a KiB integer in 128..16384.
+func xacTakeWasmStack(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, alCat("missing value for ", flag, " (expected integer KiB 128..16384)"))
+	} else {
+		raw := alHead(rest)
+		n := xacParseUint(raw)
+		if ((!(n == nil)) && (n >= 128) && (n <= 16384)) {
+			return xacParseArgsLoop(alTail(rest), alPut(opts, "wasm-stack-size", alStr(n)))
+		} else {
+			return alCons(nil, alCat(flag, " expects a KiB stack size from 128 to 16384, got: ", raw))
+		}
+	}
+}
+
 // Map one --warn category token to its bitmask (0 on unknown).
 // local
 func xacWarnCatBit(val string) int64 {
@@ -2822,8 +2864,12 @@ func xacWarnCatBit(val string) int64 {
 		return 2
 	} else if alEqual(val, "unreachable") {
 		return 4
+	} else if alEqual(val, "non-exhaustive") {
+		return 8
+	} else if alEqual(val, "implicit-any") {
+		return 16
 	} else if alEqual(val, "all") {
-		return 7
+		return 15
 	} else {
 		return 0
 	}
@@ -2837,7 +2883,7 @@ func xacWarnParseList(val string, i int64, n int64, cur int64) XacResult[any] {
 	tok := alSub(val, i, end)
 	bit := xacWarnCatBit(tok)
 	if (bit == 0) {
-		return alCons(nil, alCat("unknown --warn category (expected unused, shadow, unreachable, or all): ", tok))
+		return alCons(nil, alCat("unknown --warn category (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all): ", tok))
 	} else if (cm < 0) {
 		return alCons(true, (cur | bit))
 	} else {
@@ -2861,7 +2907,7 @@ func xacSetWarn(val string, rest XacStrList, opts XacOpts) XacResult[any] {
 // local
 func xacTakeWarn(rest XacStrList, opts XacOpts) XacResult[any] {
 	if (rest == nil) {
-		return alCons(nil, "missing value for --warn (expected unused, shadow, unreachable, or all)")
+		return alCons(nil, "missing value for --warn (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all)")
 	} else {
 		return xacSetWarn(alHead(rest), alTail(rest), opts)
 	}
@@ -2935,6 +2981,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeWasmPages(a, rest, opts, "wasm-min-pages")
 		} else if alEqual(a, "--wasm-max-pages") {
 			return xacTakeWasmPages(a, rest, opts, "wasm-max-pages")
+		} else if alEqual(a, "--wasm-stack-size") {
+			return xacTakeWasmStack(a, rest, opts)
 		} else if alEqual(a, "--a64-lse") {
 			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "on"))
 		} else if alEqual(a, "--no-a64-lse") {
@@ -4388,7 +4436,9 @@ func xacWarnAnalyzeSrc(src string, mask int64) [][]any {
 			}
 		}()
 		unreachWs := func() any { if (!((mask & 4) == 0)) { return xacWarnAnalyzeUnreachable(src) }; return nil }()
-		return append(baseWs, unreachWs)
+		nonexWs := func() any { if (!((mask & 8) == 0)) { return xacWarnAnalyzeNonExhaustive(src) }; return nil }()
+		impanyWs := func() any { if (!((mask & 16) == 0)) { return xacWarnAnalyzeImplicitAny(src) }; return nil }()
+		return append(baseWs, append(unreachWs, append(nonexWs, impanyWs)))
 	}
 }
 

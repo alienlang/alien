@@ -594,7 +594,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "wasm-import-memory",
     "wasm-embedded",
     "wasm-min-pages",
-    "wasm-max-pages"
+    "wasm-max-pages",
+    "wasm-stack-size"
   );
 }
 
@@ -2085,6 +2086,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r5 = xac_push_opt_flag(r4, "--wasm-strip", al_get(opts, "wasm-strip"));
   const auto r6 = xac_push_opt_flag(r5, "--wasm-import-memory", al_get(opts, "wasm-import-memory"));
   const auto r7 = xac_push_opt_kv(r6, "--wasm-min-pages", al_get(opts, "wasm-min-pages"));
-  return xac_push_opt_kv(r7, "--wasm-max-pages", al_get(opts, "wasm-max-pages"));
+  const auto r8 = xac_push_opt_kv(r7, "--wasm-max-pages", al_get(opts, "wasm-max-pages"));
+  return xac_push_opt_kv(r8, "--wasm-stack-size", al_get(opts, "wasm-stack-size"));
 }
 

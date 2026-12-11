@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 252 fns, 0 structs | 32 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 
 #include <any>
@@ -5796,8 +5796,58 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True when rep list `rs` contains at least one `f64` representation.
+[[nodiscard]] AlVal xa_xif_abi_has_f64_p(auto rs) {
+  if (al_is_null(rs)) {
+    return nullptr;
+  } else if (al_equal(al_str(al_head(rs)), "f64")) {
+    return true;
+  } else {
+    return xa_xif_abi_has_f64_p(al_tail(rs));
+  }
+}
+
+/// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+[[nodiscard]] AlVal xa_xif_abi_worker_kind_ok_p(auto k, auto ps, auto rs) {
+  const auto nrs = xa_list_len(rs);
+  const auto nps = xa_list_len(ps);
+  if (al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked")) {
+    return al_and(
+      (nrs == int64_t{1}),
+      [&]() -> AlVal {
+        return al_or(xa_xif_abi_has_f64_p(ps), [&]() -> AlVal { return xa_xif_abi_has_f64_p(rs); });
+      }
+    );
+  } else if (al_equal(k, "unchecked")) {
+    return (nrs == int64_t{1});
+  } else if (al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked")) {
+    return al_and(
+      (nrs == int64_t{1}),
+      [&]() -> AlVal {
+        return al_and((nps <= int64_t{32}), [&]() -> AlVal { return xa_xif_abi_has_f64_p(ps); });
+      }
+    );
+  } else if (al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked")) {
+    return ((nrs >= int64_t{2}) && (nrs <= int64_t{8}));
+  } else if (al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked")) {
+    return al_and(
+      (nrs >= int64_t{2}),
+      [&]() -> AlVal {
+        return al_and(
+          (nrs <= int64_t{8}),
+          [&]() -> AlVal {
+            return al_and((nps <= int64_t{32}), [&]() -> AlVal { return xa_xif_abi_has_f64_p(ps); });
+          }
+        );
+      }
+    );
+  } else {
+    return nullptr;
+  }
+}
+
 /// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-/// `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+/// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 [[nodiscard]] AlVal xa_xif_abi_entry_valid_p(auto m) {
   const auto ab = xa_xif_abi_field(m, "abi");
   const auto pv = xa_xif_abi_field(m, "provider");
@@ -5857,31 +5907,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                                                                 (al_len(al_nth(int64_t{1}, ob)) == int64_t{64}),
                                                                 [&]() -> AlVal {
                                                                   return al_and(
-                                                                    al_is_pair(wk),
+                                                                    al_is_pair(ps),
                                                                     [&]() -> AlVal {
                                                                       return al_and(
-                                                                        [&]() -> AlVal {
-                                                                          const auto k = al_str(al_nth(int64_t{1}, wk));
-                                                                          return (al_equal(k, "raw-f64") || al_equal(k, "unchecked") || al_equal(k, "raw-f64+unchecked"));
-                                                                        }(),
+                                                                        xa_xif_abi_reps_p(al_tail(ps)),
                                                                         [&]() -> AlVal {
                                                                           return al_and(
-                                                                            al_is_pair(ps),
+                                                                            al_is_pair(rs),
                                                                             [&]() -> AlVal {
                                                                               return al_and(
-                                                                                xa_xif_abi_reps_p(al_tail(ps)),
+                                                                                xa_xif_abi_reps_p(al_tail(rs)),
                                                                                 [&]() -> AlVal {
                                                                                   return al_and(
-                                                                                    al_is_pair(rs),
+                                                                                    al_is_pair(dg),
                                                                                     [&]() -> AlVal {
                                                                                       return al_and(
-                                                                                        xa_xif_abi_reps_p(al_tail(rs)),
+                                                                                        xa_xif_abi_guards_p(al_tail(dg)),
                                                                                         [&]() -> AlVal {
                                                                                           return al_and(
-                                                                                            al_is_pair(dg),
+                                                                                            al_is_pair(wk),
                                                                                             [&]() -> AlVal {
                                                                                               return al_and(
-                                                                                                xa_xif_abi_guards_p(al_tail(dg)),
+                                                                                                xa_xif_abi_worker_kind_ok_p(al_str(al_nth(int64_t{1}, wk)), al_tail(ps), al_tail(rs)),
                                                                                                 [&]() -> AlVal {
                                                                                                   return al_equal(al_nth(int64_t{2}, m), xa_xif_abi_entry_wsym(m));
                                                                                                 }
