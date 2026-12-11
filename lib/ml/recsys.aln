@@ -12,6 +12,7 @@
   (import ml.philox :as ph)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
+  (import ml.recsys_cfg :as rcfg)
   (import ml.ops :as ops)
   (import ml.init :as minit)
   (import ml.autograd :as ag)
@@ -68,12 +69,48 @@
     (counts ten/Tensor)
     (weights (? ten/Tensor)))
 
-  ;; Compact CSR bag batch descriptor backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
-  (struct CsrBag
-    (batch-size i64)
-    (values ten/Tensor)
-    (offsets ten/Tensor)
-    (weights (? ten/Tensor)))
+  ;; Re-export CsrBag and DlrmCfg from ml.recsys_cfg for 100% source and type compatibility.
+  (type CsrBag rcfg/CsrBag)
+  (type DlrmCfg rcfg/DlrmCfg)
+
+  ;; Constructs a compact CSR bag batch descriptor.
+  (def make-csrbag ((batch-size i64) (values ten/Tensor) (offsets ten/Tensor)
+                    (weights (? ten/Tensor))) -> CsrBag
+    (rcfg/make-csrbag batch-size values offsets weights))
+  ;; Type predicate for CsrBag.
+  (def (csrbag-p a) ((x a)) -> bool (rcfg/csrbag-p x))
+  ;; Batch size accessor for CsrBag.
+  (def csrbag-batch-size ((b CsrBag)) -> i64 (rcfg/csrbag-batch-size b))
+  ;; Flat values tensor accessor for CsrBag.
+  (def csrbag-values ((b CsrBag)) -> ten/Tensor (rcfg/csrbag-values b))
+  ;; Monotonic offsets tensor accessor for CsrBag.
+  (def csrbag-offsets ((b CsrBag)) -> ten/Tensor (rcfg/csrbag-offsets b))
+  ;; Optional per-entry weights tensor accessor for CsrBag.
+  (def csrbag-weights ((b CsrBag)) -> (? ten/Tensor) (rcfg/csrbag-weights b))
+
+  ;; Constructs a DLRM hyperparameter configuration.
+  (def make-dlrmcfg ((num-dense-features i64) (embedding-dim i64)
+                     (table-names (list str)) (table-sizes (list i64))
+                     (dense-arch-layers (list i64)) (over-arch-layers (list i64))
+                     (pooling-mode sym)) -> DlrmCfg
+    (rcfg/make-dlrmcfg num-dense-features embedding-dim table-names table-sizes
+                       dense-arch-layers over-arch-layers pooling-mode))
+  ;; Type predicate for DlrmCfg.
+  (def (dlrmcfg-p a) ((x a)) -> bool (rcfg/dlrmcfg-p x))
+  ;; Dense feature count accessor for DlrmCfg.
+  (def dlrmcfg-num-dense-features ((c DlrmCfg)) -> i64 (rcfg/dlrmcfg-num-dense-features c))
+  ;; Embedding dimension accessor for DlrmCfg.
+  (def dlrmcfg-embedding-dim ((c DlrmCfg)) -> i64 (rcfg/dlrmcfg-embedding-dim c))
+  ;; Sparse table names accessor for DlrmCfg.
+  (def dlrmcfg-table-names ((c DlrmCfg)) -> (list str) (rcfg/dlrmcfg-table-names c))
+  ;; Sparse table sizes accessor for DlrmCfg.
+  (def dlrmcfg-table-sizes ((c DlrmCfg)) -> (list i64) (rcfg/dlrmcfg-table-sizes c))
+  ;; Dense MLP layer widths accessor for DlrmCfg.
+  (def dlrmcfg-dense-arch-layers ((c DlrmCfg)) -> (list i64) (rcfg/dlrmcfg-dense-arch-layers c))
+  ;; Over-arch MLP layer widths accessor for DlrmCfg.
+  (def dlrmcfg-over-arch-layers ((c DlrmCfg)) -> (list i64) (rcfg/dlrmcfg-over-arch-layers c))
+  ;; EmbeddingBag pooling mode accessor for DlrmCfg.
+  (def dlrmcfg-pooling-mode ((c DlrmCfg)) -> sym (rcfg/dlrmcfg-pooling-mode c))
 
   ;; Configuration for an open-source HSTU sequential transducer (ICML 2024 generative-recommenders).
   (struct HstuCfg
@@ -90,16 +127,6 @@
   (struct AdagradState
     (step i64)
     (sums any))
-
-  ;; Hyperparameter configuration for a DLRM (Deep Learning Recommendation Model).
-  (struct DlrmCfg
-    (num-dense-features i64)
-    (embedding-dim i64)
-    (table-names (list str))
-    (table-sizes (list i64))
-    (dense-arch-layers (list i64))
-    (over-arch-layers (list i64))
-    (pooling-mode sym))
 
   ;; Hyperparameter configuration for a Two-Tower Early-Stage Ranker (ESR).
   (struct EsrCfg
@@ -254,44 +281,15 @@
       (and (eq (ten/tensor-dtype cnts) 'f32)
            (pairp n) (eq (car n) 'op) (eq (cadr n) 'fill) (f64= (car (at n 3)) 1.0))))
 
-  ;; Validates monotonic CSR offsets in [0, total-len].
-  (def- validate-csr-offsets-loop ((prev i64) (rest (list i64))) -> i64
-    (if (null rest)
-      prev
-      (let ((nxt (car rest)))
-        (if (fx< nxt prev)
-          (error "csr-bag-from-offsets: offsets must be non-decreasing")
-          (validate-csr-offsets-loop nxt (cdr rest))))))
-
   ;; Builds a compact validated CsrBag backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
   (def csr-bag-from-offsets ((offsets (list i64)) (values (list i64))
                              (weights-opt (? (list f64)))) -> CsrBag
-    (cond
-      ((or (null offsets) (null (cdr offsets)))
-       (error "csr-bag-from-offsets: offsets must have length B+1 >= 2"))
-      ((not (fx= (car offsets) 0))
-       (error "csr-bag-from-offsets: first offset must be 0"))
-      (t
-       (let* ((total-len (validate-csr-offsets-loop 0 (cdr offsets)))
-              (b (fx- (len offsets) 1))
-              (val-len (len values)))
-         (cond
-           ((not (fx= total-len val-len))
-            (error "csr-bag-from-offsets: last offset must equal length of values"))
-           ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
-            (error "csr-bag-from-offsets: weights length must equal values length"))
-           (t
-            (make-csrbag b
-                         (ten/tensor-from-i64-list (list val-len) values)
-                         (ten/tensor-from-i64-list (list (fx+ b 1)) offsets)
-                         (if (null weights-opt)
-                           nil
-                           (ten/tensor-from-f32-list (list val-len) weights-opt)))))))))
+    (rcfg/csr-bag-from-offsets offsets values weights-opt))
 
   ;; Builds a compact validated CsrBag from per-bag lengths (length B), flat values (length L), and optional weights.
   (def csr-bag-from-lengths ((lengths (list i64)) (values (list i64))
                              (weights-opt (? (list f64)))) -> CsrBag
-    (csr-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
+    (rcfg/csr-bag-from-lengths lengths values weights-opt))
 
   ;; Evaluates fused CSR EmbeddingBag forward via ops/t-embedding-bag (zero [L, D] intermediate).
   (def embedding-bag-csr-fwd ((table ten/Tensor) (bag CsrBag) (mode sym)) -> ten/Tensor
@@ -852,25 +850,9 @@
   ;; DLRM (Deep Learning Recommendation Model)
   ;; ---------------------------------------------------------------------------
 
-  ;; Prepend triangular indices backward, hoisting each row offset and avoiding a list reversal.
-  (def- triu-flat-loop ((m i64) (r i64) (base i64) (c i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((fx< r 0) acc)
-      ((fx<= c r) (triu-flat-loop m (fx- r 1) (fx- base m) (fx- m 1) acc))
-      (t (triu-flat-loop m r base (fx- c 1) (cons (fx+ base c) acc)))))
-
   ;; Returns flat upper-triangular indices for F sparse features and one dense feature.
   (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
-    (cond
-      ((fx< num-sparse 0)
-       (error "dlrm-triu-indices: num-sparse must be non-negative"))
-      ((fx>= num-sparse 1073741823)
-       (error "dlrm-triu-indices: square feature shape exceeds fixnum range"))
-      (t
-       (let* ((m (fx+ num-sparse 1))
-              (r (fx- m 2))
-              (idxs (triu-flat-loop m r (fx* r m) (fx- m 1) nil)))
-         (ten/tensor-from-i64-list (list (fx/ (fx* m num-sparse) 2)) idxs)))))
+    (rcfg/dlrm-triu-indices num-sparse))
 
   ;; Checks table specs before allocating and returns the set of names for subsequent towers.
   (def- validate-table-specs ((who str) (names (list str)) (sizes (list i64)) (d i64)
@@ -1211,41 +1193,13 @@
   ;; Flat safetensors <-> 2-level sparse/dense PyTree helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Inserts all entries from sub-map into flat map acc with string prefix.
-  (def- flatten-sub-loop ((prefix str) (sub (map str ten/Tensor))
-                          (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (null ks)
-      acc
-      (let ((k (car ks)))
-        (flatten-sub-loop prefix sub (cdr ks)
-                          (put acc (cat prefix k) (get sub k))))))
-
   ;; Flattens a 2-level {"sparse": {...}, "dense": {...}} PyTree into flat "sparse.*" / "dense.*" keys for safetensors.
   (def flatten-param-tree ((params (map str (map str ten/Tensor)))) -> (map str ten/Tensor)
-    (let* ((sp (map-get-or params "sparse" (map)))
-           (dn (map-get-or params "dense" (map)))
-           (m1 (flatten-sub-loop "sparse." sp (map-keys sp) (map))))
-      (flatten-sub-loop "dense." dn (map-keys dn) m1)))
-
-  ;; Splits flat "sparse.*" and "dense.*" keys back into a 2-level {"sparse": {...}, "dense": {...}} PyTree.
-  (def- unflatten-loop ((flat (map str ten/Tensor)) (ks (list str))
-                        (sp (map str ten/Tensor)) (dn (map str ten/Tensor))) -> (map str (map str ten/Tensor))
-    (if (null ks)
-      (put (put (map) "sparse" sp) "dense" dn)
-      (let* ((k (car ks))
-             (v (get flat k))
-             (n (len k)))
-        (cond
-          ((and (fx> n 7) (equal (sub k 0 7) "sparse."))
-           (unflatten-loop flat (cdr ks) (put sp (sub k 7 n) v) dn))
-          ((and (fx> n 6) (equal (sub k 0 6) "dense."))
-           (unflatten-loop flat (cdr ks) sp (put dn (sub k 6 n) v)))
-          (t
-           (error (cat "unflatten-param-tree: unexpected key prefix: " k)))))))
+    (rcfg/flatten-param-tree params))
 
   ;; Reconstructs a 2-level {"sparse": {...}, "dense": {...}} PyTree from a flat safetensors map.
   (def unflatten-param-tree ((flat (map str ten/Tensor))) -> (map str (map str ten/Tensor))
-    (unflatten-loop flat (map-keys flat) (map) (map)))
+    (rcfg/unflatten-param-tree flat))
 
   ;; ---------------------------------------------------------------------------
   ;; Open-source HSTU Sequential Transducer (ICML 2024 generative-recommenders)
