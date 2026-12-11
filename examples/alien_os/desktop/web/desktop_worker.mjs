@@ -380,11 +380,15 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
     return { ok: false, code: 'ERR_CORRUPT', detail: 'wasm module must be Uint8Array or ArrayBuffer' };
   }
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-  const maxAllowedPages = opts.maxPages === undefined ? MAX_WORKER_PAGES_CEIL : opts.maxPages;
-  if (!Number.isInteger(maxAllowedPages) || maxAllowedPages < 1 || maxAllowedPages > MAX_WORKER_PAGES_CEIL) {
-    return { ok: false, code: 'ERR_RIGHTS', detail: `invalid maxPages ceiling ${maxAllowedPages} (must be 1..${MAX_WORKER_PAGES_CEIL})` };
+  const requireStoreAbi = opts.requireStoreAbi === true;
+  const maxAllowedPages = opts.maxPages === undefined
+    ? (requireStoreAbi ? 64 : MAX_WORKER_PAGES_CEIL)
+    : opts.maxPages;
+  const ceil = requireStoreAbi ? 64 : MAX_WORKER_PAGES_CEIL;
+  if (!Number.isInteger(maxAllowedPages) || maxAllowedPages < 1 || maxAllowedPages > ceil) {
+    return { ok: false, code: 'ERR_RIGHTS', detail: `invalid maxPages ceiling ${maxAllowedPages} (must be 1..${ceil})` };
   }
-  const requireAllPorts = opts.requireAllPorts !== false;
+  const requireAllPorts = requireStoreAbi ? false : (opts.requireAllPorts !== false);
   if (
     bytes.length < 8 ||
     bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
@@ -397,8 +401,12 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
   let memMin = 0;
   let memMax = 0;
   let definedMemories = 0;
+  let importedFnCount = 0;
   const fnImports = new Set();
   const seenSections = new Set();
+  const typeTags = []; // 1: ()->i32, 2: (i64,i64)->i64, 0: other
+  const fnTypeIdxs = [];
+  const exportedFns = new Map();
 
   try {
     while (pos < bytes.length) {
@@ -419,6 +427,45 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
       }
       if (id === 5) {
         return { ok: false, code: 'ERR_RIGHTS', detail: 'Worker module defines its own memory (Section 5 forbidden)' };
+      } else if (id === 8 && requireStoreAbi) {
+        return { ok: false, code: 'ERR_WASM_ABI', detail: 'Store module Start section (Section 8) is forbidden' };
+      } else if (id === 1) {
+        const [count, p1] = readLebU32(bytes, bodyStart, bodyEnd);
+        let p = p1;
+        for (let i = 0; i < count; i++) {
+          if (p >= bodyEnd || bytes[p++] !== 0x60) return { ok: false, code: 'ERR_CORRUPT', detail: 'invalid functype tag' };
+          const [pc, p2] = readLebU32(bytes, p, bodyEnd);
+          const params = [];
+          p = p2;
+          for (let j = 0; j < pc; j++) { if (p >= bodyEnd) return { ok: false, code: 'ERR_CORRUPT', detail: 'truncated params' }; params.push(bytes[p++]); }
+          const [rc, p3] = readLebU32(bytes, p, bodyEnd);
+          const results = [];
+          p = p3;
+          for (let j = 0; j < rc; j++) { if (p >= bodyEnd) return { ok: false, code: 'ERR_CORRUPT', detail: 'truncated results' }; results.push(bytes[p++]); }
+          let tag = 0;
+          if (pc === 0 && rc === 1 && results[0] === 0x7f) tag = 1;
+          else if (pc === 2 && params[0] === 0x7e && params[1] === 0x7e && rc === 1 && results[0] === 0x7e) tag = 2;
+          typeTags.push(tag);
+        }
+      } else if (id === 3) {
+        const [count, p1] = readLebU32(bytes, bodyStart, bodyEnd);
+        let p = p1;
+        for (let i = 0; i < count; i++) {
+          const [ti, p2] = readLebU32(bytes, p, bodyEnd);
+          fnTypeIdxs.push(ti);
+          p = p2;
+        }
+      } else if (id === 7) {
+        const [count, p1] = readLebU32(bytes, bodyStart, bodyEnd);
+        let p = p1;
+        for (let i = 0; i < count; i++) {
+          const [expName, p2] = readStr(bytes, p, bodyEnd);
+          if (p2 >= bodyEnd) return { ok: false, code: 'ERR_CORRUPT', detail: 'truncated export kind' };
+          const ekind = bytes[p2];
+          const [eidx, p3] = readLebU32(bytes, p2 + 1, bodyEnd);
+          if (ekind === 0x00) exportedFns.set(expName, eidx);
+          p = p3;
+        }
       } else if (id === 2) {
         const [count, p1] = readLebU32(bytes, bodyStart, bodyEnd);
         let p = p1;
@@ -440,6 +487,7 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
             }
             const [, pNext] = readLebU32(bytes, p3, bodyEnd);
             fnImports.add(fieldName);
+            importedFnCount++;
             p = pNext;
           } else if (kind === 0x02) {
             if (fieldName !== 'memory') {
@@ -485,6 +533,18 @@ export function validateWorkerWasmSchema(rawBytes, opts = {}) {
       if (!fnImports.has(fn)) {
         return { ok: false, code: 'ERR_RIGHTS', detail: `missing required port import env.${fn}` };
       }
+    }
+  }
+  if (requireStoreAbi) {
+    const checkExp = (name, wantTag) => {
+      if (!exportedFns.has(name)) return false;
+      const fidx = exportedFns.get(name);
+      if (fidx < importedFnCount) return false;
+      const ti = fnTypeIdxs[fidx - importedFnCount];
+      return ti !== undefined && typeTags[ti] === wantTag;
+    };
+    if (!checkExp('alien_lib_init', 1) || !checkExp('worker_step', 2)) {
+      return { ok: false, code: 'ERR_WASM_ABI', detail: 'Store module missing required FUNC exports alien_lib_init ()->i32 and worker_step (i64,i64)->i64' };
     }
   }
   return { ok: true, memMin, memMax, fnImports: [...fnImports].sort() };
@@ -583,10 +643,12 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
           self.postMessage({ type: 'boot_err', code: 'ERR_CORRUPT', detail: 'missing, malformed or mismatched module CID' });
           return;
         }
-        const reqMaxPages = msg.maxPages === undefined ? 512 : msg.maxPages;
+        const isStoreApp = msg.storeApp === true;
+        const reqMaxPages = msg.maxPages === undefined ? (isStoreApp ? 64 : 512) : msg.maxPages;
         const check = validateWorkerWasmSchema(bytes, {
           maxPages: reqMaxPages,
-          requireAllPorts: true,
+          requireAllPorts: !isStoreApp,
+          requireStoreAbi: isStoreApp,
         });
         if (!check.ok) {
           self.postMessage({ type: 'boot_err', code: check.code, detail: check.detail });
