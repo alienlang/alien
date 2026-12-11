@@ -1343,7 +1343,7 @@ def xa_be_wasm_shift(ins, kind, fx, mc, acc):
     dt = xa_be_wasm_tyname(xa_air_v_dst_type(d))
     r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
     zm = xa_be_wasm_zmask(dt)
-    a1 = (cons(131, xa_obj_wasm_i64_const(zm, head(r0))) if (al_equal(kind, "shr") and (not (zm is None))) else head(r0))
+    a1 = (cons(131, xa_obj_wasm_i64_const(zm, head(r0))) if (al_equal(kind, "shr") and (not (zm is None))) else (xa_be_wasm_wrap(dt, head(r0)) if (al_equal(kind, "sar") and (not (zm is None))) else head(r0)))
     r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a1)
     opc = (134 if al_equal(kind, "shl") else (136 if al_equal(kind, "shr") else 135))
     return cons(xa_be_wasm_set_pre(dn, sk, 126, fx, xa_be_wasm_wrap(dt, cons(opc, head(r1)))), tail(r1))

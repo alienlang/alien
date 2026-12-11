@@ -281,7 +281,23 @@ fun xaBeWasmEmitTree(ins: Any?, want: Any?, fx: Any?, mc: Any?, acc: Any?): Any?
             run {
                 val r0 = xaBeWasmOp(nth(0L, args), 126L, null, fx, mc, acc)
                 val zm = xaBeWasmZmask(dt)
-                val a1 = if (op == "l.shr" && zm != null) if (zm == 4294967295L) Pair(173L, Pair(167L, r0.first)) else Pair(131L, xaObjWasmI64Const(zm, r0.first)) else r0.first
+                val a1 = run {
+                    when {
+                        (op == "l.shr" && zm != null) -> {
+                            if (zm == 4294967295L) {
+                                Pair(173L, Pair(167L, r0.first))
+                            } else {
+                                Pair(131L, xaObjWasmI64Const(zm, r0.first))
+                            }
+                        }
+                        (op == "l.sar" && zm != null) -> {
+                            xaBeWasmWrap(dt, r0.first)
+                        }
+                        else -> {
+                            r0.first
+                        }
+                    }
+                }
                 val r1 = xaBeWasmOp(nth(1L, args), 126L, null, fx, r0.second, a1)
                 val opc = run {
                     when {

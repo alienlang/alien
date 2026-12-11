@@ -670,9 +670,10 @@ func xaBeX64PeepStaticJcc(_ cc: Any?, _ lastFlags: Any?, _ constM: Any?) -> Any?
         let tag = lf.0
         if ((tag == "test-rr" && nth(1, lf) == nth(2, lf)) || tag == "logic") {
             let k = xaBeX64PeepAlGet((tag == "logic" ? lf.1 : nth(1, lf)), constM)
-            if k == nil {
+            let k64 = (numberp(k) ? k % "18446744073709551616" /* BigInt */ : k)
+            if k64 == nil {
                 return nil
-            } else if k == 0 {
+            } else if k64 == 0 {
                 switch cc {
                 case "e":
                     return "taken"
@@ -681,7 +682,7 @@ func xaBeX64PeepStaticJcc(_ cc: Any?, _ lastFlags: Any?, _ constM: Any?) -> Any?
                 default:
                     return nil
                 }
-            } else if (k == "nz" || (numberp(k) && !(k == 0))) {
+            } else if (k64 == "nz" || (numberp(k64) && !(k64 == 0))) {
                 switch cc {
                 case "e":
                     return "not-taken"

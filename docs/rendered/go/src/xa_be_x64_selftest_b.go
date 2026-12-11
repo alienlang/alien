@@ -159,6 +159,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 func xaBeX64TrampNilSlots(idx any, m any, acc any) any {
@@ -3414,6 +3415,45 @@ func xaBeX64RawMvPeepSelftest() any {
 	}
 	rcsMv := xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, true)
 	rcsSv := xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, nil)
+	ppK63 := xaBeX64PostPeepRaw(
+		[]any{
+			[]any{0, "xfn_pp_k63"},
+			[]any{4, 0, alBigInt("9223372036854775808")},
+			[]any{28, 0, 0},
+			[]any{5, "s", 1},
+			[]any{4, 0, 222},
+			[]any{21},
+			[]any{0, 1},
+			[]any{4, 0, 111},
+			[]any{21},
+		},
+	)
+	ppK64 := xaBeX64PostPeepRaw(
+		[]any{
+			[]any{0, "xfn_pp_k64"},
+			[]any{4, 0, alBigInt("18446744073709551616")},
+			[]any{28, 0, 0},
+			[]any{5, "e", 1},
+			[]any{4, 0, 222},
+			[]any{21},
+			[]any{0, 1},
+			[]any{4, 0, 111},
+			[]any{21},
+		},
+	)
+	ppPos := xaBeX64PostPeepRaw(
+		[]any{
+			[]any{0, "xfn_pp_pos"},
+			[]any{4, 0, 42},
+			[]any{28, 0, 0},
+			[]any{5, "s", 1},
+			[]any{4, 0, 222},
+			[]any{21},
+			[]any{0, 1},
+			[]any{4, 0, 111},
+			[]any{21},
+		},
+	)
 	ok := alAnd(
 		xaBeX64IrHasExactOpP(lvMv, []any{4, 2, 16}),
 		func() any {
@@ -3435,7 +3475,28 @@ func xaBeX64RawMvPeepSelftest() any {
 													return alAnd(
 														(!(alTruthy(xaBeX64IrHasExactOpP(rcsSv, []any{3, 5, -16, 3})))),
 														func() any {
-															return xaBeX64IrHasExactOpP(rcsSv, []any{1, 8, 7})
+															return alAnd(
+																xaBeX64IrHasExactOpP(rcsSv, []any{1, 8, 7}),
+																func() any {
+																	return alAnd(
+																		xaBeX64IrHasExactOpP(ppK63, []any{5, "s", 1}),
+																		func() any {
+																			return alAnd(
+																				xaBeX64IrHasExactOpP(ppK64, []any{5, "e", 1}),
+																				func() any {
+																					return ((!(alTruthy(xaBeX64IrHasExactOpP(ppPos, []any{5, "s", 1})))) &&
+																						alEq(xaBeX64PeepStaticJcc(
+																							"e",
+																							[]any{alSym("test-rr"), 0, 0},
+																							[]any{alCons(0, alBigInt("18446744073709551616"))},
+																						), alSym("taken")) &&
+																						(xaBeX64RtFixedArity1("rt_b_sys_random_bytes") == 1))
+																				},
+																			)
+																		},
+																	)
+																},
+															)
 														},
 													)
 												},
