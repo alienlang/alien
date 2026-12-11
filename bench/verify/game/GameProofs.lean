@@ -1580,6 +1580,153 @@ theorem gp16_diff_ulp_zero_iff (m : Int) (h0 : -1000 ≤ m) (h1 : m ≤ 1000) :
   rw [wrap_id m (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
   split <;> omega
 
+-- ===========================================================================
+-- G-P17: Wasm32 nogc Frame-Elision & Compact BFS Grid Guards (lib/game/wasm_frame_elision_guard.aln)
+-- ===========================================================================
+
+theorem gp17_frame_elide_ok_iff (k s r nat eh nogc : Int)
+    (hk0 : -1000 ≤ k) (hk1 : k ≤ 1000) (hs0 : -1000 ≤ s) (hs1 : s ≤ 1000)
+    (hr0 : -1000 ≤ r) (hr1 : r ≤ 1000) (hn0 : -1000 ≤ nat) (hn1 : nat ≤ 1000)
+    (he0 : -1000 ≤ eh) (he1 : eh ≤ 1000) (hg0 : -1000 ≤ nogc) (hg1 : nogc ≤ 1000) :
+    game_wasm_frame_elision_guard_g17_frame_elide_ok_p_typed k s r nat eh nogc = 1 ↔
+      (k = 0 ∧ s = 0 ∧ r = 0 ∧ nat = 0 ∧ eh = 0 ∧ nogc = 1) := by
+  unfold game_wasm_frame_elision_guard_g17_frame_elide_ok_p_typed
+  rw [wrap_id k (by omega) (by omega), wrap_id s (by omega) (by omega),
+      wrap_id r (by omega) (by omega), wrap_id nat (by omega) (by omega),
+      wrap_id eh (by omega) (by omega), wrap_id nogc (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 1 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp17_bfs_grid_valid_bounds (w h clen : Int)
+    (hw0 : 0 ≤ w) (hw1 : w ≤ 1000) (hh0 : 0 ≤ h) (hh1 : h ≤ 1000)
+    (hc0 : -100000 ≤ clen) (hc1 : clen ≤ 100000) :
+    game_wasm_frame_elision_guard_g17_bfs_grid_valid_p_typed w h clen = 1 →
+      (w > 0 ∧ h > 0 ∧ w * h ≤ 4096 ∧ clen ≥ w * h) := by
+  unfold game_wasm_frame_elision_guard_g17_bfs_grid_valid_p_typed
+  have hwh0 : 0 ≤ w * h := Int.mul_nonneg hw0 hh0
+  have hwh1 : w * h ≤ 1000000 := by
+    calc w * h ≤ 1000 * h := Int.mul_le_mul_of_nonneg_right hw1 hh0
+      _ ≤ 1000 * 1000 := Int.mul_le_mul_of_nonneg_left hh1 (by decide)
+      _ = 1000000 := by decide
+  have hmul : aFxMulInt w h = w * h := by
+    unfold aFxMulInt
+    rw [wrap_id w (by omega) (by omega), wrap_id h (by omega) (by omega)]
+    exact wrap_id (w * h) (by omega) (by omega)
+  rw [hmul, wrap_id w (by omega) (by omega), wrap_id h (by omega) (by omega),
+      wrap_id clen (by omega) (by omega), wrap_id (w * h) (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 4096 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp17_bfs_idx_in_range (w h x y : Int)
+    (hw0 : -1000 ≤ w) (hw1 : w ≤ 1000) (hh0 : -1000 ≤ h) (hh1 : h ≤ 1000)
+    (hx0 : -1000 ≤ x) (hx1 : x ≤ 1000) (hy0 : -1000 ≤ y) (hy1 : y ≤ 1000) :
+    game_wasm_frame_elision_guard_g17_bfs_idx_ok_p_typed w h x y = 1 →
+      (0 ≤ y * w + x ∧ y * w + x < w * h) := by
+  unfold game_wasm_frame_elision_guard_g17_bfs_idx_ok_p_typed
+  rw [wrap_id w (by omega) (by omega), wrap_id h (by omega) (by omega),
+      wrap_id x (by omega) (by omega), wrap_id y (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split
+  · rename_i hok
+    intro _
+    rcases hok with ⟨⟨⟨⟨⟨hwpos, _⟩, hxge⟩, hxlt⟩, hyge⟩, hylt⟩
+    have hyw : 0 ≤ y * w := Int.mul_nonneg (by omega) (by omega)
+    have hstep : (y + 1) * w ≤ h * w := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+    have hdist : (y + 1) * w = y * w + w := by rw [Int.add_mul, Int.one_mul]
+    have hcomm : h * w = w * h := Int.mul_comm h w
+    omega
+  · intro h0; omega
+
+theorem gp17_bfs_step_cardinal_unit (dx dy : Int)
+    (hx0 : -100 ≤ dx) (hx1 : dx ≤ 100) (hy0 : -100 ≤ dy) (hy1 : dy ≤ 100) :
+    game_wasm_frame_elision_guard_g17_bfs_step_cardinal_p_typed dx dy = 1 →
+      ((dx = 0 ∧ (dy = 1 ∨ dy = -1)) ∨ (dy = 0 ∧ (dx = 1 ∨ dx = -1))) := by
+  unfold game_wasm_frame_elision_guard_g17_bfs_step_cardinal_p_typed
+  dsimp only
+  rw [wrap_id dx (by omega) (by omega), wrap_id dy (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 1 (by decide) (by decide)]
+  by_cases hdx : dx < 0 <;> by_cases hdy : dy < 0 <;> simp only [hdx, hdy, ↓reduceDIte]
+  · rw [sub_id 0 dx (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        sub_id 0 dy (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (0 - dx) (0 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        wrap_id (0 - dx + (0 - dy)) (by omega) (by omega)]
+    split <;> omega
+  · rw [sub_id 0 dx (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (0 - dx) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        wrap_id (0 - dx + dy) (by omega) (by omega)]
+    split <;> omega
+  · rw [sub_id 0 dy (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id dx (0 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        wrap_id (dx + (0 - dy)) (by omega) (by omega)]
+    split <;> omega
+  · rw [add_id dx dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        wrap_id (dx + dy) (by omega) (by omega)]
+    split <;> omega
+
+theorem gp17_wasm_size_ok_iff (gz : Int) (h0 : -1000000 ≤ gz) (h1 : gz ≤ 1000000) :
+    game_wasm_frame_elision_guard_g17_wasm_size_ok_p_typed gz = 1 ↔ (1024 ≤ gz ∧ gz ≤ 65536) := by
+  unfold game_wasm_frame_elision_guard_g17_wasm_size_ok_p_typed
+  rw [wrap_id gz (by omega) (by omega), wrap_id 1024 (by decide) (by decide), wrap_id 65536 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+-- ===========================================================================
+-- G-P18: Android JNI Bridge Sizing & AudioTrack PCM Guards (lib/game/android_jni_guard.aln)
+-- ===========================================================================
+
+theorem gp18_jni_agin_and_agov_bounds (ni no : Int)
+    (hi0 : -10000 ≤ ni) (hi1 : ni ≤ 10000) (ho0 : -10000 ≤ no) (ho1 : no ≤ 10000) :
+    (game_android_jni_guard_g18_jni_agin_ok_p_typed ni = 1 ↔ (64 ≤ ni ∧ ni ≤ 128)) ∧
+    (game_android_jni_guard_g18_jni_agov_ok_p_typed no = 1 ↔ (no = 0 ∨ (16 ≤ no ∧ no ≤ 2320))) := by
+  unfold game_android_jni_guard_g18_jni_agin_ok_p_typed game_android_jni_guard_g18_jni_agov_ok_p_typed
+  rw [wrap_id ni (by omega) (by omega), wrap_id no (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 16 (by decide) (by decide),
+      wrap_id 64 (by decide) (by decide), wrap_id 128 (by decide) (by decide),
+      wrap_id 2320 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+  constructor <;> split <;> omega
+
+theorem gp18_jni_agdl_retry_ok_iff (need : Int) (h0 : -1000000 ≤ need) (h1 : need ≤ 1000000) :
+    game_android_jni_guard_g18_jni_agdl_retry_ok_p_typed need = 1 ↔ (40 ≤ need ∧ need ≤ 524288) := by
+  unfold game_android_jni_guard_g18_jni_agdl_retry_ok_p_typed
+  rw [wrap_id need (by omega) (by omega), wrap_id 40 (by decide) (by decide), wrap_id 524288 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp18_jni_pcm_len_ok_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_android_jni_guard_g18_jni_pcm_len_ok_p_typed n = 1 ↔ (64 ≤ n ∧ n ≤ 16384) := by
+  unfold game_android_jni_guard_g18_jni_pcm_len_ok_p_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 64 (by decide) (by decide), wrap_id 16384 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp18_jni_sfx_clamp_bounds (id : Int) (h0 : -10000 ≤ id) (h1 : id ≤ 10000) :
+    0 ≤ game_android_jni_guard_g18_jni_sfx_clamp_typed id ∧
+    game_android_jni_guard_g18_jni_sfx_clamp_typed id ≤ 32 := by
+  unfold game_android_jni_guard_g18_jni_sfx_clamp_typed
+  rw [wrap_id id (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 32 (by decide) (by decide)]
+  by_cases hlt : id < 1
+  · simp only [hlt, ↓reduceDIte]; omega
+  · simp only [hlt, ↓reduceDIte]
+    by_cases hgt : id > 32
+    · simp only [hgt, ↓reduceDIte]; omega
+    · simp only [hgt, ↓reduceDIte]; omega
+
+theorem gp18_jni_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 1000000) :
+    8000 ≤ game_android_jni_guard_g18_jni_sr_clamp_typed sr ∧
+    game_android_jni_guard_g18_jni_sr_clamp_typed sr ≤ 96000 := by
+  unfold game_android_jni_guard_g18_jni_sr_clamp_typed
+  rw [wrap_id sr (by omega) (by omega), wrap_id 8000 (by decide) (by decide), wrap_id 96000 (by decide) (by decide)]
+  by_cases hlt : sr < 8000
+  · simp only [hlt, ↓reduceDIte]; omega
+  · simp only [hlt, ↓reduceDIte]
+    by_cases hgt : sr > 96000
+    · simp only [hgt, ↓reduceDIte]; omega
+    · simp only [hgt, ↓reduceDIte]; omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -1705,3 +1852,13 @@ end GameProofs
 #print axioms GameProofs.gp16_tlim8_guard_page_bounds
 #print axioms GameProofs.gp16_diff_cases_valid_iff
 #print axioms GameProofs.gp16_diff_ulp_zero_iff
+#print axioms GameProofs.gp17_frame_elide_ok_iff
+#print axioms GameProofs.gp17_bfs_grid_valid_bounds
+#print axioms GameProofs.gp17_bfs_idx_in_range
+#print axioms GameProofs.gp17_bfs_step_cardinal_unit
+#print axioms GameProofs.gp17_wasm_size_ok_iff
+#print axioms GameProofs.gp18_jni_agin_and_agov_bounds
+#print axioms GameProofs.gp18_jni_agdl_retry_ok_iff
+#print axioms GameProofs.gp18_jni_pcm_len_ok_iff
+#print axioms GameProofs.gp18_jni_sfx_clamp_bounds
+#print axioms GameProofs.gp18_jni_sr_clamp_bounds

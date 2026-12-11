@@ -998,6 +998,7 @@ test-browser: build/alien-compiler build/alien build/alien-run
 # Run AlienGames SDK v0.1, Saucer Breaker, schema-hash drift, static site build, and Wasm32 E2E tests.
 test-game: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/game/run_game_tests.aln
+	@set -eu; cc -std=c11 -Wall -Wextra -Werror -O2 -Itests/game/mock_jni -Iext/game/native ext/game/android/jni/alien_game_jni.c ext/game/android/jni/alien_game_gles3.c tests/game/test_android_jni_lifecycle.c -lm -o /tmp/test_android_jni_lifecycle_$$$$ && /tmp/test_android_jni_lifecycle_$$$$ && rm -f /tmp/test_android_jni_lifecycle_$$$$
 
 # Build the zero-server AlienGames Wasm32 showcase static site into build/games-site/.
 games-site: build/alien-compiler build/alien build/alien-run

@@ -1,6 +1,6 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-11T06:19:20.725Z",
+  "timestamp_utc": "2026-12-11T15:15:33.631Z",
   "comparators_skipped": {
     "c11_wasm32": "[SKIP] wasm-ld not installed on host",
     "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
@@ -17,49 +17,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 9.473,
-        "us_per_tick": 31.58,
-        "min_ms": 8.799,
-        "max_ms": 10.67,
+        "median_ms": 9.079,
+        "us_per_tick": 30.26,
+        "min_ms": 8.797,
+        "max_ms": 11.095,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.728,
-        "us_per_tick": 39.09,
-        "min_ms": 11.576,
-        "max_ms": 16.301,
+        "median_ms": 11.419,
+        "us_per_tick": 38.06,
+        "min_ms": 11.25,
+        "max_ms": 14.008,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.24
+      "speedup_alien_vs_js": 1.26
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.776,
-        "us_per_tick": 35.92,
-        "min_ms": 9.604,
-        "max_ms": 22.005,
+        "median_ms": 9.333,
+        "us_per_tick": 31.11,
+        "min_ms": 9.115,
+        "max_ms": 18.736,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.772,
-        "us_per_tick": 39.24,
-        "min_ms": 11.072,
-        "max_ms": 14.384,
+        "median_ms": 11.754,
+        "us_per_tick": 39.18,
+        "min_ms": 11.366,
+        "max_ms": 14.492,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.09
+      "speedup_alien_vs_js": 1.26
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 14.575,
-      "us_per_tick": 48.58,
+      "median_ms": 13.806,
+      "us_per_tick": 46.02,
       "checksum": 6801931.0691
     }
   },
@@ -69,134 +69,134 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 13.623,
-        "us_per_tick": 45.41,
-        "min_ms": 13.166,
-        "max_ms": 14.354,
+        "median_ms": 13.139,
+        "us_per_tick": 43.8,
+        "min_ms": 12.939,
+        "max_ms": 13.434,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 14.921,
-        "us_per_tick": 49.74,
-        "min_ms": 14.502,
-        "max_ms": 31.44,
+        "median_ms": 14.144,
+        "us_per_tick": 47.15,
+        "min_ms": 13.79,
+        "max_ms": 30.733,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 1.1
+      "speedup_alien_vs_js": 1.08
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 14.436,
-        "us_per_tick": 48.12,
-        "min_ms": 13.708,
-        "max_ms": 16.592,
+        "median_ms": 14,
+        "us_per_tick": 46.67,
+        "min_ms": 13.662,
+        "max_ms": 15.864,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.675,
-        "us_per_tick": 38.92,
-        "min_ms": 10.984,
-        "max_ms": 15.713,
+        "median_ms": 11.06,
+        "us_per_tick": 36.87,
+        "min_ms": 10.9,
+        "max_ms": 18.363,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.81
+      "speedup_alien_vs_js": 0.79
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 17.916,
-      "us_per_tick": 59.72,
+      "median_ms": 17.667,
+      "us_per_tick": 58.89,
       "checksum": 335502.0419
     },
-    "compiler_ceiling_note": "Post-5d709cb76 preheader g_memlim hoisting (mchk 2->0 in g2-find-hit, 4->0 in g2-int): #1 on Node V8 (13.62 ms, 45.41 us/tick, 1.10x vs JS, 1.32x vs Go) and -31% faster on Bun JSC (14.44 ms vs 21.05 ms prior, 1.24x vs Go; >345x under 16.67 ms 60 Hz budget)."
+    "compiler_ceiling_note": "Post-28f688aee preheader b32/tiv32 hoist + use-tlim8 inline-mem: #1 on Node V8 (13.14 ms, 43.80 us/tick, 1.08x vs JS, 1.34x vs Go) and 14.00 ms on Bun JSC (1.26x vs Go; remaining Bun JSC delta tracked under P9-3 Wasm32 nogc shadow-frame elision)."
   },
   "g3_payload_footprint": {
     "plasma_rift_wasm": {
-      "raw_bytes": 114854,
-      "gzip9_bytes": 44202
+      "raw_bytes": 122482,
+      "gzip9_bytes": 46032
     },
     "hyperion_3d_wasm": {
-      "raw_bytes": 145197,
-      "gzip9_bytes": 57430
+      "raw_bytes": 132209,
+      "gzip9_bytes": 48263
     },
     "aether_drift_3d_wasm": {
-      "raw_bytes": 142923,
-      "gzip9_bytes": 55441
+      "raw_bytes": 134695,
+      "gzip9_bytes": 47148
     },
     "void_sentinel_3d_wasm": {
-      "raw_bytes": 106590,
-      "gzip9_bytes": 38026
+      "raw_bytes": 123066,
+      "gzip9_bytes": 41295
     },
     "saucer_breaker_wasm": {
-      "raw_bytes": 134085,
-      "gzip9_bytes": 51494
+      "raw_bytes": 143959,
+      "gzip9_bytes": 53824
     },
     "nebula_drop_wasm": {
-      "raw_bytes": 124697,
-      "gzip9_bytes": 48131
+      "raw_bytes": 133717,
+      "gzip9_bytes": 49840
     },
     "swarm_gliese_wasm": {
-      "raw_bytes": 128167,
-      "gzip9_bytes": 49620
+      "raw_bytes": 137552,
+      "gzip9_bytes": 51699
     },
     "kepler_dash_wasm": {
-      "raw_bytes": 170683,
-      "gzip9_bytes": 67152
+      "raw_bytes": 123105,
+      "gzip9_bytes": 48158
     },
     "titan_defense_wasm": {
-      "raw_bytes": 177959,
-      "gzip9_bytes": 69057
+      "raw_bytes": 132216,
+      "gzip9_bytes": 50264
     },
     "web_host_mjs": {
-      "raw_bytes": 39243,
-      "gzip9_bytes": 8671
+      "raw_bytes": 39325,
+      "gzip9_bytes": 8696
     },
     "webgl2_renderer_mjs": {
-      "raw_bytes": 46407,
-      "gzip9_bytes": 10916
+      "raw_bytes": 50097,
+      "gzip9_bytes": 11578
     },
     "lazy_audio_rt_synth64_wasm": {
-      "raw_bytes": 12820,
-      "gzip9_bytes": 4314
+      "raw_bytes": 9847,
+      "gzip9_bytes": 3760
     },
     "lazy_agmp_livec_wasm": {
-      "raw_bytes": 92459,
-      "gzip9_bytes": 34589
+      "raw_bytes": 100218,
+      "gzip9_bytes": 36225
     },
     "alien_bench_kernels_wasm": {
-      "raw_bytes": 62319,
-      "gzip9_bytes": 22430
+      "raw_bytes": 63139,
+      "gzip9_bytes": 22946
     },
     "go_wasm_comparator": {
       "raw_bytes": 2024575,
       "gzip9_bytes": 597156
     },
-    "size_ratio_go_vs_alien_kernel_gz9": 26.62
+    "size_ratio_go_vs_alien_kernel_gz9": 26.02
   },
   "g4_compile_and_live_mutation": {
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 563.2,
-      "min_ms": 484.51,
-      "max_ms": 682.5,
-      "raw_bytes": 133057,
-      "gzip9_bytes": 51053
+      "median_ms": 616.5,
+      "min_ms": 575.18,
+      "max_ms": 635.73,
+      "raw_bytes": 142958,
+      "gzip9_bytes": 53429
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 1191.56,
-      "min_ms": 777.16,
-      "max_ms": 4469.71,
-      "raw_bytes": 154761,
-      "gzip9_bytes": 58995
+      "median_ms": 880.78,
+      "min_ms": 849.6,
+      "max_ms": 1025.56,
+      "raw_bytes": 174465,
+      "gzip9_bytes": 64107
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -207,13 +207,13 @@
       "applied_fraction_16_67ms_cutoff_cohort": 1,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 2.132,
-      "p95_ms": 3.428,
-      "p99_ms": 9.595,
-      "max_applied_ms": 9.967,
-      "livec_compile_p50_ms": 0.288,
-      "livec_wasm_bytes": 92459,
-      "livec_wasm_gzip9_bytes": 34589
+      "p50_ms": 1.718,
+      "p95_ms": 2.522,
+      "p99_ms": 2.727,
+      "max_applied_ms": 2.809,
+      "livec_compile_p50_ms": 0.219,
+      "livec_wasm_bytes": 100218,
+      "livec_wasm_gzip9_bytes": 36225
     }
   }
 }

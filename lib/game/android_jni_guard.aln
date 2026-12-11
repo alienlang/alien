@@ -1,0 +1,40 @@
+;;; lib/game/android_jni_guard.aln -- Pure integer guard kernel for Android JNI bridge input/output
+;;; sizing, AGDL >8 KiB heap-retry ceiling, and AudioTrack FM PCM clamp invariants (G-P18).
+;;;
+;;; Mechanically extracted to Lean 4 via `alien-lean` (bench/verify/game/GameExtracted.lean).
+;;; Pure (--caps none --strict-types), zero floats, zero I/O, zero lib/os_* imports.
+
+(module game.android_jni_guard
+  (export g18-jni-agin-ok? g18-jni-agov-ok? g18-jni-agdl-retry-ok?
+          g18-jni-pcm-len-ok? g18-jni-sfx-clamp g18-jni-sr-clamp)
+
+  ;; AGIN input buffer accepted by alien_game_jni.c: [64, 128] bytes.
+  (def g18-jni-agin-ok? ((n i64)) -> i64
+    (if (and (fx>= n 64) (fx<= n 128)) 1 0))
+
+  ;; Optional AGOV override buffer accepted by alien_game_jni.c: 0 (absent) or [16, 2320] bytes.
+  (def g18-jni-agov-ok? ((n i64)) -> i64
+    (if (or (fx= n 0) (and (fx>= n 16) (fx<= n 2320))) 1 0))
+
+  ;; AGDL heap-resize retry ceiling in alien_game_jni.c: [40, 524288] bytes.
+  (def g18-jni-agdl-retry-ok? ((need i64)) -> i64
+    (if (and (fx>= need 40) (fx<= need 524288)) 1 0))
+
+  ;; AudioTrack PCM short[] burst length accepted by nativeSynthSfxPcm: [64, 16384] samples.
+  (def g18-jni-pcm-len-ok? ((n i64)) -> i64
+    (if (and (fx>= n 64) (fx<= n 16384)) 1 0))
+
+  ;; Deterministic SFX ID clamp in nativeSynthSfxPcm: < 1 ignored (0), > 32 clamped to 32.
+  (def g18-jni-sfx-clamp ((sfx-id i64)) -> i64
+    (cond
+      ((fx< sfx-id 1) 0)
+      ((fx> sfx-id 32) 32)
+      (t sfx-id)))
+
+  ;; Sample rate clamp in nativeSynthSfxPcm: < 8000 -> 44100, > 96000 -> 96000.
+  (def g18-jni-sr-clamp ((sr i64)) -> i64
+    (cond
+      ((fx< sr 8000) 44100)
+      ((fx> sr 96000) 96000)
+      (t sr)))
+)

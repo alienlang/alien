@@ -63,7 +63,7 @@
              (r3 (gcore/ag-rng-next r2))
              (x (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 4.4))
              (y (f64+ -0.2 (f64* (f64- (gcore/ag-rng-f64 r2) 0.5) 1.7)))
-             (z (f64+ 8.5 (f64* (f64 i) 5.8)))
+             (z (f64+ 8.5 (f64* (gcore/ag-i64->f64 i) 5.8)))
              (tp (fxmod (if (fx< r3 0) (fx- 0 r3) r3) 3)))
         (seed-rings (fx+ i 1) r3 (cons x rx) (cons y ry) (cons z rz) (cons tp rt)))))
 
@@ -146,18 +146,18 @@
            (p-boost (m3/m3-clamp (f64-vec-ref params 3) 0.5 2.5))
            (vw (if (fx< (gcore/aginput-vw inp) 160) (aetherdriftstate-vw st) (gcore/aginput-vw inp)))
            (vh (if (fx< (gcore/aginput-vh inp) 160) (aetherdriftstate-vh st) (gcore/aginput-vh inp)))
-           (dt (f64* (f64 (if (fx<= dt-us 0) 16667 (if (fx> dt-us 50000) 50000 dt-us))) 0.000001))
+           (dt (f64* (gcore/ag-i64->f64 (if (fx<= dt-us 0) 16667 (if (fx> dt-us 50000) 50000 dt-us))) 0.000001))
            (kd (gcore/aginput-keys-down inp))
            (kp (gcore/aginput-keys-pressed inp))
            (pflags (gcore/aginput-ptr-flags inp))
            (ax0 (f64+ (if (not (fx= (fxand kd 1) 0)) -1.0 0.0) (if (not (fx= (fxand kd 2) 0)) 1.0 0.0)))
            (ay0 (f64+ (if (not (fx= (fxand kd 4) 0)) 1.0 0.0) (if (not (fx= (fxand kd 8) 0)) -1.0 0.0)))
            (ptr-on (not (fx= (fxand pflags 1) 0)))
-           (ptx (if ptr-on (f64* (f64- (f64/ (gcore/aginput-ptr-x inp) (f64 vw)) 0.5) 6.4) 0.0))
-           (pty (if ptr-on (f64* (f64- 0.58 (f64/ (gcore/aginput-ptr-y inp) (f64 vh))) 2.8) 0.0))
+           (ptx (if ptr-on (f64* (f64- (f64/ (gcore/aginput-ptr-x inp) (gcore/ag-i64->f64 vw)) 0.5) 6.4) 0.0))
+           (pty (if ptr-on (f64* (f64- 0.58 (f64/ (gcore/aginput-ptr-y inp) (gcore/ag-i64->f64 vh))) 2.8) 0.0))
            (has-key (or (not (fx= (fxand kd 15) 0)) ptr-on))
-           (auto-x (f64* (gcore/ag-sin (f64* (f64 (aetherdriftstate-tick st)) 0.032)) 1.65))
-           (auto-y (f64+ -0.2 (f64* (gcore/ag-cos (f64* (f64 (aetherdriftstate-tick st)) 0.045)) 0.52)))
+           (auto-x (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 (aetherdriftstate-tick st)) 0.032)) 1.65))
+           (auto-y (f64+ -0.2 (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 (aetherdriftstate-tick st)) 0.045)) 0.52)))
            (ax
              (cond
                (ptr-on
@@ -186,7 +186,7 @@
            (camx1 (f64+ (f64* (aetherdriftstate-cam-x st) 0.88) (f64* (f64* px1 0.58) 0.12)))
            (camy1 (f64+ (f64* (aetherdriftstate-cam-y st) 0.88) (f64* (f64+ (f64* py1 0.42) 0.22) 0.12)))
            (camr1 (f64+ (f64* (aetherdriftstate-cam-roll st) 0.90) (f64* (f64* bank1 0.32) 0.10)))
-           (spd1 (f64* (f64+ 15.0 (f64+ (if boosting 11.5 0.0) (f64* (f64 (aetherdriftstate-combo st)) 0.65))) p-speed))
+           (spd1 (f64* (f64+ 15.0 (f64+ (if boosting 11.5 0.0) (f64* (gcore/ag-i64->f64 (aetherdriftstate-combo st)) 0.65))) p-speed))
            (dz (f64* spd1 dt))
            (zsc1 (f64+ (aetherdriftstate-z-scroll st) dz))
            (rad (f64* 1.28 p-ring))
@@ -225,8 +225,8 @@
                      (cx f64) (cy f64) (focal f64) (cr f64) (sr f64) (mut-gen i64)) -> gdraw/AgDrawBuf
     (if (fx< k 0)
       db
-      (let* ((frac (f64- zsc (f64* (f64 (f64->int (f64/ zsc 4.0))) 4.0)))
-             (z0 (f64+ 1.6 (f64- (f64* (f64 k) 4.0) frac)))
+      (let* ((frac (f64- zsc (f64* (gcore/ag-i64->f64 (f64->int (f64/ zsc 4.0))) 4.0)))
+             (z0 (f64+ 1.6 (f64- (f64* (gcore/ag-i64->f64 k) 4.0) frac)))
              (z1 (f64+ z0 4.0))
              (wpos (f64+ zsc z0))
              (h0l (f64+ 0.45 (f64* 0.95 (gcore/ag-sin (f64* wpos 0.19)))))
@@ -265,7 +265,7 @@
 
   (def ad-render ((st AetherDriftState)) -> str
     (let* ((vw (aetherdriftstate-vw st)) (vh (aetherdriftstate-vh st))
-           (fvw (f64 vw)) (fvh (f64 vh))
+           (fvw (gcore/ag-i64->f64 vw)) (fvh (gcore/ag-i64->f64 vh))
            (cx (f64* fvw 0.5)) (cy (f64* fvh 0.44))
            (focal (f64* (if (f64< fvw fvh) fvw fvh) 0.72))
            (camx (aetherdriftstate-cam-x st)) (camy (aetherdriftstate-cam-y st))
@@ -282,7 +282,7 @@
            (d3 (gdraw/agdl-circle d2 1 cx (f64- cy 12.0) (f64* fvw 0.16)
                                   (if (fx> mut 0) 4283453555 584314485) 0))
            (d4 (emit-canyon d3 10 (aetherdriftstate-z-scroll st) camx camy cx cy focal cr sr mut))
-           (rot (f64* (f64 tick) 0.025))
+           (rot (f64* (gcore/ag-i64->f64 tick) 0.025))
            (d5 (emit-rings-pass d4 (aetherdriftstate-rx st) (aetherdriftstate-ry st) (aetherdriftstate-rz st) (aetherdriftstate-rtype st)
                                 26.0 60.0 camx camy cx cy focal cr sr rad rot mut))
            (d6 (emit-rings-pass d5 (aetherdriftstate-rx st) (aetherdriftstate-ry st) (aetherdriftstate-rz st) (aetherdriftstate-rtype st)
@@ -296,7 +296,7 @@
            (sy (m3/m3-proj-y (f64- (aetherdriftstate-px st) camx) (f64- (aetherdriftstate-py st) camy) 2.25 cy focal cr sr))
            (d9 (m3/m3-emit-floor-shadow d8 (f64- (aetherdriftstate-px st) camx) (f64- (aetherdriftstate-py st) camy)
                                         2.25 (aetherdriftstate-bank st) cx cy focal cr sr))
-           (pulse (gcore/ag-sin (f64* (f64 tick) 0.35)))
+           (pulse (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.35)))
            (d10 (m3/m3-emit-thruster-ribbons d9 sx sy (aetherdriftstate-bank st) (aetherdriftstate-boost st) pulse mut))
            (d11 (m3/m3-emit-starfighter d10 sx sy (aetherdriftstate-bank st) pulse (aetherdriftstate-boost st)))
            (bw (f64* (f64- fvw 36.0) (aetherdriftstate-boost st)))
@@ -430,11 +430,11 @@
   (def ad-telemetry ((st AetherDriftState)) -> str
     (let* (((sb !strbuf) (strbuf-new 512))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
-                           (f64 (aetherdriftstate-tick st))) (f64 (aetherdriftstate-score st)))
-                           (f64 (aetherdriftstate-combo st))) (f64 (aetherdriftstate-rings-cleared st))))
+                           (gcore/ag-i64->f64 (aetherdriftstate-tick st))) (gcore/ag-i64->f64 (aetherdriftstate-score st)))
+                           (gcore/ag-i64->f64 (aetherdriftstate-combo st))) (gcore/ag-i64->f64 (aetherdriftstate-rings-cleared st))))
            ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
                            (gcore/ag-norm0 (aetherdriftstate-px st))) (gcore/ag-norm0 (aetherdriftstate-py st)))
-                           (f64 (aetherdriftstate-mut-gen st))) (gcore/ag-norm0 (aetherdriftstate-speed st))))
+                           (gcore/ag-i64->f64 (aetherdriftstate-mut-gen st))) (gcore/ag-norm0 (aetherdriftstate-speed st))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-norm0 (aetherdriftstate-boost st))))
            ((sb !strbuf) (push-f64-zeros sb 55)))
       (strbuf-to-str sb))))
