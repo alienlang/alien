@@ -122,11 +122,12 @@
     (key str) (ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
     (key-epoch i64) (dgram-tag i64) (dgram-size i64) (created-ms i64)
     (stateless-ok bool) (udp-csum-elided bool)
-    (covered-ranges (list (pair i64 i64))) (chunks (map i64 str)) (total-covered i64))
+    (covered-ranges (list (pair i64 i64))) (chunks (list (pair (pair i64 i64) str)))
+    (total-covered i64))
 
   ;; Epoch-bound table of active 6LoWPAN reassembly slots.
   (struct SixLoReasmTable
-    (slots (map str SixLoFragSlot)) (rf-ep i64) (ifc-ep i64))
+    (slots (list SixLoFragSlot)) (rf-ep i64) (ifc-ep i64))
 
   ;; Result of stateless RFC 6282 IPHC/NHC decompression.
   (struct WpanIphcResult
@@ -583,73 +584,68 @@
              (res/Ok (cons (cons (fxor 61616 (fxshr b 4)) (fxor 61616 (fxand b 15)))
                            (fx+ off 1)))))))))
 
-  ;; Decompress an RFC 6282 UDP NHC header and payload, forbidding checksum elision (C=1).
-  (def- iphc-decompress-udp-nhc ((wire str) (off i64)) -> (res/Result str str)
-    (let ((wlen (len wire)))
-      (if (fx>= off wlen)
-        (res/Err "ERR_NET_PROTO: missing LOWPAN_NHC header")
-        (let ((nhc (byte wire off)))
-          (cond
-            ((not (fx= (fxand nhc 248) 240))
-             (res/Err "ERR_NET_PROTO: unsupported LOWPAN_NHC header"))
-            ((fx= (fxand nhc 4) 4)
-             (res/Err "ERR_NET_PROTO: UDP checksum elision forbidden"))
-            (t
-             (match (iphc-parse-udp-ports wire (fx+ off 1) (fxand nhc 3))
-               ((res/Err e) (res/Err e))
-               ((res/Ok ports-off)
-                (let ((sp (car (car ports-off)))
-                      (dp (cdr (car ports-off)))
-                      (coff (cdr ports-off)))
-                  (if (fx> (fx+ coff 2) wlen)
-                    (res/Err "ERR_NET_PROTO: truncated inline UDP checksum")
-                    (let* ((csum (read-u16-be wire coff))
-                           (upay (sub wire (fx+ coff 2) wlen))
-                           (ulen (fx+ 8 (len upay)))
-                           ((sb !strbuf) (strbuf-new ulen))
-                           ((s1 !strbuf) (push-u16-be sb sp))
-                           ((s2 !strbuf) (push-u16-be s1 dp))
-                           ((s3 !strbuf) (push-u16-be s2 ulen))
-                           ((s4 !strbuf) (push-u16-be s3 csum))
-                           ((s5 !strbuf) (strbuf-push-str! s4 upay)))
-                      (res/Ok (strbuf-to-str s5)))))))))))))
-
-  ;; Assemble a 40-byte uncompressed IPv6 header concatenated with its payload.
-  (def- build-ipv6-raw ((tc i64) (fl i64) (nh i64) (hlim i64)
-                        (src16 str) (dst16 str) (payload str)) -> str
-    (let* ((plen (len payload))
-           ((sb !strbuf) (strbuf-new (fx+ 40 plen)))
-           ((s1 !strbuf) (strbuf-push-byte! sb (fxor 96 (fxand (fxshr tc 4) 15))))
+  ;; Write a 40-byte uncompressed IPv6 header into an affine string builder.
+  (def- push-ipv6-hdr ((sb !strbuf) (tc i64) (fl i64) (plen i64) (nh i64) (hlim i64)
+                       (src16 str) (dst16 str)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 96 (fxand (fxshr tc 4) 15))))
            ((s2 !strbuf) (strbuf-push-byte! s1 (fxor (fxshl (fxand tc 15) 4) (fxand (fxshr fl 16) 15))))
            ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr fl 8) 255)))
            ((s4 !strbuf) (strbuf-push-byte! s3 (fxand fl 255)))
            ((s5 !strbuf) (push-u16-be s4 plen))
            ((s6 !strbuf) (strbuf-push-byte! s5 (fxand nh 255)))
            ((s7 !strbuf) (strbuf-push-byte! s6 (fxand hlim 255)))
-           ((s8 !strbuf) (strbuf-push-str! s7 src16))
-           ((s9 !strbuf) (strbuf-push-str! s8 dst16))
-           ((s10 !strbuf) (strbuf-push-str! s9 payload)))
-      (strbuf-to-str s10)))
+           ((s8 !strbuf) (strbuf-push-str! s7 src16)))
+      (strbuf-push-str! s8 dst16)))
 
-  ;; Finish stateless IPHC decoding after TF, NH, HLIM, and addresses have been parsed.
+  ;; Finish stateless IPHC decoding in a single strbuf pass, with optional plen-override >= 0 for FRAG1.
   (def- iphc-finish ((wire str) (off i64) (nh-flag i64) (nh-inline i64)
-                     (tc i64) (fl i64) (hlim i64) (src16 str) (dst16 str))
+                     (tc i64) (fl i64) (hlim i64) (src16 str) (dst16 str) (plen-override i64))
       -> (res/Result WpanIphcResult str)
-    (if (fx= nh-flag 1)
-      (match (iphc-decompress-udp-nhc wire off)
-        ((res/Err e) (res/Err e))
-        ((res/Ok udp-pkt)
-         (res/Ok (make-wpaniphcresult
-                   (build-ipv6-raw tc fl (ipv6/IPV6-NEXT-UDP) hlim src16 dst16 udp-pkt)
-                   t t nil))))
-      (let ((payload (sub wire off (len wire))))
-        (res/Ok (make-wpaniphcresult
-                  (build-ipv6-raw tc fl nh-inline hlim src16 dst16 payload)
-                  (fx= nh-inline (ipv6/IPV6-NEXT-UDP)) nil nil)))))
+    (let ((wlen (len wire)))
+      (if (fx= nh-flag 1)
+        (if (fx>= off wlen)
+          (res/Err "ERR_NET_PROTO: missing LOWPAN_NHC header")
+          (let ((nhc (byte wire off)))
+            (cond
+              ((not (fx= (fxand nhc 248) 240))
+               (res/Err "ERR_NET_PROTO: unsupported LOWPAN_NHC header"))
+              ((fx= (fxand nhc 4) 4)
+               (res/Err "ERR_NET_PROTO: UDP checksum elision forbidden"))
+              (t
+               (match (iphc-parse-udp-ports wire (fx+ off 1) (fxand nhc 3))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ports-off)
+                  (let ((sp (car (car ports-off)))
+                        (dp (cdr (car ports-off)))
+                        (coff (cdr ports-off)))
+                    (if (fx> (fx+ coff 2) wlen)
+                      (res/Err "ERR_NET_PROTO: truncated inline UDP checksum")
+                      (let* ((csum (read-u16-be wire coff))
+                             (upay-off (fx+ coff 2))
+                             (upay-len (fx- wlen upay-off))
+                             (ulen (fx+ 8 upay-len))
+                             (hdr-len (if (fx>= plen-override 0) plen-override ulen))
+                             ((sb !strbuf) (strbuf-new (fx+ 40 ulen)))
+                             ((s1 !strbuf) (push-ipv6-hdr sb tc fl hdr-len (ipv6/IPV6-NEXT-UDP) hlim src16 dst16))
+                             ((s2 !strbuf) (push-u16-be s1 sp))
+                             ((s3 !strbuf) (push-u16-be s2 dp))
+                             ((s4 !strbuf) (push-u16-be s3 hdr-len))
+                             ((s5 !strbuf) (push-u16-be s4 csum))
+                             ((s6 !strbuf) (strbuf-push-str! s5 (sub wire upay-off wlen))))
+                        (res/Ok (make-wpaniphcresult (strbuf-to-str s6) t t nil)))))))))))
+        (let* ((plen (fx- wlen off))
+               (hdr-len (if (fx>= plen-override 0) plen-override plen))
+               ((sb !strbuf) (strbuf-new (fx+ 40 plen)))
+               ((s1 !strbuf) (push-ipv6-hdr sb tc fl hdr-len nh-inline hlim src16 dst16))
+               ((s2 !strbuf) (strbuf-push-str! s1 (sub wire off wlen))))
+          (res/Ok (make-wpaniphcresult
+                    (strbuf-to-str s2)
+                    (fx= nh-inline (ipv6/IPV6-NEXT-UDP)) nil nil))))))
 
   ;; Decode IPHC hop-limit, source address, and destination address after TF and NH.
   (def- iphc-decode-addrs ((wire str) (off i64) (b1 i64) (nh-flag i64) (nh-inline i64)
-                           (hlim-bits i64) (tc i64) (fl i64) (src-ext8 str) (dst-ext8 str))
+                           (hlim-bits i64) (tc i64) (fl i64) (src-ext8 str) (dst-ext8 str)
+                           (plen-override i64))
       -> (res/Result WpanIphcResult str)
     (let* ((wlen (len wire))
            (hlim-inline (fx= hlim-bits 0))
@@ -674,10 +670,11 @@
                  ((res/Err e) (res/Err e))
                  ((res/Ok dst-pair)
                   (iphc-finish wire (cdr dst-pair) nh-flag nh-inline
-                               tc fl hlim src16 (car dst-pair)))))))))))
+                               tc fl hlim src16 (car dst-pair) plen-override))))))))))
 
-  ;; Pure stateless RFC 6282 IPHC/NHC decompression; rejects mesh, CID/SAC/DAC=1, and UDP C=1.
-  (def wpan-iphc-decompress ((wire str) (src-ext8 str) (dst-ext8 str)) -> (res/Result WpanIphcResult str)
+  ;; Internal IPHC/NHC decompression with optional FRAG1 payload-length override (-1 for inferred).
+  (def- iphc-decompress-inner ((wire str) (src-ext8 str) (dst-ext8 str) (plen-override i64))
+      -> (res/Result WpanIphcResult str)
     (cond
       ((or (not (fx= (len src-ext8) 8)) (not (fx= (len dst-ext8) 8)))
        (res/Err "ERR_ARG: IPHC decompression requires 8-byte link addresses"))
@@ -711,9 +708,13 @@
                      (if (fx>= off (len wire))
                        (res/Err "ERR_NET_PROTO: truncated IPHC inline next header")
                        (iphc-decode-addrs wire (fx+ off 1) b1 0 (byte wire off)
-                                          hlim-bits tc fl src-ext8 dst-ext8))
+                                          hlim-bits tc fl src-ext8 dst-ext8 plen-override))
                      (iphc-decode-addrs wire off b1 1 0
-                                        hlim-bits tc fl src-ext8 dst-ext8))))))))))))
+                                        hlim-bits tc fl src-ext8 dst-ext8 plen-override))))))))))))
+
+  ;; Pure stateless RFC 6282 IPHC/NHC decompression; rejects mesh, CID/SAC/DAC=1, and UDP C=1.
+  (def wpan-iphc-decompress ((wire str) (src-ext8 str) (dst-ext8 str)) -> (res/Result WpanIphcResult str)
+    (iphc-decompress-inner wire src-ext8 dst-ext8 -1))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. FRAG1-First RFC 4944 Reassembly
@@ -721,7 +722,7 @@
 
   ;; Create an empty 6LoWPAN reassembly table bound to (rf-ep, ifc-ep).
   (def wpan-6lo-reasm-new ((rf-ep i64) (ifc-ep i64)) -> SixLoReasmTable
-    (make-sixloreasmtable (map) rf-ep ifc-ep))
+    (make-sixloreasmtable nil rf-ep ifc-ep))
 
   ;; Flush all reassembly slots when epochs advance; reject older epochs with ERR_STALE.
   (def wpan-6lo-flush-epochs ((tbl SixLoReasmTable) (rf-ep i64) (ifc-ep i64))
@@ -734,183 +735,245 @@
         ((and (fx= rf-ep cur-rf) (fx= ifc-ep cur-ifc))
          (res/Ok tbl))
         (t
-         (res/Ok (make-sixloreasmtable (map) rf-ep ifc-ep))))))
+         (res/Ok (make-sixloreasmtable nil rf-ep ifc-ep))))))
 
-  ;; Tail-recursively evict expired reassembly slots where now-ms > created-ms + WPAN-6LO-SLOT-TTL-MS.
-  (def- sweep-slots-loop ((ks (list str)) (m (map str SixLoFragSlot)) (now-ms i64))
-      -> (map str SixLoFragSlot)
-    (if (null ks)
-      m
-      (let* ((k (car ks))
-             (slot (get m k))
-             (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS)))
-             (m2 (if (fx> now-ms exp-ms) (del m k) m)))
-        (sweep-slots-loop (cdr ks) m2 now-ms))))
+  ;; Return true iff any slot in slots has exceeded its 10,000 ms TTL at now-ms.
+  (def- slots-any-expired-p ((slots (list SixLoFragSlot)) (now-ms i64)) -> bool
+    (cond
+      ((null slots) nil)
+      ((fx> now-ms (fx+ (sixlofragslot-created-ms (car slots)) (WPAN-6LO-SLOT-TTL-MS)))
+       t)
+      (t (slots-any-expired-p (cdr slots) now-ms))))
+
+  ;; Filter out expired reassembly slots where now-ms > created-ms + WPAN-6LO-SLOT-TTL-MS.
+  (def- sweep-slots-loop ((slots (list SixLoFragSlot)) (now-ms i64) (acc (list SixLoFragSlot)))
+      -> (list SixLoFragSlot)
+    (if (null slots)
+      (reverse acc)
+      (let* ((slot (car slots))
+             (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS))))
+        (if (fx> now-ms exp-ms)
+          (sweep-slots-loop (cdr slots) now-ms acc)
+          (sweep-slots-loop (cdr slots) now-ms (cons slot acc))))))
 
   ;; Remove all reassembly slots whose 10,000 ms TTL has elapsed at now-ms.
   (def wpan-6lo-sweep-expired ((tbl SixLoReasmTable) (now-ms i64)) -> SixLoReasmTable
-    (let* ((m (sixloreasmtable-slots tbl))
-           (m2 (sweep-slots-loop (map-keys m) m now-ms)))
-      (make-sixloreasmtable m2 (sixloreasmtable-rf-ep tbl) (sixloreasmtable-ifc-ep tbl))))
+    (let ((slots (sixloreasmtable-slots tbl)))
+      (if (not (slots-any-expired-p slots now-ms))
+        tbl
+        (make-sixloreasmtable (sweep-slots-loop slots now-ms nil)
+                              (sixloreasmtable-rf-ep tbl)
+                              (sixloreasmtable-ifc-ep tbl)))))
 
-  ;; Build an injective canonical string key for the 8-tuple reassembly slot identity.
-  (def- build-slot-key ((ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
-                        (key-epoch i64) (dgram-tag i64) (dgram-size i64)) -> str
-    (cat (str ifc-id) ":" (str rf-ep) ":" (str ifc-ep) ":" (str key-epoch) ":"
-         (str dgram-tag) ":" (str dgram-size) ":" peer-ext dst-ext))
+  ;; Return true iff slot matches the 8-tuple reassembly identity without string key allocation.
+  (def- slot-matches-p ((s SixLoFragSlot) (ifc-id i64) (rf-ep i64) (ifc-ep i64)
+                        (peer-ext str) (dst-ext str) (key-epoch i64)
+                        (dgram-tag i64) (dgram-size i64)) -> bool
+    (and (fx= (sixlofragslot-dgram-tag s) dgram-tag)
+         (fx= (sixlofragslot-dgram-size s) dgram-size)
+         (fx= (sixlofragslot-ifc-id s) ifc-id)
+         (fx= (sixlofragslot-key-epoch s) key-epoch)
+         (fx= (sixlofragslot-rf-ep s) rf-ep)
+         (fx= (sixlofragslot-ifc-ep s) ifc-ep)
+         (equal (sixlofragslot-peer-ext s) peer-ext)
+         (equal (sixlofragslot-dst-ext s) dst-ext)))
 
-  ;; Return true iff [start, end) overlaps any existing [s, e) interval in ranges.
-  (def- ranges-overlap-p ((ranges (list (pair i64 i64))) (start i64) (end i64)) -> bool
-    (if (null ranges)
+  ;; Find the matching reassembly slot in a bounded (<= 4) list, or nil if absent.
+  (def- find-slot ((slots (list SixLoFragSlot)) (ifc-id i64) (rf-ep i64) (ifc-ep i64)
+                   (peer-ext str) (dst-ext str) (key-epoch i64)
+                   (dgram-tag i64) (dgram-size i64)) -> (? SixLoFragSlot)
+    (if (null slots)
       nil
-      (let* ((r (car ranges))
+      (let ((s (car slots)))
+        (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
+          s
+          (find-slot (cdr slots) ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)))))
+
+  ;; Replace the matching reassembly slot in slots with new-slot.
+  (def- replace-slot ((slots (list SixLoFragSlot)) (new-slot SixLoFragSlot)
+                      (ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
+                      (key-epoch i64) (dgram-tag i64) (dgram-size i64)) -> (list SixLoFragSlot)
+    (if (null slots)
+      (list new-slot)
+      (let ((s (car slots)))
+        (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
+          (cons new-slot (cdr slots))
+          (cons s (replace-slot (cdr slots) new-slot ifc-id rf-ep ifc-ep peer-ext dst-ext
+                                key-epoch dgram-tag dgram-size))))))
+
+  ;; Remove the matching reassembly slot from slots.
+  (def- remove-slot ((slots (list SixLoFragSlot)) (ifc-id i64) (rf-ep i64) (ifc-ep i64)
+                     (peer-ext str) (dst-ext str) (key-epoch i64)
+                     (dgram-tag i64) (dgram-size i64)) -> (list SixLoFragSlot)
+    (if (null slots)
+      nil
+      (let ((s (car slots)))
+        (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
+          (cdr slots)
+          (cons s (remove-slot (cdr slots) ifc-id rf-ep ifc-ep peer-ext dst-ext
+                               key-epoch dgram-tag dgram-size))))))
+
+  ;; Return true iff [start, end) overlaps any entry in a descending-start-sorted chunk list.
+  (def- chunks-overlap-p ((chunks (list (pair (pair i64 i64) str))) (start i64) (end i64)) -> bool
+    (if (null chunks)
+      nil
+      (let* ((r (car (car chunks)))
              (rs (car r))
              (re (cdr r)))
-        (if (and (fx< start re) (fx< rs end))
-          t
-          (ranges-overlap-p (cdr ranges) start end)))))
+        (cond
+          ((fx<= re start) nil)
+          ((fx< rs end) t)
+          (t (chunks-overlap-p (cdr chunks) start end))))))
 
-  ;; Insert a non-overlapping [start, end) interval into a start-sorted list of ranges.
-  (def- insert-range-sorted ((ranges (list (pair i64 i64))) (start i64) (end i64))
-      -> (list (pair i64 i64))
-    (if (or (null ranges) (fx< start (car (car ranges))))
-      (cons (cons start end) ranges)
-      (cons (car ranges) (insert-range-sorted (cdr ranges) start end))))
+  ;; Insert ((start . end) . payload) into a descending-start-sorted non-overlapping chunk list.
+  (def- insert-chunk-desc ((chunks (list (pair (pair i64 i64) str))) (start i64) (end i64)
+                           (payload str)) -> (list (pair (pair i64 i64) str))
+    (if (or (null chunks) (fx> start (car (car (car chunks)))))
+      (cons (cons (cons start end) payload) chunks)
+      (cons (car chunks) (insert-chunk-desc (cdr chunks) start end payload))))
 
-  ;; Verify exact contiguous [0, dgram-size) coverage and assemble chunks in ascending offset order.
-  (def- assemble-contiguous ((ranges (list (pair i64 i64))) (chunks (map i64 str))
-                             (expect-off i64) (dgram-size i64) (sb !strbuf)) -> (res/Result str str)
-    (if (null ranges)
+  ;; Verify exact contiguous [0, dgram-size) coverage and assemble ascending chunks in one pass.
+  (def- assemble-chunks ((chunks (list (pair (pair i64 i64) str)))
+                         (expect-off i64) (dgram-size i64) (sb !strbuf)) -> (res/Result str str)
+    (if (null chunks)
       (if (fx= expect-off dgram-size)
         (res/Ok (strbuf-to-str sb))
         (res/Err "ERR_CORRUPT: incomplete 6LoWPAN coverage"))
-      (let* ((r (car ranges))
+      (let* ((entry (car chunks))
+             (r (car entry))
              (rs (car r))
-             (re (cdr r)))
-        (if (not (fx= rs expect-off))
-          (res/Err "ERR_CORRUPT: non-contiguous 6LoWPAN coverage gap")
-          (match (res/map-get-opt chunks rs)
-            ((res/None) (res/Err "ERR_CORRUPT: missing 6LoWPAN chunk"))
-            ((res/Some chunk)
-             (if (not (fx= (fx+ rs (len chunk)) re))
-               (res/Err "ERR_CORRUPT: 6LoWPAN chunk length mismatch")
-               (assemble-contiguous (cdr ranges) chunks re dgram-size
-                                    (strbuf-push-str! sb chunk)))))))))
+             (re (cdr r))
+             (chunk (cdr entry)))
+        (cond
+          ((not (fx= rs expect-off))
+           (res/Err "ERR_CORRUPT: non-contiguous 6LoWPAN coverage gap"))
+          ((not (fx= (fx+ rs (len chunk)) re))
+           (res/Err "ERR_CORRUPT: 6LoWPAN chunk length mismatch"))
+          (t
+           (assemble-chunks (cdr chunks) re dgram-size (strbuf-push-str! sb chunk)))))))
 
-  ;; Patch inferred RFC 6282 IPv6 payload length (and UDP length ONLY when udp-from-nhc is true).
-  (def- patch-frag1-lengths ((decomp str) (dgram-size i64) (udp-from-nhc bool)) -> str
-    (let* ((plen (fx- dgram-size 40))
-           (hi (fxand (fxshr plen 8) 255))
-           (lo (fxand plen 255))
-           (n (len decomp))
-           ((sb !strbuf) (strbuf-new n))
-           ((s1 !strbuf) (strbuf-push-str! sb (sub decomp 0 4)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 hi))
-           ((s3 !strbuf) (strbuf-push-byte! s2 lo)))
-      (if (and udp-from-nhc (fx>= n 48))
-        (let* (((s4 !strbuf) (strbuf-push-str! s3 (sub decomp 6 44)))
-               ((s5 !strbuf) (strbuf-push-byte! s4 hi))
-               ((s6 !strbuf) (strbuf-push-byte! s5 lo))
-               ((s7 !strbuf) (strbuf-push-str! s6 (sub decomp 46 n))))
-          (strbuf-to-str s7))
-        (strbuf-to-str (strbuf-push-str! s3 (sub decomp 6 n))))))
+  ;; Return true iff bytes pkt[off..off+n) equal target[0..n) without allocating a substring.
+  (def- bytes-eq-at-loop ((pkt str) (off i64) (target str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte pkt (fx+ off i)) (byte target i))) nil)
+      (t (bytes-eq-at-loop pkt off target (fx+ i 1) n))))
 
   ;; Verify completed reassembled IPv6 packet length invariant and strict peer source-IPv6 binding.
   (def- validate-completed-ipv6 ((pkt str) (dgram-size i64) (peer WpanPeerConfig))
       -> (res/Result str str)
-    (cond
-      ((or (fx< (len pkt) (WPAN-6LO-MIN-DGRAM)) (not (fx= (len pkt) dgram-size)))
-       (res/Err "ERR_SIZE: reassembled IPv6 length mismatch"))
-      ((not (fx= (fx+ (read-u16-be pkt 4) 40) dgram-size))
-       (res/Err "ERR_NET_PROTO: ipv6_payload_len + 40 != dgram_size"))
-      ((not (equal (sub pkt 8 24) (wpanpeerconfig-peer-ipv6 peer)))
-       (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
-      (t (res/Ok pkt))))
+    (let ((peer-ip (wpanpeerconfig-peer-ipv6 peer)))
+      (cond
+        ((or (fx< (len pkt) (WPAN-6LO-MIN-DGRAM)) (not (fx= (len pkt) dgram-size)))
+         (res/Err "ERR_SIZE: reassembled IPv6 length mismatch"))
+        ((not (fx= (fx+ (read-u16-be pkt 4) 40) dgram-size))
+         (res/Err "ERR_NET_PROTO: ipv6_payload_len + 40 != dgram_size"))
+        ((or (not (fx= (len peer-ip) 16))
+             (not (bytes-eq-at-loop pkt 8 peer-ip 0 16)))
+         (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
+        (t (res/Ok pkt)))))
 
   ;; Ingest a validated FRAG1 header and payload, checking stateless IPHC before slot creation.
-  (def- ingest-frag1 ((tbl SixLoReasmTable) (peer WpanPeerConfig) (slot-key str)
+  (def- ingest-frag1 ((tbl SixLoReasmTable) (peer WpanPeerConfig)
                       (ifc-id i64) (rf-ep i64) (ifc-ep i64) (dst-ext str)
                       (dgram-tag i64) (dgram-size i64) (raw-payload str)
                       (now-ms i64) (rfkill i64) (quarantined i64)) -> (res/Result (pair SixLoReasmTable (? str)) str)
-    (let ((slots (sixloreasmtable-slots tbl)))
+    (let ((slots (sixloreasmtable-slots tbl))
+          (peer-ext (wpanpeerconfig-ext-addr peer))
+          (key-ep (wpanpeerconfig-key-epoch peer)))
       (cond
-        ((res/some-p (res/map-get-opt slots slot-key))
+        ((not (null (find-slot slots ifc-id rf-ep ifc-ep peer-ext dst-ext key-ep dgram-tag dgram-size)))
          (res/Err "ERR_NET_PROTO: duplicate FRAG1 overlap"))
         ((or (fx< dgram-size (WPAN-6LO-MIN-DGRAM)) (fx> dgram-size (WPAN-6LO-MAX-DGRAM)))
          (res/Err "ERR_SIZE: 6LoWPAN dgram_size out of bounds"))
         (t
-         (match (wpan-iphc-decompress raw-payload (wpanpeerconfig-ext-addr peer) dst-ext)
+         (match (iphc-decompress-inner raw-payload peer-ext dst-ext (fx- dgram-size 40))
            ((res/Err e) (res/Err e))
            ((res/Ok iphc)
-             (let* ((patched (patch-frag1-lengths (wpaniphcresult-decompressed-ipv6 iphc)
-                                                  dgram-size (wpaniphcresult-udp-from-nhc iphc)))
-                    (flen (len patched))
-                    (scount (len slots))
-                    (exp-ms (fx+ now-ms (WPAN-6LO-SLOT-TTL-MS)))
-                    (udp-elided-i (if (wpaniphcresult-udp-csum-elided iphc) 1 0)))
-               (cond
-                 ((not (wla/os-wl-6lo-frag-ok 1 scount dgram-size 0 flen 1 0 1 udp-elided-i
-                                              now-ms exp-ms rfkill quarantined))
-                  (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAG1"))
-                 ((not (equal (sub patched 8 24) (wpanpeerconfig-peer-ipv6 peer)))
-                  (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
-                 ((fx= flen dgram-size)
-                  (match (validate-completed-ipv6 patched dgram-size peer)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok pkt) (res/Ok (cons tbl pkt)))))
-                 ((not (fx= (fxand flen 7) 0))
-                  (res/Err "ERR_NET_PROTO: non-final FRAG1 uncompressed length must be 8-byte aligned"))
-                 (t
-                  (let* ((chunks (put (map) 0 patched))
-                         (slot (make-sixlofragslot
-                                 slot-key ifc-id rf-ep ifc-ep (wpanpeerconfig-ext-addr peer)
-                                 dst-ext (wpanpeerconfig-key-epoch peer) dgram-tag dgram-size
-                                 now-ms t (wpaniphcresult-udp-csum-elided iphc)
-                                 (list (cons 0 flen)) chunks flen))
-                         (tbl2 (make-sixloreasmtable (put slots slot-key slot) rf-ep ifc-ep)))
-                    (res/Ok (cons tbl2 nil))))))))))))
+            (let* ((patched (wpaniphcresult-decompressed-ipv6 iphc))
+                   (flen (len patched))
+                   (scount (len slots))
+                   (exp-ms (fx+ now-ms (WPAN-6LO-SLOT-TTL-MS)))
+                   (udp-elided-i (if (wpaniphcresult-udp-csum-elided iphc) 1 0)))
+              (cond
+                ((not (wla/os-wl-6lo-frag-ok 1 scount dgram-size 0 flen 1 0 1 udp-elided-i
+                                             now-ms exp-ms rfkill quarantined))
+                 (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAG1"))
+                ((not (string-eq-at patched 8 (wpanpeerconfig-peer-ipv6 peer)))
+                 (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
+                ((fx= flen dgram-size)
+                 (match (validate-completed-ipv6 patched dgram-size peer)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pkt) (res/Ok (cons tbl pkt)))))
+                ((not (fx= (fxand flen 7) 0))
+                 (res/Err "ERR_NET_PROTO: non-final FRAG1 uncompressed length must be 8-byte aligned"))
+                (t
+                 (let* ((chunks (list (cons (cons 0 flen) patched)))
+                        (slot (make-sixlofragslot
+                                "" ifc-id rf-ep ifc-ep peer-ext dst-ext key-ep
+                                dgram-tag dgram-size now-ms t
+                                (wpaniphcresult-udp-csum-elided iphc)
+                                nil chunks flen))
+                        (tbl2 (make-sixloreasmtable (cons slot slots) rf-ep ifc-ep)))
+                   (res/Ok (cons tbl2 nil))))))))))))
 
   ;; Ingest a FRAGN continuation fragment into an existing FRAG1-created slot.
-  (def- ingest-fragn ((tbl SixLoReasmTable) (peer WpanPeerConfig) (slot-key str)
-                      (rf-ep i64) (ifc-ep i64) (dgram-size i64) (frag-off i64)
-                      (raw-payload str) (now-ms i64) (rfkill i64) (quarantined i64))
-      -> (res/Result (pair SixLoReasmTable (? str)) str)
-    (let ((slots (sixloreasmtable-slots tbl)))
-      (match (res/map-get-opt slots slot-key)
-        ((res/None) (res/Err "ERR_STATE: FRAGN before FRAG1"))
-        ((res/Some slot)
-         (let* ((flen (len raw-payload))
-                (scount (len slots))
-                (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS)))
-                (ranges (sixlofragslot-covered-ranges slot))
-                (ov (if (ranges-overlap-p ranges frag-off (fx+ frag-off flen)) 1 0))
-                (st-ok (if (sixlofragslot-stateless-ok slot) 1 0))
-                (u-el (if (sixlofragslot-udp-csum-elided slot) 1 0)))
-           (if (not (wla/os-wl-6lo-frag-ok 0 scount dgram-size frag-off flen 0 ov st-ok u-el
-                                           now-ms exp-ms rfkill quarantined))
-             (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAGN")
-             (let* ((ranges2 (insert-range-sorted ranges frag-off (fx+ frag-off flen)))
-                    (chunks2 (put (sixlofragslot-chunks slot) frag-off raw-payload))
-                    (cov2 (fx+ (sixlofragslot-total-covered slot) flen)))
-               (if (fx= cov2 dgram-size)
-                 (match (assemble-contiguous ranges2 chunks2 0 dgram-size (strbuf-new dgram-size))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok pkt)
-                    (match (validate-completed-ipv6 pkt dgram-size peer)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok ok-pkt)
-                       (let ((tbl-done (make-sixloreasmtable (del slots slot-key) rf-ep ifc-ep)))
-                         (res/Ok (cons tbl-done ok-pkt)))))))
-                 (let* ((slot2 (make-sixlofragslot
-                                 (sixlofragslot-key slot) (sixlofragslot-ifc-id slot)
-                                 (sixlofragslot-rf-ep slot) (sixlofragslot-ifc-ep slot)
-                                 (sixlofragslot-peer-ext slot) (sixlofragslot-dst-ext slot)
-                                 (sixlofragslot-key-epoch slot) (sixlofragslot-dgram-tag slot)
-                                 (sixlofragslot-dgram-size slot) (sixlofragslot-created-ms slot)
-                                 (sixlofragslot-stateless-ok slot) (sixlofragslot-udp-csum-elided slot)
-                                 ranges2 chunks2 cov2))
-                        (tbl2 (make-sixloreasmtable (put slots slot-key slot2) rf-ep ifc-ep)))
-                   (res/Ok (cons tbl2 nil)))))))))))
+  (def- ingest-fragn ((tbl SixLoReasmTable) (peer WpanPeerConfig)
+                      (ifc-id i64) (rf-ep i64) (ifc-ep i64) (dst-ext str)
+                      (dgram-tag i64) (dgram-size i64) (frag-off i64)
+                      (raw-payload str) (now-ms i64) (rfkill i64) (quarantined i64)) -> (res/Result (pair SixLoReasmTable (? str)) str)
+    (let* ((slots (sixloreasmtable-slots tbl))
+           (peer-ext (wpanpeerconfig-ext-addr peer))
+           (key-ep (wpanpeerconfig-key-epoch peer))
+           (slot (find-slot slots ifc-id rf-ep ifc-ep peer-ext dst-ext key-ep dgram-tag dgram-size)))
+      (if (null slot)
+        (res/Err "ERR_STATE: FRAGN before FRAG1")
+        (let* ((flen (len raw-payload))
+               (frag-end (fx+ frag-off flen))
+               (scount (len slots))
+               (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS)))
+               (chunks (sixlofragslot-chunks slot))
+               (in-order (and (not (null chunks))
+                              (fx>= frag-off (cdr (car (car chunks))))))
+               (ov
+                 (cond
+                   (in-order 0)
+                   ((chunks-overlap-p chunks frag-off frag-end) 1)
+                   (t 0)))
+               (st-ok (if (sixlofragslot-stateless-ok slot) 1 0))
+               (u-el (if (sixlofragslot-udp-csum-elided slot) 1 0)))
+          (if (not (wla/os-wl-6lo-frag-ok 0 scount dgram-size frag-off flen 0 ov st-ok u-el
+                                          now-ms exp-ms rfkill quarantined))
+            (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAGN")
+            (let* ((chunks2 (if in-order
+                              (cons (cons (cons frag-off frag-end) raw-payload) chunks)
+                              (insert-chunk-desc chunks frag-off frag-end raw-payload)))
+                   (cov2 (fx+ (sixlofragslot-total-covered slot) flen)))
+              (if (fx= cov2 dgram-size)
+                (match (assemble-chunks (reverse chunks2) 0 dgram-size (strbuf-new dgram-size))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pkt)
+                   (match (validate-completed-ipv6 pkt dgram-size peer)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ok-pkt)
+                      (let ((tbl-done (make-sixloreasmtable
+                                        (remove-slot slots ifc-id rf-ep ifc-ep peer-ext dst-ext
+                                                     key-ep dgram-tag dgram-size)
+                                        rf-ep ifc-ep)))
+                        (res/Ok (cons tbl-done ok-pkt)))))))
+                (let* ((slot2 (make-sixlofragslot
+                                (sixlofragslot-key slot) (sixlofragslot-ifc-id slot)
+                                (sixlofragslot-rf-ep slot) (sixlofragslot-ifc-ep slot)
+                                (sixlofragslot-peer-ext slot) (sixlofragslot-dst-ext slot)
+                                (sixlofragslot-key-epoch slot) (sixlofragslot-dgram-tag slot)
+                                (sixlofragslot-dgram-size slot) (sixlofragslot-created-ms slot)
+                                (sixlofragslot-stateless-ok slot) (sixlofragslot-udp-csum-elided slot)
+                                nil chunks2 cov2))
+                       (tbl2 (make-sixloreasmtable
+                               (replace-slot slots slot2 ifc-id rf-ep ifc-ep peer-ext dst-ext
+                                             key-ep dgram-tag dgram-size)
+                               rf-ep ifc-ep)))
+                  (res/Ok (cons tbl2 nil))))))))))
 
   ;; Ingest an unfragmented IPHC (011xxxxx) frame directly and validate completed IPv6 invariants.
   (def- ingest-unfrag-iphc ((tbl SixLoReasmTable) (peer WpanPeerConfig) (dst-ext str)
@@ -958,19 +1021,16 @@
               ((fx< (len frag-wire) 4)
                (res/Err "ERR_NET_PROTO: truncated 6LoWPAN fragment"))
               (t
-               (let* ((dgram-size (fxor (fxshl (fxand b0 7) 8) (byte frag-wire 1)))
-                      (dgram-tag (read-u16-be frag-wire 2))
-                      (skey (build-slot-key ifc-id rf-ep ifc-ep (wpanpeerconfig-ext-addr peer)
-                                            dst-ext (wpanpeerconfig-key-epoch peer)
-                                            dgram-tag dgram-size)))
+               (let ((dgram-size (fxor (fxshl (fxand b0 7) 8) (byte frag-wire 1)))
+                     (dgram-tag (read-u16-be frag-wire 2)))
                  (cond
                    ((fx= (fxand b0 248) (LOWPAN-DISPATCH-FRAG1))
-                    (ingest-frag1 tbl2 peer skey ifc-id rf-ep ifc-ep dst-ext dgram-tag dgram-size
+                    (ingest-frag1 tbl2 peer ifc-id rf-ep ifc-ep dst-ext dgram-tag dgram-size
                                   (sub frag-wire 4 (len frag-wire)) now-ms rfkill quarantined))
                    ((fx= (fxand b0 248) (LOWPAN-DISPATCH-FRAGN))
                     (if (fx< (len frag-wire) 5)
                       (res/Err "ERR_NET_PROTO: truncated FRAGN header")
-                      (ingest-fragn tbl2 peer skey rf-ep ifc-ep dgram-size
+                      (ingest-fragn tbl2 peer ifc-id rf-ep ifc-ep dst-ext dgram-tag dgram-size
                                     (fxshl (byte frag-wire 4) 3)
                                     (sub frag-wire 5 (len frag-wire)) now-ms rfkill quarantined)))
                    (t
