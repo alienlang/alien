@@ -14,7 +14,7 @@
 (module ml.cuda_mmoe_ple_packed
   (export ceil-div dt-ok-p check-dt! check-arch! dt-vec-w dt-esz
           ins map-ins cat-lines for-n rg
-          decl-params head load-params
+          decl-params head load-params nonnull-params
           ovf-lines factor-lines product-lines cmp-lines need-lines extra-lines ptr-align-chk guard
           addr ld-elem st-elem unpack2 pack2 shfl-sum8 shfl-sum32 shfl-max32
           mmoe-gate-combine-packed-name mmoe-gate-combine-packed-grid
@@ -138,6 +138,17 @@
                           (ins (cat "ld.param.u64 " (rg "rd" (fx+ rd 19)) ", [p_" n "_len]")))
                     (load-params (cdr ps) (fx+ rd 1) ru)))))))
 
+  ;; Emits post-trap NULL-pointer traps for every slice parameter in ps (zero register overhead).
+  (def nonnull-params ((ps (list any))) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (if (eq k 'u32)
+          (nonnull-params (cdr ps))
+          (append (list (ins (cat "ld.param.u64 %rd30, [p_" n "]"))
+                        (ins "setp.eq.u64 %p29, %rd30, 0")
+                        (ins "@%p29 trap"))
+                  (nonnull-params (cdr ps)))))))
+
   ;; Or-s %p28 when %rd28 exceeds u32 max (2^32 - 1).
   (def ovf-lines () -> (list str)
     (list (ins "setp.gt.u64 %p29, %rd28, 4294967295") (ins "or.pred %p28, %p28, %p29")))
@@ -199,10 +210,13 @@
     (list (cat "mul.wide.u32 %rd30, " r0 ", " r1) "add.u64 %rd30, %rd30, 7" "shr.u64 %rd30, %rd30, 3"
           "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30"))
 
-  ;; Fail-closed CTA-uniform launch guard (blockDim.x == 256, gridDim.z == 1, slice lengths, extras).
+  ;; Fail-closed CTA-uniform launch guard (blockDim == (256, 1, 1), gridDim.z == 1, slice lengths, extras).
   (def guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256")
-                  (ins "mov.u32 %r92, %nctaid.z") (ins "setp.ne.u32 %p29, %r92, 1")
+                  (ins "mov.u32 %r92, %ntid.y") (ins "xor.b32 %r92, %r92, 1")
+                  (ins "mov.u32 %r91, %ntid.z") (ins "xor.b32 %r91, %r91, 1") (ins "or.b32 %r92, %r92, %r91")
+                  (ins "mov.u32 %r91, %nctaid.z") (ins "xor.b32 %r91, %r91, 1") (ins "or.b32 %r92, %r92, %r91")
+                  (ins "setp.ne.u32 %p29, %r92, 0")
                   (ins "or.pred %p28, %p28, %p29"))
             (need-lines needs nil)
             (extra-lines extra)
@@ -532,6 +546,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
                      "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r4"
                      "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lgcp_end"
@@ -625,6 +640,7 @@
           (head (mmoe-relu-tower1-fwd-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
                          "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %ctaid.y"
                          "mad.lo.u32 %r6, %r1, 8, %r4"
@@ -729,6 +745,7 @@
           (head (mmoe-tower1-bwd-dpre-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
                      "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %ctaid.y"
                      "mad.lo.u32 %r6, %r1, 8, %r4"
@@ -921,6 +938,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r3, %tid.x" "shr.u32 %r6, %r3, 5" "and.b32 %r7, %r3, 31"
                          "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r6"
                          "mul.lo.u32 %r8, %r80, %r86"
@@ -1009,6 +1027,7 @@
           (load-params ps 1 80)
           (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r3, %tid.x" "shr.u32 %r7, %r3, 5" "and.b32 %r8, %r3, 31"
                          "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r7"
                          "mul.lo.u32 %r9, %r80, %r82"
@@ -1153,8 +1172,8 @@
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 2147483647")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 2147483647")
                         '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 64")
-                        '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r91, 256"
-                          "cvt.u64.u32 %rd31, %r82" "setp.lt.u64 %p29, %rd30, %rd31")
+                        '("cvt.u64.u32 %rd30, %r82" "add.u64 %rd30, %rd30, 255" "shr.u64 %rd30, %rd30, 8"
+                          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
                         '("mul.wide.u32 %rd30, %r80, %r83" "mov.u32 %r91, %nctaid.y"
                           "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
                         (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
@@ -1165,6 +1184,7 @@
           (head (mmoe-tower1-bwd-fused-name dt) (decl-params ps) 256 smem)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r0, %ctaid.x" "shl.b32 %r0, %r0, 8"
                          "mov.u32 %r1, %tid.x" "mov.u32 %r3, %ctaid.y"
                          "div.u32 %r4, %r3, %r83" "rem.u32 %r5, %r3, %r83"
@@ -1266,8 +1286,8 @@
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 64")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 2147483647")
-                        '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r91, 256"
-                          "cvt.u64.u32 %rd31, %r82" "setp.lt.u64 %p29, %rd30, %rd31")
+                        '("cvt.u64.u32 %rd30, %r82" "add.u64 %rd30, %rd30, 255" "shr.u64 %rd30, %rd30, 8"
+                          "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
                         (ptr-align-chk "%rd1" 3) (ptr-align-chk "%rd2" amask))))
       (cat-lines
@@ -1275,6 +1295,7 @@
           (head (mmoe-tower1-bwd-final-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r0, %ctaid.x" "shl.b32 %r0, %r0, 8"
                      "mov.u32 %r1, %tid.x" "add.u32 %r2, %r0, %r1"
                      "setp.ge.u32 %p0, %r2, %r82" "@%p0 bra Lt1fn_end"
@@ -1542,6 +1563,7 @@
           (head (mmoe-gate-combine-bwd-fused-name dt) (decl-params ps) 256 8192)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
                          "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r4"
                          "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lbf_end"
@@ -1673,6 +1695,7 @@
           (head (mmoe-splitk-sum-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins (list "mov.u32 %r1, %ctaid.y" "mov.u32 %r2, %ctaid.x" "mov.u32 %r3, %tid.x"
                          "mad.lo.u32 %r4, %r2, 256, %r3"
                          (cat "mul.lo.u32 %r4, %r4, " (str vw))
@@ -1801,6 +1824,7 @@
           (load-params ps 1 80)
           (map-ins '("mov.u32 %r84, 0" "mov.u32 %r85, %r83" "mov.u32 %r86, %r83"))
           (guard needs extra)
+          (nonnull-params ps)
           (map-ins '("mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
                      "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r4"
                      "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lgm4_end"
