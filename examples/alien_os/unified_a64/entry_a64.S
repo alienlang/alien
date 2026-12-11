@@ -276,42 +276,42 @@ _start:
 /* 2 KiB-aligned EL1 exception vector table (16 slots x 128 bytes) */
 .balign 2048
 a64_vectors:
-  /* Current EL with SP0 */
+  /* Current EL with SP0 (never expected; never touch potentially invalid SP_EL0) */
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
   b     .Lel1_irq
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   /* Current EL with SPx */
   .balign 128
   b     .Lel1_sync_fault
   .balign 128
   b     .Lel1_irq
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   /* Lower EL using AArch64 (EL0 -> EL1) */
   .balign 128
   b     .Lel0_sync
   .balign 128
   b     .Lel0_irq
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   /* Lower EL using AArch32 (disallowed) */
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
   .balign 128
-  b     .Lel1_sync_fault
+  b     .Lel1_sync_fatal_nostk
 
 .macro SAVE_EL0_FRAME
   sub   sp, sp, #272
@@ -438,10 +438,16 @@ a64_vectors:
   add   sp, sp, #192
   eret
 
-/* EL1 synchronous fault: redirect faulting a64_copy_from_user_safe load to .Lcfu_fault,
- * else mark HEALTH_DEGRADED + record (esr, far, elr) via a64_el1_fatal_fault and halt via PSCI SYSTEM_OFF. */
+/* EL1 synchronous fault (SPx only): redirect faulting a64_copy_from_user_safe Data Abort (EC=0x25)
+ * at .Lcfu_load_inst to .Lcfu_fault; all other sync faults, FIQs, SErrors, SP0, and AArch32 traps
+ * enter .Lel1_sync_fatal_nostk directly (never touching old sp), mark HEALTH_DEGRADED + record
+ * (esr, far, elr) via a64_el1_fatal_fault, and halt via PSCI SYSTEM_OFF. */
 .Lel1_sync_fault:
   stp   x9, x10, [sp, #-16]!
+  mrs   x9, esr_el1
+  ubfx  x9, x9, #26, #6
+  cmp   x9, #0x25
+  b.ne  .Lel1_sync_fatal
   mrs   x9, elr_el1
   adrp  x10, .Lcfu_load_inst
   add   x10, x10, :lo12:.Lcfu_load_inst
@@ -454,6 +460,7 @@ a64_vectors:
   eret
 .Lel1_sync_fatal:
   ldp   x9, x10, [sp], #16
+.Lel1_sync_fatal_nostk:
   msr   daifset, #0xf
   msr   pan, #1
   /* Switch to clean, 16-byte aligned per-CPU EL1 stack (clamped to cpu 0..3) before entering C handler */
