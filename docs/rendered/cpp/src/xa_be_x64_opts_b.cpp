@@ -1060,7 +1060,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min),
       safe_slot_min
     );
-    return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p);
+    const auto p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p);
+    return xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p);
   }
 }
 

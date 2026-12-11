@@ -410,7 +410,8 @@ xa_be_x64_peephole_sv_ex(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, ColdF
             P3h = xa_be_x64_steady_peep(P3, Fr, HasFpGetP, CallArityM, SafeSlotMin, CmodOut),
             P4 = xa_be_x64_dead_mv_clear(P3h, Fr, SvM),
             P4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(P4, Fr, HasFpGetP, SafeSlotMin), SafeSlotMin),
-            xa_be_x64_dead_slot_stores(P4x, Fr, SafeSlotMin, HasFpGetP)
+            P4n = xa_be_x64_drop_noop_tmpsave(P4x, Fr, SafeSlotMin, HasFpGetP),
+            xa_be_x64_dead_slot_stores(P4n, Fr, SafeSlotMin, HasFpGetP)
     end.
 
 %% Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
