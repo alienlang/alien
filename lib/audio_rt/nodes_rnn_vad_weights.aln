@@ -445,7 +445,7 @@
         (ir/make-region "rv_wgru_b" (ir/EF32) 72 16 (ir/KConst) "")
         (ir/make-region "rv_wout_w" (ir/EF32) 24 16 (ir/KConst) "")
         (ir/make-region "rv_tansig" (ir/EF32) 201 16 (ir/KConst) "")
-        (ir/make-region "rv_dct22" (ir/EF32) 484 16 (ir/KConst) "")
+        (ir/make-region "rv_dct22" (ir/EF32) 528 16 (ir/KConst) "")
         (ir/make-region "rv_hvorb" (ir/EF32) 240 16 (ir/KConst) "")
         (ir/make-region "rv_opus_w" (ir/EF32) 240 16 (ir/KConst) "")
         (ir/make-region "rv_opus_b" (ir/EI32) 240 16 (ir/KConst) "")

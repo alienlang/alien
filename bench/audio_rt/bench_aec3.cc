@@ -110,6 +110,13 @@ int main(void) {
   void* slab = alloc_slab();
   if (!slab) return 1;
 
+  // Shared sudden delay-shift stimulus (256 -> 512 samples = 16 ms -> 32 ms at t = 2.8 s) for matched ShiftERLE.
+  std::vector<float> mic_sh(kTotal, 0.0f);
+  for (int k = 0; k < kTotal; k++) {
+    int d = (k < 350 * 128) ? 256 : 512;
+    mic_sh[k] = (k >= d ? 0.55f * far_s[k - d] : 0.0f) + (k >= d + 128 ? -0.18f * far_s[k - d - 128] : 0.0f);
+  }
+
   // 1. Quality: Alien Dual-Filter W9 PFDAF (128-frame = 8 ms block, latency = 128 samples)
   double alien_erle = 0.0, alien_dt = 0.0, alien_shift_erle = 0.0;
   {
@@ -134,11 +141,6 @@ int main(void) {
     // Sudden delay-shift (256 -> 512 samples = 16 ms -> 32 ms at t = 2.8 s) real-speech ShiftERLE
     CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(shift)");
     double pms = 0.0, pss = 0.0;
-    std::vector<float> mic_sh(kTotal, 0.0f);
-    for (int k = 0; k < kTotal; k++) {
-      int d = (k < 350 * N) ? 256 : 512;
-      mic_sh[k] = (k >= d ? 0.55f * far_s[k - d] : 0.0f) + (k >= d + 128 ? -0.18f * far_s[k - d - 128] : 0.0f);
-    }
     for (int b = 0; b < kTotal / N; b++) {
       const float* ins[3] = {mic_sh.data() + b * N, far_s.data() + b * N, val};
       float* outs[2] = {spk, snd};
@@ -175,7 +177,7 @@ int main(void) {
   }
 
   // 2. Quality: Upstream WebRTC 1.3 AEC3 (160-frame = 10 ms block; search lag 0..160 generously)
-  double aec3_erle = 0.0, aec3_dt = -1e9;
+  double aec3_erle = 0.0, aec3_shift_erle = 0.0, aec3_dt = -1e9;
   int aec3_lag = 0;
   {
     const int F = 160;
@@ -203,6 +205,25 @@ int main(void) {
       }
     }
     aec3_erle = 10.0 * log10(pm / (ps + 1e-12));
+    delete apm;
+
+    apm = make_aec3();
+    if (!apm) { free(slab); return 1; }
+    double pms = 0.0, pss = 0.0;
+    for (int f = 0; f < 600; f++) {
+      memcpy(rbuf, far_s.data() + f * F, F * sizeof(float));
+      memcpy(cbuf, mic_sh.data() + f * F, F * sizeof(float));
+      CHECK_ZERO(apm->ProcessReverseStream(rptr, sc, sc, r_out), "apm->ProcessReverseStream(shift)");
+      CHECK_ZERO(apm->set_stream_delay_ms(0), "apm->set_stream_delay_ms(shift)");
+      CHECK_ZERO(apm->ProcessStream(cptr, sc, sc, c_out), "apm->ProcessStream(shift)");
+      if (f >= 430) {
+        for (int i = 0; i < F; i++) {
+          pms += (double)mic_sh[f * F + i] * (double)mic_sh[f * F + i];
+          pss += (double)cbuf[i] * (double)cbuf[i];
+        }
+      }
+    }
+    aec3_shift_erle = 10.0 * log10(pms / (pss + 1e-12));
     delete apm;
 
     apm = make_aec3();
@@ -291,6 +312,7 @@ int main(void) {
   printf("  \"alien_w9_speech_shift_erle_db\": %.2f,\n", alien_shift_erle);
   printf("  \"alien_w9_speech_dt_sisdr_db\": %.2f,\n", alien_dt);
   printf("  \"webrtc_aec3_speech_erle_db\": %.2f,\n", aec3_erle);
+  printf("  \"webrtc_aec3_speech_shift_erle_db\": %.2f,\n", aec3_shift_erle);
   printf("  \"webrtc_aec3_speech_dt_sisdr_db\": %.2f,\n", aec3_dt);
   printf("  \"webrtc_aec3_dt_lag_samples\": %d,\n", aec3_lag);
   printf("  \"alien_w9_c11_us_per_8ms\": %.2f,\n", med_a_8ms);
