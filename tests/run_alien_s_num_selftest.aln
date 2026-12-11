@@ -198,6 +198,7 @@
         "src/xa_comp_mod_tramp.aln"
         "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln"
         "src/xa_comp_mod_obj.aln"
+        "src/xa_comp_mod_freestanding.aln"
         "src/xa_comp_modscope.aln"
         "src/xa_comp_word.aln"
         "src/xa_comp_aead_x64.aln"
