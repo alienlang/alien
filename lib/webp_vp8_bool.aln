@@ -65,8 +65,7 @@
   (def bool-get-value ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
     (get-value-loop bd n 0 norm))
 
-  ;; Decodes one 50/50 sign bit (matching libwebp VP8GetSigned with exact range==255 0-ULP parity) and applies it to mag.
-  ;; When range==255 and bit==0, r1=128 so sh = 1 - (128 >> 7) = 0 keeps range=128 and bits unchanged (avoiding range=256).
+  ;; Decodes one 50/50 sign bit matching upstream libwebp VP8GetSigned (unconditional 1-bit shift: range==255 & bit==0 -> range=256).
   (def bool-get-sign ((bd BoolDec) (mag i64)) -> (pair i64 BoolDec)
     (let* ((src (booldec-src bd))
            (pos0 (booldec-pos bd))
@@ -93,11 +92,8 @@
            (bsp (fxshl sp bits1))
            (neg (fx>= val1 bsp))
            (r1 (if neg (fx- rng0 sp) sp))
-           (val2 (if neg (fx- val1 bsp) val1))
-           (sh (fx- 1 (fxshr r1 7)))
-           (rng2 (fxshl r1 sh))
-           (bits2 (fx- bits1 sh)))
-      (cons (if neg (fx- 0 mag) mag) (make-booldec src pos1 end val2 rng2 bits2 eof1))))
+           (val2 (if neg (fx- val1 bsp) val1)))
+      (cons (if neg (fx- 0 mag) mag) (make-booldec src pos1 end val2 (fxshl r1 1) (fx- bits1 1) eof1))))
 
   ;; Decodes an n-bit magnitude followed by a sign bit, negating when sign == 1.
   (def bool-get-signed ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
@@ -157,10 +153,9 @@
                    (neg (fx>= val1 bsp))
                    (r1 (if neg (fx- rng0 sp) sp))
                    (val2 (if neg (fx- val1 bsp) val1))
-                   (sh (fx- 1 (fxshr r1 7)))
                    ((s1 !i64-vec) (i64-vec-set st 2 val2))
-                   ((s2 !i64-vec) (i64-vec-set s1 3 (fxshl r1 sh)))
-                   ((s3 !i64-vec) (i64-vec-set s2 4 (fx- bits0 sh))))
+                   ((s2 !i64-vec) (i64-vec-set s1 3 (fxshl r1 1)))
+                   ((s3 !i64-vec) (i64-vec-set s2 4 (fx- bits0 1))))
               (i64-vec-set s3 6 (if neg (fx- 0 mag) mag)))
             (let* ((split (fx+ 1 (fxshr (fx* (fx- rng0 1) prob) 8)))
                    (bigsplit (fxshl split bits0))

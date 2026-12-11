@@ -1816,7 +1816,7 @@
                             (res/Err "tile: working memory budget exceeded"))
                            ((fx> (fx+ (fx+ dec-work ori-work) (cdr rc)) mwrk)
                             (res/Err "tile: work budget exceeded"))
-                           (t (let ((ilim (img/image-limits (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
+                           (t (let ((ilim (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
                                                             67108864 mwb)))
                                 (match (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)
                                   ((res/Err e) (res/Err e))

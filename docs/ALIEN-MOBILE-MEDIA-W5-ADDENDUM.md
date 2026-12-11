@@ -282,7 +282,7 @@ Every heap vector, string, or `strbuf` allocation of payload `n` bytes is charge
     - `GIF`: [`gif-decode-opts`](../lib/gif.aln) (first frame) with `CodecLimits` from `(mlim.max-input, mlim.flim)` and default `max-blocks`, normalized to `rgba8`.
     - `BMP`: [`bmp-decode-opts`](../lib/bmp.aln#L11) with `CodecLimits` from `(mlim.max-input, mlim.flim)` and default `max-blocks` (inheriting `image_codec/CodecLimits`'s `64 MiB` input and `8 MP / 32 MiB` raster caps, returning contiguous `rgba8`).
   - **Common post-decode / pre-normalization guard (all five codecs):** after decoding and **before** any normalization allocation (e.g., `1x1` gray-alpha PNG `2` bytes expanding to `rgba8` `4` bytes, 16-bit -> 8-bit, or JPEG CMYK -> RGB), reject if `image-chunk-rows > 0` OR if normalized `(norm-w, norm-h, norm-ch, 8)` violates `mlim.flim` or the `256 MiB` single-vector ceiling.
-  - 16-bit images in both H1 entry points use [`image-to-8bit`](../lib/image.aln#L246)'s rounding (`(v * 255 + 32895) >> 16`).
+  - 16-bit images in both H1 entry points use [`image-to-8bit`](../lib/image.aln#L255)'s rounding (`(v * 255 + 32895) >> 16`).
 
 ---
 
