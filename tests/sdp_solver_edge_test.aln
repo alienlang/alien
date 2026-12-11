@@ -218,9 +218,26 @@
          (r/err-p (admm/sdp-lyapunov-problem emp emp 129 lim))
          (r/err-p (sc/sdp-sym-eig emp 257 lim)))))
 
+;; Verifies valid > DBL_MAX/2 symmetric matrices do not overflow during symmetrization in svec/eig/PSD.
+(def- large-sym-ok? ((lim sc/SdpLimits)) -> bool
+  (let* ((m (f64-vec-from-list (list 0.0 1.0e308 1.0e308 0.0)))
+         (e1 (sc/sdp-sym-eig m 2 lim))
+         (e2 (sc/sdp-min-eig m 2 lim))
+         (e3 (sc/sdp-project-psd m 2 lim))
+         (e4 (sc/sdp-svec m 2 lim)))
+    (and (match e1
+           ((r/Ok eig)
+            (let ((d (sc/sdpeig-values eig)))
+              (and (f64< (f64-vec-ref d 0) -9.9e307) (f64> (f64-vec-ref d 1) 9.9e307))))
+           ((r/Err _) nil))
+         (match e2 ((r/Ok lmin) (f64< lmin -9.9e307)) ((r/Err _) nil))
+         (r/ok-p e3)
+         (match e4 ((r/Ok sv) (f64> (f64-vec-ref sv 1) 1.4e308)) ((r/Err _) nil)))))
+
 ;; Runs 51,200 hostile, wide-int, forged-struct, and finite-output trials with zero raises.
 (def main () -> str
   (let* ((fx (build-fix))
          (_b (if (prealloc-bombs-ok? (edgefix-lim fx)) t (error "sdp edge: prealloc bomb accepted")))
+         (_l (if (large-sym-ok? (edgefix-lim fx)) t (error "sdp edge: 1e308 symmetric matrix failed")))
          (_ (fuzz-loop fx 0 987654321 51200)))
     "SDP_EDGE_OK TRIALS=51200 RAISES=0 ALL_TESTS_PASSED"))
