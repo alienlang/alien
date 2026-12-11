@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -3106,14 +3106,50 @@ func xacWarnBindParams(ps any, env XacStrSet) XacStrSet {
 	}
 }
 
+// True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+// local
+func xacWarnEffListLoop(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else {
+		s := xacWarnSymStr(alHead(xs))
+		if ((alLen(s) > 1) && (alAt(s, 0) == 33)) {
+			return xacWarnEffListLoop(alTail(xs))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+// local
+func xacWarnEffListP(xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else {
+		return xacWarnEffListLoop(xs)
+	}
+}
+
+// Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+// local
+func xacWarnSkipRet(body any) any {
+	if (pairp(body) && alEqual(xacWarnSymStr(alHead(body)), "->") && pairp(alTail(body))) {
+		return alTail(alTail(body))
+	} else {
+		return body
+	}
+}
+
 // Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 // local
 func xacWarnSkipRetEff(body any) any {
 	b1 := func() any { if (pairp(body) && alEqual(xacWarnSymStr(alHead(body)), "->") && pairp(alTail(body))) { return alTail(alTail(body)) }; return body }()
 	h := func() any { if pairp(b1) { return alHead(b1) }; return nil }()
 	hs := xacWarnSymStr(h)
-	hcs := func() any { if pairp(h) { return xacWarnSymStr(alHead(h)) }; return "" }()
-	isEff := (((alLen(hs) > 1) && (alAt(hs, 0) == 33)) || ((alLen(hcs) > 1) && (alAt(hcs, 0) == 33)))
+	isEff := alOr(((alLen(hs) > 1) && (alAt(hs, 0) == 33)), func() any { return xacWarnEffListP(h) })
 	if (alTruthy(isEff) && pairp(alTail(b1))) {
 		return alTail(b1)
 	} else {
@@ -3367,6 +3403,80 @@ func xacWarnPatVarP(p any, ctors XacStrSet) bool {
 	}
 }
 
+// Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+// local
+func xacWarnBindRecFields(fs any, stk []any, env XacStrSet) struct{ Head []any; Tail XacStrSet } {
+	if (!pairp(fs)) {
+		return struct{ Head []any; Tail XacStrSet }{Head: stk, Tail: env}
+	} else {
+		f := alHead(fs)
+		if (!pairp(f)) {
+			return xacWarnBindRecFields(alTail(fs), stk, env)
+		} else {
+			ks := xacWarnSymStr(alHead(f))
+			r := alTail(f)
+			if (r == nil) {
+				e1 := func() any { if ((alLen(ks) > 1) && (alAt(ks, 0) == 58)) { return alPut(env, alSub(ks, 1, alLen(ks)), true) }; return env }()
+				return xacWarnBindRecFields(alTail(fs), stk, e1)
+			} else if (alEqual(xacWarnSymStr(alHead(r)), ":opt") && pairp(alTail(r))) {
+				return xacWarnBindRecFields(alTail(fs), alCons(nth(1, r), stk), env)
+			} else {
+				return xacWarnBindRecFields(alTail(fs), alCons(alHead(r), stk), env)
+			}
+		}
+	}
+}
+
+// Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+// local
+func xacWarnRecDflts(fs any, stk []any, acc []any) struct{ Head []any; Tail []any } {
+	if (!pairp(fs)) {
+		return struct{ Head []any; Tail []any }{Head: stk, Tail: acc}
+	} else {
+		f := alHead(fs)
+		if (pairp(f) && pairp(alTail(f))) {
+			r := alTail(f)
+			if (alEqual(xacWarnSymStr(alHead(r)), ":opt") && pairp(alTail(r))) {
+				acc1 := func() any { if pairp(alTail(alTail(r))) { return alCons(nth(2, r), acc) }; return acc }()
+				return xacWarnRecDflts(alTail(fs), alCons(nth(1, r), stk), acc1)
+			} else {
+				return xacWarnRecDflts(alTail(fs), alCons(alHead(r), stk), acc)
+			}
+		} else {
+			return xacWarnRecDflts(alTail(fs), stk, acc)
+		}
+	}
+}
+
+// Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+// local
+func xacWarnCollectPatDflts(stk []any, acc []any) []any {
+	if (stk == nil) {
+		return acc
+	} else {
+		p := alHead(stk)
+		rest := alTail(stk)
+		if (!pairp(p)) {
+			return xacWarnCollectPatDflts(rest, acc)
+		} else {
+			h := xacWarnSymStr(alHead(p))
+			if (alEqual(h, "quote") || alEqual(h, "quasiquote")) {
+				return xacWarnCollectPatDflts(rest, acc)
+			} else if alEqual(h, ":") {
+				return xacWarnCollectPatDflts(
+					func() any { if pairp(alTail(p)) { return alCons(nth(1, p), rest) }; return rest }(),
+					acc,
+				)
+			} else if alEqual(h, "record") {
+				r := xacWarnRecDflts(alTail(p), rest, acc)
+				return xacWarnCollectPatDflts(alHead(r), alTail(r))
+			} else {
+				return xacWarnCollectPatDflts(xacWarnPushList(alTail(p), rest), acc)
+			}
+		}
+	}
+}
+
 // Bind pattern variables from a `match` pattern into `env`.
 // local
 func xacWarnBindPatStk(stk []any, ctors XacStrSet, env XacStrSet) XacStrSet {
@@ -3381,6 +3491,15 @@ func xacWarnBindPatStk(stk []any, ctors XacStrSet, env XacStrSet) XacStrSet {
 			h := xacWarnSymStr(alHead(p))
 			if (alEqual(h, "quote") || alEqual(h, "quasiquote")) {
 				return xacWarnBindPatStk(rest, ctors, env)
+			} else if alEqual(h, ":") {
+				return xacWarnBindPatStk(
+					func() any { if pairp(alTail(p)) { return alCons(nth(1, p), rest) }; return rest }(),
+					ctors,
+					env,
+				)
+			} else if alEqual(h, "record") {
+				r := xacWarnBindRecFields(alTail(p), rest, env)
+				return xacWarnBindPatStk(alHead(r), ctors, alTail(r))
 			} else {
 				return xacWarnBindPatStk(xacWarnPushList(alTail(p), rest), ctors, env)
 			}
@@ -3459,15 +3578,18 @@ func xacWarnPushCaseFree(cls any, stk []any) []any {
 	}
 }
 
-// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+// Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 // local
 func xacWarnPushMatchFree(cls any, target string, ctors XacStrSet, stk []any) []any {
 	if (!pairp(cls)) {
 		return stk
 	} else {
 		cl := alHead(cls)
-		if (pairp(cl) && (!(alHas(xacWarnBindPatStk([]any{alHead(cl)}, ctors, map[any]any{}), target)))) {
-			return xacWarnPushMatchFree(alTail(cls), target, ctors, xacWarnPushQlist(alTail(cl), 0, stk))
+		if pairp(cl) {
+			dflts := xacWarnCollectPatDflts([]any{alHead(cl)}, nil)
+			s1 := xacWarnPushQlist(dflts, 0, stk)
+			s2 := func() any { if (!(alHas(xacWarnBindPatStk([]any{alHead(cl)}, ctors, map[any]any{}), target))) { return xacWarnPushQlist(alTail(cl), 0, s1) }; return s1 }()
+			return xacWarnPushMatchFree(alTail(cls), target, ctors, s2)
 		} else {
 			return xacWarnPushMatchFree(alTail(cls), target, ctors, stk)
 		}
@@ -3547,7 +3669,7 @@ func xacWarnFreeStk(target string, ctx struct{ Head XacStrSet; Tail XacStrSet },
 				if alHas(xacWarnBindParams(alHead(args), map[any]any{}), target) {
 					return xacWarnFreeStk(target, ctx, rest)
 				} else {
-					return xacWarnFreeStk(target, ctx, xacWarnPushQlist(xacWarnSkipRetEff(alTail(args)), 0, rest))
+					return xacWarnFreeStk(target, ctx, xacWarnPushQlist(xacWarnSkipRet(alTail(args)), 0, rest))
 				}
 			} else if ((alEqual(h, "bind") || alEqual(h, "mv-let")) && pairp(args) && pairp(alTail(args))) {
 				s1 := alCons(alCons(nth(1, args), 0), rest)
@@ -3683,7 +3805,7 @@ func xacWarnPushCaseFrames(cls any, env XacStrSet, lenv XacStrSet, stk [][]any) 
 	}
 }
 
-// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+// Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 // local
 func xacWarnPushMatchFrames(cls any, env XacStrSet, lenv XacStrSet, ctors XacStrSet, stk [][]any) [][]any {
 	if (!pairp(cls)) {
@@ -3691,6 +3813,8 @@ func xacWarnPushMatchFrames(cls any, env XacStrSet, lenv XacStrSet, ctors XacStr
 	} else {
 		cl := alHead(cls)
 		if pairp(cl) {
+			dflts := xacWarnCollectPatDflts([]any{alHead(cl)}, nil)
+			s1 := xacWarnPushFrames(dflts, env, 0, lenv, stk)
 			env2 := xacWarnBindPatStk([]any{alHead(cl)}, ctors, env)
 			lenv2 := xacWarnBindPatStk([]any{alHead(cl)}, ctors, lenv)
 			return xacWarnPushMatchFrames(
@@ -3698,7 +3822,7 @@ func xacWarnPushMatchFrames(cls any, env XacStrSet, lenv XacStrSet, ctors XacStr
 				env,
 				lenv,
 				ctors,
-				xacWarnPushFrames(alTail(cl), env2, 0, lenv2, stk),
+				xacWarnPushFrames(alTail(cl), env2, 0, lenv2, s1),
 			)
 		} else {
 			return xacWarnPushMatchFrames(alTail(cls), env, lenv, ctors, stk)
@@ -3757,7 +3881,7 @@ func xacWarnWalkFn(stk [][]any, mask int64, ctx struct{ Head XacStrSet; Tail Xac
 				env2 := xacWarnBindParams(alHead(args), env)
 				lenv2 := xacWarnBindParams(alHead(args), lenv)
 				return xacWarnWalkFn(
-					xacWarnPushFrames(xacWarnSkipRetEff(alTail(args)), env2, 0, lenv2, rest),
+					xacWarnPushFrames(xacWarnSkipRet(alTail(args)), env2, 0, lenv2, rest),
 					mask,
 					ctx,
 					fn,

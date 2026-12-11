@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 260 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -321,9 +321,28 @@ pub fn xa_air_pwf_safe_inst_p(ins: Val) -> Val {
     let op = xa_air_pwf_op(ins);
     if (op == "call.rt") {
         let rtn = xa_air_v_callee_name(xa_air_inst_args(ins));
+        let na = xa_list_len(xa_air_inst_args(ins));
         (
-            (xa_list_len(xa_air_inst_args(ins)) == 2) &&
-            ((rtn == "rt_w1d_vec_writable") || (rtn == "rt_w1d_in_nursery"))
+            ((na == 1) && (rtn == "rt_w1d_hash_seed")) ||
+            (
+                (
+                    (na == 2) &&
+                    (
+                        (rtn == "rt_w1d_vec_writable") ||
+                        (
+                            (rtn == "rt_w1d_in_nursery") ||
+                            (
+                                (rtn == "rt_b_i64_vec_len") ||
+                                (
+                                    (rtn == "rt_b_i32_vec_len") ||
+                                    ((rtn == "rt_b_f64_vec_len") || ((rtn == "rt_b_f32_vec_len") || (rtn == "rt_b_u8_vec_len")))
+                                )
+                            )
+                        )
+                    )
+                ) ||
+                ((na == 3) && ((rtn == "rt_b_i32_vec_ref") || (rtn == "rt_b_u8_vec_ref")))
+            )
         )
     } else {
         xa_air_pwf_safe_op_p(op)
@@ -1261,13 +1280,53 @@ pub fn xa_air_pwf_barrier_p(b: Val, blk: Val, es: Val, irr: Val, rn: Val) -> Val
     }
 }
 
-/// True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
-/// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
-/// in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
-/// every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
-/// sandbox, subtag and ownership checks each time, which outweighs that spill.
-pub fn xa_air_pwf_carry_ok_p(blk: Val, b: Val, ev: Val) -> Val {
-    ((xa_list_len(xa_air_blk_params(blk)) <= 6) || ev.contains_key(b))
+/// Count of GPR-class header parameters in `ps` (excluding FP/SIMD parameters `f64`/`f32`/`(vec ...)`).
+// local
+fn xa_air_pwf_gp_cnt(ps: Val, n: i64) -> i64 {
+    if ps.is_none() {
+        n
+    } else {
+        let ty = xa_air_v_param_type(head(ps));
+        xa_air_pwf_gp_cnt(tail(ps), if (pairp(ty) || (ty.to_string() == "f64") || (ty.to_string() == "f32")) {
+            n
+        } else {
+            al_wrap((n + 1))
+        })
+    }
+}
+
+/// True when parameter list `ps` carries at least one packed-vector container (`u8/i32/i64/f64/f32-vec`).
+// local
+fn xa_air_pwf_has_pvec_p(ps: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&({
+        let p = head(ps);
+        (if pairp(tail(tail(p))) { xa_air_opt_licm_pvec_kind_p(nth(2, p)) } else { None })
+    })) {
+        true
+    } else {
+        xa_air_pwf_has_pvec_p(tail(ps))
+    }
+}
+
+/// True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
+/// outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
+/// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
+/// while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+pub fn xa_air_pwf_carry_ok_p(blk: Val, b: Val, es: Val, blocks: Val, ev: Val) -> Val {
+    let ps = xa_air_blk_params(blk);
+    let np = xa_list_len(ps);
+    if (np <= 6) {
+        true
+    } else if ev.contains_key(b) {
+        true
+    } else if al_truthy(&(xa_air_pwf_versioned_p(blk, es, blocks))) {
+        None
+    } else {
+        let ngp = xa_air_pwf_gp_cnt(ps, 0);
+        (if (ngp <= 9) { true } else { (if (ngp <= 12) { xa_air_pwf_has_pvec_p(ps) } else { None }) })
+    }
 }
 
 /// Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
@@ -1397,7 +1456,7 @@ pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsi
         } else {
             None
         };
-        let carry = (if al_truthy(&(cyc)) { xa_air_pwf_carry_ok_p(blk, b, ev) } else { None });
+        let carry = (if al_truthy(&(cyc)) { xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev) } else { None });
         let jr = if (al_truthy(&(hard)) || (al_truthy(&(cyc)) && (!(al_truthy(&(pass2)) && al_truthy(&(carry)))))) {
             cons(HashMap::new(), fl)
         } else {
@@ -1703,18 +1762,25 @@ pub fn xa_air_pwf_assemble(bv: Val, i: Val, nb: Val, hmap: Val, extra: Val, acc:
     }
 }
 
-/// Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
-/// the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-/// dominance data its header joins need. The cycle headers with more than six parameters that may carry
-/// (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+/// Three-walk proof pass: walk 1 treats cycle headers as barriers (discovering proofs established inside loops);
+/// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
+/// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
+/// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 pub fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val, sites: Val) -> Val {
     let ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, HashMap::new()), xa_air_pwf_succ_map(map_keys(preds), preds, HashMap::new()), HashMap::new());
     let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev);
     if ((nth(2, w1)).len() == 0) {
         w1
     } else {
+        let dom = xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds);
         let fl1 = nth(1, w1);
-        xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds), HashMap::new(), ev)
+        let w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, HashMap::new(), ev);
+        let fl2 = nth(1, w2);
+        if (nth(1, fl2)).is_none() {
+            w2
+        } else {
+            xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), vec![nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, HashMap::new(), ev)
+        }
     }
 }
 
@@ -1839,13 +1905,21 @@ pub fn xa_air_pwf_entry_loop_p(blocks: Val, b: Val, nb: Val, ename: Val) -> Val 
     }
 }
 
-/// True when some `blk-ref` operand of `ops` names the block `bname`.
+/// True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`.
 pub fn xa_air_pwf_names_blk_p(ops: Val, bname: Val) -> Val {
     if ops.is_none() {
         None
     } else if (pairp(head(ops)) &&
         al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) &&
         (xa_air_v_op_arg1(head(ops)) == bname)) {
+        true
+    } else if (pairp(head(ops)) &&
+        al_eq(xa_air_v_op_tag(head(ops)), sym("sw-arm")) &&
+        pairp(tail(head(ops))) &&
+        pairp(tail(tail(head(ops)))) &&
+        pairp(nth(2, head(ops))) &&
+        al_eq(xa_air_v_op_tag(nth(2, head(ops))), sym("blk-ref")) &&
+        (xa_air_v_op_arg1(nth(2, head(ops))) == bname)) {
         true
     } else {
         xa_air_pwf_names_blk_p(tail(ops), bname)

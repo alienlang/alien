@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 59 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 59 effectful]
 // effects: sys-exec=18, spawn=1
 package alien
 
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1964,10 +1978,26 @@ func xatP19BuiltinDefs(names any, caps any, i any, acc any) any {
 	}
 }
 
+// Group probe call strings `xs` into balanced `(+ ...)` chunks of up to 32 items so `pb-all` stays within the sandbox quadratic `+` budget.
+func xatP19ChunkSum(xs any, cur any, cnt int64, groups any) any {
+	if (xs == nil) {
+		gs := func() any { if (cur == nil) { return groups }; return alCons(alCat("(+ ", stringJoin(reverse(cur), " "), ")"), groups) }()
+		if (pairp(gs) && (alTail(gs) == nil)) {
+			return alHead(gs)
+		} else {
+			return alCat("(+ ", stringJoin(reverse(gs), " "), ")")
+		}
+	} else if (cnt >= 32) {
+		return xatP19ChunkSum(xs, nil, 0, alCons(alCat("(+ ", stringJoin(reverse(cur), " "), ")"), groups))
+	} else {
+		return xatP19ChunkSum(alTail(xs), alCons(alHead(xs), cur), alWrap((cnt + 1)), groups)
+	}
+}
+
 // Generate `pb-all` summing all generated builtin-reference probes so every entry is compiled and reachable.
 func xatP19BuiltinSum(n any, caps any, i any, acc any) any {
 	if (i >= n) {
-		return alCat("(def pb-all () ", caps, " (+ ", stringJoin(reverse(acc), " "), "))")
+		return alCat("(def pb-all () ", caps, " ", xatP19ChunkSum(reverse(acc), nil, 0, nil), ")")
 	} else {
 		return xatP19BuiltinSum(n, caps, alWrap((i + 1)), alCons(alCat("(pb", alStr(i), ")"), acc))
 	}

@@ -1,0 +1,38 @@
+;;; bench/browser/macos/ab_v18_native_arm64.aln -- Native Apple Silicon (aarch64-apple-darwin) AOT
+;;; render benchmark bridge for AlienBrowser V18 vs Apple WKWebView shootout.
+;;; Cross-compile on Linux:
+;;;   ./build/alien --target aarch64-apple-darwin -O2 --lib --lib-dir lib \
+;;;     --file bench/browser/macos/ab_v18_native_arm64.aln --out-obj ab_v18_bench_arm64.o
+
+(import browser.limits :as lim)
+(import browser.bitmap_types :as pt)
+(import browser.web_engine_core :as we)
+(import browser.web_v18 :as w18)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v18_bidi :as bd18)
+
+;; Render an untrusted HTML fixture at CSS viewport (vw, vh) and write RGBA backing pixels into out-buf.
+;; Reuses a pooled off-heap-equivalent scratch framebuffer across warm frames (Perf Wave 12).
+(def ab-v18-render-html-rgba ((url-ptr any) (url-len i64) (html-ptr any) (html-len i64)
+                              (vw i64) (vh i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((need (fxshl (fx* vw vh) 2)))
+    (if (or (ffi-ptr-null? url-ptr) (ffi-ptr-null? html-ptr) (ffi-ptr-null? out-buf)
+            (fx<= url-len 0) (fx<= html-len 0) (fx<= vw 0) (fx<= vh 0) (fx< out-cap need))
+      -1
+      (with-arena
+        (let* ((url (ffi-read-str url-ptr url-len))
+               (html (ffi-read-str html-ptr html-len))
+               (dk (not (fx= dark 0)))
+               (pg (we/web-render-page-nojs url html "" (map) (map) "" vw vh dk
+                     nil nil nil nil nil nil (lim/browser-default-limits) nil (map) nil 0 nil 1))
+               ((fb0 !u8-vec) (pt/buf-make vw vh))
+               ((fb1 !u8-vec) (we/web-paint-page! fb0 vw vh 16 0 pg nil nil nil nil nil nil))
+               (_t (bd18/v18-strip-chrome-bidi (we/webpage-title pg)))
+               (_r (w18/v18-norm-radii 0 0 vw vh 12 12 12 12))
+               ((fb2 !u8-vec) (p18/v18-fill-span-rgba! fb1 vw vh 0 0 4 14 165 233 255)))
+          (ffi-write-bytes out-buf out-cap fb2)
+          need)))))
+
+(export-c "ab_v18_render_html_rgba" ab-v18-render-html-rgba
+  ((url-ptr c-ptr) (url-len i64) (html-ptr c-ptr) (html-len i64)
+   (vw i64) (vh i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)

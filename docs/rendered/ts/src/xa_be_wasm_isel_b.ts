@@ -190,11 +190,9 @@ export function xaBeWasmFwdDepth(bi: unknown, j: unknown, d: unknown, fx: unknow
   }
 }
 
-/** Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written. */
+/** Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy). */
 export function xaBeWasmEdgeCopy(bref: unknown, j: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
-  const params = ((fx.get("bparams") ?? null).get(j) ?? null);
-  const r = xaBeWasmEdgePush(xaAirVOpArg2(bref), params, fx, mc, acc);
-  return cons(xaBeWasmEdgePop(reverse(params), fx, head(r)), tail(r));
+  return xaBeWasmEdgeCopyOpt(xaAirVOpArg2(bref), ((fx.get("bparams") ?? null).get(j) ?? null), fx, mc, acc);
 }
 
 /** Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough. */
@@ -573,7 +571,7 @@ export function xaBeWasmEmitSwitch(args: unknown, bi: unknown, d: unknown, fx: u
   return xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc);
 }
 
-/** Emit each switch arm test, then the default edge. */
+/** Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge. */
 export function xaBeWasmSwitchArms(scrut: unknown, valp: unknown, arms: unknown, dflt: unknown, bi: unknown, d: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   if ((arms === null)) {
     return xaBeWasmEdge(dflt, bi, d, fx, mc, acc);
@@ -583,8 +581,12 @@ export function xaBeWasmSwitchArms(scrut: unknown, valp: unknown, arms: unknown,
     const bref = xaAirVOpArg2(arm);
     const r0 = xaBeWasmOp(scrut, 126n, null, fx, mc, acc);
     const r1 = (stringp(key) ? xaBeWasmSymConst(key, tail(r0), head(r0)) : (al_truthy(valp) ? xaBeWasmIntVal(key, tail(r0), head(r0)) : cons(xaObjWasmI64Const(key, head(r0)), tail(r0))));
-    const r2 = xaBeWasmEdge(bref, bi, al_wrap((d + 1n)), fx, tail(r1), xaObjWasmIf(64n, cons(81n, head(r1))));
-    return xaBeWasmSwitchArms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r2), xaObjWasmEnd(head(r2)));
+    if (al_truthy(xaBeWasmBrifP(bref, bi, fx))) {
+      return xaBeWasmSwitchArms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r1), xaBeWasmBrif(bref, bi, d, fx, cons(81n, head(r1))));
+    } else {
+      const r2 = xaBeWasmEdge(bref, bi, al_wrap((d + 1n)), fx, tail(r1), xaObjWasmIf(64n, cons(81n, head(r1))));
+      return xaBeWasmSwitchArms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r2), xaObjWasmEnd(head(r2)));
+    }
   }
 }
 
@@ -1251,7 +1253,7 @@ export function xaBeWasmEmitInsts(insts: unknown, i: unknown, n: unknown, bi: un
         (!(((fx.get("dead-add16") ?? null).get(dn) ?? null) === null))))) {
       return xaBeWasmEmitInsts(insts, al_wrap((i + 1n)), n, bi, fx, mc, acc);
     } else if ((!(((fx.get("vpair-pos") ?? null).get(al_wrap((al_wrap((bi * 4294967296n)) + i))) ?? null) === null))) {
-      const r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), fx, mc, acc);
+      const r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), bi, i, fx, mc, acc);
       return xaBeWasmEmitInsts(insts, al_wrap((i + 2n)), n, bi, fx, tail(r), head(r));
     } else {
       const src = xaAirInstSrc(ins);

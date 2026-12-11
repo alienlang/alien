@@ -57,7 +57,7 @@ Alien compiles itself and user programs through a single modular self-hosted com
 - **Mechanically enforced zero-bloat closures:**
   - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
   - Wired AlienOS builds carry **0** wireless modules.
-  - Cold AlienBrowser Wasm32 (**472.1 KiB** gz9) carries **0/34** JS, media, PDF, or studio modules.
+  - Cold AlienBrowser Wasm32 (**419.9 KiB** gz9) carries **0/34** JS, media, PDF, or studio modules.
   - Default binaries pay **0** ACR scheduler or preemption poll overhead unless `--acr` is requested.
 - **No runtime interop bridges:**
   - Alien-ML executes natively in compiled Alien plus C11/CUDA with zero Python, GIL, or PyTorch runtime bridge.
@@ -328,14 +328,14 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienBrowser ([`ALIEN-BROWSER-GUIDE.md`](ALIEN-BROWSER-GUIDE.md))
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
-  - Cold boot fetches only `alien_browser_web.wasm` (**472.1 KiB** gz9, 0 imports, 0 JS/media/PDF bloat).
+  - Cold boot fetches only `alien_browser_web.wasm` (**419.9 KiB** gz9 universal / **408.1 KiB** GNU gz9, 0 imports, 0 JS/media/PDF bloat).
   - Fused `.amlb` decode+audit (**35 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**70 ns**).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
   - Full-fidelity 720p paint: **98 us** (**2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **16.6x** Node V8).
   - Dirty-tile repaint: **9 us** (**3.33x** C11).
   - Apple M4 Pro vs Apple WebKit (`WKWebView`, 3-page core suite): **3.27x-3.34x** faster cold TTFR (`65.6-68.3 ms`) and **1.91x-2.13x** faster warm load (`4.0-4.2 ms`).
-  - Apple M4 Pro vs Apple WebKit (4-page suite adding CSS `calc`/`clamp` 2D Grid): up to **17.06x** faster cold TTFR (`61.1 ms`, 48/48 cold) and **1.29x-2.13x** faster warm load (`4.0-5.6 ms`, 42/48 warm).
+  - Apple M4 Pro vs Apple WebKit (expanded 6-page CSS Grid/`calc`/V18 suite): up to **17.06x** faster cold TTFR (`61.1 ms`, 72/72 cold wins) and **1.29x-2.13x** faster warm load (`4.0-5.6 ms`, 63/72 warm wins).
 
 ### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))
 

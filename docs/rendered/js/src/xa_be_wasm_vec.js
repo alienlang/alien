@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 184 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 185 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2336,6 +2336,24 @@ function xaBeWasmTreeRecUses(vs, bi, ep, st) {
   }
 }
 
+/** True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing). */
+// local
+function xaBeWasmTreeMultievalP(op) {
+  return (
+    al_equal(op, "v.fma") ||
+    (
+      al_equal(op, "v.f16.widen") ||
+      (
+        al_equal(op, "v.f16.narrow") ||
+        (
+          al_equal(op, "v.sdot") ||
+          (al_equal(op, "v.reduce") || (al_equal(op, "l.fmin") || al_equal(op, "l.fmax")))
+        )
+      )
+    )
+  );
+}
+
 /** Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses. */
 // local
 function xaBeWasmTreeScanInsts(insts, i, n, bi, ep, ust, dst) {
@@ -2345,7 +2363,9 @@ function xaBeWasmTreeScanInsts(insts, i, n, bi, ep, ust, dst) {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const ep0 = (al_truthy(xaBeWasmTreePreBarrierP(op)) ? al_wrap((ep + 1n)) : ep);
-    const ust1 = xaBeWasmTreeRecUses(xaBeWasmOpsVars(xaAirInstArgs(ins), null), bi, ep0, ust);
+    const avs = xaBeWasmOpsVars(xaAirInstArgs(ins), null);
+    const ust0 = xaBeWasmTreeRecUses(avs, bi, ep0, ust);
+    const ust1 = (al_truthy(xaBeWasmTreeMultievalP(op)) ? xaBeWasmTreeRecUses(avs, bi, ep0, ust0) : ust0);
     const ep1 = (al_truthy(xaBeWasmTreeBarrierP(op)) ? al_wrap((ep0 + 1n)) : ep0);
     const ds = xaAirInstDsts(ins);
     const dst1 = (
@@ -3332,6 +3352,9 @@ function xaBeWasmEmitLoadxDiet(ins, fx, mc, acc) {
   const ty = xaBeWasmImmType(args);
   const rest = ((ty === null) ? args : tail(args));
   const d = head(xaAirInstDsts(ins));
+  const dn = xaAirVDstName(d);
+  const dsk = xaBeWasmSlotOf(dn, fx);
+  const a0 = xaBeWasmSlotPre(dsk, fx, acc);
   const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
   const scale = nth(2n, rest);
   const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
@@ -3344,24 +3367,19 @@ function xaBeWasmEmitLoadxDiet(ins, fx, mc, acc) {
   const x4Info = (((sk === 4n) && al_equal(mty, "i32")) ? xaBeWasmFnInfo("__wasm_ld32_x4", mc) : null);
   const stub = ((!(x8Info === null)) ? x8Info : x4Info);
   if ((!(stub === null))) {
-    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, a0);
     const r1 = xaBeWasmOp(nth(1n, rest), 126n, null, fx, tail(r0), head(r0));
     const r2 = xaBeWasmOp(off, 126n, null, fx, tail(r1), head(r1));
-    return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmCall(nth(0n, stub), head(r2))), tail(r2));
+    return cons(xaBeWasmSetPre(dn, dsk, 126n, fx, xaObjWasmCall(nth(0n, stub), head(r2))), tail(r2));
   } else {
     const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
     if (al_truthy(chkP)) {
-      const r = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
-      return cons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
+      const r = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
+      return cons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
     } else {
-      const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
+      const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
       return cons(
-        xaBeWasmSet(
-          xaAirVDstName(d),
-          xaBeWasmMemVt(mty),
-          fx,
-          xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))
-        ),
+        xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
         tail(r)
       );
     }
@@ -3784,7 +3802,7 @@ function xaBeWasmVmemAddr32(base, off, fx, mc, acc) {
 function xaBeWasmVpairSkipP(bop, oop, fx) {
   const bi = (fx.get("cur-bi") ?? null);
   if (((!(bi === null)) && al_eq(xaAirVOpTag(bop), sym("var")) && al_eq(xaAirVOpTag(oop), sym("var")))) {
-    const vk = (al_str(bi) + (":" + (al_str(xaAirVOpArg1(bop)) + (":" + al_str(xaAirVOpArg1(oop))))));
+    const vk = (al_str(bi) + ":" + al_str(xaAirVOpArg1(bop)) + ":" + al_str(xaAirVOpArg1(oop)));
     const vp1 = (fx.get("vp-skip") ?? null);
     const sp = (fx.get("mchk-span") ?? null);
     const vp2 = ((sp === null) ? null : (sp.get("vp-skip") ?? null));
@@ -3798,22 +3816,27 @@ function xaBeWasmVpairSkipP(bop, oop, fx) {
 }
 
 /** Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer. */
-function xaBeWasmEmitVpair(ins0, ins1, fx, mc, acc) {
+function xaBeWasmEmitVpair(ins0, ins1, bi, ii, fx, mc, acc) {
   const op = al_str(xaAirInstOp(ins0));
   const a0 = xaAirInstArgs(ins0);
   const a1 = xaAirInstArgs(ins1);
   const ti = (fx.get("ti") ?? null);
   const bop = nth(1n, a0);
   const oop = nth(2n, a0);
-  const r0 = (
-    al_truthy(xaBeWasmVpairSkipP(bop, oop, fx))
-      ? (() => {
-        const rb = xaBeWasmOp(bop, 126n, null, fx, mc, acc);
-        const ro = xaBeWasmOp(oop, 126n, null, fx, tail(rb), xaObjWasmOp(167n, head(rb)));
-        return [xaObjWasmOp(106n, xaObjWasmOp(167n, head(ro))), tail(ro), 0n];
-      })()
-      : xaBeWasmVmemAddr32(bop, oop, fx, mc, acc)
+  const skip = (fx.get("mchk-skip") ?? null);
+  const k0 = al_wrap((al_wrap((bi * 4294967296n)) + ii));
+  const unck = (
+    al_bool((!(skip === null))) &&
+    (
+      al_bool((!((skip.get(k0) ?? null) === null))) &&
+      al_bool((!((skip.get(al_wrap((k0 + 1n))) ?? null) === null)))
+    )
   );
+  const r0 = (al_truthy(xaBeWasmVpairSkipP(bop, oop, fx)) ? (() => {
+    const rb = xaBeWasmOp(bop, 126n, null, fx, mc, acc);
+    const ro = xaBeWasmOp(oop, 126n, null, fx, tail(rb), xaObjWasmOp(167n, head(rb)));
+    return [xaObjWasmOp(106n, xaObjWasmOp(167n, head(ro))), tail(ro), 0n];
+  })() : (al_truthy(unck) ? xaBeWasmVmemAddrUnck(bop, oop, 4080n, fx, mc, acc) : xaBeWasmVmemAddr32(bop, oop, fx, mc, acc)));
   const mo = nth(2n, r0);
   if (al_equal(op, "v.load")) {
     const d0 = xaAirVDstName(head(xaAirInstDsts(ins0)));

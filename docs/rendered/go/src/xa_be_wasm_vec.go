@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2656,6 +2656,18 @@ func xaBeWasmTreeRecUses(vs any, bi any, ep any, st any) any {
 	}
 }
 
+// True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
+// local
+func xaBeWasmTreeMultievalP(op any) any {
+	return (alEqual(op, "v.fma") ||
+		alEqual(op, "v.f16.widen") ||
+		alEqual(op, "v.f16.narrow") ||
+		alEqual(op, "v.sdot") ||
+		alEqual(op, "v.reduce") ||
+		alEqual(op, "l.fmin") ||
+		alEqual(op, "l.fmax"))
+}
+
 // Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
 // local
 func xaBeWasmTreeScanInsts(insts any, i any, n any, bi any, ep any, ust any, dst any) any {
@@ -2665,7 +2677,9 @@ func xaBeWasmTreeScanInsts(insts any, i any, n any, bi any, ep any, ust any, dst
 		ins := xaAirVInstAt(insts, i)
 		op := alStr(xaAirInstOp(ins))
 		ep0 := func() any { if alTruthy(xaBeWasmTreePreBarrierP(op)) { return alWrap((ep + 1)) }; return ep }()
-		ust1 := xaBeWasmTreeRecUses(xaBeWasmOpsVars(xaAirInstArgs(ins), nil), bi, ep0, ust)
+		avs := xaBeWasmOpsVars(xaAirInstArgs(ins), nil)
+		ust0 := xaBeWasmTreeRecUses(avs, bi, ep0, ust)
+		ust1 := func() any { if alTruthy(xaBeWasmTreeMultievalP(op)) { return xaBeWasmTreeRecUses(avs, bi, ep0, ust0) }; return ust0 }()
 		ep1 := func() any { if alTruthy(xaBeWasmTreeBarrierP(op)) { return alWrap((ep0 + 1)) }; return ep0 }()
 		ds := xaAirInstDsts(ins)
 		dst1 := func() any {
@@ -3743,6 +3757,9 @@ func xaBeWasmEmitLoadxDiet(ins any, fx any, mc any, acc any) any {
 	ty := xaBeWasmImmType(args)
 	rest := func() any { if (ty == nil) { return args }; return alTail(args) }()
 	d := alHead(xaAirInstDsts(ins))
+	dn := xaAirVDstName(d)
+	dsk := xaBeWasmSlotOf(dn, fx)
+	a0 := xaBeWasmSlotPre(dsk, fx, acc)
 	mty := func() any { if (ty == nil) { return xaBeWasmTyname(xaAirVDstType(d)) }; return ty }()
 	scale := nth(2, rest)
 	off := func() any { if (xaListLen(rest) >= 4) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
@@ -3751,19 +3768,20 @@ func xaBeWasmEmitLoadxDiet(ins any, fx any, mc any, acc any) any {
 	x4Info := func() any { if ((sk == 4) && alEqual(mty, "i32")) { return xaBeWasmFnInfo("__wasm_ld32_x4", mc) }; return nil }()
 	stub := func() any { if (!(x8Info == nil)) { return x8Info }; return x4Info }()
 	if (!(stub == nil)) {
-		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
 		r1 := xaBeWasmOp(nth(1, rest), 126, nil, fx, alTail(r0), alHead(r0))
 		r2 := xaBeWasmOp(off, 126, nil, fx, alTail(r1), alHead(r1))
-		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmCall(nth(0, stub), alHead(r2))), alTail(r2))
+		return alCons(xaBeWasmSetPre(dn, dsk, 126, fx, xaObjWasmCall(nth(0, stub), alHead(r2))), alTail(r2))
 	} else {
 		chkP := (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil))
 		if alTruthy(chkP) {
-			r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
-			return alCons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
+			r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
+			return alCons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
 		} else {
-			r := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
-			return alCons(xaBeWasmSet(
-				xaAirVDstName(d),
+			r := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
+			return alCons(xaBeWasmSetPre(
+				dn,
+				dsk,
 				xaBeWasmMemVt(mty),
 				fx,
 				xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
@@ -4199,7 +4217,7 @@ func xaBeWasmVmemAddr32(base any, off any, fx any, mc any, acc any) any {
 func xaBeWasmVpairSkipP(bop any, oop any, fx any) any {
 	bi := alGet(fx, "cur-bi")
 	if ((!(bi == nil)) && alEq(xaAirVOpTag(bop), alSym("var")) && alEq(xaAirVOpTag(oop), alSym("var"))) {
-		vk := alCat(alStr(bi), alCat(":", alCat(alStr(xaAirVOpArg1(bop)), alCat(":", alStr(xaAirVOpArg1(oop))))))
+		vk := alCat(alStr(bi), ":", alStr(xaAirVOpArg1(bop)), ":", alStr(xaAirVOpArg1(oop)))
 		vp1 := alGet(fx, "vp-skip")
 		sp := alGet(fx, "mchk-span")
 		vp2 := func() any { if (sp == nil) { return nil }; return alGet(sp, "vp-skip") }()
@@ -4211,18 +4229,23 @@ func xaBeWasmVpairSkipP(bop any, oop any, fx any) any {
 }
 
 // Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
-func xaBeWasmEmitVpair(ins0 any, ins1 any, fx any, mc any, acc any) any {
+func xaBeWasmEmitVpair(ins0 any, ins1 any, bi any, ii any, fx any, mc any, acc any) any {
 	op := alStr(xaAirInstOp(ins0))
 	a0 := xaAirInstArgs(ins0)
 	a1 := xaAirInstArgs(ins1)
 	ti := alGet(fx, "ti")
 	bop := nth(1, a0)
 	oop := nth(2, a0)
+	skip := alGet(fx, "mchk-skip")
+	k0 := alWrap((alWrap((bi * 4294967296)) + ii))
+	unck := ((!(skip == nil)) && (!(alGet(skip, k0) == nil)) && (!(alGet(skip, alWrap((k0 + 1))) == nil)))
 	r0 := func() any {
 		if alTruthy(xaBeWasmVpairSkipP(bop, oop, fx)) {
 			rb := xaBeWasmOp(bop, 126, nil, fx, mc, acc)
 			ro := xaBeWasmOp(oop, 126, nil, fx, alTail(rb), xaObjWasmOp(167, alHead(rb)))
 			return []any{xaObjWasmOp(106, xaObjWasmOp(167, alHead(ro))), alTail(ro), 0}
+		} else if alTruthy(unck) {
+			return xaBeWasmVmemAddrUnck(bop, oop, 4080, fx, mc, acc)
 		} else {
 			return xaBeWasmVmemAddr32(bop, oop, fx, mc, acc)
 		}

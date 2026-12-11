@@ -90,11 +90,9 @@
           (error "xa-be-wasm: missing forward branch label")
           (fx+ (fx- (fx- level (xa-be-wasm-label-level fx bi)) 1) d))))))
 
-;; Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+;; Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 (def xa-be-wasm-edge-copy (bref j fx mc acc)
-  (let* ((params (get (get fx "bparams") j))
-         (r (xa-be-wasm-edge-push (xa-air-v-op-arg2 bref) params fx mc acc)))
-    (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))
+  (xa-be-wasm-edge-copy-opt (xa-air-v-op-arg2 bref) (get (get fx "bparams") j) fx mc acc))
 
 ;; Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
 (def xa-be-wasm-edge (bref bi d fx mc acc)
@@ -356,7 +354,7 @@
          (valp (equal (xa-be-wasm-opty scrut fx) "val")))
     (xa-be-wasm-switch-arms scrut valp arms dflt bi d fx mc acc)))
 
-;; Emit each switch arm test, then the default edge.
+;; Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 (def xa-be-wasm-switch-arms (scrut valp arms dflt bi d fx mc acc)
   (if (null arms)
     (xa-be-wasm-edge dflt bi d fx mc acc)
@@ -367,9 +365,11 @@
            (r1 (cond
                  ((stringp key) (xa-be-wasm-sym-const key (cdr r0) (car r0)))
                  (valp (xa-be-wasm-int-val key (cdr r0) (car r0)))
-                 (t (cons (xa-obj-wasm-i64-const key (car r0)) (cdr r0)))))
-           (r2 (xa-be-wasm-edge bref bi (fx+ d 1) fx (cdr r1) (xa-obj-wasm-if 64 (cons 81 (car r1))))))
-      (xa-be-wasm-switch-arms scrut valp (cdr arms) dflt bi d fx (cdr r2) (xa-obj-wasm-end (car r2))))))
+                 (t (cons (xa-obj-wasm-i64-const key (car r0)) (cdr r0))))))
+      (if (xa-be-wasm-brif-p bref bi fx)
+        (xa-be-wasm-switch-arms scrut valp (cdr arms) dflt bi d fx (cdr r1) (xa-be-wasm-brif bref bi d fx (cons 81 (car r1))))
+        (let ((r2 (xa-be-wasm-edge bref bi (fx+ d 1) fx (cdr r1) (xa-obj-wasm-if 64 (cons 81 (car r1))))))
+          (xa-be-wasm-switch-arms scrut valp (cdr arms) dflt bi d fx (cdr r2) (xa-obj-wasm-end (car r2))))))))
 
 ;;; ============================================================================
 ;;; 7. Per-function compilation
@@ -753,7 +753,7 @@
               (or (not (null (xa-be-wasm-tree-of dn fx))) (not (null (get (get fx "dead-add16") dn)))))
          (xa-be-wasm-emit-insts insts (fx+ i 1) n bi fx mc acc))
         ((not (null (get (get fx "vpair-pos") (fx+ (fx* bi 4294967296) i))))
-         (let ((r (xa-be-wasm-emit-vpair ins (xa-air-v-inst-at insts (fx+ i 1)) fx mc acc)))
+         (let ((r (xa-be-wasm-emit-vpair ins (xa-air-v-inst-at insts (fx+ i 1)) bi i fx mc acc)))
            (xa-be-wasm-emit-insts insts (fx+ i 2) n bi fx (cdr r) (car r))))
         (t
          (let* ((src (xa-air-inst-src ins))
