@@ -1009,7 +1009,25 @@
                             ((not (res/ok-p (sseg/search-seg-open raw-b))) 913)
                             (t 0))))))))))))))))))
 
-;; Run all 9 verification groups; return 0 on full pass or non-zero group failure code.
+;; Verify all 13 SearchSegErr constructors remain re-exported by db_mobile.search_seg with stable codes 1..13.
+(def- g10-search-seg-err-reexports () -> i64
+  (cond
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadArg)) 1)) 1001)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadLength)) 2)) 1002)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadMagic)) 3)) 1003)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadVersion)) 4)) 1004)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadCrc)) 5)) 1005)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadHeader)) 6)) 1006)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadDocTable)) 7)) 1007)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadTermDict)) 8)) 1008)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadPostings)) 9)) 1009)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadPref12)) 10)) 1010)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadDel)) 11)) 1011)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegTooLarge)) 12)) 1012)
+    ((not (fx= (sseg/search-seg-err-code (sseg/SsegEnvelopeErr)) 13)) 1013)
+    (t 0)))
+
+;; Run all 10 verification groups; return 0 on full pass or non-zero group failure code.
 (def main () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
     (if (not (fx= r1 0))
@@ -1036,4 +1054,7 @@
                                 (if (not (fx= r7 0))
                                   r7
                                   (let ((r8 (g8-open-view-and-compact-encode-parity)))
-                                    (if (not (fx= r8 0)) r8 (g9-hostile-view-and-multiblock-m3))))))))))))))))))))
+                                    (if (not (fx= r8 0))
+                                      r8
+                                      (let ((r9 (g9-hostile-view-and-multiblock-m3)))
+                                        (if (not (fx= r9 0)) r9 (g10-search-seg-err-reexports))))))))))))))))))))))

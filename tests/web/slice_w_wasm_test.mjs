@@ -1,7 +1,7 @@
 // Slice W Part 1: build the actual freestanding engine and drive its wire ABI.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -582,6 +582,39 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceSection(bytes, 7, wrongSig), /wrong export signature: am_wasm_commit/u);
 }
 
+// Verify an unrelated PATH wasm-ld does not hijack bundled toolchain selection.
+function checkBundledToolchainPreference(tmp) {
+  const pathDir = join(tmp, 'path-bin');
+  mkdirSync(pathDir, { recursive: true });
+  const poisonLd = join(pathDir, 'wasm-ld');
+  writeFileSync(poisonLd, '#!/bin/sh\necho "HIJACKED_PATH_WASMLD" >&2\nexit 99\n', { mode: 0o700 });
+  const env = { ...process.env, PATH: `${pathDir}:${process.env.PATH || ''}` };
+  delete env.ALIEN_WASM_CLANG;
+  delete env.ALIEN_WASM_LD;
+  delete env.CLANG;
+  // Run when at least one candidate compiler ships a bundled wasm-ld in its own search dirs.
+  const hasBundled = ['clang', 'clang.par'].some((cc) => {
+    const r = spawnSync(cc, ['--print-search-dirs'], { encoding: 'utf8', timeout: 10_000, env });
+    if (r.status !== 0) return false;
+    const line = (r.stdout || '').split('\n').map((l) => l.trim()).find((l) => l.startsWith('programs: ='));
+    if (!line) return false;
+    return line.slice('programs: ='.length).split(':').some((d) => {
+      if (!d) return false;
+      try { accessSync(join(d, 'wasm-ld'), constants.X_OK); return true; } catch { return false; }
+    });
+  });
+  if (!hasBundled) return;
+  const dest = join(tmp, 'tc-out');
+  const res = spawnSync(runner, ['ext/touch/web/build_wasm.aln', '--release', '--out-dir', dest], {
+    cwd: root, encoding: 'utf8', timeout: 120_000, env,
+  });
+  assert.ifError(res.error);
+  const combined = `${res.stdout}\n${res.stderr}`;
+  assert.doesNotMatch(combined, /HIJACKED_PATH_WASMLD/u, `unrelated PATH wasm-ld hijacked bundled toolchain: ${combined}`);
+  assert.equal(res.status, 0, `bundled toolchain build failed with PATH wasm-ld present: ${combined}`);
+  accessSync(join(dest, 'alien_touch_vm.wasm'), constants.R_OK);
+}
+
 async function memoryLifecycle(bytes, mod, dev) {
   const freshPages = dev ? [23, 59, 116] : [22, 57, 110];
   for (let tier = 0; tier < 3; tier++) {
@@ -909,6 +942,7 @@ try {
     else {
       firstRelease = first;
       checkAuditRejections(tmp, bytes, mod);
+      checkBundledToolchainPreference(tmp);
     }
     const fresh = async () => (await WebAssembly.instantiate(mod, {})).exports;
     const ui = await fresh();
