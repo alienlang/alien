@@ -122,9 +122,10 @@
              acc))
          (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
-;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
-;; keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
-(def xa-mod-rw-data-vars (vars curmod tpset env acc)
+;; Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
+;; fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
+;; and an improper variant tail verbatim for the post-expansion `data` validator.
+(def xa-mod-rw-data-vars (vars curmod alltyps tpset env acc)
   (cond
     ((null vars) (reverse acc))
     ((not (pairp vars)) (xa-rev-prepend acc vars))
@@ -134,13 +135,14 @@
          ((symbolp v)
           (let* ((vn (string-downcase (str v)))
                  (nv (if (null curmod) v (sym (cat curmod (cat "/" vn))))))
-            (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons nv acc))))
+            (xa-mod-rw-data-vars (cdr vars) curmod alltyps tpset env (cons nv acc))))
          ((pairp v)
           (let* ((vn (string-downcase (str (car v))))
                  (nv (if (null curmod) (car v) (sym (cat curmod (cat "/" vn)))))
-                 (rfs (xa-mod-rw-struct-fields (cdr v) tpset env nil)))
-            (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons (cons nv rfs) acc))))
-         (t (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons v acc))))))))
+                 (fspecs (xa-mac-rewrite-fields-type-promote (cdr v) alltyps tpset nil))
+                 (rfs (xa-mod-rw-struct-fields fspecs tpset env nil)))
+            (xa-mod-rw-data-vars (cdr vars) curmod alltyps tpset env (cons (cons nv rfs) acc))))
+         (t (xa-mod-rw-data-vars (cdr vars) curmod alltyps tpset env (cons v acc))))))))
 
 ;; Qualifies a top-level `struct`/`data` header symbol (or generic `(Name T...)` head) with the current module prefix.
 (def xa-mod-rw-top-hdr (hdr curmod)
@@ -595,7 +597,8 @@
                     (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                     (alltypmap (xa-mod-all-types-env env))
                     (alltyps (xa-mod-put-tdecls (xa-avl-keys-stk (list alltypmap) nil) alltypmap (xa-avl-put "__all_tparams" tpset global-decls)))
-                    (fields (xa-mac-struct-fields-in-with f alltyps tpset))
+                    (fields0 (xa-mac-struct-fields-in-with f alltyps tpset))
+                    (fields (xa-mac-rewrite-fields-type-promote fields0 alltyps tpset nil))
                     ;; Validate before flattening (old-syntax lists are spliced) under the expanded name the
                     ;; top-level check would report, so module expansion never changes accept/reject.
                     (qname (if (null curmod) (nth 0 hinfo) (cat curmod (cat "/" (nth 0 hinfo)))))
@@ -606,8 +609,10 @@
             ((equal hn "data")
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
                     (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
+                    (alltypmap (xa-mod-all-types-env env))
+                    (alltyps (xa-mod-put-tdecls (xa-avl-keys-stk (list alltypmap) nil) alltypmap (xa-avl-put "__all_tparams" tpset global-decls)))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
-                    (nvs (xa-mod-rw-data-vars (cdr (cdr f)) curmod tpset env nil)))
+                    (nvs (xa-mod-rw-data-vars (cdr (cdr f)) curmod alltyps tpset env nil)))
                (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
@@ -1102,7 +1107,7 @@
         (xa-mod-ifm-types (cdr ifm) acc)
         (let* ((nm (string-downcase (nth 1 m)))
                (arity (cond
-                        ((equal hn '__xa_type_meta) (nth 2 m))
+                        ((or (equal hn '__xa_type_meta) (equal hn '__xa_newtype_meta)) (nth 2 m))
                         ((and (pairp (cdr (cdr (cdr (cdr m))))) (numberp (nth 4 m))) (nth 4 m))
                         (t 0))))
           (xa-mod-ifm-types (cdr ifm) (xa-avl-put nm arity acc)))))))
@@ -2691,16 +2696,19 @@
                    acc)))
          (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim (cons sp acc)))))))
 
-;; Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
-(def xa-ta-rw-data-vars (vars submap sdmap tamap tlim acc)
+;; Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
+;; declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
+(def xa-ta-rw-data-vars (vars declstbl tpset submap sdmap tamap tlim acc)
   (cond
     ((null vars) (reverse acc))
     ((not (pairp vars)) (xa-rev-prepend acc vars))
     (t
      (let ((v (car vars)))
        (if (pairp v)
-         (xa-ta-rw-data-vars (cdr vars) submap sdmap tamap tlim (cons (cons (car v) (xa-ta-rw-struct-fields (cdr v) submap sdmap tamap tlim nil)) acc))
-         (xa-ta-rw-data-vars (cdr vars) submap sdmap tamap tlim (cons v acc)))))))
+         (let ((fspecs (xa-mac-rewrite-fields-type-promote (cdr v) declstbl tpset nil)))
+           (xa-ta-rw-data-vars (cdr vars) declstbl tpset submap sdmap tamap tlim
+             (cons (cons (car v) (xa-ta-rw-struct-fields fspecs submap sdmap tamap tlim nil)) acc)))
+         (xa-ta-rw-data-vars (cdr vars) declstbl tpset submap sdmap tamap tlim (cons v acc)))))))
 
 ;; Populates a temporary `__typ_decl:` lookup table from struct/data/alias maps for single-field struct parsing.
 (def xa-ta-put-decls (ks src ista stbl)
@@ -2735,14 +2743,17 @@
                     (tps (nth 2 hinfo))
                     (tpset (xa-str-list-to-avl tps nil))
                     (sub0 (xa-ta-tpset-submap tps nil))
-                    (fields (xa-mac-struct-fields-in-with f declstbl tpset))
+                    (fields0 (xa-mac-struct-fields-in-with f declstbl tpset))
+                    (fields (xa-mac-rewrite-fields-type-promote fields0 declstbl tpset nil))
                     (nfields (xa-ta-rw-struct-fields fields sub0 sdmap tamap tlim nil)))
                (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons (cons (car f) (cons hdr nfields)) acc))))
             ((equal hn "data")
              (let* ((hdr (nth 1 f))
                     (hinfo (xa-parse-type-hdr hdr "Data error"))
-                    (sub0 (xa-ta-tpset-submap (nth 2 hinfo) nil))
-                    (nvs (xa-ta-rw-data-vars (cdr (cdr f)) sub0 sdmap tamap tlim nil)))
+                    (tps (nth 2 hinfo))
+                    (tpset (xa-str-list-to-avl tps nil))
+                    (sub0 (xa-ta-tpset-submap tps nil))
+                    (nvs (xa-ta-rw-data-vars (cdr (cdr f)) declstbl tpset sub0 sdmap tamap tlim nil)))
                (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons (cons (car f) (cons hdr nvs)) acc))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (let* ((hdr (nth 1 f))

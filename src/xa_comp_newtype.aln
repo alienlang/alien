@@ -1485,9 +1485,41 @@
     ((null (pairp xs)) (xa-rev-prepend acc xs))
     (t (xa-nt-rw-list (cdr xs) stbl (cons (xa-nt-rw-expr (car xs) stbl) acc)))))
 
+;; Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+;; fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+(def xa-nt-rw-top-list (forms stbl acc)
+  (cond
+    ((null forms) (reverse acc))
+    ((null (pairp forms)) (xa-rev-prepend acc forms))
+    (t
+     (let* ((e (car forms))
+            (hn (xa-nt-head-name e))
+            (ne
+              (cond
+                ((and (xa-str-in hn "struct" "defstruct") (pairp (cdr e)) (xa-proper-list-p e) (null (xa-nt-carrier-p e)))
+                 (let* ((tpset (xa-str-list-to-avl (nth 2 (xa-parse-type-hdr (nth 1 e) "Struct error")) nil))
+                        (fs (xa-mac-rewrite-fields-type-promote (xa-mac-struct-fields-in-with e stbl tpset) stbl tpset nil)))
+                   (cons (car e) (cons (nth 1 e) (xa-nt-rw-params fs stbl nil)))))
+                ((and (xa-str-in hn "data" "defdata") (pairp (cdr e)) (xa-proper-list-p e))
+                 (let* ((tpset (xa-str-list-to-avl (nth 2 (xa-parse-type-hdr (nth 1 e) "Data error")) nil)))
+                   (cons (car e) (cons (nth 1 e) (xa-nt-rw-top-variants (cdr (cdr e)) stbl tpset nil)))))
+                (t (xa-nt-rw-expr e stbl)))))
+       (xa-nt-rw-top-list (cdr forms) stbl (cons ne acc))))))
+
+;; Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
+(def xa-nt-rw-top-variants (vs stbl tpset acc)
+  (cond
+    ((null vs) (reverse acc))
+    ((null (pairp vs)) (xa-rev-prepend acc vs))
+    ((and (pairp (car vs)) (xa-proper-list-p (car vs)))
+     (let ((fs (xa-mac-rewrite-fields-type-promote (cdr (car vs)) stbl tpset nil)))
+       (xa-nt-rw-top-variants (cdr vs) stbl tpset
+         (cons (cons (car (car vs)) (xa-nt-rw-vfields fs stbl nil)) acc))))
+    (t (xa-nt-rw-top-variants (cdr vs) stbl tpset (cons (car vs) acc)))))
+
 ;; Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 (def xa-nt-rw-forms (forms stbl)
-  (if (null (xa-sb-has-p " ?nt" stbl)) forms (xa-nt-rw-list forms stbl nil)))
+  (if (null (xa-sb-has-p " ?nt" stbl)) forms (xa-nt-rw-top-list forms stbl nil)))
 
 ;; Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
 ;; borrowed form) in stypes `st`, else nil.
