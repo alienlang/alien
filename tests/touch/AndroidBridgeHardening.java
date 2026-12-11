@@ -351,6 +351,49 @@ public final class AndroidBridgeHardening {
         }
     }
 
+    /** Verify nativeReadEffectsInto scratch/overflow/error contracts & AmProtocol.decodeAmef(buf, len) bounds. */
+    private static void testReadEffectsInto(byte[] bytecode, int tier) {
+        try (AlienTouchHost host = new AlienTouchHost(tier, new HeadlessAndroidBackend())) {
+            long h = host.getHandle();
+            int[] outLen = new int[]{99};
+            expect(IllegalArgumentException.class,
+                () -> AlienJniBridge.nativeReadEffectsInto(h, new byte[64], null));
+            expect(IllegalArgumentException.class,
+                () -> AlienJniBridge.nativeReadEffectsInto(h, new byte[64], new int[0]));
+
+            outLen[0] = 77;
+            check(AlienJniBridge.nativeReadEffectsInto(0L, new byte[64], outLen) == null && outLen[0] == 0,
+                "nativeReadEffectsInto invalid handle resets outLen[0] to 0");
+
+            check(host.loadBytecode(bytecode) == AmProtocol.AM_OK, "loadBytecode succeeds for readEffectsInto test");
+            check(host.sendViewport(16, 320 * 16, 640 * 16, 0, 0) == AmProtocol.AM_OK,
+                "initial mount turn succeeds for readEffectsInto test");
+            outLen[0] = 55;
+            check(AlienJniBridge.nativeReadEffectsInto(h, new byte[64], outLen) == null && outLen[0] == 0,
+                "nativeReadEffectsInto with no pending effects returns null and outLen[0] == 0");
+            outLen[0] = 44;
+            check(AlienJniBridge.nativeReadEffectsInto(h, null, outLen) == null && outLen[0] == 0,
+                "nativeReadEffectsInto with null outBuf and no effects returns null and outLen[0] == 0");
+
+            /* AmProtocol.decodeAmef(bytes, len) boundary & slice validation */
+            check(AmProtocol.decodeAmef(null, 0).effects.isEmpty(), "decodeAmef(null, 0) returns empty packet");
+            check(AmProtocol.decodeAmef(new byte[32], 0).effects.isEmpty(), "decodeAmef(buf, 0) returns empty packet");
+            check(AmProtocol.decodeAmef(new byte[32], -1).effects.isEmpty(), "decodeAmef(buf, -1) returns empty packet");
+            expect(IllegalArgumentException.class, () -> AmProtocol.decodeAmef(new byte[16], 17));
+            expect(IllegalArgumentException.class,
+                () -> AmProtocol.decodeAmef(new byte[32], AmProtocol.AM_AMEF_HDR_SIZE - 1));
+            byte[] validEmpty = new byte[64];
+            AmProtocol.wrU32(validEmpty, 0, AmProtocol.AM_MAGIC_AMEF);
+            AmProtocol.wrU16(validEmpty, 4, AmProtocol.AM_PROTO_VERSION);
+            AmProtocol.wrU16(validEmpty, 6, 0);
+            AmProtocol.wrU32(validEmpty, 8, 7);
+            AmProtocol.wrU32(validEmpty, 12, 0);
+            AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(validEmpty, AmProtocol.AM_AMEF_HDR_SIZE);
+            check(pkt.codeEpoch == 7L && pkt.effects.isEmpty(),
+                "decodeAmef(scratchBuf, exactLen) ignores trailing bytes beyond len");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         AlienJniBridge.loadLibrary();
         testForeignFirstCall();
@@ -359,6 +402,7 @@ public final class AndroidBridgeHardening {
         testAmbsGatedTransport();
         for (int tier : new int[]{AlienJniBridge.SLAB_TIER_COMPACT, AlienJniBridge.SLAB_TIER_FEED}) {
             testJniSlices(bytecode, tier);
+            testReadEffectsInto(bytecode, tier);
             testHostFailures(bytecode, tier);
             testPhysicsHandlesAndReentrancy(tier);
         }

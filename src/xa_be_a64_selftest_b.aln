@@ -619,13 +619,24 @@
                       (not (xa-be-a64-ir-has-op-p dia-heap-no 'csel))
                       (xa-be-a64-ir-has-op-p dia-heap-no 'cbz)
                       (xa-be-a64-ir-has-op-p dia-nzcv-no 'cbz)))
-         ;; 3) Known-condition jump threading (`cbnz r 10` past `10: cbz r 20; 11:` -> `11`, `cbz r 10` -> `20`)
+         ;; 3) Known-condition jump threading (`cbnz r 10` past `10: cbz r 20; 11:` -> `11`, `cbz r 10` -> `20`),
+         ;; plus R716 block-parameter label preservation (`bp-lbls` keeps label 10 intact while threading non-bp label 30).
          (thr-ir (xa-be-a64-peep-thread-jmps
                    (list (list 'cbnz 0 10) (list 'cbz 0 10) (list 'ret)
                          (list 'lbl 10) (list 'cbz 0 20) (list 'lbl 11) (list 'movz 0 1 0) (list 'ret)
                          (list 'lbl 20) (list 'movz 0 2 0) (list 'ret))))
+         (thr-bp-ir (xa-be-a64-peep-thread-jmps-bp
+                      (list (list 'tbnz 23 63 10) (list 'tbnz 23 63 30) (list 'tbnz 23 63 40) (list 'ret)
+                            (list 'lbl 10) (list 'tbnz 23 63 20) (list 'ret)
+                            (list 'lbl 30) (list 'tbnz 23 63 20) (list 'ret)
+                            (list 'lbl 40) (list 'tbnz 23 63 10) (list 'ret)
+                            (list 'lbl 20) (list 'ret))
+                      (put (map) 10 t)))
          (thr-ok (and (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbnz 0 11))
-                      (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbz 0 20))))
+                      (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbz 0 20))
+                      (xa-be-a64-ir-has-exact-op-p thr-bp-ir (list 'tbnz 23 63 10))
+                      (xa-be-a64-ir-has-exact-op-p thr-bp-ir (list 'tbnz 23 63 20))
+                      (xa-be-a64-ir-has-exact-op-p thr-bp-ir (list 'tbnz 23 63 40))))
          ;; 4) Soundness regression (`sink-movz` multi-label & entry-block guards):
          ;; must NOT sink `(movz 5 7 0)` past `(lbl 12)` or into block 0.
          (sm-out (xa-be-a64-peephole

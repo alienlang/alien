@@ -1834,14 +1834,102 @@
                 ir
                 (xa-be-a64-peep-emit-reach (reverse blks) (cdr live) nil)))))))))
 
-;; Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+;; Collect block labels whose AIR block carries block parameters (so jump-threading never bypasses `csp-v1` renames).
+(def xa-be-a64-bp-lbl-map (blks i n blk-lbl-map acc)
+  (if (fx>= i n)
+    acc
+    (let ((blk (xa-air-v-blk-at blks i)))
+      (xa-be-a64-bp-lbl-map blks (fx+ i 1) n blk-lbl-map
+        (if (pairp (xa-air-blk-params blk)) (put acc (xa-be-a64-block-label blk-lbl-map i) t) acc)))))
+
+;; True when `r1` (tail after a local `(lbl L)`) begins with a threadable label/branch hitting a label in `bp-lbls`.
+(def- xa-be-a64-bp-next-hits-p (r1 bp-lbls)
+  (if (null r1)
+    nil
+    (let* ((nxt (car r1)) (nop (car nxt)) (aft (cdr r1))
+           (fl (if (and (pairp aft) (eq (car (car aft)) 'lbl)) (nth 1 (car aft)) nil)))
+      (case nop
+        ((lbl b) (has bp-lbls (nth 1 nxt)))
+        ((cbz cbnz) (or (has bp-lbls (nth 2 nxt)) (and (not (null fl)) (has bp-lbls fl))))
+        ((tbz tbnz) (or (has bp-lbls (nth 3 nxt)) (and (not (null fl)) (has bp-lbls fl))))
+        (else nil)))))
+
+;; True when `(lbl L)` followed by `r1` must be guarded against jump-threading across a block-parameter edge.
+(def- xa-be-a64-bp-lbl-guard-p (ins r1 bp-lbls)
+  (and (eq (car ins) 'lbl) (pairp r1)
+       (let ((nop (car (car r1))))
+         (and (or (eq nop 'lbl) (eq nop 'b) (eq nop 'cbz) (eq nop 'cbnz) (eq nop 'tbz) (eq nop 'tbnz))
+              (or (has bp-lbls (nth 1 ins)) (xa-be-a64-bp-next-hits-p r1 bp-lbls))))))
+
+;; True when any local `(lbl L)` in `xs` needs a temporary guard against jump-threading across a block-param edge.
+(def- xa-be-a64-bp-guard-needed-p (xs bp-lbls)
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((xa-be-a64-bp-lbl-guard-p (car xs) (cdr xs) bp-lbls) t)
+    (t (xa-be-a64-bp-guard-needed-p (cdr xs) bp-lbls))))
+
+;; Insert sentinel `tok` (`(nop)`) right after every threadable label that enters or leaves a `bp-lbls` edge.
+(def- xa-be-a64-bp-guard-insert (xs bp-lbls tok acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)) (r1 (cdr xs)))
+      (if (xa-be-a64-bp-lbl-guard-p ins r1 bp-lbls)
+        (xa-be-a64-bp-guard-insert r1 bp-lbls tok (cons tok (cons ins acc)))
+        (xa-be-a64-bp-guard-insert r1 bp-lbls tok (cons ins acc))))))
+
+;; Strip sentinel `tok` (by `eq` identity) from `xs`, preserving object identity on every real instruction.
+(def- xa-be-a64-bp-guard-strip (xs tok acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (xa-be-a64-bp-guard-strip (cdr xs) tok (if (eq ins tok) acc (cons ins acc))))))
+
+;; Run `xa-be-a64-peep-pair-ldst-ex` while preventing `merge-epilogues` from threading across any `bp-lbls` edge.
+(def xa-be-a64-peep-pair-ldst-bp (xs fp-only bp-lbls)
+  (if (or fp-only (null bp-lbls) (fx= (map-len bp-lbls) 0) (not (xa-be-a64-bp-guard-needed-p xs bp-lbls)))
+    (xa-be-a64-peep-pair-ldst-ex xs nil fp-only)
+    (let ((tok (list 'nop)))
+      (xa-be-a64-bp-guard-strip
+        (xa-be-a64-peep-pair-ldst-ex (xa-be-a64-bp-guard-insert xs bp-lbls tok nil) nil fp-only)
+        tok nil))))
+
+;; Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).
+(def- xa-be-a64-peep-drop-keys-loop (ks m drop-m acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (v (get m k))
+           (hit (or (has drop-m k)
+                    (if (pairp v)
+                      (or (has drop-m (nth 3 v)) (and (not (null (nth 4 v))) (has drop-m (nth 4 v))))
+                      (has drop-m v)))))
+      (xa-be-a64-peep-drop-keys-loop (cdr ks) m drop-m (if hit acc (put acc k v))))))
+
+;; Return `m` with every key in `drop-m` (or targeting a label in `drop-m`) removed.
+(def xa-be-a64-peep-drop-keys (m drop-m)
+  (if (or (null m) (null drop-m) (fx= (map-len m) 0) (fx= (map-len drop-m) 0))
+    m
+    (xa-be-a64-peep-drop-keys-loop (map-keys m) m drop-m (map))))
+
+;; Thread local `L: b M` chains and known-condition branches without bypassing any block-parameter label in `bp-lbls`.
+(def xa-be-a64-peep-thread-jmps-bp (ir-list bp-lbls)
+  (let* ((r (xa-be-a64-peep-build-jmp-map-ex ir-list (map) (map) nil))
+         (jm (xa-be-a64-peep-drop-keys (nth 0 r) bp-lbls))
+         (cm (xa-be-a64-peep-drop-keys (nth 1 r) bp-lbls))
+         (has-jm (fx> (map-len jm) 0))
+         (has-cm (fx> (map-len cm) 0)))
+    (if (or has-jm has-cm (nth 2 r))
+      (xa-be-a64-peep-rewrite-jmps-ex ir-list (if has-jm jm nil) (if has-cm cm nil) nil)
+      ir-list)))
+
+;; Run loop layout, jump-threading (preserving `bp-lbls`), label stripping, forward edge/const/tag/range peephole,
 ;; unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 ;; When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
-(def xa-be-a64-peephole-core-sv-ex (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p)
+(def xa-be-a64-peephole-core-sv-bp (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls)
   (if (null ir-list)
     ir-list
     (let* ((ir0 (if has-jtbl-p ir-list (xa-be-a64-peep-rotate-loops ir-list nil)))
-           (ir1 (xa-be-a64-peep-thread-jmps ir0))
+           (ir1 (xa-be-a64-peep-thread-jmps-bp ir0 bp-lbls))
            (info (xa-be-a64-peep-label-info-ex ir1 (map) (map) (map) (map) (map)))
            (ir1s (xa-be-a64-peep-strip-unref-lbls ir1 (nth 0 info)))
            (x16-ok (not (xa-be-a64-peep-x16-ue-p ir1s nil)))
@@ -1855,6 +1943,12 @@
            (flag-m2 (nth 1 (xa-be-a64-peep-label-info-ex ir2d (map) (map) (map) (map) (map))))
            (ir3 (xa-be-a64-peep-dce-retarget-ex ir2d flag-m2 call-use-m raw-mv-p)))
       (xa-be-a64-peep-mvclr-opt ir3 sv-m))))
+
+;; Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+;; unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
+;; When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+(def xa-be-a64-peephole-core-sv-ex (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p)
+  (xa-be-a64-peephole-core-sv-bp ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p nil))
 
 ;; Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
 (def xa-be-a64-peephole-core-sv (ir-list safe-slot-min has-jtbl-p call-use-m sv-m)
