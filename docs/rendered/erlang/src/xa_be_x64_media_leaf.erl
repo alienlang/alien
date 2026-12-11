@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_x64_r4_media_leaf_ir/1, xa_rt_crc32c_fast_onto/1, xa_x64_crc32_ieee_ir/0]).
 
@@ -739,14 +739,180 @@ xa_r4x_macc_load_avx(Acc) ->
     ),
     xa_asm(xa_r4x_vxmm_mem(Aa, nil, 2, 4, 64), label(18)).
 
+%% Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+% local
+xa_r4x_macc_st1_lane(Acc, Preg, Cymm) ->
+    A0 = xa_asm(xa_r4x_vxmm_mem(Acc, nil, 2, Preg, 0), add_ri(Preg, 16)),
+    A1 = xa_r4x_vex(
+        xa_r4x_vex(xa_r4x_vex(A0, 2, 0, 1, 0, 49, 3, 2, -1), 2, 0, 1, 3, 64, 3, Cymm, -1),
+        1,
+        0,
+        1,
+        0,
+        254,
+        0,
+        3,
+        -1
+    ),
+    xa_r4x_vex(
+        xa_r4x_vex(
+            xa_r4x_vex(xa_r4x_vex(A1, 1, 0, 0, 4, 115, 3, 2, 8), 2, 0, 1, 0, 49, 4, 4, -1),
+            2,
+            0,
+            1,
+            4,
+            64,
+            4,
+            Cymm,
+            -1
+        ),
+        1,
+        0,
+        1,
+        1,
+        254,
+        1,
+        4,
+        -1
+    ).
+
+%% Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+%% Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+% local
+xa_r4x_macc_avx_st1(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        mov_rm(3, 2, 0),
+        cmp_ri(3, 2),
+        jcc("b", 34),
+        cmp_ri(3, 4),
+        jcc("a", 34),
+        mov_rm(0, 2, 48),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        mov_rm(0, 2, 56),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        cmp_ri(3, 3),
+        jcc("b", 35),
+        mov_rm(0, 2, 64),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        cmp_ri(3, 4),
+        jcc("b", 35),
+        mov_rm(0, 2, 72),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        label(35),
+        mov_rm(8, 6, 0),
+        mov_rm(9, 6, 8)
+    ),
+    A1 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(A0, mov_rm(0, 2, 16)), 11, 0), 2, 0, 1, 0, 88, 11, 11, -1),
+    A2 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(A1, mov_rm(0, 2, 24)), 12, 0), 2, 0, 1, 0, 88, 12, 12, -1),
+    A3 = xa_r4x_vex(
+        xa_r4x_vmovq_xr(xa_asm(A2, cmp_ri(3, 3), jcc("b", 31), mov_rm(10, 6, 16), mov_rm(0, 2, 32)), 13, 0),
+        2,
+        0,
+        1,
+        0,
+        88,
+        13,
+        13,
+        -1
+    ),
+    A4 = xa_r4x_vex(
+        xa_r4x_vmovq_xr(xa_asm(A3, cmp_ri(3, 4), jcc("b", 31), mov_rm(11, 6, 24), mov_rm(0, 2, 40)), 14, 0),
+        2,
+        0,
+        1,
+        0,
+        88,
+        14,
+        14,
+        -1
+    ),
+    A5 = xa_r4x_vex(xa_r4x_vex(xa_asm(A4, label(31)), 1, 0, 1, 0, 111, 0, 9, -1), 1, 0, 1, 0, 111, 1, 9, -1),
+    A6 = xa_r4x_macc_st1_lane(xa_r4x_macc_st1_lane(A5, 8, 11), 9, 12),
+    A7 = xa_r4x_macc_st1_lane(xa_asm(A6, cmp_ri(3, 2), jcc("e", 33)), 10, 13),
+    A8 = xa_r4x_macc_st1_lane(xa_asm(A7, cmp_ri(3, 3), jcc("e", 33)), 11, 14),
+    A9 = xa_r4x_vex(
+        xa_r4x_vex(
+            xa_r4x_vex(
+                xa_r4x_vex(
+                    xa_r4x_vex(
+                        xa_r4x_vex(xa_asm(A8, label(33)), 1, 0, 1, 0, 226, 0, 10, -1),
+                        1,
+                        0,
+                        1,
+                        1,
+                        226,
+                        1,
+                        10,
+                        -1
+                    ),
+                    1,
+                    0,
+                    1,
+                    0,
+                    107,
+                    0,
+                    1,
+                    -1
+                ),
+                3,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                216
+            ),
+            1,
+            0,
+            1,
+            0,
+            103,
+            0,
+            0,
+            -1
+        ),
+        3,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        216
+    ),
+    xa_asm(
+        xa_r4x_vxmm_mem(A9, true, 0, 7, 0),
+        add_ri(7, 16),
+        sub_ri(1, 16),
+        jcc("ne", 31),
+        vzeroupper(),
+        jmp(29),
+        label(34)
+    ).
+
 %% Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-%% AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+%% AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
 %% SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
 % local
 xa_r4x_macc_avx_body(Acc) ->
+    A3 = xa_r4x_vmovq_xr(
+        xa_asm(
+            xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(Acc, mov_rm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
+            mov_rm(0, 2, 88)
+        ),
+        10,
+        0
+    ),
+    As = xa_r4x_macc_avx_st1(A3),
     A0 = xa_r4x_st32s(
         xa_r4x_st32s(
-            xa_r4x_st32s(Acc, 0, 0, [100925952, 235670024, -2139062144, -2139062144]),
+            xa_r4x_st32s(As, 0, 0, [100925952, 235670024, -2139062144, -2139062144]),
             0,
             16,
             [33685504, 101057540, 168429576, 235801612]
@@ -756,19 +922,11 @@ xa_r4x_macc_avx_body(Acc) ->
         [201851904, -2139062144, -2139062144, -2139062144]
     ),
     A1 = xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(A0, nil, 6, 4, 0), nil, 7, 4, 16), nil, 8, 4, 32),
-    A3 = xa_r4x_vmovq_xr(
-        xa_asm(
-            xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(A1, mov_rm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
-            mov_rm(0, 2, 88)
-        ),
-        10,
-        0
-    ),
     A4 = xa_asm(
         xa_r4x_vex(
             xa_r4x_vex(
                 xa_asm(
-                    A3,
+                    A1,
                     mov_rm(0, 6, 0),
                     mov_mr(4, 80, 0),
                     mov_rm(0, 6, 8),
