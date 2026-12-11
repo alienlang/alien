@@ -1055,7 +1055,8 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 163`, 7 inte
   - ML-KEM-768 decapsulation: **39,333 ops/s** (**2.46x** OpenSSL, **3.20x** Go)
   - ML-DSA-65 sign: **1,574 ops/s** (**1.80x** OpenSSL, **1.40x** Go)
   - ML-DSA-65 verify: **16,486 ops/s** (**3.46x** OpenSSL, **3.83x** Go)
-  - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **666 ops/s** keygen (**1.30x** OpenSSL), **25.7 ops/s** sign (**1.13x** OpenSSL), **286 ops/s** verify (`0.79x`)
+  - SLH-DSA-SHA2-128f (FIPS 205, SHA-256 midstate): **2,674 ops/s** keygen (**1.89x** OpenSSL), **100.6 ops/s** sign (**1.67x** OpenSSL), **1,793 ops/s** verify (**1.85x** OpenSSL)
+  - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
 - **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs with pre-expanded keys and reused buffers):**
   - AES-256-GCM-SIV (16 KiB, RFC 8452, ZMM VAES + VPCLMULQDQ): **7,743 MB/s** (**22.6x** faster than OpenSSL 3.5.9's 342 MB/s)
   - AES-128-GCM / AES-256-GCM: **4,344 / 3,902 MB/s** (**1.03x / 1.07x** OpenSSL; **2.08x / 2.03x** Go)

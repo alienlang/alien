@@ -428,7 +428,6 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
   - **WIP (optimization in progress):** On AlienGames `G2A`, Alien leads Node V8 (**1.10x** JS) and cuts Bun JSC to **14.44 ms** (**1.24x** Go), while Bun JSC's JS `Float64Array` JIT still leads Bun (`11.68` vs `14.44 ms`, `0.81x`).
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
   - **WIP (optimization in progress):** Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), and 1080p camera primitives vs AVX2 `libyuv` still trail hand-written C/assembly loops.
-  - **WIP (optimization in progress):** `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) and `SLH-DSA-SHAKE-128f` verify (`0.79x` OpenSSL) currently pay per-call framing overhead across thousands of tiny hashes.
 - **Extreme register pressure and strict IEEE-754 determinism (deliberate ceiling):**
   - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`16.63 us`) beats bare `<arm_neon.h>` C++ SIMD (`17.81 us`) and JUCE (`17.38 us`) and trails only `-ffast-math` C++ (`14.50 us`) because Alien strictly enforces `-fno-fast-math` 0-ULP IEEE-754 determinism and inline NaN/denormal guards.
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
