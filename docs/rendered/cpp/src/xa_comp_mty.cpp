@@ -236,8 +236,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -350,7 +349,12 @@ template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { re
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -799,6 +803,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return al_list("NIL", "PAIR");
     }
+  } else if (al_is_pair(m) && al_equal(al_head(m), "vn")) {
+    if (al_equal(al_nth(int64_t{1}, m), "vec")) {
+      return al_list("VEC");
+    } else {
+      return al_list(al_cat("K:", al_nth(int64_t{1}, m)));
+    }
   } else if (al_is_pair(m) && al_equal(al_head(m), "fn")) {
     return al_list("K:fn");
   } else {
@@ -1048,6 +1058,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       hk,
       al_nth(int64_t{1}, cx)
     );
+  } else if (al_is_pair(m) && al_equal(al_head(m), "vn") && al_equal(al_nth(int64_t{1}, m), "vec")) {
+    return xa_mty_hdr_mems_p(
+      xa_mty_members(al_nth(int64_t{2}, m), al_nth(int64_t{0}, cx)),
+      hk,
+      al_nth(int64_t{1}, cx)
+    );
   } else {
     return true;
   }
@@ -1242,6 +1258,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_mty_nt_may_p(nm, m, cls, cx);
     } else {
       return xa_mty_nom_may_p(nm, m, cls, cx);
+    }
+  } else if (al_is_pair(tm) && al_equal(al_head(tm), "vn")) {
+    if (al_equal(al_nth(int64_t{1}, tm), "vec")) {
+      return xa_mty_vecp_cls_p(cls);
+    } else {
+      return al_equal(cls, al_cat("K:", al_nth(int64_t{1}, tm)));
     }
   } else if (al_is_pair(tm) && al_equal(al_head(tm), "fn")) {
     return al_equal(cls, "K:fn");
@@ -2148,7 +2170,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 /// classes of their own (`xa-mty-classes`).
 [[nodiscard]] AlVal xa_mty_rigid_p(auto m) {
-  return (al_is_pair(m) && (!(al_truthy(xa_str_in(al_head(m), "uv", "g", "m", "h", "fn")))));
+  return (al_is_pair(m) && (!(al_truthy(xa_str_in(al_head(m), "uv", "g", "m", "h", "fn", "vn")))));
 }
 
 /// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -2225,6 +2247,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_tail(al_nth(int64_t{2}, m));
     } else {
       return al_sym("none");
+    }
+  } else if (al_is_pair(m) && al_equal(al_head(m), "vn") && al_equal(al_nth(int64_t{1}, m), "vec")) {
+    const auto ln = xa_vlu_deref_len(al_nth(int64_t{3}, m), al_nth(int64_t{0}, cx));
+    if (al_is_int(ln) && (!(al_equal(ln, (n + int64_t{1}))))) {
+      return al_sym("none");
+    } else {
+      return xa_mty_rep_n(al_nth(int64_t{2}, m), n, nullptr);
     }
   } else if (al_is_pair(m) && al_equal(al_head(m), "h")) {
     return xa_mty_het_slots(

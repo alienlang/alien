@@ -40,16 +40,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -71,7 +69,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1598,7 +1597,7 @@ function xaUqEvalFnArgs(args, idx, pu, fname, env, dead, uid, kstk, state) {
     const rpu = ((pu === null) ? null : tail(pu));
     const a0 = (
       al_truthy(xaBorSlotP(pt))
-        ? head(xaNtUnprojArgs([head(args)], xaNthSafe(4n, state), null))
+        ? head(xaNtUnprojArgs([head(args)], xaNthSafe(4n, state), xaUqEnvVars(env), null))
         : head(args)
     );
     return xaUqEval(a0, (al_truthy(xaBorSlotP(pt)) ? symbolp(a0) : null), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1n), rpu, fname, env], kstk), state);
@@ -1651,7 +1650,7 @@ function xaUqEvalRoArgsLoop(args, env, dead, uid, kstk, state) {
 
 /** Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption. */
 function xaUqEvalRoArgs(args0, env, dead, uid, kstk, state) {
-  const args = xaNtUnprojArgs(args0, xaNthSafe(4n, state), null);
+  const args = xaNtUnprojArgs(args0, xaNthSafe(4n, state), xaUqEnvVars(env), null);
   const bs = xaUqCollectRoBorrows(args, env, null);
   return xaUqEvalRoArgsLoop(args, env, dead, uid, ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk)), state);
 }
@@ -1662,7 +1661,7 @@ function xaUqEvalRoArgs(args0, env, dead, uid, kstk, state) {
  * `!T` owners), guards `v` against sibling consumption, and returns fresh.
  */
 function xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state) {
-  const roArg = xaNtUnprojArgs([nth(0n, args)], xaNthSafe(4n, state), null);
+  const roArg = xaNtUnprojArgs([nth(0n, args)], xaNthSafe(4n, state), xaUqEnvVars(env), null);
   const bs = xaUqCollectRoBorrows(roArg, env, null);
   const rbase = xaUqVecxResBase(args, env);
   const k1 = cons([sym("ret-fresh"), rbase], kstk);
@@ -1702,7 +1701,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
       if (((al_equal(bhn, "map-get-or") || al_equal(bhn, "get-or") || al_equal(bhn, "vec-get-or")) &&
         al_equal(xaListLen(args), 3n) &&
         (al_truthy(isBi) || (stypes === null) || (xaSbGetVal((" ?user_std:" + bhn), stypes) === null)))) {
-        const roPair = cons(head(xaNtUnprojArgs([nth(0n, args)], stypes, null)), [nth(1n, args)]);
+        const roPair = cons(head(xaNtUnprojArgs([nth(0n, args)], stypes, vars, null)), [nth(1n, args)]);
         const bs = xaUqCollectRoBorrows(roPair, env, null);
         const k1 = cons([sym("ret-shared")], kstk);
         const k2 = ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1));
@@ -1725,7 +1724,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
           const uhit = xaUqUtblGet(hn, utbl);
           const pu = (((uhit === null) || (tail(uhit) === null)) ? null : head(tail(uhit)));
           const ru = (((uhit === null) || (tail(uhit) === null)) ? null : tail(tail(uhit)));
-          const bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4n, state), null), pu, env, null);
+          const bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4n, state), vars, null), pu, env, null);
           const k1 = cons([sym("ret-fn"), ru], kstk);
           return xaUqEvalFnArgs(args, 0n, pu, hn, env, dead, uid, ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1)), state);
         } else {

@@ -2389,43 +2389,51 @@ func xaNtAffineAccName(_ hn: Any?, _ ns: Any?, _ st: Any?) -> Any? {
     }
 }
 
-/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-func xaNtProjStepP(_ a: Any?, _ st: Any?) -> Any? {
+/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+/// its head is not lexically shadowed in `vars`.
+func xaNtProjStepP(_ a: Any?, _ st: Any?, _ vars: Any?) -> Any? {
     return (pairp(a) &&
         symbolp(a.0) &&
         a.0 != nil &&
         pairp(a.1) &&
         a.1.1 == nil &&
-        (xaNtAffineAccName(String(a.0), xaSbGetVal(" ?nt_names", st), st)) != nil)
+        ({
+            let s = String(a.0)
+            let low = stringDowncase(s)
+            return ((xaSbHasP(s, vars)) == nil &&
+                (xaSbHasP(low, vars)) == nil &&
+                (xaNtAffineAccName(low, xaSbGetVal(" ?nt_names", st), st)) != nil)
+        }()))
 }
 
-/// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-func xaNtProjRoot(_ a: Any?, _ st: Any?) -> Any? {
-    if (xaNtProjStepP(a, st)) == nil {
+/// Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+/// or nil.
+func xaNtProjRoot(_ a: Any?, _ st: Any?, _ vars: Any?) -> Any? {
+    if (xaNtProjStepP(a, st, vars)) == nil {
         return nil
     } else if (symbolp(nth(1, a)) && (nth(1, a)) != nil) {
         return nth(1, a)
     } else {
-        return xaNtProjRoot(nth(1, a), st)
+        return xaNtProjRoot(nth(1, a), st, vars)
     }
 }
 
-/// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-/// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-func xaNtProjCallP(_ a: Any?, _ st: Any?) -> Any? {
-    return (xaNtProjRoot(a, st)) != nil
+/// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+/// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+func xaNtProjCallP(_ a: Any?, _ st: Any?, _ vars: Any?) -> Any? {
+    return (xaNtProjRoot(a, st, vars)) != nil
 }
 
-/// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-func xaNtUnprojArgs(_ args: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+/// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+func xaNtUnprojArgs(_ args: Any?, _ st: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
     if (st == nil || (xaSbHasP(" ?nt", st)) == nil) {
         return args
     } else if pairp(args) == nil {
         return xaRevPrepend(acc, args)
-    } else if xaNtProjCallP(args.0, st) != nil {
-        return xaNtUnprojArgs(args.1, st, (xaNtProjRoot(args.0, st), acc))
+    } else if xaNtProjCallP(args.0, st, vars) != nil {
+        return xaNtUnprojArgs(args.1, st, vars, (xaNtProjRoot(args.0, st, vars), acc))
     } else {
-        return xaNtUnprojArgs(args.1, st, (args.0, acc))
+        return xaNtUnprojArgs(args.1, st, vars, (args.0, acc))
     }
 }
 

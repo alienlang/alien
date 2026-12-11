@@ -313,6 +313,12 @@ pub fn xa_mty_classes(m: Val, st0: Val) -> Val {
         } else {
             vec!["NIL", "PAIR"]
         }
+    } else if (pairp(m) && (head(m) == "vn")) {
+        if (nth(1, m) == "vec") {
+            vec!["VEC"]
+        } else {
+            vec![concat("K:", nth(1, m))]
+        }
     } else if (pairp(m) && (head(m) == "fn")) {
         vec!["K:fn"]
     } else {
@@ -530,6 +536,8 @@ pub fn xa_mty_vec_sym_p(m: Val, hk: Val, cx: Val) -> Val {
         pairp(nth(2, m)) &&
         (xa_mty_nt_member_p(m, nth(1, cx))).is_none()) {
         xa_mty_hdr_mems_p(xa_mty_members(head(nth(2, m)), nth(0, cx)), hk, nth(1, cx))
+    } else if (pairp(m) && (head(m) == "vn") && (nth(1, m) == "vec")) {
+        xa_mty_hdr_mems_p(xa_mty_members(nth(2, m), nth(0, cx)), hk, nth(1, cx))
     } else {
         true
     }
@@ -705,6 +713,12 @@ pub fn xa_mty_tm_may_p(tm: Val, m: Val, cls: Val, cx: Val) -> Val {
             xa_mty_nt_may_p(nm, m, cls, cx)
         } else {
             xa_mty_nom_may_p(nm, m, cls, cx)
+        }
+    } else if (pairp(tm) && (head(tm) == "vn")) {
+        if (nth(1, tm) == "vec") {
+            xa_mty_vecp_cls_p(cls)
+        } else {
+            (cls == concat("K:", nth(1, tm)))
         }
     } else if (pairp(tm) && (head(tm) == "fn")) {
         (cls == "K:fn")
@@ -1476,7 +1490,7 @@ pub fn xa_mty_raw_struct_p(nm: Val, cx: Val) -> Val {
 /// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 /// classes of their own (`xa-mty-classes`).
 pub fn xa_mty_rigid_p(m: Val) -> Val {
-    (pairp(m) && (!(al_truthy(&(xa_str_in(head(m), "uv", "g", "m", "h", "fn"))))))
+    (pairp(m) && (!(al_truthy(&(xa_str_in(head(m), "uv", "g", "m", "h", "fn", "vn"))))))
 }
 
 /// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1543,6 +1557,13 @@ pub fn xa_mty_vec_slots(m: Val, n: Val, cx: Val) -> Val {
             tail(nth(2, m))
         } else {
             sym("none")
+        }
+    } else if (pairp(m) && (head(m) == "vn") && (nth(1, m) == "vec")) {
+        let ln = xa_vlu_deref_len(nth(3, m), nth(0, cx));
+        if (numberp(ln) && (!(ln == (n + 1)))) {
+            sym("none")
+        } else {
+            xa_mty_rep_n(nth(2, m), n, None)
         }
     } else if (pairp(m) && (head(m) == "h")) {
         xa_mty_het_slots((if pairp(tail(tail(m))) { nth(2, m) } else { None }), 1, n, None)

@@ -273,8 +273,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -392,7 +391,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2596,7 +2600,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto pt = al_if(al_is_null(pu), [&]() { return nullptr; }, [&]() { return al_head(pu); });
     const auto rpu = al_if(al_is_null(pu), [&]() { return nullptr; }, [&]() { return al_tail(pu); });
-    const auto a0 = al_if(al_truthy(xa_bor_slot_p(pt)), [&]() { return al_head(xa_nt_unproj_args(al_list(al_head(args)), xa_nth_safe(int64_t{4}, state), nullptr)); }, [&]() { return al_head(args); });
+    const auto a0 = [&]() -> AlVal {
+      if (al_truthy(xa_bor_slot_p(pt))) {
+        return al_head(xa_nt_unproj_args(
+          al_list(al_head(args)),
+          xa_nth_safe(int64_t{4}, state),
+          xa_uq_env_vars(env),
+          nullptr
+        ));
+      } else {
+        return al_head(args);
+      }
+    }();
     return xa_uq_eval(
       a0,
       al_and(xa_bor_slot_p(pt), [&]() -> AlVal { return al_is_sym(a0); }),
@@ -2667,7 +2682,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 [[nodiscard]] AlVal xa_uq_eval_ro_args(auto args0, auto env, auto dead, auto uid, auto kstk, auto state) {
-  const auto args = xa_nt_unproj_args(args0, xa_nth_safe(int64_t{4}, state), nullptr);
+  const auto args = xa_nt_unproj_args(args0, xa_nth_safe(int64_t{4}, state), xa_uq_env_vars(env), nullptr);
   const auto bs = xa_uq_collect_ro_borrows(args, env, nullptr);
   return xa_uq_eval_ro_args_loop(
     args,
@@ -2686,6 +2701,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto ro_arg = xa_nt_unproj_args(
     al_list(al_nth(int64_t{0}, args)),
     xa_nth_safe(int64_t{4}, state),
+    xa_uq_env_vars(env),
     nullptr
   );
   const auto bs = xa_uq_collect_ro_borrows(ro_arg, env, nullptr);
@@ -2782,7 +2798,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (al_truthy(is_bi) ||
           al_is_null(stypes) ||
           al_is_null(xa_sb_get_val(al_cat(" ?user_std:", bhn), stypes)))) {
-        const auto ro_pair = al_cons(al_head(xa_nt_unproj_args(al_list(al_nth(int64_t{0}, args)), stypes, nullptr)), al_list(al_nth(int64_t{1}, args)));
+        const auto ro_pair = al_cons(al_head(xa_nt_unproj_args(al_list(al_nth(int64_t{0}, args)), stypes, vars, nullptr)), al_list(al_nth(int64_t{1}, args)));
         const auto bs = xa_uq_collect_ro_borrows(ro_pair, env, nullptr);
         const auto k1 = al_cons(al_list(al_sym("ret-shared")), kstk);
         const auto k2 = al_if(al_is_null(bs), [&]() { return k1; }, [&]() { return al_cons(al_list(al_sym("chk-borrows"), bs), k1); });
@@ -2821,7 +2837,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           const auto pu = al_if((al_is_null(uhit) || al_is_null(al_tail(uhit))), [&]() { return nullptr; }, [&]() { return al_head(al_tail(uhit)); });
           const auto ru = al_if((al_is_null(uhit) || al_is_null(al_tail(uhit))), [&]() { return nullptr; }, [&]() { return al_tail(al_tail(uhit)); });
           const auto bs = xa_bor_collect_lent(
-            xa_nt_unproj_args(args, xa_nth_safe(int64_t{4}, state), nullptr),
+            xa_nt_unproj_args(args, xa_nth_safe(int64_t{4}, state), vars, nullptr),
             pu,
             env,
             nullptr
