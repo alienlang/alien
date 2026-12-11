@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 23 structs | 75 effectful]
+// [Alien pure view (cpp) | 105 fns, 23 structs | 80 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -1248,6 +1248,20 @@ struct WssRdOut;
   return {};
 }
 
+/// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+/// registration-free local actor liveness check (no monitor allocation per send/recv).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
 /// Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
 // local
 // effects: !actors
@@ -1265,26 +1279,75 @@ struct WssRdOut;
   }
 }
 
-/// Synchronously request writer actor to transmit one frame, returning t on success.
+/// Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+/// crashed writer returns nil promptly instead of stalling for 30 s.
+// local
+// effects: !actors
+[[nodiscard]] bool ws_await_write_ack(AlPid<WsWriterCmd> writer, int64_t slice_ms, int64_t rem_ms) {
+  if (rem_ms <= int64_t{0}) {
+    return false;
+  } else {
+    const auto w = ((rem_ms < slice_ms) ? rem_ms : slice_ms);
+    const auto st = [&]() -> AlVal {
+      const auto xar_msg = al_recv_timeout(w); // recv-match
+      if (al_is_null(xar_msg)) {
+        return al_sym("wait");
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<WsWriteAck>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto ok = xar_v->ok;
+          if (al_equal(from, writer)) {
+            if (al_truthy(ok)) {
+              return al_sym("ok");
+            } else {
+              return al_sym("fail");
+            }
+          }
+        }
+        return nullptr;
+      }
+    }();
+    if (al_eq(st, al_sym("ok"))) {
+      return true;
+    } else if (al_eq(st, al_sym("fail"))) {
+      return false;
+    } else if (_x_acr_rt_pid_alive(writer)) {
+      return ws_await_write_ack(
+        writer,
+        al_if((slice_ms < int64_t{500}), [&]() { return al_fx_mul(slice_ms, int64_t{2}); }, [&]() { return int64_t{500}; }),
+        al_fx_sub(rem_ms, w)
+      );
+    } else {
+      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return false;
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<WsWriteAck>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto ok = xar_v->ok;
+          if (al_equal(from, writer)) {
+            return al_truthy(ok);
+          }
+        }
+        return false;
+      }
+    }
+  }
+}
+
+/// Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
 // local
 // effects: !actors
 [[nodiscard]] bool writer_send_frame(AlPid<WsWriterCmd> writer, int64_t opcode, bool fin, std::string payload) {
   (void)(ws_flush_write_acks());
-  const auto me = al_self();
-  (void)(al_send(writer, WsWriteFrame{me, opcode, fin, payload}));
-  const auto xar_msg = al_recv_timeout(int64_t{30000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  if (!_x_acr_rt_pid_alive(writer)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<WsWriteAck>(xar_m)) {
-      const auto from = xar_v->from;
-      const auto ok = xar_v->ok;
-      if (al_equal(from, writer)) {
-        return al_truthy(ok);
-      }
-    }
-    return false;
+    const auto me = al_self();
+    (void)(al_send(writer, WsWriteFrame{me, opcode, fin, payload}));
+    return ws_await_write_ack(writer, int64_t{50}, int64_t{30000});
   }
 }
 
@@ -2049,25 +2112,51 @@ struct WssRdOut;
   ));
 }
 
-/// The client Upgrade request for host:port at req-path with key ws-key.
+/// The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
 // macro
 [[nodiscard]] AlVal ws_client_req_wire(auto req_path, auto host, auto port, auto ws_key) {
   return al_quasiquote(sexp(
-    al_sym("cat"),
-    "GET ",
-    al_unquote(req_path),
-    " HTTP/1.1\r\n",
-    "Host: ",
-    al_unquote(host),
-    ":",
-    sexp(al_sym("str"), al_unquote(port)),
-    "\r\n",
-    "Upgrade: websocket\r\n",
-    "Connection: Upgrade\r\n",
-    "Sec-WebSocket-Key: ",
-    al_unquote(ws_key),
-    "\r\n",
-    "Sec-WebSocket-Version: 13\r\n\r\n"
+    al_sym("let"),
+    sexp(
+      sexp(
+        al_sym("host-hdr#"),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("fx>"), sexp(al_sym("len"), al_unquote(host)), int64_t{0}),
+            sexp(
+              al_sym("fx>="),
+              sexp(al_sym("bytes-find-byte"), al_unquote(host), int64_t{0}, int64_t{58}),
+              int64_t{0}
+            ),
+            sexp(
+              al_sym("not"),
+              sexp(al_sym("fx="), sexp(al_sym("byte"), al_unquote(host), int64_t{0}), int64_t{91})
+            )
+          ),
+          sexp(al_sym("cat"), "[", al_unquote(host), "]"),
+          al_unquote(host)
+        )
+      )
+    ),
+    sexp(
+      al_sym("cat"),
+      "GET ",
+      al_unquote(req_path),
+      " HTTP/1.1\r\n",
+      "Host: ",
+      al_sym("host-hdr#"),
+      ":",
+      sexp(al_sym("str"), al_unquote(port)),
+      "\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Key: ",
+      al_unquote(ws_key),
+      "\r\n",
+      "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
   ));
 }
 
@@ -2319,29 +2408,36 @@ struct WssRdOut;
   return ws_flush_read_answers();
 }
 
-/// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-/// Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-/// timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+/// Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+// local
 // effects: !actors
-[[nodiscard]] std::optional<WsMessage> acr_ws_recv_timeout(WsConn conn, int64_t timeout_ms) {
-  const auto me = al_self();
-  const auto reader = conn.reader;
-  (void)(ws_flush_read_answers());
-  (void)(al_send(reader, WsReadMsg{me, timeout_ms}));
-  if ((timeout_ms < int64_t{0}) || (timeout_ms > int64_t{1000000000000LL})) {
-    const auto xar_msg = al_recv(); // recv-match
-    if (const auto* xar_v = al_get_if<WsReadAns>(xar_msg)) {
-      const auto from = xar_v->from;
-      const auto msg = xar_v->msg;
-      if (al_equal(from, reader)) {
-        return msg;
-      }
-    }
-    return std::nullopt;
-  } else {
-    const auto xar_msg = al_recv_timeout(al_fx_add(timeout_ms, int64_t{5000})); // recv-match
+[[nodiscard]] std::optional<WsMessage> ws_await_read_inf(AlPid<WsReaderCmd> reader, int64_t slice_ms) {
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(slice_ms); // recv-match
     if (al_is_null(xar_msg)) {
-      (void)(ws_abandon_reader(reader));
+      return al_cons(nullptr, nullptr);
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<WsReadAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto msg = xar_v->msg;
+        if (al_equal(from, reader)) {
+          return al_cons(true, msg);
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (al_truthy(al_head(got))) {
+    return al_tail(got);
+  } else if (_x_acr_rt_pid_alive(reader)) {
+    return ws_await_read_inf(
+      reader,
+      al_if((slice_ms < int64_t{500}), [&]() { return al_fx_mul(slice_ms, int64_t{2}); }, [&]() { return int64_t{1000}; })
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
       return std::nullopt;
     } else {
       const auto xar_m = al_at_c<1>(xar_msg);
@@ -2353,6 +2449,81 @@ struct WssRdOut;
         }
       }
       return std::nullopt;
+    }
+  }
+}
+
+/// Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+// local
+// effects: !actors
+[[nodiscard]] std::optional<WsMessage> ws_await_read_bounded(AlPid<WsReaderCmd> reader, int64_t slice_ms, int64_t rem_ms) {
+  if (rem_ms <= int64_t{0}) {
+    (void)(ws_abandon_reader(reader));
+    return std::nullopt;
+  } else {
+    const auto w = ((rem_ms < slice_ms) ? rem_ms : slice_ms);
+    const auto got = [&]() -> AlVal {
+      const auto xar_msg = al_recv_timeout(w); // recv-match
+      if (al_is_null(xar_msg)) {
+        return al_cons(nullptr, nullptr);
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<WsReadAns>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto msg = xar_v->msg;
+          if (al_equal(from, reader)) {
+            return al_cons(true, msg);
+          }
+        }
+        return nullptr;
+      }
+    }();
+    if (al_truthy(al_head(got))) {
+      return al_tail(got);
+    } else if (al_fx_sub(rem_ms, w) <= int64_t{0}) {
+      (void)(ws_abandon_reader(reader));
+      return std::nullopt;
+    } else if (_x_acr_rt_pid_alive(reader)) {
+      return ws_await_read_bounded(
+        reader,
+        al_if((slice_ms < int64_t{500}), [&]() { return al_fx_mul(slice_ms, int64_t{2}); }, [&]() { return int64_t{1000}; }),
+        al_fx_sub(rem_ms, w)
+      );
+    } else {
+      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return std::nullopt;
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<WsReadAns>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto msg = xar_v->msg;
+          if (al_equal(from, reader)) {
+            return msg;
+          }
+        }
+        return std::nullopt;
+      }
+    }
+  }
+}
+
+/// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+/// Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+/// other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
+// effects: !actors
+[[nodiscard]] std::optional<WsMessage> acr_ws_recv_timeout(WsConn conn, int64_t timeout_ms) {
+  const auto me = al_self();
+  const auto reader = conn.reader;
+  (void)(ws_flush_read_answers());
+  if (!_x_acr_rt_pid_alive(reader)) {
+    return std::nullopt;
+  } else {
+    (void)(al_send(reader, WsReadMsg{me, timeout_ms}));
+    if ((timeout_ms < int64_t{0}) || (timeout_ms > int64_t{1000000000000LL})) {
+      return ws_await_read_inf(reader, int64_t{50});
+    } else {
+      return ws_await_read_bounded(reader, int64_t{50}, al_fx_add(timeout_ms, int64_t{5000}));
     }
   }
 }
@@ -3388,16 +3559,21 @@ template <typename R = AlVal>
   }
 }
 
-/// Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-/// chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-/// returned with a nil message.
+/// True when a non-negative WSS deadline has elapsed.
+// local
+// effects: !io
+[[nodiscard]] bool wss_deadline_expired_p(int64_t deadline_ns) {
+  return ((deadline_ns >= int64_t{0}) && (wss_ms_left(deadline_ns) == int64_t{0}));
+}
+
+/// Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+/// pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+/// writer acknowledgement; on timeout the state is returned with a nil message.
 // local
 // effects: (!io !actors)
 [[nodiscard]] WssRdOut wss_rd_wait(WssRd st, bool is_client, int64_t max_frame_bytes, AlPid<WsWriterCmd> writer, std::optional<AlPid<WssPumpCmd>> pump, int64_t deadline_ns) {
   const auto ms = al_if((deadline_ns < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return wss_ms_left(deadline_ns); });
-  if (ms == int64_t{0}) {
-    return make_wssrdout(st, nullptr);
-  } else if (ms < int64_t{0}) {
+  if (ms < int64_t{0}) {
     const auto xar_msg = al_recv(); // recv-match
     if (const auto* xar_v = al_get_if<WsReaderPumpData>(xar_msg)) {
       const auto chunk = xar_v->chunk;
@@ -3486,22 +3662,24 @@ template <typename R = AlVal>
   const auto off1 = al_fx_add(st.off, used);
   const auto plen = al_len(payload);
   if (opcode == int64_t{9}) {
-    return wss_rd_next(
-      wss_rd_queue_pong(
-        wss_rd_with(st, buf, off1, int64_t{2}, frag_op, frag_len, parts, fcount),
-        writer,
-        payload
-      ),
-      is_client,
-      max_frame_bytes,
+    const auto st1 = wss_rd_queue_pong(
+      wss_rd_with(st, buf, off1, int64_t{2}, frag_op, frag_len, parts, fcount),
       writer,
-      pump,
-      deadline_ns
+      payload
     );
+    if (wss_deadline_expired_p(deadline_ns)) {
+      return make_wssrdout(st1, nullptr);
+    } else {
+      return wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns);
+    }
   } else if (opcode == int64_t{10}) {
     const auto st1 = wss_rd_with(st, buf, off1, int64_t{2}, frag_op, frag_len, parts, fcount);
     if (frag_op > int64_t{0}) {
-      return wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns);
+      if (wss_deadline_expired_p(deadline_ns)) {
+        return make_wssrdout(st1, nullptr);
+      } else {
+        return wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns);
+      }
     } else {
       return make_wssrdout(st1, make_wsmessage(al_sym("pong"), payload, int64_t{0}));
     }
@@ -3529,23 +3707,21 @@ template <typename R = AlVal>
         );
       }
     } else {
-      return wss_rd_next(
-        wss_rd_with(
-          st,
-          buf,
-          off1,
-          int64_t{2},
-          frag_op,
-          al_fx_add(frag_len, plen),
-          al_if((plen == int64_t{0}), [&]() { return parts; }, [&]() { return al_cons(payload, parts); }),
-          al_fx_add(fcount, int64_t{1})
-        ),
-        is_client,
-        max_frame_bytes,
-        writer,
-        pump,
-        deadline_ns
+      const auto st1 = wss_rd_with(
+        st,
+        buf,
+        off1,
+        int64_t{2},
+        frag_op,
+        al_fx_add(frag_len, plen),
+        al_if((plen == int64_t{0}), [&]() { return parts; }, [&]() { return al_cons(payload, parts); }),
+        al_fx_add(fcount, int64_t{1})
       );
+      if (wss_deadline_expired_p(deadline_ns)) {
+        return make_wssrdout(st1, nullptr);
+      } else {
+        return wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns);
+      }
     }
   } else if (frag_op > int64_t{0}) {
     return wss_rd_fail(writer, int64_t{1002}, "data frame interleaved in fragmented message");
@@ -3563,23 +3739,21 @@ template <typename R = AlVal>
       );
     }
   } else {
-    return wss_rd_next(
-      wss_rd_with(
-        st,
-        buf,
-        off1,
-        int64_t{2},
-        opcode,
-        plen,
-        al_if((plen == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(payload); }),
-        int64_t{1}
-      ),
-      is_client,
-      max_frame_bytes,
-      writer,
-      pump,
-      deadline_ns
+    const auto st1 = wss_rd_with(
+      st,
+      buf,
+      off1,
+      int64_t{2},
+      opcode,
+      plen,
+      al_if((plen == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(payload); }),
+      int64_t{1}
     );
+    if (wss_deadline_expired_p(deadline_ns)) {
+      return make_wssrdout(st1, nullptr);
+    } else {
+      return wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns);
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 118 fns, 21 structs | 70 effectful]
+// [Alien pure view (ts) | 120 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -915,12 +915,14 @@ export namespace acr_grpc_stream {
   export function GcReadNext(): GcReadAck { return { tag: "GcReadNext" }; }
 
   /** Commands accepted by the streaming client connection coordinator actor. */
-  export type GcMsg = { tag: "GcInFrame"; frame: h2.H2frame } | { tag: "GcInEnd"; code: bigint; detail: string } | { tag: "GcOpen"; path: string; md: ReadonlyMap<string, string>; timeoutMs: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcSend"; sid: bigint; payload: string; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcCloseSend"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcRecv"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcRecvCancel"; sid: bigint; tok: bigint } | { tag: "GcCancel"; sid: bigint } | { tag: "GcFinish"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcClose"; replyTo: Pid<GcReply>; tok: bigint };
+  export type GcMsg = { tag: "GcInFrame"; frame: h2.H2frame } | { tag: "GcInEnd"; code: bigint; detail: string } | { tag: "GcOpen"; path: string; md: ReadonlyMap<string, string>; timeoutMs: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcSend"; sid: bigint; payload: string; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcSendCancel"; sid: bigint; tok: bigint } | { tag: "GcCloseSend"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcCloseSendCancel"; sid: bigint; tok: bigint } | { tag: "GcRecv"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcRecvCancel"; sid: bigint; tok: bigint } | { tag: "GcCancel"; sid: bigint } | { tag: "GcFinish"; sid: bigint; replyTo: Pid<GcReply>; tok: bigint } | { tag: "GcClose"; replyTo: Pid<GcReply>; tok: bigint };
   export function GcInFrame(frame: h2.H2frame): GcMsg { return { tag: "GcInFrame", frame }; }
   export function GcInEnd(code: bigint, detail: string): GcMsg { return { tag: "GcInEnd", code, detail }; }
   export function GcOpen(path: string, md: ReadonlyMap<string, string>, timeoutMs: bigint, replyTo: Pid<GcReply>, tok: bigint): GcMsg { return { tag: "GcOpen", path, md, timeoutMs, replyTo, tok }; }
   export function GcSend(sid: bigint, payload: string, replyTo: Pid<GcReply>, tok: bigint): GcMsg { return { tag: "GcSend", sid, payload, replyTo, tok }; }
+  export function GcSendCancel(sid: bigint, tok: bigint): GcMsg { return { tag: "GcSendCancel", sid, tok }; }
   export function GcCloseSend(sid: bigint, replyTo: Pid<GcReply>, tok: bigint): GcMsg { return { tag: "GcCloseSend", sid, replyTo, tok }; }
+  export function GcCloseSendCancel(sid: bigint, tok: bigint): GcMsg { return { tag: "GcCloseSendCancel", sid, tok }; }
   export function GcRecv(sid: bigint, replyTo: Pid<GcReply>, tok: bigint): GcMsg { return { tag: "GcRecv", sid, replyTo, tok }; }
   export function GcRecvCancel(sid: bigint, tok: bigint): GcMsg { return { tag: "GcRecvCancel", sid, tok }; }
   export function GcCancel(sid: bigint): GcMsg { return { tag: "GcCancel", sid }; }
@@ -958,6 +960,8 @@ export namespace acr_grpc_stream {
     readonly headersDone: boolean;
     readonly httpStatus: bigint;
     readonly interim: bigint;
+    readonly clen: bigint;
+    readonly recvBytes: bigint;
     readonly headers: ReadonlyMap<string, string>;
     readonly trailers: ReadonlyMap<string, string>;
     readonly inBuf: GrpcInput;
@@ -1314,6 +1318,8 @@ export namespace acr_grpc_stream {
         null,
         0n,
         0n,
+        -1n,
+        0n,
         new Map(),
         new Map(),
         grpcInputEmpty(),
@@ -1467,6 +1473,40 @@ export namespace acr_grpc_stream {
     }
   }
 
+  /** Retract a timed-out send waiter so subsequent sends are not wedged. */
+  // local
+  function gcOnSendCancel(st: GcConn, sid: bigint, tok: bigint): GcConn {
+    const ss = gcconnStreams(st);
+    if ((!ss.has(sid))) {
+      return st;
+    } else {
+      const s = (ss.get(sid) ?? null);
+      const sw = gcstreamSendWaiter(s);
+      if (((!(sw === null)) && (tail(sw) === tok))) {
+        return gcPut(st, sid, gcstreamWithSendWaiter(s, null));
+      } else {
+        return st;
+      }
+    }
+  }
+
+  /** Retract a timed-out close-send waiter without wedging the stream. */
+  // local
+  function gcOnCloseSendCancel(st: GcConn, sid: bigint, tok: bigint): GcConn {
+    const ss = gcconnStreams(st);
+    if ((!ss.has(sid))) {
+      return st;
+    } else {
+      const s = (ss.get(sid) ?? null);
+      const cw = gcstreamCloseWaiter(s);
+      if (((!(cw === null)) && (tail(cw) === tok))) {
+        return gcPut(st, sid, gcstreamWithCloseWaiter(s, null));
+      } else {
+        return st;
+      }
+    }
+  }
+
   /** Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately. */
   // local
   /** @caps (!actors !try) */
@@ -1573,6 +1613,7 @@ export namespace acr_grpc_stream {
           const ph = h2c.parseHeaderBlock(pairs, 1n);
           const perr = h2c.h2parsedheadersErr(ph);
           const hst = h2c.h2parsedheadersStatus(ph);
+          const clen = h2c.h2parsedheadersClen(ph);
           const hdrs = gc.mdDecode(h2c.h2parsedheadersHeaders(ph));
           if ((!(al_equal(perr, "")))) {
             return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, ("malformed response headers: " + perr), new Map());
@@ -1584,15 +1625,25 @@ export namespace acr_grpc_stream {
             } else {
               return gcPut(st1, sid, gcstreamWithInterim(s, al_wrap((gcstreamInterim(s) + 1n))));
             }
+          } else if ((al_truthy(es) && (clen > 0n))) {
+            return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "content-length mismatch", new Map());
           } else if (al_truthy(es)) {
             const stMsg = gcResolveStatus(hst, hdrs, new Map(), true);
-            const s1 = gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs);
+            const s1 = gcstreamWithClen(
+              gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
+              clen
+            );
             return gcCompleteStream(gcPut(st1, sid, s1), sid, stMsg[0], stMsg[1], new Map());
           } else {
-            return gcPut(st1, sid, gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs));
+            return gcPut(st1, sid, gcstreamWithClen(
+              gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
+              clen
+            ));
           }
         } else if ((!al_truthy(es))) {
           return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "trailers without END_STREAM", new Map());
+        } else if (((gcstreamClen(s) >= 0n) && (!(gcstreamRecvBytes(s) === gcstreamClen(s))))) {
+          return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "content-length mismatch", new Map());
         } else {
           const ph = h2c.parseHeaderBlock(pairs, 2n);
           const perr = h2c.h2parsedheadersErr(ph);
@@ -1653,35 +1704,44 @@ export namespace acr_grpc_stream {
           return gcCompleteStream(gcPush(st0, h2.acrH2FrameRstStream(sid, 3n)), sid, 13n, "stream flow control error", new Map());
         } else {
           const data = gc.stripData(flags, payload);
-          const fr = grpcFeedFrames(gcstreamInBuf(s), data, gcconnMaxRecv(st0), es);
-          const ferr = grpcfeedresErr(fr);
-          const mq1 = mqPushList(gcstreamInMsgs(s), grpcfeedresMsgs(fr));
-          const rw = gcstreamRecvWaiter(s);
-          const deliver = (al_bool((!(rw === null))) && al_bool((!al_truthy(mqEmptyP(mq1)))));
-          const popRes = (al_truthy(deliver) ? mqPop(mq1) : cons(null, mq1));
-          const popM = popRes[0];
-          const remMq = popRes[1];
-          const s1 = gcstreamWithRecvWaiter(
-            gcstreamWithInMsgs(
-              gcstreamWithInBuf(
-                gcstreamWithUnacked(gcstreamWithRecvWin(s, swin), al_wrap((gcstreamUnacked(s) + n))),
-                grpcfeedresBuf(fr)
-              ),
-              remMq
-            ),
-            (al_truthy(deliver) ? null : rw)
-          );
-          const st1 = gcCreditStream(gcPut(st0, sid, s1), sid);
-          if ((al_truthy(deliver) && (!(popM === null)))) {
-            gcAckRecv(rw, GrpcRecvMsg(popM));
-          }
-          if ((!(ferr === null))) {
-            return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 8n)), sid, head(ferr), tail(ferr), new Map());
-          } else if (al_truthy(es)) {
-            const stMsg = gcResolveStatus(gcstreamHttpStatus(s1), gcstreamHeaders(s1), new Map(), true);
-            return gcCompleteStream(st1, sid, stMsg[0], stMsg[1], new Map());
+          const nbytes = al_wrap((gcstreamRecvBytes(s) + al_len(data)));
+          const clen = gcstreamClen(s);
+          if (((clen >= 0n) && ((nbytes > clen) || (al_truthy(es) && (!(nbytes === clen)))))) {
+            return gcCompleteStream(gcPush(st0, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "content-length mismatch", new Map());
           } else {
-            return st1;
+            const fr = grpcFeedFrames(gcstreamInBuf(s), data, gcconnMaxRecv(st0), es);
+            const ferr = grpcfeedresErr(fr);
+            const mq1 = mqPushList(gcstreamInMsgs(s), grpcfeedresMsgs(fr));
+            const rw = gcstreamRecvWaiter(s);
+            const deliver = (al_bool((!(rw === null))) && al_bool((!al_truthy(mqEmptyP(mq1)))));
+            const popRes = (al_truthy(deliver) ? mqPop(mq1) : cons(null, mq1));
+            const popM = popRes[0];
+            const remMq = popRes[1];
+            const s1 = gcstreamWithRecvBytes(
+              gcstreamWithRecvWaiter(
+                gcstreamWithInMsgs(
+                  gcstreamWithInBuf(
+                    gcstreamWithUnacked(gcstreamWithRecvWin(s, swin), al_wrap((gcstreamUnacked(s) + n))),
+                    grpcfeedresBuf(fr)
+                  ),
+                  remMq
+                ),
+                (al_truthy(deliver) ? null : rw)
+              ),
+              nbytes
+            );
+            const st1 = gcCreditStream(gcPut(st0, sid, s1), sid);
+            if ((al_truthy(deliver) && (!(popM === null)))) {
+              gcAckRecv(rw, GrpcRecvMsg(popM));
+            }
+            if ((!(ferr === null))) {
+              return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 8n)), sid, head(ferr), tail(ferr), new Map());
+            } else if (al_truthy(es)) {
+              const stMsg = gcResolveStatus(gcstreamHttpStatus(s1), gcstreamHeaders(s1), new Map(), al_bool((nbytes === 0n)));
+              return gcCompleteStream(st1, sid, stMsg[0], stMsg[1], new Map());
+            } else {
+              return st1;
+            }
           }
         }
       }
@@ -2057,11 +2117,15 @@ export namespace acr_grpc_stream {
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcInEnd")) {
-        const _code = __xar_m.code;
+        const code = __xar_m.code;
         const detail = __xar_m.detail;
-        const st1 = gcShutdown(st, detail);
-        gcClosedLoop(st1);
-        return null;
+        if ((code === 0n)) {
+          const st1 = gcShutdown(st, detail);
+          gcClosedLoop(st1);
+          return null;
+        } else {
+          return gcFatal(st, code, detail);
+        }
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
@@ -2086,11 +2150,21 @@ export namespace acr_grpc_stream {
         const tok = __xar_m.tok;
         return gcOnSend(st, sid, payload, replyTo, tok);
       }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcSendCancel")) {
+        const sid = __xar_m.sid;
+        const tok = __xar_m.tok;
+        return gcOnSendCancel(st, sid, tok);
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcCloseSend")) {
         const sid = __xar_m.sid;
         const replyTo = __xar_m.replyTo;
         const tok = __xar_m.tok;
         return gcOnCloseSend(st, sid, replyTo, tok);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcCloseSendCancel")) {
+        const sid = __xar_m.sid;
+        const tok = __xar_m.tok;
+        return gcOnCloseSendCancel(st, sid, tok);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcRecv")) {
         const sid = __xar_m.sid;
@@ -2299,12 +2373,14 @@ export namespace acr_grpc_stream {
   /** @caps (!io !actors) */
   export function grpcClientSend(cs: GrpcClientStream, payload: string): boolean {
     const coord = grpcclientstreamCoord(cs);
+    const sid = grpcclientstreamSid(cs);
     const tok = net.acrMonotonicNs();
     const me: Pid<GcReply> = self();
     const wait = streamWaitMs(cs, 60000n);
-    send(coord, GcSend(grpcclientstreamSid(cs), payload, me, tok));
+    send(coord, GcSend(sid, payload, me, tok));
     const __xar_msg = recvTimeout(wait); // recv-match
     if (__xar_msg === null) {
+      send(coord, GcSendCancel(sid, tok));
       return null;
     } else {
       const __xar_m = __xar_msg[1];
@@ -2323,12 +2399,14 @@ export namespace acr_grpc_stream {
   /** @caps (!io !actors) */
   export function grpcClientCloseSend(cs: GrpcClientStream): boolean {
     const coord = grpcclientstreamCoord(cs);
+    const sid = grpcclientstreamSid(cs);
     const tok = net.acrMonotonicNs();
     const me: Pid<GcReply> = self();
     const wait = streamWaitMs(cs, 30000n);
-    send(coord, GcCloseSend(grpcclientstreamSid(cs), me, tok));
+    send(coord, GcCloseSend(sid, me, tok));
     const __xar_msg = recvTimeout(wait); // recv-match
     if (__xar_msg === null) {
+      send(coord, GcCloseSendCancel(sid, tok));
       return null;
     } else {
       const __xar_m = __xar_msg[1];

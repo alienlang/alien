@@ -1928,9 +1928,7 @@ template <typename R = AlVal>
       const auto nscount = dns_read_u16(pkt, int64_t{8});
       const auto arcount = dns_read_u16(pkt, int64_t{10});
       const auto aoff = [&]() -> AlVal {
-        if (qdcount == int64_t{0}) {
-          return int64_t{12};
-        } else if (qdcount == int64_t{1}) {
+        if (qdcount == int64_t{1}) {
           const auto qend = dns_match_qname(
             pkt,
             int64_t{12},

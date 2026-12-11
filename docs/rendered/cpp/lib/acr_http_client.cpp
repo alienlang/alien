@@ -630,6 +630,9 @@ template <typename K = AlVal, typename U = AlVal>
             max_body
           );
         }
+      } else if (((status == int64_t{101}) || (status == int64_t{204})) &&
+        (al_truthy(has_te) || al_truthy(has_cl))) {
+        return std::pair<std::optional<HttpClientResp>, bool>{nullptr, nullptr};
       } else if (al_truthy(no_body)) {
         return std::pair<std::optional<HttpClientResp>, bool>{AlMap{
           {al_sym(":status"), status},
@@ -794,6 +797,9 @@ template <typename K, typename U>
             max_body
           );
         }
+      } else if (((status == int64_t{101}) || (status == int64_t{204})) &&
+        (al_truthy(has_te) || al_truthy(has_cl))) {
+        return std::make_tuple(al_sym("err"), std::nullopt, "", c1);
       } else if (al_truthy(no_body)) {
         return std::make_tuple(
           al_sym("ok"),
@@ -1239,7 +1245,9 @@ template <typename K = AlVal, typename U = AlVal>
     (status == int64_t{304}) ||
     (al_equal(method, "CONNECT") && (status >= int64_t{200}) && (status < int64_t{300})));
   const auto br = [&]() -> AlVal {
-    if (al_truthy(no_body)) {
+    if ((status == int64_t{204}) && (al_truthy(has_te) || al_truthy(has_cl))) {
+      return make_dlres(al_sym("bad"), "framing header in 204 response", "", s);
+    } else if (al_truthy(no_body)) {
       return make_dlres(al_sym("ok"), "", rest, s);
     } else if (al_truthy(has_te) && al_truthy(has_cl)) {
       return make_dlres(al_sym("bad"), "transfer-encoding with content-length", "", s);

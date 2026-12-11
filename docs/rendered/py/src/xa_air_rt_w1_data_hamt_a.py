@@ -3879,6 +3879,7 @@ def xa_air_rt_w1d_hamt_part_08():
                 [
                     sym("let*"),
                     [
+                        [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("rw")], 3]],
                         [
                             sym("seed"),
                             sym("i64"),
@@ -4040,11 +4041,8 @@ def xa_air_rt_w1d_hamt_part_08():
                         ]
                     ],
                     [
-                        sym("let*"),
-                        [
-                            [sym("cur_w"), sym("i64"), sym("rw")],
-                            [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
-                        ],
+                        sym("let"),
+                        [[sym("cur_w"), sym("i64"), sym("rw")]],
                         [
                             sym("if"),
                             [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
@@ -4408,6 +4406,7 @@ def xa_air_rt_w1d_hamt_part_09():
                 [
                     sym("let*"),
                     [
+                        [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("rw")], 3]],
                         [
                             sym("seed"),
                             sym("i64"),
@@ -4569,11 +4568,8 @@ def xa_air_rt_w1d_hamt_part_09():
                         ]
                     ],
                     [
-                        sym("let*"),
-                        [
-                            [sym("cur_w"), sym("i64"), sym("rw")],
-                            [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3]]
-                        ],
+                        sym("let"),
+                        [[sym("cur_w"), sym("i64"), sym("rw")]],
                         [
                             sym("if"),
                             [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],

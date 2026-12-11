@@ -89,6 +89,9 @@ object AcrHttpClient {
                             return readHttpResponseCap(fd, rest0, method, timeoutMs, rem1xx - 1L, maxBody)
                         }
                     }
+                    ((status == 101L || status == 204L) && (hasTe != null || hasCl != null)) -> {
+                        return Pair(null, null)
+                    }
                     noBody != null -> {
                         return Pair(mapOf(
                             ":status" to status,
@@ -542,6 +545,9 @@ object AcrHttpClient {
             (method == "CONNECT" && status >= 200L && status < 300L))
         val br = run {
             when {
+                (status == 204L && (hasTe != null || hasCl != null)) -> {
+                    makeDlres("bad", "framing header in 204 response", "", s)
+                }
                 noBody != null -> {
                     makeDlres("ok", "", rest, s)
                 }

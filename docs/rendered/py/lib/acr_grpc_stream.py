@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 21 structs | 70 effectful]
+# [Alien pure view (python) | 120 fns, 21 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -886,9 +886,19 @@ class AcrGrpcStream__GcSend:
     tok: int
 
 @dataclass(frozen=True)
+class AcrGrpcStream__GcSendCancel:
+    sid: int
+    tok: int
+
+@dataclass(frozen=True)
 class AcrGrpcStream__GcCloseSend:
     sid: int
     reply_to: Pid[AcrGrpcStream__GcReply]
+    tok: int
+
+@dataclass(frozen=True)
+class AcrGrpcStream__GcCloseSendCancel:
+    sid: int
     tok: int
 
 @dataclass(frozen=True)
@@ -917,7 +927,7 @@ class AcrGrpcStream__GcClose:
     reply_to: Pid[AcrGrpcStream__GcReply]
     tok: int
 
-AcrGrpcStream__GcMsg = AcrGrpcStream__GcInFrame | AcrGrpcStream__GcInEnd | AcrGrpcStream__GcOpen | AcrGrpcStream__GcSend | AcrGrpcStream__GcCloseSend | AcrGrpcStream__GcRecv | AcrGrpcStream__GcRecvCancel | AcrGrpcStream__GcCancel | AcrGrpcStream__GcFinish | AcrGrpcStream__GcClose
+AcrGrpcStream__GcMsg = AcrGrpcStream__GcInFrame | AcrGrpcStream__GcInEnd | AcrGrpcStream__GcOpen | AcrGrpcStream__GcSend | AcrGrpcStream__GcSendCancel | AcrGrpcStream__GcCloseSend | AcrGrpcStream__GcCloseSendCancel | AcrGrpcStream__GcRecv | AcrGrpcStream__GcRecvCancel | AcrGrpcStream__GcCancel | AcrGrpcStream__GcFinish | AcrGrpcStream__GcClose
 
 # Multiplexed streaming gRPC client connection handle (supports concurrent bidi & client streams).
 @dataclass(frozen=True)
@@ -951,6 +961,8 @@ class AcrGrpcStream__GcStream:
     headers_done: bool
     http_status: int
     interim: int
+    clen: int
+    recv_bytes: int
     headers: dict[str, str]
     trailers: dict[str, str]
     in_buf: AcrGrpcStream__GrpcInput
@@ -1290,6 +1302,8 @@ def acr_grpc_stream__gc_on_open(st: AcrGrpcStream__GcConn, path: str, md: dict[s
             None,
             0,
             0,
+            -1,
+            0,
             {},
             {},
             acr_grpc_stream__grpc_input_empty(),
@@ -1434,6 +1448,34 @@ def acr_grpc_stream__gc_on_recv_cancel(st: AcrGrpcStream__GcConn, sid: int, tok:
         else:
             return st
 
+# Retract a timed-out send waiter so subsequent sends are not wedged.
+# local
+def acr_grpc_stream__gc_on_send_cancel(st: AcrGrpcStream__GcConn, sid: int, tok: int) -> AcrGrpcStream__GcConn:
+    ss = acr_grpc_stream__gcconn_streams(st)
+    if (not (sid in ss)):
+        return st
+    else:
+        s = ss.get(sid)
+        sw = acr_grpc_stream__gcstream_send_waiter(s)
+        if ((not (sw is None)) and al_num_eq(tail(sw), tok)):
+            return acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_send_waiter(s, None))
+        else:
+            return st
+
+# Retract a timed-out close-send waiter without wedging the stream.
+# local
+def acr_grpc_stream__gc_on_close_send_cancel(st: AcrGrpcStream__GcConn, sid: int, tok: int) -> AcrGrpcStream__GcConn:
+    ss = acr_grpc_stream__gcconn_streams(st)
+    if (not (sid in ss)):
+        return st
+    else:
+        s = ss.get(sid)
+        cw = acr_grpc_stream__gcstream_close_waiter(s)
+        if ((not (cw is None)) and al_num_eq(tail(cw), tok)):
+            return acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_close_waiter(s, None))
+        else:
+            return st
+
 # Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately.
 # local
 # !caps: (!actors !try)
@@ -1533,6 +1575,7 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
                 ph = h2c.parse_header_block(pairs, 1)
                 perr = h2c.h2parsedheaders_err(ph)
                 hst = h2c.h2parsedheaders_status(ph)
+                clen = h2c.h2parsedheaders_clen(ph)
                 hdrs = gc.md_decode(h2c.h2parsedheaders_headers(ph))
                 if (not al_equal(perr, "")):
                     return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, ("malformed response headers: " + perr), {})
@@ -1543,26 +1586,37 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
                         return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 11)), sid, 13, "too many interim responses", {})
                     else:
                         return acr_grpc_stream__gc_put(st1, sid, acr_grpc_stream__gcstream_with_interim(s, al_wrap((acr_grpc_stream__gcstream_interim(s) + 1))))
+                elif (al_truthy(es) and (clen > 0)):
+                    return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", {})
                 elif al_truthy(es):
                     st_msg = acr_grpc_stream__gc_resolve_status(hst, hdrs, {}, True)
-                    s1 = acr_grpc_stream__gcstream_with_headers(
-                        acr_grpc_stream__gcstream_with_http_status(
-                            acr_grpc_stream__gcstream_with_headers_done(s, True),
-                            hst
+                    s1 = acr_grpc_stream__gcstream_with_clen(
+                        acr_grpc_stream__gcstream_with_headers(
+                            acr_grpc_stream__gcstream_with_http_status(
+                                acr_grpc_stream__gcstream_with_headers_done(s, True),
+                                hst
+                            ),
+                            hdrs
                         ),
-                        hdrs
+                        clen
                     )
                     return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_put(st1, sid, s1), sid, head(st_msg), tail(st_msg), {})
                 else:
-                    return acr_grpc_stream__gc_put(st1, sid, acr_grpc_stream__gcstream_with_headers(
-                        acr_grpc_stream__gcstream_with_http_status(
-                            acr_grpc_stream__gcstream_with_headers_done(s, True),
-                            hst
+                    return acr_grpc_stream__gc_put(st1, sid, acr_grpc_stream__gcstream_with_clen(
+                        acr_grpc_stream__gcstream_with_headers(
+                            acr_grpc_stream__gcstream_with_http_status(
+                                acr_grpc_stream__gcstream_with_headers_done(s, True),
+                                hst
+                            ),
+                            hdrs
                         ),
-                        hdrs
+                        clen
                     ))
             elif (not al_truthy(es)):
                 return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "trailers without END_STREAM", {})
+            elif ((acr_grpc_stream__gcstream_clen(s) >= 0) and
+                (not al_num_eq(acr_grpc_stream__gcstream_recv_bytes(s), acr_grpc_stream__gcstream_clen(s)))):
+                return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", {})
             else:
                 ph = h2c.parse_header_block(pairs, 2)
                 perr = h2c.h2parsedheaders_err(ph)
@@ -1627,37 +1681,45 @@ def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) ->
                 return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st0, h2.acr_h2_frame_rst_stream(sid, 3)), sid, 13, "stream flow control error", {})
             else:
                 data = gc.strip_data(flags, payload)
-                fr = acr_grpc_stream__grpc_feed_frames(acr_grpc_stream__gcstream_in_buf(s), data, acr_grpc_stream__gcconn_max_recv(st0), es)
-                ferr = acr_grpc_stream__grpcfeedres_err(fr)
-                mq1 = acr_grpc_stream__mq_push_list(acr_grpc_stream__gcstream_in_msgs(s), acr_grpc_stream__grpcfeedres_msgs(fr))
-                rw = acr_grpc_stream__gcstream_recv_waiter(s)
-                deliver = (al_bool((not (rw is None))) and al_bool((not al_truthy(acr_grpc_stream__mq_empty_p(mq1)))))
-                pop_res = (acr_grpc_stream__mq_pop(mq1) if al_truthy(deliver) else cons(None, mq1))
-                pop_m = head(pop_res)
-                rem_mq = tail(pop_res)
-                s1 = acr_grpc_stream__gcstream_with_recv_waiter(
-                    acr_grpc_stream__gcstream_with_in_msgs(
-                        acr_grpc_stream__gcstream_with_in_buf(
-                            acr_grpc_stream__gcstream_with_unacked(
-                                acr_grpc_stream__gcstream_with_recv_win(s, swin),
-                                al_wrap((acr_grpc_stream__gcstream_unacked(s) + n))
-                            ),
-                            acr_grpc_stream__grpcfeedres_buf(fr)
-                        ),
-                        rem_mq
-                    ),
-                    (None if al_truthy(deliver) else rw)
-                )
-                st1 = acr_grpc_stream__gc_credit_stream(acr_grpc_stream__gc_put(st0, sid, s1), sid)
-                if (al_truthy(deliver) and (not (pop_m is None))):
-                    acr_grpc_stream__gc_ack_recv(rw, AcrGrpcStream__GrpcRecvMsg(pop_m))
-                if (not (ferr is None)):
-                    return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 8)), sid, head(ferr), tail(ferr), {})
-                elif al_truthy(es):
-                    st_msg = acr_grpc_stream__gc_resolve_status(acr_grpc_stream__gcstream_http_status(s1), acr_grpc_stream__gcstream_headers(s1), {}, True)
-                    return acr_grpc_stream__gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), {})
+                nbytes = al_wrap((acr_grpc_stream__gcstream_recv_bytes(s) + al_len(data)))
+                clen = acr_grpc_stream__gcstream_clen(s)
+                if ((clen >= 0) and ((nbytes > clen) or (al_truthy(es) and (not al_num_eq(nbytes, clen))))):
+                    return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st0, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", {})
                 else:
-                    return st1
+                    fr = acr_grpc_stream__grpc_feed_frames(acr_grpc_stream__gcstream_in_buf(s), data, acr_grpc_stream__gcconn_max_recv(st0), es)
+                    ferr = acr_grpc_stream__grpcfeedres_err(fr)
+                    mq1 = acr_grpc_stream__mq_push_list(acr_grpc_stream__gcstream_in_msgs(s), acr_grpc_stream__grpcfeedres_msgs(fr))
+                    rw = acr_grpc_stream__gcstream_recv_waiter(s)
+                    deliver = (al_bool((not (rw is None))) and al_bool((not al_truthy(acr_grpc_stream__mq_empty_p(mq1)))))
+                    pop_res = (acr_grpc_stream__mq_pop(mq1) if al_truthy(deliver) else cons(None, mq1))
+                    pop_m = head(pop_res)
+                    rem_mq = tail(pop_res)
+                    s1 = acr_grpc_stream__gcstream_with_recv_bytes(
+                        acr_grpc_stream__gcstream_with_recv_waiter(
+                            acr_grpc_stream__gcstream_with_in_msgs(
+                                acr_grpc_stream__gcstream_with_in_buf(
+                                    acr_grpc_stream__gcstream_with_unacked(
+                                        acr_grpc_stream__gcstream_with_recv_win(s, swin),
+                                        al_wrap((acr_grpc_stream__gcstream_unacked(s) + n))
+                                    ),
+                                    acr_grpc_stream__grpcfeedres_buf(fr)
+                                ),
+                                rem_mq
+                            ),
+                            (None if al_truthy(deliver) else rw)
+                        ),
+                        nbytes
+                    )
+                    st1 = acr_grpc_stream__gc_credit_stream(acr_grpc_stream__gc_put(st0, sid, s1), sid)
+                    if (al_truthy(deliver) and (not (pop_m is None))):
+                        acr_grpc_stream__gc_ack_recv(rw, AcrGrpcStream__GrpcRecvMsg(pop_m))
+                    if (not (ferr is None)):
+                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 8)), sid, head(ferr), tail(ferr), {})
+                    elif al_truthy(es):
+                        st_msg = acr_grpc_stream__gc_resolve_status(acr_grpc_stream__gcstream_http_status(s1), acr_grpc_stream__gcstream_headers(s1), {}, al_bool(al_num_eq(nbytes, 0)))
+                        return acr_grpc_stream__gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), {})
+                    else:
+                        return st1
 
 # Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
 # local
@@ -1964,10 +2026,13 @@ def acr_grpc_stream__gc_handle_msg(st: AcrGrpcStream__GcConn, reader: Pid[AcrGrp
                 else:
                     acr_grpc_stream__gc_shutdown(st, "reader unavailable")
                     return None
-            case AcrGrpcStream__GcInEnd(_code, detail):
-                st1 = acr_grpc_stream__gc_shutdown(st, detail)
-                acr_grpc_stream__gc_closed_loop(st1)
-                return None
+            case AcrGrpcStream__GcInEnd(code, detail):
+                if al_num_eq(code, 0):
+                    st1 = acr_grpc_stream__gc_shutdown(st, detail)
+                    acr_grpc_stream__gc_closed_loop(st1)
+                    return None
+                else:
+                    return acr_grpc_stream__gc_fatal(st, code, detail)
             case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, reader)):
                 st1 = acr_grpc_stream__gc_shutdown(st, "connection closed")
                 acr_grpc_stream__gc_closed_loop(st1)
@@ -1976,8 +2041,12 @@ def acr_grpc_stream__gc_handle_msg(st: AcrGrpcStream__GcConn, reader: Pid[AcrGrp
                 return acr_grpc_stream__gc_on_open(st, path, md, tmo, reply_to, tok)
             case AcrGrpcStream__GcSend(sid, payload, reply_to, tok):
                 return acr_grpc_stream__gc_on_send(st, sid, payload, reply_to, tok)
+            case AcrGrpcStream__GcSendCancel(sid, tok):
+                return acr_grpc_stream__gc_on_send_cancel(st, sid, tok)
             case AcrGrpcStream__GcCloseSend(sid, reply_to, tok):
                 return acr_grpc_stream__gc_on_close_send(st, sid, reply_to, tok)
+            case AcrGrpcStream__GcCloseSendCancel(sid, tok):
+                return acr_grpc_stream__gc_on_close_send_cancel(st, sid, tok)
             case AcrGrpcStream__GcRecv(sid, reply_to, tok):
                 return acr_grpc_stream__gc_on_recv(st, sid, reply_to, tok)
             case AcrGrpcStream__GcRecvCancel(sid, tok):
@@ -2147,12 +2216,14 @@ def acr_grpc_stream__stream_wait_ms(cs: AcrGrpcStream__GrpcClientStream, cap_ms:
 # !caps: (!io !actors)
 def acr_grpc_stream__grpc_client_send(cs: AcrGrpcStream__GrpcClientStream, payload: str) -> bool:
     coord = acr_grpc_stream__grpcclientstream_coord(cs)
+    sid = acr_grpc_stream__grpcclientstream_sid(cs)
     tok = net.acr_monotonic_ns()
     me: Pid[AcrGrpcStream__GcReply] = self()
     wait = acr_grpc_stream__stream_wait_ms(cs, 60000)
-    send(coord, AcrGrpcStream__GcSend(acr_grpc_stream__grpcclientstream_sid(cs), payload, me, tok))
+    send(coord, AcrGrpcStream__GcSend(sid, payload, me, tok))
     __xar_msg = recv_timeout(wait)  # recv-match
     if __xar_msg is None:
+        send(coord, AcrGrpcStream__GcSendCancel(sid, tok))
         return None
     else:
         __xar_m = __xar_msg[1]
@@ -2164,12 +2235,14 @@ def acr_grpc_stream__grpc_client_send(cs: AcrGrpcStream__GrpcClientStream, paylo
 # !caps: (!io !actors)
 def acr_grpc_stream__grpc_client_close_send(cs: AcrGrpcStream__GrpcClientStream) -> bool:
     coord = acr_grpc_stream__grpcclientstream_coord(cs)
+    sid = acr_grpc_stream__grpcclientstream_sid(cs)
     tok = net.acr_monotonic_ns()
     me: Pid[AcrGrpcStream__GcReply] = self()
     wait = acr_grpc_stream__stream_wait_ms(cs, 30000)
-    send(coord, AcrGrpcStream__GcCloseSend(acr_grpc_stream__grpcclientstream_sid(cs), me, tok))
+    send(coord, AcrGrpcStream__GcCloseSend(sid, me, tok))
     __xar_msg = recv_timeout(wait)  # recv-match
     if __xar_msg is None:
+        send(coord, AcrGrpcStream__GcCloseSendCancel(sid, tok))
         return None
     else:
         __xar_m = __xar_msg[1]

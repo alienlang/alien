@@ -3706,6 +3706,7 @@ private fun xaAirRtW1dHamtPart08(): Any? {
                 listOf(
                     "let*",
                     listOf(
+                        listOf("bm", "i64", listOf("load", "i64", listOf("i64->ptr", "rw"), 3L)),
                         listOf(
                             "seed",
                             "i64",
@@ -3819,11 +3820,8 @@ private fun xaAirRtW1dHamtPart08(): Any? {
                         )
                     ),
                     listOf(
-                        "let*",
-                        listOf(
-                            listOf("cur_w", "i64", "rw"),
-                            listOf("bm", "i64", listOf("load", "i64", listOf("i64->ptr", "cur_w"), 3L))
-                        ),
+                        "let",
+                        listOf(listOf("cur_w", "i64", "rw")),
                         listOf(
                             "if",
                             listOf("==", listOf("trunc", "i32", "bm"), -1L),
@@ -4143,6 +4141,7 @@ private fun xaAirRtW1dHamtPart09(): Any? {
                 listOf(
                     "let*",
                     listOf(
+                        listOf("bm", "i64", listOf("load", "i64", listOf("i64->ptr", "rw"), 3L)),
                         listOf(
                             "seed",
                             "i64",
@@ -4256,11 +4255,8 @@ private fun xaAirRtW1dHamtPart09(): Any? {
                         )
                     ),
                     listOf(
-                        "let*",
-                        listOf(
-                            listOf("cur_w", "i64", "rw"),
-                            listOf("bm", "i64", listOf("load", "i64", listOf("i64->ptr", "cur_w"), 3L))
-                        ),
+                        "let",
+                        listOf(listOf("cur_w", "i64", "rw")),
                         listOf(
                             "if",
                             listOf("==", listOf("trunc", "i32", "bm"), -1L),

@@ -2769,6 +2769,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             180
         ),
         xrtCmdJob(
+            "rt-scan-strbuf-gc-fastpath",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
             "r2-ext-bytes",
             "",
             xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", nil),
