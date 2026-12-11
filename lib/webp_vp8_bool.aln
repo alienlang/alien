@@ -2,8 +2,8 @@
 
 (module webp_vp8_bool
   (export BoolDec booldec-pos booldec-end booldec-eof
-          bool-init bool-get-bit bool-get-flag bool-get-value bool-get-signed
-          bool-st-make bool-st-bit! bool-st-flag! bool-st-value! bool-st-signed!
+          bool-init bool-get-bit bool-get-flag bool-get-value bool-get-signed bool-get-sign
+          bool-st-make bool-st-bit! bool-st-flag! bool-st-value! bool-st-signed! bool-st-sign!
           bool-st-out bool-st-eof? bool-st-pos)
   (import result :as res)
 
@@ -65,12 +65,44 @@
   (def bool-get-value ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
     (get-value-loop bd n 0 norm))
 
+  ;; Decodes one 50/50 sign bit (matching libwebp VP8GetSigned with exact range==255 0-ULP parity) and applies it to mag.
+  ;; When range==255 and bit==0, r1=128 so sh = 1 - (128 >> 7) = 0 keeps range=128 and bits unchanged (avoiding range=256).
+  (def bool-get-sign ((bd BoolDec) (mag i64)) -> (pair i64 BoolDec)
+    (let* ((src (booldec-src bd))
+           (pos0 (booldec-pos bd))
+           (end (booldec-end bd))
+           (val0 (booldec-value bd))
+           (rng0 (booldec-range bd))
+           (bits0 (booldec-bits bd))
+           (eof0 (booldec-eof bd))
+           (need (fx< bits0 0))
+           (have (and need (fx< pos0 end)))
+           (b (if have (byte src pos0) 0))
+           (pos1 (if have (fx+ pos0 1) pos0))
+           (eof1 (if (and need (not have)) t eof0))
+           (val1 (cond
+                   ((not need) val0)
+                   (have (fxor (fxshl (fxand val0 16777215) 8) b))
+                   (eof0 val0)
+                   (t (fxshl (fxand val0 16777215) 8))))
+           (bits1 (cond
+                    ((not need) bits0)
+                    ((and (not have) eof0) 0)
+                    (t (fx+ bits0 8))))
+           (sp (fxshr (fx+ rng0 1) 1))
+           (bsp (fxshl sp bits1))
+           (neg (fx>= val1 bsp))
+           (r1 (if neg (fx- rng0 sp) sp))
+           (val2 (if neg (fx- val1 bsp) val1))
+           (sh (fx- 1 (fxshr r1 7)))
+           (rng2 (fxshl r1 sh))
+           (bits2 (fx- bits1 sh)))
+      (cons (if neg (fx- 0 mag) mag) (make-booldec src pos1 end val2 rng2 bits2 eof1))))
+
   ;; Decodes an n-bit magnitude followed by a sign bit, negating when sign == 1.
   (def bool-get-signed ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
-    (let* ((r (get-value-loop bd n 0 norm))
-           (mag (car r))
-           (s (bool-get-bit (cdr r) 128 norm)))
-      (cons (if (fx= (car s) 1) (fx- 0 mag) mag) (cdr s))))
+    (let ((r (get-value-loop bd n 0 norm)))
+      (bool-get-sign (cdr r) (car r))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-allocation affine state [pos, end, value, range, bits, eof, out] for hot loops
@@ -96,52 +128,64 @@
   (def bool-st-pos ((st i64-vec)) -> i64
     (i64-vec-ref st 0))
 
+  ;; Self-recursive Boolean decode step (tail-calls once on refill so -O2 never bloats cold callers by inlining).
+  ;; When prob >= 0 decodes one bit into st[6]; when prob < 0 decodes 50/50 sign (exact range==255 parity) for mag.
+  (def- bool-st-step! ((src str) (st !i64-vec) (prob i64) (norm u8-vec) (mag i64)) -> !i64-vec
+    (let ((bits0 (i64-vec-ref st 4)))
+      (if (fx< bits0 0)
+        (let* ((pos0 (i64-vec-ref st 0))
+               (end (i64-vec-ref st 1))
+               (val0 (i64-vec-ref st 2))
+               (eof0 (i64-vec-ref st 5))
+               (have (fx< pos0 end))
+               (pos1 (if have (fx+ pos0 1) pos0))
+               (eof1 (if have eof0 1))
+               (val1 (cond
+                       (have (fxor (fxshl (fxand val0 16777215) 8) (byte src pos0)))
+                       ((not (fx= eof0 0)) val0)
+                       (t (fxshl (fxand val0 16777215) 8))))
+               (bits1 (if (and (not have) (not (fx= eof0 0))) 0 (fx+ bits0 8)))
+               ((s1 !i64-vec) (i64-vec-set st 0 pos1))
+               ((s2 !i64-vec) (i64-vec-set s1 2 val1))
+               ((s3 !i64-vec) (i64-vec-set s2 4 bits1)))
+          (bool-st-step! src (i64-vec-set s3 5 eof1) prob norm mag))
+        (let* ((val1 (i64-vec-ref st 2))
+               (rng0 (i64-vec-ref st 3)))
+          (if (fx< prob 0)
+            (let* ((sp (fxshr (fx+ rng0 1) 1))
+                   (bsp (fxshl sp bits0))
+                   (neg (fx>= val1 bsp))
+                   (r1 (if neg (fx- rng0 sp) sp))
+                   (val2 (if neg (fx- val1 bsp) val1))
+                   (sh (fx- 1 (fxshr r1 7)))
+                   ((s1 !i64-vec) (i64-vec-set st 2 val2))
+                   ((s2 !i64-vec) (i64-vec-set s1 3 (fxshl r1 sh)))
+                   ((s3 !i64-vec) (i64-vec-set s2 4 (fx- bits0 sh))))
+              (i64-vec-set s3 6 (if neg (fx- 0 mag) mag)))
+            (let* ((split (fx+ 1 (fxshr (fx* (fx- rng0 1) prob) 8)))
+                   (bigsplit (fxshl split bits0))
+                   (bit (if (fx>= val1 bigsplit) 1 0))
+                   (rng1 (if (fx= bit 1) (fx- rng0 split) split))
+                   (val2 (if (fx= bit 1) (fx- val1 bigsplit) val1))
+                   (sh (if (fx< rng1 128) (u8-vec-ref norm rng1) 0))
+                   ((s1 !i64-vec) (i64-vec-set st 2 val2))
+                   ((s2 !i64-vec) (i64-vec-set s1 3 (fxshl rng1 sh)))
+                   ((s3 !i64-vec) (i64-vec-set s2 4 (fx- bits0 sh))))
+              (i64-vec-set s3 6 bit)))))))
+
   ;; Decodes one Boolean-coded bit in place into st[6] with zero heap allocation.
   (def bool-st-bit! ((src str) (st !i64-vec) (prob i64) (norm u8-vec)) -> !i64-vec
-    (let* ((pos0 (i64-vec-ref st 0))
-           (end (i64-vec-ref st 1))
-           (val0 (i64-vec-ref st 2))
-           (rng0 (i64-vec-ref st 3))
-           (bits0 (i64-vec-ref st 4))
-           (eof0 (i64-vec-ref st 5))
-           (need (fx< bits0 0))
-           (have (and need (fx< pos0 end)))
-           (b (if have (byte src pos0) 0))
-           (pos1 (if have (fx+ pos0 1) pos0))
-           (eof1 (if (and need (not have)) 1 eof0))
-           (val1 (cond
-                   ((not need) val0)
-                   (have (fxor (fxshl (fxand val0 16777215) 8) b))
-                   ((not (fx= eof0 0)) val0)
-                   (t (fxshl (fxand val0 16777215) 8))))
-           (bits1 (cond
-                    ((not need) bits0)
-                    ((and (not have) (not (fx= eof0 0))) 0)
-                    (t (fx+ bits0 8))))
-           (split (fx+ 1 (fxshr (fx* (fx- rng0 1) prob) 8)))
-           (bigsplit (fxshl split bits1))
-           (bit (if (fx>= val1 bigsplit) 1 0))
-           (rng1 (if (fx= bit 1) (fx- rng0 split) split))
-           (val2 (if (fx= bit 1) (fx- val1 bigsplit) val1))
-           (sh (if (fx< rng1 128) (u8-vec-ref norm rng1) 0))
-           (rng2 (fxshl rng1 sh))
-           (bits2 (fx- bits1 sh))
-           ((s1 !i64-vec) (i64-vec-set st 0 pos1))
-           ((s2 !i64-vec) (i64-vec-set s1 2 val2))
-           ((s3 !i64-vec) (i64-vec-set s2 3 rng2))
-           ((s4 !i64-vec) (i64-vec-set s3 4 bits2))
-           ((s5 !i64-vec) (i64-vec-set s4 5 eof1)))
-      (i64-vec-set s5 6 bit)))
+    (bool-st-step! src st prob norm 0))
 
   ;; Decodes one uniform bit (prob = 128) in place into st[6].
   (def bool-st-flag! ((src str) (st !i64-vec) (norm u8-vec)) -> !i64-vec
-    (bool-st-bit! src st 128 norm))
+    (bool-st-step! src st 128 norm 0))
 
   ;; Accumulates n uniform MSB-first bits in place into st[6].
   (def- st-value-loop! ((src str) (st !i64-vec) (n i64) (acc i64) (norm u8-vec)) -> !i64-vec
     (if (fx<= n 0)
       (i64-vec-set st 6 acc)
-      (let* (((s1 !i64-vec) (bool-st-bit! src st 128 norm))
+      (let* (((s1 !i64-vec) (bool-st-step! src st 128 norm 0))
              (b (i64-vec-ref s1 6)))
         (st-value-loop! src s1 (fx- n 1) (fxor (fxshl acc 1) b) norm))))
 
@@ -149,10 +193,15 @@
   (def bool-st-value! ((src str) (st !i64-vec) (n i64) (norm u8-vec)) -> !i64-vec
     (st-value-loop! src st n 0 norm))
 
+  ;; Empty dummy norm table for sign-only step calls (never indexed when prob < 0).
+  (def- sign-norm-dummy () -> u8-vec (u8-vec-make 0 0))
+
+  ;; Decodes one 50/50 sign bit in place (exact range==255 0-ULP parity, zero norm lookup), storing signed mag in st[6].
+  (def bool-st-sign! ((src str) (st !i64-vec) (mag i64)) -> !i64-vec
+    (bool-st-step! src st -1 (sign-norm-dummy) mag))
+
   ;; Decodes an n-bit magnitude followed by a sign bit into st[6].
   (def bool-st-signed! ((src str) (st !i64-vec) (n i64) (norm u8-vec)) -> !i64-vec
     (let* (((s1 !i64-vec) (st-value-loop! src st n 0 norm))
-           (mag (i64-vec-ref s1 6))
-           ((s2 !i64-vec) (bool-st-bit! src s1 128 norm))
-           (sgn (i64-vec-ref s2 6)))
-      (i64-vec-set s2 6 (if (fx= sgn 1) (fx- 0 mag) mag)))))
+           (mag (i64-vec-ref s1 6)))
+      (bool-st-step! src s1 -1 norm mag))))
