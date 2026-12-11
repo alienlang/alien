@@ -230,13 +230,27 @@ static void rt_hr_numa_mempolicy(int node) {
 #endif
 }
 
-/* Pre-NUMA-pin process CPU affinity count (captured once before the first rt_hr_numa_place or rt_hr_setup). */
-static long g_hr_avail_cpus = 0;
+/* Pre-NUMA-pin process CPU affinity count (captured atomically once before the first rt_hr_numa_place or rt_hr_setup). */
+static atomic_long g_hr_avail_cpus = 0;
 
-/* Binds [p, p + len) to NUMA node `node` and pins the calling thread to that node's CPUs. Best effort. */
+static long rt_hr_capture_avail_cpus(void) {
+    long v = atomic_load_explicit(&g_hr_avail_cpus, memory_order_acquire);
+    if (v > 0) return v;
+    long measured = rt_pool_affinity_count();
+    if (measured <= 0) return measured;
+    long expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_hr_avail_cpus, &expected, measured,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return expected > 0 ? expected : measured;
+    }
+    return measured;
+}
+
+/* Binds [p, p + len) to NUMA node `node` and narrows the calling thread's affinity to that node's CPUs
+ * (preserving any tighter pre-existing taskset/cpuset restriction). Best effort. */
 static void rt_hr_numa_place(void *p, size_t len, int node) {
-    if (g_hr_avail_cpus <= 0) g_hr_avail_cpus = rt_pool_affinity_count();
-    if (node < 0) return;
+    (void)rt_hr_capture_avail_cpus();
+    if (node < 0 || node >= 64) return;
 #if defined(SYS_mbind)
     if (p && len > 0) {
         unsigned long mask = 1ul << node;
@@ -258,13 +272,28 @@ static void rt_hr_numa_place(void *p, size_t len, int node) {
     for (char *q = buf; *q;) {
         char *end = NULL;
         long a = strtol(q, &end, 10), b = a;
-        if (end == q) break;
-        if (*end == '-') b = strtol(end + 1, &end, 10);
+        if (end == q || a < 0) break;
+        if (*end == '-') {
+            char *end2 = NULL;
+            b = strtol(end + 1, &end2, 10);
+            if (end2 == end + 1 || b < a) break;
+            end = end2;
+        }
         for (long c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &set);
         q = *end == ',' ? end + 1 : end;
         if (*q == '\n') break;
     }
-    if (CPU_COUNT(&set) > 0) (void)sched_setaffinity(0, sizeof(set), &set);
+    if (CPU_COUNT(&set) > 0) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) > 0) {
+            cpu_set_t inter;
+            CPU_AND(&inter, &set, &cur);
+            if (CPU_COUNT(&inter) > 0) (void)sched_setaffinity(0, sizeof(inter), &inter);
+        } else {
+            (void)sched_setaffinity(0, sizeof(set), &set);
+        }
+    }
 }
 
 /* One bounded NCCL all-gather of a 256 B record; the gathered records land in stage + RT_HR_REC * (W + 1). */
@@ -317,8 +346,11 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         rt_dist_abort_group(pg);
         strcpy(errcode, "ERR_OOM");
         snprintf(errbuf, errsz, "host-reduce channel setup buffers");
+        uint64_t gen = c->gen;
         rt_hr_free(st, c);
         c->state = RT_HR_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     RtHrRec rec;
@@ -360,8 +392,7 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     bool ok1 = rt_hr_all_ok(c, c->W, 1);
     bool falloc_ok = false;
     int node = rt_hr_numa_node(st);
-    if (g_hr_avail_cpus <= 0) g_hr_avail_cpus = rt_pool_affinity_count();
-    long avail_cpus = g_hr_avail_cpus;
+    long avail_cpus = rt_hr_capture_avail_cpus();
     if (ok1) {
         char name[64];
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
@@ -566,6 +597,7 @@ static struct {
     pthread_cond_t cv;
     atomic_int active;
     atomic_int sleeping;
+    atomic_int stop;
     atomic_uint_fast64_t gen;
     atomic_int done;
     RtHrChan *c;
@@ -596,6 +628,7 @@ static void *rt_hr_worker(void *arg) {
     for (;;) {
         uint_fast64_t g = atomic_load_explicit(&g_hrp.gen, memory_order_acquire);
         if (g == seen) {
+            if (atomic_load_explicit(&g_hrp.stop, memory_order_acquire)) break;
             if (!atomic_load_explicit(&g_hrp.active, memory_order_acquire)) {
                 if (idle_since == 0) {
                     idle_since = rt_fx_now_ns();
@@ -604,7 +637,8 @@ static void *rt_hr_worker(void *arg) {
                 if ((++idle_spins & 1023u) == 0 && rt_fx_now_ns() - idle_since >= RT_HR_IDLE_SPIN_NS) {
                     pthread_mutex_lock(&g_hrp.mu);
                     atomic_fetch_add_explicit(&g_hrp.sleeping, 1, memory_order_seq_cst);
-                    while (!atomic_load_explicit(&g_hrp.active, memory_order_seq_cst) &&
+                    while (!atomic_load_explicit(&g_hrp.stop, memory_order_seq_cst) &&
+                           !atomic_load_explicit(&g_hrp.active, memory_order_seq_cst) &&
                            atomic_load_explicit(&g_hrp.gen, memory_order_seq_cst) == seen) {
                         pthread_cond_wait(&g_hrp.cv, &g_hrp.mu);
                     }
@@ -630,10 +664,16 @@ static void *rt_hr_worker(void *arg) {
     return NULL;
 }
 
-/* Starts the helpers once (best effort: fewer threads only cost speed). */
+/* Starts the cleanly-joined helper pool once (best effort: fewer threads only cost speed). */
 static void rt_hr_pool_start(int W, long avail_cpus) {
     if (g_hrp.started) return;
     g_hrp.started = true;
+    g_hrp.n = 0;
+    atomic_store_explicit(&g_hrp.stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.active, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.gen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.done, 0, memory_order_relaxed);
     const char *v = getenv("ALIEN_ML_DIST_HOSTRED_THREADS");
     int def_want = 7;
     long nproc = avail_cpus > 0 ? avail_cpus : sysconf(_SC_NPROCESSORS_ONLN);
@@ -643,14 +683,47 @@ static void rt_hr_pool_start(int W, long avail_cpus) {
         if (per_rank > 7) per_rank = 7;
         def_want = (int)per_rank;
     }
-    int want = v && *v ? atoi(v) : def_want;
-    if (want < 0) want = 0;
-    if (want > RT_HR_MAX_THREADS) want = RT_HR_MAX_THREADS;
+    int want = def_want;
+    if (v && *v) {
+        char *end = NULL;
+        long pv = strtol(v, &end, 10);
+        if (end != v && *end == '\0') {
+            if (pv < 0) want = 0;
+            else if (pv > RT_HR_MAX_THREADS) want = RT_HR_MAX_THREADS;
+            else want = (int)pv;
+        }
+    }
     for (int i = 0; i < want; ++i) {
         if (pthread_create(&g_hrp.tid[i], NULL, rt_hr_worker, (void *)(intptr_t)i) != 0) break;
-        pthread_detach(g_hrp.tid[i]);
         g_hrp.n = i + 1;
     }
+}
+
+/* Stops and joins all host-reduce helper threads (zero detached threads on daemon/FFI teardown). */
+static void rt_hr_pool_destroy(void) {
+    if (!g_hrp.started) return;
+    pthread_mutex_lock(&g_hrp.mu);
+    atomic_store_explicit(&g_hrp.stop, 1, memory_order_seq_cst);
+    pthread_cond_broadcast(&g_hrp.cv);
+    pthread_mutex_unlock(&g_hrp.mu);
+    for (int i = 0; i < g_hrp.n; ++i) pthread_join(g_hrp.tid[i], NULL);
+    g_hrp.n = 0;
+    g_hrp.started = false;
+    atomic_store_explicit(&g_hrp.stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.active, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.gen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hrp.done, 0, memory_order_relaxed);
+}
+
+/* Process-shutdown teardown for all remaining host-reduce channels and helper threads. */
+static void rt_hr_cleanup_all(RtState *st) {
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        if (g_hr[i].state != RT_HR_NONE || g_hr[i].map) {
+            rt_hr_free(g_hr[i].st ? g_hr[i].st : st, &g_hr[i]);
+        }
+    }
+    rt_hr_pool_destroy();
 }
 
 /* Marks a collective running (helpers spin; condvar broadcast only when helpers actually slept). */
@@ -676,7 +749,12 @@ static void rt_hr_par_reduce(RtHrChan *c, uint64_t j, bool bf16, float scale, si
     g_hrp.e0 = e0;
     g_hrp.e1 = e1;
     atomic_store_explicit(&g_hrp.done, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_hrp.gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_hrp.gen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_hrp.sleeping, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&g_hrp.mu);
+        pthread_cond_broadcast(&g_hrp.cv);
+        pthread_mutex_unlock(&g_hrp.mu);
+    }
     size_t a, b;
     rt_hr_part(0, &a, &b);
     if (b > a) rt_hr_reduce(c, j, bf16, scale, a, b);
