@@ -1988,6 +1988,64 @@ test("wave24b: protocol predicates reject non-integers/strings/BigInt/Symbol & h
   eq(new Uint8Array(mem.buffer, 64, 4)[3], 4, "written bytes land in grown buffer");
   env.host.destroy();
 });
+test("wave25c: unreachable node, zero-id AMEF, ModalHistory.dispose, GestureController.drop/epoch, live() kind-9 & dispatch() containment", async () => {
+  // 1. Valid 1-node patch passes, adding unreachable node #2 fails with AmInvalid("0")
+  const okPatch = { reset: true, viewEpoch: 1, frameSeq: 1, ops: [{ op: 1, id: 1, kind: 1 }, { op: 2, id: 1 }] };
+  ok(R.prepare(okPatch, R.emptyShadow()).sh.root === 1, "baseline 1-node patch must pass");
+  const badPatch = { reset: true, viewEpoch: 1, frameSeq: 1, ops: [{ op: 1, id: 1, kind: 1 }, { op: 1, id: 2, kind: 4 }, { op: 2, id: 1 }] };
+  let threw = false;
+  try { R.prepare(badPatch, R.emptyShadow()); } catch (e) { threw = e instanceof P.AmInvalid && e.message === "0"; }
+  ok(threw, "prepare must reject unreachable node");
+  // 2. Zero effect ID rejected by decodeAmef() with tag "id"
+  const amef = new Uint8Array(24);
+  const dv = new DataView(amef.buffer);
+  dv.setUint32(0, P.AM.AM_MAGIC_AMEF, true); dv.setUint16(4, 1, true); dv.setUint16(6, 0, true);
+  dv.setUint32(8, 1, true); dv.setUint32(12, 1, true);
+  dv.setUint32(16, 0, true); amef[20] = 3; amef[21] = 0; dv.setUint16(22, 0, true);
+  let amefThrew = false;
+  try { P.decodeAmef(amef); } catch (e) { amefThrew = e instanceof P.AmInvalid && e.message === "id"; }
+  ok(amefThrew, "decodeAmef must reject effect id 0");
+  // 3. ModalHistory.dispose neutralizes owned active modal state
+  let st = { amModal: true, amBase: false, hostId: "h25", markerSeq: 1 };
+  const hist = { get state() { return st; }, replaceState(s) { st = s; }, pushState(s) { st = s; }, back() {} };
+  const mh = new R.ModalHistory(hist, "h25", () => 1, () => {});
+  mh.active = 1; mh.dispose();
+  ok(st.amModal === false && st.amBase === true && mh.active === 0, "ModalHistory.dispose must neutralize marker");
+  // 4. GestureController.drop clears timer, session ledger, amG/els; tap timer respects epoch pin
+  let cleared = 0, ledOff = 0, tapSent = 0, ep = 1, tapCb = null;
+  const gc = new G.GestureController(
+    { mount: null, bound: () => 1, epoch: () => ep, emitDirect: () => { tapSent++; }, gesture: (_i, _k, on) => { if (!on) ledOff++; } },
+    { now: () => 0, timers: { setTimeout: (fn) => { tapCb = fn; return 77; }, clearTimeout: (t) => { if (t === 77) cleared++; } } });
+  gc.click({ type: "pointerup", clientX: 5, clientY: 5 }, 5);
+  ep = 2; tapCb();
+  ok(tapSent === 0, "single-tap timer must not fire after epoch advances");
+  gc.taps.set(9, { timer: 77 });
+  gc.sess.set(9, { kind: 16, timer: 77 });
+  const amG = new Map([[1, {}]]);
+  const el = { amG, remove() {} };
+  gc.els.add(el);
+  const recFake = Object.create(R.Reconciler.prototype);
+  recFake.gestures = gc; recFake.measurer = null; recFake.els = new Map([[9, { el }]]);
+  recFake.drop(9, { el });
+  ok(cleared === 2 && ledOff === 1 && !gc.taps.has(9) && !gc.sess.has(9) && amG.size === 0 && !gc.els.has(el), "Reconciler.drop must wire gestures.drop and clear ledger");
+  // 5. Host live() verifies kind-9 codeEpoch & dispatch() completes sync throw / async rejection with -26
+  const hFake = Object.create(H.AlienWebHost.prototype);
+  hFake.state = "READY"; hFake.call = () => 7;
+  ok(hFake.live({ kind: 9, arg3: 7 }) === true && hFake.live({ kind: 9, arg3: 6 }) === false, "live() must enforce kind-9 codeEpoch");
+  const doneCalls = [];
+  const amef2 = new Uint8Array(32);
+  const dv2 = new DataView(amef2.buffer);
+  dv2.setUint32(0, P.AM.AM_MAGIC_AMEF, true); dv2.setUint16(4, 1, true); dv2.setUint16(6, 0, true);
+  dv2.setUint32(8, 7, true); dv2.setUint32(12, 2, true);
+  dv2.setUint32(16, 1, true); amef2[20] = 1; amef2[21] = 0; dv2.setUint16(22, 0, true);
+  dv2.setUint32(24, 2, true); amef2[28] = 3; amef2[29] = 0; dv2.setUint16(30, 0, true);
+  hFake.fifo = [{ key: "k", bytes: amef2 }];
+  hFake.effects = { 1: () => { throw new Error("boom"); }, 3: () => Promise.reject(new Error("rej")) };
+  hFake.complete = (id, _e, st2) => { doneCalls.push([id, st2]); };
+  hFake.dispatch(null);
+  await Promise.resolve(); await Promise.resolve();
+  ok(doneCalls.length === 2 && doneCalls[0][0] === 1 && doneCalls[0][1] === -26 && doneCalls[1][0] === 2 && doneCalls[1][1] === -26, "dispatch must complete throwing & rejecting effects with -26");
+});
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;
   for (const f of CORE) {
