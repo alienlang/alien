@@ -61,6 +61,25 @@
 (def- must-reject ((p sc/Program) (bs str)) -> bool
   (not (null (au/audit-x64-coff p bs))))
 
+;; True when any error string in `errs` contains substring `sub`.
+(def- any-err-has-p ((errs (list str)) (sub str)) -> bool
+  (cond ((null errs) nil)
+        ((s/contains (car errs) sub) t)
+        (t (any-err-has-p (cdr errs) sub))))
+
+;; Assert `audit-x64-coff p bs` rejects `bs` with an error containing `sub`.
+(def- must-reject-with ((p sc/Program) (bs str) (sub str)) -> bool
+  (any-err-has-p (au/audit-x64-coff p bs) sub))
+
+;; Pad byte list `xs` with `0x90` (NOP) up to total length `n`.
+(def- pad-nops ((xs (list i64)) (n i64)) -> str
+  (let ((rem (fx- n (len xs))))
+    (mk-bs (append xs (repeat-byte 144 rem nil)) (strbuf-new n))))
+
+;; Repeat byte `b` `k` times.
+(def- repeat-byte ((b i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (repeat-byte b (fx- k 1) (cons b acc))))
+
 ;; Emit COFF for `p` and verify `audit-x64-coff` passes cleanly.
 (def- check-positive-prog ((p sc/Program)) -> bool
   (match (ex64/emit-x64-coff p)
@@ -277,8 +296,136 @@
                            (ok-m7 (must-reject p m-eh))
                            ;; M8: Writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`)
                            (m-wx (patch-bytes bs 59 (mk-bs (list 224) (strbuf-new 1))))
-                           (ok-m8 (must-reject p m-wx)))
-                      (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8))))))))))))))
+                           (ok-m8 (must-reject p m-wx))
+                           ;; M9..M12: Forged [r12]/[rax] writes, unguarded div/idiv, stray back-edges, vucomis* EFLAGS clobber
+                           (h-err (t-hardening-mutants p bs obj ins-proc ri-p))
+                           (ok-hard (equal h-err "")))
+                      (if (not ok-hard) (error (cat "hardening mutant failed: " h-err))
+                        (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard)))))))))))))))
+
+;; Find first instruction matching `pred` in `insns` starting at index `i`.
+(def- find-insn-idx ((insns (list dec/DecInsn)) (i i64) (pred (fn (dec/DecInsn) bool))) -> i64
+  (cond ((fx>= i (len insns)) -1)
+        ((funcall pred (nth i insns)) i)
+        (t (find-insn-idx insns (fx+ i 1) pred))))
+
+;; Patch `rem` back-edges (`E9 FB FF FF FF` = 5-byte `jmp -5`) over non-RIP/non-branch/non-ret spans.
+(def- patch-many-back-edges ((bs str) (obj cd/CoffDecObj) (insns (list dec/DecInsn))
+                             (i i64) (min-i i64) (rem i64)) -> str
+  (if (or (fx<= rem 0) (fx< i min-i)) bs
+    (let ((span (take-clean-span insns i min-i 5 0)))
+      (if (fx< (car span) 0)
+        (patch-many-back-edges bs obj insns (fx- i 1) min-i rem)
+        (let* ((start-i (car span))
+               (tot-len (cdr span))
+               (off (dec/decinsn-off (nth start-i insns)))
+               (j5 (cat (mk-bs (list 233) (strbuf-new 1))
+                        (cat (pack-u32 -5) (pad-nops nil (fx- tot-len 5)))))
+               (bs1 (patch-text bs obj off j5)))
+          (patch-many-back-edges bs1 obj insns (fx- start-i 1) min-i (fx- rem 1)))))))
+
+;; Collect a clean contiguous span ending at `i` (down to `min-i`) of byte length `>= need`, returning `(start-i . bytes)`.
+(def- take-clean-span ((insns (list dec/DecInsn)) (i i64) (min-i i64) (need i64) (acc i64)) -> (pair i64 i64)
+  (if (fx< i min-i) (cons -1 0)
+    (let* ((ins (nth i insns))
+           (op (dec/decinsn-op ins))
+           (is-rip (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2)))
+           (ok (and (not is-rip) (not (fx= op (dec/OP-JMP))) (not (fx= op (dec/OP-JCC)))
+                    (not (fx= op (dec/OP-RET))))))
+      (if (not ok) (cons -1 0)
+        (let ((a1 (fx+ acc (dec/decinsn-len ins))))
+          (if (fx>= a1 need) (cons i a1) (take-clean-span insns (fx- i 1) min-i need a1)))))))
+
+;; Collect forward clean contiguous span starting at `i` (< `lim`) of byte length `>= need`, returning total bytes or `-1`.
+(def- fwd-clean-bytes ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64) (acc i64)) -> i64
+  (if (fx>= i lim) -1
+    (let* ((ins (nth i insns))
+           (op (dec/decinsn-op ins))
+           (is-rip (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2))))
+      (if (or is-rip (fx= op (dec/OP-RET))) -1
+        (let ((a1 (fx+ acc (dec/decinsn-len ins))))
+          (if (fx>= a1 need) a1 (fwd-clean-bytes insns (fx+ i 1) lim need a1)))))))
+
+;; Find an `OP-ALU` instruction followed by a clean `>= 6`-byte span for 6-byte `jp rel32`.
+(def- find-alu-before-patchable ((insns (list dec/DecInsn)) (i i64) (lim i64)) -> i64
+  (if (fx>= (fx+ i 1) lim) -1
+    (let ((a (nth i insns)))
+      (if (and (fx= (dec/decinsn-op a) (dec/OP-ALU)) (not (dec/decinsn-has-mem a))
+               (fx>= (fwd-clean-bytes insns (fx+ i 1) lim 6 0) 6))
+        i
+        (find-alu-before-patchable insns (fx+ i 1) lim)))))
+
+;; Test Phase 3 security hardening mutants against `audit-x64-coff`:
+;; M9a: forged `[r12]` (`const in`) write rejected
+;; M9b: forged write through unauthorized base register `[rax]` rejected
+;; M10a/b: unguarded `div` and unguarded `idiv` rejected
+;; M11: stray back-edges exceeding IR loop count bound rejected
+;; M12: `vucomis*` EFLAGS clobber before `jp` parity branch rejected
+(def- t-hardening-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj)
+                           (ins-proc (list dec/DecInsn)) (ri-p i64)) -> str
+  (let* ((text (cd/coffdecobj-text obj))
+         ;; M9a: Flip first `mov reg, [r12+...]` (opcode 0x8B) into `mov [r12+...], reg` (opcode 0x89)
+         (i-r12 (find-insn-idx ins-proc 29
+                  (lambda ((ins dec/DecInsn)) -> bool
+                    (and (fx= (dec/decinsn-op ins) (dec/OP-MOV)) (dec/decinsn-has-mem ins)
+                         (not (dec/decinsn-mem-write ins)) (fx= (dec/decinsn-mem-base ins) 12)
+                         (fx= (dec/decinsn-width ins) 8)))))
+         (ok-m9a
+           (if (fx< i-r12 0) nil
+             (let* ((ins (nth i-r12 ins-proc))
+                    (off (dec/decinsn-off ins))
+                    ;; REX byte is at `off`, opcode `0x8B` is at `off + 1` -> flip to `0x89`!
+                    (m-r12 (patch-text bs obj (fx+ off 1) (mk-bs (list 137) (strbuf-new 1)))))
+               (and (fx= (byte text (fx+ off 1)) 139)
+                    (must-reject-with p m-r12 "unauthorized/unknown base reg 12")))))
+         ;; Find a safe body instruction of length >= 2 (not a branch/mem/ret) for M9b/M10a/M10b
+         (i-body (find-insn-idx ins-proc 32
+                   (lambda ((ins dec/DecInsn)) -> bool
+                     (and (fx>= (dec/decinsn-len ins) 2) (not (dec/decinsn-has-mem ins))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-JMP)))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-JCC)))
+                          (not (fx= (dec/decinsn-op ins) (dec/OP-RET)))))))
+         ;; M9b: Forged write through unauthorized base register `[rax]` (`89 00` = `mov [rax], eax`)
+         (ok-m9b
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-rax (patch-text bs obj (dec/decinsn-off ins)
+                                       (pad-nops (list 137 0) (dec/decinsn-len ins)))))
+               (must-reject-with p m-rax "unauthorized/unknown base reg 0"))))
+         ;; M10a: Unguarded `div ecx` (`F7 F1`)
+         (ok-m10a
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-div (patch-text bs obj (dec/decinsn-off ins)
+                                       (pad-nops (list 247 241) (dec/decinsn-len ins)))))
+               (must-reject-with p m-div "div missing dominating"))))
+         ;; M10b: Unguarded `idiv ecx` (`F7 F9`)
+         (ok-m10b
+           (if (fx< i-body 0) nil
+             (let* ((ins (nth i-body ins-proc))
+                    (m-idiv (patch-text bs obj (dec/decinsn-off ins)
+                                        (pad-nops (list 247 249) (dec/decinsn-len ins)))))
+               (must-reject-with p m-idiv "idiv missing dominating"))))
+         ;; M11: Stray back-edges exceeding IR loop count bound (`proc-max-back-edges`)
+         (m-be (patch-many-back-edges bs obj ins-proc (fx- (len ins-proc) 22) 32 24))
+         (ok-m11 (must-reject-with p m-be "exceeds IR loop bound"))
+         ;; M12: 6-byte `jp +0` (`0F 8A 00 00 00 00`) immediately after an EFLAGS-clobbering `OP-ALU` instruction
+         (i-alu (find-alu-before-patchable ins-proc 29 (fx- (len ins-proc) 21)))
+         (ok-m12
+           (if (fx< i-alu 0) nil
+             (let* ((nxt (nth (fx+ i-alu 1) ins-proc))
+                    (tot (fwd-clean-bytes ins-proc (fx+ i-alu 1) (fx- (len ins-proc) 21) 6 0))
+                    (jp6 (cat (mk-bs (list 15 138 0 0 0 0) (strbuf-new 6)) (pad-nops nil (fx- tot 6))))
+                    (m-jp (patch-text bs obj (dec/decinsn-off nxt) jp6)))
+               (must-reject-with p m-jp "vucomis* parity branch EFLAGS clobbered")))))
+    (cond
+      ((not ok-m9a) "M9a")
+      ((not ok-m9b) "M9b")
+      ((not ok-m10a) "M10a")
+      ((not ok-m10b) "M10b")
+      ((not ok-m11) "M11")
+      ((not ok-m12) "M12")
+      (t ""))))
 
 ;; Helper for M5b: test ELF `-5` double-bias on a `REL32_1` relocation (or verify `-4` on W3 if zero `REL32_1` emitted).
 (def- t-mutant-rel32-1 ((p sc/Program)) -> bool
