@@ -7,7 +7,7 @@
 (module ml.recsys_serve_plan
   (import str :as strx)
   (import ml.bin_codec :as bc)
-  (import ml.recsys :as rec)
+  (import ml.recsys_dlrm_cfg :as rec)
   (export plan-emit plan-concat2-reduce index-param-refs compile-dlrm-plan-spec-impl pref f32-hex-token
           plan-linear-epi plan-mlp-epi-loop quant-dense-names compile-dlrm-engine-plan-spec-impl col-slice-line
           plan-row-softmax plan-dcn-cross legalize-plan lg-subst const-refs rev-onto member-str hstu-jagged-plan

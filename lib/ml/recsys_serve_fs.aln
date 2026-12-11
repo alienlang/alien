@@ -1,0 +1,137 @@
+;;; lib/ml/recsys_serve_fs.aln -- Minimal POSIX path, stat, env, and exec helpers for RecSys serving.
+;;;
+;;; Replaces the full lib/sh.aln import in live serving binaries with just the 10 tiny primitives
+;;; needed for daemon launching, bundle path resolution, and session-dir cleanup.
+
+(module ml.recsys_serve_fs
+  (export path-join basename getenv file-p exec-p sys-which abs-path mkdir-p rm-rf exec-cmd)
+
+  ;; Scans s[i..n) for a NUL byte.
+  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (has-nul-p s (fx+ i 1) n))))
+
+  ;; Joins directory a and child b with a single '/'.
+  (def path-join ((a str) (b str)) -> str
+    (cond
+      ((fx= (len a) 0) b)
+      ((fx= (len b) 0) a)
+      ((fx= (byte b 0) 47) b)
+      ((fx= (byte a (fx- (len a) 1)) 47) (cat a b))
+      (t (cat a "/" b))))
+
+  ;; Finds the last '/' index in s[0..i], or -1 if absent.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Strips trailing '/' characters while preserving root "/".
+  (def- strip-trail-slash ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 47))
+        (strip-trail-slash (sub s 0 (fx- n 1)))
+        s)))
+
+  ;; Returns the final path component of p.
+  (def basename ((p str)) -> str
+    (let* ((s (strip-trail-slash p))
+           (idx (last-slash s (fx- (len s) 1))))
+      (if (fx< idx 0) s (sub s (fx+ idx 1) (len s)))))
+
+  ;; Returns t iff p exists and is a regular file (S_IFREG).
+  (def file-p ((p (? str))) -> bool !fs-ro
+    (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
+      (let ((st (sys-stat p)))
+        (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+      nil))
+
+  ;; Returns t iff p exists, is not a directory, and has an execute bit set.
+  (def exec-p ((p (? str))) -> bool !fs-ro
+    (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
+      (let ((st (sys-stat p)))
+        (and (not (null st))
+             (not (fx= (fxand (nth 2 st) 61440) 16384))
+             (not (fx= (fxand (nth 2 st) 73) 0))))
+      nil))
+
+  ;; Probes standard system bin directories for an executable named name.
+  (def- probe-bins ((name str) (dirs (list str))) -> (? str) !fs-ro
+    (if (null dirs)
+      nil
+      (let ((cand (path-join (car dirs) name)))
+        (if (and (file-p cand) (exec-p cand)) cand (probe-bins name (cdr dirs))))))
+
+  ;; Resolves a bare command name in /usr/bin, /bin, or /usr/local/bin.
+  (def sys-which ((name (? str))) -> (? str) !fs-ro
+    (if (and (stringp name) (fx> (len name) 0) (not (has-nul-p name 0 (len name)))
+             (fx< (last-slash name (fx- (len name) 1)) 0))
+      (probe-bins name (list "/usr/bin" "/bin" "/usr/local/bin"))
+      nil))
+
+  ;; Finds prefix "NAME=" in NUL-delimited /usr/bin/env -0 output.
+  (def- find-env-val ((buf str) (pos i64) (n i64) (pfx str) (plen i64)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let ((nul (find-nul buf pos n)))
+        (if (and (fx>= (fx- nul pos) plen) (string-eq-at buf pos pfx))
+          (sub buf (fx+ pos plen) nul)
+          (find-env-val buf (fx+ nul 1) n pfx plen)))))
+
+  ;; Returns index of next NUL byte in buf[i..n), or n.
+  (def- find-nul ((buf str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte buf i) 0) i)
+      (t (find-nul buf (fx+ i 1) n))))
+
+  ;; Reads environment variable name, returning nil when unset.
+  (def getenv ((name (? str))) -> (? str) !exec
+    (if (and (stringp name) (fx> (len name) 0) (not (has-nul-p name 0 (len name))))
+      (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+        (if (fx= (car ex) 0)
+          (let ((pfx (cat name "=")))
+            (find-env-val (cadr ex) 0 (len (cadr ex)) pfx (len pfx)))
+          nil))
+      nil))
+
+  ;; Resolves p to an absolute path by prepending the current working directory if relative.
+  (def abs-path ((p str)) -> (? str) !fs-ro
+    (cond
+      ((or (fx= (len p) 0) (has-nul-p p 0 (len p))) nil)
+      ((fx= (byte p 0) 47) p)
+      (t (let ((wd (sys-getcwd)))
+           (if (stringp wd) (path-join wd p) nil)))))
+
+  ;; Creates directory p and any missing parents via sys-mkdir.
+  (def mkdir-p ((p (? str))) -> bool !fs
+    (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
+      (mkdir-p-rec (strip-trail-slash p))
+      nil))
+
+  ;; Recursively ensures parent directories exist before creating p.
+  (def- mkdir-p-rec ((p str)) -> bool !fs
+    (let ((st (sys-stat p)))
+      (if (not (null st))
+        (fx= (fxand (nth 2 st) 61440) 16384)
+        (let ((idx (last-slash p (fx- (len p) 1))))
+          (if (fx> idx 0) (mkdir-p-rec (sub p 0 idx)) t)
+          (sys-mkdir p)
+          (let ((st2 (sys-stat p)))
+            (and (not (null st2)) (fx= (fxand (nth 2 st2) 61440) 16384)))))))
+
+  ;; Removes a temporary session directory safely via rm -rf --.
+  (def rm-rf ((p (? str))) -> bool (!fs-ro !exec)
+    (if (or (not (stringp p)) (fx= (len p) 0) (has-nul-p p 0 (len p))
+            (equal p "/") (equal p ".") (equal p ".."))
+      nil
+      (fx= (car (sys-exec (list "rm" "-rf" "--" p) "")) 0)))
+
+  ;; Executes argv with optional stdin and returns #(exit-code stdout stderr).
+  (def exec-cmd ((argv (list str)) (stdin (? str))) -> (vec any) !exec
+    (let* ((in-s (if (null stdin) "" stdin))
+           (ex (sys-exec argv in-s)))
+      (vec (car ex) (cadr ex) (nth 2 ex)))))
