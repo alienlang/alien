@@ -20,6 +20,8 @@ import {
   ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge,
 } from './desktop_media_bridge.mjs';
 import { DesktopFsBridge } from './desktop_fs_bridge.mjs';
+import { AlienFsSyncBridge, SYNC_ATTACK_KINDS } from './desktop_fs_sync_bridge.mjs';
+import { mountFsLabPanel } from './desktop_fs_lab_ui.mjs';
 import { AlienVaultBridge, mountAlienKeyPanel } from './desktop_vault_bridge.mjs';
 import {
   qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls,
@@ -35,6 +37,7 @@ export {
   WasmDesktopKernel, PresentationGate, mountRecoveryControls,
   ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel,
   V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel,
+  SYNC_ATTACK_KINDS, AlienFsSyncBridge, mountFsLabPanel,
 };
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
@@ -83,6 +86,7 @@ export class DesktopHostShim {
     this.manifest = opts.manifest || null; this.workers = new Map(); this.workerMeta = new Map();
     this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
     this.alienVault = new AlienVaultBridge({ manifest: this.manifest });
+    this.fsSync = new AlienFsSyncBridge({ manifest: this.manifest });
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -127,7 +131,10 @@ export class DesktopHostShim {
   tickHost() {
     if (this.halted) return { ok: false, code: 'ERR_STATE' };
     const now = this._nextHostNowMs();
-    return this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
+    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
+    // Keep live kernel watchdog_ms synced while browser is responsive (zero weakening of the 1000 ms stall fence).
+    if (r?.ok && this.fsMode === 'live' && !this.locked && !this.framedRo && !this.halted) this._afs('shim:inspector', 'afs_telemetry', {});
+    return r;
   }
   startTickTimer(intervalMs = 1000) {
     if (this._tickTimer !== null) return;
@@ -176,7 +183,8 @@ export class DesktopHostShim {
   toggleTelemetryHud() { this.telemetryVisible = !this.telemetryVisible; const snap = this.getTelemetrySnapshot(); this._emitTelemetry(); return snap; }
 
   _stopMediaAndAudio() {
-    this.#authorityGen++; this.authEpoch++; this.worklet.beginRetire(); if (this.alienVault) this.alienVault.setAuthEpoch(this.authEpoch);
+    this.#authorityGen++; this.authEpoch++; this.worklet.beginRetire();
+    if (this.alienVault) this.alienVault.setAuthEpoch(this.authEpoch); if (this.fsSync) this.fsSync.setAuthEpoch(this.authEpoch);
     if (this.audioWorkletNode) { try { this.audioWorkletNode.port.postMessage({ type: 'stop' }); this.audioWorkletNode.disconnect(); } catch (_) {} this.audioWorkletNode = null; }
     if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
     for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
@@ -191,7 +199,8 @@ export class DesktopHostShim {
   }
   teardownMediaAndWorkers() {
     this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
-    this.savedWindowGeoms.clear(); this._stopMediaAndAudio(); this._pendingBoots.clear(); if (this.alienVault) this.alienVault.onLockFence();
+    this.savedWindowGeoms.clear(); this._stopMediaAndAudio(); this._pendingBoots.clear();
+    if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence();
     for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
     this.workers.clear(); this.workerMeta.clear();
     if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
@@ -271,7 +280,7 @@ export class DesktopHostShim {
   // Every v9 fence synchronously drops cached live FS rows and retires BOTH rendered FS surfaces AND framebuffer pixels.
   _onKernelFence(reason, gen) {
     this._liveRows = null; this._liveSpaces = null; this._fsArm = null;
-    if (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak' || reason === 'quarantine') { this._hideDrawers(); if (this.alienVault) this.alienVault.onLockFence(); }
+    if (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak' || reason === 'quarantine') { this._hideDrawers(); if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence(); }
     if (this.fsMode === 'live' && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak')) this.locked = true;
     if (this.onUiFenceClear) this.onUiFenceClear(reason, gen);
     if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'kernel_lock' || reason === 'quarantine')) {
@@ -392,6 +401,8 @@ export class DesktopHostShim {
         if (frameClass === 'neutral' && rep.latched === true && rep.lock_state === 1) {
           if (this.gate.installAuthority(authorityGen, 'ordinary', [...this.gate.requiredIndicators])) {
             this.locked = false; this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
+            // Sync watchdog_ms on unlock via read-only ui_inspect (zero gesture minted; guarded).
+            if (this.fsMode === 'live') this._guardKernel(() => this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]));
             this._notifyStatus('Unlocked'); this._emitTelemetry();
             if (this._staleFsSurfaces) queueMicrotask(() => this._retireFsSurfaces());
           }
@@ -851,16 +862,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const btnCamera = byId('btn-camera'), btnStats = byId('btn-stats-hud'), hudEl = byId('telemetry-hud');
     if (!canvas) return;
     const framedRo = detectFramedRo(window);
-    const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel'), vaultPanel = byId('alien-key-panel');
+    const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel'), vaultPanel = byId('alien-key-panel'), fsLabPanel = byId('fs-lab-panel');
     const syncPanelBtn = (id, open) => { const b = byId(id); if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false'); };
     const getDims = () => computeStageDims(window, stage);
     const getView = () => measureLiveView(window, document, canvas, stage);
+    let fsLabCtrl = null;
     let hideDrawersImpl = () => {
-      if (attackPanel) attackPanel.hidden = true;
-      if (v16Panel) v16Panel.hidden = true;
-      if (vaultPanel) vaultPanel.hidden = true;
-      syncPanelBtn('btn-attack-lab', false);
-      syncPanelBtn('btn-browser-v16', false);
+      if (attackPanel) attackPanel.hidden = true; if (v16Panel) v16Panel.hidden = true; if (vaultPanel) vaultPanel.hidden = true; if (fsLabPanel) fsLabPanel.hidden = true;
+      if (fsLabCtrl) fsLabCtrl.cleanup();
+      syncPanelBtn('btn-attack-lab', false); syncPanelBtn('btn-browser-v16', false); syncPanelBtn('btn-alien-key', false); syncPanelBtn('btn-fs-lab', false);
     };
     try {
       const d0 = getDims();
@@ -873,6 +883,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           framedRo, canvas, measureView: getView, measureStageDims: getDims,
           fsMode: params.get('fs') === 'fixture' ? 'demo_fixture' : 'live',
           onHideDrawers: () => hideDrawersImpl(),
+          onUiFenceClear: (reason) => { if (fsLabCtrl) fsLabCtrl.onFence(reason); },
           onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
           onCameraChange: (live) => { if (btnCamera) { btnCamera.textContent = live ? 'Stop Cam' : 'Camera'; btnCamera.classList.toggle('ctrl-btn-live', Boolean(live)); } },
           onTelemetryChange: (snap) => {
@@ -896,7 +907,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           });
         }
       }
-      shim.startTickTimer(500);
+      shim.startTickTimer(250);
       shim.input.measureView(getView());
       if (isLoopbackHostname(window.location.hostname)) {
         const handle = {
@@ -911,9 +922,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
           getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
           getBrowserV16State: () => shim.browserV16.getState(), getAlienVaultState: () => shim.alienVault.getRedactedSnapshot(),
+          getFsSyncState: () => shim.fsSync.getState(),
         };
         if (params.get('test_harness') === '1') {
-          shim.alienVault.testHarness = true; handle.getAlienVault = () => shim.alienVault;
+          shim.alienVault.testHarness = true; shim.fsSync.testHarness = true; handle.getAlienVault = () => shim.alienVault; handle.getFsSync = () => shim.fsSync;
           handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
           handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
           handle.haltTrap = (reason) => shim.haltTrap(reason);
@@ -926,7 +938,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-unlock', () => { if (!passInput) return; const pass = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(pass); if (r?.ok) { try { passInput.blur(); } catch (_) {} } else if (statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`; });
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
-      let attackMounted = false, v16Mounted = false, vaultMounted = false;
+      let attackMounted = false, v16Mounted = false, vaultMounted = false, fsLabMounted = false;
       const syncDockedLayout = (recompose = true) => {
         const d = getDims();
         if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
@@ -935,9 +947,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         shim.input.measureView(getView());
       };
       hideDrawersImpl = () => {
-        const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden) || (vaultPanel && !vaultPanel.hidden));
-        if (attackPanel) attackPanel.hidden = true; if (v16Panel) v16Panel.hidden = true; if (vaultPanel) vaultPanel.hidden = true;
-        syncPanelBtn('btn-attack-lab', false); syncPanelBtn('btn-browser-v16', false); syncPanelBtn('btn-alien-key', false);
+        const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden) || (vaultPanel && !vaultPanel.hidden) || (fsLabPanel && !fsLabPanel.hidden));
+        if (attackPanel) attackPanel.hidden = true; if (v16Panel) v16Panel.hidden = true; if (vaultPanel) vaultPanel.hidden = true; if (fsLabPanel) fsLabPanel.hidden = true;
+        if (fsLabCtrl) fsLabCtrl.cleanup();
+        syncPanelBtn('btn-attack-lab', false); syncPanelBtn('btn-browser-v16', false); syncPanelBtn('btn-alien-key', false); syncPanelBtn('btn-fs-lab', false);
         if (wasOpen && shim._scheduleViewportSync) shim._scheduleViewportSync();
       };
       const toggleDrawer = (panel, btnId, appEp, mountOnce) => {
@@ -946,10 +959,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (appEp && !shim.appWindows.has(appEp)) shim.launchApp(appEp);
         mountOnce();
         const open = panel.hidden;
-        for (const [p, b] of [[attackPanel, 'btn-attack-lab'], [v16Panel, 'btn-browser-v16'], [vaultPanel, 'btn-alien-key']]) {
-          if (p && p !== panel && open) { p.hidden = true; syncPanelBtn(b, false); }
+        for (const [p, b] of [[attackPanel, 'btn-attack-lab'], [v16Panel, 'btn-browser-v16'], [vaultPanel, 'btn-alien-key'], [fsLabPanel, 'btn-fs-lab']]) {
+          if (p && p !== panel && open) { p.hidden = true; syncPanelBtn(b, false); if (p === fsLabPanel && fsLabCtrl) fsLabCtrl.onFence('drawer_hide'); }
         }
-        panel.hidden = !open; syncPanelBtn(btnId, open); syncDockedLayout(true);
+        panel.hidden = !open; syncPanelBtn(btnId, open);
+        if (panel === fsLabPanel && fsLabCtrl) { if (open) fsLabCtrl.refresh(); else fsLabCtrl.onFence('drawer_hide'); }
+        syncDockedLayout(true);
       };
       bindTrusted('btn-attack-lab', () => toggleDrawer(attackPanel, 'btn-attack-lab', 'sec-inspector', () => {
         if (!attackMounted) { mountAttackLabPanel(attackPanel, shim, { onClose: () => { syncPanelBtn('btn-attack-lab', false); syncDockedLayout(true); } }); attackMounted = true; }
@@ -959,6 +974,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }));
       bindTrusted('btn-alien-key', () => toggleDrawer(vaultPanel, 'btn-alien-key', '', () => {
         if (!vaultMounted) { mountAlienKeyPanel(vaultPanel, shim, shim.alienVault, { onClose: () => { syncPanelBtn('btn-alien-key', false); syncDockedLayout(true); } }); vaultMounted = true; }
+      }));
+      bindTrusted('btn-fs-lab', () => toggleDrawer(fsLabPanel, 'btn-fs-lab', 'alien-files', () => {
+        if (!fsLabMounted) { fsLabCtrl = mountFsLabPanel(fsLabPanel, shim, shim.fsSync, { onClose: () => { syncPanelBtn('btn-fs-lab', false); syncDockedLayout(true); } }); fsLabMounted = true; }
       }));
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
