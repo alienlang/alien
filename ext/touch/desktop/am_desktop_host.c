@@ -196,6 +196,9 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
                 uint16_t ncpy = (op.str_len < AM_DESKTOP_MAX_TEXT - 1U)
                                     ? (uint16_t)op.str_len
                                     : (uint16_t)(AM_DESKTOP_MAX_TEXT - 1U);
+                if (ncpy < op.str_len) {
+                    while (ncpy > 0U && (op.str[ncpy] & 0xC0U) == 0x80U) ncpy--;
+                }
                 if (ncpy > 0U) am_memcpy(n->text, op.str, ncpy);
                 n->text[ncpy] = '\0';
                 n->text_len = ncpy;
@@ -598,13 +601,17 @@ static int dispatch_single_event(AmDesktopHost *h, const AmEvRec *rec, uint32_t 
 
 int am_desktop_host_send_viewport(AmDesktopHost *h, int32_t w_q4, int32_t h_q4, uint32_t scale_q4) {
     if (h == NULL || h->app == NULL || h->health != AM_DESKTOP_OK) return AM_ERR_INVALID;
+    if (w_q4 <= 0 || w_q4 > AM_Q4_COORD_MAX || h_q4 <= 0 || h_q4 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
     AmEvRec rec;
     am_memset(&rec, 0, sizeof(rec));
     rec.kind = AM_EV_VIEWPORT;
     rec.arg0 = (int64_t)((scale_q4 == 0U) ? 16U : scale_q4);
+    rec.arg1 = w_q4;
     rec.arg1_u = (uint32_t)w_q4;
     rec.arg2 = h_q4;
+    rec.arg3 = 0;
     rec.arg3_u = 0U;
+    rec.arg4 = 0;
     rec.arg4_u = 0U;
     rec.aux_seq = h->measure_env_gen;
     return dispatch_single_event(h, &rec, am_app_committed_view_epoch(h->app));
@@ -624,6 +631,7 @@ int am_desktop_host_send_tap(AmDesktopHost *h, uint32_t node_id, uint32_t handle
     rec.target_node_id = node_id;
     rec.handler_id = handler_id;
     rec.timestamp_ms = ts_ms;
+    rec.arg3 = am_u32_to_i32(view_epoch);
     rec.arg3_u = view_epoch;
     return dispatch_single_event(h, &rec, view_epoch);
 }
