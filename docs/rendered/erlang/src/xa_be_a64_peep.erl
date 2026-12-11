@@ -752,6 +752,7 @@ xa_be_a64_peep_post_loop_ex(Xs, RefM, FlagM, BackM, X16OkP, CopyM, Acc, Chg) ->
                                 (al_nth(1, Ins) < 31) andalso
                                 (al_nth(2, Ins) < 31) andalso
                                 (not (al_nth(1, Ins) =:= 29)) andalso
+                                (not (al_nth(1, Ins) =:= 9)) andalso
                                 (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
                                 al_truthy(begin
                                     Fmo = case xa_be_a64_peep_fold_mov_op(al_nth(1, Ins), al_nth(2, Ins), Ins1) of
@@ -5351,7 +5352,7 @@ xa_be_a64_ev_defs_loop(Hr, Hs, V, Afn, Bound, Acc, Bind, Claimed, Pass) ->
             end,
             Dsa = case ((D0 =:= nil orelse D0 =:= []) orelse
                 al_truthy(xa_be_a64_ev_call_op_p(Op)) orelse
-                (not (Src =:= nil orelse Src =:= [])) orelse
+                (not al_null(xa_be_a64_ev_copy_src(Ins))) orelse
                 (Pass =:= 1)) of
                 true -> nil;
                 false ->
@@ -5449,7 +5450,8 @@ xa_be_a64_ev_dup_anchors(V, Own, Afn, J, N, M) ->
                     E = xa_be_a64_ev_same_run(Own, J, N, O),
                     Ins = xa_be_a64_ev_air_ins(Afn, al_at(O, 0), al_at(O, 1)),
                     Ds = case ((Ins =:= nil orelse Ins =:= []) orelse
-                        al_truthy(xa_be_a64_ev_term_p(Afn, al_at(O, 0), al_at(O, 1)))) of
+                        al_truthy(xa_be_a64_ev_term_p(Afn, al_at(O, 0), al_at(O, 1))) orelse
+                        (not al_null(xa_be_a64_ev_copy_src(Ins)))) of
                         true -> nil;
                         false -> xa_air_inst_dsts(Ins)
                     end,

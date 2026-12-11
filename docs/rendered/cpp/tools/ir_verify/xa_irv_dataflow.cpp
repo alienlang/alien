@@ -4684,6 +4684,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else {
         return nullptr;
       }
+    } else if ((op == int64_t{1}) &&
+      (al_nth(int64_t{1}, ins) == tr) &&
+      al_is_int(al_nth(int64_t{2}, ins)) &&
+      (!(al_nth(int64_t{2}, ins) == int64_t{5}))) {
+      return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), al_nth(int64_t{2}, ins));
     } else if (xav_fx_slot_skip_p(ins, tr)) {
       return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr);
     } else {
@@ -4733,7 +4738,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if ((tr < int64_t{0}) || (tr == int64_t{5}) || (!((kill_m & xav_bitm(tr)) == int64_t{0}))) {
         return nullptr;
       } else {
-        return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{1}), tr);
+        const auto prev = al_at(imap, al_fx_sub(k, int64_t{1}));
+        if ((al_head(prev) == int64_t{25}) &&
+          (al_nth(int64_t{1}, prev) == tr) &&
+          (al_fx_sub(k, int64_t{2}) >= s)) {
+          const auto r2 = al_nth(int64_t{2}, prev);
+          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), tr);
+          if (!al_is_null(s1)) {
+            return s1;
+          } else if (al_is_int(r2) && (!(r2 == int64_t{5}))) {
+            return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), r2);
+          } else {
+            return nullptr;
+          }
+        } else {
+          return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{1}), tr);
+        }
       }
     }
   }

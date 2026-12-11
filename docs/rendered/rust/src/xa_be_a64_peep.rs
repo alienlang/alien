@@ -755,6 +755,7 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             (nth(1, ins) < 31) &&
             (nth(2, ins) < 31) &&
             (!(nth(1, ins) == 29)) &&
+            (!(nth(1, ins) == 9)) &&
             (!(nth(1, ins) == nth(2, ins))) &&
             al_truthy(&({
                 let fmo = al_or(
@@ -4878,7 +4879,10 @@ pub fn xa_be_a64_ev_defs_loop(hr: Val, hs: Val, v: Val, afn: Val, bound: Val, ac
         let jr = (if al_truthy(&(c0)) { xa_be_a64_ev_run_of(hs, j0) } else { None });
         let j = (if al_truthy(&(alias_p)) { -1 } else { (if (!al_truthy(&(c0))) { j0 } else { (if jr.is_none() { -1 } else { xa_be_a64_ev_last_free(v, nth(1, jr), nth(2, jr), claimed) }) }) });
         let src = (if al_truthy(&(alias_p)) { xa_be_a64_ev_copy_src(ins) } else { None });
-        let dsa = if (d0.is_none() || al_truthy(&(xa_be_a64_ev_call_op_p(op))) || (!src.is_none()) || (pass == 1)) {
+        let dsa = if (d0.is_none() ||
+                al_truthy(&(xa_be_a64_ev_call_op_p(op))) ||
+                (!xa_be_a64_ev_copy_src(ins).is_none()) ||
+                (pass == 1)) {
             None
         } else {
             {
@@ -4934,7 +4938,9 @@ pub fn xa_be_a64_ev_dup_anchors(v: Val, own: Val, afn: Val, j: Val, n: Val, m: V
         if (al_truthy(&(xa_be_a64_ev_dup_p(o))) && (al_at(o, 3) > 0)) {
             let e = xa_be_a64_ev_same_run(own, j, n, o);
             let ins = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1));
-            let ds = if (ins.is_none() || al_truthy(&(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1))))) {
+            let ds = if (ins.is_none() ||
+                    al_truthy(&(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1)))) ||
+                    (!xa_be_a64_ev_copy_src(ins).is_none())) {
                 None
             } else {
                 xa_air_inst_dsts(ins)

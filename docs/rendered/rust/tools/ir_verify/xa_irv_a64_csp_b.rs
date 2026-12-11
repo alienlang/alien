@@ -437,7 +437,23 @@ fn xav_a64_csp_arg_ren(as_: Val, ps: Vec<Val>, acc: Vec<Val>, ax: Vec<Val>, uniq
                 }
             }
         } else {
-            acc
+            if (pairp(head(as_)) &&
+                    al_eq(head(head(as_)), sym("i")) &&
+                    pairp(tail(head(as_))) &&
+                    al_truthy(&(fixnump(head(tail(head(as_))))))) {
+                {
+                    let al = al_at(ax, 3);
+                    let tp = xav_a64_csp_root(al, head(head(ps)), 16);
+                    let sl = al_map_get_or(al_at(ax, 6), head(head(ps)), -1);
+                    if (!(sl == -1)) {
+                        cons(cons(sl, cons(cons(sym("k"), head(tail(head(as_)))), cons(sym("v"), tp))), acc)
+                    } else {
+                        acc
+                    }
+                }
+            } else {
+                acc
+            }
         }, ax, uniq)
     }
 }

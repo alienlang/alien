@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression for Blocker 1: stack-spilled & callee-saved call.clo fast+slow paths (AArch64 x9 guard + x64 xstr_ retarget).
+(def make-adder ((k i64)) -> any
+  (lambda ((x i64)) -> i64 (fx+ x k)))
+
+(def make-8arg ((k i64)) -> any
+  (lambda (a b c d e f g h) (fx+ k (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h))))))))))
+
+(def make-4arg ((k i64)) -> any
+  (lambda (a b c d) (fx+ k (fx+ a (fx+ b (fx+ c d))))))
+
+(def call-spilled (f1 f2 f3 x)
+  (let* ((a (cat "prefix-" (str x)))
+         (b (cat a "-mid-"))
+         (c (cat b "tail-"))
+         (d (cat c "end"))
+         (r1 (funcall f1 x))
+         (r2 (funcall f2 x 1 2 3 4 5 6 7))
+         (r3 (funcall f3 x 10 20 30)))
+    (list (len d) r1 r2 r3)))
+
+(def call2 (f a b) (funcall f a b))
+(def call1 (f a) (funcall f a))
+
+(def main () (!io !try)
+  (let* ((f1 (make-adder 100))
+         (f8 (make-8arg 1000))
+         (f4 (make-4arg 500))
+         (res (call-spilled f1 f8 f4 7))
+         (r0 (funcall (lambda () 42)))
+         (t1 (xa-try (lambda () (call2 f1 1 2))))
+         (t2 (xa-try (lambda () (call1 123 1)))))
+    (print (list res r0 (vec-ref t1 0) (vec-ref t2 0)))))
+
+(main)

@@ -428,7 +428,21 @@ xav_a64_csp_arg_ren(As, Ps, Acc, Ax, Uniq) ->
                                 false -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], Acc0)]
                             end
                         end;
-                    false -> Acc
+                    false ->
+                        case (al_pairp(al_car(As)) andalso
+                            (al_car(al_car(As)) =:= i) andalso
+                            al_pairp(al_cdr(al_car(As))) andalso
+                            al_truthy(fixnump(al_car(al_cdr(al_car(As)))))) of
+                            true ->
+                                Al_1 = al_at(Ax, 3),
+                                Tp_1 = xav_a64_csp_root(Al_1, al_car(al_car(Ps)), 16),
+                                Sl_1 = al_map_get_or(al_at(Ax, 6), al_car(al_car(Ps)), -1),
+                                case (not (Sl_1 =:= -1)) of
+                                    true -> al_cons([Sl_1 | [al_cons(k, al_car(al_cdr(al_car(As)))) | al_cons(v, Tp_1)]], Acc);
+                                    false -> Acc
+                                end;
+                            false -> Acc
+                        end
                 end,
                 Ax,
                 Uniq

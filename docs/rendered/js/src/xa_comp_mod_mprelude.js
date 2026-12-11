@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 219 fns, 0 structs | 38 effectful]
+// [Alien pure view (js) | 220 fns, 0 structs | 39 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3565,12 +3565,9 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, facts, ipra, acc) {
   }
 }
 
-/**
- * Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
- * stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
- */
+/** Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output. */
 /** @caps (!jit !io !try) */
-function xaDumpAirMirSexpCore(forms, m4bP, o2) {
+function xaDumpAirMirSexpChunks(forms, m4bP, o2) {
   const cmod0 = (
     al_truthy(m4bP)
       ? xaAirPrepCmodOpts(forms, "all", true, null, true, o2, null, null, true)
@@ -3598,44 +3595,53 @@ function xaDumpAirMirSexpCore(forms, m4bP, o2) {
   );
   const smir = xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, facts, (al_truthy(productionP) ? xaBeX64IpraInit(lfuncs, nhr) : null), cons("(\n", null));
   const modeStr = (al_truthy(m4bP) ? (al_truthy(o2) ? "\"air-m4b-o2\"" : "\"air-m4b\"") : (al_truthy(o2) ? "\"air-o2\"" : "\"air\""));
-  return xaCat5(
-    xaCat5("(", xaBeX64MirDumpRoot(), " ", modeStr, ("\n" + sh)),
+  return [
+    xaCat5("(", xaBeX64MirDumpRoot(), " ", modeStr, "\n"),
+    sh,
     "\n",
     sl,
     "\n",
-    xaCat3(smir, xaBeX64MirDumpRtAir(lmod), ")\n")
+    smir,
+    xaBeX64MirDumpRtAir(lmod),
+    ")\n"
+  ];
+}
+
+/** Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string. */
+/** @caps (!jit !io !try) */
+function xaDumpAirMirSexpCore(forms, m4bP, o2) {
+  const cs = xaDumpAirMirSexpChunks(forms, m4bP, o2);
+  return xaCat5(
+    xaCat3(nth(0n, cs), nth(1n, cs), nth(2n, cs)),
+    nth(3n, cs),
+    nth(4n, cs),
+    nth(5n, cs),
+    (nth(6n, cs) + nth(7n, cs))
   );
 }
 
 /** Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`). */
 /** @caps (!fs-rw !jit !io !try) */
 function xaDumpAirMirTo(forms, outPath) {
-  const src = xaDumpAirMirSexpCore(forms, null, null);
-  const _ = writeFile(outPath, src);
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, null, null));
 }
 
 /** Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing. */
 /** @caps (!fs-rw !jit !io !try) */
 function xaDumpAirMirO2To(forms, outPath) {
-  const src = xaDumpAirMirSexpCore(forms, null, true);
-  const _ = writeFile(outPath, src);
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, null, true));
 }
 
 /** Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks. */
 /** @caps (!fs-rw !jit !io !try) */
 function xaDumpAirM4bMirTo(forms, outPath) {
-  const src = xaDumpAirMirSexpCore(forms, true, null);
-  const _ = writeFile(outPath, src);
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, true, null));
 }
 
 /** Dump the shaken M4b -O2 path for independent production AIR/MIR checks. */
 /** @caps (!fs-rw !jit !io !try) */
 function xaDumpAirM4bMirO2To(forms, outPath) {
-  const _ = writeFile(outPath, xaDumpAirMirSexpCore(forms, true, true));
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, true, true));
 }
 
 /** Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression. */
