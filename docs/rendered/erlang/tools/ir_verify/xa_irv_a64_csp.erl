@@ -3968,7 +3968,8 @@ xav_a64_csp_mid_ren(St, V, J, Bid, Ax) ->
         false -> St
     end.
 
-%% Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+%% Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+%% `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 % local
 % -spec xav_a64_csp_run_blk(list(), integer(), integer(), list(), list(), list(), map(), integer()) -> list().
 xav_a64_csp_run_blk(V, J, E, St, Cx, Ax, Bstart, S) ->
@@ -3983,12 +3984,13 @@ xav_a64_csp_run_blk(V, J, E, St, Cx, Ax, Bstart, S) ->
             case ((Bid >= 0) andalso (al_car(Ins) =:= csneg)) of
                 true ->
                     St1 = xav_a64_csp_step(St, Ins, J, Cx),
-                    St2 = xav_a64_csp_rename_chain(
-                        St1,
-                        xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
-                        al_at(Ax, 8)
-                    ),
-                    xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, St2, Cx, Ax, Bstart, S);
+                    Ch = xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
+                    St2 = xav_a64_csp_rename_chain(St1, Ch, al_at(Ax, 8)),
+                    St3 = case (is_list(Ch) andalso Ch =/= []) of
+                        true -> xav_a64_csp_bad_sel_clob_ins(St1, St2, al_at(V, al_wrap((J - 1))), Ch, al_at(Ax, 8));
+                        false -> St2
+                    end,
+                    xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, St3, Cx, Ax, Bstart, S);
                 false ->
                     St1_1 = case (Bid >= 0) of
                         true -> xav_a64_csp_mid_ren(St, V, J, Bid, Ax);

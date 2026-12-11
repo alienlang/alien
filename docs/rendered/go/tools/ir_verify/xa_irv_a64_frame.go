@@ -1183,7 +1183,7 @@ func xavA64CdStpPreP(ins []any) bool {
 
 // Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 // for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-func xavA64CheckStore(ins []any, st []any, strictP bool, fnName string, idx int64, inPat bool) string {
+func xavA64CheckStore(ins []any, st []any, strictP bool, fnName string, idx int64, inPat bool, rawMvP bool) string {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
@@ -1258,6 +1258,8 @@ func xavA64CheckStore(ins []any, st []any, strictP bool, fnName string, idx int6
 					ehi := alWrap((boff + hi))
 					if ((!(base == 28)) && (elo < 232) && (ehi > 216)) {
 						return alCat(fnName, "@", alStr(idx), ": forbidden MV count/marker store through non-x28 TC copy [x28 + ", alStr(elo), "]")
+					} else if (alTruthy(rawMvP) && (!(base == 28)) && (elo < 264) && (ehi > 216)) {
+						return alCat(fnName, "@", alStr(idx), ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + ", alStr(elo), "]")
 					} else if ((elo < 232) && (ehi > 216) && (!(alEq(op, alSym("str-x")) || alEq(op, alSym("stur-x"))))) {
 						return alCat(fnName, "@", alStr(idx), ": forbidden non-qword-GPR store to MV count/marker [x28 + ", alStr(elo), "]")
 					} else if (!(alTruthy(xavA64TcStoreSpanOkP(elo, ehi, strictP)))) {

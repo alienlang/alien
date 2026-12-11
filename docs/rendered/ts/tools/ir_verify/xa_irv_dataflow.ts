@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4195,6 +4195,8 @@ export function xavA64UbndAluVal(op: string, ins: readonly unknown[], sub0: bigi
         (imms < immr) &&
         (al_wrap((al_wrap((64n - immr)) + al_wrap((imms + 1n)))) <= 31n))) {
         return al_wrap((al_wrap((al_wrap((al_wrap((1n << (al_wrap((imms + 1n)) & 63n))) - 1n)) << (al_wrap((64n - immr)) & 63n))) + 1n));
+      } else if ((sub > 0n)) {
+        return sub0;
       } else {
         return 0n;
       }
@@ -4241,6 +4243,122 @@ export function xavA64UbndAluVal(op: string, ins: readonly unknown[], sub0: bigi
     default:
     {
       return 0n;
+    }
+  }
+}
+
+/**
+ * Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+ * alignment bitmask stored under key `100` via bitwise `and`.
+ */
+export function xavA64HpPreMerge(a: XaiIntIntMap, b: XaiIntIntMap): XaiIntIntMap {
+  if (al_eq(a, b)) {
+    return a;
+  } else if (((al_len(a) === 0n) || (al_len(b) === 0n))) {
+    return new Map();
+  } else {
+    const a8 = (al_map_get_or(a, 100n, 0n) & al_map_get_or(b, 100n, 0n));
+    const m0 = al_map_fold(((acc: XaiIntIntMap, k: bigint, v: bigint): XaiIntIntMap => {
+      if (((k < 31n) && b.has(k) && (v === (b.get(k) ?? null)))) {
+        return mapPut(acc, k, v);
+      } else {
+        return acc;
+      }
+    }), new Map(), a);
+    if ((a8 === 0n)) {
+      return m0;
+    } else {
+      return mapPut(m0, 100n, a8);
+    }
+  }
+}
+
+/**
+ * Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+ * non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+ */
+export function xavA64HpPreStep(ins: readonly unknown[], hpPre: XaiIntIntMap, consts: XaiIntIntMap, ubnds: XaiIntIntMap, um: bigint, wmask: bigint): XaiIntIntMap {
+  if ((!((wmask & (xavBit(27n) | xavBit(26n))) === 0n))) {
+    return new Map();
+  } else {
+    const op = head(ins);
+    const hp0 = (
+      (al_len(hpPre) === 0n)
+        ? hpPre
+        : al_map_fold(((acc: XaiIntIntMap, k: bigint, _v: any): XaiIntIntMap => {
+          if (((k < 31n) && (!((wmask & xavBit(k)) === 0n)))) {
+            return mapDel(acc, k);
+          } else {
+            return acc;
+          }
+        }), hpPre, hpPre)
+    );
+    const a8In = al_map_get_or(hpPre, 100n, 0n);
+    const a80 = (a8In & (wmask ^ 2147483647n));
+    const rd = ((pairp(tail(ins)) && al_truthy(fixnump(xavI1(ins)))) ? xavI1(ins) : -1n);
+    const a8Gen = (((rd < 0n) || (rd >= 31n)) ? 0n : ((al_eq(op, sym("and-bm")) && al_equal(xavI3(ins), 61n) && al_equal(xavI4(ins), 60n)) ? xavBit(rd) : ((al_eq(op, sym("ubfm")) &&
+      al_truthy(fixnump(xavI3(ins))) &&
+      al_truthy(fixnump(xavI4(ins))) &&
+      (xavI3(ins) >= 33n) &&
+      (xavI3(ins) <= 61n) &&
+      (xavI3(ins) === al_wrap((xavI4(ins) + 1n)))) ? xavBit(rd) : ((al_eq(op, sym("mov-rr")) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      (xavI2(ins) < 31n) &&
+      (!((a8In & xavBit(xavI2(ins))) === 0n))) ? xavBit(rd) : (((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      (xavI2(ins) < 31n) &&
+      (!((a8In & xavBit(xavI2(ins))) === 0n)) &&
+      ((xavI3(ins) & 7n) === 0n)) ? xavBit(rd) : (((al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      (xavI2(ins) < 31n) &&
+      (!((a8In & xavBit(xavI2(ins))) === 0n))) ? xavBit(rd) : 0n))))));
+    const a81 = (a80 | a8Gen);
+    const hp1 = ((!(a81 === 0n)) ? mapPut(hp0, 100n, a81) : (hp0.has(100n) ? mapDel(hp0, 100n) : hp0));
+    if (((rd < 0n) || (rd >= 31n))) {
+      return hp1;
+    } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && (xavI2(ins) === 27n))) {
+      const d = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
+      if (((d > 0n) && ((d & 7n) === 0n) && (d <= 1073741824n))) {
+        return mapPut(hp1, rd, d);
+      } else {
+        return hp1;
+      }
+    } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+      (xavI2(ins) < 31n) &&
+      hpPre.has(xavI2(ins)))) {
+      const b = (hpPre.get(xavI2(ins)) ?? null);
+      const d = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
+      if (((b > 0n) &&
+        ((b & 7n) === 0n) &&
+        (d > 0n) &&
+        ((d & 7n) === 0n) &&
+        (al_wrap((b + d)) <= 1073741824n))) {
+        return mapPut(hp1, rd, al_wrap((b + d)));
+      } else {
+        return hp1;
+      }
+    } else if (((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) && (xavI2(ins) === 27n))) {
+      const rm = xavI3(ins);
+      if (consts.has(rm)) {
+        const c = (consts.get(rm) ?? null);
+        if (((c > 0n) && (c <= 1073741824n) && ((c & 7n) === 0n))) {
+          return mapPut(hp1, rd, c);
+        } else {
+          return hp1;
+        }
+      } else if (((rm < 31n) &&
+        (!((um & xavBit(rm)) === 0n)) &&
+        (!((a8In & xavBit(rm)) === 0n)) &&
+        al_truthy((() => {
+          const u = ((ubnds.get(rm) ?? null) & 2147483647n);
+          return (al_bool((u > 0n)) && al_bool((u <= 1073741824n)));
+        })()))) {
+        return mapPut(hp1, rd, -1n);
+      } else {
+        return hp1;
+      }
+    } else {
+      return hp1;
     }
   }
 }
