@@ -34,7 +34,15 @@
     "(def adl-u8 ((st i64) (v u8-vec) (off i64) (n i64)) -> i64 (adler32-update st v off n))\n"
     "(def adl-cmb ((a1 i64) (a2 i64) (n2 i64)) -> i64 (adler32-combine a1 a2 n2))\n"
     "(def u8-rd ((v u8-vec) (o i64)) -> i64 (+ (u8-vec-u16-at v o) (+ (u8-vec-u32-at v o) (u8-vec-u56-at v o))))\n"
-    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"))
+    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"
+    "(def u8-find-first ((v u8-vec)) -> i64 (requires (>= (u8-vec-len v) 1)) (u8-vec-find v (u8-vec-ref v 0) 0))\n"
+    "(def shadow-int-f32 ((x int) (y i64)) -> f32-vec (let (((x i64) (+ y 1))) (f32-vec-make 1 x)))\n"
+    "(def u64-alu-pack ((a int) (b int)) -> (list any)\n"
+    "  (list (u64 a) (u64->i64 a) (u64+ a b) (u64- a b) (u64* a b) (u64-mulhi a b)\n"
+    "        (u64-add-carry a b) (u64-sub-borrow a b) (u64-and a b) (u64-or a b) (u64-xor a b)\n"
+    "        (u64-not a) (u64-shl a b) (u64-shr a b) (u64-sar a b) (u64-rotl a b) (u64-rotr a b)\n"
+    "        (u64-bswap a) (u64= a b) (u64< a b) (u64<= a b) (u64> a b) (u64>= a b)))\n"
+    "(def u64-div-rem ((a int) (b int)) -> (list int) (list (u64-div a b) (u64-rem a b)))\n"))
 
 ;; Runtime word model of `rt_b_fxmulhi` and its proof of exact agreement with the prelude's `aFxMulHiInt`.
 (def- xal-st-bytes-fxmulhi-thms () -> str
@@ -160,13 +168,44 @@
     "    BytesTest.aU8VecFill (.u8vec [1, 2]) (.int 2) (.int 0) (.str \"x\") = .err \"not-num\" ∧\n"
     "    BytesTest.u8_rd (.u8vec [1, 0, 0, 0, 0, 0, 0]) (.int 0) = .int 3 ∧\n"
     "    BytesTest.u8_wr (.u8vec [10, 20, 30, 40, 50, 60, 70, 80]) = .u8vec [255, 255, 10, 20, 30, 40, 170, 170] := by\n"
+    "  model_decide\n"
+    "theorem st_u8_find_wrap :\n"
+    "    BytesTest.aU8VecFindTyped [256] (BytesTest.aU8VecRefTyped [256] 0) 0 = 0 ∧\n"
+    "    BytesTest.aU8VecFind (.u8vec [256, 513]) (.int 1) (.int 0) = .int 1 ∧\n"
+    "    BytesTest.aU8VecFind (.u8vec [256, 513]) (.int 0) (.int 0) = .int 0 := by\n"
+    "  model_decide\n"
+    "theorem st_shadow_int_f32 :\n"
+    "    BytesTest.aF32VecLenTyped (BytesTest.shadow_int_f32_typed 18446744073709551616 41) = 1 := by\n"
+    "  simp [BytesTest.shadow_int_f32_typed]\n"
+    "theorem st_u8_find_first_univ (v : List Int) (h : BytesTest.aU8VecLenTyped v ≥ 1) :\n"
+    "    BytesTest.u8_find_first_typed v h = 0 := by\n"
+    "  cases v with\n"
+    "  | nil => simp [BytesTest.aU8VecLenTyped] at h\n"
+    "  | cons x xs => simp [BytesTest.u8_find_first_typed]\n"
+    "theorem st_u64_alu_exact :\n"
+    "    BytesTest.u64_alu_pack (.int (-1)) (.int 1) = BytesTest.aList [\n"
+    "      .int 18446744073709551615, .int (-1), .int 0, .int 18446744073709551614,\n"
+    "      .int 18446744073709551615, .int 0, .int 1, .int 0,\n"
+    "      .int 1, .int 18446744073709551615, .int 18446744073709551614,\n"
+    "      .int 0, .int 18446744073709551614, .int 9223372036854775807,\n"
+    "      .int 18446744073709551615, .int 18446744073709551615, .int 18446744073709551615,\n"
+    "      .int 18446744073709551615, .nil, .nil, .nil, BytesTest.aTrue, BytesTest.aTrue] ∧\n"
+    "    BytesTest.u64_div_rem (.int (-1)) (.int 10) = BytesTest.aList [.int 1844674407370955161, .int 5] ∧\n"
+    "    BytesTest.aU64Div (.int 1) (.int 18446744073709551616) = .err \"div0\" ∧\n"
+    "    BytesTest.aU64Rem (.int 1) (.int 0) = .err \"div0\" ∧\n"
+    "    BytesTest.aU64Shl (.int 1) (.int (-1)) = .int 9223372036854775808 ∧\n"
+    "    BytesTest.aU64Sar (.int 9223372036854775808) (.int 63) = .int 18446744073709551615 ∧\n"
+    "    BytesTest.aU64MulHi (.int (-1)) (.int (-1)) = .int 18446744073709551614 ∧\n"
+    "    BytesTest.aU64Bswap (.int 81985529216486895) = .int 17279655951921914625 ∧\n"
+    "    BytesTest.aU64Add (.str \"x\") (.int 1) = .err \"not-num\" := by\n"
     "  model_decide\n"))
 
 ;; Theorem names of the suite, each followed by a `#print axioms` audit line.
 (def- xal-st-bytes-thm-names () -> (list str)
   (list "st_fxmulhi_runtime_word" "st_fxmulhi_typed" "st_fxmulhi_values" "st_bytes_loads" "st_bytes_load_reject"
         "st_byte_index" "st_sub_bytes" "st_nonutf8_text" "st_nonutf8_sym" "st_strbuf_pack" "st_strbuf_words"
-        "st_strbuf_caps" "st_bytes_ctors" "st_checksums_exact" "st_u8_vec_r1_exact"))
+        "st_strbuf_caps" "st_bytes_ctors" "st_checksums_exact" "st_u8_vec_r1_exact" "st_u8_find_wrap"
+        "st_shadow_int_f32" "st_u8_find_first_univ" "st_u64_alu_exact"))
 
 ;; Renders the `#print axioms` audit block for the suite's theorems.
 (def- xal-st-bytes-axiom-lines ((names (list str)) (acc (list str))) -> str
