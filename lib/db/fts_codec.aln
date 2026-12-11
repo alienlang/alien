@@ -412,7 +412,14 @@
       (dec-ht-insert s pos end t0 nt nd prev-s prev-e tsb toff poff pacc pcount
         hth htt mask h (fxand (fx+ slot 1) mask))))
 
-  ;; Decode all nt terms and their posting lists, enforcing strictly increasing term order.
+  ;; True iff s[i..end) contains no ASCII uppercase letters A..Z (AFTS terms are canonically lowercased).
+  (def- term-no-upper-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) nil)
+      (t (term-no-upper-p s (fx+ i 1) end))))
+
+  ;; Decode all nt sorted terms, their posting lists, and populate the open-addressing term hash table.
   (def- dec-all-terms ((s str) (pos i64) (end i64) (t0 i64) (nt i64) (nd i64)
                        (prev-s i64) (prev-e i64)
                        (tsb !strbuf) (toff !i32-vec) (poff !i32-vec) (pacc (list i64)) (pcount i64)
@@ -427,8 +434,10 @@
          (let* ((tlen (car lpr))
                 (tstart (cdr lpr)))
            (cond
-             ((or (fx< tlen 0) (fx> tlen (fx- end tstart)))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: truncated term")))
+             ((or (fx<= tlen 0) (fx> tlen (fx- end tstart)))
+              (res/Err (dbt/DbErrCorruptCkpt "afts: empty or truncated term")))
+             ((not (term-no-upper-p s tstart (fx+ tstart tlen)))
+              (res/Err (dbt/DbErrCorruptCkpt "afts: non-canonical uppercase byte in term")))
              ((and (fx> t0 0)
                    (not (fx< (slice-cmp s prev-s prev-e s tstart (fx+ tstart tlen)) 0)))
               (res/Err (dbt/DbErrCorruptCkpt "afts: terms not strictly increasing")))
@@ -439,7 +448,8 @@
                   ((res/Ok dfpr)
                    (let ((df (car dfpr))
                          (pstart (cdr dfpr)))
-                     (if (or (fx< df 0) (fx> df nd) (fx> df (fx- end pstart)))
+                     (if (or (fx< df 0) (fx> df nd) (fx> df (fx- end pstart))
+                             (fx> df (fx- 33554432 pcount)))
                        (res/Err (dbt/DbErrCorruptCkpt "afts: invalid term df"))
                        (match (dec-term-posts s pstart end df nd t 0 pacc)
                          ((res/Err e) (res/Err e))

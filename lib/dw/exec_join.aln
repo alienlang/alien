@@ -612,18 +612,40 @@
                  (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
                                   (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc))))))))))))
 
+  ;; Verify every key column index in ks[i..n) is within [0, row-len) for row.
+  (def- keys-in-bounds-p ((ks (pvec i64)) (i i64) (n i64) (rlen i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (pvec-ref ks i))) (or (fx< c 0) (fx>= c rlen))) nil)
+      (t (keys-in-bounds-p ks (fx+ i 1) n rlen))))
+
+  ;; Verify every row in rows has valid column indices for ks.
+  (def- rows-keys-ok-p ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64)) -> bool
+    (cond
+      ((null rows) t)
+      ((keys-in-bounds-p ks 0 nk (pvec-len (car rows))) (rows-keys-ok-p (cdr rows) ks nk))
+      (t nil)))
+
   ;; Execute general 5-kind HashJoin over row lists with candidate-pair step metering.
-  ;; Fails closed if residual_on is supplied on JoinNullAwareAnti (correlated NOT IN deferred).
+  ;; Fails closed on key count mismatch, OOB key index, or residual_on with JoinNullAwareAnti.
   (def dw-exec-hash-join-rows ((kind p/DwJoinKind) (cfg s/DwExecConfig)
                                (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
                                (r-ncols i64) (lks (pvec i64)) (rks (pvec i64))
                                (resid (? p/DwPred))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (and (not (null resid)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
-      (res/Err (s/DwErrUnsupported "residual_on on JoinNullAwareAnti not supported"))
-      (let* ((rhs-empty (null rrows))
-             (built (build-right-map rrows rks (make-map) nil)))
-        (probe-left-loop kind lrows rrows lks rks (car built) rhs-empty (cdr built) r-ncols resid
-                         0 (s/dwexecconfig-max-steps cfg) nil))))
+    (let ((nlk (pvec-len lks))
+          (nrk (pvec-len rks)))
+      (cond
+        ((not (fx= nlk nrk))
+         (res/Err (s/DwErrInvalidArg "hash join key column count mismatch")))
+        ((or (not (rows-keys-ok-p lrows lks nlk)) (not (rows-keys-ok-p rrows rks nrk)))
+         (res/Err (s/DwErrInvalidArg "hash join key column index out of bounds")))
+        ((and (not (null resid)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
+         (res/Err (s/DwErrUnsupported "residual_on on JoinNullAwareAnti not supported")))
+        (t
+         (let* ((rhs-empty (null rrows))
+                (built (build-right-map rrows rks (make-map) nil)))
+           (probe-left-loop kind lrows rrows lks rks (car built) rhs-empty (cdr built) r-ncols resid
+                            0 (s/dwexecconfig-max-steps cfg) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Complete ASOF JOIN (Pure Balanced AVL Tree for Per-Cutoff Availability Sweep)
@@ -1315,7 +1337,7 @@
                ((o2 !f32-vec) (f32-vec-set o1 (fx+ ob 1) (f32-vec-ref last-feat (fx+ fb 1))))
                ((o3 !f32-vec) (f32-vec-set o2 (fx+ ob 2) (f32-vec-ref last-feat (fx+ fb 2))))
                ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3)
-                                           (f64* (f64 (fx- lt (fx+ (q6chunkctx-base-ts ctx) rts-u))) 1e-6))))
+                                           (f64* (f64 (- lt (+ (q6chunkctx-base-ts ctx) rts-u))) 1e-6))))
           (q6-lb-step32 ctx (fx+ li 1) lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
         (q6-lb-step32 ctx (fx+ li 1) lt ei prev-et matched last-ts last-feat out))))
 
@@ -1378,7 +1400,7 @@
                ((o1 !f32-vec) (f32-vec-set out ob (f32-vec-ref last-feat fb)))
                ((o2 !f32-vec) (f32-vec-set o1 (fx+ ob 1) (f32-vec-ref last-feat (fx+ fb 1))))
                ((o3 !f32-vec) (f32-vec-set o2 (fx+ ob 2) (f32-vec-ref last-feat (fx+ fb 2))))
-               ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3) (f64* (f64 (fx- lt ets-u)) 1e-6))))
+               ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3) (f64* (f64 (- lt ets-u)) 1e-6))))
           (q6-lb-step ctx (fx+ li 1) lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
         (q6-lb-step ctx (fx+ li 1) lt ei prev-et matched last-ts last-feat out))))
 
