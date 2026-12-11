@@ -47,6 +47,8 @@
 ;;; every non-zero policy digest, and the release history keeps schema_epoch constant per device class and boot Spaces
 ;;; constant per kind and device class. Every input file is read once.
 
+(export xa-cli-main)
+
 (import str :as s)
 (import sh :as sh)
 (import result :as res)

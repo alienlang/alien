@@ -42,21 +42,40 @@
         ((not (mapp (cdr dec))) (cons nil (cat what ": root must be a JSON object")))
         (t (cons t (cdr dec))))))
 
+  ;; True when key is present in map m with a non-nil, non-JSON-null value.
+  (def- present-nonnull-p ((m any) (key str)) -> bool
+    (and (mapp m) (has m key)
+         (let ((v (get m key))) (and (not (null v)) (not (j/json-null-p v))))))
+
   ;; Lowercased string at key, or "" when absent or not a string.
   (def- jstr-lc ((m any) (key str)) -> str
     (if (mapp m) (string-downcase (j/jget-str m key "")) ""))
 
-  ;; Fixnum at key in m, or dflt when absent, non-integer or a BigInt.
-  (def- jint ((m any) (key str) (dflt i64)) -> i64
-    (as-fix (j/jget-int m key dflt) dflt))
+  ;; Fixnum at key in m, dflt when absent or JSON null, or -1 when present with a non-fixnum value.
+  (def- jint-strict ((m any) (key str) (dflt i64)) -> i64
+    (if (not (present-nonnull-p m key))
+      dflt
+      (let ((v (get m key))) (if (fixnump v) v -1))))
 
-  ;; Integer at key in m, falling back to the nested text_config, else dflt.
+  ;; Integer at key in m, falling back to the nested text_config; returns -1 for non-fixnum values.
   (def- cfg-int ((m any) (key str) (dflt i64)) -> i64
-    (let (((v any) (j/jget-int m key nil)))
-      (if (fixnump v)
-        v
+    (if (present-nonnull-p m key)
+      (let ((v (get m key))) (if (fixnump v) v -1))
+      (let (((tc any) (j/jget-map m "text_config" nil)))
+        (if (null tc) dflt (jint-strict tc key dflt)))))
+
+  ;; Boolean at key in m, falling back to text_config, else dflt.
+  (def- cfg-bool ((m any) (key str) (dflt bool)) -> bool
+    (if (present-nonnull-p m key)
+      (j/jget-bool m key dflt)
+      (let (((tc any) (j/jget-map m "text_config" nil)))
+        (if (null tc) dflt (j/jget-bool tc key dflt)))))
+
+  ;; True when key is present and non-null in m or in its nested text_config map.
+  (def- cfg-present-p ((m any) (key str)) -> bool
+    (or (present-nonnull-p m key)
         (let (((tc any) (j/jget-map m "text_config" nil)))
-          (if (null tc) dflt (jint tc key dflt))))))
+          (and (not (null tc)) (present-nonnull-p tc key)))))
 
   ;; Narrows a JSON number to a fixnum, or dflt for BigInts, floats and non-numbers.
   (def- as-fix ((v any) (dflt i64)) -> i64
@@ -108,12 +127,14 @@
   ;; Weight and quantization format
   ;; ---------------------------------------------------------------------------
 
-  ;; Format of an AWQ / GPTQ config: 4-bit only.
+  ;; Format of an AWQ / GPTQ config: 4-bit only (rejects non-integer, BigInt or float bits).
   (def- int4-format ((qc any) (name str)) -> (pair bool str)
-    (let ((bits (jint qc "bits" 4)))
-      (if (fx= bits 4)
-        (cons t (cat name "-int4"))
-        (cons nil (cat "unsupported " name " bit width " (str bits) " (only 4-bit is served)")))))
+    (if (not (present-nonnull-p qc "bits"))
+      (cons t (cat name "-int4"))
+      (let ((bv (get qc "bits")))
+        (if (and (fixnump bv) (fx= bv 4))
+          (cons t (cat name "-int4"))
+          (cons nil (cat "unsupported " name " bit width " (str bv) " (only 4-bit is served)"))))))
 
   ;; Format named by a ModelOpt quant_algo ("NVFP4", "FP8").
   (def- algo-format ((algo str)) -> (pair bool str)
@@ -145,17 +166,37 @@
         ((equal qm "compressed-tensors") (ct-format qc))
         (t (cons nil (cat "unsupported quant_method '" qm "'"))))))
 
+  ;; Reads one dtype string field: (t . lowercased) when absent/null/string, (nil . msg) when non-string.
+  (def- read-dtype ((m any) (key str)) -> (pair bool str)
+    (if (not (present-nonnull-p m key))
+      (cons t "")
+      (let ((v (get m key)))
+        (if (stringp v) (cons t (string-downcase v)) (cons nil (cat "unsupported dtype '" (str v) "'"))))))
+
+  ;; First non-empty dtype across (m key) pairs; fails closed on any non-string dtype value.
+  (def- first-dtype ((pairs (list (pair any str)))) -> (pair bool str)
+    (if (null pairs)
+      (cons t "")
+      (let ((r (read-dtype (car (car pairs)) (cdr (car pairs)))))
+        (cond
+          ((not (car r)) r)
+          ((fx> (len (cdr r)) 0) r)
+          (t (first-dtype (cdr pairs)))))))
+
   ;; Dense dtype format from torch_dtype / dtype (top level or text_config); bf16 when absent.
   (def- dtype-format ((m any)) -> (pair bool str)
     (let* ((tc (j/jget-map m "text_config" nil))
-           (d0 (jstr-lc m "torch_dtype"))
-           (d1 (if (fx> (len d0) 0) d0 (jstr-lc m "dtype")))
-           (d (if (and (fx= (len d1) 0) (not (null tc))) (jstr-lc tc "torch_dtype") d1)))
-      (cond
-        ((or (fx= (len d) 0) (equal d "bfloat16")) (cons t "bf16"))
-        ((equal d "float16") (cons t "fp16"))
-        ((equal d "float32") (cons t "fp32"))
-        (t (cons nil (cat "unsupported dtype '" d "'"))))))
+           (ps (append (list (cons m "torch_dtype") (cons m "dtype"))
+                       (if (null tc) nil (list (cons tc "torch_dtype") (cons tc "dtype")))))
+           (dr (first-dtype ps)))
+      (if (not (car dr))
+        dr
+        (let ((d (cdr dr)))
+          (cond
+            ((or (fx= (len d) 0) (equal d "bfloat16")) (cons t "bf16"))
+            ((equal d "float16") (cons t "fp16"))
+            ((equal d "float32") (cons t "fp32"))
+            (t (cons nil (cat "unsupported dtype '" d "'"))))))))
 
   ;; True when name has the given lowercase extension.
   (def- has-ext-p ((name str) (ext str)) -> bool
@@ -169,11 +210,16 @@
       (t (count-ext (cdr fs) ext acc))))
 
   ;; Detects the weight format from the config, hf_quant_config.json (hfq, may be nil) and file list:
-  ;; (t . format) or (nil . message).
+  ;; (t . format) or (nil . message). Rejects non-object quantization_config / text_config / hfq.
   (def md-quant-format ((m any) (hfq any) (fs (list (pair str i64)))) -> (pair bool str)
-    (let ((qc (j/jget-map m "quantization_config" nil))
+    (let ((bad-qc (and (present-nonnull-p m "quantization_config") (not (mapp (get m "quantization_config")))))
+          (bad-tc (and (present-nonnull-p m "text_config") (not (mapp (get m "text_config")))))
+          (qc (j/jget-map m "quantization_config" nil))
           (hq (if (mapp hfq) (j/jget-map hfq "quantization" nil) nil)))
       (cond
+        (bad-qc (cons nil "quantization_config must be a JSON object"))
+        (bad-tc (cons nil "text_config must be a JSON object"))
+        ((and (mapp hfq) (null hq)) (cons nil "hf_quant_config.json: missing or invalid quantization object"))
         ((and (fx= (count-ext fs ".safetensors" 0) 0) (fx> (count-ext fs ".gguf" 0) 0)) (cons t "gguf"))
         ((not (null qc)) (qc-format qc))
         ((not (null hq)) (algo-format (jstr-lc hq "quant_algo")))
@@ -200,20 +246,48 @@
        (weight-cands (cdr fs) ext (cons (car fs) acc)))
       (t (weight-cands (cdr fs) ext acc))))
 
+  ;; True when s contains no path separator ('/' or '\') or NUL byte.
+  (def- clean-basename-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 0) (fx= b 47) (fx= b 92)) nil (clean-basename-p s (fx+ i 1) n)))))
+
+  ;; True when name is a safe basename with a non-empty stem before ext.
+  (def- valid-shard-name-p ((name str) (ext str)) -> bool
+    (and (fx> (len name) (len ext)) (clean-basename-p name 0 (len name))))
+
+  ;; Validates candidate shard names: safe basenames with non-empty stems.
+  (def- validate-cands ((cs (list (pair str i64))) (ext str)) -> (pair bool str)
+    (if (null cs)
+      (cons t "")
+      (let ((nm (car (car cs))))
+        (if (not (valid-shard-name-p nm ext))
+          (cons nil (cat "invalid weight shard name '" nm "'"))
+          (validate-cands (cdr cs) ext)))))
+
+  ;; Returns the first duplicate filename in ps, or "" when all names are distinct.
+  (def- first-dup-name ((ps (list (pair str i64))) (seen (map str bool))) -> str
+    (if (null ps)
+      ""
+      (let ((nm (car (car ps))))
+        (if (has seen nm) nm (first-dup-name (cdr ps) (put seen nm t))))))
+
   ;; Fixnum value of a 1..9 digit run, else -1 (longer runs would be BigInts).
   (def- small-digits ((d str)) -> i64
     (if (and (fx> (len d) 0) (fx<= (len d) 9) (s/digits-p d)) (as-fix (int d) -1) -1))
 
-  ;; Parses "<prefix>-<k>-of-<N><ext>": (prefix k N); nil when the name has no "-of-"; ("" -1 -1) when malformed.
+  ;; Parses "<prefix>-<k>-of-<N><ext>" case-insensitively: (prefix k N); nil when no "-of-"; ("" -1 -1) if malformed.
   (def- parse-indexed ((name str) (ext str)) -> (? (list any))
     (let* ((stem (sub name 0 (fx- (len name) (len ext))))
-           (k (s/last-index-of stem "-of-")))
+           (stem-lc (string-downcase stem))
+           (k (s/last-index-of stem-lc "-of-")))
       (if (fx< k 0)
         nil
         (let* ((before (sub stem 0 k))
                (j (s/last-index-of before "-"))
                (nn (small-digits (sub stem (fx+ k 4) (len stem))))
-               (kk (if (fx< j 0) -1 (small-digits (sub before (fx+ j 1) (len before))))))
+               (kk (if (fx<= j 0) -1 (small-digits (sub before (fx+ j 1) (len before))))))
           (if (or (fx< nn 1) (fx< kk 1) (fx> kk nn)) (list "" -1 -1) (list (sub before 0 j) kk nn))))))
 
   ;; Splits candidates into indexed rows (name size prefix k N) and plain files; a malformed index fails.
@@ -246,45 +320,59 @@
   (def- ix-files ((ix (list (list any))) (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (null ix) (reverse acc) (ix-files (cdr ix) (cons (cons (nth 0 (car ix)) (nth 1 (car ix))) acc))))
 
-  ;; The single canonical plain file among several ("model.safetensors" or the diffusers name), or nil.
-  (def- canonical-plain ((ps (list (pair str i64)))) -> (? (pair str i64))
-    (cond ((null ps) nil)
-          ((or (equal (car (car ps)) "model.safetensors") (equal (car (car ps)) "diffusion_pytorch_model.safetensors"))
-           (car ps))
-          (t (canonical-plain (cdr ps)))))
+  ;; Collects canonical plain files ("model.safetensors" or "diffusion_pytorch_model.safetensors", case-insensitive).
+  (def- canonical-plains ((ps (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ps)
+      (reverse acc)
+      (let ((lc (string-downcase (car (car ps)))))
+        (canonical-plains (cdr ps)
+                          (if (or (equal lc "model.safetensors") (equal lc "diffusion_pytorch_model.safetensors"))
+                            (cons (car ps) acc)
+                            acc)))))
 
-  ;; Picks shards from plain (non-indexed) candidates: exactly one, or the canonical one.
+  ;; Picks shards from plain (non-indexed) candidates: exactly one, or a unique canonical one (no duplicate names).
   (def- select-plain ((ps (list (pair str i64))) (ext str)) -> (pair bool any)
-    (let ((c (canonical-plain ps)))
+    (let ((dup (first-dup-name ps (map)))
+          (cs (canonical-plains ps nil)))
       (cond
         ((null ps) (cons nil (cat "zero weight shards (" ext ")")))
+        ((fx> (len dup) 0) (cons nil (cat "duplicate weight shard name '" dup "'")))
         ((null (cdr ps)) (cons t ps))
-        ((not (null c)) (cons t (list c)))
+        ((and (not (null cs)) (null (cdr cs))) (cons t cs))
         (t (cons nil (cat "ambiguous weight files: " (str (length ps)) " non-indexed " ext " files"))))))
 
   ;; Selects the weight shards for a format: one complete "-of-N" set (distinct indices 1..N, one prefix; plain
   ;; duplicates such as consolidated.safetensors ignored), else exactly one plain file; adapters never count.
   ;; (t . shards) or (nil . message).
   (def md-select-shards ((fs (list (pair str i64))) (fmt str)) -> (pair bool any)
-    (let* ((ext (shard-ext fmt)) (sp (split-indexed (weight-cands fs ext nil) ext nil nil)))
-      (if (not (car sp))
-        sp
-        (let ((ix (car (cdr sp))) (plain (cdr (cdr sp))))
-          (cond
-            ((null ix) (select-plain plain ext))
-            ((not (same-set-p ix (nth 2 (car ix)) (nth 4 (car ix))))
-             (cons nil "inconsistent -of-N shard sets (mixed prefixes or totals)"))
-            ((not (run-p (s/sort-i64s (indices ix nil)) 1 (nth 4 (car ix))))
-             (cons nil (cat "incomplete -of-N shard set (need indices 1.." (str (nth 4 (car ix))) ")")))
-            (t (cons t (ix-files ix nil))))))))
+    (let* ((ext (shard-ext fmt))
+           (cands (weight-cands fs ext nil))
+           (vc (validate-cands cands ext)))
+      (if (not (car vc))
+        vc
+        (let ((sp (split-indexed cands ext nil nil)))
+          (if (not (car sp))
+            sp
+            (let ((ix (car (cdr sp))) (plain (cdr (cdr sp))))
+              (cond
+                ((null ix) (select-plain plain ext))
+                ((not (same-set-p ix (nth 2 (car ix)) (nth 4 (car ix))))
+                 (cons nil "inconsistent -of-N shard sets (mixed prefixes or totals)"))
+                ((not (run-p (s/sort-i64s (indices ix nil)) 1 (nth 4 (car ix))))
+                 (cons nil (cat "incomplete -of-N shard set (need indices 1.." (str (nth 4 (car ix))) ")")))
+                (t (cons t (ix-files ix nil))))))))))
 
-  ;; Sum of selected shard sizes, or -1 when any size is unknown (<= 0) or the sum exceeds 2^56 (fixnum-safe).
-  (def- shard-bytes ((fs (list (pair str i64))) (acc i64)) -> i64
-    (cond
-      ((null fs) acc)
-      ((or (fx<= (cdr (car fs)) 0) (fx> (cdr (car fs)) 72057594037927936)) -1)
-      ((fx> (fx+ acc (cdr (car fs))) 72057594037927936) -1)
-      (t (shard-bytes (cdr fs) (fx+ acc (cdr (car fs)))))))
+  ;; Sum of selected shard sizes: >0 when all sizes are positive and sum <= 2^56, 0 when all sizes are 0
+  ;; (synthetic unknown), or -2 when any size is negative, mixed with 0, or exceeds 2^56 (must fail closed).
+  (def- shard-bytes ((fs (list (pair str i64))) (acc i64) (seen-pos bool) (seen-zero bool)) -> i64
+    (if (null fs)
+      (if seen-zero (if seen-pos -2 0) acc)
+      (let ((sz (cdr (car fs))))
+        (cond
+          ((or (fx< sz 0) (fx> sz 72057594037927936)) -2)
+          ((fx= sz 0) (if seen-pos -2 (shard-bytes (cdr fs) acc nil t)))
+          ((or seen-zero (fx> (fx+ acc sz) 72057594037927936)) -2)
+          (t (shard-bytes (cdr fs) (fx+ acc sz) t nil))))))
 
   ;; Narrows an exact count to a fixnum below 2^50, else 0 ("unknown"), so no estimate ever wraps.
   (def- bounded-count ((v int)) -> i64
@@ -300,9 +388,9 @@
            ((hd int) (cfg-int m "head_dim" (if (> nh 0) (as-fix (/ h nh) 0) 0)))
            ((ffn int) (cfg-int m "intermediate_size" 0))
            ((ne0 i64) (cfg-int m "num_experts" 0))
-           ((ne int) (if (fx> ne0 0) ne0 (cfg-int m "num_local_experts" 0)))
+           ((ne int) (cond ((fx< ne0 0) ne0) ((fx> ne0 0) ne0) (t (cfg-int m "num_local_experts" 0))))
            ((mffn int) (cfg-int m "moe_intermediate_size" (cfg-int m "intermediate_size" 0)))
-           (tie (j/jget-bool m "tie_word_embeddings" nil))
+           (tie (cfg-bool m "tie_word_embeddings" nil))
            ((attn int) (+ (* 2 (* h (* nh hd))) (* 2 (* h (* nkv hd)))))
            ((mlp int) (if (> ne 0) (+ (* 3 (* h (* mffn ne))) (* h ne)) (* 3 (* h ffn)))))
       (if (or (<= h 0) (<= nl 0) (<= v 0) (< nh 0) (< nkv 0) (< hd 0) (< ffn 0) (< ne 0) (< mffn 0))
@@ -311,9 +399,9 @@
 
   ;; Whisper encoder-decoder parameter estimate, BigInt-safe.
   (def- whisper-params ((m any)) -> i64
-    (let* (((d int) (jint m "d_model" 0)) ((el int) (jint m "encoder_layers" 0))
-           ((dl int) (jint m "decoder_layers" 0)) ((v int) (jint m "vocab_size" 0))
-           ((ffn int) (jint m "encoder_ffn_dim" (as-fix (* 4 d) 0)))
+    (let* (((d int) (jint-strict m "d_model" 0)) ((el int) (jint-strict m "encoder_layers" 0))
+           ((dl int) (jint-strict m "decoder_layers" 0)) ((v int) (jint-strict m "vocab_size" 0))
+           ((ffn int) (if (present-nonnull-p m "encoder_ffn_dim") (jint-strict m "encoder_ffn_dim" 0) (* 4 d)))
            ((blk int) (+ (* 4 (* d d)) (* 2 (* d ffn)))))
       (if (or (<= d 0) (<= (+ el dl) 0) (< el 0) (< dl 0) (< v 0) (< ffn 0))
         0
@@ -336,25 +424,28 @@
       ((equal fmt "gguf") 0)
       (t 64)))
 
-  ;; Weight bytes: exact selected-shard sizes when every size is known, else params x storage cost; -1 if
-  ;; unknown.
+  ;; Weight bytes: exact selected-shard sizes when positive, else BigInt-safe params x storage cost when all
+  ;; shard sizes are 0 (unknown); -1 on negative, mixed-zero, oversized (> 2^56) or unknown sizes.
   (def md-weight-bytes ((shards (list (pair str i64))) (fmt str) (params i64)) -> i64
-    (let ((exact (shard-bytes shards 0)))
+    (let ((exact (shard-bytes shards 0 nil nil)))
       (cond
         ((fx> exact 0) exact)
-        ((and (fx> params 0) (fx> (quarter-bits fmt) 0)) (fx/ (fx* params (quarter-bits fmt)) 32))
+        ((fx< exact 0) -1)
+        ((and (fx> params 0) (fx> (quarter-bits fmt) 0))
+         (let (((est int) (/ (* params (quarter-bits fmt)) 32)))
+           (if (and (fixnump est) (> est 0) (<= est 72057594037927936)) est -1)))
         (t -1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Recommendations
   ;; ---------------------------------------------------------------------------
 
-  ;; Smallest tp in tps whose per-GPU weight share fits 90% of vram-gib and divides nheads (when known).
+  ;; Smallest tp in tps whose per-GPU weight share fits 90% of vram-gib (BigInt-safe) and divides nheads.
   (def- first-fit-tp ((tps (list i64)) (bytes i64) (vram-gib i64) (nheads i64)) -> i64
     (if (null tps)
       0
       (let* ((tp (car tps))
-             (fits (fx<= (fx* 10 bytes) (fx* 9 (fx* tp (fx* vram-gib (gib))))))
+             (fits (<= (* 10 bytes) (* 9 (* tp (* vram-gib (gib))))))
              (div (or (fx<= nheads 0) (fx= (fxmod nheads tp) 0))))
         (if (and fits div) tp (first-fit-tp (cdr tps) bytes vram-gib nheads)))))
 
@@ -390,15 +481,16 @@
   ;; ("" . 0) when no engine serves that combination at that TP.
   (def md-recommend-engine ((arch str) (fmt str) (mem-tp i64)) -> (pair str i64)
     (cond
+      ((fx<= mem-tp 0) (cons "" 0))
       ((equal fmt "gguf") (if (equal arch "llama") (cons "gguf-cpu" 1) (cons "" 0)))
       ((or (equal fmt "awq-int4") (equal fmt "gptq-int4")) (int4-engine arch fmt mem-tp))
       (t (let ((e (single-engine arch fmt))) (if (and (fx> (len e) 0) (fx= mem-tp 1)) (cons e 1) (cons "" 0))))))
 
-  ;; Native GPU count of an engine (0 for the CPU engine).
+  ;; Native GPU count of an engine (0 for unknown or the CPU engine).
   (def md-engine-gpus ((engine str)) -> i64
     (cond
+      ((or (fx= (len engine) 0) (equal engine "gguf-cpu")) 0)
       ((s/starts-with engine "tp4-") 4)
-      ((equal engine "gguf-cpu") 0)
       (t 1)))
 
   ;; ---------------------------------------------------------------------------
@@ -414,19 +506,33 @@
 
   ;; Builds the info map once arch, format and the shard selection have passed.
   (def- finish-detect ((m any) (arch str) (fmt str) (shards (list (pair str i64))) (vram-gib i64)) -> any
-    (let* ((params (md-estimate-params m arch))
+    (let* ((nh-set (cfg-present-p m "num_attention_heads"))
+           (nheads (cfg-int m "num_attention_heads" 0))
+           (nkv-set (cfg-present-p m "num_key_value_heads"))
+           (nkv (cfg-int m "num_key_value_heads" 0))
+           (sbytes (shard-bytes shards 0 nil nil))
+           (params (md-estimate-params m arch))
            (bytes (md-weight-bytes shards fmt params))
            (gguf (equal fmt "gguf"))
-           (mem-tp (if gguf 1 (md-recommend-tp bytes vram-gib (cfg-int m "num_attention_heads" 0))))
-           (eng (md-recommend-engine arch fmt mem-tp)))
+           (mem-tp (if gguf 1 (md-recommend-tp bytes vram-gib nheads)))
+           (eng (md-recommend-engine arch fmt mem-tp))
+           (ename (car eng))
+           (etp (cdr eng)))
       (cond
+        ((and nh-set (fx<= nheads 0)) (res/Err "model_detect: num_attention_heads must be a positive integer"))
+        ((and nkv-set (fx<= nkv 0)) (res/Err "model_detect: num_key_value_heads must be a positive integer"))
+        ((fx< sbytes 0) (res/Err "model_detect: invalid, empty, or oversized weight shard size"))
         ((fx<= bytes 0) (res/Err "model_detect: weight size unknown (no shard sizes and no parameter estimate)"))
         ((fx= mem-tp 0) (res/Err (cat "model_detect: " (str bytes) " weight bytes exceed 8 x " (str vram-gib) " GiB")))
-        ((fx= (len (car eng)) 0) (res/Err (no-engine-msg arch fmt mem-tp)))
+        ((fx= (len ename) 0) (res/Err (no-engine-msg arch fmt mem-tp)))
+        ((and (fx> etp 1) (fx> nheads 0) (not (fx= (fxmod nheads etp) 0)))
+         (res/Err (cat "model_detect: " ename " requires num_attention_heads (" (str nheads) ") divisible by tp " (str etp))))
+        ((and (equal ename "tp4-awq") (fx> nkv 0) (not (fx= (fxmod nkv 4) 0)))
+         (res/Err (cat "model_detect: tp4-awq requires num_key_value_heads (" (str nkv) ") divisible by 4")))
         (t (res/Ok (map 'arch arch 'quant fmt 'model-type (jstr-lc m "model_type") 'shards (length shards)
                         'weight-bytes bytes 'weight-gib (f64/ (f64 bytes) (f64 (gib)))
-                        'params params 'mem-tp mem-tp 'tp (cdr eng) 'engine (car eng)
-                        'engine-gpus (md-engine-gpus (car eng))))))))
+                        'params params 'mem-tp mem-tp 'tp etp 'engine ename
+                        'engine-gpus (md-engine-gpus ename)))))))
 
   ;; Selects the weight shards for a detected arch and format, then finishes detection.
   (def- detect-shards ((m any) (arch str) (fmt str) (fs (list (pair str i64))) (vram-gib i64)) -> any
@@ -456,33 +562,69 @@
   (def md-detect ((cfg-src str) (fs (list (pair str i64))) (vram-gib i64)) -> any
     (md-detect-hf cfg-src "" fs vram-gib))
 
-  ;; Lists (name . bytes) for regular files in dir.
-  (def- list-files ((dir str) (names (list str)) (acc (list (pair str i64)))) -> (list (pair str i64)) !fs-ro
+  ;; Maximum size in bytes of config.json / hf_quant_config.json read from disk (16 MiB).
+  (def- max-config-bytes () -> i64 16777216)
+
+  ;; True when a sys-stat tuple describes a regular file (S_IFREG).
+  (def- reg-stat-p ((st any)) -> bool
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+  ;; True when name looks like a weight candidate (safetensors or gguf, not an adapter).
+  (def- weight-name-p ((name str)) -> bool
+    (and (not (adapter-p name)) (or (has-ext-p name ".safetensors") (has-ext-p name ".gguf"))))
+
+  ;; Lists (name . bytes) for regular files in dir; maps 0-byte files to -1 so truncated on-disk shards
+  ;; fail closed instead of falling back to config estimates, and rejects non-regular files (FIFOs, sockets).
+  (def- list-files ((dir str) (names (list str)) (acc (list (pair str i64)))) -> (list (pair str i64)) (!fs-ro !try)
     (if (null names)
       (reverse acc)
-      (let* ((p (sh/path-join dir (car names)))
-             (st (sys-stat p)))
-        (if (and (not (null st)) (not (nth 3 st)))
-          (list-files dir (cdr names) (cons (cons (car names) (car st)) acc))
-          (list-files dir (cdr names) acc)))))
+      (let* ((nm (car names))
+             (p (sh/path-join dir nm))
+             (sr (xa-try (lambda () -> any (sys-stat p)))))
+        (cond
+          ((not (eq (at sr 0) 'ok))
+           (if (weight-name-p nm)
+             (error (cat "cannot stat weight file " nm ": " (str (at sr 1))))
+             (list-files dir (cdr names) acc)))
+          ((null (at sr 1))
+           (if (weight-name-p nm)
+             (error (cat "broken weight symlink " nm))
+             (list-files dir (cdr names) acc)))
+          ((reg-stat-p (at sr 1))
+           (let ((sz (car (at sr 1))))
+             (list-files dir (cdr names) (cons (cons nm (if (fx= sz 0) -1 sz)) acc))))
+          (t (list-files dir (cdr names) acc))))))
 
-  ;; Reads config.json, hf_quant_config.json and the file sizes of dir, then detects (may raise on I/O errors).
-  (def- detect-dir-raw ((dir str) (cfg str) (hfq str) (vram-gib i64)) -> any !fs-ro
-    (md-detect-hf (read-file cfg) (if (sh/file-p hfq) (read-file hfq) "")
-                  (list-files dir (s/sort-strings (sys-readdir dir)) nil) vram-gib))
+  ;; Reads a regular JSON config file up to max-config-bytes; raises with a clear message on oversize/non-regular.
+  (def- read-bounded-json ((path str) (label str)) -> str !fs-ro
+    (let ((st (sys-stat path)))
+      (cond
+        ((not (reg-stat-p st)) (error (cat label " is not a regular file")))
+        ((fx> (car st) (max-config-bytes)) (error (cat label " exceeds 16 MiB size limit")))
+        (t (let ((src (read-file path)))
+             (if (fx= (len src) 0) " " src))))))
+
+  ;; Reads config.json, optional hf_quant_config.json (fail-closed if present as a broken symlink/dir/empty)
+  ;; and regular top-level file sizes of dir, then detects (may raise on I/O errors).
+  (def- detect-dir-raw ((dir str) (cfg str) (hfq str) (vram-gib i64)) -> any (!fs-ro !try)
+    (cond
+      ((not (sh/dir-p dir)) (res/Err (cat "model_detect: not a directory: " dir)))
+      ((not (sh/file-p cfg)) (res/Err (cat "model_detect: missing config.json in " dir)))
+      (t
+       (let* ((cfg-src (read-bounded-json cfg "config.json"))
+              (hfq-present (not (null (sys-lstat hfq))))
+              (hfq-src (if hfq-present (read-bounded-json hfq "hf_quant_config.json") "")))
+         (md-detect-hf cfg-src hfq-src (list-files dir (s/sort-strings (sys-readdir dir)) nil) vram-gib)))))
 
   ;; Detects a model directory: reads config.json (required), hf_quant_config.json (optional) and the
-  ;; top-level file sizes (symlinks followed); unreadable files and stat errors become res/Err.
+  ;; top-level regular file sizes (symlinks followed); unreadable files, symlink loops and stat errors become res/Err.
   (def md-detect-dir ((dir str) (vram-gib i64)) -> any (!fs-ro !try)
-    (let ((cfg (sh/path-join dir "config.json"))
-          (hfq (sh/path-join dir "hf_quant_config.json")))
-      (cond
-        ((not (sh/dir-p dir)) (res/Err (cat "model_detect: not a directory: " dir)))
-        ((not (sh/file-p cfg)) (res/Err (cat "model_detect: missing config.json in " dir)))
-        (t (let ((r (xa-try (lambda () -> any (detect-dir-raw dir cfg hfq vram-gib)))))
-             (if (eq (at r 0) 'ok)
-               (at r 1)
-               (res/Err (cat "model_detect: cannot read " dir ": " (str (at r 1))))))))))
+    (let* ((cfg (sh/path-join dir "config.json"))
+           (hfq (sh/path-join dir "hf_quant_config.json"))
+           (r (xa-try (lambda () -> any (detect-dir-raw dir cfg hfq vram-gib)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (res/Err (cat "model_detect: cannot read " dir ": " (str (at r 1)))))))
 
   ;; One-line human summary of an info map.
   (def md-summary ((info any)) -> str

@@ -225,18 +225,60 @@
     (cons (list 'v-add 's4 9 9 10))
     (cons (list 'v-rev32 b 9))))
 
-;; Emit the leaf prologue: frame, d8..d15 saves, ctx in x15, key schedule for `nr` rounds.
-(def- xa-a64ae-gcm-prologue (acc nr)
-  (xa-a64ae-expand
-    (->> acc
-      (cons (list 'sub-i 31 31 352))
-      (cons (list 'stp-d-off 8 9 31 36))
-      (cons (list 'stp-d-off 10 11 31 38))
-      (cons (list 'stp-d-off 12 13 31 40))
-      (cons (list 'stp-d-off 14 15 31 42))
-      (cons (list 'mov-rr 15 0))
-      (cons (list 'ldr-x 11 15 0)))
-    nr))
+;; Load round keys rk[i..nr] from `[base + off + 16*i]` into v(16 + i).
+(def- xa-a64ae-load-keys-base (acc base off i nr)
+  (if (> i nr)
+    acc
+    (xa-a64ae-load-keys-base (cons (list 'ldr-q (+ 16 i) base (+ off (* 16 i))) acc) base off (+ i 1) nr)))
+
+;; Store round keys v(16 + i)..v(16 + nr) into `[base + off + 16*i]`.
+(def- xa-a64ae-store-keys-base (acc base off i nr)
+  (if (> i nr)
+    acc
+    (xa-a64ae-store-keys-base (cons (list 'str-q (+ 16 i) base (+ off (* 16 i))) acc) base off (+ i 1) nr)))
+
+;; Emit the leaf prologue: frame, d8..d15 saves, ctx in x15.
+;; Supports expanded schedule cache via ctx[88]=cep, ctx[96]=cmode (2=HIT: load rk[0..nr] & H^1..H^4 from cep;
+;; 1=FILL: expand rk[0..nr] & H^1..H^4 and save into [cep+64] / [cep+304]; 0=uncached).
+(def- xa-a64ae-gcm-prologue (acc nr p)
+  (let* ((a0 (->> acc
+               (cons (list 'sub-i 31 31 352))
+               (cons (list 'stp-d-off 8 9 31 36))
+               (cons (list 'stp-d-off 10 11 31 38))
+               (cons (list 'stp-d-off 12 13 31 40))
+               (cons (list 'stp-d-off 14 15 31 42))
+               (cons (list 'mov-rr 15 0))
+               (cons (list 'movz 9 135 0))
+               (cons (list 'v-dup-gpr 'd2 15 9))
+               (cons (list 'ldr-x 11 15 88))
+               (cons (list 'ldr-x 12 15 96))
+               (cons (list 'cmp-i 12 2))
+               (cons (list 'bcond "ne" (cat p "_kexp")))))
+         (a1 (->> (xa-a64ae-load-keys-base a0 11 64 0 nr)
+               (cons (list 'ldr-q 11 11 304))
+               (cons (list 'ldr-q 12 11 320))
+               (cons (list 'ldr-q 13 11 336))
+               (cons (list 'ldr-q 14 11 352))
+               (cons (list 'b (cat p "_kdone")))
+               (cons (list 'lbl (cat p "_kexp")))
+               (cons (list 'ldr-x 11 15 0))))
+         (a2 (->> (xa-a64ae-enc1 (cons (list 'v-movi0 0) (xa-a64ae-expand a1 nr)) 0 nr)
+               (cons (list 'v-rbit 11 0))
+               (cons (list 'v-mov 0 11))))
+         (a3 (xa-a64ae-reduce (xa-a64ae-mul a2 0 11 t) 12))
+         (a4 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 12) a3) 0 11 t) 13))
+         (a5 (->> (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 13) a4) 0 11 t) 14)
+               (cons (list 'ldr-x 11 15 88))
+               (cons (list 'ldr-x 12 15 96))
+               (cons (list 'cmp-i 12 1))
+               (cons (list 'bcond "ne" (cat p "_kdone")))))
+         (a6 (->> (xa-a64ae-store-keys-base a5 11 64 0 nr)
+               (cons (list 'str-q 11 11 304))
+               (cons (list 'str-q 12 11 320))
+               (cons (list 'str-q 13 11 336))
+               (cons (list 'str-q 14 11 352))
+               (cons (list 'lbl (cat p "_kdone"))))))
+    a6))
 
 ;; Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
 ;; Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
@@ -267,20 +309,10 @@
       (cons (list 'v-rbit 9 8))
       (cons (list 'lbl (cat p "_j0_done"))))))
 
-;; Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+;; Emit GCM setup: J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+;; Round keys v16..v(16+nr), H^1..H^4 (v11..v14), and G (v15) are already populated by xa-a64ae-gcm-prologue.
 (def- xa-a64ae-gcm-setup (acc nr p)
-  (let* ((a0 (->> (xa-a64ae-enc1
-                    (->> acc
-                      (cons (list 'movz 9 135 0))
-                      (cons (list 'v-dup-gpr 'd2 15 9))
-                      (cons (list 'v-movi0 0)))
-                    0 nr)
-               (cons (list 'v-rbit 11 0))
-               (cons (list 'v-mov 0 11))))
-         (a1 (xa-a64ae-reduce (xa-a64ae-mul a0 0 11 t) 12))
-         (a2 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 12) a1) 0 11 t) 13))
-         (a3 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 13) a2) 0 11 t) 14))
-         (a4 (cons (list 'v-mov 0 9) (xa-a64ae-gcm-j0 a3 p))))
+  (let ((a4 (cons (list 'v-mov 0 9) (xa-a64ae-gcm-j0 acc p))))
     (->> (xa-a64ae-enc1 a4 0 nr)
       (cons (list 'str-q 0 31 256))
       (cons (list 'v-rev32 9 9))
@@ -355,36 +387,50 @@
                (cons (list 'cbnz 9 (cat p "_b1"))))))
     (cons (list 'b (cat p "_b1")) (xa-a64ae-hash1 a4))))
 
-;; Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. The
-;; up-counting frame index x16 = 240 + i < 240 + x11 (x17 = x16 + 32) bounds every stack access to those blocks.
+;; Emit the 0..15 byte CTR tail plus optional zero-copy 1-byte TLS 1.3 trailer (`ctx[104] = 256 | ict`, seal only).
+;; Keystream lives at `[sp + 240]` and zero-padded ciphertext copy at `[sp + 272]`. Up-counting index
+;; x16 = 240 + i (x17 = x16 + 32) keeps every stack access strictly inside `[sp + 240..287]`.
 (def- xa-a64ae-gcm-ctr-tail (acc nr p)
-  (let ((a0 (->> (xa-a64ae-enc1
-                   (xa-a64ae-ctr-next
-                     (->> acc
-                       (cons (list 'lbl (cat p "_rem")))
-                       (cons (list 'cbz 11 (cat p "_pdone"))))
-                     0)
-                   0 nr)
-              (cons (list 'str-q 0 31 240))
-              (cons (list 'str-x 31 31 272))
-              (cons (list 'str-x 31 31 280))
-              (cons (list 'movz 16 240 0))
-              (cons (list 'sub-i 10 10 240))
-              (cons (list 'sub-i 12 12 240))
-              (cons (list 'add-i 11 11 240))
-              (cons (list 'lbl (cat p "_rlp")))
-              (cons (list 'ldr-rb 13 10 16 0))
-              (cons (list 'ldr-rb 14 31 16 0))
-              (cons (list 'eor-r 13 13 14))
-              (cons (list 'str-rb 13 12 16 0))
-              (cons (list 'add-i 17 16 32))
-              (cons (list 'str-rb 13 31 17 0))
-              (cons (list 'add-i 16 16 1))
-              (cons (list 'cmp-r 16 11))
-              (cons (list 'bcond "lo" (cat p "_rlp")))
-              (cons (list 'cbnz 9 (cat p "_ok")))
-              (cons (list 'ldr-q 0 31 272)))))
-    (->> (xa-a64ae-hash1 a0)
+  (let* ((a0 (->> acc
+               (cons (list 'lbl (cat p "_rem")))
+               (cons (list 'cbnz 11 (cat p "_hasrem")))
+               (cons (list 'cbnz 9 (cat p "_pdone")))
+               (cons (list 'ldr-x 13 15 104))
+               (cons (list 'cbz 13 (cat p "_pdone")))
+               (cons (list 'lbl (cat p "_hasrem")))))
+         (a1 (->> (xa-a64ae-enc1 (xa-a64ae-ctr-next a0 0) 0 nr)
+               (cons (list 'str-q 0 31 240))
+               (cons (list 'str-x 31 31 272))
+               (cons (list 'str-x 31 31 280))
+               (cons (list 'movz 16 240 0))
+               (cons (list 'sub-i 10 10 240))
+               (cons (list 'sub-i 12 12 240))
+               (cons (list 'add-i 11 11 240))
+               (cons (list 'cmp-r 16 11))
+               (cons (list 'bcond "hs" (cat p "_rtrl")))
+               (cons (list 'lbl (cat p "_rlp")))
+               (cons (list 'ldr-rb 13 10 16 0))
+               (cons (list 'ldr-rb 14 31 16 0))
+               (cons (list 'eor-r 13 13 14))
+               (cons (list 'str-rb 13 12 16 0))
+               (cons (list 'add-i 17 16 32))
+               (cons (list 'str-rb 13 31 17 0))
+               (cons (list 'add-i 16 16 1))
+               (cons (list 'cmp-r 16 11))
+               (cons (list 'bcond "lo" (cat p "_rlp")))
+               (cons (list 'lbl (cat p "_rtrl")))
+               (cons (list 'cbnz 9 (cat p "_ok")))
+               (cons (list 'ldr-x 13 15 104))
+               (cons (list 'cbz 13 (cat p "_rhash")))
+               (cons (list 'ubfm 13 13 0 7))
+               (cons (list 'ldr-rb 14 31 16 0))
+               (cons (list 'eor-r 13 13 14))
+               (cons (list 'str-rb 13 12 16 0))
+               (cons (list 'add-i 17 16 32))
+               (cons (list 'str-rb 13 31 17 0))
+               (cons (list 'lbl (cat p "_rhash")))
+               (cons (list 'ldr-q 0 31 272)))))
+    (->> (xa-a64ae-hash1 a1)
       (cons (list 'lbl (cat p "_pdone")))
       (cons (list 'cbnz 9 (cat p "_ok"))))))
 
@@ -395,6 +441,11 @@
               (cons (list 'lbl (cat p "_len")))
               (cons (list 'ldr-x 13 15 24))
               (cons (list 'ldr-x 14 15 40))
+              (cons (list 'cbnz 9 (cat p "_len_nt")))
+              (cons (list 'ldr-x 16 15 104))
+              (cons (list 'cbz 16 (cat p "_len_nt")))
+              (cons (list 'add-i 14 14 1))
+              (cons (list 'lbl (cat p "_len_nt")))
               (cons (list 'ubfm 13 13 61 60))
               (cons (list 'ubfm 14 14 61 60))
               (cons (list 'rev 13 13))
@@ -437,7 +488,7 @@
 ;; Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
 ;; Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 (def- xa-a64ae-gcm-ir (lbl nr p)
-  (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr) nr p))
+  (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr p) nr p))
          (a1 (cons (list 'cbz 9 (cat p "_ctr")) (xa-a64ae-hash-buf a0 (cat p "_aad") 3 4)))
          (a2 (->> a1
                (cons (list 'mov-rr 10 5))

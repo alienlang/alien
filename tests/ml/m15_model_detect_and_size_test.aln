@@ -290,9 +290,179 @@
                           (and (fx= (car miss) 1) (s/contains (cdr miss) "rt_cuda_mxfp4.h: tracked header is missing"))))
              0))))
 
+;; Adversarial hardening: 61-bit wrap safety, fail-closed JSON/shard/TP4 checks.
+(def- test-hardening () -> i64 !io
+  (let ((one (list (cons "model.safetensors" 1000)))
+        (l8 (cat "{\"model_type\":\"llama\"," (llama8b-fields) "}")))
+    (total
+      (list
+        (check "wrap: md-recommend-tp large bytes never wraps to 1" (fx= (md/md-recommend-tp 150000000000000000 80 64) 0))
+        (check "wrap: md-recommend-tp huge vram never wraps to 0" (fx= (md/md-recommend-tp 1000 1073741824 64) 1))
+        (check "wrap: md-weight-bytes fp32 2^53 exact" (fx= (md/md-weight-bytes nil "fp32" 9007199254740992) 36028797018963968))
+        (check "wrap: md-weight-bytes huge params returns -1" (fx= (md/md-weight-bytes nil "fp32" 100000000000000000) -1))
+        (check "engine: mem-tp <= 0 returns empty engine" (equal (car (md/md-recommend-engine "llama" "awq-int4" 0)) ""))
+        (check "engine: md-engine-gpus empty string is 0" (fx= (md/md-engine-gpus "") 0))
+        (check "shard > 2^56 fails closed (no param fallback)"
+               (err-has-p (md/md-detect l8 (list (cons "model.safetensors" 72057594037927937)) 80) "invalid, empty, or oversized"))
+        (check "shard sum > 2^56 fails closed"
+               (err-has-p (md/md-detect l8 (list (cons "model-00001-of-00002.safetensors" 50000000000000000)
+                                                 (cons "model-00002-of-00002.safetensors" 50000000000000000)) 80)
+                          "invalid, empty, or oversized"))
+        (check "negative shard size fails closed" (err-has-p (md/md-detect l8 (list (cons "model.safetensors" -5)) 80) "invalid, empty, or oversized"))
+        (check "mixed known + 0 shard fails closed"
+               (err-has-p (md/md-detect l8 (list (cons "model-00001-of-00002.safetensors" 4000000000)
+                                                 (cons "model-00002-of-00002.safetensors" 0)) 80)
+                          "invalid, empty, or oversized"))
+        (check "awq float bits 8.0 rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":8.0}}" one 80) "bit width"))
+        (check "awq string bits rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":\"8\"}}" one 80) "bit width"))
+        (check "awq BigInt bits rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":99999999999999999999999}}" one 80) "bit width"))
+        (check "non-object quantization_config rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":\"awq\"}" one 80) "quantization_config"))
+        (check "empty hf_quant_config.json object rejected"
+               (err-has-p (md/md-detect-hf "{\"model_type\":\"llama\"}" "{}" one 80) "hf_quant_config.json"))
+        (check "non-string torch_dtype rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"torch_dtype\":16}" one 80) "unsupported dtype"))
+        (check "negative num_experts fails param estimate"
+               (err-has-p (md/md-detect (cat "{\"model_type\":\"llama\",\"num_experts\":-5," (llama8b-fields) "}")
+                                        (list (cons "model.safetensors" 0)) 80) "weight size unknown"))
+        (check "BigInt intermediate_size fails param estimate"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"hidden_size\":4096,\"num_hidden_layers\":32,\"vocab_size\":128256,\"num_attention_heads\":32,\"intermediate_size\":99999999999999999999}"
+                                        (list (cons "model.safetensors" 0)) 80) "weight size unknown"))
+        (check "duplicate JSON keys rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"bert\",\"model_type\":\"llama\"}" one 80) "malformed JSON"))
+        (check "negative num_attention_heads rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"num_attention_heads\":-4}" one 80) "num_attention_heads"))
+        (check "tp4-awq requires nheads divisible by 4"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"num_attention_heads\":6,\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4}}"
+                                        (list (cons "model.safetensors" 39798000000)) 24) "divisible by tp 4"))
+        (check "tp4-awq requires nkv divisible by 4"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"num_attention_heads\":32,\"num_key_value_heads\":2,\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4}}"
+                                        (list (cons "model.safetensors" 39798000000)) 24) "num_key_value_heads"))
+        (check "tp4-qwen3 requires nheads divisible by 4"
+               (err-has-p (md/md-detect "{\"model_type\":\"qwen3_moe\",\"num_attention_heads\":2,\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4}}"
+                                        (list (cons "model.safetensors" 10000000000)) 80) "divisible by tp 4"))
+        (check "uppercase -OF- shard set accepted"
+               (info-is-p (md/md-detect "{\"model_type\":\"llama\"}"
+                                        (list (cons "MODEL-00001-OF-00002.SAFETENSORS" 100)
+                                              (cons "MODEL-00002-OF-00002.SAFETENSORS" 100)) 80)
+                          "llama" "bf16" 2 1 "llama3-serve"))
+        (check "empty indexed prefix rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\"}"
+                                        (list (cons "-00001-of-00002.safetensors" 100) (cons "-00002-of-00002.safetensors" 100)) 80) "malformed"))
+        (check "empty stem .safetensors rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons ".safetensors" 100)) 80) "invalid weight shard"))
+        (check "path traversal shard name rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "../model.safetensors" 100)) 80) "invalid weight shard"))
+        (check "both canonical plain files rejected as ambiguous"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\"}"
+                                        (list (cons "model.safetensors" 100) (cons "diffusion_pytorch_model.safetensors" 200)) 80) "ambiguous"))
+        (check "duplicate weight shard name rejected"
+               (err-has-p (md/md-detect "{\"model_type\":\"llama\"}"
+                                        (list (cons "model.safetensors" 100) (cons "model.safetensors" 999)) 80) "duplicate")))
+      0)))
+
+;; Filesystem hardening for md-detect-dir: symlink loops, FIFO, 0-byte shard, broken symlinks.
+(def- test-dir-hardening () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((base (sh/mktemp-dir "m15-md-adv")))
+    (if (null base)
+      (check "mktemp-dir adv" nil)
+      (let* ((d (cat "" base))
+             (l8 (cat "{\"model_type\":\"llama\"," (llama8b-fields) "}"))
+             (d-loop (sh/path-join d "loopdir"))
+             (_1 (sh/exec-cmd (list "/usr/bin/ln" "-s" d-loop d-loop) ""))
+             (r-loop (md/md-detect-dir d-loop 80))
+             (d-cfg (sh/path-join d "cfgloop"))
+             (_2 (sh/mkdir-p d-cfg))
+             (_3 (sh/exec-cmd (list "/usr/bin/ln" "-s" (sh/path-join d-cfg "config.json") (sh/path-join d-cfg "config.json")) ""))
+             (r-cfg (md/md-detect-dir d-cfg 80))
+             (d-fifo (sh/path-join d "fifodir"))
+             (_4 (sh/mkdir-p d-fifo))
+             (_5 (sh/write-atomic (sh/path-join d-fifo "config.json") l8 420))
+             (_6 (sh/exec-cmd (list "/usr/bin/mkfifo" (sh/path-join d-fifo "model.safetensors")) ""))
+             (r-fifo (md/md-detect-dir d-fifo 80))
+             (d-zero (sh/path-join d "zerodir"))
+             (_7 (sh/mkdir-p d-zero))
+             (_8 (sh/write-atomic (sh/path-join d-zero "config.json") l8 420))
+             (_9 (sh/write-atomic (sh/path-join d-zero "model.safetensors") "" 420))
+             (r-zero (md/md-detect-dir d-zero 80))
+             (d-hfq (sh/path-join d "hfqbad"))
+             (_10 (sh/mkdir-p d-hfq))
+             (_11 (sh/write-atomic (sh/path-join d-hfq "config.json") l8 420))
+             (_12 (sh/write-atomic (sh/path-join d-hfq "model.safetensors") "abcd" 420))
+             (_13 (sh/exec-cmd (list "/usr/bin/ln" "-s" "/nonexistent-m15-target" (sh/path-join d-hfq "hf_quant_config.json")) ""))
+             (r-hfq (md/md-detect-dir d-hfq 80))
+             (d-bw (sh/path-join d "badweight"))
+             (_14 (sh/mkdir-p d-bw))
+             (_15 (sh/write-atomic (sh/path-join d-bw "config.json") l8 420))
+             (_16 (sh/exec-cmd (list "/usr/bin/ln" "-s" "/nonexistent-m15-target" (sh/path-join d-bw "model.safetensors")) ""))
+             (r-bw (md/md-detect-dir d-bw 80))
+             (_rm (sh/rm-rf d)))
+        (total
+          (list (check "dir-adv: symlink-loop dir returns res/Err" (err-has-p r-loop "cannot read"))
+                (check "dir-adv: symlink-loop config.json returns res/Err" (err-has-p r-cfg "cannot read"))
+                (check "dir-adv: FIFO weight file rejected" (err-has-p r-fifo "zero weight shards"))
+                (check "dir-adv: 0-byte on-disk weight fails closed" (err-has-p r-zero "invalid, empty, or oversized"))
+                (check "dir-adv: broken hf_quant_config.json symlink fails closed" (err-has-p r-hfq "hf_quant_config.json"))
+                (check "dir-adv: broken weight symlink fails closed" (err-has-p r-bw "broken weight symlink")))
+          0)))))
+
+;; Size ratchet hardening: strict CLI flags, C-lexer PTX detection, symlink/dir safety.
+(def- test-size-hardening () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (sh/exec-p (sh/path-join (sh/cwd) "build/alien-run")))
+    0
+    (let* ((d (cat "" (sh/mktemp-dir "m15-size-adv")))
+           (_f (fake-root! d nil ""))
+           (ml (sh/path-join d "ext/ml"))
+           ;; Replace all tracked headers with plain comments so only rt_cublaslt_fp8.h is tested for PTX detection.
+           (_p (write-plain-headers! ml
+                 (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_attn.h" "rt_cuda_flash_attn.h"
+                       "rt_cuda_jagged_bmm_attn.h" "rt_cuda_conv1d_direct.h" "rt_cuda_nvfp4.h" "rt_cuda_serve_ext.h"
+                       "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h")))
+           (_c1 (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h") "  \"not ptx\" /* .version 8.0 \"quoted\" */\n" 420))
+           (r-cmt (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
+           (_c2 (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h") "static const char *p = \".version 8.0\\n\";\n" 420))
+           (r-inl (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
+           (_c3 (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h") "#define K \".visible .entry k() { ret; }\\n\"\n" 420))
+           (r-ent (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
+           (_sd (sh/mkdir-p (sh/path-join ml "subdir.h")))
+           (r-sub (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
+           (_bl (sh/exec-cmd (list "/usr/bin/ln" "-s" (sh/path-join d "binloop") (sh/path-join d "binloop")) ""))
+           (r-loop (run-size (list "--check" "--root" d "--bin" (sh/path-join d "binloop"))))
+           (r-mroot (run-size (list "--check" "--root")))
+           (r-unk (run-size (list "--chekc" "--root" d "--bin" (sh/path-join d "none"))))
+           (_rm (sh/rm-rf d)))
+      (total
+        (list (check "size-adv: comment .version after string not counted as PTX"
+                     (and (fx= (car r-cmt) 0) (s/contains (cdr r-cmt) "0 embed PTX images")))
+              (check "size-adv: inline .version string counted as PTX"
+                     (and (fx= (car r-inl) 0) (s/contains (cdr r-inl) "1 embed PTX images")))
+              (check "size-adv: .visible .entry body without .version counted as PTX"
+                     (and (fx= (car r-ent) 0) (s/contains (cdr r-ent) "1 embed PTX images")))
+              (check "size-adv: subdirectory *.h skipped without crash" (fx= (car r-sub) 0))
+              (check "size-adv: symlink-loop --bin fails cleanly (no backtrace)"
+                     (and (fx= (car r-loop) 1) (s/contains (cdr r-loop) "[FAIL] alien-ml-rt binary: cannot stat")
+                          (not (s/contains (cdr r-loop) "Backtrace"))))
+              (check "size-adv: missing --root value rejected"
+                     (and (fx= (car r-mroot) 1) (s/contains (cdr r-mroot) "missing directory")))
+              (check "size-adv: unknown flag --chekc rejected"
+                     (and (fx= (car r-unk) 1) (s/contains (cdr r-unk) "unknown argument"))))
+        0))))
+
+;; Writes plain non-PTX comment headers for every name in names.
+(def- write-plain-headers! ((ml str) (names (list str))) -> bool (!fs !fs-ro !try)
+  (if (null names)
+    t
+    (progn (sh/write-atomic (sh/path-join ml (car names)) "/* plain */\n" 420)
+           (write-plain-headers! ml (cdr names)))))
+
 ;; Runs every section; raises on any failure so the process exit status reports it.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (total (list (test-arch) (test-formats) (test-sizes) (test-select) (test-errors) (test-dir) (test-size-script)) 0)))
+  (let ((fails (total (list (test-arch) (test-formats) (test-sizes) (test-select) (test-errors)
+                            (test-hardening) (test-dir) (test-dir-hardening) (test-size-script) (test-size-hardening))
+                      0)))
     (if (fx= fails 0)
       (progn (print "M15_MODEL_DETECT_AND_SIZE_PASSED") 0)
       (error (cat "m15 model detect & size: " (str fails) " check(s) failed")))))
