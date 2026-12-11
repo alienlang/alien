@@ -59,6 +59,7 @@
           mmoe-ple-plan-run! mmoe-ple-plan-free!)
   (import ml.cuda_mmoe_ple_packed :as pk)
   (import ml.cuda_mmoe_tower_fused :as tf)
+  (import ml.cuda_mmoe_bmm_tc :as bmt)
   (import ml.cuda_mmoe_ple_packed :only
     (ceil-div check-dt! check-arch! dt-vec-w dt-esz
      ins map-ins cat-lines for-n rg
@@ -1149,19 +1150,28 @@
            (dt (mmoeplecfg-dt c))
            (lk (mmoeplecfg-loss-kind c))
            (fused-bwd (and (fx= (mmoeplecfg-n-task-exp c) 0) (fx<= (mmoeplecfg-n-task c) 4)))
-           (sk-wt0 (pk/mmoe-dwt0-splits dt (mmoeplecfg-b c) (mmoeplecfg-tw c) (mmoeplecfg-d-dim c))))
+           (sk-wt0 (pk/mmoe-dwt0-splits dt (mmoeplecfg-b c) (mmoeplecfg-tw c) (mmoeplecfg-d-dim c)))
+           (use-dym-tc (bmt/mmoe-dymix-bmm-tc-eligible-p dt (mmoeplecfg-n-task c) (mmoeplecfg-b c)
+                                                         (mmoeplecfg-d-dim c) (mmoeplecfg-tw c))))
       (append
         (list (if fused-bwd
                 (make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
                                    (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
                 (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
                                    (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256))
-              (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
+              (if (use-tc-tower01-p c)
+                (make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-train-name dt)
+                                   (tf/mmoe-tower01-tc-fwd-train-ptx-for arch dt) 256)
+                (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
+                                   (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256))
               (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
               (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
               (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
               (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256)
               (make-mmoeplekspec (tf/mmoe-dxgate-add-dx-name dt) (tf/mmoe-dxgate-add-dx-ptx-for arch dt) 256))
+        (if use-dym-tc
+          (list (make-mmoeplekspec (bmt/mmoe-dymix-bmm-tc-name dt) (bmt/mmoe-dymix-bmm-tc-ptx-for arch dt) 128))
+          nil)
         (if (fx> sk-wt0 1)
           (list (make-mmoeplekspec (pk/mmoe-splitk-sum-name dt) (pk/mmoe-splitk-sum-ptx-for arch dt) 256))
           nil)
@@ -1462,24 +1472,37 @@
                                 (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
-           (use-tc (and (not need-t0p) (use-tc-tower01-p c))))
-      (if use-tc
-        (let* ((p6 (alloc p5 dt (fx* tt bb) nil)) (r-log (last-reg p6))
-               (p7 (klaunch p6 kids (tf/mmoe-tower01-tc-fwd-name dt) (tf/mmoe-tower01-tc-fwd-grid bb tt) 256
-                            (list (cat "r:" dts ":" (rref r-ymix)) (cat "r:" dts ":" rwt0)
-                                  (cat "r:" dts ":" rwt1) (cat "w:" dts ":" (rref r-log))
-                                  (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
-                                  (cat "s:u32:" (str dd)) (cat "s:u32:" (str tw))))))
-          (cons p7 (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
-                        "logits" r-log)))
-        (let* ((p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t)) (r-t0p (last-reg p6))
-               (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
-               (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
-                            (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
-                                  (cat "w:" dts ":" (rref r-log))
-                                  (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)) (cat "s:u32:" (str tw))))))
-          (cons p8 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
-                             "t0_pre" r-t0p) "logits" r-log))))))
+           (use-tc (use-tc-tower01-p c)))
+      (cond
+        ((and use-tc (not need-t0p))
+         (let* ((p6 (alloc p5 dt (fx* tt bb) nil)) (r-log (last-reg p6))
+                (p7 (klaunch p6 kids (tf/mmoe-tower01-tc-fwd-name dt) (tf/mmoe-tower01-tc-fwd-grid bb tt) 256
+                             (list (cat "r:" dts ":" (rref r-ymix)) (cat "r:" dts ":" rwt0)
+                                   (cat "r:" dts ":" rwt1) (cat "w:" dts ":" (rref r-log))
+                                   (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
+                                   (cat "s:u32:" (str dd)) (cat "s:u32:" (str tw))))))
+           (cons p7 (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                         "logits" r-log))))
+        (use-tc
+         (let* ((p6 (alloc p5 dt (fx* tt bb) nil)) (r-log (last-reg p6))
+                (p6a (alloc p6 dt (fx* (fx* tt bb) tw) nil)) (r-t0p (last-reg p6a))
+                (p7 (klaunch p6a kids (tf/mmoe-tower01-tc-fwd-train-name dt) (tf/mmoe-tower01-tc-fwd-grid bb tt) 256
+                             (list (cat "r:" dts ":" (rref r-ymix)) (cat "r:" dts ":" rwt0)
+                                   (cat "r:" dts ":" rwt1) (cat "w:" dts ":" (rref r-log))
+                                   (cat "w:" dts ":" (rref r-t0p))
+                                   (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
+                                   (cat "s:u32:" (str dd)) (cat "s:u32:" (str tw))))))
+           (cons p7 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                              "t0_pre" r-t0p) "logits" r-log))))
+        (t
+         (let* ((p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t)) (r-t0p (last-reg p6))
+                (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
+                (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
+                             (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
+                                   (cat "w:" dts ":" (rref r-log))
+                                   (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)) (cat "s:u32:" (str tw))))))
+           (cons p8 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                              "t0_pre" r-t0p) "logits" r-log)))))))
 
   ;; Pure CUDA-Graph PLAN_CREATE builder for packed high-batch MMoE / PLE inference (logits, probs, y_mix).
   (def mmoe-ple-packed-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
@@ -1560,7 +1583,19 @@
                   (let ((p9a (bmm p8 (rref r-dt0p) (rref r-ymix) tt tw dd bb t nil)))
                     (cons p9a (last-reg p9a)))))
            (p9 (car p9r)) (r-dwt0 (cdr p9r))
-           (p10 (bmm p9 (rref r-dt0p) rwt0 tt bb dd tw nil nil)) (r-dym (last-reg p10))
+           (use-dym-tc (bmt/mmoe-dymix-bmm-tc-eligible-p dt tt bb dd tw))
+           (p10r (if use-dym-tc
+                   (let* ((p10a (alloc p9 dt (fx* (fx* tt bb) dd) nil)) (r-dym0 (last-reg p10a))
+                          (p10b (klaunch p10a kids (bmt/mmoe-dymix-bmm-tc-name dt)
+                                         (bmt/mmoe-dymix-bmm-tc-grid tt bb dd) 128
+                                         (list (cat "r:" dts ":" (rref r-dt0p)) (cat "r:" dts ":" rwt0)
+                                               (cat "w:" dts ":" (rref r-dym0))
+                                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
+                                               (cat "s:u32:" (str dd)) (cat "s:u32:" (str tw))))))
+                     (cons p10b r-dym0))
+                   (let ((p10a (bmm p9 (rref r-dt0p) rwt0 tt bb dd tw nil nil)))
+                     (cons p10a (last-reg p10a)))))
+           (p10 (car p10r)) (r-dym (cdr p10r))
            (nexp (fx* (fx* bb etot) dd))
            (fused-bwd (and (fx= et 0) (fx<= tt 4)))
            (p11 (alloc p10 dt nexp nil)) (r-depre (last-reg p11))
