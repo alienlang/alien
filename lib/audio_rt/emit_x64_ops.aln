@@ -26,6 +26,7 @@
     ix-nonneg-p peel-ix-rec emit-clamp-gpr
     iexpr-bounds simplify-iexpr iexpr-key ix-peel-const match-pack4-load collect-for-cse
     const-icmp-val stmts-has-for-p build-reg-info prune-ixc peel-sib-scale stmts-uses-xvar-p
+    stmts-mutated-vars drop-vars-from-cse
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs)
 
   (import audio_rt.ir :as ir)
@@ -1743,6 +1744,25 @@
           ((ir/SLoopExit lv _ test body)
            (or (if (equal lv vn) nil (or (expr-uses-xvar-p test vn) (stmts-uses-xvar-p body vn))) (stmts-uses-xvar-p (cdr ss) vn)))
           (_ (stmts-uses-xvar-p (cdr ss) vn))))))
+
+  ;; Collect every variable name targeted by `SSet` anywhere in `ss` (including nested `SIf`/`SFor`/`SLoopExit`).
+  (def stmts-mutated-vars ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SSet nm _) (if (null (member nm acc)) (cons nm acc) acc))
+                  ((ir/SIf _ th el) (stmts-mutated-vars el (stmts-mutated-vars th acc)))
+                  ((ir/SFor _ _ body) (stmts-mutated-vars body acc))
+                  ((ir/SLoopExit _ _ _ body) (stmts-mutated-vars body acc))
+                  (_ acc))))
+        (stmts-mutated-vars (cdr ss) a1))))
+
+  ;; Drop all names in `vs` from `(u32 . (ib . ixc))` so reassigned variables never keep stale bounds or cached GPRs.
+  (def drop-vars-from-cse ((vs (list str)) (u32 (map str bool)) (ib (map str (pair i64 i64))) (ixc (map str i64)))
+      -> (pair (map str bool) (pair (map str (pair i64 i64)) (map str i64)))
+    (if (null vs) (cons u32 (cons ib ixc))
+      (let ((nm (car vs)))
+        (drop-vars-from-cse (cdr vs) (map-del u32 nm) (map-del ib nm)
+                            (prune-ixc (map-keys ixc) ixc (cat "$" nm) (map))))))
 
   ;; Drop any eviction candidates whose physical GPR is currently owned by `kregs`, `ixc`, or `dregs`, taking up to `limit`.
   (def filter-evict-regs ((evs (list (pair str ra/LocSlot)))
