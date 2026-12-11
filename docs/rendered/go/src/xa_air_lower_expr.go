@@ -191,46 +191,43 @@ func xaAirLWideCallForm(fexpr any, args any) any {
 
 // Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any) any {
-	if (!alTruthy(xaAirProperListP(expr))) {
+	hd := alHead(expr)
+	args := alTail(expr)
+	argc := xaAirLCwPlen(args, 0)
+	if (argc < 0) {
 		return xaAirLCont([]any{alSym("err"), "air-lower: improper list in call"}, kstk, st)
-	} else {
-		hd := alHead(expr)
-		args := alTail(expr)
-		if (!symbolp(hd)) {
-			if (xaListLen(args) > 1030) {
-				return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
-			} else {
-				return xaAirLEvalArgs(alCons(hd, args), env, alSym("call-clo"), []any{inTail, wantMv}, kstk, st)
-			}
+	} else if (!symbolp(hd)) {
+		if (argc > 1030) {
+			return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
 		} else {
-			hn := alStr(hd)
-			argc := xaListLen(args)
-			fnSigs := xaAirLStFnsigs(st)
-			c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
-			if alTruthy(xaAirLSpecialC0P(c0)) {
-				return xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail, wantMv, kstk, st)
-			} else {
-				return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
-			}
+			return xaAirLEvalArgs(alCons(hd, args), env, alSym("call-clo"), []any{inTail, wantMv}, kstk, st)
 		}
+	} else {
+		fnSigs := xaAirLStFnsigs(st)
+		return xaAirLEvalCallControl(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
 	}
 }
 
-// Lower literals, lambdas and internal forms before dispatching surface control forms.
-func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
-	if alEqual(hn, "quote") {
+// Lower literals, lambdas and internal forms before falling through to region/planned calls.
+// Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
+func xaAirLEvalCallLiteral(expr any, hd any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
+	if alEq(hd, alSym("quote")) {
 		if (!(argc == 1)) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: quote expects 1 arg"}, kstk, st)
 		} else {
 			qr := xaAirLQuoteEval(alHead(args), st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(qr)}, inTail, wantMv, kstk, alTail(qr))
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_vec_lit")) {
+	} else if (alEq(hd, alSym("__xa_vec_lit")) &&
+		alTruthy(func() any {
+			hn := "__xa_vec_lit"
+			return alEqual(hn, "__xa_vec_lit")
+		}())) {
 		r := xaAirLEmitVecDataSrc(expr, xaAirListToVec(args), st)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
-	} else if ((c0 == 95) && alEqual(hn, "__xa_ffi_cb")) {
+	} else if alEq(hd, alSym("__xa_ffi_cb")) {
 		return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st)
-	} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
+	} else if alEq(hd, alSym("__xa_uniq")) {
 		if (argc < 2) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: malformed __xa_uniq"}, kstk, st)
 		} else if (alTruthy(inTail) ||
@@ -241,7 +238,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 		} else {
 			return xaAirLEval(nth(1, args), env, nil, 1, alCons([]any{alSym("uniq-mark"), alHead(args)}, kstk), st)
 		}
-	} else if alEqual(hn, "lambda") {
+	} else if alEq(hd, alSym("lambda")) {
 		if (argc < 2) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: lambda requires params and body"}, kstk, st)
 		} else {
@@ -252,7 +249,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				return xaAirLReturn([]any{alSym("ok"), alTail(alHead(lr))}, inTail, wantMv, kstk, alTail(lr))
 			}
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_while")) {
+	} else if alEq(hd, alSym("__xa_while")) {
 		if (argc < 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_while requires condition"}, kstk, st)
 		} else {
@@ -277,7 +274,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				__th_3,
 			)
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_setq")) {
+	} else if alEq(hd, alSym("__xa_setq")) {
 		if (!((argc == 2) && symbolp(alHead(args)))) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_setq requires var and expr"}, kstk, st)
 		} else {
@@ -300,7 +297,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				)
 			}
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_raw_f64_struct")) {
+	} else if alEq(hd, alSym("__xa_raw_f64_struct")) {
 		if (argc < 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_raw_f64_struct expects tag"}, kstk, st)
 		} else {
@@ -313,7 +310,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_raw_i64_struct")) {
+	} else if alEq(hd, alSym("__xa_raw_i64_struct")) {
 		if (argc < 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_raw_i64_struct expects tag"}, kstk, st)
 		} else {
@@ -326,7 +323,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_raw_f64_ref")) {
+	} else if alEq(hd, alSym("__xa_raw_f64_ref")) {
 		if (!(argc == 2)) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"}, kstk, st)
 		} else {
@@ -343,7 +340,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_raw_i64_ref")) {
+	} else if alEq(hd, alSym("__xa_raw_i64_ref")) {
 		if (!(argc == 2)) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"}, kstk, st)
 		} else {
@@ -360,12 +357,12 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
-	} else if ((c0 == 95) && alEqual(hn, "__xa_self_hdr") && (argc == 1)) {
+	} else if (alEq(hd, alSym("__xa_self_hdr")) && (argc == 1)) {
 		return xaAirLS1Open(alHead(args), env, inTail, wantMv, kstk, st)
-	} else if ((c0 == 95) && alEqual(hn, "__xa_lam_ret")) {
+	} else if alEq(hd, alSym("__xa_lam_ret")) {
 		nr := xaAirLEmitNil(st)
 		return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
-	} else if ((c0 == 95) && alEqual(hn, "__xa_plain_vec_p")) {
+	} else if alEq(hd, alSym("__xa_plain_vec_p")) {
 		if (!(argc == 1)) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"}, kstk, st)
 		} else {
@@ -378,8 +375,9 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
-	} else if ((c0 == 95) && (alEqual(hn, "__xa_raw_f64_struct_p") || alEqual(hn, "__xa_raw_i64_struct_p"))) {
-		sub := func() any { if alEqual(hn, "__xa_raw_f64_struct_p") { return 120 }; return 152 }()
+	} else if (alEq(hd, alSym("__xa_raw_f64_struct_p")) || alEq(hd, alSym("__xa_raw_i64_struct_p"))) {
+		sub := func() any { if alEq(hd, alSym("__xa_raw_f64_struct_p")) { return 120 }; return 152 }()
+		hn := alStr(hd)
 		if (!(argc == 3)) {
 			return xaAirLCont([]any{alSym("err"), alCat("air-lower: ", alCat(hn, " expects 3 args"))}, kstk, st)
 		} else {
@@ -409,35 +407,37 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 			}
 		}
 	} else {
-		return xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+		return xaAirLEvalCallRegion(hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
 	}
 }
 
-// Lower lexical bindings, branches, sequencing and multiple-value forms.
-func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
-	if alEqual(hn, "->>") {
-		if (argc < 1) {
-			return xaAirLCont([]any{alSym("err"), "air-lower: ->> requires at least 1 argument"}, kstk, st)
+// Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
+func xaAirLEvalCallControl(expr any, hd any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
+	if alEq(hd, alSym("if")) {
+		if ((argc < 2) || (argc > 3)) {
+			return xaAirLCont([]any{alSym("err"), "air-lower: if expects 2 or 3 arguments"}, kstk, st)
 		} else {
-			vr := xaAirLValidateThreadSteps(alTail(args))
-			if alTruthy(xaAirErrP(vr)) {
-				return xaAirLCont([]any{alSym("err"), alTail(vr)}, kstk, st)
-			} else if (alTail(args) == nil) {
-				return xaAirLEval(alHead(args), env, inTail, wantMv, kstk, st)
-			} else {
-				return xaAirLEval(
-					alHead(args),
-					env,
-					nil,
-					1,
-					alCons([]any{alSym("thread-step"), alTail(args), env, inTail, wantMv}, kstk),
-					st,
-				)
-			}
+			tst := nth(0, args)
+			thn := nth(1, args)
+			els := func() any { if (argc == 3) { return nth(2, args) }; return nil }()
+			brt := xaAirLFreshBlk("thn_", st)
+			thnB := alHead(brt)
+			bre := xaAirLFreshBlk("els_", alTail(brt))
+			elsB := alHead(bre)
+			st1 := xaAirOptKbSpGuard(tst, env, thnB, alTail(bre))
+			vg := xaVlinSvIfGuard(tst, env, fnSigs, st1)
+			return xaAirLEvalCond(
+				tst,
+				env,
+				thnB,
+				elsB,
+				true,
+				true,
+				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg}, kstk),
+				st1,
+			)
 		}
-	} else if alEqual(hn, "progn") {
-		return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
-	} else if alEqual(hn, "let") {
+	} else if alEq(hd, alSym("let")) {
 		if (argc < 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: let requires bindings"}, kstk, st)
 		} else if (!alTruthy(xaAirProperListP(alHead(args)))) {
@@ -469,7 +469,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				)
 			}
 		}
-	} else if alEqual(hn, "let*") {
+	} else if alEq(hd, alSym("let*")) {
 		if (argc < 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: let* requires bindings"}, kstk, st)
 		} else if (!alTruthy(xaAirProperListP(alHead(args)))) {
@@ -492,31 +492,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				)
 			}
 		}
-	} else if alEqual(hn, "if") {
-		if ((argc < 2) || (argc > 3)) {
-			return xaAirLCont([]any{alSym("err"), "air-lower: if expects 2 or 3 arguments"}, kstk, st)
-		} else {
-			tst := nth(0, args)
-			thn := nth(1, args)
-			els := func() any { if (argc == 3) { return nth(2, args) }; return nil }()
-			brt := xaAirLFreshBlk("thn_", st)
-			thnB := alHead(brt)
-			bre := xaAirLFreshBlk("els_", alTail(brt))
-			elsB := alHead(bre)
-			st1 := xaAirOptKbSpGuard(tst, env, thnB, alTail(bre))
-			vg := xaVlinSvIfGuard(tst, env, fnSigs, st1)
-			return xaAirLEvalCond(
-				tst,
-				env,
-				thnB,
-				elsB,
-				true,
-				true,
-				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg}, kstk),
-				st1,
-			)
-		}
-	} else if alEqual(hn, "cond") {
+	} else if alEq(hd, alSym("cond")) {
 		if (args == nil) {
 			nr := xaAirLEmitNil(st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
@@ -526,20 +502,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 			st1 := alTail(brj)
 			return xaAirLStepCondClause(args, env, inTail, wantMv, jblk, 0, kstk, st1)
 		}
-	} else if alEqual(hn, "case") {
-		if (argc < 1) {
-			return xaAirLCont([]any{alSym("err"), "air-lower: case expects subject"}, kstk, st)
-		} else {
-			return xaAirLEval(
-				alHead(args),
-				env,
-				nil,
-				1,
-				alCons([]any{alSym("case-subj"), alTail(args), env, inTail, wantMv}, kstk),
-				st,
-			)
-		}
-	} else if alEqual(hn, "and") {
+	} else if alEq(hd, alSym("and")) {
 		if (args == nil) {
 			tr := xaAirLEmitT(st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(tr)}, inTail, wantMv, kstk, alTail(tr))
@@ -558,7 +521,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				st1,
 			)
 		}
-	} else if alEqual(hn, "or") {
+	} else if alEq(hd, alSym("or")) {
 		if (args == nil) {
 			nr := xaAirLEmitNil(st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
@@ -577,13 +540,48 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				st1,
 			)
 		}
-	} else if alEqual(hn, "values") {
+	} else if alEq(hd, alSym("progn")) {
+		return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
+	} else if alEq(hd, alSym("case")) {
+		if (argc < 1) {
+			return xaAirLCont([]any{alSym("err"), "air-lower: case expects subject"}, kstk, st)
+		} else {
+			return xaAirLEval(
+				alHead(args),
+				env,
+				nil,
+				1,
+				alCons([]any{alSym("case-subj"), alTail(args), env, inTail, wantMv}, kstk),
+				st,
+			)
+		}
+	} else if alEq(hd, alSym("->>")) {
+		if (argc < 1) {
+			return xaAirLCont([]any{alSym("err"), "air-lower: ->> requires at least 1 argument"}, kstk, st)
+		} else {
+			vr := xaAirLValidateThreadSteps(alTail(args))
+			if alTruthy(xaAirErrP(vr)) {
+				return xaAirLCont([]any{alSym("err"), alTail(vr)}, kstk, st)
+			} else if (alTail(args) == nil) {
+				return xaAirLEval(alHead(args), env, inTail, wantMv, kstk, st)
+			} else {
+				return xaAirLEval(
+					alHead(args),
+					env,
+					nil,
+					1,
+					alCons([]any{alSym("thread-step"), alTail(args), env, inTail, wantMv}, kstk),
+					st,
+				)
+			}
+		}
+	} else if alEq(hd, alSym("values")) {
 		if (argc > 8) {
 			return xaAirLCont([]any{alSym("err"), "values: more than 8 return values not supported"}, kstk, st)
 		} else {
 			return xaAirLEvalArgs(args, env, alSym("values"), []any{inTail, wantMv}, kstk, st)
 		}
-	} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+	} else if (alEq(hd, alSym("mv-let")) || alEq(hd, alSym("bind"))) {
 		if ((argc < 2) || (!alTruthy(xaAirProperListP(alHead(args))))) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: mv-let requires var list and producer"}, kstk, st)
 		} else {
@@ -614,13 +612,13 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 			}
 		}
 	} else {
-		return xaAirLEvalCallRegion(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+		return xaAirLEvalCallLiteral(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
 	}
 }
 
 // Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-func xaAirLEvalCallRegion(hd any, hn any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
-	if alEqual(hn, "with-arena") {
+func xaAirLEvalCallRegion(hd any, argc any, args any, env any, fnSigs any, inTail any, wantMv any, kstk any, st any) any {
+	if alEq(hd, alSym("with-arena")) {
 		if (args == nil) {
 			nr := xaAirLEmitNil(st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
@@ -638,7 +636,7 @@ func xaAirLEvalCallRegion(hd any, hn any, argc any, args any, env any, fnSigs an
 				st2,
 			)
 		}
-	} else if alEqual(hn, "catch-return") {
+	} else if alEq(hd, alSym("catch-return")) {
 		if (args == nil) {
 			nr := xaAirLEmitNil(st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
@@ -669,7 +667,7 @@ func xaAirLEvalCallRegion(hd any, hn any, argc any, args any, env any, fnSigs an
 				)
 			}
 		}
-	} else if alEqual(hn, "return-val") {
+	} else if alEq(hd, alSym("return-val")) {
 		cs := xaAirLStCstack(st)
 		if (argc > 1) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: return-val expects at most 1 arg"}, kstk, st)
@@ -692,7 +690,7 @@ func xaAirLEvalCallRegion(hd any, hn any, argc any, args any, env any, fnSigs an
 			}
 		}
 	} else {
-		return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+		return xaAirLEvalCallPlanned(hd, alStr(hd), argc, args, env, fnSigs, inTail, wantMv, kstk, st)
 	}
 }
 
@@ -1627,50 +1625,57 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else if symbolp(expr) {
 		nm := alStr(expr)
-		isAlias := xaBiAliasP(nm)
-		bnm := func() any { if alTruthy(isAlias) { return xaBiName(nm) }; return nm }()
+		isAlias := alAnd(
+			(alLen(nm) > 0),
+			func() any {
+				return alAnd((alAt(nm, 0) == 95), func() any { return xaBiAliasP(nm) })
+			},
+		)
 		vh := func() any { if alTruthy(isAlias) { return nil }; return xaSbGetVal(nm, env) }()
-		fh := func() any { if alTruthy(isAlias) { return nil }; return xaSbGetVal(nm, xaAirLStFnsigs(st)) }()
 		if (!(vh == nil)) {
 			return xaAirLReturn([]any{alSym("ok"), xaAirLLookupVar(vh, st)}, inTail, wantMv, kstk, st)
-		} else if (!(fh == nil)) {
-			fcaps := func() any { if alTruthy(xaAirVDynThunkP(nm)) { return 0 }; return nth(2, fh) }()
-			attrs := xaAirLCapsAttrs(fcaps)
-			st0 := xaAirLStAddCap(st, fcaps)
-			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
-			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
-		} else if (alTruthy(xaAirLBuiltinSymP(bnm)) && alTruthy(xaAirLInlineOnlyBuiltinP(bnm))) {
-			lr := xaAirLLowerLambda(
-				[]any{alSym("__xa_fp_x")},
-				[]any{[]any{alSym(alCat("__xa_b_", bnm)), alSym("__xa_fp_x")}},
-				nil,
-				st,
-			)
-			if alTruthy(xaAirErrP(alHead(lr))) {
-				return xaAirLCont([]any{alSym("err"), alTail(alHead(lr))}, kstk, alTail(lr))
-			} else {
-				return xaAirLReturn([]any{alSym("ok"), alTail(alHead(lr))}, inTail, wantMv, kstk, alTail(lr))
-			}
-		} else if (alTruthy(xaAirLBuiltinSymP(bnm)) &&
-			alEqual(bnm, "ffi-ext-bytes-wrap") &&
-			alTruthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st)))) {
-			return xaAirLCont([]any{alSym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"}, kstk, st)
-		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
-			bi := xaAirLRtBuiltin(bnm)
-			cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
-			cap_2 := func() any { if (alEqual(cap0, "dyn") && alTruthy(xaAirLPureCloOkP(st))) { return nil }; return cap0 }()
-			attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
-			st0 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
-			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
-			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
-		} else if alEqual(nm, "t") {
-			r := xaAirLEmitT(st)
-			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
-		} else if alEqual(nm, "nil") {
-			r := xaAirLEmitNil(st)
-			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else {
-			return xaAirLCont([]any{alSym("err"), alCat("Unbound variable: ", nm)}, kstk, st)
+			bnm := func() any { if alTruthy(isAlias) { return xaBiName(nm) }; return nm }()
+			fh := func() any { if alTruthy(isAlias) { return nil }; return xaSbGetVal(nm, xaAirLStFnsigs(st)) }()
+			if (!(fh == nil)) {
+				fcaps := func() any { if alTruthy(xaAirVDynThunkP(nm)) { return 0 }; return nth(2, fh) }()
+				attrs := xaAirLCapsAttrs(fcaps)
+				st0 := xaAirLStAddCap(st, fcaps)
+				r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
+				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+			} else if (alTruthy(xaAirLBuiltinSymP(bnm)) && alTruthy(xaAirLInlineOnlyBuiltinP(bnm))) {
+				lr := xaAirLLowerLambda(
+					[]any{alSym("__xa_fp_x")},
+					[]any{[]any{alSym(alCat("__xa_b_", bnm)), alSym("__xa_fp_x")}},
+					nil,
+					st,
+				)
+				if alTruthy(xaAirErrP(alHead(lr))) {
+					return xaAirLCont([]any{alSym("err"), alTail(alHead(lr))}, kstk, alTail(lr))
+				} else {
+					return xaAirLReturn([]any{alSym("ok"), alTail(alHead(lr))}, inTail, wantMv, kstk, alTail(lr))
+				}
+			} else if (alTruthy(xaAirLBuiltinSymP(bnm)) &&
+				alEqual(bnm, "ffi-ext-bytes-wrap") &&
+				alTruthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st)))) {
+				return xaAirLCont([]any{alSym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"}, kstk, st)
+			} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
+				bi := xaAirLRtBuiltin(bnm)
+				cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
+				cap_2 := func() any { if (alEqual(cap0, "dyn") && alTruthy(xaAirLPureCloOkP(st))) { return nil }; return cap0 }()
+				attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
+				st0 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
+				r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
+				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+			} else if alEqual(nm, "t") {
+				r := xaAirLEmitT(st)
+				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+			} else if alEqual(nm, "nil") {
+				r := xaAirLEmitNil(st)
+				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+			} else {
+				return xaAirLCont([]any{alSym("err"), alCat("Unbound variable: ", nm)}, kstk, st)
+			}
 		}
 	} else if pairp(expr) {
 		if (xaAirLStDbg(st) == nil) {

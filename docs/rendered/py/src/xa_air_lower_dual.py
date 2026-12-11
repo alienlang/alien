@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,419 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
+def xa_air_l_cw_let_split(bs, nacc, racc):
+    if (bs is None):
+        return cons(reverse(nacc), reverse(racc))
+    elif (not pairp(bs)):
+        return sym("bad")
+    else:
+        p = xa_air_l_let_bind_name(head(bs))
+        if (p is None):
+            return sym("bad")
+        else:
+            return xa_air_l_cw_let_split(tail(bs), cons(head(p), nacc), cons(nth(1, p), racc))
+
+# Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`) against symbol-keyed local scope `vm`.
+def xa_air_l_cw_cond_default_p(tst, vm, fn_sigs):
+    if al_eq(tst, True):
+        return (al_bool((not (True in vm))) and al_bool((not al_truthy(xa_sb_has_p("t", fn_sigs)))))
+    elif al_eq(tst, sym("else")):
+        return (al_bool((not (sym("else") in vm))) and al_bool((not al_truthy(xa_sb_has_p("else", fn_sigs)))))
+    elif al_eq(tst, sym("otherwise")):
+        return (
+            al_bool((not (sym("otherwise") in vm))) and
+            al_bool((not al_truthy(xa_sb_has_p("otherwise", fn_sigs))))
+        )
+    else:
+        return None
+
+# Filter caller list `ks` to names present in `dm` so non-`dm` callers recorded by `xa-air-l-cwh-walk-ext` never enter `xa-air-l-cw-fix-loop`.
+# local
+def xa_air_l_cwh_only_dm(ks, dm, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_l_cwh_only_dm(tail(ks), dm, (cons(head(ks), acc) if al_truthy(xa_sb_has_p(head(ks), dm)) else acc))
+
+# Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
+def xa_air_l_cw_fix_loop(q, qs, dm, ctx, fuel, logs):
+    if (q is None):
+        return cons(ctx, logs)
+    elif (fuel <= 0):
+        return cons(xa_air_l_cw_ctx_set(ctx, 4, xa_air_l_cw_none_kinds(map_keys(ctx[4]), ctx[4])), None)
+    else:
+        nm = head(q)
+        qs1 = map_del(qs, nm)
+        de = xa_sb_get_val(nm, dm)
+        if (de is None):
+            return xa_air_l_cw_fix_loop(tail(q), qs1, dm, ctx, fuel, logs)
+        else:
+            r = xa_air_l_cw_walk_def_sq(
+                head(de),
+                tail(de),
+                xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(ctx, 6, nm), 7, [sym("log")])
+            )
+            ctx1 = xa_air_l_cw_ctx_set(tail(r), 7, None)
+            nlogs = xa_sb_put(nm, cons(head(r), reverse(tail(tail(r)[7]))), logs)
+            old = xa_sb_get_val(nm, ctx1[4])
+            nk = xa_air_l_cw_join(old, head(r))
+            if al_equal(nk, old):
+                return xa_air_l_cw_fix_loop(tail(q), qs1, dm, ctx1, al_wrap((fuel - 1)), nlogs)
+            else:
+                ctx2 = xa_air_l_cw_ctx_set(ctx1, 4, xa_sb_put(nm, nk, ctx1[4]))
+                cs = xa_sb_get_val(nm, ctx2[5])
+                ks = (None if (cs is None) else xa_air_l_cwh_only_dm(map_keys(cs), dm, None))
+                eq1 = xa_air_l_cw_enqueue(
+                    (
+                        xa_air_l_cw_drop_name(ks, nm, None)
+                        if (al_truthy(xa_sb_has_p(nm, cs)) and
+                            (not al_truthy(xa_air_l_cw_mv_p(nk))) and
+                            al_truthy(xa_air_l_cw_tail_self_p(nm, nth(4, head(de)))))
+                        else ks
+                    ),
+                    tail(q),
+                    qs1
+                )
+                return xa_air_l_cw_fix_loop(head(eq1), tail(eq1), dm, ctx2, al_wrap((fuel - 1)), nlogs)
+
+# Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
+# caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
+# local
+# !unique: em: !map, dups: !map
+def xa_air_l_cwh_ext_defs(defs, sqs, dm, em: dict[Any, Any], dups: dict[Any, Any], ord):
+    if (defs is None):
+        return cons(em, reverse(ord))
+    else:
+        d = head(defs)
+        sq = head(sqs)
+        nm = nth(0, d)
+        if ((not stringp(nm)) or al_truthy(xa_sb_has_p(nm, dm)) or (nm in dups)):
+            return xa_air_l_cwh_ext_defs(tail(defs), tail(sqs), dm, em, dups, ord)
+        elif (nm in em):
+            return xa_air_l_cwh_ext_defs(tail(defs), tail(sqs), dm, map_del(em, nm), map_put(dups, nm, True), ord)
+        else:
+            return xa_air_l_cwh_ext_defs(tail(defs), tail(sqs), dm, map_put(em, nm, cons(d, sq)), dups, cons(nm, ord))
+
+# Walk non-`dm` definitions `names` once with logging enabled (`cur-fn` set when `rec-callers` is true so `dm` callees
+# record their non-`dm` callers), returning `(ctx . ext-logs)`.
+# local
+def xa_air_l_cwh_walk_ext(names, ext_dm, ctx, ext_logs, rec_callers):
+    if (names is None):
+        return cons(ctx, ext_logs)
+    else:
+        nm = head(names)
+        de = xa_sb_get_val(nm, ext_dm)
+        if (de is None):
+            return xa_air_l_cwh_walk_ext(tail(names), ext_dm, ctx, ext_logs, rec_callers)
+        else:
+            c0 = xa_air_l_cw_ctx_set(
+                xa_air_l_cw_ctx_set(ctx, 6, (nm if al_truthy(rec_callers) else None)),
+                7,
+                [sym("log")]
+            )
+            r = xa_air_l_cw_walk_def_sq(head(de), tail(de), c0)
+            ctx1 = xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(tail(r), 7, None), 6, None)
+            nlogs = xa_sb_put(nm, cons(head(r), reverse(tail(tail(r)[7]))), ext_logs)
+            return xa_air_l_cwh_walk_ext(tail(names), ext_dm, ctx1, nlogs, rec_callers)
+
+# Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
+# `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
+# local
+def xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs, ext_logs, ctx, bks):
+    if (defs is None):
+        return cons(ctx, bks)
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        lg = (xa_sb_get_val(nm, logs) if stringp(nm) else None)
+        de = (None if (lg is None) else xa_sb_get_val(nm, dm))
+        elg = (None if (pairp(de) and al_eq(head(de), d)) else (xa_sb_get_val(nm, ext_logs) if stringp(nm) else None))
+        ede = (None if (elg is None) else xa_sb_get_val(nm, ext_dm))
+        r = (cons(head(lg), xa_air_l_cw_replay(tail(lg), ctx)) if (pairp(de) and al_eq(head(de), d)) else (cons(head(elg), xa_air_l_cw_replay(tail(elg), ctx)) if (pairp(ede) and al_eq(head(ede), d)) else xa_air_l_cw_walk_def_sq(d, head(sqs), ctx)))
+        return xa_air_l_cw_scan_logged2(tail(defs), tail(sqs), dm, ext_dm, logs, ext_logs, tail(r), (xa_sb_put(nm, head(r), bks) if stringp(nm) else bks))
+
+# Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
+# local
+# !unique: seen: !map
+def xa_air_l_cwh_aff_bfs(wl, q, callers, dm, seen: dict[Any, Any], acc):
+    if (wl is None):
+        if (q is None):
+            return cons(acc, seen)
+        else:
+            return xa_air_l_cwh_aff_bfs(reverse(q), None, callers, dm, seen, acc)
+    else:
+        cs = xa_sb_get_val(head(wl), callers)
+        ks = (None if (cs is None) else map_keys(cs))
+        return xa_air_l_cwh_aff_bfs_add(ks, tail(wl), q, callers, dm, seen, acc)
+
+# Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
+# local
+# !unique: seen: !map
+def xa_air_l_cwh_aff_bfs_add(ks, wl, q, callers, dm, seen: dict[Any, Any], acc):
+    if (ks is None):
+        return xa_air_l_cwh_aff_bfs(wl, q, callers, dm, seen, acc)
+    else:
+        c = head(ks)
+        if (al_truthy(xa_sb_has_p(c, dm)) and (not (c in seen))):
+            return xa_air_l_cwh_aff_bfs_add(tail(ks), wl, cons(c, q), callers, dm, map_put(seen, c, True), cons(c, acc))
+        else:
+            return xa_air_l_cwh_aff_bfs_add(tail(ks), wl, q, callers, dm, seen, acc)
+
+# Seed backward BFS with hypothesis targets in `dm`.
+# local
+# !unique: seen: !map
+def xa_air_l_cwh_aff_seed(ks, callers, dm, wl, seen: dict[Any, Any]):
+    if (ks is None):
+        return xa_air_l_cwh_aff_bfs(wl, None, callers, dm, seen, wl)
+    else:
+        nm = head(ks)
+        if (al_truthy(xa_sb_has_p(nm, dm)) and (not (nm in seen))):
+            return xa_air_l_cwh_aff_seed(tail(ks), callers, dm, cons(nm, wl), map_put(seen, nm, True))
+        else:
+            return xa_air_l_cwh_aff_seed(tail(ks), callers, dm, wl, seen)
+
+# Reset return kinds of affected `dm` names `xs` to `'bot`.
+# local
+def xa_air_l_cwh_reset_rk(xs, rk):
+    if (xs is None):
+        return rk
+    else:
+        return xa_air_l_cwh_reset_rk(tail(xs), xa_sb_put(head(xs), sym("bot"), rk))
+
+# Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
+# local
+def xa_air_l_cwh_mark_ext(ks, ext_dm, dirty, ord):
+    if (ks is None):
+        return cons(dirty, ord)
+    else:
+        nm = head(ks)
+        if (al_truthy(xa_sb_has_p(nm, ext_dm)) and (not (nm in dirty))):
+            return xa_air_l_cwh_mark_ext(tail(ks), ext_dm, map_put(dirty, nm, True), cons(nm, ord))
+        else:
+            return xa_air_l_cwh_mark_ext(tail(ks), ext_dm, dirty, ord)
+
+# Mark every `ext-dm` direct caller of an `aff` function whose inferred return kind changed between `rk0` and `rk1`.
+# local
+def xa_air_l_cwh_dirty_ext_callers(aff, rk0, rk1, callers0, ext_dm, dirty, ord):
+    if (aff is None):
+        return ord
+    else:
+        nm = head(aff)
+        if al_equal(xa_sb_get_val(nm, rk1), xa_sb_get_val(nm, rk0)):
+            return xa_air_l_cwh_dirty_ext_callers(tail(aff), rk0, rk1, callers0, ext_dm, dirty, ord)
+        else:
+            cs = xa_sb_get_val(nm, callers0)
+            r = (cons(dirty, ord) if (cs is None) else xa_air_l_cwh_mark_ext(map_keys(cs), ext_dm, dirty, ord))
+            return xa_air_l_cwh_dirty_ext_callers(tail(aff), rk0, rk1, callers0, ext_dm, head(r), tail(r))
+
+# Base closed-world walk caching both `dm` logs and non-`dm` (`ext-dm`) logs + callers for incremental rounds.
+# local
+def xa_air_l_cwh_pass_raw(defs, sqs, ir, ext, cands, fn_sigs, elig):
+    dm = head(ir)
+    names = tail(ir)
+    ext_dm = head(ext)
+    ext_ord = tail(ext)
+    bottoms = xa_air_l_cw_bot_kinds(names, {})
+    eh = cons(elig, {})
+    ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None, {}, {}, eh, {}, {}]
+    fx = xa_air_l_cw_fix(names, bottoms, dm, ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), {})
+    ctx1 = head(fx)
+    logs0 = tail(fx)
+    if (logs0 is None):
+        sctx = [
+            cands,
+            fn_sigs,
+            xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+            {},
+            ctx1[4],
+            {},
+            None,
+            None,
+            ctx1[8],
+            ctx1[9],
+            eh,
+            {},
+            {}
+        ]
+        sr = xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+        return [sr, ctx1, None, None]
+    else:
+        er = xa_air_l_cwh_walk_ext(ext_ord, ext_dm, ctx1, {}, True)
+        ctx2 = head(er)
+        ext_logs0 = tail(er)
+        sctx = [
+            cands,
+            fn_sigs,
+            xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+            {},
+            ctx2[4],
+            {},
+            None,
+            None,
+            ctx2[8],
+            ctx2[9],
+            eh,
+            {},
+            {}
+        ]
+        sr = xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs0, ext_logs0, sctx, {})
+        return [sr, ctx2, logs0, ext_logs0]
+
+# Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
+# or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+# local
+def xa_air_l_cwh_pass_inc(defs, sqs, ir, ext, cands, fn_sigs, elig, hyps, base):
+    logs0 = nth(2, base)
+    if (logs0 is None):
+        return xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps)
+    else:
+        dm = head(ir)
+        names = tail(ir)
+        ext_dm = head(ext)
+        ext_logs0 = nth(3, base)
+        ctx_b = nth(1, base)
+        rk0 = ctx_b[4]
+        callers0 = ctx_b[5]
+        bcache0 = ctx_b[8]
+        rcache0 = ctx_b[9]
+        aff = xa_air_l_cwh_aff_seed(map_keys(hyps), callers0, dm, None, {})
+        aff_list = head(aff)
+        aff_set = tail(aff)
+        eh = cons(elig, hyps)
+        d0 = xa_air_l_cwh_mark_ext(map_keys(hyps), ext_dm, {}, None)
+        if (aff_list is None):
+            c0 = [cands, fn_sigs, {}, {}, rk0, {}, None, None, bcache0, rcache0, eh, {}, {}]
+            er = (
+                cons(c0, ext_logs0)
+                if (tail(d0) is None)
+                else xa_air_l_cwh_walk_ext(tail(d0), ext_dm, c0, ext_logs0, None)
+            )
+            c1 = head(er)
+            sctx = [
+                cands,
+                fn_sigs,
+                xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+                {},
+                rk0,
+                {},
+                None,
+                None,
+                c1[8],
+                c1[9],
+                eh,
+                {},
+                {}
+            ]
+            return xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs0, tail(er), sctx, {})
+        else:
+            rk_seed = xa_air_l_cwh_reset_rk(aff_list, rk0)
+            ctx0 = [cands, fn_sigs, {}, {}, rk_seed, callers0, None, None, bcache0, rcache0, eh, {}, {}]
+            fx = xa_air_l_cw_fix(
+                aff_list,
+                aff_set,
+                dm,
+                ctx0,
+                al_wrap((al_wrap((8 * xa_list_len(names))) + 64)),
+                logs0
+            )
+            ctx1 = head(fx)
+            logs1 = tail(fx)
+            if (logs1 is None):
+                sctx = [
+                    cands,
+                    fn_sigs,
+                    xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+                    {},
+                    ctx1[4],
+                    {},
+                    None,
+                    None,
+                    ctx1[8],
+                    ctx1[9],
+                    eh,
+                    {},
+                    {}
+                ]
+                return xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+            else:
+                rk1 = ctx1[4]
+                dord = xa_air_l_cwh_dirty_ext_callers(aff_list, rk0, rk1, callers0, ext_dm, head(d0), tail(d0))
+                er = (
+                    cons(ctx1, ext_logs0)
+                    if (dord is None)
+                    else xa_air_l_cwh_walk_ext(dord, ext_dm, ctx1, ext_logs0, None)
+                )
+                ctx2 = head(er)
+                sctx = [
+                    cands,
+                    fn_sigs,
+                    xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+                    {},
+                    rk1,
+                    {},
+                    None,
+                    None,
+                    ctx2[8],
+                    ctx2[9],
+                    eh,
+                    {},
+                    {}
+                ]
+                return xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs1, tail(er), sctx, {})
+
+# Incremental hypothesis solver loop using cached `ext-dm` logs.
+# local
+def xa_air_l_cwh_iter_fast(defs, sqs, ir, ext, cands, fn_sigs, elig, hyps, sr0, b0, round):
+    sr = xa_air_l_cwh_pass_inc(defs, sqs, ir, ext, cands, fn_sigs, elig, hyps, b0)
+    pr = xa_cwh_prune(map_keys(hyps), hyps, head(sr)[11], head(sr)[3], None)
+    if (not al_truthy(tail(pr))):
+        return sr
+    elif ((round >= 4) or al_num_eq(al_len(head(pr)), 0)):
+        return sr0
+    else:
+        return xa_air_l_cwh_iter_fast(defs, sqs, ir, ext, cands, fn_sigs, elig, head(pr), sr0, b0, al_wrap((round + 1)))
+
+# Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+def xa_air_l_cwh_solve_fast(defs, sqs, cands, fn_sigs, elig):
+    ir = xa_air_l_cw_infer_defs(defs, sqs, {}, None)
+    ext = xa_air_l_cwh_ext_defs(defs, sqs, head(ir), {}, {}, None)
+    b0 = xa_air_l_cwh_pass_raw(defs, sqs, ir, ext, cands, fn_sigs, elig)
+    sr0 = nth(0, b0)
+    seeds = xa_cwh_seeds(defs, sqs, elig, head(sr0), {})
+    if al_num_eq(al_len(seeds), 0):
+        return sr0
+    else:
+        return xa_air_l_cwh_iter_fast(defs, sqs, ir, ext, cands, fn_sigs, elig, seeds, sr0, b0, 0)
+
+# Filter `defs` to only definitions whose name is present in `pm`.
+def xa_air_l_rcc_filter_defs(defs, pm, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        return xa_air_l_rcc_filter_defs(tail(defs), pm, (cons(d, acc) if (stringp(nm) and al_truthy(xa_sb_has_p(nm, pm))) else acc))
+
+# Attach `(ptys . rty)` to the signature of every function with a raw parameter or return using `fn-sigs` arities directly.
+def xa_air_l_rcc_attach_direct(names, pm, rset, fn_sigs):
+    if (names is None):
+        return fn_sigs
+    else:
+        nm = head(names)
+        sig = xa_sb_get_val(nm, fn_sigs)
+        if ((not pairp(sig)) or (xa_list_len(sig) < 5)):
+            return xa_air_l_rcc_attach_direct(tail(names), pm, rset, fn_sigs)
+        else:
+            ptys0 = xa_sb_get_val(nm, pm)
+            ptys = (xa_air_l_n_vals(nth(0, sig), None) if (ptys0 is None) else ptys0)
+            rty = ("f64" if al_truthy(xa_sb_has_p(nm, rset)) else "val")
+            return xa_air_l_rcc_attach_direct(tail(names), pm, rset, xa_sb_put(
+                nm,
+                [nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), cons(ptys, rty)],
+                fn_sigs
+            ))
 
 # True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
 # the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.

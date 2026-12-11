@@ -2485,6 +2485,8 @@ template <typename M = AlVal>
     } else {
       const auto nms = al_if((now_ns > int64_t{0}), [&]() { return now_ms; }, [&]() { return al_fx_div(al_sys_time_ns(), int64_t{1000000}); });
       const std::vector<int64_t> w1 = wh::wheel_advance(w, nms); // !unique
+      const auto wcur = wh::wheel_cur(w1);
+      const auto eff_ms = al_if((nms < wcur), [&]() { return wcur; }, [&]() { return nms; });
       return str_ttl_put(
         meta,
         slab,
@@ -2495,7 +2497,7 @@ template <typename M = AlVal>
         key,
         val,
         true,
-        ets_calc_exp(nms, ttl_ms),
+        ets_calc_exp(eff_ms, ttl_ms),
         from,
         ref_2
       );

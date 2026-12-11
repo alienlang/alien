@@ -1903,7 +1903,22 @@ func strTtlDispatch(meta []int64, slab []uint8, bigs []string, bfree []int32, tn
 		} else {
 			nms := func() any { if (nowNs > 0) { return nowMs }; return alWrap(alDiv(sysTimeNs(), 1000000)) }()
 			var w1 []int64 = wh.wheelAdvance(w, nms) // !unique
-			return strTtlPut(meta, slab, bigs, bfree, tn, w1, key, val, true, etsCalcExp(nms, ttlMs), from, ref_2)
+			wcur := wh.wheelCur(w1)
+			effMs := func() any { if (nms < wcur) { return wcur }; return nms }()
+			return strTtlPut(
+				meta,
+				slab,
+				bigs,
+				bfree,
+				tn,
+				w1,
+				key,
+				val,
+				true,
+				etsCalcExp(effMs, ttlMs),
+				from,
+				ref_2,
+			)
 		}
 	}
 	if __xar_v, ok := __xar_m.(EtsCmdGet); ok {

@@ -5304,12 +5304,15 @@ func xaAirH2lCheckKnownP(kind any, xOp any, kmap any) any {
 
 // Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
-	dsts := xaAirInstDsts(ins)
-	op0 := xaAirInstOp(ins)
+	isv := vecp(ins)
+	dsts := func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }()
+	op0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-	src := xaAirInstSrc(ins)
-	st0 := xaAirH2lStSetSrc(st, src)
-	action := xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
+	src := func() any { if alTruthy(isv) { return alVecRef(ins, 5) }; return xaAirInstSrc(ins) }()
+	c0st := alVecRef(st, 5)
+	st0 := func() any { if alEq(alVecRef(c0st, 3), src) { return st }; return xaAirH2lStSetSrc(st, src) }()
+	vs := xaAirH2lStVs(st0)
+	action := func() any { if (vs == nil) { return nil }; return xaAirH2lVsAction(dsts, vs) }()
 	if alEq(action, alSym("skip")) {
 		return st0
 	} else if (!(action == nil)) {
@@ -5325,25 +5328,58 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 			st0,
 		)
 	} else {
-		origArgs := xaAirInstArgs(ins)
-		subst := xaAirH2lStSubst(st0)
+		origArgs := func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()
+		subst := alVecRef(alVecRef(st0, 5), 2)
 		args := func() any { if ((origArgs == nil) || (alLen(subst) == 0)) { return origArgs }; return xaAirH2lSubstScan(origArgs, origArgs, subst) }()
-		if alEqual(op, "h.const") {
-			return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
-		} else if (alEqual(op, "call") &&
-			(!(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0) == nil))) {
-			return xaAirH2lLowerGetOr(
-				xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
-				dsts,
-				args,
-				xaAirInstAttrs(ins),
-				st0,
-			)
-		} else if (alTruthy(stringEqAt(op, 0, "l.")) || alEqual(op, "call") || alEqual(op, "call.clo")) {
-			a0 := xaAirInstAttrs(ins)
-			a1 := func() any { if (alEqual(op, "call") && (!(xaAirVGetAttr(a0, "bmask") == nil))) { return xaAirH2lDropAttr(a0, "bmask") }; return a0 }()
+		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
+		if ((c0 == 104) && alEqual(op, "h.const")) {
+			st1 := xaAirH2lEmitInst(ins, st0)
+			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-data"))) {
+				return xaAirH2lF64ConstRaw(dsts, args, st1)
+			} else {
+				return st1
+			}
+		} else if ((c0 == 99) && alEqual(op, "call")) {
+			a0 := func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }()
+			gc := xaAirH2lGetorCallee(args, dsts, a0, valtbl, blocks, st0)
+			if (!(gc == nil)) {
+				return xaAirH2lLowerGetOr(gc, dsts, args, a0, st0)
+			} else {
+				a1 := func() any { if ((!(a0 == nil)) && (!(xaAirVGetAttr(a0, "bmask") == nil))) { return xaAirH2lDropAttr(a0, "bmask") }; return a0 }()
+				return xaAirH2lEmitInst(
+					func() any {
+						if (alEq(args, origArgs) && alEq(a1, a0)) {
+							return ins
+						} else {
+							return xaAirMkInst(
+								dsts,
+								op0,
+								args,
+								func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
+								src,
+								a1,
+							)
+						}
+					}(),
+					st0,
+				)
+			}
+		} else if (((c0 == 108) && alTruthy(stringEqAt(op, 0, "l."))) || ((c0 == 99) && alEqual(op, "call.clo"))) {
 			return xaAirH2lEmitInst(
-				func() any { if (alEq(args, origArgs) && alEq(a1, a0)) { return ins }; return xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1) }(),
+				func() any {
+					if alEq(args, origArgs) {
+						return ins
+					} else {
+						return xaAirMkInst(
+							dsts,
+							op0,
+							args,
+							func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
+							src,
+							func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }(),
+						)
+					}
+				}(),
 				st0,
 			)
 		} else {
@@ -5354,9 +5390,9 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				dsts,
 				origArgs,
 				args,
-				xaAirInstFacts(ins),
+				func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }(),
 				src,
-				xaAirInstAttrs(ins),
+				func() any { if alTruthy(isv) { return alVecRef(ins, 6) }; return xaAirInstAttrs(ins) }(),
 				subst,
 				valtbl,
 				blocks,

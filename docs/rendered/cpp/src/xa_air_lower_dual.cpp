@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -534,6 +534,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
+[[nodiscard]] AlVal xa_air_l_cwh_aff_bfs_add(auto ks, auto wl, auto q, auto callers, auto dm, AlMap seen, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_shadow_p(auto d);
 [[nodiscard]] AlVal xa_air_l_dual_op_name_p(auto b);
 [[nodiscard]] AlVal xa_air_l_dual_shadow_scan(auto stk);
@@ -622,6 +623,654 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_vsum_retarget_ops(auto ops, auto old_nm, auto new_nm, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_vsum_fn(auto fn);
 [[nodiscard]] AlVal xa_air_vsum_try_hdrs(auto hdrs, auto fn, auto hm, auto preds_m, auto rn, auto rpo, auto idom, auto blocks, auto blkidx, auto valtbl);
+
+/// Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
+[[nodiscard]] AlVal xa_air_l_cw_let_split(auto bs, auto nacc, auto racc) {
+  if (al_is_null(bs)) {
+    return al_cons(al_reverse(nacc), al_reverse(racc));
+  } else if (!al_is_pair(bs)) {
+    return al_sym("bad");
+  } else {
+    const auto p = xa_air_l_let_bind_name(al_head(bs));
+    if (al_is_null(p)) {
+      return al_sym("bad");
+    } else {
+      return xa_air_l_cw_let_split(
+        al_tail(bs),
+        al_cons(al_head(p), nacc),
+        al_cons(al_nth(int64_t{1}, p), racc)
+      );
+    }
+  }
+}
+
+/// Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`) against symbol-keyed local scope `vm`.
+[[nodiscard]] AlVal xa_air_l_cw_cond_default_p(auto tst, auto vm, auto fn_sigs) {
+  if (al_eq(tst, true)) {
+    return ((!(al_has(vm, true))) && (!(al_truthy(xa_sb_has_p("t", fn_sigs)))));
+  } else if (al_eq(tst, al_sym("else"))) {
+    return ((!(al_has(vm, al_sym("else")))) && (!(al_truthy(xa_sb_has_p("else", fn_sigs)))));
+  } else if (al_eq(tst, al_sym("otherwise"))) {
+    return ((!(al_has(vm, al_sym("otherwise")))) && (!(al_truthy(xa_sb_has_p("otherwise", fn_sigs)))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Filter caller list `ks` to names present in `dm` so non-`dm` callers recorded by `xa-air-l-cwh-walk-ext` never enter `xa-air-l-cw-fix-loop`.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_only_dm(auto ks, auto dm, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_air_l_cwh_only_dm(
+      al_tail(ks),
+      dm,
+      al_if(al_truthy(xa_sb_has_p(al_head(ks), dm)), [&]() { return al_cons(al_head(ks), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
+[[nodiscard]] AlVal xa_air_l_cw_fix_loop(auto q, auto qs, auto dm, auto ctx, auto fuel, auto logs) {
+  if (al_is_null(q)) {
+    return al_cons(ctx, logs);
+  } else if (fuel <= int64_t{0}) {
+    return al_cons(xa_air_l_cw_ctx_set(
+      ctx,
+      int64_t{4},
+      xa_air_l_cw_none_kinds(al_map_keys(al_at_c<4>(ctx)), al_at_c<4>(ctx))
+    ), nullptr);
+  } else {
+    const auto nm = al_head(q);
+    const auto qs1 = al_del(qs, nm);
+    const auto de = xa_sb_get_val(nm, dm);
+    if (al_is_null(de)) {
+      return xa_air_l_cw_fix_loop(al_tail(q), qs1, dm, ctx, fuel, logs);
+    } else {
+      const auto r = xa_air_l_cw_walk_def_sq(
+        al_head(de),
+        al_tail(de),
+        xa_air_l_cw_ctx_set(
+          xa_air_l_cw_ctx_set(ctx, int64_t{6}, nm),
+          int64_t{7},
+          al_list(al_sym("log"))
+        )
+      );
+      const auto ctx1 = xa_air_l_cw_ctx_set(al_tail(r), int64_t{7}, nullptr);
+      const auto nlogs = xa_sb_put(nm, al_cons(al_head(r), al_reverse(al_tail(al_at_c<7>(al_tail(r))))), logs);
+      const auto old = xa_sb_get_val(nm, al_at_c<4>(ctx1));
+      const auto nk = xa_air_l_cw_join(old, al_head(r));
+      if (al_equal(nk, old)) {
+        return xa_air_l_cw_fix_loop(al_tail(q), qs1, dm, ctx1, al_fx_sub(fuel, int64_t{1}), nlogs);
+      } else {
+        const auto ctx2 = xa_air_l_cw_ctx_set(ctx1, int64_t{4}, xa_sb_put(nm, nk, al_at_c<4>(ctx1)));
+        const auto cs = xa_sb_get_val(nm, al_at_c<5>(ctx2));
+        const auto ks = al_if(al_is_null(cs), [&]() { return nullptr; }, [&]() { return xa_air_l_cwh_only_dm(al_map_keys(cs), dm, nullptr); });
+        const auto eq1 = xa_air_l_cw_enqueue(
+          [&]() -> AlVal {
+            if (al_truthy(xa_sb_has_p(nm, cs)) &&
+              (!al_truthy(xa_air_l_cw_mv_p(nk))) &&
+              al_truthy(xa_air_l_cw_tail_self_p(nm, al_nth(int64_t{4}, al_head(de))))) {
+              return xa_air_l_cw_drop_name(ks, nm, nullptr);
+            } else {
+              return ks;
+            }
+          }(),
+          al_tail(q),
+          qs1
+        );
+        return xa_air_l_cw_fix_loop(
+          al_head(eq1),
+          al_tail(eq1),
+          dm,
+          ctx2,
+          al_fx_sub(fuel, int64_t{1}),
+          nlogs
+        );
+      }
+    }
+  }
+}
+
+/// Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
+/// caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
+// local
+// !unique: em: !map, dups: !map
+[[nodiscard]] AlVal xa_air_l_cwh_ext_defs(auto defs, auto sqs, auto dm, AlMap em, AlMap dups, auto ord) {
+  if (al_is_null(defs)) {
+    return al_cons(em, al_reverse(ord));
+  } else {
+    const auto d = al_head(defs);
+    const auto sq = al_head(sqs);
+    const auto nm = al_nth(int64_t{0}, d);
+    if ((!al_is_str(nm)) || al_truthy(xa_sb_has_p(nm, dm)) || al_has(dups, nm)) {
+      return xa_air_l_cwh_ext_defs(al_tail(defs), al_tail(sqs), dm, em, dups, ord);
+    } else if (al_has(em, nm)) {
+      return xa_air_l_cwh_ext_defs(
+        al_tail(defs),
+        al_tail(sqs),
+        dm,
+        al_del(em, nm),
+        al_put(dups, nm, true),
+        ord
+      );
+    } else {
+      return xa_air_l_cwh_ext_defs(
+        al_tail(defs),
+        al_tail(sqs),
+        dm,
+        al_put(em, nm, al_cons(d, sq)),
+        dups,
+        al_cons(nm, ord)
+      );
+    }
+  }
+}
+
+/// Walk non-`dm` definitions `names` once with logging enabled (`cur-fn` set when `rec-callers` is true so `dm` callees
+/// record their non-`dm` callers), returning `(ctx . ext-logs)`.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_walk_ext(auto names, auto ext_dm, auto ctx, auto ext_logs, auto rec_callers) {
+  if (al_is_null(names)) {
+    return al_cons(ctx, ext_logs);
+  } else {
+    const auto nm = al_head(names);
+    const auto de = xa_sb_get_val(nm, ext_dm);
+    if (al_is_null(de)) {
+      return xa_air_l_cwh_walk_ext(al_tail(names), ext_dm, ctx, ext_logs, rec_callers);
+    } else {
+      const auto c0 = xa_air_l_cw_ctx_set(
+        xa_air_l_cw_ctx_set(
+          ctx,
+          int64_t{6},
+          al_if(al_truthy(rec_callers), [&]() { return nm; }, [&]() { return nullptr; })
+        ),
+        int64_t{7},
+        al_list(al_sym("log"))
+      );
+      const auto r = xa_air_l_cw_walk_def_sq(al_head(de), al_tail(de), c0);
+      const auto ctx1 = xa_air_l_cw_ctx_set(
+        xa_air_l_cw_ctx_set(al_tail(r), int64_t{7}, nullptr),
+        int64_t{6},
+        nullptr
+      );
+      const auto nlogs = xa_sb_put(
+        nm,
+        al_cons(al_head(r), al_reverse(al_tail(al_at_c<7>(al_tail(r))))),
+        ext_logs
+      );
+      return xa_air_l_cwh_walk_ext(al_tail(names), ext_dm, ctx1, nlogs, rec_callers);
+    }
+  }
+}
+
+/// Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
+/// `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
+// local
+[[nodiscard]] AlVal xa_air_l_cw_scan_logged2(auto defs, auto sqs, auto dm, auto ext_dm, auto logs, auto ext_logs, auto ctx, auto bks) {
+  if (al_is_null(defs)) {
+    return al_cons(ctx, bks);
+  } else {
+    const auto d = al_head(defs);
+    const auto nm = al_nth(int64_t{0}, d);
+    const auto lg = al_if(al_is_str(nm), [&]() { return xa_sb_get_val(nm, logs); }, [&]() { return nullptr; });
+    const auto de = al_if(al_is_null(lg), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, dm); });
+    const auto elg = [&]() -> AlVal {
+      if (al_is_pair(de) && al_eq(al_head(de), d)) {
+        return nullptr;
+      } else if (al_is_str(nm)) {
+        return xa_sb_get_val(nm, ext_logs);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ede = al_if(al_is_null(elg), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, ext_dm); });
+    const auto r = [&]() -> AlVal {
+      if (al_is_pair(de) && al_eq(al_head(de), d)) {
+        return al_cons(al_head(lg), xa_air_l_cw_replay(al_tail(lg), ctx));
+      } else if (al_is_pair(ede) && al_eq(al_head(ede), d)) {
+        return al_cons(al_head(elg), xa_air_l_cw_replay(al_tail(elg), ctx));
+      } else {
+        return xa_air_l_cw_walk_def_sq(d, al_head(sqs), ctx);
+      }
+    }();
+    return xa_air_l_cw_scan_logged2(
+      al_tail(defs),
+      al_tail(sqs),
+      dm,
+      ext_dm,
+      logs,
+      ext_logs,
+      al_tail(r),
+      al_if(al_is_str(nm), [&]() { return xa_sb_put(nm, al_head(r), bks); }, [&]() { return bks; })
+    );
+  }
+}
+
+/// Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
+// local
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_air_l_cwh_aff_bfs(auto wl, auto q, auto callers, auto dm, AlMap seen, auto acc) {
+  if (al_is_null(wl)) {
+    if (al_is_null(q)) {
+      return al_cons(acc, seen);
+    } else {
+      return xa_air_l_cwh_aff_bfs(al_reverse(q), nullptr, callers, dm, seen, acc);
+    }
+  } else {
+    const auto cs = xa_sb_get_val(al_head(wl), callers);
+    const auto ks = al_if(al_is_null(cs), [&]() { return nullptr; }, [&]() { return al_map_keys(cs); });
+    return xa_air_l_cwh_aff_bfs_add(ks, al_tail(wl), q, callers, dm, seen, acc);
+  }
+}
+
+/// Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
+// local
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_air_l_cwh_aff_bfs_add(auto ks, auto wl, auto q, auto callers, auto dm, AlMap seen, auto acc) {
+  if (al_is_null(ks)) {
+    return xa_air_l_cwh_aff_bfs(wl, q, callers, dm, seen, acc);
+  } else {
+    const auto c = al_head(ks);
+    if (al_truthy(xa_sb_has_p(c, dm)) && (!(al_has(seen, c)))) {
+      return xa_air_l_cwh_aff_bfs_add(
+        al_tail(ks),
+        wl,
+        al_cons(c, q),
+        callers,
+        dm,
+        al_put(seen, c, true),
+        al_cons(c, acc)
+      );
+    } else {
+      return xa_air_l_cwh_aff_bfs_add(al_tail(ks), wl, q, callers, dm, seen, acc);
+    }
+  }
+}
+
+/// Seed backward BFS with hypothesis targets in `dm`.
+// local
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_air_l_cwh_aff_seed(auto ks, auto callers, auto dm, auto wl, AlMap seen) {
+  if (al_is_null(ks)) {
+    return xa_air_l_cwh_aff_bfs(wl, nullptr, callers, dm, seen, wl);
+  } else {
+    const auto nm = al_head(ks);
+    if (al_truthy(xa_sb_has_p(nm, dm)) && (!(al_has(seen, nm)))) {
+      return xa_air_l_cwh_aff_seed(al_tail(ks), callers, dm, al_cons(nm, wl), al_put(seen, nm, true));
+    } else {
+      return xa_air_l_cwh_aff_seed(al_tail(ks), callers, dm, wl, seen);
+    }
+  }
+}
+
+/// Reset return kinds of affected `dm` names `xs` to `'bot`.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_reset_rk(auto xs, auto rk) {
+  if (al_is_null(xs)) {
+    return rk;
+  } else {
+    return xa_air_l_cwh_reset_rk(al_tail(xs), xa_sb_put(al_head(xs), al_sym("bot"), rk));
+  }
+}
+
+/// Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_mark_ext(auto ks, auto ext_dm, auto dirty, auto ord) {
+  if (al_is_null(ks)) {
+    return al_cons(dirty, ord);
+  } else {
+    const auto nm = al_head(ks);
+    if (al_truthy(xa_sb_has_p(nm, ext_dm)) && (!(al_has(dirty, nm)))) {
+      return xa_air_l_cwh_mark_ext(al_tail(ks), ext_dm, al_put(dirty, nm, true), al_cons(nm, ord));
+    } else {
+      return xa_air_l_cwh_mark_ext(al_tail(ks), ext_dm, dirty, ord);
+    }
+  }
+}
+
+/// Mark every `ext-dm` direct caller of an `aff` function whose inferred return kind changed between `rk0` and `rk1`.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_dirty_ext_callers(auto aff, auto rk0, auto rk1, auto callers0, auto ext_dm, auto dirty, auto ord) {
+  if (al_is_null(aff)) {
+    return ord;
+  } else {
+    const auto nm = al_head(aff);
+    if (al_equal(xa_sb_get_val(nm, rk1), xa_sb_get_val(nm, rk0))) {
+      return xa_air_l_cwh_dirty_ext_callers(al_tail(aff), rk0, rk1, callers0, ext_dm, dirty, ord);
+    } else {
+      const auto cs = xa_sb_get_val(nm, callers0);
+      const auto r = al_if(al_is_null(cs), [&]() { return al_cons(dirty, ord); }, [&]() { return xa_air_l_cwh_mark_ext(al_map_keys(cs), ext_dm, dirty, ord); });
+      return xa_air_l_cwh_dirty_ext_callers(
+        al_tail(aff),
+        rk0,
+        rk1,
+        callers0,
+        ext_dm,
+        al_head(r),
+        al_tail(r)
+      );
+    }
+  }
+}
+
+/// Base closed-world walk caching both `dm` logs and non-`dm` (`ext-dm`) logs + callers for incremental rounds.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_pass_raw(auto defs, auto sqs, auto ir, auto ext, auto cands, auto fn_sigs, auto elig) {
+  const auto dm = al_head(ir);
+  const auto names = al_tail(ir);
+  const auto ext_dm = al_head(ext);
+  const auto ext_ord = al_tail(ext);
+  const auto bottoms = xa_air_l_cw_bot_kinds(names, AlMap{});
+  const auto eh = al_cons(elig, AlMap{});
+  const auto ctx0 = std::vector<AlVal>{
+    cands,
+    fn_sigs,
+    AlMap{},
+    AlMap{},
+    bottoms,
+    AlMap{},
+    nullptr,
+    nullptr,
+    AlMap{},
+    AlMap{},
+    eh,
+    AlMap{},
+    AlMap{},
+  };
+  const auto fx = xa_air_l_cw_fix(
+    names,
+    bottoms,
+    dm,
+    ctx0,
+    al_fx_add(al_fx_mul(int64_t{8}, xa_list_len(names)), int64_t{64}),
+    AlMap{}
+  );
+  const auto ctx1 = al_head(fx);
+  const auto logs0 = al_tail(fx);
+  if (al_is_null(logs0)) {
+    const auto sctx = std::vector<AlVal>{
+      cands,
+      fn_sigs,
+      xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+      AlMap{},
+      al_at_c<4>(ctx1),
+      AlMap{},
+      nullptr,
+      nullptr,
+      al_at_c<8>(ctx1),
+      al_at_c<9>(ctx1),
+      eh,
+      AlMap{},
+      AlMap{},
+    };
+    const auto sr = xa_air_l_cw_scan_defs(defs, sqs, sctx, AlMap{});
+    return al_list(sr, ctx1, nullptr, nullptr);
+  } else {
+    const auto er = xa_air_l_cwh_walk_ext(ext_ord, ext_dm, ctx1, AlMap{}, true);
+    const auto ctx2 = al_head(er);
+    const auto ext_logs0 = al_tail(er);
+    const auto sctx = std::vector<AlVal>{
+      cands,
+      fn_sigs,
+      xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+      AlMap{},
+      al_at_c<4>(ctx2),
+      AlMap{},
+      nullptr,
+      nullptr,
+      al_at_c<8>(ctx2),
+      al_at_c<9>(ctx2),
+      eh,
+      AlMap{},
+      AlMap{},
+    };
+    const auto sr = xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs0, ext_logs0, sctx, AlMap{});
+    return al_list(sr, ctx2, logs0, ext_logs0);
+  }
+}
+
+/// Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
+/// or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_pass_inc(auto defs, auto sqs, auto ir, auto ext, auto cands, auto fn_sigs, auto elig, auto hyps, auto base) {
+  const auto logs0 = al_nth(int64_t{2}, base);
+  if (al_is_null(logs0)) {
+    return xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps);
+  } else {
+    const auto dm = al_head(ir);
+    const auto names = al_tail(ir);
+    const auto ext_dm = al_head(ext);
+    const auto ext_logs0 = al_nth(int64_t{3}, base);
+    const auto ctx_b = al_nth(int64_t{1}, base);
+    const auto rk0 = al_at_c<4>(ctx_b);
+    const auto callers0 = al_at_c<5>(ctx_b);
+    const auto bcache0 = al_at_c<8>(ctx_b);
+    const auto rcache0 = al_at_c<9>(ctx_b);
+    const auto aff = xa_air_l_cwh_aff_seed(al_map_keys(hyps), callers0, dm, nullptr, {});
+    const auto aff_list = al_head(aff);
+    const auto aff_set = al_tail(aff);
+    const auto eh = al_cons(elig, hyps);
+    const auto d0 = xa_air_l_cwh_mark_ext(al_map_keys(hyps), ext_dm, AlMap{}, nullptr);
+    if (al_is_null(aff_list)) {
+      const auto c0 = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        AlMap{},
+        AlMap{},
+        rk0,
+        AlMap{},
+        nullptr,
+        nullptr,
+        bcache0,
+        rcache0,
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      const auto er = al_if(al_is_null(al_tail(d0)), [&]() { return al_cons(c0, ext_logs0); }, [&]() { return xa_air_l_cwh_walk_ext(al_tail(d0), ext_dm, c0, ext_logs0, nullptr); });
+      const auto c1 = al_head(er);
+      const auto sctx = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+        AlMap{},
+        rk0,
+        AlMap{},
+        nullptr,
+        nullptr,
+        al_at_c<8>(c1),
+        al_at_c<9>(c1),
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      return xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs0, al_tail(er), sctx, AlMap{});
+    } else {
+      const auto rk_seed = xa_air_l_cwh_reset_rk(aff_list, rk0);
+      const auto ctx0 = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        AlMap{},
+        AlMap{},
+        rk_seed,
+        callers0,
+        nullptr,
+        nullptr,
+        bcache0,
+        rcache0,
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      const auto fx = xa_air_l_cw_fix(
+        aff_list,
+        aff_set,
+        dm,
+        ctx0,
+        al_fx_add(al_fx_mul(int64_t{8}, xa_list_len(names)), int64_t{64}),
+        logs0
+      );
+      const auto ctx1 = al_head(fx);
+      const auto logs1 = al_tail(fx);
+      if (al_is_null(logs1)) {
+        const auto sctx = std::vector<AlVal>{
+          cands,
+          fn_sigs,
+          xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+          AlMap{},
+          al_at_c<4>(ctx1),
+          AlMap{},
+          nullptr,
+          nullptr,
+          al_at_c<8>(ctx1),
+          al_at_c<9>(ctx1),
+          eh,
+          AlMap{},
+          AlMap{},
+        };
+        return xa_air_l_cw_scan_defs(defs, sqs, sctx, AlMap{});
+      } else {
+        const auto rk1 = al_at_c<4>(ctx1);
+        const auto dord = xa_air_l_cwh_dirty_ext_callers(
+          aff_list,
+          rk0,
+          rk1,
+          callers0,
+          ext_dm,
+          al_head(d0),
+          al_tail(d0)
+        );
+        const auto er = al_if(al_is_null(dord), [&]() { return al_cons(ctx1, ext_logs0); }, [&]() { return xa_air_l_cwh_walk_ext(dord, ext_dm, ctx1, ext_logs0, nullptr); });
+        const auto ctx2 = al_head(er);
+        const auto sctx = std::vector<AlVal>{
+          cands,
+          fn_sigs,
+          xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+          AlMap{},
+          rk1,
+          AlMap{},
+          nullptr,
+          nullptr,
+          al_at_c<8>(ctx2),
+          al_at_c<9>(ctx2),
+          eh,
+          AlMap{},
+          AlMap{},
+        };
+        return xa_air_l_cw_scan_logged2(defs, sqs, dm, ext_dm, logs1, al_tail(er), sctx, AlMap{});
+      }
+    }
+  }
+}
+
+/// Incremental hypothesis solver loop using cached `ext-dm` logs.
+// local
+[[nodiscard]] AlVal xa_air_l_cwh_iter_fast(auto defs, auto sqs, auto ir, auto ext, auto cands, auto fn_sigs, auto elig, auto hyps, auto sr0, auto b0, auto round) {
+  const auto sr = xa_air_l_cwh_pass_inc(defs, sqs, ir, ext, cands, fn_sigs, elig, hyps, b0);
+  const auto pr = xa_cwh_prune(
+    al_map_keys(hyps),
+    hyps,
+    al_at_c<11>(al_head(sr)),
+    al_at_c<3>(al_head(sr)),
+    nullptr
+  );
+  if (!al_truthy(al_tail(pr))) {
+    return sr;
+  } else if ((round >= int64_t{4}) || (al_len(al_head(pr)) == int64_t{0})) {
+    return sr0;
+  } else {
+    return xa_air_l_cwh_iter_fast(
+      defs,
+      sqs,
+      ir,
+      ext,
+      cands,
+      fn_sigs,
+      elig,
+      al_head(pr),
+      sr0,
+      b0,
+      al_fx_add(round, int64_t{1})
+    );
+  }
+}
+
+/// Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+[[nodiscard]] AlVal xa_air_l_cwh_solve_fast(auto defs, auto sqs, auto cands, auto fn_sigs, auto elig) {
+  const auto ir = xa_air_l_cw_infer_defs(defs, sqs, AlMap{}, nullptr);
+  const auto ext = xa_air_l_cwh_ext_defs(defs, sqs, al_head(ir), {}, {}, nullptr);
+  const auto b0 = xa_air_l_cwh_pass_raw(defs, sqs, ir, ext, cands, fn_sigs, elig);
+  const auto sr0 = al_nth(int64_t{0}, b0);
+  const auto seeds = xa_cwh_seeds(defs, sqs, elig, al_head(sr0), AlMap{});
+  if (al_len(seeds) == int64_t{0}) {
+    return sr0;
+  } else {
+    return xa_air_l_cwh_iter_fast(
+      defs,
+      sqs,
+      ir,
+      ext,
+      cands,
+      fn_sigs,
+      elig,
+      seeds,
+      sr0,
+      b0,
+      int64_t{0}
+    );
+  }
+}
+
+/// Filter `defs` to only definitions whose name is present in `pm`.
+[[nodiscard]] AlVal xa_air_l_rcc_filter_defs(auto defs, auto pm, auto acc) {
+  if (al_is_null(defs)) {
+    return al_reverse(acc);
+  } else {
+    const auto d = al_head(defs);
+    const auto nm = al_nth(int64_t{0}, d);
+    return xa_air_l_rcc_filter_defs(
+      al_tail(defs),
+      pm,
+      al_if((al_is_str(nm) && al_truthy(xa_sb_has_p(nm, pm))), [&]() { return al_cons(d, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Attach `(ptys . rty)` to the signature of every function with a raw parameter or return using `fn-sigs` arities directly.
+[[nodiscard]] AlVal xa_air_l_rcc_attach_direct(auto names, auto pm, auto rset, auto fn_sigs) {
+  if (al_is_null(names)) {
+    return fn_sigs;
+  } else {
+    const auto nm = al_head(names);
+    const auto sig = xa_sb_get_val(nm, fn_sigs);
+    if ((!al_is_pair(sig)) || (xa_list_len(sig) < int64_t{5})) {
+      return xa_air_l_rcc_attach_direct(al_tail(names), pm, rset, fn_sigs);
+    } else {
+      const auto ptys0 = xa_sb_get_val(nm, pm);
+      const auto ptys = al_if(al_is_null(ptys0), [&]() { return xa_air_l_n_vals(al_nth(int64_t{0}, sig), nullptr); }, [&]() { return ptys0; });
+      const auto rty = (al_truthy(xa_sb_has_p(nm, rset)) ? "f64" : "val");
+      return xa_air_l_rcc_attach_direct(
+        al_tail(names),
+        pm,
+        rset,
+        xa_sb_put(
+          nm,
+          al_list(
+            al_nth(int64_t{0}, sig),
+            al_nth(int64_t{1}, sig),
+            al_nth(int64_t{2}, sig),
+            al_nth(int64_t{3}, sig),
+            al_nth(int64_t{4}, sig),
+            al_cons(ptys, rty)
+          ),
+          fn_sigs
+        )
+      );
+    }
+  }
+}
 
 /// True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
 /// the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.

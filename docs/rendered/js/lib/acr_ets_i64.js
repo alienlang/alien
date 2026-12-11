@@ -744,7 +744,9 @@ function acr_ets_i64__i64TtlDispatch(tab, tn, w, cmd, nowNs, nowMs, evicted) {
     } else {
       const nms = ((nowNs > 0n) ? nowMs : al_wrap(al_div(sysTimeNs(), 1000000n)));
       const w1 = wh.wheelAdvance(w, nms); // !unique
-      return acr_ets_i64__i64TtlPut(tab, tn, w1, key, val, true, acr_ets_i64__i64CalcExp(nms, ttlMs), from, ref_2);
+      const wcur = wh.wheelCur(w1);
+      const effMs = ((nms < wcur) ? wcur : nms);
+      return acr_ets_i64__i64TtlPut(tab, tn, w1, key, val, true, acr_ets_i64__i64CalcExp(effMs, ttlMs), from, ref_2);
     }
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEtsI64__EtsI64CmdGet")) {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -526,6 +526,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_strict_check_typed_binders(auto bs, auto st0, auto fn, auto what);
 [[nodiscard]] AlVal xa_infer_types_mod_core(auto mod, auto do_chk, auto do_f64abi, auto defer);
 [[nodiscard]] AlVal xa_xif_merge_extft(auto ft, auto st);
+[[nodiscard]] AlVal xa_gtyp_check_mod_lim_sub(auto names, auto chk_names, auto funs, auto tops, auto ft2, auto st0, auto msets, auto wlim);
 
 /// Explicit-stack generic type evaluator implementing bidirectional HM inference, flow-sensitive narrowing,
 /// `let*` generalization, `mv-let`/`values` destructuring, `case`/`cond` joins, and lambda inference.
@@ -4739,6 +4740,166 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+/// closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+[[nodiscard]] AlVal xa_infer_types_mod_chk_subset(auto mod, auto chk_names) {
+  [[maybe_unused]] const auto _cf = xa_check_strict_notc_conflict(mod);
+  const auto strict_p = xa_cmod_strict_types_p(mod);
+  const auto tt0 = xa_cmod_typtbl(mod);
+  const auto hasexp = al_or(strict_p, [&]() -> AlVal { return (!al_truthy(xa_typ_table_empty_p(tt0))); });
+  const auto st0pre = al_if(al_is_null(tt0), [&]() { return nullptr; }, [&]() { return al_head(al_tail(tt0)); });
+  const auto untyped_ho = al_and(
+    al_is_null(hasexp),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(st0pre)),
+        [&]() -> AlVal {
+          return al_and(
+            xa_sb_has_p(" ?has_ho_strong", st0pre),
+            [&]() -> AlVal {
+              return (al_is_null(xa_cmod_sandbox_p(mod)) && al_is_null(xa_sb_has_p(" ?o2_transformed", st0pre)));
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_is_null(hasexp) &&
+    al_is_null(untyped_ho) &&
+    al_is_null(xa_cmod_o2_p(mod)) &&
+    al_is_null(xa_nte_needed_p(st0pre))) {
+    return true;
+  } else {
+    const auto ft0 = al_if(al_is_null(tt0), [&]() { return nullptr; }, [&]() { return al_head(tt0); });
+    const auto st0 = al_if(al_is_null(tt0), [&]() { return nullptr; }, [&]() { return al_head(al_tail(tt0)); });
+    const auto names = xa_cmod_xcmfunord(mod);
+    const auto funs = xa_cmod_xcmfuns(mod);
+    const auto synced = xa_typ_sync_fix_loop(names, funs, ft0, xa_cmod_xcmfixparams(mod));
+    const auto ft0s = al_head(synced);
+    const auto notc = (!(al_is_null(xa_nth_safe(int64_t{6}, xa_cmod_cflags(mod)))));
+    [[maybe_unused]] const auto _sck = [&]() -> AlVal {
+      if (al_truthy(strict_p) &&
+        al_is_null(notc) &&
+        (al_is_null(st0) || al_is_null(xa_sb_has_p(" ?o2_transformed", st0)))) {
+        return xa_strict_check_mod(mod);
+      } else {
+        return true;
+      }
+    }();
+    const auto run_gtyp = al_and(
+      al_is_null(notc),
+      [&]() -> AlVal {
+        return al_or(
+          untyped_ho,
+          [&]() -> AlVal {
+            return al_and(
+              hasexp,
+              [&]() -> AlVal {
+                return al_and(
+                  al_or(
+                    strict_p,
+                    [&]() -> AlVal {
+                      return al_or(
+                        xa_sb_has_p(" ?has_gen", st0),
+                        [&]() -> AlVal {
+                          return al_or(
+                            xa_sb_has_p(" ?has_ho", st0),
+                            [&]() -> AlVal {
+                              return xa_sb_has_p(" ?has_ho_strong", st0);
+                            }
+                          );
+                        }
+                      );
+                    }
+                  ),
+                  [&]() -> AlVal {
+                    return (al_is_null(st0) || al_is_null(xa_sb_has_p(" ?o2_transformed", st0)));
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto ut0 = xa_cmod_utbl(mod);
+    const auto msets = [&]() -> AlVal {
+      if (al_truthy(notc)) {
+        return AlMap{};
+      } else if ((!al_is_null(ut0)) && al_truthy(xa_sb_has_p(" ?saw_setq_scan", ut0))) {
+        const auto sfns = xa_sb_get_val(" ?setq_fns", ut0);
+        if (al_is_null(sfns)) {
+          return AlMap{};
+        } else {
+          return xa_typ_build_msets(sfns, funs, AlMap{});
+        }
+      } else {
+        return xa_typ_build_msets(names, funs, AlMap{});
+      }
+    }();
+    const auto ft1 = al_if(al_truthy(notc), [&]() { return ft0s; }, [&]() { return xa_typ_infer_round(names, funs, ft0s, st0, msets); });
+    const auto ft2 = al_if((al_truthy(notc) || al_eq(ft1, ft0s)), [&]() { return ft1; }, [&]() { return xa_typ_infer_round(names, funs, ft1, st0, msets); });
+    const auto ftc0 = [&]() -> AlVal {
+      if (al_truthy(notc) || al_eq(ft0s, ft0)) {
+        return ft2;
+      } else {
+        const auto fc1 = xa_typ_infer_round(names, funs, ft0, st0, msets);
+        if (al_eq(fc1, ft0)) {
+          return fc1;
+        } else {
+          return xa_typ_infer_round(names, funs, fc1, st0, msets);
+        }
+      }
+    }();
+    const auto ftc = al_if(al_truthy(notc), [&]() { return ft2; }, [&]() { return xa_xif_merge_extft(ftc0, st0); });
+    const auto stg0 = [&]() -> AlVal {
+      if (al_truthy(run_gtyp)) {
+        const auto s1 = xa_sb_put(" ?xfglobs", xa_cmod_xcmglobs(mod), st0);
+        if (al_truthy(strict_p)) {
+          return xa_sb_put(" ?strict_tc", true, s1);
+        } else {
+          return s1;
+        }
+      } else {
+        return st0;
+      }
+    }();
+    if (al_truthy(hasexp) && al_is_null(notc)) {
+      if (al_truthy(xa_typ_chk_defuns_par(chk_names, funs, ftc, st0, msets, xa_cmod_sandbox_p(mod)))) {
+        if (al_truthy(run_gtyp)) {
+          return xa_gtyp_check_mod_lim_sub(
+            names,
+            chk_names,
+            funs,
+            nullptr,
+            ftc,
+            stg0,
+            msets,
+            xa_gtyp_work_lim(mod)
+          );
+        } else {
+          return true;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if (al_truthy(run_gtyp)) {
+      return xa_gtyp_check_mod_lim_sub(
+        names,
+        chk_names,
+        funs,
+        nullptr,
+        ftc,
+        stg0,
+        msets,
+        xa_gtyp_work_lim(mod)
+      );
+    } else {
+      return true;
+    }
+  }
+}
+
 /// Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 /// enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 [[nodiscard]] AlVal xa_infer_types_mod_opts(auto mod, auto do_chk, auto do_f64abi) {
@@ -4999,6 +5160,79 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return ft;
   } else {
     return xa_xif_merge_extft_loop(al_tail(h), ft);
+  }
+}
+
+/// Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+[[nodiscard]] AlVal xa_gtyp_check_mod_lim_sub(auto names, auto chk_names, auto funs, auto tops, auto ft2, auto st0, auto msets, auto wlim) {
+  const auto has_gen = xa_sb_has_p(" ?has_gen", st0);
+  const auto st1 = al_if(al_is_null(st0), [&]() { return AlMap{}; }, [&]() { return st0; });
+  const auto keys = al_map_keys(st1);
+  const auto ix = xa_gtyp_index_all(keys, st1, AlMap{}, AlMap{}, AlMap{}, nullptr, nullptr);
+  const auto gidx0 = al_nth(int64_t{0}, ix);
+  const auto tpidx0 = al_nth(int64_t{1}, ix);
+  const auto efidx0 = al_nth(int64_t{2}, ix);
+  const auto has_ustd = al_nth(int64_t{3}, ix);
+  const auto has_sd = al_nth(int64_t{4}, ix);
+  const auto gidx = al_if((al_truthy(has_gen) && (al_len(gidx0) > int64_t{0})), [&]() { return gidx0; }, [&]() { return nullptr; });
+  const auto tpidx = al_if((al_truthy(has_gen) && (al_len(tpidx0) > int64_t{0})), [&]() { return tpidx0; }, [&]() { return nullptr; });
+  const auto efidx = al_if((al_truthy(has_gen) && (al_len(efidx0) > int64_t{0})), [&]() { return efidx0; }, [&]() { return nullptr; });
+  const auto alltp = al_if(al_is_null(gidx), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(" ?all_tparams", st1); });
+  const auto midx = al_if(al_is_null(gidx), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_mono(al_map_keys(gidx), gidx, tpidx, efidx, alltp, st1, AlMap{}); });
+  const auto fnidx = al_if(al_is_null(ft2), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_ft2_norm(al_map_keys(ft2), ft2, gidx, has_gen, st1, AlMap{}); });
+  const auto st0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
+  const auto st0b = [&]() -> AlVal {
+    if (al_truthy(has_gen)) {
+      return xa_gtyp_with_fn_noms(
+        keys,
+        xa_gtyp_with_pid_noms(
+          keys,
+          xa_gtyp_with_claim_noms(
+            keys,
+            xa_gtyp_with_tvar_noms(keys, al_put(st0a, " ?gtyp-msets", msets))
+          )
+        )
+      );
+    } else {
+      return st0a;
+    }
+  }();
+  const auto evtbl = al_if(al_truthy(has_gen), [&]() { return xa_gtyp_effvar_tbl(keys, st0b); }, [&]() { return nullptr; });
+  const auto st0_2 = al_if(al_is_null(evtbl), [&]() { return st0b; }, [&]() { return al_put(st0b, " ?effcov", evtbl); });
+  const auto eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, nullptr);
+  const auto c1 = al_if(al_truthy(has_gen), [&]() { return xa_gtyp_flag_cands(names, funs, st0_2, nullptr, true, nullptr); }, [&]() { return nullptr; });
+  const auto f1 = [&]() -> AlVal {
+    if (al_is_null(c1)) {
+      return al_cons(nullptr, int64_t{1});
+    } else {
+      return xa_gtyp_flags_fix(
+        c1,
+        funs,
+        ft2,
+        st0_2,
+        msets,
+        xa_gtyp_flags_seed(c1, nullptr),
+        int64_t{0},
+        wlim,
+        int64_t{1}
+      );
+    }
+  }();
+  const auto r3 = al_if(al_is_null(eligible), [&]() { return f1; }, [&]() { return xa_gtyp_infer_mod(names, eligible, funs, ft2, st0_2, has_gen, msets, wlim, f1); });
+  const auto gr3 = al_head(r3);
+  const auto w3 = xa_gtyp_chk_defuns(chk_names, funs, ft2, st0_2, has_gen, msets, gr3, wlim, al_tail(r3));
+  if (al_is_null(tops)) {
+    return true;
+  } else {
+    const auto tmset = xa_typ_scan_mset_loop(tops, nullptr);
+    const auto tstate = xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, nullptr, nullptr, wlim);
+    const auto tdyn = xa_gtyp_chk_loop(
+      xa_gtyp_chk_push_seq(tops, al_cons(nullptr, nullptr), nullptr, nullptr),
+      tstate,
+      xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(st0_2, wlim, w3))
+    );
+    [[maybe_unused]] const auto _dr = xa_gtyp_eff_tp_drain(tstate, tdyn);
+    return true;
   }
 }
 

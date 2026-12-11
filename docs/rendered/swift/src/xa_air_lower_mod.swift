@@ -1001,7 +1001,7 @@ func xaAirLCmodScanDefsLoop(_ names: Any?, _ funs: Any?, _ cmod: Any?, _ ftypes:
                 return dr
             } else {
                 let d = dr.1
-                let nsigs = xaSbPut(fname, [xaListLen(nth(1, d)), nth(2, d), nth(3, d), nth(7, d)], fnSigs)
+                let nsigs = xaSbPut(fname, [xaListLen(nth(1, d)), nth(2, d), nth(3, d), nth(7, d), nil], fnSigs)
                 return xaAirLCmodScanDefsLoop(names.1, funs, cmod, ftypes, fncaps, tfn, nsigs, (d, defsRev))
             }
         }
@@ -1637,10 +1637,17 @@ func xaAirLCwCtxSetLogged(_ ctx: Any?, _ i: Any?, _ v: Any?, _ ev: Any?) -> Any?
 }
 
 /// Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
-/// mismatched arity).
+/// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 func xaAirLCwEscape(_ nm: Any?, _ ctx: Any?) -> Any? {
     if (xaSbHasP(nm, ctx[0]) != nil || xaCwhEligP(nm, ctx) != nil) {
-        return xaAirLCwCtxSetLogged(ctx, 3, xaSbPut(nm, true, ctx[3]), ("esc", nm))
+        let lg = ctx[7]
+        if lg != nil {
+            return xaAirLCwCtxSet(ctx, 7, ("log", (("esc", nm), lg.1)))
+        } else if xaSbHasP(nm, ctx[3]) != nil {
+            return ctx
+        } else {
+            return xaAirLCwCtxSet(ctx, 3, xaSbPut(nm, true, ctx[3]))
+        }
     } else {
         return ctx
     }
@@ -1667,11 +1674,12 @@ func xaAirLCwNoteCallRk(_ nm: Any?, _ inRk: Any?, _ ctx: Any?) -> Any? {
     }
 }
 
-/// Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
-/// candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+/// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
+/// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 func xaAirLCwBind(_ nm: Any?, _ k: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let sq = env.1
-    return ((xaSbPut(nm, ((sq != nil && xaSbHasP(nm, sq) != nil) ? "none" : xaAirLCwK1(k)), env.0), sq), xaAirLCwEscape(nm, ctx))
+    let vm = env.0
+    return (((xaBiAliasP(nm) != nil ? vm : vm.merging([stringToSymbol(nm): ((sq != nil && xaSbHasP(nm, sq) != nil) ? "none" : xaAirLCwK1(k))]) { _, new in new }), sq), xaAirLCwEscape(nm, ctx))
 }
 
 /// Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
@@ -1752,35 +1760,39 @@ func xaAirLCwBindMv(_ vars: Any?, _ p: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 func xaAirLCwForget(_ names: Any?, _ vm: Any?) -> Any? {
     if names == nil {
         return vm
-    } else if xaSbHasP(names.0, vm) != nil {
-        return xaAirLCwForget(names.1, xaSbPut(names.0, "none", vm))
     } else {
-        return xaAirLCwForget(names.1, vm)
+        let sy = stringToSymbol(names.0)
+        return xaAirLCwForget(
+            names.1,
+            ((vm.index(forKey: sy) != nil) ? vm.merging([sy: "none"]) { _, new in new } : vm)
+        )
     }
 }
 
 /// Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 /// Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 func xaAirLCwSymKind(_ e: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
-    let nm = symbolToString(e)
-    let alias = xaBiAliasP(nm)
-    let vk = (alias != nil ? nil : xaSbGetVal(nm, env.0))
-    if alias != nil {
-        return ("closure", ctx)
-    } else if vk != nil {
+    let vk = env.0[e]
+    if vk != nil {
         return (vk, ctx)
-    } else if e == true {
-        return ("symbol", ctx)
-    } else if (xaSbHasP(nm, ctx[0]) != nil || xaCwhEligP(nm, ctx) != nil) {
-        return ("closure", xaAirLCwEscape(nm, ctx))
-    } else if xaSbHasP(nm, ctx[1]) != nil {
-        return ("closure", ctx)
-    } else if nm == "nil" {
-        return ("nil", ctx)
-    } else if nm == "t" {
-        return ("symbol", ctx)
     } else {
-        return ("none", ctx)
+        let nm = symbolToString(e)
+        let alias = xaBiAliasP(nm)
+        if alias != nil {
+            return ("closure", ctx)
+        } else if e == true {
+            return ("symbol", ctx)
+        } else if (xaSbHasP(nm, ctx[0]) != nil || xaCwhEligP(nm, ctx) != nil) {
+            return ("closure", xaAirLCwEscape(nm, ctx))
+        } else if xaSbHasP(nm, ctx[1]) != nil {
+            return ("closure", ctx)
+        } else if nm == "nil" {
+            return ("nil", ctx)
+        } else if nm == "t" {
+            return ("symbol", ctx)
+        } else {
+            return ("none", ctx)
+        }
     }
 }
 
@@ -1849,11 +1861,13 @@ func xaAirLCwPopJoin(_ vs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 func xaAirLCwBiHead(_ hd: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if (hd == nil || !symbolp(hd)) {
         return nil
+    } else if (env.0.index(forKey: hd) != nil) {
+        return nil
     } else {
         let hn = symbolToString(hd)
         if xaBiAliasP(hn) != nil {
             return xaBiName(hn)
-        } else if (xaSbHasP(hn, env.0) != nil || xaSbHasP(hn, ctx[1]) != nil) {
+        } else if xaSbHasP(hn, ctx[1]) != nil {
             return nil
         } else {
             return hn
@@ -1861,18 +1875,18 @@ func xaAirLCwBiHead(_ hd: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     }
 }
 
-/// Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
-/// (`__xa_setq`) or unbound names alone.
+/// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
+/// reassigned (`__xa_setq`) or unbound names alone.
 func xaAirLCwNarrow(_ x: Any?, _ k: Any?, _ env: Any?) -> Any? {
-    let nm = symbolToString(x)
     let vm = env.0
+    let cur = vm[x]
     let sq = env.1
-    if (!(xaSbHasP(nm, vm) != nil) ||
-        (sq != nil && xaSbHasP(nm, sq) != nil) ||
-        xaAirLCwSatP(xaSbGetVal(nm, vm), k) != nil) {
+    if (cur == nil ||
+        (sq != nil && xaSbHasP(symbolToString(x), sq) != nil) ||
+        xaAirLCwSatP(cur, k) != nil) {
         return env
     } else {
-        return (xaSbPut(nm, k, vm), sq)
+        return (vm.merging([x: k]) { _, new in new }, sq)
     }
 }
 
@@ -1880,10 +1894,9 @@ func xaAirLCwNarrow(_ x: Any?, _ k: Any?, _ env: Any?) -> Any? {
 /// `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
 func xaAirLCwRefineAtom(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if (pairp(tst) &&
-        symbolp(tst.0) &&
+        (tst.0 == "__xa_raw_f64_struct_p" || tst.0 == "__xa_raw_i64_struct_p") &&
         xaAirProperListP(tst) != nil &&
         xaListLen(tst) == 4 &&
-        (String(tst.0) == "__xa_raw_f64_struct_p" || String(tst.0) == "__xa_raw_i64_struct_p") &&
         symbolp(nth(1, tst)) &&
         (nth(1, tst)) != nil &&
         !(nth(1, tst) == true) &&
@@ -1897,35 +1910,30 @@ func xaAirLCwRefineAtom(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
             nth(1, tst),
             [
                 "s",
-                (String(tst.0) == "__xa_raw_f64_struct_p" ? "raw-f64-struct" : "raw-i64-struct"),
+                (tst.0 == "__xa_raw_f64_struct_p" ? "raw-f64-struct" : "raw-i64-struct"),
                 nth(2, tst),
                 symbolToString(xaAirLUnwrapTagSym(nth(3, tst)))
             ],
             env
         ), env)
     } else if (pairp(tst) &&
-        symbolp(tst.0) &&
+        tst.0 == "__xa_plain_vec_p" &&
         xaAirProperListP(tst) != nil &&
         xaListLen(tst) == 2 &&
-        String(tst.0) == "__xa_plain_vec_p" &&
         symbolp(nth(1, tst)) &&
         (nth(1, tst)) != nil &&
         !(nth(1, tst) == true)) {
         return (xaAirLCwNarrow(nth(1, tst), "vec", env), env)
-    } else if (symbolp(tst) &&
-        tst != nil &&
-        !(tst == true) &&
-        ({
-            let vk = xaSbGetVal(symbolToString(tst), env.0)
-            return (vk == "list" || vk == "plist" || xaAirLCwOptP(vk) != nil)
-        }()) != nil) {
-        let vk = xaSbGetVal(symbolToString(tst), env.0)
+    } else if (symbolp(tst) && tst != nil && !(tst == true)) {
+        let vk = env.0[tst]
         if vk == "plist" {
             return (xaAirLCwNarrow(tst, "ppair", env), xaAirLCwNarrow(tst, "nil", env))
         } else if vk == "list" {
             return (xaAirLCwNarrow(tst, "pair", env), xaAirLCwNarrow(tst, "nil", env))
-        } else {
+        } else if xaAirLCwOptP(vk) != nil {
             return (xaAirLCwNarrow(tst, vk.1, env), xaAirLCwNarrow(tst, "nil", env))
+        } else {
+            return (env, env)
         }
     } else if (pairp(tst) &&
         pairp(tst.1) &&
@@ -2010,7 +2018,7 @@ func xaAirLCwCondHasDef(_ cls: Any?, _ env: Any?, _ fnSigs: Any?) -> Any? {
     } else if (pairp(cls.0) &&
         ({
             let tst = cls.0.0
-            return (xaAirLIsCondDefaultP(tst, env.0, fnSigs) != nil ||
+            return (xaAirLCwCondDefaultP(tst, env.0, fnSigs) != nil ||
                 (pairp(cls.0.1) && (numberp(tst) || stringp(tst))))
         }()) != nil) {
         return true
@@ -2037,7 +2045,7 @@ func xaAirLCwPushCondRev(_ rcls: Any?, _ env: Any?, _ ctx: Any?, _ ks: Any?) -> 
                 } else {
                     let tst = cl.0
                     let body = cl.1
-                    let dflt = (xaAirLIsCondDefaultP(tst, env.0, fnSigs) != nil ||
+                    let dflt = (xaAirLCwCondDefaultP(tst, env.0, fnSigs) != nil ||
                         (body != nil && (numberp(tst) || stringp(tst))))
                     if (dflt != nil && body == nil) {
                         return (["push", "symbol"], ks)
@@ -2136,10 +2144,10 @@ func xaAirLCwThread(_ steps: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: A
                 return xaAirLCwRun(xaAirLCwPushArgs((hd, eargs), env, (["popn", argc + 1, "none"], k1)), vs, ctx)
             } else {
                 let hn = symbolToString(hd)
-                if xaBiAliasP(hn) != nil {
-                    return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, (["bit", xaBiName(hn), argc], k1)), vs, ctx)
-                } else if xaSbHasP(hn, env.0) != nil {
+                if (env.0.index(forKey: hd) != nil) {
                     return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, (["popn", argc, "none"], k1)), vs, ctx)
+                } else if xaBiAliasP(hn) != nil {
+                    return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, (["bit", xaBiName(hn), argc], k1)), vs, ctx)
                 } else if xaSbHasP(hn, ctx[1]) != nil {
                     if argc == nth(0, xaSbGetVal(hn, ctx[1])) {
                         return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, (["callt", hn, argc], k1)), vs, ctx)
@@ -2160,38 +2168,40 @@ func xaAirLCwThread(_ steps: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: A
 
 /// Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 /// function (a direct call site, or an escape on an arity mismatch), then builtin.
-func xaAirLCwEvCall(_ hn: Any?, _ args: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
-    let c0 = (Int64(hn.count) > 0 ? charCodeAt(hn, 0) : 0)
-    let isAl = (c0 == 95 && xaBiAliasP(hn) != nil)
-    if (((c0 == 118 && hn == "vec") || (isAl != nil && hn == "__xa_b_vec")) &&
-        !(xaSbHasP(hn, env.0) != nil) &&
-        (isAl != nil || !(xaSbHasP(hn, ctx[1]) != nil)) &&
-        (xaAirLCwVecLitKind(args, argc)) != nil) {
-        return xaAirLCwRun(
-            xaAirLCwPushArgs(args, env, (["popn", argc, xaAirLCwVecLitKind(args, argc)], ks)),
-            vs,
-            ctx
-        )
-    } else if isAl != nil {
-        return xaAirLCwRun(
-            xaAirLCwPushArgs(args, env, (xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
-            vs,
-            ctx
-        )
-    } else if xaSbHasP(hn, env.0) != nil {
+func xaAirLCwEvCall(_ hd: Any?, _ args: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+    if (env.0.index(forKey: hd) != nil) {
         return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)), vs, ctx)
     } else {
-        let sig = xaSbGetVal(hn, ctx[1])
-        if sig == nil {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
-        } else if argc == nth(0, sig) {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["call", hn, argc, sig], ks)), vs, ctx)
-        } else {
+        let hn = symbolToString(hd)
+        let c0 = (Int64(hn.count) > 0 ? charCodeAt(hn, 0) : 0)
+        let isAl = (c0 == 95 && xaBiAliasP(hn) != nil)
+        if ((hd == "vec" || (isAl != nil && hd == "__xa_b_vec")) &&
+            (isAl != nil || !(xaSbHasP(hn, ctx[1]) != nil)) &&
+            (xaAirLCwVecLitKind(args, argc)) != nil) {
             return xaAirLCwRun(
-                xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)),
+                xaAirLCwPushArgs(args, env, (["popn", argc, xaAirLCwVecLitKind(args, argc)], ks)),
                 vs,
-                xaAirLCwEscape(hn, ctx)
+                ctx
             )
+        } else if isAl != nil {
+            return xaAirLCwRun(
+                xaAirLCwPushArgs(args, env, (xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
+                vs,
+                ctx
+            )
+        } else {
+            let sig = xaSbGetVal(hn, ctx[1])
+            if sig == nil {
+                return xaAirLCwRun(xaAirLCwPushArgs(args, env, (xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
+            } else if argc == nth(0, sig) {
+                return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["call", hn, argc, sig], ks)), vs, ctx)
+            } else {
+                return xaAirLCwRun(
+                    xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)),
+                    vs,
+                    xaAirLCwEscape(hn, ctx)
+                )
+            }
         }
     }
 }
@@ -2225,99 +2235,9 @@ func xaAirLCwEvForm(_ e: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?
     } else {
         let hd = e.0
         let args = e.1
-        let hn = (symbolp(hd) ? symbolToString(hd) : "")
-        let c0 = (Int64(hn.count) > 0 ? charCodeAt(hn, 0) : 0)
         if !symbolp(hd) {
             return xaAirLCwRun(xaAirLCwPushArgs(e, env, (["popn", argc + 1, "none"], ks)), vs, ctx)
-        } else if !(xaAirLCwSpecialC0P(c0) != nil) {
-            return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
-        } else if hn == "quote" {
-            return xaAirLCwRun(ks, ((argc == 1 ? xaAirLCwDatumKind(args.0) : "none"), vs), ctx)
-        } else if (c0 == 95 && hn == "__xa_vec_lit") {
-            let k = ((argc >= 1 && numberp(args.0) && !f64p(args.0) && xaAirLFixnumFits(args.0) != nil) ? ["r", args.0, args.0, argc] : ["s", "tup", argc])
-            return xaAirLCwRun(ks, (k, vs), ctx)
-        } else if (c0 == 95 && hn == "__xa_uniq") {
-            if argc >= 2 {
-                return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
-            } else {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            }
-        } else if hn == "lambda" {
-            if (argc < 2 || !(xaAirProperListP(args.0) != nil)) {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            } else {
-                let lsq = xaAirLScanSetqNames(args.1)
-                let lvm = (lsq == nil ? env.0 : xaAirLCwForget(mapKeys(lsq), env.0))
-                let br = xaAirLCwBindUnknown(args.0, (lvm, lsq), ctx)
-                return xaAirLCwRun(xaAirLCwPushSeq(args.1, br.0, (["popn", 1, "closure"], ks)), vs, br.1)
-            }
-        } else if (c0 == 95 && hn == "__xa_while") {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)), vs, ctx)
-        } else if hn == "values" {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["values", argc], ks)), vs, ctx)
-        } else if (c0 == 95 && hn == "__xa_setq") {
-            if argc == 2 {
-                return xaAirLCwEv(nth(1, args), env, (["popn", 1, "none"], ks), vs, ctx)
-            } else {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            }
-        } else if (c0 == 95 && (hn == "__xa_raw_f64_struct" || hn == "__xa_raw_i64_struct")) {
-            if argc < 1 {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            } else {
-                return xaAirLCwRun(
-                    xaAirLCwPushArgs(
-                        args.1,
-                        env,
-                        (["popn", argc - 1, xaAirLCwRawCtorKind(hn == "__xa_raw_f64_struct", args, argc)], ks)
-                    ),
-                    vs,
-                    ctx
-                )
-            }
-        } else if (c0 == 95 && hn == "__xa_raw_f64_ref") {
-            if argc == 2 {
-                return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["rawref", nth(1, args)], ks)), vs, ctx)
-            } else {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            }
-        } else if (c0 == 95 &&
-            (hn == "__xa_raw_i64_ref" ||
-                hn == "__xa_plain_vec_p" ||
-                hn == "__xa_raw_f64_struct_p" ||
-                hn == "__xa_raw_i64_struct_p" ||
-                hn == "__xa_lam_ret")) {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)), vs, ctx)
-        } else if hn == "->>" {
-            if argc < 1 {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            } else {
-                return xaAirLCwEv(args.0, env, (["thread", args.1, env], ks), vs, ctx)
-            }
-        } else if (hn == "progn" || hn == "with-arena") {
-            return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
-        } else if hn == "let" {
-            let ps = ((pairp(args) && xaAirProperListP(args.0) != nil) ? xaAirLCwLetPairs(args.0, nil) : "bad")
-            if ps == "bad" {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            } else {
-                return xaAirLCwRun(
-                    xaAirLCwPushArgs(
-                        xaAirLCwPairCol(ps, 1, nil),
-                        env,
-                        (["letb", xaAirLCwPairCol(ps, 0, nil), args.1, env], ks)
-                    ),
-                    vs,
-                    ctx
-                )
-            }
-        } else if hn == "let*" {
-            if (pairp(args) && xaAirProperListP(args.0) != nil) {
-                return xaAirLCwLetsStep(args.0, args.1, env, ks, vs, ctx)
-            } else {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            }
-        } else if hn == "if" {
+        } else if hd == "if" {
             if (argc < 2 || argc > 3) {
                 return xaAirLCwRun(ks, ("none", vs), ctx)
             } else {
@@ -2330,20 +2250,26 @@ func xaAirLCwEvForm(_ e: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?
                     ctx
                 )
             }
-        } else if hn == "cond" {
+        } else if hd == "let" {
+            let sp = (pairp(args) ? xaAirLCwLetSplit(args.0, nil, nil) : "bad")
+            if sp == "bad" {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            } else {
+                return xaAirLCwRun(xaAirLCwPushArgs(sp.1, env, (["letb", sp.0, args.1, env], ks)), vs, ctx)
+            }
+        } else if hd == "let*" {
+            if (pairp(args) && xaAirProperListP(args.0) != nil) {
+                return xaAirLCwLetsStep(args.0, args.1, env, ks, vs, ctx)
+            } else {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            }
+        } else if hd == "cond" {
             let hasdef = xaAirLCwCondHasDef(args, env, ctx[1])
             let tail = (hasdef != nil ? (["join", argc], ks) : (["push", "nil"], (["join", argc + 1], ks)))
             return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
-        } else if hn == "case" {
-            if argc < 1 {
-                return xaAirLCwRun(ks, ("none", vs), ctx)
-            } else {
-                let cls = args.1
-                let ncl = xaListLen(cls)
-                let tail = (xaAirLCwCaseHasDef(cls) != nil ? (["join", ncl], ks) : (["push", "nil"], (["join", ncl + 1], ks)))
-                return xaAirLCwEv(args.0, env, (["pop"], xaAirLCwPushCaseRev(reverse(cls), env, tail)), vs, ctx)
-            }
-        } else if hn == "and" {
+        } else if hd == "quote" {
+            return xaAirLCwRun(ks, ((argc == 1 ? xaAirLCwDatumKind(args.0) : "none"), vs), ctx)
+        } else if hd == "and" {
             if args == nil {
                 return xaAirLCwRun(ks, ("symbol", vs), ctx)
             } else if args.1 == nil {
@@ -2359,26 +2285,96 @@ func xaAirLCwEvForm(_ e: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?
                     ctx
                 )
             }
-        } else if hn == "or" {
+        } else if hd == "or" {
             if args == nil {
                 return xaAirLCwRun(ks, ("nil", vs), ctx)
             } else {
                 return xaAirLCwRun(xaAirLCwPushOrRev(reverse(args), env, (["join", argc], ks), true), vs, ctx)
             }
-        } else if (hn == "mv-let" || hn == "bind") {
+        } else if (hd == "progn" || hd == "with-arena") {
+            return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
+        } else if hd == "case" {
+            if argc < 1 {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            } else {
+                let cls = args.1
+                let ncl = xaListLen(cls)
+                let tail = (xaAirLCwCaseHasDef(cls) != nil ? (["join", ncl], ks) : (["push", "nil"], (["join", ncl + 1], ks)))
+                return xaAirLCwEv(args.0, env, (["pop"], xaAirLCwPushCaseRev(reverse(cls), env, tail)), vs, ctx)
+            }
+        } else if hd == "__xa_vec_lit" {
+            let k = ((argc >= 1 && numberp(args.0) && !f64p(args.0) && xaAirLFixnumFits(args.0) != nil) ? ["r", args.0, args.0, argc] : ["s", "tup", argc])
+            return xaAirLCwRun(ks, (k, vs), ctx)
+        } else if hd == "__xa_uniq" {
+            if argc >= 2 {
+                return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
+            } else {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            }
+        } else if hd == "lambda" {
+            if (argc < 2 || !(xaAirProperListP(args.0) != nil)) {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            } else {
+                let lsq = xaAirLScanSetqNames(args.1)
+                let lvm = (lsq == nil ? env.0 : xaAirLCwForget(mapKeys(lsq), env.0))
+                let br = xaAirLCwBindUnknown(args.0, (lvm, lsq), ctx)
+                return xaAirLCwRun(xaAirLCwPushSeq(args.1, br.0, (["popn", 1, "closure"], ks)), vs, br.1)
+            }
+        } else if hd == "values" {
+            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["values", argc], ks)), vs, ctx)
+        } else if (hd == "mv-let" || hd == "bind") {
             if (argc < 2 || !(xaAirProperListP(args.0) != nil)) {
                 return xaAirLCwRun(ks, ("none", vs), ctx)
             } else {
                 return xaAirLCwEv(nth(1, args), env, (["mvbind", args.0, args.1.1, env], ks), vs, ctx)
             }
-        } else if hn == "catch-return" {
+        } else if hd == "->>" {
+            if argc < 1 {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            } else {
+                return xaAirLCwEv(args.0, env, (["thread", args.1, env], ks), vs, ctx)
+            }
+        } else if hd == "__xa_setq" {
+            if argc == 2 {
+                return xaAirLCwEv(nth(1, args), env, (["popn", 1, "none"], ks), vs, ctx)
+            } else {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            }
+        } else if (hd == "__xa_raw_f64_struct" || hd == "__xa_raw_i64_struct") {
+            if argc < 1 {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            } else {
+                return xaAirLCwRun(
+                    xaAirLCwPushArgs(
+                        args.1,
+                        env,
+                        (["popn", argc - 1, xaAirLCwRawCtorKind(hd == "__xa_raw_f64_struct", args, argc)], ks)
+                    ),
+                    vs,
+                    ctx
+                )
+            }
+        } else if hd == "__xa_raw_f64_ref" {
+            if argc == 2 {
+                return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["rawref", nth(1, args)], ks)), vs, ctx)
+            } else {
+                return xaAirLCwRun(ks, ("none", vs), ctx)
+            }
+        } else if (hd == "__xa_while" ||
+            hd == "__xa_raw_i64_ref" ||
+            hd == "__xa_plain_vec_p" ||
+            hd == "__xa_raw_f64_struct_p" ||
+            hd == "__xa_raw_i64_struct_p" ||
+            hd == "__xa_lam_ret") {
+            return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)), vs, ctx)
+        } else if hd == "catch-return" {
             return xaAirLCwRun(xaAirLCwPushSeq(args, env, (["popn", 1, "none"], ks)), vs, ctx)
-        } else if hn == "return-val" {
+        } else if hd == "return-val" {
             return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "bot"], ks)), vs, ctx)
-        } else if (hn == "def" || hn == "def-" || hn == "defun" || hn == "defun-local" || hn == "export") {
+        } else if (hd == "def" || hd == "def-" || hd == "defun" || hd == "defun-local" || hd == "export") {
             return xaAirLCwRun(ks, ("none", vs), ctx)
         } else {
-            return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
+            return xaAirLCwEvCall(hd, args, argc, env, ks, vs, ctx)
         }
     }
 }
@@ -2388,8 +2384,7 @@ func xaAirLCwEv(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> 
     if e == nil {
         return xaAirLCwRun(ks, ("nil", vs), ctx)
     } else if symbolp(e) {
-        let nm = symbolToString(e)
-        let vk = ((Int64(nm.count) > 0 && charCodeAt(nm, 0) == 95 && xaBiAliasP(nm) != nil) ? nil : xaSbGetVal(nm, env.0))
+        let vk = env.0[e]
         if vk != nil {
             return xaAirLCwRun(ks, (vk, vs), ctx)
         } else {
@@ -2421,25 +2416,32 @@ func xaAirLCwAndProofs(_ pg: Any?, _ kinds: Any?, _ old: Any?, _ acc: Any?) -> A
 }
 
 /// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-/// guard proofs, marking a candidate called (slot 12).
+/// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
 func xaAirLCwRecord(_ nm: Any?, _ kinds: Any?, _ ctx0: Any?) -> Any? {
-    let ctx1 = xaCwhNote(nm, kinds, ctx0)
-    let cs = ctx1[12]
-    let candP = xaSbHasP(nm, ctx1[0])
-    let ctx = ((!(candP != nil) || xaSbHasP(nm, cs) != nil) ? ctx1 : xaAirLCwCtxSet(ctx1, 12, xaSbPut(nm, true, cs)))
-    let pg = xaSbGetVal(nm, ctx[0])
-    let ev = ("rec", (nm, kinds))
-    if pg != nil {
-        return xaAirLCwCtxSetLogged(
-            ctx,
-            2,
-            xaSbPut(nm, xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, ctx[2]), nil), ctx[2]),
-            ev
-        )
-    } else if (candP != nil || xaCwhEligP(nm, ctx) != nil) {
-        return xaAirLCwCtxSetLogged(ctx, 2, ctx[2], ev)
+    let lg = ctx0[7]
+    if lg != nil {
+        if (xaSbHasP(nm, ctx0[0]) != nil || xaCwhEligP(nm, ctx0) != nil) {
+            return xaAirLCwCtxSet(ctx0, 7, ("log", (("rec", (nm, kinds)), lg.1)))
+        } else {
+            return ctx0
+        }
     } else {
-        return ctx
+        let ctx1 = xaCwhNote(nm, kinds, ctx0)
+        let cs = ctx1[12]
+        let candP = xaSbHasP(nm, ctx1[0])
+        let ctx = ((!(candP != nil) || xaSbHasP(nm, cs) != nil) ? ctx1 : xaAirLCwCtxSet(ctx1, 12, xaSbPut(nm, true, cs)))
+        let pg = xaSbGetVal(nm, ctx[0])
+        if pg != nil {
+            let old = xaSbGetVal(nm, ctx[2])
+            let np = xaAirLCwAndProofs(pg, kinds, old, nil)
+            if np == old {
+                return ctx
+            } else {
+                return xaAirLCwCtxSet(ctx, 2, xaSbPut(nm, np, ctx[2]))
+            }
+        } else {
+            return ctx
+        }
     }
 }
 
@@ -2593,7 +2595,7 @@ func xaAirLCwRun(_ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     }
 }
 
-/// Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+/// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 // !unique: vm: !map, -> !map
 func xaAirLCwParamEnv(_ rnames: Any?, _ pguards: Any?, _ sq: Any?, _ vm: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if !pairp(rnames) {
@@ -2606,7 +2608,7 @@ func xaAirLCwParamEnv(_ rnames: Any?, _ pguards: Any?, _ sq: Any?, _ vm: [AnyHas
             rnames.1,
             (pairp(pguards) ? pguards.1 : nil),
             sq,
-            vm.merging([nm: k]) { _, new in new }
+            (xaBiAliasP(nm) != nil ? vm : vm.merging([stringToSymbol(nm): k]) { _, new in new })
         )
     }
 }
@@ -2862,46 +2864,10 @@ func xaAirLCwEnqueue(_ names: Any?, _ q: Any?, _ qs: Any?) -> Any? {
     }
 }
 
-/// Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
-/// return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-/// becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
-/// walk (escape and call events in walk order), or is nil when the fuel ran out.
+/// Worklist least fixpoint of the inferred return kinds: reverses backward-BFS incremental queues (non-empty `logs`) so
+/// seeded callees converge before their callers, preserving the unique monotone least fixpoint.
 func xaAirLCwFix(_ q: Any?, _ qs: Any?, _ dm: Any?, _ ctx: Any?, _ fuel: Any?, _ logs: Any?) -> Any? {
-    if q == nil {
-        return (ctx, logs)
-    } else if fuel <= 0 {
-        return (xaAirLCwCtxSet(ctx, 4, xaAirLCwNoneKinds(mapKeys(ctx[4]), ctx[4])), nil)
-    } else {
-        let nm = q.0
-        let qs1 = qs.filter { $0.key != nm }
-        let de = xaSbGetVal(nm, dm)
-        let r = xaAirLCwWalkDefSq(de.0, de.1, xaAirLCwCtxSet(xaAirLCwCtxSet(ctx, 6, nm), 7, ["log"]))
-        let ctx1 = xaAirLCwCtxSet(r.1, 7, nil)
-        let nlogs = xaSbPut(nm, (r.0, reverse(r.1[7].1)), logs)
-        let old = xaSbGetVal(nm, ctx1[4])
-        let nk = xaAirLCwJoin(old, r.0)
-        if nk == old {
-            return xaAirLCwFix(q.1, qs1, dm, ctx1, fuel - 1, nlogs)
-        } else {
-            let ctx2 = xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, ctx1[4]))
-            let cs = xaSbGetVal(nm, ctx2[5])
-            let ks = (cs == nil ? nil : mapKeys(cs))
-            let eq1 = xaAirLCwEnqueue(
-                ({
-                    if (xaSbHasP(nm, cs) != nil &&
-                        !(xaAirLCwMvP(nk) != nil) &&
-                        xaAirLCwTailSelfP(nm, nth(4, de.0)) != nil) {
-                        return xaAirLCwDropName(ks, nm, nil)
-                    } else {
-                        return ks
-                    }
-                }()),
-                q.1,
-                qs1
-            )
-            return xaAirLCwFix(eq1.0, eq1.1, dm, ctx2, fuel - 1, nlogs)
-        }
-    }
+    return xaAirLCwFixLoop((Int64(logs.count) > 0 ? reverse(q) : q), qs, dm, ctx, fuel, logs)
 }
 
 /// Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
@@ -3308,26 +3274,26 @@ func xaAirLRccTails(_ stk: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
         } else if !symbolp(e.0) {
             return xaAirLRccTails(rem, fnSigs, acc)
         } else {
-            let hn = symbolToString(e.0)
+            let hd = e.0
             let args = e.1
-            if hn == "if" {
+            if hd == "if" {
                 return xaAirLRccTails((pairp(args) ? xaAirLRccPushItems(args.1, rem) : rem), fnSigs, acc)
-            } else if (hn == "cond" || hn == "case") {
+            } else if (hd == "cond" || hd == "case") {
                 return xaAirLRccTails(
-                    xaAirLRccPushClauses((hn == "case" ? (pairp(args) ? args.1 : nil) : args), rem),
+                    xaAirLRccPushClauses((hd == "case" ? (pairp(args) ? args.1 : nil) : args), rem),
                     fnSigs,
                     acc
                 )
-            } else if (hn == "let" || hn == "let*" || hn == "bind" || hn == "mv-let") {
+            } else if (hd == "let" || hd == "let*" || hd == "bind" || hd == "mv-let") {
                 return xaAirLRccTails((pairp(args) ? xaAirLRccPushLast(args.1, rem) : rem), fnSigs, acc)
-            } else if (hn == "progn" ||
-                hn == "and" ||
-                hn == "or" ||
-                hn == "with-arena" ||
-                hn == "catch-return" ||
-                hn == "__xa_uniq") {
+            } else if (hd == "progn" ||
+                hd == "and" ||
+                hd == "or" ||
+                hd == "with-arena" ||
+                hd == "catch-return" ||
+                hd == "__xa_uniq") {
                 return xaAirLRccTails(xaAirLRccPushLast(args, rem), fnSigs, acc)
-            } else if hn == "->>" {
+            } else if hd == "->>" {
                 let ls = ((pairp(args) && pairp(args.1)) ? reverse(args).0 : nil)
                 let lh = ({
                     if symbolp(ls) {
@@ -3343,10 +3309,9 @@ func xaAirLRccTails(_ stk: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
                     fnSigs,
                     ((lh != nil && xaSbHasP(symbolToString(lh), fnSigs) != nil) ? xaSbPut(symbolToString(lh), true, acc) : acc)
                 )
-            } else if xaSbHasP(hn, fnSigs) != nil {
-                return xaAirLRccTails(rem, fnSigs, xaSbPut(hn, true, acc))
             } else {
-                return xaAirLRccTails(rem, fnSigs, acc)
+                let hn = symbolToString(hd)
+                return xaAirLRccTails(rem, fnSigs, (xaSbHasP(hn, fnSigs) != nil ? xaSbPut(hn, true, acc) : acc))
             }
         }
     }
@@ -3360,10 +3325,7 @@ func xaAirLRccLambdas(_ stk: Any?, _ acc: Any?) -> Any? {
         return xaAirLRccLambdas(stk.1, acc)
     } else {
         let e = stk.0
-        return xaAirLRccLambdas(
-            xaAirLRccPushItems(e, stk.1),
-            ((symbolp(e.0) && symbolToString(e.0) == "lambda") ? (e, acc) : acc)
-        )
+        return xaAirLRccLambdas(xaAirLRccPushItems(e, stk.1), (e.0 == "lambda" ? (e, acc) : acc))
     }
 }
 
@@ -3527,19 +3489,8 @@ func xaAirLRccSeed(_ defs: Any?, _ ctx: Any?, _ pm: Any?, _ rset: Any?) -> Any? 
         let d = defs.0
         let nm = nth(0, d)
         let live = (stringp(nm) && xaSbHasP(nm, ctx[0]) != nil && !(xaSbHasP(nm, ctx[3]) != nil))
-        let ptys = ({
-            if live != nil {
-                return xaAirLRccPtys(
-                    xaAirLCwGuards(d),
-                    xaSbGetVal(nm, ctx[2]),
-                    nth(9, d),
-                    xaAirLScanSetqNames(nth(4, d)),
-                    nil
-                )
-            } else {
-                return nil
-            }
-        }())
+        let gs = (live != nil ? xaAirLCwGuards(d) : nil)
+        let ptys = ((live != nil && xaAirLRccAnyF64P(gs) != nil) ? xaAirLRccPtys(gs, xaSbGetVal(nm, ctx[2]), nth(9, d), xaAirLScanSetqNames(nth(4, d)), nil) : nil)
         let rg = nth(7, d)
         let rraw = (live != nil &&
             nth(2, d) == 1 &&
@@ -3551,7 +3502,7 @@ func xaAirLRccSeed(_ defs: Any?, _ ctx: Any?, _ pm: Any?, _ rset: Any?) -> Any? 
         return xaAirLRccSeed(
             defs.1,
             ctx,
-            ((live != nil && xaAirLRccAnyF64P(ptys) != nil) ? xaSbPut(nm, ptys, pm) : pm),
+            ((ptys != nil && xaAirLRccAnyF64P(ptys) != nil) ? xaSbPut(nm, ptys, pm) : pm),
             (rraw != nil ? xaSbPut(nm, true, rset) : rset)
         )
     }
@@ -4097,11 +4048,12 @@ func xaAirLRccApply(_ defs: Any?, _ ctx: Any?, _ fcap: Any?, _ fnSigs: Any?) -> 
         if Int64(pm0.count) == 0 {
             return pm0
         } else {
+            let pdefs = xaAirLRccFilterDefs(defs, pmu, nil)
             return xaAirLRccParamFix(
-                defs,
+                pdefs,
                 pm0,
                 rset,
-                xaAirLRccFpars(defs, pmu, fnSigs, [:]),
+                xaAirLRccFpars(pdefs, pmu, fnSigs, [:]),
                 fnSigs,
                 Int64(pm0.count) + 8
             )
@@ -4111,7 +4063,7 @@ func xaAirLRccApply(_ defs: Any?, _ ctx: Any?, _ fcap: Any?, _ fnSigs: Any?) -> 
     if names == nil {
         return fnSigs
     } else {
-        return xaAirLRccAttach(names, pm, rset, xaAirLRccArities(defs, [:]), fnSigs)
+        return xaAirLRccAttachDirect(names, pm, rset, fnSigs)
     }
 }
 
@@ -4184,7 +4136,7 @@ func xaAirLCwApply(_ sd: Any?, _ cmod: Any?, _ tfn: Any?) -> Any? {
             return [fnSigs, xaVlinSvStripDefs(defs, cmod)]
         } else {
             let sqs = xaAirLCwSetqSets(defs, nil)
-            let sr = xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, [:]))
+            let sr = xaAirLCwhSolveFast(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, [:]))
             let res = ({
                 if Int64(dset.count) > 0 {
                     return xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn)
