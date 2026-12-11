@@ -452,12 +452,14 @@
                 (small-sym-tridiag arows1 (vec-set vcols k v1) (f64-vec-set taus k tau)
                                    (f64-vec-set e k alpha) k1 m))))))))
 
-  ;; Finds max |arows[i][j]| over an m x m row-vector matrix for overflow-safe scaling.
+  ;; Finds max |arows[i][j]| over an m x m row-vector matrix for overflow-safe scaling, propagating NaN.
   (def- mat-rows-max-abs ((arows (vec f64-vec)) (i i64) (m i64) (best f64)) -> f64
     (if (fx>= i m)
       best
       (let ((rm (vec-max-abs (vec-ref arows i) 0 m 0.0)))
-        (mat-rows-max-abs arows (fx+ i 1) m (if (f64> rm best) rm best)))))
+        (if (f64= rm rm)
+          (mat-rows-max-abs arows (fx+ i 1) m (if (f64> rm best) rm best))
+          rm))))
 
   ;; Scales every row of arows by factor s.
   (def- mat-rows-scale ((arows (vec f64-vec)) (s f64) (i i64) (m i64)) -> (vec f64-vec)

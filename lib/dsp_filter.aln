@@ -404,6 +404,16 @@
          (err-v "dsp: signal must be longer than the filtfilt padding (3 * ntaps)"))
         (t (dsp-sos-filtfilt-pad s x (default-padlen s))))))
 
+  ;; Overflow- and underflow-safe Euclidean magnitude sqrt(a^2 + b^2) for frequency response evaluation.
+  (def- hypot2 ((a f64) (b f64)) -> f64
+    (let* ((aa (dc/dsp-fabs a)) (ab (dc/dsp-fabs b))
+           (m (if (f64> aa ab) aa ab)))
+      (cond
+        ((or (not (f64= aa aa)) (not (f64= ab ab))) (dc/dsp-nan))
+        ((f64= m 0.0) 0.0)
+        ((not (dc/dsp-finite-p m)) m)
+        (t (let ((x (f64/ aa m)) (y (f64/ ab m))) (f64* m (f64sqrt (f64+ (f64* x x) (f64* y y)))))))))
+
   ;; |H(e^{jw})| of section s..n multiplied into acc at w (radians per sample).
   (def- gain-loop ((c f64-vec) (s i64) (n i64) (cw f64) (sw f64) (c2 f64) (s2 f64) (acc f64)) -> f64
     (if (fx>= s n)
@@ -414,7 +424,7 @@
              (dr (f64+ (f64+ (f64-vec-ref c (fx+ o 3)) (f64* (f64-vec-ref c (fx+ o 4)) cw)) (f64* (f64-vec-ref c (fx+ o 5)) c2)))
              (di (f64- 0.0 (f64+ (f64* (f64-vec-ref c (fx+ o 4)) sw) (f64* (f64-vec-ref c (fx+ o 5)) s2)))))
         (gain-loop c (fx+ s 1) n cw sw c2 s2
-                   (f64* acc (f64sqrt (f64/ (f64+ (f64* nr nr) (f64* ni ni)) (f64+ (f64* dr dr) (f64* di di)))))))))
+                   (f64* acc (f64/ (hypot2 nr ni) (hypot2 dr di)))))))
 
   ;; Magnitude response |H| of the cascade at f Hz for sample rate fs (NaN when f or fs is invalid).
   (def dsp-sos-gain-at ((s Sos) (f f64) (fs f64)) -> f64
