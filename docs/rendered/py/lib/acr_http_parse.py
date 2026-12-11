@@ -1,8 +1,9 @@
-# [Alien pure view (python) | 134 fns, 4 structs | 37 effectful]
+# [Alien pure view (python) | 147 fns, 4 structs | 37 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
 def map_put(m, k, v): return {**m, k: v}
+def map_del(m, k): return {kk: vv for kk, vv in m.items() if kk != k}
 def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -53,7 +54,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl, httprespheaders, status-no-body-p, status-interim-p, valid-http-status, headers-closes-conn-p, hdrs-closes-conn-p, canonical-content-type-line, format-simple-response, format-http-response-parts, stream-head-wire, strip-framing-loop, copy-str-headers
 
 import acr_net as net
 
@@ -2411,4 +2412,163 @@ def acr_http_parse__tls_read_http_request(conn: tls.Tlsconnection, buf: str, cfg
                         rest0,
                         c1
                     ]
+
+# Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+type AcrHttpParse__HttpRespHeaders = dict[str, str | list[str] | None]
+
+# Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+def acr_http_parse__status_no_body_p(status: int) -> bool:
+    return (
+        (al_bool((status >= 100)) and al_bool((status < 200))) or
+        (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
+    )
+
+# Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+def acr_http_parse__status_interim_p(status: int) -> bool:
+    return (al_bool((status >= 100)) and al_bool((status < 200)))
+
+# Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+def acr_http_parse__valid_http_status(status: int) -> int:
+    if ((status >= 100) and (status <= 999)):
+        return status
+    else:
+        return 200
+
+# Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+# local
+def acr_http_parse__headers_close_loop[K, U](hdrs: dict[K, U], keys: list[K]) -> bool:
+    if (keys is None):
+        return None
+    else:
+        k0 = head(keys)
+        name = acr_http_parse__trim_ows(str(k0))
+        if (al_num_eq(al_len(name), 10) and
+            al_truthy(acr_http_parse__eq_ci_slice_p(name, 0, 10, "connection")) and
+            al_truthy(acr_http_parse__header_has_token_ci_p(acr_http_parse__sanitize_hdr_str(str(hdrs.get(k0))), "close"))):
+            return True
+        else:
+            return acr_http_parse__headers_close_loop(hdrs, tail(keys))
+
+# Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+def acr_http_parse__headers_closes_conn_p[K, U](hdrs: dict[K, U]) -> bool:
+    return acr_http_parse__headers_close_loop(hdrs, map_keys(hdrs))
+
+# Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
+def acr_http_parse__hdrs_closes_conn_p(hdrs: AcrHttpParse__HttpRespHeaders) -> bool:
+    return (
+        (
+            acr_http_parse__headers_closes_conn_p(hdrs)
+            if (not (al_num_eq(al_len(hdrs), 1) and ("content-type" in hdrs)))
+            else None
+        )
+        if (al_len(hdrs) > 0)
+        else None
+    )
+
+# Returns a complete wire line for either built-in media type without converting or sanitizing it.
+def acr_http_parse__canonical_content_type_line[U](ct: U) -> str | None:
+    if al_equal(ct, "application/json; charset=utf-8"):
+        return "content-type: application/json; charset=utf-8\r\n"
+    elif al_equal(ct, "text/plain; charset=utf-8"):
+        return "content-type: text/plain; charset=utf-8\r\n"
+    else:
+        return None
+
+# Small responses can reuse decimal length strings instead of allocating a conversion per write.
+# local
+def acr_http_parse__body_length_text(size: int) -> str:
+    if (size < 100):
+        return al_at(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size)
+    else:
+        return str(size)
+
+# Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+def acr_http_parse__format_simple_response(status_line: str, type_line: str, conn_line: str, body: str, body_size: int, no_body: bool) -> str:
+    if al_truthy(no_body):
+        return (status_line + type_line + conn_line)
+    else:
+        return (status_line + type_line + "content-length: " + acr_http_parse__body_length_text(body_size) + "\r\n" + conn_line + body)
+
+# Serializes a complete non-chunked HTTP/1.1 response into a single wire string.
+def acr_http_parse__format_http_response_parts(status0: int, hdrs: AcrHttpParse__HttpRespHeaders, body0: str, keep_alive: bool, head_p: bool) -> str:
+    status = acr_http_parse__valid_http_status(status0)
+    no_body = acr_http_parse__status_no_body_p(status)
+    body = ("" if (al_truthy(head_p) or al_truthy(no_body)) else body0)
+    status_line = acr_http_parse__format_status_line(status)
+    hlen = al_len(hdrs)
+    conn_hdr = ("connection: keep-alive\r\n\r\n" if al_truthy(keep_alive) else "connection: close\r\n\r\n")
+    if al_num_eq(hlen, 0):
+        return acr_http_parse__format_simple_response(status_line, "", conn_hdr, body, al_len(body0), no_body)
+    elif (al_num_eq(hlen, 1) and ("content-type" in hdrs)):
+        ct = hdrs.get("content-type")
+        return acr_http_parse__format_simple_response(status_line, (
+            lambda __xar_t18_tmp529:
+                (
+                    ("content-type: " + acr_http_parse__sanitize_hdr_str(str(ct)) + "\r\n")
+                    if (__xar_t18_tmp529 is None)
+                    else (lambda line: line)(__xar_t18_tmp529)
+                )
+        )(acr_http_parse__canonical_content_type_line(ct)), conn_hdr, body, al_len(body0), no_body)
+    else:
+        keep_cl = al_or(
+            (al_bool((not al_truthy(no_body))) if al_truthy(head_p) else None),
+            lambda: al_bool(al_num_eq(status, 304))
+        )
+        ft = acr_http_parse__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None, al_bool((not al_truthy(keep_cl))), True)
+        h1 = al_at(ft, 0)
+        has_cl = al_at(ft, 1)
+        has_conn = al_at(ft, 2)
+        has_te = al_at(ft, 3)
+        h2 = (
+            h1
+            if (al_truthy(no_body) or al_truthy(has_cl) or al_truthy(has_te))
+            else cons(("content-length: " + str(al_len(body0)) + "\r\n"), h1)
+        )
+        h3 = (
+            h2
+            if al_truthy(has_conn)
+            else cons(("connection: keep-alive\r\n" if al_truthy(keep_alive) else "connection: close\r\n"), h2)
+        )
+        parts = (cons(body, cons("\r\n", h3)) if (al_len(body) > 0) else cons("\r\n", h3))
+        return bytes_concat(reverse(parts))
+
+# Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
+def acr_http_parse__strip_framing_loop[K, U](hdrs: dict[K, U], keys: list[K]) -> dict[K, U]:
+    if (keys is None):
+        return hdrs
+    else:
+        k0 = head(keys)
+        name = acr_http_parse__trim_ows(str(k0))
+        n = al_len(name)
+        drop = al_or(
+            (acr_http_parse__eq_ci_slice_p(name, 0, 14, "content-length") if al_num_eq(n, 14) else None),
+            lambda: al_or(
+                (acr_http_parse__eq_ci_slice_p(name, 0, 17, "transfer-encoding") if al_num_eq(n, 17) else None),
+                lambda: (acr_http_parse__eq_ci_slice_p(name, 0, 10, "connection") if al_num_eq(n, 10) else None)
+            )
+        )
+        return acr_http_parse__strip_framing_loop((map_del(hdrs, k0) if al_truthy(drop) else hdrs), tail(keys))
+
+# Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+def acr_http_parse__copy_str_headers[K, U](hdrs: dict[K, U], keys: list[K], acc: dict[str, str]) -> dict[str, str]:
+    if (keys is None):
+        return acc
+    else:
+        k0 = head(keys)
+        return acr_http_parse__copy_str_headers(hdrs, tail(keys), map_put(acc, str(k0), str(hdrs.get(k0))))
+
+# Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+def acr_http_parse__stream_head_wire[K, U](status: int, hdrs: dict[K, U], no_body: bool, raw: bool, ka_eff: bool) -> str:
+    status_line = acr_http_parse__format_status_line(status)
+    hdrs_out = (acr_http_parse__strip_framing_loop(hdrs, map_keys(hdrs)) if al_truthy(raw) else hdrs)
+    ft = acr_http_parse__format_headers_tracked(hdrs_out, map_keys(hdrs_out), [status_line], None, None, None, None, True, True)
+    h1 = al_at(ft, 0)
+    has_conn = al_at(ft, 2)
+    h2 = (h1 if (al_truthy(no_body) or al_truthy(raw)) else cons("transfer-encoding: chunked\r\n", h1))
+    h3 = (
+        h2
+        if al_truthy(has_conn)
+        else cons(("connection: keep-alive\r\n" if al_truthy(ka_eff) else "connection: close\r\n"), h2)
+    )
+    return bytes_concat(reverse(cons("\r\n", h3)))
 
