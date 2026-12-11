@@ -1,0 +1,54 @@
+;;; examples/games/hyperion_3d/hyperion_3d_native.aln -- Native arm64/x86-64 serve-loop
+;;; entrypoint for Flagship 3D Hyperion 3D v2 (iOS UIKit/Metal, Android JNI, macOS, Linux).
+;;; Holds HyperionState strictly as a tail-recursive loop parameter on the dedicated game
+;;; thread (zero defvar, zero ffi-state-get/set, 100% GC-rooted across frames).
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.ffi_native :as gnat)
+(import hyperion_3d :as h3)
+
+(extern-c host-wait-cmd "ag_host_wait_cmd" ((ctx c-ptr) (out-hdr-16b c-ptr)) -> i32)
+(extern-c host-in-ptr "ag_host_in_ptr" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-in-len "ag_host_in_len" ((ctx c-ptr)) -> i32)
+(extern-c host-out-ptr "ag_host_out_ptr" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-out-cap "ag_host_out_cap" ((ctx c-ptr)) -> i32)
+(extern-c host-hdr-scratch "ag_host_hdr_scratch" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-post-reply "ag_host_post_reply" ((ctx c-ptr) (rc i32)) -> i32)
+
+(def- serve-loop ((ctx int) (st-opt (r/Option h3/HyperionState))) -> i64 !ffi
+  (let* ((hdr-p (host-hdr-scratch ctx))
+         (has-cmd (host-wait-cmd ctx hdr-p)))
+    (if (fx= has-cmd 0)
+      0
+      (let* ((raw-hdr (ffi-read-str hdr-p 16))
+             (op (bytes-u32-at raw-hdr 0))
+             (a0 (bytes-u32-at raw-hdr 4))
+             (a1 (bytes-u32-at raw-hdr 8))
+             (a2 (bytes-u32-at raw-hdr 12))
+             (in-len (host-in-len ctx))
+             (in-b (if (fx> in-len 0) (ffi-read-str (host-in-ptr ctx) in-len) ""))
+             (cmd (gnat/make-agnativecmd op a0 a1 a2 in-b ""))
+             (res (gnat/native-ag-dispatch-one st-opt cmd
+                    h3/h3-init h3/h3-step h3/h3-render
+                    h3/h3-snapshot h3/h3-restore h3/h3-telemetry))
+             (next-st (car res))
+             (rep (cdr res))
+             (rc (gnat/agnativereply-rc rep))
+             (out-b (gnat/agnativereply-bytes rep))
+             (out-n (len out-b))
+             (out-cap (host-out-cap ctx))
+             (final-rc (if (and (fx>= rc 0) (fx> out-n 0))
+                         (if (fx<= out-n out-cap)
+                           (progn (ffi-write-bytes (host-out-ptr ctx) out-cap out-b) out-n)
+                           (gcore/ag-err-buf-too-small))
+                         rc))
+             (_ (host-post-reply ctx final-rc)))
+        (if (fx= op (gnat/AG_CMD_STOP))
+          0
+          (serve-loop ctx next-st))))))
+
+(def ex-native-serve ((ctx int)) -> i64 !ffi
+  (serve-loop ctx (r/None)))
+
+(export-c "ag_native_serve_loop" ex-native-serve ((ctx c-ptr)) -> i64)
