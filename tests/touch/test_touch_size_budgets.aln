@@ -88,8 +88,58 @@
 (def- gz9 ((path str)) -> i64 !exec
   (len (run-cmd (list "gzip" "-9nc" path))))
 
+;; Audit pure-Alien Wasm32 touch bundles strictly <= 24 KiB gz9 and free of polymorphic
+;; BigInt/f64/Ryu arithmetic pull-in (rt_add2, rt_sub2, rt_mul2, rt_div2, rt_mod2, rt_big_norm, rt_ryu_*).
+(def- audit-pure-wasm32-diet ((root str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((alien-bin (let ((b (cat root "/build/alien"))) (if (sh/file-p b) b "alien")))
+         (src1 (cat "(import touch.ui :as ui)\n(import touch.codec :as cod)\n"
+                    "(import touch.reconcile :as rec)\n(import result :as res)\n"
+                    "(def main () -> i64\n"
+                    "  (let* ((s0 (rec/empty-tree-snapshot))\n"
+                    "         (mv (rec/plan-child-moves (list 1 2 3) (list 3 1 2) (list 1 2)))\n"
+                    "         (ev (cod/encode-amev (cod/make-amevpacket 0 0 0 (list (cod/make-amevrecord 1 0 0 0 16 6400 12800 0 0 1 \"\"))))))\n"
+                    "    (match ev ((res/Ok b) (fx+ (len b) (fx+ (len mv) (rec/treesnapshot-next-node-id s0)))) ((res/Err e) e))))\n"))
+         (src2 (cat "(import touch.ui :as ui)\n(import touch.codec :as cod)\n"
+                    "(import touch.reconcile_wire :as rw)\n(import touch.primitives :as pr)\n"
+                    "(import touch.ambp_stream :as st)\n(import result :as res)\n"
+                    "(def main () -> i64\n"
+                    "  (let* ((lis (rw/compute-lis-indices (list 3 1 2 4 0)))\n"
+                    "         (mv (rw/plan-child-moves (list 1 2 3) (list 3 1 2) (list 1 2)))\n"
+                    "         (g (pr/grid 100 3 160 160 16 16))\n"
+                    "         (r (pr/grid-window g 0 640 16))\n"
+                    "         (ar (st/ambs-reader-init 65536))\n"
+                    "         (ev (cod/encode-amev (cod/make-amevpacket 0 0 0 (list (cod/make-amevrecord 1 0 0 0 16 6400 12800 0 0 1 \"\"))))))\n"
+                    "    (match ev ((res/Ok b) (fx+ (len b) (fx+ (len lis) (fx+ (len mv) (fx+ (pr/range-end r) (st/ambsreader-dst-cap ar)))))) ((res/Err e) e))))\n"))
+         (p1 (cat tmp "/pure_rec.aln"))
+         (p2 (cat tmp "/pure_core.aln"))
+         (w1s (cat tmp "/pure_rec.wasm"))
+         (w1n (cat tmp "/pure_rec_named.wasm"))
+         (w2s (cat tmp "/pure_core.wasm"))
+         (w2n (cat tmp "/pure_core_named.wasm"))
+         (_ (need (and (sh/write-atomic p1 src1 420) (sh/write-atomic p2 src2 420)) "write pure wasm probes failed"))
+         (_ (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "-O1" "--lib-dir" (cat root "/lib") "--file" p1 "--out-obj" w1s)))
+         (_ (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-compact" "--wasm-no-eh" "-O1" "--lib-dir" (cat root "/lib") "--file" p1 "--out-obj" w1n)))
+         (_ (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "-O1" "--lib-dir" (cat root "/lib") "--file" p2 "--out-obj" w2s)))
+         (_ (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-compact" "--wasm-no-eh" "-O1" "--lib-dir" (cat root "/lib") "--file" p2 "--out-obj" w2n)))
+         (gz1 (gz9 w1s))
+         (gz2 (gz9 w2s))
+         (banned-rt (list "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2" "rt_divmod_big"
+                          "rt_big_norm" "rt_to_big" "rt_ryu_" "rt_f64_parse_exact"))
+         (hit1 (has-any-substr (read-file w1n) banned-rt))
+         (hit2 (has-any-substr (read-file w2n) banned-rt)))
+    (audit-wasm-ip w1s)
+    (audit-wasm-ip w2s)
+    (need (equal hit1 "") (cat "pure_rec.wasm pulled in polymorphic runtime: " hit1))
+    (need (equal hit2 "") (cat "pure_core.wasm pulled in polymorphic runtime: " hit2))
+    (need (<= gz1 24576) (cat "pure_rec.wasm gz9 > 24 KiB: " (str gz1)))
+    (need (<= gz2 24576) (cat "pure_core.wasm gz9 > 24 KiB: " (str gz2)))
+    (print (cat "  pure-Wasm32 diet: ui+codec+rec_moves=" (str gz1) "B gz9 (<=24 KiB) | ui+codec+rw+pr+ambs="
+                (str gz2) "B gz9 (<=24 KiB) | poly_rt_hits=0"))
+    0))
+
 (def- audit-web-and-wasm ((root str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
-  (let* ((alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
+  (let* ((_ (audit-pure-wasm32-diet root tmp))
+         (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
          (dist (cat tmp "/dist_ap"))
          (wasm-dir (cat tmp "/wasm"))
          (_ (run-cmd (list alien-run "--no-cache" "--lib-dir" (cat root "/lib")

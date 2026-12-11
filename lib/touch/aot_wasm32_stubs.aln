@@ -250,8 +250,8 @@
       sb
       (emit-vec-n-stores!
         (mem! (opu! (opu! sb (we/OP-LOCAL-GET) sp-loc) (we/OP-LOCAL-GET) i)
-              (we/OP-I64-STORE) 3 (* i 8))
-        sp-loc (+ i 1) n)))
+              (we/OP-I64-STORE) 3 (fx* i 8))
+        sp-loc (fx+ i 1) n)))
 
   ;; Fixed-arity operand-stack vec/vnode constructor __w_mk_vec_n(e0..e{n-1}:i64) -> i64.
   ;; Pass is-import=t for env.am_rt_mk_vnode(ctx, elems, count, err), nil for local __w_mk_vec(elems, count).
@@ -296,12 +296,12 @@
     (if (>= i n)
       sb
       (emit-struct-n-stores!
-        (mem! (opu! (opu! sb (we/OP-LOCAL-GET) sp-loc) (we/OP-LOCAL-GET) (+ 1 i))
-              (we/OP-I64-STORE) 3 (* i 8))
-        sp-loc (+ i 1) n)))
+        (mem! (opu! (opu! sb (we/OP-LOCAL-GET) sp-loc) (we/OP-LOCAL-GET) (fx+ 1 i))
+              (we/OP-I64-STORE) 3 (fx* i 8))
+        sp-loc (fx+ i 1) n)))
 
   (def build-local-mk-struct-n-fn ((fn-mk-struct i64) (n i64)) -> str
-    (let* ((sp-loc (+ 1 n))
+    (let* ((sp-loc (fx+ 1 n))
            (locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
            ((s0 !strbuf) (opu! (opu! (strbuf-new 96) (we/OP-GLOBAL-GET) 1) (we/OP-LOCAL-SET) sp-loc))
            ((s1 !strbuf) (emit-struct-n-stores! s0 sp-loc 0 n))
@@ -488,7 +488,7 @@
                                           (we/OP-I32-LOAD16-U) 1 desc-off)
                                     (we/OP-LOCAL-TEE) off-loc) (we/OP-I32-ADD)))
            ((s4 !strbuf) (op! (opu! (mem! (opu! s3 (we/OP-LOCAL-GET) 1)
-                                          (we/OP-I32-LOAD16-U) 1 (+ desc-off 2))
+                                          (we/OP-I32-LOAD16-U) 1 (fx+ desc-off 2))
                                     (we/OP-LOCAL-GET) off-loc) (we/OP-I32-SUB)))
            ((s5 !strbuf) (opu! (opu! s4 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-const-str))
            ((s6 !strbuf) (if (< cache-off 0) s5 (literal-cache-write! s5 cache-off))))

@@ -318,12 +318,48 @@ public final class AndroidWave3ImageLoaderTest {
         }
     }
 
+    /* 6. TextMeasureCache: identity fast-path, value hit, field isolation, 4-way eviction & clear(). */
+    private static void testTextMeasureCache() {
+        TextMeasureCache cache = new TextMeasureCache();
+        String s1 = new String("AlienTouch 120 Hz");
+        String s2 = new String("AlienTouch 120 Hz");
+        int h1 = TextMeasureCache.hash(1, (224 << 1) | 1, 6400, 2, s1);
+        check(cache.get(h1, 1, (224 << 1) | 1, 6400, 2, s1) == null, "empty cache miss");
+        com.alien.touch.AlienViewBackend.MeasuredSize m1 =
+            new com.alien.touch.AlienViewBackend.MeasuredSize(1280, 320);
+        cache.put(h1, 1, (224 << 1) | 1, 6400, 2, s1, m1);
+        check(cache.get(h1, 1, (224 << 1) | 1, 6400, 2, s1) == m1, "identity fast-path hit");
+        check(cache.get(h1, 1, (224 << 1) | 1, 6400, 2, s2) == m1, "equal-string value hit");
+        check(cache.get(TextMeasureCache.hash(2, (224 << 1) | 1, 6400, 2, s1), 2, (224 << 1) | 1, 6400, 2, s1) == null,
+            "fontId isolation");
+        check(cache.get(TextMeasureCache.hash(1, (224 << 1), 6400, 2, s1), 1, (224 << 1), 6400, 2, s1) == null,
+            "bold weight isolation");
+        check(cache.get(TextMeasureCache.hash(1, (224 << 1) | 1, 3200, 2, s1), 1, (224 << 1) | 1, 3200, 2, s1) == null,
+            "maxWidth isolation");
+        check(cache.get(TextMeasureCache.hash(1, (224 << 1) | 1, 6400, 1, s1), 1, (224 << 1) | 1, 6400, 1, s1) == null,
+            "maxLines isolation");
+        /* Force 5 distinct entries into the same bucket (fixed hash bucket 7) to test 4-way round-robin eviction. */
+        for (int k = 0; k < 5; k++) {
+            cache.put(7, 1, 448, 6400, 1, "row_" + k,
+                new com.alien.touch.AlienViewBackend.MeasuredSize(100 + k, 200));
+        }
+        check(cache.get(7, 1, 448, 6400, 1, "row_0") == null, "4-way round-robin evicts oldest slot");
+        for (int k = 1; k < 5; k++) {
+            com.alien.touch.AlienViewBackend.MeasuredSize mk = cache.get(7, 1, 448, 6400, 1, "row_" + k);
+            check(mk != null && mk.wQ4 == 100 + k && mk.hQ4 == 200, "4-way retains newest 4 entries");
+        }
+        cache.clear();
+        check(cache.get(h1, 1, (224 << 1) | 1, 6400, 2, s1) == null, "clear() evicts all entries");
+        check(cache.get(7, 1, 448, 6400, 1, "row_4") == null, "clear() resets bucket entries");
+    }
+
     public static void main(String[] args) throws Exception {
         testMed1CancelAndRerequest();
         testMed1DoubleCancel();
         testSharedInFlightWaiters();
         testMed2UnpinDrainsWaitingQueue();
         testMed2FifoAndCancelHeadAndPublishPin();
-        System.out.println("[PASS] AndroidWave3ImageLoaderTest: MED-1 uncancel/double-cancel + MED-2 unpin/cancel/FIFO/publish-pin drain");
+        testTextMeasureCache();
+        System.out.println("[PASS] AndroidWave3ImageLoaderTest: MED-1/MED-2 + TextMeasureCache 4-way/identity/clear");
     }
 }

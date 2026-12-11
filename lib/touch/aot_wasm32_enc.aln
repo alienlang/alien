@@ -140,13 +140,13 @@
   ;; Normalize any 32-bit signed value or unsigned i32 bit pattern into exact [-2^31, 2^31-1] Wasm s32 LEB128.
   (def sb-s32! ((sb !strbuf) (v i64)) -> !strbuf
     (let* ((u (fxand v 4294967295))
-           (s (if (>= u 2147483648) (- u 4294967296) u)))
+           (s (if (>= u 2147483648) (fx- u 4294967296) u)))
       (sb-s64! sb s)))
 
   ;; Exact 64-bit signed LEB128 for tagged fixnum (v << 3) without 61-bit overflow.
   ;; First 7-bit chunk is ((v & 15) << 3); remaining signed value is (v >> 4).
   (def sb-fixnum! ((sb !strbuf) (v i64)) -> !strbuf
-    (let* ((b0 (* (fxand v 15) 8))
+    (let* ((b0 (fx* (fxand v 15) 8))
            (rest (fxshr v 4))
            (sign-set (not (= (fxand b0 64) 0)))
            (done (or (and (= rest 0) (not sign-set))
@@ -180,10 +180,7 @@
   ;; Exact 64-bit signed LEB128 from an 8-byte little-endian unsigned hash byte string.
   ;; Processes 8 bytes (64 bits) cleanly via low 32 + high 32 halves (no 61-bit overflow).
   (def- le-u32-at ((bs str) (off i64)) -> i64
-    (+ (byte bs off)
-       (fxshl (byte bs (+ off 1)) 8)
-       (fxshl (byte bs (+ off 2)) 16)
-       (fxshl (byte bs (+ off 3)) 24)))
+    (fx+ (fx+ (fx+ (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)) (fxshl (byte bs (fx+ off 2)) 16)) (fxshl (byte bs (fx+ off 3)) 24)))
 
   (def- emit-u64-sleb-loop ((lo i64) (hi i64) (step i64) (sb !strbuf)) -> str
     (if (= step 9)
@@ -194,7 +191,7 @@
       (let* ((b (fxand lo 127))
              (lo1 (fxor (fxand (fxshr lo 7) 33554431) (fxshl (fxand hi 127) 25)))
              (hi1 (fxand (fxshr hi 7) 33554431)))
-        (emit-u64-sleb-loop lo1 hi1 (+ step 1) (strbuf-push-byte! sb (fxor b 128))))))
+        (emit-u64-sleb-loop lo1 hi1 (fx+ step 1) (strbuf-push-byte! sb (fxor b 128))))))
 
   ;; Emit canonical 10-byte signed LEB128 for any arbitrary 64-bit LE byte slice bs[0..7].
   (def u64-bytes-leb ((bs str)) -> str

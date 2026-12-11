@@ -40,13 +40,13 @@
   (def- take-binds ((xs (list fe/MirBind)) (k i64) (acc (list fe/MirBind))) -> (list fe/MirBind)
     (if (or (<= k 0) (null xs))
       (reverse acc)
-      (take-binds (cdr xs) (- k 1) (cons (car xs) acc))))
+      (take-binds (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Drop the first k elements of xs.
   (def- drop-binds ((xs (list fe/MirBind)) (k i64)) -> (list fe/MirBind)
     (if (or (<= k 0) (null xs))
       xs
-      (drop-binds (cdr xs) (- k 1))))
+      (drop-binds (cdr xs) (fx- k 1))))
 
   ;; Name of constructor cid in cs, or "" when absent.
   (def- ctor-name-by-id ((cs (list fe/MirCtor)) (cid i64)) -> str
@@ -60,7 +60,7 @@
     (cond
       ((null fs) "")
       ((= fidx 0) (fe/mirfield-name (car fs)))
-      (t (field-name-at (cdr fs) (- fidx 1)))))
+      (t (field-name-at (cdr fs) (fx- fidx 1)))))
 
   ;; Call-position constructor name for (tidx, cid): `make-<Struct>`, a user
   ;; ADT constructor, or a builtin AmstVal/Event constructor ("" if unknown).
@@ -106,7 +106,7 @@
   ;; Count the leading binds named `__let_tmp_*` (emitted only by lower-let-par).
   (def- count-let-tmps ((bs (list fe/MirBind)) (acc i64)) -> i64
     (if (and (not (null bs)) (sx/str-starts-with? (fe/mirbind-name (car bs)) "__let_tmp_"))
-      (count-let-tmps (cdr bs) (+ acc 1))
+      (count-let-tmps (cdr bs) (fx+ acc 1))
       acc))
 
   ;; True iff vs binds each user variable to the matching temporary of ts, in order.
@@ -151,7 +151,7 @@
   (def- plf-digits? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((>= i n) t)
-      ((and (>= (byte s i) 48) (<= (byte s i) 57)) (plf-digits? s (+ i 1) n))
+      ((and (>= (byte s i) 48) (<= (byte s i) 57)) (plf-digits? s (fx+ i 1) n))
       (t nil)))
 
   ;; True iff (wn, acn, rn) is a matching dynamic pack-layout-flags temp triple (`__plf_<n>_{w,ac,r}` or legacy `__plf_{w,ac,r}`).
@@ -160,9 +160,9 @@
       ((and (equal wn "__plf_0_w") (equal acn "__plf_0_ac") (equal rn "__plf_0_r")) t)
       ((and (equal wn "__plf_w") (equal acn "__plf_ac") (equal rn "__plf_r")) t)
       ((and (sx/str-starts-with? wn "__plf_") (> (len wn) 8)
-            (equal (sub wn (- (len wn) 2) (len wn)) "_w")
-            (plf-digits? wn 6 (- (len wn) 2)))
-       (let ((pfx (sub wn 0 (- (len wn) 1))))
+            (equal (sub wn (fx- (len wn) 2) (len wn)) "_w")
+            (plf-digits? wn 6 (fx- (len wn) 2)))
+       (let ((pfx (sub wn 0 (fx- (len wn) 1))))
          (and (equal acn (cat pfx "ac")) (equal rn (cat pfx "r")))))
       (t nil)))
 
@@ -291,7 +291,7 @@
                (and (plf-names-match? wn acn rn) (plf-body-matches? body wn acn rn))))
       (emit-plf-or-let (nth 0 bs) (nth 1 bs) (nth 2 bs) body types)
       (let ((k (count-let-tmps bs 0)))
-        (if (and (> k 0) (= (len bs) (* 2 k))
+        (if (and (> k 0) (= (len bs) (fx* 2 k))
                  (par-let-tail? (take-binds bs k nil) (drop-binds bs k)))
           (cat "(let (" (emit-par-binds (take-binds bs k nil) (drop-binds bs k) types nil) ") "
                (emit-expr body types) ")")
