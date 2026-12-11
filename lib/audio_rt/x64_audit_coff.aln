@@ -1147,7 +1147,9 @@
              (d (dec/decinsn-mem-disp i)) (w (dec/decinsn-width i)) (idx-r (dec/decinsn-mem-idx i))
              (lea-ok (and is-lea-rbx (fx>= d 264) (fx< d slab-sz)))
              (add-rbx-ok (and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))
-                              (or (fx= (dec/decinsn-src1 i) 3) (not (null (member dst slab-ptrs))))))
+                              (or (fx= (dec/decinsn-src1 i) 3)
+                                  (not (null (member (dec/decinsn-src1 i) slab-ptrs)))
+                                  (not (null (member dst slab-ptrs))))))
              (sp1 (cond
                     ((or lea-ok add-rbx-ok)
                      (if (null (member dst slab-ptrs)) (cons dst slab-ptrs) slab-ptrs))
