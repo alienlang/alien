@@ -3889,13 +3889,15 @@ func xaAirOptDpTrackI64(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _ 
         xaAirVOpTag(cadr(args)) == "var" &&
         xaAirVOpTag(nth(2, args)) == "imm-i") {
         let v = xaAirVOpArg1(cadr(args))
+        let rv = xaAirOptDpRefGet(v, ptrM)
         let off = xaAirVOpArg1(nth(2, args))
         if !(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val") != nil) {
             return nil
         } else if off == -5 {
-            return (ptrM.merging(["hdr:" + d0: v]) { _, new in new }, srng)
+            return (ptrM.merging(["hdr:" + d0: rv]) { _, new in new }, srng)
         } else if (off == 3 &&
-            ((Int64(ptrM.count) > 0 && (ptrM.index(forKey: "s104:" + v) != nil)) ||
+            ((Int64(ptrM.count) > 0 &&
+                    ((ptrM.index(forKey: "s104:" + v) != nil) || (ptrM.index(forKey: "s104:" + rv) != nil))) ||
                 xaAirOptLSrLenLoadFit61P(args, valtbl) != nil)) {
             return (ptrM, srng.merging([d0: (0, 1152921504606846975)]) { _, new in new })
         } else if (off == 6 && xaAirOptLSrLenLoadFit61P(args, valtbl) != nil) {
@@ -3936,7 +3938,7 @@ func xaAirOptDpTrackI64(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _ 
     }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 func xaAirOptDpSub104Edge(_ cinfo: Any?, _ ptrM: Any?) -> Any? {
     if (Int64(ptrM.count) == 0 || !pairp(cinfo)) {
         return ptrM
@@ -3946,9 +3948,9 @@ func xaAirOptDpSub104Edge(_ cinfo: Any?, _ ptrM: Any?) -> Any? {
         let ta = xaAirVOpTag(a)
         let tb = xaAirVOpTag(b)
         let sn = ({
-            if (ta == "var" && tb == "imm-i" && xaAirVOpArg1(b) == 104) {
+            if (ta == "var" && tb == "imm-i" && xaAirOptDpVecSubtagP(xaAirVOpArg1(b)) != nil) {
                 return xaAirVOpArg1(a)
-            } else if (tb == "var" && ta == "imm-i" && xaAirVOpArg1(a) == 104) {
+            } else if (tb == "var" && ta == "imm-i" && xaAirOptDpVecSubtagP(xaAirVOpArg1(a)) != nil) {
                 return xaAirVOpArg1(b)
             } else {
                 return nil

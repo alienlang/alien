@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 268 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1847,10 +1847,41 @@ function xaAirPwfSbTail(insts, c, uses) {
 }
 
 /**
+ * Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+ * AIR-L `"cold"` queries in `loop_slp` untouched).
+ */
+function xaAirPwfMarkCold(blk) {
+  const at = xaAirBlkAttrs(blk);
+  if (al_truthy(xaAirVHasAttrP(at, "pwf-cold"))) {
+    return blk;
+  } else {
+    return xaAirMkBlk(
+      xaAirBlkId(blk),
+      xaAirBlkName(blk),
+      xaAirBlkParams(blk),
+      xaAirBlkInsts(blk),
+      xaAirBlkTerm(blk),
+      cons("pwf-cold", at)
+    );
+  }
+}
+
+/** Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`. */
+function xaAirPwfColdIds(bs, bv, hmap) {
+  if ((bs === null)) {
+    return hmap;
+  } else {
+    const id = head(bs);
+    const cur = (hmap.get(id) ?? null);
+    return xaAirPwfColdIds(tail(bs), bv, mapPut(hmap, id, xaAirPwfMarkCold(((cur === null) ? al_vec_ref(bv, id) : cur))));
+  }
+}
+
+/**
  * Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
  * `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
- * index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
- * `(fl new-h h2-or-nil)`.
+ * index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+ * check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
  */
 function xaAirPwfRwSite(dec, bv, uses, fl, nid) {
   const s = head(dec);
@@ -1900,21 +1931,32 @@ function xaAirPwfRwSite(dec, bv, uses, fl, nid) {
         ),
         xaAirBlkAttrs(hb)
       ),
-      xaAirMkBlk(nid, head(br), null, xaAirPwfTake(insts, al_wrap((n - k)), n, null, null), term, null)
+      xaAirMkBlk(
+        nid,
+        head(br),
+        null,
+        xaAirPwfTake(insts, al_wrap((n - k)), n, null, null),
+        term,
+        ["pwf-cold"]
+      )
     ];
   }
 }
 
 /**
- * Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
- * the new H2 blocks (reverse order, indices from `nid`).
+ * Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+ * probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
  */
 function xaAirPwfRwSites(decs, bv, uses, fl, hmap, extra, nid) {
   if ((decs === null)) {
     return [fl, hmap, extra];
   } else {
-    const r = xaAirPwfRwSite(head(decs), bv, uses, fl, nid);
-    return xaAirPwfRwSites(tail(decs), bv, uses, nth(0n, r), mapPut(hmap, nth(0n, head(head(decs))), nth(1n, r)), ((nth(2n, r) === null) ? extra : cons(nth(2n, r), extra)), ((nth(2n, r) === null) ? nid : al_wrap((nid + 1n))));
+    const dec = head(decs);
+    const s = head(dec);
+    const r = xaAirPwfRwSite(dec, bv, uses, fl, nid);
+    const hm1 = mapPut(hmap, nth(0n, s), nth(1n, r));
+    const hm2 = ((nth(2n, r) === null) ? hm1 : xaAirPwfColdIds(cons(nth(1n, s), nth(6n, s)), bv, hm1));
+    return xaAirPwfRwSites(tail(decs), bv, uses, nth(0n, r), hm2, ((nth(2n, r) === null) ? extra : cons(nth(2n, r), extra)), ((nth(2n, r) === null) ? nid : al_wrap((nid + 1n))));
   }
 }
 
@@ -1983,33 +2025,48 @@ function xaAirPwfSanitizeArgs(args, names, acc) {
 }
 
 /**
- * Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
- * the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+ * Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+ * run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
  */
 function xaAirPwfRun(fn, blocks, nb, roFns) {
-  const blkidx = xaAirFnBlkidx(fn);
-  const cfg = xaAirPwfCfg(blocks, 0n, nb, blkidx, new Map(), new Map());
+  const blkidx0 = xaAirFnBlkidx(fn);
+  const cfg0 = xaAirPwfCfg(blocks, 0n, nb, blkidx0, new Map(), new Map());
+  const preds0 = head(cfg0);
+  const defs0 = xaAirPwfDefs(blocks, 0n, nb, null, 0n, new Map());
+  const uses0 = xaAirPwfUses(blocks, 0n, nb, new Map());
+  const sites0 = xaAirPwfSites(blocks, 0n, nb, preds0, defs0, uses0, blkidx0, null);
+  const fnC = (
+    (xaListLen(sites0) >= 3n)
+      ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, uses0, sites0)
+      : fn
+  );
+  const fused = al_bool((!(al_eq(fnC, fn))));
+  const fn_2 = fnC;
+  const blocks_2 = (al_truthy(fused) ? xaAirFnBlocks(fn_2) : blocks);
+  const nb_2 = (al_truthy(fused) ? al_len(blocks_2) : nb);
+  const blkidx = (al_truthy(fused) ? xaAirFnBlkidx(fn_2) : blkidx0);
+  const cfg = (al_truthy(fused) ? xaAirPwfCfg(blocks_2, 0n, nb_2, blkidx, new Map(), new Map()) : cfg0);
   const preds = head(cfg);
-  const defs = xaAirPwfDefs(blocks, 0n, nb, null, 0n, new Map());
-  const uses = xaAirPwfUses(blocks, 0n, nb, new Map());
-  const sites = xaAirPwfSites(blocks, 0n, nb, preds, defs, uses, blkidx, null);
-  const rr = ((sites === null) ? null : xaAirOptBlksRpo(blocks, blkidx));
+  const defs = (al_truthy(fused) ? xaAirPwfDefs(blocks_2, 0n, nb_2, null, 0n, new Map()) : defs0);
+  const uses = (al_truthy(fused) ? xaAirPwfUses(blocks_2, 0n, nb_2, new Map()) : uses0);
+  const sites = (al_truthy(fused) ? xaAirPwfSites(blocks_2, 0n, nb_2, preds, defs, uses, blkidx, null) : sites0);
+  const rr = ((sites === null) ? null : xaAirOptBlksRpo(blocks_2, blkidx));
   const wr = (
     (sites === null)
       ? null
-      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()], sites, roFns)
+      : xaAirPwfWalks(rr, blocks_2, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn_2), blkidx, new Map()], sites, roFns)
   );
   const decs = ((wr === null) ? null : xaAirPwfDecide(sites, nth(0n, wr), null));
   if ((decs === null)) {
-    return fn;
+    return fn_2;
   } else {
     const fl = nth(1n, wr);
     const fm = xaAirPwfFlagMap(nth(1n, fl), new Map());
     const recs = xaAirPwfSanitize(nth(1n, fl), fm, null);
     const need = xaAirPwfNeed(xaAirPwfDecFlags(decs, null), xaAirPwfFlagMap(recs, new Map()), new Map());
-    const bv = xaAirListToVec(xaAirPwfRwBlocks(blocks, 0n, nb, blkidx, xaAirPwfBflags(recs, need, new Map()), nth(2n, wr), null));
-    const sr = xaAirPwfRwSites(decs, bv, uses, fl, new Map(), null, nb);
-    const fn1 = xaAirOptRebuildFn(fn, xaAirPwfAssemble(bv, 0n, nb, nth(1n, sr), nth(2n, sr), null));
+    const bv = xaAirListToVec(xaAirPwfRwBlocks(blocks_2, 0n, nb_2, blkidx, xaAirPwfBflags(recs, need, new Map()), nth(2n, wr), null));
+    const sr = xaAirPwfRwSites(decs, bv, uses, fl, new Map(), null, nb_2);
+    const fn1 = xaAirOptRebuildFn(fn_2, xaAirPwfAssemble(bv, 0n, nb_2, nth(1n, sr), nth(2n, sr), null));
     if (al_truthy(xaAirPwfAnyElimP(decs))) {
       return xaAirOptLCfgDce(fn1);
     } else {

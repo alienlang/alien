@@ -410,6 +410,7 @@
   (cond
     ((equal nm "rt_media_hw_probe")
      (list nm (list 126) (list 126) nil (xa-obj-wasm-i64-const (if ns 0 1) nil)))
+    ((equal nm "rt_w1x_fill64") (xa-be-wasm-fill64-rec ns))
     ((and (stringp nm) (fx>= (len nm) 6)
           (or (string-eq-at nm 0 "rt_r4_") (string-eq-at nm 0 "rt_r5_"))
           (not (xa-be-wasm-media-leaf-known-p nm)))
@@ -2055,16 +2056,14 @@
            (r (xa-be-wasm-op (car eargs) vt nil fx mc (xa-be-wasm-slot-pre sk fx acc))))
       (xa-be-wasm-edge-seq (cdr eargs) (cdr params) fx (cdr r) (xa-be-wasm-set-pre nm sk vt fx (car r))))))
 
-;; Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+;; Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 (def xa-be-wasm-edge-copy-opt (eargs params fx mc acc)
   (cond
     ((and (null params) (null eargs)) (cons acc mc))
-    ((and (fx= (xa-list-len eargs) (xa-list-len params))
-          (not (xa-be-wasm-edge-uses-any-p eargs (xa-be-wasm-edge-pset params (map)) fx)))
-     (xa-be-wasm-edge-seq eargs params fx mc acc))
-    (t
+    ((not (fx= (xa-list-len eargs) (xa-list-len params)))
      (let ((r (xa-be-wasm-edge-push eargs params fx mc acc)))
-       (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))))
+       (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))
+    (t (xa-be-wasm-edge-copy-topo eargs params fx mc acc))))
 
 ;;; ============================================================================
 ;;; 5. Post-Coloring Bytecode Peephole Pass

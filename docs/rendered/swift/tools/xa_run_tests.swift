@@ -2682,6 +2682,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             180
         ),
         xrtCmdJob(
+            "wasm32-codegen-opt",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
             "wasm32-simd-2x128",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),

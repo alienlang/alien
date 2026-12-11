@@ -3940,13 +3940,15 @@ pub fn xa_air_opt_dp_track_i64(d0: Val, op: Val, args: Val, valtbl: Val, ptr_m: 
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) &&
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))) {
         let v = xa_air_v_op_arg1(head(tail(args)));
+        let rv = xa_air_opt_dp_ref_get(v, ptr_m);
         let off = xa_air_v_op_arg1(nth(2, args));
         if (!(al_truthy(&(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val"))))) {
             None
         } else if (off == -5) {
-            cons(map_put(ptr_m, concat("hdr:", d0), v), srng)
+            cons(map_put(ptr_m, concat("hdr:", d0), rv), srng)
         } else if ((off == 3) &&
-            (((ptr_m.len() > 0) && ptr_m.contains_key(concat("s104:", v))) ||
+            (((ptr_m.len() > 0) &&
+                    (ptr_m.contains_key(concat("s104:", v)) || ptr_m.contains_key(concat("s104:", rv)))) ||
                 al_truthy(&(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))))) {
             cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
         } else if ((off == 6) && al_truthy(&(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
@@ -3979,7 +3981,7 @@ pub fn xa_air_opt_dp_track_i64(d0: Val, op: Val, args: Val, valtbl: Val, ptr_m: 
     }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 pub fn xa_air_opt_dp_sub104_edge(cinfo: Val, ptr_m: Val) -> Val {
     if ((ptr_m.len() == 0) || (!pairp(cinfo))) {
         ptr_m
@@ -3988,7 +3990,11 @@ pub fn xa_air_opt_dp_sub104_edge(cinfo: Val, ptr_m: Val) -> Val {
         let b = nth(2, cinfo);
         let ta = xa_air_v_op_tag(a);
         let tb = xa_air_v_op_tag(b);
-        let sn = (if (al_eq(ta, sym("var")) && al_eq(tb, sym("imm-i")) && (xa_air_v_op_arg1(b) == 104)) { xa_air_v_op_arg1(a) } else { (if (al_eq(tb, sym("var")) && al_eq(ta, sym("imm-i")) && (xa_air_v_op_arg1(a) == 104)) { xa_air_v_op_arg1(b) } else { None }) });
+        let sn = (if (al_eq(ta, sym("var")) &&
+            al_eq(tb, sym("imm-i")) &&
+            al_truthy(&(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b))))) { xa_air_v_op_arg1(a) } else { (if (al_eq(tb, sym("var")) &&
+            al_eq(ta, sym("imm-i")) &&
+            al_truthy(&(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a))))) { xa_air_v_op_arg1(b) } else { None }) });
         let v = (if sn.is_none() { None } else { ptr_m.get(concat("sub:", sn)) });
         if v.is_none() {
             ptr_m

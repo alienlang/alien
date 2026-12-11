@@ -1660,28 +1660,33 @@ func xaAirOptLDpEqPair(a any, b any, valtbl any, rpoPos any) any {
 
 // True when instruction `(op attrs)` is an AIR-L/SIMD non-call op that cannot trigger GC (plain ALU, load, store, etc.).
 func xaAirOptLDpNoncallNogcP(op any, attrs any) any {
-	return alAnd(
-		(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs))),
+	return alOr(
+		alEqual(op, "h.refine"),
 		func() any {
 			return alAnd(
-				(alLen(op) >= 3),
+				(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs))),
 				func() any {
 					return alAnd(
-						((alAt(op, 0) == 108) || (alAt(op, 0) == 118)),
+						(alLen(op) >= 3),
 						func() any {
 							return alAnd(
-								(alAt(op, 1) == 46),
+								((alAt(op, 0) == 108) || (alAt(op, 0) == 118)),
 								func() any {
-									return func() any {
-										info := xaAirOpInfo(op)
-										return ((!(info == nil)) &&
-											alEqual(nth(0, info), "l") &&
-											((nth(4, info) & 156) == 0) &&
-											((nth(5, info) & 193) == 0) &&
-											(!(alEqual(op, "l.gc.check"))) &&
-											(!(alEqual(op, "l.store.wb"))) &&
-											(!(alEqual(op, "l.sys"))))
-									}()
+									return alAnd(
+										(alAt(op, 1) == 46),
+										func() any {
+											return func() any {
+												info := xaAirOpInfo(op)
+												return ((!(info == nil)) &&
+													alEqual(nth(0, info), "l") &&
+													((nth(4, info) & 156) == 0) &&
+													((nth(5, info) & 193) == 0) &&
+													(!(alEqual(op, "l.gc.check"))) &&
+													(!(alEqual(op, "l.store.wb"))) &&
+													(!(alEqual(op, "l.sys"))))
+											}()
+										},
+									)
 								},
 							)
 						},
@@ -1911,19 +1916,15 @@ func xaAirOptLDpFnNogcP(blocks []any, b int64, nb int64) any {
 	}
 }
 
-// Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops only in GC-free `no-tc` functions.
+// Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
+// and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
 // local
 func xaAirOptLDpPureSt(st any, nogcNotcP any) any {
-	return []any{
-		alAt(st, 0),
-		alAt(st, 1),
-		alAt(st, 2),
-		alAt(st, 3),
-		func() any { if alTruthy(nogcNotcP) { return alAt(st, 4) }; return map[any]any{} }(),
-		func() any { if alTruthy(nogcNotcP) { return alAt(st, 5) }; return map[any]any{} }(),
-		alAt(st, 6),
-		alAt(st, 7),
-	}
+	pm := alAt(st, 4)
+	am := alAt(st, 5)
+	pm1 := func() any { if alTruthy(nogcNotcP) { return pm }; return func() any { if (alLen(pm) == 0) { return pm }; return xaAirOptDpKeepPtrInv(mapKeys(pm), pm, map[any]any{}) }() }()
+	am1 := func() any { if alTruthy(nogcNotcP) { return am }; return func() any { if (alLen(am) == 0) { return am }; return xaAirOptDpKeepVl(mapKeys(am), am, map[any]any{}) }() }()
+	return []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), pm1, am1, alAt(st, 6), alAt(st, 7)}
 }
 
 // True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
@@ -2539,13 +2540,31 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 				return alAnd(noTcP, func() any { return xaAirOptLDpNogcCallP(op, attrs) })
 			},
 		)
-		ptrM0 := func() any { if ((!alTruthy(hasPtr)) || alTruthy(keepPtr)) { return ptrM }; return map[any]any{} }()
-		addM0 := func() any { if ((!alTruthy(hasAdd)) || alTruthy(keepAdd)) { return addM }; return map[any]any{} }()
+		ptrM0a := func() any { if ((!alTruthy(hasPtr)) || alTruthy(keepPtr)) { return ptrM }; return xaAirOptDpKeepPtrInv(mapKeys(ptrM), ptrM, map[any]any{}) }()
+		refSrc := func() any {
+			if (alTruthy(one) &&
+				alEqual(op, "h.refine") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+				return xaAirVOpArg1(alHead(args))
+			} else if (alTruthy(one) &&
+				alEqual(dty, "val") &&
+				alEqual(op, "call.rt") &&
+				pairp(alTail(args)) &&
+				alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+				alTruthy(xaAirOptDpLenPresRtP(xaAirVCalleeName(args)))) {
+				return xaAirVOpArg1(nth(1, args))
+			} else {
+				return nil
+			}
+		}()
+		ptrM0 := func() any { if (refSrc == nil) { return ptrM0a }; return alPut(ptrM0a, alCat("ref:", d0), xaAirOptDpRefGet(refSrc, ptrM0a)) }()
+		addM0 := func() any { if ((!alTruthy(hasAdd)) || alTruthy(keepAdd)) { return addM }; return xaAirOptDpKeepVl(mapKeys(addM), addM, map[any]any{}) }()
 		srng1 := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) }; return srng }()
 		dpEx := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) }; return nil }()
 		ptrM1 := func() any { if (dpEx == nil) { return ptrM0 }; return alHead(dpEx) }()
 		srng2 := func() any { if (dpEx == nil) { return srng1 }; return alTail(dpEx) }()
-		fsub := xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, addM0)
+		fsub := xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0)
 		keepAcc := func() any {
 			if alTruthy(chg) {
 				return alCons(ins, acc)
@@ -2952,7 +2971,19 @@ func xaAirOptLDpPushEdge(fromB any, bref any, cfg any, st any, inM any) any {
 	if ((!(pc == nil)) && (pc == 1)) {
 		ps := xaAirBlkParams(alVecRef(blocks, tid))
 		ea := xaAirVOpArg2(bref)
-		st1 := func() any { if (pairp(ps) && pairp(ea)) { return vecSet(st, 7, xaAirOptLDpBindParams(ps, ea, alAt(st, 7), alAt(st, 7))) }; return st }()
+		st1 := func() any {
+			if (pairp(ps) && pairp(ea)) {
+				pm1 := xaAirOptDpBindParamRefs(ps, ea, alAt(st, 4))
+				sr1 := xaAirOptLDpBindParams(ps, ea, alAt(st, 7), alAt(st, 7))
+				return vecSet(
+					func() any { if alEq(pm1, alAt(st, 4)) { return st }; return vecSet(st, 4, pm1) }(),
+					7,
+					sr1,
+				)
+			} else {
+				return st
+			}
+		}()
 		return alPut(inM, tid, st1)
 	} else if ((!alTruthy(hasHnd)) &&
 		(!(tid == nil)) &&
@@ -3010,8 +3041,8 @@ func xaAirOptLDpTerm(fromB any, term0 any, st any, gsubst any, cfg any, inM any)
 			} else if (pairp(cinfo) && (alEqual(alHead(cinfo), "l.eq") || alEqual(alHead(cinfo), "l.ne"))) {
 				eqOnTrue := alEqual(alHead(cinfo), "l.eq")
 				ep := xaAirOptLDpEqPair(nth(1, cinfo), nth(2, cinfo), valtbl, rpoPos)
-				srT := xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
-				srF := xaAirOptLDpSrngEdge(cinfo, nil, valtbl, srng)
+				srT := xaAirOptLDpSrngEdgeShl(cinfo, true, valtbl, alAt(st, 4), srng)
+				srF := xaAirOptLDpSrngEdgeShl(cinfo, nil, valtbl, alAt(st, 4), srng)
 				pm104 := xaAirOptDpSub104Edge(cinfo, alAt(st, 4))
 				cmT := alPut(alAt(st, 6), cn, alCons(alSym("const"), true))
 				cmF := alPut(alAt(st, 6), cn, alCons(alSym("const"), nil))
@@ -3040,8 +3071,8 @@ func xaAirOptLDpTerm(fromB any, term0 any, st any, gsubst any, cfg any, inM any)
 				in2 := xaAirOptLDpPushEdge(fromB, nfref, cfg, stF, in1)
 				return []any{nt, in2, alOr(tchg0, func() any { return (!(alEq(nt, term))) })}
 			} else if pairp(cinfo) {
-				srT := xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
-				srF := xaAirOptLDpSrngEdge(cinfo, nil, valtbl, srng)
+				srT := xaAirOptLDpSrngEdgeShl(cinfo, true, valtbl, alAt(st, 4), srng)
+				srF := xaAirOptLDpSrngEdgeShl(cinfo, nil, valtbl, alAt(st, 4), srng)
 				ubT := func() any {
 					if ((alEqual(alHead(cinfo), "l.ult") || alEqual(alHead(cinfo), "l.ule")) &&
 						alEq(xaAirVOpTag(nth(1, cinfo)), alSym("var")) &&
@@ -3117,7 +3148,16 @@ func xaAirOptLDpRpo(rpo any, cfg any, inM any, exitM any, gsubst any, edits any,
 				if (pst == nil) {
 					return xaAirOptLDpEmptySt()
 				} else {
-					return xaAirOptLDpPureSt(pst, alAt(cfg, 9))
+					stP := xaAirOptLDpPureSt(pst, alAt(cfg, 9))
+					bps := xaAirBlkParams(blk)
+					ps := func() any { if (bps == nil) { return nil }; return alGet(alAt(cfg, 3), b) }()
+					pc := func() any { if (ps == nil) { return nil }; return alGet(alAt(cfg, 2), b) }()
+					pm1 := func() any { if (pairp(bps) && pairp(ps) && (!(pc == nil)) && (pc == xaListLen(ps))) { return xaAirOptDpJoinRefs(bps, 0, ps, xaAirBlkName(blk), blocks, exitM, alAt(stP, 4), alAt(stP, 5)) }; return alAt(stP, 4) }()
+					if alEq(pm1, alAt(stP, 4)) {
+						return stP
+					} else {
+						return vecSet(stP, 4, pm1)
+					}
 				}
 			} else {
 				return xaAirOptLDpEmptySt()

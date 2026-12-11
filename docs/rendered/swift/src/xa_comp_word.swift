@@ -126,6 +126,8 @@ func xaWordBuiltinInfo(_ name: Any?) -> Any? {
         return [1, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate"]
     } else if name == "bytes-sha256-from-midstate" {
         return [5, "rt_b_bytes_sha256_from_midstate", "rt_clo_bytes_sha256_from_midstate"]
+    } else if name == "bytes-sha256-slice" {
+        return [4, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice"]
     } else if name == "bytes-blake2b" {
         return [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     } else if name == "bytes-blake2b-param" {
@@ -325,8 +327,8 @@ func xaWordSha1P(_ hn: Any?, _ argc: Any?) -> Any? {
     }
 }
 
-/// The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-/// `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+/// The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+/// `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
 func xaWordHmacKeyedP(_ hn: Any?, _ argc: Any?) -> Any? {
     if hn == "bytes-hmac-sha256-init" {
         return argc == 1
@@ -336,6 +338,8 @@ func xaWordHmacKeyedP(_ hn: Any?, _ argc: Any?) -> Any? {
         return argc == 1
     } else if hn == "bytes-sha256-from-midstate" {
         return argc == 5
+    } else if hn == "bytes-sha256-slice" {
+        return argc == 4
     } else {
         return nil
     }
@@ -597,7 +601,7 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
     } else if xaWordSha1P(hn, argc) != nil {
         return "str"
     } else if xaWordHmacKeyedP(hn, argc) != nil {
-        if (hn == "bytes-sha256-from-midstate" && idx >= 3) {
+        if ((hn == "bytes-sha256-from-midstate" && idx >= 3) || (hn == "bytes-sha256-slice" && idx >= 2)) {
             return 1
         } else {
             return "str"
@@ -743,6 +747,7 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_sha256_midstate",
         "rt_b_bytes_sha256_from_midstate",
+        "rt_b_bytes_sha256_slice",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
         "rt_b_bytes_modexp_ct",
@@ -1149,6 +1154,7 @@ func xaWordRtArity4P(_ rtn: Any?) -> Any? {
         "rt_argon2_fill_block_avx512",
         "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
+        "rt_b_bytes_sha256_slice",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
         "rt_fbip_i64_vec_pqmul",
@@ -1194,6 +1200,7 @@ func xaWordAbiSelftest() -> Any? {
         xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2) != nil &&
         xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1) != nil &&
         xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5) != nil &&
+        xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4) != nil &&
         xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3) != nil &&
         xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4) != nil &&
         xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4) != nil &&

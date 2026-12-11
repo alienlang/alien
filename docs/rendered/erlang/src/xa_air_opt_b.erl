@@ -1657,31 +1657,35 @@ xa_air_opt_l_dp_eq_pair(A, B, Valtbl, RpoPos) ->
 
 %% True when instruction `(op attrs)` is an AIR-L/SIMD non-call op that cannot trigger GC (plain ALU, load, store, etc.).
 xa_air_opt_l_dp_noncall_nogc_p(Op, Attrs) ->
-    case (not al_truthy(xa_air_opt_gvn_special_attrs_p(Attrs))) of
-        true ->
-            case (al_len(Op) >= 3) of
+    case (Op =:= "h.refine") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_truthy(xa_air_opt_gvn_special_attrs_p(Attrs))) of
                 true ->
-                    case ((al_at(Op, 0) =:= 108) orelse (al_at(Op, 0) =:= 118)) of
+                    case (al_len(Op) >= 3) of
                         true ->
-                            case (al_at(Op, 1) =:= 46) of
+                            case ((al_at(Op, 0) =:= 108) orelse (al_at(Op, 0) =:= 118)) of
                                 true ->
-                                    begin
-                                        Info = xa_air_op_info(Op),
-                                        ((not (Info =:= nil orelse Info =:= [])) andalso
-                                            (al_nth(0, Info) =:= "l") andalso
-                                            ((al_nth(4, Info) band 156) =:= 0) andalso
-                                            ((al_nth(5, Info) band 193) =:= 0) andalso
-                                            (not (Op =:= "l.gc.check")) andalso
-                                            (not (Op =:= "l.store.wb")) andalso
-                                            (not (Op =:= "l.sys")))
+                                    case (al_at(Op, 1) =:= 46) of
+                                        true ->
+                                            begin
+                                                Info = xa_air_op_info(Op),
+                                                ((not (Info =:= nil orelse Info =:= [])) andalso
+                                                    (al_nth(0, Info) =:= "l") andalso
+                                                    ((al_nth(4, Info) band 156) =:= 0) andalso
+                                                    ((al_nth(5, Info) band 193) =:= 0) andalso
+                                                    (not (Op =:= "l.gc.check")) andalso
+                                                    (not (Op =:= "l.store.wb")) andalso
+                                                    (not (Op =:= "l.sys")))
+                                            end;
+                                        false -> nil
                                     end;
                                 false -> nil
                             end;
                         false -> nil
                     end;
                 false -> nil
-            end;
-        false -> nil
+            end
     end.
 
 %% True when `call.rt` has explicit `("nogc" t)`, zero GC/alloc/io effects, and no safepoint attribute.
@@ -1898,22 +1902,35 @@ xa_air_opt_l_dp_fn_nogc_p(Blocks, B, Nb) ->
             end
     end.
 
-%% Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops only in GC-free `no-tc` functions.
+%% Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
+%% and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
 % local
 xa_air_opt_l_dp_pure_st(St, NogcNotcP) ->
+    Pm = al_at(St, 4),
+    Am = al_at(St, 5),
+    Pm1 = case al_truthy(NogcNotcP) of
+        true -> Pm;
+        false ->
+            case (al_len(Pm) =:= 0) of
+                true -> Pm;
+                false -> xa_air_opt_dp_keep_ptr_inv(maps:keys(Pm), Pm, #{})
+            end
+    end,
+    Am1 = case al_truthy(NogcNotcP) of
+        true -> Am;
+        false ->
+            case (al_len(Am) =:= 0) of
+                true -> Am;
+                false -> xa_air_opt_dp_keep_vl(maps:keys(Am), Am, #{})
+            end
+    end,
     al_vec([
         al_at(St, 0),
         al_at(St, 1),
         al_at(St, 2),
         al_at(St, 3),
-        case al_truthy(NogcNotcP) of
-            true -> al_at(St, 4);
-            false -> #{}
-        end,
-        case al_truthy(NogcNotcP) of
-            true -> al_at(St, 5);
-            false -> #{}
-        end,
+        Pm1,
+        Am1,
         al_at(St, 6),
         al_at(St, 7)
     ]).
@@ -2663,13 +2680,32 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Acc, Chg) 
                 _ ->
                     case al_truthy(NoTcP) of true -> xa_air_opt_l_dp_nogc_call_p(Op, Attrs); false -> nil end
             end,
-            PtrM0 = case ((not al_truthy(HasPtr)) orelse al_truthy(KeepPtr)) of
+            PtrM0a = case ((not al_truthy(HasPtr)) orelse al_truthy(KeepPtr)) of
                 true -> PtrM;
-                false -> #{}
+                false -> xa_air_opt_dp_keep_ptr_inv(maps:keys(PtrM), PtrM, #{})
+            end,
+            RefSrc = case (al_truthy(One) andalso
+                (Op =:= "h.refine") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                true -> xa_air_v_op_arg1(al_car(Args));
+                false -> case (al_truthy(One) andalso
+                    (Dty =:= "val") andalso
+                    (Op =:= "call.rt") andalso
+                    al_pairp(al_cdr(Args)) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                    al_truthy(xa_air_opt_dp_len_pres_rt_p(xa_air_v_callee_name(Args)))) of
+                    true -> xa_air_v_op_arg1(al_nth(1, Args));
+                    false -> nil
+                end
+            end,
+            PtrM0 = case (RefSrc =:= nil orelse RefSrc =:= []) of
+                true -> PtrM0a;
+                false -> al_put(PtrM0a, ("ref:" ++ D0), xa_air_opt_dp_ref_get(RefSrc, PtrM0a))
             end,
             AddM0 = case ((not al_truthy(HasAdd)) orelse al_truthy(KeepAdd)) of
                 true -> AddM;
-                false -> #{}
+                false -> xa_air_opt_dp_keep_vl(maps:keys(AddM), AddM, #{})
             end,
             Srng1 = case (al_truthy(One) andalso (Dty =:= "i64")) of
                 true -> xa_air_opt_l_dp_srng_inst(D0, Op, Args, Valtbl, Srng);
@@ -2687,7 +2723,7 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Acc, Chg) 
                 true -> Srng1;
                 false -> al_cdr(DpEx)
             end,
-            Fsub = xa_air_opt_dp_fast_sub(One, Op, Dty, Args, Facts, Attrs, Valtbl, AddM0),
+            Fsub = xa_air_opt_dp_fast_sub(One, Op, Dty, Args, Facts, Attrs, Valtbl, PtrM1, AddM0),
             KeepAcc = case al_truthy(Chg) of
                 true -> al_cons(Ins, Acc);
                 false -> case al_truthy(SubChg) of
@@ -3156,7 +3192,17 @@ xa_air_opt_l_dp_push_edge(FromB, Bref, Cfg, St, InM) ->
         true -> Ps = xa_air_blk_params(al_at(Blocks, Tid)),
         Ea = xa_air_v_op_arg2(Bref),
         St1 = case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(Ea) andalso Ea =/= [])) of
-            true -> vec_set(St, 7, xa_air_opt_l_dp_bind_params(Ps, Ea, al_at(St, 7), al_at(St, 7)));
+            true ->
+                Pm1 = xa_air_opt_dp_bind_param_refs(Ps, Ea, al_at(St, 4)),
+                Sr1 = xa_air_opt_l_dp_bind_params(Ps, Ea, al_at(St, 7), al_at(St, 7)),
+                vec_set(
+                    case (Pm1 =:= al_at(St, 4)) of
+                        true -> St;
+                        false -> vec_set(St, 4, Pm1)
+                    end,
+                    7,
+                    Sr1
+                );
             false -> St
         end,
         al_put(InM, Tid, St1);
@@ -3221,8 +3267,8 @@ xa_air_opt_l_dp_term(FromB, Term0, St, Gsubst, Cfg, InM) ->
                                 ((al_car(Cinfo) =:= "l.eq") orelse (al_car(Cinfo) =:= "l.ne"))) of
                                 true -> EqOnTrue = (al_car(Cinfo) =:= "l.eq"),
                                 Ep = xa_air_opt_l_dp_eq_pair(al_nth(1, Cinfo), al_nth(2, Cinfo), Valtbl, RpoPos),
-                                SrT = xa_air_opt_l_dp_srng_edge(Cinfo, true, Valtbl, Srng),
-                                SrF = xa_air_opt_l_dp_srng_edge(Cinfo, nil, Valtbl, Srng),
+                                SrT = xa_air_opt_l_dp_srng_edge_shl(Cinfo, true, Valtbl, al_at(St, 4), Srng),
+                                SrF = xa_air_opt_l_dp_srng_edge_shl(Cinfo, nil, Valtbl, al_at(St, 4), Srng),
                                 Pm104 = xa_air_opt_dp_sub104_edge(Cinfo, al_at(St, 4)),
                                 CmT = al_put(al_at(St, 6), Cn, al_cons(const, true)),
                                 CmF = al_put(al_at(St, 6), Cn, [const]),
@@ -3272,8 +3318,8 @@ xa_air_opt_l_dp_term(FromB, Term0, St, Gsubst, Cfg, InM) ->
                                     end
                                 ];
                                 false -> case (is_list(Cinfo) andalso Cinfo =/= []) of
-                                    true -> SrT_1 = xa_air_opt_l_dp_srng_edge(Cinfo, true, Valtbl, Srng),
-                                    SrF_1 = xa_air_opt_l_dp_srng_edge(Cinfo, nil, Valtbl, Srng),
+                                    true -> SrT_1 = xa_air_opt_l_dp_srng_edge_shl(Cinfo, true, Valtbl, al_at(St, 4), Srng),
+                                    SrF_1 = xa_air_opt_l_dp_srng_edge_shl(Cinfo, nil, Valtbl, al_at(St, 4), Srng),
                                     UbT = case (((al_car(Cinfo) =:= "l.ult") orelse (al_car(Cinfo) =:= "l.ule")) andalso
                                         (xa_air_v_op_tag(al_nth(1, Cinfo)) =:= var) andalso
                                         (xa_air_v_op_tag(al_nth(2, Cinfo)) =:= 'imm-i') andalso
@@ -3354,7 +3400,38 @@ xa_air_opt_l_dp_rpo(Rpo, Cfg, InM, ExitM, Gsubst, Edits, CfgChg) ->
                     end,
                     case (Pst =:= nil orelse Pst =:= []) of
                         true -> xa_air_opt_l_dp_empty_st();
-                        false -> xa_air_opt_l_dp_pure_st(Pst, al_at(Cfg, 9))
+                        false ->
+                            StP = xa_air_opt_l_dp_pure_st(Pst, al_at(Cfg, 9)),
+                            Bps = xa_air_blk_params(Blk),
+                            Ps = case (Bps =:= nil orelse Bps =:= []) of
+                                true -> nil;
+                                false -> maps:get(B, al_at(Cfg, 3), nil)
+                            end,
+                            Pc = case (Ps =:= nil orelse Ps =:= []) of
+                                true -> nil;
+                                false -> maps:get(B, al_at(Cfg, 2), nil)
+                            end,
+                            Pm1 = case ((is_list(Bps) andalso Bps =/= []) andalso
+                                (is_list(Ps) andalso Ps =/= []) andalso
+                                (not (Pc =:= nil orelse Pc =:= [])) andalso
+                                (Pc =:= xa_list_len(Ps))) of
+                                true ->
+                                    xa_air_opt_dp_join_refs(
+                                        Bps,
+                                        0,
+                                        Ps,
+                                        xa_air_blk_name(Blk),
+                                        Blocks,
+                                        ExitM,
+                                        al_at(StP, 4),
+                                        al_at(StP, 5)
+                                    );
+                                false -> al_at(StP, 4)
+                            end,
+                            case (Pm1 =:= al_at(StP, 4)) of
+                                true -> StP;
+                                false -> vec_set(StP, 4, Pm1)
+                            end
                     end;
                     false -> xa_air_opt_l_dp_empty_st()
                 end
