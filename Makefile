@@ -680,7 +680,7 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln lib/str.aln lib/sh.aln lib/result.al
 	lib/os_boot_policy.aln lib/os_boot_policy_wire.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
-		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
+		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Keep the generation rule available to native and cold bootstrap builds.
 # An explicit assembly request also checks a newer, independently edited aggregate.
