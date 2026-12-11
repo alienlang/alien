@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 159 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 165 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -291,8 +291,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -411,7 +410,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -4614,25 +4618,36 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-/// need the general conversion unless we can prove their range, not just their tag.
-[[nodiscard]] AlVal xa_be_a64_leaf_sig_ok_p(auto params, auto ret_ty, auto n) {
+/// Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+/// returning `i64`/`int`/`bool`/`void`/`f64`.
+[[nodiscard]] AlVal xa_be_a64_leaf_sig_ok_2(auto params, auto ret_ty, auto ng, auto nf) {
   if (al_is_null(params)) {
-    return xa_be_a64_in_list_p(ret_ty, sexp("i64", "int", "bool", "void"));
+    return xa_be_a64_in_list_p(ret_ty, sexp("i64", "int", "bool", "void", "f64"));
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
-    return al_and(
-      (n < int64_t{8}),
-      [&]() -> AlVal {
-        return al_and(
-          al_or(xa_be_x64_leaf_int_fty_p(fty), [&]() -> AlVal { return al_equal(fty, "bool"); }),
-          [&]() -> AlVal {
-            return xa_be_a64_leaf_sig_ok_p(al_tail(params), ret_ty, al_fx_add(n, int64_t{1}));
-          }
-        );
-      }
-    );
+    if (al_equal(fty, "f64")) {
+      return al_and(
+        (nf < int64_t{8}),
+        [&]() -> AlVal {
+          return xa_be_a64_leaf_sig_ok_2(al_tail(params), ret_ty, ng, al_fx_add(nf, int64_t{1}));
+        }
+      );
+    } else if (al_truthy(xa_be_x64_leaf_int_fty_p(fty)) || al_equal(fty, "bool")) {
+      return al_and(
+        (ng < int64_t{8}),
+        [&]() -> AlVal {
+          return xa_be_a64_leaf_sig_ok_2(al_tail(params), ret_ty, al_fx_add(ng, int64_t{1}), nf);
+        }
+      );
+    } else {
+      return nullptr;
+    }
   }
+}
+
+/// Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+[[nodiscard]] AlVal xa_be_a64_leaf_sig_ok_p(auto params, auto ret_ty, auto n) {
+  return xa_be_a64_leaf_sig_ok_2(params, ret_ty, n, int64_t{0});
 }
 
 /// Share the architecture-independent AIR-L proof with x64: strict val/SSA
@@ -4646,16 +4661,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Record which argument registers the C entry will initialize to tagged fixnums.
+/// Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 [[nodiscard]] AlVal xa_be_a64_leaf_fix_regs(auto params, auto i, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
-    return xa_be_a64_leaf_fix_regs(
-      al_tail(params),
-      al_fx_add(i, int64_t{1}),
-      al_if(al_truthy(xa_be_x64_leaf_int_fty_p(xa_be_x64_param_fty(al_head(params)))), [&]() { return al_cons(i, acc); }, [&]() { return acc; })
-    );
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    if (al_equal(fty, "f64")) {
+      return xa_be_a64_leaf_fix_regs(al_tail(params), i, acc);
+    } else if (al_truthy(xa_be_x64_leaf_int_fty_p(fty))) {
+      return xa_be_a64_leaf_fix_regs(al_tail(params), al_fx_add(i, int64_t{1}), al_cons(i, acc));
+    } else {
+      return xa_be_a64_leaf_fix_regs(al_tail(params), al_fx_add(i, int64_t{1}), acc);
+    }
   }
 }
 
@@ -4789,9 +4807,70 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+[[nodiscard]] AlVal xa_be_a64_leaf_fpr_ok_p(auto r) {
+  return (al_is_int(r) &&
+    (((r >= int64_t{0}) && (r <= int64_t{7})) || ((r >= int64_t{16}) && (r <= int64_t{31}))));
+}
+
+/// Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+[[nodiscard]] AlVal xa_be_a64_leaf_fread_p(auto r, auto defs) {
+  return al_and(
+    xa_be_a64_leaf_fpr_ok_p(r),
+    [&]() -> AlVal {
+      return (!((defs & al_shl(int64_t{1}, al_fx_add(int64_t{24}, r))) == int64_t{0}));
+    }
+  );
+}
+
+/// Tail-recursively check FPR read operands at MIR positions `positions`.
+[[nodiscard]] AlVal xa_be_a64_leaf_freads_p(auto ins, auto positions, auto defs) {
+  if (al_is_null(positions)) {
+    return true;
+  } else if (al_truthy(xa_be_a64_leaf_fread_p(al_nth(al_head(positions), ins), defs))) {
+    return xa_be_a64_leaf_freads_p(ins, al_tail(positions), defs);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+[[nodiscard]] AlVal xa_be_a64_leaf_ftransfer(auto ins, auto defs, auto arity, auto greads, auto freads, auto zr_p, auto wkind, auto cc_pos, auto flags_def) {
+  const auto dst = al_nth(int64_t{1}, ins);
+  const auto cc = al_if(al_truthy(cc_pos), [&]() { return xa_be_a64_leaf_cc_mask(al_nth(cc_pos, ins)); }, [&]() { return int64_t{0}; });
+  const auto w_ok = [&]() -> AlVal {
+    if (al_is_null(wkind)) {
+      return true;
+    } else if (al_eq(wkind, al_sym("fpr"))) {
+      return xa_be_a64_leaf_fpr_ok_p(dst);
+    } else {
+      return (al_is_int(dst) && (dst >= int64_t{0}) && (dst <= int64_t{17}));
+    }
+  }();
+  const auto w_bit = [&]() -> AlVal {
+    if (al_is_null(wkind)) {
+      return int64_t{0};
+    } else if (al_eq(wkind, al_sym("fpr"))) {
+      return al_shl(int64_t{1}, al_fx_add(int64_t{24}, dst));
+    } else {
+      return al_shl(int64_t{1}, dst);
+    }
+  }();
+  if ((xa_list_len(ins) == arity) &&
+    al_truthy(w_ok) &&
+    (cc >= int64_t{0}) &&
+    ((cc & defs) == cc) &&
+    al_truthy(xa_be_a64_leaf_reads_p(ins, greads, defs, zr_p)) &&
+    al_truthy(xa_be_a64_leaf_freads_p(ins, freads, defs))) {
+    return (defs | al_fx_add(flags_def, w_bit));
+  } else {
+    return al_sym("fail");
+  }
+}
+
 /// MIR allowlist, with explicit architectural read/write fields. No framing,
-/// SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-/// indirect control flow, division, or syscall may reach the clone.
+/// SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+/// memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 [[nodiscard]] AlVal xa_be_a64_leaf_mins(auto ins, auto defs) {
   const auto xar_case_k = al_head(ins);
   if (al_equal(xar_case_k, al_sym("lbl"))) {
@@ -5042,6 +5121,90 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       return al_sym("fail");
     }
+  } else if (al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{4},
+      nullptr,
+      sexp(int64_t{2}, int64_t{3}),
+      nullptr,
+      al_sym("fpr"),
+      nullptr,
+      int64_t{0}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmov-dd"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{3},
+      nullptr,
+      sexp(int64_t{2}),
+      nullptr,
+      al_sym("fpr"),
+      nullptr,
+      int64_t{0}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{5},
+      nullptr,
+      sexp(int64_t{2}, int64_t{3}, int64_t{4}),
+      nullptr,
+      al_sym("fpr"),
+      nullptr,
+      int64_t{0}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("scvtf-dx"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{3},
+      sexp(int64_t{2}),
+      nullptr,
+      true,
+      al_sym("fpr"),
+      nullptr,
+      int64_t{0}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fmov-xd"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{3},
+      nullptr,
+      sexp(int64_t{2}),
+      nullptr,
+      al_sym("gpr"),
+      nullptr,
+      int64_t{0}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fcmp-d"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{3},
+      nullptr,
+      sexp(int64_t{1}, int64_t{2}),
+      nullptr,
+      nullptr,
+      nullptr,
+      int64_t{15728640}
+    );
+  } else if (al_equal(xar_case_k, al_sym("fcsel-d"))) {
+    return xa_be_a64_leaf_ftransfer(
+      ins,
+      defs,
+      int64_t{5},
+      nullptr,
+      sexp(int64_t{2}, int64_t{3}),
+      nullptr,
+      al_sym("fpr"),
+      int64_t{4},
+      int64_t{0}
+    );
   } else {
     return al_sym("fail");
   }
@@ -5087,7 +5250,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_eq(next, al_sym("fail")) || (al_truthy(dst) && al_is_null(target))) {
         return al_sym("fail");
       } else if (al_eq(op, al_sym("ret"))) {
-        if (al_equal(ret_ty, "void") || al_truthy(xa_be_a64_leaf_read_p(int64_t{0}, defs, nullptr))) {
+        if (al_truthy([&]() -> AlVal {
+          if (al_equal(ret_ty, "void")) {
+            return true;
+          } else if (al_equal(ret_ty, "f64")) {
+            return xa_be_a64_leaf_fread_p(int64_t{0}, defs);
+          } else {
+            return xa_be_a64_leaf_read_p(int64_t{0}, defs, nullptr);
+          }
+        }())) {
           return xa_be_a64_leaf_mir_ok_p(code, labels, al_tail(wl), seen1, ret_ty);
         } else {
           return al_sym("fail");
@@ -5214,8 +5385,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Verify and clone the compiled body or decline without changing the export.
-[[nodiscard]] AlVal xa_be_a64_leaf_clone(auto ir, auto flbl, auto c_sym, auto fixr, auto nargs, auto ret_ty) {
+/// Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+[[nodiscard]] AlVal xa_be_a64_leaf_clone_fp(auto ir, auto flbl, auto c_sym, auto fixr, auto ngpr, auto nfpr, auto ret_ty) {
   const auto rest = al_if((al_is_pair(ir) && al_equal(al_head(ir), al_list(al_sym("lbl"), flbl))), [&]() { return xa_be_a64_leaf_strip_dbg(al_tail(ir), nullptr); }, [&]() { return al_sym("fail"); });
   if ((!(al_eq(rest, al_sym("fail")))) && (xa_list_len(rest) <= int64_t{2048})) {
     const auto body = xa_be_a64_leaf_strip_head(
@@ -5225,6 +5396,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto labels = xa_be_a64_leaf_labels(body, int64_t{0}, AlMap{}, al_put(AlMap{}, al_str(flbl), true));
     const auto code = xa_air_list_to_vec(body);
+    const auto init_defs = (al_fx_sub(al_shl(int64_t{1}, ngpr), int64_t{1}) | al_shl(al_fx_sub(al_shl(int64_t{1}, nfpr), int64_t{1}), int64_t{24}));
     const auto seen = [&]() -> AlVal {
       if (al_eq(labels, al_sym("fail"))) {
         return al_sym("fail");
@@ -5232,7 +5404,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_be_a64_leaf_mir_ok_p(
           code,
           labels,
-          al_list(al_cons(int64_t{0}, al_fx_sub(al_shl(int64_t{1}, nargs), int64_t{1}))),
+          al_list(al_cons(int64_t{0}, init_defs)),
           AlMap{},
           ret_ty
         );
@@ -5256,50 +5428,61 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+[[nodiscard]] AlVal xa_be_a64_leaf_clone(auto ir, auto flbl, auto c_sym, auto fixr, auto nargs, auto ret_ty) {
+  return xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, int64_t{0}, ret_ty);
+}
+
 /// Reject out-of-range integer/pointer args before touching any incoming C
-/// register. Compare an i64 against its sign-extended low 61 bits; unsigned
-/// arguments (including c-ptr) must have all of bits 63:60 clear.
+/// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 [[nodiscard]] AlVal xa_be_a64_leaf_check_args(auto ps, auto i, auto slow, auto acc) {
   if (al_is_null(ps)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(ps));
-    const auto a = [&]() -> AlVal {
-      if (al_equal(fty, "i64") || al_equal(fty, "int")) {
-        return al_cons(al_list(al_sym("bcond"), "ne", slow), al_cons(al_list(al_sym("cmp-r"), i, int64_t{9}), al_cons(al_list(al_sym("sbfm"), int64_t{9}, i, int64_t{0}, int64_t{60}), acc)));
-      } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
-        return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), al_cons(al_list(al_sym("ubfm"), int64_t{9}, i, int64_t{60}, int64_t{63}), acc));
-      } else {
-        return acc;
-      }
-    }();
-    return xa_be_a64_leaf_check_args(al_tail(ps), al_fx_add(i, int64_t{1}), slow, a);
+    if (al_equal(fty, "f64")) {
+      return xa_be_a64_leaf_check_args(al_tail(ps), i, slow, acc);
+    } else {
+      const auto a = [&]() -> AlVal {
+        if (al_equal(fty, "i64") || al_equal(fty, "int")) {
+          return al_cons(al_list(al_sym("bcond"), "ne", slow), al_cons(al_list(al_sym("cmp-r"), i, int64_t{9}), al_cons(al_list(al_sym("sbfm"), int64_t{9}, i, int64_t{0}, int64_t{60}), acc)));
+        } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
+          return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), al_cons(al_list(al_sym("ubfm"), int64_t{9}, i, int64_t{60}, int64_t{63}), acc));
+        } else {
+          return acc;
+        }
+      }();
+      return xa_be_a64_leaf_check_args(al_tail(ps), al_fx_add(i, int64_t{1}), slow, a);
+    }
   }
 }
 
-/// Tag the scalars after the last possible fallback. Ignore the unspecified
-/// upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+/// Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 [[nodiscard]] AlVal xa_be_a64_leaf_tag_args(auto ps, auto i, auto acc) {
   if (al_is_null(ps)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(ps));
-    const auto a = [&]() -> AlVal {
-      if (al_equal(fty, "bool")) {
-        [[maybe_unused]] const auto _x_th_1 = acc;
-        [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(al_sym("adr-ldr-x"), int64_t{9}, "rt_val_t"), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = al_cons(sexp(al_sym("movz"), int64_t{10}, int64_t{7}, int64_t{0}), _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("tst-bm"), i, int64_t{0}, int64_t{7}), _x_th_3);
-        return al_cons(al_list(al_sym("csel"), i, int64_t{9}, int64_t{10}, "ne"), _x_th_4);
-      } else if (al_equal(fty, "i32")) {
-        return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{60}), al_cons(al_list(al_sym("sbfm"), i, i, int64_t{0}, int64_t{31}), acc));
-      } else if (al_equal(fty, "u32")) {
-        return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{31}), acc);
-      } else {
-        return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{60}), acc);
-      }
-    }();
-    return xa_be_a64_leaf_tag_args(al_tail(ps), al_fx_add(i, int64_t{1}), a);
+    if (al_equal(fty, "f64")) {
+      return xa_be_a64_leaf_tag_args(al_tail(ps), i, acc);
+    } else {
+      const auto a = [&]() -> AlVal {
+        if (al_equal(fty, "bool")) {
+          [[maybe_unused]] const auto _x_th_1 = acc;
+          [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(al_sym("adr-ldr-x"), int64_t{9}, "rt_val_t"), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = al_cons(sexp(al_sym("movz"), int64_t{10}, int64_t{7}, int64_t{0}), _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("tst-bm"), i, int64_t{0}, int64_t{7}), _x_th_3);
+          return al_cons(al_list(al_sym("csel"), i, int64_t{9}, int64_t{10}, "ne"), _x_th_4);
+        } else if (al_equal(fty, "i32")) {
+          return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{60}), al_cons(al_list(al_sym("sbfm"), i, i, int64_t{0}, int64_t{31}), acc));
+        } else if (al_equal(fty, "u32")) {
+          return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{31}), acc);
+        } else {
+          return al_cons(al_list(al_sym("ubfm"), i, i, int64_t{61}, int64_t{60}), acc);
+        }
+      }();
+      return xa_be_a64_leaf_tag_args(al_tail(ps), al_fx_add(i, int64_t{1}), a);
+    }
   }
 }
 
@@ -5356,11 +5539,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto c_sym = xa_ffi_exp_c_sym(d);
   const auto ps = xa_ffi_exp_params(d);
   const auto rt = al_str(xa_ffi_exp_ret(d));
+  const auto has_f64 = al_or(al_equal(rt, "f64"), [&]() -> AlVal { return xa_be_leaf_has_f64_p(ps); });
+  const auto ok_hdr = al_and(
+    al_is_pair(hit),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(general), al_list(al_sym("lbl"), c_sym)),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_a64_leaf_sig_ok_p(ps, rt, int64_t{0}),
+            [&]() -> AlVal {
+              return al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d))));
+            }
+          );
+        }
+      );
+    }
+  );
   const auto clone = [&]() -> AlVal {
-    if (al_is_pair(hit) &&
-      al_equal(al_head(general), al_list(al_sym("lbl"), c_sym)) &&
-      al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d)))) &&
-      al_truthy(xa_be_a64_leaf_air_ok_p(al_head(hit), ps, rt))) {
+    if (!al_truthy(ok_hdr)) {
+      return nullptr;
+    } else if (al_truthy(has_f64)) {
+      const auto lfn = xa_be_leaf_unbox_air(al_head(hit), ps, rt);
+      if (al_is_null(lfn)) {
+        return nullptr;
+      } else {
+        return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt);
+      }
+    } else if (al_truthy(xa_be_x64_leaf_air_ok_p(al_head(hit), ps, rt))) {
       return xa_be_a64_leaf_clone(
         al_tail(hit),
         flbl,
@@ -5479,9 +5685,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         sexp(sexp(al_sym("udiv"), int64_t{0}, int64_t{0}, int64_t{1}), sexp(al_sym("ret")))
       ),
       sexp(
-        al_sym("fp"),
+        al_sym("fp-ok"),
+        true,
+        sexp(
+          sexp(al_sym("fmov-dx"), int64_t{0}, int64_t{1}),
+          sexp(al_sym("fadd-d"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("fmov-xd"), int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      sexp(
+        al_sym("fp-callee-save"),
         nullptr,
-        sexp(sexp(al_sym("fmov-dx"), int64_t{0}, int64_t{1}), sexp(al_sym("ret")))
+        sexp(sexp(al_sym("fmov-dx"), int64_t{8}, int64_t{1}), sexp(al_sym("ret")))
+      ),
+      sexp(
+        al_sym("fp-uninit"),
+        nullptr,
+        sexp(sexp(al_sym("fadd-d"), int64_t{0}, int64_t{0}, int64_t{1}), sexp(al_sym("ret")))
+      ),
+      sexp(
+        al_sym("fp-mem"),
+        nullptr,
+        sexp(sexp(al_sym("ldr-d"), int64_t{0}, int64_t{1}, int64_t{0}), sexp(al_sym("ret")))
       ),
       sexp(
         al_sym("tls"),
@@ -5991,8 +6217,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr
       ),
       al_list(
-        "A-fp-parameter",
-        xa_be_a64_leaf_sig_ok_p(sexp(al_cons("x", "f64")), "void", int64_t{0}),
+        "A-f64-parameter",
+        xa_be_a64_leaf_sig_ok_p(sexp(al_cons("x", "f64")), "f64", int64_t{0}),
+        true
+      ),
+      al_list(
+        "A-f32-parameter",
+        xa_be_a64_leaf_sig_ok_p(sexp(al_cons("x", "f32")), "void", int64_t{0}),
         nullptr
       )
     ),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3158,25 +3172,36 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 	return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, 0)
 }
 
-// Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-// need the general conversion unless we can prove their range, not just their tag.
-func xaBeA64LeafSigOkP(params any, retTy any, n any) any {
+// Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+// returning `i64`/`int`/`bool`/`void`/`f64`.
+func xaBeA64LeafSigOk2(params any, retTy any, ng any, nf any) any {
 	if (params == nil) {
-		return xaBeA64InListP(retTy, []any{"i64", "int", "bool", "void"})
+		return xaBeA64InListP(retTy, []any{"i64", "int", "bool", "void", "f64"})
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
-		return alAnd(
-			(n < 8),
-			func() any {
-				return alAnd(
-					alOr(xaBeX64LeafIntFtyP(fty), func() any { return alEqual(fty, "bool") }),
-					func() any {
-						return xaBeA64LeafSigOkP(alTail(params), retTy, alWrap((n + 1)))
-					},
-				)
-			},
-		)
+		if alEqual(fty, "f64") {
+			return alAnd(
+				(nf < 8),
+				func() any {
+					return xaBeA64LeafSigOk2(alTail(params), retTy, ng, alWrap((nf + 1)))
+				},
+			)
+		} else if (alTruthy(xaBeX64LeafIntFtyP(fty)) || alEqual(fty, "bool")) {
+			return alAnd(
+				(ng < 8),
+				func() any {
+					return xaBeA64LeafSigOk2(alTail(params), retTy, alWrap((ng + 1)), nf)
+				},
+			)
+		} else {
+			return nil
+		}
 	}
+}
+
+// Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+func xaBeA64LeafSigOkP(params any, retTy any, n any) any {
+	return xaBeA64LeafSigOk2(params, retTy, n, 0)
 }
 
 // Share the architecture-independent AIR-L proof with x64: strict val/SSA
@@ -3190,16 +3215,19 @@ func xaBeA64LeafAirOkP(fn any, params any, retTy any) any {
 	)
 }
 
-// Record which argument registers the C entry will initialize to tagged fixnums.
+// Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 func xaBeA64LeafFixRegs(params any, i any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
-		return xaBeA64LeafFixRegs(
-			alTail(params),
-			alWrap((i + 1)),
-			func() any { if alTruthy(xaBeX64LeafIntFtyP(xaBeX64ParamFty(alHead(params)))) { return alCons(i, acc) }; return acc }(),
-		)
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeA64LeafFixRegs(alTail(params), i, acc)
+		} else if alTruthy(xaBeX64LeafIntFtyP(fty)) {
+			return xaBeA64LeafFixRegs(alTail(params), alWrap((i + 1)), alCons(i, acc))
+		} else {
+			return xaBeA64LeafFixRegs(alTail(params), alWrap((i + 1)), acc)
+		}
 	}
 }
 
@@ -3323,9 +3351,69 @@ func xaBeA64LeafTransfer(ins any, defs any, arity any, reads any, zrP any, write
 	}
 }
 
+// True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+func xaBeA64LeafFprOkP(r any) any {
+	return (numberp(r) && (((r >= 0) && (r <= 7)) || ((r >= 16) && (r <= 31))))
+}
+
+// Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+func xaBeA64LeafFreadP(r any, defs any) any {
+	return alAnd(
+		xaBeA64LeafFprOkP(r),
+		func() any {
+			return (!((defs & alWrap(alShl(1, alWrap((24 + r))))) == 0))
+		},
+	)
+}
+
+// Tail-recursively check FPR read operands at MIR positions `positions`.
+func xaBeA64LeafFreadsP(ins any, positions any, defs any) any {
+	if (positions == nil) {
+		return true
+	} else if alTruthy(xaBeA64LeafFreadP(nth(alHead(positions), ins), defs)) {
+		return xaBeA64LeafFreadsP(ins, alTail(positions), defs)
+	} else {
+		return nil
+	}
+}
+
+// Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+func xaBeA64LeafFtransfer(ins any, defs any, arity any, greads any, freads any, zrP any, wkind any, ccPos any, flagsDef any) any {
+	dst := nth(1, ins)
+	cc := func() any { if alTruthy(ccPos) { return xaBeA64LeafCcMask(nth(ccPos, ins)) }; return 0 }()
+	wOk := func() any {
+		if (wkind == nil) {
+			return true
+		} else if alEq(wkind, alSym("fpr")) {
+			return xaBeA64LeafFprOkP(dst)
+		} else {
+			return (numberp(dst) && (dst >= 0) && (dst <= 17))
+		}
+	}()
+	wBit := func() any {
+		if (wkind == nil) {
+			return 0
+		} else if alEq(wkind, alSym("fpr")) {
+			return alWrap(alShl(1, alWrap((24 + dst))))
+		} else {
+			return alWrap(alShl(1, dst))
+		}
+	}()
+	if ((xaListLen(ins) == arity) &&
+		alTruthy(wOk) &&
+		(cc >= 0) &&
+		((cc & defs) == cc) &&
+		alTruthy(xaBeA64LeafReadsP(ins, greads, defs, zrP)) &&
+		alTruthy(xaBeA64LeafFreadsP(ins, freads, defs))) {
+		return (defs | alWrap((flagsDef + wBit)))
+	} else {
+		return alSym("fail")
+	}
+}
+
 // MIR allowlist, with explicit architectural read/write fields. No framing,
-// SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-// indirect control flow, division, or syscall may reach the clone.
+// SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+// memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 func xaBeA64LeafMins(ins any, defs any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -3388,6 +3476,20 @@ func xaBeA64LeafMins(ins any, defs any) any {
 		} else {
 			return alSym("fail")
 		}
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"):
+		return xaBeA64LeafFtransfer(ins, defs, 4, nil, []any{2, 3}, nil, alSym("fpr"), nil, 0)
+	case alSym("fsqrt-d"), alSym("fmov-dd"):
+		return xaBeA64LeafFtransfer(ins, defs, 3, nil, []any{2}, nil, alSym("fpr"), nil, 0)
+	case alSym("fmadd-d"), alSym("fmsub-d"):
+		return xaBeA64LeafFtransfer(ins, defs, 5, nil, []any{2, 3, 4}, nil, alSym("fpr"), nil, 0)
+	case alSym("fmov-dx"), alSym("scvtf-dx"):
+		return xaBeA64LeafFtransfer(ins, defs, 3, []any{2}, nil, true, alSym("fpr"), nil, 0)
+	case alSym("fmov-xd"):
+		return xaBeA64LeafFtransfer(ins, defs, 3, nil, []any{2}, nil, alSym("gpr"), nil, 0)
+	case alSym("fcmp-d"):
+		return xaBeA64LeafFtransfer(ins, defs, 3, nil, []any{1, 2}, nil, nil, nil, 15728640)
+	case alSym("fcsel-d"):
+		return xaBeA64LeafFtransfer(ins, defs, 5, nil, []any{2, 3}, nil, alSym("fpr"), 4, 0)
 	default:
 		return alSym("fail")
 	}
@@ -3434,7 +3536,15 @@ func xaBeA64LeafMirOkP(code any, labels any, wl any, seen any, retTy any) any {
 			if (alEq(next, alSym("fail")) || (alTruthy(dst) && (target == nil))) {
 				return alSym("fail")
 			} else if alEq(op, alSym("ret")) {
-				if (alEqual(retTy, "void") || alTruthy(xaBeA64LeafReadP(0, defs, nil))) {
+				if alTruthy(func() any {
+					if alEqual(retTy, "void") {
+						return true
+					} else if alEqual(retTy, "f64") {
+						return xaBeA64LeafFreadP(0, defs)
+					} else {
+						return xaBeA64LeafReadP(0, defs, nil)
+					}
+				}()) {
 					return xaBeA64LeafMirOkP(code, labels, alTail(wl), seen1, retTy)
 				} else {
 					return alSym("fail")
@@ -3562,26 +3672,15 @@ func xaBeA64LeafStripDbg(xs any, acc any) any {
 	}
 }
 
-// Verify and clone the compiled body or decline without changing the export.
-func xaBeA64LeafClone(ir any, flbl any, cSym any, fixr any, nargs any, retTy any) any {
+// Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+func xaBeA64LeafCloneFp(ir any, flbl any, cSym any, fixr any, ngpr any, nfpr any, retTy any) any {
 	rest := func() any { if (pairp(ir) && alEqual(alHead(ir), []any{alSym("lbl"), flbl})) { return xaBeA64LeafStripDbg(alTail(ir), nil) }; return alSym("fail") }()
 	if ((!(alEq(rest, alSym("fail")))) && (xaListLen(rest) <= 2048)) {
 		body := xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(rest), nil), fixr, nil)
 		labels := xaBeA64LeafLabels(body, 0, map[any]any{}, alPut(map[any]any{}, alStr(flbl), true))
 		code := xaAirListToVec(body)
-		seen := func() any {
-			if alEq(labels, alSym("fail")) {
-				return alSym("fail")
-			} else {
-				return xaBeA64LeafMirOkP(
-					code,
-					labels,
-					[]any{alCons(0, alWrap((alWrap(alShl(1, nargs)) - 1)))},
-					map[any]any{},
-					retTy,
-				)
-			}
-		}()
+		initDefs := (alWrap((alWrap(alShl(1, ngpr)) - 1)) | alWrap(alShl(alWrap((alWrap(alShl(1, nfpr)) - 1)), 24)))
+		seen := func() any { if alEq(labels, alSym("fail")) { return alSym("fail") }; return xaBeA64LeafMirOkP(code, labels, []any{alCons(0, initDefs)}, map[any]any{}, retTy) }()
 		if alEq(seen, alSym("fail")) {
 			return nil
 		} else {
@@ -3600,50 +3699,61 @@ func xaBeA64LeafClone(ir any, flbl any, cSym any, fixr any, nargs any, retTy any
 	}
 }
 
+// Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+func xaBeA64LeafClone(ir any, flbl any, cSym any, fixr any, nargs any, retTy any) any {
+	return xaBeA64LeafCloneFp(ir, flbl, cSym, fixr, nargs, 0, retTy)
+}
+
 // Reject out-of-range integer/pointer args before touching any incoming C
-// register. Compare an i64 against its sign-extended low 61 bits; unsigned
-// arguments (including c-ptr) must have all of bits 63:60 clear.
+// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 func xaBeA64LeafCheckArgs(ps any, i any, slow any, acc any) any {
 	if (ps == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(ps))
-		a := func() any {
-			if (alEqual(fty, "i64") || alEqual(fty, "int")) {
-				return alCons([]any{alSym("bcond"), "ne", slow}, alCons([]any{alSym("cmp-r"), i, 9}, alCons([]any{alSym("sbfm"), 9, i, 0, 60}, acc)))
-			} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
-				return alCons([]any{alSym("cbnz"), 9, slow}, alCons([]any{alSym("ubfm"), 9, i, 60, 63}, acc))
-			} else {
-				return acc
-			}
-		}()
-		return xaBeA64LeafCheckArgs(alTail(ps), alWrap((i + 1)), slow, a)
+		if alEqual(fty, "f64") {
+			return xaBeA64LeafCheckArgs(alTail(ps), i, slow, acc)
+		} else {
+			a := func() any {
+				if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+					return alCons([]any{alSym("bcond"), "ne", slow}, alCons([]any{alSym("cmp-r"), i, 9}, alCons([]any{alSym("sbfm"), 9, i, 0, 60}, acc)))
+				} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+					return alCons([]any{alSym("cbnz"), 9, slow}, alCons([]any{alSym("ubfm"), 9, i, 60, 63}, acc))
+				} else {
+					return acc
+				}
+			}()
+			return xaBeA64LeafCheckArgs(alTail(ps), alWrap((i + 1)), slow, a)
+		}
 	}
 }
 
-// Tag the scalars after the last possible fallback. Ignore the unspecified
-// upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+// Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 func xaBeA64LeafTagArgs(ps any, i any, acc any) any {
 	if (ps == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(ps))
-		a := func() any {
-			if alEqual(fty, "bool") {
-				__th_1 := acc
-				__th_2 := alCons([]any{alSym("adr-ldr-x"), 9, "rt_val_t"}, __th_1)
-				__th_3 := alCons([]any{alSym("movz"), 10, 7, 0}, __th_2)
-				__th_4 := alCons([]any{alSym("tst-bm"), i, 0, 7}, __th_3)
-				return alCons([]any{alSym("csel"), i, 9, 10, "ne"}, __th_4)
-			} else if alEqual(fty, "i32") {
-				return alCons([]any{alSym("ubfm"), i, i, 61, 60}, alCons([]any{alSym("sbfm"), i, i, 0, 31}, acc))
-			} else if alEqual(fty, "u32") {
-				return alCons([]any{alSym("ubfm"), i, i, 61, 31}, acc)
-			} else {
-				return alCons([]any{alSym("ubfm"), i, i, 61, 60}, acc)
-			}
-		}()
-		return xaBeA64LeafTagArgs(alTail(ps), alWrap((i + 1)), a)
+		if alEqual(fty, "f64") {
+			return xaBeA64LeafTagArgs(alTail(ps), i, acc)
+		} else {
+			a := func() any {
+				if alEqual(fty, "bool") {
+					__th_1 := acc
+					__th_2 := alCons([]any{alSym("adr-ldr-x"), 9, "rt_val_t"}, __th_1)
+					__th_3 := alCons([]any{alSym("movz"), 10, 7, 0}, __th_2)
+					__th_4 := alCons([]any{alSym("tst-bm"), i, 0, 7}, __th_3)
+					return alCons([]any{alSym("csel"), i, 9, 10, "ne"}, __th_4)
+				} else if alEqual(fty, "i32") {
+					return alCons([]any{alSym("ubfm"), i, i, 61, 60}, alCons([]any{alSym("sbfm"), i, i, 0, 31}, acc))
+				} else if alEqual(fty, "u32") {
+					return alCons([]any{alSym("ubfm"), i, i, 61, 31}, acc)
+				} else {
+					return alCons([]any{alSym("ubfm"), i, i, 61, 60}, acc)
+				}
+			}()
+			return xaBeA64LeafTagArgs(alTail(ps), alWrap((i + 1)), a)
+		}
 	}
 }
 
@@ -3693,11 +3803,34 @@ func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
 	cSym := xaFfiExpCSym(d)
 	ps := xaFfiExpParams(d)
 	rt := alStr(xaFfiExpRet(d))
+	hasF64 := alOr(alEqual(rt, "f64"), func() any { return xaBeLeafHasF64P(ps) })
+	okHdr := alAnd(
+		pairp(hit),
+		func() any {
+			return alAnd(
+				alEqual(alHead(general), []any{alSym("lbl"), cSym}),
+				func() any {
+					return alAnd(
+						xaBeA64LeafSigOkP(ps, rt, 0),
+						func() any {
+							return alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d))))
+						},
+					)
+				},
+			)
+		},
+	)
 	clone := func() any {
-		if (pairp(hit) &&
-			alEqual(alHead(general), []any{alSym("lbl"), cSym}) &&
-			alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d)))) &&
-			alTruthy(xaBeA64LeafAirOkP(alHead(hit), ps, rt))) {
+		if (!alTruthy(okHdr)) {
+			return nil
+		} else if alTruthy(hasF64) {
+			lfn := xaBeLeafUnboxAir(alHead(hit), ps, rt)
+			if (lfn == nil) {
+				return nil
+			} else {
+				return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
+			}
+		} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), ps, rt)) {
 			return xaBeA64LeafClone(alTail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
 		} else {
 			return nil
@@ -3793,7 +3926,19 @@ func xaBeA64LeafSelftest() any {
 			[]any{alSym("syscall"), nil, []any{[]any{alSym("svc"), 0}, []any{alSym("ret")}}},
 			[]any{alSym("break"), nil, []any{[]any{alSym("brk"), 0}}},
 			[]any{alSym("divide"), nil, []any{[]any{alSym("udiv"), 0, 0, 1}, []any{alSym("ret")}}},
-			[]any{alSym("fp"), nil, []any{[]any{alSym("fmov-dx"), 0, 1}, []any{alSym("ret")}}},
+			[]any{
+				alSym("fp-ok"),
+				true,
+				[]any{
+					[]any{alSym("fmov-dx"), 0, 1},
+					[]any{alSym("fadd-d"), 0, 0, 0},
+					[]any{alSym("fmov-xd"), 0, 0},
+					[]any{alSym("ret")},
+				},
+			},
+			[]any{alSym("fp-callee-save"), nil, []any{[]any{alSym("fmov-dx"), 8, 1}, []any{alSym("ret")}}},
+			[]any{alSym("fp-uninit"), nil, []any{[]any{alSym("fadd-d"), 0, 0, 1}, []any{alSym("ret")}}},
+			[]any{alSym("fp-mem"), nil, []any{[]any{alSym("ldr-d"), 0, 1, 0}, []any{alSym("ret")}}},
 			[]any{alSym("tls"), nil, []any{[]any{alSym("mrs-tpidr"), 0}, []any{alSym("ret")}}},
 			[]any{alSym("store"), nil, []any{[]any{alSym("str-x"), 0, 1, 0}, []any{alSym("ret")}}},
 			[]any{alSym("load"), nil, []any{[]any{alSym("ldr-x"), 0, 1, 0}, []any{alSym("ret")}}},
@@ -4166,7 +4311,8 @@ func xaBeA64LeafSelftest() any {
 			},
 			[]any{"A-stack-parameter", xaBeA64LeafSigOkP(ip, "i64", 8), nil},
 			[]any{"A-range-checked-return", xaBeA64LeafSigOkP(ip, "u32", 0), nil},
-			[]any{"A-fp-parameter", xaBeA64LeafSigOkP([]any{alCons("x", "f64")}, "void", 0), nil},
+			[]any{"A-f64-parameter", xaBeA64LeafSigOkP([]any{alCons("x", "f64")}, "f64", 0), true},
+			[]any{"A-f32-parameter", xaBeA64LeafSigOkP([]any{alCons("x", "f32")}, "void", 0), nil},
 		},
 		0,
 	)
