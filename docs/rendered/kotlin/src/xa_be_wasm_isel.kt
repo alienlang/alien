@@ -1578,6 +1578,9 @@ fun xaBeWasmShift(ins: Any?, kind: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
             (kind == "shr" && zm != null) -> {
                 Pair(131L, xaObjWasmI64Const(zm, r0.first))
             }
+            (kind == "sar" && zm != null) -> {
+                xaBeWasmWrap(dt, r0.first)
+            }
             else -> {
                 r0.first
             }

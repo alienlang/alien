@@ -4547,6 +4547,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
         } else if ((op == 4) &&
             numberp(nth(2, ins)) &&
             (nth(2, ins) > 0) &&
+            (nth(2, ins) <= 9223372036854775807) &&
             pairp(r1) &&
             (head(head(r1)) == 28) &&
             (head(tail(head(r1))) == head(tail(ins))) &&

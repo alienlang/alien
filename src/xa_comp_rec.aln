@@ -1571,6 +1571,7 @@
 (def- xa-air-ptw-ro-rt-p (rtn)
   (and (stringp rtn)
        (or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
+           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
            (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_u8_vec_eq_range")
            (equal rtn "rt_b_car") (equal rtn "rt_b_cdr"))))
 
@@ -1758,9 +1759,12 @@
                     (if (not (car sr)) nil
                       (let* ((rr (xa-air-opt-blks-rpo blocks blkidx))
                              (p1 (list (car vps)))
-                             (plist (if (and (pairp sites) (pairp (cdr vps))
-                                             (not (xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p1 sk)))
-                                      vps p1)))
+                             (p2 (if (pairp (cdr vps)) (list (car (cdr vps))) nil))
+                             (plist (cond
+                                      ((or (null sites) (null p2)) p1)
+                                      ((xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p1 sk) p1)
+                                      ((xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p2 sk) p2)
+                                      (t vps))))
                         (vec fn plist vps sk sites (cdr sr) blkidx rr preds deadf)))))))))))))
 
 (def- xa-air-ptw-collect (fns all-names acc)
@@ -1792,8 +1796,8 @@
            (nk (car pr))
            (nnp (cdr pr))
            (new-k (if (and (null k0) (not (null nk)) (not (eq nk 'mix))) nk k0))
-           (new-pl (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))
-      (if (or (not (eq new-k k0)) (not (fx= (xa-list-len new-pl) (xa-list-len pl0))))
+           (new-pl (xa-air-ptw-infer-caller-pl (vec-ref r 5) cands vps pl0 (vec-ref r 4) nnp)))
+      (if (or (not (eq new-k k0)) (not (equal new-pl pl0)))
         (xa-air-ptw-prop-kinds-step (cdr ks)
           (put cands nm (vec (vec-ref r 0) new-pl vps new-k (vec-ref r 4) (vec-ref r 5)
                              (vec-ref r 6) (vec-ref r 7) (vec-ref r 8) (vec-ref r 9)))

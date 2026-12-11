@@ -527,7 +527,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
     }
 }
 
-/// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
+/// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
 private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
     switch Int64(rtName.count) {
@@ -546,7 +546,6 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
         } else if (rtName == "rt_b_bytes_i64_at" ||
             rtName == "rt_b_bytes_u32_at" ||
             rtName == "rt_b_bytes_u64_at" ||
-            rtName == "rt_b_bytes_find_non_ascii" ||
             rtName == "rt_b_char_code_at" ||
             rtName == "rt_b_f32_vec_make" ||
             rtName == "rt_b_i32_vec_make" ||
@@ -663,6 +662,12 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
         }
     case 24:
         if rtName == "rt_arena_unwind_to_depth" {
+            return 2
+        } else {
+            return -1
+        }
+    case 25:
+        if rtName == "rt_b_bytes_find_non_ascii" {
             return 2
         } else {
             return -1

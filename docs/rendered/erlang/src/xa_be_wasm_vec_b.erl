@@ -275,12 +275,14 @@ xa_be_wasm_emit_tree(Ins, Want, Fx, Mc, Acc) ->
             R0 = xa_be_wasm_op(al_nth(0, Args), 126, nil, Fx, Mc, Acc),
             Zm = xa_be_wasm_zmask(Dt),
             A1 = case ((Op =:= "l.shr") andalso (not (Zm =:= nil orelse Zm =:= []))) of
-                true ->
-                    case (Zm == 4294967295) of
-                        true -> [173 | al_cons(167, al_car(R0))];
-                        false -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R0)))
-                    end;
-                false -> al_car(R0)
+                true -> case (Zm == 4294967295) of
+                    true -> [173 | al_cons(167, al_car(R0))];
+                    false -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R0)))
+                end;
+                false -> case ((Op =:= "l.sar") andalso (not (Zm =:= nil orelse Zm =:= []))) of
+                    true -> xa_be_wasm_wrap(Dt, al_car(R0));
+                    false -> al_car(R0)
+                end
             end,
             R1 = xa_be_wasm_op(al_nth(1, Args), 126, nil, Fx, al_cdr(R0), A1),
             Opc = case (Op =:= "l.shl") of

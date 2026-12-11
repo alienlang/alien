@@ -460,16 +460,9 @@
         (xa-air-pwf-ro-blks-p blocks (fx+ b 1) nb)
         nil))))
 
+;; Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 (def xa-air-pwf-ro-fns (fns acc)
-  (if (null fns)
-    acc
-    (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn))
-           (nb (if (vecp blks) (vec-len blks) 0)))
-      (xa-air-pwf-ro-fns (cdr fns)
-        (if (and (fx> nb 0) (xa-air-pwf-ro-blks-p blks 0 nb))
-          (put acc (str (xa-air-fn-name fn)) t)
-          acc)))))
+  (let ((_ acc)) (xa-air-pwf-ro-fns-gfp fns)))
 
 ;; Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 ;; ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.

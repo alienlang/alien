@@ -435,7 +435,19 @@ func xaBeWasmEmitTree(ins any, want any, fx any, mc any, acc any) any {
 			func() any {
 				r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
 				zm := xaBeWasmZmask(dt)
-				a1 := func() any { if (alEqual(op, "l.shr") && (!(zm == nil))) { return func() any { if (zm == 4294967295) { return alCons(173, alCons(167, alHead(r0))) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r0))) }() }; return alHead(r0) }()
+				a1 := func() any {
+					if (alEqual(op, "l.shr") && (!(zm == nil))) {
+						if (zm == 4294967295) {
+							return alCons(173, alCons(167, alHead(r0)))
+						} else {
+							return alCons(131, xaObjWasmI64Const(zm, alHead(r0)))
+						}
+					} else if (alEqual(op, "l.sar") && (!(zm == nil))) {
+						return xaBeWasmWrap(dt, alHead(r0))
+					} else {
+						return alHead(r0)
+					}
+				}()
 				r1 := xaBeWasmOp(nth(1, args), 126, nil, fx, alTail(r0), a1)
 				opc := func() any {
 					if alEqual(op, "l.shl") {

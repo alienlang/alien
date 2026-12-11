@@ -257,7 +257,19 @@ func xaBeWasmEmitTree(_ ins: Any?, _ want: Any?, _ fx: Any?, _ mc: Any?, _ acc: 
             ({
                 let r0 = xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
                 let zm = xaBeWasmZmask(dt)
-                let a1 = ((op == "l.shr" && zm != nil) ? (zm == 4294967295 ? (173, (167, r0.0)) : (131, xaObjWasmI64Const(zm, r0.0))) : r0.0)
+                let a1 = ({
+                    if (op == "l.shr" && zm != nil) {
+                        if zm == 4294967295 {
+                            return (173, (167, r0.0))
+                        } else {
+                            return (131, xaObjWasmI64Const(zm, r0.0))
+                        }
+                    } else if (op == "l.sar" && zm != nil) {
+                        return xaBeWasmWrap(dt, r0.0)
+                    } else {
+                        return r0.0
+                    }
+                }())
                 let r1 = xaBeWasmOp(nth(1, args), 126, nil, fx, r0.1, a1)
                 let opc = ({
                     if op == "l.shl" {

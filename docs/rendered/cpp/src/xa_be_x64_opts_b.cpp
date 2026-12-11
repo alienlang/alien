@@ -7864,6 +7864,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if ((op == int64_t{4}) &&
       al_is_int(al_nth(int64_t{2}, ins)) &&
       (al_nth(int64_t{2}, ins) > int64_t{0}) &&
+      (al_nth(int64_t{2}, ins) <= int64_t{9223372036854775807LL}) &&
       al_is_pair(r1) &&
       (al_head(al_head(r1)) == int64_t{28}) &&
       (al_head(al_tail(al_head(r1))) == al_head(al_tail(ins))) &&

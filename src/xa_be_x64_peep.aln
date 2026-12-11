@@ -385,11 +385,12 @@
       (let ((tag (car lf)))
         (cond
           ((or (and (eq tag 'test-rr) (fx= (nth 1 lf) (nth 2 lf))) (eq tag 'logic))
-           (let ((k (xa-be-x64-peep-al-get (if (eq tag 'logic) (cdr lf) (nth 1 lf)) const-m)))
+           (let* ((k (xa-be-x64-peep-al-get (if (eq tag 'logic) (cdr lf) (nth 1 lf)) const-m))
+                  (k64 (if (numberp k) (mod k 18446744073709551616) k)))
              (cond
-               ((null k) nil)
-               ((equal k 0) (case cc ("e" 'taken) ("ne" 'not-taken) (else nil)))
-               ((or (eq k 'nz) (and (numberp k) (not (equal k 0))))
+               ((null k64) nil)
+               ((equal k64 0) (case cc ("e" 'taken) ("ne" 'not-taken) (else nil)))
+               ((or (eq k64 'nz) (and (numberp k64) (not (equal k64 0))))
                 (case cc ("e" 'not-taken) ("ne" 'taken) (else nil)))
                (t nil))))
           ((eq tag 'cmp-ri)

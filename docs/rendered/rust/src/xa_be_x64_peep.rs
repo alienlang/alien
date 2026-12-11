@@ -675,9 +675,10 @@ pub fn xa_be_x64_peep_static_jcc(cc: Val, last_flags: Val, const_m: Val) -> Val 
         let tag = head(lf);
         if ((al_eq(tag, sym("test-rr")) && (nth(1, lf) == nth(2, lf))) || al_eq(tag, sym("logic"))) {
             let k = xa_be_x64_peep_al_get((if al_eq(tag, sym("logic")) { tail(lf) } else { nth(1, lf) }), const_m);
-            if k.is_none() {
+            let k64 = (if numberp(k) { al_mod(k, 18446744073709551616i128) } else { k });
+            if k64.is_none() {
                 None
-            } else if (k == 0) {
+            } else if (k64 == 0) {
                 match cc {
                     "e" => {
                         sym("taken")
@@ -689,7 +690,7 @@ pub fn xa_be_x64_peep_static_jcc(cc: Val, last_flags: Val, const_m: Val) -> Val 
                         None
                     }
                 }
-            } else if (al_eq(k, sym("nz")) || (numberp(k) && (!(k == 0)))) {
+            } else if (al_eq(k64, sym("nz")) || (numberp(k64) && (!(k64 == 0)))) {
                 match cc {
                     "e" => {
                         sym("not-taken")

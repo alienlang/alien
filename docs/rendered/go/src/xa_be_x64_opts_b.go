@@ -5390,6 +5390,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, singleRetP any, acc any) an
 		} else if ((op == 4) &&
 			numberp(nth(2, ins)) &&
 			(nth(2, ins) > 0) &&
+			(nth(2, ins) <= 9223372036854775807) &&
 			pairp(r1) &&
 			(alHead(alHead(r1)) == 28) &&
 			(alHead(alTail(alHead(r1))) == alHead(alTail(ins))) &&
