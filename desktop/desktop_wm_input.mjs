@@ -98,18 +98,6 @@ export function computeMaximizeGeom(viewW, viewH) {
   return clampWindowBounds(0, MIN_WIN_Y, limW, limH - MIN_WIN_Y, limW, limH);
 }
 
-// Compute Snap-Left or Snap-Right geometry strictly below the 40 px TCB strip.
-export function computeSnapGeom(side, viewW, viewH) {
-  const limW = Math.max(MIN_WIN_W, Math.min(MAX_DESKTOP_W, Math.floor(viewW || MAX_DESKTOP_W)));
-  const limH = Math.max(MIN_WIN_Y + MIN_WIN_H, Math.min(MAX_DESKTOP_H, Math.floor(viewH || MAX_DESKTOP_H)));
-  const halfW = Math.floor(limW / 2);
-  if (side === 'right') {
-    const rw = Math.max(MIN_WIN_W, limW - halfW);
-    return clampWindowBounds(limW - rw, MIN_WIN_Y, rw, limH - MIN_WIN_Y, limW, limH);
-  }
-  return clampWindowBounds(0, MIN_WIN_Y, Math.max(MIN_WIN_W, halfW), limH - MIN_WIN_Y, limW, limH);
-}
-
 // Default initial placement per flagship app for desktop wide and mobile narrow viewports.
 export function defaultWinGeom(ep, curW, curH) {
   const wide = curW >= 960;
@@ -169,15 +157,22 @@ export function restoreWindowForShim(shim, sid) {
   return res;
 }
 
-export function snapWindowForShim(shim, sid, side = 'left') {
+export function snapWindowForShim(shim, sid, side = 'left', ev = null) {
+  shim.tickHost();
   const ws = shim.getWindows();
   const win = ws?.ok ? (ws.windows || []).find((w) => w.sid === sid && w.kind === 0) : null;
   if (!win) return { ok: false, code: 'ERR_ARG' };
+  const r = shim.v2Shell ? shim.v2Shell.snapWindow(sid, side, ev) : null;
+  if (!r || !r.ok) return r || { ok: false, code: 'ERR_STATE' };
   if (!shim.savedWindowGeoms.has(sid)) shim.savedWindowGeoms.set(sid, { x: win.x, y: win.y, w: win.w, h: win.h, mode: 'normal' });
-  const sg = computeSnapGeom(side === 'right' ? 'right' : 'left', shim.curW, shim.curH);
-  const res = applyWindowGeometryForShim(shim, sid, sg.x, sg.y, sg.w, sg.h);
-  if (res && res.ok) { shim.savedWindowGeoms.get(sid).mode = side === 'right' ? 'snap-right' : 'snap-left'; shim._notifyStatus(`Snapped #${sid} ${side}`); }
-  return res;
+  const rr = (win.dom === 5 && !r.sub_sid) ? shim.resizeWindow(sid, r.w, r.h) : null;
+  if (win.dom === 5 && r.sub_sid && typeof shim._commitBrowserFrames === 'function') shim._commitBrowserFrames();
+  shim.savedWindowGeoms.get(sid).mode = side === 'right' ? 'snap-right' : 'snap-left';
+  shim._notifyStatus(`Snapped #${sid} ${side}`);
+  return {
+    ok: true, sid, x: r.x, y: r.y, title_y: r.y - TITLE_BAR_H, w: r.w, h: r.h,
+    sub_sid: r.sub_sid || rr?.sub_sid || 0, sub_w: r.sub_w || rr?.sub_w || 0, sub_h: r.sub_h || rr?.sub_h || 0,
+  };
 }
 
 // Section 10.1 item 1 input normalizer with canvas-local device-pixel mapping, isTrusted filter, SAK chords & 256 ring.
@@ -225,7 +220,8 @@ export class InputNormalizer {
       const kind = ev.type === 'pointerdown' ? 'PTR-DOWN' : ev.type === 'pointerup' ? 'PTR-UP' : 'PTR-MOVE';
       if (kind === 'PTR-DOWN') this.activeContacts.add(pid);
       if (kind === 'PTR-UP') this.activeContacts.delete(pid);
-      out.push({ kind, pointerType: ptype, pointerId: pid, button: ev.button || 0, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
+      const btn = kind === 'PTR-MOVE' ? (typeof ev.button === 'number' ? ev.button : -1) : (typeof ev.button === 'number' ? ev.button : 0);
+      out.push({ kind, pointerType: ptype, pointerId: pid, button: btn, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
     }
     for (const r of out) this._pushEvent(r);
     return out;
@@ -341,10 +337,13 @@ function handleAppContentClick(shim, w, ws, rx, ry) {
 
 export function handleCanvasPointerForShim(shim, rec) {
   if (!rec || shim.halted || shim.framedRo || shim.locked) return;
+  if (shim.v2Shell && typeof shim.v2Shell.routePointer === 'function') shim.v2Shell.routePointer(rec, 0, 1);
   const x = rec.x ?? 0, y = rec.y ?? 0;
   if (rec.kind === 'PTR-RETIRE') { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; return; }
   if (rec.kind === 'PTR-UP') {
-    shim.dragState = null; shim.resizeState = null;
+    const upBtn = rec.pointerType === 'mouse' ? (rec.button ?? 0) : 0;
+    if (shim.dragState && shim.dragState.pointerId === rec.pointerId && (shim.dragState.button ?? 0) === upBtn) shim.dragState = null;
+    if (shim.resizeState && shim.resizeState.pointerId === rec.pointerId && (shim.resizeState.button ?? 0) === upBtn) shim.resizeState = null;
     const press = shim.overlayPress; shim.overlayPress = null;
     if (press && press.pointerId === rec.pointerId && (rec.button ?? 0) === 0 && (rec.viewEpoch || shim.input.viewEpoch) === press.viewEpoch) {
       const ws = shim.getWindows();
@@ -399,7 +398,8 @@ export function handleCanvasPointerForShim(shim, rec) {
     if (x >= w.x + w.w - 54 && x < w.x + w.w - 30 && y >= w.title_y + 2 && y < w.title_y + 26) { shim.toggleMaximizeWindow(w.sid); return; }
     if (x >= w.x && x < w.x + w.w && y >= w.title_y && y < w.y) {
       shim.focusWindow(w.sid);
-      shim.dragState = { sid: w.sid, pointerId: rec.pointerId, startX: x, startY: y, origX: w.x, origY: w.y, lastX: w.x, lastY: w.y };
+      const dBtn = rec.pointerType === 'mouse' ? (rec.button ?? 0) : 0;
+      shim.dragState = { sid: w.sid, pointerId: rec.pointerId, button: dBtn, startX: x, startY: y, origX: w.x, origY: w.y, lastX: w.x, lastY: w.y };
       return;
     }
     if (x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h) {

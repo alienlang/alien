@@ -512,3 +512,8 @@ input, textarea, select {
 @media (max-width: 899px) {
   .fs-lab-panel { flex: 0 0 58dvh; height: 58dvh; max-height: 62dvh; width: 100%; max-width: 100%; border-left: none; border-top: 1px solid #30363d; }
 }
+.v2-viewport-banner {
+  position: absolute; top: 44px; left: 50%; transform: translateX(-50%); z-index: 20;
+  padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600;
+  background: #2d1215; border: 1px solid #f85149; color: #ffdcd7;
+}

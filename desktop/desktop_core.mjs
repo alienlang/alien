@@ -189,6 +189,7 @@ export class WasmDesktopKernel {
       else if (isSafeInt(ctrl.now_ms)) this._lastNowMs = Math.max(this._lastNowMs, ctrl.now_ms);
       this._trackAuthority(r);
       if (FENCE_HOST_OPS.has(ctrl.op) || (ctrl.op === 'host_w1_setup' && r.quarantined === true)) this.bumpFence(ctrl.op);
+      else if (ctrl.op === 'host_tick' && r.watchdog_gap === true) this.bumpFence('watchdog_gap');
     }
     return r;
   }
@@ -250,7 +251,7 @@ export class WasmDesktopKernel {
     const b = this.#epMux.get(portHandle);
     if (!b) return { ok: false, code: 'ERR_PRINCIPAL', detail: 'unbound app port' };
     const env = { ep: b.ep, inc: b.inc, dom: b.dom, gen: b.gen, req_id: reqId, host_token: this.#hostToken, body: JSON.stringify({ op, args }) };
-    if (isSafeInt(opts.nowMs)) { env.now_ms = opts.nowMs; env.wall_ms = opts.nowMs; }
+    if (isSafeInt(opts.nowMs)) { env.now_ms = opts.nowMs; env.wall_ms = isSafeInt(opts.wallMs) ? opts.wallMs : opts.nowMs; }
     const authGen = this._lastAuthGen, uiFenceGen = this.#uiFenceGen;
     const rid = this.execRawHandle(env);
     // Deferred delivery: hand back the unread kernel handle; observe any transition now and recheck again after read.

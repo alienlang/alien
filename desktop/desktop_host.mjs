@@ -8,7 +8,7 @@ import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_workl
 import { buildAppCompactFrame, buildBrowserSubFrame } from './desktop_worker.mjs';
 import {
   isSafeInt, detectFramedRo, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom, defaultWinGeom,
+  clampWindowBounds, computeMaximizeGeom, defaultWinGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim,
   maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
   handleCanvasPointerForShim, handleRoutedKeyForShim,
@@ -28,10 +28,11 @@ import {
 } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
+import { createV2Shell } from './desktop_v2_shell.mjs';
 
 export {
   isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom,
+  clampWindowBounds, computeMaximizeGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl,
   OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
   WasmDesktopKernel, PresentationGate, mountRecoveryControls,
@@ -87,6 +88,7 @@ export class DesktopHostShim {
     this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
     this.alienVault = new AlienVaultBridge({ manifest: this.manifest });
     this.fsSync = new AlienFsSyncBridge({ manifest: this.manifest });
+    this.v2Shell = createV2Shell(this, opts);
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -124,15 +126,29 @@ export class DesktopHostShim {
   }
   _appExec(ep, op, args) { return this.kernel.execJson({ ep, inc: 1, dom: ep, gen: 1, req_id: this.appReqIds[ep]++, body: JSON.stringify({ op, args }) }); }
   _nextHostNowMs(minMs) {
-    const wall = typeof performance?.now === 'function' ? Math.floor(performance.now()) + 1000 : (this._lastHostNowMs + 1);
     const kNow = this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0;
-    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : wall, Math.max(this._lastHostNowMs, kNow) + 1));
+    const pNow = typeof performance?.now === 'function' ? Math.floor(performance.now()) : 0;
+    if (!isSafeInt(this._perfDelta)) this._perfDelta = pNow - Math.max(this._lastHostNowMs, kNow);
+    const mono = typeof performance?.now === 'function' ? (pNow - this._perfDelta) : (this._lastHostNowMs + 1);
+    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : mono, Math.max(this._lastHostNowMs, kNow) + 1));
   }
   tickHost() {
     if (this.halted) return { ok: false, code: 'ERR_STATE' };
-    const now = this._nextHostNowMs();
-    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
-    // Keep live kernel watchdog_ms synced while browser is responsive (zero weakening of the 1000 ms stall fence).
+    const now = this._nextHostNowMs(), rawWall = Date.now(), pNow = typeof performance?.now === 'function' ? Math.floor(performance.now()) : 0;
+    if (!isSafeInt(this._wallDelta)) { this._wallDelta = rawWall - now; this._wallPerf = pNow; this._wallMono = now; }
+    const simDrift = (now - this._wallMono) - (pNow - this._wallPerf);
+    if (simDrift > 0) this._wallDelta -= simDrift;
+    this._wallPerf = pNow; this._wallMono = now;
+    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: Math.floor(rawWall - this._wallDelta) }));
+    if (r && (r.locked || r.watchdog_gap)) {
+      const need = !this.locked || r.watchdog_gap; this.locked = true;
+      if (need) {
+        this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this._stopMediaAndAudio(); this.v2Shell?.onLockFence();
+        if (!r.watchdog_gap) this.bumpUiFence('watchdog_gap');
+        this._presentKernelFrame(r);
+        if (!this._inFenceRepaint) { const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH }; this.recomposeViewport(d.cw, d.ch, { lockHandoff: true }); }
+      }
+    }
     if (r?.ok && this.fsMode === 'live' && !this.locked && !this.framedRo && !this.halted) this._afs('shim:inspector', 'afs_telemetry', {});
     return r;
   }
@@ -200,7 +216,7 @@ export class DesktopHostShim {
   teardownMediaAndWorkers() {
     this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
     this.savedWindowGeoms.clear(); this._stopMediaAndAudio(); this._pendingBoots.clear();
-    if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence();
+    if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence(); this.v2Shell?.onLockFence();
     for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
     this.workers.clear(); this.workerMeta.clear();
     if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
@@ -251,7 +267,7 @@ export class DesktopHostShim {
   maximizeWindow(sid) { return maximizeWindowForShim(this, sid); }
   restoreWindow(sid) { return restoreWindowForShim(this, sid); }
   toggleMaximizeWindow(sid) { return this.savedWindowGeoms.get(sid)?.mode === 'maximized' ? restoreWindowForShim(this, sid) : maximizeWindowForShim(this, sid); }
-  snapWindow(sid, side = 'left') { return snapWindowForShim(this, sid, side); }
+  snapWindow(sid, side = 'left', ev = null) { return snapWindowForShim(this, sid, side, ev); }
   navigateBrowser(rawUrl) { return navigateBrowserForShim(this, rawUrl); }
   browserBack() { return stepBrowserHistoryForShim(this, -1); }
   browserForward() { return stepBrowserHistoryForShim(this, 1); }
@@ -280,15 +296,13 @@ export class DesktopHostShim {
   // Every v9 fence synchronously drops cached live FS rows and retires BOTH rendered FS surfaces AND framebuffer pixels.
   _onKernelFence(reason, gen) {
     this._liveRows = null; this._liveSpaces = null; this._fsArm = null;
-    if (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak' || reason === 'quarantine') { this._hideDrawers(); if (this.alienVault) this.alienVault.onLockFence(); if (this.fsSync) this.fsSync.onLockFence(); }
-    if (this.fsMode === 'live' && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak')) this.locked = true;
+    const lockFence = reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak' || reason === 'quarantine';
+    if (lockFence) { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); if (reason === 'watchdog_gap') this._stopMediaAndAudio(); }
+    if ((this.fsMode === 'live' || reason === 'watchdog_gap') && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak')) this.locked = true;
     if (this.onUiFenceClear) this.onUiFenceClear(reason, gen);
-    if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'kernel_lock' || reason === 'quarantine')) {
+    if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'kernel_lock' || reason === 'quarantine')) {
       this._inFenceRepaint = true;
-      try {
-        const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH };
-        this.recomposeViewport(d.cw, d.ch, { lockHandoff: reason === 'watchdog' || reason === 'kernel_lock' });
-      }
+      try { const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH }; this.recomposeViewport(d.cw, d.ch, { lockHandoff: reason !== 'quarantine' }); }
       finally { this._inFenceRepaint = false; }
     }
     this._retireFsSurfaces();
@@ -309,10 +323,10 @@ export class DesktopHostShim {
     return this.fsBridge.runMutatingOp(fn, opts);
   }
   _afs(port, op, args) {
-    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: this._nextHostNowMs() });
+    const now = this._nextHostNowMs(), wall = isSafeInt(this._wallDelta) ? Math.max(now, Date.now() - this._wallDelta) : now;
+    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: now, wallMs: wall });
     return this.locked || this.framedRo || this.halted ? null : this.kernel.deliverAppFs(reply);
   }
-  // Production AlienFiles write: a durable note in Space 2 through the bridge's write-ahead, fail-stop mutation queue.
   saveLiveNote(text = 'note') {
     if (this.fsMode !== 'live' || this.locked || this.framedRo) return Promise.resolve({ ok: false, code: 'ERR_STATE' });
     const label = `note_${Date.now() % 1000000}.md`, payload_hex = [...new TextEncoder().encode(String(text).slice(0, 512))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -361,7 +375,7 @@ export class DesktopHostShim {
   bootDesktop(w, h, nowMs) {
     return this._guardKernel(() => {
       this.authEpoch++; this.deferredRender = null; this.overlayPress = null; this._overlayOpenSubId = 0; this.savedWindowGeoms.clear(); this.bumpUiFence('boot');
-      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._perfDelta = this._wallDelta = null, this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
       const bid = this._nextUiBootId++;
       this.lastBoot = this.kernel.boot(bid, { w, h, now_ms: t, framed_ro: this.framedRo, fs_mode: this.fsMode });
       this.kernel.bindAppPort('shim:files', { ep: 'alien-files' });
@@ -453,7 +467,7 @@ export class DesktopHostShim {
   unlockWithFixture(passphrase, nowMs) {
     if (this.framedRo || this.halted) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
-      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._perfDelta = this._wallDelta = null, this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
       const r = this.kernel.execHostCtrl({ op: 'host_unlock', passphrase, now_ms: t });
       if (r.ok) {
         this.deferredRender = null; this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
@@ -907,8 +921,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           });
         }
       }
-      shim.startTickTimer(250);
-      shim.input.measureView(getView());
+      shim.startTickTimer(250); shim.input.measureView(getView()); shim.v2Shell?.bindDom(document);
       if (isLoopbackHostname(window.location.hostname)) {
         const handle = {
           getBoot: () => boot, getFramedRo: () => shim.framedRo, getLocked: () => shim.locked,
@@ -939,13 +952,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
       let attackMounted = false, v16Mounted = false, vaultMounted = false, fsLabMounted = false;
-      const syncDockedLayout = (recompose = true) => {
-        const d = getDims();
-        if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
-          shim.recomposeViewport(d.cw, d.ch);
-        }
-        shim.input.measureView(getView());
-      };
+      const syncDockedLayout = (recompose = true) => { const d = getDims(); if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) shim.recomposeViewport(d.cw, d.ch); shim.input.measureView(getView()); };
       hideDrawersImpl = () => {
         const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden) || (vaultPanel && !vaultPanel.hidden) || (fsLabPanel && !fsLabPanel.hidden));
         if (attackPanel) attackPanel.hidden = true; if (v16Panel) v16Panel.hidden = true; if (vaultPanel) vaultPanel.hidden = true; if (fsLabPanel) fsLabPanel.hidden = true;
@@ -1017,10 +1024,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (imeProxy) { imeProxy.addEventListener('compositionstart', () => { shim.input.composing = true; }); imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; }); }
       window.addEventListener('blur', () => { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; if (imeProxy) { imeProxy.value = ''; try { imeProxy.blur(); } catch (_) {} } shim.input.onBlur(getView()); });
       window.addEventListener('focus', () => shim.input.onFocusRegain(getView(), 0));
-      const viewportSync = createViewportSyncCoalescer(() => {
-        const d = getDims();
-        shim.syncViewportChange(d.cw, d.ch, getView());
-      });
+      const viewportSync = createViewportSyncCoalescer(() => { const d = getDims(); shim.syncViewportChange(d.cw, d.ch, getView()); });
       const scheduleViewportSync = () => viewportSync.schedule();
       shim._scheduleViewportSync = scheduleViewportSync;
       window.addEventListener('resize', scheduleViewportSync);
