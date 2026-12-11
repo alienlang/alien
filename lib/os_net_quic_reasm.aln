@@ -1,0 +1,144 @@
+;;; lib/os_net_quic_reasm.aln -- Pure bounded out-of-order QUIC STREAM/CRYPTO reassembly & helpers.
+;;;
+;;; Pure (--caps none --strict-types), zero crypto imports (CRYPTO_HITS = 0).
+;;; Imports ONLY result.
+;;; Implements bounded sorted interval reassembly (capped by max-offset and max-gap-segments <= 64)
+;;; for RFC 9000 STREAM and CRYPTO frames, plus stateless constant-time comparison and PTO helpers.
+
+(module os_net_quic_reasm
+  (export
+    QUIC-REASM-MAX-SEGS
+    QuicReasmStep make-quicreasmstep quicreasmstep-p
+    quicreasmstep-next-off quicreasmstep-highest-off quicreasmstep-fresh quicreasmstep-ooo
+    os-net-quic-reasm-step
+    os-net-quic-ct-eq-str
+    os-net-quic-make-zeros
+    os-net-quic-compute-pto-from-rtt)
+
+  (import result :as res)
+
+  ;; Maximum disjoint out-of-order segments retained per stream or CRYPTO space (fragmentation DoS cap).
+  (def QUIC-REASM-MAX-SEGS () -> i64 64)
+
+  ;; Result of inserting one (off, data) frame into a bounded sorted reassembly buffer.
+  (struct QuicReasmStep
+    (next-off i64)
+    (highest-off i64)
+    (fresh str)
+    (ooo (list (pair i64 str))))
+
+  ;; Compute (segment-count . total-buffered-bytes) over a sorted non-overlapping segment list.
+  (def- seg-stats ((segs (list (pair i64 str))) (cnt i64) (bytes i64)) -> (pair i64 i64)
+    (if (null segs)
+      (cons cnt bytes)
+      (seg-stats (cdr segs) (fx+ cnt 1) (fx+ bytes (len (cdr (car segs)))))))
+
+  ;; Insert (off, data) into sorted non-overlapping segment list segs WITHOUT eager adjacent cat
+  ;; coalescing (O(segs <= 64), zero quadratic edge-extension copying). Only exact overlapping
+  ;; bytes are trimmed against existing entries.
+  (def- insert-seg ((segs (list (pair i64 str))) (off i64) (data str)
+                    (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null segs)
+      (reverse (cons (cons off data) acc))
+      (let* ((head (car segs))
+             (s-off (car head))
+             (s-data (cdr head))
+             (s-end (fx+ s-off (len s-data)))
+             (d-end (fx+ off (len data))))
+        (cond
+          ((fx<= s-end off)
+           (insert-seg (cdr segs) off data (cons head acc)))
+          ((fx<= d-end s-off)
+           (append (reverse (cons (cons off data) acc)) segs))
+          (t
+           (let* ((acc1 (if (fx< off s-off)
+                          (cons (cons off (sub data 0 (fx- s-off off))) acc)
+                          acc))
+                  (acc2 (cons head acc1)))
+             (if (fx> d-end s-end)
+               (insert-seg (cdr segs) s-end (sub data (fx- s-end off) (len data)) acc2)
+               (append (reverse acc2) (cdr segs)))))))))
+
+  ;; Measure contiguous prefix starting at cur-off, returning (total-bytes . (count . rem-segs)).
+  (def- drain-prefix-scan ((segs (list (pair i64 str))) (expect-off i64)
+                           (bytes i64) (cnt i64)) -> (pair i64 (pair i64 (list (pair i64 str))))
+    (if (or (null segs) (not (fx= (car (car segs)) expect-off)))
+      (cons bytes (cons cnt segs))
+      (let ((n (len (cdr (car segs)))))
+        (drain-prefix-scan (cdr segs) (fx+ expect-off n) (fx+ bytes n) (fx+ cnt 1)))))
+
+  ;; Copy the first cnt contiguous segments into a pre-sized !strbuf in one linear pass.
+  (def- drain-prefix-copy ((segs (list (pair i64 str))) (cnt i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx<= cnt 0) (null segs))
+      sb
+      (drain-prefix-copy (cdr segs) (fx- cnt 1) (strbuf-push-str! sb (cdr (car segs))))))
+
+  ;; Insert one incoming (off, data) slice into a reassembly buffer bounded by cap bytes and
+  ;; QUIC-REASM-MAX-SEGS non-overlapping segments, draining any contiguous prefix from cur-off.
+  (def os-net-quic-reasm-step ((cur-off i64) (highest-off i64) (ooo (list (pair i64 str)))
+                               (off i64) (data str) (cap i64)) -> (res/Result QuicReasmStep str)
+    (let ((dlen (len data)))
+      (cond
+        ((or (fx< cur-off 0) (fx< highest-off cur-off) (fx< off 0) (fx< cap 0)
+             (fx> off cap) (fx> dlen (fx- cap off)))
+         (res/Err "ERR_PROTO"))
+        (t
+         (let* ((end-off (fx+ off dlen))
+                (new-hi (if (fx> end-off highest-off) end-off highest-off)))
+           (if (or (fx= dlen 0) (fx<= end-off cur-off))
+             (res/Ok (make-quicreasmstep cur-off new-hi "" ooo))
+             (let* ((adj-off (if (fx< off cur-off) cur-off off))
+                    (adj-data (if (fx< off cur-off) (sub data (fx- cur-off off) dlen) data))
+                    (segs1 (insert-seg ooo adj-off adj-data nil))
+                    (scan (drain-prefix-scan segs1 cur-off 0 0))
+                    (dr-bytes (car scan))
+                    (dr-cnt (car (cdr scan)))
+                    (rem (cdr (cdr scan)))
+                    (fresh (cond
+                             ((fx= dr-cnt 0) "")
+                             ((fx= dr-cnt 1) (cdr (car segs1)))
+                             (t (strbuf-to-str (drain-prefix-copy segs1 dr-cnt (strbuf-new dr-bytes))))))
+                    (next-off (fx+ cur-off dr-bytes))
+                    (st (seg-stats rem 0 0)))
+               (if (or (fx> (car st) (QUIC-REASM-MAX-SEGS)) (fx> (cdr st) cap))
+                 (res/Err "ERR_PROTO")
+                 (res/Ok (make-quicreasmstep next-off new-hi fresh rem))))))))))
+
+  ;; Constant-time byte equality over fixed length n (used for reset tokens and CIDs).
+  (def- ct-eq-bytes ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-eq-bytes a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time string equality that rejects mismatched lengths immediately.
+  (def os-net-quic-ct-eq-str ((a str) (b str)) -> bool
+    (let ((na (len a)))
+      (if (not (fx= na (len b)))
+        nil
+        (ct-eq-bytes a b 0 na 0))))
+
+  ;; Append n zero bytes to sb for Initial datagram padding.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Build a string of n zero bytes.
+  (def os-net-quic-make-zeros ((n i64)) -> str
+    (if (fx<= n 0)
+      ""
+      (strbuf-to-str (push-zeros (strbuf-new n) n))))
+
+  ;; Compute clamped RFC 9002 PTO duration in [1, max-pto-ms] with 25 ms max_ack_delay & backoff.
+  (def os-net-quic-compute-pto-from-rtt ((srtt i64) (rvar i64) (probes i64) (max-pto-ms i64)) -> i64
+    (let* ((s (cond ((fx< srtt 0) 0) ((fx> srtt max-pto-ms) max-pto-ms) (t srtt)))
+           (rv (cond ((fx< rvar 0) 0) ((fx> rvar max-pto-ms) max-pto-ms) (t rvar)))
+           (var4 (fx* 4 rv))
+           (base0 (fx+ s (fx+ (if (fx> var4 1) var4 1) 25)))
+           (base (if (fx> base0 max-pto-ms) max-pto-ms base0))
+           (sh (cond ((fx< probes 0) 0) ((fx> probes 6) 6) (t probes)))
+           (raw (fxshl base sh)))
+      (cond
+        ((fx< raw 1) 1)
+        ((fx> raw max-pto-ms) max-pto-ms)
+        (t raw)))))
