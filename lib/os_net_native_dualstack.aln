@@ -227,7 +227,35 @@
                 (dualstackstate-gw-v4 ds) now-ms)))
       (cons (ds-with-arp ds (ncore/nativearpout-arp ar)) ar)))
 
-  ;; Run the strictly ordered 3-case IPv4 ingress check against resolved gateway MAC (Section 3.1).
+  ;; True iff every byte of 6-byte MAC m from i is zero.
+  (def- ds-mac-zero-p ((m str) (i i64)) -> bool
+    (cond
+      ((fx>= i 6) t)
+      ((not (fx= (byte m i) 0)) nil)
+      (t (ds-mac-zero-p m (fx+ i 1)))))
+
+  ;; True iff every byte of 6-byte MAC m from i is 0xff (Ethernet broadcast).
+  (def- ds-mac-bcast-p ((m str) (i i64)) -> bool
+    (cond
+      ((fx>= i 6) t)
+      ((not (fx= (byte m i) 255)) nil)
+      (t (ds-mac-bcast-p m (fx+ i 1)))))
+
+  ;; True iff m is a 6-byte non-zero unicast MAC address.
+  (def- ds-valid-unicast-mac-p ((m str)) -> bool
+    (and (fx= (len m) 6)
+         (fx= (fxand (byte m 0) 1) 0)
+         (not (ds-mac-zero-p m 0))))
+
+  ;; True iff the DualStackState's interface is an unauthenticated link (WWAN or OWE AP).
+  (def- ds-ifc-unauth-p ((ds DualStackState)) -> bool
+    (let ((st (dualstackstate-broker ds))
+          (iid (l2/linkfacts-ifc-id (dualstackstate-link ds))))
+      (or (fx= (ifc/net-ifc-link-kind st iid) 2)
+          (ifc/net-ifc-owe-unauth-ap-p st iid))))
+
+  ;; Run the strictly ordered 3-case IPv4 ingress check against resolved gateway MAC (Section 3.1),
+  ;; enforcing Cut 1 Case-2-only PUBLIC admission on unauthenticated WWAN/OWE interfaces.
   ;; Returns (updated-ds . ingress-zone) where 2 = LAN, 3 = PUBLIC, 0 = DROP.
   (def os-net-ds-v4-ingress-check ((ds DualStackState) (src-ip str) (src-mac str)
                                    (now-ms i64)) -> (pair DualStackState i64)
@@ -236,8 +264,9 @@
            (gw-res (ncore/native-core-lookup-gateway-mac (dualstackstate-arp ds) gw4 now-ms))
            (ds1 (ds-with-arp ds (car gw-res)))
            (gw-mac (cdr gw-res))
-           (z (rt/os-net-v4-ingress-zone src-ip src-mac (l2/linkfacts-ipv4 lk)
-                                         (l2/linkfacts-prefix-len lk) gw4 gw-mac)))
+           (z (rt/os-net-v4-ingress-zone-unauth src-ip src-mac (l2/linkfacts-ipv4 lk)
+                                                (l2/linkfacts-prefix-len lk) gw4 gw-mac
+                                                (ds-ifc-unauth-p ds))))
       (cons ds1 z)))
 
   ;; Per-interface generation-bound DualStackState table (native_ctx[ifc_id]) for 2-ifc failover (Section 4).
@@ -290,10 +319,69 @@
 
   ;; Pinned-gateway IPv4 OWE L2 egress (Cut 1): unconditionally bypass ARP and return pinned-gw-mac.
   (def os-net-ds-v4-owe-egress-mac ((pinned-gw-mac str)) -> (res/Result str str)
-    (if (or (not (fx= (len pinned-gw-mac) 6))
-            (not (fx= (fxand (byte pinned-gw-mac 0) 1) 0)))
-      (res/Err "ERR_ARG: pinned_gw_mac must be 6-byte unicast MAC")
+    (if (not (ds-valid-unicast-mac-p pinned-gw-mac))
+      (res/Err "ERR_ARG: pinned_gw_mac must be 6-byte non-zero unicast MAC")
       (res/Ok pinned-gw-mac)))
+
+  ;; Validate an ARP frame on pinned-gateway IPv4 OWE (Cut 1): enforces RFC 826 Ethernet/IPv4 fields,
+  ;; own/broadcast dst_mac, drops unsolicited replies, and admits only pinned-gw requests for own IP.
+  (def- ds-owe-ingress-arp ((ds DualStackState) (lk l2/LinkFacts) (eth-frame str) (n i64)
+                            (dst-mac str) (from-gw bool) (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (if (fx< n 42)
+      (res/Err "ERR_NET_PROTO: truncated ARP frame")
+      (let ((htype (fxor (fxshl (byte eth-frame 14) 8) (byte eth-frame 15)))
+            (ptype (fxor (fxshl (byte eth-frame 16) 8) (byte eth-frame 17)))
+            (hlen (byte eth-frame 18))
+            (plen (byte eth-frame 19))
+            (op (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)))
+            (sha (sub eth-frame 22 28))
+            (spa (sub eth-frame 28 32))
+            (tpa (sub eth-frame 38 42)))
+        (cond
+          ((not (or (equal dst-mac (l2/linkfacts-mac lk)) (ds-mac-bcast-p dst-mac 0)))
+           (res/Err "ERR_NET_PROTO: ARP dst_mac neither own MAC nor broadcast on IPv4 OWE"))
+          ((or (not (fx= htype 1)) (not (fx= ptype 2048)) (not (fx= hlen 6)) (not (fx= plen 4)))
+           (res/Err "ERR_NET_PROTO: malformed ARP header on IPv4 OWE"))
+          ((fx= op 2) (res/Err "ERR_NET_PROTO: unsolicited ARP reply dropped on IPv4 OWE"))
+          ((and (fx= op 1) from-gw (equal sha pinned-gw-mac)
+                (equal spa (dualstackstate-gw-v4 ds))
+                (equal tpa (l2/linkfacts-ipv4 lk)))
+           (res/Ok (cons "arp-reply-ok" 0)))
+          (t (res/Err "ERR_NET_PROTO: spoofed or non-gateway ARP dropped on IPv4 OWE"))))))
+
+  ;; Validate an IPv4 frame on pinned-gateway IPv4 OWE (Cut 1): drops Hole-196 group/broadcast and
+  ;; misdirected dst_mac/dst_ip, validates RFC 791 header/length/non-fragment, and enforces Case 2 PUBLIC.
+  (def- ds-owe-ingress-ipv4 ((ds DualStackState) (lk l2/LinkFacts) (eth-frame str) (n i64)
+                             (dst-mac str) (src-mac str) (is-grp bool)
+                             (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (cond
+      (is-grp (res/Err "ERR_NET_PROTO: Hole-196 group/broadcast IPv4 frame dropped"))
+      ((not (equal dst-mac (l2/linkfacts-mac lk)))
+       (res/Err "ERR_NET_PROTO: IPv4 dst_mac does not match own MAC on IPv4 OWE"))
+      ((fx< n 34) (res/Err "ERR_NET_PROTO: truncated IPv4 header"))
+      (t
+       (let* ((vihl (byte eth-frame 14))
+              (ver (fxshr vihl 4))
+              (ihl (fxand vihl 15))
+              (ihl-bytes (fxshl ihl 2))
+              (tot-len (fxor (fxshl (byte eth-frame 16) 8) (byte eth-frame 17)))
+              (frag (fxand (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)) 16383))
+              (src-ip (sub eth-frame 26 30))
+              (dst-ip (sub eth-frame 30 34)))
+         (cond
+           ((or (not (fx= ver 4)) (fx< ihl 5) (fx< tot-len ihl-bytes) (fx< (fx- n 14) tot-len))
+            (res/Err "ERR_NET_PROTO: malformed IPv4 header or length on IPv4 OWE"))
+           ((not (fx= frag 0))
+            (res/Err "ERR_NET_PROTO: fragmented IPv4 packet dropped on IPv4 OWE"))
+           ((not (equal dst-ip (l2/linkfacts-ipv4 lk)))
+            (res/Err "ERR_NET_PROTO: Hole-196 or non-own IPv4 dst_ip dropped on IPv4 OWE"))
+           (t
+            (let ((z (rt/os-net-v4-ingress-zone-unauth
+                       src-ip src-mac (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk)
+                       (dualstackstate-gw-v4 ds) pinned-gw-mac t)))
+              (if (fx= z 3)
+                (res/Ok (cons "ipv4-public-engine" 3))
+                (res/Err "ERR_RIGHTS: Cut 1 dropped non-Case-2 IPv4 frame on OWE")))))))))
 
   ;; Pinned-gateway IPv4 OWE L2+L3 ingress (Cut 1): drops Hole-196 group/broadcast frames, drops
   ;; unsolicited ARP replies & spoofed ARP requests, and enforces Case-2-only PUBLIC ingress.
@@ -302,9 +390,10 @@
     (let ((n (len eth-frame))
           (lk (dualstackstate-link ds)))
       (cond
+        ((not (l2/linkfacts-link-up lk)) (res/Err "ERR_STATE: interface link down"))
         ((fx< n 14) (res/Err "ERR_NET_PROTO: truncated Ethernet frame"))
-        ((or (not (fx= (len pinned-gw-mac) 6))
-             (not (fx= (fxand (byte pinned-gw-mac 0) 1) 0)))
+        ((or (not (ds-valid-unicast-mac-p pinned-gw-mac))
+             (equal pinned-gw-mac (l2/linkfacts-mac lk)))
          (res/Err "ERR_ARG: invalid pinned_gw_mac"))
         (t
          (let* ((dst-mac (sub eth-frame 0 6))
@@ -313,32 +402,8 @@
                 (is-grp (not (fx= (fxand (byte dst-mac 0) 1) 0)))
                 (from-gw (equal src-mac pinned-gw-mac)))
            (cond
-             ((fx= etype 2054) ;; ARP (0x0806)
-              (if (fx< n 42)
-                (res/Err "ERR_NET_PROTO: truncated ARP frame")
-                (let ((op (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)))
-                      (sha (sub eth-frame 22 28))
-                      (spa (sub eth-frame 28 32))
-                      (tpa (sub eth-frame 38 42)))
-                  (cond
-                    ((fx= op 2) (res/Err "ERR_NET_PROTO: unsolicited ARP reply dropped on IPv4 OWE"))
-                    ((and (fx= op 1) from-gw (equal sha pinned-gw-mac)
-                          (equal spa (dualstackstate-gw-v4 ds))
-                          (equal tpa (l2/linkfacts-ipv4 lk)))
-                     (res/Ok (cons "arp-reply-ok" 0)))
-                    (t (res/Err "ERR_NET_PROTO: spoofed or non-gateway ARP dropped on IPv4 OWE"))))))
-             ((fx= etype 2048) ;; IPv4 (0x0800)
-              (cond
-                (is-grp (res/Err "ERR_NET_PROTO: Hole-196 group/broadcast IPv4 frame dropped"))
-                ((fx< n 34) (res/Err "ERR_NET_PROTO: truncated IPv4 header"))
-                (t
-                 (let* ((src-ip (sub eth-frame 26 30))
-                        (z (rt/os-net-v4-ingress-zone-unauth
-                             src-ip src-mac (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk)
-                             (dualstackstate-gw-v4 ds) pinned-gw-mac t)))
-                   (if (fx= z 3)
-                     (res/Ok (cons "ipv4-public-engine" 3))
-                     (res/Err "ERR_RIGHTS: Cut 1 dropped non-Case-2 IPv4 frame on OWE"))))))
+             ((fx= etype 2054) (ds-owe-ingress-arp ds lk eth-frame n dst-mac from-gw pinned-gw-mac))
+             ((fx= etype 2048) (ds-owe-ingress-ipv4 ds lk eth-frame n dst-mac src-mac is-grp pinned-gw-mac))
              (t (res/Err "ERR_NET_PROTO: unsupported ethertype on IPv4 OWE"))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -440,19 +505,25 @@
               ((res/Ok ef)
                (if (fx= (l2/ethframe-ethertype ef) (l2/ETH-TYPE-IPV4))
                  (dispatch-rx-ipv4 ds ev ef now-ms)
-                 (let* ((rx (ncore/native-core-dispatch-rx
-                              ev lk (dualstackstate-arp ds) (dualstackstate-icmp-rate ds)
-                              now-ms (dualstackstate-next-ip-id ds)))
-                        (ds1 (make-dualstackstate
-                               (dualstackstate-broker ds) lk (ncore/nativeframerxout-arp rx)
-                               (ncore/nativeframerxout-icmp-rate rx) (dualstackstate-gw-v4 ds)
-                               (dualstackstate-v6-facts ds) (dualstackstate-ndp ds)
-                               (dualstackstate-tcp-clients ds) (dualstackstate-tcp-srv ds)
-                               (dualstackstate-loopback ds) (ncore/nativeframerxout-next-ip-id rx)
-                               (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds))))
-                   (make-dsrxout (ncore/nativeframerxout-kind rx) (ncore/nativeframerxout-code rx)
-                                 ds1 (ncore/nativeframerxout-reply-frame rx)
-                                 (ncore/nativeframerxout-udp-dgram rx) nil "" "" 2))))))
+                 (let ((pl (l2/ethframe-payload ef)))
+                   (if (and (ifc/net-ifc-owe-unauth-ap-p (dualstackstate-broker ds) (l2/linkfacts-ifc-id lk))
+                            (fx= (l2/ethframe-ethertype ef) 2054)
+                            (fx>= (len pl) 8)
+                            (fx= (fxor (fxshl (byte pl 6) 8) (byte pl 7)) 2))
+                     (make-dsrxout "drop" "owe_unsolicited_arp_reply" ds "" nil nil "" "" 0)
+                     (let* ((rx (ncore/native-core-dispatch-rx
+                                  ev lk (dualstackstate-arp ds) (dualstackstate-icmp-rate ds)
+                                  now-ms (dualstackstate-next-ip-id ds)))
+                            (ds1 (make-dualstackstate
+                                   (dualstackstate-broker ds) lk (ncore/nativeframerxout-arp rx)
+                                   (ncore/nativeframerxout-icmp-rate rx) (dualstackstate-gw-v4 ds)
+                                   (dualstackstate-v6-facts ds) (dualstackstate-ndp ds)
+                                   (dualstackstate-tcp-clients ds) (dualstackstate-tcp-srv ds)
+                                   (dualstackstate-loopback ds) (ncore/nativeframerxout-next-ip-id rx)
+                                   (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds))))
+                       (make-dsrxout (ncore/nativeframerxout-kind rx) (ncore/nativeframerxout-code rx)
+                                     ds1 (ncore/nativeframerxout-reply-frame rx)
+                                     (ncore/nativeframerxout-udp-dgram rx) nil "" "" 2))))))))
            (_ (make-dsrxout "drop" "not_rx_frame" ds "" nil nil "" "" 0)))))))
 
   ;; Rotate SYN-cookie secrets across every listener on interface fence (Section 3.2).
