@@ -2378,6 +2378,8 @@ template <typename A = AlVal>
     al_equal(opstr, "l.sar") ||
     al_equal(opstr, "l.add.ovf") ||
     al_equal(opstr, "l.sub.ovf") ||
+    al_equal(opstr, "l.add.c") ||
+    al_equal(opstr, "l.sub.c") ||
     al_equal(opstr, "h.fx.add") ||
     al_equal(opstr, "h.fx.sub") ||
     al_equal(opstr, "h.fx.and") ||
@@ -4536,7 +4538,7 @@ template <typename A = AlVal>
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 /// handler, catch or arena region.
 [[nodiscard]] AlVal xa_air_ra_xc_mark_exit_calls(auto air_fn, auto target) {
   const auto blocks = xa_air_fn_blocks(air_fn);

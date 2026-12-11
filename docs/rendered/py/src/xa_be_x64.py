@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -350,7 +350,9 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         return None
     elif (al_equal(rt_name, "rt_w1d_in_nursery") or
         al_equal(rt_name, "rt_w1d_vec_writable") or
-        al_equal(rt_name, "rt_w1d_hash_seed")):
+        al_equal(rt_name, "rt_w1d_hash_seed") or
+        al_equal(rt_name, "rt_err_i32_rng") or
+        al_equal(rt_name, "rt_err_u8_rng")):
         return True
     elif al_truthy(xa_be_x64_fpx_soft_nogc_p(rt_name)):
         return True
@@ -1044,6 +1046,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
     elif al_equal(__xar_case_k, 101):
         if al_equal(rt_name, "rt_equal_bool"):
             return 2
+        elif (al_equal(rt_name, "rt_err_i32_rng") or al_equal(rt_name, "rt_err_u8_rng")):
+            return 0
         else:
             return -1
     elif al_equal(__xar_case_k, 102):
@@ -3157,7 +3161,10 @@ def xa_be_x64_move_op_to_xloc(dst_xloc, op, loc_map, vmap, fr, box_int_p, data_m
 def xa_be_x64_mir_l_constraints(op, c2):
     __xar_case_k = c2
     if al_equal(__xar_case_k, 97):
-        if (al_equal(op, "l.add") or al_equal(op, "l.and") or al_equal(op, "l.add.ovf")):
+        if (al_equal(op, "l.add") or
+            al_equal(op, "l.and") or
+            al_equal(op, "l.add.ovf") or
+            al_equal(op, "l.add.c")):
             return 8
         else:
             return 0
@@ -3170,7 +3177,7 @@ def xa_be_x64_mir_l_constraints(op, c2):
             return 21
         elif (al_equal(op, "l.shl") or al_equal(op, "l.shr") or al_equal(op, "l.sar")):
             return 10
-        elif (al_equal(op, "l.sub") or al_equal(op, "l.sub.ovf")):
+        elif (al_equal(op, "l.sub") or al_equal(op, "l.sub.ovf") or al_equal(op, "l.sub.c")):
             return 8
         else:
             return 0
@@ -3636,6 +3643,73 @@ def xa_be_x64_mir_insts_loop(insts, i, n, vmap, vrep_m, target, all_caller_clobs
     else:
         return xa_be_x64_mir_insts_loop(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(xa_be_x64_mir_inst(xa_air_v_inst_at(insts, i), vmap, vrep_m, target, all_caller_clobs), acc))
 
+# Match adjacent fusible `(l.mul a b)` + `(l.umulh|l.mulh a b)` (same condition as `xa-be-x64-try-mul-mulh`) and
+# emit a 1-to-1 two-instruction MIR pair: `i` uses `(a, b)` and clobbers `rax`/`rdx` while `i+1` defines both
+# `lo` (any -> `%rax`) and `hi` (`fixed "rdx"`) with zero clobbers, so `lo` never steals a non-clobbered GPR.
+# local
+def xa_be_x64_mir_try_mul_mulh(ins0, op0, ins1, vmap):
+    op1_raw = xa_air_inst_op(ins1)
+    op1 = (op1_raw if stringp(op1_raw) else str(op1_raw))
+    fwd_p = (al_equal(op0, "l.mul") and (al_equal(op1, "l.umulh") or al_equal(op1, "l.mulh")))
+    rev_p = (
+        al_bool((not al_truthy(fwd_p))) and
+        (al_equal(op1, "l.mul") and (al_equal(op0, "l.umulh") or al_equal(op0, "l.mulh")))
+    )
+    if (not (al_truthy(fwd_p) or al_truthy(rev_p))):
+        return None
+    else:
+        d0s = xa_air_inst_dsts(ins0)
+        d1s = xa_air_inst_dsts(ins1)
+        if (not (pairp(d0s) and
+            (tail(d0s) is None) and
+            pairp(d1s) and
+            (tail(d1s) is None) and
+            al_truthy(xa_be_x64_w64_p(str(xa_air_v_dst_type(head(d0s))))) and
+            al_truthy(xa_be_x64_w64_p(str(xa_air_v_dst_type(head(d1s))))))):
+            return None
+        else:
+            a0s = xa_air_inst_args(ins0)
+            a1s = xa_air_inst_args(ins1)
+            x0 = nth(0, a0s)
+            y0 = nth(1, a0s)
+            x1 = nth(0, a1s)
+            y1 = nth(1, a1s)
+            if (not ((al_equal(x0, x1) and al_equal(y0, y1)) or (al_equal(x0, y1) and al_equal(y0, x1)))):
+                return None
+            else:
+                lo_d = (head(d0s) if al_truthy(fwd_p) else head(d1s))
+                hi_d = (head(d1s) if al_truthy(fwd_p) else head(d0s))
+                lo_v = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(lo_d))
+                hi_v = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(hi_d))
+                if ((lo_v is None) or (hi_v is None) or al_num_eq(lo_v, hi_v)):
+                    return None
+                else:
+                    u0 = (
+                        (
+                            lambda v:
+                                (None if (v is None) else [xa_air_ra_mk_use(v, [sym("fixed"), "rax"])])
+                        )(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(x0)))
+                        if al_eq(xa_air_v_op_tag(x0), sym("var"))
+                        else None
+                    )
+                    u1 = (
+                        (
+                            lambda v:
+                                (u0 if (v is None) else xa_append_fast(u0, [xa_air_ra_mk_use(v, sym("any"))]))
+                        )(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(y0)))
+                        if al_eq(xa_air_v_op_tag(y0), sym("var"))
+                        else u0
+                    )
+                    mi0 = xa_air_ra_mk_minst(op0, u1, None, ["rax", "rdx"], 0)
+                    mi1 = xa_air_ra_mk_minst(
+                        op1,
+                        None,
+                        [xa_air_ra_mk_def(lo_v, sym("any")), xa_air_ra_mk_def(hi_v, [sym("fixed"), "rdx"])],
+                        None,
+                        0
+                    )
+                    return cons(mi0, mi1)
+
 # Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 # Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
 # cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
@@ -3649,18 +3723,28 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
         op0 = xa_air_inst_op(ins)
         op = (op0 if stringp(op0) else str(op0))
         c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
-        mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
-        mi = (xa_be_x64_mir_cold_call(op, mi0, None) if al_num_eq((fmask & 13312), 1024) else (xa_be_x64_mir_cold_call(op, mi0, True) if al_num_eq((fmask & 13312), 9216) else mi0))
-        extra = (512 if (al_num_eq(c0, 104) and al_equal(op, "h.case")) else (1024 if (al_num_eq(c0, 99) and
-            al_num_eq((fmask & 3072), 0) and
-            (al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and
-            al_truthy(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins))))) else 0))
-        clo1 = (
-            xa_rev_prepend(xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None), clo_rev)
-            if (al_num_eq(c0, 108) and al_equal(op, "l.clo.self"))
-            else clo_rev
+        mm = (
+            xa_be_x64_mir_try_mul_mulh(ins, op, xa_air_v_inst_at(insts, al_wrap((i + 1))), vmap)
+            if (al_num_eq(c0, 108) and
+                (al_wrap((i + 1)) < n) and
+                (al_equal(op, "l.mul") or al_equal(op, "l.umulh") or al_equal(op, "l.mulh")))
+            else None
         )
-        return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+        if (not (mm is None)):
+            return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 2)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(tail(mm), cons(head(mm), acc)), fmask, clo_rev)
+        else:
+            mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
+            mi = (xa_be_x64_mir_cold_call(op, mi0, None) if al_num_eq((fmask & 13312), 1024) else (xa_be_x64_mir_cold_call(op, mi0, True) if al_num_eq((fmask & 13312), 9216) else mi0))
+            extra = (512 if (al_num_eq(c0, 104) and al_equal(op, "h.case")) else (1024 if (al_num_eq(c0, 99) and
+                al_num_eq((fmask & 3072), 0) and
+                (al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and
+                al_truthy(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins))))) else 0))
+            clo1 = (
+                xa_rev_prepend(xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None), clo_rev)
+                if (al_num_eq(c0, 108) and al_equal(op, "l.clo.self"))
+                else clo_rev
+            )
+            return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
 
 # True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
 # cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
@@ -4246,4 +4330,420 @@ def xa_be_x64_peep_145_skip(w, d, s, r1, acc, ref_m):
             return sym("drop1")
         else:
             return None
+
+# Emit flag-preserving `h2 = hi + phi + CF` via `adc-rr` (opcode 29) after `add` left CF live; returns updated state
+# or nil when both operands and destination are memory slots (falling back to regular lowering).
+# local
+def xa_be_x64_emit_adc_pair(h2_xloc, hi_xloc, phi_xloc, st):
+    dg = xa_be_x64_op_gpr_id(h2_xloc)
+    hg = xa_be_x64_op_gpr_id(hi_xloc)
+    pg = xa_be_x64_op_gpr_id(phi_xloc)
+    if ((dg >= 0) and al_num_eq(dg, hg) and (pg >= 0)):
+        return xa_be_x64_emit([29, dg, pg], st)
+    elif ((dg >= 0) and al_num_eq(dg, hg)):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(phi_xloc, 11, __th_1)
+        return xa_be_x64_emit([29, dg, 11], __th_2)
+    elif ((dg >= 0) and al_num_eq(dg, pg) and (hg >= 0)):
+        return xa_be_x64_emit([29, dg, hg], st)
+    elif ((dg >= 0) and al_num_eq(dg, pg)):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(hi_xloc, 11, __th_1)
+        return xa_be_x64_emit([29, dg, 11], __th_2)
+    elif ((dg >= 0) and (pg >= 0)):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(hi_xloc, dg, __th_1)
+        return xa_be_x64_emit([29, dg, pg], __th_2)
+    elif (dg >= 0):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(hi_xloc, dg, __th_1)
+        __th_3 = xa_be_x64_load_gpr(phi_xloc, 11, __th_2)
+        return xa_be_x64_emit([29, dg, 11], __th_3)
+    elif (pg >= 0):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(hi_xloc, 11, __th_1)
+        __th_3 = xa_be_x64_emit([29, 11, pg], __th_2)
+        return xa_be_x64_store_gpr(h2_xloc, 11, __th_3)
+    elif (hg >= 0):
+        __th_1 = st
+        __th_2 = xa_be_x64_load_gpr(phi_xloc, 11, __th_1)
+        __th_3 = xa_be_x64_emit([29, 11, hg], __th_2)
+        return xa_be_x64_store_gpr(h2_xloc, 11, __th_3)
+    else:
+        return None
+
+# True when `xloc` is a resolved GPR or i32-displacement rbp-relative memory slot (mov-only, preserves RFLAGS).
+# local
+def xa_be_x64_addc_xloc_ok_p(xloc):
+    return (
+        (
+            True
+            if al_eq(head(xloc), sym("gpr"))
+            else (xa_be_x64_i32_fits(tail(xloc)) if al_eq(head(xloc), sym("mem")) else None)
+        )
+        if pairp(xloc)
+        else None
+    )
+
+# Fuse the 4-instruction 128-bit carry-add idiom (`l.add.c` + `l.zext` + `l.add hi phi` + `l.add h1 cz`) at `i..i+3`
+# into `add` + `adc` directly on CF without `setb`/`movzx`/`and`. Returns updated state or nil.
+def xa_be_x64_try_addc_adc(insts, i, n, ctx, st):
+    if (al_wrap((i + 3)) >= n):
+        return None
+    else:
+        ins0 = xa_air_v_inst_at(insts, i)
+        ins1 = xa_air_v_inst_at(insts, al_wrap((i + 1)))
+        ins2 = xa_air_v_inst_at(insts, al_wrap((i + 2)))
+        ins3 = xa_air_v_inst_at(insts, al_wrap((i + 3)))
+        if (not (al_equal(str(xa_air_inst_op(ins0)), "l.add.c") and
+            al_equal(str(xa_air_inst_op(ins1)), "l.zext") and
+            al_equal(str(xa_air_inst_op(ins2)), "l.add") and
+            al_equal(str(xa_air_inst_op(ins3)), "l.add"))):
+            return None
+        else:
+            d0s = xa_air_inst_dsts(ins0)
+            d1s = xa_air_inst_dsts(ins1)
+            d2s = xa_air_inst_dsts(ins2)
+            d3s = xa_air_inst_dsts(ins3)
+            a0s = xa_air_inst_args(ins0)
+            a1s = xa_air_inst_args(ins1)
+            a2s = xa_air_inst_args(ins2)
+            a3s = xa_air_inst_args(ins3)
+            if (not (pairp(d0s) and
+                pairp(tail(d0s)) and
+                (tail(tail(d0s)) is None) and
+                pairp(d1s) and
+                (tail(d1s) is None) and
+                pairp(d2s) and
+                (tail(d2s) is None) and
+                pairp(d3s) and
+                (tail(d3s) is None) and
+                al_equal(str(xa_air_v_dst_type(nth(0, d0s))), "i64") and
+                al_equal(str(xa_air_v_dst_type(nth(0, d1s))), "i64") and
+                al_equal(str(xa_air_v_dst_type(nth(0, d2s))), "i64") and
+                al_equal(str(xa_air_v_dst_type(nth(0, d3s))), "i64") and
+                al_num_eq(xa_list_len(a0s), 2) and
+                al_num_eq(xa_list_len(a1s), 2) and
+                al_num_eq(xa_list_len(a2s), 2) and
+                al_num_eq(xa_list_len(a3s), 2))):
+                return None
+            else:
+                sn = xa_air_v_dst_name(nth(0, d0s))
+                cfn = xa_air_v_dst_name(nth(1, d0s))
+                czn = xa_air_v_dst_name(nth(0, d1s))
+                h1n = xa_air_v_dst_name(nth(0, d2s))
+                h2n = xa_air_v_dst_name(nth(0, d3s))
+                uc = al_at(ctx, 8)
+                hi = nth(0, a2s)
+                phi = nth(1, a2s)
+                u30 = nth(0, a3s)
+                u31 = nth(1, a3s)
+                if (not (al_eq(xa_air_v_op_tag(nth(1, a1s)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(nth(1, a1s)), cfn) and
+                    al_num_eq(xa_be_x64_use_cnt(uc, cfn), 1) and
+                    al_num_eq(xa_be_x64_use_cnt(uc, h1n), 1) and
+                    al_num_eq(xa_be_x64_use_cnt(uc, czn), 1) and
+                    al_eq(xa_air_v_op_tag(hi), sym("var")) and
+                    al_eq(xa_air_v_op_tag(phi), sym("var")) and
+                    (not al_equal(xa_air_v_op_arg1(hi), sn)) and
+                    (not al_equal(xa_air_v_op_arg1(phi), sn)) and
+                    (not al_equal(xa_air_v_op_arg1(hi), czn)) and
+                    (not al_equal(xa_air_v_op_arg1(phi), czn)) and
+                    ((al_eq(xa_air_v_op_tag(u30), sym("var")) and
+                            al_equal(xa_air_v_op_arg1(u30), h1n) and
+                            al_eq(xa_air_v_op_tag(u31), sym("var")) and
+                            al_equal(xa_air_v_op_arg1(u31), czn)) or
+                        (al_eq(xa_air_v_op_tag(u30), sym("var")) and
+                            al_equal(xa_air_v_op_arg1(u30), czn) and
+                            al_eq(xa_air_v_op_tag(u31), sym("var")) and
+                            al_equal(xa_air_v_op_arg1(u31), h1n))))):
+                    return None
+                else:
+                    data_map = al_at(ctx, 1)
+                    loc_map = al_at(ctx, 2)
+                    vmap = al_at(ctx, 3)
+                    fr = al_at(ctx, 4)
+                    s_xloc = xa_be_x64_vreg_loc(sn, loc_map, vmap, fr)
+                    hi_xloc = xa_be_x64_vreg_loc(xa_air_v_op_arg1(hi), loc_map, vmap, fr)
+                    phi_xloc = xa_be_x64_vreg_loc(xa_air_v_op_arg1(phi), loc_map, vmap, fr)
+                    h2_xloc = xa_be_x64_vreg_loc(h2n, loc_map, vmap, fr)
+                    dg = xa_be_x64_op_gpr_id(s_xloc)
+                    hg = xa_be_x64_op_gpr_id(hi_xloc)
+                    pg = xa_be_x64_op_gpr_id(phi_xloc)
+                    dg2 = xa_be_x64_op_gpr_id(h2_xloc)
+                    if ((not al_truthy(xa_be_x64_addc_xloc_ok_p(s_xloc))) or
+                        (not al_truthy(xa_be_x64_addc_xloc_ok_p(hi_xloc))) or
+                        (not al_truthy(xa_be_x64_addc_xloc_ok_p(phi_xloc))) or
+                        (not al_truthy(xa_be_x64_addc_xloc_ok_p(h2_xloc))) or
+                        al_equal(s_xloc, hi_xloc) or
+                        al_equal(s_xloc, phi_xloc) or
+                        ((dg2 < 0) and (hg < 0) and (pg < 0))):
+                        return None
+                    else:
+                        op_a0 = nth(0, a0s)
+                        op_b0 = nth(1, a0s)
+                        ag = (
+                            xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_a0), loc_map, vmap, fr))
+                            if al_eq(xa_air_v_op_tag(op_a0), sym("var"))
+                            else -1
+                        )
+                        bg = (
+                            xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_b0), loc_map, vmap, fr))
+                            if al_eq(xa_air_v_op_tag(op_b0), sym("var"))
+                            else -1
+                        )
+                        sw = (al_bool((dg >= 0)) and (al_bool(al_num_eq(bg, dg)) and al_bool((not al_num_eq(ag, dg)))))
+                        st1 = xa_be_x64_emit_alu_ovf_core(
+                            23,
+                            "b",
+                            s_xloc,
+                            None,
+                            None,
+                            (op_b0 if al_truthy(sw) else op_a0),
+                            (op_a0 if al_truthy(sw) else op_b0),
+                            loc_map,
+                            vmap,
+                            fr,
+                            data_map,
+                            st
+                        )
+                        return xa_be_x64_emit_adc_pair(h2_xloc, hi_xloc, phi_xloc, st1)
+
+# Straight-line GPR liveness proof supporting `add`/`sub`/`adc`/`sbb`/`and`/`or`/`xor`/`imul` and unreferenced labels.
+# local
+def xa_be_x64_peep_dead_rr_p(d, xs, ref_m, fuel: int):
+    if ((xs is None) or (fuel <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            if ((not (ref_m is None)) and (not (nth(1, ins) in head(ref_m)))):
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, fuel)
+            else:
+                return None
+        elif (al_num_eq(op, 51) or al_num_eq(op, 191)):
+            return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, fuel)
+        elif al_num_eq(op, 21):
+            return xa_be_x64_peep_dead_at_ret_p(d)
+        elif al_num_eq(op, 4):
+            if al_num_eq(head(tail(ins)), d):
+                return True
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif ((al_num_eq(op, 27) or al_num_eq(op, 163)) and al_num_eq(head(tail(ins)), nth(2, ins))):
+            if al_num_eq(head(tail(ins)), d):
+                return True
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 1) or
+            al_num_eq(op, 2) or
+            al_num_eq(op, 14) or
+            al_num_eq(op, 38) or
+            al_num_eq(op, 135) or
+            al_num_eq(op, 143) or
+            al_num_eq(op, 245)):
+            if (al_num_eq(head(tail(ins)), d) and (not al_num_eq(nth(2, ins), d))):
+                return True
+            elif al_num_eq(nth(2, ins), d):
+                return None
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 40) or
+            al_num_eq(op, 42) or
+            al_num_eq(op, 44) or
+            al_num_eq(op, 148) or
+            al_num_eq(op, 187) or
+            al_num_eq(op, 246) or
+            al_num_eq(op, 247)):
+            if (al_num_eq(head(tail(ins)), d) and
+                (not al_num_eq(nth(2, ins), d)) and
+                (not al_num_eq(nth(3, ins), d))):
+                return True
+            elif (al_num_eq(nth(2, ins), d) or al_num_eq(nth(3, ins), d)):
+                return None
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 22) or
+            al_num_eq(op, 23) or
+            al_num_eq(op, 24) or
+            al_num_eq(op, 25) or
+            al_num_eq(op, 26) or
+            al_num_eq(op, 27) or
+            al_num_eq(op, 28) or
+            al_num_eq(op, 29) or
+            al_num_eq(op, 30) or
+            al_num_eq(op, 37)):
+            if (al_num_eq(head(tail(ins)), d) or al_num_eq(nth(2, ins), d)):
+                return None
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 10) or
+            al_num_eq(op, 11) or
+            al_num_eq(op, 12) or
+            al_num_eq(op, 13) or
+            al_num_eq(op, 31) or
+            al_num_eq(op, 32) or
+            al_num_eq(op, 33) or
+            al_num_eq(op, 34) or
+            al_num_eq(op, 35) or
+            al_num_eq(op, 36)):
+            if (al_num_eq(head(tail(ins)), d) or (not numberp(nth(2, ins)))):
+                return None
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 39) or al_num_eq(op, 136) or al_num_eq(op, 144) or al_num_eq(op, 3)):
+            if (al_num_eq(head(tail(ins)), d) or al_num_eq(nth(3, ins), d)):
+                return None
+            else:
+                return xa_be_x64_peep_dead_rr_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        else:
+            return None
+
+# Fold `(1 tmp dst) (1 dst src) (23/25/26/27/37 dst tmp)` -> `(op dst src)` when `tmp` is dead after the ALU op
+# (exact value and RFLAGS identity by commutativity of add/or/and/xor/imul). Returns rewritten instruction or nil.
+def xa_be_x64_peep_try_comm_swap(tmp, dst, r1, ref_m):
+    if (al_num_eq(tmp, 4) or
+        al_num_eq(tmp, 5) or
+        al_num_eq(dst, 4) or
+        al_num_eq(dst, 5) or
+        al_num_eq(tmp, dst) or
+        (not pairp(r1)) or
+        (not pairp(tail(r1)))):
+        return None
+    else:
+        i1 = head(r1)
+        i2 = head(tail(r1))
+        if (al_num_eq(head(i1), 1) and
+            al_num_eq(head(tail(i1)), dst) and
+            al_truthy((
+                lambda src:
+                    (al_bool((not al_num_eq(src, dst))) and al_bool((not al_num_eq(src, tmp))))
+            )(nth(2, i1))) and
+            al_truthy((
+                lambda op2:
+                    (
+                        al_bool(al_num_eq(op2, 23)) or
+                        (
+                            al_bool(al_num_eq(op2, 25)) or
+                            (al_bool(al_num_eq(op2, 26)) or (al_bool(al_num_eq(op2, 27)) or al_bool(al_num_eq(op2, 37))))
+                        )
+                    )
+            )(head(i2))) and
+            al_num_eq(head(tail(i2)), dst) and
+            al_num_eq(nth(2, i2), tmp) and
+            al_truthy(xa_be_x64_peep_dead_rr_p(tmp, tail(tail(r1)), ref_m, 12))):
+            return [head(i2), dst, nth(2, i1)]
+        else:
+            return None
+
+# True when conditional-jump code `cc` reads only SF or ZF (never OF or CF), matching `add`/`sub` identically to `test r, r`.
+# local
+def xa_be_x64_pp_sf_zf_cc_p(cc):
+    return (al_equal(cc, "s") or (al_equal(cc, "ns") or (al_equal(cc, "e") or al_equal(cc, "ne"))))
+
+# Like `xa-be-x64-pp-flags-dead-p`, also counting `mul`/`imul` (`63`/`64`) as flag-clobbering and following `jmp` (`7`).
+# local
+def xa_be_x64_pp_flags_dead_jmp_p(xs, lt_m, fuel: int):
+    if ((xs is None) or (fuel <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 63) or al_num_eq(op, 64)):
+            return True
+        elif al_num_eq(op, 7):
+            return xa_be_x64_pp_flags_dead_jmp_p(lt_m.get(head(tail(ins))), lt_m, al_wrap((fuel - 1)))
+        elif al_truthy(xa_be_x64_pp_flags_dead_p([ins], 2)):
+            return True
+        elif (al_num_eq(op, 0) or
+            al_num_eq(op, 1) or
+            al_num_eq(op, 2) or
+            al_num_eq(op, 3) or
+            al_num_eq(op, 4) or
+            al_num_eq(op, 14) or
+            al_num_eq(op, 38) or
+            al_num_eq(op, 39) or
+            al_num_eq(op, 51) or
+            al_num_eq(op, 186) or
+            al_num_eq(op, 191) or
+            al_num_eq(op, 148)):
+            return xa_be_x64_pp_flags_dead_jmp_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+        else:
+            return None
+
+# Fuse `(lea/add/sub d d k) (test d d) (jcc s|ns|e|ne tgt)` into `(add/sub d k) (jcc tgt)` when flags die after `jcc`.
+# local
+def xa_be_x64_pp_add_jcc_loop(xs, lt_m, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 11) or
+                al_num_eq(op, 12) or
+                (al_num_eq(op, 14) and
+                    al_num_eq(head(tail(ins)), nth(2, ins)) and
+                    (not al_num_eq(nth(3, ins), 0)) and
+                    al_truthy(xa_be_x64_i32_fits(nth(3, ins))))) and
+            al_truthy((
+                lambda d:
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        lambda i1, i2:
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    xa_be_x64_pp_flags_dead_jmp_p(lt_m.get(nth(2, i2)), lt_m, 16)
+                                                                    if al_truthy(xa_be_x64_pp_flags_dead_jmp_p(tail(tail(r1)), lt_m, 16))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xa_be_x64_pp_sf_zf_cc_p(head(tail(i2))))
+                                                                else None
+                                                            )
+                                                            if (al_num_eq(head(i2), 5) or al_num_eq(head(i2), 6))
+                                                            else None
+                                                        )
+                                                        if al_num_eq(nth(2, i1), d)
+                                                        else None
+                                                    )
+                                                    if al_num_eq(head(tail(i1)), d)
+                                                    else None
+                                                )
+                                                if al_num_eq(head(i1), 28)
+                                                else None
+                                            )
+                                    )(head(r1), head(tail(r1)))
+                                    if pairp(tail(r1))
+                                    else None
+                                )
+                                if pairp(r1)
+                                else None
+                            )
+                            if (not al_num_eq(d, 5))
+                            else None
+                        )
+                        if (not al_num_eq(d, 4))
+                        else None
+                    )
+            )(head(tail(ins))))):
+            d = head(tail(ins))
+            nins = ([11, d, nth(3, ins)] if al_num_eq(op, 14) else ins)
+            return xa_be_x64_pp_add_jcc_loop(tail(tail(r1)), lt_m, cons(head(tail(r1)), cons(nins, acc)))
+        else:
+            return xa_be_x64_pp_add_jcc_loop(r1, lt_m, cons(ins, acc))
+
+# Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir`.
+def xa_be_x64_pp_add_jcc_pass(ir):
+    if (ir is None):
+        return ir
+    else:
+        return xa_be_x64_pp_add_jcc_loop(ir, xa_be_x64_pp_lbl_tails(ir, {}), None)
 

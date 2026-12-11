@@ -1282,7 +1282,8 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                     )
                 }
                 (c2 == 108L && opstr == "l.loadx" && pairp(args)) -> {
-                    val lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                    val lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                    val lxf = if (lxf0 == null) xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) else lxf0
                     return xaAirOptLSrInsts(
                         insts,
                         i + 1L,
@@ -1303,7 +1304,7 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                 }
                 (c2 == 117L &&
                     xaAirVDstType(dsts.first).toString() == "i64" &&
-                    (opstr == "l.udiv" || opstr == "l.urem") &&
+                    (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
                     pairp(args) &&
                     pairp(args.second) &&
                     (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64") -> {
@@ -1833,6 +1834,13 @@ private fun xaAirOptLSrUnsignedDivrem(insts: List<Any?>, i: Long, n: Long, valtb
         d < java.math.BigInteger("18446744073709551616"))
     val isRem = opstr == "l.urem"
     when {
+        opstr == "l.umulh" -> {
+            return xaWordLSrUmulhStep(
+                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
+                tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, a0, a1, ca, cb, facts, isrc,
+                attrs, fit61M, allocM, fstore1
+            )
+        }
         !(dOk != null) -> {
             return xaAirOptLSrInsts(
                 insts,

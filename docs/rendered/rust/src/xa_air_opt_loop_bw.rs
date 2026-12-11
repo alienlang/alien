@@ -244,7 +244,10 @@ pub fn xa_air_opt_bw_lset_p(o: Val) -> Val {
                     "rt_fbip_i64_vec_set",
                     "rt_fbip_i32_vec_set",
                     "rt_fbip_f32_vec_set",
-                    "rt_fbip_u8_vec_set"
+                    "rt_fbip_u8_vec_set",
+                    "rt_fbip_u8_vec_set_u16",
+                    "rt_fbip_u8_vec_set_u32",
+                    "rt_fbip_u8_vec_set_u56"
                 ]
             )
         } else {
@@ -4373,7 +4376,8 @@ fn xa_air_opt_kd_fp(rpo: Val, blocks: Val, blkidx: Val, rn: Val, valtbl: Val, pr
     if (back_m.len() == 0) {
         wr
     } else {
-        let cr = xa_air_opt_kd_check_hdrs(map_keys(back_m), blocks, nth(4, wr), nth(5, wr), nth(6, wr), entry_seed, step, HashMap::new(), true);
+        let init_m = (if entry_seed.is_none() { HashMap::new() } else { map_put(HashMap::new(), 0, entry_seed) });
+        let cr = xa_air_opt_kd_check_hdrs(map_keys(back_m), blocks, nth(4, wr), nth(5, wr), nth(6, wr), entry_seed, step, init_m, true);
         if al_truthy(&(head(cr))) {
             wr
         } else if (step >= 9) {
@@ -4442,7 +4446,7 @@ fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: V
             pairp(rv) &&
             (head(rv) == tail(rv)) &&
             al_truthy(&(xa_air_l_fixnum_fits(head(rv)))) &&
-            al_truthy(&(xa_air_opt_kb_int_op_p(opstr))) &&
+            (al_truthy(&(xa_air_opt_kb_int_op_p(opstr))) || (opstr == "l.val.bits")) &&
             (!(al_truthy(&(xa_air_opt_kb_const_form_p(ins, head(rv))))))) { xa_air_mk_inst(
             dsts,
             "l.add",
@@ -4491,7 +4495,9 @@ fn xa_air_opt_kd_rw_blks(rpo: Val, blocks: Val, live_m: Val, rng_m: Val, fold_m:
 pub fn xa_air_opt_kd_fn_seeded(fn_: Val, entry_seed: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
-    if ((nb == 0) || (!(al_truthy(&(xa_air_opt_kd_has_div_blks(blocks, 0, nb)))))) {
+    if ((nb == 0) ||
+        ((!(al_truthy(&(xa_air_opt_kd_has_div_blks(blocks, 0, nb))))) &&
+            (entry_seed.is_none() || (!al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) || (nb > 128)))) {
         fn_
     } else {
         let valtbl = xa_air_fn_valtbl(fn_);
@@ -4505,7 +4511,8 @@ pub fn xa_air_opt_kd_fn_seeded(fn_: Val, entry_seed: Val) -> Val {
         let pred_m = xa_air_opt_kd_preds(rpo, blocks, blkidx, HashMap::new());
         let hdr0 = (if entry_seed.is_none() { HashMap::new() } else { map_put(HashMap::new(), 0, entry_seed) });
         let wr = xa_air_opt_kd_fp(rpo, blocks, blkidx, rn, valtbl, pred_m, back_m, spec_m, entry_seed, hdr0, 1);
-        if (wr.is_none() || (((nth(1, wr)).len() == 0) && ((nth(2, wr)).len() == 0))) {
+        if (wr.is_none() ||
+            (entry_seed.is_none() && ((nth(1, wr)).len() == 0) && ((nth(2, wr)).len() == 0))) {
             fn_
         } else {
             let rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), HashMap::new(), None);
@@ -4696,11 +4703,17 @@ pub fn xa_air_opt_lh_loop_safe_p(bids: Val, bm: Val) -> Val {
     }
 }
 
-/// Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-/// on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+/// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+/// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 // local
 fn xa_air_opt_lh_op_ok_p(op: Val) -> Val {
-    ((op == "l.umulh") || ((op == "l.mulh") || (op == "l.mul")))
+    (
+        (op == "l.umulh") ||
+        (
+            (op == "l.mulh") ||
+            ((op == "l.mul") || ((op == "l.add") || ((op == "l.sub") || (op == "l.xor"))))
+        )
+    )
 }
 
 // local
@@ -4721,7 +4734,7 @@ fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, cnt_m: Val, ks: Va
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) {
             let c = xa_air_v_op_arg1(nth(1, args));
             if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
-                let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 6 } else { 1 });
+                let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 6 } else { 2 });
                 let prev = (if cnt_m.contains_key(c) { cnt_m.get(c) } else { 0 });
                 let nks = (if (prev == 0) { cons(c, ks) } else { ks });
                 xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, map_put(cnt_m, c, al_wrap((prev + w))), nks)
@@ -4951,11 +4964,13 @@ fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, bloc
         let li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl);
         let bids = nth(1, li);
         let pre = nth(2, li);
-        if (pre.is_none() || (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(bids, bm)))))) {
+        if (pre.is_none() ||
+            (numberp(pre) && hm.contains_key(pre)) ||
+            (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(bids, bm)))))) {
             xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, chg)
         } else {
             let cr = xa_air_opt_lh_count_blks(bids, bm, HashMap::new(), None);
-            let pr = xa_air_opt_lh_pick_n(tail(cr), head(cr), valtbl, 2, id, HashMap::new(), None);
+            let pr = xa_air_opt_lh_pick_n(tail(cr), head(cr), valtbl, 4, id, HashMap::new(), None);
             let km = nth(0, pr);
             let pins = nth(1, pr);
             if pins.is_none() {

@@ -1714,6 +1714,8 @@ fun xaAirRaBridgeIsX642addrP(opstr: Any?): Any? {
         opstr == "l.sar" ||
         opstr == "l.add.ovf" ||
         opstr == "l.sub.ovf" ||
+        opstr == "l.add.c" ||
+        opstr == "l.sub.c" ||
         opstr == "h.fx.add" ||
         opstr == "h.fx.sub" ||
         opstr == "h.fx.and" ||
@@ -3474,7 +3476,7 @@ fun xaAirRaTgtColdCallsP(target: Any?): Any? {
 }
 
 // `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 // handler, catch or arena region.
 fun xaAirRaXcMarkExitCalls(airFn: Any?, target: Any?): Any? {
     val blocks = xaAirFnBlocks(airFn)

@@ -2766,10 +2766,13 @@ export function xaBeX64PeepArm1(ins: unknown, r1: unknown, refM: unknown, safeSl
       ? xaBeX64PeepFoldLeaLoad([14n, d, s, 0n], head(r1))
       : null
   );
+  const cs = ((fcl === null) ? xaBeX64PeepTryCommSwap(d, s, r1, refM) : null);
   if ((d === s)) {
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
   } else if ((!(fcl === null))) {
     return xaBeX64PeepRunEx(cons(fcl, tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
+  } else if ((!(cs === null))) {
+    return xaBeX64PeepRunEx(cons(cs, tail(tail(r1))), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
   } else if (((!(d === 4n)) &&
     (!(d === 5n)) &&
     (!(d === 11n)) &&

@@ -2043,10 +2043,13 @@ def xa_be_x64_peep_arm_1(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_
         if (pairp(r1) and (not al_num_eq(d, 4)) and (not al_num_eq(d, 5)) and (not al_num_eq(d, s)))
         else None
     )
+    cs = (xa_be_x64_peep_try_comm_swap(d, s, r1, ref_m) if (fcl is None) else None)
     if al_num_eq(d, s):
         return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     elif (not (fcl is None)):
         return xa_be_x64_peep_run_ex(cons(fcl, tail(r1)), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+    elif (not (cs is None)):
+        return xa_be_x64_peep_run_ex(cons(cs, tail(tail(r1))), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     elif ((not al_num_eq(d, 4)) and
         (not al_num_eq(d, 5)) and
         (not al_num_eq(d, 11)) and

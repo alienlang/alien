@@ -1109,11 +1109,12 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, [map_put(fit61_m, d0, True), alloc_m, fstore1], tmp_id, acc_keep, nchg_keep)
             elif (al_num_eq(c2, 108) and al_equal(opstr, "l.loadx") and pairp(args)):
-                lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m)
+                lxf0 = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m)
+                lxf = (xa_word_l_fold_loadx_add(dsts, args, facts, isrc, attrs, def_m) if (lxf0 is None) else lxf0)
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (acc_keep if (lxf is None) else xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, True)), (nchg_keep if al_truthy(nchg_keep) else al_bool((not (lxf is None)))))
             elif (al_num_eq(c2, 117) and
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
-                (al_equal(opstr, "l.udiv") or al_equal(opstr, "l.urem")) and
+                (al_equal(opstr, "l.udiv") or al_equal(opstr, "l.urem") or al_equal(opstr, "l.umulh")) and
                 pairp(args) and
                 pairp(tail(args)) and
                 al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64")):
@@ -1275,7 +1276,39 @@ def xa_air_opt_l_sr_unsigned_divrem(insts: list[Any], i: int, n: int, valtbl, bl
         )
     )
     is_rem = al_equal(opstr, "l.urem")
-    if (not al_truthy(d_ok)):
+    if al_equal(opstr, "l.umulh"):
+        return xa_word_l_sr_umulh_step(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            acc_keep,
+            nchg_keep,
+            d0,
+            dsts,
+            a0,
+            a1,
+            ca,
+            cb,
+            facts,
+            isrc,
+            attrs,
+            fit61_m,
+            alloc_m,
+            fstore1
+        )
+    elif (not al_truthy(d_ok)):
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
     elif ((not (ca is None)) and
         numberp(tail(ca)) and

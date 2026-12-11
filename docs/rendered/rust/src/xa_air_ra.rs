@@ -1711,20 +1711,26 @@ pub fn xa_air_ra_bridge_is_x64_2addr_p(opstr: Val) -> Val {
                                         (
                                             (opstr == "l.sub.ovf") ||
                                             (
-                                                (opstr == "h.fx.add") ||
+                                                (opstr == "l.add.c") ||
                                                 (
-                                                    (opstr == "h.fx.sub") ||
+                                                    (opstr == "l.sub.c") ||
                                                     (
-                                                        (opstr == "h.fx.and") ||
+                                                        (opstr == "h.fx.add") ||
                                                         (
-                                                            (opstr == "h.fx.or") ||
+                                                            (opstr == "h.fx.sub") ||
                                                             (
-                                                                (opstr == "h.fx.xor") ||
+                                                                (opstr == "h.fx.and") ||
                                                                 (
-                                                                    (opstr == "l.fadd") ||
+                                                                    (opstr == "h.fx.or") ||
                                                                     (
-                                                                        (opstr == "l.fsub") ||
-                                                                        ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                        (opstr == "h.fx.xor") ||
+                                                                        (
+                                                                            (opstr == "l.fadd") ||
+                                                                            (
+                                                                                (opstr == "l.fsub") ||
+                                                                                ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -3050,7 +3056,7 @@ pub fn xa_air_ra_tgt_cold_calls_p(target: Val) -> Val {
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 /// handler, catch or arena region.
 pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);

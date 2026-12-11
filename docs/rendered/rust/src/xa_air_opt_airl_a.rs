@@ -1214,11 +1214,16 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
                 al_truthy(&(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
                 xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, vec![map_put(fit61_m, d0, true), alloc_m, fstore1], tmp_id, acc_keep, nchg_keep)
             } else if ((c2 == 108) && (opstr == "l.loadx") && pairp(args)) {
-                let lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m);
+                let lxf0 = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m);
+                let lxf = if lxf0.is_none() {
+                    xa_word_l_fold_loadx_add(dsts, args, facts, isrc, attrs, def_m)
+                } else {
+                    lxf0
+                };
                 xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (if lxf.is_none() { acc_keep } else { xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, true) }), (if al_truthy(&(nchg_keep)) { nchg_keep } else { (!lxf.is_none()) }))
             } else if ((c2 == 117) &&
                 (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
-                ((opstr == "l.udiv") || (opstr == "l.urem")) &&
+                ((opstr == "l.udiv") || (opstr == "l.urem") || (opstr == "l.umulh")) &&
                 pairp(args) &&
                 pairp(tail(args)) &&
                 ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64")) {
@@ -1406,7 +1411,39 @@ fn xa_air_opt_l_sr_unsigned_divrem(insts: Vec<Val>, i: i64, n: i64, valtbl: Val,
     let d = (if cb.is_none() { None } else { tail(cb) });
     let d_ok = ((!d.is_none()) && (numberp(d) && ((!f64p(d)) && ((d > 0) && (d < 18446744073709551616i128)))));
     let is_rem = (opstr == "l.urem");
-    if (!al_truthy(&(d_ok))) {
+    if (opstr == "l.umulh") {
+        xa_word_l_sr_umulh_step(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            acc_keep,
+            nchg_keep,
+            d0,
+            dsts,
+            a0,
+            a1,
+            ca,
+            cb,
+            facts,
+            isrc,
+            attrs,
+            fit61_m,
+            alloc_m,
+            fstore1
+        )
+    } else if (!al_truthy(&(d_ok))) {
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
     } else if ((!ca.is_none()) &&
         numberp(tail(ca)) &&

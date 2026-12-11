@@ -5508,7 +5508,7 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
                     end
             end
     end,
-    xa_be_x64_uarch_post(Res, Fr, HasFpGetP).
+    xa_be_x64_uarch_post(xa_be_x64_pp_add_jcc_pass(Res), Fr, HasFpGetP).
 
 %% Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
 %% op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64

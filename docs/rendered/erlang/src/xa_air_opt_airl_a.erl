@@ -1338,7 +1338,11 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                         NchgKeep
                                                     );
                                                     false -> case ((C2 =:= 108) andalso (Opstr =:= "l.loadx") andalso (is_list(Args) andalso Args =/= [])) of
-                                                        true -> Lxf = xa_air_opt_l_fold_loadx_inst(Dsts, Args, Facts, Isrc, Attrs, Ci64M),
+                                                        true -> Lxf0 = xa_air_opt_l_fold_loadx_inst(Dsts, Args, Facts, Isrc, Attrs, Ci64M),
+                                                        Lxf = case (Lxf0 =:= nil orelse Lxf0 =:= []) of
+                                                            true -> xa_word_l_fold_loadx_add(Dsts, Args, Facts, Isrc, Attrs, DefM);
+                                                            false -> Lxf0
+                                                        end,
                                                         xa_air_opt_l_sr_insts(
                                                             Insts,
                                                             al_wrap((I + 1)),
@@ -1365,7 +1369,7 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                         );
                                                         false -> case ((C2 =:= 117) andalso
                                                             (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
-                                                            ((Opstr =:= "l.udiv") orelse (Opstr =:= "l.urem")) andalso
+                                                            ((Opstr =:= "l.udiv") orelse (Opstr =:= "l.urem") orelse (Opstr =:= "l.umulh")) andalso
                                                             (is_list(Args) andalso Args =/= []) andalso
                                                             al_pairp(al_cdr(Args)) andalso
                                                             (al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)) =:= "i64")) of
@@ -2125,10 +2129,10 @@ xa_air_opt_l_sr_unsigned_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M,
         (D > 0) andalso
         (D < 18446744073709551616)),
     IsRem = (Opstr =:= "l.urem"),
-    case (not al_truthy(DOk)) of
-        true -> xa_air_opt_l_sr_insts(
+    case (Opstr =:= "l.umulh") of
+        true -> xa_word_l_sr_umulh_step(
             Insts,
-            al_wrap((I + 1)),
+            I,
             N,
             Valtbl,
             Blocks,
@@ -2140,116 +2144,149 @@ xa_air_opt_l_sr_unsigned_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M,
             Subst,
             Ext1,
             TmpId,
+            Acc,
+            Chg,
             AccKeep,
-            NchgKeep
+            NchgKeep,
+            D0,
+            Dsts,
+            A0,
+            A1,
+            Ca,
+            Cb,
+            Facts,
+            Isrc,
+            Attrs,
+            Fit61M,
+            AllocM,
+            Fstore1
         );
-        false -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso
-            is_number(al_cdr(Ca)) andalso
-            (not is_float(al_cdr(Ca))) andalso
-            (xa_air_opt_u64_wrap(al_cdr(Ca)) >= 0) andalso
-            (xa_air_opt_u64_wrap(al_cdr(Ca)) < 18446744073709551616)) of
-            true -> Ua = xa_air_opt_u64_wrap(al_cdr(Ca)),
-            Urv = case al_truthy(IsRem) of
-                true -> al_mod(Ua, D);
-                false -> al_div(Ua, D)
-            end,
-            Rv = xa_air_opt_i64_wrap(Urv),
-            Nins = xa_air_mk_inst(Dsts, "l.add", [['imm-i', Rv], ['imm-i', 0]], Facts, Isrc, Attrs),
-            Nsubst = al_put(Subst, D0, ['imm-i', Rv]),
-            Nci64 = al_put(Ci64M, D0, Rv),
-            Ntag0 = case (al_mod(Rv, 8) == 0) of
-                true -> al_put(Tag0M, D0, true);
-                false -> Tag0M
-            end,
-            Nfit = case al_truthy(xa_air_l_fixnum_fits(Rv)) of
-                true -> al_put(Fit61M, D0, true);
-                false -> Fit61M
-            end,
-            xa_air_opt_l_sr_insts(
+        false -> case (not al_truthy(DOk)) of
+            true -> xa_air_opt_l_sr_insts(
                 Insts,
                 al_wrap((I + 1)),
                 N,
                 Valtbl,
                 Blocks,
-                Ntag0,
-                Nci64,
+                Tag0M,
+                Ci64M,
                 Cb1M,
                 NotB1M,
                 DefM,
-                Nsubst,
-                [Nfit, AllocM, Fstore1],
+                Subst,
+                Ext1,
                 TmpId,
-                xa_air_opt_l_sr_acc(Insts, I, Nins, Acc, Chg, true),
-                true
+                AccKeep,
+                NchgKeep
             );
-            false -> case (D == 1) of
-                true -> case al_truthy(IsRem) of
-                    true ->
-                        Nins_1 = xa_air_mk_inst(Dsts, "l.add", [['imm-i', 0], ['imm-i', 0]], Facts, Isrc, Attrs),
-                        Nsubst_1 = al_put(Subst, D0, ['imm-i', 0]),
-                        Nci64_1 = al_put(Ci64M, D0, 0),
-                        Ntag0_1 = al_put(Tag0M, D0, true),
-                        Nfit_1 = al_put(Fit61M, D0, true),
-                        xa_air_opt_l_sr_insts(
-                            Insts,
-                            al_wrap((I + 1)),
-                            N,
-                            Valtbl,
-                            Blocks,
-                            Ntag0_1,
-                            Nci64_1,
-                            Cb1M,
-                            NotB1M,
-                            DefM,
-                            Nsubst_1,
-                            [Nfit_1, AllocM, Fstore1],
-                            TmpId,
-                            xa_air_opt_l_sr_acc(Insts, I, Nins_1, Acc, Chg, true),
-                            true
-                        );
-                    false ->
-                        Nins_2 = xa_air_mk_inst(Dsts, "l.add", [A0, ['imm-i', 0]], Facts, Isrc, Attrs),
-                        Cr = xa_air_opt_l_copy_to_op(D0, A0, "i64", Valtbl, Tag0M, Ci64M, DefM, Fit61M, Subst),
-                        xa_air_opt_l_sr_insts(
-                            Insts,
-                            al_wrap((I + 1)),
-                            N,
-                            Valtbl,
-                            Blocks,
-                            al_nth(1, Cr),
-                            al_nth(2, Cr),
-                            Cb1M,
-                            NotB1M,
-                            al_nth(3, Cr),
-                            al_nth(0, Cr),
-                            [al_nth(4, Cr), AllocM, Fstore1],
-                            TmpId,
-                            xa_air_opt_l_sr_acc(Insts, I, Nins_2, Acc, Chg, true),
-                            true
-                        )
-                end;
-                false -> Acc0 = case al_truthy(Chg) of
-                    true -> Acc;
-                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+            false -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso
+                is_number(al_cdr(Ca)) andalso
+                (not is_float(al_cdr(Ca))) andalso
+                (xa_air_opt_u64_wrap(al_cdr(Ca)) >= 0) andalso
+                (xa_air_opt_u64_wrap(al_cdr(Ca)) < 18446744073709551616)) of
+                true -> Ua = xa_air_opt_u64_wrap(al_cdr(Ca)),
+                Urv = case al_truthy(IsRem) of
+                    true -> al_mod(Ua, D);
+                    false -> al_div(Ua, D)
                 end,
-                Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                Rv = xa_air_opt_i64_wrap(Urv),
+                Nins = xa_air_mk_inst(Dsts, "l.add", [['imm-i', Rv], ['imm-i', 0]], Facts, Isrc, Attrs),
+                Nsubst = al_put(Subst, D0, ['imm-i', Rv]),
+                Nci64 = al_put(Ci64M, D0, Rv),
+                Ntag0 = case (al_mod(Rv, 8) == 0) of
+                    true -> al_put(Tag0M, D0, true);
+                    false -> Tag0M
+                end,
+                Nfit = case al_truthy(xa_air_l_fixnum_fits(Rv)) of
+                    true -> al_put(Fit61M, D0, true);
+                    false -> Fit61M
+                end,
                 xa_air_opt_l_sr_insts(
                     Insts,
                     al_wrap((I + 1)),
                     N,
                     Valtbl,
                     Blocks,
-                    Tag0M,
-                    Ci64M,
+                    Ntag0,
+                    Nci64,
                     Cb1M,
                     NotB1M,
                     DefM,
-                    Subst,
-                    Ext1,
-                    al_cdr(Sr),
-                    al_car(Sr),
+                    Nsubst,
+                    [Nfit, AllocM, Fstore1],
+                    TmpId,
+                    xa_air_opt_l_sr_acc(Insts, I, Nins, Acc, Chg, true),
                     true
-                )
+                );
+                false -> case (D == 1) of
+                    true -> case al_truthy(IsRem) of
+                        true ->
+                            Nins_1 = xa_air_mk_inst(Dsts, "l.add", [['imm-i', 0], ['imm-i', 0]], Facts, Isrc, Attrs),
+                            Nsubst_1 = al_put(Subst, D0, ['imm-i', 0]),
+                            Nci64_1 = al_put(Ci64M, D0, 0),
+                            Ntag0_1 = al_put(Tag0M, D0, true),
+                            Nfit_1 = al_put(Fit61M, D0, true),
+                            xa_air_opt_l_sr_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Valtbl,
+                                Blocks,
+                                Ntag0_1,
+                                Nci64_1,
+                                Cb1M,
+                                NotB1M,
+                                DefM,
+                                Nsubst_1,
+                                [Nfit_1, AllocM, Fstore1],
+                                TmpId,
+                                xa_air_opt_l_sr_acc(Insts, I, Nins_1, Acc, Chg, true),
+                                true
+                            );
+                        false ->
+                            Nins_2 = xa_air_mk_inst(Dsts, "l.add", [A0, ['imm-i', 0]], Facts, Isrc, Attrs),
+                            Cr = xa_air_opt_l_copy_to_op(D0, A0, "i64", Valtbl, Tag0M, Ci64M, DefM, Fit61M, Subst),
+                            xa_air_opt_l_sr_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Valtbl,
+                                Blocks,
+                                al_nth(1, Cr),
+                                al_nth(2, Cr),
+                                Cb1M,
+                                NotB1M,
+                                al_nth(3, Cr),
+                                al_nth(0, Cr),
+                                [al_nth(4, Cr), AllocM, Fstore1],
+                                TmpId,
+                                xa_air_opt_l_sr_acc(Insts, I, Nins_2, Acc, Chg, true),
+                                true
+                            )
+                    end;
+                    false -> Acc0 = case al_truthy(Chg) of
+                        true -> Acc;
+                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                    end,
+                    Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                    xa_air_opt_l_sr_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Valtbl,
+                        Blocks,
+                        Tag0M,
+                        Ci64M,
+                        Cb1M,
+                        NotB1M,
+                        DefM,
+                        Subst,
+                        Ext1,
+                        al_cdr(Sr),
+                        al_car(Sr),
+                        true
+                    )
+                end
             end
         end
     end.

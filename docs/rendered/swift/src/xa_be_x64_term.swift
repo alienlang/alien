@@ -2839,7 +2839,7 @@ func xaBeX64TryMulMulh(_ ins0: Any?, _ ins1: Any?, _ ctx: Any?, _ st: Any?) -> A
                 let loXloc = xaBeX64VregLoc(xaAirVDstName(loD), locMap, vmap, fr)
                 let hiXloc = xaBeX64VregLoc(xaAirVDstName(hiD), locMap, vmap, fr)
                 if loXloc == hiXloc {
-                    return nil
+                    fatalError("xa-be-x64-try-mul-mulh: fused lo/hi share location")
                 } else {
                     let mulOp = (((fwdP != nil ? op1 : op0)) == "l.umulh" ? 63 : 64)
                     return xaBeX64EmitMulWide(mulOp, x0, y0, loXloc, hiXloc, locMap, vmap, fr, dataMap, st)
@@ -2916,6 +2916,7 @@ func xaBeX64LowerBlkInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _
         let ins1 = (hasNext != nil ? xaAirVInstAt(insts, i + 1) : nil)
         let vfused = ((hasNext != nil && c0 == 118) ? xaBeX64TryVloadWiden(ins, ins1, ctx, st) : nil)
         let rot = ((hasNext != nil && c0 == 108 && c2 == 115) ? xaBeX64TryRotate(insts, i, n, airFn, ctx, st) : nil)
+        let adc = ((hasNext != nil && c0 == 108 && c2 == 97 && opstr == "l.add.c") ? xaBeX64TryAddcAdc(insts, i, n, ctx, st) : nil)
         let lek = ((hasNext != nil && c0 == 108 && c2 == 108) ? xaBeX64FusibleLoadExtKind(ins, ins1, ctx[8]) : nil)
         let tsSt = ((hasNext != nil && c0 == 108 && c2 == 116) ? xaBeX64TryTruncStore(ins, ins1, ctx, st) : nil)
         if rmw == "skip" {
@@ -2924,6 +2925,8 @@ func xaBeX64LowerBlkInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _
             return xaBeX64LowerBlkInsts(insts, i + 1, n, bstart, airFn, ctx, xaBeX64EmitRmw(rmw, ctx, st))
         } else if rot != nil {
             return xaBeX64LowerBlkInsts(insts, i + 3, n, bstart, airFn, ctx, rot)
+        } else if adc != nil {
+            return xaBeX64LowerBlkInsts(insts, i + 4, n, bstart, airFn, ctx, adc)
         } else if vfused != nil {
             return xaBeX64LowerBlkInsts(insts, i + 2, n, bstart, airFn, ctx, vfused)
         } else if tsSt != nil {
@@ -2953,7 +2956,7 @@ func xaBeX64LowerBlkInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _
             }())
             return xaBeX64LowerBlkInsts(insts, i + 2, n, bstart, airFn, ctx, st1)
         } else {
-            let mmSt = ((hasNext != nil && c0 == 108 && (c2 == 109 || c2 == 117)) ? xaBeX64TryMulMulh(ins, ins1, ctx, st) : nil)
+            let mmSt = (((i + 1) < n && c0 == 108 && (c2 == 109 || c2 == 117)) ? xaBeX64TryMulMulh(ins, xaAirVInstAt(insts, i + 1), ctx, st) : nil)
             if mmSt != nil {
                 return xaBeX64LowerBlkInsts(insts, i + 2, n, bstart, airFn, ctx, mmSt)
             } else {

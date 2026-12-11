@@ -1300,14 +1300,15 @@
          (s (nth 2 ins))
          (sc (if (null const-m) nil (xa-be-x64-peep-al-get s const-m)))
          (fcl (if (and (pairp r1) (not (fx= d 4)) (not (fx= d 5)) (not (fx= d s)))
-                (xa-be-x64-peep-fold-lea-load (list 14 d s 0) (car r1))
-                nil)))
+                (xa-be-x64-peep-fold-lea-load (list 14 d s 0) (car r1)) nil))
+         (cs (if (null fcl) (xa-be-x64-peep-try-comm-swap d s r1 ref-m) nil)))
     (cond
       ((fx= d s)
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((not (null fcl))
        (xa-be-x64-peep-run-ex (cons fcl (cdr r1)) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-      ;; Fold `(1 d s) (2 11 5 off) (23/25/26/27/37 d 11)` -> `(2 d 5 off) (op d s)` when `r11` is dead right after.
+      ((not (null cs))
+       (xa-be-x64-peep-run-ex (cons cs (cdr (cdr r1))) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= d 5)) (not (fx= d 11)) (not (fx= s 4)) (not (fx= s 5)) (not (fx= s 11))
             (not (fx= d s)) (pairp r1) (fx= (car (car r1)) 2) (fx= (cadr (car r1)) 11) (fx= (nth 2 (car r1)) 5)
             (pairp (cdr r1))

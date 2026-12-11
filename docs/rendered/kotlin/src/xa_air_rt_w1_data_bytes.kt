@@ -9622,7 +9622,7 @@ private fun xaAirRtW1dBytesXxh64(): Any? {
                             listOf("v2", "i64", listOf("+", "k", "p2")),
                             listOf("v3", "i64", "k"),
                             listOf("v4", "i64", listOf("-", "k", "p1")),
-                            listOf("c", "i64", listOf("shr", "n", 5L))
+                            listOf("c", "i64", listOf("shr", "n", 6L))
                         ),
                         listOf(
                             "while",
@@ -9651,8 +9651,64 @@ private fun xaAirRtW1dBytesXxh64(): Any? {
                                 listOf(listOf(true, "i64", listOf("shr", "v4", 33L))),
                                 listOf("set!", "v4", listOf("*", listOf("or", listOf("shl", "v4", 31L), true), "p1"))
                             ),
-                            listOf("set!", "q", listOf("ptr+", "q", 32L)),
+                            listOf("set!", "v1", listOf("+", "v1", listOf("*", listOf("load", "i64", "q", 32L), "p2"))),
+                            listOf(
+                                "let",
+                                listOf(listOf(true, "i64", listOf("shr", "v1", 33L))),
+                                listOf("set!", "v1", listOf("*", listOf("or", listOf("shl", "v1", 31L), true), "p1"))
+                            ),
+                            listOf("set!", "v2", listOf("+", "v2", listOf("*", listOf("load", "i64", "q", 40L), "p2"))),
+                            listOf(
+                                "let",
+                                listOf(listOf(true, "i64", listOf("shr", "v2", 33L))),
+                                listOf("set!", "v2", listOf("*", listOf("or", listOf("shl", "v2", 31L), true), "p1"))
+                            ),
+                            listOf("set!", "v3", listOf("+", "v3", listOf("*", listOf("load", "i64", "q", 48L), "p2"))),
+                            listOf(
+                                "let",
+                                listOf(listOf(true, "i64", listOf("shr", "v3", 33L))),
+                                listOf("set!", "v3", listOf("*", listOf("or", listOf("shl", "v3", 31L), true), "p1"))
+                            ),
+                            listOf("set!", "v4", listOf("+", "v4", listOf("*", listOf("load", "i64", "q", 56L), "p2"))),
+                            listOf(
+                                "let",
+                                listOf(listOf(true, "i64", listOf("shr", "v4", 33L))),
+                                listOf("set!", "v4", listOf("*", listOf("or", listOf("shl", "v4", 31L), true), "p1"))
+                            ),
+                            listOf("set!", "q", listOf("ptr+", "q", 64L)),
                             listOf("set!", "c", listOf("-", "c", 1L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "n", 32L), 0L),
+                            listOf(
+                                "progn",
+                                listOf("set!", "v1", listOf("+", "v1", listOf("*", listOf("load", "i64", "q", 0L), "p2"))),
+                                listOf(
+                                    "let",
+                                    listOf(listOf(true, "i64", listOf("shr", "v1", 33L))),
+                                    listOf("set!", "v1", listOf("*", listOf("or", listOf("shl", "v1", 31L), true), "p1"))
+                                ),
+                                listOf("set!", "v2", listOf("+", "v2", listOf("*", listOf("load", "i64", "q", 8L), "p2"))),
+                                listOf(
+                                    "let",
+                                    listOf(listOf(true, "i64", listOf("shr", "v2", 33L))),
+                                    listOf("set!", "v2", listOf("*", listOf("or", listOf("shl", "v2", 31L), true), "p1"))
+                                ),
+                                listOf("set!", "v3", listOf("+", "v3", listOf("*", listOf("load", "i64", "q", 16L), "p2"))),
+                                listOf(
+                                    "let",
+                                    listOf(listOf(true, "i64", listOf("shr", "v3", 33L))),
+                                    listOf("set!", "v3", listOf("*", listOf("or", listOf("shl", "v3", 31L), true), "p1"))
+                                ),
+                                listOf("set!", "v4", listOf("+", "v4", listOf("*", listOf("load", "i64", "q", 24L), "p2"))),
+                                listOf(
+                                    "let",
+                                    listOf(listOf(true, "i64", listOf("shr", "v4", 33L))),
+                                    listOf("set!", "v4", listOf("*", listOf("or", listOf("shl", "v4", 31L), true), "p1"))
+                                ),
+                                listOf("set!", "q", listOf("ptr+", "q", 32L))
+                            )
                         ),
                         listOf(
                             "set!",

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -454,7 +454,9 @@ export function xaBeX64RtNogcP(rtName: string): boolean {
     return null;
   } else if ((al_equal(rtName, "rt_w1d_in_nursery") ||
     al_equal(rtName, "rt_w1d_vec_writable") ||
-    al_equal(rtName, "rt_w1d_hash_seed"))) {
+    al_equal(rtName, "rt_w1d_hash_seed") ||
+    al_equal(rtName, "rt_err_i32_rng") ||
+    al_equal(rtName, "rt_err_u8_rng"))) {
     return true;
   } else if (al_truthy(xaBeX64FpxSoftNogcP(rtName))) {
     return true;
@@ -1278,6 +1280,8 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
     {
       if (al_equal(rtName, "rt_equal_bool")) {
         return 2n;
+      } else if ((al_equal(rtName, "rt_err_i32_rng") || al_equal(rtName, "rt_err_u8_rng"))) {
+        return 0n;
       } else {
         return -1n;
       }
@@ -3783,7 +3787,10 @@ function xaBeX64MirLConstraints(op: unknown, c2: unknown): unknown {
   switch (c2) {
     case 97n:
     {
-      if ((al_equal(op, "l.add") || al_equal(op, "l.and") || al_equal(op, "l.add.ovf"))) {
+      if ((al_equal(op, "l.add") ||
+        al_equal(op, "l.and") ||
+        al_equal(op, "l.add.ovf") ||
+        al_equal(op, "l.add.c"))) {
         return 8n;
       } else {
         return 0n;
@@ -3799,7 +3806,7 @@ function xaBeX64MirLConstraints(op: unknown, c2: unknown): unknown {
         return 21n;
       } else if ((al_equal(op, "l.shl") || al_equal(op, "l.shr") || al_equal(op, "l.sar"))) {
         return 10n;
-      } else if ((al_equal(op, "l.sub") || al_equal(op, "l.sub.ovf"))) {
+      } else if ((al_equal(op, "l.sub") || al_equal(op, "l.sub.ovf") || al_equal(op, "l.sub.c"))) {
         return 8n;
       } else {
         return 0n;
@@ -4317,6 +4324,88 @@ export function xaBeX64MirInstsLoop(insts: unknown, i: unknown, n: unknown, vmap
 }
 
 /**
+ * Match adjacent fusible `(l.mul a b)` + `(l.umulh|l.mulh a b)` (same condition as `xa-be-x64-try-mul-mulh`) and
+ * emit a 1-to-1 two-instruction MIR pair: `i` uses `(a, b)` and clobbers `rax`/`rdx` while `i+1` defines both
+ * `lo` (any -> `%rax`) and `hi` (`fixed "rdx"`) with zero clobbers, so `lo` never steals a non-clobbered GPR.
+ */
+// local
+function xaBeX64MirTryMulMulh(ins0: unknown, op0: unknown, ins1: unknown, vmap: unknown): unknown {
+  const op1Raw = xaAirInstOp(ins1);
+  const op1 = (stringp(op1Raw) ? op1Raw : al_str(op1Raw));
+  const fwdP = (al_equal(op0, "l.mul") && (al_equal(op1, "l.umulh") || al_equal(op1, "l.mulh")));
+  const revP = (
+    al_bool((!al_truthy(fwdP))) &&
+    (al_equal(op1, "l.mul") && (al_equal(op0, "l.umulh") || al_equal(op0, "l.mulh")))
+  );
+  if ((!(al_truthy(fwdP) || al_truthy(revP)))) {
+    return null;
+  } else {
+    const d0s = xaAirInstDsts(ins0);
+    const d1s = xaAirInstDsts(ins1);
+    if ((!(pairp(d0s) &&
+      (tail(d0s) === null) &&
+      pairp(d1s) &&
+      (tail(d1s) === null) &&
+      al_truthy(xaBeX64W64P(al_str(xaAirVDstType(head(d0s))))) &&
+      al_truthy(xaBeX64W64P(al_str(xaAirVDstType(head(d1s)))))))) {
+      return null;
+    } else {
+      const a0s = xaAirInstArgs(ins0);
+      const a1s = xaAirInstArgs(ins1);
+      const x0 = nth(0n, a0s);
+      const y0 = nth(1n, a0s);
+      const x1 = nth(0n, a1s);
+      const y1 = nth(1n, a1s);
+      if ((!((al_equal(x0, x1) && al_equal(y0, y1)) || (al_equal(x0, y1) && al_equal(y0, x1))))) {
+        return null;
+      } else {
+        const loD = (al_truthy(fwdP) ? head(d0s) : head(d1s));
+        const hiD = (al_truthy(fwdP) ? head(d1s) : head(d0s));
+        const loV = xaAirRaVmapGet(vmap, xaAirVDstName(loD));
+        const hiV = xaAirRaVmapGet(vmap, xaAirVDstName(hiD));
+        if (((loV === null) || (hiV === null) || (loV === hiV))) {
+          return null;
+        } else {
+          const u0 = (
+            al_eq(xaAirVOpTag(x0), sym("var"))
+              ? (() => {
+                const v = xaAirRaVmapGet(vmap, xaAirVOpArg1(x0));
+                if ((v === null)) {
+                  return null;
+                } else {
+                  return [xaAirRaMkUse(v, [sym("fixed"), "rax"])];
+                }
+              })()
+              : null
+          );
+          const u1 = (
+            al_eq(xaAirVOpTag(y0), sym("var"))
+              ? (() => {
+                const v = xaAirRaVmapGet(vmap, xaAirVOpArg1(y0));
+                if ((v === null)) {
+                  return u0;
+                } else {
+                  return xaAppendFast(u0, [xaAirRaMkUse(v, sym("any"))]);
+                }
+              })()
+              : u0
+          );
+          const mi0 = xaAirRaMkMinst(op0, u1, null, ["rax", "rdx"], 0n);
+          const mi1 = xaAirRaMkMinst(
+            op1,
+            null,
+            [xaAirRaMkDef(loV, sym("any")), xaAirRaMkDef(hiV, [sym("fixed"), "rdx"])],
+            null,
+            0n
+          );
+          return cons(mi0, mi1);
+        }
+      }
+    }
+  }
+}
+
+/**
  * Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
  * Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
  * cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
@@ -4331,18 +4420,29 @@ function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknow
     const op0 = xaAirInstOp(ins);
     const op = (stringp(op0) ? op0 : al_str(op0));
     const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
-    const mi0 = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns);
-    const mi = (((fmask & 13312n) === 1024n) ? xaBeX64MirColdCall(op, mi0, null) : (((fmask & 13312n) === 9216n) ? xaBeX64MirColdCall(op, mi0, true) : mi0));
-    const extra = (((c0 === 104n) && al_equal(op, "h.case")) ? 512n : (((c0 === 99n) &&
-      ((fmask & 3072n) === 0n) &&
-      (al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
-      al_truthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) ? 1024n : 0n));
-    const clo1 = (
-      ((c0 === 108n) && al_equal(op, "l.clo.self"))
-        ? xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, null), cloRev)
-        : cloRev
+    const mm = (
+      ((c0 === 108n) &&
+        (al_wrap((i + 1n)) < n) &&
+        (al_equal(op, "l.mul") || al_equal(op, "l.umulh") || al_equal(op, "l.mulh")))
+        ? xaBeX64MirTryMulMulh(ins, op, xaAirVInstAt(insts, al_wrap((i + 1n))), vmap)
+        : null
     );
-    return xaBeX64MirInstsRev(insts, al_wrap((i + 1n)), n, vmap, vrepM, target, allCallerClobs, nogcFns, cons(mi, acc), (fmask | (xaAirRaMinstFlags(mi) | extra)), clo1);
+    if ((!(mm === null))) {
+      return xaBeX64MirInstsRev(insts, al_wrap((i + 2n)), n, vmap, vrepM, target, allCallerClobs, nogcFns, cons(tail(mm), cons(head(mm), acc)), fmask, cloRev);
+    } else {
+      const mi0 = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns);
+      const mi = (((fmask & 13312n) === 1024n) ? xaBeX64MirColdCall(op, mi0, null) : (((fmask & 13312n) === 9216n) ? xaBeX64MirColdCall(op, mi0, true) : mi0));
+      const extra = (((c0 === 104n) && al_equal(op, "h.case")) ? 512n : (((c0 === 99n) &&
+        ((fmask & 3072n) === 0n) &&
+        (al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
+        al_truthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) ? 1024n : 0n));
+      const clo1 = (
+        ((c0 === 108n) && al_equal(op, "l.clo.self"))
+          ? xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, null), cloRev)
+          : cloRev
+      );
+      return xaBeX64MirInstsRev(insts, al_wrap((i + 1n)), n, vmap, vrepM, target, allCallerClobs, nogcFns, cons(mi, acc), (fmask | (xaAirRaMinstFlags(mi) | extra)), clo1);
+    }
   }
 }
 
@@ -4959,6 +5059,459 @@ export function xaBeX64Peep145Skip(w: unknown, d: unknown, s: unknown, r1: unkno
     } else {
       return null;
     }
+  }
+}
+
+/**
+ * Emit flag-preserving `h2 = hi + phi + CF` via `adc-rr` (opcode 29) after `add` left CF live; returns updated state
+ * or nil when both operands and destination are memory slots (falling back to regular lowering).
+ */
+// local
+function xaBeX64EmitAdcPair(h2Xloc: unknown, hiXloc: unknown, phiXloc: unknown, st: unknown): unknown {
+  const dg = xaBeX64OpGprId(h2Xloc);
+  const hg = xaBeX64OpGprId(hiXloc);
+  const pg = xaBeX64OpGprId(phiXloc);
+  if (((dg >= 0n) && (dg === hg) && (pg >= 0n))) {
+    return xaBeX64Emit([29n, dg, pg], st);
+  } else if (((dg >= 0n) && (dg === hg))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(phiXloc, 11n, __th_1);
+    return xaBeX64Emit([29n, dg, 11n], __th_2);
+  } else if (((dg >= 0n) && (dg === pg) && (hg >= 0n))) {
+    return xaBeX64Emit([29n, dg, hg], st);
+  } else if (((dg >= 0n) && (dg === pg))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(hiXloc, 11n, __th_1);
+    return xaBeX64Emit([29n, dg, 11n], __th_2);
+  } else if (((dg >= 0n) && (pg >= 0n))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(hiXloc, dg, __th_1);
+    return xaBeX64Emit([29n, dg, pg], __th_2);
+  } else if ((dg >= 0n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(hiXloc, dg, __th_1);
+    const __th_3 = xaBeX64LoadGpr(phiXloc, 11n, __th_2);
+    return xaBeX64Emit([29n, dg, 11n], __th_3);
+  } else if ((pg >= 0n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(hiXloc, 11n, __th_1);
+    const __th_3 = xaBeX64Emit([29n, 11n, pg], __th_2);
+    return xaBeX64StoreGpr(h2Xloc, 11n, __th_3);
+  } else if ((hg >= 0n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadGpr(phiXloc, 11n, __th_1);
+    const __th_3 = xaBeX64Emit([29n, 11n, hg], __th_2);
+    return xaBeX64StoreGpr(h2Xloc, 11n, __th_3);
+  } else {
+    return null;
+  }
+}
+
+/** True when `xloc` is a resolved GPR or i32-displacement rbp-relative memory slot (mov-only, preserves RFLAGS). */
+// local
+function xaBeX64AddcXlocOkP(xloc: unknown): unknown {
+  return (
+    pairp(xloc)
+      ? (
+        al_eq(head(xloc), sym("gpr"))
+          ? true
+          : (al_eq(head(xloc), sym("mem")) ? xaBeX64I32Fits(tail(xloc)) : null)
+      )
+      : null
+  );
+}
+
+/**
+ * Fuse the 4-instruction 128-bit carry-add idiom (`l.add.c` + `l.zext` + `l.add hi phi` + `l.add h1 cz`) at `i..i+3`
+ * into `add` + `adc` directly on CF without `setb`/`movzx`/`and`. Returns updated state or nil.
+ */
+export function xaBeX64TryAddcAdc(insts: unknown, i: unknown, n: unknown, ctx: unknown, st: unknown): unknown {
+  if ((al_wrap((i + 3n)) >= n)) {
+    return null;
+  } else {
+    const ins0 = xaAirVInstAt(insts, i);
+    const ins1 = xaAirVInstAt(insts, al_wrap((i + 1n)));
+    const ins2 = xaAirVInstAt(insts, al_wrap((i + 2n)));
+    const ins3 = xaAirVInstAt(insts, al_wrap((i + 3n)));
+    if ((!(al_equal(al_str(xaAirInstOp(ins0)), "l.add.c") &&
+      al_equal(al_str(xaAirInstOp(ins1)), "l.zext") &&
+      al_equal(al_str(xaAirInstOp(ins2)), "l.add") &&
+      al_equal(al_str(xaAirInstOp(ins3)), "l.add")))) {
+      return null;
+    } else {
+      const d0s = xaAirInstDsts(ins0);
+      const d1s = xaAirInstDsts(ins1);
+      const d2s = xaAirInstDsts(ins2);
+      const d3s = xaAirInstDsts(ins3);
+      const a0s = xaAirInstArgs(ins0);
+      const a1s = xaAirInstArgs(ins1);
+      const a2s = xaAirInstArgs(ins2);
+      const a3s = xaAirInstArgs(ins3);
+      if ((!(pairp(d0s) &&
+        pairp(tail(d0s)) &&
+        (tail(tail(d0s)) === null) &&
+        pairp(d1s) &&
+        (tail(d1s) === null) &&
+        pairp(d2s) &&
+        (tail(d2s) === null) &&
+        pairp(d3s) &&
+        (tail(d3s) === null) &&
+        al_equal(al_str(xaAirVDstType(nth(0n, d0s))), "i64") &&
+        al_equal(al_str(xaAirVDstType(nth(0n, d1s))), "i64") &&
+        al_equal(al_str(xaAirVDstType(nth(0n, d2s))), "i64") &&
+        al_equal(al_str(xaAirVDstType(nth(0n, d3s))), "i64") &&
+        (xaListLen(a0s) === 2n) &&
+        (xaListLen(a1s) === 2n) &&
+        (xaListLen(a2s) === 2n) &&
+        (xaListLen(a3s) === 2n)))) {
+        return null;
+      } else {
+        const sn = xaAirVDstName(nth(0n, d0s));
+        const cfn = xaAirVDstName(nth(1n, d0s));
+        const czn = xaAirVDstName(nth(0n, d1s));
+        const h1n = xaAirVDstName(nth(0n, d2s));
+        const h2n = xaAirVDstName(nth(0n, d3s));
+        const uc = al_at(ctx, 8n);
+        const hi = nth(0n, a2s);
+        const phi = nth(1n, a2s);
+        const u30 = nth(0n, a3s);
+        const u31 = nth(1n, a3s);
+        if ((!(al_eq(xaAirVOpTag(nth(1n, a1s)), sym("var")) &&
+          al_equal(xaAirVOpArg1(nth(1n, a1s)), cfn) &&
+          (xaBeX64UseCnt(uc, cfn) === 1n) &&
+          (xaBeX64UseCnt(uc, h1n) === 1n) &&
+          (xaBeX64UseCnt(uc, czn) === 1n) &&
+          al_eq(xaAirVOpTag(hi), sym("var")) &&
+          al_eq(xaAirVOpTag(phi), sym("var")) &&
+          (!(al_equal(xaAirVOpArg1(hi), sn))) &&
+          (!(al_equal(xaAirVOpArg1(phi), sn))) &&
+          (!(al_equal(xaAirVOpArg1(hi), czn))) &&
+          (!(al_equal(xaAirVOpArg1(phi), czn))) &&
+          ((al_eq(xaAirVOpTag(u30), sym("var")) &&
+              al_equal(xaAirVOpArg1(u30), h1n) &&
+              al_eq(xaAirVOpTag(u31), sym("var")) &&
+              al_equal(xaAirVOpArg1(u31), czn)) ||
+            (al_eq(xaAirVOpTag(u30), sym("var")) &&
+              al_equal(xaAirVOpArg1(u30), czn) &&
+              al_eq(xaAirVOpTag(u31), sym("var")) &&
+              al_equal(xaAirVOpArg1(u31), h1n)))))) {
+          return null;
+        } else {
+          const dataMap = al_at(ctx, 1n);
+          const locMap = al_at(ctx, 2n);
+          const vmap = al_at(ctx, 3n);
+          const fr = al_at(ctx, 4n);
+          const sXloc = xaBeX64VregLoc(sn, locMap, vmap, fr);
+          const hiXloc = xaBeX64VregLoc(xaAirVOpArg1(hi), locMap, vmap, fr);
+          const phiXloc = xaBeX64VregLoc(xaAirVOpArg1(phi), locMap, vmap, fr);
+          const h2Xloc = xaBeX64VregLoc(h2n, locMap, vmap, fr);
+          const dg = xaBeX64OpGprId(sXloc);
+          const hg = xaBeX64OpGprId(hiXloc);
+          const pg = xaBeX64OpGprId(phiXloc);
+          const dg2 = xaBeX64OpGprId(h2Xloc);
+          if (((!al_truthy(xaBeX64AddcXlocOkP(sXloc))) ||
+            (!al_truthy(xaBeX64AddcXlocOkP(hiXloc))) ||
+            (!al_truthy(xaBeX64AddcXlocOkP(phiXloc))) ||
+            (!al_truthy(xaBeX64AddcXlocOkP(h2Xloc))) ||
+            al_equal(sXloc, hiXloc) ||
+            al_equal(sXloc, phiXloc) ||
+            ((dg2 < 0n) && (hg < 0n) && (pg < 0n)))) {
+            return null;
+          } else {
+            const opA0 = nth(0n, a0s);
+            const opB0 = nth(1n, a0s);
+            const ag = (
+              al_eq(xaAirVOpTag(opA0), sym("var"))
+                ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opA0), locMap, vmap, fr))
+                : -1n
+            );
+            const bg = (
+              al_eq(xaAirVOpTag(opB0), sym("var"))
+                ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opB0), locMap, vmap, fr))
+                : -1n
+            );
+            const sw = (al_bool((dg >= 0n)) && (al_bool((bg === dg)) && al_bool((!(ag === dg)))));
+            const st1 = xaBeX64EmitAluOvfCore(
+              23n,
+              "b",
+              sXloc,
+              null,
+              null,
+              (al_truthy(sw) ? opB0 : opA0),
+              (al_truthy(sw) ? opA0 : opB0),
+              locMap,
+              vmap,
+              fr,
+              dataMap,
+              st
+            );
+            return xaBeX64EmitAdcPair(h2Xloc, hiXloc, phiXloc, st1);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Straight-line GPR liveness proof supporting `add`/`sub`/`adc`/`sbb`/`and`/`or`/`xor`/`imul` and unreferenced labels. */
+// local
+function xaBeX64PeepDeadRrP(d: unknown, xs: unknown, refM: unknown, fuel: bigint): unknown {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      if (((!(refM === null)) && (!(head(refM).has(nth(1n, ins)))))) {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, fuel);
+      } else {
+        return null;
+      }
+    } else if (((op === 51n) || (op === 191n))) {
+      return xaBeX64PeepDeadRrP(d, tail(xs), refM, fuel);
+    } else if ((op === 21n)) {
+      return xaBeX64PeepDeadAtRetP(d);
+    } else if ((op === 4n)) {
+      if ((head(tail(ins)) === d)) {
+        return true;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === nth(2n, ins)))) {
+      if ((head(tail(ins)) === d)) {
+        return true;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if (((op === 1n) ||
+      (op === 2n) ||
+      (op === 14n) ||
+      (op === 38n) ||
+      (op === 135n) ||
+      (op === 143n) ||
+      (op === 245n))) {
+      if (((head(tail(ins)) === d) && (!(nth(2n, ins) === d)))) {
+        return true;
+      } else if ((nth(2n, ins) === d)) {
+        return null;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if (((op === 40n) ||
+      (op === 42n) ||
+      (op === 44n) ||
+      (op === 148n) ||
+      (op === 187n) ||
+      (op === 246n) ||
+      (op === 247n))) {
+      if (((head(tail(ins)) === d) && (!(nth(2n, ins) === d)) && (!(nth(3n, ins) === d)))) {
+        return true;
+      } else if (((nth(2n, ins) === d) || (nth(3n, ins) === d))) {
+        return null;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if (((op === 22n) ||
+      (op === 23n) ||
+      (op === 24n) ||
+      (op === 25n) ||
+      (op === 26n) ||
+      (op === 27n) ||
+      (op === 28n) ||
+      (op === 29n) ||
+      (op === 30n) ||
+      (op === 37n))) {
+      if (((head(tail(ins)) === d) || (nth(2n, ins) === d))) {
+        return null;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if (((op === 10n) ||
+      (op === 11n) ||
+      (op === 12n) ||
+      (op === 13n) ||
+      (op === 31n) ||
+      (op === 32n) ||
+      (op === 33n) ||
+      (op === 34n) ||
+      (op === 35n) ||
+      (op === 36n))) {
+      if (((head(tail(ins)) === d) || (!(numberp(nth(2n, ins)))))) {
+        return null;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else if (((op === 39n) || (op === 136n) || (op === 144n) || (op === 3n))) {
+      if (((head(tail(ins)) === d) || (nth(3n, ins) === d))) {
+        return null;
+      } else {
+        return xaBeX64PeepDeadRrP(d, tail(xs), refM, al_wrap((fuel - 1n)));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Fold `(1 tmp dst) (1 dst src) (23/25/26/27/37 dst tmp)` -> `(op dst src)` when `tmp` is dead after the ALU op
+ * (exact value and RFLAGS identity by commutativity of add/or/and/xor/imul). Returns rewritten instruction or nil.
+ */
+export function xaBeX64PeepTryCommSwap(tmp: unknown, dst: unknown, r1: unknown, refM: unknown): unknown {
+  if (((tmp === 4n) ||
+    (tmp === 5n) ||
+    (dst === 4n) ||
+    (dst === 5n) ||
+    (tmp === dst) ||
+    (!pairp(r1)) ||
+    (!pairp(tail(r1))))) {
+    return null;
+  } else {
+    const i1 = head(r1);
+    const i2 = head(tail(r1));
+    if (((head(i1) === 1n) &&
+      (head(tail(i1)) === dst) &&
+      al_truthy((() => {
+        const src = nth(2n, i1);
+        return (al_bool((!(src === dst))) && al_bool((!(src === tmp))));
+      })()) &&
+      al_truthy((() => {
+        const op2 = head(i2);
+        return (
+          al_bool((op2 === 23n)) ||
+          (
+            al_bool((op2 === 25n)) ||
+            (al_bool((op2 === 26n)) || (al_bool((op2 === 27n)) || al_bool((op2 === 37n))))
+          )
+        );
+      })()) &&
+      (head(tail(i2)) === dst) &&
+      (nth(2n, i2) === tmp) &&
+      al_truthy(xaBeX64PeepDeadRrP(tmp, tail(tail(r1)), refM, 12n)))) {
+      return [head(i2), dst, nth(2n, i1)];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when conditional-jump code `cc` reads only SF or ZF (never OF or CF), matching `add`/`sub` identically to `test r, r`. */
+// local
+function xaBeX64PpSfZfCcP(cc: unknown): unknown {
+  return (al_equal(cc, "s") || (al_equal(cc, "ns") || (al_equal(cc, "e") || al_equal(cc, "ne"))));
+}
+
+/** Like `xa-be-x64-pp-flags-dead-p`, also counting `mul`/`imul` (`63`/`64`) as flag-clobbering and following `jmp` (`7`). */
+// local
+function xaBeX64PpFlagsDeadJmpP(xs: unknown, ltM: unknown, fuel: bigint): unknown {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 63n) || (op === 64n))) {
+      return true;
+    } else if ((op === 7n)) {
+      return xaBeX64PpFlagsDeadJmpP((ltM.get(head(tail(ins))) ?? null), ltM, al_wrap((fuel - 1n)));
+    } else if (al_truthy(xaBeX64PpFlagsDeadP([ins], 2n))) {
+      return true;
+    } else if (((op === 0n) ||
+      (op === 1n) ||
+      (op === 2n) ||
+      (op === 3n) ||
+      (op === 4n) ||
+      (op === 14n) ||
+      (op === 38n) ||
+      (op === 39n) ||
+      (op === 51n) ||
+      (op === 186n) ||
+      (op === 191n) ||
+      (op === 148n))) {
+      return xaBeX64PpFlagsDeadJmpP(tail(xs), ltM, al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fuse `(lea/add/sub d d k) (test d d) (jcc s|ns|e|ne tgt)` into `(add/sub d k) (jcc tgt)` when flags die after `jcc`. */
+// local
+function xaBeX64PpAddJccLoop(xs: unknown, ltM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((((op === 11n) ||
+        (op === 12n) ||
+        ((op === 14n) &&
+          (head(tail(ins)) === nth(2n, ins)) &&
+          (!(nth(3n, ins) === 0n)) &&
+          al_truthy(xaBeX64I32Fits(nth(3n, ins))))) &&
+      al_truthy((() => {
+        const d = head(tail(ins));
+        return (
+          (!(d === 4n))
+            ? (
+              (!(d === 5n))
+                ? (
+                  pairp(r1)
+                    ? (
+                      pairp(tail(r1))
+                        ? (() => {
+                          const i1 = head(r1);
+                          const i2 = head(tail(r1));
+                          return (
+                            (head(i1) === 28n)
+                              ? (
+                                (head(tail(i1)) === d)
+                                  ? (
+                                    (nth(2n, i1) === d)
+                                      ? (
+                                        ((head(i2) === 5n) || (head(i2) === 6n))
+                                          ? (
+                                            al_truthy(xaBeX64PpSfZfCcP(head(tail(i2))))
+                                              ? (
+                                                al_truthy(xaBeX64PpFlagsDeadJmpP(tail(tail(r1)), ltM, 16n))
+                                                  ? xaBeX64PpFlagsDeadJmpP((ltM.get(nth(2n, i2)) ?? null), ltM, 16n)
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          );
+                        })()
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()))) {
+      const d = head(tail(ins));
+      const nins = ((op === 14n) ? [11n, d, nth(3n, ins)] : ins);
+      return xaBeX64PpAddJccLoop(tail(tail(r1)), ltM, cons(head(tail(r1)), cons(nins, acc)));
+    } else {
+      return xaBeX64PpAddJccLoop(r1, ltM, cons(ins, acc));
+    }
+  }
+}
+
+/** Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir`. */
+export function xaBeX64PpAddJccPass(ir: unknown): unknown {
+  if ((ir === null)) {
+    return ir;
+  } else {
+    return xaBeX64PpAddJccLoop(ir, xaBeX64PpLblTails(ir, new Map()), null);
   }
 }
 

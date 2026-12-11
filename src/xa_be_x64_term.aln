@@ -1971,7 +1971,7 @@
                      (lo-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name lo-d) loc-map vmap fr))
                      (hi-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name hi-d) loc-map vmap fr)))
                 (if (equal lo-xloc hi-xloc)
-                  nil
+                  (error "xa-be-x64-try-mul-mulh: fused lo/hi share location")
                   (let ((mul-op (if (equal (if fwd-p op1 op0) "l.umulh") 63 64)))
                     (xa-be-x64-emit-mul-wide mul-op x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st)))))))))))
 
@@ -2025,12 +2025,14 @@
            (ins1 (if has-next (xa-air-v-inst-at insts (fx+ i 1)) nil))
            (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil))
            (rot (if (and has-next (fx= c0 108) (fx= c2 115)) (xa-be-x64-try-rotate insts i n air-fn ctx st) nil))
+           (adc (if (and has-next (fx= c0 108) (fx= c2 97) (equal opstr "l.add.c")) (xa-be-x64-try-addc-adc insts i n ctx st) nil))
            (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil))
            (ts-st (if (and has-next (fx= c0 108) (fx= c2 116)) (xa-be-x64-try-trunc-store ins ins1 ctx st) nil)))
       (cond
         ((eq rmw 'skip) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st))
         ((not (null rmw)) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx (xa-be-x64-emit-rmw rmw ctx st)))
         ((not (null rot)) (xa-be-x64-lower-blk-insts insts (fx+ i 3) n bstart air-fn ctx rot))
+        ((not (null adc)) (xa-be-x64-lower-blk-insts insts (fx+ i 4) n bstart air-fn ctx adc))
         ((not (null vfused)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx vfused))
         ((not (null ts-st)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx ts-st))
         ((not (null lek))
@@ -2046,8 +2048,8 @@
                          (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st))))
            (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx st1)))
         (t
-         (let ((mm-st (if (and has-next (fx= c0 108) (or (fx= c2 109) (fx= c2 117)))
-                        (xa-be-x64-try-mul-mulh ins ins1 ctx st)
+         (let ((mm-st (if (and (fx< (fx+ i 1) n) (fx= c0 108) (or (fx= c2 109) (fx= c2 117)))
+                        (xa-be-x64-try-mul-mulh ins (xa-air-v-inst-at insts (fx+ i 1)) ctx st)
                         nil)))
            (if (not (null mm-st))
              (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx mm-st)
