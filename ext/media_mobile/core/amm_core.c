@@ -490,9 +490,12 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
                                              (int64_t)req->w, (int64_t)req->h,
                                              req->limits_wire, &req->alloc_ctx, req->meta_wire,
                                              req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
 #endif
