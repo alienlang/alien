@@ -539,13 +539,27 @@
          (glen (u8-vec-u16-at o-good 510))
          ;; Zero out fw_id at off+4 (radios end at 13+66=79, nf at 79..81, fw row at 81, fw_id at 85)
          ((o-fw0 !u8-vec) (u8-vec-set-u32 (u8-vec-copy (u8-vec-make glen 0) 0 o-good 0 glen) 85 0))
+         ;; R416-1: canonical v2 with default top-level header + non-default wlan_ext (standalone IPv4 OWE) must round-trip!
+         (p-owe4 (wlp2/make-wlpolicyv2 b0 0 1 0 0 0 0
+                   (list (wlp2/make-wlradioext 0 0) (wlp2/make-wlradioext 1 0))
+                   nil (list (wlp2/make-wlanprofext 0 0 1 0))))
+         ((o-owe4 !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-owe4 (u8-vec-make 520 0)))
+         (owe4-len (u8-vec-u16-at o-owe4 510))
+         ;; R416-2: hostile WlRadioExt(0, 65536) and WlanProfExt(0, 259, 257, 65537) must fail closed (0)!
+         (p-badext (wlp2/make-wlpolicyv2 b0 12 1 1 2 10 20
+                     (list (wlp2/make-wlradioext 0 65536) (wlp2/make-wlradioext 1 0))
+                     nil (list (wlp2/make-wlanprofext 0 259 257 65537))))
+         ((o-badext !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-badext (u8-vec-make 520 0)))
          (ok (chk (and (fx= (u8-vec-u16-at o-rfk 510) 0)
                        (fx= (u8-vec-u16-at o-cls 510) 0)
                        (fx= (u8-vec-u16-at o-v4f 510) 0)
                        (fx= (u8-vec-u16-at o-def 510) 0)
                        (fx= (wlp2/os-wl-policy-v2-validate-wire-buf o-fw0 glen) 0)
+                       (fx> owe4-len 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf o-owe4 owe4-len) owe4-len)
+                       (fx= (u8-vec-u16-at o-badext 510) 0)
                        (fx> (len (wlp1/wlanprofrow-ssid w0)) 0) (fx> (len (wlp1/wwanapnrow-apn ww0)) 0))
-                  "R390+M1/M2/M9 hostile rfkill=256, dev-class=65557, v4-flags=260, default v2 & fw_id=0 fail closed" ok)))
+                  "R390+R416 hostile scalar widths, default v2, fw_id=0 & standalone IPv4 OWE v2 tail parity OK" ok)))
     ok))
 
 ;; CLI entrypoint for Wave awl-v4-0 verification gate.

@@ -139383,7 +139383,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (pure-p (equal (xa-air-fn-caps fn) 0))
            (max-insts
              (cond
-               (pure-p (if (fx> nrets 1) 64 360))
+               (pure-p (if (fx> nrets 1) 64 720))
                ((fx> nrets 1) 160)
                (t 180))))
       (cond
@@ -139399,7 +139399,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk1 nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (if pure-p (fx<= nb (if (fx> nrets 1) 12 180)) (fx<= nb (if (fx> nrets 1) 28 36))))
+              (if pure-p (fx<= nb (if (fx> nrets 1) 12 360)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -150807,6 +150807,14 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           ((pairp zb)
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m
              (put not-b1-m d0 (car zb)) def-m subst ext1 tmp-id acc-keep nchg-keep))
+          ((and (not (null sel-op))
+                (or (eq (car sel-op) 'const-nil) (eq (car sel-op) 'const-non-nil) (eq (car sel-op) 'const-fix)))
+           (let* ((is-nil-val (eq (car sel-op) 'const-nil))
+                  (truth (eq (equal opstr "l.eq") is-nil-val))
+                  (nins (xa-air-opt-l-b1-fold-inst dsts isrc attrs truth)))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m
+               (put cb1-m d0 (if truth 'true 'false)) not-b1-m def-m subst ext1 tmp-id
+               (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
           ((and (not (null sel-op)) (eq (car sel-op) 'select-bool)
                 (eq (xa-air-v-op-tag (nth 1 sel-op)) 'var))
            (let* ((flag-op (nth 1 sel-op))
@@ -153376,12 +153384,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m))))
 
 ;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
-;; values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+;; values, and also true for immediate scalar constants (`fix`, `nil` tag 7, or `symbol` such as `t`) provided `pname`
+;; is not in `mut-m`.
 (def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
   (if (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks))
     t
-    (and (xa-air-opt-tags-has-p (nth 2 ve) "fix")
-         (not (has mut-m pname)))))
+    (and (not (has mut-m pname))
+         (let ((vf (nth 2 ve)))
+           (or (xa-air-opt-tags-has-p vf "fix")
+               (let ((tf (xa-air-v-get-fact vf "tag")))
+                 (and (pairp tf) (equal (cdr tf) 7)))
+               (let ((kf (xa-air-v-get-fact vf "kind")))
+                 (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))))
 
 ;;; =====================================================================
 ;;; Wave 3 Compiler-Gap Closure Passes:
@@ -154623,6 +154637,27 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                 fn)
               acc)))))
 
+;; Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
+;; after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
+(def xa-air-opt-l-sc-sr-cascade (blks blkidx valtbl rr has-hnd has-hcase chg rem)
+  (if (or (fx<= rem 0) (fx<= (vec-len blks) 1))
+    (list blks blkidx chg rr)
+    (let* ((vr0 (xa-air-opt-rebuild-vt-loop blks 0 (vec-len blks) (map) nil 0))
+           (vt0 (if (null vr0) valtbl (nth 0 vr0)))
+           (sr (xa-air-opt-l-sr-with-rpo-opt blks vt0 blkidx has-hnd))
+           (sr-blks (nth 0 sr))
+           (sr-chg (nth 1 sr)))
+      (if (not sr-chg)
+        (list blks blkidx chg rr)
+        (let* ((tr (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase))
+               (sc (xa-air-opt-l-simp-cfg-core (car tr) blks blkidx vt0 nil (or has-hnd has-hcase) has-hcase))
+               (sc-blks (nth 0 sc))
+               (sc-bi (nth 1 sc))
+               (sc-chg (nth 2 sc))
+               (sc-rr (nth 3 sc)))
+          (if (or (cdr tr) sc-chg)
+            (xa-air-opt-l-sc-sr-cascade sc-blks sc-bi vt0 sc-rr has-hnd has-hcase t (fx- rem 1))
+            (list sc-blks sc-bi t sc-rr)))))))
 
 ;;; xa_air_opt_licm.aln -- AIR-L natural-loop loop-invariant code motion (Stage-0 pure ALIEN Lisp)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
@@ -178183,15 +178218,21 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                     valtbl1))
          (tr0 (if (or (cdr sp) (cdr sp2) (cdr sp3)) (xa-air-opt-l-jump-thread-core-opt sp-blks2 has-hcase) (cons sp-blks2 nil)))
          (rr1 (if (or (cdr sp) (cdr sp2) (cdr sp3)) nil rr0))
-         (sc (if (fx<= sp2-nb 1)
-               (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core (car tr0) blocks0 blkidx2 valtbl2 rr1 (or has-hnd has-hcase) has-hcase)))
+         (sc0 (if (fx<= sp2-nb 1)
+                (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
+                (xa-air-opt-l-simp-cfg-core (car tr0) blocks0 blkidx2 valtbl2 rr1 (or has-hnd has-hcase) has-hcase)))
+         (o2-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
+         (sc (if (and o2-p (nth 2 sc0) (fx> (vec-len (nth 0 sc0)) 1))
+               (xa-air-opt-l-sc-sr-cascade (nth 0 sc0) (nth 1 sc0) valtbl2 (nth 3 sc0) has-hnd has-hcase t 6)
+               sc0))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
          (sc-rr (nth 3 sc))
-         (o2-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
-         (gv (xa-air-opt-gvn-jt-v sc-blks sc-blkidx sc-rr nil valtbl2 has-hnd has-hcase o2-p))
+         (valtbl3 (if (eq sc sc0) valtbl2
+                    (let ((vr3 (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0)))
+                      (if (null vr3) valtbl2 (nth 0 vr3)))))
+         (gv (xa-air-opt-gvn-jt-v sc-blks sc-blkidx sc-rr nil valtbl3 has-hnd has-hcase o2-p))
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
          (fd (xa-air-opt-l-fuse-diamonds-core (car tr1) sc-blkidx has-hnd has-hcase))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car fd) sc-blkidx (if (or (cdr tr1) (cdr fd)) nil (nth 3 gv))))

@@ -1729,7 +1729,7 @@
            (pure-p (equal (xa-air-fn-caps fn) 0))
            (max-insts
              (cond
-               (pure-p (if (fx> nrets 1) 64 360))
+               (pure-p (if (fx> nrets 1) 64 720))
                ((fx> nrets 1) 160)
                (t 180))))
       (cond
@@ -1745,7 +1745,7 @@
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk1 nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (if pure-p (fx<= nb (if (fx> nrets 1) 12 180)) (fx<= nb (if (fx> nrets 1) 28 36))))
+              (if pure-p (fx<= nb (if (fx> nrets 1) 12 360)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
