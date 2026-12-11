@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 109 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -354,6 +354,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -684,10 +691,16 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     }
   } else if (al_eq(kind, al_sym("alloc"))) {
     const auto sz = al_nth(int64_t{2}, op);
-    if ((sz >= int64_t{8}) && (sz <= int64_t{128}) && ((sz & int64_t{7}) == int64_t{0})) {
+    if (!(al_is_int(sz) &&
+      (!al_is_f64(sz)) &&
+      (sz > int64_t{0}) &&
+      (sz <= int64_t{4294967288LL}) &&
+      ((sz & int64_t{7}) == int64_t{0}))) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: invalid Win64 unwind alloc size: ", al_str(sz))));
+    } else if ((sz >= int64_t{8}) && (sz <= int64_t{128})) {
       const auto info = al_fx_sub(al_shr(sz, int64_t{3}), int64_t{1});
       return al_cons((off | al_shl((int64_t{2} | al_shl(info, int64_t{4})), int64_t{8})), slots_rev);
-    } else if ((sz > int64_t{128}) && (sz <= int64_t{524280}) && ((sz & int64_t{7}) == int64_t{0})) {
+    } else if (sz <= int64_t{524280}) {
       const auto s0 = (off | al_shl(int64_t{1}, int64_t{8}));
       const auto s1 = al_shr(sz, int64_t{3});
       return al_cons(s1, al_cons(s0, slots_rev));
@@ -700,15 +713,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else if (al_eq(kind, al_sym("save-xmm128"))) {
     const auto xmm = (al_nth(int64_t{2}, op) & int64_t{15});
     const auto disp = al_nth(int64_t{3}, op);
-    const auto scaled = al_shr(disp, int64_t{4});
-    if (scaled <= int64_t{65535}) {
-      const auto s0 = (off | al_shl((int64_t{8} | al_shl(xmm, int64_t{4})), int64_t{8}));
-      return al_cons(scaled, al_cons(s0, slots_rev));
+    if (!(al_is_int(disp) &&
+      (!al_is_f64(disp)) &&
+      (disp >= int64_t{0}) &&
+      (disp <= int64_t{4294967280LL}) &&
+      ((disp & int64_t{15}) == int64_t{0}))) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: ", al_str(disp))));
     } else {
-      const auto s0 = (off | al_shl((int64_t{9} | al_shl(xmm, int64_t{4})), int64_t{8}));
-      const auto s1 = (disp & int64_t{65535});
-      const auto s2 = (al_shr(disp, int64_t{16}) & int64_t{65535});
-      return al_cons(s2, al_cons(s1, al_cons(s0, slots_rev)));
+      const auto scaled = al_shr(disp, int64_t{4});
+      if (scaled <= int64_t{65535}) {
+        const auto s0 = (off | al_shl((int64_t{8} | al_shl(xmm, int64_t{4})), int64_t{8}));
+        return al_cons(scaled, al_cons(s0, slots_rev));
+      } else {
+        const auto s0 = (off | al_shl((int64_t{9} | al_shl(xmm, int64_t{4})), int64_t{8}));
+        const auto s1 = (disp & int64_t{65535});
+        const auto s2 = (al_shr(disp, int64_t{16}) & int64_t{65535});
+        return al_cons(s2, al_cons(s1, al_cons(s0, slots_rev)));
+      }
     }
   } else {
     return slots_rev;
@@ -947,6 +968,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
+// local
+[[nodiscard]] AlVal xa_obj_coff_chk_rel32(auto val, auto sname) {
+  if (al_is_int(val) &&
+    (!al_is_f64(val)) &&
+    (val >= int64_t{-2147483648}) &&
+    (val <= int64_t{2147483647})) {
+    return val;
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: 32-bit relocation addend out of range for ", al_cat(al_str(sname), al_cat(": ", al_str(val))))));
+  }
+}
+
 /// Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 [[nodiscard]] AlVal xa_obj_coff_proc_trelocs(auto trelocs, auto text_sz, auto local_m, auto ext_m, auto patch_m, auto acc) {
   if (al_is_null(trelocs)) {
@@ -971,7 +1005,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         if (al_is_null(sidx)) {
           throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined external symbol: ", sname)));
         } else {
-          const auto pm1 = al_if((!(addend == int64_t{0})), [&]() { return xa_obj_coff_patch_u32(patch_m, off, addend); }, [&]() { return patch_m; });
+          const auto a32 = xa_obj_coff_chk_rel32(addend, sname);
+          const auto pm1 = al_if((!(a32 == int64_t{0})), [&]() { return xa_obj_coff_patch_u32(patch_m, off, a32); }, [&]() { return patch_m; });
           return xa_obj_coff_proc_trelocs(
             al_tail(trelocs),
             text_sz,
@@ -987,7 +1022,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined local symbol: ", sname)));
         } else {
           const auto sidx = al_head(hit);
-          const auto inl = (al_tail(hit) + addend);
+          const auto inl = xa_obj_coff_chk_rel32((al_tail(hit) + addend), sname);
           const auto pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
           return xa_obj_coff_proc_trelocs(
             al_tail(trelocs),

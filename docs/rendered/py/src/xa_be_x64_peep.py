@@ -586,9 +586,10 @@ def xa_be_x64_peep_static_jcc(cc, last_flags, const_m):
         tag = head(lf)
         if ((al_eq(tag, sym("test-rr")) and al_num_eq(nth(1, lf), nth(2, lf))) or al_eq(tag, sym("logic"))):
             k = xa_be_x64_peep_al_get((tail(lf) if al_eq(tag, sym("logic")) else nth(1, lf)), const_m)
-            if (k is None):
+            k64 = ((k % 18446744073709551616) if numberp(k) else k)
+            if (k64 is None):
                 return None
-            elif al_equal(k, 0):
+            elif al_equal(k64, 0):
                 match cc:
                     case "e":
                         return sym("taken")
@@ -596,7 +597,7 @@ def xa_be_x64_peep_static_jcc(cc, last_flags, const_m):
                         return sym("not-taken")
                     case _:
                         return None
-            elif (al_eq(k, sym("nz")) or (numberp(k) and (not al_equal(k, 0)))):
+            elif (al_eq(k64, sym("nz")) or (numberp(k64) and (not al_equal(k64, 0)))):
                 match cc:
                     case "e":
                         return sym("not-taken")

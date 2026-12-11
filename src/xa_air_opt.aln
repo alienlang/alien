@@ -2798,3 +2798,125 @@
           (xa-air-opt-licm-st-check (xa-air-opt-licm-st-no-def-p m "sk_alias" "kn_0") "licm-sink-memo-alias-kept")
           (xa-air-opt-licm-st-check (xa-air-opt-licm-st-no-def-p m "sk_mfacts" "kn_0") "licm-sink-memo-fact-kept"))
         nil))))
+
+;; Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+(def xa-air-pwf-ro-rt-ok-p (rtn)
+  (and (stringp rtn)
+       (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
+           (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
+           (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
+           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
+           (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_i32_vec_len")
+           (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len"))))
+
+;; Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+(def xa-air-pwf-ro-scan-insts (insts i n cs)
+  (if (fx>= i n)
+    (cons t cs)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-pwf-op ins))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((and (xa-air-pwf-safe-op-p op) (not (equal op "l.store")) (not (equal op "l.storex")))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
+        ((and (equal op "call.rt") (pairp args) (xa-air-pwf-ro-rt-ok-p (xa-air-v-callee-name args)))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
+        ((and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n (cons (str (xa-air-v-op-arg1 (car args))) cs)))
+        (t (cons nil nil))))))
+
+;; Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+(def xa-air-pwf-ro-scan-blks (blocks b nb cs)
+  (if (fx>= b nb)
+    (cons t cs)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term))))
+      (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+        (cons nil nil)
+        (let ((ir (xa-air-pwf-ro-scan-insts (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk)) cs)))
+          (cond
+            ((not (car ir)) (cons nil nil))
+            ((or (equal top "jump") (equal top "br") (equal top "switch")
+                 (equal top "ret") (equal top "trap") (equal top "unreachable"))
+             (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cdr ir)))
+            ((and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+             (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cons (str (xa-air-v-op-arg1 (car targs))) (cdr ir))))
+            (t (cons nil nil))))))))
+
+;; Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+(def xa-air-pwf-ro-cands (fns acc)
+  (if (null fns)
+    acc
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (if (vecp blks) (vec-len blks) 0))
+           (ok0 (and (fx> nb 0) (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "acr-preempt"))))
+           (sr (if ok0 (xa-air-pwf-ro-scan-blks blks 0 nb nil) (cons nil nil))))
+      (xa-air-pwf-ro-cands (cdr fns)
+        (if (car sr) (put acc (str (xa-air-fn-name fn)) (cdr sr)) acc)))))
+
+;; True when every callee name in `cs` is present in candidate map `m`.
+(def xa-air-pwf-ro-cs-in-p (cs m)
+  (cond ((null cs) t) ((not (has m (car cs))) nil) (t (xa-air-pwf-ro-cs-in-p (cdr cs) m))))
+
+;; Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+(def xa-air-pwf-ro-prune (ks m chg)
+  (if (null ks)
+    (cons m chg)
+    (let ((nm (car ks)))
+      (if (xa-air-pwf-ro-cs-in-p (get m nm) m)
+        (xa-air-pwf-ro-prune (cdr ks) m chg)
+        (xa-air-pwf-ro-prune (cdr ks) (del m nm) t)))))
+
+;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+(def xa-air-pwf-ro-fns-gfp (fns)
+  (xa-air-pwf-ro-gfp-loop (xa-air-pwf-ro-cands fns (map)) 16))
+
+;; Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+(def xa-air-pwf-ro-gfp-loop (m rounds)
+  (if (fx<= rounds 0)
+    (map)
+    (let ((pr (xa-air-pwf-ro-prune (map-keys m) m nil)))
+      (if (cdr pr) (xa-air-pwf-ro-gfp-loop (car pr) (fx- rounds 1)) (car pr)))))
+
+;; Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+(def xa-air-ptw-mark-cargs (cplist cargs vps used)
+  (if (null cplist)
+    used
+    (let* ((ca (nth (car (car cplist)) cargs))
+           (cv (if (null ca) nil (xa-air-pwf-var ca))))
+      (xa-air-ptw-mark-cargs (cdr cplist) cargs vps
+        (xa-air-ptw-mark-vp vps cv used)))))
+
+;; Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+(def xa-air-ptw-mark-vp (vps cv used)
+  (cond
+    ((or (null vps) (null cv)) used)
+    ((equal (cdr (car vps)) cv) (put used (car (car vps)) t))
+    (t (xa-air-ptw-mark-vp (cdr vps) cv used))))
+
+;; Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+(def xa-air-ptw-caller-used (cs cands vps used)
+  (if (null cs)
+    used
+    (let* ((c (car cs))
+           (cr (get cands (car (cdr c)))))
+      (xa-air-ptw-caller-used (cdr cs) cands vps
+        (if (null cr) used (xa-air-ptw-mark-cargs (vec-ref cr 1) (cdr (cdr c)) vps used))))))
+
+;; Filter `vps` in original parameter order to entries whose index is present in `used`.
+(def xa-air-ptw-filter-vps (vps used acc)
+  (if (null vps)
+    (reverse acc)
+    (xa-air-ptw-filter-vps (cdr vps) used
+      (if (has used (car (car vps))) (cons (car vps) acc) acc))))
+
+;; Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+(def xa-air-ptw-infer-caller-pl (cs cands vps pl0 sites nnp)
+  (if (or (pairp sites) (not (pairp (cdr vps))))
+    (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)
+    (let ((sub (xa-air-ptw-filter-vps vps (xa-air-ptw-caller-used cs cands vps (map)) nil)))
+      (if (pairp sub) sub
+        (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))))

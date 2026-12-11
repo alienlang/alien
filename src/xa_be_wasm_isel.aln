@@ -918,6 +918,7 @@
          (zm (xa-be-wasm-zmask dt))
          (a1 (cond
                ((and (equal kind "shr") (not (null zm))) (cons 131 (xa-obj-wasm-i64-const zm (car r0))))
+               ((and (equal kind "sar") (not (null zm))) (xa-be-wasm-wrap dt (car r0)))
                (t (car r0))))
          (r1 (xa-be-wasm-op (nth 1 args) 126 nil fx (cdr r0) a1))
          (opc (cond ((equal kind "shl") 134) ((equal kind "shr") 136) (t 135))))

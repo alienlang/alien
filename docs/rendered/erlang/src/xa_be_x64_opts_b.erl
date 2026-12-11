@@ -5196,6 +5196,7 @@ xa_be_x64_pp_raw_loop(Xs, LtM, Align32P, SingleRetP, Acc) ->
                                                         false -> case ((Op =:= 4) andalso
                                                             is_number(al_nth(2, Ins)) andalso
                                                             (al_nth(2, Ins) > 0) andalso
+                                                            (al_nth(2, Ins) =< 9223372036854775807) andalso
                                                             (is_list(R1) andalso R1 =/= []) andalso
                                                             (al_car(al_car(R1)) =:= 28) andalso
                                                             (al_car(al_cdr(al_car(R1))) =:= al_car(al_cdr(Ins))) andalso
