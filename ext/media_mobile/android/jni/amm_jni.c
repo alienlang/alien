@@ -39,7 +39,10 @@ static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
         buf[10] = (char)('0' + (code >= 0 && code <= 9 ? code : 8));
         buf[11] = ':';
         buf[12] = ' ';
-        memcpy(buf + 13, msg, mlen);
+        for (size_t i = 0u; i < mlen; ++i) {
+            unsigned char c = (unsigned char)msg[i];
+            buf[13u + i] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : '?';
+        }
         buf[13u + mlen] = '\0';
     } else {
         memcpy(buf, "amm_error=0", 12u);
@@ -81,6 +84,9 @@ static void amm_jni_throw_copy_err(JNIEnv *env, AmmError copy_err) {
 static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len, AmmError *out_err) {
     *out_len = 0u;
     *out_err = AMM_OK;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     if (arr == NULL) {
         *out_err = AMM_ERR_INVALID_ARG;
         return NULL;
@@ -112,8 +118,15 @@ static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len, Am
 }
 
 static jbyteArray amm_jni_copy_out(JNIEnv *env, const uint8_t *src, size_t len) {
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     if (len > (size_t)INT32_MAX) {
         amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: output exceeds JVM array limit");
+        return NULL;
+    }
+    if (len > 0u && src == NULL) {
+        amm_jni_throw(env, AMM_ERR_TRAPPED, "amm_jni: null output buffer with nonzero length");
         return NULL;
     }
     jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
@@ -147,6 +160,9 @@ Java_dev_alien_media_AlienMedia_nativeAbiVersion(JNIEnv *env, jclass cls) {
 JNIEXPORT jint JNICALL
 Java_dev_alien_media_AlienMedia_nativeExifOrientation(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return 1;
+    }
     size_t in_len = 0u;
     AmmError copy_err = AMM_OK;
     uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
@@ -168,6 +184,9 @@ JNIEXPORT jbyteArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray data,
                                              jboolean autoOrient, jintArray outMeta6) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     if (outMeta6 == NULL) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
@@ -199,7 +218,14 @@ Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray
         amm_jni_throw(env, rc, NULL);
         return NULL;
     }
+    if (img.width > (uint32_t)INT32_MAX || img.height > (uint32_t)INT32_MAX ||
+        img.pixel_format > (uint32_t)INT32_MAX) {
+        amm_image_free(&img);
+        amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: decoded metadata exceeds signed jint range");
+        return NULL;
+    }
 
+    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
     jint meta[6];
     meta[0] = (jint)img.width;
     meta[1] = (jint)img.height;
@@ -207,14 +233,15 @@ Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray
     meta[3] = (jint)img.pixel_format;
     meta[4] = (jint)img.orientation;
     meta[5] = (jint)img.orientation_applied;
-    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
-    if ((*env)->ExceptionCheck(env)) {
-        amm_image_free(&img);
+    amm_image_free(&img);
+    if (out == NULL) {
         return NULL;
     }
-
-    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
-    amm_image_free(&img);
+    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, out);
+        return NULL;
+    }
     return out;
 }
 
@@ -222,6 +249,9 @@ JNIEXPORT jbyteArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray pixels,
                                              jint w, jint h, jint pixFmt, jint dstFmt, jint quality) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
 #if AMM_PROFILE < 1
     (void)pixels;
     (void)w;
@@ -235,8 +265,13 @@ Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray
     amm_jni_throw(env, rc, NULL);
     return NULL;
 #else
-    if (w <= 0 || h <= 0 || quality < 0 || quality > 100) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid encode dimensions or quality");
+    if (dstFmt < (jint)AMM_FMT_PNG || dstFmt > (jint)AMM_FMT_JPEG) {
+        amm_jni_throw(env, AMM_ERR_UNSUPPORTED_FORMAT, "amm_jni: unsupported destination container format");
+        return NULL;
+    }
+    if (pixFmt < (jint)AMM_PIX_GRAY8 || pixFmt > (jint)AMM_PIX_RGBA8 ||
+        w <= 0 || h <= 0 || quality < 0 || quality > 100) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid encode dimensions, pixel format, or quality");
         return NULL;
     }
     size_t pix_len = 0u;
@@ -267,6 +302,9 @@ JNIEXPORT void JNICALL
 Java_dev_alien_media_AlienMedia_nativeProbe(JNIEnv *env, jclass cls, jbyteArray data,
                                             jintArray outProbe8) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return;
+    }
     if (outProbe8 == NULL) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outProbe8 must have length >= 8");
         return;
@@ -303,6 +341,11 @@ Java_dev_alien_media_AlienMedia_nativeProbe(JNIEnv *env, jclass cls, jbyteArray 
         amm_jni_throw(env, rc, NULL);
         return;
     }
+    if (pr.format > (uint32_t)INT32_MAX || pr.width > (uint32_t)INT32_MAX ||
+        pr.height > (uint32_t)INT32_MAX) {
+        amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: probe dimensions exceed signed jint range");
+        return;
+    }
 
     jint fields[8];
     fields[0] = (jint)pr.format;
@@ -323,6 +366,9 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
                                                    jint x, jint y, jint w, jint h,
                                                    jintArray outMeta6) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     if (outMeta6 == NULL) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
@@ -372,7 +418,14 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
         amm_jni_throw(env, rc, NULL);
         return NULL;
     }
+    if (img.width > (uint32_t)INT32_MAX || img.height > (uint32_t)INT32_MAX ||
+        img.pixel_format > (uint32_t)INT32_MAX) {
+        amm_image_free(&img);
+        amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: decoded region metadata exceeds signed jint range");
+        return NULL;
+    }
 
+    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
     jint meta[6];
     meta[0] = (jint)img.width;
     meta[1] = (jint)img.height;
@@ -380,14 +433,15 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
     meta[3] = (jint)img.pixel_format;
     meta[4] = (jint)img.orientation;
     meta[5] = (jint)img.orientation_applied;
-    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
-    if ((*env)->ExceptionCheck(env)) {
-        amm_image_free(&img);
+    amm_image_free(&img);
+    if (out == NULL) {
         return NULL;
     }
-
-    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
-    amm_image_free(&img);
+    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, out);
+        return NULL;
+    }
     return out;
 #endif
 }
@@ -395,6 +449,9 @@ Java_dev_alien_media_AlienMedia_nativeDecodeRegion(JNIEnv *env, jclass cls, jbyt
 JNIEXPORT jobjectArray JNICALL
 Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
 #if AMM_PROFILE < 1
     (void)data;
     AmmMeta meta;
