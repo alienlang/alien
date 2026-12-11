@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -48,6 +48,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -99,6 +102,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -413,6 +427,28 @@ func xavPolPosCases() []any {
 					[]any{4, 7, 0},
 					[]any{4, 6, 0},
 					[]any{9, "rt_ffi_read_u8"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"v1-pos-strict-u64-helpers",
+			true,
+			xavPolDump(
+				"xfn_v1p7",
+				0,
+				[]any{
+					[]any{0, "xfn_v1p7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{9, "rt_w1d_val_to_low_u64"},
+					[]any{1, 7, 0},
+					[]any{9, "rt_w1d_u64_to_val"},
+					[]any{15, 0, "rt_clo_u64_add"},
+					[]any{11, 0, 4},
 					[]any{1, 4, 5},
 					[]any{19, 5},
 					[]any{21},
@@ -9301,6 +9337,211 @@ func xavPolNegVscrCases() []any {
 	}
 }
 
+// Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+// capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+// local
+func xavPolNegR360Cases() []any {
+	return []any{
+		[]any{
+			"r360-neg-i64-bit-raw-gc-forge",
+			nil,
+			xavPolDump(
+				"xfn_r360n1",
+				1,
+				[]any{
+					[]any{0, "xfn_r360n1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{4, 7, 16},
+					[]any{9, "rt_b_i64_bit_raw"},
+					[]any{3, 5, -16, 0},
+					[]any{4, 7, 7},
+					[]any{9, "rt_b_str"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot",
+		},
+		[]any{
+			"r360-neg-cmp-gc-forge",
+			nil,
+			xavPolDump(
+				"xfn_r360n2",
+				1,
+				[]any{
+					[]any{0, "xfn_r360n2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{4, 7, 8},
+					[]any{4, 6, 16},
+					[]any{9, "rt_cmp"},
+					[]any{3, 5, -16, 0},
+					[]any{4, 7, 7},
+					[]any{9, "rt_b_str"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot",
+		},
+		[]any{
+			"r360-neg-f64-unbox-gc-forge",
+			nil,
+			xavPolDump(
+				"xfn_r360n3",
+				1,
+				[]any{
+					[]any{0, "xfn_r360n3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{4, 7, 8},
+					[]any{9, "rt_f64_unbox"},
+					[]any{3, 5, -16, 0},
+					[]any{4, 7, 7},
+					[]any{9, "rt_b_str"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot",
+		},
+		[]any{
+			"r360-neg-arena-enter-gc-forge",
+			nil,
+			xavPolDump(
+				"xfn_r360n4",
+				1,
+				[]any{
+					[]any{0, "xfn_r360n4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{9, "rt_arena_enter"},
+					[]any{3, 5, -16, 0},
+					[]any{4, 7, 7},
+					[]any{9, "rt_b_str"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot",
+		},
+		[]any{
+			"r360-neg-strict-secret-slot-random",
+			true,
+			xavPolDump(
+				"xfn_r360n5",
+				0,
+				[]any{
+					[]any{0, "xfn_r360n5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 256},
+					[]any{9, "rt_b_secret_slot_random"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random",
+		},
+		[]any{
+			"r360-neg-strict-make-pid",
+			true,
+			xavPolDump(
+				"xfn_r360n6",
+				0,
+				[]any{
+					[]any{0, "xfn_r360n6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 8},
+					[]any{9, "rt_b_make_pid"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid",
+		},
+		[]any{
+			"r360-neg-strict-clo-pal-mmap",
+			true,
+			xavPolDump(
+				"xfn_r360n7",
+				0,
+				[]any{
+					[]any{0, "xfn_r360n7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{15, 0, "rt_clo_pal_mmap"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap",
+		},
+		[]any{
+			"r360-neg-tiera-fbip-lib",
+			nil,
+			xavPolDump(
+				"xfn_r360n8",
+				0,
+				[]any{
+					[]any{0, "xfn_r360n8"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 0},
+					[]any{9, "rt_fbip_lib_init"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_fbip_lib_init",
+		},
+		[]any{
+			"r360-neg-raw-map-get-raw",
+			nil,
+			xavPolDump(
+				"xfn_r360n9",
+				0,
+				[]any{
+					[]any{0, "xfn_r360n9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4098},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_map_get_raw"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw/unboxed value passed in rdi to rt_b_map_get_raw",
+		},
+	}
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
@@ -9406,7 +9647,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 																	append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
 																	append(
 																		xavPolNegLinkAdrCases(),
-																		append(xavPolNegVscrCases(), append(xavPolNegVscrExtCases(), xavPolNegR191Low4Cases())),
+																		append(
+																			xavPolNegVscrCases(),
+																			append(xavPolNegVscrExtCases(), append(xavPolNegR191Low4Cases(), xavPolNegR360Cases())),
+																		),
 																	),
 																),
 															),

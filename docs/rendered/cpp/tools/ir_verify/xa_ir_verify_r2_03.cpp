@@ -255,8 +255,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -673,6 +672,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
           return int64_t{1};
         }
         case int64_t{143}:
+        case int64_t{245}:
         {
           return int64_t{2};
         }
@@ -1350,6 +1350,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       case int64_t{240}:
       case int64_t{241}:
       case int64_t{242}:
+      case int64_t{248}:
       {
         return cd;
       }
@@ -1433,6 +1434,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       case int64_t{38}:
       case int64_t{135}:
       case int64_t{143}:
+      case int64_t{245}:
       {
         return xav_amir_adr_cd_load(ins, op, st, cd, al_shr(rw, int64_t{16}));
       }
@@ -1551,6 +1553,8 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       case int64_t{44}:
       case int64_t{120}:
       case int64_t{187}:
+      case int64_t{246}:
+      case int64_t{247}:
       {
         const auto rsp = al_at_c<0>(st);
         const auto framed = xav_flag_pm(al_at_c<2>(st), int64_t{1});

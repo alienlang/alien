@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 88 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -766,6 +766,9 @@ fn xaire_call_rt_conv(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
 fn xaire_call_rt_map(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
     xaire_with_rt_ctx({
         match rname {
+            "rt_w1d_hash_seed" => {
+                xaire_req_arity(0, "rt_w1d_hash_seed", vals, (true, vec![xaire_mk_i64(0)]))
+            }
             "rt_b_map_get" | "rt_b_map_get_sym_raw" | "rt_b_map_get_raw" => {
                 xaire_req_arity(
                     2,
@@ -1425,10 +1428,10 @@ pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty
     } else if (stringp(dv) &&
         (mty == "i8") &&
         (scale == 1) &&
-        (disp == 14) &&
-        (idx >= 0) &&
-        (idx <= dv.len())) {
-        (true, xaire_mk_int_typed((if (idx < dv.len()) { al_at(dv, idx) } else { 0 }), "i8"))
+        ((idx + (disp - 14)) >= 0) &&
+        ((idx + (disp - 14)) <= dv.len())) {
+        let p = (idx + (disp - 14));
+        (true, xaire_mk_int_typed((if (p < dv.len()) { al_at(dv, p) } else { 0 }), "i8"))
     } else if (stringp(dv) && ((mty == "i16") || (mty == "i32") || (mty == "i64"))) {
         let word = xaire_host_str_load(dv, ((idx * scale) + (disp + 2)), xaire_type_bytes(mty), 0, 0);
         if word.is_none() {
@@ -2063,7 +2066,7 @@ fn xaire_finish_vals(st: XaaeState, dsts: XaaeAnyList, rvals: XaaeAnyList, facts
                 xaire_st_chkf(st),
                 xaire_st_dgen(st),
                 xaire_st_mem(st),
-                nth(1, fn_)
+                al_at(fn_, 1)
             )
         ))(),
         (true, xaire_st_with_pc(st, fn_, xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), nenv))
@@ -2090,7 +2093,7 @@ fn xaire_finish_mem(st: XaaeState, dsts: XaaeAnyList, rvals: XaaeAnyList, facts:
                 xaire_st_chkf(st),
                 xaire_st_dgen(st),
                 nm,
-                nth(1, fn_)
+                al_at(fn_, 1)
             )
         ))(),
         (true, xaire_st_with_mem(st, al_wrap((xaire_st_pc(st) + 1)), nenv, agen, nm, hp, tc, fcost, asize))
@@ -2117,7 +2120,7 @@ fn xaire_resolve_mem_addr(base_v: Val, off_v: Val, op: String, dgen: XaaeGenSet,
 /// handlers `xaire-eval-l-mem` and `xaire-eval-l-mem-atomic` (expects `inst` and `st` in scope).
 // macro
 pub fn xaire_with_lmem_ctx(body: Val) -> Val {
-    vec![sym("let*"), vec![vec![sym("op"), vec![sym("nth"), 2, sym("inst")]], vec![sym("args"), vec![sym("nth"), 3, sym("inst")]], vec![sym("dsts"), vec![sym("nth"), 1, sym("inst")]], vec![sym("facts"), vec![sym("nth"), 4, sym("inst")]], vec![sym("d0ty"), vec![sym("if"), vec![sym("pairp"), sym("dsts")], vec![sym("nth"), 1, vec![sym("car"), sym("dsts")]], "i64"]], vec![sym("fn"), vec![sym("xaire-st-fn"), sym("st")]], vec![sym("pc"), vec![sym("xaire-st-pc"), sym("st")]], vec![sym("env"), vec![sym("xaire-st-env"), sym("st")]], vec![sym("vt"), vec![sym("nth"), 6, sym("fn")]], vec![sym("dgen"), vec![sym("xaire-st-dgen"), sym("st")]], vec![sym("agen"), vec![sym("xaire-st-agen"), sym("st")]], vec![sym("asize"), vec![sym("xaire-st-asize"), sym("st")]], vec![sym("mem"), vec![sym("xaire-st-mem"), sym("st")]], vec![sym("hp"), vec![sym("xaire-st-hp"), sym("st")]], vec![sym("tc"), vec![sym("xaire-st-tc"), sym("st")]], vec![sym("mdata"), vec![sym("xaire-st-data"), sym("st")]]], unquote_splicing(body)]
+    vec![sym("let*"), vec![vec![sym("op"), vec![sym("nth"), 2, sym("inst")]], vec![sym("args"), vec![sym("nth"), 3, sym("inst")]], vec![sym("dsts"), vec![sym("nth"), 1, sym("inst")]], vec![sym("facts"), vec![sym("nth"), 4, sym("inst")]], vec![sym("d0ty"), vec![sym("if"), vec![sym("pairp"), sym("dsts")], vec![sym("nth"), 1, vec![sym("car"), sym("dsts")]], "i64"]], vec![sym("fn"), vec![sym("xaire-st-fn"), sym("st")]], vec![sym("pc"), vec![sym("xaire-st-pc"), sym("st")]], vec![sym("env"), vec![sym("xaire-st-env"), sym("st")]], vec![sym("vt"), vec![sym("at"), sym("fn"), 6]], vec![sym("dgen"), vec![sym("xaire-st-dgen"), sym("st")]], vec![sym("agen"), vec![sym("xaire-st-agen"), sym("st")]], vec![sym("asize"), vec![sym("xaire-st-asize"), sym("st")]], vec![sym("mem"), vec![sym("xaire-st-mem"), sym("st")]], vec![sym("hp"), vec![sym("xaire-st-hp"), sym("st")]], vec![sym("tc"), vec![sym("xaire-st-tc"), sym("st")]], vec![sym("mdata"), vec![sym("xaire-st-data"), sym("st")]]], unquote_splicing(body)]
 }
 
 /// Executes AIR-L heap allocation, tagging, `l.addr` and plain/atomic loads and stores (incl. indexed),
@@ -2498,7 +2501,7 @@ pub fn xaire_alloc_fill_loop(mem: XaaeMemMap, base: Val, off: Val, limit: Val, v
 /// handlers `xaire-eval-simd` and `xaire-eval-simd-lanes` (expects `inst` and `st` in scope).
 // macro
 pub fn xaire_with_simd_ctx(body: Val) -> Val {
-    vec![sym("let*"), vec![vec![sym("op"), vec![sym("nth"), 2, sym("inst")]], vec![sym("args"), vec![sym("nth"), 3, sym("inst")]], vec![sym("dsts"), vec![sym("nth"), 1, sym("inst")]], vec![sym("facts"), vec![sym("nth"), 4, sym("inst")]], vec![sym("d0ty"), vec![sym("if"), vec![sym("pairp"), sym("dsts")], vec![sym("nth"), 1, vec![sym("car"), sym("dsts")]], None]], vec![sym("fn"), vec![sym("xaire-st-fn"), sym("st")]], vec![sym("blk"), vec![sym("xaire-st-blk"), sym("st")]], vec![sym("pc"), vec![sym("xaire-st-pc"), sym("st")]], vec![sym("env"), vec![sym("xaire-st-env"), sym("st")]], vec![sym("vt"), vec![sym("nth"), 6, sym("fn")]], vec![sym("dgen"), vec![sym("xaire-st-dgen"), sym("st")]], vec![sym("agen"), vec![sym("xaire-st-agen"), sym("st")]], vec![sym("mem"), vec![sym("xaire-st-mem"), sym("st")]], vec![sym("mdata"), vec![sym("xaire-st-data"), sym("st")]]], unquote_splicing(body)]
+    vec![sym("let*"), vec![vec![sym("op"), vec![sym("nth"), 2, sym("inst")]], vec![sym("args"), vec![sym("nth"), 3, sym("inst")]], vec![sym("dsts"), vec![sym("nth"), 1, sym("inst")]], vec![sym("facts"), vec![sym("nth"), 4, sym("inst")]], vec![sym("d0ty"), vec![sym("if"), vec![sym("pairp"), sym("dsts")], vec![sym("nth"), 1, vec![sym("car"), sym("dsts")]], None]], vec![sym("fn"), vec![sym("xaire-st-fn"), sym("st")]], vec![sym("blk"), vec![sym("xaire-st-blk"), sym("st")]], vec![sym("pc"), vec![sym("xaire-st-pc"), sym("st")]], vec![sym("env"), vec![sym("xaire-st-env"), sym("st")]], vec![sym("vt"), vec![sym("at"), sym("fn"), 6]], vec![sym("dgen"), vec![sym("xaire-st-dgen"), sym("st")]], vec![sym("agen"), vec![sym("xaire-st-agen"), sym("st")]], vec![sym("mem"), vec![sym("xaire-st-mem"), sym("st")]], vec![sym("mdata"), vec![sym("xaire-st-data"), sym("st")]]], unquote_splicing(body)]
 }
 
 /// Sum a group of signed products exactly so the caller can wrap once at the specified output width.
@@ -2885,5 +2888,623 @@ fn xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState) -> Val {
             }
         }
     })
+}
+
+/// Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound.
+// !unique: -> (!vec any)
+pub fn xaire_new_regs_mut(nregs: i64, smap: XaaeStrMap) -> Vec<Val> {
+    let v: Vec<Val> = vec![xaire_missing_operand; (nregs) as usize]; // !unique
+    map_put(map_put(v, 0, None), 1, smap)
+}
+
+/// Allocates an initial SSA environment: dense `vec` when `nregs` is in `2..48`, or empty `(map)` for large functions (`nregs == 0`).
+pub fn xaire_new_regs(nregs: i64, smap: Val) -> XaaeEnvMap {
+    if ((nregs >= 2) && (nregs <= 48)) {
+        let v: Vec<Val> = vec![xaire_missing_operand; (nregs) as usize]; // !unique
+        map_put(map_put(v, 0, None), 1, smap)
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Resets SSA slots `i..n-1` of a reused register-file `!vec` back to unbound in place (zero allocation).
+// local
+// !unique: v: (!vec any), -> (!vec any)
+fn xaire_clear_regs_loop(v: Vec<Val>, i: i64, n: i64) -> Vec<Val> {
+    if (i >= n) {
+        v
+    } else {
+        xaire_clear_regs_loop(map_put(v, i, xaire_missing_operand), al_wrap((i + 1)), n)
+    }
+}
+
+/// Clears MV-count slot 0 and SSA slots `2..n-1` in place for zero-allocation self-tailcall reuse.
+// !unique: v: (!vec any), -> (!vec any)
+pub fn xaire_clear_regs(v: Vec<Val>, n: i64) -> Vec<Val> {
+    xaire_clear_regs_loop(map_put(v, 0, None), 2, n)
+}
+
+/// Copies elements `i..n-1` from an immutable register-file `vec` into a fresh mutable `!vec`.
+// local
+// !unique: dst: (!vec any), -> (!vec any)
+fn xaire_thaw_regs_loop(src: Vec<Val>, dst: Vec<Val>, i: i64, n: i64) -> Vec<Val> {
+    if (i >= n) {
+        dst
+    } else {
+        xaire_thaw_regs_loop(src, map_put(dst, i, al_at(src, i)), al_wrap((i + 1)), n)
+    }
+}
+
+/// Thaws a snapshot register-file `vec` into a fresh `!vec` for in-place execution in `xaire-step-loop-fast`.
+// !unique: -> (!vec any)
+pub fn xaire_thaw_regs(env: XaaeEnvMap) -> Vec<Val> {
+    let n = env.len();
+    xaire_thaw_regs_loop(env, vec![xaire_missing_operand; (n) as usize], 0, n)
+}
+
+/// Interns an SSA name into `smap` at dense slot `nxt` (`>= 2`) if absent.
+// local
+fn xaire_slot_add(nm: String, smap: XaaeStrMap, nxt: i64) -> Val {
+    if smap.contains_key(nm) {
+        (smap, nxt)
+    } else {
+        (map_put(smap, nm, nxt), al_wrap((nxt + 1)))
+    }
+}
+
+/// Assigns dense register slots to every parameter in `params`.
+// local
+fn xaire_collect_params_slots(params: XaaeAnyList, smap: XaaeStrMap, nxt: i64) -> Val {
+    if params.is_none() {
+        (smap, nxt)
+    } else {
+        let (m1, n1) = xaire_slot_add(head(head(params)), smap, nxt);
+        xaire_collect_params_slots(tail(params), m1, n1)
+    }
+}
+
+/// Assigns dense register slots to every instruction destination in `dsts`.
+// local
+fn xaire_collect_dsts_slots(dsts: XaaeAnyList, smap: XaaeStrMap, nxt: i64) -> Val {
+    if dsts.is_none() {
+        (smap, nxt)
+    } else {
+        let (m1, n1) = xaire_slot_add(head(head(dsts)), smap, nxt);
+        xaire_collect_dsts_slots(tail(dsts), m1, n1)
+    }
+}
+
+/// Assigns dense register slots to all instruction destinations in a block, bailing out early once `nxt > 48`.
+// local
+fn xaire_collect_insts_slots(insts: XaaeAnyVec, i: i64, n: i64, smap: XaaeStrMap, nxt: i64) -> Val {
+    if ((i >= n) || (nxt > 48)) {
+        (smap, nxt)
+    } else {
+        let (m1, n1) = xaire_collect_dsts_slots(nth(1, al_at(insts, i)), smap, nxt);
+        xaire_collect_insts_slots(insts, al_wrap((i + 1)), n, m1, n1)
+    }
+}
+
+/// Walks blocks of a function assigning dense slots, bailing out immediately once `nxt > 48` (large function fallback).
+// local
+fn xaire_collect_blks_slots(blks: XaaeAnyList, smap: XaaeStrMap, nxt: i64) -> Val {
+    if (blks.is_none() || (nxt > 48)) {
+        (smap, nxt)
+    } else {
+        let blk = head(blks);
+        let insts = nth(3, blk);
+        let (m1, n1) = xaire_collect_params_slots(nth(2, blk), smap, nxt);
+        if (n1 > 48) {
+            (m1, n1)
+        } else {
+            let (m2, n2) = xaire_collect_insts_slots(insts, 0, insts.len(), m1, n1);
+            xaire_collect_blks_slots(tail(blks), m2, n2)
+        }
+    }
+}
+
+/// Attaches pre-resolved dense slots onto every `'var` operand (recursing into `blk-ref` and `sw-arm` args).
+// local
+fn xaire_resolve_op(op: Val, smap: XaaeStrMap) -> Val {
+    if (!pairp(op)) {
+        op
+    } else {
+        let tag = head(op);
+        if al_eq(tag, sym("var")) {
+            let nm = head(tail(op));
+            vec![sym("var"), nm, al_map_get_or(smap, nm, -1)]
+        } else if al_eq(tag, sym("blk-ref")) {
+            vec![sym("blk-ref"), head(tail(op)), xaire_resolve_ops(nth(2, op), smap, None)]
+        } else if al_eq(tag, sym("sw-arm")) {
+            vec![sym("sw-arm"), head(tail(op)), xaire_resolve_op(nth(2, op), smap)]
+        } else {
+            op
+        }
+    }
+}
+
+/// Maps `xaire-resolve-op` over an operand list, preserving order.
+// local
+fn xaire_resolve_ops(ops: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList) -> XaaeAnyList {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        xaire_resolve_ops(tail(ops), smap, cons(xaire_resolve_op(head(ops), smap), acc))
+    }
+}
+
+/// Attaches dense slots onto every parameter entry `(nm ty facts)` -> `(nm ty facts slot)`.
+// local
+fn xaire_resolve_params(params: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList) -> XaaeAnyList {
+    if params.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(params);
+        xaire_resolve_params(tail(params), smap, cons(vec![nth(0, p), nth(1, p), nth(2, p), al_map_get_or(smap, nth(0, p), -1)], acc))
+    }
+}
+
+/// Attaches dense slots onto every destination entry `(nm ty)` -> `(nm ty slot)`.
+// local
+fn xaire_resolve_dsts(dsts: XaaeAnyList, smap: XaaeStrMap, acc: XaaeAnyList) -> XaaeAnyList {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(dsts);
+        xaire_resolve_dsts(tail(dsts), smap, cons(vec![nth(0, d), nth(1, d), al_map_get_or(smap, nth(0, d), -1)], acc))
+    }
+}
+
+/// Collects the integer slot vector for a resolved parameter list.
+// local
+fn xaire_param_slots_vec(params: XaaeAnyList, acc: XaaeAnyList) -> Vec<Val> {
+    if params.is_none() {
+        xaire_list_to_vec(reverse(acc))
+    } else {
+        xaire_param_slots_vec(tail(params), cons(nth(3, head(params)), acc))
+    }
+}
+
+/// Maps fast-path AIR-H and 64-bit AIR-L opcodes to dense integer jump-table tags (`0` = slow path).
+// local
+fn xaire_fop_code(tag: Val, dty: Val) -> i64 {
+    let __xar_case_k = tag;
+    if __xar_case_k == sym("h.const") {
+        1
+    } else if __xar_case_k == sym("h.add") {
+        2
+    } else if __xar_case_k == sym("h.sub") {
+        3
+    } else if __xar_case_k == sym("h.mul") {
+        4
+    } else if __xar_case_k == sym("h.div") {
+        5
+    } else if __xar_case_k == sym("h.mod") {
+        6
+    } else if __xar_case_k == sym("h.lt") {
+        7
+    } else if __xar_case_k == sym("h.le") {
+        8
+    } else if __xar_case_k == sym("h.gt") {
+        9
+    } else if __xar_case_k == sym("h.ge") {
+        10
+    } else if __xar_case_k == sym("h.num.eq") {
+        11
+    } else if __xar_case_k == sym("h.fx.add") {
+        12
+    } else if __xar_case_k == sym("h.fx.sub") {
+        13
+    } else if __xar_case_k == sym("h.fx.mul") {
+        14
+    } else if __xar_case_k == sym("h.fx.and") {
+        15
+    } else if __xar_case_k == sym("h.fx.or") {
+        16
+    } else if __xar_case_k == sym("h.fx.xor") {
+        17
+    } else if __xar_case_k == sym("h.fx.shl") {
+        18
+    } else if __xar_case_k == sym("h.fx.shr") {
+        19
+    } else if __xar_case_k == sym("h.fx.eq") {
+        20
+    } else if __xar_case_k == sym("h.fx.lt") {
+        21
+    } else if __xar_case_k == sym("h.fx.le") {
+        22
+    } else if __xar_case_k == sym("h.fx.gt") {
+        23
+    } else if __xar_case_k == sym("h.fx.ge") {
+        24
+    } else if __xar_case_k == sym("h.eq") {
+        25
+    } else if __xar_case_k == sym("h.ne") {
+        26
+    } else if __xar_case_k == sym("h.null?") {
+        27
+    } else if __xar_case_k == sym("l.add") {
+        if (dty == "i64") {
+            28
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("l.sub") {
+        if (dty == "i64") {
+            29
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("l.mul") {
+        if (dty == "i64") {
+            30
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("l.eq") {
+        31
+    } else if __xar_case_k == sym("l.ne") {
+        32
+    } else if __xar_case_k == sym("l.lt") {
+        33
+    } else if __xar_case_k == sym("l.le") {
+        34
+    } else if __xar_case_k == sym("l.gt") {
+        35
+    } else if __xar_case_k == sym("l.ge") {
+        36
+    } else {
+        0
+    }
+}
+
+/// Extracts a resolved `'var` slot (`>= 2`), or `-1` for non-var/unresolved operands.
+// local
+fn xaire_op_var_slot(op: Val) -> i64 {
+    if (pairp(op) && al_eq(head(op), sym("var")) && pairp(tail(tail(op)))) {
+        nth(2, op)
+    } else {
+        -1
+    }
+}
+
+/// Extracts either a resolved `'var` slot (`>= 2`) or a pre-wrapped `imm-i` `(xaire-i64 val)` for AIR-L fast ops.
+// local
+fn xaire_l_fast_opnd(op: Val) -> Val {
+    if pairp(op) {
+        let t0 = head(op);
+        if (al_eq(t0, sym("var")) && pairp(tail(tail(op))) && (nth(2, op) >= 2)) {
+            nth(2, op)
+        } else if al_eq(t0, sym("imm-i")) {
+            xaire_mk_i64(head(tail(op)))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pre-compiles one resolved instruction into `#(fop dslot a0 a1)` for `xaire-step-fast-inst`, or `nil` for slow fallback.
+// local
+fn xaire_compile_finst(inst: XaaeAnyList) -> Val {
+    let dsts = head(tail(inst));
+    let args = nth(3, inst);
+    let facts = nth(4, inst);
+    if (!(pairp(dsts) && tail(dsts).is_none() && facts.is_none())) {
+        None
+    } else {
+        let d0 = head(dsts);
+        let dty = nth(1, d0);
+        let dsl = nth(2, d0);
+        let fop = xaire_fop_code(head(inst), dty);
+        if ((fop <= 0) || (dsl < 2)) {
+            None
+        } else if (fop == 1) {
+            if (pairp(args) && tail(args).is_none()) {
+                let op0 = head(args);
+                let t0 = head(op0);
+                if (al_eq(t0, sym("imm-i")) ||
+                    al_eq(t0, sym("imm-f")) ||
+                    al_eq(t0, sym("imm-str")) ||
+                    al_eq(t0, sym("imm-quote"))) {
+                    vec![1, dsl, head(tail(op0)), 0]
+                } else if al_eq(t0, sym("imm-nil")) {
+                    vec![1, dsl, None, 0]
+                } else if al_eq(t0, sym("imm-t")) {
+                    vec![1, dsl, true, 0]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (fop == 27) {
+            if (pairp(args) && tail(args).is_none()) {
+                let s0 = xaire_op_var_slot(head(args));
+                if (s0 >= 2) {
+                    vec![27, dsl, s0, 0]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (fop >= 28) {
+            if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+                let o0 = xaire_l_fast_opnd(head(args));
+                let o1 = xaire_l_fast_opnd(head(tail(args)));
+                if ((!o0.is_none()) && (!o1.is_none())) {
+                    vec![fop, dsl, o0, o1]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+            let s0 = xaire_op_var_slot(head(args));
+            let s1 = xaire_op_var_slot(head(tail(args)));
+            if ((s0 >= 2) && (s1 >= 2)) {
+                vec![fop, dsl, s0, s1]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves all instructions of a block into `(values resolved-insts-vec finsts-vec)` using in-place `!vec` fills.
+// local
+// !unique: rvec: (!vec any), fvec: (!vec any)
+fn xaire_compile_insts_loop(src: Vec<Val>, i: i64, n: i64, smap: XaaeStrMap, rvec: Vec<Val>, fvec: Vec<Val>) -> Val {
+    if (i >= n) {
+        (rvec, fvec)
+    } else {
+        let ins = al_at(src, i);
+        let rins = vec![
+            nth(0, ins),
+            xaire_resolve_dsts(nth(1, ins), smap, None),
+            nth(2, ins),
+            xaire_resolve_ops(nth(3, ins), smap, None),
+            nth(4, ins),
+            nth(5, ins),
+            nth(6, ins)
+        ];
+        let fi = xaire_compile_finst(rins);
+        xaire_compile_insts_loop(src, al_wrap((i + 1)), n, smap, map_put(rvec, i, rins), map_put(fvec, i, fi))
+    }
+}
+
+/// Extracts a 0..3-element vector of resolved `'var` slot indices for fast edge/call binding, or `nil` on mismatch.
+// local
+fn xaire_edge_arg_slots(aops: XaaeAnyList, want: i64) -> Val {
+    if (want == 0) {
+        if aops.is_none() {
+            vec![]
+        } else {
+            None
+        }
+    } else if (want == 1) {
+        if (pairp(aops) && tail(aops).is_none()) {
+            let s0 = xaire_op_var_slot(head(aops));
+            if (s0 >= 2) {
+                vec![s0]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (want == 2) {
+        if (pairp(aops) && pairp(tail(aops)) && tail(tail(aops)).is_none()) {
+            let s0 = xaire_op_var_slot(head(aops));
+            let s1 = xaire_op_var_slot(head(tail(aops)));
+            if ((s0 >= 2) && (s1 >= 2)) {
+                vec![s0, s1]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (want == 3) {
+        if (pairp(aops) &&
+            pairp(tail(aops)) &&
+            pairp(tail(tail(aops))) &&
+            tail(tail(tail(aops))).is_none()) {
+            let s0 = xaire_op_var_slot(head(aops));
+            let s1 = xaire_op_var_slot(head(tail(aops)));
+            let s2 = xaire_op_var_slot(nth(2, aops));
+            if ((s0 >= 2) && (s1 >= 2) && (s2 >= 2)) {
+                vec![s0, s1, s2]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pre-compiles a block terminator (`br`, `jump`, `tailcall*`) with direct target block IDs and slot vectors, or `nil`.
+// local
+fn xaire_compile_fterm(fname: String, term: XaaeAnyList, bid_map: XaaeStrMap, bps_map: XaaeStrMap) -> Val {
+    let ttag = head(term);
+    let targs = nth(2, term);
+    let __xar_case_k = ttag;
+    if __xar_case_k == sym("br") {
+        if (pairp(targs) && pairp(tail(targs)) && pairp(tail(tail(targs)))) {
+            let csl = xaire_op_var_slot(head(targs));
+            let bt = head(tail(targs));
+            let bf = nth(2, targs);
+            let idt = al_map_get_or(bid_map, head(tail(bt)), -1);
+            let idf = al_map_get_or(bid_map, head(tail(bf)), -1);
+            if ((csl >= 2) && (idt >= 0) && (idf >= 0)) {
+                let pst = bps_map.get(head(tail(bt)));
+                let psf = bps_map.get(head(tail(bf)));
+                let ast = xaire_edge_arg_slots(nth(2, bt), pst.len());
+                let asf = xaire_edge_arg_slots(nth(2, bf), psf.len());
+                if ((!ast.is_none()) && (!asf.is_none())) {
+                    vec![1, csl, idt, pst, ast, idf, psf, asf]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("jump") {
+        if ((if pairp(tail(tail(tail(term)))) { nth(3, term) } else { None }).is_none() &&
+            pairp(targs) &&
+            al_eq(head(head(targs)), sym("blk-ref"))) {
+            let br = head(targs);
+            let id = al_map_get_or(bid_map, head(tail(br)), -1);
+            if (id >= 0) {
+                let ps = bps_map.get(head(tail(br)));
+                let as_ = xaire_edge_arg_slots(nth(2, br), ps.len());
+                if (!as_.is_none()) {
+                    vec![2, id, ps, as_]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("tailcall") || __xar_case_k == sym("tailcall.u") {
+        if ((if pairp(tail(tail(tail(term)))) { nth(3, term) } else { None }).is_none() &&
+            pairp(targs) &&
+            stringp(head(tail(head(targs))))) {
+            let cname = head(tail(head(targs)));
+            let ca = tail(targs);
+            let na = xaire_list_len(ca);
+            let as_ = (if (na <= 3) { xaire_edge_arg_slots(ca, na) } else { None });
+            if (!as_.is_none()) {
+                if (cname == fname) {
+                    vec![4, cname, as_]
+                } else {
+                    vec![3, cname, as_]
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Indexes parsed blocks by integer ID `0..nb-1` and pre-resolves each block's parameter slot vector.
+// local
+fn xaire_index_blks_loop(blks: XaaeAnyList, bid: i64, smap: XaaeStrMap, bid_map: XaaeStrMap, bps_map: XaaeStrMap) -> Val {
+    if blks.is_none() {
+        (bid_map, bps_map, bid)
+    } else {
+        let blk = head(blks);
+        let bn = nth(1, blk);
+        let rps = xaire_resolve_params(nth(2, blk), smap, None);
+        xaire_index_blks_loop(tail(blks), al_wrap((bid + 1)), smap, map_put(bid_map, bn, bid), map_put(bps_map, bn, xaire_param_slots_vec(rps, None)))
+    }
+}
+
+/// Finalizes all blocks of a function into 8-slot `blk` vectors stored in both `blk-map` and `blks-vec`.
+// local
+// !unique: bvec: (!vec any)
+fn xaire_build_blks_loop(fname: String, blks: XaaeAnyList, bid: i64, smap: XaaeStrMap, bid_map: XaaeStrMap, bps_map: XaaeStrMap, bmap: XaaeStrMap, bvec: Vec<Val>) -> Val {
+    if blks.is_none() {
+        (bmap, bvec)
+    } else {
+        let blk = head(blks);
+        let bn = nth(1, blk);
+        let rps = xaire_resolve_params(nth(2, blk), smap, None);
+        let insts = nth(3, blk);
+        let ni = insts.len();
+        let term0 = nth(4, blk);
+        let tattrs = (if pairp(tail(tail(tail(term0)))) { nth(3, term0) } else { None });
+        let rterm = vec![nth(0, term0), nth(1, term0), xaire_resolve_ops(nth(2, term0), smap, None), tattrs];
+        let fterm = xaire_compile_fterm(fname, rterm, bid_map, bps_map);
+        let (rinsts, finsts) = xaire_compile_insts_loop(insts, 0, ni, smap, vec![None; (ni) as usize], vec![None; (ni) as usize]);
+        let bobj = vec![sym("blk"), bn, rps, rinsts, rterm, finsts, fterm, bps_map.get(bn)];
+        xaire_build_blks_loop(fname, tail(blks), al_wrap((bid + 1)), smap, bid_map, bps_map, map_put(bmap, bn, bobj), map_put(bvec, bid, bobj))
+    }
+}
+
+/// Builds lightweight 8-slot `blk` vectors in `blk-map` for large functions (`> 48` SSA slots) with zero per-instruction pre-pass.
+// local
+fn xaire_build_raw_blks_loop(blks: XaaeAnyList, bmap: XaaeStrMap) -> XaaeStrMap {
+    if blks.is_none() {
+        bmap
+    } else {
+        let blk = head(blks);
+        let bn = nth(1, blk);
+        let bobj = vec![sym("blk"), bn, nth(2, blk), nth(3, blk), nth(4, blk), None, None, None];
+        xaire_build_raw_blks_loop(tail(blks), map_put(bmap, bn, bobj))
+    }
+}
+
+/// Compiles parsed function metadata and block list into a 13-slot `fn` vector: dense `!vec` slots + fast opcodes when
+/// `nregs <= 48`, or lightweight raw `blk` vectors (`nregs = 0`, string-map env) when `nregs > 48` with O(nb) cost.
+pub fn xaire_compile_fn(fname: String, fparams: XaaeAnyList, rets: XaaeAnyList, blks: XaaeAnyList, entry_bname: String, valtypes: XaaeStrMap, attrs: XaaeAnyList) -> Vec<Val> {
+    let (sm0, n0) = xaire_collect_params_slots(fparams, HashMap::new(), 2);
+    let (smap, nregs) = xaire_collect_blks_slots(blks, sm0, n0);
+    if (nregs > 48) {
+        let bmap = xaire_build_raw_blks_loop(blks, HashMap::new());
+        vec![
+            sym("fn"),
+            fname,
+            fparams,
+            rets,
+            bmap,
+            entry_bname,
+            valtypes,
+            attrs,
+            bmap.get(entry_bname),
+            0,
+            None,
+            None,
+            None
+        ]
+    } else {
+        let rfparams = xaire_resolve_params(fparams, smap, None);
+        let fpslots = xaire_param_slots_vec(rfparams, None);
+        let (bid_map, bps_map, nb) = xaire_index_blks_loop(blks, 0, smap, HashMap::new(), HashMap::new());
+        let (bmap, bvec) = xaire_build_blks_loop(fname, blks, 0, smap, bid_map, bps_map, HashMap::new(), vec![None; (nb) as usize]);
+        vec![
+            sym("fn"),
+            fname,
+            rfparams,
+            rets,
+            bmap,
+            entry_bname,
+            valtypes,
+            attrs,
+            bmap.get(entry_bname),
+            nregs,
+            smap,
+            fpslots,
+            bvec
+        ]
+    }
+}
+
+/// Lazily compiles a parsed `fn` descriptor on first invocation (`slot 9 == -1`) and caches it in `fmap`.
+pub fn xaire_ensure_fn(fn_: Vec<Val>, fmap: XaaeStrMap) -> Val {
+    if (al_at(fn_, 9) >= 0) {
+        (fn_, fmap)
+    } else {
+        let cfn = xaire_compile_fn(al_at(fn_, 1), al_at(fn_, 2), al_at(fn_, 3), al_at(fn_, 10), al_at(fn_, 5), al_at(fn_, 6), al_at(fn_, 7));
+        (cfn, map_put(fmap, al_at(fn_, 1), cfn))
+    }
 }
 

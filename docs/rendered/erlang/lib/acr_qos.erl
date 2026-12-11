@@ -201,16 +201,20 @@ qos_tick_past(T0) ->
         false -> qos_tick_past(T0)
     end.
 
-%% Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-%% clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-%% requester pid, which makes (pid, ref) unique across actors too.
+%% Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+%% tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
 % local
-% !caps: !io
+% !caps: (!io !actors)
 % -spec qos_fresh_ref() -> integer().
 qos_fresh_ref() ->
-    T0 = sys_time_ns(),
-    qos_tick_past(T0),
-    T0.
+    R = acr_ref:acr_make_ref(),
+    case (not (R =:= nil orelse R =:= [])) of
+        true -> R;
+        false ->
+            T0 = sys_time_ns(),
+            qos_tick_past(T0),
+            T0
+    end.
 
 %% Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
 %% unlink and report, so the caller's own links, monitors, and trap flag stay untouched.
@@ -1170,7 +1174,7 @@ qos_stop_wait(St, Deadline, Stoppers) ->
             qos_ack_stoppers(qos_stop_drain(St, Stoppers), true),
             stopped;
         false ->
-            Left = al_wrap(al_div(al_wrap((Deadline - sys_time_ns())), 1000000)),
+            Left = qos_ms_left(Deadline),
             receive
                 {qosresult, W, Id, V, Wait, Run} -> qos_stop_wait(al_cdr(qos_complete(St, W, Id, V, Wait, Run)), Deadline, Stoppers);
                 [exit, Dead, _] ->
@@ -1179,10 +1183,7 @@ qos_stop_wait(St, Deadline, Stoppers) ->
                         false -> error(invalid_message)
                     end;
                 {qosschedstop, Ref, From} -> qos_stop_wait(St, Deadline, al_cons(al_cons(Ref, From), Stoppers))
-            after case (Left < 0) of
-    true -> 0;
-    false -> Left
-end ->
+            after Left ->
                 St1 = qos_fail_all_busy(St, maps:keys(qosst_busy(St))),
                 qos_ack_stoppers(qos_stop_drain(St1, Stoppers), nil),
                 stopped
@@ -2162,12 +2163,13 @@ qos_cs_take(St0, Ref, Block, From) ->
         false -> case ((not (C =:= nil orelse C =:= [])) andalso (not (C =:= From))) of
             true -> qos_send(From, {qosritem, Ref, {qosrecvdenied}}),
             qos_cs_bump(St0, "denied", 1);
-            false -> St = qos_cs_norm(
-                case ((C =:= nil orelse C =:= []) andalso (not al_truthy(qoschanst_closed(St0)))) of
-                    true -> qos_cs_bind(St0, From);
-                    false -> St0
-                end
-            ),
+            false -> StN = qos_cs_norm(St0),
+            HasItem = (not al_null(qoschanst_front(StN))),
+            St = case ((C =:= nil orelse C =:= []) andalso
+                ((not al_truthy(qoschanst_closed(StN))) orelse al_truthy(HasItem))) of
+                true -> qos_cs_bind(StN, From);
+                false -> StN
+            end,
             Front = qoschanst_front(St),
             case (not (Front =:= nil orelse Front =:= [])) of
                 true -> case al_truthy(qos_send(From, {qosrgot, Ref, al_car(Front)})) of

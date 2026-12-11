@@ -1871,17 +1871,18 @@ pub fn xav_fp_decode_one(s: String, p: i64, end: i64, pc: i64) -> Vec<Val> {
     xav_fp_dec_pfx(s, p, p, end, pc, None, None, None, None, None)
 }
 
-/// Convert a list to a vector in O(N).
+/// Convert a list to a vector in O(N) via in-place `!vec` updates.
 // local
+// !unique: v: (!vec any)
 fn xav_fp_l2v_loop(xs: Vec<Val>, v: Vec<Val>, i: i64) -> Vec<Val> {
     if xs.is_none() {
         v
     } else {
-        xav_fp_l2v_loop(tail(xs), vec_set(v, i, head(xs)), al_wrap((i + 1)))
+        xav_fp_l2v_loop(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
     }
 }
 
-/// Allocate and fill a vector from list `xs`.
+/// Allocate and fill a vector from list `xs` in O(N).
 // local
 fn xav_fp_list_to_vec(xs: Vec<Val>) -> Vec<Val> {
     xav_fp_l2v_loop(xs, vec![None; (xav_list_len(xs)) as usize], 0)
@@ -2891,7 +2892,10 @@ fn xav_fp_air_explicit_targets(x: Val, self_lbl: String, ulbl: HashMap<Val, Val>
             let ref_ = head(tail(x));
             let raw = (if (pairp(ref_) && pairp(tail(ref_))) { head(tail(ref_)).to_string() } else { "" });
             let lbl = al_map_get_or(ulbl, raw, raw);
-            let inl_p = ((lbl == "rt_w1d_in_nursery") || (lbl == "rt_w1d_vec_writable"));
+            let inl_p = (
+                (lbl == "rt_w1d_in_nursery") ||
+                ((lbl == "rt_w1d_vec_writable") || (lbl == "rt_w1d_hash_seed"))
+            );
             let self_tail_p = ((al_eq(hd, sym("tailcall")) || al_eq(hd, sym("tailcall.rt"))) && (lbl == self_lbl));
             xav_fp_air_explicit_targets(tail(x), self_lbl, ulbl, iset, if ((!al_truthy(&(inl_p))) && (!al_truthy(&(self_tail_p))) && iset.contains_key(lbl)) {
                 map_put(m, lbl, true)

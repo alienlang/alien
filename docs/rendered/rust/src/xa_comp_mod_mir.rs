@@ -2233,7 +2233,13 @@ pub fn xa_air_m4b_rt_shani_needed_p(rt_names: Val) -> Val {
                     (!(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none()) ||
                     (
                         (!(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)).is_none()) ||
-                        (!(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none())
+                        (
+                            (!(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)).is_none()) ||
+                            (
+                                (!(xa_sb_has_p("rt_w1d_sha256_midstate_raw", rt_names)).is_none()) ||
+                                (!(xa_sb_has_p("rt_w1d_sha256_from_mid_raw", rt_names)).is_none())
+                            )
+                        )
                     )
                 )
             )

@@ -257,8 +257,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -371,7 +370,12 @@ template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { re
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1666,7 +1670,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_vlin_sv_set_subtag(auto rtn) {
   if (al_equal(rtn, "rt_b_f64_vec_set") || al_equal(rtn, "rt_fbip_f64_vec_set")) {
     return int64_t{56};
-  } else if (al_equal(rtn, "rt_b_i64_vec_set") || al_equal(rtn, "rt_fbip_i64_vec_set")) {
+  } else if (al_equal(rtn, "rt_b_i64_vec_set") ||
+    al_equal(rtn, "rt_fbip_i64_vec_set") ||
+    al_equal(rtn, "rt_b_i64_vec_jpeg_fdct8x8") ||
+    al_equal(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8")) {
     return int64_t{136};
   } else if (al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set")) {
     return int64_t{88};
@@ -1675,7 +1682,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(rtn, "rt_b_u8_vec_resample_h") ||
     al_equal(rtn, "rt_fbip_u8_vec_resample_h") ||
     al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") ||
-    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block")) {
+    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block") ||
+    al_equal(rtn, "rt_b_i32_vec_vp8l_xform") ||
+    al_equal(rtn, "rt_fbip_i32_vec_vp8l_xform") ||
+    al_equal(rtn, "rt_b_i32_vec_jpeg_idct8x8") ||
+    al_equal(rtn, "rt_fbip_i32_vec_jpeg_idct8x8")) {
     return int64_t{184};
   } else if (al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||
@@ -1702,7 +1713,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(rtn, "rt_b_u8_vec_macc_u8") ||
     al_equal(rtn, "rt_fbip_u8_vec_macc_u8") ||
     al_equal(rtn, "rt_b_u8_vec_resample_v16") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_v16")) {
+    al_equal(rtn, "rt_fbip_u8_vec_resample_v16") ||
+    al_equal(rtn, "rt_b_u8_vec_png_unfilter_row") ||
+    al_equal(rtn, "rt_fbip_u8_vec_png_unfilter_row") ||
+    al_equal(rtn, "rt_b_u8_vec_vp8_lpf") ||
+    al_equal(rtn, "rt_fbip_u8_vec_vp8_lpf")) {
     return int64_t{248};
   } else if (al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set")) {
     return int64_t{104};

@@ -188,7 +188,8 @@ session_return_credit(Owner, Peer, PeerId, Cap) ->
             end
     end.
 
-%% Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+%% Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
+%% immediately if the peer is already dead with its DOWN previously consumed.
 % local
 % !caps: !actors
 % -spec session_spend(sessionpeer(A, B)) -> boolean().
@@ -210,17 +211,40 @@ session_spend(Endpoint) ->
             case al_truthy(Dead) of
                 true -> nil;
                 false ->
-                    receive
+                    Fast = receive
                         {sessionack, From_2, Count} when (From_2 =:= Peer) -> case (Count > 1) of
                             true -> (Owner ! {sessionack, From_2, al_wrap((Count - 1))});
                             false -> nil
                         end,
-                        true;
+                        ok;
                         {sessionpeerdown, From_3, Reason_2} when (From_3 =:= Peer) -> (Owner ! {sessionpeerdown, From_3, Reason_2}),
-                        nil;
+                        dead;
                         [down, From_4, Reason_3] when (From_4 =:= Peer) -> session_drain_acks(Peer),
                         (Owner ! {sessionpeerdown, From_4, Reason_3}),
-                        nil
+                        dead
+                    after 0 ->
+                        none
+                    end,
+                    case (Fast =:= ok) of
+                        true -> true;
+                        false -> case (Fast =:= dead) of
+                            true -> nil;
+                            false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                                true -> nil;
+                                false -> receive
+                                    {sessionack, From_5, Count_1} when (From_5 =:= Peer) -> case (Count_1 > 1) of
+                                        true -> (Owner ! {sessionack, From_5, al_wrap((Count_1 - 1))});
+                                        false -> nil
+                                    end,
+                                    true;
+                                    {sessionpeerdown, From_6, Reason_4} when (From_6 =:= Peer) -> (Owner ! {sessionpeerdown, From_6, Reason_4}),
+                                    nil;
+                                    [down, From_7, Reason_5] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                                    (Owner ! {sessionpeerdown, From_7, Reason_5}),
+                                    nil
+                                end
+                            end
+                        end
                     end
             end
     end.
@@ -248,7 +272,7 @@ session_recv(Endpoint) ->
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
         false ->
-            receive
+            Queued = receive
                 {sessiondata, From, Value} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionreply(Value);
                 {select, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
@@ -257,6 +281,25 @@ session_recv(Endpoint) ->
                 make_sessionclosed(Reason);
                 [down, From_3, Reason_1] when (From_3 =:= Peer) -> session_drain_acks(Peer),
                 make_sessionclosed(Reason_1)
+            after 0 ->
+                nil
+            end,
+            case (not (Queued =:= nil orelse Queued =:= [])) of
+                true -> Queued;
+                false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                    true -> session_drain_acks(Peer),
+                    make_sessionclosed(closed);
+                    false -> receive
+                        {sessiondata, From_4, Value_1} when (From_4 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionreply(Value_1);
+                        {select, From_5, _} when (From_5 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionclosed(protocol);
+                        {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_2);
+                        [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_3)
+                    end
+                end
             end
     end.
 
@@ -282,7 +325,7 @@ session_offer(Endpoint) ->
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
         false ->
-            receive
+            Queued = receive
                 {select, From, Right} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_offer(Right);
                 {sessiondata, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
@@ -291,15 +334,35 @@ session_offer(Endpoint) ->
                 make_sessionclosed(Reason);
                 [down, From_3, Reason_1] when (From_3 =:= Peer) -> session_drain_acks(Peer),
                 make_sessionclosed(Reason_1)
+            after 0 ->
+                nil
+            end,
+            case (not (Queued =:= nil orelse Queued =:= [])) of
+                true -> Queued;
+                false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                    true -> session_drain_acks(Peer),
+                    make_sessionclosed(closed);
+                    false -> receive
+                        {select, From_4, Right_1} when (From_4 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_offer(Right_1);
+                        {sessiondata, From_5, _} when (From_5 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionclosed(protocol);
+                        {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_2);
+                        [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_3)
+                    end
+                end
             end
     end.
 
-%% Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+%% Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+%% SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
 % local
 % !caps: !actors
 % -spec session_join_peer(pid()) -> boolean() | sessionclosed().
 session_join_peer(Peer) ->
-    receive
+    Step = receive
         {sessionpeerdown, From, Reason} when (From =:= Peer) -> session_drain_acks(Peer),
         case (Reason =:= normal) of
             true -> true;
@@ -310,10 +373,38 @@ session_join_peer(Peer) ->
             true -> true;
             false -> make_sessionclosed(Reason_1)
         end;
-        {sessionack, From_2, _} when (From_2 =:= Peer) -> session_join_peer(Peer);
-        {sessionpending, From_3, _} when (From_3 =:= Peer) -> session_join_peer(Peer);
-        {sessiondata, From_4, _} when (From_4 =:= Peer) -> session_join_peer(Peer);
-        {select, From_5, _} when (From_5 =:= Peer) -> session_join_peer(Peer)
+        {sessionack, From_2, _} when (From_2 =:= Peer) -> more;
+        {sessionpending, From_3, _} when (From_3 =:= Peer) -> more;
+        {sessiondata, From_4, _} when (From_4 =:= Peer) -> more;
+        {select, From_5, _} when (From_5 =:= Peer) -> more
+    after 0 ->
+        empty
+    end,
+    case (Step =:= more) of
+        true -> session_join_peer(Peer);
+        false -> case (not (Step =:= empty)) of
+            true -> Step;
+            false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                true -> session_drain_acks(Peer),
+                make_sessionclosed(closed);
+                false -> receive
+                    {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                    case (Reason_2 =:= normal) of
+                        true -> true;
+                        false -> make_sessionclosed(Reason_2)
+                    end;
+                    [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                    case (Reason_3 =:= normal) of
+                        true -> true;
+                        false -> make_sessionclosed(Reason_3)
+                    end;
+                    {sessionack, From_8, _} when (From_8 =:= Peer) -> session_join_peer(Peer);
+                    {sessionpending, From_9, _} when (From_9 =:= Peer) -> session_join_peer(Peer);
+                    {sessiondata, From_10, _} when (From_10 =:= Peer) -> session_join_peer(Peer);
+                    {select, From_11, _} when (From_11 =:= Peer) -> session_join_peer(Peer)
+                end
+            end
+        end
     end.
 
 %% Finish a local session cleanly when the owner ends on send/select, draining

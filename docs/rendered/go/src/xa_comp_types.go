@@ -1984,6 +1984,20 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		} else {
 			return "i64-vec"
 		}
+	} else if (alEqual(argc, 9) && alEqual(hn, "u8-vec-png-unfilter-row")) {
+		if (alEqual(idx, 2) || alEqual(idx, 6)) {
+			return "u8-vec"
+		} else if alEqual(idx, 4) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 6) && alEqual(hn, "u8-vec-vp8-lpf")) {
+		if alEqual(idx, 1) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
 	} else {
 		return nil
 	}

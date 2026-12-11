@@ -167,12 +167,27 @@
     acc
     (xav-list-fold f (f acc (car xs)) (cdr xs))))
 
-;; Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+;; Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 (def xav-list-len-loop (xs (acc i64)) -> i64
   (cond
     ((null xs) acc)
-    ((pairp xs) (xav-list-len-loop (cdr xs) (fx+ acc 1)))
-    (t -1)))
+    ((not (pairp xs)) -1)
+    (t
+     (let ((t1 (cdr xs)))
+       (cond
+         ((null t1) (fx+ acc 1))
+         ((not (pairp t1)) -1)
+         (t
+          (let ((t2 (cdr t1)))
+            (cond
+              ((null t2) (fx+ acc 2))
+              ((not (pairp t2)) -1)
+              (t
+               (let ((t3 (cdr t2)))
+                 (cond
+                   ((null t3) (fx+ acc 3))
+                   ((not (pairp t3)) -1)
+                   (t (xav-list-len-loop (cdr t3) (fx+ acc 4))))))))))))))
 
 ;; Return proper list length or -1 for dotted lists during strict instruction arity checks.
 ;; Unrolls lengths 0..6 inline to avoid recursive calls on 1..6-element IR instructions.
@@ -985,14 +1000,36 @@
         (xav-rt-xmm-preserve-set)
         (xav-rt-xmm-partial-map)))
 
-;; Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-;; MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-;; list on every call or jump the step verifies.
-(def xav-rt-tbl ((rt-tbls list) (k i64) dflt)
+;; Fallback k-step walk for legacy list-shaped runtime tables.
+(def- xav-rt-tbl-list (rt-tbls (k i64) dflt)
   (cond
     ((not (pairp rt-tbls)) dflt)
     ((fx<= k 0) (car rt-tbls))
-    (t (xav-rt-tbl (cdr rt-tbls) (fx- k 1) dflt))))
+    (t (xav-rt-tbl-list (cdr rt-tbls) (fx- k 1) dflt))))
+
+;; Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+(def xav-rt-tbl (rt-tbls (k i64) dflt)
+  (if (vecp rt-tbls)
+    (if (and (fx>= k 0) (fx< k (vec-len rt-tbls))) (at rt-tbls k) dflt)
+    (xav-rt-tbl-list rt-tbls k dflt)))
+
+;; Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+(def xav-rt-in-nhr-p (rt-tbls (fn-name str)) -> bool
+  (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
+    (at rt-tbls 18)
+    (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (and (not (null mnhr)) (has mnhr fn-name)))))
+
+;; Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+(def xav-rt-in-raw-mv-p (rt-tbls (fn-name str)) -> bool
+  (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
+    (at rt-tbls 19)
+    (let ((rm (xav-rt-tbl rt-tbls 16 nil))) (and (not (null rm)) (has rm fn-name)))))
+
+;; Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+(def xav-rt-in-ipra-p (rt-tbls (fn-name str)) -> bool
+  (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
+    (at rt-tbls 21)
+    (let ((mp (xav-rt-tbl rt-tbls 13 nil))) (and (not (null mp)) (has mp fn-name)))))
 
 ;; Convert a register index 0..15 into its single-bit 16-bit mask.
 (def xav-bit ((r i64)) -> i64 (fxshl 1 r))
@@ -1017,11 +1054,11 @@
       (not (xav-str-starts-with-p lbl "rt_"))))
 
 ;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-(def xav-call-clobber-masks (lbl (rt-tbls list) (fn-mv-min xai-str-int-map)) -> (values i64 i64 i64 i64)
-  (let ((rax-only (nth 1 rt-tbls))
-        (cca-set (nth 2 rt-tbls))
-        (xmm-pres (nth 3 rt-tbls))
-        (xmm-part (nth 4 rt-tbls)))
+(def xav-call-clobber-masks (lbl rt-tbls (fn-mv-min xai-str-int-map)) -> (values i64 i64 i64 i64)
+  (let ((rax-only (if (vecp rt-tbls) (at rt-tbls 1) (nth 1 rt-tbls)))
+        (cca-set (if (vecp rt-tbls) (at rt-tbls 2) (nth 2 rt-tbls)))
+        (xmm-pres (if (vecp rt-tbls) (at rt-tbls 3) (nth 3 rt-tbls)))
+        (xmm-part (if (vecp rt-tbls) (at rt-tbls 4) (nth 4 rt-tbls))))
     (cond
       ((xav-mv-user-call-p lbl)
        ;; User function / closure dispatch / indirect call:

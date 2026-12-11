@@ -4402,9 +4402,15 @@ private func xalElfU16le(_ bs: String, _ off: Int64) -> Int64 {
     return bs[off] | (bs[off + 1] << 8)
 }
 
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+/// so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 private func xalElfU64le(_ bs: String, _ off: Int64) -> Int64 {
-    return xalU32Le(bs, off) | (xalU32Le(bs, off + 4) << 32)
+    let hi = xalU32Le(bs, off + 4)
+    if hi >= 268435456 {
+        return -1
+    } else {
+        return xalU32Le(bs, off) | (hi << 32)
+    }
 }
 
 /// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
@@ -4490,7 +4496,11 @@ func xalDbgPatchElfBssSize(_ bs: String, _ bssSize: Int64) -> String? {
             let shAddr = xalElfU64le(bs, bssHdr + 16)
             let shSzOff = bssHdr + 32
             let shSz = xalElfU64le(bs, shSzOff)
-            if !(shAddr >= pVaddr && shSz >= 0 && (shAddr + shSz) == (pVaddr + pMemsz)) {
+            if !(pVaddr >= 0 &&
+                pMemsz >= 0 &&
+                shAddr >= pVaddr &&
+                shSz >= 0 &&
+                (shAddr + shSz) == (pVaddr + pMemsz)) {
                 return nil
             } else {
                 let delta = bssSize - 180224

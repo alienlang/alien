@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 208 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 210 fns, 0 structs | 6 effectful]
 -module(alien_mod).
 -export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/6, xae_make_clo_trc/12, xae_make_clo_tr/11, xae_make_clo_t/10, xae_make_lam_clo/7, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/7, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_genv_caps/1, xae_genv_with_caps/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_unesc_char/2, xae_scan_str/6, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
@@ -182,9 +182,19 @@ xae_single(V) ->
         false -> V
     end.
 
-%% Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+%% Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 xae_fix61p(N) ->
-    ((N >= -1152921504606846976) andalso (N =< 1152921504606846975)).
+    fixnump(N).
+
+%% Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+% @macro
+xae_single_m(V) ->
+    ['let', [['_v#', V]], ['if', ['and', [pairp, '_v#'], [eq, [car, '_v#'], 'xae-mv-sentinel']], ['list-head-or', [cdr, '_v#'], nil], '_v#']].
+
+%% Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+% @macro
+xae_depth_limit_m(D, Genv) ->
+    ['and', ['fx>=', D, 2500], ['or', ['fx>=', D, 12000], [at, Genv, 4]]].
 
 %% Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
 xae_to_fix61(N) ->
@@ -201,7 +211,60 @@ xae_to_fix61(N) ->
 %% Interpreted closures and builtins are represented as native 0-arg pure closures
 %% returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 %% all behave with 100% exact parity without tag collisions or escaping effects.
-%% Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+%% True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+% local
+% -spec xae_expr_no_tc_p(any()) -> boolean().
+xae_expr_no_tc_p(E) ->
+    case (not (is_list(E) andalso E =/= [])) of
+        true -> true;
+        false -> case (not is_atom(al_car(E))) of
+            true -> nil;
+            false -> case al_car(E) of
+                AlCase_1 when AlCase_1 =:= '+'; AlCase_1 =:= '-'; AlCase_1 =:= '*'; AlCase_1 =:= '='; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx-'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'f64+'; AlCase_1 =:= 'f64-'; AlCase_1 =:= cons; AlCase_1 =:= car; AlCase_1 =:= cdr; AlCase_1 =:= cadr; AlCase_1 =:= cddr; AlCase_1 =:= list; AlCase_1 =:= null; AlCase_1 =:= 'not'; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= numberp; AlCase_1 =:= symbolp; AlCase_1 =:= pairp; AlCase_1 =:= stringp; AlCase_1 =:= quote -> true;
+                'if' -> case al_pairp(al_cdr(E)) of
+                    true ->
+                        case al_pairp(al_cdr(al_cdr(E))) of
+                            true ->
+                                case al_truthy(xae_expr_no_tc_p(al_car(al_cdr(al_cdr(E))))) of
+                                    true ->
+                                        case al_null(al_cdr(al_cdr(al_cdr(E)))) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                case al_pairp(al_cdr(al_cdr(al_cdr(E)))) of
+                                                    true ->
+                                                        case al_null(al_cdr(al_cdr(al_cdr(al_cdr(E))))) of
+                                                            true ->
+                                                                xae_expr_no_tc_p(al_car(al_cdr(al_cdr(al_cdr(E)))));
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                _ -> nil
+            end
+        end
+    end.
+
+%% True when the last expression of implicit progn `body` cannot tail-call a user closure.
+% local
+% -spec xae_body_no_tc_p(any()) -> boolean().
+xae_body_no_tc_p(Body) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> true;
+        false -> case al_null(al_cdr(Body)) of
+            true -> xae_expr_no_tc_p(al_car(Body));
+            false -> xae_body_no_tc_p(al_cdr(Body))
+        end
+    end.
+
+%% Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+%% bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 % -spec xae_clo_flags(any(), any(), any(), any(), any(), integer()) -> integer().
 xae_clo_flags(Reqs, Ens, Decs, Ptypes, Rt, RestIdx) ->
     F0 = case ((not (Reqs =:= nil orelse Reqs =:= [])) orelse
@@ -220,9 +283,16 @@ xae_clo_flags(Reqs, Ens, Decs, Ptypes, Rt, RestIdx) ->
         true -> (F1 bor 4);
         false -> F1
     end,
-    case (RestIdx >= 0) of
+    F3 = case (RestIdx >= 0) of
         true -> (F2 bor 16);
         false -> F2
+    end,
+    case (((not (Ptypes =:= nil orelse Ptypes =:= [])) orelse al_truthy(HasRt)) andalso
+        (al_truthy(xae_t21_sig_has_lin_p(Ptypes, Rt)) orelse
+            al_truthy(xae_t12_any_lenvar_p(Ptypes)) orelse
+            al_truthy(xae_t12_lenvar_pt_p(Rt)))) of
+        true -> (F3 bor 64);
+        false -> F3
     end.
 
 %% Checks whether any symbol in a parameter or variable list shadows a hot builtin eligible for direct dispatch.
@@ -270,7 +340,11 @@ xae_make_clo_trc(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, Re
         true -> (F0 bor 32);
         false -> F0
     end,
-    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, F1, RestIdx, Caps]),
+    F2 = case ((not ((F1 band 4) =:= 0)) andalso al_truthy(xae_body_no_tc_p(Body))) of
+        true -> (F1 bor 128);
+        false -> F1
+    end,
+    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, F2, RestIdx, Caps]),
     fun() -> Desc end.
 
 %% Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
@@ -540,34 +614,51 @@ xae_genv_with_nest_try(Genv, Nt) ->
 xae_genv_with_arena_depth(Genv, Nad) ->
     al_put(Genv, 15, Nad).
 
-%% Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-%% of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-%% `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+%% Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
 % -spec xae_genv_caps(list()) -> integer().
 xae_genv_caps(Genv) ->
-    al_vec_get_or(Genv, 18, xae_caps_all()).
+    case (al_len(Genv) > 18) of
+        true -> al_at(Genv, 18);
+        false -> 767
+    end.
 
 %% Returns updated evaluator state with a replaced capability context.
 % -spec xae_genv_with_caps(list(), integer()) -> list().
 xae_genv_with_caps(Genv, C) ->
     al_put(Genv, 18, C).
 
-%% Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+%% Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 % -spec xae_lenv_find(K, list({K, V})) -> any().
 xae_lenv_find(Sym, Lenv) ->
     case (Lenv =:= nil orelse Lenv =:= []) of
         true -> nil;
         false ->
-            Ent = al_car(Lenv),
-            Rest = al_cdr(Lenv),
-            case (al_car(Ent) =:= Sym) of
-                true -> Ent;
-                false -> case (Rest =:= nil orelse Rest =:= []) of
+            E0 = al_car(Lenv),
+            R1 = al_cdr(Lenv),
+            case (al_car(E0) =:= Sym) of
+                true -> E0;
+                false -> case (R1 =:= nil orelse R1 =:= []) of
                     true -> nil;
-                    false -> Next = al_car(Rest),
-                    case (al_car(Next) =:= Sym) of
-                        true -> Next;
-                        false -> xae_lenv_find(Sym, al_cdr(Rest))
+                    false -> E1 = al_car(R1),
+                    R2 = al_cdr(R1),
+                    case (al_car(E1) =:= Sym) of
+                        true -> E1;
+                        false -> case (R2 =:= nil orelse R2 =:= []) of
+                            true -> nil;
+                            false -> E2 = al_car(R2),
+                            R3 = al_cdr(R2),
+                            case (al_car(E2) =:= Sym) of
+                                true -> E2;
+                                false -> case (R3 =:= nil orelse R3 =:= []) of
+                                    true -> nil;
+                                    false -> E3 = al_car(R3),
+                                    case (al_car(E3) =:= Sym) of
+                                        true -> E3;
+                                        false -> xae_lenv_find(Sym, al_cdr(R3))
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -2663,15 +2754,26 @@ end, Genv};
         end
     end.
 
-%% Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+%% Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 % !caps: !actors
 xae_recv_loop(Genv) ->
-    xae_recv_raw_blocking(Genv).
+    xae_recv_raw_blocking(
+        case (al_at(Genv, 17) =:= 'plain-maps') of
+            true -> al_put(Genv, 17, nil);
+            false -> Genv
+        end
+    ).
 
-%% Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+%% Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 % !caps: !actors
 xae_recv_timeout_loop(Ms, Genv) ->
-    xae_recv_raw_timeout(Ms, Genv).
+    xae_recv_raw_timeout(
+        Ms,
+        case (al_at(Genv, 17) =:= 'plain-maps') of
+            true -> al_put(Genv, 17, nil);
+            false -> Genv
+        end
+    ).
 
 %% Alien semantics helpers
 

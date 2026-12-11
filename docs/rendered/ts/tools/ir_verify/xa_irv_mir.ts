@@ -11,16 +11,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -42,7 +40,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
@@ -302,7 +301,11 @@ function xavAmirRripRawLblP(lbl: unknown, codeLbls: XaiStrSet): boolean {
               : (
                 al_equal(lbl, "rt_has_f16c")
                   ? true
-                  : (al_equal(lbl, "rt_has_fsgsbase") ? true : xavStrStartsWithP(lbl, "xpc_"))
+                  : (
+                    al_equal(lbl, "rt_has_fsgsbase")
+                      ? true
+                      : (al_equal(lbl, "rt_hash_seed") ? true : xavStrStartsWithP(lbl, "xpc_"))
+                  )
               )
           )
           : null
@@ -1024,14 +1027,22 @@ function xavAmirD4aPrivOpP(op: bigint): boolean {
   return ((al_bool((op >= 227n)) && al_bool((op <= 234n))) || al_bool((op === 237n)));
 }
 
-/** Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump. */
+/** Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls. */
 // local
 function xavAmirUnprivD4aInsts(insts: unknown, fnName: string, idx: bigint): string | null {
   if ((insts === null)) {
     return null;
   } else {
     const ins = head(insts);
-    if ((pairp(ins) && al_truthy(fixnump(head(ins))) && al_truthy(xavAmirD4aPrivOpP(head(ins))))) {
+    if ((pairp(ins) &&
+      al_truthy((() => {
+        const op = head(ins);
+        return (
+          al_truthy(fixnump(op))
+            ? (al_bool((op >= 227n)) && (al_bool((op <= 234n)) || al_bool((op === 237n))))
+            : null
+        );
+      })()))) {
       return (fnName + "@" + al_str(idx) + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + al_str(head(ins)));
     } else {
       return xavAmirUnprivD4aInsts(tail(insts), fnName, al_wrap((idx + 1n)));
@@ -1045,11 +1056,12 @@ export function xavAmirCheckUnprivD4aFns(mirFns: unknown): string | null {
     return null;
   } else {
     const fe = head(mirFns);
-    const e = (
-      (pairp(fe) && (xavListLen(fe) >= 5n) && pairp(nth(4n, fe)))
-        ? xavAmirUnprivD4aInsts(nth(4n, fe), al_str(nth(0n, fe)), 0n)
+    const t4 = (
+      (pairp(fe) && pairp(tail(fe)) && pairp(tail(tail(fe))) && pairp(tail(tail(tail(fe)))))
+        ? tail(tail(tail(tail(fe))))
         : null
     );
+    const e = ((pairp(t4) && pairp(head(t4))) ? xavAmirUnprivD4aInsts(head(t4), al_str(head(fe)), 0n) : null);
     if ((!(e === null))) {
       return e;
     } else {
@@ -1091,12 +1103,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 244n) ||
+      (op > 248n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..244: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..248: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1197,6 +1209,8 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 44n:
         case 187n:
         case 120n:
+        case 246n:
+        case 247n:
         {
           if ((!(((alen === 4n) || (alen === 5n)) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1253,6 +1267,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 43n:
         case 45n:
         case 188n:
+        case 248n:
         {
           if ((!(((alen === 4n) || (alen === 5n)) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1294,6 +1309,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
           }
         }
         case 143n:
+        case 245n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1301,7 +1317,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
             al_truthy(xavI32OkP(xavI3(ins))))) {
             return null;
           } else {
-            return (fnName + "@" + al_str(idx) + ": invalid movzx-rm16 operand in op 143");
+            return (fnName + "@" + al_str(idx) + ": invalid movzx-rm16 operand in op " + al_str(op));
           }
         }
         case 144n:
@@ -1768,6 +1784,7 @@ export function xavAmirRwMasks(ins: unknown): unknown {
       return [b, b, 0n, 0n];
     }
     case 143n:
+    case 245n:
     {
       return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
@@ -1853,6 +1870,7 @@ export function xavAmirMemInfo(ins: unknown): unknown {
       return [3n, xavI1(ins), xavI2(ins), 8n];
     }
     case 143n:
+    case 245n:
     {
       return [1n, xavI2(ins), xavI3(ins), 2n];
     }
@@ -2295,7 +2313,10 @@ export function xavAmirRtNhrSafeP(tgt: string, strictNoalloc: XaiStrSet): boolea
                 al_bool((!(al_equal(tgt, "rt_w1d_in_nursery")))) &&
                 (
                   al_bool((!(al_equal(tgt, "rt_w1d_vec_writable")))) &&
-                  al_bool((!(al_truthy(stringEqAt(tgt, 0n, "rt_arena_")))))
+                  (
+                    al_bool((!(al_equal(tgt, "rt_w1d_hash_seed")))) &&
+                    al_bool((!(al_truthy(stringEqAt(tgt, 0n, "rt_arena_")))))
+                  )
                 )
               )
             )
@@ -2655,7 +2676,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 244n) ||
+      (op > 248n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
@@ -3757,6 +3778,7 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     }
     case 141n:
     case 143n:
+    case 245n:
     {
       const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
@@ -4258,6 +4280,7 @@ export function xavAmirEscapeSrc(ins: readonly unknown[]): bigint {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     case 72n:
     case 73n:
     case 74n:
@@ -5179,7 +5202,7 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
     } else {
       return (m0 & ((b ^ 65535n) & 65535n));
     }
-  })() : (((op === 2n) || (op === 38n) || (op === 135n) || (op === 143n)) ? (() => {
+  })() : (((op === 2n) || (op === 38n) || (op === 135n) || (op === 143n) || (op === 245n)) ? (() => {
     const b = xavBit(nth(1n, ins));
     const w = (() => {
       switch (op) {
@@ -5188,6 +5211,7 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
           return 1n;
         }
         case 143n:
+        case 245n:
         {
           return 2n;
         }
@@ -5207,7 +5231,13 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
     } else {
       return (m0 & ((b ^ 65535n) & 65535n));
     }
-  })() : (((op === 40n) || (op === 42n) || (op === 44n) || (op === 187n) || (op === 120n)) ? (() => {
+  })() : (((op === 40n) ||
+    (op === 42n) ||
+    (op === 44n) ||
+    (op === 187n) ||
+    (op === 120n) ||
+    (op === 246n) ||
+    (op === 247n)) ? (() => {
     const b = xavBit(nth(1n, ins));
     if ((al_truthy(xavAmirLlblRegP(fpm, nth(2n, ins))) ||
       al_truthy(xavAmirLlblRegP(fpm, nth(3n, ins))) ||
@@ -5328,7 +5358,16 @@ function xavAmirAddrReadOpP(op: bigint): boolean {
                         al_bool((op === 72n)) ||
                         (
                           al_bool((op === 73n)) ||
-                          (al_bool((op === 120n)) || (al_bool((op === 135n)) || al_bool((op === 143n))))
+                          (
+                            al_bool((op === 120n)) ||
+                            (
+                              al_bool((op === 135n)) ||
+                              (
+                                al_bool((op === 143n)) ||
+                                (al_bool((op === 245n)) || (al_bool((op === 246n)) || al_bool((op === 247n))))
+                              )
+                            )
+                          )
                         )
                       )
                     )

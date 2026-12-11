@@ -2048,6 +2048,7 @@ xav_air_neg_expected_group_02() ->
         al_cons("air-neg-r26-l1-call-rt-ptr-dst", "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"),
         al_cons("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
         al_cons("air-neg-r26-l1-handler-omit-unit", "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"),
+        al_cons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
         al_cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
         al_cons("air-neg-r26-nogc-tailcall-rt", "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"),
         al_cons("air-neg-r26-privileged-module", "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"),
@@ -2563,8 +2564,10 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
         al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
         al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -3099,13 +3102,26 @@ xav_run_air_neg_rt_loop(Tests, RtTbls, Cnt, Verbose, LogsRev) ->
             end
     end.
 
-%% Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-%% dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-%% targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+%% Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+%% handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 % -spec xav_air_extra_neg_results(list()) -> list().
 xav_air_extra_neg_results(RtTbls) ->
     {values, Tok, Tmsg, _Tm, _Ta, _Tf} = xav_verify_air_forms_rt(xav_air_trailing_form_case(), RtTbls, "self-test"),
     Hmsg = xav_air_edges_types_err([["hnd"]], al_put(#{}, "hnd", ["i64"]), true, #{}, "hnd/entry: "),
+    StrCallMod = [
+        'air-module',
+        m,
+        [func, callee, [[a, val]], '->', [val], [attrs, 'raw-mv'], [block, entry, [[a, val]], [ret, a]]],
+        [
+            func,
+            caller,
+            [[a, val]],
+            '->',
+            [val],
+            [block, entry, [[a, val]], ['=', [r, val], ["call", [sym, callee], a]], [ret, r]]
+        ]
+    ],
+    {values, Scok, Scmsg} = xav_t2_check_air_abi_mod(StrCallMod),
     [
         ["air-neg-r16-trailing-form", Tok, Tmsg],
         [
@@ -3115,7 +3131,8 @@ xav_air_extra_neg_results(RtTbls) ->
                 true -> "";
                 false -> Hmsg
             end
-        ]
+        ],
+        ["air-neg-t2-str-call-missing-abi", Scok, Scmsg]
     ].
 
 %% Judge the extra negative checks in order, returning (values ok count logs err) like xav-run-air-neg-rt-loop.
@@ -3510,7 +3527,15 @@ xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
                                                         end
                                                 end
                                         end;
-                                        false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                                        false -> case (Kind =:= 'ct-leaf') of
+                                            true -> Cl = xcl_selftest(),
+                                            al_vec([al_car(Cl), al_cdr(Cl)]);
+                                            false -> case (Kind =:= 'fpre-dec') of
+                                                true -> Fe = xav_fpre_decoder_unit_tests(),
+                                                al_vec([(Fe =:= ""), Fe]);
+                                                false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -4431,13 +4456,16 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
     TfLp = xav_write_tailfall_reg(Td),
     GqlLp = xav_write_gql_reg(Comp, Td),
     AllJobs = [
+        al_vec(['air-o2', "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"]),
         al_vec(['neg-air', "neg:air"]),
         al_vec([a64, "a64"]),
         al_vec([sip, "sip"]),
-        al_vec(['m4b-o2', "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"]),
-        al_vec(['native-typing', "native-typing"]),
         al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]),
         al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]),
+        al_vec(['m4b-o2', "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"]),
+        al_vec(['native-typing', "native-typing"]),
+        al_vec(['ct-leaf', "ct-leaf"]),
+        al_vec(['fpre-dec', "fpre-dec"]),
         al_vec([air, "air:reg_gql:air", GqlLp, "reg_gql_air", nil]),
         al_vec([air, "air:reg_gql:m4b", GqlLp, "reg_gql_m4b", true]),
         al_vec([enc, "enc"]),
@@ -4467,7 +4495,6 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
             "multicore_actors_air_o2"
         ]),
         al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]),
-        al_vec(['air-o2', "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"]),
         al_vec([air, "air:reg_n22:air", N22Lp, "reg_n22_air", nil]),
         al_vec([air, "air:reg_n22:m4b", N22Lp, "reg_n22_m4b", true]),
         al_vec(['air-o2', "air:reg_n22:o2", N22Lp, "reg_n22_air_o2"]),
@@ -4554,11 +4581,12 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                             true -> xav_print_lines(al_at(Ra64, 3));
                                                             false -> nil
                                                         end,
-                                                        Cl = xcl_selftest(),
+                                                        Cl = al_map_get_or(Rmap, "ct-leaf", al_vec([nil, "missing worker result"])),
+                                                        Fp = al_map_get_or(Rmap, "fpre-dec", al_vec([nil, "missing worker result"])),
                                                         case al_null(al_at(Ra64, 0)) of
                                                             true -> {values, nil, ("AArch64 MIR verification failed: " ++ al_str(al_at(Ra64, 4)))};
-                                                            false -> case al_null(al_car(Cl)) of
-                                                                true -> {values, nil, ("CT leaf auditor unit failed: " ++ al_cdr(Cl))};
+                                                            false -> case al_null(al_at(Cl, 0)) of
+                                                                true -> {values, nil, ("CT leaf auditor unit failed: " ++ al_str(al_at(Cl, 1)))};
                                                                 false -> case (not al_truthy(al_at(al_map_get_or(Rmap, "m4b-o2", al_vec([nil, "missing worker result"])), 0))) of
                                                                     true -> {values, nil, ("Shaken -O2 self-test: " ++ al_at(al_map_get_or(Rmap, "m4b-o2", al_vec([nil, "missing worker result"])), 1))};
                                                                     false -> case (not al_truthy(al_at(al_map_get_or(Rmap, "native-typing", al_vec([nil, "missing worker result"])), 0))) of
@@ -4567,12 +4595,12 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                                             true -> {values, nil, "ELF/MIR binding self-test: missing worker result"};
                                                                             false -> case (not al_truthy(al_at(maps:get("sip", Rmap, nil), 0))) of
                                                                                 true -> {values, nil, ("ELF/MIR binding self-test: " ++ al_at(maps:get("sip", Rmap, nil), 1))};
-                                                                                false -> case (not (xav_fpre_decoder_unit_tests() =:= "")) of
-                                                                                    true -> {values, nil, ("fpre decoder hardening unit failed: " ++ xav_fpre_decoder_unit_tests())};
+                                                                                false -> case al_null(al_at(Fp, 0)) of
+                                                                                    true -> {values, nil, ("fpre decoder hardening unit failed: " ++ al_str(al_at(Fp, 1)))};
                                                                                     false -> xav_st_gcd_summary(
                                                                                         maps:get("gcd", Rmap, nil),
                                                                                         maps:get("sh", Rmap, nil),
-                                                                                        ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
+                                                                                        ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_at(Cl, 1)),
                                                                                         (al_at(Renc, 1) ++ " elf_mir_binding=OK")
                                                                                     )
                                                                                 end

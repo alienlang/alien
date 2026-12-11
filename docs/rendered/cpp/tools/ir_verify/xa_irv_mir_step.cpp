@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 93 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 95 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -310,8 +310,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -427,6 +426,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -435,7 +435,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -518,38 +523,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
-inline AlVal al_parse_lisp(const std::string&) { return {}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 
-[[nodiscard]] std::string xav_amir_nhr_stack_read_err(std::vector<AlVal> ins, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be, int64_t rsp, bool framed, bool rbp_saved, auto soffs, XaiFpMap fpm, std::vector<AlVal> rt_tbls, std::string fn_name);
+[[nodiscard]] std::string xav_amir_nhr_stack_read_err(std::vector<AlVal> ins, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be, int64_t rsp, bool framed, bool rbp_saved, auto soffs, XaiFpMap fpm, AlVal rt_tbls, std::string fn_name);
 [[nodiscard]] bool xav_amir_nhr_lane_load_p(std::vector<AlVal> ins, auto soffs, int64_t lo);
 [[nodiscard]] bool xav_amir_us_shift_out_p(auto u, int64_t a, int64_t d, XaiInstVec imap, int64_t idx);
 [[nodiscard]] bool xav_amir_flags_dead_p(XaiInstVec imap, int64_t i, int64_t n);
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_regs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, auto be, int64_t sw);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_regs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, auto be, int64_t sw);
 [[nodiscard]] bool xav_amir_compact_push_cs_p(int64_t r, bool framed, bool rbp_saved, int64_t meta_ngc, int64_t flags, XaiFpMap fpm, auto soffs, bool in_mir_nhr);
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_cs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, int64_t sw);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_cs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, int64_t sw);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_push_pop(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1, bool in_mir_nhr);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_rsp(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1);
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_call(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, std::vector<AlVal> rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_call(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, AlVal rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1);
 [[nodiscard]] int64_t xav_amir_call_dead_cd(int64_t cd, auto tgt, int64_t gset, int64_t gclr);
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_ctl(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, XaiStrIntMap l2b, XaiStrSet code_lbls, std::vector<AlVal> rt_tbls, int64_t wm_fl, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1, int64_t sw);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_ctl(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, XaiStrIntMap l2b, XaiStrSet code_lbls, AlVal rt_tbls, int64_t wm_fl, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1, int64_t sw);
 [[nodiscard]] int64_t xav_fx_vk_mask_loop(int64_t mask, XaiFpMap fpm, int64_t r);
 [[nodiscard]] int64_t xav_vk_clobber_mask_loop(int64_t vk, int64_t mask, int64_t r);
 [[nodiscard]] bool xav_amir_mv_cmov_ok_p(auto prev_ins, std::vector<AlVal> ins, bool mv_cnt_ok, int64_t vk);
-[[nodiscard]] std::string xav_amir_post_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::string fn_name, int64_t idx, bool cfi_p, bool jtl, int64_t need, std::vector<AlVal> rt_tbls);
-[[nodiscard]] std::string xav_amir_pre_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> lrip, XaiStrIntMap jspan_map, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx, bool cfi_p);
-[[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, std::vector<AlVal> tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg);
+[[nodiscard]] std::string xav_amir_post_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::string fn_name, int64_t idx, bool cfi_p, bool jtl, int64_t need, AlVal rt_tbls);
+[[nodiscard]] std::string xav_amir_pre_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> lrip, XaiStrIntMap jspan_map, AlVal rt_tbls, std::string fn_name, int64_t idx, bool cfi_p);
+[[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, AlVal tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg);
 
-/// Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
-/// instructions where `fpm` is empty but for key 40 (xav-fpm-bare-p), `nhr-cs3 == 0`, and `ins` cannot introduce a
-/// frame/TC/code-label entry.
+/// Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
+/// redundant `fpm` probes and 10-arg calls on ~85% of instructions.
 // macro
-[[nodiscard]] AlVal xav_amir_step_fpm_inline(auto ins, auto prev_ins, auto op, auto rsp, auto framed, auto fpm, auto l2b, auto rmask, auto wmask, auto code_lbls, auto nhr_cs3) {
+[[nodiscard]] AlVal xav_amir_step_fpm_inline(auto ins, auto prev_ins, auto op, auto rsp, auto framed, auto fpm, auto bare, auto l2b, auto rmask, auto wmask, auto code_lbls, auto nhr_cs3) {
   return al_quasiquote(sexp(
     al_sym("if"),
     sexp(
       al_sym("and"),
-      sexp(al_sym("xav-fpm-bare-p"), al_unquote(fpm)),
+      al_unquote(bare),
       sexp(al_sym("fx="), al_unquote(nhr_cs3), int64_t{0}),
       sexp(
         al_sym("not"),
@@ -843,12 +847,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent).
 // local
-[[nodiscard]] int64_t xav_amir_fn_t2_in_b(std::vector<AlVal> rt_tbls, std::string fn_name) {
-  const auto m = xav_rt_tbl(rt_tbls, int64_t{15}, nullptr);
-  if ((!al_is_null(m)) && al_has(m, fn_name)) {
-    return al_narrow<int64_t>(al_get(m, fn_name));
+[[nodiscard]] int64_t xav_amir_fn_t2_in_b(AlVal rt_tbls, std::string fn_name) {
+  if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
+    return al_at_c<20>(rt_tbls);
   } else {
-    return int64_t{0};
+    const auto m = xav_rt_tbl(rt_tbls, int64_t{15}, nullptr);
+    if ((!al_is_null(m)) && al_has(m, fn_name)) {
+      return al_narrow<int64_t>(al_get(m, fn_name));
+    } else {
+      return int64_t{0};
+    }
   }
 }
 
@@ -910,7 +918,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 /// post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 /// and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_inst(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t need) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_inst(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t need) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto nslots = al_at_c<1>(st);
@@ -1279,55 +1287,51 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written on EVERY path since the
 /// save or the last reload from its slot (`dirty == 1, partial == 0`; the caller-bits flag unions at joins).
 // local
-[[nodiscard]] std::string xav_amir_nhr_read_err(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, std::vector<AlVal> rt_tbls, int64_t rmask, bool is_uncounted_cs_save) {
-  if ((rmask & int64_t{12288}) == int64_t{0}) {
+[[nodiscard]] std::string xav_amir_nhr_read_err(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, AlVal rt_tbls, int64_t rmask, bool is_uncounted_cs_save) {
+  if (((rmask & int64_t{12288}) == int64_t{0}) ||
+    (!(al_truthy(xav_rt_in_nhr_p(rt_tbls, fn_name))))) {
     return "";
   } else {
-    const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-    if (al_is_null(mnhr) || (!(al_has(mnhr, fn_name)))) {
-      return "";
+    const auto op = al_head(ins);
+    const auto flags = al_at_c<2>(st);
+    const auto framed = xav_flag_pm(flags, int64_t{1});
+    const auto rbp_saved = xav_flag_pm(flags, int64_t{4});
+    const auto fpm = al_at_c<10>(st);
+    const auto soffs = al_at_c<7>(st);
+    const auto bad12 = ((!((rmask & int64_t{4096}) == int64_t{0})) &&
+      (!(xav_amir_nhr_read_ok_p(
+        ins,
+        prev_ins,
+        op,
+        int64_t{12},
+        al_truthy(framed),
+        al_truthy(rbp_saved),
+        al_narrow<int64_t>(meta_ngc),
+        flags,
+        fpm,
+        soffs,
+        is_uncounted_cs_save
+      ))));
+    const auto bad13 = ((!((rmask & int64_t{8192}) == int64_t{0})) &&
+      (!(xav_amir_nhr_read_ok_p(
+        ins,
+        prev_ins,
+        op,
+        int64_t{13},
+        al_truthy(framed),
+        al_truthy(rbp_saved),
+        al_narrow<int64_t>(meta_ngc),
+        flags,
+        fpm,
+        soffs,
+        is_uncounted_cs_save
+      ))));
+    if (al_truthy(bad12)) {
+      return al_cat(fn_name, "@", al_str(idx), ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
+    } else if (al_truthy(bad13)) {
+      return al_cat(fn_name, "@", al_str(idx), ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function");
     } else {
-      const auto op = al_head(ins);
-      const auto flags = al_at_c<2>(st);
-      const auto framed = xav_flag_pm(flags, int64_t{1});
-      const auto rbp_saved = xav_flag_pm(flags, int64_t{4});
-      const auto fpm = al_at_c<10>(st);
-      const auto soffs = al_at_c<7>(st);
-      const auto bad12 = ((!((rmask & int64_t{4096}) == int64_t{0})) &&
-        (!(xav_amir_nhr_read_ok_p(
-          ins,
-          prev_ins,
-          op,
-          int64_t{12},
-          al_truthy(framed),
-          al_truthy(rbp_saved),
-          al_narrow<int64_t>(meta_ngc),
-          flags,
-          fpm,
-          soffs,
-          is_uncounted_cs_save
-        ))));
-      const auto bad13 = ((!((rmask & int64_t{8192}) == int64_t{0})) &&
-        (!(xav_amir_nhr_read_ok_p(
-          ins,
-          prev_ins,
-          op,
-          int64_t{13},
-          al_truthy(framed),
-          al_truthy(rbp_saved),
-          al_narrow<int64_t>(meta_ngc),
-          flags,
-          fpm,
-          soffs,
-          is_uncounted_cs_save
-        ))));
-      if (al_truthy(bad12)) {
-        return al_cat(fn_name, "@", al_str(idx), ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
-      } else if (al_truthy(bad13)) {
-        return al_cat(fn_name, "@", al_str(idx), ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function");
-      } else {
-        return "";
-      }
+      return "";
     }
   }
 }
@@ -1341,7 +1345,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// exact restore `(2 12|13 5 <own slot>)` may load a slot (it sets the caller-bits flag, xav-amir-nhr-step-cs). "" or
 /// why.
 // local
-[[nodiscard]] std::string xav_amir_nhr_stack_read_err(std::vector<AlVal> ins, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be, int64_t rsp, bool framed, bool rbp_saved, auto soffs, XaiFpMap fpm, std::vector<AlVal> rt_tbls, std::string fn_name) {
+[[nodiscard]] std::string xav_amir_nhr_stack_read_err(std::vector<AlVal> ins, int64_t mkind, int64_t base, int64_t disp, int64_t width, auto be, int64_t rsp, bool framed, bool rbp_saved, auto soffs, XaiFpMap fpm, AlVal rt_tbls, std::string fn_name) {
   const auto sib = (mkind == int64_t{6});
   if (al_truthy([&]() -> AlVal {
       if (al_truthy(sib)) {
@@ -1351,10 +1355,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         return al_is_null(be);
       }
     }()) ||
-    al_truthy([&]() -> AlVal {
-      const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-      return (al_is_null(mnhr) || (!(al_has(mnhr, fn_name))));
-    }())) {
+    (!(al_truthy(xav_rt_in_nhr_p(rt_tbls, fn_name))))) {
     return "";
   } else if (al_truthy(sib)) {
     return "R4 violation: SIB load through a frame register in no-heap-regs function";
@@ -1398,13 +1399,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// keep a byte of a live r12/r13 save slot (state `st`, xav-amir-nhr-lane-load-p): the slot bytes must all be shifted
 /// out at once by the lane idiom of xav-amir-us-shift-out-p, as the unwritten bytes of the same over-read are.
 // local
-[[nodiscard]] std::string xav_amir_nhr_slot_lane_err(std::vector<AlVal> ins, XaiAmirSt st, int64_t a, XaiInstVec imap, int64_t idx, std::vector<AlVal> rt_tbls, std::string fn_name) {
+[[nodiscard]] std::string xav_amir_nhr_slot_lane_err(std::vector<AlVal> ins, XaiAmirSt st, int64_t a, XaiInstVec imap, int64_t idx, AlVal rt_tbls, std::string fn_name) {
   const auto soffs = al_at_c<7>(st);
   const auto k = (al_truthy(xav_flag_pm(al_at_c<2>(st), int64_t{1})) ? int64_t{8} : int64_t{0});
-  const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
+  const auto in_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name);
   if (al_is_null(soffs) ||
-    al_is_null(mnhr) ||
-    (!(al_has(mnhr, fn_name))) ||
+    (!al_truthy(in_nhr)) ||
     (!(xav_amir_nhr_lane_load_p(ins, soffs, al_fx_add(a, k)))) ||
     (!(al_truthy(xav_amir_soffs_r1213_overlap_p(
       soffs,
@@ -1446,7 +1446,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// written since (fpm key 40). The one exemption is the lane idiom of xav-amir-us-shift-out-p, whose unwritten bytes
 /// never reach anything but bits shifted out at once.
 // local
-[[nodiscard]] std::string xav_amir_stack_read_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, int64_t idx, std::vector<AlVal> rt_tbls, std::string fn_name) {
+[[nodiscard]] std::string xav_amir_stack_read_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, int64_t idx, AlVal rt_tbls, std::string fn_name) {
   const auto [mkind, base, disp, width] = xav_amir_mem_info(ins);
   const auto rsp = al_at_c<0>(st);
   const auto framed = xav_flag_pm(al_at_c<2>(st), int64_t{1});
@@ -1602,11 +1602,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
         return u0;
       }
     }();
-    const auto uf = xav_fpm_us(fpm1);
-    if (al_eq(u1, uf) || al_equal(u1, uf)) {
+    if (al_eq(u1, u0) && al_eq(fpm1, fpm)) {
       return fpm1;
     } else {
-      return xav_fpm_us_put(fpm1, u1);
+      const auto uf = xav_fpm_us(fpm1);
+      if (al_eq(u1, uf) || al_equal(u1, uf)) {
+        return fpm1;
+      } else {
+        return xav_fpm_us_put(fpm1, u1);
+      }
     }
   }
 }
@@ -1614,7 +1618,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 /// r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_regs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, auto be, int64_t sw) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_regs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, auto be, int64_t sw) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto flags = al_at_c<2>(st);
@@ -1656,10 +1660,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         disp,
         width,
         be,
-        [&]() -> AlVal {
-          const auto rm = xav_rt_tbl(rt_tbls, int64_t{16}, nullptr);
-          return ((!al_is_null(rm)) && al_has(rm, fn_name));
-        }()
+        al_truthy(xav_rt_in_raw_mv_p(rt_tbls, fn_name))
       );
     }
   }();
@@ -1693,10 +1694,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return std::make_tuple(nullptr, st, al_cat(fn_name, "@", al_str(idx), ": forbidden write to nursery limit reg r13"));
   } else if ((!((wmask & int64_t{4096}) == int64_t{0})) &&
     (!(al_truthy(xav_amir_nhr_saved_p(fpm, int64_t{12})))) &&
-    (al_truthy([&]() -> AlVal {
-        const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-        return ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
-      }()) ||
+    (al_truthy(xav_rt_in_nhr_p(rt_tbls, fn_name)) ||
       (!(al_truthy(xav_amir_hp_r12_ok_p(ins, fpm, r12b)))))) {
     return std::make_tuple(nullptr, st, al_cat(fn_name, "@", al_str(idx), ": unauthorized write to nursery pointer r12"));
   } else if (!(al_equal(nhr_rerr, ""))) {
@@ -1858,7 +1856,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Third stage of xav-amir-step-inst: rejects writes to unsaved callee-saved registers, then computes the dirty bits,
 /// saved offsets, alloc/r12 masks, aux word and frame map and dispatches the opcode transfer with zero heap vecs.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_cs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, int64_t sw) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_cs(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t rmask, int64_t wmask, int64_t mi_bits, int64_t disp, int64_t sw) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto flags = al_at_c<2>(st);
@@ -1888,10 +1886,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto rm_dst = al_if(al_truthy(is_rm5), [&]() { return xav_i1(ins); }, [&]() { return int64_t{-1}; });
     const auto rm_off = al_if(al_truthy(is_rm5), [&]() { return xav_i3(ins); }, [&]() { return int64_t{0}; });
     const auto soffs1 = al_if(al_truthy(is_uncounted_cs_save), [&]() { return xav_amir_soffs_put(soffs, xav_i3(ins), disp); }, [&]() { return soffs; });
-    const auto in_mir_nhr = [&]() -> AlVal {
-      const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-      return ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
-    }();
+    const auto in_mir_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name);
+    const auto fpm_bare = xav_fpm_bare_p(fpm);
     const auto is_cp_push = ((op == int64_t{18}) &&
       xav_amir_compact_push_cs_p(
         xav_i1(ins),
@@ -1988,7 +1984,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           is_wr,
           [&]() -> AlVal {
             return al_and(
-              (!al_truthy(xav_fpm_bare_p(fpm))),
+              (!al_truthy(fpm_bare)),
               [&]() -> AlVal {
                 return xav_amir_tcb_mv_write_p(fpm, base, disp, width);
               }
@@ -2049,7 +2045,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto f4 = al_if((al_truthy(is_uncounted_cs_save) && (!(xav_amir_cs_saved_bit(xav_i3(ins)) == int64_t{0}))), [&]() { return xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins))); }, [&]() { return f3c; });
     const auto w12 = (!((wmask & int64_t{4096}) == int64_t{0}));
     const auto w13 = (!((wmask & int64_t{8192}) == int64_t{0}));
-    const auto nhr_cs0 = al_if((al_len(fpm) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_map_get_or(fpm, int64_t{39}, int64_t{0}); });
+    const auto nhr_cs0 = al_if(al_truthy(fpm_bare), [&]() { return int64_t{0}; }, [&]() { return al_map_get_or(fpm, int64_t{39}, int64_t{0}); });
     const auto nhr_cs3 = xav_amir_nhr_step_cs(
       nhr_cs0,
       op,
@@ -2109,6 +2105,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         rsp,
         framed,
         fpm,
+        fpm_bare,
         l2b,
         rmask,
         wmask,
@@ -2858,7 +2855,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Build the post-call MIR state for a verified returning call (`is-gc-call` / optional verifier IPRA summary).
 // local
-[[nodiscard]] XaiAmirSt xav_amir_call_post_st(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, auto tgt, bool is_gc_call, std::vector<AlVal> rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1) {
+[[nodiscard]] XaiAmirSt xav_amir_call_post_st(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, auto tgt, bool is_gc_call, AlVal rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1) {
   const auto rsp = al_at_c<0>(st);
   const auto nslots = al_at_c<1>(st);
   const auto vk = al_at_c<5>(st);
@@ -2868,13 +2865,23 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto ubnds = al_at_c<11>(st);
   const auto um = al_at_c<12>(st);
   const auto framed = xav_flag_pm(al_at_c<2>(st), int64_t{1});
-  const auto mir_nhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
   const auto mir_ipra = xav_rt_tbl(rt_tbls, int64_t{13}, nullptr);
-  const auto ipra_call_p = ((al_head(ins) == int64_t{9}) &&
-    al_is_str(tgt) &&
-    (!al_is_null(mir_ipra)) &&
-    al_has(mir_ipra, fn_name) &&
-    al_has(mir_ipra, tgt));
+  const auto ipra_call_p = al_and(
+    (al_head(ins) == int64_t{9}),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_str(tgt),
+        [&]() -> AlVal {
+          return al_and(
+            xav_rt_in_ipra_p(rt_tbls, fn_name),
+            [&]() -> AlVal {
+              return ((!al_is_null(mir_ipra)) && al_has(mir_ipra, tgt));
+            }
+          );
+        }
+      );
+    }
+  );
   const auto w_ipra = al_if(al_truthy(ipra_call_p), [&]() { return al_get(mir_ipra, tgt); }, [&]() { return int64_t{0}; });
   const auto writes_rax = ((!al_truthy(ipra_call_p)) || (!((w_ipra & int64_t{1}) == int64_t{0})));
   const auto [gset, gclr, _xset, _xclr] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
@@ -2901,7 +2908,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return vk1a;
     }
   }();
-  const auto in_mir_nhr = ((!al_is_null(mir_nhr)) && al_has(mir_nhr, fn_name));
+  const auto in_mir_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name);
   const auto r12_nhr_p = al_or(
     in_mir_nhr,
     [&]() -> AlVal {
@@ -3032,13 +3039,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// callees; unframed compact `push r12`/`r13` callers allow only trap-free `mir-nhr` callees (`tk == 0`), or
 /// `ipra-noreturn` fatal traps (`tk <= 1`) inside closed-world `--strict-unpriv` no-TC dumps. Returns `""` or why.
 // local
-[[nodiscard]] std::string xav_amir_nhr_call_err(int64_t op, auto tgt, bool framed, XaiFpMap fpm, bool is_trap, bool is_local_nogc, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::string xav_amir_nhr_call_err(int64_t op, auto tgt, bool framed, XaiFpMap fpm, bool is_trap, bool is_local_nogc, AlVal rt_tbls, std::string fn_name, int64_t idx) {
   if ((al_len(fpm) == int64_t{0}) ||
     ((!(al_has(fpm, int64_t{38}))) &&
       (al_map_get_or(fpm, int64_t{39}, int64_t{0}) == int64_t{0}))) {
     return "";
   } else {
-    const auto strict_noalloc = al_nth(int64_t{0}, rt_tbls);
+    const auto strict_noalloc = xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{});
     const auto mir_nhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
     const auto strict_p = xav_rt_strict_unpriv_p(rt_tbls);
     const auto dump_no_tc = xav_rt_tbl(rt_tbls, int64_t{14}, nullptr);
@@ -3083,7 +3090,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Transfer for call (9) / call-r (59): R1 and R4 checks at the safepoint, then the post-call clobbered state.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_call(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, std::vector<AlVal> rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_call(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, AlVal rt_tbls, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t sw, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto nslots = al_at_c<1>(st);
@@ -3093,7 +3100,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto fpm = al_at_c<10>(st);
   const auto framed = xav_flag_pm(flags, int64_t{1});
   const auto has_pushi = xav_flag_pm(flags, int64_t{2});
-  const auto strict_noalloc = al_nth(int64_t{0}, rt_tbls);
+  const auto strict_noalloc = xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{});
   const auto mir_nhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
   const auto gc_lo = al_fx_mul(int64_t{-8}, al_fx_add(nslots, int64_t{1}));
   const auto nhi = al_if((xav_hi(flags) > nslots), [&]() { return xav_hi(flags); }, [&]() { return nslots; });
@@ -3239,7 +3246,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// declared `r12`/`r13` saves, the frame header word (xav-amir-fp-hdr-err) and `xav-amir-nhr-call-err` in a single
 /// evaluation. Returns `""` on pass or why.
 // local
-[[nodiscard]] std::string xav_amir_trap_jmp_err(int64_t op, auto tgt, XaiAmirSt st, bool framed, XaiFpMap fpm, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::string xav_amir_trap_jmp_err(int64_t op, auto tgt, XaiAmirSt st, bool framed, XaiFpMap fpm, AlVal rt_tbls, std::string fn_name, int64_t idx) {
   if (al_equal(tgt, "rt_unwind_return") &&
     (!(al_equal(xav_amir_deliver_err(st, int64_t{1}), "")))) {
     return al_cat(fn_name, "@", al_str(idx), ": ", xav_amir_deliver_err(st, int64_t{1}));
@@ -3258,7 +3265,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Transfer for conditional tail jcc, ret (21), jmp (7/8) and jmp-r (60) R3 checks; every other instruction updates
 /// the value kinds and raw slots (xav-amir-update-vkind). `wm-fl` packs wmask (0..15), is-jtbl-last (bit 16), mv-cmov-p (bit 17).
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_ctl(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, XaiStrIntMap l2b, XaiStrSet code_lbls, std::vector<AlVal> rt_tbls, int64_t wm_fl, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1, int64_t sw) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_ctl(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, XaiStrIntMap l2b, XaiStrSet code_lbls, AlVal rt_tbls, int64_t wm_fl, int64_t f4, auto soffs1, int64_t am1, int64_t b1, int64_t aux1, XaiFpMap fpm1, int64_t cd1, int64_t sw) {
   const auto op = al_head(ins);
   const auto rsp = al_at_c<0>(st);
   const auto nslots = al_at_c<1>(st);
@@ -3917,7 +3924,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// step through xav-amir-nhr-read-err: a chain of such compares and branches rebuilds all 64 bits of a caller's unsaved
 /// heap register in an untainted register.
 // local
-[[nodiscard]] bool xav_amir_nhr_flag_read_p(std::vector<AlVal> ins, int64_t op, std::vector<AlVal> rt_tbls, std::string fn_name) {
+[[nodiscard]] bool xav_amir_nhr_flag_read_p(std::vector<AlVal> ins, int64_t op, AlVal rt_tbls, std::string fn_name) {
   return (al_truthy([&]() -> AlVal {
       const auto a = xav_i1(ins);
       return al_or(
@@ -3940,10 +3947,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         }
       );
     }()) &&
-    al_truthy([&]() -> AlVal {
-      const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-      return ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
-    }()));
+    al_truthy(xav_rt_in_nhr_p(rt_tbls, fn_name)));
 }
 
 /// Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting the catch edges of its throw points
@@ -3956,7 +3960,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// multi-value count sites, bit 1 the closure CFI words only in functions with a CFI sink (xav-amir-verify-fn), bit 2
 /// (an r10 reader) the guarded-closure check on every edge back into the entry block (xav-amir-entry-edges-ok-p);
 /// `jspan-map` bounds every other jump-table load (xav-amir-pre-step-err).
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_exec_blk(int64_t idx, int64_t end, XaiInstVec imap, XaiAmirSt st, std::string fn_name, auto meta_ngc, bool is_jtbl, auto jinfo, int64_t next_tail_k, XaiStrIntMap l2b, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, XaiEdgeList catch_edges, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, std::vector<AlVal> lrip, int64_t need, XaiStrIntMap jspan_map) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_exec_blk(int64_t idx, int64_t end, XaiInstVec imap, XaiAmirSt st, std::string fn_name, auto meta_ngc, bool is_jtbl, auto jinfo, int64_t next_tail_k, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, XaiEdgeList catch_edges, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, std::vector<AlVal> lrip, int64_t need, XaiStrIntMap jspan_map) {
   if (idx >= end) {
     return std::make_tuple(true, st, catch_edges, nullptr);
   } else if (al_truthy(xav_flag_pm(al_at_c<2>(st), int64_t{2048})) &&
@@ -4253,7 +4257,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// `cfi-p` (`jtl`: the jump-table dispatch of the block), then, unless `need` bit 3 asks for the run without it
 /// (xav-amir-wl-run), the stack read guard xav-amir-stack-read-err (`rt-tbls` for the Tier-2 window). "" or why.
 // local
-[[nodiscard]] std::string xav_amir_post_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::string fn_name, int64_t idx, bool cfi_p, bool jtl, int64_t need, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::string xav_amir_post_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::string fn_name, int64_t idx, bool cfi_p, bool jtl, int64_t need, AlVal rt_tbls) {
   const auto ce = al_if(cfi_p, [&]() { return xav_amir_cfi_sink_err(ins, st, jtl); }, [&]() { return ""; });
   if (!(al_equal(ce, ""))) {
     return al_cat(fn_name, "@", al_str(idx), ": ", ce);
@@ -4287,7 +4291,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
 /// rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 // local
-[[nodiscard]] std::string xav_amir_pre_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> lrip, XaiStrIntMap jspan_map, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx, bool cfi_p) {
+[[nodiscard]] std::string xav_amir_pre_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> lrip, XaiStrIntMap jspan_map, AlVal rt_tbls, std::string fn_name, int64_t idx, bool cfi_p) {
   if ((op == int64_t{44}) && (!al_list_empty(lrip))) {
     const auto ent = xav_amir_lrip_ent(lrip, xav_i2(ins));
     if (al_is_pair(ent) &&
@@ -4340,33 +4344,38 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_prop_edges(XaiEdgeList edges, XaiStateMap in_states, XaiIntList wl, std::string fn_name) {
+/// Propagate outgoing edge states into `in-states` (`!vec` of length `nb + 2`: `0..nb-1` = block states, `nb` = worklist,
+/// `nb+1` = error string or nil) in O(1) per edge with zero map allocations.
+// !unique: in_states: (!vec any), -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xav_amir_prop_edges(XaiEdgeList edges, std::vector<AlVal> in_states, int64_t nb, XaiIntList wl, std::string fn_name) {
   if (al_is_null(edges)) {
-    return std::make_tuple(true, in_states, wl, nullptr);
+    return al_put(al_put(in_states, nb, wl), al_fx_add(nb, int64_t{1}), nullptr);
   } else {
     const auto e = al_head(edges);
     const auto tgt = al_head(e);
     const auto st = al_tail(e);
-    const auto old = al_get(in_states, tgt);
+    const auto old = al_at(in_states, tgt);
     if (al_is_null(old)) {
       return xav_amir_prop_edges(
         al_tail(edges),
         al_put(in_states, tgt, st),
+        nb,
         al_cons(tgt, wl),
         fn_name
       );
     } else if (al_eq(old, st)) {
-      return xav_amir_prop_edges(al_tail(edges), in_states, wl, fn_name);
+      return xav_amir_prop_edges(al_tail(edges), in_states, nb, wl, fn_name);
     } else {
       const auto [ok, mrg] = xav_amir_st_merge(old, st, fn_name, tgt);
       if (al_is_null(ok)) {
-        return std::make_tuple(nullptr, in_states, wl, mrg);
+        return al_put(al_put(in_states, nb, wl), al_fx_add(nb, int64_t{1}), mrg);
       } else if (al_truthy(xav_amir_st_eq_p(old, mrg))) {
-        return xav_amir_prop_edges(al_tail(edges), in_states, wl, fn_name);
+        return xav_amir_prop_edges(al_tail(edges), in_states, nb, wl, fn_name);
       } else {
         return xav_amir_prop_edges(
           al_tail(edges),
           al_put(in_states, tgt, mrg),
+          nb,
           al_cons(tgt, wl),
           fn_name
         );
@@ -5019,7 +5028,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 /// fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_wl_loop(XaiIntList wl, int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, XaiStateMap in_states, std::string fn_name, auto meta_ngc, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, bool has_jtbl_meta, XaiJtblMap jtbl_map, XaiStrIntMap jspan_map, XaiStrSet seen_jtbls, int64_t steps, AlMap eq_m, int64_t need, AlMap bcache) {
+// !unique: in_states: (!vec any), bcache: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_wl_loop(XaiIntList wl, int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, std::vector<AlVal> in_states, std::string fn_name, auto meta_ngc, AlVal rt_tbls, XaiStrSet code_lbls, bool has_jtbl_meta, XaiJtblMap jtbl_map, XaiStrIntMap jspan_map, XaiStrSet seen_jtbls, int64_t steps, AlMap eq_m, int64_t need, std::vector<AlVal> bcache) {
   if (al_is_null(wl)) {
     if (has_jtbl_meta) {
       const auto uerr = xav_amir_check_unreached_jtbls(al_map_keys(jtbl_map), seen_jtbls, fn_name);
@@ -5036,7 +5046,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else {
     const auto b = al_head(wl);
     const auto rem = al_tail(wl);
-    const auto cached = al_get(bcache, b);
+    const auto cached = al_at(bcache, b);
     const auto [ok_d, desc] = [&]() -> std::tuple<AlVal, AlVal> {
       if (!al_is_null(cached)) {
         return std::make_tuple(true, cached);
@@ -5060,7 +5070,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (al_is_null(ok_d)) {
       return std::make_tuple(nullptr, desc);
     } else {
-      const auto bcache2 = al_if((!al_is_null(cached)), [&]() { return bcache; }, [&]() { return al_put(bcache, b, desc); });
+      const std::vector<AlVal> bcache2 = al_if((!al_is_null(cached)), [&]() { return bcache; }, [&]() { return al_put(bcache, b, desc); }); // !unique
       const auto s = al_at_c<0>(desc);
       const auto e = al_at_c<1>(desc);
       const auto succs = al_at_c<2>(desc);
@@ -5071,7 +5081,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         s,
         e,
         imap,
-        al_narrow<XaiAmirSt>(al_get(in_states, b)),
+        al_at(in_states, b),
         fn_name,
         meta_ngc,
         al_truthy(is_jtbl),
@@ -5176,38 +5186,38 @@ inline std::string al_read_file(const std::string&) { return {}; }
             }
           }
         }();
-        const auto [ok_p, is2, wl2, err_p] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
-          const auto ee = al_if(((need & int64_t{4}) == int64_t{0}), [&]() { return ""; }, [&]() { return xav_amir_entry_edges_err(all_edges); });
-          if (al_equal(ee, "")) {
-            return xav_amir_prop_edges(all_edges, in_states, rem, fn_name);
-          } else {
-            return std::make_tuple(nullptr, in_states, rem, al_cat(fn_name, "@", al_str(al_fx_sub(e, int64_t{1})), ": ", ee));
-          }
-        }();
-        if (al_is_null(ok_p)) {
-          return std::make_tuple(nullptr, err_p);
+        const auto ee = al_if(((need & int64_t{4}) == int64_t{0}), [&]() { return ""; }, [&]() { return xav_amir_entry_edges_err(all_edges); });
+        if (!(al_equal(ee, ""))) {
+          return std::make_tuple(nullptr, al_cat(fn_name, "@", al_str(al_fx_sub(e, int64_t{1})), ": ", ee));
         } else {
-          return xav_amir_wl_loop(
-            wl2,
-            nb,
-            bmap,
-            imap,
-            llist,
-            l2b,
-            is2,
-            fn_name,
-            meta_ngc,
-            rt_tbls,
-            code_lbls,
-            has_jtbl_meta,
-            jtbl_map,
-            jspan_map,
-            seen2,
-            al_fx_sub(steps, int64_t{1}),
-            eq_m,
-            need,
-            bcache2
-          );
+          const std::vector<AlVal> is2 = xav_amir_prop_edges(all_edges, in_states, nb, rem, fn_name); // !unique
+          const auto err_p = al_at(is2, al_fx_add(nb, int64_t{1}));
+          if (!al_is_null(err_p)) {
+            return std::make_tuple(nullptr, err_p);
+          } else {
+            const auto wl2 = al_at(is2, nb);
+            return xav_amir_wl_loop(
+              wl2,
+              nb,
+              bmap,
+              imap,
+              llist,
+              l2b,
+              is2,
+              fn_name,
+              meta_ngc,
+              rt_tbls,
+              code_lbls,
+              has_jtbl_meta,
+              jtbl_map,
+              jspan_map,
+              seen2,
+              al_fx_sub(steps, int64_t{1}),
+              eq_m,
+              need,
+              bcache2
+            );
+          }
         }
       }
     }
@@ -5336,8 +5346,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 /// the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 /// frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
+/// Allocate fresh `!vec` state table of size `nb + 2` seeded with entry state `st0` at block 0.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_wl_run(int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, XaiStateMap in0, std::string fn_name, auto meta_ngc, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, bool has_jt, XaiJtblMap jtbl_map, XaiStrIntMap jspan_map, AlMap eq_m, int64_t need) {
+// !unique: -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xav_amir_init_in_vec(int64_t nb, XaiAmirSt st0) {
+  const std::vector<AlVal> v = al_vec_make(al_fx_add(nb, int64_t{2}), nullptr); // !unique
+  return al_put(v, int64_t{0}, st0);
+}
+
+/// Run the MIR CFG worklist verifier for one function, retrying without the stack-read guard to preserve diagnostic priority.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_wl_run(int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, XaiAmirSt st0, std::string fn_name, auto meta_ngc, AlVal rt_tbls, XaiStrSet code_lbls, bool has_jt, XaiJtblMap jtbl_map, XaiStrIntMap jspan_map, AlMap eq_m, int64_t need) {
   const auto fuel = al_fx_add(int64_t{40000}, al_fx_mul(int64_t{64}, nb));
   const auto [ok, msg] = xav_amir_wl_loop(
     al_list(int64_t{0}),
@@ -5346,7 +5365,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     imap,
     llist,
     l2b,
-    in0,
+    xav_amir_init_in_vec(nb, st0),
     fn_name,
     meta_ngc,
     rt_tbls,
@@ -5358,7 +5377,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     fuel,
     eq_m,
     al_if(al_truthy(xav_rt_tbl(rt_tbls, int64_t{17}, nullptr)), [&]() { return (need | int64_t{8}); }, [&]() { return need; }),
-    {}
+    al_vec_make(nb, nullptr)
   );
   if (al_truthy(ok)) {
     return std::make_tuple(true, msg);
@@ -5370,7 +5389,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       imap,
       llist,
       l2b,
-      in0,
+      xav_amir_init_in_vec(nb, st0),
       fn_name,
       meta_ngc,
       rt_tbls,
@@ -5382,7 +5401,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       fuel,
       eq_m,
       (need | int64_t{8}),
-      {}
+      al_vec_make(nb, nullptr)
     );
     return std::make_tuple(nullptr, al_if(al_truthy(ok2), [&]() { return msg; }, [&]() { return msg2; }));
   }
@@ -5397,14 +5416,80 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 /// with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 /// (xav-cfe-en-p; only a reader's self transfers consult it).
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_verify_fn(auto fent, [[maybe_unused]] XaiStrSet fn_entries, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls) {
+/// Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_amir_fn_rt_tbls(AlVal rt_tbls, std::string fn_name) {
+  const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
+  const auto in_nhr = ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
+  const auto rm = xav_rt_tbl(rt_tbls, int64_t{16}, nullptr);
+  const auto in_rm = ((!al_is_null(rm)) && al_has(rm, fn_name));
+  const auto t2m = xav_rt_tbl(rt_tbls, int64_t{15}, nullptr);
+  const auto t2b = al_if(((!al_is_null(t2m)) && al_has(t2m, fn_name)), [&]() { return al_get(t2m, fn_name); }, [&]() { return int64_t{0}; });
+  const auto mip = xav_rt_tbl(rt_tbls, int64_t{13}, nullptr);
+  const auto in_ip = ((!al_is_null(mip)) && al_has(mip, fn_name));
+  if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
+    return std::vector<AlVal>{
+      al_at_c<0>(rt_tbls),
+      al_at_c<1>(rt_tbls),
+      al_at_c<2>(rt_tbls),
+      al_at_c<3>(rt_tbls),
+      al_at_c<4>(rt_tbls),
+      mnhr,
+      al_at_c<6>(rt_tbls),
+      al_at_c<7>(rt_tbls),
+      al_at_c<8>(rt_tbls),
+      al_at_c<9>(rt_tbls),
+      al_at_c<10>(rt_tbls),
+      al_at_c<11>(rt_tbls),
+      al_at_c<12>(rt_tbls),
+      mip,
+      al_at_c<14>(rt_tbls),
+      t2m,
+      rm,
+      al_at_c<17>(rt_tbls),
+      in_nhr,
+      in_rm,
+      t2b,
+      in_ip,
+    };
+  } else {
+    return std::vector<AlVal>{
+      xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{}),
+      xav_rt_tbl(rt_tbls, int64_t{1}, AlMap{}),
+      xav_rt_tbl(rt_tbls, int64_t{2}, AlMap{}),
+      xav_rt_tbl(rt_tbls, int64_t{3}, AlMap{}),
+      xav_rt_tbl(rt_tbls, int64_t{4}, AlMap{}),
+      mnhr,
+      xav_rt_tbl(rt_tbls, int64_t{6}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{7}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{8}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{9}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{10}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{11}, nullptr),
+      xav_rt_tbl(rt_tbls, int64_t{12}, nullptr),
+      mip,
+      xav_rt_tbl(rt_tbls, int64_t{14}, nullptr),
+      t2m,
+      rm,
+      xav_rt_tbl(rt_tbls, int64_t{17}, nullptr),
+      in_nhr,
+      in_rm,
+      t2b,
+      in_ip,
+    };
+  }
+}
+
+/// Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_verify_fn(auto fent, [[maybe_unused]] XaiStrSet fn_entries, AlVal rt_tbls, XaiStrSet code_lbls) {
   const auto flen = al_if(al_is_pair(fent), [&]() { return xav_list_len(fent); }, [&]() { return int64_t{-1}; });
   if (!((flen == int64_t{5}) || (flen == int64_t{6}))) {
     return std::make_tuple(nullptr, "malformed AIR MIR function entry", int64_t{0});
   } else {
     const auto fn_name = al_str(al_nth(int64_t{0}, fent));
     const auto meta_ngc = al_nth(int64_t{1}, fent);
-    const auto icache = xav_rt_tbl(rt_tbls, int64_t{9}, nullptr);
+    const auto ftbls = xav_amir_fn_rt_tbls(rt_tbls, fn_name);
+    const auto icache = al_at_c<9>(ftbls);
     const auto idx_res = al_if(((!al_is_null(icache)) && al_has(icache, fn_name)), [&]() { return al_get(icache, fn_name); }, [&]() { return xav_index_fn(al_nth(int64_t{4}, fent)); });
     const auto n = al_nth(int64_t{0}, idx_res);
     const auto imap = al_nth(int64_t{1}, idx_res);
@@ -5414,20 +5499,27 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto llist = al_nth(int64_t{5}, idx_res);
     const auto need_ptr60 = al_nth(int64_t{7}, idx_res);
     const auto cd0 = (al_truthy(need_ptr60) ? int64_t{72057594037927936LL} : int64_t{0});
-    const auto cfi_p = ((!(al_is_null(al_nth(int64_t{8}, idx_res)))) ||
-      al_has(xav_rt_tbl(rt_tbls, int64_t{10}, AlMap{}), fn_name));
-    const auto root_v = al_map_get_or(xav_rt_tbl(rt_tbls, int64_t{11}, AlMap{}), fn_name, nullptr);
-    const auto reader_p = xav_amir_env_reader_p(fn_name, rt_tbls);
-    const auto need = (((al_truthy(al_nth(int64_t{6}, idx_res)) ? int64_t{1} : int64_t{0}) | (al_truthy(cfi_p) ? int64_t{2} : int64_t{0})) | (al_truthy(reader_p) ? int64_t{4} : int64_t{0}));
-    const auto am0 = [&]() -> AlVal {
-      const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
-      if ((!al_is_null(mnhr)) && al_has(mnhr, fn_name)) {
-        return int64_t{0};
+    const auto cfi_p = al_or(
+      (!(al_is_null(al_nth(int64_t{8}, idx_res)))),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto ec = al_at_c<10>(ftbls);
+          return ((!al_is_null(ec)) && al_has(ec, fn_name));
+        }();
+      }
+    );
+    const auto root_v = [&]() -> AlVal {
+      const auto er = al_at_c<11>(ftbls);
+      if (al_is_null(er)) {
+        return nullptr;
       } else {
-        return int64_t{4096};
+        return al_map_get_or(er, fn_name, nullptr);
       }
     }();
-    const auto in0 = al_put(AlMap{}, int64_t{0}, [&]() -> AlVal {
+    const auto reader_p = xav_amir_env_reader_p(fn_name, ftbls);
+    const auto need = (((al_truthy(al_nth(int64_t{6}, idx_res)) ? int64_t{1} : int64_t{0}) | (al_truthy(cfi_p) ? int64_t{2} : int64_t{0})) | (al_truthy(reader_p) ? int64_t{4} : int64_t{0}));
+    const auto am0 = (al_truthy(al_at_c<18>(ftbls)) ? int64_t{0} : int64_t{4096});
+    const auto in0 = [&]() -> AlVal {
       if (al_truthy(cfi_p)) {
         return xav_amir_st_cfie(
           xav_amir_mk_st(
@@ -5469,7 +5561,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           cd0
         );
       }
-    }());
+    }();
     const auto [vok, vmsg, vn] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
       if (flen == int64_t{6}) {
         const auto [jok, jerr, jtbl_map, claimed] = xav_amir_build_jtbl_map(al_nth(int64_t{5}, fent), l2b, fn_name, AlMap{}, AlMap{});
@@ -5490,7 +5582,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
               in0,
               fn_name,
               meta_ngc,
-              rt_tbls,
+              ftbls,
               code_lbls,
               true,
               jtbl_map,
@@ -5515,7 +5607,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           in0,
           fn_name,
           meta_ngc,
-          rt_tbls,
+          ftbls,
           code_lbls,
           false,
           AlMap{},
@@ -5599,7 +5691,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Verify every lowered x86-64 MIR function in a module dump, accumulating total function and instruction counts.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_verify_fns_loop(std::vector<AlVal> fents, XaiStrSet fn_entries, std::vector<AlVal> rt_tbls, XaiStrSet code_lbls, int64_t nf, int64_t ni) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_verify_fns_loop(std::vector<AlVal> fents, XaiStrSet fn_entries, AlVal rt_tbls, XaiStrSet code_lbls, int64_t nf, int64_t ni) {
   if (al_list_empty(fents)) {
     return std::make_tuple(true, "OK", nf, ni);
   } else {
@@ -5639,8 +5731,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (!((alen > int64_t{0}) &&
       al_is_int(al_head(ins)) &&
       (al_head(ins) >= int64_t{0}) &&
-      (al_head(ins) <= int64_t{244}))) {
-      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..244): ", al_str(ins)), code_lbls, owners, dup_err, ll);
+      (al_head(ins) <= int64_t{248}))) {
+      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..248): ", al_str(ins)), code_lbls, owners, dup_err, ll);
     } else if ((!(al_eq(al_head(ins), int64_t{0}))) || (alen < int64_t{2})) {
       return xav_amir_pre_insts(
         al_tail(insts),
@@ -5790,7 +5882,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_air_form_rt(auto form, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_air_form_rt(auto form, AlVal rt_tbls) {
   if (!al_is_pair(form)) {
     return std::make_tuple(nullptr, "AIR dump root must be a list", int64_t{0}, int64_t{0}, int64_t{0});
   } else if (al_equal(xav_air_id(al_head(form)), "air-module")) {
@@ -5848,15 +5940,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
               }
             }();
             const auto fn_mvmin1 = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_t2_seed_raw_mv_mvmin(al_nth(int64_t{4}, form), lmod, fn_mvmin, icache); }, [&]() { return fn_mvmin; });
-            const auto mir_nhr = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_nhr_set(mir_fns, al_nth(int64_t{0}, rt_tbls), icache); }, [&]() { return AlMap{}; });
+            const auto mir_nhr = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_nhr_set(mir_fns, xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{}), icache); }, [&]() { return AlMap{}; });
             const auto mir_ipra = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_ipra(mir_fns, mir_nhr, icache); }, [&]() { return AlMap{}; });
             const auto dump_no_tc = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_dump_no_tc_p(mir_fns); }, [&]() { return nullptr; });
-            const auto tbls = al_list(
-              al_nth(int64_t{0}, rt_tbls),
-              al_nth(int64_t{1}, rt_tbls),
-              al_nth(int64_t{2}, rt_tbls),
-              al_nth(int64_t{3}, rt_tbls),
-              al_nth(int64_t{4}, rt_tbls),
+            const auto tbls = std::vector<AlVal>{
+              xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{}),
+              xav_rt_tbl(rt_tbls, int64_t{1}, AlMap{}),
+              xav_rt_tbl(rt_tbls, int64_t{2}, AlMap{}),
+              xav_rt_tbl(rt_tbls, int64_t{3}, AlMap{}),
+              xav_rt_tbl(rt_tbls, int64_t{4}, AlMap{}),
               mir_nhr,
               strict_p,
               fn_amasks,
@@ -5868,8 +5960,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
               mir_ipra,
               dump_no_tc,
               xav_t2_in_bytes_map(al_nth(int64_t{4}, form), lmod, AlMap{}),
-              xav_t2_raw_mv_set(al_nth(int64_t{4}, form), lmod)
-            );
+              xav_t2_raw_mv_set(al_nth(int64_t{4}, form), lmod),
+              nullptr,
+              nullptr,
+              nullptr,
+              int64_t{0},
+              nullptr,
+            };
             const auto [ok_m, msg_m, m_fns, m_insts] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
               if (al_is_null(mir_fns)) {
                 return std::make_tuple(true, "OK", int64_t{0}, int64_t{0});
@@ -5921,11 +6018,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 /// accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 // local
-[[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, std::vector<AlVal> tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg) {
+[[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, AlVal tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg) {
   const auto [ok_g, _mg, _gf, _gi] = xav_amir_verify_fns_loop(
     al_narrow<std::vector<AlVal>>(mir_fns),
     al_narrow<XaiStrSet>(fn_entries),
-    al_append(tbls, al_list(true)),
+    al_if(al_is_vec(tbls), [&]() { return al_put(tbls, int64_t{17}, true); }, [&]() { return al_append(tbls, al_list(true)); }),
     al_narrow<XaiStrSet>(code_lbls),
     int64_t{0},
     int64_t{0}
@@ -5947,7 +6044,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Verify the parsed forms of one dump file: exactly one dump form, since a trailing form would never be verified.
-[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_air_forms_rt(std::vector<AlVal> forms, std::vector<AlVal> rt_tbls, std::string what) {
+[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_air_forms_rt(std::vector<AlVal> forms, AlVal rt_tbls, std::string what) {
   if (al_list_empty(forms)) {
     return std::make_tuple(false, al_cat("empty AIR file: ", what), int64_t{0}, int64_t{0}, int64_t{0});
   } else if (!al_list_empty(al_tail(forms))) {
@@ -5957,10 +6054,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Read, parse (builtin native reader under xa-try), and verify an `.airdump` S-expression file using pre-built
-/// runtime tables (trailing forms are rejected rather than silently left unverified).
+/// Read, parse (pure `try-parse-lisp`), and verify an `.airdump` S-expression file using pre-built runtime tables.
 // effects: (!fs-ro !try)
-[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_air_file_rt(std::string air_path, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t, int64_t> xav_verify_air_file_rt(std::string air_path, AlVal rt_tbls) {
   if (!al_truthy(xav_file_exists_p(air_path))) {
     return std::make_tuple(false, al_cat("AIR file not found: ", air_path), int64_t{0}, int64_t{0}, int64_t{0});
   } else {
@@ -5970,9 +6066,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (!(al_is_vec(rf) && al_eq(al_at_c<0>(rf), al_sym("ok")))) {
       return std::make_tuple(false, al_cat("AIR parse error in ", air_path, ": ", al_str(al_at_c<1>(rf))), int64_t{0}, int64_t{0}, int64_t{0});
     } else {
-      const auto pr = al_try([=]() -> AlVal {
-        return al_parse_lisp(al_at_c<1>(rf));
-      });
+      const auto pr = al_try_parse_lisp(al_at_c<1>(rf));
       if (!(al_is_vec(pr) && al_eq(al_at_c<0>(pr), al_sym("ok")))) {
         return std::make_tuple(false, al_cat("AIR parse error in ", air_path, ": ", al_str(al_at_c<1>(pr))), int64_t{0}, int64_t{0}, int64_t{0});
       } else {
@@ -5991,7 +6085,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
 /// runtime tables, like xav-verify-lisp-air-rt.
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_lisp_air_o2_rt(std::string comp, std::string lisp_path, std::string td, std::string tag, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_lisp_air_o2_rt(std::string comp, std::string lisp_path, std::string td, std::string tag, AlVal rt_tbls) {
   const auto ap = xav_path_join(td, al_cat(tag, ".airdump"));
   const auto [ok_d, msg_d] = xav_run_cmd(
     al_list(
@@ -6014,7 +6108,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_lisp_air_rt(std::string comp, std::string lisp_path, std::string td, std::string tag, bool m4b_p, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xav_verify_lisp_air_rt(std::string comp, std::string lisp_path, std::string td, std::string tag, bool m4b_p, AlVal rt_tbls) {
   const auto ap = xav_path_join(td, al_cat(tag, ".airdump"));
   const auto fn_name = (m4b_p ? "xa-dump-air-m4b-mir-to" : "xa-dump-air-mir-to");
   const auto [ok_d, msg_d] = xav_run_cmd(

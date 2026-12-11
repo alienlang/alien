@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 217 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -479,12 +479,18 @@ pub fn xa_air_opt_licm_sum_op(op: Val, sum_2: Val) -> Val {
     }
 }
 
-/// Folds every instruction of one block into a loop summary.
+/// Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read).
 pub fn xa_air_opt_licm_sum_insts(insts: Val, i: i64, n: i64, sum_2: Val) -> Val {
     if (i >= n) {
         sum_2
     } else {
-        xa_air_opt_licm_sum_insts(insts, al_wrap((i + 1)), n, xa_air_opt_licm_sum_op(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))), sum_2))
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+        xa_air_opt_licm_sum_insts(insts, al_wrap((i + 1)), n, if ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_hash_seed")) {
+            sum_2
+        } else {
+            xa_air_opt_licm_sum_op(op, sum_2)
+        })
     }
 }
 
@@ -571,8 +577,8 @@ pub fn xa_air_opt_licm_all_same_p(arg_lists: Val, k: i64, x: Val) -> Val {
 }
 
 /// Maps each header parameter that every latch passes back unchanged to its preheader value: the variable on every
-/// preheader edge (same type, facts covering the parameter's facts), or the parameter itself for a new entry preheader.
-pub fn xa_air_opt_licm_inv_params(params: Val, k: i64, latch_args: Val, pre_args: Val, entry_p: Val, valtbl: Val, ps: Val) -> Val {
+/// preheader edge (same type, facts holding at `pre`), or the parameter itself for a new entry preheader.
+pub fn xa_air_opt_licm_inv_params(params: Val, k: i64, latch_args: Val, pre_args: Val, entry_p: Val, pre: Val, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val, ps: Val) -> Val {
     if params.is_none() {
         ps
     } else {
@@ -587,7 +593,7 @@ pub fn xa_air_opt_licm_inv_params(params: Val, k: i64, latch_args: Val, pre_args
                 if al_truthy(&(xa_air_opt_licm_var_p(x))) {
                     if al_truthy(&(xa_air_opt_licm_all_same_p(pre_args, k, x))) {
                         if (xa_air_opt_licm_type_of(nth(1, x), valtbl) == nth(1, p)) {
-                            xa_air_opt_licm_facts_sub_p(nth(2, p), xa_air_opt_licm_facts_of(nth(1, x), valtbl))
+                            xa_air_opt_licm_facts_at_pre_p(nth(2, p), nth(1, x), pre, blocks, blkidx, preds_m, idom, valtbl)
                         } else {
                             None
                         }
@@ -601,7 +607,7 @@ pub fn xa_air_opt_licm_inv_params(params: Val, k: i64, latch_args: Val, pre_args
         } else {
             None
         };
-        xa_air_opt_licm_inv_params(tail(params), al_wrap((k + 1)), latch_args, pre_args, entry_p, valtbl, (if al_truthy(&(ok)) { map_put(ps, pn, x) } else { ps }))
+        xa_air_opt_licm_inv_params(tail(params), al_wrap((k + 1)), latch_args, pre_args, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl, (if al_truthy(&(ok)) { map_put(ps, pn, x) } else { ps }))
     }
 }
 
@@ -825,6 +831,13 @@ pub fn xa_air_opt_licm_cand(ins: Val, cx: Val, sel: Val, prefix_ok: Val) -> Val 
 pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, sel: Val, prefix_ok: Val) -> Val {
     let cls = xa_air_opt_licm_op_class(op);
     let args = xa_air_inst_args(ins);
+    let hs_p = (
+        (op == "call.rt") &&
+        (
+            (dty == "i64") &&
+            ((xa_list_len(args) == 1) && (xa_air_v_callee_name(args) == "rt_w1d_hash_seed"))
+        )
+    );
     let sb_p = if (!al_truthy(&(cx[5]))) {
         (if al_eq(cls, sym("tc-load")) { xa_air_opt_licm_sandbox_tc_p(op, args) } else { None })
     } else {
@@ -839,8 +852,9 @@ pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, 
     } else {
         None
     };
-    if (cls.is_none() ||
-        ((!al_truthy(&(sb_p))) &&
+    if ((cls.is_none() && (!al_truthy(&(hs_p)))) ||
+        ((!al_truthy(&(hs_p))) &&
+            (!al_truthy(&(sb_p))) &&
             (!al_truthy(&(vl_p))) &&
             (!(al_truthy(&(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok)))))) ||
         (!(al_truthy(&(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(ins), cx, sel)))))) {
@@ -849,9 +863,12 @@ pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, 
         let nargs = xa_air_opt_licm_map_args(args, cx, sel, None);
         if al_eq(nargs, sym("no")) {
             None
-        } else if (al_truthy(&(vl_p)) && (!(al_truthy(&(xa_air_opt_licm_vec_len_args_p(nargs, cx[3])))))) {
+        } else if (al_truthy(&(vl_p)) &&
+            (!(al_truthy(&(xa_air_opt_licm_vec_len_args_p(nargs, cx[3]))))) &&
+            (!(cx[2].contains_key(nth(1, nth(1, args)))))) {
             None
-        } else if ((!al_truthy(&(sb_p))) &&
+        } else if ((!al_truthy(&(hs_p))) &&
+            (!al_truthy(&(sb_p))) &&
             (!al_truthy(&(vl_p))) &&
             al_truthy(&(cx[5])) &&
             (!(dty == "val")) &&
@@ -1057,9 +1074,13 @@ pub fn xa_air_opt_licm_vec_append(v: Val, i: i64, n: i64, tail_2: Val, acc: Val)
     }
 }
 
-/// Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
-/// (not transformable, including loops with a region barrier).
+/// Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 pub fn xa_air_opt_licm_loop_info(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, bm: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
+    xa_air_opt_licm_loop_info_dom(h, hm, preds_m, rn, rpo, None, bm, blocks, blkidx, valtbl)
+}
+
+/// Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`.
+pub fn xa_air_opt_licm_loop_info_dom(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, idom: Val, bm: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
     let body = xa_air_opt_licm_body_wl(hm.get(h), map_put(HashMap::new(), h, true), preds_m, rn);
     let bids = xa_air_opt_licm_body_order(rpo, body, None);
     let outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None);
@@ -1073,7 +1094,7 @@ pub fn xa_air_opt_licm_loop_info(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Va
     let ps = if (pre.is_none() || al_truthy(&(nth(2, sum_2)))) {
         HashMap::new()
     } else {
-        xa_air_opt_licm_inv_params(xa_air_blk_params(hblk), 0, latch_args, pre_args, entry_p, valtbl, HashMap::new())
+        xa_air_opt_licm_inv_params(xa_air_blk_params(hblk), 0, latch_args, pre_args, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl, HashMap::new())
     };
     vec![
         body,
@@ -1162,10 +1183,10 @@ fn xa_air_opt_licm_append_pre(pv: Val, blk: Val, kept: Val) -> Val {
 }
 
 /// Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
-pub fn xa_air_opt_licm_one(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, gs: Val) -> Val {
+pub fn xa_air_opt_licm_one(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, idom: Val, blocks: Val, blkidx: Val, valtbl: Val, gs: Val) -> Val {
     let bm = gs[0];
     let dm = gs[1];
-    let li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl);
+    let li = xa_air_opt_licm_loop_info_dom(h, hm, preds_m, rn, rpo, idom, bm, blocks, blkidx, valtbl);
     let pre = nth(2, li);
     if pre.is_none() {
         gs
@@ -1244,11 +1265,11 @@ pub fn xa_air_opt_licm_commit(pre: Val, bids: Val, dd: Val, opt: Val, bm: Val, c
 }
 
 /// Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-pub fn xa_air_opt_licm_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, gs: Val) -> Val {
+pub fn xa_air_opt_licm_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, idom: Val, blocks: Val, blkidx: Val, valtbl: Val, gs: Val) -> Val {
     if hdrs.is_none() {
         gs
     } else {
-        xa_air_opt_licm_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, xa_air_opt_licm_one(head(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs))
+        xa_air_opt_licm_loops(tail(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, xa_air_opt_licm_one(head(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, gs))
     }
 }
 
@@ -1354,7 +1375,7 @@ pub fn xa_air_opt_licm_run(fn_: Val, blocks: Val, blkidx: Val, valtbl: Val) -> V
         fn_
     } else {
         let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
-        let gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, vec![
+        let gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, vec![
             xa_air_opt_licm_bm_init(blocks, 0, nb, HashMap::new()),
             HashMap::new(),
             None,

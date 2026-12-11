@@ -7,7 +7,7 @@
 ;;; intra-procedural argument provenance and staged-array footprint checks).
 
 ;; Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-(def xav-rt-strict-unpriv-p ((rt-tbls list)) -> bool
+(def xav-rt-strict-unpriv-p ((rt-tbls any)) -> bool
   (not (null (xav-rt-tbl rt-tbls 6 nil))))
 
 ;; Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
@@ -19,7 +19,7 @@
   (append (xav-make-rt-tables) (list (map) nil t)))
 
 ;; Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-(def xav-rt-image-fpx-p ((rt-tbls list)) -> bool
+(def xav-rt-image-fpx-p ((rt-tbls any)) -> bool
   (not (null (xav-rt-tbl rt-tbls 7 nil))))
 
 ;; Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
@@ -1019,7 +1019,7 @@
 ;; Live-on-entry GPR mask of a direct user callee `tgt` from the inter-procedural `fn-amasks` table (rt-tbls slot 7):
 ;; a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 ;; rsp/rbp/r12/r13 (53199, fail closed).
-(def- xav-amir-user-callee-mask (tgt (rt-tbls list)) -> i64
+(def- xav-amir-user-callee-mask (tgt (rt-tbls any)) -> i64
   (let ((amap (xav-rt-tbl rt-tbls 7 nil)))
     (if (and (not (null amap)) (has amap tgt)) (get amap tgt) 53199)))
 
@@ -1200,7 +1200,7 @@
 ;; callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 ;; frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 ;; `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-(def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (rt-tbls list) (fn-name str) (idx i64)) -> str
+(def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (rt-tbls any) (fn-name str) (idx i64)) -> str
   (let* ((fpm (at st 10))
          (dm (xav-cd-dead (at st 13)))
          (clean (and (xav-fpm-bare-p fpm) (fx= dm 0))))
@@ -1449,7 +1449,7 @@
 ;; callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 ;; and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 ;; six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-(def xav-amir-tg-clob-err ((st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (fn-name str) (idx i64)) -> str
+(def xav-amir-tg-clob-err ((st xai-amir-st) (imap xai-inst-vec) (rt-tbls any) (fn-name str) (idx i64)) -> str
   (let ((c0 (xav-cd-dead (at st 13))))
     (if (fx= c0 0)
       ""
@@ -2124,7 +2124,7 @@
 ;; True when the user function `lbl` of this dump reads r10 on entry (its live-on-entry mask, rt-tbls slot 7, computed
 ;; by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 ;; another unit is verified there, against the same rule for its own callers.
-(def- xav-amir-env-reader-p (lbl (rt-tbls list)) -> bool
+(def- xav-amir-env-reader-p (lbl (rt-tbls any)) -> bool
   (let ((amap (xav-rt-tbl rt-tbls 7 nil)))
     (and (stringp lbl) (not (null amap)) (has amap lbl) (not (fx= (fxand (get amap lbl) 1024) 0)))))
 
@@ -2178,7 +2178,7 @@
 ;; transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 ;; while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 ;; Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-(def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64) (fn-name str)) -> str
+(def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls any) (idx i64) (fn-name str)) -> str
   (let* ((op (car ins))
          (tgt (cond ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil)))
          (ireg (cond ((or (fx= op 59) (fx= op 60)) (xav-i1 ins)) ((equal tgt "rt_tail_guard") 11) (t -1)))
@@ -2242,7 +2242,7 @@
 ;; call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
 ;; address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 ;; define (but in Tier A another unit's export) fail closed.
-(def- xav-amir-alloc-clo-err ((st xai-amir-st) (imap xai-inst-vec) (idx i64) (rt-tbls list)) -> str
+(def- xav-amir-alloc-clo-err ((st xai-amir-st) (imap xai-inst-vec) (idx i64) (rt-tbls any)) -> str
   (if (not (xav-cfi-has-p (at st 14) 32 7))
     ""
     (let* ((lbl (xav-amir-lrip-src imap (fx- idx 1) 7 64))

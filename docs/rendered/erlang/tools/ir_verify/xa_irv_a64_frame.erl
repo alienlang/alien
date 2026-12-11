@@ -1787,6 +1787,8 @@ xav_a64_rt_mv_clr_p(Lbl) ->
                                                     (Lbl =:= "rt_b_map_put") orelse
                                                     (Lbl =:= "rt_b_map_get_raw") orelse
                                                     (Lbl =:= "rt_b_map_get_sym_raw") orelse
+                                                    (Lbl =:= "rt_b_map_get_id_sub") orelse
+                                                    (Lbl =:= "rt_b_map_get_str_sub") orelse
                                                     (Lbl =:= "rt_b_map_has") orelse
                                                     (Lbl =:= "rt_b_map_del") orelse
                                                     (Lbl =:= "rt_b_map_keys") orelse
@@ -2976,6 +2978,8 @@ xav_a64_rt_sa_pass_mask(Lbl) ->
                     (Lbl =:= "rt_b_map_get") orelse
                     (Lbl =:= "rt_b_map_get_raw") orelse
                     (Lbl =:= "rt_b_map_get_sym_raw") orelse
+                    (Lbl =:= "rt_b_map_get_id_sub") orelse
+                    (Lbl =:= "rt_b_map_get_str_sub") orelse
                     (Lbl =:= "rt_b_get") orelse
                     (Lbl =:= "rt_b_str") orelse
                     (Lbl =:= "rt_b_force")) of

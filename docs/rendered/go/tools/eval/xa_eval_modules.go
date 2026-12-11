@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -122,6 +125,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4930,7 +4944,7 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					} else if alHas(sdSeen, nm) {
 						return xaeRaise(alCat("Type error: duplicate type definition ", nm))
 					} else {
-						sm1 := alPut(alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), tps), alSym(alCat("__typ_alias:", nm)), []any{tps, rhs})
+						sm1 := alPut(alPut(alPut(alPut(smap, alSym("__xae_has_alias"), true), alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), tps), alSym(alCat("__typ_alias:", nm)), []any{tps, rhs})
 						return xaePrescanCollectLoop(alTail(forms), sm1, sdSeen, alPut(alSeen, nm, true), alCons(nm, alNames))
 					}
 				}

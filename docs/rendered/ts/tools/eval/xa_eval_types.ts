@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -131,9 +130,13 @@ export function xaeLookupTdeclParams(nm: string, smap: XaeSymMap): unknown {
   return (smap.get(stringToSymbol(("__typ_params:" + nm))) ?? null);
 }
 
-/** Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent. */
+/** Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist. */
 export function xaeLookupAlias(nm: string, smap: XaeSymMap): unknown {
-  return (smap.get(stringToSymbol(("__typ_alias:" + nm))) ?? null);
+  if (((smap.get(sym("__xae_has_alias")) ?? null) === null)) {
+    return null;
+  } else {
+    return (smap.get(stringToSymbol(("__typ_alias:" + nm))) ?? null);
+  }
 }
 
 /** Collects all alias names referenced across a list of type expressions for cycle detection. */
@@ -1975,12 +1978,9 @@ export function xaeNormSymTypeIn(s: string, smap: unknown): unknown {
   }
 }
 
-/** Checks whether a runtime descriptor value is a string starting with the given prefix. */
+/** Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation). */
 export function xaeStrPfxP(s: unknown, pfx: string): boolean {
-  return (
-    stringp(s) &&
-    (al_bool((al_len(s) >= al_len(pfx))) && al_equal(al_sub(s, 0n, al_len(pfx)), pfx))
-  );
+  return (stringp(s) ? stringEqAt(s, 0n, pfx) : null);
 }
 
 /** Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding. */
@@ -2570,33 +2570,34 @@ export function xaeExactNumPtP(pt: unknown): boolean {
   );
 }
 
-/**
- * Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
- * plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
- */
+/** Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline. */
 export function xaeCheckPtypes(pts: unknown, vals: unknown, smap: unknown, cname: unknown): unknown {
   if (((pts === null) || (vals === null))) {
     return true;
-  } else if (al_truthy(xaeTypeOkP(head(pts), head(vals), smap))) {
-    return xaeCheckPtypes(tail(pts), tail(vals), smap, cname);
-  } else if (al_equal(head(pts), 1n)) {
-    if ((numberp(head(vals)) && (!f64p(head(vals))))) {
-      return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
-    } else {
-      return xaeRaise(("Type error: expected i64, got " + xaeTypeName(head(vals))));
-    }
-  } else if (al_equal(head(pts), "i64raw")) {
-    if ((numberp(head(vals)) && (!f64p(head(vals))))) {
-      return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
-    } else {
-      return xaeRaise(("Type error: expected i64, got " + xaeTypeName(head(vals))));
-    }
-  } else if ((al_truthy(xaeUnionPtP(head(pts))) ||
-    al_truthy(xaeExactNumPtP(head(pts))) ||
-    al_truthy(xaeT12NamedPtP(head(pts))))) {
-    return xaeRaise(("Type error: expected " + xaeTypeExpectedName(head(pts)) + ", got " + xaeTypeName(head(vals))));
   } else {
-    return xaeRaise("Runtime type error");
+    const pt = head(pts);
+    const v = head(vals);
+    if ((al_eq(pt, 0n) ||
+      (al_eq(pt, 1n) && al_truthy(fixnump(v))) ||
+      al_truthy(xaeTypeOkP(pt, v, smap)))) {
+      return xaeCheckPtypes(tail(pts), tail(vals), smap, cname);
+    } else if (al_equal(pt, 1n)) {
+      if ((numberp(v) && (!f64p(v)))) {
+        return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
+      } else {
+        return xaeRaise(("Type error: expected i64, got " + xaeTypeName(v)));
+      }
+    } else if (al_equal(pt, "i64raw")) {
+      if ((numberp(v) && (!f64p(v)))) {
+        return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
+      } else {
+        return xaeRaise(("Type error: expected i64, got " + xaeTypeName(v)));
+      }
+    } else if ((al_truthy(xaeUnionPtP(pt)) || al_truthy(xaeExactNumPtP(pt)) || al_truthy(xaeT12NamedPtP(pt)))) {
+      return xaeRaise(("Type error: expected " + xaeTypeExpectedName(pt) + ", got " + xaeTypeName(v)));
+    } else {
+      return xaeRaise("Runtime type error");
+    }
   }
 }
 
@@ -2717,25 +2718,37 @@ export function xaePtRemove(pt: unknown, xs: readonly unknown[], acc: readonly u
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalSeqRtD(body: unknown, lenv: unknown, cgenv: unknown, rt: unknown, cname: unknown, d: bigint): unknown {
-  const cur = xaeGenvChk(cgenv);
+  const cur = al_at(cgenv, 10n);
   if (((!(cur === null)) && (head(cur) === d))) {
     const ps = tail(cur);
     const g1 = (
-      (pairp(ps) && al_equal(rt, head(ps)))
+      (pairp(ps) && (al_eq(rt, head(ps)) || al_equal(rt, head(ps))))
         ? cgenv
         : xaeGenvWithChk(cgenv, cons(d, cons(rt, xaePtRemove(rt, ps, null))))
     );
-    return xaeEvalSeqD(body, lenv, g1, d);
-  } else if (al_truthy(xaeDepthLimitP(d, cgenv))) {
+    if ((pairp(body) && (tail(body) === null))) {
+      return xaeEvalRawD(head(body), lenv, g1, d);
+    } else {
+      return xaeEvalSeqD(body, lenv, g1, d);
+    }
+  } else if (al_truthy(xaeDepthLimitM(d, cgenv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
     const nd = al_wrap((d + 1n));
     const g1 = xaeGenvWithChk(cgenv, cons(nd, [rt]));
-    const [res, ng] = xaeEvalSeqD(body, lenv, g1, nd);
-    const pendPair = xaeGenvChk(ng);
+    const [res, ng] = (
+  (pairp(body) && (tail(body) === null))
+    ? xaeEvalRawD(head(body), lenv, g1, nd)
+    : xaeEvalSeqD(body, lenv, g1, nd)
+);
+    const pendPair = al_at(ng, 10n);
     const pend = ((pairp(pendPair) && (head(pendPair) === nd)) ? tail(pendPair) : [rt]);
     const ng1 = (al_eq(ng, g1) ? cgenv : xaeGenvWithChk(ng, cur));
-    const res1 = xaeCheckRets(pend, res, xaeGenvStructs(ng1), cname);
+    const res1 = (
+      (pairp(pend) && (tail(pend) === null) && al_eq(head(pend), 1n) && al_truthy(fixnump(res)))
+        ? res
+        : xaeCheckRets(pend, res, al_at(ng1, 5n), cname)
+    );
     return [res1, ng1];
   }
 }
@@ -3138,7 +3151,14 @@ export function xaeEvalDefstruct(args: unknown, genv: unknown): unknown {
           xaeFieldTypes(rawFields, null)
         )
     );
-    const g1 = xaeGenvWithStructs(genv, smap1);
+    const g1 = (() => {
+      const g0 = xaeGenvWithStructs(genv, smap1);
+      if ((rawKind === null)) {
+        return g0;
+      } else {
+        return mapPut(g0, 17n, null);
+      }
+    })();
     const g2 = xaeEnvDefineGlobal(
       mksym,
       (
@@ -3577,7 +3597,7 @@ export function xaeEvalType(args: unknown, genv: unknown): unknown {
     } else if ((!(decl === null))) {
       return xaeRaise(("Type error: duplicate type definition " + aname));
     } else {
-      const smap1 = mapPut(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + aname)), ntparams), stringToSymbol(("__typ_params:" + aname)), tparams), stringToSymbol(("__typ_alias:" + aname)), [tparams, rhs]);
+      const smap1 = mapPut(mapPut(mapPut(mapPut(smap, sym("__xae_has_alias"), true), stringToSymbol(("__typ_decl:" + aname)), ntparams), stringToSymbol(("__typ_params:" + aname)), tparams), stringToSymbol(("__typ_alias:" + aname)), [tparams, rhs]);
       const _cyc = xaeAliasCheckDfs(aname, new Map(), new Map(), smap1);
       const _val = xaeValidateAndExpandRetType(rhs, smap1, xaeTparamSet(tparams, new Map()), xaeTparamSet(tparams, new Map()));
       return [null, xaeGenvWithStructs(genv, smap1)];

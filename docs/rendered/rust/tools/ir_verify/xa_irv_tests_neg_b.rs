@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 28 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 20, suite entries 284-302 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -11154,6 +11154,47 @@ fn xav_air_neg_group_45() -> Vec<Val> {
     ]
 }
 
+/// Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance.
+// local
+fn xav_air_neg_u64_cases() -> Val {
+    vec![
+        xav_amir_neg(
+            "air-mir-neg-u64-unbox-raw-root",
+            "xfn_u64w_674b",
+            1,
+            true,
+            vec![0, "xfn_u64w_674b"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 8],
+            vec![142, 5, -16, 7],
+            vec![9, "rt_w1d_val_to_low_u64"],
+            vec![3, 5, -16, 0],
+            vec![9, "rt_b_cons"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-u64-raw-to-val-arg",
+            "xfn_u64w_674c",
+            0,
+            true,
+            vec![0, "xfn_u64w_674c"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![9, "rt_w1d_val_to_low_u64"],
+            vec![1, 7, 0],
+            vec![9, "rt_w1d_val_to_low_u64"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        )
+    ]
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
     xav_amir_cat_segs(
@@ -11218,7 +11259,8 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_48(),
             xav_air_neg_group_49(),
             xav_air_neg_group_50(),
-            xav_air_neg_group_51()
+            xav_air_neg_group_51(),
+            xav_air_neg_u64_cases()
         ],
         None
     )

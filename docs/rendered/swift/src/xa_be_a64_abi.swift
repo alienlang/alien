@@ -148,14 +148,16 @@ func xaBeA64RtNogcP(_ rtName: String) -> Bool {
                 rtName == "rt_b_slice_eq" ||
                 rtName == "rt_val_to_i64" ||
                 rtName == "rt_ryu_ent_mv" ||
-                rtName == "rt_ryu_format")
+                rtName == "rt_ryu_format" ||
+                rtName == "rt_err_u8_rng")
         case 14:
             return (rtName == "rt_b_functionp" ||
                 rtName == "rt_b_slice_len" ||
                 rtName == "rt_b_char_code" ||
                 rtName == "rt_b_slice_ref" ||
                 rtName == "rt_arena_enter" ||
-                rtName == "rt_big_cmp_abs")
+                rtName == "rt_big_cmp_abs" ||
+                rtName == "rt_err_i32_rng")
         case 15:
             return (rtName == "rt_b_u8_vec_len" ||
                 rtName == "rt_b_u8_vec_ref" ||
@@ -173,7 +175,8 @@ func xaBeA64RtNogcP(_ rtName: String) -> Bool {
                 rtName == "rt_b_u8_vec_find" ||
                 rtName == "rt_b_map_get_raw" ||
                 rtName == "rt_b_map_has_raw" ||
-                rtName == "rt_arena_exit_mv")
+                rtName == "rt_arena_exit_mv" ||
+                rtName == "rt_w1d_hash_seed")
         case 17:
             return (rtName == "rt_b_char_code_at" ||
                 rtName == "rt_b_string_eq_at" ||
@@ -190,11 +193,13 @@ func xaBeA64RtNogcP(_ rtName: String) -> Bool {
         case 19:
             return (rtName == "rt_b_recv_stash_put" ||
                 rtName == "rt_b_shm_ring_close" ||
-                rtName == "rt_w1d_vec_writable")
+                rtName == "rt_w1d_vec_writable" ||
+                rtName == "rt_b_map_get_id_sub")
         case 20:
             return (rtName == "rt_map_get_str_range" ||
                 rtName == "rt_b_map_get_sym_raw" ||
                 rtName == "rt_b_map_has_sym_raw" ||
+                rtName == "rt_b_map_get_str_sub" ||
                 rtName == "rt_b_bytes_find_byte" ||
                 rtName == "rt_b_recv_stash_take" ||
                 rtName == "rt_b_shm_ring_attach" ||
@@ -381,7 +386,10 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
                 return -1
             }
         case 13:
-            if (rtName == "rt_b_cli_args" || rtName == "rt_b_make_map" || rtName == "rt_b_sys_argv") {
+            if (rtName == "rt_b_cli_args" ||
+                rtName == "rt_b_make_map" ||
+                rtName == "rt_b_sys_argv" ||
+                rtName == "rt_err_u8_rng") {
                 return 0
             } else if (rtName == "rt_arena_exit" ||
                 rtName == "rt_b_f32_vecp" ||
@@ -408,7 +416,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
                 return -1
             }
         case 14:
-            if (rtName == "rt_arena_enter" || rtName == "rt_b_read_line") {
+            if (rtName == "rt_arena_enter" || rtName == "rt_b_read_line" || rtName == "rt_err_i32_rng") {
                 return 0
             } else if (rtName == "rt_b_bytes_u32" ||
                 rtName == "rt_b_bytes_u64" ||
@@ -578,7 +586,9 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
             rtName == "rt_b_shm_ring_close" ||
             rtName == "rt_b_unix_read_line") {
             return 1
-        } else if (rtName == "rt_str_range_to_str" || rtName == "rt_str_range_to_sym") {
+        } else if (rtName == "rt_str_range_to_str" ||
+            rtName == "rt_str_range_to_sym" ||
+            rtName == "rt_b_map_get_id_sub") {
             return 3
         } else if rtName == "rt_jit_invoke_tramp" {
             return 7
@@ -603,6 +613,7 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
             return 2
         } else if (rtName == "rt_b_bytes_find_byte" ||
             rtName == "rt_b_bytes_patch_u32" ||
+            rtName == "rt_b_map_get_str_sub" ||
             rtName == "rt_ffi_f64_dot_ptr_u" ||
             rtName == "rt_sha1_blocks_shani") {
             return 3

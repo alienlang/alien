@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 112 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_check_fpx_inst/5, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_x64_lower_edges/0, xav_x64_lower_edge_non_edges/0, xav_x64_lower_edge_data_syms/0, xav_x64_lower_edges_err/1, xav_x64_lower_edge_names/2]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_rt_in_nhr_p/2, xav_rt_in_raw_mv_p/2, xav_rt_in_ipra_p/2, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_check_fpx_inst/5, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_x64_lower_edges/0, xav_x64_lower_edge_non_edges/0, xav_x64_lower_edge_data_syms/0, xav_x64_lower_edges_err/1, xav_x64_lower_edge_names/2]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_rslots_ov/0, xai_blk_vec/0, xai_inst_map/0, xai_inst_vec/0, xai_amir_st/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -248,14 +248,35 @@ xav_list_fold(F, Acc, Xs) ->
         false -> xav_list_fold(F, F(Acc, al_car(Xs)), al_cdr(Xs))
     end.
 
-%% Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+%% Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 % -spec xav_list_len_loop(any(), integer()) -> integer().
 xav_list_len_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> case (is_list(Xs) andalso Xs =/= []) of
-            true -> xav_list_len_loop(al_cdr(Xs), al_wrap((Acc + 1)));
-            false -> -1
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> -1;
+            false -> T1 = al_cdr(Xs),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> al_wrap((Acc + 1));
+                false -> case (not (is_list(T1) andalso T1 =/= [])) of
+                    true -> -1;
+                    false -> T2 = al_cdr(T1),
+                    case (T2 =:= nil orelse T2 =:= []) of
+                        true -> al_wrap((Acc + 2));
+                        false -> case (not (is_list(T2) andalso T2 =/= [])) of
+                            true -> -1;
+                            false -> T3 = al_cdr(T2),
+                            case (T3 =:= nil orelse T3 =:= []) of
+                                true -> al_wrap((Acc + 3));
+                                false -> case (not (is_list(T3) andalso T3 =/= [])) of
+                                    true -> -1;
+                                    false -> xav_list_len_loop(al_cdr(T3), al_wrap((Acc + 4)))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
         end
     end.
 
@@ -1324,16 +1345,147 @@ xav_build_set_loop(Xs, M) ->
 xav_build_mask_map_loop(Xs, Mask, M) ->
     xav_list_fold(fun(Acc, X) -> al_put(Acc, X, Mask) end, M, Xs).
 
-%% Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
-%% in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-%% `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+%% Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+%% Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+%% scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
 xav_rt_i64_unbox_p(Tgt) ->
-    ((Tgt =:= "rt_val_to_i64") orelse
-        (Tgt =:= "rt_val_to_raw_i64") orelse
-        (Tgt =:= "rt_w1d_in_nursery") orelse
-        (Tgt =:= "rt_w1d_strbuf_writable") orelse
-        (Tgt =:= "rt_w1d_vec_writable") orelse
-        (xav_amir_vec_scratch_size(Tgt) > 0)).
+    case (Tgt =:= "rt_val_to_i64") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Tgt =:= "rt_val_to_raw_i64") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Tgt =:= "rt_w1d_val_to_low_u64") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Tgt =:= "rt_w1d_in_nursery") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Tgt =:= "rt_w1d_strbuf_writable") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Tgt =:= "rt_w1d_vec_writable") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Tgt =:= "rt_w1d_hash_seed") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (Tgt =:= "rt_b_i64_bit_raw") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (Tgt =:= "rt_cmp") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (Tgt =:= "rt_cmp_i") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (Tgt =:= "rt_equal_bool") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (Tgt =:= "rt_f32_to_f16") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (Tgt =:= "rt_f64_unbox") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (Tgt =:= "rt_f64_both") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (Tgt =:= "rt_f16_to_f32") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (Tgt =:= "rt_b_f64_vec_sum_u") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (Tgt =:= "rt_b_f64_vec_dot_u") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (Tgt =:= "rt_fma_soft_f64") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (Tgt =:= "rt_fma_soft_f32") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (Tgt =:= "rt_fmsub_soft_f64") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (Tgt =:= "rt_fmsub_soft_f32") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (Tgt =:= "rt_rem_slot") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (Tgt =:= "rt_arena_enter") of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (Tgt =:= "rt_arena_unwind_to") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case (Tgt =:= "rt_arena_unwind_to_depth") of
+                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case (Tgt =:= "rt_arena_exit_mv") of
+                                                                                                                                                                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    case (Tgt =:= "rt_sandbox_tick") of
+                                                                                                                                                                                                                        AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                            case (Tgt =:= "rt_ffi_f64_dot_ptr_u") of
+                                                                                                                                                                                                                                AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                    case (Tgt =:= "rt_ffi_cleanup_pop_one") of
+                                                                                                                                                                                                                                        AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                            case (Tgt =:= "rt_ffi_cleanup_unwind") of
+                                                                                                                                                                                                                                                AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                    case (Tgt =:= "rt_ffi_set_last_err") of
+                                                                                                                                                                                                                                                        AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                            case (Tgt =:= "rt_ffi_clear_last_err") of
+                                                                                                                                                                                                                                                                AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                    case (Tgt =:= "rt_ffi_set_last_err_val") of
+                                                                                                                                                                                                                                                                        AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
+                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                            case case is_list(Tgt) of true -> string_eq_at(Tgt, 0, "rt_ffi_val_to_"); false -> nil end of
+                                                                                                                                                                                                                                                                                AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
+                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                    (xav_amir_vec_scratch_size(Tgt) > 0)
+                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 % -spec xav_rt_strict_noalloc_set() -> xai_str_set().
@@ -1413,6 +1565,14 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_bytes_u16be_at",
             "rt_b_bytes_u32be_at",
             "rt_b_fxmulhi",
+            "rt_w1d_val_to_low_u64",
+            "rt_b_u64_add_carry",
+            "rt_b_u64_sub_borrow",
+            "rt_b_u64_eq",
+            "rt_b_u64_lt",
+            "rt_b_u64_le",
+            "rt_b_u64_gt",
+            "rt_b_u64_ge",
             "rt_b_i64_bit_raw",
             "rt_b_i64_popcnt",
             "rt_b_i64_ctz",
@@ -1430,6 +1590,7 @@ xav_rt_strict_noalloc_set() ->
             "rt_w1d_strbuf_writable",
             "rt_w1d_in_nursery",
             "rt_w1d_vec_writable",
+            "rt_w1d_hash_seed",
             "rt_b_i32_vec_ref",
             "rt_b_u8_vec_ref",
             "rt_b_u8_vec_u16_at",
@@ -1448,6 +1609,8 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_map_has_raw",
             "rt_b_map_get_sym_raw",
             "rt_b_map_has_sym_raw",
+            "rt_b_map_get_id_sub",
+            "rt_b_map_get_str_sub",
             "rt_map_get_str_range",
             "rt_b_string_eq_at",
             "rt_b_string_find",
@@ -1717,6 +1880,34 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_bytes_u16be_at",
             "rt_b_bytes_u32be_at",
             "rt_b_fxmulhi",
+            "rt_w1d_val_to_low_u64",
+            "rt_w1d_u64_to_val",
+            "rt_w1d_i64_to_val",
+            "rt_b_u64",
+            "rt_b_u64_to_i64",
+            "rt_b_u64_not",
+            "rt_b_u64_bswap",
+            "rt_b_u64_add",
+            "rt_b_u64_sub",
+            "rt_b_u64_mul",
+            "rt_b_u64_mulhi",
+            "rt_b_u64_div",
+            "rt_b_u64_rem",
+            "rt_b_u64_add_carry",
+            "rt_b_u64_sub_borrow",
+            "rt_b_u64_and",
+            "rt_b_u64_or",
+            "rt_b_u64_xor",
+            "rt_b_u64_shl",
+            "rt_b_u64_shr",
+            "rt_b_u64_sar",
+            "rt_b_u64_rotl",
+            "rt_b_u64_rotr",
+            "rt_b_u64_eq",
+            "rt_b_u64_lt",
+            "rt_b_u64_le",
+            "rt_b_u64_gt",
+            "rt_b_u64_ge",
             "rt_b_i64_bit_raw",
             "rt_b_i64_popcnt",
             "rt_b_i64_ctz",
@@ -1727,6 +1918,7 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_bytes_write_file",
             "rt_b_make_map",
             "rt_b_map_get_sym_raw",
+            "rt_b_map_get_id_sub",
             "rt_b_map_has_sym_raw",
             "rt_map_get_str_range",
             "rt_b_read_file",
@@ -1786,6 +1978,7 @@ xav_rt_xmm_partial_map() ->
             "rt_b_u8_vec_find",
             "rt_b_map_get",
             "rt_b_map_get_raw",
+            "rt_b_map_get_str_sub",
             "rt_b_map_has",
             "rt_b_map_has_raw",
             "rt_b_map_put",
@@ -1847,17 +2040,58 @@ xav_make_rt_tables() ->
         xav_rt_xmm_partial_map()
     ].
 
-%% Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-%% MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-%% list on every call or jump the step verifies.
-% -spec xav_rt_tbl(list(), integer(), any()) -> any().
-xav_rt_tbl(RtTbls, K, Dflt) ->
+%% Fallback k-step walk for legacy list-shaped runtime tables.
+% local
+% -spec xav_rt_tbl_list(any(), integer(), any()) -> any().
+xav_rt_tbl_list(RtTbls, K, Dflt) ->
     case (not (is_list(RtTbls) andalso RtTbls =/= [])) of
         true -> Dflt;
         false -> case (K =< 0) of
             true -> al_car(RtTbls);
-            false -> xav_rt_tbl(al_cdr(RtTbls), al_wrap((K - 1)), Dflt)
+            false -> xav_rt_tbl_list(al_cdr(RtTbls), al_wrap((K - 1)), Dflt)
         end
+    end.
+
+%% Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+% -spec xav_rt_tbl(any(), integer(), any()) -> any().
+xav_rt_tbl(RtTbls, K, Dflt) ->
+    case (is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) of
+        true ->
+            case ((K >= 0) andalso (K < al_len(RtTbls))) of
+                true -> al_at(RtTbls, K);
+                false -> Dflt
+            end;
+        false -> xav_rt_tbl_list(RtTbls, K, Dflt)
+    end.
+
+%% Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+% -spec xav_rt_in_nhr_p(any(), string()) -> boolean().
+xav_rt_in_nhr_p(RtTbls, FnName) ->
+    case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
+        true -> al_at(RtTbls, 18);
+        false ->
+            Mnhr = xav_rt_tbl(RtTbls, 5, nil),
+            ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr))
+    end.
+
+%% Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+% -spec xav_rt_in_raw_mv_p(any(), string()) -> boolean().
+xav_rt_in_raw_mv_p(RtTbls, FnName) ->
+    case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
+        true -> al_at(RtTbls, 19);
+        false ->
+            Rm = xav_rt_tbl(RtTbls, 16, nil),
+            ((not (Rm =:= nil orelse Rm =:= [])) andalso maps:is_key(FnName, Rm))
+    end.
+
+%% Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+% -spec xav_rt_in_ipra_p(any(), string()) -> boolean().
+xav_rt_in_ipra_p(RtTbls, FnName) ->
+    case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
+        true -> al_at(RtTbls, 21);
+        false ->
+            Mp = xav_rt_tbl(RtTbls, 13, nil),
+            ((not (Mp =:= nil orelse Mp =:= [])) andalso maps:is_key(FnName, Mp))
     end.
 
 %% Convert a register index 0..15 into its single-bit 16-bit mask.
@@ -1883,12 +2117,24 @@ xav_mv_user_call_p(Lbl) ->
         (not al_truthy(xav_str_starts_with_p(Lbl, "rt_")))).
 
 %% Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-% -spec xav_call_clobber_masks(any(), list(), xai_str_int_map()) -> {integer(), integer(), integer(), integer()}.
+% -spec xav_call_clobber_masks(any(), any(), xai_str_int_map()) -> {integer(), integer(), integer(), integer()}.
 xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
-    RaxOnly = al_nth(1, RtTbls),
-    CcaSet = al_nth(2, RtTbls),
-    XmmPres = al_nth(3, RtTbls),
-    XmmPart = al_nth(4, RtTbls),
+    RaxOnly = case (is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) of
+        true -> al_at(RtTbls, 1);
+        false -> al_nth(1, RtTbls)
+    end,
+    CcaSet = case (is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) of
+        true -> al_at(RtTbls, 2);
+        false -> al_nth(2, RtTbls)
+    end,
+    XmmPres = case (is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) of
+        true -> al_at(RtTbls, 3);
+        false -> al_nth(3, RtTbls)
+    end,
+    XmmPart = case (is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) of
+        true -> al_at(RtTbls, 4);
+        false -> al_nth(4, RtTbls)
+    end,
     case al_truthy(xav_mv_user_call_p(Lbl)) of
         true -> IsF64abi = case is_list(Lbl) of true -> xav_str_ends_with_p(Lbl, "$f64"); false -> nil end,
         Mvn = case ((not (Lbl =:= nil orelse Lbl =:= [])) andalso
@@ -2645,6 +2891,7 @@ xav_x64_lower_edges() ->
         ["h.catch.enter", always, [add, [call, "rt_err_catch_depth"]], [remove]],
         ["call.rt", 'rt-in-nursery-1x1', [add], [remove, [call, "rt_w1d_in_nursery"]]],
         ["call.rt", 'rt-vec-writable-1x1', [add], [remove, [call, "rt_w1d_vec_writable"]]],
+        ["call.rt", 'rt-hash-seed-0x1', [add], [remove, [call, "rt_w1d_hash_seed"]]],
         [
             "br",
             'fused-writable-probe',
@@ -2711,6 +2958,8 @@ xav_x64_lower_edge_non_edges() ->
         "rt_b_map_has",
         "rt_b_map_get_sym_raw",
         "rt_b_map_get_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_map_get",
         "rt_b_fx_sub",
         "rt_b_fx_mul",
@@ -2726,7 +2975,7 @@ xav_x64_lower_edge_non_edges() ->
 %% RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 % -spec xav_x64_lower_edge_data_syms() -> list().
 xav_x64_lower_edge_data_syms() ->
-    ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"].
+    ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed"].
 
 %% True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 % local

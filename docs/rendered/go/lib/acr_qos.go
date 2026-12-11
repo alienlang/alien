@@ -53,6 +53,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -175,6 +189,8 @@ func alNarrow[T any](x any) T {
 // import result as res
 
 // import acr_qos_affinity as qa
+
+// import acr_ref as ref
 
 // Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
 // local
@@ -286,15 +302,19 @@ func qosTickPast(t0 int64) bool {
 	}
 }
 
-// Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-// clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-// requester pid, which makes (pid, ref) unique across actors too.
+// Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+// tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
 // local
-// !caps: !io
+// !caps: (!io !actors)
 func qosFreshRef() int64 {
-	t0 := sysTimeNs()
-	qosTickPast(t0)
-	return t0
+	r := ref.acrMakeRef()
+	if (!(r == nil)) {
+		return r
+	} else {
+		t0 := sysTimeNs()
+		qosTickPast(t0)
+		return t0
+	}
 }
 
 // Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
@@ -330,11 +350,11 @@ func qosProbeBody[M any](p AlPid[M], to_2 AlPid[QosProbeMsg], ref int64) bool {
 // local
 // !caps: (!io !actors)
 func qosAliveP[M any](p AlPid[M]) bool {
-	ref := qosFreshRef()
+	ref_2 := qosFreshRef()
 	var me AlPid[QosProbeMsg] = self()
 	spawn(
 		func() any {
-			return qosProbeBody(p, me, ref)
+			return qosProbeBody(p, me, ref_2)
 		},
 		nil,
 	)
@@ -348,7 +368,7 @@ func qosAliveP[M any](p AlPid[M]) bool {
 			_ = r2
 			alive := __xar_v.Alive
 			_ = alive
-			if (r2 == ref) {
+			if (r2 == ref_2) {
 				return alive
 			}
 		}
@@ -1415,55 +1435,55 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(QosSubmit); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			lane := __xar_v.Lane
 			_ = lane
 			from := __xar_v.ReplyTo
 			_ = from
 			id := alWrap((qosstSeq(st) + 1))
-			qosSend(from, QosSubmitted{Ref: ref, Id: id, Ok: nil})
+			qosSend(from, QosSubmitted{Ref: ref_2, Id: id, Ok: nil})
 			qosSend(from, QosFailed{Sched: qosMe(), Id: id, Lane: qosLaneNorm(lane)})
 			return qosStopDrain(qosStSetIds(st, id, qosstAbandoned(st)), stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosSetPrio); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			from := __xar_v.ReplyTo
 			_ = from
-			qosSend(from, QosPrioAck{Ref: ref, Found: nil})
+			qosSend(from, QosPrioAck{Ref: ref_2, Found: nil})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosCancel); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			from := __xar_v.ReplyTo
 			_ = from
-			qosSend(from, QosCancelAck{Ref: ref, State: alSym(":gone")})
+			qosSend(from, QosCancelAck{Ref: ref_2, State: alSym(":gone")})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosAddLane); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			from := __xar_v.ReplyTo
 			_ = from
-			qosSend(from, QosLaneAck{Ref: ref, Count: -1})
+			qosSend(from, QosLaneAck{Ref: ref_2, Count: -1})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosStatsReq); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			from := __xar_v.ReplyTo
 			_ = from
-			qosSend(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
+			qosSend(from, QosStatsAck{Ref: ref_2, Stats: qosSnapshot(st)})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosSchedStop); ok {
-			ref := __xar_v.Ref
-			_ = ref
+			ref_2 := __xar_v.Ref
+			_ = ref_2
 			from := __xar_v.ReplyTo
 			_ = from
-			return qosStopDrain(st, alCons(alCons(ref, from), stoppers))
+			return qosStopDrain(st, alCons(alCons(ref_2, from), stoppers))
 		}
 		return qosStopDrain(st, stoppers)
 	}
@@ -1490,8 +1510,8 @@ func qosStopWait[A any, R any](st QosSt[A, R], deadline int64, stoppers []struct
 		qosAckStoppers(qosStopDrain(st, stoppers), true)
 		return alSym("stopped")
 	} else {
-		left := alWrap(alDiv(alWrap((deadline - sysTimeNs())), 1000000))
-		__xar_msg := alRecvTimeout(func() any { if (left < 0) { return 0 }; return left }()) // recv-match
+		left := qosMsLeft(deadline)
+		__xar_msg := alRecvTimeout(left) // recv-match
 		if __xar_msg == nil {
 			st1 := qosFailAllBusy(st, mapKeys(qosstBusy(st)))
 			qosAckStoppers(qosStopDrain(st1, stoppers), nil)
@@ -1522,11 +1542,11 @@ func qosStopWait[A any, R any](st QosSt[A, R], deadline int64, stoppers []struct
 				}
 			}
 			if __xar_v, ok := __xar_m.(QosSchedStop); ok {
-				ref := __xar_v.Ref
-				_ = ref
+				ref_2 := __xar_v.Ref
+				_ = ref_2
 				from := __xar_v.ReplyTo
 				_ = from
-				return qosStopWait(st, deadline, alCons(alCons(ref, from), stoppers))
+				return qosStopWait(st, deadline, alCons(alCons(ref_2, from), stoppers))
 			}
 			panic("non-exhaustive")
 		}
@@ -1556,8 +1576,8 @@ func qosStopBegin[A any, R any](st QosSt[A, R], ref int64, from AlPid[QosReply[R
 func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st QosSt[A, R]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(QosSubmit); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		lane := __xar_v.Lane
 		_ = lane
 		arg := __xar_v.Arg
@@ -1569,7 +1589,11 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		return qosSchedLoop(
 			me,
 			workerFn,
-			qosAdmit(st, ref, makeQostask(alWrap((qosstSeq(st) + 1)), qosLaneNorm(lane), arg, from, subNs)),
+			qosAdmit(
+				st,
+				ref_2,
+				makeQostask(alWrap((qosstSeq(st) + 1)), qosLaneNorm(lane), arg, from, subNs),
+			),
 		)
 	}
 	if __xar_v, ok := __xar_msg.(QosResult); ok {
@@ -1591,8 +1615,8 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		)
 	}
 	if __xar_v, ok := __xar_msg.(QosSetPrio); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		id := __xar_v.Id
 		_ = id
 		lane := __xar_v.Lane
@@ -1603,7 +1627,7 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		out := alHead(rp)
 		qosSend(
 			from,
-			QosPrioAck{Ref: ref, Found: (alEq(out, alSym(":moved")) || alEq(out, alSym(":same")))},
+			QosPrioAck{Ref: ref_2, Found: (alEq(out, alSym(":moved")) || alEq(out, alSym(":same")))},
 		)
 		return qosSchedLoop(
 			me,
@@ -1612,17 +1636,17 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		)
 	}
 	if __xar_v, ok := __xar_msg.(QosCancel); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		id := __xar_v.Id
 		_ = id
 		from := __xar_v.ReplyTo
 		_ = from
-		return qosSchedLoop(me, workerFn, qosOnCancel(st, ref, id, from))
+		return qosSchedLoop(me, workerFn, qosOnCancel(st, ref_2, id, from))
 	}
 	if __xar_v, ok := __xar_msg.(QosAddLane); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		lane := __xar_v.Lane
 		_ = lane
 		n := __xar_v.Count
@@ -1631,23 +1655,23 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		_ = from
 		cls := func() any { if alEq(lane, alSym(":any")) { return alSym(":any") }; return qosLaneNorm(lane) }()
 		st1 := qosAddWorkers(st, me, workerFn, cls, n)
-		qosSend(from, QosLaneAck{Ref: ref, Count: alLen(qosstClasses(st1))})
+		qosSend(from, QosLaneAck{Ref: ref_2, Count: alLen(qosstClasses(st1))})
 		return qosSchedLoop(me, workerFn, st1)
 	}
 	if __xar_v, ok := __xar_msg.(QosStatsReq); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		qosSend(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
+		qosSend(from, QosStatsAck{Ref: ref_2, Stats: qosSnapshot(st)})
 		return qosSchedLoop(me, workerFn, st)
 	}
 	if __xar_v, ok := __xar_msg.(QosSchedStop); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		return qosStopBegin(st, ref, from)
+		return qosStopBegin(st, ref_2, from)
 	}
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("exit")) &&
@@ -1912,9 +1936,9 @@ func qosReplyVal[R any](rep QosReply[R]) *R {
 // !caps: (!io !actors)
 func qosCallAbandon[A any, R any](sched AlPid[QosCmd[A, R]], id int64) *R {
 	var me AlPid[QosReply[R]] = self()
-	ref := qosFreshRef()
-	send(sched, QosCancel{Ref: ref, Id: id, ReplyTo: me})
-	qosCtlWait(sched, ref, 25)
+	ref_2 := qosFreshRef()
+	send(sched, QosCancel{Ref: ref_2, Id: id, ReplyTo: me})
+	qosCtlWait(sched, ref_2, 25)
 	var late *QosReply[R] = alTail(qosAwaitDrain(sched, id))
 	if (late == nil) {
 		return nil
@@ -2384,7 +2408,7 @@ func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64,
 			return 67108864
 		}
 	}()
-	ref := qosFreshRef()
+	ref_2 := qosFreshRef()
 	var me AlPid[QosHandoff[M]] = self()
 	var w0 AlPid[M] = spawn(
 		func() any {
@@ -2407,7 +2431,7 @@ func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64,
 					}
 				}
 			}
-			send(me, QosHandoffMsg{Ref: ref, Worker: wm, Guard: g})
+			send(me, QosHandoffMsg{Ref: ref_2, Worker: wm, Guard: g})
 			return body(makeQosmeter(g, q, 0, 0, 0))
 		},
 		nil,
@@ -2424,7 +2448,7 @@ func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64,
 			_ = w
 			g := __xar_v.Guard
 			_ = g
-			if ((r2 == ref) && alEqual(w, w0)) {
+			if ((r2 == ref_2) && alEqual(w, w0)) {
 				return makeQoshandle(id, w, g)
 			}
 		}
@@ -2956,7 +2980,9 @@ func qosCsTake[V any](st0 QosChanSt[V], ref int64, block bool, from AlPid[QosCha
 		qosSend(from, QosRItem{Ref: ref, Res: QosRecvDenied{}})
 		return qosCsBump(st0, "denied", 1)
 	} else {
-		st := qosCsNorm(func() any { if ((c == nil) && (!alTruthy(qoschanstClosed(st0)))) { return qosCsBind(st0, from) }; return st0 }())
+		stN := qosCsNorm(st0)
+		hasItem := (!(qoschanstFront(stN) == nil))
+		st := func() any { if ((c == nil) && ((!alTruthy(qoschanstClosed(stN))) || alTruthy(hasItem))) { return qosCsBind(stN, from) }; return stN }()
 		front := qoschanstFront(st)
 		if (!(front == nil)) {
 			if alTruthy(qosSend(from, QosRGot{Ref: ref, Val: alHead(front)})) {
@@ -3034,23 +3060,23 @@ func qosChanNext[V any](st QosChanSt[V]) AlSym {
 func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(QosPut); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		x := __xar_v.Val
 		_ = x
 		block := __xar_v.Block
 		_ = block
 		from := __xar_v.ReplyTo
 		_ = from
-		return qosChanNext(qosCsPut(st, ref, x, block, from))
+		return qosChanNext(qosCsPut(st, ref_2, x, block, from))
 	}
 	if __xar_v, ok := __xar_msg.(QosPutCancel); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		hit := qosUnpark(qosCsParked(st), ref, from, nil)
-		qosSend(from, QosRCancelAck{Ref: ref, Canceled: alHead(hit)})
+		hit := qosUnpark(qosCsParked(st), ref_2, from, nil)
+		qosSend(from, QosRCancelAck{Ref: ref_2, Canceled: alHead(hit)})
 		if alTruthy(alHead(hit)) {
 			qosSend(qoschanstWatcher(st), QosUnwatch{Who: from})
 			return qosChanNext(qosCsBump(qosCsPark(st, alTail(hit), nil, alWrap((qoschanstNpark(st) - 1))), "timeouts", 1))
@@ -3059,59 +3085,59 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		}
 	}
 	if __xar_v, ok := __xar_msg.(QosTake); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		block := __xar_v.Block
 		_ = block
 		from := __xar_v.ReplyTo
 		_ = from
-		return qosChanNext(qosCsTake(st, ref, block, from))
+		return qosChanNext(qosCsTake(st, ref_2, block, from))
 	}
 	if __xar_v, ok := __xar_msg.(QosTakeCancel); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
 		w := qoschanstWaiter(st)
-		hit := ((!(w == nil)) && (qoswaiterRef(w) == ref) && alEqual(qoswaiterReplyTo(w), from))
-		qosSend(from, QosRCancelAck{Ref: ref, Canceled: hit})
+		hit := ((!(w == nil)) && (qoswaiterRef(w) == ref_2) && alEqual(qoswaiterReplyTo(w), from))
+		qosSend(from, QosRCancelAck{Ref: ref_2, Canceled: hit})
 		return qosChanNext(func() any { if alTruthy(hit) { return qosCsBump(qosCsWait(st, nil), "timeouts", 1) }; return st }())
 	}
 	if __xar_v, ok := __xar_msg.(QosBind); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		c := __xar_v.Consumer
 		_ = c
 		cur := qoschanstConsumer(st)
 		if (alTruthy(qoschanstDead(st)) || alTruthy(qoschanstClosed(st))) {
-			qosSend(c, QosRBind{Ref: ref, Ok: nil})
+			qosSend(c, QosRBind{Ref: ref_2, Ok: nil})
 			return qosChanNext(st)
 		} else if (cur == nil) {
-			qosSend(c, QosRBind{Ref: ref, Ok: true})
+			qosSend(c, QosRBind{Ref: ref_2, Ok: true})
 			return qosChanNext(qosCsBind(st, c))
 		} else if alEqual(cur, c) {
-			qosSend(c, QosRBind{Ref: ref, Ok: true})
+			qosSend(c, QosRBind{Ref: ref_2, Ok: true})
 			return qosChanNext(st)
 		} else {
-			qosSend(c, QosRBind{Ref: ref, Ok: nil})
+			qosSend(c, QosRBind{Ref: ref_2, Ok: nil})
 			return qosChanNext(qosCsBump(st, "bind_rejected", 1))
 		}
 	}
 	if __xar_v, ok := __xar_msg.(QosCStats); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		qosSend(from, QosRStats{Ref: ref, Stats: qosCsSnapshot(st)})
+		qosSend(from, QosRStats{Ref: ref_2, Stats: qosCsSnapshot(st)})
 		return qosChanNext(st)
 	}
 	if __xar_v, ok := __xar_msg.(QosCClose); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
 		st1 := qosCsClose(st)
-		qosSend(from, QosRAck{Ref: ref})
+		qosSend(from, QosRAck{Ref: ref_2})
 		return qosChanNext(st1)
 	}
 	if __xar_v, ok := __xar_msg.(QosWatchDown); ok {
@@ -3476,9 +3502,9 @@ func qosChanBind[V any](ch AlPid[QosChanCmd[V]]) bool {
 // !caps: (!io !actors)
 func qosTrySend[V any](ch AlPid[QosChanCmd[V]], x V) QosSendResult {
 	var me AlPid[QosChanReply[V]] = self()
-	ref := qosFreshRef()
-	send(ch, QosPut{Ref: ref, Val: x, Block: nil, ReplyTo: me})
-	return qosSentOf(alTail(qosCwWait(ch, ref, 25, -1)))
+	ref_2 := qosFreshRef()
+	send(ch, QosPut{Ref: ref_2, Val: x, Block: nil, ReplyTo: me})
+	return qosSentOf(alTail(qosCwWait(ch, ref_2, 25, -1)))
 }
 
 // Blocking send honoring back-pressure: waits (up to timeout-ms; < 0 waits forever) until the depth
@@ -3487,12 +3513,12 @@ func qosTrySend[V any](ch AlPid[QosChanCmd[V]], x V) QosSendResult {
 // !caps: (!io !actors)
 func qosSendBackpressure[V any](ch AlPid[QosChanCmd[V]], x V, timeoutMs int64) QosSendResult {
 	var me AlPid[QosChanReply[V]] = self()
-	ref := qosFreshRef()
-	send(ch, QosPut{Ref: ref, Val: x, Block: true, ReplyTo: me})
-	w := qosCwWait(ch, ref, 25, qosDeadline(timeoutMs))
+	ref_2 := qosFreshRef()
+	send(ch, QosPut{Ref: ref_2, Val: x, Block: true, ReplyTo: me})
+	w := qosCwWait(ch, ref_2, 25, qosDeadline(timeoutMs))
 	if alEq(alHead(w), alSym(":timeout")) {
-		send(ch, QosPutCancel{Ref: ref, ReplyTo: me})
-		return qosSendSettle(ch, ref, nil, nil)
+		send(ch, QosPutCancel{Ref: ref_2, ReplyTo: me})
+		return qosSendSettle(ch, ref_2, nil, nil)
 	} else {
 		return qosSentOf(alTail(w))
 	}
@@ -3504,17 +3530,17 @@ func qosSendBackpressure[V any](ch AlPid[QosChanCmd[V]], x V, timeoutMs int64) Q
 // !caps: (!io !actors)
 func qosRecv[V any](ch AlPid[QosChanCmd[V]], timeoutMs int64) QosRecvResult[V] {
 	var me AlPid[QosChanReply[V]] = self()
-	ref := qosFreshRef()
-	send(ch, QosTake{Ref: ref, Block: (!(timeoutMs == 0)), ReplyTo: me})
+	ref_2 := qosFreshRef()
+	send(ch, QosTake{Ref: ref_2, Block: (!(timeoutMs == 0)), ReplyTo: me})
 	w := qosCwWait(
 		ch,
-		ref,
+		ref_2,
 		25,
 		func() any { if (timeoutMs > 0) { return qosDeadline(timeoutMs) }; return -1 }(),
 	)
 	if alEq(alHead(w), alSym(":timeout")) {
-		send(ch, QosTakeCancel{Ref: ref, ReplyTo: me})
-		return qosRecvSettle(ch, ref, nil, nil)
+		send(ch, QosTakeCancel{Ref: ref_2, ReplyTo: me})
+		return qosRecvSettle(ch, ref_2, nil, nil)
 	} else {
 		return qosItemOf(alTail(w))
 	}
@@ -3538,9 +3564,9 @@ func qosChanStats[V any](ch AlPid[QosChanCmd[V]]) QosChanStats {
 // !caps: (!io !actors)
 func qosChanClose[V any](ch AlPid[QosChanCmd[V]]) bool {
 	var me AlPid[QosChanReply[V]] = self()
-	ref := qosFreshRef()
-	send(ch, QosCClose{Ref: ref, ReplyTo: me})
-	qosCwWait(ch, ref, 25, -1)
+	ref_2 := qosFreshRef()
+	send(ch, QosCClose{Ref: ref_2, ReplyTo: me})
+	qosCwWait(ch, ref_2, 25, -1)
 	return true
 }
 

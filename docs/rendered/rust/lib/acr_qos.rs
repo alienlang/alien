@@ -27,6 +27,8 @@ pub mod acr_qos {
 
     use acr_qos_affinity as qa;
 
+    use acr_ref as ref_;
+
     /// Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
     // local
     fn qos_build_flag_p() -> bool {
@@ -122,15 +124,19 @@ pub mod acr_qos {
         }
     }
 
-    /// Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-    /// clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-    /// requester pid, which makes (pid, ref) unique across actors too.
+    /// Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+    /// tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
     // local
-    // !caps: !io
+    // !caps: (!io !actors)
     fn qos_fresh_ref() -> i64 {
-        let t0 = sys_time_ns();
-        qos_tick_past(t0);
-        t0
+        let r = ref_::acr_make_ref();
+        if (!r.is_none()) {
+            r
+        } else {
+            let t0 = sys_time_ns();
+            qos_tick_past(t0);
+            t0
+        }
     }
 
     /// Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
@@ -164,11 +170,11 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_alive_p<M>(p: Pid<M>) -> bool {
-        let ref_ = qos_fresh_ref();
+        let ref__2 = qos_fresh_ref();
         let me: Pid<QosProbeMsg> = self_();
         spawn(
             (|| {
-                qos_probe_body(p, me, ref_)
+                qos_probe_body(p, me, ref__2)
             }),
             None
         );
@@ -179,7 +185,7 @@ pub mod acr_qos {
             }
             Some(__xar_m) => {
                 match __xar_m {
-                    acr_qos::QosProbeMsg::QosProbe(r2, alive) if (r2 == ref_) => {
+                    acr_qos::QosProbeMsg::QosProbe(r2, alive) if (r2 == ref__2) => {
                         alive
                     }
                     _ => None
@@ -1080,30 +1086,30 @@ pub mod acr_qos {
             }
             Some(__xar_m) => {
                 match __xar_m {
-                    acr_qos::QosCmd::QosSubmit(ref_, lane, _, from, _) => {
+                    acr_qos::QosCmd::QosSubmit(ref__2, lane, _, from, _) => {
                         let id = al_wrap((qosst_seq(st) + 1));
-                        qos_send(from, acr_qos::QosReply::QosSubmitted(ref_, id, None));
+                        qos_send(from, acr_qos::QosReply::QosSubmitted(ref__2, id, None));
                         qos_send(from, acr_qos::QosReply::QosFailed(qos_me(), id, qos_lane_norm(lane)));
                         qos_stop_drain(qos_st_set_ids(st, id, qosst_abandoned(st)), stoppers)
                     }
-                    acr_qos::QosCmd::QosSetPrio(ref_, _, _, from) => {
-                        qos_send(from, acr_qos::QosReply::QosPrioAck(ref_, None));
+                    acr_qos::QosCmd::QosSetPrio(ref__2, _, _, from) => {
+                        qos_send(from, acr_qos::QosReply::QosPrioAck(ref__2, None));
                         qos_stop_drain(st, stoppers)
                     }
-                    acr_qos::QosCmd::QosCancel(ref_, _, from) => {
-                        qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":gone")));
+                    acr_qos::QosCmd::QosCancel(ref__2, _, from) => {
+                        qos_send(from, acr_qos::QosReply::QosCancelAck(ref__2, sym(":gone")));
                         qos_stop_drain(st, stoppers)
                     }
-                    acr_qos::QosCmd::QosAddLane(ref_, _, _, from) => {
-                        qos_send(from, acr_qos::QosReply::QosLaneAck(ref_, -1));
+                    acr_qos::QosCmd::QosAddLane(ref__2, _, _, from) => {
+                        qos_send(from, acr_qos::QosReply::QosLaneAck(ref__2, -1));
                         qos_stop_drain(st, stoppers)
                     }
-                    acr_qos::QosCmd::QosStatsReq(ref_, from) => {
-                        qos_send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
+                    acr_qos::QosCmd::QosStatsReq(ref__2, from) => {
+                        qos_send(from, acr_qos::QosReply::QosStatsAck(ref__2, qos_snapshot(st)));
                         qos_stop_drain(st, stoppers)
                     }
-                    acr_qos::QosCmd::QosSchedStop(ref_, from) => {
-                        qos_stop_drain(st, cons(cons(ref_, from), stoppers))
+                    acr_qos::QosCmd::QosSchedStop(ref__2, from) => {
+                        qos_stop_drain(st, cons(cons(ref__2, from), stoppers))
                     }
                     _ => {
                         qos_stop_drain(st, stoppers)
@@ -1134,8 +1140,8 @@ pub mod acr_qos {
             qos_ack_stoppers(qos_stop_drain(st, stoppers), true);
             sym("stopped")
         } else {
-            let left = al_wrap(al_div(al_wrap((deadline - sys_time_ns())), 1000000));
-            let __xar_msg = recv_timeout((if (left < 0) { 0 } else { left })); // recv-match
+            let left = qos_ms_left(deadline);
+            let __xar_msg = recv_timeout(left); // recv-match
             match __xar_msg {
                 None => {
                     let st1 = qos_fail_all_busy(st, map_keys(qosst_busy(st)));
@@ -1155,9 +1161,9 @@ pub mod acr_qos {
                         let dead = head(tail(__xar_m));
                         qos_stop_wait(qos_forget_worker(qos_fail_busy(st, dead), dead), deadline, stoppers)
                     } else if matches!(__xar_m, acr_qos::QosCmd::QosSchedStop(..)) {
-                        let ref_ = __xar_m.ref_;
+                        let ref__2 = __xar_m.ref_;
                         let from = __xar_m.reply_to;
-                        qos_stop_wait(st, deadline, cons(cons(ref_, from), stoppers))
+                        qos_stop_wait(st, deadline, cons(cons(ref__2, from), stoppers))
                     } else {
                         None
                     }
@@ -1185,12 +1191,12 @@ pub mod acr_qos {
     fn qos_sched_loop<A, R>(me: Pid<QosCmd<A, R>>, worker_fn: impl Fn(A) -> R, st: QosSt<A, R>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_qos::QosCmd::QosSubmit(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let lane = __xar_msg.lane;
             let arg = __xar_msg.arg;
             let from = __xar_msg.reply_to;
             let sub_ns = __xar_msg.submit_ns;
-            qos_sched_loop(me, worker_fn, qos_admit(st, ref_, make_qostask(al_wrap((qosst_seq(st) + 1)), qos_lane_norm(lane), arg, from, sub_ns)))
+            qos_sched_loop(me, worker_fn, qos_admit(st, ref__2, make_qostask(al_wrap((qosst_seq(st) + 1)), qos_lane_norm(lane), arg, from, sub_ns)))
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosResult(..)) {
             let w = __xar_msg.worker;
             let id = __xar_msg.id;
@@ -1204,37 +1210,37 @@ pub mod acr_qos {
                 tail(c)
             })
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosSetPrio(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let id = __xar_msg.id;
             let lane = __xar_msg.lane;
             let from = __xar_msg.reply_to;
             let rp = qos_reprio(st, id, qos_lane_norm(lane), from);
             let out = head(rp);
-            qos_send(from, acr_qos::QosReply::QosPrioAck(ref_, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
+            qos_send(from, acr_qos::QosReply::QosPrioAck(ref__2, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
             qos_sched_loop(me, worker_fn, (if al_eq(out, sym(":moved")) { qos_pump(tail(rp)) } else { tail(rp) }))
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosCancel(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let id = __xar_msg.id;
             let from = __xar_msg.reply_to;
-            qos_sched_loop(me, worker_fn, qos_on_cancel(st, ref_, id, from))
+            qos_sched_loop(me, worker_fn, qos_on_cancel(st, ref__2, id, from))
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosAddLane(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let lane = __xar_msg.lane;
             let n = __xar_msg.count;
             let from = __xar_msg.reply_to;
             let cls = (if al_eq(lane, sym(":any")) { sym(":any") } else { qos_lane_norm(lane) });
             let st1 = qos_add_workers(st, me, worker_fn, cls, n);
-            qos_send(from, acr_qos::QosReply::QosLaneAck(ref_, qosst_classes(st1).len()));
+            qos_send(from, acr_qos::QosReply::QosLaneAck(ref__2, qosst_classes(st1).len()));
             qos_sched_loop(me, worker_fn, st1)
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosStatsReq(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let from = __xar_msg.reply_to;
-            qos_send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
+            qos_send(from, acr_qos::QosReply::QosStatsAck(ref__2, qos_snapshot(st)));
             qos_sched_loop(me, worker_fn, st)
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosSchedStop(..)) {
-            let ref_ = __xar_msg.ref_;
+            let ref__2 = __xar_msg.ref_;
             let from = __xar_msg.reply_to;
-            qos_stop_begin(st, ref_, from)
+            qos_stop_begin(st, ref__2, from)
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead = head(tail(__xar_msg));
             if (al_truthy(&(pidp(dead))) && qosst_classes(st).contains_key(dead)) {
@@ -1470,9 +1476,9 @@ pub mod acr_qos {
     // !caps: (!io !actors)
     fn qos_call_abandon<A, R>(sched: Pid<QosCmd<A, R>>, id: i64) -> Option<R> {
         let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosCancel(ref_, id, me));
-        qos_ctl_wait(sched, ref_, 25);
+        let ref__2 = qos_fresh_ref();
+        send(sched, acr_qos::QosCmd::QosCancel(ref__2, id, me));
+        qos_ctl_wait(sched, ref__2, 25);
         let late: Option<QosReply<R>> = tail(qos_await_drain(sched, id));
         if late.is_none() {
             None
@@ -1834,7 +1840,7 @@ pub mod acr_qos {
     pub fn qos_spawn_quota<M, R>(sup_pid: Pid<QosNotice>, id: Symbol, quota: i64, body: impl Fn(QosMeter) -> R) -> QosHandle<M> {
         let qkb = (if (quota > 0) { 0 } else { qosconfig_heap_quota_kb(qos_config()) });
         let q = (if (quota > 0) { quota } else { (if (qkb > 0) { al_wrap((qkb * 1024)) } else { 67108864 }) });
-        let ref_ = qos_fresh_ref();
+        let ref__2 = qos_fresh_ref();
         let me: Pid<QosHandoff<M>> = self_();
         let w0: Pid<M> = spawn(
             (|| {
@@ -1861,7 +1867,7 @@ pub mod acr_qos {
                         }
                     }
                 }
-                send(me, acr_qos::QosHandoff::QosHandoffMsg(ref_, wm, g));
+                send(me, acr_qos::QosHandoff::QosHandoffMsg(ref__2, wm, g));
                 body(make_qosmeter(g, q, 0, 0, 0))
             }),
             None
@@ -1873,7 +1879,7 @@ pub mod acr_qos {
             }
             Some(__xar_m) => {
                 match __xar_m {
-                    acr_qos::QosHandoff::QosHandoffMsg(r2, w, g) if ((r2 == ref_) && (w == w0)) => {
+                    acr_qos::QosHandoff::QosHandoffMsg(r2, w, g) if ((r2 == ref__2) && (w == w0)) => {
                         make_qoshandle(id, w, g)
                     }
                     _ => None
@@ -2246,11 +2252,13 @@ pub mod acr_qos {
             qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvDenied));
             qos_cs_bump(st0, "denied", 1)
         } else {
-            let st = qos_cs_norm(if (c.is_none() && (!al_truthy(&(qoschanst_closed(st0))))) {
-                qos_cs_bind(st0, from)
+            let st_n = qos_cs_norm(st0);
+            let has_item = (!qoschanst_front(st_n).is_none());
+            let st = if (c.is_none() && ((!al_truthy(&(qoschanst_closed(st_n)))) || al_truthy(&(has_item)))) {
+                qos_cs_bind(st_n, from)
             } else {
-                st0
-            });
+                st_n
+            };
             let front = qoschanst_front(st);
             if (!front.is_none()) {
                 if al_truthy(&(qos_send(from, acr_qos::QosChanReply::QosRGot(ref_, head(front))))) {
@@ -2319,12 +2327,12 @@ pub mod acr_qos {
     fn qos_chan_loop<V>(st: QosChanSt<V>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
-            acr_qos::QosChanCmd::QosPut(ref_, x, block, from) => {
-                qos_chan_next(qos_cs_put(st, ref_, x, block, from))
+            acr_qos::QosChanCmd::QosPut(ref__2, x, block, from) => {
+                qos_chan_next(qos_cs_put(st, ref__2, x, block, from))
             }
-            acr_qos::QosChanCmd::QosPutCancel(ref_, from) => {
-                let hit = qos_unpark(qos_cs_parked(st), ref_, from, None);
-                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, head(hit)));
+            acr_qos::QosChanCmd::QosPutCancel(ref__2, from) => {
+                let hit = qos_unpark(qos_cs_parked(st), ref__2, from, None);
+                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref__2, head(hit)));
                 if al_truthy(&(head(hit))) {
                     qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(from));
                     qos_chan_next(qos_cs_bump(qos_cs_park(st, tail(hit), None, al_wrap((qoschanst_npark(st) - 1))), "timeouts", 1))
@@ -2332,38 +2340,38 @@ pub mod acr_qos {
                     qos_chan_next(st)
                 }
             }
-            acr_qos::QosChanCmd::QosTake(ref_, block, from) => {
-                qos_chan_next(qos_cs_take(st, ref_, block, from))
+            acr_qos::QosChanCmd::QosTake(ref__2, block, from) => {
+                qos_chan_next(qos_cs_take(st, ref__2, block, from))
             }
-            acr_qos::QosChanCmd::QosTakeCancel(ref_, from) => {
+            acr_qos::QosChanCmd::QosTakeCancel(ref__2, from) => {
                 let w = qoschanst_waiter(st);
-                let hit = ((!w.is_none()) && ((qoswaiter_ref(w) == ref_) && (qoswaiter_reply_to(w) == from)));
-                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, hit));
+                let hit = ((!w.is_none()) && ((qoswaiter_ref(w) == ref__2) && (qoswaiter_reply_to(w) == from)));
+                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref__2, hit));
                 qos_chan_next((if al_truthy(&(hit)) { qos_cs_bump(qos_cs_wait(st, None), "timeouts", 1) } else { st }))
             }
-            acr_qos::QosChanCmd::QosBind(ref_, c) => {
+            acr_qos::QosChanCmd::QosBind(ref__2, c) => {
                 let cur = qoschanst_consumer(st);
                 if (al_truthy(&(qoschanst_dead(st))) || al_truthy(&(qoschanst_closed(st)))) {
-                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref__2, None));
                     qos_chan_next(st)
                 } else if cur.is_none() {
-                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref__2, true));
                     qos_chan_next(qos_cs_bind(st, c))
                 } else if (cur == c) {
-                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref__2, true));
                     qos_chan_next(st)
                 } else {
-                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref__2, None));
                     qos_chan_next(qos_cs_bump(st, "bind_rejected", 1))
                 }
             }
-            acr_qos::QosChanCmd::QosCStats(ref_, from) => {
-                qos_send(from, acr_qos::QosChanReply::QosRStats(ref_, qos_cs_snapshot(st)));
+            acr_qos::QosChanCmd::QosCStats(ref__2, from) => {
+                qos_send(from, acr_qos::QosChanReply::QosRStats(ref__2, qos_cs_snapshot(st)));
                 qos_chan_next(st)
             }
-            acr_qos::QosChanCmd::QosCClose(ref_, from) => {
+            acr_qos::QosChanCmd::QosCClose(ref__2, from) => {
                 let st1 = qos_cs_close(st);
-                qos_send(from, acr_qos::QosChanReply::QosRAck(ref_));
+                qos_send(from, acr_qos::QosChanReply::QosRAck(ref__2));
                 qos_chan_next(st1)
             }
             acr_qos::QosChanCmd::QosWatchDown(who) => {
@@ -2676,9 +2684,9 @@ pub mod acr_qos {
     // !caps: (!io !actors)
     pub fn qos_try_send<V>(ch: Pid<QosChanCmd<V>>, x: V) -> QosSendResult {
         let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosPut(ref_, x, None, me));
-        qos_sent_of(tail(qos_cw_wait(ch, ref_, 25, -1)))
+        let ref__2 = qos_fresh_ref();
+        send(ch, acr_qos::QosChanCmd::QosPut(ref__2, x, None, me));
+        qos_sent_of(tail(qos_cw_wait(ch, ref__2, 25, -1)))
     }
 
     /// Blocking send honoring back-pressure: waits (up to timeout-ms; < 0 waits forever) until the depth
@@ -2687,12 +2695,12 @@ pub mod acr_qos {
     // !caps: (!io !actors)
     pub fn qos_send_backpressure<V>(ch: Pid<QosChanCmd<V>>, x: V, timeout_ms: i64) -> QosSendResult {
         let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosPut(ref_, x, true, me));
-        let w = qos_cw_wait(ch, ref_, 25, qos_deadline(timeout_ms));
+        let ref__2 = qos_fresh_ref();
+        send(ch, acr_qos::QosChanCmd::QosPut(ref__2, x, true, me));
+        let w = qos_cw_wait(ch, ref__2, 25, qos_deadline(timeout_ms));
         if al_eq(head(w), sym(":timeout")) {
-            send(ch, acr_qos::QosChanCmd::QosPutCancel(ref_, me));
-            qos_send_settle(ch, ref_, None, None)
+            send(ch, acr_qos::QosChanCmd::QosPutCancel(ref__2, me));
+            qos_send_settle(ch, ref__2, None, None)
         } else {
             qos_sent_of(tail(w))
         }
@@ -2704,12 +2712,12 @@ pub mod acr_qos {
     // !caps: (!io !actors)
     pub fn qos_recv<V>(ch: Pid<QosChanCmd<V>>, timeout_ms: i64) -> QosRecvResult<V> {
         let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosTake(ref_, (!(timeout_ms == 0)), me));
-        let w = qos_cw_wait(ch, ref_, 25, (if (timeout_ms > 0) { qos_deadline(timeout_ms) } else { -1 }));
+        let ref__2 = qos_fresh_ref();
+        send(ch, acr_qos::QosChanCmd::QosTake(ref__2, (!(timeout_ms == 0)), me));
+        let w = qos_cw_wait(ch, ref__2, 25, (if (timeout_ms > 0) { qos_deadline(timeout_ms) } else { -1 }));
         if al_eq(head(w), sym(":timeout")) {
-            send(ch, acr_qos::QosChanCmd::QosTakeCancel(ref_, me));
-            qos_recv_settle(ch, ref_, None, None)
+            send(ch, acr_qos::QosChanCmd::QosTakeCancel(ref__2, me));
+            qos_recv_settle(ch, ref__2, None, None)
         } else {
             qos_item_of(tail(w))
         }
@@ -2727,9 +2735,9 @@ pub mod acr_qos {
     // !caps: (!io !actors)
     pub fn qos_chan_close<V>(ch: Pid<QosChanCmd<V>>) -> bool {
         let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosCClose(ref_, me));
-        qos_cw_wait(ch, ref_, 25, -1);
+        let ref__2 = qos_fresh_ref();
+        send(ch, acr_qos::QosChanCmd::QosCClose(ref__2, me));
+        qos_cw_wait(ch, ref__2, 25, -1);
         true
     }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -270,14 +270,35 @@ pub fn xav_list_fold<A, B>(f: impl Fn(B, A) -> B, acc: B, xs: Vec<A>) -> B {
     }
 }
 
-/// Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+/// Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 pub fn xav_list_len_loop(xs: Val, acc: i64) -> i64 {
     if xs.is_none() {
         acc
-    } else if pairp(xs) {
-        xav_list_len_loop(tail(xs), al_wrap((acc + 1)))
-    } else {
+    } else if (!pairp(xs)) {
         -1
+    } else {
+        let t1 = tail(xs);
+        if t1.is_none() {
+            al_wrap((acc + 1))
+        } else if (!pairp(t1)) {
+            -1
+        } else {
+            let t2 = tail(t1);
+            if t2.is_none() {
+                al_wrap((acc + 2))
+            } else if (!pairp(t2)) {
+                -1
+            } else {
+                let t3 = tail(t2);
+                if t3.is_none() {
+                    al_wrap((acc + 3))
+                } else if (!pairp(t3)) {
+                    -1
+                } else {
+                    xav_list_len_loop(tail(t3), al_wrap((acc + 4)))
+                }
+            }
+        }
     }
 }
 
@@ -1378,23 +1399,146 @@ pub fn xav_build_mask_map_loop<K, V>(xs: Vec<K>, mask: V, m: HashMap<K, V>) -> H
     }), m, xs)
 }
 
-/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
-/// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-/// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+/// Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+/// Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+/// scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
 pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
-    (
-        (tgt == "rt_val_to_i64") ||
-        (
-            (tgt == "rt_val_to_raw_i64") ||
-            (
-                (tgt == "rt_w1d_in_nursery") ||
-                (
-                    (tgt == "rt_w1d_strbuf_writable") ||
-                    ((tgt == "rt_w1d_vec_writable") || (xav_amir_vec_scratch_size(tgt) > 0))
-                )
-            )
-        )
-    )
+    if (tgt == "rt_val_to_i64") {
+        true
+    } else {
+        if (tgt == "rt_val_to_raw_i64") {
+            true
+        } else {
+            if (tgt == "rt_w1d_val_to_low_u64") {
+                true
+            } else {
+                if (tgt == "rt_w1d_in_nursery") {
+                    true
+                } else {
+                    if (tgt == "rt_w1d_strbuf_writable") {
+                        true
+                    } else {
+                        if (tgt == "rt_w1d_vec_writable") {
+                            true
+                        } else {
+                            if (tgt == "rt_w1d_hash_seed") {
+                                true
+                            } else {
+                                if (tgt == "rt_b_i64_bit_raw") {
+                                    true
+                                } else {
+                                    if (tgt == "rt_cmp") {
+                                        true
+                                    } else {
+                                        if (tgt == "rt_cmp_i") {
+                                            true
+                                        } else {
+                                            if (tgt == "rt_equal_bool") {
+                                                true
+                                            } else {
+                                                if (tgt == "rt_f32_to_f16") {
+                                                    true
+                                                } else {
+                                                    if (tgt == "rt_f64_unbox") {
+                                                        true
+                                                    } else {
+                                                        if (tgt == "rt_f64_both") {
+                                                            true
+                                                        } else {
+                                                            if (tgt == "rt_f16_to_f32") {
+                                                                true
+                                                            } else {
+                                                                if (tgt == "rt_b_f64_vec_sum_u") {
+                                                                    true
+                                                                } else {
+                                                                    if (tgt == "rt_b_f64_vec_dot_u") {
+                                                                        true
+                                                                    } else {
+                                                                        if (tgt == "rt_fma_soft_f64") {
+                                                                            true
+                                                                        } else {
+                                                                            if (tgt == "rt_fma_soft_f32") {
+                                                                                true
+                                                                            } else {
+                                                                                if (tgt == "rt_fmsub_soft_f64") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (tgt == "rt_fmsub_soft_f32") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (tgt == "rt_rem_slot") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (tgt == "rt_arena_enter") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (tgt == "rt_arena_unwind_to") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    if (tgt == "rt_arena_unwind_to_depth") {
+                                                                                                        true
+                                                                                                    } else {
+                                                                                                        if (tgt == "rt_arena_exit_mv") {
+                                                                                                            true
+                                                                                                        } else {
+                                                                                                            if (tgt == "rt_sandbox_tick") {
+                                                                                                                true
+                                                                                                            } else {
+                                                                                                                if (tgt == "rt_ffi_f64_dot_ptr_u") {
+                                                                                                                    true
+                                                                                                                } else {
+                                                                                                                    if (tgt == "rt_ffi_cleanup_pop_one") {
+                                                                                                                        true
+                                                                                                                    } else {
+                                                                                                                        if (tgt == "rt_ffi_cleanup_unwind") {
+                                                                                                                            true
+                                                                                                                        } else {
+                                                                                                                            if (tgt == "rt_ffi_set_last_err") {
+                                                                                                                                true
+                                                                                                                            } else {
+                                                                                                                                if (tgt == "rt_ffi_clear_last_err") {
+                                                                                                                                    true
+                                                                                                                                } else {
+                                                                                                                                    if (tgt == "rt_ffi_set_last_err_val") {
+                                                                                                                                        true
+                                                                                                                                    } else {
+                                                                                                                                        al_or(
+                                                                                                                                            (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
+                                                                                                                                            || (xav_amir_vec_scratch_size(tgt) > 0)
+                                                                                                                                        )
+                                                                                                                                    }
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -1473,6 +1617,14 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
         "rt_b_fxmulhi",
+        "rt_w1d_val_to_low_u64",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_b_i64_bit_raw",
         "rt_b_i64_popcnt",
         "rt_b_i64_ctz",
@@ -1490,6 +1642,7 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_w1d_strbuf_writable",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
         "rt_b_u8_vec_u16_at",
@@ -1508,6 +1661,8 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_b_map_has_raw",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_map_get_str_range",
         "rt_b_string_eq_at",
         "rt_b_string_find",
@@ -1772,6 +1927,34 @@ pub fn xav_rt_xmm_preserve_set() -> XaiStrSet {
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
         "rt_b_fxmulhi",
+        "rt_w1d_val_to_low_u64",
+        "rt_w1d_u64_to_val",
+        "rt_w1d_i64_to_val",
+        "rt_b_u64",
+        "rt_b_u64_to_i64",
+        "rt_b_u64_not",
+        "rt_b_u64_bswap",
+        "rt_b_u64_add",
+        "rt_b_u64_sub",
+        "rt_b_u64_mul",
+        "rt_b_u64_mulhi",
+        "rt_b_u64_div",
+        "rt_b_u64_rem",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_and",
+        "rt_b_u64_or",
+        "rt_b_u64_xor",
+        "rt_b_u64_shl",
+        "rt_b_u64_shr",
+        "rt_b_u64_sar",
+        "rt_b_u64_rotl",
+        "rt_b_u64_rotr",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_b_i64_bit_raw",
         "rt_b_i64_popcnt",
         "rt_b_i64_ctz",
@@ -1782,6 +1965,7 @@ pub fn xav_rt_xmm_preserve_set() -> XaiStrSet {
         "rt_b_bytes_write_file",
         "rt_b_make_map",
         "rt_b_map_get_sym_raw",
+        "rt_b_map_get_id_sub",
         "rt_b_map_has_sym_raw",
         "rt_map_get_str_range",
         "rt_b_read_file",
@@ -1838,6 +2022,7 @@ pub fn xav_rt_xmm_partial_map() -> XaiStrIntMap {
         "rt_b_u8_vec_find",
         "rt_b_map_get",
         "rt_b_map_get_raw",
+        "rt_b_map_get_str_sub",
         "rt_b_map_has",
         "rt_b_map_has_raw",
         "rt_b_map_put",
@@ -1893,16 +2078,58 @@ pub fn xav_make_rt_tables() -> Vec<Val> {
     ]
 }
 
-/// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-/// MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-/// list on every call or jump the step verifies.
-pub fn xav_rt_tbl(rt_tbls: Vec<Val>, k: i64, dflt: Val) -> Val {
+/// Fallback k-step walk for legacy list-shaped runtime tables.
+// local
+fn xav_rt_tbl_list(rt_tbls: Val, k: i64, dflt: Val) -> Val {
     if (!pairp(rt_tbls)) {
         dflt
     } else if (k <= 0) {
         head(rt_tbls)
     } else {
-        xav_rt_tbl(tail(rt_tbls), al_wrap((k - 1)), dflt)
+        xav_rt_tbl_list(tail(rt_tbls), al_wrap((k - 1)), dflt)
+    }
+}
+
+/// Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+pub fn xav_rt_tbl(rt_tbls: Val, k: i64, dflt: Val) -> Val {
+    if vecp(rt_tbls) {
+        if ((k >= 0) && (k < rt_tbls.len())) {
+            al_at(rt_tbls, k)
+        } else {
+            dflt
+        }
+    } else {
+        xav_rt_tbl_list(rt_tbls, k, dflt)
+    }
+}
+
+/// Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+pub fn xav_rt_in_nhr_p(rt_tbls: Val, fn_name: String) -> bool {
+    if (vecp(rt_tbls) && (rt_tbls.len() >= 22)) {
+        al_at(rt_tbls, 18)
+    } else {
+        let mnhr = xav_rt_tbl(rt_tbls, 5, None);
+        ((!mnhr.is_none()) && mnhr.contains_key(fn_name))
+    }
+}
+
+/// Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+pub fn xav_rt_in_raw_mv_p(rt_tbls: Val, fn_name: String) -> bool {
+    if (vecp(rt_tbls) && (rt_tbls.len() >= 22)) {
+        al_at(rt_tbls, 19)
+    } else {
+        let rm = xav_rt_tbl(rt_tbls, 16, None);
+        ((!rm.is_none()) && rm.contains_key(fn_name))
+    }
+}
+
+/// Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+pub fn xav_rt_in_ipra_p(rt_tbls: Val, fn_name: String) -> bool {
+    if (vecp(rt_tbls) && (rt_tbls.len() >= 22)) {
+        al_at(rt_tbls, 21)
+    } else {
+        let mp = xav_rt_tbl(rt_tbls, 13, None);
+        ((!mp.is_none()) && mp.contains_key(fn_name))
     }
 }
 
@@ -1936,11 +2163,11 @@ pub fn xav_mv_user_call_p(lbl: Val) -> bool {
 }
 
 /// Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap) -> (i64, i64, i64, i64) {
-    let rax_only = nth(1, rt_tbls);
-    let cca_set = nth(2, rt_tbls);
-    let xmm_pres = nth(3, rt_tbls);
-    let xmm_part = nth(4, rt_tbls);
+pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Val, fn_mv_min: XaiStrIntMap) -> (i64, i64, i64, i64) {
+    let rax_only = (if vecp(rt_tbls) { al_at(rt_tbls, 1) } else { nth(1, rt_tbls) });
+    let cca_set = (if vecp(rt_tbls) { al_at(rt_tbls, 2) } else { nth(2, rt_tbls) });
+    let xmm_pres = (if vecp(rt_tbls) { al_at(rt_tbls, 3) } else { nth(3, rt_tbls) });
+    let xmm_part = (if vecp(rt_tbls) { al_at(rt_tbls, 4) } else { nth(4, rt_tbls) });
     if al_truthy(&(xav_mv_user_call_p(lbl))) {
         let is_f64abi = (if stringp(lbl) { xav_str_ends_with_p(lbl, "$f64") } else { None });
         let mvn = if ((!lbl.is_none()) && (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_")))))) {
@@ -2819,6 +3046,12 @@ pub fn xav_x64_lower_edges() -> Vec<Val> {
             vec![sym("remove"), vec![sym("call"), "rt_w1d_vec_writable"]]
         ],
         vec![
+            "call.rt",
+            sym("rt-hash-seed-0x1"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("call"), "rt_w1d_hash_seed"]]
+        ],
+        vec![
             "br",
             sym("fused-writable-probe"),
             vec![sym("add")],
@@ -2983,6 +3216,8 @@ pub fn xav_x64_lower_edge_non_edges() -> Vec<Val> {
         "rt_b_map_has",
         "rt_b_map_get_sym_raw",
         "rt_b_map_get_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_map_get",
         "rt_b_fx_sub",
         "rt_b_fx_mul",
@@ -2998,7 +3233,7 @@ pub fn xav_x64_lower_edge_non_edges() -> Vec<Val> {
 
 /// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 pub fn xav_x64_lower_edge_data_syms() -> Vec<Val> {
-    vec!["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
+    vec!["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed"]
 }
 
 /// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.

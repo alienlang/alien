@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 117 fns, 8 structs | 0 effectful]
+% [Alien pure view (erlang) | 118 fns, 8 structs | 0 effectful]
 -module(acr_tls_sansio_core).
 -export([sansio_cs_aes128_gcm/0, sansio_cs_aes256_gcm/0, sansio_cs_chacha20/0, sansio_suite_gcm/0, sansio_suite_chacha/0, sansio_limit_gcm/0, sansio_limit_chacha/0, sansio_stage_ch_sent/0, sansio_stage_sh_done/0, sansio_stage_ee_done/0, sansio_stage_cert_done/0, sansio_stage_cv_done/0, sansio_stage_ready/0, sansio_wipe_ctx_slots_bang/1, sansio_ctx_slots_live_p/1, sansio_build_record/3, sansio_hkdf_label/3, sansio_tls_nonce/2, sansio_x509_pubkey_pin/1, sansio_init_ch/3, sansio_on_hs_record/7, sansio_open_app/3, sansio_seal_app/3, sansio_seal_key_update/3, sansio_seal_close_notify/2, sansio_scrub_ctx_bang/1, sansio_build_server_flight/6, sansio_self_test_fixture/0]).
 
@@ -470,31 +470,24 @@ ready_slot_cipher(SuiteId, PairLen) ->
         end
     end.
 
+%% Resolve cipher tag (1=AES-128-GCM, 2=AES-256-GCM, 3=ChaCha20) for a live post-Ready ctx, else 0.
+% local
+% -spec ready_slot_stag(sansiocorectx()) -> integer().
+ready_slot_stag(Ctx) ->
+    Sh = sansiocorectx_slot_handle(Ctx),
+    case (al_truthy(sansiocorectx_wiped(Ctx)) orelse
+        (sansiocorectx_epoch(Ctx) < 1) orelse
+        (not (sansiocorectx_hs_state(Ctx) =:= "")) orelse
+        (Sh =< 0) orelse
+        (not al_truthy(secret_slot_live_p(Sh)))) of
+        true -> 0;
+        false -> cipher_to_ctag(ready_slot_cipher(sansiocorectx_suite_id(Ctx), secret_slot_len(Sh)))
+    end.
+
 %% True iff ctx is live, post-Ready (epoch >= 1), hs-state == "", and its paired SecretSlot is live.
 % -spec sansio_ctx_slots_live_p(sansiocorectx()) -> boolean().
 sansio_ctx_slots_live_p(Ctx) ->
-    Sh = sansiocorectx_slot_handle(Ctx),
-    case (not al_truthy(sansiocorectx_wiped(Ctx))) of
-        true ->
-            case (sansiocorectx_epoch(Ctx) >= 1) of
-                true ->
-                    case (sansiocorectx_hs_state(Ctx) =:= "") of
-                        true ->
-                            case (Sh > 0) of
-                                true ->
-                                    case al_truthy(secret_slot_live_p(Sh)) of
-                                        true ->
-                                            (ready_slot_cipher(sansiocorectx_suite_id(Ctx), secret_slot_len(Sh)) > 0);
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
+    (ready_slot_stag(Ctx) > 0).
 
 %% Build a 5-byte RFC 8446 record header + payload (legacy_record_version = 0x0303 or 0x0301 for CH).
 % -spec sansio_build_record(integer(), integer(), string()) -> string().
@@ -2209,14 +2202,15 @@ valid_nst_p(Body) ->
     valid_nst_loop(Body, 0, al_len(Body), 0).
 
 %% Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-%% Advances rx-seq (or rotates RX half of pair-slot on authenticated KeyUpdate); wipes slot on fatal error/alert.
+%% Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
 % -spec sansio_open_app(sansiocorectx(), string(), integer()) -> sansiostep().
 sansio_open_app(Ctx, RecBytes, OutCap) ->
     Cid = sansiocorectx_ctx_id(Ctx),
     PairSl = sansiocorectx_slot_handle(Ctx),
+    Stag = ready_slot_stag(Ctx),
     FailBang = fun(Code) -> sansio_wipe_ctx_slots_bang(Ctx),
         {sansstepfatal, Cid, Code} end,
-    case (not al_truthy(sansio_ctx_slots_live_p(Ctx))) of
+    case (Stag =< 0) of
         true -> FailBang("ERR_STATE");
         false -> case ((sansiocorectx_rx_seq(Ctx) < 0) orelse
             (sansiocorectx_rx_seq(Ctx) >= sansiocorectx_aead_limit(Ctx))) of
@@ -2228,125 +2222,98 @@ sansio_open_app(Ctx, RecBytes, OutCap) ->
                 (not (al_wrap((5 + acr_tls_crypto:u16_be_at(RecBytes, 3))) =:= al_len(RecBytes))) orelse
                 (acr_tls_crypto:u16_be_at(RecBytes, 3) > max_ciphertext())) of
                 true -> FailBang("ERR_NET_PROTO");
-                false -> Plen = secret_slot_len(PairSl),
-                Cipher = ready_slot_cipher(sansiocorectx_suite_id(Ctx), Plen),
-                Hl = acr_tls_crypto:tls_cipher_hash_len(Cipher),
-                Halg = cipher_to_halg(Cipher),
-                Kl = case (Cipher =:= sansio_cs_aes128_gcm()) of
-                    true -> 16;
-                    false -> 32
-                end,
-                RxSec = secret_slot_slice(PairSl, Hl, Hl),
-                RxKey = case (RxSec > 0) of
-                    true -> secret_slot_hkdf_expand(Halg, RxSec, sansio_hkdf_label(Kl, "key", ""), Kl);
-                    false -> 0
-                end,
-                Iv = case (RxSec > 0) of
-                    true -> secret_slot_hkdf_iv12(Halg, RxSec, sansio_hkdf_label(12, "iv", ""));
-                    false -> ""
-                end,
-                Hdr = al_sub(RecBytes, 0, 5),
-                Ct = al_sub(RecBytes, 5, al_len(RecBytes)),
-                case ((RxSec =< 0) orelse (RxKey =< 0) orelse (not (al_len(Iv) =:= 12))) of
-                    true ->
-                        acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                        FailBang("ERR_STATE");
+                false -> Inner = secret_slot_tls13_open(Stag, PairSl, sansiocorectx_rx_seq(Ctx), RecBytes),
+                case (Inner =:= nil orelse Inner =:= []) of
+                    true -> FailBang("ERR_TLS_BAD_RECORD_MAC");
                     false ->
-                        Inner = acr_tls_pqc:tls_slot_open(Cipher, RxKey, sansio_tls_nonce(Iv, sansiocorectx_rx_seq(Ctx)), Hdr, Ct),
-                        case (Inner =:= nil orelse Inner =:= []) of
-                            true ->
-                                acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                FailBang("ERR_TLS_BAD_RECORD_MAC");
+                        Sp = strip_inner(Inner),
+                        case (Sp =:= nil orelse Sp =:= []) of
+                            true -> FailBang("ERR_NET_PROTO");
                             false ->
-                                Sp = strip_inner(Inner),
-                                case (Sp =:= nil orelse Sp =:= []) of
-                                    true ->
-                                        acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                        FailBang("ERR_NET_PROTO");
-                                    false ->
-                                        Ict = al_car(Sp),
-                                        Body = al_cdr(Sp),
-                                        CtxNext = make_sansiocorectx(
-                                            Cid,
-                                            sansiocorectx_epoch(Ctx),
-                                            sansiocorectx_tx_seq(Ctx),
-                                            al_wrap((sansiocorectx_rx_seq(Ctx) + 1)),
-                                            sansiocorectx_aead_limit(Ctx),
-                                            sansiocorectx_suite_id(Ctx),
-                                            nil,
-                                            PairSl,
-                                            ""
-                                        ),
-                                        case (Ict =:= 23) of
-                                            true -> acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                            case (al_len(Body) > max_plaintext()) of
-                                                true -> FailBang("ERR_NET_PROTO");
-                                                false -> case (al_len(Body) > OutCap) of
-                                                    true -> {sansstepretry, Ctx, "ERR_SIZE"};
-                                                    false -> {sansstepok, CtxNext, Body, {sansevplaintext, Body}}
+                                Ict = al_car(Sp),
+                                Body = al_cdr(Sp),
+                                CtxNext = make_sansiocorectx(
+                                    Cid,
+                                    sansiocorectx_epoch(Ctx),
+                                    sansiocorectx_tx_seq(Ctx),
+                                    al_wrap((sansiocorectx_rx_seq(Ctx) + 1)),
+                                    sansiocorectx_aead_limit(Ctx),
+                                    sansiocorectx_suite_id(Ctx),
+                                    nil,
+                                    PairSl,
+                                    ""
+                                ),
+                                case (Ict =:= 23) of
+                                    true -> case (al_len(Body) > max_plaintext()) of
+                                        true -> FailBang("ERR_NET_PROTO");
+                                        false -> case (al_len(Body) > OutCap) of
+                                            true -> {sansstepretry, Ctx, "ERR_SIZE"};
+                                            false -> {sansstepok, CtxNext, Body, {sansevplaintext, Body}}
+                                        end
+                                    end;
+                                    false -> case (Ict =:= 21) of
+                                        true -> case (not (al_len(Body) =:= 2)) of
+                                            true -> FailBang("ERR_NET_PROTO");
+                                            false ->
+                                                Lvl = al_at(Body, 0),
+                                                Desc = al_at(Body, 1),
+                                                case (not ((Lvl =:= 1) orelse (Lvl =:= 2))) of
+                                                    true -> FailBang("ERR_NET_PROTO");
+                                                    false -> case (Desc =:= 0) of
+                                                        true -> {sansstepok, CtxNext, "", {sansevclosenotify}};
+                                                        false -> case ((Lvl =:= 1) andalso (Desc =:= 90)) of
+                                                            true -> {sansstepok, CtxNext, "", {sansevnone}};
+                                                            false -> CtxW = sansio_scrub_ctx_bang(CtxNext),
+                                                            {sansstepok, CtxW, "", {sansevfatalalert, Desc}}
+                                                        end
+                                                    end
+                                                end
+                                        end;
+                                        false -> case (Ict =:= 22) of
+                                            true -> case ((al_len(Body) =:= 5) andalso
+                                                (al_at(Body, 0) =:= 24) andalso
+                                                (acr_tls_crypto:u24_be_at(Body, 1) =:= 1) andalso
+                                                (al_at(Body, 4) =< 1)) of
+                                                true -> Req = (al_at(Body, 4) =:= 1),
+                                                Cipher = ctag_to_cipher(Stag),
+                                                Hl = acr_tls_crypto:tls_cipher_hash_len(Cipher),
+                                                Halg = cipher_to_halg(Cipher),
+                                                TxSec = secret_slot_slice(PairSl, 0, Hl),
+                                                RxSec = secret_slot_slice(PairSl, Hl, Hl),
+                                                NrxSec = case (RxSec > 0) of
+                                                    true -> secret_slot_hkdf_expand(Halg, RxSec, sansio_hkdf_label(Hl, "traffic upd", ""), Hl);
+                                                    false -> 0
+                                                end,
+                                                NewPair = case ((TxSec > 0) andalso (NrxSec > 0)) of
+                                                    true -> secret_slot_concat(TxSec, NrxSec);
+                                                    false -> 0
+                                                end,
+                                                _W = acr_tls_pqc:tls_slot_wipe_all_bang(TxSec, RxSec, NrxSec, 0),
+                                                case (NewPair =< 0) of
+                                                    true -> FailBang("ERR_STATE");
+                                                    false ->
+                                                        secret_slot_wipe_bang(PairSl),
+                                                        CtxKu = make_sansiocorectx(
+                                                            Cid,
+                                                            al_wrap((sansiocorectx_epoch(Ctx) + 1)),
+                                                            sansiocorectx_tx_seq(Ctx),
+                                                            0,
+                                                            sansiocorectx_aead_limit(Ctx),
+                                                            sansiocorectx_suite_id(Ctx),
+                                                            nil,
+                                                            NewPair,
+                                                            ""
+                                                        ),
+                                                        {sansstepok, CtxKu, "", {sansevkeyupdate, Req}}
+                                                end;
+                                                false -> case al_truthy(valid_nst_p(Body)) of
+                                                    true -> {sansstepok, CtxNext, "", {sansevnone}};
+                                                    false -> FailBang("ERR_NET_PROTO")
                                                 end
                                             end;
-                                            false -> case (Ict =:= 21) of
-                                                true -> acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                                case (not (al_len(Body) =:= 2)) of
-                                                    true -> FailBang("ERR_NET_PROTO");
-                                                    false ->
-                                                        Lvl = al_at(Body, 0),
-                                                        Desc = al_at(Body, 1),
-                                                        case (not ((Lvl =:= 1) orelse (Lvl =:= 2))) of
-                                                            true -> FailBang("ERR_NET_PROTO");
-                                                            false -> case (Desc =:= 0) of
-                                                                true -> {sansstepok, CtxNext, "", {sansevclosenotify}};
-                                                                false -> case ((Lvl =:= 1) andalso (Desc =:= 90)) of
-                                                                    true -> {sansstepok, CtxNext, "", {sansevnone}};
-                                                                    false -> CtxW = sansio_scrub_ctx_bang(CtxNext),
-                                                                    {sansstepok, CtxW, "", {sansevfatalalert, Desc}}
-                                                                end
-                                                            end
-                                                        end
-                                                end;
-                                                false -> case (Ict =:= 22) of
-                                                    true -> case ((al_len(Body) =:= 5) andalso
-                                                        (al_at(Body, 0) =:= 24) andalso
-                                                        (acr_tls_crypto:u24_be_at(Body, 1) =:= 1) andalso
-                                                        (al_at(Body, 4) =< 1)) of
-                                                        true -> Req = (al_at(Body, 4) =:= 1),
-                                                        TxSec = secret_slot_slice(PairSl, 0, Hl),
-                                                        NrxSec = secret_slot_hkdf_expand(Halg, RxSec, sansio_hkdf_label(Hl, "traffic upd", ""), Hl),
-                                                        NewPair = case ((TxSec > 0) andalso (NrxSec > 0)) of
-                                                            true -> secret_slot_concat(TxSec, NrxSec);
-                                                            false -> 0
-                                                        end,
-                                                        _W = acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, TxSec, NrxSec),
-                                                        case (NewPair =< 0) of
-                                                            true -> FailBang("ERR_STATE");
-                                                            false ->
-                                                                secret_slot_wipe_bang(PairSl),
-                                                                CtxKu = make_sansiocorectx(
-                                                                    Cid,
-                                                                    al_wrap((sansiocorectx_epoch(Ctx) + 1)),
-                                                                    sansiocorectx_tx_seq(Ctx),
-                                                                    0,
-                                                                    sansiocorectx_aead_limit(Ctx),
-                                                                    sansiocorectx_suite_id(Ctx),
-                                                                    nil,
-                                                                    NewPair,
-                                                                    ""
-                                                                ),
-                                                                {sansstepok, CtxKu, "", {sansevkeyupdate, Req}}
-                                                        end;
-                                                        false -> case al_truthy(valid_nst_p(Body)) of
-                                                            true -> acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                                            {sansstepok, CtxNext, "", {sansevnone}};
-                                                            false -> acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                                            FailBang("ERR_NET_PROTO")
-                                                        end
-                                                    end;
-                                                    false -> acr_tls_pqc:tls_slot_wipe_all_bang(RxSec, RxKey, 0, 0),
-                                                    FailBang("ERR_NET_PROTO")
-                                                end
-                                            end
+                                            false -> FailBang("ERR_NET_PROTO")
                                         end
+                                    end
                                 end
                         end
                 end
@@ -2354,7 +2321,7 @@ sansio_open_app(Ctx, RecBytes, OutCap) ->
         end
     end.
 
-%% Seal an inner plaintext with content type ict using TX half of pair-slot at tx-seq.
+%% Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
 % local
 % -spec seal_inner_record(sansiocorectx(), integer(), string(), integer()) -> sansiostep().
 seal_inner_record(Ctx, Ict, Body, OutCap) ->
@@ -2366,7 +2333,8 @@ seal_inner_record(Ctx, Ict, Body, OutCap) ->
         {sansstepfatal, Cid, "ERR_STATE"};
         false -> case (sansiocorectx_epoch(Ctx) < 1) of
             true -> {sansstepretry, Ctx, "ERR_STATE"};
-            false -> case (not al_truthy(sansio_ctx_slots_live_p(Ctx))) of
+            false -> Stag = ready_slot_stag(Ctx),
+            case (Stag =< 0) of
                 true -> sansio_wipe_ctx_slots_bang(Ctx),
                 {sansstepfatal, Cid, "ERR_STATE"};
                 false -> case ((sansiocorectx_tx_seq(Ctx) < 0) orelse
@@ -2378,58 +2346,24 @@ seal_inner_record(Ctx, Ict, Body, OutCap) ->
                         {sansstepfatal, Cid, "ERR_SIZE"};
                         false -> case (OutCap < Need) of
                             true -> {sansstepretry, Ctx, "ERR_SIZE"};
-                            false -> Plen = secret_slot_len(PairSl),
-                            Cipher = ready_slot_cipher(sansiocorectx_suite_id(Ctx), Plen),
-                            Hl = acr_tls_crypto:tls_cipher_hash_len(Cipher),
-                            Halg = cipher_to_halg(Cipher),
-                            Kl = case (Cipher =:= sansio_cs_aes128_gcm()) of
-                                true -> 16;
-                                false -> 32
-                            end,
-                            TxSec = secret_slot_slice(PairSl, 0, Hl),
-                            TxKey = case (TxSec > 0) of
-                                true -> secret_slot_hkdf_expand(Halg, TxSec, sansio_hkdf_label(Kl, "key", ""), Kl);
-                                false -> 0
-                            end,
-                            Iv = case (TxSec > 0) of
-                                true -> secret_slot_hkdf_iv12(Halg, TxSec, sansio_hkdf_label(12, "iv", ""));
-                                false -> ""
-                            end,
-                            case ((TxSec =< 0) orelse (TxKey =< 0) orelse (not (al_len(Iv) =:= 12))) of
+                            false -> Wire = secret_slot_tls13_seal(Stag, PairSl, sansiocorectx_tx_seq(Ctx), Ict, Body),
+                            case (not (al_len(Wire) =:= Need)) of
                                 true ->
-                                    acr_tls_pqc:tls_slot_wipe_all_bang(TxSec, TxKey, 0, 0),
                                     sansio_wipe_ctx_slots_bang(Ctx),
                                     {sansstepfatal, Cid, "ERR_STATE"};
                                 false ->
-                                    Inner = (Body ++ bytes_byte(Ict)),
-                                    Aad = (bytes_byte(23) ++ (bytes_byte(3) ++ (bytes_byte(3) ++ acr_tls_crypto:bytes_u16_be(al_wrap((al_len(Inner) + 16)))))),
-                                    Ct = acr_tls_pqc:tls_slot_seal(
-                                        Cipher,
-                                        TxKey,
-                                        sansio_tls_nonce(Iv, sansiocorectx_tx_seq(Ctx)),
-                                        Aad,
-                                        Inner
+                                    Ctx1 = make_sansiocorectx(
+                                        Cid,
+                                        sansiocorectx_epoch(Ctx),
+                                        al_wrap((sansiocorectx_tx_seq(Ctx) + 1)),
+                                        sansiocorectx_rx_seq(Ctx),
+                                        sansiocorectx_aead_limit(Ctx),
+                                        sansiocorectx_suite_id(Ctx),
+                                        nil,
+                                        PairSl,
+                                        ""
                                     ),
-                                    _W = acr_tls_pqc:tls_slot_wipe_all_bang(TxSec, TxKey, 0, 0),
-                                    case (not (al_len(Ct) =:= al_wrap((al_len(Inner) + 16)))) of
-                                        true ->
-                                            sansio_wipe_ctx_slots_bang(Ctx),
-                                            {sansstepfatal, Cid, "ERR_STATE"};
-                                        false ->
-                                            Wire = (Aad ++ Ct),
-                                            Ctx1 = make_sansiocorectx(
-                                                Cid,
-                                                sansiocorectx_epoch(Ctx),
-                                                al_wrap((sansiocorectx_tx_seq(Ctx) + 1)),
-                                                sansiocorectx_rx_seq(Ctx),
-                                                sansiocorectx_aead_limit(Ctx),
-                                                sansiocorectx_suite_id(Ctx),
-                                                nil,
-                                                PairSl,
-                                                ""
-                                            ),
-                                            {sansstepok, Ctx1, Wire, {sansevnone}}
-                                    end
+                                    {sansstepok, Ctx1, Wire, {sansevnone}}
                             end
                         end
                     end

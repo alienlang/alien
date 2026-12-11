@@ -251,7 +251,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                                         (rt_name == "rt_equal_bool") ||
                                         (
                                             (rt_name == "rt_b_slice_eq") ||
-                                            ((rt_name == "rt_val_to_i64") || ((rt_name == "rt_ryu_ent_mv") || (rt_name == "rt_ryu_format")))
+                                            (
+                                                (rt_name == "rt_val_to_i64") ||
+                                                ((rt_name == "rt_ryu_ent_mv") || ((rt_name == "rt_ryu_format") || (rt_name == "rt_err_u8_rng")))
+                                            )
                                         )
                                     )
                                 )
@@ -269,7 +272,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                             (rt_name == "rt_b_char_code") ||
                             (
                                 (rt_name == "rt_b_slice_ref") ||
-                                ((rt_name == "rt_arena_enter") || (rt_name == "rt_big_cmp_abs"))
+                                (
+                                    (rt_name == "rt_arena_enter") ||
+                                    ((rt_name == "rt_big_cmp_abs") || (rt_name == "rt_err_i32_rng"))
+                                )
                             )
                         )
                     )
@@ -307,7 +313,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                                             (rt_name == "rt_b_u8_vec_find") ||
                                             (
                                                 (rt_name == "rt_b_map_get_raw") ||
-                                                ((rt_name == "rt_b_map_has_raw") || (rt_name == "rt_arena_exit_mv"))
+                                                (
+                                                    (rt_name == "rt_b_map_has_raw") ||
+                                                    ((rt_name == "rt_arena_exit_mv") || (rt_name == "rt_w1d_hash_seed"))
+                                                )
                                             )
                                         )
                                     )
@@ -347,7 +356,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
             19 => {
                 (
                     (rt_name == "rt_b_recv_stash_put") ||
-                    ((rt_name == "rt_b_shm_ring_close") || (rt_name == "rt_w1d_vec_writable"))
+                    (
+                        (rt_name == "rt_b_shm_ring_close") ||
+                        ((rt_name == "rt_w1d_vec_writable") || (rt_name == "rt_b_map_get_id_sub"))
+                    )
                 )
             }
             20 => {
@@ -358,10 +370,13 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                         (
                             (rt_name == "rt_b_map_has_sym_raw") ||
                             (
-                                (rt_name == "rt_b_bytes_find_byte") ||
+                                (rt_name == "rt_b_map_get_str_sub") ||
                                 (
-                                    (rt_name == "rt_b_recv_stash_take") ||
-                                    ((rt_name == "rt_b_shm_ring_attach") || (rt_name == "rt_sha1_blocks_shani"))
+                                    (rt_name == "rt_b_bytes_find_byte") ||
+                                    (
+                                        (rt_name == "rt_b_recv_stash_take") ||
+                                        ((rt_name == "rt_b_shm_ring_attach") || (rt_name == "rt_sha1_blocks_shani"))
+                                    )
                                 )
                             )
                         )
@@ -562,7 +577,10 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 }
             }
             13 => {
-                if ((rt_name == "rt_b_cli_args") || (rt_name == "rt_b_make_map") || (rt_name == "rt_b_sys_argv")) {
+                if ((rt_name == "rt_b_cli_args") ||
+                    (rt_name == "rt_b_make_map") ||
+                    (rt_name == "rt_b_sys_argv") ||
+                    (rt_name == "rt_err_u8_rng")) {
                     0
                 } else if ((rt_name == "rt_arena_exit") ||
                     (rt_name == "rt_b_f32_vecp") ||
@@ -590,7 +608,9 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 }
             }
             14 => {
-                if ((rt_name == "rt_arena_enter") || (rt_name == "rt_b_read_line")) {
+                if ((rt_name == "rt_arena_enter") ||
+                    (rt_name == "rt_b_read_line") ||
+                    (rt_name == "rt_err_i32_rng")) {
                     0
                 } else if ((rt_name == "rt_b_bytes_u32") ||
                     (rt_name == "rt_b_bytes_u64") ||
@@ -771,7 +791,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 (rt_name == "rt_b_shm_ring_close") ||
                 (rt_name == "rt_b_unix_read_line")) {
                 1
-            } else if ((rt_name == "rt_str_range_to_str") || (rt_name == "rt_str_range_to_sym")) {
+            } else if ((rt_name == "rt_str_range_to_str") ||
+                (rt_name == "rt_str_range_to_sym") ||
+                (rt_name == "rt_b_map_get_id_sub")) {
                 3
             } else if (rt_name == "rt_jit_invoke_tramp") {
                 7
@@ -797,6 +819,7 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 2
             } else if ((rt_name == "rt_b_bytes_find_byte") ||
                 (rt_name == "rt_b_bytes_patch_u32") ||
+                (rt_name == "rt_b_map_get_str_sub") ||
                 (rt_name == "rt_ffi_f64_dot_ptr_u") ||
                 (rt_name == "rt_sha1_blocks_shani")) {
                 3

@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1981,18 +1980,18 @@ function xavFpDecodeOne(s, p, end, pc) {
   return xavFpDecPfx(s, p, p, end, pc, null, null, null, null, null);
 }
 
-/** Convert a list to a vector in O(N). */
+/** Convert a list to a vector in O(N) via in-place `!vec` updates. */
 // local
-/** @param {readonly unknown[]} xs @param {readonly unknown[]} v @param {bigint} i @returns {readonly unknown[]} */
+/** @param {readonly unknown[]} xs @param {readonly unknown[]} v @param {bigint} i @unique v: (!vec any) @returns {readonly unknown[]} */
 function xavFpL2vLoop(xs, v, i) {
   if ((xs === null)) {
     return v;
   } else {
-    return xavFpL2vLoop(tail(xs), vecSet(v, i, head(xs)), al_wrap((i + 1n)));
+    return xavFpL2vLoop(tail(xs), mapPut(v, i, head(xs)), al_wrap((i + 1n)));
   }
 }
 
-/** Allocate and fill a vector from list `xs`. */
+/** Allocate and fill a vector from list `xs` in O(N). */
 // local
 /** @param {readonly unknown[]} xs @returns {readonly unknown[]} */
 function xavFpListToVec(xs) {
@@ -3001,7 +3000,10 @@ function xavFpAirExplicitTargets(x, selfLbl, ulbl, iset, m) {
       const ref = head(tail(x));
       const raw = ((pairp(ref) && pairp(tail(ref))) ? al_str(head(tail(ref))) : "");
       const lbl = al_map_get_or(ulbl, raw, raw);
-      const inlP = (al_equal(lbl, "rt_w1d_in_nursery") || al_equal(lbl, "rt_w1d_vec_writable"));
+      const inlP = (
+        al_equal(lbl, "rt_w1d_in_nursery") ||
+        (al_equal(lbl, "rt_w1d_vec_writable") || al_equal(lbl, "rt_w1d_hash_seed"))
+      );
       const selfTailP = ((al_eq(hd, sym("tailcall")) || al_eq(hd, sym("tailcall.rt"))) && al_equal(lbl, selfLbl));
       return xavFpAirExplicitTargets(tail(x), selfLbl, ulbl, iset, (((!al_truthy(inlP)) && (!al_truthy(selfTailP)) && iset.has(lbl)) ? mapPut(m, lbl, true) : m));
     } else {

@@ -114,7 +114,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-pub fn xav_rt_strict_unpriv_p(rt_tbls: Vec<Val>) -> bool {
+pub fn xav_rt_strict_unpriv_p(rt_tbls: Val) -> bool {
     (!(xav_rt_tbl(rt_tbls, 6, None)).is_none())
 }
 
@@ -129,7 +129,7 @@ pub fn xav_make_rt_tables_image() -> Vec<Val> {
 }
 
 /// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-pub fn xav_rt_image_fpx_p(rt_tbls: Vec<Val>) -> bool {
+pub fn xav_rt_image_fpx_p(rt_tbls: Val) -> bool {
     (!(xav_rt_tbl(rt_tbls, 7, None)).is_none())
 }
 
@@ -657,7 +657,19 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
             119 => {
                 (
                     (lbl == "rt_w1d_in_nursery") ||
-                    ((lbl == "rt_w1d_vec_writable") || (lbl == "rt_w1d_strbuf_writable"))
+                    (
+                        (lbl == "rt_w1d_vec_writable") ||
+                        (
+                            (lbl == "rt_w1d_strbuf_writable") ||
+                            (
+                                (lbl == "rt_w1d_hash_seed") ||
+                                (
+                                    (lbl == "rt_w1d_u64_to_val") ||
+                                    ((lbl == "rt_w1d_i64_to_val") || (lbl == "rt_w1d_val_to_low_u64"))
+                                )
+                            )
+                        )
+                    )
                 )
             }
             _ => {
@@ -909,13 +921,16 @@ fn xav_amir_rt_internal_err_p(lbl: String) -> bool {
 }
 
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
 // local
 fn xav_amir_rt_callable_fast_p(lbl: String) -> bool {
     if al_truthy(&(xav_amir_rt_internal_err_p(lbl))) {
         None
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
-        true
+        (
+            (!(al_truthy(&(string_eq_at(lbl, 5, "pal_"))))) &&
+            (!(al_truthy(&(string_eq_at(lbl, 5, "lib_")))))
+        )
     } else if al_truthy(&(xav_trap_label_p(lbl))) {
         true
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_err_"))) {
@@ -923,7 +938,10 @@ fn xav_amir_rt_callable_fast_p(lbl: String) -> bool {
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_prim_"))) {
         true
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_fbip_"))) {
-        true
+        (
+            (!(al_truthy(&(string_eq_at(lbl, 8, "pal_"))))) &&
+            (!(al_truthy(&(string_eq_at(lbl, 8, "lib_")))))
+        )
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_ffi_"))) {
         xav_amir_rt_ffi_allow_p(lbl)
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_acr_"))) {
@@ -990,12 +1008,18 @@ fn xav_amir_effectful_builtin_suffix_p(suf: String) -> bool {
                 string_eq_at(suf, 0, "getenv")
             }
             108 => {
-                al_or(string_eq_at(suf, 0, "link"), || string_eq_at(suf, 0, "load"))
+                al_or(
+                    string_eq_at(suf, 0, "link"),
+                    || al_or(string_eq_at(suf, 0, "load"), || string_eq_at(suf, 0, "lib_"))
+                )
             }
             109 => {
                 al_or(
                     string_eq_at(suf, 0, "mmap_"),
-                    || al_or(string_eq_at(suf, 0, "monitor"), || string_eq_at(suf, 0, "monotonic_"))
+                    || al_or(
+                        string_eq_at(suf, 0, "monitor"),
+                        || al_or(string_eq_at(suf, 0, "monotonic_"), || string_eq_at(suf, 0, "make_pid"))
+                    )
                 )
             }
             110 => {
@@ -1010,7 +1034,10 @@ fn xav_amir_effectful_builtin_suffix_p(suf: String) -> bool {
                             string_eq_at(suf, 0, "pid_alive"),
                             || al_or(
                                 string_eq_at(suf, 0, "par_run"),
-                                || al_or(string_eq_at(suf, 0, "pmap"), || string_eq_at(suf, 0, "pfold"))
+                                || al_or(
+                                    string_eq_at(suf, 0, "pmap"),
+                                    || al_or(string_eq_at(suf, 0, "pfold"), || string_eq_at(suf, 0, "pal_"))
+                                )
                             )
                         )
                     )
@@ -1028,7 +1055,10 @@ fn xav_amir_effectful_builtin_suffix_p(suf: String) -> bool {
                             string_eq_at(suf, 0, "spawn"),
                             || al_or(
                                 string_eq_at(suf, 0, "send"),
-                                || al_or(string_eq_at(suf, 0, "self"), || string_eq_at(suf, 0, "sleep"))
+                                || al_or(
+                                    string_eq_at(suf, 0, "self"),
+                                    || al_or(string_eq_at(suf, 0, "sleep"), || string_eq_at(suf, 0, "secret_slot_random"))
+                                )
                             )
                         )
                     )
@@ -1344,6 +1374,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_sha384") ||
                 (nm == "rt_b_bytes_sha1") ||
                 (nm == "rt_b_bytes_hmac_sha256_init") ||
+                (nm == "rt_b_bytes_sha256_midstate") ||
                 (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
@@ -1398,7 +1429,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_keccak_sponge") ||
                 (nm == "rt_b_bytes_keccak_xof4x")) {
                 4
-            } else if (nm == "rt_b_bytes_blake2b_param") {
+            } else if ((nm == "rt_b_bytes_blake2b_param") || (nm == "rt_b_bytes_sha256_from_midstate")) {
                 5
             } else {
                 -1
@@ -1606,7 +1637,10 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if (nm == "rt_b_monotonic_ns") {
                 0
-            } else if ((nm == "rt_b_map_put") || (nm == "rt_b_map_fold")) {
+            } else if ((nm == "rt_b_map_put") ||
+                (nm == "rt_b_map_fold") ||
+                (nm == "rt_b_map_get_id_sub") ||
+                (nm == "rt_b_map_get_str_sub")) {
                 3
             } else if ((nm == "rt_b_mapp") ||
                 (nm == "rt_b_map_len") ||
@@ -1698,9 +1732,13 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if ((nm == "rt_b_secret_slot_aead_seal_into") || (nm == "rt_b_secret_slot_aead_open_into")) {
                 6
-            } else if ((nm == "rt_b_secret_slot_aead_seal") || (nm == "rt_b_secret_slot_aead_open")) {
+            } else if ((nm == "rt_b_secret_slot_aead_seal") ||
+                (nm == "rt_b_secret_slot_aead_open") ||
+                (nm == "rt_b_secret_slot_tls13_seal")) {
                 5
-            } else if ((nm == "rt_b_sys_fd_write_bytes") || (nm == "rt_b_secret_slot_hkdf_expand")) {
+            } else if ((nm == "rt_b_sys_fd_write_bytes") ||
+                (nm == "rt_b_secret_slot_hkdf_expand") ||
+                (nm == "rt_b_secret_slot_tls13_open")) {
                 4
             } else if (nm == "rt_b_strbuf_push_slice") {
                 4
@@ -1772,6 +1810,33 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
         117 => {
             if (nm == "rt_b_uring_probe") {
                 0
+            } else if ((nm == "rt_b_u64") ||
+                (nm == "rt_b_u64_to_i64") ||
+                (nm == "rt_b_u64_not") ||
+                (nm == "rt_b_u64_bswap")) {
+                1
+            } else if ((nm == "rt_b_u64_add") ||
+                (nm == "rt_b_u64_sub") ||
+                (nm == "rt_b_u64_mul") ||
+                (nm == "rt_b_u64_mulhi") ||
+                (nm == "rt_b_u64_div") ||
+                (nm == "rt_b_u64_rem") ||
+                (nm == "rt_b_u64_add_carry") ||
+                (nm == "rt_b_u64_sub_borrow") ||
+                (nm == "rt_b_u64_and") ||
+                (nm == "rt_b_u64_or") ||
+                (nm == "rt_b_u64_xor") ||
+                (nm == "rt_b_u64_shl") ||
+                (nm == "rt_b_u64_shr") ||
+                (nm == "rt_b_u64_sar") ||
+                (nm == "rt_b_u64_rotl") ||
+                (nm == "rt_b_u64_rotr") ||
+                (nm == "rt_b_u64_eq") ||
+                (nm == "rt_b_u64_lt") ||
+                (nm == "rt_b_u64_le") ||
+                (nm == "rt_b_u64_gt") ||
+                (nm == "rt_b_u64_ge")) {
+                2
             } else if ((nm == "rt_b_uring_open") || (nm == "rt_b_uring_close")) {
                 1
             } else if ((nm == "rt_b_uring_batch_pwrite_sync") ||
@@ -2241,6 +2306,10 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_w1d_in_nursery") ||
         (tgt == "rt_w1d_vec_writable") ||
         (tgt == "rt_w1d_strbuf_writable") ||
+        (tgt == "rt_w1d_hash_seed") ||
+        (tgt == "rt_w1d_u64_to_val") ||
+        (tgt == "rt_w1d_i64_to_val") ||
+        (tgt == "rt_w1d_val_to_low_u64") ||
         (tgt == "rt_f64_unbox") ||
         (tgt == "rt_i64_to_val") ||
         (tgt == "rt_u64_to_val") ||
@@ -2322,7 +2391,7 @@ fn xav_amir_staged_cnt_pos_p(st: XaiAmirSt, r: i64) -> bool {
 /// a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 /// rsp/rbp/r12/r13 (53199, fail closed).
 // local
-fn xav_amir_user_callee_mask(tgt: Val, rt_tbls: Vec<Val>) -> i64 {
+fn xav_amir_user_callee_mask(tgt: Val, rt_tbls: Val) -> i64 {
     let amap = xav_rt_tbl(rt_tbls, 7, None);
     if ((!amap.is_none()) && amap.contains_key(tgt)) {
         amap.get(tgt)
@@ -2447,6 +2516,7 @@ pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: St
 // local
 fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
     if ((tgt == "rt_err_i64_val") ||
+        (tgt == "rt_w1d_val_to_low_u64") ||
         (tgt == "rt_neg") ||
         (tgt == "rt_f64_unbox") ||
         (tgt == "rt_val_to_i64") ||
@@ -2525,6 +2595,7 @@ fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
             }
             105 => {
                 if ((tgt == "rt_b_int") ||
+                    (tgt == "rt_b_i64_bit_raw") ||
                     (tgt == "rt_b_i64_vecp") ||
                     (tgt == "rt_b_i64_vec_len") ||
                     (tgt == "rt_b_i32_vecp") ||
@@ -2551,6 +2622,10 @@ fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
                     1
                 } else if ((tgt == "rt_b_map_get") ||
                     (tgt == "rt_b_map_has") ||
+                    (tgt == "rt_b_map_get_raw") ||
+                    (tgt == "rt_b_map_has_raw") ||
+                    (tgt == "rt_b_map_get_sym_raw") ||
+                    (tgt == "rt_b_map_has_sym_raw") ||
                     (tgt == "rt_b_map_del") ||
                     (tgt == "rt_b_map_merge") ||
                     (tgt == "rt_b_member")) {
@@ -2623,8 +2698,35 @@ fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
                 }
             }
             117 => {
-                if ((tgt == "rt_b_u8_vecp") || (tgt == "rt_b_u8_vec_len")) {
+                if ((tgt == "rt_b_u8_vecp") ||
+                    (tgt == "rt_b_u8_vec_len") ||
+                    (tgt == "rt_b_u64") ||
+                    (tgt == "rt_b_u64_to_i64") ||
+                    (tgt == "rt_b_u64_not") ||
+                    (tgt == "rt_b_u64_bswap")) {
                     1
+                } else if ((tgt == "rt_b_u64_add") ||
+                    (tgt == "rt_b_u64_sub") ||
+                    (tgt == "rt_b_u64_mul") ||
+                    (tgt == "rt_b_u64_mulhi") ||
+                    (tgt == "rt_b_u64_div") ||
+                    (tgt == "rt_b_u64_rem") ||
+                    (tgt == "rt_b_u64_add_carry") ||
+                    (tgt == "rt_b_u64_sub_borrow") ||
+                    (tgt == "rt_b_u64_and") ||
+                    (tgt == "rt_b_u64_or") ||
+                    (tgt == "rt_b_u64_xor") ||
+                    (tgt == "rt_b_u64_shl") ||
+                    (tgt == "rt_b_u64_shr") ||
+                    (tgt == "rt_b_u64_sar") ||
+                    (tgt == "rt_b_u64_rotl") ||
+                    (tgt == "rt_b_u64_rotr") ||
+                    (tgt == "rt_b_u64_eq") ||
+                    (tgt == "rt_b_u64_lt") ||
+                    (tgt == "rt_b_u64_le") ||
+                    (tgt == "rt_b_u64_gt") ||
+                    (tgt == "rt_b_u64_ge")) {
+                    2
                 } else {
                     0
                 }
@@ -2668,7 +2770,7 @@ fn xav_amir_rt_val_arg_err(tgt: String, vk: i64, fn_name: String, idx: i64) -> S
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 /// frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 /// `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
+pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Val, fn_name: String, idx: i64) -> String {
     let fpm = al_at(st, 10);
     let dm = xav_cd_dead(al_at(st, 13));
     let clean = (if al_truthy(&(xav_fpm_bare_p(fpm))) { (dm == 0) } else { None });
@@ -3093,7 +3195,7 @@ pub fn xav_amir_clob_dead_err(ins: Vec<Val>, mkind: i64, base: i64, rsp: i64, fr
 /// callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 /// and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 /// six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-pub fn xav_amir_tg_clob_err(st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
+pub fn xav_amir_tg_clob_err(st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Val, fn_name: String, idx: i64) -> String {
     let c0 = xav_cd_dead(al_at(st, 13));
     if (c0 == 0) {
         ""
@@ -4384,7 +4486,7 @@ pub fn xav_amir_mark_clo_edges(edges: XaiEdgeList, gi: Val, acc: XaiEdgeList) ->
 /// by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 /// another unit is verified there, against the same rule for its own callers.
 // local
-fn xav_amir_env_reader_p(lbl: Val, rt_tbls: Vec<Val>) -> bool {
+fn xav_amir_env_reader_p(lbl: Val, rt_tbls: Val) -> bool {
     let amap = xav_rt_tbl(rt_tbls, 7, None);
     (
         stringp(lbl) &&
@@ -4462,7 +4564,7 @@ fn xav_amir_half_ok_p(st: XaiAmirSt, imap: XaiInstVec, idx: i64) -> bool {
 /// transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 /// while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 /// Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64, fn_name: String) -> String {
+pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Val, idx: i64, fn_name: String) -> String {
     let op = head(ins);
     let tgt = (if ((op == 7) || (op == 8) || (op == 9)) { xav_i1(ins) } else { (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { None }) });
     let ireg = (if ((op == 59) || (op == 60)) { xav_i1(ins) } else { (if (tgt == "rt_tail_guard") { 11 } else { -1 }) });
@@ -4561,7 +4663,7 @@ pub fn xav_amir_arity_need(m: i64) -> i64 {
 /// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 /// define (but in Tier A another unit's export) fail closed.
 // local
-fn xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: i64, rt_tbls: Vec<Val>) -> String {
+fn xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: i64, rt_tbls: Val) -> String {
     if (!(al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, 7))))) {
         ""
     } else {

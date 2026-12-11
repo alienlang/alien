@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -103,9 +103,12 @@ def xae_lookup_tdecl_arity(nm: str, smap: XaeSymMap):
 def xae_lookup_tdecl_params(nm: str, smap: XaeSymMap):
     return smap.get(string_to_symbol(("__typ_params:" + nm)))
 
-# Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+# Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 def xae_lookup_alias(nm: str, smap: XaeSymMap):
-    return smap.get(string_to_symbol(("__typ_alias:" + nm)))
+    if (smap.get(sym("__xae_has_alias")) is None):
+        return None
+    else:
+        return smap.get(string_to_symbol(("__typ_alias:" + nm)))
 
 # Collects all alias names referenced across a list of type expressions for cycle detection.
 def xae_alias_refs_list(xs, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStrList) -> XaeStrList:
@@ -1693,12 +1696,9 @@ def xae_norm_sym_type_in(s: str, smap):
     else:
         return xae_norm_sym_type(s)
 
-# Checks whether a runtime descriptor value is a string starting with the given prefix.
+# Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 def xae_str_pfx_p(s, pfx: str) -> bool:
-    return (
-        stringp(s) and
-        (al_bool((al_len(s) >= al_len(pfx))) and al_equal(al_sub(s, 0, al_len(pfx)), pfx))
-    )
+    return (string_eq_at(s, 0, pfx) if stringp(s) else None)
 
 # Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
 def xae_opt_inner_pt(pt: str) -> Any:
@@ -2230,29 +2230,33 @@ def xae_exact_num_pt_p(pt) -> bool:
         (al_equal(pt, "num") or (al_equal(pt, "opt:int") or al_equal(pt, "opt:num")))
     )
 
-# Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-# plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+# Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 def xae_check_ptypes(pts, vals, smap, cname):
     if ((pts is None) or (vals is None)):
         return True
-    elif al_truthy(xae_type_ok_p(head(pts), head(vals), smap)):
-        return xae_check_ptypes(tail(pts), tail(vals), smap, cname)
-    elif al_equal(head(pts), 1):
-        if (numberp(head(vals)) and (not f64p(head(vals)))):
-            return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-        else:
-            return xae_raise(("Type error: expected i64, got " + xae_type_name(head(vals))))
-    elif al_equal(head(pts), "i64raw"):
-        if (numberp(head(vals)) and (not f64p(head(vals)))):
-            return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-        else:
-            return xae_raise(("Type error: expected i64, got " + xae_type_name(head(vals))))
-    elif (al_truthy(xae_union_pt_p(head(pts))) or
-        al_truthy(xae_exact_num_pt_p(head(pts))) or
-        al_truthy(xae_t12_named_pt_p(head(pts)))):
-        return xae_raise(("Type error: expected " + xae_type_expected_name(head(pts)) + ", got " + xae_type_name(head(vals))))
     else:
-        return xae_raise("Runtime type error")
+        pt = head(pts)
+        v = head(vals)
+        if (al_eq(pt, 0) or
+            (al_eq(pt, 1) and al_truthy(fixnump(v))) or
+            al_truthy(xae_type_ok_p(pt, v, smap))):
+            return xae_check_ptypes(tail(pts), tail(vals), smap, cname)
+        elif al_equal(pt, 1):
+            if (numberp(v) and (not f64p(v))):
+                return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+            else:
+                return xae_raise(("Type error: expected i64, got " + xae_type_name(v)))
+        elif al_equal(pt, "i64raw"):
+            if (numberp(v) and (not f64p(v))):
+                return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+            else:
+                return xae_raise(("Type error: expected i64, got " + xae_type_name(v)))
+        elif (al_truthy(xae_union_pt_p(pt)) or
+            al_truthy(xae_exact_num_pt_p(pt)) or
+            al_truthy(xae_t12_named_pt_p(pt))):
+            return xae_raise(("Type error: expected " + xae_type_expected_name(pt) + ", got " + xae_type_name(v)))
+        else:
+            return xae_raise("Runtime type error")
 
 # Checks a typed lambda's arguments: any failure raises compiled code's newline-free
 # "Type error: lambda parameter <name> failed runtime type check".
@@ -2348,25 +2352,36 @@ def xae_pt_remove(pt, xs: list[Any], acc: list[Any]) -> list[Any]:
 # moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_seq_rt_d(body, lenv, cgenv, rt, cname, d: int):
-    cur = xae_genv_chk(cgenv)
+    cur = al_at(cgenv, 10)
     if ((not (cur is None)) and al_num_eq(head(cur), d)):
         ps = tail(cur)
         g1 = (
             cgenv
-            if (pairp(ps) and al_equal(rt, head(ps)))
+            if (pairp(ps) and (al_eq(rt, head(ps)) or al_equal(rt, head(ps))))
             else xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None))))
         )
-        return xae_eval_seq_d(body, lenv, g1, d)
-    elif al_truthy(xae_depth_limit_p(d, cgenv)):
+        if (pairp(body) and (tail(body) is None)):
+            return xae_eval_raw_d(head(body), lenv, g1, d)
+        else:
+            return xae_eval_seq_d(body, lenv, g1, d)
+    elif al_truthy(xae_depth_limit_m(d, cgenv)):
         return xae_raise("Maximum recursion depth exceeded")
     else:
         nd = al_wrap((d + 1))
         g1 = xae_genv_with_chk(cgenv, cons(nd, [rt]))
-        res, ng = xae_eval_seq_d(body, lenv, g1, nd)
-        pend_pair = xae_genv_chk(ng)
+        res, ng = (
+    xae_eval_raw_d(head(body), lenv, g1, nd)
+    if (pairp(body) and (tail(body) is None))
+    else xae_eval_seq_d(body, lenv, g1, nd)
+)
+        pend_pair = al_at(ng, 10)
         pend = (tail(pend_pair) if (pairp(pend_pair) and al_num_eq(head(pend_pair), nd)) else [rt])
         ng1 = (cgenv if al_eq(ng, g1) else xae_genv_with_chk(ng, cur))
-        res1 = xae_check_rets(pend, res, xae_genv_structs(ng1), cname)
+        res1 = (
+            res
+            if (pairp(pend) and (tail(pend) is None) and al_eq(head(pend), 1) and al_truthy(fixnump(res)))
+            else xae_check_rets(pend, res, al_at(ng1, 5), cname)
+        )
         return (res1, ng1)
 
 # Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
@@ -2691,7 +2706,10 @@ def xae_eval_defstruct(args, genv):
                 xae_field_types(raw_fields, None)
             )
         )
-        g1 = xae_genv_with_structs(genv, smap1)
+        g1 = (
+            lambda g0:
+                (g0 if (raw_kind is None) else map_put(g0, 17, None))
+        )(xae_genv_with_structs(genv, smap1))
         g2 = xae_env_define_global(
             mksym,
             (
@@ -3091,7 +3109,7 @@ def xae_eval_type(args, genv):
         elif (not (decl is None)):
             return xae_raise(("Type error: duplicate type definition " + aname))
         else:
-            smap1 = map_put(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + aname)), ntparams), string_to_symbol(("__typ_params:" + aname)), tparams), string_to_symbol(("__typ_alias:" + aname)), [tparams, rhs])
+            smap1 = map_put(map_put(map_put(map_put(smap, sym("__xae_has_alias"), True), string_to_symbol(("__typ_decl:" + aname)), ntparams), string_to_symbol(("__typ_params:" + aname)), tparams), string_to_symbol(("__typ_alias:" + aname)), [tparams, rhs])
             _cyc = xae_alias_check_dfs(aname, {}, {}, smap1)
             _val = xae_validate_and_expand_ret_type(rhs, smap1, xae_tparam_set(tparams, {}), xae_tparam_set(tparams, {}))
             return (None, xae_genv_with_structs(genv, smap1))

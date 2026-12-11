@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 28 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -10921,6 +10921,47 @@ function xavAirNegGroup45(): readonly unknown[] {
   ];
 }
 
+/** Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance. */
+// local
+function xavAirNegU64Cases(): unknown {
+  return [
+    xavAmirNeg(
+      "air-mir-neg-u64-unbox-raw-root",
+      "xfn_u64w_674b",
+      1n,
+      true,
+      [0n, "xfn_u64w_674b"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [12n, 4n, 8n],
+      [142n, 5n, -16n, 7n],
+      [9n, "rt_w1d_val_to_low_u64"],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-u64-raw-to-val-arg",
+      "xfn_u64w_674c",
+      0n,
+      true,
+      [0n, "xfn_u64w_674c"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [9n, "rt_w1d_val_to_low_u64"],
+      [1n, 7n, 0n],
+      [9n, "rt_w1d_val_to_low_u64"],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    )
+  ];
+}
+
 /** Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases. */
 export function xavAirNegativeTests(): unknown {
   return xavAmirCatSegs(
@@ -10985,7 +11026,8 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegGroup48(),
       xavAirNegGroup49(),
       xavAirNegGroup50(),
-      xavAirNegGroup51()
+      xavAirNegGroup51(),
+      xavAirNegU64Cases()
     ],
     null
   );

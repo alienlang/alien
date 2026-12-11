@@ -562,6 +562,12 @@ func xaWordRetType(hn any, argc any) any {
 		return "opt:u8-vec"
 	} else if (alEqual(argc, 7) && alEqual(hn, "i32-vec-argon2-fill-block")) {
 		return "i32-vec"
+	} else if (alEqual(argc, 6) && alEqual(hn, "i32-vec-vp8l-xform")) {
+		return "i32-vec"
+	} else if (alEqual(argc, 5) && alEqual(hn, "i32-vec-jpeg-idct8x8")) {
+		return "i32-vec"
+	} else if (alEqual(argc, 7) && alEqual(hn, "i64-vec-jpeg-fdct8x8")) {
+		return "i64-vec"
 	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hmac-into")) {
 		return 1
 	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
@@ -698,6 +704,28 @@ func xaWordArgType(hn any, argc any, idx any) any {
 			return "i32-vec"
 		} else if (alEqual(idx, 2) || alEqual(idx, 4)) {
 			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 6) && alEqual(hn, "i32-vec-vp8l-xform")) {
+		if (alEqual(idx, 1) || alEqual(idx, 3)) {
+			return "i32-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 5) && alEqual(hn, "i32-vec-jpeg-idct8x8")) {
+		if alEqual(idx, 0) {
+			return "i32-vec"
+		} else if alEqual(idx, 3) {
+			return "i64-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 7) && alEqual(hn, "i64-vec-jpeg-fdct8x8")) {
+		if (alEqual(idx, 0) || alEqual(idx, 5)) {
+			return "i64-vec"
+		} else if alEqual(idx, 2) {
+			return "u8-vec"
 		} else {
 			return 1
 		}
@@ -941,6 +969,10 @@ func xaWordRtKind(rtn any) any {
 		"rt_fbip_u8_vec_macc_u8",
 		"rt_b_u8_vec_resample_v16",
 		"rt_fbip_u8_vec_resample_v16",
+		"rt_b_u8_vec_png_unfilter_row",
+		"rt_fbip_u8_vec_png_unfilter_row",
+		"rt_b_u8_vec_vp8_lpf",
+		"rt_fbip_u8_vec_vp8_lpf",
 	)) {
 		return "u8-vec"
 	} else if alTruthy(xaStrIn(
@@ -949,8 +981,14 @@ func xaWordRtKind(rtn any) any {
 		"rt_fbip_u8_vec_resample_h",
 		"rt_b_i32_vec_argon2_fill_block",
 		"rt_fbip_i32_vec_argon2_fill_block",
+		"rt_b_i32_vec_vp8l_xform",
+		"rt_fbip_i32_vec_vp8l_xform",
+		"rt_b_i32_vec_jpeg_idct8x8",
+		"rt_fbip_i32_vec_jpeg_idct8x8",
 	)) {
 		return "i32-vec"
+	} else if alTruthy(xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8")) {
+		return "i64-vec"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
 	} else {
@@ -983,7 +1021,11 @@ func xaWordStrbufRtP(rtn any) any {
 // fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 func xaWordRtKindFact(rtn any) any {
 	k := xaWordRtKind(rtn)
-	if (alEqual(k, "vec") || alEqual(k, "strbuf") || alEqual(k, "u8-vec") || alEqual(k, "i32-vec")) {
+	if (alEqual(k, "vec") ||
+		alEqual(k, "strbuf") ||
+		alEqual(k, "u8-vec") ||
+		alEqual(k, "i32-vec") ||
+		alEqual(k, "i64-vec")) {
 		return []any{"kind", k}
 	} else {
 		return nil
@@ -1046,6 +1088,11 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_r4_macc_u8_hw",
 								"rt_r4_resample_h_hw",
 								"rt_r4_resample_v16_hw",
+								"rt_r5_png_unfilter_hw",
+								"rt_r5_vp8l_xform_hw",
+								"rt_r5_idct8x8_hw",
+								"rt_r5_fdct8x8_hw",
+								"rt_r5_vp8_lpf_hw",
 								"rt_b_crc32_ieee_str",
 								"rt_b_crc32_ieee_u8_vec",
 								"rt_b_adler32_update",
@@ -1249,10 +1296,13 @@ func xaWordRtArity5P(rtn any) any {
 		"rt_keccak1x_absorb_avx512",
 		"rt_r4_swizzle4_hw",
 		"rt_r4_macc_u8_hw",
+		"rt_r5_png_unfilter_hw",
+		"rt_b_i32_vec_jpeg_idct8x8",
+		"rt_fbip_i32_vec_jpeg_idct8x8",
 	)
 }
 
-// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves.
 func xaWordRtArity6P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -1265,10 +1315,15 @@ func xaWordRtArity6P(rtn any) any {
 		"rt_r4_interleave_hw",
 		"rt_r4_resample_h_hw",
 		"rt_r4_resample_v16_hw",
+		"rt_r5_fdct8x8_hw",
+		"rt_b_i32_vec_vp8l_xform",
+		"rt_fbip_i32_vec_vp8l_xform",
+		"rt_b_u8_vec_vp8_lpf",
+		"rt_fbip_u8_vec_vp8_lpf",
 	)
 }
 
-// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins.
 func xaWordRtArity7P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -1278,6 +1333,8 @@ func xaWordRtArity7P(rtn any) any {
 		"rt_fbip_u8_vec_interleave",
 		"rt_b_i32_vec_argon2_fill_block",
 		"rt_fbip_i32_vec_argon2_fill_block",
+		"rt_b_i64_vec_jpeg_fdct8x8",
+		"rt_fbip_i64_vec_jpeg_fdct8x8",
 	)
 }
 
@@ -1340,6 +1397,9 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_adler32_hw",
 		"rt_b_u8_vec_fill",
 		"rt_fbip_u8_vec_fill",
+		"rt_r5_vp8l_xform_hw",
+		"rt_r5_idct8x8_hw",
+		"rt_r5_vp8_lpf_hw",
 	)
 }
 

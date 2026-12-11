@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 13 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,7 +29,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -41,8 +41,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -278,14 +278,32 @@ def xav_list_fold[A, B](f: Callable[[B, A], B], acc: B, xs: list[A]) -> B:
     else:
         return xav_list_fold(f, f(acc, head(xs)), tail(xs))
 
-# Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+# Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 def xav_list_len_loop(xs, acc: int) -> int:
     if (xs is None):
         return acc
-    elif pairp(xs):
-        return xav_list_len_loop(tail(xs), al_wrap((acc + 1)))
-    else:
+    elif (not pairp(xs)):
         return -1
+    else:
+        t1 = tail(xs)
+        if (t1 is None):
+            return al_wrap((acc + 1))
+        elif (not pairp(t1)):
+            return -1
+        else:
+            t2 = tail(t1)
+            if (t2 is None):
+                return al_wrap((acc + 2))
+            elif (not pairp(t2)):
+                return -1
+            else:
+                t3 = tail(t2)
+                if (t3 is None):
+                    return al_wrap((acc + 3))
+                elif (not pairp(t3)):
+                    return -1
+                else:
+                    return xav_list_len_loop(tail(t3), al_wrap((acc + 4)))
 
 # Return proper list length or -1 for dotted lists during strict instruction arity checks.
 # Unrolls lengths 0..6 inline to avoid recursive calls on 1..6-element IR instructions.
@@ -1194,19 +1212,142 @@ def xav_build_set_loop[K](xs: list[K], m: dict[K, bool]) -> dict[K, bool]:
 def xav_build_mask_map_loop[K, V](xs: list[K], mask: V, m: dict[K, V]) -> dict[K, V]:
     return xav_list_fold((lambda acc, x: map_put(acc, x, mask)), m, xs)
 
-# Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
-# in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-# `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+# Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+# Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+# scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
 def xav_rt_i64_unbox_p(tgt):
     return (
-        al_equal(tgt, "rt_val_to_i64") or
-        (
-            al_equal(tgt, "rt_val_to_raw_i64") or
-            (
-                al_equal(tgt, "rt_w1d_in_nursery") or
-                (
-                    al_equal(tgt, "rt_w1d_strbuf_writable") or
-                    (al_equal(tgt, "rt_w1d_vec_writable") or al_bool((xav_amir_vec_scratch_size(tgt) > 0)))
+        True
+        if al_equal(tgt, "rt_val_to_i64")
+        else (
+            True
+            if al_equal(tgt, "rt_val_to_raw_i64")
+            else (
+                True
+                if al_equal(tgt, "rt_w1d_val_to_low_u64")
+                else (
+                    True
+                    if al_equal(tgt, "rt_w1d_in_nursery")
+                    else (
+                        True
+                        if al_equal(tgt, "rt_w1d_strbuf_writable")
+                        else (
+                            True
+                            if al_equal(tgt, "rt_w1d_vec_writable")
+                            else (
+                                True
+                                if al_equal(tgt, "rt_w1d_hash_seed")
+                                else (
+                                    True
+                                    if al_equal(tgt, "rt_b_i64_bit_raw")
+                                    else (
+                                        True
+                                        if al_equal(tgt, "rt_cmp")
+                                        else (
+                                            True
+                                            if al_equal(tgt, "rt_cmp_i")
+                                            else (
+                                                True
+                                                if al_equal(tgt, "rt_equal_bool")
+                                                else (
+                                                    True
+                                                    if al_equal(tgt, "rt_f32_to_f16")
+                                                    else (
+                                                        True
+                                                        if al_equal(tgt, "rt_f64_unbox")
+                                                        else (
+                                                            True
+                                                            if al_equal(tgt, "rt_f64_both")
+                                                            else (
+                                                                True
+                                                                if al_equal(tgt, "rt_f16_to_f32")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(tgt, "rt_b_f64_vec_sum_u")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(tgt, "rt_b_f64_vec_dot_u")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(tgt, "rt_fma_soft_f64")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(tgt, "rt_fma_soft_f32")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(tgt, "rt_fmsub_soft_f64")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(tgt, "rt_fmsub_soft_f32")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(tgt, "rt_rem_slot")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(tgt, "rt_arena_enter")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(tgt, "rt_arena_unwind_to")
+                                                                                                    else (
+                                                                                                        True
+                                                                                                        if al_equal(tgt, "rt_arena_unwind_to_depth")
+                                                                                                        else (
+                                                                                                            True
+                                                                                                            if al_equal(tgt, "rt_arena_exit_mv")
+                                                                                                            else (
+                                                                                                                True
+                                                                                                                if al_equal(tgt, "rt_sandbox_tick")
+                                                                                                                else (
+                                                                                                                    True
+                                                                                                                    if al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
+                                                                                                                    else (
+                                                                                                                        True
+                                                                                                                        if al_equal(tgt, "rt_ffi_cleanup_pop_one")
+                                                                                                                        else (
+                                                                                                                            True
+                                                                                                                            if al_equal(tgt, "rt_ffi_cleanup_unwind")
+                                                                                                                            else (
+                                                                                                                                True
+                                                                                                                                if al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                                else (
+                                                                                                                                    True
+                                                                                                                                    if al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                    else (
+                                                                                                                                        True
+                                                                                                                                        if al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                        else al_or(
+                                                                                                                                            (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
+                                                                                                                                            lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -1288,6 +1429,14 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
         "rt_b_fxmulhi",
+        "rt_w1d_val_to_low_u64",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_b_i64_bit_raw",
         "rt_b_i64_popcnt",
         "rt_b_i64_ctz",
@@ -1305,6 +1454,7 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_w1d_strbuf_writable",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
         "rt_b_u8_vec_u16_at",
@@ -1323,6 +1473,8 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_map_has_raw",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_map_get_str_range",
         "rt_b_string_eq_at",
         "rt_b_string_find",
@@ -1581,6 +1733,34 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
         "rt_b_fxmulhi",
+        "rt_w1d_val_to_low_u64",
+        "rt_w1d_u64_to_val",
+        "rt_w1d_i64_to_val",
+        "rt_b_u64",
+        "rt_b_u64_to_i64",
+        "rt_b_u64_not",
+        "rt_b_u64_bswap",
+        "rt_b_u64_add",
+        "rt_b_u64_sub",
+        "rt_b_u64_mul",
+        "rt_b_u64_mulhi",
+        "rt_b_u64_div",
+        "rt_b_u64_rem",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_and",
+        "rt_b_u64_or",
+        "rt_b_u64_xor",
+        "rt_b_u64_shl",
+        "rt_b_u64_shr",
+        "rt_b_u64_sar",
+        "rt_b_u64_rotl",
+        "rt_b_u64_rotr",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_b_i64_bit_raw",
         "rt_b_i64_popcnt",
         "rt_b_i64_ctz",
@@ -1591,6 +1771,7 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
         "rt_b_bytes_write_file",
         "rt_b_make_map",
         "rt_b_map_get_sym_raw",
+        "rt_b_map_get_id_sub",
         "rt_b_map_has_sym_raw",
         "rt_map_get_str_range",
         "rt_b_read_file",
@@ -1646,6 +1827,7 @@ def xav_rt_xmm_partial_map() -> XaiStrIntMap:
         "rt_b_u8_vec_find",
         "rt_b_map_get",
         "rt_b_map_get_raw",
+        "rt_b_map_get_str_sub",
         "rt_b_map_has",
         "rt_b_map_has_raw",
         "rt_b_map_put",
@@ -1699,16 +1881,49 @@ def xav_make_rt_tables() -> list[Any]:
         xav_rt_xmm_partial_map()
     ]
 
-# Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-# MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-# list on every call or jump the step verifies.
-def xav_rt_tbl(rt_tbls: list[Any], k: int, dflt):
+# Fallback k-step walk for legacy list-shaped runtime tables.
+# local
+def xav_rt_tbl_list(rt_tbls, k: int, dflt):
     if (not pairp(rt_tbls)):
         return dflt
     elif (k <= 0):
         return head(rt_tbls)
     else:
-        return xav_rt_tbl(tail(rt_tbls), al_wrap((k - 1)), dflt)
+        return xav_rt_tbl_list(tail(rt_tbls), al_wrap((k - 1)), dflt)
+
+# Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+def xav_rt_tbl(rt_tbls, k: int, dflt):
+    if vecp(rt_tbls):
+        if ((k >= 0) and (k < al_len(rt_tbls))):
+            return al_at(rt_tbls, k)
+        else:
+            return dflt
+    else:
+        return xav_rt_tbl_list(rt_tbls, k, dflt)
+
+# Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+def xav_rt_in_nhr_p(rt_tbls, fn_name: str) -> bool:
+    if (vecp(rt_tbls) and (al_len(rt_tbls) >= 22)):
+        return al_at(rt_tbls, 18)
+    else:
+        mnhr = xav_rt_tbl(rt_tbls, 5, None)
+        return (al_bool((not (mnhr is None))) and al_bool((fn_name in mnhr)))
+
+# Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+def xav_rt_in_raw_mv_p(rt_tbls, fn_name: str) -> bool:
+    if (vecp(rt_tbls) and (al_len(rt_tbls) >= 22)):
+        return al_at(rt_tbls, 19)
+    else:
+        rm = xav_rt_tbl(rt_tbls, 16, None)
+        return (al_bool((not (rm is None))) and al_bool((fn_name in rm)))
+
+# Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+def xav_rt_in_ipra_p(rt_tbls, fn_name: str) -> bool:
+    if (vecp(rt_tbls) and (al_len(rt_tbls) >= 22)):
+        return al_at(rt_tbls, 21)
+    else:
+        mp = xav_rt_tbl(rt_tbls, 13, None)
+        return (al_bool((not (mp is None))) and al_bool((fn_name in mp)))
 
 # Convert a register index 0..15 into its single-bit 16-bit mask.
 def xav_bit(r: int) -> int:
@@ -1736,11 +1951,11 @@ def xav_mv_user_call_p(lbl) -> bool:
     )
 
 # Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap) -> tuple[int, int, int, int]:
-    rax_only = nth(1, rt_tbls)
-    cca_set = nth(2, rt_tbls)
-    xmm_pres = nth(3, rt_tbls)
-    xmm_part = nth(4, rt_tbls)
+def xav_call_clobber_masks(lbl, rt_tbls, fn_mv_min: XaiStrIntMap) -> tuple[int, int, int, int]:
+    rax_only = (al_at(rt_tbls, 1) if vecp(rt_tbls) else nth(1, rt_tbls))
+    cca_set = (al_at(rt_tbls, 2) if vecp(rt_tbls) else nth(2, rt_tbls))
+    xmm_pres = (al_at(rt_tbls, 3) if vecp(rt_tbls) else nth(3, rt_tbls))
+    xmm_part = (al_at(rt_tbls, 4) if vecp(rt_tbls) else nth(4, rt_tbls))
     if al_truthy(xav_mv_user_call_p(lbl)):
         is_f64abi = (xav_str_ends_with_p(lbl, "$f64") if stringp(lbl) else None)
         mvn = (
@@ -2435,6 +2650,12 @@ def xav_x64_lower_edges() -> list[Any]:
             [sym("remove"), [sym("call"), "rt_w1d_vec_writable"]]
         ],
         [
+            "call.rt",
+            sym("rt-hash-seed-0x1"),
+            [sym("add")],
+            [sym("remove"), [sym("call"), "rt_w1d_hash_seed"]]
+        ],
+        [
             "br",
             sym("fused-writable-probe"),
             [sym("add")],
@@ -2549,6 +2770,8 @@ def xav_x64_lower_edge_non_edges() -> list[Any]:
         "rt_b_map_has",
         "rt_b_map_get_sym_raw",
         "rt_b_map_get_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_map_get",
         "rt_b_fx_sub",
         "rt_b_fx_mul",
@@ -2563,7 +2786,7 @@ def xav_x64_lower_edge_non_edges() -> list[Any]:
 
 # RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 def xav_x64_lower_edge_data_syms() -> list[Any]:
-    return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
+    return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed"]
 
 # True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 # local

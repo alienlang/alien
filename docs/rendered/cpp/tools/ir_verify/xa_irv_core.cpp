@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 112 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 116 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 
 #include <any>
@@ -313,8 +313,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -355,6 +354,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
   else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_sym(const T& x) {
@@ -443,7 +448,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -925,14 +935,35 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
-/// Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+/// Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 [[nodiscard]] int64_t xav_list_len_loop(auto xs, int64_t acc) {
   if (al_is_null(xs)) {
     return acc;
-  } else if (al_is_pair(xs)) {
-    return xav_list_len_loop(al_tail(xs), al_fx_add(acc, int64_t{1}));
-  } else {
+  } else if (!al_is_pair(xs)) {
     return int64_t{-1};
+  } else {
+    const auto t1 = al_tail(xs);
+    if (al_is_null(t1)) {
+      return al_fx_add(acc, int64_t{1});
+    } else if (!al_is_pair(t1)) {
+      return int64_t{-1};
+    } else {
+      const auto t2 = al_tail(t1);
+      if (al_is_null(t2)) {
+        return al_fx_add(acc, int64_t{2});
+      } else if (!al_is_pair(t2)) {
+        return int64_t{-1};
+      } else {
+        const auto t3 = al_tail(t2);
+        if (al_is_null(t3)) {
+          return al_fx_add(acc, int64_t{3});
+        } else if (!al_is_pair(t3)) {
+          return int64_t{-1};
+        } else {
+          return xav_list_len_loop(al_tail(t3), al_fx_add(acc, int64_t{4}));
+        }
+      }
+    }
   }
 }
 
@@ -2085,16 +2116,181 @@ template <typename K = AlVal, typename V = AlVal>
   );
 }
 
-/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
-/// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-/// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+/// Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+/// Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+/// scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
 [[nodiscard]] AlVal xav_rt_i64_unbox_p(auto tgt) {
-  return (al_equal(tgt, "rt_val_to_i64") ||
-    al_equal(tgt, "rt_val_to_raw_i64") ||
-    al_equal(tgt, "rt_w1d_in_nursery") ||
-    al_equal(tgt, "rt_w1d_strbuf_writable") ||
-    al_equal(tgt, "rt_w1d_vec_writable") ||
-    (xav_amir_vec_scratch_size(tgt) > int64_t{0}));
+  return al_or(
+    al_equal(tgt, "rt_val_to_i64"),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(tgt, "rt_val_to_raw_i64"),
+        [&]() -> AlVal {
+          return al_or(
+            al_equal(tgt, "rt_w1d_val_to_low_u64"),
+            [&]() -> AlVal {
+              return al_or(
+                al_equal(tgt, "rt_w1d_in_nursery"),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_equal(tgt, "rt_w1d_strbuf_writable"),
+                    [&]() -> AlVal {
+                      return al_or(
+                        al_equal(tgt, "rt_w1d_vec_writable"),
+                        [&]() -> AlVal {
+                          return al_or(
+                            al_equal(tgt, "rt_w1d_hash_seed"),
+                            [&]() -> AlVal {
+                              return al_or(
+                                al_equal(tgt, "rt_b_i64_bit_raw"),
+                                [&]() -> AlVal {
+                                  return al_or(
+                                    al_equal(tgt, "rt_cmp"),
+                                    [&]() -> AlVal {
+                                      return al_or(
+                                        al_equal(tgt, "rt_cmp_i"),
+                                        [&]() -> AlVal {
+                                          return al_or(
+                                            al_equal(tgt, "rt_equal_bool"),
+                                            [&]() -> AlVal {
+                                              return al_or(
+                                                al_equal(tgt, "rt_f32_to_f16"),
+                                                [&]() -> AlVal {
+                                                  return al_or(
+                                                    al_equal(tgt, "rt_f64_unbox"),
+                                                    [&]() -> AlVal {
+                                                      return al_or(
+                                                        al_equal(tgt, "rt_f64_both"),
+                                                        [&]() -> AlVal {
+                                                          return al_or(
+                                                            al_equal(tgt, "rt_f16_to_f32"),
+                                                            [&]() -> AlVal {
+                                                              return al_or(
+                                                                al_equal(tgt, "rt_b_f64_vec_sum_u"),
+                                                                [&]() -> AlVal {
+                                                                  return al_or(
+                                                                    al_equal(tgt, "rt_b_f64_vec_dot_u"),
+                                                                    [&]() -> AlVal {
+                                                                      return al_or(
+                                                                        al_equal(tgt, "rt_fma_soft_f64"),
+                                                                        [&]() -> AlVal {
+                                                                          return al_or(
+                                                                            al_equal(tgt, "rt_fma_soft_f32"),
+                                                                            [&]() -> AlVal {
+                                                                              return al_or(
+                                                                                al_equal(tgt, "rt_fmsub_soft_f64"),
+                                                                                [&]() -> AlVal {
+                                                                                  return al_or(
+                                                                                    al_equal(tgt, "rt_fmsub_soft_f32"),
+                                                                                    [&]() -> AlVal {
+                                                                                      return al_or(
+                                                                                        al_equal(tgt, "rt_rem_slot"),
+                                                                                        [&]() -> AlVal {
+                                                                                          return al_or(
+                                                                                            al_equal(tgt, "rt_arena_enter"),
+                                                                                            [&]() -> AlVal {
+                                                                                              return al_or(
+                                                                                                al_equal(tgt, "rt_arena_unwind_to"),
+                                                                                                [&]() -> AlVal {
+                                                                                                  return al_or(
+                                                                                                    al_equal(tgt, "rt_arena_unwind_to_depth"),
+                                                                                                    [&]() -> AlVal {
+                                                                                                      return al_or(
+                                                                                                        al_equal(tgt, "rt_arena_exit_mv"),
+                                                                                                        [&]() -> AlVal {
+                                                                                                          return al_or(
+                                                                                                            al_equal(tgt, "rt_sandbox_tick"),
+                                                                                                            [&]() -> AlVal {
+                                                                                                              return al_or(
+                                                                                                                al_equal(tgt, "rt_ffi_f64_dot_ptr_u"),
+                                                                                                                [&]() -> AlVal {
+                                                                                                                  return al_or(
+                                                                                                                    al_equal(tgt, "rt_ffi_cleanup_pop_one"),
+                                                                                                                    [&]() -> AlVal {
+                                                                                                                      return al_or(
+                                                                                                                        al_equal(tgt, "rt_ffi_cleanup_unwind"),
+                                                                                                                        [&]() -> AlVal {
+                                                                                                                          return al_or(
+                                                                                                                            al_equal(tgt, "rt_ffi_set_last_err"),
+                                                                                                                            [&]() -> AlVal {
+                                                                                                                              return al_or(
+                                                                                                                                al_equal(tgt, "rt_ffi_clear_last_err"),
+                                                                                                                                [&]() -> AlVal {
+                                                                                                                                  return al_or(
+                                                                                                                                    al_equal(tgt, "rt_ffi_set_last_err_val"),
+                                                                                                                                    [&]() -> AlVal {
+                                                                                                                                      return al_or(
+                                                                                                                                        (al_is_str(tgt) && al_string_eq_at(tgt, int64_t{0}, "rt_ffi_val_to_")),
+                                                                                                                                        [&]() -> AlVal {
+                                                                                                                                          return (xav_amir_vec_scratch_size(tgt) > int64_t{0});
+                                                                                                                                        }
+                                                                                                                                      );
+                                                                                                                                    }
+                                                                                                                                  );
+                                                                                                                                }
+                                                                                                                              );
+                                                                                                                            }
+                                                                                                                          );
+                                                                                                                        }
+                                                                                                                      );
+                                                                                                                    }
+                                                                                                                  );
+                                                                                                                }
+                                                                                                              );
+                                                                                                            }
+                                                                                                          );
+                                                                                                        }
+                                                                                                      );
+                                                                                                    }
+                                                                                                  );
+                                                                                                }
+                                                                                              );
+                                                                                            }
+                                                                                          );
+                                                                                        }
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
+                                                                              );
+                                                                            }
+                                                                          );
+                                                                        }
+                                                                      );
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -2174,6 +2370,14 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_bytes_u16be_at",
       "rt_b_bytes_u32be_at",
       "rt_b_fxmulhi",
+      "rt_w1d_val_to_low_u64",
+      "rt_b_u64_add_carry",
+      "rt_b_u64_sub_borrow",
+      "rt_b_u64_eq",
+      "rt_b_u64_lt",
+      "rt_b_u64_le",
+      "rt_b_u64_gt",
+      "rt_b_u64_ge",
       "rt_b_i64_bit_raw",
       "rt_b_i64_popcnt",
       "rt_b_i64_ctz",
@@ -2191,6 +2395,7 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_w1d_strbuf_writable",
       "rt_w1d_in_nursery",
       "rt_w1d_vec_writable",
+      "rt_w1d_hash_seed",
       "rt_b_i32_vec_ref",
       "rt_b_u8_vec_ref",
       "rt_b_u8_vec_u16_at",
@@ -2209,6 +2414,8 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_map_has_raw",
       "rt_b_map_get_sym_raw",
       "rt_b_map_has_sym_raw",
+      "rt_b_map_get_id_sub",
+      "rt_b_map_get_str_sub",
       "rt_map_get_str_range",
       "rt_b_string_eq_at",
       "rt_b_string_find",
@@ -2482,6 +2689,34 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_bytes_u16be_at",
       "rt_b_bytes_u32be_at",
       "rt_b_fxmulhi",
+      "rt_w1d_val_to_low_u64",
+      "rt_w1d_u64_to_val",
+      "rt_w1d_i64_to_val",
+      "rt_b_u64",
+      "rt_b_u64_to_i64",
+      "rt_b_u64_not",
+      "rt_b_u64_bswap",
+      "rt_b_u64_add",
+      "rt_b_u64_sub",
+      "rt_b_u64_mul",
+      "rt_b_u64_mulhi",
+      "rt_b_u64_div",
+      "rt_b_u64_rem",
+      "rt_b_u64_add_carry",
+      "rt_b_u64_sub_borrow",
+      "rt_b_u64_and",
+      "rt_b_u64_or",
+      "rt_b_u64_xor",
+      "rt_b_u64_shl",
+      "rt_b_u64_shr",
+      "rt_b_u64_sar",
+      "rt_b_u64_rotl",
+      "rt_b_u64_rotr",
+      "rt_b_u64_eq",
+      "rt_b_u64_lt",
+      "rt_b_u64_le",
+      "rt_b_u64_gt",
+      "rt_b_u64_ge",
       "rt_b_i64_bit_raw",
       "rt_b_i64_popcnt",
       "rt_b_i64_ctz",
@@ -2492,6 +2727,7 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_bytes_write_file",
       "rt_b_make_map",
       "rt_b_map_get_sym_raw",
+      "rt_b_map_get_id_sub",
       "rt_b_map_has_sym_raw",
       "rt_map_get_str_range",
       "rt_b_read_file",
@@ -2551,6 +2787,7 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_u8_vec_find",
       "rt_b_map_get",
       "rt_b_map_get_raw",
+      "rt_b_map_get_str_sub",
       "rt_b_map_has",
       "rt_b_map_has_raw",
       "rt_b_map_put",
@@ -2617,16 +2854,58 @@ template <typename K = AlVal, typename V = AlVal>
   };
 }
 
-/// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-/// MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-/// list on every call or jump the step verifies.
-[[nodiscard]] AlVal xav_rt_tbl(std::vector<AlVal> rt_tbls, int64_t k, auto dflt) {
+/// Fallback k-step walk for legacy list-shaped runtime tables.
+// local
+[[nodiscard]] AlVal xav_rt_tbl_list(auto rt_tbls, int64_t k, auto dflt) {
   if (!al_is_pair(rt_tbls)) {
     return dflt;
   } else if (k <= int64_t{0}) {
     return al_head(rt_tbls);
   } else {
-    return xav_rt_tbl(al_tail(rt_tbls), al_fx_sub(k, int64_t{1}), dflt);
+    return xav_rt_tbl_list(al_tail(rt_tbls), al_fx_sub(k, int64_t{1}), dflt);
+  }
+}
+
+/// Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+[[nodiscard]] AlVal xav_rt_tbl(auto rt_tbls, int64_t k, auto dflt) {
+  if (al_is_vec(rt_tbls)) {
+    if ((k >= int64_t{0}) && (k < al_len(rt_tbls))) {
+      return al_at(rt_tbls, k);
+    } else {
+      return dflt;
+    }
+  } else {
+    return xav_rt_tbl_list(rt_tbls, k, dflt);
+  }
+}
+
+/// Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+[[nodiscard]] bool xav_rt_in_nhr_p(auto rt_tbls, std::string fn_name) {
+  if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
+    return al_truthy(al_at_c<18>(rt_tbls));
+  } else {
+    const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
+    return ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
+  }
+}
+
+/// Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+[[nodiscard]] bool xav_rt_in_raw_mv_p(auto rt_tbls, std::string fn_name) {
+  if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
+    return al_truthy(al_at_c<19>(rt_tbls));
+  } else {
+    const auto rm = xav_rt_tbl(rt_tbls, int64_t{16}, nullptr);
+    return ((!al_is_null(rm)) && al_has(rm, fn_name));
+  }
+}
+
+/// Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+[[nodiscard]] bool xav_rt_in_ipra_p(auto rt_tbls, std::string fn_name) {
+  if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
+    return al_truthy(al_at_c<21>(rt_tbls));
+  } else {
+    const auto mp = xav_rt_tbl(rt_tbls, int64_t{13}, nullptr);
+    return ((!al_is_null(mp)) && al_has(mp, fn_name));
   }
 }
 
@@ -2655,11 +2934,11 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-[[nodiscard]] std::tuple<int64_t, int64_t, int64_t, int64_t> xav_call_clobber_masks(auto lbl, std::vector<AlVal> rt_tbls, XaiStrIntMap fn_mv_min) {
-  const auto rax_only = al_nth(int64_t{1}, rt_tbls);
-  const auto cca_set = al_nth(int64_t{2}, rt_tbls);
-  const auto xmm_pres = al_nth(int64_t{3}, rt_tbls);
-  const auto xmm_part = al_nth(int64_t{4}, rt_tbls);
+[[nodiscard]] std::tuple<int64_t, int64_t, int64_t, int64_t> xav_call_clobber_masks(auto lbl, auto rt_tbls, XaiStrIntMap fn_mv_min) {
+  const auto rax_only = al_if(al_is_vec(rt_tbls), [&]() { return al_at_c<1>(rt_tbls); }, [&]() { return al_nth(int64_t{1}, rt_tbls); });
+  const auto cca_set = al_if(al_is_vec(rt_tbls), [&]() { return al_at_c<2>(rt_tbls); }, [&]() { return al_nth(int64_t{2}, rt_tbls); });
+  const auto xmm_pres = al_if(al_is_vec(rt_tbls), [&]() { return al_at_c<3>(rt_tbls); }, [&]() { return al_nth(int64_t{3}, rt_tbls); });
+  const auto xmm_part = al_if(al_is_vec(rt_tbls), [&]() { return al_at_c<4>(rt_tbls); }, [&]() { return al_nth(int64_t{4}, rt_tbls); });
   if (xav_mv_user_call_p(lbl)) {
     const auto is_f64abi = (al_is_str(lbl) && xav_str_ends_with_p(al_narrow<std::string>(lbl), "$f64"));
     const auto mvn = al_if(((!al_is_null(lbl)) && (!(xav_str_starts_with_p(al_narrow<std::string>(lbl), "rt_")))), [&]() { return al_map_get_or(fn_mv_min, xav_norm_callee_fn(lbl), int64_t{1}); }, [&]() { return int64_t{1}; });
@@ -3745,6 +4024,12 @@ template <typename V = AlVal>
       sexp(al_sym("remove"), sexp(al_sym("call"), "rt_w1d_vec_writable"))
     ),
     sexp(
+      "call.rt",
+      al_sym("rt-hash-seed-0x1"),
+      sexp(al_sym("add")),
+      sexp(al_sym("remove"), sexp(al_sym("call"), "rt_w1d_hash_seed"))
+    ),
+    sexp(
       "br",
       al_sym("fused-writable-probe"),
       sexp(al_sym("add")),
@@ -3962,6 +4247,8 @@ template <typename V = AlVal>
     "rt_b_map_has",
     "rt_b_map_get_sym_raw",
     "rt_b_map_get_raw",
+    "rt_b_map_get_id_sub",
+    "rt_b_map_get_str_sub",
     "rt_b_map_get",
     "rt_b_fx_sub",
     "rt_b_fx_mul",
@@ -3977,7 +4264,7 @@ template <typename V = AlVal>
 
 /// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 [[nodiscard]] std::vector<AlVal> xav_x64_lower_edge_data_syms() {
-  return sexp("rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c");
+  return sexp("rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed");
 }
 
 /// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.

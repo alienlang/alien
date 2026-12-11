@@ -64,6 +64,7 @@ func xaAirRtW1fData() any {
 		[]any{alSym("data"), "rt_d_w1f_crc32c_tab", "raw", xaAirRtW1fCrcTableBytes()},
 		[]any{alSym("data"), "rt_d_w1f_crc32_ieee_t0", "raw", xaAirRtW1fCrcIeeeT0Bytes()},
 		[]any{alSym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xaAirRtW1fCrcIeeeS8Bytes()},
+		[]any{alSym("data"), "rt_d_w1r5_qrecip", "raw", xaAirRtW1r5QrecipBytes()},
 	}
 }
 
@@ -10443,7 +10444,10 @@ func xaAirRtW1fRoutines() any {
 			xaAirRtW1fResampleV16ChkRoutine(),
 			xaAirRtW1fResampleV16Routine(),
 		},
-		append(xaAirRtW1fR4HwStubs(), append(xaAirRtW1fU8InterleaveSwRoutines(), xaAirRtW1fR4Entries())),
+		append(
+			xaAirRtW1fR4HwStubs(),
+			append(xaAirRtW1fU8InterleaveSwRoutines(), append(xaAirRtW1fR4Entries(), xaAirRtW1r5Routines())),
+		),
 	)
 }
 

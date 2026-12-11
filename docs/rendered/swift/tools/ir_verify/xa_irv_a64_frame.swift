@@ -1496,6 +1496,8 @@ private func xavA64RtMvClrP(_ lbl: Any?) -> Bool {
                     lbl == "rt_b_map_put" ||
                     lbl == "rt_b_map_get_raw" ||
                     lbl == "rt_b_map_get_sym_raw" ||
+                    lbl == "rt_b_map_get_id_sub" ||
+                    lbl == "rt_b_map_get_str_sub" ||
                     lbl == "rt_b_map_has" ||
                     lbl == "rt_b_map_del" ||
                     lbl == "rt_b_map_keys" ||
@@ -2476,6 +2478,8 @@ private func xavA64RtSaPassMask(_ lbl: Any?) -> Int64 {
                 lbl == "rt_b_map_get" ||
                 lbl == "rt_b_map_get_raw" ||
                 lbl == "rt_b_map_get_sym_raw" ||
+                lbl == "rt_b_map_get_id_sub" ||
+                lbl == "rt_b_map_get_str_sub" ||
                 lbl == "rt_b_get" ||
                 lbl == "rt_b_str" ||
                 lbl == "rt_b_force") {

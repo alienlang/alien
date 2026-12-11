@@ -1185,7 +1185,10 @@ xa_vlin_sv_make_subtag(Rtn) ->
 xa_vlin_sv_set_subtag(Rtn) ->
     case ((Rtn =:= "rt_b_f64_vec_set") orelse (Rtn =:= "rt_fbip_f64_vec_set")) of
         true -> 56;
-        false -> case ((Rtn =:= "rt_b_i64_vec_set") orelse (Rtn =:= "rt_fbip_i64_vec_set")) of
+        false -> case ((Rtn =:= "rt_b_i64_vec_set") orelse
+            (Rtn =:= "rt_fbip_i64_vec_set") orelse
+            (Rtn =:= "rt_b_i64_vec_jpeg_fdct8x8") orelse
+            (Rtn =:= "rt_fbip_i64_vec_jpeg_fdct8x8")) of
             true -> 136;
             false -> case ((Rtn =:= "rt_b_f32_vec_set") orelse (Rtn =:= "rt_fbip_f32_vec_set")) of
                 true -> 88;
@@ -1194,7 +1197,11 @@ xa_vlin_sv_set_subtag(Rtn) ->
                     (Rtn =:= "rt_b_u8_vec_resample_h") orelse
                     (Rtn =:= "rt_fbip_u8_vec_resample_h") orelse
                     (Rtn =:= "rt_b_i32_vec_argon2_fill_block") orelse
-                    (Rtn =:= "rt_fbip_i32_vec_argon2_fill_block")) of
+                    (Rtn =:= "rt_fbip_i32_vec_argon2_fill_block") orelse
+                    (Rtn =:= "rt_b_i32_vec_vp8l_xform") orelse
+                    (Rtn =:= "rt_fbip_i32_vec_vp8l_xform") orelse
+                    (Rtn =:= "rt_b_i32_vec_jpeg_idct8x8") orelse
+                    (Rtn =:= "rt_fbip_i32_vec_jpeg_idct8x8")) of
                     true -> 184;
                     false -> case ((Rtn =:= "rt_b_u8_vec_set") orelse
                         (Rtn =:= "rt_fbip_u8_vec_set") orelse
@@ -1221,7 +1228,11 @@ xa_vlin_sv_set_subtag(Rtn) ->
                         (Rtn =:= "rt_b_u8_vec_macc_u8") orelse
                         (Rtn =:= "rt_fbip_u8_vec_macc_u8") orelse
                         (Rtn =:= "rt_b_u8_vec_resample_v16") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_resample_v16")) of
+                        (Rtn =:= "rt_fbip_u8_vec_resample_v16") orelse
+                        (Rtn =:= "rt_b_u8_vec_png_unfilter_row") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_png_unfilter_row") orelse
+                        (Rtn =:= "rt_b_u8_vec_vp8_lpf") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_vp8_lpf")) of
                         true -> 248;
                         false -> case ((Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
                             true -> 104;

@@ -3,8 +3,8 @@ from __future__ import annotations
 from typing import Protocol
 from typing import Any, NewType
 # Alien semantics helpers used below
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
     if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
     if type(i) is not int: raise TypeError("index must be an integer")

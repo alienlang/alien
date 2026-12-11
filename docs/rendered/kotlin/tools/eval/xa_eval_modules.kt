@@ -4852,7 +4852,7 @@ fun xaePrescanCollectLoop(forms: Any?, smap: Any?, sdSeen: Any?, alSeen: Any?, a
                                 return xaeRaise("Type error: duplicate type definition " + nm)
                             }
                             else -> {
-                                val sm1 = (((smap + (sym("__typ_decl:" + nm) to ar)) + (sym("__typ_params:" + nm) to tps)) + (sym("__typ_alias:" + nm) to listOf(tps, rhs)))
+                                val sm1 = ((((smap + ("__xae_has_alias" to true)) + (sym("__typ_decl:" + nm) to ar)) + (sym("__typ_params:" + nm) to tps)) + (sym("__typ_alias:" + nm) to listOf(tps, rhs)))
                                 return xaePrescanCollectLoop(forms.second, sm1, sdSeen, (alSeen + (nm to true)), Pair(nm, alNames))
                             }
                         }

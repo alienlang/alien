@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 88 fns, 0 structs | 39 effectful]
+// [Alien pure view (cpp) | 93 fns, 0 structs | 45 effectful]
 
 #include <any>
 #include <cstddef>
@@ -582,7 +582,11 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 [[nodiscard]] AlVal xaire_result_count_attr(XaaeAnyList attrs, XaaeAnyList args, XaaeEnvMap env);
 [[nodiscard]] XaaeAnyList xaire_unwind_cstk_to(XaaeAnyList cstk, int64_t target_fid);
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_fmt_trap_vals(XaaeAnyList vals, XaaeGenSet dgen, XaaeMemMap mem, XaaeStrList acc);
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_loop_fast(XaaeAnyList fn, XaaeAnyList blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_map_inst(std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, AlMap env, int64_t fuel, int64_t cyc, XaaeState st);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_inst(XaaeAnyList inst, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_term(XaaeAnyList term, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_fast_inst(std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> finsts, int64_t ninsts, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st);
+[[nodiscard]] AlVal xaire_step_fast_term(std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st);
 
 /// Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
 [[nodiscard]] bool xaire_match_sw_key_p(AlVal v, XaaeAnyList kdesc) {
@@ -638,8 +642,8 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 }
 
 /// Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-[[nodiscard]] bool xaire_call_fills_results_p(XaaeAnyList callee_fn, XaaeState st) {
-  const auto ins = al_vec_ref(al_nth(int64_t{3}, xaire_st_blk(st)), xaire_st_pc(st));
+[[nodiscard]] bool xaire_call_fills_results_p(std::vector<AlVal> callee_fn, XaaeState st) {
+  const auto ins = al_vec_ref(al_at_c<3>(xaire_st_blk(st)), xaire_st_pc(st));
   const auto op = al_nth(int64_t{2}, ins);
   const auto args = al_nth(int64_t{3}, ins);
   const auto rname = al_if((al_equal(op, "call.rt") && al_is_pair(args)), [&]() { return al_nth(int64_t{1}, al_head(args)); }, [&]() { return nullptr; });
@@ -647,8 +651,8 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
     al_equal(op, "h.mv.call") ||
     al_equal(rname, "rt_b_funcall") ||
     al_equal(rname, "rt_b_apply") ||
-    xaire_var_results_p(al_nth(int64_t{7}, callee_fn)) ||
-    (xaire_list_len(al_nth(int64_t{3}, callee_fn)) >= int64_t{1}));
+    xaire_var_results_p(al_at_c<7>(callee_fn)) ||
+    (xaire_list_len(al_at_c<3>(callee_fn)) >= int64_t{1}));
 }
 
 /// Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
@@ -836,7 +840,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 
 /// Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 /// on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_exec_call_clo(XaaeAnyList callee_fn, XaaeAnyList arg_vals, AlVal clo_v, XaaeAnyList dsts, bool is_tail, XaaeState st) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_exec_call_clo(std::vector<AlVal> callee_fn, XaaeAnyList arg_vals, AlVal clo_v, XaaeAnyList dsts, bool is_tail, XaaeState st) {
   const auto cfid = xaire_st_cfid(st);
   const auto kstk = xaire_st_kstk(st);
   const auto astk = xaire_st_astk(st);
@@ -845,36 +849,35 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       (al_is_pair(astk) && (al_tail(al_head(astk)) == cfid)))) {
     return std::make_tuple(nullptr, al_list(al_sym("trap"), "user", "tailcall illegal inside active catch or arena region"));
   } else {
-    const auto fparams = al_nth(int64_t{2}, callee_fn);
-    const auto bmap = al_nth(int64_t{4}, callee_fn);
-    const auto entry_name = al_nth(int64_t{5}, callee_fn);
-    const auto eblk = al_get(bmap, entry_name);
+    const auto [cfn, fmap1] = xaire_ensure_fn(callee_fn, xaire_st_fmap(st));
+    const auto fparams = al_at_c<2>(cfn);
+    const auto eblk = al_at_c<8>(cfn);
     const auto [ok, env1] = xaire_bind_params_loop(
       fparams,
       arg_vals,
-      AlMap{},
+      xaire_new_regs(al_at_c<9>(cfn), al_at_c<10>(cfn)),
       xaire_st_chkf(st),
       xaire_st_dgen(st),
       xaire_st_mem(st),
-      al_nth(int64_t{1}, callee_fn)
+      al_at_c<1>(cfn)
     );
     if (al_is_null(ok)) {
       return std::make_tuple(nullptr, env1);
     } else {
       const auto [ok2, env2] = xaire_bind_params_loop(
-        al_nth(int64_t{2}, eblk),
+        al_at_c<2>(eblk),
         arg_vals,
         env1,
         xaire_st_chkf(st),
         xaire_st_dgen(st),
         xaire_st_mem(st),
-        al_cat(al_nth(int64_t{1}, callee_fn), ":entry")
+        al_cat(al_at_c<1>(cfn), ":entry")
       );
       if (al_is_null(ok2)) {
         return std::make_tuple(nullptr, env2);
       } else if (is_tail) {
         return std::make_tuple(true, std::vector<AlVal>{
-          callee_fn,
+          cfn,
           eblk,
           int64_t{0},
           env2,
@@ -890,7 +893,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           (al_at_c<13>(st) - int64_t{1}),
           (al_at_c<14>(st) + int64_t{1}),
           al_at_c<15>(st),
-          al_at_c<16>(st),
+          fmap1,
           al_at_c<17>(st),
           al_at_c<18>(st),
           cfid,
@@ -907,11 +910,11 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           dsts,
           cfid,
           xaire_st_cur_clo(st),
-          xaire_call_fills_results_p(callee_fn, st),
+          xaire_call_fills_results_p(cfn, st),
           nullptr
         );
         return std::make_tuple(true, std::vector<AlVal>{
-          callee_fn,
+          cfn,
           eblk,
           int64_t{0},
           env2,
@@ -927,7 +930,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           (al_at_c<13>(st) - int64_t{1}),
           (al_at_c<14>(st) + int64_t{1}),
           al_at_c<15>(st),
-          al_at_c<16>(st),
+          fmap1,
           al_at_c<17>(st),
           (nfid + int64_t{1}),
           nfid,
@@ -940,7 +943,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 }
 
 /// Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-[[nodiscard]] AlVal xaire_exec_call(XaaeAnyList callee_fn, XaaeAnyList arg_vals, XaaeAnyList dsts, bool is_tail, XaaeState st) {
+[[nodiscard]] AlVal xaire_exec_call(std::vector<AlVal> callee_fn, XaaeAnyList arg_vals, XaaeAnyList dsts, bool is_tail, XaaeState st) {
   return xaire_exec_call_clo(callee_fn, arg_vals, nullptr, dsts, is_tail, st);
 }
 
@@ -1336,13 +1339,31 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 /// AIR SSA identifiers are strings. Symbol keys keep the result-count
 /// tables separate from every identifier the parser can introduce.
 [[nodiscard]] XaaeEnvMap xaire_save_result_count(XaaeEnvMap env, AlSym kind, std::string name, AlVal count) {
-  const auto counts = al_map_get_or(env, kind, AlMap{});
-  return al_put(env, kind, al_put(counts, name, count));
+  if (al_is_vec(env)) {
+    const auto rc0 = al_at_c<0>(env);
+    const auto rc = al_if(al_is_null(rc0), [&]() { return AlMap{}; }, [&]() { return rc0; });
+    const auto counts = al_map_get_or(rc, kind, AlMap{});
+    return al_vec_set(env, int64_t{0}, al_put(rc, kind, al_put(counts, name, count)));
+  } else {
+    const auto counts = al_map_get_or(env, kind, AlMap{});
+    return al_put(env, kind, al_put(counts, name, count));
+  }
 }
 
-/// Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
+/// Looks up a recorded dynamic multi-value result count from slot 0 (`vec` env) or symbol key `kind` (`map` env).
 [[nodiscard]] AlVal xaire_read_result_count(XaaeEnvMap env, AlSym kind, std::string name) {
-  const auto counts = al_get(env, kind);
+  const auto counts = [&]() -> AlVal {
+    if (al_is_vec(env)) {
+      const auto rc = al_at_c<0>(env);
+      if (al_is_null(rc)) {
+        return nullptr;
+      } else {
+        return al_get(rc, kind);
+      }
+    } else {
+      return al_get(env, kind);
+    }
+  }();
   if (al_is_null(counts)) {
     return nullptr;
   } else {
@@ -1405,12 +1426,12 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 }
 
 /// Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`.
-[[nodiscard]] bool xaire_fn_uses_clo_self_p(XaaeAnyList fn) {
-  const auto eblk = al_get(al_nth(int64_t{4}, fn), al_nth(int64_t{5}, fn));
+[[nodiscard]] bool xaire_fn_uses_clo_self_p(std::vector<AlVal> fn) {
+  const auto eblk = al_at_c<8>(fn);
   if (al_is_null(eblk)) {
     return false;
   } else {
-    const auto insts = al_nth(int64_t{3}, eblk);
+    const auto insts = al_at_c<3>(eblk);
     return xaire_insts_has_clo_self_p(insts, int64_t{0}, al_len(insts));
   }
 }
@@ -1509,7 +1530,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
   const auto mem = xaire_st_mem(st);
   const auto chkf = xaire_st_chkf(st);
   if (!is_tail) {
-    const auto ins = al_vec_ref(al_nth(int64_t{3}, blk), pc);
+    const auto ins = al_vec_ref(al_at_c<3>(blk), pc);
     const auto facts = al_nth(int64_t{4}, ins);
     const auto [ok2, nenv] = xaire_bind_dsts_loop(
       dsts,
@@ -1519,7 +1540,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       chkf,
       dgen,
       mem,
-      al_nth(int64_t{1}, fn)
+      al_at_c<1>(fn)
     );
     if (al_is_null(ok2)) {
       return xaire_unwind_trap(nenv, st);
@@ -1590,7 +1611,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
         const auto rfid = al_nth(int64_t{5}, fr);
         const auto rclo = al_nth(int64_t{6}, fr);
         const auto nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
-        const auto rins = al_vec_ref(al_nth(int64_t{3}, rblk), al_fx_sub(rpc, int64_t{1}));
+        const auto rins = al_vec_ref(al_at_c<3>(rblk), al_fx_sub(rpc, int64_t{1}));
         const auto rfacts = al_nth(int64_t{4}, rins);
         const auto [ok2, nenv] = [&]() -> std::tuple<AlVal, AlVal> {
           if (al_is_null(rdsts)) {
@@ -1604,7 +1625,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               chkf,
               dgen,
               mem,
-              al_nth(int64_t{1}, rfn)
+              al_at_c<1>(rfn)
             );
           }
         }();
@@ -2090,19 +2111,21 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       al_eq(al_nth(int64_t{3}, dc), al_sym("builtin")));
     const auto callee = al_if(al_truthy(is_bclo), [&]() { return nullptr; }, [&]() { return al_get(xaire_st_fmap(st), cname); });
     if (!al_is_null(callee)) {
-      const auto nparams = xaire_list_len(al_nth(int64_t{2}, callee));
+      const auto [callee1, fmap1] = xaire_ensure_fn(callee, xaire_st_fmap(st));
+      const auto st1 = al_if(al_eq(fmap1, xaire_st_fmap(st)), [&]() { return st; }, [&]() { return al_put(st, int64_t{16}, fmap1); });
+      const auto nparams = xaire_list_len(al_at_c<2>(callee1));
       const auto ncaps = xaire_list_len(caps);
       const auto nargs = xaire_list_len(call_args);
       if (nparams == nargs) {
-        return xaire_exec_call_clo(callee, call_args, clo_v, dsts, is_tail, st);
+        return xaire_exec_call_clo(callee1, call_args, clo_v, dsts, is_tail, st1);
       } else if ((ncaps > int64_t{0}) &&
-        (!xaire_fn_uses_clo_self_p(callee)) &&
+        (!xaire_fn_uses_clo_self_p(callee1)) &&
         (nparams == (ncaps + nargs))) {
-        return xaire_exec_call_clo(callee, xaire_append(caps, call_args), clo_v, dsts, is_tail, st);
+        return xaire_exec_call_clo(callee1, xaire_append(caps, call_args), clo_v, dsts, is_tail, st1);
       } else if ((ncaps > int64_t{0}) &&
-        (!xaire_fn_uses_clo_self_p(callee)) &&
+        (!xaire_fn_uses_clo_self_p(callee1)) &&
         (nparams == (int64_t{1} + nargs))) {
-        return xaire_exec_call_clo(callee, al_cons(dc, call_args), clo_v, dsts, is_tail, st);
+        return xaire_exec_call_clo(callee1, al_cons(dc, call_args), clo_v, dsts, is_tail, st1);
       } else {
         return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat("call.clo arity mismatch to ", cname)));
       }
@@ -2196,7 +2219,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       sexp(al_sym("blk"), sexp(al_sym("xaire-st-blk"), al_sym("st"))),
       sexp(al_sym("pc"), sexp(al_sym("xaire-st-pc"), al_sym("st"))),
       sexp(al_sym("env"), sexp(al_sym("xaire-st-env"), al_sym("st"))),
-      sexp(al_sym("vt"), sexp(al_sym("nth"), int64_t{6}, al_sym("fn"))),
+      sexp(al_sym("vt"), sexp(al_sym("at"), al_sym("fn"), int64_t{6})),
       sexp(al_sym("astk"), sexp(al_sym("xaire-st-astk"), al_sym("st"))),
       sexp(al_sym("ngen"), sexp(al_sym("xaire-st-ngen"), al_sym("st"))),
       sexp(al_sym("dgen"), sexp(al_sym("xaire-st-dgen"), al_sym("st"))),
@@ -2231,7 +2254,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               chkf,
               dgen,
               mem,
-              al_nth(int64_t{1}, fn)
+              al_at_c<1>(fn)
             );
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
@@ -2247,7 +2270,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               chkf,
               dgen,
               mem,
-              al_nth(int64_t{1}, fn)
+              al_at_c<1>(fn)
             );
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
@@ -2259,7 +2282,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             if (al_is_null(ok)) {
               return al_values(nullptr, vals);
             } else {
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_nth(int64_t{1}, fn));
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -2288,7 +2311,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -2320,7 +2343,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -2346,7 +2369,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             } else if (al_is_null(res)) {
               return al_values(nullptr, al_list(al_sym("trap"), "type", al_cat("h.check failed: expected ", kname)));
             } else {
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_nth(int64_t{1}, fn));
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -2367,14 +2390,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           } else {
             const auto [okc, err] = [&]() -> std::tuple<AlVal, AlVal> {
               if (al_truthy(chkf)) {
-                return xaire_check_fact(
-                  val0,
-                  rfact,
-                  env,
-                  dgen,
-                  mem,
-                  al_cat(al_nth(int64_t{1}, fn), " h.refine")
-                );
+                return xaire_check_fact(val0, rfact, env, dgen, mem, al_cat(al_at_c<1>(fn), " h.refine"));
               } else {
                 return std::make_tuple(true, nullptr);
               }
@@ -2382,16 +2398,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             if (al_is_null(okc)) {
               return al_values(nullptr, err);
             } else {
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(val0),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(val0), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -2434,16 +2441,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 if (al_is_null(ok3)) {
                   return al_values(nullptr, res);
                 } else {
-                  const auto [ok4, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(res),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok4)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -2470,16 +2468,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               if (al_is_null(ok3)) {
                 return al_values(nullptr, res);
               } else {
-                const auto [ok4, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(res),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok4)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -2505,16 +2494,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               if (al_is_null(ok3)) {
                 return al_values(nullptr, res);
               } else {
-                const auto [ok4, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(res),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok4)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -2537,16 +2517,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               return al_values(nullptr, al_list(al_sym("trap"), "type", "h.f64.box expects f64"));
             } else {
               const auto res = xaire_wrap_arena(fv, astk);
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -2587,7 +2558,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   chkf,
                   dgen,
                   mem,
-                  al_nth(int64_t{1}, fn)
+                  al_at_c<1>(fn)
                 );
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
@@ -2607,16 +2578,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             return al_values(nullptr, vals);
           } else {
             const auto res = xaire_wrap_arena(al_cons(al_nth(int64_t{0}, vals), al_nth(int64_t{1}, vals)), astk);
-            const auto [ok2, nenv] = xaire_bind_dsts_loop(
-              dsts,
-              al_list(res),
-              env,
-              facts,
-              chkf,
-              dgen,
-              mem,
-              al_nth(int64_t{1}, fn)
-            );
+            const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
             } else {
@@ -2644,7 +2606,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -2655,16 +2617,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               return al_values(nullptr, al_list(al_sym("trap"), "type", al_cat(op, ": expected pair")));
             } else {
               const auto res = al_if(al_equal(op, "h.car"), [&]() { return al_head(dv); }, [&]() { return al_tail(dv); });
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -2693,16 +2646,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           return al_values(nullptr, vals);
         } else {
           const auto res = xaire_wrap_arena(xaire_list_to_vec(vals), astk);
-          const auto [ok2, nenv] = xaire_bind_dsts_loop(
-            dsts,
-            al_list(res),
-            env,
-            facts,
-            chkf,
-            dgen,
-            mem,
-            al_nth(int64_t{1}, fn)
-          );
+          const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
           if (al_is_null(ok2)) {
             return al_values(nullptr, nenv);
           } else {
@@ -2729,7 +2673,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -2745,7 +2689,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -2768,16 +2712,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               if (al_is_null(vlen)) {
                 return al_values(nullptr, al_list(al_sym("trap"), "type", "h.vec.len expects vec or struct"));
               } else {
-                const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(vlen),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(vlen), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -2813,7 +2748,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   chkf,
                   dgen,
                   mem,
-                  al_nth(int64_t{1}, fn)
+                  al_at_c<1>(fn)
                 );
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
@@ -2835,7 +2770,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   chkf,
                   dgen,
                   mem,
-                  al_nth(int64_t{1}, fn)
+                  al_at_c<1>(fn)
                 );
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
@@ -2861,7 +2796,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     chkf,
                     dgen,
                     mem,
-                    al_nth(int64_t{1}, fn)
+                    al_at_c<1>(fn)
                   );
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
@@ -2892,16 +2827,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                       }
                     }
                   }();
-                  const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(rv),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(rv), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -2947,16 +2873,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 return al_values(nullptr, idx);
               } else {
                 const auto res = xaire_wrap_arena(al_vec_set(dv, idx, al_nth(int64_t{2}, vals)), astk);
-                const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(res),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -2992,16 +2909,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     al_if(al_truthy(keep_raw), [&]() { return xaire_mk_struct(sk, nfs); }, [&]() { return xaire_list_to_vec(nfs); }),
                     astk
                   );
-                  const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(res),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -3022,16 +2930,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 } else {
                   const auto nv = xaire_list_to_vec(xaire_href_vec_to_list(mem, addr, int64_t{0}, vlen, nullptr));
                   const auto res = xaire_wrap_arena(al_vec_set(nv, idx, al_nth(int64_t{2}, vals)), astk);
-                  const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(res),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -3058,7 +2957,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     chkf,
                     dgen,
                     xaire_st_mem(st1),
-                    al_nth(int64_t{1}, fn)
+                    al_at_c<1>(fn)
                   );
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
@@ -3096,7 +2995,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -3132,7 +3031,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   chkf,
                   dgen,
                   mem,
-                  al_nth(int64_t{1}, fn)
+                  al_at_c<1>(fn)
                 );
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
@@ -3155,16 +3054,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             return al_values(nullptr, al_list(al_sym("trap"), "type", "h.str.cat expects strings"));
           } else {
             const auto res = xaire_wrap_arena(al_bytes_concat(dvals), astk);
-            const auto [ok2, nenv] = xaire_bind_dsts_loop(
-              dsts,
-              al_list(res),
-              env,
-              facts,
-              chkf,
-              dgen,
-              mem,
-              al_nth(int64_t{1}, fn)
-            );
+            const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
             } else {
@@ -3216,7 +3106,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     chkf,
                     dgen,
                     mem,
-                    al_nth(int64_t{1}, fn)
+                    al_at_c<1>(fn)
                   );
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
@@ -3251,16 +3141,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   return al_values(nullptr, al_list(al_sym("trap"), "type", al_cat(op, " expects map")));
                 } else {
                   const auto res = xaire_wrap_arena(xaire_map_put_key(dm, dk, al_nth(int64_t{2}, vals), mem), astk);
-                  const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(res),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -3285,16 +3166,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               return al_values(nullptr, revl);
             } else {
               const auto res = xaire_wrap_arena(revl, astk);
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -3312,16 +3184,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           return al_values(nullptr, vals);
         } else {
           const auto res = xaire_wrap_arena(xaire_mk_struct(kname, vals), astk);
-          const auto [ok2, nenv] = xaire_bind_dsts_loop(
-            dsts,
-            al_list(res),
-            env,
-            facts,
-            chkf,
-            dgen,
-            mem,
-            al_nth(int64_t{1}, fn)
-          );
+          const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
           if (al_is_null(ok2)) {
             return al_values(nullptr, nenv);
           } else {
@@ -3362,7 +3225,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                       chkf,
                       dgen,
                       mem,
-                      al_nth(int64_t{1}, fn)
+                      al_at_c<1>(fn)
                     );
                     if (al_is_null(ok2)) {
                       return al_values(nullptr, nenv);
@@ -3383,7 +3246,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     chkf,
                     dgen,
                     mem,
-                    al_nth(int64_t{1}, fn)
+                    al_at_c<1>(fn)
                   );
                   if (al_is_null(ok2)) {
                     return al_values(nullptr, nenv);
@@ -3422,16 +3285,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               }
             }();
             const auto res = xaire_wrap_arena(clo, astk);
-            const auto [ok2, nenv] = xaire_bind_dsts_loop(
-              dsts,
-              al_list(res),
-              env,
-              facts,
-              chkf,
-              dgen,
-              mem,
-              al_nth(int64_t{1}, fn)
-            );
+            const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
             } else {
@@ -3519,7 +3373,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               if (al_is_null(dsts)) {
                 return std::make_tuple(true, env);
               } else {
-                return xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_nth(int64_t{1}, fn));
+                return xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               }
             }();
             if (al_is_null(ok2)) {
@@ -3623,16 +3477,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   return env;
                 }
               }();
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                evac_vals,
-                renv,
-                facts,
-                chkf,
-                ndgen,
-                nmem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, evac_vals, renv, facts, chkf, ndgen, nmem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -3846,7 +3691,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             if (al_is_null(okr)) {
               return al_values(nullptr, rvals);
             } else {
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, rvals, env, facts, chkf, dgen, mem, al_nth(int64_t{1}, fn));
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, rvals, env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -3917,16 +3762,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 if (al_is_null(ok3)) {
                   return al_values(nullptr, res);
                 } else {
-                  const auto [ok4, nenv] = xaire_bind_dsts_loop(
-                    dsts,
-                    al_list(res),
-                    env,
-                    facts,
-                    chkf,
-                    dgen,
-                    mem,
-                    al_nth(int64_t{1}, fn)
-                  );
+                  const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok4)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -3957,7 +3793,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 if (al_is_null(ok3)) {
                   return al_values(nullptr, res);
                 } else {
-                  const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, res, env, facts, chkf, dgen, mem, al_nth(int64_t{1}, fn));
+                  const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, res, env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                   if (al_is_null(ok4)) {
                     return al_values(nullptr, nenv);
                   } else {
@@ -4000,16 +3836,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 rv,
                 al_if(al_is_pair(dsts), [&]() { return al_nth(int64_t{1}, al_head(dsts)); }, [&]() { return "i64"; })
               );
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -4035,16 +3862,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 return al_values(nullptr, ib);
               } else {
                 const auto res = xaire_eval_l_cmp(op, ia, ib);
-                const auto [ok3, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(res),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok3, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok3)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -4063,16 +3881,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             return al_values(nullptr, vals);
           } else {
             const auto res = al_if(al_truthy(xaire_b1_true_p(al_nth(int64_t{0}, vals))), [&]() { return al_nth(int64_t{1}, vals); }, [&]() { return al_nth(int64_t{2}, vals); });
-            const auto [ok2, nenv] = xaire_bind_dsts_loop(
-              dsts,
-              al_list(res),
-              env,
-              facts,
-              chkf,
-              dgen,
-              mem,
-              al_nth(int64_t{1}, fn)
-            );
+            const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
             if (al_is_null(ok2)) {
               return al_values(nullptr, nenv);
             } else {
@@ -4109,16 +3918,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 }
               }();
               const auto res = xaire_mk_int_typed(rv, mty);
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -4228,16 +4028,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             if (al_is_null(okr)) {
               return al_values(nullptr, res);
             } else {
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                mem,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -4299,7 +4090,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -4329,7 +4120,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -4349,16 +4140,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           if (al_is_null(ok3)) {
             return al_values(nullptr, res);
           } else {
-            const auto [ok4, nenv] = xaire_bind_dsts_loop(
-              dsts,
-              al_list(res),
-              env,
-              facts,
-              chkf,
-              dgen,
-              mem,
-              al_nth(int64_t{1}, fn)
-            );
+            const auto [ok4, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
             if (al_is_null(ok4)) {
               return al_values(nullptr, nenv);
             } else {
@@ -4400,16 +4182,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 return al_values(nullptr, fb);
               } else {
                 const auto res = xaire_mk_b1(xaire_fcmp(pred, fa, fb));
-                const auto [ok3, nenv] = xaire_bind_dsts_loop(
-                  dsts,
-                  al_list(res),
-                  env,
-                  facts,
-                  chkf,
-                  dgen,
-                  mem,
-                  al_nth(int64_t{1}, fn)
-                );
+                const auto [ok3, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
                 if (al_is_null(ok3)) {
                   return al_values(nullptr, nenv);
                 } else {
@@ -4428,7 +4201,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           chkf,
           dgen,
           mem,
-          al_nth(int64_t{1}, fn)
+          al_at_c<1>(fn)
         );
         if (al_is_null(ok2)) {
           return al_values(nullptr, nenv);
@@ -4440,16 +4213,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
         if (al_is_null(cclo)) {
           return al_values(nullptr, al_list(al_sym("trap"), "type", "l.clo.self called outside closure invocation"));
         } else {
-          const auto [ok2, nenv] = xaire_bind_dsts_loop(
-            dsts,
-            al_list(cclo),
-            env,
-            facts,
-            chkf,
-            dgen,
-            mem,
-            al_nth(int64_t{1}, fn)
-          );
+          const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(cclo), env, facts, chkf, dgen, mem, al_at_c<1>(fn));
           if (al_is_null(ok2)) {
             return al_values(nullptr, nenv);
           } else {
@@ -4470,7 +4234,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             chkf,
             dgen,
             mem,
-            al_nth(int64_t{1}, fn)
+            al_at_c<1>(fn)
           );
           if (al_is_null(ok2)) {
             return al_values(nullptr, nenv);
@@ -4498,7 +4262,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -4528,7 +4292,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -4562,7 +4326,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                   chkf,
                   dgen,
                   mem,
-                  al_nth(int64_t{1}, fn)
+                  al_at_c<1>(fn)
                 );
                 if (al_is_null(ok2)) {
                   return al_values(nullptr, nenv);
@@ -4593,7 +4357,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 dgen,
                 mem,
-                al_nth(int64_t{1}, fn)
+                al_at_c<1>(fn)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -4627,7 +4391,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           chkf,
           dgen,
           mem,
-          al_nth(int64_t{1}, fn)
+          al_at_c<1>(fn)
         );
         if (al_is_null(ok2)) {
           return al_values(nullptr, nenv);
@@ -4683,7 +4447,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           chkf,
           dgen,
           mem,
-          al_nth(int64_t{1}, fn)
+          al_at_c<1>(fn)
         );
         if (al_is_null(ok2)) {
           return al_values(nullptr, nenv);
@@ -4727,7 +4491,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           chkf,
           dgen,
           mem,
-          al_nth(int64_t{1}, fn)
+          al_at_c<1>(fn)
         );
         if (al_is_null(ok2)) {
           return al_values(nullptr, nenv);
@@ -4750,7 +4514,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             chkf,
             dgen,
             mem,
-            al_nth(int64_t{1}, fn)
+            al_at_c<1>(fn)
           );
           if (al_is_null(ok2)) {
             return al_values(nullptr, nenv);
@@ -4779,16 +4543,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               const auto m1 = xaire_zero_mem_loop(mem, base, int64_t{0}, asz);
               const auto ntc = al_put(tc, int64_t{-2}, nsp);
               const auto res = xaire_mk_ptr(base);
-              const auto [ok2, nenv] = xaire_bind_dsts_loop(
-                dsts,
-                al_list(res),
-                env,
-                facts,
-                chkf,
-                dgen,
-                m1,
-                al_nth(int64_t{1}, fn)
-              );
+              const auto [ok2, nenv] = xaire_bind_dsts_loop(dsts, al_list(res), env, facts, chkf, dgen, m1, al_at_c<1>(fn));
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
               } else {
@@ -4982,7 +4737,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       sexp(al_sym("args"), sexp(al_sym("nth"), int64_t{2}, al_sym("term"))),
       sexp(al_sym("fn"), sexp(al_sym("xaire-st-fn"), al_sym("st"))),
       sexp(al_sym("env"), sexp(al_sym("xaire-st-env"), al_sym("st"))),
-      sexp(al_sym("vt"), sexp(al_sym("nth"), int64_t{6}, al_sym("fn"))),
+      sexp(al_sym("vt"), sexp(al_sym("at"), al_sym("fn"), int64_t{6})),
       sexp(al_sym("dgen"), sexp(al_sym("xaire-st-dgen"), al_sym("st"))),
       sexp(al_sym("mem"), sexp(al_sym("xaire-st-mem"), al_sym("st"))),
       sexp(al_sym("chkf"), sexp(al_sym("xaire-st-chkf"), al_sym("st"))),
@@ -5038,7 +4793,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
               const auto ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st));
               const auto nastk = al_head(ad);
               const auto ndgen = al_tail(ad);
-              const auto rins = al_vec_ref(al_nth(int64_t{3}, rblk), al_fx_sub(rpc, int64_t{1}));
+              const auto rins = al_vec_ref(al_at_c<3>(rblk), al_fx_sub(rpc, int64_t{1}));
               const auto rfacts = al_nth(int64_t{4}, rins);
               const auto [ok2, nenv] = [&]() -> std::tuple<AlVal, AlVal> {
                 if (al_is_null(rdsts)) {
@@ -5052,7 +4807,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                     chkf,
                     ndgen,
                     mem,
-                    al_nth(int64_t{1}, rfn)
+                    al_at_c<1>(rfn)
                   );
                 }
               }();
@@ -5209,11 +4964,11 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             const auto nhp = al_nth(int64_t{1}, nev);
             const auto nagen = al_nth(int64_t{2}, nev);
             const auto nasize = al_nth(int64_t{3}, nev);
-            const auto hblk = al_get(al_nth(int64_t{4}, target_fn), hname);
+            const auto hblk = al_get(al_at_c<4>(target_fn), hname);
             if (al_is_null(hblk)) {
               return al_values(nullptr, al_list(al_sym("trap"), "user", al_cat("catch handler block not found: ", hname)));
             } else {
-              const auto hparams = al_nth(int64_t{2}, hblk);
+              const auto hparams = al_at_c<2>(hblk);
               const auto np = xaire_list_len(hparams);
               const auto nv = xaire_list_len(evac_vals);
               const auto ne = xaire_list_len(extra);
@@ -5237,7 +4992,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
                 chkf,
                 ndgen,
                 nmem,
-                al_cat(al_nth(int64_t{1}, target_fn), ":", hname)
+                al_cat(al_at_c<1>(target_fn), ":", hname)
               );
               if (al_is_null(ok2)) {
                 return al_values(nullptr, nenv);
@@ -5474,7 +5229,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 
 /// Syncs unpacked hot-loop registers `(fn, blk, pc, env, fuel, cyc)` back into the 22-slot engine state vector.
 // local
-[[nodiscard]] XaaeState xaire_sync_st(XaaeState st, XaaeAnyList fn, XaaeAnyList blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc) {
+[[nodiscard]] XaaeState xaire_sync_st(XaaeState st, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc) {
   return std::vector<AlVal>{
     fn,
     blk,
@@ -5501,205 +5256,23 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
   };
 }
 
-/// Fast-path lookup for a `'var` operand (or `'imm-i`/`'imm-nil`/`'imm-t`) in `xaire-bind-call-fast`/`xaire-bind-edge-fast`.
-// local
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_eval_edge_op(XaaeAnyList op, XaaeEnvMap src_env, XaaeStrMap mdata, XaaeStrMap vt) {
-  if (al_eq(al_head(op), al_sym("var"))) {
-    const auto v = al_map_get_or(src_env, al_head(al_tail(op)), xaire_missing_operand);
-    if (al_eq(v, xaire_missing_operand)) {
-      return std::make_tuple(nullptr, nullptr);
-    } else {
-      return std::make_tuple(true, v);
-    }
-  } else {
-    return xaire_eval_op(op, src_env, mdata, vt);
-  }
-}
-
-/// Evaluates 0..3 edge/call operands against `src-env` and binds them in parallel into `dst-env` without an intermediate list.
-// local
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_edge_fast(XaaeAnyList params, XaaeAnyList arg_ops, XaaeEnvMap src_env, XaaeEnvMap dst_env, XaaeStrMap mdata, XaaeStrMap vt) {
-  if (al_is_null(params) && al_is_null(arg_ops)) {
-    return std::make_tuple(true, dst_env);
-  } else if (al_is_pair(params) && al_is_pair(arg_ops)) {
-    const auto p1 = al_tail(params);
-    const auto a1 = al_tail(arg_ops);
-    if (al_is_null(p1) && al_is_null(a1)) {
-      const auto [ok0, v0] = xaire_eval_edge_op(al_head(arg_ops), src_env, mdata, vt);
-      if (al_is_null(ok0)) {
-        return std::make_tuple(nullptr, nullptr);
-      } else {
-        return std::make_tuple(true, al_put(dst_env, al_head(al_head(params)), v0));
-      }
-    } else if (al_is_pair(p1) && al_is_pair(a1)) {
-      const auto p2 = al_tail(p1);
-      const auto a2 = al_tail(a1);
-      if (al_is_null(p2) && al_is_null(a2)) {
-        const auto [ok0, v0] = xaire_eval_edge_op(al_head(arg_ops), src_env, mdata, vt);
-        if (al_is_null(ok0)) {
-          return std::make_tuple(nullptr, nullptr);
-        } else {
-          const auto [ok1, v1] = xaire_eval_edge_op(al_head(a1), src_env, mdata, vt);
-          if (al_is_null(ok1)) {
-            return std::make_tuple(nullptr, nullptr);
-          } else {
-            return std::make_tuple(true, al_put(al_put(dst_env, al_head(al_head(params)), v0), al_head(al_head(p1)), v1));
-          }
-        }
-      } else if (al_is_pair(p2) && al_is_null(al_tail(p2)) && al_is_pair(a2) && al_is_null(al_tail(a2))) {
-        const auto [ok0, v0] = xaire_eval_edge_op(al_head(arg_ops), src_env, mdata, vt);
-        if (al_is_null(ok0)) {
-          return std::make_tuple(nullptr, nullptr);
-        } else {
-          const auto [ok1, v1] = xaire_eval_edge_op(al_head(a1), src_env, mdata, vt);
-          if (al_is_null(ok1)) {
-            return std::make_tuple(nullptr, nullptr);
-          } else {
-            const auto [ok2, v2] = xaire_eval_edge_op(al_head(a2), src_env, mdata, vt);
-            if (al_is_null(ok2)) {
-              return std::make_tuple(nullptr, nullptr);
-            } else {
-              return std::make_tuple(true, al_put(al_put(al_put(dst_env, al_head(al_head(params)), v0), al_head(al_head(p1)), v1), al_head(al_head(p2)), v2));
-            }
-          }
-        }
-      } else {
-        return std::make_tuple(nullptr, nullptr);
-      }
-    } else {
-      return std::make_tuple(nullptr, nullptr);
-    }
-  } else {
-    return std::make_tuple(nullptr, nullptr);
-  }
-}
-
-/// Evaluates 0..3 call operands against `src-env` and binds both `fparams` and `eparams` into a fresh frame map in one pass.
-// local
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_call_fast(XaaeAnyList fparams, XaaeAnyList eparams, XaaeAnyList arg_ops, XaaeEnvMap src_env, XaaeStrMap mdata, XaaeStrMap vt) {
-  if (al_is_null(fparams) && al_is_null(eparams) && al_is_null(arg_ops)) {
-    return std::make_tuple(true, AlMap{});
-  } else if (al_is_pair(fparams) && al_is_pair(eparams) && al_is_pair(arg_ops)) {
-    const auto f1 = al_tail(fparams);
-    const auto e1 = al_tail(eparams);
-    const auto a1 = al_tail(arg_ops);
-    const auto fn0 = al_head(al_head(fparams));
-    const auto en0 = al_head(al_head(eparams));
-    if (al_is_null(f1) && al_is_null(e1) && al_is_null(a1)) {
-      const auto op0 = al_head(arg_ops);
-      const auto v0 = al_if(al_eq(al_head(op0), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op0)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-      if (!(al_eq(v0, xaire_missing_operand))) {
-        const auto m0 = al_put(AlMap{}, fn0, v0);
-        return std::make_tuple(true, al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, v0); }));
-      } else {
-        const auto [ok0, rv0] = xaire_eval_op(op0, src_env, mdata, vt);
-        if (al_is_null(ok0)) {
-          return std::make_tuple(nullptr, nullptr);
-        } else {
-          const auto m0 = al_put(AlMap{}, fn0, rv0);
-          return std::make_tuple(true, al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, rv0); }));
-        }
-      }
-    } else if (al_is_pair(f1) && al_is_pair(e1) && al_is_pair(a1)) {
-      const auto f2 = al_tail(f1);
-      const auto e2 = al_tail(e1);
-      const auto a2 = al_tail(a1);
-      const auto fn1 = al_head(al_head(f1));
-      const auto en1 = al_head(al_head(e1));
-      if (al_is_null(f2) && al_is_null(e2) && al_is_null(a2)) {
-        const auto op0 = al_head(arg_ops);
-        const auto op1 = al_head(a1);
-        const auto v0 = al_if(al_eq(al_head(op0), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op0)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-        const auto v1 = al_if(al_eq(al_head(op1), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op1)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-        if ((!(al_eq(v0, xaire_missing_operand))) && (!(al_eq(v1, xaire_missing_operand)))) {
-          const auto m0 = al_put(al_put(AlMap{}, fn0, v0), fn1, v1);
-          const auto m1 = al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, v0); });
-          return std::make_tuple(true, al_if(al_equal(fn1, en1), [&]() { return m1; }, [&]() { return al_put(m1, en1, v1); }));
-        } else {
-          const auto [ok0, rv0] = xaire_eval_op(op0, src_env, mdata, vt);
-          if (al_is_null(ok0)) {
-            return std::make_tuple(nullptr, nullptr);
-          } else {
-            const auto [ok1, rv1] = xaire_eval_op(op1, src_env, mdata, vt);
-            if (al_is_null(ok1)) {
-              return std::make_tuple(nullptr, nullptr);
-            } else {
-              const auto m0 = al_put(al_put(AlMap{}, fn0, rv0), fn1, rv1);
-              const auto m1 = al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, rv0); });
-              return std::make_tuple(true, al_if(al_equal(fn1, en1), [&]() { return m1; }, [&]() { return al_put(m1, en1, rv1); }));
-            }
-          }
-        }
-      } else if (al_is_pair(f2) &&
-        al_is_null(al_tail(f2)) &&
-        al_is_pair(e2) &&
-        al_is_null(al_tail(e2)) &&
-        al_is_pair(a2) &&
-        al_is_null(al_tail(a2))) {
-        const auto fn2 = al_head(al_head(f2));
-        const auto en2 = al_head(al_head(e2));
-        const auto op0 = al_head(arg_ops);
-        const auto op1 = al_head(a1);
-        const auto op2 = al_head(a2);
-        const auto v0 = al_if(al_eq(al_head(op0), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op0)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-        const auto v1 = al_if(al_eq(al_head(op1), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op1)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-        const auto v2 = al_if(al_eq(al_head(op2), al_sym("var")), [&]() { return al_map_get_or(src_env, al_head(al_tail(op2)), xaire_missing_operand); }, [&]() { return xaire_missing_operand; });
-        if ((!(al_eq(v0, xaire_missing_operand))) &&
-          (!(al_eq(v1, xaire_missing_operand))) &&
-          (!(al_eq(v2, xaire_missing_operand)))) {
-          const auto m0 = al_put(al_put(al_put(AlMap{}, fn0, v0), fn1, v1), fn2, v2);
-          const auto m1 = al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, v0); });
-          const auto m2 = al_if(al_equal(fn1, en1), [&]() { return m1; }, [&]() { return al_put(m1, en1, v1); });
-          return std::make_tuple(true, al_if(al_equal(fn2, en2), [&]() { return m2; }, [&]() { return al_put(m2, en2, v2); }));
-        } else {
-          const auto [ok0, rv0] = xaire_eval_op(op0, src_env, mdata, vt);
-          if (al_is_null(ok0)) {
-            return std::make_tuple(nullptr, nullptr);
-          } else {
-            const auto [ok1, rv1] = xaire_eval_op(op1, src_env, mdata, vt);
-            if (al_is_null(ok1)) {
-              return std::make_tuple(nullptr, nullptr);
-            } else {
-              const auto [ok2, rv2] = xaire_eval_op(op2, src_env, mdata, vt);
-              if (al_is_null(ok2)) {
-                return std::make_tuple(nullptr, nullptr);
-              } else {
-                const auto m0 = al_put(al_put(al_put(AlMap{}, fn0, rv0), fn1, rv1), fn2, rv2);
-                const auto m1 = al_if(al_equal(fn0, en0), [&]() { return m0; }, [&]() { return al_put(m0, en0, rv0); });
-                const auto m2 = al_if(al_equal(fn1, en1), [&]() { return m1; }, [&]() { return al_put(m1, en1, rv1); });
-                return std::make_tuple(true, al_if(al_equal(fn2, en2), [&]() { return m2; }, [&]() { return al_put(m2, en2, rv2); }));
-              }
-            }
-          }
-        }
-      } else {
-        return std::make_tuple(nullptr, nullptr);
-      }
-    } else {
-      return std::make_tuple(nullptr, nullptr);
-    }
-  } else {
-    return std::make_tuple(nullptr, nullptr);
-  }
-}
-
-/// Fast-path lookup macro for an SSA variable operand in `env`, returning `xaire-missing-operand` when non-var or unbound.
+/// Fast-path lookup macro for an SSA variable operand in string-keyed map `env`.
 // macro
-[[nodiscard]] AlVal xaire_fast_var(auto op, auto env) {
+[[nodiscard]] AlVal xaire_map_var(auto op, auto env) {
   return al_quasiquote(sexp(
     al_sym("let"),
-    sexp(sexp(al_sym("_xfv_op"), al_unquote(op))),
+    sexp(sexp(al_sym("_xmv_op"), al_unquote(op))),
     sexp(
       al_sym("if"),
       sexp(
         al_sym("eq"),
-        sexp(al_sym("car"), al_sym("_xfv_op")),
+        sexp(al_sym("car"), al_sym("_xmv_op")),
         sexp(al_sym("quote"), al_sym("var"))
       ),
       sexp(
         al_sym("get-or"),
         al_unquote(env),
-        sexp(al_sym("cadr"), al_sym("_xfv_op")),
+        sexp(al_sym("cadr"), al_sym("_xmv_op")),
         al_sym("xaire-missing-operand")
       ),
       al_sym("xaire-missing-operand")
@@ -5707,239 +5280,71 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
   ));
 }
 
-/// Cold fallback for instructions/terminators that mutate memory, stack, or take slow/trapping paths.
+/// Fast-path 0..3 edge parameter binder for string-keyed map `env` (`nregs > 48`), reading all operands before writes.
 // local
-// effects: (!io !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_inst(XaaeAnyList inst, XaaeAnyList fn, XaaeAnyList blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
-  const auto st1 = xaire_sync_st(st, fn, blk, pc, env, fuel, cyc);
-  const auto [ok, res] = xaire_exec_inst(inst, st1);
-  if (!al_is_null(ok)) {
-    const auto nfn = al_at_c<0>(res);
-    const auto nblk = al_at_c<1>(res);
-    const auto ninsts = al_nth(int64_t{3}, nblk);
-    return xaire_step_loop_fast(
-      nfn,
-      nblk,
-      ninsts,
-      al_len(ninsts),
-      al_at_c<2>(res),
-      al_at_c<3>(res),
-      al_at_c<13>(res),
-      al_at_c<14>(res),
-      res
-    );
-  } else {
-    const auto [ok2, res2] = xaire_unwind_trap(res, st1);
-    if (!al_is_null(ok2)) {
-      const auto nfn = al_at_c<0>(res2);
-      const auto nblk = al_at_c<1>(res2);
-      const auto ninsts = al_nth(int64_t{3}, nblk);
-      return xaire_step_loop_fast(
-        nfn,
-        nblk,
-        ninsts,
-        al_len(ninsts),
-        al_at_c<2>(res2),
-        al_at_c<3>(res2),
-        al_at_c<13>(res2),
-        al_at_c<14>(res2),
-        res2
-      );
-    } else if (al_is_pair(res2) && al_eq(al_head(res2), al_sym("xaire-halt"))) {
-      return std::make_tuple(al_nth(int64_t{1}, res2), al_nth(int64_t{2}, res2));
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_edge_map(XaaeAnyList bps, XaaeAnyList eops, AlMap env, XaaeStrMap mdata, XaaeStrMap vt) {
+  if (al_is_null(bps) && al_is_null(eops)) {
+    return std::make_tuple(true, env);
+  } else if (al_is_null(bps) || al_is_null(eops)) {
+    return std::make_tuple(nullptr, nullptr);
+  } else if (al_is_null(al_tail(bps)) && al_is_null(al_tail(eops))) {
+    const auto [ok0, rv0] = xaire_eval_op(al_head(eops), env, mdata, vt);
+    if (al_is_null(ok0)) {
+      return std::make_tuple(nullptr, nullptr);
     } else {
-      return std::make_tuple(res2, xaire_st_tc(st1));
+      return std::make_tuple(true, al_put(env, al_head(al_head(bps)), rv0));
     }
+  } else if (al_is_pair(al_tail(bps)) &&
+    al_is_null(al_tail(al_tail(bps))) &&
+    al_is_pair(al_tail(eops)) &&
+    al_is_null(al_tail(al_tail(eops)))) {
+    const auto [ok0, rv0] = xaire_eval_op(al_head(eops), env, mdata, vt);
+    if (al_is_null(ok0)) {
+      return std::make_tuple(nullptr, nullptr);
+    } else {
+      const auto [ok1, rv1] = xaire_eval_op(al_head(al_tail(eops)), env, mdata, vt);
+      if (al_is_null(ok1)) {
+        return std::make_tuple(nullptr, nullptr);
+      } else {
+        return std::make_tuple(true, al_put(al_put(env, al_head(al_head(bps)), rv0), al_head(al_head(al_tail(bps))), rv1));
+      }
+    }
+  } else {
+    return std::make_tuple(nullptr, nullptr);
   }
 }
 
-/// Cold fallback for terminators not handled inline by `xaire-step-loop-fast`.
+/// Fast-path pure AIR-H binary arithmetic and comparison step on string-keyed map `env` (`nregs > 48`).
 // local
 // effects: (!io !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_term(XaaeAnyList term, XaaeAnyList fn, XaaeAnyList blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
-  const auto st1 = xaire_sync_st(st, fn, blk, pc, env, fuel, cyc);
-  const auto [ok, res] = xaire_exec_term(term, st1);
-  if (!al_is_null(ok)) {
-    const auto nfn = al_at_c<0>(res);
-    const auto nblk = al_at_c<1>(res);
-    const auto ninsts = al_nth(int64_t{3}, nblk);
-    return xaire_step_loop_fast(
-      nfn,
-      nblk,
-      ninsts,
-      al_len(ninsts),
-      al_at_c<2>(res),
-      al_at_c<3>(res),
-      al_at_c<13>(res),
-      al_at_c<14>(res),
-      res
-    );
+[[nodiscard]] AlVal xaire_step_map_binop(AlSym tag, std::string dnm, XaaeAnyList args, XaaeAnyList inst, std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, AlMap env, int64_t fuel, int64_t cyc, XaaeState st) {
+  if (!(al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args))))) {
+    return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
   } else {
-    const auto [ok2, res2] = xaire_unwind_trap(res, st1);
-    if (!al_is_null(ok2)) {
-      const auto nfn = al_at_c<0>(res2);
-      const auto nblk = al_at_c<1>(res2);
-      const auto ninsts = al_nth(int64_t{3}, nblk);
-      return xaire_step_loop_fast(
-        nfn,
-        nblk,
-        ninsts,
-        al_len(ninsts),
-        al_at_c<2>(res2),
-        al_at_c<3>(res2),
-        al_at_c<13>(res2),
-        al_at_c<14>(res2),
-        res2
-      );
-    } else if (al_is_pair(res2) && al_eq(al_head(res2), al_sym("xaire-halt"))) {
-      return std::make_tuple(al_nth(int64_t{1}, res2), al_nth(int64_t{2}, res2));
-    } else {
-      return std::make_tuple(res2, xaire_st_tc(st1));
-    }
-  }
-}
-
-/// Fast-path instruction step: executes single-destination pure AIR-H constants, arithmetic and comparisons
-/// on unboxed operands in place, deferring everything else to `xaire-step-slow-inst`.
-// local
-// effects: (!io !try)
-[[nodiscard]] AlVal xaire_step_fast_inst(XaaeAnyList fn, XaaeAnyList blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
-  const auto inst = al_vec_ref(insts, pc);
-  const auto tag = al_head(inst);
-  const auto dsts = al_head(al_tail(inst));
-  const auto args = al_head(al_tail(al_tail(al_tail(inst))));
-  const auto facts = al_head(al_tail(al_tail(al_tail(al_tail(inst)))));
-  const auto chkf = xaire_st_chkf(st);
-  if (al_is_pair(dsts) && al_is_null(al_tail(dsts)) && (al_is_null(chkf) || al_is_null(facts))) {
-    const auto dnm = al_head(al_head(dsts));
+    const auto v0 = xaire_map_var(al_head(args), env);
+    const auto v1 = xaire_map_var(al_head(al_tail(args)), env);
     const auto xar_case_k = tag;
-    if (al_equal(xar_case_k, al_sym("h.const"))) {
-      if (al_is_pair(args)) {
-        const auto op0 = al_head(args);
-        const auto t0 = al_head(op0);
-        if (al_eq(t0, al_sym("imm-i")) || al_eq(t0, al_sym("imm-f"))) {
-          return xaire_step_loop_fast(
-            fn,
-            blk,
-            insts,
-            ninsts,
-            al_fx_add(pc, int64_t{1}),
-            al_put(env, dnm, al_head(al_tail(op0))),
-            al_fx_sub(fuel, int64_t{1}),
-            al_fx_add(cyc, int64_t{1}),
-            st
-          );
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
-      } else {
-        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-      }
-    } else if (al_equal(xar_case_k, al_sym("h.add")) || al_equal(xar_case_k, al_sym("h.sub")) || al_equal(xar_case_k, al_sym("h.mul")) || al_equal(xar_case_k, al_sym("h.div")) || al_equal(xar_case_k, al_sym("h.mod"))) {
-      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        const auto v1 = xaire_fast_var(al_head(al_tail(args)), env);
-        if (al_is_int(v0) &&
-          al_is_int(v1) &&
-          (((!(al_eq(tag, al_sym("h.div")))) && (!(al_eq(tag, al_sym("h.mod"))))) ||
-            (!(v1 == int64_t{0})))) {
-          const auto r = [&]() -> AlVal {
-            const auto xar_case_k_2 = tag;
-            if (al_equal(xar_case_k_2, al_sym("h.add"))) {
-              return (v0 + v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.sub"))) {
-              return (v0 - v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.mul"))) {
-              return (v0 * v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.div"))) {
-              return al_div(v0, v1);
-            } else {
-              return al_mod(v0, v1);
-            }
-          }();
-          if (al_is_null(xaire_st_astk(st)) || al_truthy(xaire_fixnum_p(r))) {
-            return xaire_step_loop_fast(
-              fn,
-              blk,
-              insts,
-              ninsts,
-              al_fx_add(pc, int64_t{1}),
-              al_put(env, dnm, r),
-              al_fx_sub(fuel, int64_t{1}),
-              al_fx_add(cyc, int64_t{1}),
-              st
-            );
+    if (al_equal(xar_case_k, al_sym("h.add")) || al_equal(xar_case_k, al_sym("h.sub")) || al_equal(xar_case_k, al_sym("h.mul")) || al_equal(xar_case_k, al_sym("h.div")) || al_equal(xar_case_k, al_sym("h.mod"))) {
+      if (al_is_int(v0) &&
+        al_is_int(v1) &&
+        (((!(al_eq(tag, al_sym("h.div")))) && (!(al_eq(tag, al_sym("h.mod"))))) ||
+          (!(v1 == int64_t{0})))) {
+        const auto r = [&]() -> AlVal {
+          const auto xar_case_k_2 = tag;
+          if (al_equal(xar_case_k_2, al_sym("h.add"))) {
+            return (v0 + v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.sub"))) {
+            return (v0 - v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.mul"))) {
+            return (v0 * v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.div"))) {
+            return al_div(v0, v1);
           } else {
-            return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+            return al_mod(v0, v1);
           }
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
-      } else {
-        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-      }
-    } else if (al_equal(xar_case_k, al_sym("h.lt")) || al_equal(xar_case_k, al_sym("h.le")) || al_equal(xar_case_k, al_sym("h.gt")) || al_equal(xar_case_k, al_sym("h.ge")) || al_equal(xar_case_k, al_sym("h.num.eq"))) {
-      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        const auto v1 = xaire_fast_var(al_head(al_tail(args)), env);
-        if (al_is_int(v0) && al_is_int(v1)) {
-          const auto b = [&]() -> AlVal {
-            const auto xar_case_k_2 = tag;
-            if (al_equal(xar_case_k_2, al_sym("h.lt"))) {
-              return (v0 < v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.le"))) {
-              return (v0 <= v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.gt"))) {
-              return (v0 > v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.ge"))) {
-              return (v0 >= v1);
-            } else {
-              return (v0 == v1);
-            }
-          }();
-          return xaire_step_loop_fast(
-            fn,
-            blk,
-            insts,
-            ninsts,
-            al_fx_add(pc, int64_t{1}),
-            al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
-            al_fx_sub(fuel, int64_t{1}),
-            al_fx_add(cyc, int64_t{1}),
-            st
-          );
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
-      } else {
-        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-      }
-    } else if (al_equal(xar_case_k, al_sym("h.fx.add")) || al_equal(xar_case_k, al_sym("h.fx.sub")) || al_equal(xar_case_k, al_sym("h.fx.mul")) || al_equal(xar_case_k, al_sym("h.fx.and")) || al_equal(xar_case_k, al_sym("h.fx.or")) || al_equal(xar_case_k, al_sym("h.fx.xor")) || al_equal(xar_case_k, al_sym("h.fx.shl")) || al_equal(xar_case_k, al_sym("h.fx.shr"))) {
-      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        const auto v1 = xaire_fast_var(al_head(al_tail(args)), env);
-        if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
-          const auto r = [&]() -> AlVal {
-            const auto xar_case_k_2 = tag;
-            if (al_equal(xar_case_k_2, al_sym("h.fx.add"))) {
-              return al_fx_add(v0, v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.sub"))) {
-              return al_fx_sub(v0, v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.mul"))) {
-              return al_fx_mul(v0, v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.and"))) {
-              return (v0 & v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.or"))) {
-              return (v0 | v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.xor"))) {
-              return (v0 ^ v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.shl"))) {
-              return al_shl(v0, (v1 & int64_t{63}));
-            } else {
-              return al_shr(v0, (v1 & int64_t{63}));
-            }
-          }();
-          return xaire_step_loop_fast(
+        }();
+        if (al_is_null(xaire_st_astk(st)) || al_truthy(xaire_fixnum_p(r))) {
+          return xaire_step_map_inst(
             fn,
             blk,
             insts,
@@ -5956,134 +5361,162 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       } else {
         return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
       }
+    } else if (al_equal(xar_case_k, al_sym("h.lt")) || al_equal(xar_case_k, al_sym("h.le")) || al_equal(xar_case_k, al_sym("h.gt")) || al_equal(xar_case_k, al_sym("h.ge")) || al_equal(xar_case_k, al_sym("h.num.eq"))) {
+      if (al_is_int(v0) && al_is_int(v1)) {
+        const auto b = [&]() -> AlVal {
+          const auto xar_case_k_2 = tag;
+          if (al_equal(xar_case_k_2, al_sym("h.lt"))) {
+            return (v0 < v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.le"))) {
+            return (v0 <= v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.gt"))) {
+            return (v0 > v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.ge"))) {
+            return (v0 >= v1);
+          } else {
+            return (v0 == v1);
+          }
+        }();
+        return xaire_step_map_inst(
+          fn,
+          blk,
+          insts,
+          ninsts,
+          al_fx_add(pc, int64_t{1}),
+          al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+          al_fx_sub(fuel, int64_t{1}),
+          al_fx_add(cyc, int64_t{1}),
+          st
+        );
+      } else {
+        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+      }
+    } else if (al_equal(xar_case_k, al_sym("h.fx.add")) || al_equal(xar_case_k, al_sym("h.fx.sub")) || al_equal(xar_case_k, al_sym("h.fx.mul")) || al_equal(xar_case_k, al_sym("h.fx.and")) || al_equal(xar_case_k, al_sym("h.fx.or")) || al_equal(xar_case_k, al_sym("h.fx.xor")) || al_equal(xar_case_k, al_sym("h.fx.shl")) || al_equal(xar_case_k, al_sym("h.fx.shr"))) {
+      if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
+        const auto r = [&]() -> AlVal {
+          const auto xar_case_k_2 = tag;
+          if (al_equal(xar_case_k_2, al_sym("h.fx.add"))) {
+            return al_fx_add(v0, v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.sub"))) {
+            return al_fx_sub(v0, v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.mul"))) {
+            return al_fx_mul(v0, v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.and"))) {
+            return (v0 & v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.or"))) {
+            return (v0 | v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.xor"))) {
+            return (v0 ^ v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.shl"))) {
+            return al_shl(v0, (v1 & int64_t{63}));
+          } else {
+            return al_shr(v0, (v1 & int64_t{63}));
+          }
+        }();
+        return xaire_step_map_inst(
+          fn,
+          blk,
+          insts,
+          ninsts,
+          al_fx_add(pc, int64_t{1}),
+          al_put(env, dnm, r),
+          al_fx_sub(fuel, int64_t{1}),
+          al_fx_add(cyc, int64_t{1}),
+          st
+        );
+      } else {
+        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+      }
     } else if (al_equal(xar_case_k, al_sym("h.fx.eq")) || al_equal(xar_case_k, al_sym("h.fx.lt")) || al_equal(xar_case_k, al_sym("h.fx.le")) || al_equal(xar_case_k, al_sym("h.fx.gt")) || al_equal(xar_case_k, al_sym("h.fx.ge"))) {
-      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        const auto v1 = xaire_fast_var(al_head(al_tail(args)), env);
-        if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
-          const auto b = [&]() -> AlVal {
-            const auto xar_case_k_2 = tag;
-            if (al_equal(xar_case_k_2, al_sym("h.fx.eq"))) {
-              return (v0 == v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.lt"))) {
-              return (v0 < v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.le"))) {
-              return (v0 <= v1);
-            } else if (al_equal(xar_case_k_2, al_sym("h.fx.gt"))) {
-              return (v0 > v1);
-            } else {
-              return (v0 >= v1);
-            }
-          }();
-          return xaire_step_loop_fast(
-            fn,
-            blk,
-            insts,
-            ninsts,
-            al_fx_add(pc, int64_t{1}),
-            al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
-            al_fx_sub(fuel, int64_t{1}),
-            al_fx_add(cyc, int64_t{1}),
-            st
-          );
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
+      if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
+        const auto b = [&]() -> AlVal {
+          const auto xar_case_k_2 = tag;
+          if (al_equal(xar_case_k_2, al_sym("h.fx.eq"))) {
+            return (v0 == v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.lt"))) {
+            return (v0 < v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.le"))) {
+            return (v0 <= v1);
+          } else if (al_equal(xar_case_k_2, al_sym("h.fx.gt"))) {
+            return (v0 > v1);
+          } else {
+            return (v0 >= v1);
+          }
+        }();
+        return xaire_step_map_inst(
+          fn,
+          blk,
+          insts,
+          ninsts,
+          al_fx_add(pc, int64_t{1}),
+          al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+          al_fx_sub(fuel, int64_t{1}),
+          al_fx_add(cyc, int64_t{1}),
+          st
+        );
       } else {
         return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
       }
     } else if (al_equal(xar_case_k, al_sym("h.eq")) || al_equal(xar_case_k, al_sym("h.ne"))) {
-      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        const auto v1 = xaire_fast_var(al_head(al_tail(args)), env);
-        if ((!(al_eq(v0, xaire_missing_operand))) &&
-          (!(al_eq(v1, xaire_missing_operand))) &&
-          (!al_is_pair(v0)) &&
-          (!al_is_pair(v1))) {
-          const auto b = (al_eq(tag, al_sym("h.eq")) ? al_eq(v0, v1) : (!(al_eq(v0, v1))));
-          return xaire_step_loop_fast(
-            fn,
-            blk,
-            insts,
-            ninsts,
-            al_fx_add(pc, int64_t{1}),
-            al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
-            al_fx_sub(fuel, int64_t{1}),
-            al_fx_add(cyc, int64_t{1}),
-            st
-          );
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
-      } else {
-        return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-      }
-    } else if (al_equal(xar_case_k, al_sym("h.null?"))) {
-      if (al_is_pair(args) && al_is_null(al_tail(args))) {
-        const auto v0 = xaire_fast_var(al_head(args), env);
-        if ((!(al_eq(v0, xaire_missing_operand))) && (!al_is_pair(v0))) {
-          return xaire_step_loop_fast(
-            fn,
-            blk,
-            insts,
-            ninsts,
-            al_fx_add(pc, int64_t{1}),
-            al_put(env, dnm, al_if(al_is_null(v0), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
-            al_fx_sub(fuel, int64_t{1}),
-            al_fx_add(cyc, int64_t{1}),
-            st
-          );
-        } else {
-          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
-        }
+      if ((!(al_eq(v0, xaire_missing_operand))) &&
+        (!(al_eq(v1, xaire_missing_operand))) &&
+        (!al_is_pair(v0)) &&
+        (!al_is_pair(v1))) {
+        const auto b = (al_eq(tag, al_sym("h.eq")) ? al_eq(v0, v1) : (!(al_eq(v0, v1))));
+        return xaire_step_map_inst(
+          fn,
+          blk,
+          insts,
+          ninsts,
+          al_fx_add(pc, int64_t{1}),
+          al_put(env, dnm, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+          al_fx_sub(fuel, int64_t{1}),
+          al_fx_add(cyc, int64_t{1}),
+          st
+        );
       } else {
         return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
       }
     } else {
       return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
     }
-  } else {
-    return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
   }
 }
 
-/// Fast-path terminator step: follows `br`, `jump` and plain `tailcall` edges without state-vector copies,
-/// deferring checked-fact runs and every other terminator to `xaire-step-slow-term`.
+/// Fast-path terminator step on string-keyed map `env` (`nregs > 48`) for `br` and `jump` with zero `st` copies.
 // local
 // effects: (!io !try)
-[[nodiscard]] AlVal xaire_step_fast_term(XaaeAnyList fn, XaaeAnyList blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
-  const auto term = al_nth(int64_t{4}, blk);
+[[nodiscard]] AlVal xaire_step_map_term(std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, AlMap env, int64_t fuel, int64_t cyc, XaaeState st) {
+  const auto term = al_at_c<4>(blk);
   const auto ttag = al_head(term);
   const auto targs = al_head(al_tail(al_tail(term)));
-  const auto chkf = xaire_st_chkf(st);
-  if (!al_is_null(chkf)) {
+  if (!al_is_null(xaire_st_chkf(st))) {
     return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
   } else {
     const auto xar_case_k = ttag;
     if (al_equal(xar_case_k, al_sym("br"))) {
       if (al_is_pair(targs) && al_is_pair(al_tail(targs)) && al_is_pair(al_tail(al_tail(targs)))) {
-        const auto cnd = xaire_fast_var(al_head(targs), env);
+        const auto cnd = xaire_map_var(al_head(targs), env);
         if (al_eq(cnd, xaire_missing_operand)) {
           return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
         } else {
           const auto bref = al_if(al_truthy(xaire_b1_true_p(cnd)), [&]() { return al_head(al_tail(targs)); }, [&]() { return al_head(al_tail(al_tail(targs))); });
-          const auto tblk = al_get(al_nth(int64_t{4}, fn), al_head(al_tail(bref)));
+          const auto tblk = al_get(al_at_c<4>(fn), al_head(al_tail(bref)));
           if (al_is_null(tblk)) {
             return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
           } else {
-            const auto [ok, nenv] = xaire_bind_edge_fast(
-              al_nth(int64_t{2}, tblk),
+            const auto [ok, nenv] = xaire_bind_edge_map(
+              al_at_c<2>(tblk),
               al_head(al_tail(al_tail(bref))),
               env,
-              env,
               xaire_st_data(st),
-              al_nth(int64_t{6}, fn)
+              al_at_c<6>(fn)
             );
             if (al_is_null(ok)) {
               return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
             } else {
-              const auto ni = al_nth(int64_t{3}, tblk);
-              return xaire_step_loop_fast(
+              const auto ni = al_at_c<3>(tblk);
+              return xaire_step_map_inst(
                 fn,
                 tblk,
                 ni,
@@ -6106,23 +5539,22 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
         al_eq(al_head(al_head(targs)), al_sym("blk-ref")) &&
         al_is_null(al_map_get_or(env, al_sym("xaire-join-results"), nullptr))) {
         const auto bref = al_head(targs);
-        const auto tblk = al_get(al_nth(int64_t{4}, fn), al_head(al_tail(bref)));
+        const auto tblk = al_get(al_at_c<4>(fn), al_head(al_tail(bref)));
         if (al_is_null(tblk)) {
           return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
         } else {
-          const auto [ok, nenv] = xaire_bind_edge_fast(
-            al_nth(int64_t{2}, tblk),
+          const auto [ok, nenv] = xaire_bind_edge_map(
+            al_at_c<2>(tblk),
             al_head(al_tail(al_tail(bref))),
             env,
-            env,
             xaire_st_data(st),
-            al_nth(int64_t{6}, fn)
+            al_at_c<6>(fn)
           );
           if (al_is_null(ok)) {
             return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
           } else {
-            const auto ni = al_nth(int64_t{3}, tblk);
-            return xaire_step_loop_fast(
+            const auto ni = al_at_c<3>(tblk);
+            return xaire_step_map_inst(
               fn,
               tblk,
               ni,
@@ -6138,67 +5570,893 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       } else {
         return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
       }
-    } else if (al_equal(xar_case_k, al_sym("tailcall")) || al_equal(xar_case_k, al_sym("tailcall.u"))) {
-      if (al_is_null(al_head(al_tail(al_tail(al_tail(term))))) &&
-        al_is_null(xaire_st_kstk(st)) &&
-        al_is_null(xaire_st_astk(st)) &&
-        al_is_pair(targs) &&
-        (!al_is_null(al_head(al_tail(al_head(targs)))))) {
-        const auto callee = al_get(xaire_st_fmap(st), al_head(al_tail(al_head(targs))));
-        if (al_is_null(callee)) {
-          return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
-        } else {
-          const auto eblk = al_get(al_nth(int64_t{4}, callee), al_nth(int64_t{5}, callee));
-          if (!al_is_null(eblk)) {
-            const auto [ok, env2] = xaire_bind_call_fast(
-              al_nth(int64_t{2}, callee),
-              al_nth(int64_t{2}, eblk),
-              al_tail(targs),
-              env,
-              xaire_st_data(st),
-              al_nth(int64_t{6}, fn)
-            );
-            if (al_is_null(ok)) {
-              return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
-            } else {
-              const auto ni = al_nth(int64_t{3}, eblk);
-              const auto st2 = al_if(al_is_null(xaire_st_cur_clo(st)), [&]() { return st; }, [&]() { return al_put(st, int64_t{21}, nullptr); });
-              return xaire_step_loop_fast(
-                callee,
-                eblk,
-                ni,
-                al_len(ni),
-                int64_t{0},
-                env2,
-                al_fx_sub(fuel, int64_t{1}),
-                al_fx_add(cyc, int64_t{1}),
-                st2
-              );
-            }
-          } else {
-            return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
-          }
-        }
-      } else {
-        return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
-      }
     } else {
       return xaire_step_slow_term(term, fn, blk, pc, env, fuel, cyc, st);
     }
   }
 }
 
-/// Unpacked tail-recursive hot step loop keeping `(fn, blk, insts, ninsts, pc, env, fuel, cyc)` in registers:
-/// charges fuel, then steps via `xaire-step-fast-inst` or `xaire-step-fast-term` with zero state-vector copies.
+/// Unpacked tail-recursive hot step loop for large functions (`nregs > 48`) on string-keyed map `env`
+/// with zero `st` copies on fast ops and zero vector copies on slow ops.
 // local
 // effects: (!io !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_loop_fast(XaaeAnyList fn, XaaeAnyList blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_map_inst(std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> insts, int64_t ninsts, int64_t pc, AlMap env, int64_t fuel, int64_t cyc, XaaeState st) {
   if (fuel <= int64_t{0}) {
     return std::make_tuple(al_list(al_sym("trap"), "fuel", "fuel limit exhausted"), xaire_st_tc(st));
-  } else if (pc < ninsts) {
-    return xaire_step_fast_inst(fn, blk, insts, ninsts, pc, env, fuel, cyc, st);
+  } else if (pc >= ninsts) {
+    return xaire_step_map_term(fn, blk, pc, env, fuel, cyc, st);
   } else {
-    return xaire_step_fast_term(fn, blk, pc, env, fuel, cyc, st);
+    const auto inst = al_at(insts, pc);
+    const auto tag = al_head(inst);
+    const auto dsts = al_head(al_tail(inst));
+    const auto args = al_head(al_tail(al_tail(al_tail(inst))));
+    const auto facts = al_head(al_tail(al_tail(al_tail(al_tail(inst)))));
+    if (al_is_pair(dsts) &&
+      al_is_null(al_tail(dsts)) &&
+      (al_is_null(xaire_st_chkf(st)) || al_is_null(facts))) {
+      const auto dnm = al_head(al_head(dsts));
+      if (al_eq(tag, al_sym("h.const"))) {
+        if (al_is_pair(args) && al_is_null(al_tail(args))) {
+          const auto op0 = al_head(args);
+          const auto t0 = al_head(op0);
+          if (al_eq(t0, al_sym("imm-i")) || al_eq(t0, al_sym("imm-f"))) {
+            return xaire_step_map_inst(
+              fn,
+              blk,
+              insts,
+              ninsts,
+              al_fx_add(pc, int64_t{1}),
+              al_put(env, dnm, al_head(al_tail(op0))),
+              al_fx_sub(fuel, int64_t{1}),
+              al_fx_add(cyc, int64_t{1}),
+              st
+            );
+          } else {
+            return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+          }
+        } else {
+          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+        }
+      } else if (al_eq(tag, al_sym("h.null?"))) {
+        if (al_is_pair(args) && al_is_null(al_tail(args))) {
+          const auto v0 = xaire_map_var(al_head(args), env);
+          if ((!(al_eq(v0, xaire_missing_operand))) && (!al_is_pair(v0))) {
+            return xaire_step_map_inst(
+              fn,
+              blk,
+              insts,
+              ninsts,
+              al_fx_add(pc, int64_t{1}),
+              al_put(env, dnm, al_if(al_is_null(v0), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+              al_fx_sub(fuel, int64_t{1}),
+              al_fx_add(cyc, int64_t{1}),
+              st
+            );
+          } else {
+            return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+          }
+        } else {
+          return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+        }
+      } else {
+        return xaire_step_map_binop(
+          tag,
+          dnm,
+          args,
+          inst,
+          fn,
+          blk,
+          insts,
+          ninsts,
+          pc,
+          env,
+          fuel,
+          cyc,
+          st
+        );
+      }
+    } else {
+      return xaire_step_slow_inst(inst, fn, blk, pc, env, fuel, cyc, st);
+    }
+  }
+}
+
+/// Re-enters the `!vec` (`nregs <= 48`) or map (`nregs > 48`) fast step loop from an updated state vector `res`.
+// local
+// effects: (!io !try)
+[[nodiscard]] AlVal xaire_resume_fast(XaaeState res) {
+  const auto nfn = al_at_c<0>(res);
+  const auto nblk = al_at_c<1>(res);
+  const auto env = al_at_c<3>(res);
+  if (al_is_vec(env)) {
+    const auto nfinsts = al_at_c<5>(nblk);
+    return xaire_step_fast_inst(
+      nfn,
+      nblk,
+      nfinsts,
+      al_len(nfinsts),
+      al_at_c<2>(res),
+      xaire_thaw_regs(env),
+      al_at_c<12>(nfn),
+      al_at_c<13>(res),
+      al_at_c<14>(res),
+      res
+    );
+  } else {
+    const auto ni = al_at_c<3>(nblk);
+    return xaire_step_map_inst(
+      nfn,
+      nblk,
+      ni,
+      al_len(ni),
+      al_at_c<2>(res),
+      env,
+      al_at_c<13>(res),
+      al_at_c<14>(res),
+      res
+    );
+  }
+}
+
+/// Cold fallback for instructions that mutate memory, stack, check facts, or take slow/trapping paths.
+// local
+// effects: (!io !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_inst(XaaeAnyList inst, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
+  const auto st1 = xaire_sync_st(st, fn, blk, pc, env, fuel, cyc);
+  const auto [ok, res] = xaire_exec_inst(inst, st1);
+  if (!al_is_null(ok)) {
+    return xaire_resume_fast(res);
+  } else {
+    const auto [ok2, res2] = xaire_unwind_trap(res, st1);
+    if (!al_is_null(ok2)) {
+      return xaire_resume_fast(res2);
+    } else if (al_is_pair(res2) && al_eq(al_head(res2), al_sym("xaire-halt"))) {
+      return std::make_tuple(al_nth(int64_t{1}, res2), al_nth(int64_t{2}, res2));
+    } else {
+      return std::make_tuple(res2, xaire_st_tc(st1));
+    }
+  }
+}
+
+/// Cold fallback for terminators not handled inline by `xaire-step-fast-term`.
+// local
+// effects: (!io !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_slow_term(XaaeAnyList term, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env, int64_t fuel, int64_t cyc, XaaeState st) {
+  const auto st1 = xaire_sync_st(st, fn, blk, pc, env, fuel, cyc);
+  const auto [ok, res] = xaire_exec_term(term, st1);
+  if (!al_is_null(ok)) {
+    return xaire_resume_fast(res);
+  } else {
+    const auto [ok2, res2] = xaire_unwind_trap(res, st1);
+    if (!al_is_null(ok2)) {
+      return xaire_resume_fast(res2);
+    } else if (al_is_pair(res2) && al_eq(al_head(res2), al_sym("xaire-halt"))) {
+      return std::make_tuple(al_nth(int64_t{1}, res2), al_nth(int64_t{2}, res2));
+    } else {
+      return std::make_tuple(res2, xaire_st_tc(st1));
+    }
+  }
+}
+
+/// Fast-path 64-bit AIR-L integer ALU and comparison step writing in place into `!vec` `regs`.
+// local
+// effects: (!io !try)
+// !unique: regs: (!vec any)
+[[nodiscard]] AlVal xaire_step_fast_l_inst(std::vector<AlVal> fi, std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> finsts, int64_t ninsts, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st) {
+  const auto fop = al_at_c<0>(fi);
+  const auto dsl = al_at_c<1>(fi);
+  const auto o0 = al_at_c<2>(fi);
+  const auto o1 = al_at_c<3>(fi);
+  const auto v0 = al_if(al_truthy(fixnump(o0)), [&]() { return al_at(regs, o0); }, [&]() { return o0; });
+  const auto v1 = al_if(al_truthy(fixnump(o1)), [&]() { return al_at(regs, o1); }, [&]() { return o1; });
+  if (al_is_pair(v0) &&
+    al_eq(al_head(v0), al_sym("xaire-i64")) &&
+    al_is_pair(v1) &&
+    al_eq(al_head(v1), al_sym("xaire-i64"))) {
+    const auto ia = al_head(al_tail(v0));
+    const auto ib = al_head(al_tail(v1));
+    if (fop <= int64_t{30}) {
+      const auto r = [&]() -> AlVal {
+        const auto xar_case_k = fop;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{28}:
+            {
+              return xaire_mk_i64((ia + ib));
+            }
+            case int64_t{29}:
+            {
+              return xaire_mk_i64((ia - ib));
+            }
+            default: break;
+          }
+        }
+        return xaire_mk_i64((ia * ib));
+      }();
+      return xaire_step_fast_inst(
+        fn,
+        blk,
+        finsts,
+        ninsts,
+        al_fx_add(pc, int64_t{1}),
+        al_put(regs, dsl, r),
+        blks,
+        al_fx_sub(fuel, int64_t{1}),
+        al_fx_add(cyc, int64_t{1}),
+        st
+      );
+    } else {
+      const auto b = [&]() -> AlVal {
+        const auto xar_case_k = fop;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{31}:
+            {
+              return (ia == ib);
+            }
+            case int64_t{32}:
+            {
+              return (!(ia == ib));
+            }
+            case int64_t{33}:
+            {
+              return (ia < ib);
+            }
+            case int64_t{34}:
+            {
+              return (ia <= ib);
+            }
+            case int64_t{35}:
+            {
+              return (ia > ib);
+            }
+            default: break;
+          }
+        }
+        return (ia >= ib);
+      }();
+      return xaire_step_fast_inst(
+        fn,
+        blk,
+        finsts,
+        ninsts,
+        al_fx_add(pc, int64_t{1}),
+        al_put(regs, dsl, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+        blks,
+        al_fx_sub(fuel, int64_t{1}),
+        al_fx_add(cyc, int64_t{1}),
+        st
+      );
+    }
+  } else {
+    return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+  }
+}
+
+/// Self-tail-recursive hot instruction loop: charges fuel and executes pre-compiled dense opcodes in place on `!vec` `regs`.
+// local
+// effects: (!io !try)
+// !unique: regs: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_step_fast_inst(std::vector<AlVal> fn, std::vector<AlVal> blk, std::vector<AlVal> finsts, int64_t ninsts, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st) {
+  if (fuel <= int64_t{0}) {
+    return std::make_tuple(al_list(al_sym("trap"), "fuel", "fuel limit exhausted"), xaire_st_tc(st));
+  } else if (pc >= ninsts) {
+    return xaire_step_fast_term(fn, blk, pc, regs, blks, fuel, cyc, st);
+  } else {
+    const auto fi = al_at(finsts, pc);
+    if (al_is_null(fi)) {
+      return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+    } else {
+      const auto fop = al_at_c<0>(fi);
+      if (fop >= int64_t{28}) {
+        return xaire_step_fast_l_inst(fi, fn, blk, finsts, ninsts, pc, regs, blks, fuel, cyc, st);
+      } else {
+        const auto dsl = al_at_c<1>(fi);
+        const auto a0 = al_at_c<2>(fi);
+        const auto a1 = al_at_c<3>(fi);
+        const auto xar_case_k = fop;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{1}:
+            {
+              return xaire_step_fast_inst(
+                fn,
+                blk,
+                finsts,
+                ninsts,
+                al_fx_add(pc, int64_t{1}),
+                al_put(regs, dsl, a0),
+                blks,
+                al_fx_sub(fuel, int64_t{1}),
+                al_fx_add(cyc, int64_t{1}),
+                st
+              );
+            }
+            case int64_t{2}:
+            case int64_t{3}:
+            case int64_t{4}:
+            case int64_t{5}:
+            case int64_t{6}:
+            {
+              const auto v0 = al_at(regs, a0);
+              const auto v1 = al_at(regs, a1);
+              if (al_is_int(v0) && al_is_int(v1) && ((fop < int64_t{5}) || (!(v1 == int64_t{0})))) {
+                const auto r = [&]() -> AlVal {
+                  const auto xar_case_k_2 = fop;
+                  if (al_is_int(xar_case_k_2)) {
+                    switch (al_int(xar_case_k_2)) {
+                      case int64_t{2}:
+                      {
+                        return (v0 + v1);
+                      }
+                      case int64_t{3}:
+                      {
+                        return (v0 - v1);
+                      }
+                      case int64_t{4}:
+                      {
+                        return (v0 * v1);
+                      }
+                      case int64_t{5}:
+                      {
+                        return al_div(v0, v1);
+                      }
+                      default: break;
+                    }
+                  }
+                  return al_mod(v0, v1);
+                }();
+                if (al_is_null(xaire_st_astk(st)) || al_truthy(xaire_fixnum_p(r))) {
+                  return xaire_step_fast_inst(
+                    fn,
+                    blk,
+                    finsts,
+                    ninsts,
+                    al_fx_add(pc, int64_t{1}),
+                    al_put(regs, dsl, r),
+                    blks,
+                    al_fx_sub(fuel, int64_t{1}),
+                    al_fx_add(cyc, int64_t{1}),
+                    st
+                  );
+                } else {
+                  return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+                }
+              } else {
+                return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+              }
+            }
+            case int64_t{7}:
+            case int64_t{8}:
+            case int64_t{9}:
+            case int64_t{10}:
+            case int64_t{11}:
+            {
+              const auto v0 = al_at(regs, a0);
+              const auto v1 = al_at(regs, a1);
+              if (al_is_int(v0) && al_is_int(v1)) {
+                const auto b = [&]() -> AlVal {
+                  const auto xar_case_k_2 = fop;
+                  if (al_is_int(xar_case_k_2)) {
+                    switch (al_int(xar_case_k_2)) {
+                      case int64_t{7}:
+                      {
+                        return (v0 < v1);
+                      }
+                      case int64_t{8}:
+                      {
+                        return (v0 <= v1);
+                      }
+                      case int64_t{9}:
+                      {
+                        return (v0 > v1);
+                      }
+                      case int64_t{10}:
+                      {
+                        return (v0 >= v1);
+                      }
+                      default: break;
+                    }
+                  }
+                  return (v0 == v1);
+                }();
+                return xaire_step_fast_inst(
+                  fn,
+                  blk,
+                  finsts,
+                  ninsts,
+                  al_fx_add(pc, int64_t{1}),
+                  al_put(regs, dsl, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+                  blks,
+                  al_fx_sub(fuel, int64_t{1}),
+                  al_fx_add(cyc, int64_t{1}),
+                  st
+                );
+              } else {
+                return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+              }
+            }
+            case int64_t{12}:
+            case int64_t{13}:
+            case int64_t{14}:
+            case int64_t{15}:
+            case int64_t{16}:
+            case int64_t{17}:
+            case int64_t{18}:
+            case int64_t{19}:
+            {
+              const auto v0 = al_at(regs, a0);
+              const auto v1 = al_at(regs, a1);
+              if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
+                const auto r = [&]() -> AlVal {
+                  const auto xar_case_k_2 = fop;
+                  if (al_is_int(xar_case_k_2)) {
+                    switch (al_int(xar_case_k_2)) {
+                      case int64_t{12}:
+                      {
+                        return al_fx_add(v0, v1);
+                      }
+                      case int64_t{13}:
+                      {
+                        return al_fx_sub(v0, v1);
+                      }
+                      case int64_t{14}:
+                      {
+                        return al_fx_mul(v0, v1);
+                      }
+                      case int64_t{15}:
+                      {
+                        return (v0 & v1);
+                      }
+                      case int64_t{16}:
+                      {
+                        return (v0 | v1);
+                      }
+                      case int64_t{17}:
+                      {
+                        return (v0 ^ v1);
+                      }
+                      case int64_t{18}:
+                      {
+                        return al_shl(v0, (v1 & int64_t{63}));
+                      }
+                      default: break;
+                    }
+                  }
+                  return al_shr(v0, (v1 & int64_t{63}));
+                }();
+                return xaire_step_fast_inst(
+                  fn,
+                  blk,
+                  finsts,
+                  ninsts,
+                  al_fx_add(pc, int64_t{1}),
+                  al_put(regs, dsl, r),
+                  blks,
+                  al_fx_sub(fuel, int64_t{1}),
+                  al_fx_add(cyc, int64_t{1}),
+                  st
+                );
+              } else {
+                return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+              }
+            }
+            case int64_t{20}:
+            case int64_t{21}:
+            case int64_t{22}:
+            case int64_t{23}:
+            case int64_t{24}:
+            {
+              const auto v0 = al_at(regs, a0);
+              const auto v1 = al_at(regs, a1);
+              if (al_truthy(xaire_fixnum_p(v0)) && al_truthy(xaire_fixnum_p(v1))) {
+                const auto b = [&]() -> AlVal {
+                  const auto xar_case_k_2 = fop;
+                  if (al_is_int(xar_case_k_2)) {
+                    switch (al_int(xar_case_k_2)) {
+                      case int64_t{20}:
+                      {
+                        return (v0 == v1);
+                      }
+                      case int64_t{21}:
+                      {
+                        return (v0 < v1);
+                      }
+                      case int64_t{22}:
+                      {
+                        return (v0 <= v1);
+                      }
+                      case int64_t{23}:
+                      {
+                        return (v0 > v1);
+                      }
+                      default: break;
+                    }
+                  }
+                  return (v0 >= v1);
+                }();
+                return xaire_step_fast_inst(
+                  fn,
+                  blk,
+                  finsts,
+                  ninsts,
+                  al_fx_add(pc, int64_t{1}),
+                  al_put(regs, dsl, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+                  blks,
+                  al_fx_sub(fuel, int64_t{1}),
+                  al_fx_add(cyc, int64_t{1}),
+                  st
+                );
+              } else {
+                return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+              }
+            }
+            case int64_t{25}:
+            case int64_t{26}:
+            {
+              const auto v0 = al_at(regs, a0);
+              const auto v1 = al_at(regs, a1);
+              if ((!(al_eq(v0, xaire_missing_operand))) &&
+                (!(al_eq(v1, xaire_missing_operand))) &&
+                (!al_is_pair(v0)) &&
+                (!al_is_pair(v1))) {
+                const auto b = ((fop == int64_t{25}) ? al_eq(v0, v1) : (!(al_eq(v0, v1))));
+                return xaire_step_fast_inst(
+                  fn,
+                  blk,
+                  finsts,
+                  ninsts,
+                  al_fx_add(pc, int64_t{1}),
+                  al_put(regs, dsl, al_if(al_truthy(b), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+                  blks,
+                  al_fx_sub(fuel, int64_t{1}),
+                  al_fx_add(cyc, int64_t{1}),
+                  st
+                );
+              } else {
+                return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+              }
+            }
+            default: break;
+          }
+        }
+        const auto v0 = al_at(regs, a0);
+        if ((!(al_eq(v0, xaire_missing_operand))) && (!al_is_pair(v0))) {
+          return xaire_step_fast_inst(
+            fn,
+            blk,
+            finsts,
+            ninsts,
+            al_fx_add(pc, int64_t{1}),
+            al_put(regs, dsl, al_if(al_is_null(v0), [&]() { return sexp(al_sym("xaire-b1"), true); }, [&]() { return sexp(al_sym("xaire-b1"), nullptr); })),
+            blks,
+            al_fx_sub(fuel, int64_t{1}),
+            al_fx_add(cyc, int64_t{1}),
+            st
+          );
+        } else {
+          return xaire_step_slow_inst(al_at(al_at_c<3>(blk), pc), fn, blk, pc, regs, fuel, cyc, st);
+        }
+      }
+    }
+  }
+}
+
+/// Transfers control along a pre-resolved `br`/`jump` edge, binding 0..3 edge parameters in parallel on `!vec` `regs`.
+// local
+// effects: (!io !try)
+// !unique: regs: (!vec any)
+[[nodiscard]] AlVal xaire_step_fast_edge(std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st, int64_t bid, std::vector<AlVal> ps, std::vector<AlVal> as) {
+  const auto np = al_len(ps);
+  const auto tblk = al_at(blks, bid);
+  const auto xar_case_k = np;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{0}:
+      {
+        const auto nf = al_at_c<5>(tblk);
+        return xaire_step_fast_inst(
+          fn,
+          tblk,
+          nf,
+          al_len(nf),
+          int64_t{0},
+          regs,
+          blks,
+          al_fx_sub(fuel, int64_t{1}),
+          al_fx_add(cyc, int64_t{1}),
+          st
+        );
+      }
+      case int64_t{1}:
+      {
+        const auto v0 = al_at(regs, al_at_c<0>(as));
+        if (al_eq(v0, xaire_missing_operand)) {
+          return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+        } else {
+          const auto nf = al_at_c<5>(tblk);
+          return xaire_step_fast_inst(
+            fn,
+            tblk,
+            nf,
+            al_len(nf),
+            int64_t{0},
+            al_put(regs, al_at_c<0>(ps), v0),
+            blks,
+            al_fx_sub(fuel, int64_t{1}),
+            al_fx_add(cyc, int64_t{1}),
+            st
+          );
+        }
+      }
+      case int64_t{2}:
+      {
+        const auto v0 = al_at(regs, al_at_c<0>(as));
+        const auto v1 = al_at(regs, al_at_c<1>(as));
+        if (al_eq(v0, xaire_missing_operand) || al_eq(v1, xaire_missing_operand)) {
+          return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+        } else {
+          const auto nf = al_at_c<5>(tblk);
+          return xaire_step_fast_inst(
+            fn,
+            tblk,
+            nf,
+            al_len(nf),
+            int64_t{0},
+            al_put(al_put(regs, al_at_c<0>(ps), v0), al_at_c<1>(ps), v1),
+            blks,
+            al_fx_sub(fuel, int64_t{1}),
+            al_fx_add(cyc, int64_t{1}),
+            st
+          );
+        }
+      }
+      default: break;
+    }
+  }
+  const auto v0 = al_at(regs, al_at_c<0>(as));
+  const auto v1 = al_at(regs, al_at_c<1>(as));
+  const auto v2 = al_at(regs, al_at_c<2>(as));
+  if (al_eq(v0, xaire_missing_operand) ||
+    al_eq(v1, xaire_missing_operand) ||
+    al_eq(v2, xaire_missing_operand)) {
+    return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+  } else {
+    const auto nf = al_at_c<5>(tblk);
+    return xaire_step_fast_inst(
+      fn,
+      tblk,
+      nf,
+      al_len(nf),
+      int64_t{0},
+      al_put(al_put(al_put(regs, al_at_c<0>(ps), v0), al_at_c<1>(ps), v1), al_at_c<2>(ps), v2),
+      blks,
+      al_fx_sub(fuel, int64_t{1}),
+      al_fx_add(cyc, int64_t{1}),
+      st
+    );
+  }
+}
+
+/// Binds 0..3 tail-call arguments into callee's fresh or reused register file `!vec` for both func and entry params.
+// local
+// !unique: r0: (!vec any), -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_write_tcall_regs(std::vector<AlVal> r0, std::vector<AlVal> fps, std::vector<AlVal> eps, int64_t na, AlVal v0, AlVal v1, AlVal v2) {
+  const auto xar_case_k = na;
+  switch (al_int(xar_case_k)) {
+    case int64_t{0}:
+    {
+      return r0;
+    }
+    case int64_t{1}:
+    {
+      const auto f0 = al_at_c<0>(fps);
+      const auto e0 = al_at_c<0>(eps);
+      if (f0 == e0) {
+        return al_put(r0, f0, v0);
+      } else {
+        return al_put(al_put(r0, f0, v0), e0, v0);
+      }
+    }
+    case int64_t{2}:
+    {
+      const auto f0 = al_at_c<0>(fps);
+      const auto f1 = al_at_c<1>(fps);
+      const auto e0 = al_at_c<0>(eps);
+      const auto e1 = al_at_c<1>(eps);
+      const std::vector<AlVal> r1 = al_put(al_put(r0, f0, v0), f1, v1); // !unique
+      const std::vector<AlVal> r2 = al_if((f0 == e0), [&]() { return r1; }, [&]() { return al_put(r1, e0, v0); }); // !unique
+      if (f1 == e1) {
+        return r2;
+      } else {
+        return al_put(r2, e1, v1);
+      }
+    }
+    default: {
+      const auto f0 = al_at_c<0>(fps);
+      const auto f1 = al_at_c<1>(fps);
+      const auto f2 = al_at_c<2>(fps);
+      const auto e0 = al_at_c<0>(eps);
+      const auto e1 = al_at_c<1>(eps);
+      const auto e2 = al_at_c<2>(eps);
+      const std::vector<AlVal> r1 = al_put(al_put(al_put(r0, f0, v0), f1, v1), f2, v2); // !unique
+      const std::vector<AlVal> r2 = al_if((f0 == e0), [&]() { return r1; }, [&]() { return al_put(r1, e0, v0); }); // !unique
+      const std::vector<AlVal> r3 = al_if((f1 == e1), [&]() { return r2; }, [&]() { return al_put(r2, e1, v1); }); // !unique
+      if (f2 == e2) {
+        return r3;
+      } else {
+        return al_put(r3, e2, v2);
+      }
+    }
+  }
+}
+
+/// Executes a pre-compiled `tailcall`/`tailcall.u` with zero-allocation `!vec` reuse on self-tailcalls.
+// local
+// effects: (!io !try)
+// !unique: regs: (!vec any)
+[[nodiscard]] AlVal xaire_step_fast_tcall(std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, std::vector<AlVal> regs, int64_t fuel, int64_t cyc, XaaeState st, bool self_p, std::string cname, std::vector<AlVal> as) {
+  if ((!al_is_null(xaire_st_kstk(st))) || (!al_is_null(xaire_st_astk(st)))) {
+    return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+  } else {
+    const auto callee0 = al_if(self_p, [&]() { return fn; }, [&]() { return al_get(xaire_st_fmap(st), cname); });
+    if (al_is_null(callee0)) {
+      return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+    } else {
+      const auto [callee, fmap1] = [&]() -> std::tuple<AlVal, AlVal> {
+        if (self_p) {
+          return std::make_tuple(fn, xaire_st_fmap(st));
+        } else {
+          return xaire_ensure_fn(callee0, xaire_st_fmap(st));
+        }
+      }();
+      const auto st_m = al_if(al_eq(fmap1, xaire_st_fmap(st)), [&]() { return st; }, [&]() { return al_put(st, int64_t{16}, fmap1); });
+      if ((!self_p) && (al_at_c<9>(callee) == int64_t{0})) {
+        return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st_m);
+      } else {
+        const auto eblk = al_at_c<8>(callee);
+        const auto fps = al_at_c<11>(callee);
+        const auto eps = al_at_c<7>(eblk);
+        const auto na = al_len(as);
+        if ((!(na == al_len(fps))) || (!(na == al_len(eps)))) {
+          return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st_m);
+        } else {
+          const auto v0 = al_if((na >= int64_t{1}), [&]() { return al_at(regs, al_at_c<0>(as)); }, [&]() { return nullptr; });
+          const auto v1 = al_if((na >= int64_t{2}), [&]() { return al_at(regs, al_at_c<1>(as)); }, [&]() { return nullptr; });
+          const auto v2 = al_if((na >= int64_t{3}), [&]() { return al_at(regs, al_at_c<2>(as)); }, [&]() { return nullptr; });
+          const auto miss = (((na >= int64_t{1}) && al_eq(v0, xaire_missing_operand)) ||
+            ((na >= int64_t{2}) && al_eq(v1, xaire_missing_operand)) ||
+            ((na >= int64_t{3}) && al_eq(v2, xaire_missing_operand)));
+          if (al_truthy(miss)) {
+            return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st_m);
+          } else {
+            const auto nf = al_at_c<5>(eblk);
+            const auto st2 = al_if(al_is_null(xaire_st_cur_clo(st_m)), [&]() { return st_m; }, [&]() { return al_put(st_m, int64_t{21}, nullptr); });
+            const std::vector<AlVal> r2 = xaire_write_tcall_regs(
+              al_if(self_p, [&]() { return xaire_clear_regs(regs, al_at_c<9>(callee)); }, [&]() { return xaire_new_regs_mut(al_at_c<9>(callee), al_at_c<10>(callee)); }),
+              fps,
+              eps,
+              na,
+              v0,
+              v1,
+              v2
+            ); // !unique
+            return xaire_step_fast_inst(
+              callee,
+              eblk,
+              nf,
+              al_len(nf),
+              int64_t{0},
+              r2,
+              al_at_c<12>(callee),
+              al_fx_sub(fuel, int64_t{1}),
+              al_fx_add(cyc, int64_t{1}),
+              st2
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Fast-path terminator step: follows pre-compiled `br`, `jump` and `tailcall*` edges directly via block IDs.
+// local
+// effects: (!io !try)
+// !unique: regs: (!vec any)
+[[nodiscard]] AlVal xaire_step_fast_term(std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, std::vector<AlVal> regs, std::vector<AlVal> blks, int64_t fuel, int64_t cyc, XaaeState st) {
+  const auto ft = al_at_c<6>(blk);
+  if (al_is_null(ft) || (!al_is_null(xaire_st_chkf(st)))) {
+    return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+  } else {
+    const auto xar_case_k = al_at_c<0>(ft);
+    if (al_is_int(xar_case_k)) {
+      switch (al_int(xar_case_k)) {
+        case int64_t{1}:
+        {
+          const auto cnd = al_at(regs, al_at_c<1>(ft));
+          if (al_eq(cnd, xaire_missing_operand)) {
+            return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+          } else if (al_truthy(xaire_b1_true_p(cnd))) {
+            return xaire_step_fast_edge(
+              fn,
+              blk,
+              pc,
+              regs,
+              blks,
+              fuel,
+              cyc,
+              st,
+              al_at_c<2>(ft),
+              al_at_c<3>(ft),
+              al_at_c<4>(ft)
+            );
+          } else {
+            return xaire_step_fast_edge(
+              fn,
+              blk,
+              pc,
+              regs,
+              blks,
+              fuel,
+              cyc,
+              st,
+              al_at_c<5>(ft),
+              al_at_c<6>(ft),
+              al_at_c<7>(ft)
+            );
+          }
+        }
+        case int64_t{2}:
+        {
+          if (al_is_null(al_at_c<0>(regs))) {
+            return xaire_step_fast_edge(
+              fn,
+              blk,
+              pc,
+              regs,
+              blks,
+              fuel,
+              cyc,
+              st,
+              al_at_c<1>(ft),
+              al_at_c<2>(ft),
+              al_at_c<3>(ft)
+            );
+          } else {
+            return xaire_step_slow_term(al_at_c<4>(blk), fn, blk, pc, regs, fuel, cyc, st);
+          }
+        }
+        case int64_t{4}:
+        {
+          return xaire_step_fast_tcall(
+            fn,
+            blk,
+            pc,
+            regs,
+            fuel,
+            cyc,
+            st,
+            true,
+            al_at_c<1>(ft),
+            al_at_c<2>(ft)
+          );
+        }
+        default: break;
+      }
+    }
+    return xaire_step_fast_tcall(
+      fn,
+      blk,
+      pc,
+      regs,
+      fuel,
+      cyc,
+      st,
+      false,
+      al_at_c<1>(ft),
+      al_at_c<2>(ft)
+    );
   }
 }
 
@@ -6206,20 +6464,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 // local
 // effects: (!io !try)
 [[nodiscard]] AlVal xaire_step_loop(XaaeState st) {
-  const auto fn = xaire_st_fn(st);
-  const auto blk = xaire_st_blk(st);
-  const auto insts = al_nth(int64_t{3}, blk);
-  return xaire_step_loop_fast(
-    fn,
-    blk,
-    insts,
-    al_len(insts),
-    xaire_st_pc(st),
-    xaire_st_env(st),
-    xaire_st_fuel(st),
-    xaire_st_cyc(st),
-    st
-  );
+  return xaire_resume_fast(st);
 }
 
 /// Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
@@ -6352,28 +6597,36 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
       return al_list_head_or(forder, "xa_main");
     }
   }();
-  const auto entry_fn = al_get(fmap, fname);
-  if (al_is_null(entry_fn)) {
+  const auto entry_fn0 = al_get(fmap, fname);
+  if (al_is_null(entry_fn0)) {
     return std::make_tuple(al_list(al_sym("trap"), "user", al_cat("function not found: ", fname)), "");
   } else {
+    const auto [entry_fn, fmap1] = xaire_ensure_fn(entry_fn0, fmap);
     const auto [mdata, mem] = xaire_materialize_raw_data_loop(
       al_map_keys(mdata0),
       mdata0,
       AlMap{},
       int64_t{134217728}
     );
-    const auto fparams = al_nth(int64_t{2}, entry_fn);
+    const auto fparams = al_at_c<2>(entry_fn);
     const auto cargs = xaire_coerce_cli_args(cli_args, fparams, nullptr);
-    const auto bmap = al_nth(int64_t{4}, entry_fn);
-    const auto eblk = al_get(bmap, al_nth(int64_t{5}, entry_fn));
+    const auto eblk = al_at_c<8>(entry_fn);
     const auto tc0 = xaire_tc_init();
     const auto tc = al_if(capture_io, [&]() { return al_put(tc0, int64_t{-3}, al_cons(al_sym("capture"), nullptr)); }, [&]() { return tc0; });
-    const auto [ok, env1] = xaire_bind_params_loop(fparams, cargs, AlMap{}, check_facts, AlMap{}, mem, fname);
+    const auto [ok, env1] = xaire_bind_params_loop(
+      fparams,
+      cargs,
+      xaire_new_regs(al_at_c<9>(entry_fn), al_at_c<10>(entry_fn)),
+      check_facts,
+      AlMap{},
+      mem,
+      fname
+    );
     if (al_is_null(ok)) {
       return std::make_tuple(env1, "");
     } else {
       const auto [ok2, env2] = xaire_bind_params_loop(
-        al_nth(int64_t{2}, eblk),
+        al_at_c<2>(eblk),
         cargs,
         env1,
         check_facts,
@@ -6402,7 +6655,7 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             fuel,
             int64_t{0},
             mdata,
-            fmap,
+            fmap1,
             check_facts,
             int64_t{1},
             int64_t{0},
@@ -6410,12 +6663,12 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
             nullptr,
           }
         );
-        const auto erets = al_nth(int64_t{3}, entry_fn);
+        const auto erets = al_at_c<3>(entry_fn);
         const auto en = xaire_list_len(erets);
         const auto fres = [&]() -> AlVal {
           if (al_is_pair(res) &&
             al_eq(al_head(res), al_sym("done")) &&
-            (!(xaire_var_results_p(al_nth(int64_t{7}, entry_fn)))) &&
+            (!xaire_var_results_p(al_at_c<7>(entry_fn))) &&
             (en >= int64_t{1}) &&
             (xaire_list_len(al_tail(res)) < en)) {
             return al_cons(al_sym("done"), xaire_fit_mv_vals(al_tail(res), en, nullptr));

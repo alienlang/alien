@@ -9,10 +9,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -22,12 +22,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -537,7 +537,10 @@ def xav_air_parse_blocks_loop(forms: Any, bid: int, blks: list[Any], b2i: XaiStr
         return (None, None, None, None, None, (fn_name + ": malformed block list (dotted tail)"))
     else:
         f = head(forms)
-        if (not (pairp(f) and al_equal(xav_air_id(head(f)), "block") and (xav_list_len(f) >= 3))):
+        if (not (pairp(f) and
+            al_equal(xav_air_id(head(f)), "block") and
+            pairp(tail(f)) and
+            pairp(tail(tail(f))))):
             return (None, None, None, None, None, (fn_name + ": expected (block <name> (<params>...) ...)"))
         else:
             bname = xav_air_id(nth(1, f))
@@ -1920,6 +1923,31 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "u8-vec-set-u56",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
+        "u64",
+        "u64->i64",
+        "u64-not",
+        "u64-bswap",
+        "u64+",
+        "u64-",
+        "u64*",
+        "u64-mulhi",
+        "u64-div",
+        "u64-rem",
+        "u64-add-carry",
+        "u64-sub-borrow",
+        "u64-and",
+        "u64-or",
+        "u64-xor",
+        "u64-shl",
+        "u64-shr",
+        "u64-sar",
+        "u64-rotl",
+        "u64-rotr",
+        "u64=",
+        "u64<",
+        "u64<=",
+        "u64>",
+        "u64>=",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",
@@ -3832,7 +3860,13 @@ def xav_air_items_privileged_p(items) -> bool:
 
 # Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 def xav_air_verify_fn_form(fform, fn_eff_map: XaiStrSet, menv: list[Any]):
-    if (not (pairp(fform) and al_equal(xav_air_id(head(fform)), "func") and (xav_list_len(fform) >= 6))):
+    if (not (pairp(fform) and
+        al_equal(xav_air_id(head(fform)), "func") and
+        pairp(tail(fform)) and
+        pairp(tail(tail(fform))) and
+        pairp(tail(tail(tail(fform)))) and
+        pairp(tail(tail(tail(tail(fform))))) and
+        pairp(tail(tail(tail(tail(tail(fform)))))))):
         return (None, "malformed (func ...) form")
     else:
         fn_name = xav_air_id(nth(1, fform))
@@ -3913,15 +3947,19 @@ def xav_air_verify_fn_form(fform, fn_eff_map: XaiStrSet, menv: list[Any]):
                                 elif (not (ty_err is None)):
                                     return (None, ty_err)
                                 else:
-                                    blk_m = xav_air_index_blks_m(blks, {})
-                                    e_defd = xav_air_p1_add_param_ptrs(fparams, {})
-                                    in0 = map_put({}, 0, [e_defd, {}, {}])
-                                    p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(val_ty))
-                                    p1_err = xav_air_p1_wl_loop([0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps)
-                                    if (not (p1_err is None)):
-                                        return (None, p1_err)
-                                    else:
+                                    nptrs = xav_air_count_ptr_vals(val_ty)
+                                    if al_num_eq(nptrs, 0):
                                         return (True, "OK")
+                                    else:
+                                        blk_m = xav_air_index_blks_m(blks, {})
+                                        e_defd = xav_air_p1_add_param_ptrs(fparams, {})
+                                        in0 = map_put({}, 0, [e_defd, {}, {}])
+                                        p1_steps = xav_air_p1_step_bound(xav_list_len(blks), nptrs)
+                                        p1_err = xav_air_p1_wl_loop([0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps)
+                                        if (not (p1_err is None)):
+                                            return (None, p1_err)
+                                        else:
+                                            return (True, "OK")
 
 # Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 def xav_air_p1_add_param_ptrs_all(ps: XaiStrPairList, m: XaiStrSet) -> XaiStrSet:

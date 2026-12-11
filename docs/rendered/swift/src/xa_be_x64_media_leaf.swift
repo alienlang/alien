@@ -1180,7 +1180,7 @@ func xaX64R4MediaLeafIr(_ fname: Any?) -> Any? {
     } else if fname == "rt_r4_resample_v16_hw" {
         return xaR4xResampleV16Ir()
     } else {
-        return nil
+        return xaX64R5MediaLeafIr(fname)
     }
 }
 

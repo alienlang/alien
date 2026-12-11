@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_ind_same_forms_p/2, xaf_indent_normalize/1, xaf_format_source/2]).
 
@@ -786,53 +786,150 @@ xaf_raw_skip_ws(Src, I, N) ->
         end
     end.
 
-%% Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
+%% Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`.
 % local
-% -spec xaf_raw_skip_balanced(string(), integer(), integer(), integer()) -> any().
-xaf_raw_skip_balanced(Src, I, N, Depth) ->
-    P = xaf_raw_skip_ws(Src, I, N),
-    case (P >= N) of
+% -spec xaf_raw_skip_balanced_lim(string(), integer(), integer(), integer(), integer()) -> any().
+xaf_raw_skip_balanced_lim(Src, I, N, Limit, Depth) ->
+    case (I >= N) of
         true -> {values, nil, N};
         false ->
-            C = al_at(Src, P),
-            case (C =:= 41) of
-                true -> case (Depth =< 1) of
-                    true -> {values, true, al_wrap((P + 1))};
-                    false -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, al_wrap((Depth - 1)))
-                end;
-                false -> case (C =:= 40) of
-                    true -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, al_wrap((Depth + 1)));
-                    false -> case ((C =:= 35) andalso (al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 40)) of
-                        true -> xaf_raw_skip_balanced(Src, al_wrap((P + 2)), N, al_wrap((Depth + 1)));
-                        false -> case ((C =:= 34) orelse (C =:= 124)) of
-                            true -> {values, Ok, EndPos, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, C, 0),
-                            case (Ok =:= nil orelse Ok =:= []) of
-                                true -> {values, nil, N};
-                                false -> xaf_raw_skip_balanced(Src, EndPos, N, Depth)
-                            end;
-                            false -> case ((C =:= 39) orelse (C =:= 96)) of
-                                true -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, Depth);
-                                false -> case (C =:= 44) of
-                                    true -> Step = case ((al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 64)) of
-                                        true -> 2;
-                                        false -> 1
-                                    end,
-                                    xaf_raw_skip_balanced(Src, al_wrap((P + Step)), N, Depth);
-                                    false -> End = bytes_scan_atom(Src, P),
-                                    xaf_raw_skip_balanced(
-                                        Src,
-                                        case (End =< P) of
-                                            true -> al_wrap((P + 1));
-                                            false -> End
-                                        end,
-                                        N,
-                                        Depth
-                                    )
+            C0 = al_at(Src, I),
+            P = case ((C0 =:= 41) orelse (C0 =:= 40)) of
+                true -> I;
+                false -> case (C0 =:= 32) of
+                    true -> J = al_wrap((I + 1)),
+                    case ((J < N) andalso
+                        al_truthy(begin
+                            C1 = al_at(Src, J),
+                            ((C1 > 32) andalso (not (C1 =:= 59)))
+                        end)) of
+                        true -> J;
+                        false -> xaf_raw_skip_ws(Src, J, N)
+                    end;
+                    false -> case ((C0 > 32) andalso (not (C0 =:= 59))) of
+                        true -> I;
+                        false -> xaf_raw_skip_ws(Src, I, N)
+                    end
+                end
+            end,
+            case (P >= N) of
+                true -> {values, nil, N};
+                false -> case (P > Limit) of
+                    true -> {values, fb, P};
+                    false -> C = al_at(Src, P),
+                    case (C =:= 41) of
+                        true -> case (Depth =< 1) of
+                            true -> {values, true, al_wrap((P + 1))};
+                            false -> xaf_raw_skip_balanced_lim(Src, al_wrap((P + 1)), N, Limit, al_wrap((Depth - 1)))
+                        end;
+                        false -> case (C =:= 40) of
+                            true -> xaf_raw_skip_balanced_lim(Src, al_wrap((P + 1)), N, Limit, al_wrap((Depth + 1)));
+                            false -> case ((C =:= 35) andalso (al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 40)) of
+                                true -> xaf_raw_skip_balanced_lim(Src, al_wrap((P + 2)), N, Limit, al_wrap((Depth + 1)));
+                                false -> case ((C =:= 34) orelse (C =:= 124)) of
+                                    true -> {values, Ok, EndPos, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, C, -1),
+                                    case (Ok =:= nil orelse Ok =:= []) of
+                                        true -> {values, nil, N};
+                                        false -> xaf_raw_skip_balanced_lim(Src, EndPos, N, Limit, Depth)
+                                    end;
+                                    false -> case ((C =:= 39) orelse (C =:= 96)) of
+                                        true -> xaf_raw_skip_balanced_lim(Src, al_wrap((P + 1)), N, Limit, Depth);
+                                        false -> case (C =:= 44) of
+                                            true -> Step = case ((al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 64)) of
+                                                true -> 2;
+                                                false -> 1
+                                            end,
+                                            xaf_raw_skip_balanced_lim(Src, al_wrap((P + Step)), N, Limit, Depth);
+                                            false -> End = bytes_scan_atom(Src, P),
+                                            xaf_raw_skip_balanced_lim(
+                                                Src,
+                                                case (End =< P) of
+                                                    true -> al_wrap((P + 1));
+                                                    false -> End
+                                                end,
+                                                N,
+                                                Limit,
+                                                Depth
+                                            )
+                                        end
+                                    end
                                 end
                             end
                         end
                     end
                 end
+            end
+    end.
+
+%% Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
+% local
+% -spec xaf_raw_skip_balanced(string(), integer(), integer(), integer()) -> any().
+xaf_raw_skip_balanced(Src, I, N, Depth) ->
+    case (I >= N) of
+        true -> {values, nil, N};
+        false ->
+            C0 = al_at(Src, I),
+            P = case ((C0 =:= 41) orelse (C0 =:= 40)) of
+                true -> I;
+                false -> case (C0 =:= 32) of
+                    true -> J = al_wrap((I + 1)),
+                    case ((J < N) andalso
+                        al_truthy(begin
+                            C1 = al_at(Src, J),
+                            ((C1 > 32) andalso (not (C1 =:= 59)))
+                        end)) of
+                        true -> J;
+                        false -> xaf_raw_skip_ws(Src, J, N)
+                    end;
+                    false -> case ((C0 > 32) andalso (not (C0 =:= 59))) of
+                        true -> I;
+                        false -> xaf_raw_skip_ws(Src, I, N)
+                    end
+                end
+            end,
+            case (P >= N) of
+                true -> {values, nil, N};
+                false ->
+                    C = al_at(Src, P),
+                    case (C =:= 41) of
+                        true -> case (Depth =< 1) of
+                            true -> {values, true, al_wrap((P + 1))};
+                            false -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, al_wrap((Depth - 1)))
+                        end;
+                        false -> case (C =:= 40) of
+                            true -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, al_wrap((Depth + 1)));
+                            false -> case ((C =:= 35) andalso (al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 40)) of
+                                true -> xaf_raw_skip_balanced(Src, al_wrap((P + 2)), N, al_wrap((Depth + 1)));
+                                false -> case ((C =:= 34) orelse (C =:= 124)) of
+                                    true -> {values, Ok, EndPos, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, C, -1),
+                                    case (Ok =:= nil orelse Ok =:= []) of
+                                        true -> {values, nil, N};
+                                        false -> xaf_raw_skip_balanced(Src, EndPos, N, Depth)
+                                    end;
+                                    false -> case ((C =:= 39) orelse (C =:= 96)) of
+                                        true -> xaf_raw_skip_balanced(Src, al_wrap((P + 1)), N, Depth);
+                                        false -> case (C =:= 44) of
+                                            true -> Step = case ((al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 64)) of
+                                                true -> 2;
+                                                false -> 1
+                                            end,
+                                            xaf_raw_skip_balanced(Src, al_wrap((P + Step)), N, Depth);
+                                            false -> End = bytes_scan_atom(Src, P),
+                                            xaf_raw_skip_balanced(
+                                                Src,
+                                                case (End =< P) of
+                                                    true -> al_wrap((P + 1));
+                                                    false -> End
+                                                end,
+                                                N,
+                                                Depth
+                                            )
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
             end
     end.
 
@@ -852,7 +949,7 @@ xaf_raw_skip_datum(Src, I, N) ->
                     false -> case ((C =:= 35) andalso (al_wrap((P + 1)) < N) andalso (al_at(Src, al_wrap((P + 1))) =:= 40)) of
                         true -> xaf_raw_skip_balanced(Src, al_wrap((P + 2)), N, 1);
                         false -> case ((C =:= 34) orelse (C =:= 124)) of
-                            true -> {values, Ok, EndPos, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, C, 0),
+                            true -> {values, Ok, EndPos, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, C, -1),
                             case (Ok =:= nil orelse Ok =:= []) of
                                 true -> {values, nil, N};
                                 false -> {values, true, EndPos}
@@ -916,13 +1013,13 @@ xaf_scan_uq_and_skip(Src, I, N, Depth, AtHead, HasUq) ->
                                 false -> xaf_scan_uq_and_skip(Src, End_2, N, Depth, nil, HasUq)
                             end;
                             false -> case (C =:= 34) of
-                                true -> {values, Ok_3, End_3, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 34, 0),
+                                true -> {values, Ok_3, End_3, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 34, -1),
                                 case (Ok_3 =:= nil orelse Ok_3 =:= []) of
                                     true -> {values, nil, N, HasUq};
                                     false -> xaf_scan_uq_and_skip(Src, End_3, N, Depth, nil, HasUq)
                                 end;
                                 false -> case (C =:= 124) of
-                                    true -> {values, Ok_4, End_4, _Ls_1} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, 0),
+                                    true -> {values, Ok_4, End_4, _Ls_1} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, -1),
                                     case (Ok_4 =:= nil orelse Ok_4 =:= []) of
                                         true -> {values, nil, N, HasUq};
                                         false ->
@@ -947,9 +1044,9 @@ xaf_scan_uq_and_skip(Src, I, N, Depth, AtHead, HasUq) ->
                                     Nuq_1 = case al_truthy(HasUq) of
                                         true -> true;
                                         false -> case ((C =:= 33) andalso (al_wrap((End_5 - P)) > 1)) of
-                                            true -> (not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(Src, P, End_5)))));
+                                            true -> (not al_truthy(xaf_cap_sym_p(string:lowercase(al_sub(Src, P, End_5)))));
                                             false -> case (al_truthy(AtHead) andalso (al_wrap((End_5 - P)) =:= 6) andalso ((C =:= 105) orelse (C =:= 73))) of
-                                                true -> (xaf_fast_downcase(al_sub(Src, P, End_5)) =:= "import");
+                                                true -> (string:lowercase(al_sub(Src, P, End_5)) =:= "import");
                                                 false -> nil
                                             end
                                         end
@@ -993,17 +1090,18 @@ xaf_raw_peek_defun_name(Src, I, N) ->
                         (C =:= 44)) of
                         true -> nil;
                         false -> case (C =:= 124) of
-                            true -> {values, Ok, End, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, 0),
+                            true -> {values, Ok, End, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, -1),
                             case al_truthy(Ok) of
                                 true -> xaf_bar_low(al_sub(Src, P, End));
                                 false -> nil
                             end;
                             false -> End_1 = bytes_scan_atom(Src, P),
                             Raw = al_sub(Src, P, End_1),
-                            case (((C =:= 45) orelse (C =:= 43) orelse ((C >= 48) andalso (C =< 57))) andalso
+                            case ((C =< 57) andalso
+                                ((C >= 48) orelse (C =:= 45) orelse (C =:= 43)) andalso
                                 al_truthy(xaf_atom_is_num_p(Raw))) of
                                 true -> nil;
-                                false -> xaf_fast_downcase(Raw)
+                                false -> string:lowercase(Raw)
                             end
                         end
                     end
@@ -1038,17 +1136,33 @@ xaf_prescan_decl(Src, Pos, N, Decls, Ldefs, HasUq) ->
 % local
 % -spec xaf_prescan_list_body(string(), integer(), integer(), integer(), list(list()), map(), boolean(), boolean()) -> any().
 xaf_prescan_list_body(Src, Start, Body, N, Decls, Ldefs, HasUq, ScanUq) ->
-    {values, Ok, End, FoundUq} = xaf_scan_uq_and_skip(Src, Body, N, 1, nil, ScanUq),
-    case (Ok =:= nil orelse Ok =:= []) of
-        true -> {values, err, nil, Ldefs, HasUq};
-        false -> case ((not al_truthy(HasUq)) andalso al_truthy(FoundUq)) of
-            true -> Cf = xaf_stream_confirm_uq(Src, Start, N),
-            case (Cf =:= err) of
+    case al_truthy(ScanUq) of
+        true ->
+            {values, Ok, End} = xaf_raw_skip_balanced(Src, Body, N, 1),
+            case (Ok =:= nil orelse Ok =:= []) of
                 true -> {values, err, nil, Ldefs, HasUq};
-                false -> xaf_stream_prescan(Src, End, N, Decls, Ldefs, (Cf =:= yes))
+                false -> case (not al_truthy(HasUq)) of
+                    true -> Cf = xaf_stream_confirm_uq(Src, Start, N),
+                    case (Cf =:= err) of
+                        true -> {values, err, nil, Ldefs, HasUq};
+                        false -> xaf_stream_prescan(Src, End, N, Decls, Ldefs, (Cf =:= yes))
+                    end;
+                    false -> xaf_stream_prescan(Src, End, N, Decls, Ldefs, true)
+                end
             end;
-            false -> xaf_stream_prescan(Src, End, N, Decls, Ldefs, HasUq)
-        end
+        false ->
+            {values, Ok_1, End_1, FoundUq} = xaf_scan_uq_and_skip(Src, Body, N, 1, nil, nil),
+            case (Ok_1 =:= nil orelse Ok_1 =:= []) of
+                true -> {values, err, nil, Ldefs, HasUq};
+                false -> case ((not al_truthy(HasUq)) andalso al_truthy(FoundUq)) of
+                    true -> Cf_1 = xaf_stream_confirm_uq(Src, Start, N),
+                    case (Cf_1 =:= err) of
+                        true -> {values, err, nil, Ldefs, HasUq};
+                        false -> xaf_stream_prescan(Src, End_1, N, Decls, Ldefs, (Cf_1 =:= yes))
+                    end;
+                    false -> xaf_stream_prescan(Src, End_1, N, Decls, Ldefs, HasUq)
+                end
+            end
     end.
 
 %% Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence.
@@ -1079,13 +1193,13 @@ xaf_stream_prescan(Src, I, N, Decls, Ldefs, HasUq) ->
                             false -> xaf_stream_prescan(Src, End_1, N, Decls, Ldefs, HasUq)
                         end;
                         false -> case (C =:= 34) of
-                            true -> {values, Ok_2, End_2, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 34, 0),
+                            true -> {values, Ok_2, End_2, _Ls} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 34, -1),
                             case (Ok_2 =:= nil orelse Ok_2 =:= []) of
                                 true -> {values, err, nil, Ldefs, HasUq};
                                 false -> xaf_stream_prescan(Src, End_2, N, Decls, Ldefs, HasUq)
                             end;
                             false -> case (C =:= 124) of
-                                true -> {values, Ok_3, End_3, _Ls_1} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, 0),
+                                true -> {values, Ok_3, End_3, _Ls_1} = xaf_skip_lit_loop(Src, al_wrap((P + 1)), N, 124, -1),
                                 case (Ok_3 =:= nil orelse Ok_3 =:= []) of
                                     true -> {values, err, nil, Ldefs, HasUq};
                                     false ->
@@ -1118,12 +1232,12 @@ xaf_stream_prescan(Src, I, N, Decls, Ldefs, HasUq) ->
                                                         true -> xaf_prescan_list_body(Src, P, Hp, N, Decls, Ldefs, HasUq, HasUq);
                                                         false -> Hend = bytes_scan_atom(Src, Hp),
                                                         Hlen = al_wrap((Hend - Hp)),
-                                                        Hn = xaf_fast_downcase(al_sub(Src, Hp, Hend)),
+                                                        Hn = string:lowercase(al_sub(Src, Hp, Hend)),
                                                         case (Hn =:= "module") of
-                                                            true -> {values, Ok_4, End_4} = xaf_raw_skip_balanced(Src, Hend, N, 1),
+                                                            true -> {values, Ok_4, End_4} = xaf_raw_skip_balanced_lim(Src, Hend, N, al_wrap((P + (N bsr 2))), 1),
                                                             case (Ok_4 =:= nil orelse Ok_4 =:= []) of
                                                                 true -> {values, err, nil, Ldefs, HasUq};
-                                                                false -> case (al_wrap((al_wrap((End_4 - P)) * 4)) > N) of
+                                                                false -> case ((Ok_4 =:= fb) orelse (al_wrap((al_wrap((End_4 - P)) * 4)) > N)) of
                                                                     true -> {values, fallback, nil, Ldefs, HasUq};
                                                                     false -> xaf_prescan_decl(Src, P, N, Decls, Ldefs, HasUq)
                                                                 end
@@ -1169,7 +1283,7 @@ xaf_stream_prescan(Src, I, N, Decls, Ldefs, HasUq) ->
                                         _ ->
                                             ((C =:= 33) andalso
                                                 (al_wrap((End_5 - P)) > 1) andalso
-                                                (not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(Src, P, End_5))))))
+                                                (not al_truthy(xaf_cap_sym_p(string:lowercase(al_sub(Src, P, End_5))))))
                                     end,
                                     xaf_stream_prescan(Src, End_5, N, Decls, Ldefs, Nuq_1)
                                 end
@@ -1180,21 +1294,27 @@ xaf_stream_prescan(Src, I, N, Decls, Ldefs, HasUq) ->
             end
     end.
 
-%% Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+%% Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena.
 % local
-% -spec xaf_stream_check_loop(string(), integer(), integer(), integer(), map(), list()) -> atom().
-xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags) ->
+% -spec xaf_stream_check_loop(string(), integer(), integer(), integer(), map(), list(), boolean()) -> atom().
+xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags, ChkInd) ->
     Step = begin
         % with-arena
         {values, St, It, NextPos, NextLs} = xaf_parse_one_loop(Src, Pos, N, Ls, nil, nil, nil),
         case (St =:= eof) of
-            true -> al_vec([eof, NextPos, NextLs]);
+            true -> case (al_truthy(ChkInd) andalso (not al_null(xaf_ind_gap_edits(Src, Pos, N, 0, 0, nil)))) of
+                true -> al_vec([changed, NextPos, NextLs]);
+                false -> al_vec([eof, NextPos, NextLs])
+            end;
             false -> case (St =:= err) of
                 true -> al_vec([err, 0, 0]);
                 false -> Nd = xaf_item_node(It),
-                case (xaf_list_head_low(Nd) =:= "type") of
-                    true ->
-                        {values, Chg, _Nd2} = xaf_xform_type_decl_node(Nd, B0, Flags),
+                case (al_truthy(ChkInd) andalso
+                    ((not al_null(xaf_ind_gap_edits(Src, Pos, xaf_node_start(Nd), 0, 0, nil))) orelse
+                        (not al_null(xaf_ind_top_edits(Src, Nd))))) of
+                    true -> al_vec([changed, NextPos, NextLs]);
+                    false -> case (xaf_list_head_low(Nd) =:= "type") of
+                        true -> {values, Chg, _Nd2} = xaf_xform_type_decl_node(Nd, B0, Flags),
                         al_vec([
                             case al_truthy(Chg) of
                                 true -> changed;
@@ -1203,8 +1323,7 @@ xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags) ->
                             NextPos,
                             NextLs
                         ]);
-                    false ->
-                        {values, Chg_1, _Nd2_1} = xaf_xform_node(Nd, B0, Flags),
+                        false -> {values, Chg_1, _Nd2_1} = xaf_xform_node(Nd, B0, Flags),
                         al_vec([
                             case al_truthy(Chg_1) of
                                 true -> changed;
@@ -1213,13 +1332,14 @@ xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags) ->
                             NextPos,
                             NextLs
                         ])
+                    end
                 end
             end
         end
     end,
     St_1 = al_at(Step, 0),
     case (St_1 =:= ok) of
-        true -> xaf_stream_check_loop(Src, al_at(Step, 1), N, al_at(Step, 2), B0, Flags);
+        true -> xaf_stream_check_loop(Src, al_at(Step, 1), N, al_at(Step, 2), B0, Flags, ChkInd);
         false -> case (St_1 =:= eof) of
             true -> clean;
             false -> case (St_1 =:= changed) of
@@ -1369,23 +1489,42 @@ xaf_ind_skip_hws(Src, I, End) ->
         false -> I
     end.
 
+%% Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise.
+% local
+% -spec xaf_ind_lead_col_loop(string(), integer(), integer()) -> integer().
+xaf_ind_lead_col_loop(Src, I, Pos) ->
+    case (I =< 0) of
+        true -> Pos;
+        false -> case (al_at(Src, al_wrap((I - 1))) =:= 10) of
+            true -> al_wrap((Pos - I));
+            false -> case al_truthy(xaf_ind_hws_p(al_at(Src, al_wrap((I - 1))))) of
+                true -> xaf_ind_lead_col_loop(Src, al_wrap((I - 1)), Pos);
+                false -> -1
+            end
+        end
+    end.
+
 %% Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
-%% shift `pd` of the enclosing span already puts it there.
+%% shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
 % local
 % -spec xaf_ind_gap_edits(string(), integer(), integer(), integer(), integer(), list(list())) -> list(list()).
 xaf_ind_gap_edits(Src, I, End, Target, Pd, Acc) ->
-    P = xaf_ind_skip_hws(Src, I, End),
-    case (P >= End) of
-        true -> lists:reverse(Acc);
-        false -> case (not (al_at(Src, P) =:= 59)) of
-            true -> xaf_ind_gap_edits(Src, al_wrap((P + 1)), End, Target, Pd, Acc);
-            false -> Nl = bytes_find_byte(Src, P, 10),
-            Eol = case ((Nl < 0) orelse (Nl > End)) of
+    P = bytes_find_byte_in(Src, I, End, 59),
+    case (P < 0) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> nil;
+                false -> lists:reverse(Acc)
+            end;
+        false ->
+            Nl = bytes_find_byte_in(Src, P, End, 10),
+            Eol = case (Nl < 0) of
                 true -> End;
                 false -> Nl
             end,
-            Delta = al_wrap((Target - al_wrap((P - al_wrap((xaf_find_last_nl(Src, al_wrap((P - 1))) + 1)))))),
-            Rec = case (not (Delta =:= Pd)) of true -> xaf_ind_lead_p(Src, P); false -> nil end,
+            Col = xaf_ind_lead_col_loop(Src, P, P),
+            Delta = al_wrap((Target - Col)),
+            Rec = ((Col >= 0) andalso (not (Delta =:= Pd))),
             xaf_ind_gap_edits(
                 Src,
                 Eol,
@@ -1397,7 +1536,6 @@ xaf_ind_gap_edits(Src, I, End, Target, Pd, Acc) ->
                     false -> Acc
                 end
             )
-        end
     end.
 
 %% Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
@@ -1660,10 +1798,25 @@ xaf_indent_normalize(Src) ->
         end
     end.
 
-%% Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
-%% stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
-% -spec xaf_format_source(string(), list()) -> any().
-xaf_format_source(Src, Flags) ->
+%% Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation.
+% local
+% -spec xaf_ind_items_clean_p(string(), integer(), integer(), list(list())) -> boolean().
+xaf_ind_items_clean_p(Src, Pos, N, Items) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_null(xaf_ind_gap_edits(Src, Pos, N, 0, 0, nil));
+        false ->
+            Nd = xaf_item_node(al_car(Items)),
+            case ((not al_null(xaf_ind_gap_edits(Src, Pos, xaf_node_start(Nd), 0, 0, nil))) orelse
+                (not al_null(xaf_ind_top_edits(Src, Nd)))) of
+                true -> nil;
+                false -> xaf_ind_items_clean_p(Src, xaf_node_end(Nd), N, al_cdr(Items))
+            end
+    end.
+
+%% Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text.
+% local
+% -spec xaf_format_source_slow(string(), list()) -> any().
+xaf_format_source_slow(Src, Flags) ->
     Norm = xaf_indent_normalize(Src),
     case (Norm =:= drift) of
         true -> {values, nil, "internal error: indentation normalization would change the program (scanner/reader disagreement)", nil};
@@ -1675,6 +1828,85 @@ xaf_format_source(Src, Flags) ->
                 false -> {values, true, (not (Src =:= Out)), Out}
             end
         end
+    end.
+
+%% Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting.
+% local
+% -spec xaf_format_source_small(string(), list()) -> any().
+xaf_format_source_small(Src, Flags) ->
+    N = al_len(Src),
+    SbEnd = xaf_shebang_end(Src),
+    Start = case ((SbEnd > 0) andalso (al_at(Src, al_wrap((SbEnd - 1))) =:= 10)) of
+        true -> al_wrap((SbEnd - 1));
+        false -> SbEnd
+    end,
+    Res = begin
+        % with-arena
+        {values, Ok, Items, Trail} = xaf_parse_cst(Src),
+        case (Ok =:= nil orelse Ok =:= []) of
+            true -> al_vec(['parse-err', Items, nil]);
+            false -> case (not al_truthy(xaf_ind_items_clean_p(Src, Start, N, Items))) of
+                true -> al_vec(['ind-dirty', nil, nil]);
+                false -> {values, Fok, Chg, Out} = xaf_format_parsed(Src, Flags, Items, Trail),
+                al_vec([Fok, Chg, Out])
+            end
+        end
+    end,
+    case (al_at(Res, 0) =:= 'ind-dirty') of
+        true -> xaf_format_source_slow(Src, Flags);
+        false -> case (al_at(Res, 0) =:= 'parse-err') of
+            true -> Ref = xaf_ref_parse(Src),
+            case al_truthy(al_car(Ref)) of
+                true -> {values, nil, ("internal reader disagreement (parse-lisp accepts this source): " ++ al_at(Res, 1)), nil};
+                false -> {values, nil, al_cdr(Ref), nil}
+            end;
+            false -> case (al_truthy(al_at(Res, 0)) andalso al_truthy(al_at(Res, 1))) of
+                true -> xaf_stabilize_out(Src, al_at(Res, 2), Flags, 3);
+                false -> {values, al_at(Res, 0), al_at(Res, 1), al_at(Res, 2)}
+            end
+        end
+    end.
+
+%% Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+%% falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+% -spec xaf_format_source(string(), list()) -> any().
+xaf_format_source(Src, Flags) ->
+    N = al_len(Src),
+    case (al_truthy(al_vec_get_or(Flags, 4, nil)) orelse (N =< 4096)) of
+        true -> xaf_format_source_small(Src, Flags);
+        false ->
+            SbEnd = xaf_shebang_end(Src),
+            Start = case ((SbEnd > 0) andalso (al_at(Src, al_wrap((SbEnd - 1))) =:= 10)) of
+                true -> al_wrap((SbEnd - 1));
+                false -> SbEnd
+            end,
+            {values, Pst, Decls, Ldefs, HasUq0} = xaf_stream_prescan(Src, SbEnd, N, nil, #{}, nil),
+            case (Pst =:= fallback) of
+                true -> xaf_format_source_small(Src, Flags);
+                false -> case (Pst =:= err) of
+                    true -> xaf_format_source_slow(Src, Flags);
+                    false -> HasUq = case HasUq0 of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xaf_items_have_uq_or_imp_loop(Decls, nil)
+                    end,
+                    InitB00 = al_put(#{}, "__xaf_src__", Src),
+                    InitB0 = case al_truthy(HasUq) of
+                        true -> al_put(InitB00, "__xaf_uq_file__", true);
+                        false -> InitB00
+                    end,
+                    InitB = case (al_len(Ldefs) > 0) of
+                        true -> al_put(InitB0, "__xaf_ldef_set__", Ldefs);
+                        false -> InitB0
+                    end,
+                    {values, B0, _Mm, _Me} = xaf_collect_macros_with_mods(Decls, InitB),
+                    Res = xaf_stream_check_loop(Src, Start, N, SbEnd, B0, Flags, true),
+                    case (Res =:= clean) of
+                        true -> {values, true, nil, Src};
+                        false -> xaf_format_source_slow(Src, Flags)
+                    end
+                end
+            end
     end.
 
 %% Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
@@ -1710,7 +1942,7 @@ xaf_format_flatten(Src, Flags) ->
                         false -> InitB0
                     end,
                     {values, B0, _Mm, _Me} = xaf_collect_macros_with_mods(Decls, InitB),
-                    Res = xaf_stream_check_loop(Src, Start, N, SbEnd, B0, Flags),
+                    Res = xaf_stream_check_loop(Src, Start, N, SbEnd, B0, Flags, nil),
                     case (Res =:= clean) of
                         true -> {values, true, nil, Src};
                         false -> xaf_format_full(Src, Flags)

@@ -498,7 +498,7 @@ xa_a64_r4_media_leaf_ir(Fname, Lbl) ->
                             true -> xa_r4a_resample_h_ir(Lbl);
                             false -> case (Fname =:= "rt_r4_resample_v16_hw") of
                                 true -> xa_r4a_resample_v16_ir(Lbl);
-                                false -> nil
+                                false -> xa_a64_r5_media_leaf_ir(Fname, Lbl)
                             end
                         end
                     end

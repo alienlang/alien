@@ -366,7 +366,9 @@ export function xaXaoAeEvex(tx: string, s: bigint, p: bigint, n: bigint): unknow
   if ((al_wrap((p + 4n)) >= n)) {
     return null;
   } else {
-    const mp = (al_at(tx, al_wrap((p + 1n))) & 7n);
+    const p0 = al_at(tx, al_wrap((p + 1n)));
+    const p1 = al_at(tx, al_wrap((p + 2n)));
+    const mp = (p0 & 7n);
     const b = al_at(tx, al_wrap((p + 4n)));
     const imm = (
       al_bool((mp === 3n)) ||
@@ -381,7 +383,7 @@ export function xaXaoAeEvex(tx: string, s: bigint, p: bigint, n: bigint): unknow
         )
       )
     );
-    if ((!((mp === 1n) || (mp === 2n) || (mp === 3n)))) {
+    if (((!((p0 & 12n) === 0n)) || ((p1 & 4n) === 0n) || (!((mp === 1n) || (mp === 2n) || (mp === 3n))))) {
       return null;
     } else {
       return xaXaoAeFinish(tx, s, al_wrap((p + 5n)), n, [true, (al_truthy(imm) ? 1n : 0n)], al_wrap((1280n + b)));
@@ -573,13 +575,23 @@ export function xaXaoAeLocalTextTgts(rbin: string, pos: bigint, acc: readonly un
   }
 }
 
-/** Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`). */
+/**
+ * Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+ * and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
+ */
 export function xaXaoAeDefOffs(bin: string, pos: bigint, acc: readonly unknown[]): readonly unknown[] {
-  if ((al_wrap((pos + 8n)) > al_len(bin))) {
-    return acc;
+  const n = al_len(bin);
+  if ((pos === n)) {
+    return [true, acc];
+  } else if ((al_wrap((pos + 8n)) > n)) {
+    return [null, null];
   } else {
     const slen = bytesU32At(bin, al_wrap((pos + 4n)));
-    return xaXaoAeDefOffs(bin, al_wrap((al_wrap((pos + 8n)) + slen)), cons(bytesU32At(bin, pos), acc));
+    if (((slen < 0n) || (slen > al_wrap((n - al_wrap((pos + 8n))))))) {
+      return [null, null];
+    } else {
+      return xaXaoAeDefOffs(bin, al_wrap((al_wrap((pos + 8n)) + slen)), cons(bytesU32At(bin, pos), acc));
+    }
   }
 }
 
@@ -621,10 +633,17 @@ export function xaXaoAeX64Layout(obj: readonly unknown[]): readonly unknown[] {
     ];
   } else {
     const iv = al_at(d, 0n);
-    const defs = xaXaoAeDefOffs(al_at(obj, 7n), 0n, xaXaoAeLocalTextTgts(al_at(obj, 11n), 0n, xaXaoAeLocalTextTgts(al_at(obj, 12n), 0n, null)));
-    const nb = xaXaoAeOffNotBoundary(iv, defs);
-    const fb = ((nb >= 0n) ? -1n : xaXaoAeFieldBad(iv, xaXaoAeAllOffs(al_at(obj, 11n), 0n, null)));
-    if ((nb >= 0n)) {
+    const dr = xaXaoAeDefOffs(al_at(obj, 7n), 0n, xaXaoAeLocalTextTgts(al_at(obj, 11n), 0n, xaXaoAeLocalTextTgts(al_at(obj, 12n), 0n, null)));
+    const defsOk = al_at(dr, 0n);
+    const nb = (al_truthy(defsOk) ? xaXaoAeOffNotBoundary(iv, al_at(dr, 1n)) : -1n);
+    const fb = (
+      (al_truthy(defsOk) && (nb < 0n))
+        ? xaXaoAeFieldBad(iv, xaXaoAeAllOffs(al_at(obj, 11n), 0n, null))
+        : -1n
+    );
+    if ((!al_truthy(defsOk))) {
+      return [("Link error: " + (oid + ": malformed or truncated text_defs table")), iv];
+    } else if ((nb >= 0n)) {
       return [
         ("Link error: " + (oid + (": text definition at " + (al_str(nb) + " is not on a decoded instruction boundary")))),
         iv
@@ -1083,7 +1102,7 @@ export function xaXaoAbiEntryRelOkP(sym_2: string, oi: bigint, obj: readonly unk
 
 /**
  * `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
- * `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+ * `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
  */
 export function xaXaoAbiEntryOwnersBin(bin: string, pos: bigint, n: bigint, oi: bigint, owners: XalIntmap): readonly unknown[] {
   if ((pos >= n)) {
@@ -1096,7 +1115,7 @@ export function xaXaoAbiEntryOwnersBin(bin: string, pos: bigint, n: bigint, oi: 
     const prev = (al_truthy(wP) ? (owners.get(sym_2) ?? null) : null);
     if ((!al_truthy(wP))) {
       return xaXaoAbiEntryOwnersBin(bin, al_wrap((s0 + slen)), n, oi, owners);
-    } else if (((!(prev === null)) && (!(prev === oi)))) {
+    } else if ((!(prev === null))) {
       return [
         owners,
         ("Link error: guard-eliding worker alias " + sym_2 + " is defined twice or by a foreign object")
@@ -1108,8 +1127,8 @@ export function xaXaoAbiEntryOwnersBin(bin: string, pos: bigint, n: bigint, oi: 
 }
 
 /**
- * `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
- * (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+ * `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+ * `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
  */
 export function xaXaoAbiEntryOwners(iobjs: readonly XalIdxobjpair[], owners: XalIntmap): readonly unknown[] {
   if ((iobjs === null)) {
@@ -1117,7 +1136,7 @@ export function xaXaoAbiEntryOwners(iobjs: readonly XalIdxobjpair[], owners: Xal
   } else {
     const oi = head(head(iobjs));
     const obj = tail(head(iobjs));
-    if ((al_truthy(al_at(obj, 2n)) || (!(al_truthy(xalObjHasLocalPfx(al_at(obj, 0n))))))) {
+    if (al_truthy(al_at(obj, 2n))) {
       return xaXaoAbiEntryOwners(tail(iobjs), owners);
     } else {
       const r1 = xaXaoAbiEntryOwnersBin(al_at(obj, 7n), 0n, al_len(al_at(obj, 7n)), oi, owners);

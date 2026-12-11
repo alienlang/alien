@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/2, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
 
@@ -1194,7 +1194,24 @@ xa_r4w_resample_v16_rec() ->
         Body
     ].
 
-%% Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+%% Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+% local
+xa_be_wasm_media_leaf_known_p(Nm) ->
+    ((Nm =:= "rt_r4_byte_op_hw") orelse
+        (Nm =:= "rt_r4_swizzle4_hw") orelse
+        (Nm =:= "rt_r4_deinterleave_hw") orelse
+        (Nm =:= "rt_r4_interleave_hw") orelse
+        (Nm =:= "rt_r4_macc_u8_hw") orelse
+        (Nm =:= "rt_r4_resample_h_hw") orelse
+        (Nm =:= "rt_r4_resample_v16_hw") orelse
+        (Nm =:= "rt_r5_png_unfilter_hw") orelse
+        (Nm =:= "rt_r5_vp8l_xform_hw") orelse
+        (Nm =:= "rt_r5_idct8x8_hw") orelse
+        (Nm =:= "rt_r5_fdct8x8_hw") orelse
+        (Nm =:= "rt_r5_vp8_lpf_hw")).
+
+%% Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+%% rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 xa_be_wasm_media_leaf_rec(Nm, Ns) ->
     case (Nm =:= "rt_media_hw_probe") of
         true -> [
@@ -1210,23 +1227,29 @@ xa_be_wasm_media_leaf_rec(Nm, Ns) ->
                 nil
             )
         ];
-        false -> case al_truthy(Ns) of
-            true -> nil;
-            false -> case (Nm =:= "rt_r4_byte_op_hw") of
-                true -> xa_r4w_byte_op_rec();
-                false -> case (Nm =:= "rt_r4_swizzle4_hw") of
-                    true -> xa_r4w_swizzle4_rec();
-                    false -> case (Nm =:= "rt_r4_deinterleave_hw") of
-                        true -> xa_r4w_deinterleave_rec();
-                        false -> case (Nm =:= "rt_r4_interleave_hw") of
-                            true -> xa_r4w_interleave_rec();
-                            false -> case (Nm =:= "rt_r4_macc_u8_hw") of
-                                true -> xa_r4w_macc_u8_rec();
-                                false -> case (Nm =:= "rt_r4_resample_h_hw") of
-                                    true -> xa_r4w_resample_h_rec();
-                                    false -> case (Nm =:= "rt_r4_resample_v16_hw") of
-                                        true -> xa_r4w_resample_v16_rec();
-                                        false -> nil
+        false -> case (is_list(Nm) andalso
+            (al_len(Nm) >= 6) andalso
+            (al_truthy(string_eq_at(Nm, 0, "rt_r4_")) orelse al_truthy(string_eq_at(Nm, 0, "rt_r5_"))) andalso
+            (not al_truthy(xa_be_wasm_media_leaf_known_p(Nm)))) of
+            true -> error(("xa-be-wasm-media-leaf-rec: unknown wasm media leaf " ++ Nm));
+            false -> case al_truthy(Ns) of
+                true -> nil;
+                false -> case (Nm =:= "rt_r4_byte_op_hw") of
+                    true -> xa_r4w_byte_op_rec();
+                    false -> case (Nm =:= "rt_r4_swizzle4_hw") of
+                        true -> xa_r4w_swizzle4_rec();
+                        false -> case (Nm =:= "rt_r4_deinterleave_hw") of
+                            true -> xa_r4w_deinterleave_rec();
+                            false -> case (Nm =:= "rt_r4_interleave_hw") of
+                                true -> xa_r4w_interleave_rec();
+                                false -> case (Nm =:= "rt_r4_macc_u8_hw") of
+                                    true -> xa_r4w_macc_u8_rec();
+                                    false -> case (Nm =:= "rt_r4_resample_h_hw") of
+                                        true -> xa_r4w_resample_h_rec();
+                                        false -> case (Nm =:= "rt_r4_resample_v16_hw") of
+                                            true -> xa_r4w_resample_v16_rec();
+                                            false -> xa_be_wasm_r5_media_leaf_rec(Nm)
+                                        end
                                     end
                                 end
                             end

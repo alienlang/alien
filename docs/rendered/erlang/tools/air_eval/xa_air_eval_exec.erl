@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_fdiv_sqrt_loop/4, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
+-export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_fdiv_sqrt_loop/4, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_new_regs_mut/2, xaire_new_regs/2, xaire_clear_regs/2, xaire_thaw_regs/1, xaire_compile_fn/7, xaire_ensure_fn/2]).
 
 %% Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 %% `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -729,6 +729,7 @@ xaire_call_rt_conv(Rname, Vals, St) ->
 xaire_call_rt_map(Rname, Vals, St) ->
     xaire_with_rt_ctx(
         [case Rname of
+            "rt_w1d_hash_seed" -> xaire_req_arity(0, "rt_w1d_hash_seed", Vals, {values, true, [xaire_mk_i64(0)]});
             AlCase_1 when AlCase_1 =:= "rt_b_map_get"; AlCase_1 =:= "rt_b_map_get_sym_raw"; AlCase_1 =:= "rt_b_map_get_raw" -> xaire_req_arity(
                 2,
                 Rname,
@@ -1417,12 +1418,12 @@ xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
                     false -> case (is_list(Dv) andalso
                         (Mty =:= "i8") andalso
                         (Scale == 1) andalso
-                        (Disp == 14) andalso
-                        (Idx >= 0) andalso
-                        (Idx =< al_len(Dv))) of
-                        true -> {values, true, xaire_mk_int_typed(
-    case (Idx < al_len(Dv)) of
-        true -> al_at(Dv, Idx);
+                        ((Idx + (Disp - 14)) >= 0) andalso
+                        ((Idx + (Disp - 14)) =< al_len(Dv))) of
+                        true -> P = (Idx + (Disp - 14)),
+                        {values, true, xaire_mk_int_typed(
+    case (P < al_len(Dv)) of
+        true -> al_at(Dv, P);
         false -> 0
     end,
     "i8"
@@ -1434,9 +1435,9 @@ xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
                                 false -> {values, true, xaire_mk_int_typed(Word, Mty)}
                             end;
                             false -> case (is_list(Dv) andalso ((Mty =:= "f64") orelse (Mty =:= "f32"))) of
-                                true -> P = (((Idx * Scale) + Disp) - 14),
-                                case ((P < 0) orelse
-                                    ((P + case (Mty =:= "f64") of
+                                true -> P_1 = (((Idx * Scale) + Disp) - 14),
+                                case ((P_1 < 0) orelse
+                                    ((P_1 + case (Mty =:= "f64") of
                                         true -> 8;
                                         false -> 4
                                     end) > al_len(Dv))) of
@@ -1444,8 +1445,8 @@ xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
                                     false ->
                                         {values, true, xaire_mk_f64(
     case (Mty =:= "f64") of
-        true -> bytes_f64_at(Dv, P);
-        false -> bytes_f32_at(Dv, P)
+        true -> bytes_f64_at(Dv, P_1);
+        false -> bytes_f32_at(Dv, P_1)
     end
 )}
                                 end;
@@ -2196,7 +2197,7 @@ xaire_finish_vals(St, Dsts, Rvals, Facts) ->
                 xaire_st_chkf(St),
                 xaire_st_dgen(St),
                 xaire_st_mem(St),
-                al_nth(1, Fn)
+                al_at(Fn, 1)
             )
         ))(),
         {values, true, xaire_st_with_pc(St, Fn, xaire_st_blk(St), al_wrap((xaire_st_pc(St) + 1)), nenv)}
@@ -2223,7 +2224,7 @@ xaire_finish_mem(St, Dsts, Rvals, Facts, Agen, Nm, Hp, Tc, Fcost, Asize) ->
                 xaire_st_chkf(St),
                 xaire_st_dgen(St),
                 Nm,
-                al_nth(1, Fn)
+                al_at(Fn, 1)
             )
         ))(),
         {values, true, xaire_st_with_mem(St, al_wrap((xaire_st_pc(St) + 1)), nenv, Agen, Nm, Hp, Tc, Fcost, Asize)}
@@ -2245,7 +2246,7 @@ xaire_resolve_mem_addr(BaseV, OffV, Op, Dgen, Agen, AlignW) ->
 %% handlers `xaire-eval-l-mem` and `xaire-eval-l-mem-atomic` (expects `inst` and `st` in scope).
 % @macro
 xaire_with_lmem_ctx(Body) ->
-    (['let*'] ++ [[[op, [nth, 2, inst]], [args, [nth, 3, inst]], [dsts, [nth, 1, inst]], [facts, [nth, 4, inst]], [d0ty, ['if', [pairp, dsts], [nth, 1, [car, dsts]], "i64"]], [fn, ['xaire-st-fn', st]], [pc, ['xaire-st-pc', st]], [env, ['xaire-st-env', st]], [vt, [nth, 6, fn]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [asize, ['xaire-st-asize', st]], [mem, ['xaire-st-mem', st]], [hp, ['xaire-st-hp', st]], [tc, ['xaire-st-tc', st]], [mdata, ['xaire-st-data', st]]]] ++ Body).
+    (['let*'] ++ [[[op, [nth, 2, inst]], [args, [nth, 3, inst]], [dsts, [nth, 1, inst]], [facts, [nth, 4, inst]], [d0ty, ['if', [pairp, dsts], [nth, 1, [car, dsts]], "i64"]], [fn, ['xaire-st-fn', st]], [pc, ['xaire-st-pc', st]], [env, ['xaire-st-env', st]], [vt, [at, fn, 6]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [asize, ['xaire-st-asize', st]], [mem, ['xaire-st-mem', st]], [hp, ['xaire-st-hp', st]], [tc, ['xaire-st-tc', st]], [mdata, ['xaire-st-data', st]]]] ++ Body).
 
 %% Executes AIR-L heap allocation, tagging, `l.addr` and plain/atomic loads and stores (incl. indexed),
 %% delegating atomics, memcpy/memset and TC slot ops to `xaire-eval-l-mem-atomic`.
@@ -2673,7 +2674,7 @@ xaire_alloc_fill_loop(Mem, Base, Off, Limit, V) ->
 %% handlers `xaire-eval-simd` and `xaire-eval-simd-lanes` (expects `inst` and `st` in scope).
 % @macro
 xaire_with_simd_ctx(Body) ->
-    (['let*'] ++ [[[op, [nth, 2, inst]], [args, [nth, 3, inst]], [dsts, [nth, 1, inst]], [facts, [nth, 4, inst]], [d0ty, ['if', [pairp, dsts], [nth, 1, [car, dsts]], nil]], [fn, ['xaire-st-fn', st]], [blk, ['xaire-st-blk', st]], [pc, ['xaire-st-pc', st]], [env, ['xaire-st-env', st]], [vt, [nth, 6, fn]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [mem, ['xaire-st-mem', st]], [mdata, ['xaire-st-data', st]]]] ++ Body).
+    (['let*'] ++ [[[op, [nth, 2, inst]], [args, [nth, 3, inst]], [dsts, [nth, 1, inst]], [facts, [nth, 4, inst]], [d0ty, ['if', [pairp, dsts], [nth, 1, [car, dsts]], nil]], [fn, ['xaire-st-fn', st]], [blk, ['xaire-st-blk', st]], [pc, ['xaire-st-pc', st]], [env, ['xaire-st-env', st]], [vt, [at, fn, 6]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [mem, ['xaire-st-mem', st]], [mdata, ['xaire-st-data', st]]]] ++ Body).
 
 %% Sum a group of signed products exactly so the caller can wrap once at the specified output width.
 % local
@@ -3128,6 +3129,631 @@ xaire_eval_simd_lanes(Inst, St) ->
         end]
     ).
 
+%% Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound.
+% !unique: -> (!vec any)
+% -spec xaire_new_regs_mut(integer(), xaae_str_map()) -> list(any()).
+xaire_new_regs_mut(Nregs, Smap) ->
+    V = al_vec(lists:duplicate(Nregs, 'xaire-missing-operand')),
+    al_put(al_put(V, 0, nil), 1, Smap).
+
+%% Allocates an initial SSA environment: dense `vec` when `nregs` is in `2..48`, or empty `(map)` for large functions (`nregs == 0`).
+% -spec xaire_new_regs(integer(), any()) -> xaae_env_map().
+xaire_new_regs(Nregs, Smap) ->
+    case ((Nregs >= 2) andalso (Nregs =< 48)) of
+        true ->
+            V = al_vec(lists:duplicate(Nregs, 'xaire-missing-operand')),
+            al_put(al_put(V, 0, nil), 1, Smap);
+        false -> #{}
+    end.
+
+%% Resets SSA slots `i..n-1` of a reused register-file `!vec` back to unbound in place (zero allocation).
+% local
+% !unique: V: (!vec any), -> (!vec any)
+% -spec xaire_clear_regs_loop(list(any()), integer(), integer()) -> list(any()).
+xaire_clear_regs_loop(V, I, N) ->
+    case (I >= N) of
+        true -> V;
+        false -> xaire_clear_regs_loop(al_put(V, I, 'xaire-missing-operand'), al_wrap((I + 1)), N)
+    end.
+
+%% Clears MV-count slot 0 and SSA slots `2..n-1` in place for zero-allocation self-tailcall reuse.
+% !unique: V: (!vec any), -> (!vec any)
+% -spec xaire_clear_regs(list(any()), integer()) -> list(any()).
+xaire_clear_regs(V, N) ->
+    xaire_clear_regs_loop(al_put(V, 0, nil), 2, N).
+
+%% Copies elements `i..n-1` from an immutable register-file `vec` into a fresh mutable `!vec`.
+% local
+% !unique: Dst: (!vec any), -> (!vec any)
+% -spec xaire_thaw_regs_loop(list(), list(any()), integer(), integer()) -> list(any()).
+xaire_thaw_regs_loop(Src, Dst, I, N) ->
+    case (I >= N) of
+        true -> Dst;
+        false -> xaire_thaw_regs_loop(Src, al_put(Dst, I, al_at(Src, I)), al_wrap((I + 1)), N)
+    end.
+
+%% Thaws a snapshot register-file `vec` into a fresh `!vec` for in-place execution in `xaire-step-loop-fast`.
+% !unique: -> (!vec any)
+% -spec xaire_thaw_regs(xaae_env_map()) -> list(any()).
+xaire_thaw_regs(Env) ->
+    N = al_len(Env),
+    xaire_thaw_regs_loop(Env, al_vec(lists:duplicate(N, 'xaire-missing-operand')), 0, N).
+
+%% Interns an SSA name into `smap` at dense slot `nxt` (`>= 2`) if absent.
+% local
+% -spec xaire_slot_add(string(), xaae_str_map(), integer()) -> any().
+xaire_slot_add(Nm, Smap, Nxt) ->
+    case maps:is_key(Nm, Smap) of
+        true -> {values, Smap, Nxt};
+        false -> {values, al_put(Smap, Nm, Nxt), al_wrap((Nxt + 1))}
+    end.
+
+%% Assigns dense register slots to every parameter in `params`.
+% local
+% -spec xaire_collect_params_slots(xaae_any_list(), xaae_str_map(), integer()) -> any().
+xaire_collect_params_slots(Params, Smap, Nxt) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> {values, Smap, Nxt};
+        false ->
+            {values, M1, N1} = xaire_slot_add(al_car(al_car(Params)), Smap, Nxt),
+            xaire_collect_params_slots(al_cdr(Params), M1, N1)
+    end.
+
+%% Assigns dense register slots to every instruction destination in `dsts`.
+% local
+% -spec xaire_collect_dsts_slots(xaae_any_list(), xaae_str_map(), integer()) -> any().
+xaire_collect_dsts_slots(Dsts, Smap, Nxt) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> {values, Smap, Nxt};
+        false ->
+            {values, M1, N1} = xaire_slot_add(al_car(al_car(Dsts)), Smap, Nxt),
+            xaire_collect_dsts_slots(al_cdr(Dsts), M1, N1)
+    end.
+
+%% Assigns dense register slots to all instruction destinations in a block, bailing out early once `nxt > 48`.
+% local
+% -spec xaire_collect_insts_slots(xaae_any_vec(), integer(), integer(), xaae_str_map(), integer()) -> any().
+xaire_collect_insts_slots(Insts, I, N, Smap, Nxt) ->
+    case ((I >= N) orelse (Nxt > 48)) of
+        true -> {values, Smap, Nxt};
+        false ->
+            {values, M1, N1} = xaire_collect_dsts_slots(al_nth(1, al_at(Insts, I)), Smap, Nxt),
+            xaire_collect_insts_slots(Insts, al_wrap((I + 1)), N, M1, N1)
+    end.
+
+%% Walks blocks of a function assigning dense slots, bailing out immediately once `nxt > 48` (large function fallback).
+% local
+% -spec xaire_collect_blks_slots(xaae_any_list(), xaae_str_map(), integer()) -> any().
+xaire_collect_blks_slots(Blks, Smap, Nxt) ->
+    case ((Blks =:= nil orelse Blks =:= []) orelse (Nxt > 48)) of
+        true -> {values, Smap, Nxt};
+        false ->
+            Blk = al_car(Blks),
+            Insts = al_nth(3, Blk),
+            {values, M1, N1} = xaire_collect_params_slots(al_nth(2, Blk), Smap, Nxt),
+            case (N1 > 48) of
+                true -> {values, M1, N1};
+                false ->
+                    {values, M2, N2} = xaire_collect_insts_slots(Insts, 0, al_len(Insts), M1, N1),
+                    xaire_collect_blks_slots(al_cdr(Blks), M2, N2)
+            end
+    end.
+
+%% Attaches pre-resolved dense slots onto every `'var` operand (recursing into `blk-ref` and `sw-arm` args).
+% local
+% -spec xaire_resolve_op(any(), xaae_str_map()) -> any().
+xaire_resolve_op(Op, Smap) ->
+    case (not (is_list(Op) andalso Op =/= [])) of
+        true -> Op;
+        false ->
+            Tag = al_car(Op),
+            case (Tag =:= var) of
+                true -> Nm = al_car(al_cdr(Op)),
+                [var, Nm, al_map_get_or(Smap, Nm, -1)];
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> ['blk-ref', al_car(al_cdr(Op)), xaire_resolve_ops(al_nth(2, Op), Smap, nil)];
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> ['sw-arm', al_car(al_cdr(Op)), xaire_resolve_op(al_nth(2, Op), Smap)];
+                        false -> Op
+                    end
+                end
+            end
+    end.
+
+%% Maps `xaire-resolve-op` over an operand list, preserving order.
+% local
+% -spec xaire_resolve_ops(xaae_any_list(), xaae_str_map(), xaae_any_list()) -> xaae_any_list().
+xaire_resolve_ops(Ops, Smap, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xaire_resolve_ops(al_cdr(Ops), Smap, al_cons(xaire_resolve_op(al_car(Ops), Smap), Acc))
+    end.
+
+%% Attaches dense slots onto every parameter entry `(nm ty facts)` -> `(nm ty facts slot)`.
+% local
+% -spec xaire_resolve_params(xaae_any_list(), xaae_str_map(), xaae_any_list()) -> xaae_any_list().
+xaire_resolve_params(Params, Smap, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Params),
+            xaire_resolve_params(
+                al_cdr(Params),
+                Smap,
+                al_cons([al_nth(0, P), al_nth(1, P), al_nth(2, P), al_map_get_or(Smap, al_nth(0, P), -1)], Acc)
+            )
+    end.
+
+%% Attaches dense slots onto every destination entry `(nm ty)` -> `(nm ty slot)`.
+% local
+% -spec xaire_resolve_dsts(xaae_any_list(), xaae_str_map(), xaae_any_list()) -> xaae_any_list().
+xaire_resolve_dsts(Dsts, Smap, Acc) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Dsts),
+            xaire_resolve_dsts(
+                al_cdr(Dsts),
+                Smap,
+                al_cons([al_nth(0, D), al_nth(1, D), al_map_get_or(Smap, al_nth(0, D), -1)], Acc)
+            )
+    end.
+
+%% Collects the integer slot vector for a resolved parameter list.
+% local
+% -spec xaire_param_slots_vec(xaae_any_list(), xaae_any_list()) -> list().
+xaire_param_slots_vec(Params, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> xaire_list_to_vec(lists:reverse(Acc));
+        false -> xaire_param_slots_vec(al_cdr(Params), al_cons(al_nth(3, al_car(Params)), Acc))
+    end.
+
+%% Maps fast-path AIR-H and 64-bit AIR-L opcodes to dense integer jump-table tags (`0` = slow path).
+% local
+% -spec xaire_fop_code(any(), any()) -> integer().
+xaire_fop_code(Tag, Dty) ->
+    case Tag of
+        'h.const' -> 1;
+        'h.add' -> 2;
+        'h.sub' -> 3;
+        'h.mul' -> 4;
+        'h.div' -> 5;
+        'h.mod' -> 6;
+        'h.lt' -> 7;
+        'h.le' -> 8;
+        'h.gt' -> 9;
+        'h.ge' -> 10;
+        'h.num.eq' -> 11;
+        'h.fx.add' -> 12;
+        'h.fx.sub' -> 13;
+        'h.fx.mul' -> 14;
+        'h.fx.and' -> 15;
+        'h.fx.or' -> 16;
+        'h.fx.xor' -> 17;
+        'h.fx.shl' -> 18;
+        'h.fx.shr' -> 19;
+        'h.fx.eq' -> 20;
+        'h.fx.lt' -> 21;
+        'h.fx.le' -> 22;
+        'h.fx.gt' -> 23;
+        'h.fx.ge' -> 24;
+        'h.eq' -> 25;
+        'h.ne' -> 26;
+        'h.null?' -> 27;
+        'l.add' -> case (Dty =:= "i64") of
+            true -> 28;
+            false -> 0
+        end;
+        'l.sub' -> case (Dty =:= "i64") of
+            true -> 29;
+            false -> 0
+        end;
+        'l.mul' -> case (Dty =:= "i64") of
+            true -> 30;
+            false -> 0
+        end;
+        'l.eq' -> 31;
+        'l.ne' -> 32;
+        'l.lt' -> 33;
+        'l.le' -> 34;
+        'l.gt' -> 35;
+        'l.ge' -> 36;
+        _ -> 0
+    end.
+
+%% Extracts a resolved `'var` slot (`>= 2`), or `-1` for non-var/unresolved operands.
+% local
+% -spec xaire_op_var_slot(any()) -> integer().
+xaire_op_var_slot(Op) ->
+    case ((is_list(Op) andalso Op =/= []) andalso
+        (al_car(Op) =:= var) andalso
+        al_pairp(al_cdr(al_cdr(Op)))) of
+        true -> al_nth(2, Op);
+        false -> -1
+    end.
+
+%% Extracts either a resolved `'var` slot (`>= 2`) or a pre-wrapped `imm-i` `(xaire-i64 val)` for AIR-L fast ops.
+% local
+% -spec xaire_l_fast_opnd(any()) -> any().
+xaire_l_fast_opnd(Op) ->
+    case (is_list(Op) andalso Op =/= []) of
+        true ->
+            T0 = al_car(Op),
+            case ((T0 =:= var) andalso al_pairp(al_cdr(al_cdr(Op))) andalso (al_nth(2, Op) >= 2)) of
+                true -> al_nth(2, Op);
+                false -> case (T0 =:= 'imm-i') of
+                    true -> xaire_mk_i64(al_car(al_cdr(Op)));
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% Pre-compiles one resolved instruction into `#(fop dslot a0 a1)` for `xaire-step-fast-inst`, or `nil` for slow fallback.
+% local
+% -spec xaire_compile_finst(xaae_any_list()) -> any().
+xaire_compile_finst(Inst) ->
+    Dsts = al_car(al_cdr(Inst)),
+    Args = al_nth(3, Inst),
+    Facts = al_nth(4, Inst),
+    case (not ((is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)) andalso
+        (Facts =:= nil orelse Facts =:= []))) of
+        true -> nil;
+        false ->
+            D0 = al_car(Dsts),
+            Dty = al_nth(1, D0),
+            Dsl = al_nth(2, D0),
+            Fop = xaire_fop_code(al_car(Inst), Dty),
+            case ((Fop =< 0) orelse (Dsl < 2)) of
+                true -> nil;
+                false -> case (Fop =:= 1) of
+                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                        true ->
+                            Op0 = al_car(Args),
+                            T0 = al_car(Op0),
+                            case ((T0 =:= 'imm-i') orelse (T0 =:= 'imm-f') orelse (T0 =:= 'imm-str') orelse (T0 =:= 'imm-quote')) of
+                                true -> al_vec([1, Dsl, al_car(al_cdr(Op0)), 0]);
+                                false -> case (T0 =:= 'imm-nil') of
+                                    true -> al_vec([1, Dsl, nil, 0]);
+                                    false -> case (T0 =:= 'imm-t') of
+                                        true -> al_vec([1, Dsl, true, 0]);
+                                        false -> nil
+                                    end
+                                end
+                            end;
+                        false -> nil
+                    end;
+                    false -> case (Fop =:= 27) of
+                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                            true ->
+                                S0 = xaire_op_var_slot(al_car(Args)),
+                                case (S0 >= 2) of
+                                    true -> al_vec([27, Dsl, S0, 0]);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case (Fop >= 28) of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args)) andalso
+                                al_null(al_cdr(al_cdr(Args)))) of
+                                true ->
+                                    O0 = xaire_l_fast_opnd(al_car(Args)),
+                                    O1 = xaire_l_fast_opnd(al_car(al_cdr(Args))),
+                                    case ((not (O0 =:= nil orelse O0 =:= [])) andalso (not (O1 =:= nil orelse O1 =:= []))) of
+                                        true -> al_vec([Fop, Dsl, O0, O1]);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                            false -> case ((is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args)) andalso
+                                al_null(al_cdr(al_cdr(Args)))) of
+                                true -> S0_1 = xaire_op_var_slot(al_car(Args)),
+                                S1 = xaire_op_var_slot(al_car(al_cdr(Args))),
+                                case ((S0_1 >= 2) andalso (S1 >= 2)) of
+                                    true -> al_vec([Fop, Dsl, S0_1, S1]);
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Resolves all instructions of a block into `(values resolved-insts-vec finsts-vec)` using in-place `!vec` fills.
+% local
+% !unique: Rvec: (!vec any), Fvec: (!vec any)
+% -spec xaire_compile_insts_loop(list(), integer(), integer(), xaae_str_map(), list(any()), list(any())) -> any().
+xaire_compile_insts_loop(Src, I, N, Smap, Rvec, Fvec) ->
+    case (I >= N) of
+        true -> {values, Rvec, Fvec};
+        false ->
+            Ins = al_at(Src, I),
+            Rins = [
+                al_nth(0, Ins),
+                xaire_resolve_dsts(al_nth(1, Ins), Smap, nil),
+                al_nth(2, Ins),
+                xaire_resolve_ops(al_nth(3, Ins), Smap, nil),
+                al_nth(4, Ins),
+                al_nth(5, Ins),
+                al_nth(6, Ins)
+            ],
+            Fi = xaire_compile_finst(Rins),
+            xaire_compile_insts_loop(Src, al_wrap((I + 1)), N, Smap, al_put(Rvec, I, Rins), al_put(Fvec, I, Fi))
+    end.
+
+%% Extracts a 0..3-element vector of resolved `'var` slot indices for fast edge/call binding, or `nil` on mismatch.
+% local
+% -spec xaire_edge_arg_slots(xaae_any_list(), integer()) -> any().
+xaire_edge_arg_slots(Aops, Want) ->
+    case (Want =:= 0) of
+        true -> case (Aops =:= nil orelse Aops =:= []) of
+            true -> al_vec([]);
+            false -> nil
+        end;
+        false -> case (Want =:= 1) of
+            true -> case ((is_list(Aops) andalso Aops =/= []) andalso al_null(al_cdr(Aops))) of
+                true ->
+                    S0 = xaire_op_var_slot(al_car(Aops)),
+                    case (S0 >= 2) of
+                        true -> al_vec([S0]);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> case (Want =:= 2) of
+                true -> case ((is_list(Aops) andalso Aops =/= []) andalso
+                    al_pairp(al_cdr(Aops)) andalso
+                    al_null(al_cdr(al_cdr(Aops)))) of
+                    true ->
+                        S0_1 = xaire_op_var_slot(al_car(Aops)),
+                        S1 = xaire_op_var_slot(al_car(al_cdr(Aops))),
+                        case ((S0_1 >= 2) andalso (S1 >= 2)) of
+                            true -> al_vec([S0_1, S1]);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                false -> case (Want =:= 3) of
+                    true -> case ((is_list(Aops) andalso Aops =/= []) andalso
+                        al_pairp(al_cdr(Aops)) andalso
+                        al_pairp(al_cdr(al_cdr(Aops))) andalso
+                        al_null(al_cdr(al_cdr(al_cdr(Aops))))) of
+                        true ->
+                            S0_2 = xaire_op_var_slot(al_car(Aops)),
+                            S1_1 = xaire_op_var_slot(al_car(al_cdr(Aops))),
+                            S2 = xaire_op_var_slot(al_nth(2, Aops)),
+                            case ((S0_2 >= 2) andalso (S1_1 >= 2) andalso (S2 >= 2)) of
+                                true -> al_vec([S0_2, S1_1, S2]);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Pre-compiles a block terminator (`br`, `jump`, `tailcall*`) with direct target block IDs and slot vectors, or `nil`.
+% local
+% -spec xaire_compile_fterm(string(), xaae_any_list(), xaae_str_map(), xaae_str_map()) -> any().
+xaire_compile_fterm(Fname, Term, BidMap, BpsMap) ->
+    Ttag = al_car(Term),
+    Targs = al_nth(2, Term),
+    case Ttag of
+        br -> case ((is_list(Targs) andalso Targs =/= []) andalso
+            al_pairp(al_cdr(Targs)) andalso
+            al_pairp(al_cdr(al_cdr(Targs)))) of
+            true ->
+                Csl = xaire_op_var_slot(al_car(Targs)),
+                Bt = al_car(al_cdr(Targs)),
+                Bf = al_nth(2, Targs),
+                Idt = al_map_get_or(BidMap, al_car(al_cdr(Bt)), -1),
+                Idf = al_map_get_or(BidMap, al_car(al_cdr(Bf)), -1),
+                case ((Csl >= 2) andalso (Idt >= 0) andalso (Idf >= 0)) of
+                    true ->
+                        Pst = maps:get(al_car(al_cdr(Bt)), BpsMap, nil),
+                        Psf = maps:get(al_car(al_cdr(Bf)), BpsMap, nil),
+                        Ast = xaire_edge_arg_slots(al_nth(2, Bt), al_len(Pst)),
+                        Asf = xaire_edge_arg_slots(al_nth(2, Bf), al_len(Psf)),
+                        case ((not (Ast =:= nil orelse Ast =:= [])) andalso (not (Asf =:= nil orelse Asf =:= []))) of
+                            true -> al_vec([1, Csl, Idt, Pst, Ast, Idf, Psf, Asf]);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        jump -> case (al_null(case al_pairp(al_cdr(al_cdr(al_cdr(Term)))) of
+                true -> al_nth(3, Term);
+                false -> nil
+            end) andalso
+            (is_list(Targs) andalso Targs =/= []) andalso
+            (al_car(al_car(Targs)) =:= 'blk-ref')) of
+            true ->
+                Br = al_car(Targs),
+                Id = al_map_get_or(BidMap, al_car(al_cdr(Br)), -1),
+                case (Id >= 0) of
+                    true ->
+                        Ps = maps:get(al_car(al_cdr(Br)), BpsMap, nil),
+                        As = xaire_edge_arg_slots(al_nth(2, Br), al_len(Ps)),
+                        case (not (As =:= nil orelse As =:= [])) of
+                            true -> al_vec([2, Id, Ps, As]);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        AlCase_1 when AlCase_1 =:= tailcall; AlCase_1 =:= 'tailcall.u' -> case (al_null(case al_pairp(al_cdr(al_cdr(al_cdr(Term)))) of
+                true -> al_nth(3, Term);
+                false -> nil
+            end) andalso
+            (is_list(Targs) andalso Targs =/= []) andalso
+            is_list(al_car(al_cdr(al_car(Targs))))) of
+            true ->
+                Cname = al_car(al_cdr(al_car(Targs))),
+                Ca = al_cdr(Targs),
+                Na = xaire_list_len(Ca),
+                As_1 = case (Na =< 3) of
+                    true -> xaire_edge_arg_slots(Ca, Na);
+                    false -> nil
+                end,
+                case (not (As_1 =:= nil orelse As_1 =:= [])) of
+                    true ->
+                        case (Cname =:= Fname) of
+                            true -> al_vec([4, Cname, As_1]);
+                            false -> al_vec([3, Cname, As_1])
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        _ -> nil
+    end.
+
+%% Indexes parsed blocks by integer ID `0..nb-1` and pre-resolves each block's parameter slot vector.
+% local
+% -spec xaire_index_blks_loop(xaae_any_list(), integer(), xaae_str_map(), xaae_str_map(), xaae_str_map()) -> any().
+xaire_index_blks_loop(Blks, Bid, Smap, BidMap, BpsMap) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> {values, BidMap, BpsMap, Bid};
+        false ->
+            Blk = al_car(Blks),
+            Bn = al_nth(1, Blk),
+            Rps = xaire_resolve_params(al_nth(2, Blk), Smap, nil),
+            xaire_index_blks_loop(
+                al_cdr(Blks),
+                al_wrap((Bid + 1)),
+                Smap,
+                al_put(BidMap, Bn, Bid),
+                al_put(BpsMap, Bn, xaire_param_slots_vec(Rps, nil))
+            )
+    end.
+
+%% Finalizes all blocks of a function into 8-slot `blk` vectors stored in both `blk-map` and `blks-vec`.
+% local
+% !unique: Bvec: (!vec any)
+% -spec xaire_build_blks_loop(string(), xaae_any_list(), integer(), xaae_str_map(), xaae_str_map(), xaae_str_map(), xaae_str_map(), list(any())) -> any().
+xaire_build_blks_loop(Fname, Blks, Bid, Smap, BidMap, BpsMap, Bmap, Bvec) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> {values, Bmap, Bvec};
+        false ->
+            Blk = al_car(Blks),
+            Bn = al_nth(1, Blk),
+            Rps = xaire_resolve_params(al_nth(2, Blk), Smap, nil),
+            Insts = al_nth(3, Blk),
+            Ni = al_len(Insts),
+            Term0 = al_nth(4, Blk),
+            Tattrs = case al_pairp(al_cdr(al_cdr(al_cdr(Term0)))) of
+                true -> al_nth(3, Term0);
+                false -> nil
+            end,
+            Rterm = [al_nth(0, Term0), al_nth(1, Term0), xaire_resolve_ops(al_nth(2, Term0), Smap, nil), Tattrs],
+            Fterm = xaire_compile_fterm(Fname, Rterm, BidMap, BpsMap),
+            {values, Rinsts, Finsts} = xaire_compile_insts_loop(
+                Insts,
+                0,
+                Ni,
+                Smap,
+                al_vec(lists:duplicate(Ni, nil)),
+                al_vec(lists:duplicate(Ni, nil))
+            ),
+            Bobj = al_vec([blk, Bn, Rps, Rinsts, Rterm, Finsts, Fterm, maps:get(Bn, BpsMap, nil)]),
+            xaire_build_blks_loop(
+                Fname,
+                al_cdr(Blks),
+                al_wrap((Bid + 1)),
+                Smap,
+                BidMap,
+                BpsMap,
+                al_put(Bmap, Bn, Bobj),
+                al_put(Bvec, Bid, Bobj)
+            )
+    end.
+
+%% Builds lightweight 8-slot `blk` vectors in `blk-map` for large functions (`> 48` SSA slots) with zero per-instruction pre-pass.
+% local
+% -spec xaire_build_raw_blks_loop(xaae_any_list(), xaae_str_map()) -> xaae_str_map().
+xaire_build_raw_blks_loop(Blks, Bmap) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> Bmap;
+        false ->
+            Blk = al_car(Blks),
+            Bn = al_nth(1, Blk),
+            Bobj = al_vec([blk, Bn, al_nth(2, Blk), al_nth(3, Blk), al_nth(4, Blk), nil, nil, nil]),
+            xaire_build_raw_blks_loop(al_cdr(Blks), al_put(Bmap, Bn, Bobj))
+    end.
+
+%% Compiles parsed function metadata and block list into a 13-slot `fn` vector: dense `!vec` slots + fast opcodes when
+%% `nregs <= 48`, or lightweight raw `blk` vectors (`nregs = 0`, string-map env) when `nregs > 48` with O(nb) cost.
+% -spec xaire_compile_fn(string(), xaae_any_list(), xaae_any_list(), xaae_any_list(), string(), xaae_str_map(), xaae_any_list()) -> list().
+xaire_compile_fn(Fname, Fparams, Rets, Blks, EntryBname, Valtypes, Attrs) ->
+    {values, Sm0, N0} = xaire_collect_params_slots(Fparams, #{}, 2),
+    {values, Smap, Nregs} = xaire_collect_blks_slots(Blks, Sm0, N0),
+    case (Nregs > 48) of
+        true ->
+            Bmap = xaire_build_raw_blks_loop(Blks, #{}),
+            al_vec([
+                fn,
+                Fname,
+                Fparams,
+                Rets,
+                Bmap,
+                EntryBname,
+                Valtypes,
+                Attrs,
+                maps:get(EntryBname, Bmap, nil),
+                0,
+                nil,
+                nil,
+                nil
+            ]);
+        false ->
+            Rfparams = xaire_resolve_params(Fparams, Smap, nil),
+            Fpslots = xaire_param_slots_vec(Rfparams, nil),
+            {values, BidMap, BpsMap, Nb} = xaire_index_blks_loop(Blks, 0, Smap, #{}, #{}),
+            {values, Bmap_1, Bvec} = xaire_build_blks_loop(Fname, Blks, 0, Smap, BidMap, BpsMap, #{}, al_vec(lists:duplicate(Nb, nil))),
+            al_vec([
+                fn,
+                Fname,
+                Rfparams,
+                Rets,
+                Bmap_1,
+                EntryBname,
+                Valtypes,
+                Attrs,
+                maps:get(EntryBname, Bmap_1, nil),
+                Nregs,
+                Smap,
+                Fpslots,
+                Bvec
+            ])
+    end.
+
+%% Lazily compiles a parsed `fn` descriptor on first invocation (`slot 9 == -1`) and caches it in `fmap`.
+% -spec xaire_ensure_fn(list(), xaae_str_map()) -> any().
+xaire_ensure_fn(Fn, Fmap) ->
+    case (al_at(Fn, 9) >= 0) of
+        true -> {values, Fn, Fmap};
+        false ->
+            Cfn = xaire_compile_fn(
+                al_at(Fn, 1),
+                al_at(Fn, 2),
+                al_at(Fn, 3),
+                al_at(Fn, 10),
+                al_at(Fn, 5),
+                al_at(Fn, 6),
+                al_at(Fn, 7)
+            ),
+            {values, Cfn, al_put(Fmap, al_at(Fn, 1), Cfn)}
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3153,6 +3779,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_vec(Xs) -> {al_vec, Xs}.
+
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -3162,6 +3790,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

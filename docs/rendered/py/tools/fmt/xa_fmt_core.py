@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -299,7 +299,7 @@ def xaf_has_trailing_line_cmt(s):
         return xaf_line_has_cmt_loop(s, st, n, m0, None)
 
 # Scan backward for the final newline byte to isolate a string's last line.
-def xaf_find_last_nl(s, i):
+def xaf_find_last_nl(s: str, i: int) -> int:
     if (i < 0):
         return -1
     elif al_num_eq(al_at(s, i), 10):
@@ -308,64 +308,55 @@ def xaf_find_last_nl(s, i):
         return xaf_find_last_nl(s, al_wrap((i - 1)))
 
 # Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+# macro
 def xaf_mk_item(triv, node, eol):
-    return [sym("item"), triv, node, eol]
+    return [sym("vec"), [sym("quote"), sym("item")], triv, node, eol]
 
 # Access the leading comments and blank-line markers attached to a CST item.
+# macro
 def xaf_item_triv(it):
-    return al_at(it, 1)
+    return [sym("at"), it, 1]
 
 # Access the underlying CST node wrapped by an item.
+# macro
 def xaf_item_node(it):
-    return al_at(it, 2)
+    return [sym("at"), it, 2]
 
 # Access the trailing same-line comment string attached to a CST item.
+# macro
 def xaf_item_eol(it):
-    return al_at(it, 3)
+    return [sym("at"), it, 3]
 
 # Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+# macro
 def xaf_node_kind(nd):
-    return al_at(nd, 0)
+    return [sym("at"), nd, 0]
 
 # Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
-def xaf_node_start(nd):
-    k = al_at(nd, 0)
-    if al_eq(k, sym("atom")):
-        return al_at(nd, 3)
-    elif al_eq(k, sym("quote")):
-        return al_at(nd, 3)
-    elif al_eq(k, sym("dot")):
+def xaf_node_start(nd: list[Any]) -> int:
+    if al_eq(al_at(nd, 0), sym("dot")):
         return al_at(nd, 4)
     else:
         return al_at(nd, 3)
 
 # Read a CST node's original source end offset for verbatim span emission.
-def xaf_node_end(nd):
-    k = al_at(nd, 0)
-    if al_eq(k, sym("atom")):
-        return al_at(nd, 4)
-    elif al_eq(k, sym("quote")):
-        return al_at(nd, 4)
-    elif al_eq(k, sym("dot")):
+def xaf_node_end(nd: list[Any]) -> int:
+    if al_eq(al_at(nd, 0), sym("dot")):
         return al_at(nd, 5)
     else:
         return al_at(nd, 4)
 
 # Read a CST node's original starting column to compute reindentation deltas.
-def xaf_node_col(nd):
-    k = al_at(nd, 0)
-    if al_eq(k, sym("atom")):
-        return al_at(nd, 5)
-    elif al_eq(k, sym("quote")):
-        return al_at(nd, 5)
-    elif al_eq(k, sym("dot")):
+def xaf_node_col(nd: list[Any]) -> int:
+    if al_eq(al_at(nd, 0), sym("dot")):
         return al_at(nd, 6)
     else:
         return al_at(nd, 5)
 
 # Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+# macro
 def xaf_is_sym_node(nd):
-    return (al_at(nd, 6) if al_eq(al_at(nd, 0), sym("atom")) else None)
+    return [sym("let"), [[sym("nd#"), nd]], [sym("and"), [sym("eq"), [sym("at"), sym("nd#"), 0], [sym("quote"), sym("atom")]], [sym("at"), sym("nd#"), 6]]]
 
 # Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
 # [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
@@ -382,12 +373,16 @@ def xaf_digits_end(s: str, i: int, n: int) -> int:
             return i
 
 # Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
-def xaf_exp_end(s, i, n):
-    if ((i < n) and (al_num_eq(al_at(s, i), 101) or al_num_eq(al_at(s, i), 69))):
+def xaf_exp_end(s: str, i: int, n: int) -> int:
+    if ((i < n) and
+        al_truthy((lambda c: (al_bool(al_num_eq(c, 101)) or al_bool(al_num_eq(c, 69))))(al_at(s, i)))):
         j = (
             al_wrap((i + 2))
             if ((al_wrap((i + 1)) < n) and
-                (al_num_eq(al_at(s, al_wrap((i + 1))), 45) or al_num_eq(al_at(s, al_wrap((i + 1))), 43)))
+                al_truthy((
+                    lambda c1:
+                        (al_bool(al_num_eq(c1, 45)) or al_bool(al_num_eq(c1, 43)))
+                )(al_at(s, al_wrap((i + 1))))))
             else al_wrap((i + 1))
         )
         k = xaf_digits_end(s, j, n)
@@ -399,13 +394,13 @@ def xaf_exp_end(s, i, n):
         return i
 
 # Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
-def xaf_atom_is_num_p(raw):
+def xaf_atom_is_num_p(raw: str) -> bool:
     n = al_len(raw)
     if al_num_eq(n, 0):
         return None
     else:
         c0 = al_at(raw, 0)
-        if (not (((c0 >= 48) and (c0 <= 57)) or al_num_eq(c0, 45) or al_num_eq(c0, 43))):
+        if ((c0 > 57) or (not ((c0 >= 48) or al_num_eq(c0, 45) or al_num_eq(c0, 43)))):
             return None
         else:
             i1 = (1 if (al_num_eq(c0, 45) or al_num_eq(c0, 43)) else 0)
@@ -454,11 +449,9 @@ def xaf_bar_low(raw):
         return low
 
 # Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+# macro
 def xaf_sym_low(nd):
-    if al_truthy(xaf_is_sym_node(nd)):
-        return al_at(nd, 2)
-    else:
-        return None
+    return [sym("let"), [[sym("nd#"), nd]], [sym("if"), [sym("and"), [sym("eq"), [sym("at"), sym("nd#"), 0], [sym("quote"), sym("atom")]], [sym("at"), sym("nd#"), 6]], [sym("at"), sym("nd#"), 2], None]]
 
 # Extract the lowercased head symbol name of a non-empty list node for form dispatch.
 def xaf_list_head_low(nd: list[Any]):
@@ -471,43 +464,38 @@ def xaf_list_head_low(nd: list[Any]):
     else:
         return None
 
-# Scan an escaped string or |symbol| in one pass, carrying the last line start.
+# Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search.
+# local
+def xaf_last_nl_in(src: str, i: int, end: int, ls: int) -> int:
+    nl = bytes_find_byte_in(src, i, end, 10)
+    if (nl < 0):
+        return ls
+    else:
+        return xaf_last_nl_in(src, al_wrap((nl + 1)), end, al_wrap((nl + 1)))
+
+# Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`).
 def xaf_skip_lit_loop(src: str, i: int, n: int, term: int, ls: int):
     if (i >= n):
         return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"), ls)
     else:
-        c = al_at(src, i)
-        next = al_wrap((i + 1))
-        if al_num_eq(c, term):
-            return (True, next, ls)
-        elif al_num_eq(c, 92):
-            if (next >= n):
-                return xaf_skip_lit_loop(src, n, n, term, ls)
+        q = bytes_find_byte_in(src, i, n, term)
+        if (q < 0):
+            return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"), ls)
+        else:
+            bs = bytes_find_byte_in(src, i, q, 92)
+            if (bs < 0):
+                return (True, al_wrap((q + 1)), (ls if (ls < 0) else xaf_last_nl_in(src, i, q, ls)))
             else:
-                after = al_wrap((next + 1))
-                return xaf_skip_lit_loop(src, after, n, term, (after if al_num_eq(al_at(src, next), 10) else ls))
-        else:
-            return xaf_skip_lit_loop(src, next, n, term, (next if al_num_eq(c, 10) else ls))
+                after = al_wrap((bs + 2))
+                if (after >= n):
+                    return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"), ls)
+                else:
+                    return xaf_skip_lit_loop(src, after, n, term, (ls if (ls < 0) else xaf_last_nl_in(src, i, after, ls)))
 
-# Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
-# local
-def xaf_has_upper_p(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return None
-    else:
-        c = al_at(s, i)
-        if ((c >= 65) and (c <= 90)):
-            return True
-        else:
-            return xaf_has_upper_p(s, al_wrap((i + 1)), n)
-
-# Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
-# local
-def xaf_fast_downcase(s: str) -> str:
-    if al_truthy(xaf_has_upper_p(s, 0, al_len(s))):
-        return string_downcase(s)
-    else:
-        return s
+# Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase).
+# macro
+def xaf_fast_downcase(s):
+    return [sym("string-downcase"), s]
 
 # Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
 # local
@@ -532,21 +520,28 @@ def xaf_scan_eol_cmt(src: str, i: int, n: int):
     else:
         return ("", p)
 
-# Advance past leading trivia, also tracking current line-start offset ls in O(1).
+# Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
 # Collect leading comments and blank-line separators preceding the next token.
 def xaf_scan_trivia_loop(src: str, i: int, n: int, nls: int, ls: int, acc):
     if (i >= n):
-        return (reverse(acc), i, ls)
+        return ((None if (acc is None) else reverse(acc)), i, ls)
     else:
         c = al_at(src, i)
         if (al_num_eq(c, 32) or al_num_eq(c, 9) or al_num_eq(c, 13)):
             return xaf_scan_trivia_loop(src, xaf_skip_horiz_ws(src, al_wrap((i + 1)), n), n, nls, ls, acc)
         elif al_num_eq(c, 10):
-            next = bytes_skip_ws(src, al_wrap((i + 1)))
-            last = xaf_find_last_nl(src, al_wrap((next - 1)))
-            blank = (al_bool((nls > 0)) or al_bool((last > i)))
-            n2 = (2 if al_truthy(blank) else 1)
-            return xaf_scan_trivia_loop(src, next, n, n2, al_wrap((last + 1)), (cons(cons(sym("blank"), 1), acc) if (al_truthy(blank) and (nls < 2)) else acc))
+            i1 = al_wrap((i + 1))
+            next = bytes_skip_ws(src, i1)
+            nl2 = bytes_find_byte_in(src, i1, next, 10)
+            if (nl2 < 0):
+                if (al_num_eq(nls, 0) and (acc is None) and (next < n) and (not al_num_eq(al_at(src, next), 59))):
+                    return (None, next, i1)
+                else:
+                    blank = al_bool((nls > 0))
+                    return xaf_scan_trivia_loop(src, next, n, (2 if al_truthy(blank) else 1), i1, (cons(cons(sym("blank"), 1), acc) if (al_truthy(blank) and (nls < 2)) else acc))
+            else:
+                ls2 = xaf_last_nl_in(src, al_wrap((nl2 + 1)), next, al_wrap((nl2 + 1)))
+                return xaf_scan_trivia_loop(src, next, n, 2, ls2, (cons(cons(sym("blank"), 1), acc) if (nls < 2) else acc))
         elif al_num_eq(c, 59):
             nl = bytes_find_byte(src, i, 10)
             end = (n if (nl < 0) else nl)
@@ -555,7 +550,7 @@ def xaf_scan_trivia_loop(src: str, i: int, n: int, nls: int, ls: int, acc):
             ls2 = (ls if (nl < 0) else al_wrap((nl + 1)))
             return xaf_scan_trivia_loop(src, nxt, n, 1, ls2, cons(cons(sym("cmt"), txt), acc))
         else:
-            return (reverse(acc), i, ls)
+            return ((None if (acc is None) else reverse(acc)), i, ls)
 
 # Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
 # local
@@ -596,6 +591,106 @@ def xaf_merge_dot_tail(dot_it, tail_it):
     extra = ([cons(sym("cmt"), eol)] if (al_len(eol) > 0) else None)
     return xaf_mk_item(xaf_append(xaf_item_triv(dot_it), xaf_append(extra, xaf_item_triv(tail_it))), xaf_item_node(tail_it), xaf_item_eol(tail_it))
 
+# Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation.
+# local
+def xaf_ascii33() -> list[Any]:
+    return [
+        "!",
+        "\"",
+        "#",
+        "$",
+        "%",
+        "&",
+        "'",
+        "(",
+        ")",
+        "*",
+        "+",
+        ",",
+        "-",
+        ".",
+        "/",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        ":",
+        ";",
+        "<",
+        "=",
+        ">",
+        "?",
+        "@",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "K",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "T",
+        "U",
+        "V",
+        "W",
+        "X",
+        "Y",
+        "Z",
+        "[",
+        "\\",
+        "]",
+        "^",
+        "_",
+        "`",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "{",
+        "|",
+        "}",
+        "~"
+    ]
+
 # Finish one streaming item at top level; otherwise tail-call the specialized reader.
 # macro
 def xaf_parse_next(single, loop, src, pos, n, ls, frames, item, ritems):
@@ -618,14 +713,29 @@ def xaf_parse_error(single, msg, pos, ls):
 def xaf_define_parse_add(single, name, loop):
     return [sym("def-"), name, [[sym("src"), sym("str")], [sym("end-pos"), sym("i64")], [sym("n"), sym("i64")], [sym("ls"), sym("i64")], [sym("frames"), [sym("list"), sym("vec")]], [sym("quotes"), [sym("list"), sym("vec")]], [sym("triv"), [sym("list"), sym("pair")]], [sym("ritems"), [sym("list"), sym("vec")]], [sym("node"), sym("vec")]], [sym("cond"), [[sym("not"), [sym("null"), sym("quotes")]], [sym("bind"), [sym("next"), sym("item")], [sym("xaf-attach-node"), sym("src"), sym("node"), sym("end-pos"), sym("quotes"), sym("triv")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), sym("item"), sym("ritems")]]], [[sym("fx>="), sym("end-pos"), sym("n")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("n"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [True, [sym("let"), [[sym("c1"), [sym("byte"), sym("src"), sym("end-pos")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c1"), 41], [sym("fx="), sym("c1"), 10]], [sym("xaf-parse-next"), single, loop, sym("src"), sym("end-pos"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [[sym("and"), [sym("fx="), sym("c1"), 32], [sym("fx<"), [sym("fx+"), sym("end-pos"), 1], sym("n")], [sym("let"), [[sym("c2"), [sym("byte"), sym("src"), [sym("fx+"), sym("end-pos"), 1]]]], [sym("and"), [sym("fx>"), sym("c2"), 32], [sym("not"), [sym("fx="), sym("c2"), 59]]]]], [sym("xaf-parse-next"), single, loop, sym("src"), [sym("fx+"), sym("end-pos"), 1], sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [True, [sym("bind"), [sym("eol"), sym("next")], [sym("xaf-scan-eol-cmt"), sym("src"), sym("end-pos"), sym("n")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), sym("eol")], sym("ritems")]]]]]]]]
 
+# Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`.
+# macro
+def xaf_parse_attach_fast(single, loop, attach, src, end_pos, n, ls, frames, quotes, triv, ritems, node):
+    return [sym("let"), [[sym("ep#"), end_pos], [sym("nd#"), node]], [sym("if"), [sym("and"), [sym("null"), quotes], [sym("fx<"), sym("ep#"), n]], [sym("let"), [[sym("c1#"), [sym("byte"), src, sym("ep#")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c1#"), 41], [sym("fx="), sym("c1#"), 10]], [sym("xaf-parse-next"), single, loop, src, sym("ep#"), n, ls, frames, [sym("vec"), [sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], [[sym("and"), [sym("fx="), sym("c1#"), 32], [sym("fx<"), [sym("fx+"), sym("ep#"), 1], n], [sym("let"), [[sym("c2#"), [sym("byte"), src, [sym("fx+"), sym("ep#"), 1]]]], [sym("and"), [sym("fx>"), sym("c2#"), 32], [sym("not"), [sym("fx="), sym("c2#"), 59]]]]], [sym("xaf-parse-next"), single, loop, src, [sym("fx+"), sym("ep#"), 1], n, ls, frames, [sym("vec"), [sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], [True, [attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]]], [attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]]
+
 # Generate both readers from one scanner so full and streaming mode recognize identical tokens.
 # macro
 def xaf_define_parse_loop(single, loop, attach):
     return [sym("def-"), loop, [[sym("src"), sym("str")], [sym("i"), sym("i64")], [sym("n"), sym("i64")], [sym("ls"), sym("i64")], [sym("frames"), [sym("list"), sym("vec")]], [sym("quotes"), [sym("list"), sym("vec")]], [sym("ritems"), [sym("list"), sym("vec")]]], [sym("bind"), [sym("triv"), sym("p"), sym("ls1")], [sym("if"), [sym("and"), [sym("fx<"), sym("i"), sym("n")], [sym("let"), [[sym("c0"), [sym("byte"), sym("src"), sym("i")]]], [sym("and"), [sym("fx>"), sym("c0"), 32], [sym("not"), [sym("fx="), sym("c0"), 59]]]]], [sym("values"), None, sym("i"), sym("ls")], [sym("xaf-scan-trivia-loop"), sym("src"), sym("i"), sym("n"), 0, sym("ls"), None]], [sym("if"), [sym("fx>="), sym("p"), sym("n")], [sym("if"), [sym("or"), [sym("pairp"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unclosed '(' or '#(' or dangling quote", sym("n"), sym("ls1")], (
         [sym("values"), [sym("quote"), sym("eof")], None, sym("n"), sym("ls1")]
         if al_truthy(single)
-        else [sym("values"), True, [sym("reverse"), sym("ritems")], sym("triv")]
-    )], [sym("let"), [[sym("c"), [sym("byte"), sym("src"), sym("p")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c"), 39], [sym("fx="), sym("c"), 96], [sym("fx="), sym("c"), 44]], [sym("let*"), [[sym("splice"), [sym("and"), [sym("fx="), sym("c"), 44], [sym("fx<"), [sym("fx+"), sym("p"), 1], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1]], 64]]], [sym("qstr"), [sym("cond"), [[sym("fx="), sym("c"), 39], "'"], [[sym("fx="), sym("c"), 96], "`"], [sym("splice"), ",@"], [True, ","]]], [sym("next"), [sym("fx+"), sym("p"), [sym("if"), sym("splice"), 2, 1]]]], [loop, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), [sym("cons"), [sym("vec"), sym("qstr"), sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], [[sym("or"), [sym("fx="), sym("c"), 40], [sym("and"), [sym("fx="), sym("c"), 35], [sym("fx<"), [sym("fx+"), sym("p"), 1], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1]], 40]]], [sym("let"), [[sym("fr"), [sym("vec"), [sym("if"), [sym("fx="), sym("c"), 40], [sym("quote"), sym("list")], [sym("quote"), sym("vec")]], sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], [loop, sym("src"), [sym("fx+"), sym("p"), [sym("if"), [sym("fx="), sym("c"), 40], 1, 2]], sym("n"), sym("ls1"), [sym("cons"), sym("fr"), sym("frames")], None, None]]], [[sym("fx="), sym("c"), 41], [sym("if"), [sym("or"), [sym("null"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], [sym("let*"), [[sym("fr"), [sym("car"), sym("frames")]], [sym("kind"), [sym("at"), sym("fr"), 0]], [sym("start"), [sym("at"), sym("fr"), 1]], [sym("col"), [sym("at"), sym("fr"), 2]], [sym("end-pos"), [sym("fx+"), sym("p"), 1]], [sym("dotted"), [sym("xaf-dot-penult-p"), sym("ritems")]]], [sym("if"), [sym("and"), sym("dotted"), [sym("eq"), sym("kind"), [sym("quote"), sym("vec")]]], [sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], [sym("let"), [[sym("node"), [sym("if"), sym("dotted"), [sym("vec"), [sym("quote"), sym("dot")], [sym("reverse"), [sym("cddr"), sym("ritems")]], [sym("xaf-merge-dot-tail"), [sym("cadr"), sym("ritems")], [sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], [sym("vec"), sym("kind"), [sym("reverse"), sym("ritems")], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), [sym("cdr"), sym("frames")], [sym("at"), sym("fr"), 4], [sym("at"), sym("fr"), 5], [sym("at"), sym("fr"), 3], sym("node")]]]]]], [[sym("or"), [sym("fx="), sym("c"), 34], [sym("fx="), sym("c"), 124]], [sym("bind"), [sym("ok"), sym("end-pos"), sym("ls2")], [sym("xaf-skip-lit-loop"), sym("src"), [sym("fx+"), sym("p"), 1], sym("n"), sym("c"), sym("ls1")], [sym("if"), [sym("null"), sym("ok")], [sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("if"), [sym("fx="), sym("c"), 34], sym("raw"), [sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), [sym("fx="), sym("c"), 34]]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], [True, [sym("let*"), [[sym("end-pos"), [sym("bytes-scan-atom"), sym("src"), sym("p")]], [sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("numeric"), [sym("and"), [sym("or"), [sym("fx="), sym("c"), 45], [sym("fx="), sym("c"), 43], [sym("and"), [sym("fx>="), sym("c"), 48], [sym("fx<="), sym("c"), 57]]], [sym("xaf-atom-is-num-p"), sym("raw")]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("xaf-fast-downcase"), sym("raw")], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), sym("numeric")]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]]
+        else [
+            sym("values"),
+            True,
+            [
+                sym("if"),
+                [sym("or"), [sym("null"), sym("ritems")], [sym("null"), [sym("cdr"), sym("ritems")]]],
+                sym("ritems"),
+                [sym("reverse"), sym("ritems")]
+            ],
+            sym("triv")
+        ]
+    )], [sym("let"), [[sym("c"), [sym("byte"), sym("src"), sym("p")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c"), 39], [sym("fx="), sym("c"), 96], [sym("fx="), sym("c"), 44]], [sym("let*"), [[sym("splice"), [sym("and"), [sym("fx="), sym("c"), 44], [sym("fx<"), [sym("fx+"), sym("p"), 1], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1]], 64]]], [sym("qstr"), [sym("cond"), [[sym("fx="), sym("c"), 39], "'"], [[sym("fx="), sym("c"), 96], "`"], [sym("splice"), ",@"], [True, ","]]], [sym("next"), [sym("fx+"), sym("p"), [sym("if"), sym("splice"), 2, 1]]]], [loop, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), [sym("cons"), [sym("vec"), sym("qstr"), sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], [[sym("or"), [sym("fx="), sym("c"), 40], [sym("and"), [sym("fx="), sym("c"), 35], [sym("fx<"), [sym("fx+"), sym("p"), 1], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1]], 40]]], [sym("let"), [[sym("fr"), [sym("vec"), [sym("if"), [sym("fx="), sym("c"), 40], [sym("quote"), sym("list")], [sym("quote"), sym("vec")]], sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], [loop, sym("src"), [sym("fx+"), sym("p"), [sym("if"), [sym("fx="), sym("c"), 40], 1, 2]], sym("n"), sym("ls1"), [sym("cons"), sym("fr"), sym("frames")], None, None]]], [[sym("fx="), sym("c"), 41], [sym("if"), [sym("or"), [sym("null"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], [sym("let*"), [[sym("fr"), [sym("car"), sym("frames")]], [sym("kind"), [sym("at"), sym("fr"), 0]], [sym("start"), [sym("at"), sym("fr"), 1]], [sym("col"), [sym("at"), sym("fr"), 2]], [sym("end-pos"), [sym("fx+"), sym("p"), 1]], [sym("dotted"), [sym("and"), [sym("pairp"), sym("ritems")], [sym("pairp"), [sym("cdr"), sym("ritems")]], [sym("pairp"), [sym("cddr"), sym("ritems")]], [sym("let"), [[sym("dnd"), [sym("at"), [sym("cadr"), sym("ritems")], 2]]], [sym("and"), [sym("eq"), [sym("at"), sym("dnd"), 0], [sym("quote"), sym("atom")]], [sym("let"), [[sym("draw"), [sym("at"), sym("dnd"), 1]]], [sym("and"), [sym("fx="), [sym("len"), sym("draw")], 1], [sym("fx="), [sym("byte"), sym("draw"), 0], 46]]]]]]]], [sym("if"), [sym("and"), sym("dotted"), [sym("eq"), sym("kind"), [sym("quote"), sym("vec")]]], [sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], [sym("let"), [[sym("node"), [sym("if"), sym("dotted"), [sym("vec"), [sym("quote"), sym("dot")], [sym("reverse"), [sym("cddr"), sym("ritems")]], [sym("xaf-merge-dot-tail"), [sym("cadr"), sym("ritems")], [sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], [sym("vec"), sym("kind"), [sym("if"), [sym("or"), [sym("null"), sym("ritems")], [sym("null"), [sym("cdr"), sym("ritems")]]], sym("ritems"), [sym("reverse"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), [sym("cdr"), sym("frames")], [sym("at"), sym("fr"), 4], [sym("at"), sym("fr"), 5], [sym("at"), sym("fr"), 3], sym("node")]]]]]], [[sym("or"), [sym("fx="), sym("c"), 34], [sym("fx="), sym("c"), 124]], [sym("bind"), [sym("ok"), sym("end-pos"), sym("ls2")], [sym("xaf-skip-lit-loop"), sym("src"), [sym("fx+"), sym("p"), 1], sym("n"), sym("c"), sym("ls1")], [sym("if"), [sym("null"), sym("ok")], [sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("if"), [sym("fx="), sym("c"), 34], sym("raw"), [sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), [sym("fx="), sym("c"), 34]]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], [True, [sym("let"), [[sym("end-pos"), [sym("bytes-scan-atom"), sym("src"), sym("p")]]], [sym("if"), [sym("and"), [sym("fx="), [sym("fx-"), sym("end-pos"), sym("p")], 1], [sym("fx>="), sym("c"), 33], [sym("fx<="), sym("c"), 126]], [sym("let*"), [[sym("tbl"), [sym("xaf-ascii33")]], [sym("raw"), [sym("at"), sym("tbl"), [sym("fx-"), sym("c"), 33]]], [sym("low"), [sym("if"), [sym("and"), [sym("fx>="), sym("c"), 65], [sym("fx<="), sym("c"), 90]], [sym("at"), sym("tbl"), [sym("fx-"), sym("c"), 1]], sym("raw")]], [sym("symp"), [sym("not"), [sym("and"), [sym("fx>="), sym("c"), 48], [sym("fx<="), sym("c"), 57]]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), sym("low"), sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], sym("symp")]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("numeric"), [sym("and"), [sym("fx<="), sym("c"), 57], [sym("or"), [sym("fx>="), sym("c"), 48], [sym("fx="), sym("c"), 45], [sym("fx="), sym("c"), 43]], [sym("xaf-atom-is-num-p"), sym("raw")]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("string-downcase"), sym("raw")], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), sym("numeric")]]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]]]]
 
 xaf_define_parse_add(None, xaf_parse_add_fast, xaf_parse_loop)
 
@@ -824,14 +934,14 @@ def xaf_has_kw_arg_p(items: list[list[Any]]) -> bool:
 # Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
 # local
 def xaf_has_mac_p(name: str, bound: dict[Any, Any]) -> bool:
-    ms = bound.get("__xaf_mac_set__")
+    ms = al_map_get_or(bound, sym("__xaf_mac_set__"), None)
     return (al_bool((not (ms is None))) and al_bool((name in ms)))
 
-# Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+# Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map.
 # local
 def xaf_put_mac(bmap: dict[Any, Any], name: str) -> dict[Any, Any]:
-    ms = bmap.get("__xaf_mac_set__")
-    return map_put(bmap, "__xaf_mac_set__", map_put(({} if (ms is None) else ms), name, True))
+    ms = al_map_get_or(bmap, sym("__xaf_mac_set__"), None)
+    return map_put(bmap, sym("__xaf_mac_set__"), map_put(({} if (ms is None) else ms), name, True))
 
 # Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
 # local
@@ -861,7 +971,7 @@ def xaf_is_user_mac_p(hn, bound):
                         if al_truthy((lambda ls: (al_bool((ls is None)) or al_bool((not (hn in ls)))))(bound.get("__xaf_ldef_set__")))
                         else None
                     )
-                    if ("__xaf_ext_imp__" in bound)
+                    if (not (al_map_get_or(bound, sym("__xaf_ext_imp__"), None) is None))
                     else None
                 )
             )
@@ -1127,7 +1237,7 @@ def xaf_collect_imports_pass2(items, mmods, bmap):
                 if (modn is None):
                     return xaf_collect_imports_pass2(tail(items), mmods, bmap)
                 elif (not (modn in mmods)):
-                    return xaf_collect_imports_pass2(tail(items), mmods, map_put(bmap, "__xaf_ext_imp__", True))
+                    return xaf_collect_imports_pass2(tail(items), mmods, map_put(bmap, sym("__xaf_ext_imp__"), True))
                 else:
                     mmacs = al_map_get_or(mmods, modn, None)
                     rest = tail(tail(xs))
@@ -2286,7 +2396,10 @@ def xaf_lhs_is_uniq_p(lhs_nd, bmap):
                 (
                     lambda tmap, all_tmaps, fn_tps, evars, has_ext:
                         xaf_node_has_bang_type_loop([[xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, True]], all_tmaps, has_ext, evars, {})
-                )((None if (bmap is None) else bmap.get("__xaf_types__")), (None if (bmap is None) else bmap.get("__xaf_mtypes__")), (None if (bmap is None) else bmap.get("__xaf_fn_tparams__")), (None if (bmap is None) else bmap.get("__xaf_evars__")), (al_bool((not (bmap is None))) and al_bool(("__xaf_ext_imp__" in bmap))))
+                )((None if (bmap is None) else bmap.get("__xaf_types__")), (None if (bmap is None) else bmap.get("__xaf_mtypes__")), (None if (bmap is None) else bmap.get("__xaf_fn_tparams__")), (None if (bmap is None) else bmap.get("__xaf_evars__")), (
+                        al_bool((not (bmap is None))) and
+                        al_bool((not (al_map_get_or(bmap, sym("__xaf_ext_imp__"), None) is None)))
+                    ))
                 if pairp(tail(al_at(lhs_nd, 1)))
                 else None
             )

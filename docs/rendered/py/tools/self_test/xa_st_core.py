@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -53,8 +53,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -887,6 +887,7 @@ def xat_compiler_modules():
         "xa_air_rt_w1_sys_gc_b",
         "xa_air_rt_w1_sys_io",
         "xa_air_rt_w1_fd",
+        "xa_air_rt_w1_r5",
         "xa_air_rt_w1_uring",
         "xa_air_rt_w2_sb",
         "xa_air_rt_w2_sb_iso",
@@ -908,6 +909,7 @@ def xat_compiler_modules():
         "xa_air_opt_ipa",
         "xa_air_opt_ipa_ret",
         "xa_air_opt_airl_a",
+        "xa_air_opt_airl_a2",
         "xa_air_opt_licm",
         "xa_air_opt_loop",
         "xa_air_opt_loop_vec",
@@ -925,15 +927,18 @@ def xat_compiler_modules():
         "xa_be_x64",
         "xa_be_x64_isel_a",
         "xa_be_x64_isel_b",
+        "xa_be_x64_isel_c",
         "xa_be_x64_term",
         "xa_be_x64_peep",
         "xa_be_x64_opts_a",
         "xa_be_x64_opts_b",
         "xa_be_x64_api",
+        "xa_be_x64_api_b",
         "xa_be_x64_selftest_a",
         "xa_be_x64_selftest_b",
         "xa_be_x64_leaf",
         "xa_be_x64_media_leaf",
+        "xa_be_x64_r5_leaf",
         "xa_be_a64",
         "xa_be_a64_asm_a",
         "xa_be_a64_asm_b",
@@ -948,20 +953,24 @@ def xat_compiler_modules():
         "xa_be_a64_prog_a",
         "xa_be_a64_prog_b",
         "xa_be_a64_media_leaf",
+        "xa_be_a64_r5_leaf",
         "xa_be_a64_selftest_a",
         "xa_be_a64_selftest_b",
         "xa_be_wasm",
         "xa_be_wasm_isel",
+        "xa_be_wasm_isel_b",
         "xa_be_wasm_vec",
         "xa_be_wasm_diet",
         "xa_be_wasm_cfg",
         "xa_be_wasm_media_leaf",
+        "xa_be_wasm_r5_leaf",
         "xa_comp_mac",
         "xa_comp_mac_struct",
         "xa_comp_newtype",
         "xa_comp_mac_match",
         "xa_comp_mpat",
         "xa_comp_mac_expand",
+        "xa_comp_mac_expand_b",
         "xa_comp_mac_hygiene",
         "xa_comp_mac_module",
         "xa_comp_traits",

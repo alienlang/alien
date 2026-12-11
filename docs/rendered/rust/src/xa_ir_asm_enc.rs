@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -166,16 +166,16 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         189 => {
             5
         }
-        38 => {
+        38 | 143 | 245 => {
             al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
         }
-        40 => {
+        40 | 246 => {
             al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
         }
-        41 | 43 | 45 | 188 | 190 => {
+        41 | 43 | 45 | 188 | 190 | 248 => {
             al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
         }
-        42 | 44 | 187 => {
+        42 | 44 | 187 | 247 => {
             al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
         }
         196 | 197 | 210 | 211 => {
@@ -309,9 +309,6 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         }
         142 => {
             al_wrap((6 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        }
-        143 => {
-            al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
         }
         144 => {
             al_wrap(((if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) { 3 } else { 2 }) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
@@ -714,13 +711,13 @@ fn xa_enc_inst_raw_low(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_imulrr_raw(nth(1, ins), nth(2, ins), acc)
         }
         38 => {
-            xa_enc_movzx_mem_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_movx_rm_raw(182, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         39 => {
             xa_enc_memop_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), acc)
         }
         40 => {
-            xa_enc_movzx_idx_disp_raw(nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
+            xa_enc_movzx_idx_disp_raw(182, nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
         }
         41 => {
             xa_enc_idxop_disp_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
@@ -1045,7 +1042,7 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_mov_mi64_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         143 => {
-            xa_enc_movsx_rm16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_movx_rm_raw(191, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         144 => {
             xa_enc_mov_mr16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -1109,6 +1106,18 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         244 => {
             cons(xa_pk3(243, 72, 171), acc)
+        }
+        245 => {
+            xa_enc_movx_rm_raw(183, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        246 => {
+            xa_enc_movzx_idx_disp_raw(183, nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
+        }
+        247 => {
+            xa_enc_idxop_disp_raw(0, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
+        }
+        248 => {
+            xa_enc_idxop_disp_raw(0, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
         }
         161 => {
             xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -2061,52 +2070,17 @@ pub fn xa_enc_lockxchg_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
     xa_enc_mem_tail_raw(rl, bl, disp, a1)
 }
 
-/// Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
-pub fn xa_enc_movzx_mem_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
-    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
-    let rl = xa_reg_lo(r);
-    let bl = xa_reg_lo(base);
-    let hassib = (bl == 4);
-    if ((disp == 0) && (!(bl == 5))) {
-        xa_enc_mz0_raw(rex, xa_modrm(0, rl, bl), hassib, acc)
-    } else if al_truthy(&(xa_i8_fits(disp))) {
-        xa_enc_mz8_raw(rex, xa_modrm(1, rl, bl), hassib, disp, acc)
-    } else {
-        xa_enc_mz32_raw(rex, xa_modrm(2, rl, bl), hassib, disp, acc)
-    }
+/// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+pub fn xa_enc_movx_rm_raw(opc2: Val, rd: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let r = xa_chk_reg16(rd, "movx-rm");
+    let b = xa_chk_reg16(base, "movx-rm");
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(b));
+    let a1 = cons(xa_pk3(rex, 15, opc2), acc);
+    xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
 }
 
-/// Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
-pub fn xa_enc_mz0_raw(rex: Val, mrm: Val, hassib: Val, acc: Val) -> Val {
-    if al_truthy(&(hassib)) {
-        cons(xa_pk5(rex, 15, 182, mrm, 36), acc)
-    } else {
-        cons(xa_pk4(rex, 15, 182, mrm), acc)
-    }
-}
-
-/// Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
-pub fn xa_enc_mz8_raw(rex: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
-    if al_truthy(&(hassib)) {
-        cons(xa_pk3(mrm, 36, disp), cons(xa_pk3(rex, 15, 182), acc))
-    } else {
-        cons(xa_pk5(rex, 15, 182, mrm, disp), acc)
-    }
-}
-
-/// Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
-pub fn xa_enc_mz32_raw(rex: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
-    let d32 = xa_chk_i32(disp, "mz32");
-    let a1 = cons(xa_pk3(rex, 15, 182), acc);
-    if al_truthy(&(hassib)) {
-        cons(xa_pk2_u32(mrm, 36, d32), a1)
-    } else {
-        cons(xa_pk1_u32(mrm, d32), a1)
-    }
-}
-
-/// Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
-pub fn xa_enc_movzx_idx_disp_raw(r: Val, base: Val, idx: Val, disp: Val, acc: Val) -> Val {
+/// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+pub fn xa_enc_movzx_idx_disp_raw(opc2: Val, r: Val, base: Val, idx: Val, disp: Val, acc: Val) -> Val {
     if (idx == 4) {
         panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
     } else {
@@ -2116,12 +2090,12 @@ pub fn xa_enc_movzx_idx_disp_raw(r: Val, base: Val, idx: Val, disp: Val, acc: Va
         let il = xa_reg_lo(idx);
         let sib = ((il * 8) + bl);
         if ((disp == 0) && (!(bl == 5))) {
-            cons(xa_pk5(rex, 15, 182, xa_modrm(0, rl, 4), sib), acc)
+            cons(xa_pk5(rex, 15, opc2, xa_modrm(0, rl, 4), sib), acc)
         } else if al_truthy(&(xa_i8_fits(disp))) {
-            cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), cons(xa_pk3(rex, 15, 182), acc))
+            cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), cons(xa_pk3(rex, 15, opc2), acc))
         } else {
             let d32 = xa_chk_i32(disp, "mz-idx32");
-            cons(xa_pk_u32(d32), cons(xa_pk5(rex, 15, 182, xa_modrm(2, rl, 4), sib), acc))
+            cons(xa_pk_u32(d32), cons(xa_pk5(rex, 15, opc2, xa_modrm(2, rl, 4), sib), acc))
         }
     }
 }
@@ -2274,15 +2248,6 @@ pub fn xa_enc_mov_mi64_raw(base: Val, disp: Val, imm: Val, acc: Val) -> Val {
     let __th_2 = cons(xa_pk2(rex, 199), __th_1);
     let __th_3 = xa_enc_mem_tail_raw(0, xa_reg_lo(b), disp, __th_2);
     cons(xa_pk_u32(i32), __th_3)
-}
-
-/// Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
-pub fn xa_enc_movsx_rm16_raw(rd: Val, base: Val, disp: Val, acc: Val) -> Val {
-    let r = xa_chk_reg16(rd, "movsx-rm16");
-    let b = xa_chk_reg16(base, "movsx-rm16");
-    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(b));
-    let a1 = cons(xa_pk3(rex, 15, 191), acc);
-    xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
 }
 
 /// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
@@ -4588,7 +4553,7 @@ pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
         19 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
             let d = nth(1, ins);
             (!((d == 4) || (d == 5)))
         }
