@@ -520,13 +520,22 @@
     (t
      (let* ((ins (vec-ref imap i))
             (hi (fx+ 16 (fx* 8 m-in)))
-            (hit (if (equal arch "a64")
-                   (and (pairp ins) (or (eq (car ins) 'ldr-d) (eq (car ins) 'ldr-x))
-                        (fx>= (xav-list-len ins) 4) (equal (nth 2 ins) 29)
-                        (fixnump (nth 3 ins)) (fx>= (nth 3 ins) 16) (fx< (nth 3 ins) hi))
-                   (and (pairp ins) (or (equal (car ins) 2) (equal (car ins) 95))
-                        (fx>= (xav-list-len ins) 4) (equal (nth 2 ins) 5)
-                        (fixnump (nth 3 ins)) (fx>= (nth 3 ins) 16) (fx< (nth 3 ins) hi)))))
+            (hit
+              (cond
+                ((not (pairp ins)) nil)
+                ((equal arch "a64")
+                 (let* ((op (car ins))
+                        (w (xav-a64-load-width op))
+                        (di (xav-a64-dyn-index ins)))
+                   (if (and (fx> w 0) (fx< di 0))
+                     (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off))
+                                (xav-i3 ins) (xav-i2 ins)))
+                           (lo (xav-a64-load-off ins)))
+                       (and (equal b 29) (fx< lo hi) (fx> (fx+ lo w) 16)))
+                     nil)))
+                (t
+                 (bind (mk base disp w) (xav-amir-mem-info ins)
+                   (and (or (fx= mk 1) (fx= mk 2)) (fx= base 5) (fx< disp hi) (fx> (fx+ disp w) 16)))))))
        (if hit
          (values nil (cat fn-name "@" (str i) ": Tier-2 incoming slot read outside entry-copy window"))
          (xav-t2-check-no-stray-in-loads arch fn-name imap (fx+ i 1) n s0 e0 m-in))))))
@@ -566,16 +575,18 @@
     ((not (pairp ins)) nil)
     ((equal arch "a64")
      (let ((op (car ins)))
-       (or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)
-           (eq op 'bl) (eq op 'blr) (eq op 'ret)
-           (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-r) (eq op 'add-r) (eq op 'mov-rr))
+       (or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz)
+           (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'ret) (eq op 'brk)
+           (eq op 'stp-pre) (eq op 'ldp-post)
+           (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-i12) (eq op 'add-i12)
+                    (eq op 'sub-r) (eq op 'add-r) (eq op 'sub-ext) (eq op 'add-ext) (eq op 'mov-rr))
                 (pairp (cdr ins)) (equal (nth 1 ins) 31)))))
     (t
      (let ((op (car ins)))
-       (or (equal op 0) (equal op 5) (equal op 7) (equal op 9) (equal op 18) (equal op 19) (equal op 21)
-           (equal op 59) (equal op 60)
-           (and (or (equal op 1) (equal op 11) (equal op 12) (equal op 14))
-                (pairp (cdr ins)) (equal (nth 1 ins) 4)))))))
+       (or (equal op 0) (equal op 5) (equal op 6) (equal op 7) (equal op 8) (equal op 9)
+           (equal op 18) (equal op 19) (equal op 20) (equal op 21) (equal op 59) (equal op 60)
+           (bind (_rm wm _xr _xw) (xav-amir-rw-masks ins)
+             (not (fx= (fxand wm 16) 0))))))))
 
 ;; Check that no control-flow or `sp`-modifying instruction appears in `[lo, hi)` of `imap`.
 (def- xav-t2-no-bar-p ((arch str) imap (lo i64) (hi i64)) -> bool
@@ -2251,7 +2262,7 @@
         (if (not ok) (values nil msg uc1 us1)
           (xav-t2-check-calls-loop arch fn-name (cdr recs) (if (pairp acs) (cdr acs) nil) imap n out-bytes pset snaps uc1 us1))))))
 
-;; Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+;; Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 ;; AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
 (def- xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used)
   (cond
@@ -2263,18 +2274,14 @@
             (a64-tmp-spill (and (equal arch "a64") (equal ins '(str-x 16 31 0)) (equal prev '(sub-i 31 31 16))))
             (hit
               (cond
-                (a64-tmp-spill nil)
+                ((or a64-tmp-spill (not (pairp ins))) nil)
                 ((equal arch "a64")
-                 (or (and (pairp ins) (or (eq (car ins) 'str-d) (eq (car ins) 'str-x))
-                          (fx>= (xav-list-len ins) 4) (equal (nth 2 ins) 31)
-                          (fixnump (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) out-bytes))
-                     (and (pairp ins) (or (eq (car ins) 'stp-d-off) (eq (car ins) 'stp-off))
-                          (fx>= (xav-list-len ins) 5) (equal (nth 3 ins) 31)
-                          (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx< (fx* (nth 4 ins) 8) out-bytes))))
+                 (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+                   (and is-st (fx= base 31) (fx< lo out-bytes) (fx> hi 0))))
                 (t
-                 (and (pairp ins) (or (equal (car ins) 3) (equal (car ins) 96))
-                      (fx>= (xav-list-len ins) 4) (equal (nth 1 ins) 4)
-                      (fixnump (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx< (nth 2 ins) out-bytes))))))
+                 (bind (mk base disp w) (xav-amir-mem-info ins)
+                   (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
+                        (fx< disp out-bytes) (fx> (fx+ disp w) 0)))))))
        (if hit
          (values nil (cat fn-name "@" (str i) ": stray store into Tier-2 outgoing stack area"))
          (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))))))
@@ -2303,33 +2310,23 @@
     (let* ((ins (vec-ref imap i))
            (hit
              (cond
+               ((not (pairp ins)) nil)
                ((equal arch "a64")
-                (cond
-                  ((and (pairp ins) (eq (car ins) 'str-x) (fx>= (xav-list-len ins) 4)
-                        (equal (nth 2 ins) 28) (fixnump (nth 3 ins)))
-                   (let ((off (nth 3 ins)))
-                     (cond
-                       ((or (fx= off 216) (and (fx>= off 232) (fx< off 264))) t)
-                       ((fx= off 224) (or (not (equal (nth 1 ins) 31)) (not has-call)))
-                       (t nil))))
-                  ((and (pairp ins) (eq (car ins) 'stp-off) (fx>= (xav-list-len ins) 5)
-                        (equal (nth 3 ins) 28) (fixnump (nth 4 ins))
-                        (fx>= (fx* (nth 4 ins) 8) 216) (fx< (fx* (nth 4 ins) 8) 264))
-                   t)
-                  (t nil)))
-               ((and (pairp ins) (equal (car ins) 71) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
-                     (fx>= (nth 1 ins) 216) (fx< (nth 1 ins) 264))
+                (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+                  (if (and is-st (fx= base 28) (fx< lo 264) (fx> hi 216))
+                    (not (and has-call (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
+                              (equal (nth 1 ins) 31) (fx= lo 224)))
+                    nil)))
+               ((and (equal (car ins) 71) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
+                     (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
                 (let* ((off (nth 1 ins))
                        (reg (nth 2 ins))
                        (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
                        (zero-clr (and has-call (fx= off 224) (equal prev (list 163 reg reg)))))
                   (not zero-clr)))
-               ((and (pairp ins) (equal (car ins) 150) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)))
-                (let ((off (nth 1 ins)))
-                  (cond
-                    ((or (fx= off 216) (and (fx>= off 232) (fx< off 264))) t)
-                    ((fx= off 224) (or (not (equal (nth 2 ins) 0)) (not has-call)))
-                    (t nil))))
+               ((and (equal (car ins) 150) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
+                     (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
+                (not (and has-call (fx= (nth 1 ins) 224) (equal (nth 2 ins) 0))))
                (t nil))))
       (if hit
         (values nil (cat fn-name "@" (str i) ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"))
@@ -2692,28 +2689,45 @@
            (cur (get-or mvmin k 0)))
       (xav-t2-merge-mvmin (cdr ks) cand (if (fx> nv cur) (put mvmin k nv) mvmin)))))
 
-;; Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`).
-(def- xav-t2-x64-tail-edges (insts fset acc)
-  (if (not (pairp insts))
+;; Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+;; target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
+(def- xav-t2-x64-tail-edges (imap (i i64) (n i64) l2b fset acc)
+  (if (fx>= i n)
     acc
-    (let* ((ins (car insts))
+    (let* ((ins (vec-ref imap i))
            (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((and (equal op 7) (pairp (cdr ins)) (stringp (nth 1 ins)) (has fset (nth 1 ins)))
-         (xav-t2-x64-tail-edges (cdr insts) fset (cons (nth 1 ins) acc)))
+        ((or (equal op 5) (equal op 6) (equal op 7) (equal op 8))
+         (let ((tgt
+                 (cond
+                   ((or (equal op 5) (equal op 6))
+                    (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil))
+                   ((pairp (cdr ins)) (nth 1 ins))
+                   (t nil))))
+           (cond
+             ((or (null tgt) (has l2b (xav-lbl-key tgt)) (xav-trap-label-p tgt))
+              (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset acc))
+             ((and (stringp tgt) (has fset tgt))
+              (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset (cons tgt acc)))
+             (t (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset (cons 'indirect acc))))))
         ((equal op 60)
-         (xav-t2-x64-tail-edges (cdr insts) fset (cons 'indirect acc)))
-        (t (xav-t2-x64-tail-edges (cdr insts) fset acc))))))
+         (bind (_jl tlbl) (xav-amir-jtbl-load-site imap 0 (fx- i 1) (xav-i1 ins) 3)
+           (if (null tlbl)
+             (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset (cons 'indirect acc))
+             (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset acc))))
+        (t (xav-t2-x64-tail-edges imap (fx+ i 1) n l2b fset acc))))))
 
-;; Collect `(fn-name . targets)` tail-edge list across `fents`.
-(def- xav-t2-collect-tail-edges (fents fset acc)
+;; Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`.
+(def- xav-t2-collect-tail-edges (fents fset icache acc)
   (if (not (pairp fents))
     acc
     (let* ((fe (car fents))
            (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
-           (insts (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil))
-           (ts (if (and (stringp fn-name) (pairp insts)) (xav-t2-x64-tail-edges insts fset nil) nil)))
-      (xav-t2-collect-tail-edges (cdr fents) fset
+           (idx-res (if (and (stringp fn-name) (not (null icache)) (has icache fn-name)) (get icache fn-name) nil))
+           (ts (if (null idx-res)
+                 (if (stringp fn-name) (list 'indirect) nil)
+                 (xav-t2-x64-tail-edges (nth 1 idx-res) 0 (nth 0 idx-res) (nth 4 idx-res) fset nil))))
+      (xav-t2-collect-tail-edges (cdr fents) fset icache
         (if (null ts) acc (cons (cons fn-name ts) acc))))))
 
 ;; Minimum `mvmin` count across tailcall targets `ts` (indirect or unknown -> 1).
@@ -2765,7 +2779,7 @@
             (let* ((cand1 (xav-t2-mvmin-cfg-fix meta cand0 mvmin icache (fx+ 2 (map-len cand0))))
                    (m1 (xav-t2-merge-mvmin (map-keys cand1) cand1 mvmin))
                    (fset (xav-t2-fn-name-set fents (map)))
-                   (edges (xav-t2-collect-tail-edges fents fset nil)))
+                   (edges (xav-t2-collect-tail-edges fents fset icache nil)))
               (if (null edges) m1 (xav-t2-mvmin-fix edges m1 (fx+ 2 (fx* 3 (xav-list-len fents))))))))))))
 
 ;; Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed 1-to-1 MIR<->AIR binding for `arch`.
@@ -2805,6 +2819,30 @@
                   (values nil msg)
                   (xav-tier2-verify-loop arch (cdr fents) (if (pairp pos-afns) (cdr pos-afns) nil) fmap
                     (if (stringp anm) (put seen-afns anm fn-name) seen-afns) v2-p has-lmod lbl-to-air))))))))))
+
+;; Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
+(def- xav-t2-raw-mv-set-loop (fents pos-afns fmap (acc xai-str-set)) -> xai-str-set
+  (if (not (pairp fents))
+    acc
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-t2-raw-mv-set-loop (cdr fents) next-p fmap acc)
+        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
+                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts)))))
+            (xav-t2-raw-mv-set-loop (cdr fents) next-p fmap
+              (if (xav-t2-conv-has-p conv "raw-mv") (put acc fn-name t) acc))))))))
+
+;; Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+(def xav-t2-raw-mv-set (fents lmod) -> xai-str-set
+  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
+    (if (or (null afns) (not (pairp fents)))
+      (map)
+      (xav-t2-raw-mv-set-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) (map)))))
 
 ;; Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed MIR<->AIR binding across all x86-64 entries.
 (def xav-x64-tier2-verify-mod (fents lmod (v2-p bool)) -> (values bool str)
