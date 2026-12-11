@@ -118,27 +118,46 @@
           ((res/Err e) (res/Err e))
           ((res/Ok v) (n/finite-result (f64/ (cdr v) (f64 (fx- size ddof)))))))))
 
-  ;; Returns the square root of corrected sample variance.
+  ;; Exact power-of-two scale keeping 4th central moments in range outside [1e-70, 1e70], else 1.0.
+  (def- moment-scale ((m f64)) -> f64
+    (cond
+      ((not (and (n/finite? m) (f64> m 0.0))) 1.0)
+      ((or (f64< m 1e-100) (f64> m 1e100)) (n/unit-scale m))
+      ((or (f64< m 1e-70) (f64> m 1e70)) (n/scale2 1.0 (fx- 0 (n/pow2-exp m))))
+      (t 1.0)))
+
+  ;; Returns the square root of corrected sample variance, rescaling by an exact power of two for extreme data.
   (def stddev ((xs f64-vec) (ddof i64)) -> (res/Result f64 str)
-    (match (variance xs ddof) ((res/Ok x) (n/finite-result (f64sqrt x))) ((res/Err e) (res/Err e))))
+    (let ((size (f64-vec-len xs)))
+      (if (or (fx< ddof 0) (fx<= size ddof)) (res/Err "variance: need 0 <= ddof < sample size")
+        (let ((s (n/unit-scale (n/max-abs xs))))
+          (if (f64= s 1.0)
+            (match (variance xs ddof) ((res/Ok x) (n/finite-result (f64sqrt x))) ((res/Err e) (res/Err e)))
+            (match (variance (f64-vec-scale xs s) ddof)
+              ((res/Ok x) (n/finite-result (f64/ (f64sqrt x) s)))
+              ((res/Err e) (res/Err e))))))))
 
   ;; Returns the population standardized third moment (biased Fisher-Pearson skew).
   (def skewness ((xs f64-vec)) -> (res/Result f64 str)
-    (match (summarize xs)
-      ((res/Err e) (res/Err e))
-      ((res/Ok v) (let ((m2 (moments-m2 v)))
-        (if (f64> m2 0.0)
-          (n/finite-result (f64* (f64/ (moments-m3 v) m2) (f64sqrt (f64/ (f64 (moments-count v)) m2))))
-          (res/Err "skewness: zero variance"))))))
+    (let* ((s (moment-scale (n/max-abs xs)))
+           (scaled (if (f64= s 1.0) xs (f64-vec-scale xs s))))
+      (match (summarize scaled)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (let ((m2 (moments-m2 v)))
+          (if (f64> m2 0.0)
+            (n/finite-result (f64* (f64/ (moments-m3 v) m2) (f64sqrt (f64/ (f64 (moments-count v)) m2))))
+            (res/Err "skewness: zero variance")))))))
 
   ;; Returns the population excess kurtosis, undefined for a constant sample.
   (def kurtosis ((xs f64-vec)) -> (res/Result f64 str)
-    (match (summarize xs)
-      ((res/Err e) (res/Err e))
-      ((res/Ok v) (let ((m2 (moments-m2 v)))
-        (if (f64> m2 0.0)
-          (n/finite-result (f64- (f64/ (f64/ (moments-m4 v) m2) (f64/ m2 (f64 (moments-count v)))) 3.0))
-          (res/Err "kurtosis: zero variance"))))))
+    (let* ((s (moment-scale (n/max-abs xs)))
+           (scaled (if (f64= s 1.0) xs (f64-vec-scale xs s))))
+      (match (summarize scaled)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (let ((m2 (moments-m2 v)))
+          (if (f64> m2 0.0)
+            (n/finite-result (f64- (f64/ (f64/ (moments-m4 v) m2) (f64/ m2 (f64 (moments-count v)))) 3.0))
+            (res/Err "kurtosis: zero variance")))))))
 
   ;; Swaps lanes inline so chained packed-set fusion hoists the writable check.
   (defmacro swap-lane (xs a b)
