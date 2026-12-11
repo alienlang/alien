@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3483,4 +3483,145 @@ def xa_air_ra_build_intervals_tgt(mfn, order, live_in, live_out, single_blk_p, t
 # Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 def xa_air_ra_build_intervals(mfn, order, live_in, live_out):
     return xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None)
+
+# Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values.
+# local
+def xa_air_ra_ranges_len_lim(rs, from_s: int, lim: int, acc: int) -> int:
+    if (rs is None):
+        return acc
+    else:
+        r = head(rs)
+        lo0 = head(r)
+        hi0 = tail(r)
+        if (lo0 > lim):
+            return acc
+        elif (hi0 < from_s):
+            return xa_air_ra_ranges_len_lim(tail(rs), from_s, lim, acc)
+        else:
+            lo = (from_s if (lo0 < from_s) else lo0)
+            hi = (lim if (hi0 > lim) else hi0)
+            return xa_air_ra_ranges_len_lim(tail(rs), from_s, lim, al_wrap((acc + al_wrap((al_wrap((hi - lo)) + 1)))))
+
+# Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones.
+def xa_air_ra_ranges_len_hot(rs, from_s: int, hot_end: int) -> int:
+    if ((hot_end >= 0) and (from_s <= hot_end)):
+        return xa_air_ra_ranges_len_lim(rs, from_s, hot_end, 0)
+    else:
+        return xa_air_ra_ranges_len_from(rs, from_s, 0)
+
+# Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`.
+def xa_air_ra_lx_conflicts(occ, rs, s: int, acc):
+    if (occ is None):
+        return acc
+    elif ((head(head(occ)) >= s) and al_truthy(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))):
+        return xa_air_ra_lx_conflicts(tail(occ), rs, s, cons(head(occ), acc))
+    else:
+        return xa_air_ra_lx_conflicts(tail(occ), rs, s, acc)
+
+# Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+# local
+def xa_air_ra_evict_many_loop(occ, rs, s: int, hot_end: int, weight_m, wsum: int, lsum: int, mend: int):
+    if (occ is None):
+        return [wsum, lsum, mend]
+    elif ((head(head(occ)) >= s) and al_truthy(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))):
+        ent = head(occ)
+        other = tail(tail(ent))
+        w = xa_air_ra_iv_weight(other[0], weight_m)
+        rl = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end)
+        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)))
+    else:
+        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend)
+
+# Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
+def xa_air_ra_evict_many(occ, rs, s: int, hot_end: int, iv_d: int, iv_w: int, weight_m):
+    sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1)
+    ws = sm[0]
+    ow = xa_air_ra_density_len(ws, sm[1])
+    if ((ws < iv_w) and (ow < iv_d)):
+        return cons(ow, sm[2])
+    else:
+        return None
+
+# Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
+# local
+def xa_air_ra_lx_find_evict_rest(ent, i, cands, active, rs, s, cm, hot_end, iv_len, iv_d, iv_w, weight_m, best, best_w, best_end):
+    sc = (
+        xa_air_ra_evict_many(al_vec_ref(active, i), rs, s, hot_end, iv_d, iv_w, weight_m)
+        if al_eq(ent, sym("many"))
+        else None
+    )
+    if ((not (sc is None)) and
+        ((best < 0) or (head(sc) < best_w) or (al_num_eq(head(sc), best_w) and (tail(sc) > best_end)))):
+        return xa_air_ra_lx_find_evict(
+            tail(cands),
+            active,
+            rs,
+            s,
+            cm,
+            hot_end,
+            iv_len,
+            iv_d,
+            iv_w,
+            weight_m,
+            i,
+            head(sc),
+            tail(sc)
+        )
+    else:
+        return xa_air_ra_lx_find_evict(
+            tail(cands),
+            active,
+            rs,
+            s,
+            cm,
+            hot_end,
+            iv_len,
+            iv_d,
+            iv_w,
+            weight_m,
+            best,
+            best_w,
+            best_end
+        )
+
+# Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
+def xa_air_ra_lx_evict_drop(confs, loc_map, occ, spills):
+    if (confs is None):
+        return [loc_map, occ, spills]
+    else:
+        ent = head(confs)
+        other = tail(tail(ent))
+        return xa_air_ra_lx_evict_drop(tail(confs), map_del(loc_map, other[0]), xa_air_ra_occ_drop(occ, ent, None), cons(other, spills))
+
+# Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+# register (zero new callee saves); returns `(list fi ent r)` or nil.
+def xa_air_ra_lx_reloc_fixed(fi: int, rs, s: int, cx, active, pm, used: int):
+    ent = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None)
+    if (not pairp(ent)):
+        return None
+    else:
+        v = tail(tail(ent))
+        if ((v[2] < 0) or
+            (not (v[6] is None)) or
+            (not (xa_air_ra_iv_ein(v) is None)) or
+            (not (xa_air_ra_iv_eout(v) is None)) or
+            (not (xa_air_ra_iv_croot(v) is None))):
+            return None
+        else:
+            code = xa_air_ra_lx_cand_code(v, cx[3])
+            if (code is None):
+                return None
+            else:
+                vc = al_vec_ref(cx[6], code)
+                vrs = head(tail(ent))
+                vcm = (
+                    (xa_air_ra_lx_clob_mask(v, cx) | cx[7][0])
+                    if (al_num_eq(code, 1) and (xa_air_ra_iv_class(v) in cx[13]))
+                    else xa_air_ra_lx_clob_mask(v, cx)
+                )
+                r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | cx[10]), True)
+                if (r >= 0):
+                    return [fi, ent, r]
+                else:
+                    return None
 

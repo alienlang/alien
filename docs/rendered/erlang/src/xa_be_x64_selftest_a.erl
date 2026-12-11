@@ -1122,15 +1122,16 @@ xa_be_x64_steady_selftest(Cmod0) ->
         [1, 5, 4],
         [20, 0],
         [18, 3],
-        [9, "rt_str_range_to_sym"],
+        [9, "rt_b_cons"],
         [2, 3, 5, -16],
         [1, 4, 5],
         [19, 5],
         [21]
     ],
     RtcOut = xa_be_x64_rt_tailcall(RtcIn, nil),
-    RtcOk = ((al_car(lists:reverse(RtcOut)) =:= [7, "rt_str_range_to_sym"]) andalso
+    RtcOk = ((al_car(lists:reverse(RtcOut)) =:= [7, "rt_b_cons"]) andalso
         (not al_truthy(xa_be_x64_ir_has_op_p(RtcOut, 9))) andalso
+        (xa_be_x64_rt_tailcall([[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]], nil) =:= [[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]]) andalso
         (xa_be_x64_rt_tailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], nil) =:= [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]]) andalso
         ((xa_be_x64_steady_prescan(RtcIn, nil, nil, nil, 0) band 10) =:= 2) andalso
         ((xa_be_x64_steady_prescan(al_cons([14, 7, 5, -40], RtcIn), nil, nil, nil, 0) band 8) =:= 8)),
