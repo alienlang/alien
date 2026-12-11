@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 126 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 128 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2032,8 +2032,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
 /// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
 /// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
+/// Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
 // local
-[[nodiscard]] AlVal xa_be_x64_compile_mod_loop_facts(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sv_m, auto nogc_fns, auto nhr_ctx, auto ipra, auto acc) {
+[[nodiscard]] AlVal xa_be_x64_compile_mod_loop_facts_ex(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sv_m, auto nogc_fns, auto nhr_ctx, auto ipra, auto keep_call_trap_p, auto acc) {
   if (al_is_null(funcs)) {
     return xa_air_ok(al_list(al_reverse(acc), cmod));
   } else {
@@ -2054,13 +2055,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return res;
     } else {
       const auto payload = al_tail(res);
-      const auto fn_ir = al_nth(int64_t{0}, payload);
+      const auto fn_ir = xa_be_x64_peep_keep_call_trap(al_nth(int64_t{0}, payload), keep_call_trap_p);
       const auto cmod1 = al_nth(int64_t{1}, payload);
       const auto e = [&]() -> AlVal {
         if (al_truthy(check_p)) {
           return xa_be_x64_final_ir_err(
             xa_air_fn_name(al_head(funcs)),
-            xa_peephole_for_mod(fn_ir, cmod1),
+            xa_be_x64_peep_keep_call_trap(xa_peephole_for_mod(fn_ir, cmod1), keep_call_trap_p),
             al_nth(int64_t{2}, payload)
           );
         } else {
@@ -2070,7 +2071,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_truthy(e)) {
         return xa_air_err(e);
       } else {
-        return xa_be_x64_compile_mod_loop_facts(
+        return xa_be_x64_compile_mod_loop_facts_ex(
           al_tail(funcs),
           fn_lbl_map,
           data_map,
@@ -2082,11 +2083,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           nogc_fns,
           nhr_ctx,
           xa_be_x64_ipra_record(ipra, al_head(funcs), fn_ir),
+          keep_call_trap_p,
           al_cons(xa_be_x64_ipra_align(ipra, al_head(funcs), fn_ir), acc)
         );
       }
     }
   }
+}
+
+/// Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates.
+// local
+[[nodiscard]] AlVal xa_be_x64_compile_mod_loop_facts(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sv_m, auto nogc_fns, auto nhr_ctx, auto ipra, auto acc) {
+  return xa_be_x64_compile_mod_loop_facts_ex(
+    funcs,
+    fn_lbl_map,
+    data_map,
+    cmod,
+    fast_ra_p,
+    check_p,
+    target,
+    sv_m,
+    nogc_fns,
+    nhr_ctx,
+    ipra,
+    nullptr,
+    acc
+  );
 }
 
 /// Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
@@ -2153,23 +2175,47 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_be_x64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, true, acc);
 }
 
-/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
-[[nodiscard]] AlVal xa_be_x64_compile_mod_full_opts(auto air_l_mod, auto fn_lbl_map, auto cmod, auto fast_ra_p, auto allow_priv_p, auto verify_p, auto check_p) {
+/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
+[[nodiscard]] AlVal xa_be_x64_compile_mod_full_opts_ex(auto air_l_mod, auto fn_lbl_map, auto cmod, auto fast_ra_p, auto allow_priv_p, auto verify_p, auto check_p, auto keep_call_trap_p) {
   const auto vres = al_if(al_truthy(verify_p), [&]() { return xa_air_verify_mod_opts(air_l_mod, allow_priv_p); }, [&]() { return al_list(true, nullptr); });
   if (al_is_null(al_nth(int64_t{0}, vres))) {
     return xa_air_err(al_cat("AIR module verification failed: ", xa_be_x64_join_errs(al_nth(int64_t{1}, vres))));
   } else {
     const auto dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(air_l_mod), AlMap{});
-    return xa_be_x64_compile_mod_loop_opts(
-      xa_air_mod_funcs(air_l_mod),
-      fn_lbl_map,
+    const auto funcs = xa_air_mod_funcs(air_l_mod);
+    const auto target = xa_air_ra_target_x64();
+    const auto sv_m = xa_be_x64_compute_sv_lbls(funcs, fn_lbl_map);
+    const auto nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target);
+    return xa_be_x64_compile_mod_loop_facts_ex(
+      funcs,
+      xa_be_x64_fpx_label_map(fn_lbl_map),
       dm,
       cmod,
       fast_ra_p,
       check_p,
+      target,
+      sv_m,
+      xa_be_x64_compute_nogc_fns(funcs),
+      nhr_ctx,
+      al_if(al_truthy(fast_ra_p), [&]() { return nullptr; }, [&]() { return xa_be_x64_ipra_init(funcs, nhr_ctx); }),
+      keep_call_trap_p,
       nullptr
     );
   }
+}
+
+/// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
+[[nodiscard]] AlVal xa_be_x64_compile_mod_full_opts(auto air_l_mod, auto fn_lbl_map, auto cmod, auto fast_ra_p, auto allow_priv_p, auto verify_p, auto check_p) {
+  return xa_be_x64_compile_mod_full_opts_ex(
+    air_l_mod,
+    fn_lbl_map,
+    cmod,
+    fast_ra_p,
+    allow_priv_p,
+    verify_p,
+    check_p,
+    nullptr
+  );
 }
 
 /// Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.

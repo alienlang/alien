@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 34 fns, 0 structs | 17 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -207,11 +207,14 @@ func xavPrintHelp() any {
 	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
 	print("  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the")
 	print("                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)")
-	print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
-	print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
+	print("  --arch <arch>       Target architecture for --file / --air-file: x86-64 (default) or aarch64")
+	print("  --target <triple>   Target triple: hosted (x86_64-linux, x86-64-linux, aarch64-linux) or freestanding")
+	print("                      (x86-64-none, x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf,")
+	print("                       aarch64-none, arm64-none, aarch64-unknown-none, aarch64-none-elf)")
 	print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
 	print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
 	print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
+	print("  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --ct-check <fn>:<i,j,...>")
 	print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
@@ -311,15 +314,21 @@ func xavDefaultCfg() XaiCfgMap {
 	m_9 := alPut(m_8, "jobs", 8)
 	m_10 := alPut(m_9, "verbose", nil)
 	m_11 := alPut(m_10, "strict-unpriv", nil)
-	m_12 := alPut(m_11, "arch", "x86-64")
-	m_13 := alPut(m_12, "help", nil)
-	m_14 := alPut(m_13, "ct-specs", nil)
-	m_15 := alPut(m_14, "ct-declass", nil)
-	m_16 := alPut(m_15, "ct-level", "both")
-	m_17 := alPut(m_16, "ct-leaf", nil)
-	m_18 := alPut(m_17, "ct-leaf-hex", nil)
-	m_19 := alPut(m_18, "leaves", nil)
-	return m_19
+	m_12 := alPut(m_11, "allow-priv-isa", nil)
+	m_13 := alPut(m_12, "arch", "x86-64")
+	m_14 := alPut(m_13, "arch-explicit", nil)
+	m_15 := alPut(m_14, "arch-val", nil)
+	m_16 := alPut(m_15, "target-val", nil)
+	m_17 := alPut(m_16, "target-arch", nil)
+	m_18 := alPut(m_17, "fs-target", nil)
+	m_19 := alPut(m_18, "help", nil)
+	m_20 := alPut(m_19, "ct-specs", nil)
+	m_21 := alPut(m_20, "ct-declass", nil)
+	m_22 := alPut(m_21, "ct-level", "both")
+	m_23 := alPut(m_22, "ct-leaf", nil)
+	m_24 := alPut(m_23, "ct-leaf-hex", nil)
+	m_25 := alPut(m_24, "leaves", nil)
+	return m_25
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -336,10 +345,42 @@ func xavParsePosIntLoop(s string, i int64, n int64, acc int64) any {
 	}
 }
 
+// Map a supported hosted or freestanding `--target` triple string to `(arch . fs-target-p)`, or nil when unknown.
+func xavParseTargetTriple(s string) *struct{ Head string; Tail bool } {
+	if (alEqual(s, "x86_64-linux") || alEqual(s, "x86-64-linux")) {
+		return alCons("x86-64", nil)
+	} else if alEqual(s, "aarch64-linux") {
+		return alCons("aarch64", nil)
+	} else if (alEqual(s, "x86-64-none") ||
+		alEqual(s, "x86_64-none") ||
+		alEqual(s, "x86_64-unknown-none") ||
+		alEqual(s, "x86-64-unknown-none") ||
+		alEqual(s, "x86_64-none-elf")) {
+		return alCons("x86-64", true)
+	} else if (alEqual(s, "aarch64-none") ||
+		alEqual(s, "arm64-none") ||
+		alEqual(s, "aarch64-unknown-none") ||
+		alEqual(s, "aarch64-none-elf")) {
+		return alCons("aarch64", true)
+	} else {
+		return nil
+	}
+}
+
 // Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail any } {
 	if (args == nil) {
-		return struct{ Head bool; Tail any }{Head: true, Tail: cfg}
+		if alTruthy(alGet(cfg, "help")) {
+			return struct{ Head bool; Tail any }{Head: true, Tail: cfg}
+		} else if (alTruthy(alGet(cfg, "allow-priv-isa")) && (!(alTruthy(alGet(cfg, "strict-unpriv"))))) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: "--allow-priv-isa requires --strict-unpriv"}
+		} else if (alTruthy(alGet(cfg, "allow-priv-isa")) && (!(alTruthy(alGet(cfg, "fs-target"))))) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: "--allow-priv-isa requires a freestanding *-none --target (x86-64-none or aarch64-none)"}
+		} else if (alTruthy(alGet(cfg, "fs-target")) && (!(alTruthy(alGet(cfg, "strict-unpriv"))))) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("freestanding --target ", alStr(alGet(cfg, "target-val")), " requires --strict-unpriv")}
+		} else {
+			return struct{ Head bool; Tail any }{Head: true, Tail: cfg}
+		}
 	} else {
 		a := alHead(args)
 		rem := alTail(args)
@@ -351,19 +392,46 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "verbose", true))
 		} else if alEqual(a, "--strict-unpriv") {
 			return xavParseArgsLoop(rem, alPut(cfg, "strict-unpriv", true))
+		} else if alEqual(a, "--allow-priv-isa") {
+			return xavParseArgsLoop(rem, alPut(cfg, "allow-priv-isa", true))
 		} else if alEqual(a, "--arch") {
 			if ((rem == nil) || (!(alEqual(alHead(rem), "x86-64") || alEqual(alHead(rem), "aarch64")))) {
 				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --arch value (expected x86-64 or aarch64)"}
 			} else {
-				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", alHead(rem)))
+				av := alHead(rem)
+				tv := alGet(cfg, "target-val")
+				if (!(alGet(cfg, "arch-val") == nil)) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: "duplicate --arch flag"}
+				} else if ((!(tv == nil)) && (!(alEqual(av, alGet(cfg, "target-arch"))))) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--arch ", av, " conflicts with --target ", tv)}
+				} else if ((!(tv == nil)) && alTruthy(alGet(cfg, "fs-target"))) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--arch cannot override freestanding --target ", tv)}
+				} else {
+					return xavParseArgsLoop(
+						alTail(rem),
+						alPut(alPut(alPut(cfg, "arch", av), "arch-explicit", true), "arch-val", av),
+					)
+				}
 			}
 		} else if alEqual(a, "--target") {
-			if (pairp(rem) && alEqual(alHead(rem), "x86_64-linux")) {
-				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", "x86-64"))
-			} else if (pairp(rem) && alEqual(alHead(rem), "aarch64-linux")) {
-				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", "aarch64"))
+			tp := func() any { if pairp(rem) { return xavParseTargetTriple(alHead(rem)) }; return nil }()
+			if (tp == nil) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --target value (expected x86_64-linux, x86-64-linux, aarch64-linux, x86-64-none, or aarch64-none)"}
 			} else {
-				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --target value (expected x86_64-linux or aarch64-linux)"}
+				tv := alHead(rem)
+				av := alGet(cfg, "arch-val")
+				if (!(alGet(cfg, "target-val") == nil)) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: "duplicate --target flag"}
+				} else if ((!(av == nil)) && (!(alEqual(alHead(tp), av)))) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--target ", tv, " conflicts with --arch ", av)}
+				} else if ((!(av == nil)) && alTruthy(alTail(tp))) {
+					return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--arch cannot be combined with freestanding --target ", tv)}
+				} else {
+					return xavParseArgsLoop(
+						alTail(rem),
+						alPut(alPut(alPut(alPut(alPut(cfg, "arch", alHead(tp)), "arch-explicit", true), "fs-target", alTail(tp)), "target-val", tv), "target-arch", alHead(tp)),
+					)
+				}
 			}
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
@@ -1045,6 +1113,79 @@ func xavRunImageMode(cfg XaiCfgMap, t0 any) int64 {
 	}
 }
 
+// Decode a dump root form once into `(isa . kind)` (`("x86-64" . "mir")`, `("aarch64" . "mir")`, `("any" . "air")`), or nil.
+func xavDumpRootIsaKind(form any) *struct{ Head string; Tail string } {
+	if (!pairp(form)) {
+		return nil
+	} else {
+		id := xavAirId(alHead(form))
+		if (alEqual(id, "xa-air-mir-dump") || alEqual(id, "xa-air-mir-dump-v2")) {
+			return alCons("x86-64", "mir")
+		} else if (alEqual(id, "xa-air-a64-mir-dump-v2") || alEqual(id, "xa-air-a64-mir-dump")) {
+			return alCons("aarch64", "mir")
+		} else if alEqual(id, "air-module") {
+			return alCons("any", "air")
+		} else {
+			return nil
+		}
+	}
+}
+
+// Verify one parsed dump form with format-preserving `(isa, kind)` binding when `req-arch` is non-nil (`fs-target-p` enforces MIR root).
+func xavVerifyDumpFormBoundRt(form any, rtTbls []any, reqArch any, fsTargetP bool) (bool, string, int64, int64, int64) {
+	rk := xavDumpRootIsaKind(form)
+	if ((!(reqArch == nil)) && alTruthy(fsTargetP) && ((rk == nil) || (!(alEqual(alTail(rk), "mir"))))) {
+		return nil, alCat("freestanding target ", alStr(reqArch), " requires a MIR dump (got ", func() any { if (rk == nil) { return func() any { if pairp(form) { return alStr(alHead(form)) }; return "non-list" }() }; return alTail(rk) }(), ")"), 0, 0, 0
+	} else if ((!(reqArch == nil)) &&
+		(!(rk == nil)) &&
+		(!(alEqual(alHead(rk), "any"))) &&
+		(!(alEqual(alHead(rk), reqArch)))) {
+		return nil, alCat("dump root ISA ", alHead(rk), " does not match requested target/arch ", alStr(reqArch)), 0, 0, 0
+	} else if ((!(reqArch == nil)) &&
+		alTruthy(fsTargetP) &&
+		(!(rk == nil)) &&
+		alEqual(alTail(rk), "mir") &&
+		(xavListLen(form) >= 5) &&
+		(nth(4, form) == nil)) {
+		return nil, alCat("freestanding target ", alStr(reqArch), " requires MIR functions in dump"), 0, 0, 0
+	} else if ((!(rk == nil)) && alEqual(alHead(rk), "aarch64")) {
+		return xavA64VerifyFormRt(form, rtTbls)
+	} else {
+		return xavVerifyAirFormRt(form, rtTbls)
+	}
+}
+
+// Read, parse once, and verify an `--air-file` dump with optional explicit ISA / freestanding MIR-root binding.
+// !caps: (!fs-ro !try)
+func xavVerifyAirFileBoundRt(airPath string, rtTbls []any, reqArch any, fsTargetP bool) (bool, string, int64, int64, int64) {
+	if (!alTruthy(xavFileExistsP(airPath))) {
+		return nil, alCat("AIR file not found: ", airPath), 0, 0, 0
+	} else {
+		rf := xaTry(
+			func() string {
+				return readFile(airPath)
+			},
+		)
+		if (!(vecp(rf) && alEq(alAt(rf, 0), alSym("ok")))) {
+			return nil, alCat("AIR read error in ", airPath, ": ", alStr(alAt(rf, 1))), 0, 0, 0
+		} else {
+			pr := tryParseLisp(alAt(rf, 1))
+			if (!(vecp(pr) && alEq(alAt(pr, 0), alSym("ok")))) {
+				return nil, alCat("AIR parse error in ", airPath, ": ", alStr(alAt(pr, 1))), 0, 0, 0
+			} else {
+				forms := alAt(pr, 1)
+				if (forms == nil) {
+					return nil, alCat("empty AIR file: ", airPath), 0, 0, 0
+				} else if (!(alTail(forms) == nil)) {
+					return nil, alCat("unexpected top-level forms after the AIR dump in ", airPath), 0, 0, 0
+				} else {
+					return xavVerifyDumpFormBoundRt(alHead(forms), rtTbls, reqArch, fsTargetP)
+				}
+			}
+		}
+	}
+}
+
 // Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
@@ -1094,9 +1235,12 @@ func xaCliMain() any {
 		} else if (!(alGet(cfg, "air-file") == nil)) {
 			ap := alGet(cfg, "air-file")
 			rt0 := xavMakeRtTablesOpts(alGet(cfg, "strict-unpriv"))
-			rt1 := func() any { if alTruthy(alGet(cfg, "legacy-dump")) { return xavA64CspLegacyTbls(rt0) }; return rt0 }()
-			rtTbls := func() any { if alTruthy(alGet(cfg, "strict-binding")) { return xavA64CspStrictTbls(rt1) }; return rt1 }()
-			ok, msg, af, mf, mi := xavA64VerifyAirFileRt(ap, rtTbls)
+			rt1 := func() any { if alTruthy(alGet(cfg, "allow-priv-isa")) { return xavRtWithAllowPrivIsa(rt0) }; return rt0 }()
+			rt2 := func() any { if alTruthy(alGet(cfg, "legacy-dump")) { return xavA64CspLegacyTbls(rt1) }; return rt1 }()
+			rtTbls := func() any { if alTruthy(alGet(cfg, "strict-binding")) { return xavA64CspStrictTbls(rt2) }; return rt2 }()
+			reqArch := func() any { if alTruthy(alGet(cfg, "arch-explicit")) { return alGet(cfg, "arch") }; return nil }()
+			fsP := (!(alGet(cfg, "fs-target") == nil))
+			ok, msg, af, mf, mi := xavVerifyAirFileBoundRt(ap, rtTbls, reqArch, fsP)
 			if alTruthy(ok) {
 				return xavFinish(
 					nil,

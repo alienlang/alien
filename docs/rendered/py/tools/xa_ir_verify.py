@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 34 fns, 0 structs | 17 effectful]
+# [Alien pure view (python) | 38 fns, 0 structs | 18 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -54,11 +54,14 @@ def xav_print_help():
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
     print("  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the")
     print("                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)")
-    print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
-    print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
+    print("  --arch <arch>       Target architecture for --file / --air-file: x86-64 (default) or aarch64")
+    print("  --target <triple>   Target triple: hosted (x86_64-linux, x86-64-linux, aarch64-linux) or freestanding")
+    print("                      (x86-64-none, x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf,")
+    print("                       aarch64-none, arm64-none, aarch64-unknown-none, aarch64-none-elf)")
     print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
     print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
     print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
+    print("  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     print("  --ct-check <fn>:<i,j,...>")
     print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
@@ -152,15 +155,21 @@ def xav_default_cfg() -> XaiCfgMap:
     m_9 = map_put(m_8, "jobs", 8)
     m_10 = map_put(m_9, "verbose", None)
     m_11 = map_put(m_10, "strict-unpriv", None)
-    m_12 = map_put(m_11, "arch", "x86-64")
-    m_13 = map_put(m_12, "help", None)
-    m_14 = map_put(m_13, "ct-specs", None)
-    m_15 = map_put(m_14, "ct-declass", None)
-    m_16 = map_put(m_15, "ct-level", "both")
-    m_17 = map_put(m_16, "ct-leaf", None)
-    m_18 = map_put(m_17, "ct-leaf-hex", None)
-    m_19 = map_put(m_18, "leaves", None)
-    return m_19
+    m_12 = map_put(m_11, "allow-priv-isa", None)
+    m_13 = map_put(m_12, "arch", "x86-64")
+    m_14 = map_put(m_13, "arch-explicit", None)
+    m_15 = map_put(m_14, "arch-val", None)
+    m_16 = map_put(m_15, "target-val", None)
+    m_17 = map_put(m_16, "target-arch", None)
+    m_18 = map_put(m_17, "fs-target", None)
+    m_19 = map_put(m_18, "help", None)
+    m_20 = map_put(m_19, "ct-specs", None)
+    m_21 = map_put(m_20, "ct-declass", None)
+    m_22 = map_put(m_21, "ct-level", "both")
+    m_23 = map_put(m_22, "ct-leaf", None)
+    m_24 = map_put(m_23, "ct-leaf-hex", None)
+    m_25 = map_put(m_24, "leaves", None)
+    return m_25
 
 # Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
@@ -173,10 +182,39 @@ def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
         else:
             return None
 
+# Map a supported hosted or freestanding `--target` triple string to `(arch . fs-target-p)`, or nil when unknown.
+def xav_parse_target_triple(s: str) -> tuple[str, bool] | None:
+    if (al_equal(s, "x86_64-linux") or al_equal(s, "x86-64-linux")):
+        return cons("x86-64", None)
+    elif al_equal(s, "aarch64-linux"):
+        return cons("aarch64", None)
+    elif (al_equal(s, "x86-64-none") or
+        al_equal(s, "x86_64-none") or
+        al_equal(s, "x86_64-unknown-none") or
+        al_equal(s, "x86-64-unknown-none") or
+        al_equal(s, "x86_64-none-elf")):
+        return cons("x86-64", True)
+    elif (al_equal(s, "aarch64-none") or
+        al_equal(s, "arm64-none") or
+        al_equal(s, "aarch64-unknown-none") or
+        al_equal(s, "aarch64-none-elf")):
+        return cons("aarch64", True)
+    else:
+        return None
+
 # Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
     if (args is None):
-        return cons(True, cfg)
+        if al_truthy(cfg.get("help")):
+            return cons(True, cfg)
+        elif (al_truthy(cfg.get("allow-priv-isa")) and (not al_truthy(cfg.get("strict-unpriv")))):
+            return cons(None, "--allow-priv-isa requires --strict-unpriv")
+        elif (al_truthy(cfg.get("allow-priv-isa")) and (not al_truthy(cfg.get("fs-target")))):
+            return cons(None, "--allow-priv-isa requires a freestanding *-none --target (x86-64-none or aarch64-none)")
+        elif (al_truthy(cfg.get("fs-target")) and (not al_truthy(cfg.get("strict-unpriv")))):
+            return cons(None, ("freestanding --target " + str(cfg.get("target-val")) + " requires --strict-unpriv"))
+        else:
+            return cons(True, cfg)
     else:
         a = head(args)
         rem = tail(args)
@@ -188,18 +226,40 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
             return xav_parse_args_loop(rem, map_put(cfg, "verbose", True))
         elif al_equal(a, "--strict-unpriv"):
             return xav_parse_args_loop(rem, map_put(cfg, "strict-unpriv", True))
+        elif al_equal(a, "--allow-priv-isa"):
+            return xav_parse_args_loop(rem, map_put(cfg, "allow-priv-isa", True))
         elif al_equal(a, "--arch"):
             if ((rem is None) or (not (al_equal(head(rem), "x86-64") or al_equal(head(rem), "aarch64")))):
                 return cons(None, "invalid --arch value (expected x86-64 or aarch64)")
             else:
-                return xav_parse_args_loop(tail(rem), map_put(cfg, "arch", head(rem)))
+                av = head(rem)
+                tv = cfg.get("target-val")
+                if (not (cfg.get("arch-val") is None)):
+                    return cons(None, "duplicate --arch flag")
+                elif ((not (tv is None)) and (not al_equal(av, cfg.get("target-arch")))):
+                    return cons(None, ("--arch " + av + " conflicts with --target " + tv))
+                elif ((not (tv is None)) and al_truthy(cfg.get("fs-target"))):
+                    return cons(None, ("--arch cannot override freestanding --target " + tv))
+                else:
+                    return xav_parse_args_loop(tail(rem), map_put(map_put(map_put(cfg, "arch", av), "arch-explicit", True), "arch-val", av))
         elif al_equal(a, "--target"):
-            if (pairp(rem) and al_equal(head(rem), "x86_64-linux")):
-                return xav_parse_args_loop(tail(rem), map_put(cfg, "arch", "x86-64"))
-            elif (pairp(rem) and al_equal(head(rem), "aarch64-linux")):
-                return xav_parse_args_loop(tail(rem), map_put(cfg, "arch", "aarch64"))
+            tp = (xav_parse_target_triple(head(rem)) if pairp(rem) else None)
+            if (tp is None):
+                return cons(
+                    None,
+                    "invalid --target value (expected x86_64-linux, x86-64-linux, aarch64-linux, x86-64-none, or aarch64-none)"
+                )
             else:
-                return cons(None, "invalid --target value (expected x86_64-linux or aarch64-linux)")
+                tv = head(rem)
+                av = cfg.get("arch-val")
+                if (not (cfg.get("target-val") is None)):
+                    return cons(None, "duplicate --target flag")
+                elif ((not (av is None)) and (not al_equal(head(tp), av))):
+                    return cons(None, ("--target " + tv + " conflicts with --arch " + av))
+                elif ((not (av is None)) and al_truthy(tail(tp))):
+                    return cons(None, ("--arch cannot be combined with freestanding --target " + tv))
+                else:
+                    return xav_parse_args_loop(tail(rem), map_put(map_put(map_put(map_put(map_put(cfg, "arch", head(tp)), "arch-explicit", True), "fs-target", tail(tp)), "target-val", tv), "target-arch", head(tp)))
         elif al_equal(a, "--check-encoder"):
             return xav_parse_args_loop(rem, map_put(cfg, "check-encoder", True))
         elif (al_equal(a, "--self-test") or al_equal(a, "--selftest")):
@@ -724,6 +784,67 @@ def xav_run_image_mode(cfg: XaiCfgMap, t0) -> int:
             err = xav_fpre_verify_image_files(img, ap, comp, tail(td))
             return xav_finish(tail(td), t0, al_equal(err, ""), (("linked image verified: " + img) if al_equal(err, "") else err))
 
+# Decode a dump root form once into `(isa . kind)` (`("x86-64" . "mir")`, `("aarch64" . "mir")`, `("any" . "air")`), or nil.
+def xav_dump_root_isa_kind(form) -> tuple[str, str] | None:
+    if (not pairp(form)):
+        return None
+    else:
+        id = xav_air_id(head(form))
+        if (al_equal(id, "xa-air-mir-dump") or al_equal(id, "xa-air-mir-dump-v2")):
+            return cons("x86-64", "mir")
+        elif (al_equal(id, "xa-air-a64-mir-dump-v2") or al_equal(id, "xa-air-a64-mir-dump")):
+            return cons("aarch64", "mir")
+        elif al_equal(id, "air-module"):
+            return cons("any", "air")
+        else:
+            return None
+
+# Verify one parsed dump form with format-preserving `(isa, kind)` binding when `req-arch` is non-nil (`fs-target-p` enforces MIR root).
+def xav_verify_dump_form_bound_rt(form, rt_tbls: list[Any], req_arch, fs_target_p: bool) -> tuple[bool, str, int, int, int]:
+    rk = xav_dump_root_isa_kind(form)
+    if ((not (req_arch is None)) and
+        al_truthy(fs_target_p) and
+        ((rk is None) or (not al_equal(tail(rk), "mir")))):
+        return (None, ("freestanding target " + str(req_arch) + " requires a MIR dump (got " + ((str(head(form)) if pairp(form) else "non-list") if (rk is None) else tail(rk)) + ")"), 0, 0, 0)
+    elif ((not (req_arch is None)) and
+        (not (rk is None)) and
+        (not al_equal(head(rk), "any")) and
+        (not al_equal(head(rk), req_arch))):
+        return (None, ("dump root ISA " + head(rk) + " does not match requested target/arch " + str(req_arch)), 0, 0, 0)
+    elif ((not (req_arch is None)) and
+        al_truthy(fs_target_p) and
+        (not (rk is None)) and
+        al_equal(tail(rk), "mir") and
+        (xav_list_len(form) >= 5) and
+        (nth(4, form) is None)):
+        return (None, ("freestanding target " + str(req_arch) + " requires MIR functions in dump"), 0, 0, 0)
+    elif ((not (rk is None)) and al_equal(head(rk), "aarch64")):
+        return xav_a64_verify_form_rt(form, rt_tbls)
+    else:
+        return xav_verify_air_form_rt(form, rt_tbls)
+
+# Read, parse once, and verify an `--air-file` dump with optional explicit ISA / freestanding MIR-root binding.
+# !caps: (!fs-ro !try)
+def xav_verify_air_file_bound_rt(air_path: str, rt_tbls: list[Any], req_arch, fs_target_p: bool) -> tuple[bool, str, int, int, int]:
+    if (not al_truthy(xav_file_exists_p(air_path))):
+        return (None, ("AIR file not found: " + air_path), 0, 0, 0)
+    else:
+        rf = xa_try((lambda : read_file(air_path)))
+        if (not (vecp(rf) and al_eq(al_at(rf, 0), sym("ok")))):
+            return (None, ("AIR read error in " + air_path + ": " + str(al_at(rf, 1))), 0, 0, 0)
+        else:
+            pr = try_parse_lisp(al_at(rf, 1))
+            if (not (vecp(pr) and al_eq(al_at(pr, 0), sym("ok")))):
+                return (None, ("AIR parse error in " + air_path + ": " + str(al_at(pr, 1))), 0, 0, 0)
+            else:
+                forms = al_at(pr, 1)
+                if (forms is None):
+                    return (None, ("empty AIR file: " + air_path), 0, 0, 0)
+                elif (not (tail(forms) is None)):
+                    return (None, ("unexpected top-level forms after the AIR dump in " + air_path), 0, 0, 0)
+                else:
+                    return xav_verify_dump_form_bound_rt(head(forms), rt_tbls, req_arch, fs_target_p)
+
 # Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
@@ -760,9 +881,12 @@ def xa_cli_main():
         elif (not (cfg.get("air-file") is None)):
             ap = cfg.get("air-file")
             rt0 = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
-            rt1 = (xav_a64_csp_legacy_tbls(rt0) if al_truthy(cfg.get("legacy-dump")) else rt0)
-            rt_tbls = (xav_a64_csp_strict_tbls(rt1) if al_truthy(cfg.get("strict-binding")) else rt1)
-            ok, msg, af, mf, mi = xav_a64_verify_air_file_rt(ap, rt_tbls)
+            rt1 = (xav_rt_with_allow_priv_isa(rt0) if al_truthy(cfg.get("allow-priv-isa")) else rt0)
+            rt2 = (xav_a64_csp_legacy_tbls(rt1) if al_truthy(cfg.get("legacy-dump")) else rt1)
+            rt_tbls = (xav_a64_csp_strict_tbls(rt2) if al_truthy(cfg.get("strict-binding")) else rt2)
+            req_arch = (cfg.get("arch") if al_truthy(cfg.get("arch-explicit")) else None)
+            fs_p = al_bool((not (cfg.get("fs-target") is None)))
+            ok, msg, af, mf, mi = xav_verify_air_file_bound_rt(ap, rt_tbls, req_arch, fs_p)
             if al_truthy(ok):
                 return xav_finish(None, t0, True, ("air-file=" + ap + " air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi)))
             else:

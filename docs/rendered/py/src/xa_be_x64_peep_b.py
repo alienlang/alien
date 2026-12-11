@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 92 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2886,4 +2886,73 @@ def xa_be_x64_peep_kill_mask(mask, cm, sm):
             (None if (cm is None) else xa_be_x64_peep_cm_mask(mask, cm, None)),
             (None if (sm is None) else xa_be_x64_peep_sm_mask(mask, sm, None))
         )
+
+# True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+# immediately followed by `(75)` (`pause` unreachable trap tail).
+def xa_be_x64_trap_call_only_p(xs):
+    if (xs is None):
+        return True
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_equal(nth(2, ins), "rt_prim_oob")):
+            return None
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and al_equal(nth(1, ins), "rt_prim_oob")):
+            return None
+        elif (al_num_eq(op, 9) and al_equal(nth(1, ins), "rt_prim_oob")):
+            if (pairp(r1) and al_equal(head(r1), [75])):
+                return xa_be_x64_trap_call_only_p(tail(r1))
+            else:
+                return None
+        else:
+            return xa_be_x64_trap_call_only_p(r1)
+
+# Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`).
+# local
+def xa_be_x64_trap_scan(xs, mx, framed, prev):
+    if (xs is None):
+        return cons(mx, framed)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        mx1 = (nth(1, ins) if (al_num_eq(op, 0) and numberp(nth(1, ins)) and (nth(1, ins) > mx)) else mx)
+        fr1 = (framed if al_truthy(framed) else (al_equal(ins, [1, 5, 4]) and al_equal(prev, [18, 5])))
+        return xa_be_x64_trap_scan(tail(xs), mx1, fr1, ins)
+
+# Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched.
+# local
+def xa_be_x64_trap_redir(xs, stub_lbl, hit, acc):
+    if (xs is None):
+        return cons(reverse(acc), hit)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_equal(nth(2, ins), "rt_prim_oob")):
+            return xa_be_x64_trap_redir(tail(xs), stub_lbl, True, cons([op, nth(1, ins), stub_lbl], acc))
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and al_equal(nth(1, ins), "rt_prim_oob")):
+            return xa_be_x64_trap_redir(tail(xs), stub_lbl, True, cons([op, stub_lbl], acc))
+        else:
+            return xa_be_x64_trap_redir(tail(xs), stub_lbl, hit, cons(ins, acc))
+
+# Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+# templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+def xa_be_x64_peep_keep_call_trap(ir, keep_call_trap_p):
+    if ((keep_call_trap_p is None) or al_truthy(xa_be_x64_trap_call_only_p(ir))):
+        return ir
+    else:
+        sc = xa_be_x64_trap_scan(ir, 10000, None, None)
+        stub_lbl = al_wrap((head(sc) + 1))
+        framed = tail(sc)
+        rd = xa_be_x64_trap_redir(ir, stub_lbl, None, None)
+        stub = (
+            [[0, stub_lbl], [9, "rt_prim_oob"], [75]]
+            if al_truthy(framed)
+            else [[0, stub_lbl], [18, 5], [1, 5, 4], [9, "rt_prim_oob"], [75]]
+        )
+        out = (xa_append_fast(head(rd), stub) if al_truthy(tail(rd)) else head(rd))
+        if al_truthy(xa_be_x64_trap_call_only_p(out)):
+            return out
+        else:
+            raise RuntimeError("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")
 

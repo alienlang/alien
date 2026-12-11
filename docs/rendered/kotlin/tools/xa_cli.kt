@@ -191,6 +191,7 @@ fun xacCompilerModules(): XacStrlist {
         "xa_comp_mod_m4b.aln",
         "xa_comp_mod_m4b_b.aln",
         "xa_comp_mod_obj.aln",
+        "xa_comp_mod_freestanding.aln",
         "xa_comp_modscope.aln",
         "xa_comp_word.aln",
         "xa_comp_aead_x64.aln",
@@ -255,6 +256,12 @@ fun xacFlagForKey(opts: XacOpts, k: String): String {
         }
         k == "link-dirs-rev" -> {
             return "--link-dir"
+        }
+        k == "quoted-defs-rev" -> {
+            return "--quoted-def"
+        }
+        k == "sources-rev" -> {
+            return "--source"
         }
         k == "a64-lse" -> {
             if (opts["a64-lse"] == "off") {
@@ -427,6 +434,9 @@ private fun xacDispatchSt(opts: XacOpts, selfDir: String, t0: Long, fileSt: Any?
         opts["help"] != null -> {
             return xacPrintHelp()
         }
+        (xacFreestandingTargetP(opts) != null && !(opts["lean"] != null)) -> {
+            return xacDispatchFreestanding(opts, selfDir, t0)
+        }
         (opts["native"] != null && opts["verify"] == null && opts["verify-native"] == null) -> {
             return xacErrOpts(
                 opts,
@@ -467,6 +477,9 @@ fun xacDispatch(opts: XacOpts, selfDir: String, t0: Long): Long {
 // !caps: (!io !fs !net !exec !try)
 private fun xacDispatchBuildSt(opts: XacOpts, selfDir: String, t0: Long, fileSt: Any?): Long {
     when {
+        (xacFreestandingTargetP(opts) != null && !(opts["lean"] != null)) -> {
+            return xacDispatchFreestanding(opts, selfDir, t0)
+        }
         opts["reader-self-test"] != null -> {
             return xacReaderSelfTest()
         }
@@ -1394,6 +1407,7 @@ private fun xacApplyLseEnv(opts: XacOpts): XacOpts {
         !(opts["check-only"] != null) &&
         !(opts["assemble"] != null) &&
         !(opts["help"] != null) &&
+        !(xacFreestandingTargetP(opts) != null) &&
         xacAnyA64TargetP(opts) != null) {
         val lseEnv = xacGetenv("ALIEN_A64_LSE")
         when {
@@ -1443,6 +1457,18 @@ fun xaCliMain(): Long {
                         when {
                             opts0["help"] != null -> {
                                 null
+                            }
+                            (opts0["lean"] != null && opts0["alien-s"] != null) -> {
+                                xacLeanAlienSPreErr(opts0)
+                            }
+                            (xacFreestandingTargetP(opts0) != null && opts0["lean"] != null) -> {
+                                Pair("lean", "--lean on freestanding target " + opts0["target"] + " requires --alien-s")
+                            }
+                            xacFreestandingTargetP(opts0) != null -> {
+                                xacFsPreErr(opts0)
+                            }
+                            xacHostedFsFlagErr(opts0) != null -> {
+                                xacHostedFsFlagErr(opts0)
                             }
                             (opts0["strict-types"] != null && opts0["no-typecheck"] != null) -> {
                                 Pair("cli", "--strict-types cannot be combined with --no-typecheck")

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 248 fns, 0 structs | 54 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1857,6 +1857,19 @@ func xacResolveFmtBin(opts XacOpts, selfDir string) XacResult[string] {
 	return xacResolveTool(opts, "fmt-bin", selfDir, []any{"alien-fmt"}, "formatter", "--fmt-bin")
 }
 
+// Resolve the native AIR/MIR verifier binary (alien-ir-verify).
+// !caps: (!fs-ro !exec !try)
+func xacResolveIrVerifyBin(opts XacOpts, selfDir string) XacResult[string] {
+	return xacResolveTool(
+		opts,
+		"ir-verify-bin",
+		selfDir,
+		[]any{"alien-ir-verify"},
+		"ir verifier",
+		"--ir-verify-bin",
+	)
+}
+
 // Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 func xacRevAppend[A any](rxs []A, tail []A) []A {
 	if (rxs == nil) {
@@ -1933,7 +1946,9 @@ func xacPrintHelp() int64 {
 	print("                            aarch64-linux-android (arm64-android, android-arm64),")
 	print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
 	print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
-	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),")
+	print("                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),")
+	print("                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)")
 	print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
 	print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
 	print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)")
@@ -2012,6 +2027,7 @@ func xacPrintHelp() int64 {
 	print("  --workers <N>             Parallel compile workers for --xao-cache")
 	print("  --compiler, --native-compiler <path>")
 	print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+	xacPrintHelpFreestanding()
 	xacPrintHelpRun()
 	print("  --help, -h                Show this help message")
 	return 0
@@ -2265,6 +2281,14 @@ func xacTargetTable() any {
 		[]any{"x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"},
 		[]any{"wasm32-unknown-unknown", "wasm32", "wasm32-web"},
 		[]any{"wasm32-wasi", "wasm32-wasip1"},
+		[]any{
+			"x86-64-none",
+			"x86_64-none",
+			"x86_64-unknown-none",
+			"x86-64-unknown-none",
+			"x86_64-none-elf",
+		},
+		[]any{"aarch64-none", "arm64-none", "aarch64-unknown-none", "aarch64-none-elf"},
 	}
 }
 
@@ -2284,14 +2308,16 @@ func xacNormalizeTarget(tgt string) any {
 	return xacNormalizeTargetLoop(xacTargetTable(), tgt)
 }
 
-// Human-readable list of the 10 canonical --target triples for diagnostics.
+// Human-readable list of the 12 canonical --target triples for diagnostics.
 func xacTargetExpectedMsg() string {
-	return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi"
+	return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none"
 }
 
-// Consume and normalize the --target flag against all supported canonical triples and aliases.
+// Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 func xacTakeTarget(rest XacStrList, opts XacOpts) XacResult[any] {
-	if (rest == nil) {
+	if alTruthy(alGet(opts, "target-set")) {
+		return alCons(nil, "duplicate --target flag")
+	} else if (rest == nil) {
 		return alCons(nil, alCat("missing value for --target (", xacTargetExpectedMsg(), ")"))
 	} else {
 		tgt := alHead(rest)
@@ -2338,6 +2364,12 @@ func xacWindowsTargetP(opts XacOpts) bool {
 func xacWasmTargetP(opts XacOpts) bool {
 	return (alEqual(alGet(opts, "target"), "wasm32-unknown-unknown") ||
 		alEqual(alGet(opts, "target"), "wasm32-wasi"))
+}
+
+// Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+func xacFreestandingTargetP(opts XacOpts) bool {
+	return (alEqual(alGet(opts, "target"), "x86-64-none") ||
+		alEqual(alGet(opts, "target"), "aarch64-none"))
 }
 
 // Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
@@ -2756,6 +2788,24 @@ func xacBoolFlagKey(a string) any {
 		return "debug-info"
 	} else if (alEqual(a, "-Werror") || alEqual(a, "--warn-error")) {
 		return "warn-error"
+	} else if alEqual(a, "--alien-s") {
+		return "alien-s"
+	} else if alEqual(a, "--allow-priv-isa") {
+		return "allow-priv-isa"
+	} else if alEqual(a, "--allow-fp-simd") {
+		return "allow-fp-simd"
+	} else if alEqual(a, "--standalone-leaves") {
+		return "standalone-leaves"
+	} else if alEqual(a, "--emit-prelude") {
+		return "emit-prelude"
+	} else if alEqual(a, "--import-prelude") {
+		return "import-prelude"
+	} else if alEqual(a, "--model-unchecked-as-checked") {
+		return "model-unchecked-as-checked"
+	} else if alEqual(a, "--check") {
+		return "check"
+	} else if alEqual(a, "--verify-lean") {
+		return "verify-lean"
 	} else {
 		return nil
 	}
@@ -2824,6 +2874,38 @@ func xacStrFlagKey(a string) any {
 		return "render-bin"
 	} else if alEqual(a, "--fmt-bin") {
 		return "fmt-bin"
+	} else if alEqual(a, "--out-bin") {
+		return "out-bin"
+	} else if alEqual(a, "--emit-symmap") {
+		return "emit-symmap"
+	} else if alEqual(a, "--emit-mir") {
+		return "emit-mir"
+	} else if alEqual(a, "--base-addr") {
+		return "base-addr"
+	} else if alEqual(a, "--phys-addr") {
+		return "phys-addr"
+	} else if alEqual(a, "--entry") {
+		return "entry"
+	} else if alEqual(a, "--section") {
+		return "section"
+	} else if alEqual(a, "--sym-prefix") {
+		return "sym-prefix"
+	} else if alEqual(a, "--leaf-align") {
+		return "leaf-align"
+	} else if alEqual(a, "--trap-mode") {
+		return "trap-mode"
+	} else if alEqual(a, "--ir-verify-bin") {
+		return "ir-verify-bin"
+	} else if alEqual(a, "--roots") {
+		return "roots"
+	} else if alEqual(a, "--prelude-module") {
+		return "prelude-module"
+	} else if alEqual(a, "--mmio-model") {
+		return "mmio-model"
+	} else if alEqual(a, "--isa-oracle") {
+		return "isa-oracle"
+	} else if alEqual(a, "--lean-exe") {
+		return "lean-exe"
 	} else {
 		return nil
 	}
@@ -3009,12 +3091,18 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeLinkArg(a, rest, opts, "link-dirs-rev")
 		} else if alEqual(a, "--debug-prefix-map") {
 			return xacTakeLinkArg(a, rest, opts, "debug-prefix-map-rev")
+		} else if alEqual(a, "--quoted-def") {
+			return xacTakeRepStr(a, rest, opts, "quoted-defs-rev")
+		} else if alEqual(a, "--source") {
+			return xacTakeRepStr(a, rest, opts, "sources-rev")
 		} else if alEqual(a, "--gc-size") {
 			return xacTakeGcSize(a, rest, opts)
 		} else if alEqual(a, "--gc-max-heap") {
 			return xacTakeGcBytes(a, rest, opts, "gc-max-heap")
 		} else if (alEqual(a, "--lean-out") || alEqual(a, "--out") || alEqual(a, "--render-out")) {
-			return xacTakeStr(a, rest, alPut(opts, "lean-out-flag", a), "lean-out")
+			prev := alGet(opts, "lean-out-flag")
+			flg := func() any { if ((!(prev == nil)) && (!(alEqual(prev, "--out")))) { return prev }; return a }()
+			return xacTakeStr(a, rest, alPut(opts, "lean-out-flag", flg), "lean-out")
 		} else if alEqual(a, "--render") {
 			return xacTakeRender(rest, opts)
 		} else if (alEqual(a, "--fmt-in-place") || alEqual(a, "-i")) {

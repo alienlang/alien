@@ -2900,106 +2900,112 @@ private fun xacAllocBuildStage(opts: XacOpts, destination: Any?, xaoDestination:
     }
 }
 
-// Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+// Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 // !caps: (!io !fs !net !exec !try)
 fun xacDoCompileWith(opts: XacOpts, compiler: String, selfDir: String, t0: Long): Long {
-    if (xacObjModeP(opts) != null) {
-        return xacDoCompileObj(opts, compiler, t0)
-    } else {
-        val destination = opts["bin"]
-        val xaoDestination = (opts["xao-cache"] != null && destination != null)
-        return xacLetOkWith(
-            e(xacErrOpts(opts, "compile", e, 1L, t0)),
-            (stage(xacAllocBuildStage(opts, destination, xaoDestination)))(),
-            run {
-                val tmpDir = stage[0]
-                val stagedFile = stage[1]
-                val staged = (xaoDestination != null || stagedFile != null || xacPathJoin(tmpDir, "out_bin") != null)
-                val fastStaged = if (tmpDir != null) xacPathJoin(tmpDir, "out_fast") else null
-                val willRun = (opts["run"] != null || (opts["acr"] != null && destination == null))
-                val emitOk = run {
-                    when {
-                        opts["check-only"] != null -> {
-                            null
-                        }
-                        opts["json"] != null -> {
-                            !(willRun != null)
-                        }
-                        (opts["acr"] != null && destination == null) -> {
-                            null
-                        }
-                        else -> {
-                            true
-                        }
-                    }
-                }
-                val res = run {
-                    when {
-                        opts["xao-cache"] != null -> {
-                            Pair(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
-                        }
-                        (opts["acr"] != null && opts["acr-fastpath"] == null) -> {
-                            val bname = if (xacA64TargetP(opts) != null) "acr-a64" else "acr"
-                            Pair(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname)
-                        }
-                        xacA64TargetP(opts) != null -> {
-                            Pair(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64")
-                        }
-                        (xacFastEligibleP(opts) && xacTryBuildFast(opts, compiler, fastStaged)) -> {
-                            Pair(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon")
-                        }
-                        else -> {
-                            Pair(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")
+    when {
+        xacFreestandingTargetP(opts) != null -> {
+            return xacDispatchFreestanding(opts, selfDir, t0)
+        }
+        xacObjModeP(opts) != null -> {
+            return xacDoCompileObj(opts, compiler, t0)
+        }
+        else -> {
+            val destination = opts["bin"]
+            val xaoDestination = (opts["xao-cache"] != null && destination != null)
+            return xacLetOkWith(
+                e(xacErrOpts(opts, "compile", e, 1L, t0)),
+                (stage(xacAllocBuildStage(opts, destination, xaoDestination)))(),
+                run {
+                    val tmpDir = stage[0]
+                    val stagedFile = stage[1]
+                    val staged = (xaoDestination != null || stagedFile != null || xacPathJoin(tmpDir, "out_bin") != null)
+                    val fastStaged = if (tmpDir != null) xacPathJoin(tmpDir, "out_fast") else null
+                    val willRun = (opts["run"] != null || (opts["acr"] != null && destination == null))
+                    val emitOk = run {
+                        when {
+                            opts["check-only"] != null -> {
+                                null
+                            }
+                            opts["json"] != null -> {
+                                !(willRun != null)
+                            }
+                            (opts["acr"] != null && destination == null) -> {
+                                null
+                            }
+                            else -> {
+                                true
+                            }
                         }
                     }
-                }
-                val brc = res.first
-                val usedBackend = res.second
-                if (brc == -2L) {
-                    val xfiles = opts["xao-files"]
-                    val multiX = (pairp(xfiles) && pairp(xfiles.second))
-                    val fbFile = if (pairp(xfiles) && !(multiX != null)) xfiles.first else opts["file"]
-                    val fbOpts = (((((opts - "xao-cache") - "auto-xao") - "xao-files") - "xao-nan-fallback") + ("file" to fbFile))
-                    when {
-                        tmpDir != null -> {
-                            xacRmTempDir(tmpDir)
-                        }
-                        stagedFile != null -> {
-                            xaTry({ sysUnlink(stagedFile) })
-                            null
-                        }
-                        else -> {
-                            null
+                    val res = run {
+                        when {
+                            opts["xao-cache"] != null -> {
+                                Pair(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
+                            }
+                            (opts["acr"] != null && opts["acr-fastpath"] == null) -> {
+                                val bname = if (xacA64TargetP(opts) != null) "acr-a64" else "acr"
+                                Pair(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname)
+                            }
+                            xacA64TargetP(opts) != null -> {
+                                Pair(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64")
+                            }
+                            (xacFastEligibleP(opts) && xacTryBuildFast(opts, compiler, fastStaged)) -> {
+                                Pair(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon")
+                            }
+                            else -> {
+                                Pair(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")
+                            }
                         }
                     }
-                    if (multiX != null) {
-                        xacDoCompileFile(fbOpts, fbFile, compiler, selfDir, t0)
+                    val brc = res.first
+                    val usedBackend = res.second
+                    if (brc == -2L) {
+                        val xfiles = opts["xao-files"]
+                        val multiX = (pairp(xfiles) && pairp(xfiles.second))
+                        val fbFile = if (pairp(xfiles) && !(multiX != null)) xfiles.first else opts["file"]
+                        val fbOpts = (((((opts - "xao-cache") - "auto-xao") - "xao-files") - "xao-nan-fallback") + ("file" to fbFile))
+                        when {
+                            tmpDir != null -> {
+                                xacRmTempDir(tmpDir)
+                            }
+                            stagedFile != null -> {
+                                xaTry({ sysUnlink(stagedFile) })
+                                null
+                            }
+                            else -> {
+                                null
+                            }
+                        }
+                        if (multiX != null) {
+                            xacDoCompileFile(fbOpts, fbFile, compiler, selfDir, t0)
+                        } else {
+                            xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+                        }
                     } else {
-                        xacDoCompileWith(fbOpts, compiler, selfDir, t0)
-                    }
-                } else {
-                    val runPath = (destination != null || if (usedBackend == "daemon") fastStaged else staged != null)
-                    val rc = if (brc == 0L) xacRunBuilt(opts, runPath, destination == null, usedBackend, t0) else brc
-                    when {
-                        tmpDir != null -> {
-                            xacRmTempDir(tmpDir)
+                        val runPath = (destination != null || if (usedBackend == "daemon") fastStaged else staged != null)
+                        val rc = if (brc == 0L) xacRunBuilt(opts, runPath, destination == null, usedBackend, t0) else brc
+                        when {
+                            tmpDir != null -> {
+                                xacRmTempDir(tmpDir)
+                            }
+                            (stagedFile != null && !(brc == 0L)) -> {
+                                xaTry({ sysUnlink(stagedFile) })
+                                null
+                            }
+                            else -> {
+                                null
+                            }
                         }
-                        (stagedFile != null && !(brc == 0L)) -> {
-                            xaTry({ sysUnlink(stagedFile) })
-                            null
+                        if (rc == 0L && opts["check-only"] != null) {
+                            xacEmitCheckOk(opts, t0)
+                        } else {
+                            rc
                         }
-                        else -> {
-                            null
-                        }
-                    }
-                    if (rc == 0L && opts["check-only"] != null) {
-                        xacEmitCheckOk(opts, t0)
-                    } else {
-                        rc
                     }
                 }
-            }
-        )
+            )
+        }
     }
 }
 
@@ -3110,11 +3116,14 @@ fun xacRunLeanOn(opts: XacOpts, selfDir: String, srcPath: String, origPath: Stri
     )
 }
 
-// Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
+// Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4.
 // !caps: (!io !fs !exec !try)
 fun xacDoLean(opts: XacOpts, selfDir: String, t0: Long): Long {
     val fileP = opts["file"]
     when {
+        opts["alien-s"] != null -> {
+            return xacDoLeanAlienS(opts, selfDir, t0)
+        }
         opts["no-typecheck"] != null -> {
             return xacErrOpts(
                 opts,
