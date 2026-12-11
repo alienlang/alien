@@ -205,6 +205,43 @@
     (map "file" "alien_fs_sync.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb
          "min_pages" 32 "max_pages" 512 "exports" exps "lazy" t)))
 
+;; Compile the opt-in lazy-loaded AlienStore AOSPKG2 verifier (0 imports, 1 defined memory, <= 160 KiB gz9).
+(def- build-pkg-verify ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "alien_pkg_verify.wasm"))
+         (gz-out (cat out ".gz"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "32" "--wasm-max-pages" "256"
+                               "--lib-dir" "lib" "--file" "examples/alien_os/desktop/pkg_verify_wasm.aln"
+                               "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for alien_pkg_verify.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "alien_pkg_verify.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "gzip" "-9" "-k" "-f" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) (cat "gzip -9 failed for alien_pkg_verify.wasm: " (at gz 2))))
+         (gzb (len (read-file gz-out)))
+         (_rmgz (sh/exec-cmd (list "rm" "-f" gz-out) ""))
+         (_gcap (need (and (fx> gzb 0) (fx<= gzb 163840))
+                      (cat "alien_pkg_verify.wasm gz9 out of (0..163840] budget: " (str gzb)))))
+    (map "file" "alien_pkg_verify.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))
+
+;; Build deterministic hybrid-signed AlienCalc AOSPKG2 fixture + store_anchor.json into out-dir.
+(def- build-store-pkg ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                               "examples/alien_os/desktop/build_store_pkg.aln"
+                               "--out-dir" out-dir) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "build_store_pkg failed: " (at r 2))))
+         (pkg (read-file (sh/path-join out-dir "alien_calc.aospkg2")))
+         (anc (read-file (sh/path-join out-dir "store_anchor.json")))
+         (wsm (read-file (sh/path-join out-dir "alien_calc.wasm"))))
+    (map "pkg_file" "alien_calc.aospkg2" "pkg_sha256" (prof/os-ui-prof-bytes-to-hex (sha256 pkg))
+         "pkg_bytes" (len pkg) "anchor_file" "store_anchor.json"
+         "anchor_sha256" (prof/os-ui-prof-bytes-to-hex (sha256 anc))
+         "wasm_file" "alien_calc.wasm" "wasm_sha256" (prof/os-ui-prof-bytes-to-hex (sha256 wsm))
+         "lazy" t)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -231,7 +268,8 @@
          (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
          (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
          (kgz (int (s/trim (at kgzr 1))))
-         (_k3 (need (fx<= kgz 521420) (cat "kernel gzip bytes exceed V2 cap 521420: " (str kgz))))
+         ;; V2-1B post-WM2/CLIP-CAP/AlienStore cold kernel gzip cap (measured ~557.8 KiB gz over 517.9 KiB pre-V2-1B).
+         (_k3 (need (fx<= kgz 562000) (cat "kernel gzip bytes exceed V2-1B cap 562000: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
          (k-peak (measure-peak k-out))
@@ -248,6 +286,8 @@
          (v16-map (build-browser-v16 out-dir))
          (vlt-map (build-vaultd out-dir))
          (fsync-map (build-fs-sync out-dir))
+         (pv-map (build-pkg-verify out-dir))
+         (spkg-map (build-store-pkg out-dir))
          (ak-map (sh/with-temp-dir "osh5_ak_" (lambda ((td str)) -> (map str any)
                    (build-worker td out-dir "alien_key" "examples/alien_os/desktop/apps" "app_ui" 19 512))))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
@@ -264,6 +304,8 @@
          (h-core (copy-web-asset web-dir out-dir "desktop_core.mjs"))
          (h-lab (copy-web-asset web-dir out-dir "desktop_attack_lab.mjs"))
          (h-v16 (copy-web-asset web-dir out-dir "desktop_browser_v16_bridge.mjs"))
+         (h-stbr (copy-web-asset web-dir out-dir "desktop_store_bridge.mjs"))
+         (h-v2sh (copy-web-asset web-dir out-dir "desktop_v2_shell.mjs"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
          (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
@@ -277,6 +319,7 @@
                       "desktop_fs_sync_bridge.mjs" h-fsbr "desktop_fs_lab_ui.mjs" h-fslb
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
+                      "desktop_store_bridge.mjs" h-stbr "desktop_v2_shell.mjs" h-v2sh
                       "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr "desktop_vault_worker.mjs" h-vwrk
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
          (aosd1-dg (prof/os-ui-prof-bytes-to-hex
@@ -292,6 +335,8 @@
                    "browser_v16" v16-map
                    "vaultd" vlt-map
                    "fs_sync" fsync-map
+                   "pkg_verify" pv-map
+                   "store_pkg" spkg-map
                    "alien_key_worker" ak-map
                    "workers" w-map
                    "assets_sha256" assets
