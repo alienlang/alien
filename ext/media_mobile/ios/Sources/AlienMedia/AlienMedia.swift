@@ -125,7 +125,7 @@ public struct AlienMediaMeta: Equatable, Sendable {
                 : ((v0 << 24) | (v1 << 16) | (v2 << 8) | v3)
         }
         guard readU16(2) == 42, let ifdOffU32 = readU32(4) else { return 1 }
-        let ifdOff = Int(ifdOffU32)
+        guard let ifdOff = Int(exactly: ifdOffU32), ifdOff <= exif.count - 2 else { return 1 }
         guard let count = readU16(ifdOff) else { return 1 }
         let entries = min(Int(count), 64)
         for idx in 0..<entries {
