@@ -3243,7 +3243,9 @@ xar_st_run_one(Idx, Td) ->
         23 -> xar_st_erl(Td);
         24 -> xar_st_r4_10_match(Td);
         25 -> xar_st_r4_11_sem(Td);
-        26 -> xar_st_rev_parity(Td);
+        26 -> A = xar_st_rev_parity(Td),
+        B = xar_st_audit_len_nan(Td),
+        case al_truthy(A) of true -> B; false -> nil end;
         27 -> xar_st_sol_5_compact();
         28 -> xar_st_containers_and_helpers(Td);
         29 -> xar_st_wave2_typing(Td);
@@ -3267,12 +3269,12 @@ xar_st_run_one(Idx, Td) ->
         47 -> xar_st_t11_fix_mod_trait_scope(Td);
         48 -> xar_st_t11_fix_or_defaults(Td);
         49 -> xar_st_t12_sym_vecn_refine(Td);
-        50 -> A = xar_st_swift(Td),
-        B = xar_st_t21c(xar_st_subdir(Td, "t21c")),
-        case al_truthy(A) of true -> B; false -> nil end;
-        51 -> A_1 = xar_st_kotlin(Td),
-        B_1 = xar_st_t18c_borrows(xar_st_subdir(Td, "t18c")),
+        50 -> A_1 = xar_st_swift(Td),
+        B_1 = xar_st_t21c(xar_st_subdir(Td, "t21c")),
         case al_truthy(A_1) of true -> B_1; false -> nil end;
+        51 -> A_2 = xar_st_kotlin(Td),
+        B_2 = xar_st_t18c_borrows(xar_st_subdir(Td, "t18c")),
+        case al_truthy(A_2) of true -> B_2; false -> nil end;
         52 -> xar_st_t18(Td);
         _ -> nil
     end.

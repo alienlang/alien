@@ -2368,7 +2368,8 @@ func xaireEvacFinish(_ val: Any, _ stk: XaaeAnyList, _ deadGens: XaaeGenSet, _ o
             let done = (val, nth(3, fr))
             let todo = nth(4, fr)
             if todo == nil {
-                return xaireEvacFinish(xaireMkClo(nth(2, fr), reverse(done)), rem, deadGens, outerGen, evst)
+                let nclo = (nth(1, fr) != nil ? ["xaire-clo", nth(2, fr), reverse(done), "builtin"] : xaireMkClo(nth(2, fr), reverse(done)))
+                return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst)
             } else {
                 return xaireEvacPush(
                     todo.0,
@@ -2449,10 +2450,17 @@ func xaireEvacPush(_ v: Any, _ stk: XaaeAnyList, _ deadGens: XaaeGenSet, _ outer
         }
     } else if xaireTagHeadP(v, "xaire-clo") {
         let caps = nth(2, v)
+        let isBclo = (pairp(v.1.1.1) && nth(3, v) == "builtin")
         if caps == nil {
             return xaireEvacFinish(v, stk, deadGens, outerGen, evst)
         } else {
-            return xaireEvacPush(caps.0, (["ev-clo", 0, nth(1, v), nil, caps.1], stk), deadGens, outerGen, evst)
+            return xaireEvacPush(
+                caps.0,
+                (["ev-clo", isBclo, nth(1, v), nil, caps.1], stk),
+                deadGens,
+                outerGen,
+                evst
+            )
         }
     } else if xaireTagHeadP(v, "xaire-fut") {
         return xaireEvacPush(nth(1, v), (["ev-fut"], stk), deadGens, outerGen, evst)

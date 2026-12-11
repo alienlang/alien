@@ -2710,7 +2710,9 @@ func xaireEvalSimd(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                 !(xaireTagHeadP(v1, "xaire-vec") != nil) ||
                                 !(xaireTagHeadP(v2, "xaire-vec") != nil) ||
                                 !(nth(1, v0) == nth(1, v1)) ||
-                                !(nth(1, v0) == nth(1, v2))) {
+                                !(nth(1, v0) == nth(1, v2)) ||
+                                !(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1))) ||
+                                !(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v2)))) {
                                 return xaireTrap("type", "v.fma expects matching xaire-vec operands")
                             } else {
                                 let ety = nth(1, v0)

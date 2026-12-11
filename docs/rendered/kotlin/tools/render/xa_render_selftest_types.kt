@@ -2784,7 +2784,9 @@ fun xarStRunOne(idx: Any?, td: Any?): Any? {
             return xarStR411Sem(td)
         }
         26L -> {
-            return xarStRevParity(td)
+            val a = xarStRevParity(td)
+            val b = xarStAuditLenNan(td)
+            return (a != null && b != null)
         }
         27L -> {
             return xarStSol5Compact()

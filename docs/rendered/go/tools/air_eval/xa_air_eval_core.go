@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2663,7 +2677,8 @@ func xaireEvacFinish(val any, stk XaaeAnyList, deadGens XaaeGenSet, outerGen int
 			done := alCons(val, nth(3, fr))
 			todo := nth(4, fr)
 			if (todo == nil) {
-				return xaireEvacFinish(xaireMkClo(nth(2, fr), reverse(done)), rem, deadGens, outerGen, evst)
+				nclo := func() any { if alTruthy(nth(1, fr)) { return []any{alSym("xaire-clo"), nth(2, fr), reverse(done), alSym("builtin")} }; return xaireMkClo(nth(2, fr), reverse(done)) }()
+				return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst)
 			} else {
 				return xaireEvacPush(
 					alHead(todo),
@@ -2758,12 +2773,13 @@ func xaireEvacPush(v any, stk XaaeAnyList, deadGens XaaeGenSet, outerGen int64, 
 		}
 	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-clo"))) {
 		caps := nth(2, v)
+		isBclo := (pairp(alTail(alTail(alTail(v)))) && alEq(nth(3, v), alSym("builtin")))
 		if (caps == nil) {
 			return xaireEvacFinish(v, stk, deadGens, outerGen, evst)
 		} else {
 			return xaireEvacPush(
 				alHead(caps),
-				alCons([]any{alSym("ev-clo"), 0, nth(1, v), nil, alTail(caps)}, stk),
+				alCons([]any{alSym("ev-clo"), isBclo, nth(1, v), nil, alTail(caps)}, stk),
 				deadGens,
 				outerGen,
 				evst,
