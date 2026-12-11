@@ -174,11 +174,31 @@
                   "BLE v4 rejects PB=2 truncated SDU while active" ok)))
     ok))
 
+;; Test 3: Adversarial regressions for neutral os_net_core_route v7 2-ifc zone classification
+;; (denying off-link RFC-1918, DOWN RFC-1918 subnets, and UP subnet network/broadcast addresses).
+(def- test-adversarial-zone-regressions () -> bool !io
+  (let* ((ok t)
+         (i1 (cs/make-netinterfacestate 1 1 t (ip4 10 0 1 2) 24 1500))
+         (i2-dn (cs/make-netinterfacestate 2 1 nil (ip4 172 16 5 2) 24 1500))
+         (m-v7 (put (put (map) 1 i1) 2 i2-dn))
+         (ok (chk (fx= (rt/os-net-effective-zone-v4-v7 m-v7 7 (ip4 192 168 1 5)) 0)
+                  "v7 2-ifc denies off-link RFC-1918 (never leaks as ZONE-LAN)" ok))
+         (ok (chk (fx= (rt/os-net-effective-zone-v4-v7 m-v7 7 (ip4 172 16 5 9)) 0)
+                  "v7 2-ifc denies peer on DOWN RFC-1918 interface" ok))
+         (ok (chk (fx= (rt/os-net-effective-zone-v4-v7 m-v7 7 (ip4 10 0 1 0)) 0)
+                  "v7 2-ifc denies UP subnet network address" ok))
+         (ok (chk (fx= (rt/os-net-effective-zone-v4-v7 m-v7 7 (ip4 10 0 1 255)) 0)
+                  "v7 2-ifc denies UP subnet broadcast address" ok))
+         (ok (chk (fx= (rt/os-net-effective-zone-v4-v7 m-v7 7 (ip4 10 0 1 9)) 2)
+                  "v7 2-ifc admits valid UP host as ZONE-LAN" ok)))
+    ok))
+
 ;; CLI entrypoint for Wave awl-v4-3 Failover verification gate.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
          (ok (and (test-case-a-and-b1) ok))
-         (ok (and (test-case-b2-neutral-and-ble-pin) ok)))
+         (ok (and (test-case-b2-neutral-and-ble-pin) ok))
+         (ok (and (test-adversarial-zone-regressions) ok)))
     (if ok
       (progn (print "[PASS] run_os_net_wl_failover_test: Case A/B1/B2, neutral DualStackIfcTable/core_route parity & BLE guard OK") 0)
       (progn (print-err "[FAIL] run_os_net_wl_failover_test") 1))))

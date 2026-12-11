@@ -310,7 +310,7 @@
 (def wl-lab-run-scenario ((id i64) (req-rfkill i64)) -> i64 !ffi
   (let* ((st (ffi-state-get))
          (latched (if (vecp st) (at st 0) 0))
-         (rf (if (or (fx= latched 1) (fx= req-rfkill 1)) 1 0))
+         (rf (if (or (fx= latched 1) (not (fx= req-rfkill 0))) 1 0))
          (pr (cond
                ((fx= id 0) (run-scen-wifi rf))
                ((fx= id 1) (run-scen-ble rf))
