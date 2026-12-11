@@ -2674,7 +2674,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
     xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
     xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
-    xa_air_opt_st_check(al_is_null(xa_air_wproof_selftest()), "w13c-wproof")
+    xa_air_opt_st_check(al_is_null(xa_air_wproof_selftest()), "w13c-wproof"),
+    xa_air_opt_st_check(xa_word_loop_post_selftest(), "word-loop-post-sound")
   );
 }
 

@@ -1858,7 +1858,8 @@ def xa_air_opt_st_ffi_mv_checks():
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
-        xa_air_opt_st_check(al_bool((xa_air_wproof_selftest() is None)), "w13c-wproof")
+        xa_air_opt_st_check(al_bool((xa_air_wproof_selftest() is None)), "w13c-wproof"),
+        xa_air_opt_st_check(xa_word_loop_post_selftest(), "word-loop-post-sound")
     ]
 
 # Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.

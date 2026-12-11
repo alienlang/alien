@@ -3513,7 +3513,7 @@ fun xaAirOptHInlineTcFreshDsts(frets: Any?, i: Any?, n: Any?, usedNames: Any?, c
 // `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 // pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 // extra-insts is nil for non-tailcall terminators.
-fun xaAirOptHInlineCloneTermTc(term: Any?, postBname: Any?, callSrc: Any?, inlSubst: Any?, bnameMap: Any?, frets: Any?, usedNames: Any?, curVt: Any?, cnt: Any?): Any? {
+fun xaAirOptHInlineCloneTermTc(term: Any?, postBname: Any?, callSrc: Any?, inlSubst: Any?, bnameMap: Any?, frets: Any?, mvExactP: Any?, usedNames: Any?, curVt: Any?, cnt: Any?): Any? {
     val opstr = xaAirTermOp(term).toString()
     val targs = xaAirTermArgs(term)
     val tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
@@ -3530,8 +3530,18 @@ fun xaAirOptHInlineCloneTermTc(term: Any?, postBname: Any?, callSrc: Any?, inlSu
         }
         (opstr == "tailcall" || opstr == "tailcall.u") -> {
             val nargs = xaAirOptHInlineSubstOps(targs, inlSubst, null)
-            val tattrs = xaAirTermAttrs(term)
+            val tattrs0 = xaAirTermAttrs(term)
             val nrets = xaListLen(frets)
+            val tattrs = run {
+                if (mvExactP != null &&
+                    nrets >= 2L &&
+                    (xaAirVGetAttr(tattrs0, "mv-exact")) == null &&
+                    !(xaAirVHasAttrP(tattrs0, "ret-guard") != null)) {
+                    Pair(listOf("mv-exact", true), tattrs0)
+                } else {
+                    tattrs0
+                }
+            }
             val fr = xaAirOptHInlineTcFreshDsts(frets, 0L, nrets, usedNames, curVt, cnt, null, null)
             val ndsts = nth(0L, fr)
             val nvars = nth(1L, fr)
@@ -3641,7 +3651,7 @@ fun xaAirOptHInlineCalleeTcSafeP(blocks: Any?, b: Any?, nb: Any?, callerName: An
 // Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 // `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 // so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, postBname: Any?, callSrc: Any?, calleeFrets: Any?, usedNames: Any?, curVt: Any?, cnt: Any?, inlSubst: Any?, nextBid: Any?, extraBlksM: Any?): Any? {
+fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, postBname: Any?, callSrc: Any?, calleeFrets: Any?, mvExactP: Any?, usedNames: Any?, curVt: Any?, cnt: Any?, inlSubst: Any?, nextBid: Any?, extraBlksM: Any?): Any? {
     if (crpo == null) {
         return listOf(usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM)
     } else {
@@ -3669,6 +3679,7 @@ fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, pos
             nth(3L, cl),
             bnameMap,
             calleeFrets,
+            mvExactP,
             nth(0L, cl),
             nth(1L, cl),
             nth(2L, cl)
@@ -3679,10 +3690,6 @@ fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, pos
         val vt2 = nth(3L, tr)
         val cnt2 = nth(4L, tr)
         val ninsts = xaAirListToVec(reverse(if (tcExtra == null) nth(4L, cl) else Pair(tcExtra.first, nth(4L, cl))))
-        val __th_1 = cblk
-        val __th_2 = xaAirBlkAttrs(__th_1)
-        val __th_3 = xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, __th_2)
-        val __th_4 = (extraBlksM + (nextBid to __th_3))
         return xaAirOptHInlineCloneBlksRpoTc(
             crpo.second,
             cblocks,
@@ -3690,12 +3697,13 @@ fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, pos
             postBname,
             callSrc,
             calleeFrets,
+            mvExactP,
             u2,
             vt2,
             cnt2,
             nth(3L, cl),
             nextBid + 1L,
-            __th_4
+            (extraBlksM + (nextBid to xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))))
         )
     }
 }
@@ -4152,6 +4160,8 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                         postBn,
                         xaDwsInlCtx(csrc, xaAirFnName(callee), listOf(curBid, i, cnt)),
                         xaAirFnRets(callee),
+                        ((xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact")) != null &&
+                            xaListLen(dsts) == xaListLen(xaAirFnRets(callee))),
                         u1,
                         vt1,
                         cnt1,

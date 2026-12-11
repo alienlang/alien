@@ -4469,7 +4469,7 @@ inline std::string al_string_downcase(std::string s) {
 /// `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 /// pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 /// extra-insts is nil for non-tailcall terminators.
-[[nodiscard]] AlVal xa_air_opt_h_inline_clone_term_tc(auto term, auto post_bname, auto call_src, auto inl_subst, auto bname_map, auto frets, auto used_names, auto cur_vt, auto cnt) {
+[[nodiscard]] AlVal xa_air_opt_h_inline_clone_term_tc(auto term, auto post_bname, auto call_src, auto inl_subst, auto bname_map, auto frets, auto mv_exact_p, auto used_names, auto cur_vt, auto cnt) {
   const auto opstr = al_str(xa_air_term_op(term));
   const auto targs = xa_air_term_args(term);
   const auto tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
@@ -4489,8 +4489,18 @@ inline std::string al_string_downcase(std::string s) {
     );
   } else if (al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u")) {
     const auto nargs = xa_air_opt_h_inline_subst_ops(targs, inl_subst, nullptr);
-    const auto tattrs = xa_air_term_attrs(term);
+    const auto tattrs0 = xa_air_term_attrs(term);
     const auto nrets = xa_list_len(frets);
+    const auto tattrs = [&]() -> AlVal {
+      if (al_truthy(mv_exact_p) &&
+        (nrets >= int64_t{2}) &&
+        al_is_null(xa_air_v_get_attr(tattrs0, "mv-exact")) &&
+        (!(al_truthy(xa_air_v_has_attr_p(tattrs0, "ret-guard"))))) {
+        return al_cons(al_list("mv-exact", true), tattrs0);
+      } else {
+        return tattrs0;
+      }
+    }();
     const auto fr = xa_air_opt_h_inline_tc_fresh_dsts(
       frets,
       int64_t{0},
@@ -4627,7 +4637,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 /// `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 /// so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-[[nodiscard]] AlVal xa_air_opt_h_inline_clone_blks_rpo_tc(auto crpo, auto cblocks, auto bname_map, auto post_bname, auto call_src, auto callee_frets, auto used_names, auto cur_vt, auto cnt, auto inl_subst, auto next_bid, auto extra_blks_m) {
+[[nodiscard]] AlVal xa_air_opt_h_inline_clone_blks_rpo_tc(auto crpo, auto cblocks, auto bname_map, auto post_bname, auto call_src, auto callee_frets, auto mv_exact_p, auto used_names, auto cur_vt, auto cnt, auto inl_subst, auto next_bid, auto extra_blks_m) {
   if (al_is_null(crpo)) {
     return al_list(used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m);
   } else {
@@ -4668,6 +4678,7 @@ inline std::string al_string_downcase(std::string s) {
       al_nth(int64_t{3}, cl),
       bname_map,
       callee_frets,
+      mv_exact_p,
       al_nth(int64_t{0}, cl),
       al_nth(int64_t{1}, cl),
       al_nth(int64_t{2}, cl)
@@ -4678,10 +4689,6 @@ inline std::string al_string_downcase(std::string s) {
     const auto vt2 = al_nth(int64_t{3}, tr);
     const auto cnt2 = al_nth(int64_t{4}, tr);
     const auto ninsts = xa_air_list_to_vec(al_reverse(al_if(al_is_null(tc_extra), [&]() { return al_nth(int64_t{4}, cl); }, [&]() { return al_cons(al_head(tc_extra), al_nth(int64_t{4}, cl)); })));
-    [[maybe_unused]] const auto _x_th_1 = cblk;
-    [[maybe_unused]] const auto _x_th_2 = xa_air_blk_attrs(_x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_put(extra_blks_m, next_bid, _x_th_3);
     return xa_air_opt_h_inline_clone_blks_rpo_tc(
       al_tail(crpo),
       cblocks,
@@ -4689,12 +4696,13 @@ inline std::string al_string_downcase(std::string s) {
       post_bname,
       call_src,
       callee_frets,
+      mv_exact_p,
       u2,
       vt2,
       cnt2,
       al_nth(int64_t{3}, cl),
       al_fx_add(next_bid, int64_t{1}),
-      _x_th_4
+      al_put(extra_blks_m, next_bid, xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, xa_air_blk_attrs(cblk)))
     );
   }
 }
@@ -5231,6 +5239,8 @@ inline std::string al_string_downcase(std::string s) {
           post_bn,
           xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), al_list(cur_bid, i, cnt)),
           xa_air_fn_rets(callee),
+          ((!(al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")))) &&
+            (xa_list_len(dsts) == xa_list_len(xa_air_fn_rets(callee)))),
           u1,
           vt1,
           cnt1,
