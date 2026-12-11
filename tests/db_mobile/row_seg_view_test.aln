@@ -557,6 +557,27 @@
                    adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) fp 0 1 1 2 vc0))))))
     (and wal-eq base-ok big-ok bad-chunk-nan bad-fp-hdr)))
 
+;; Build n 64-slot delta chunks (one row per chunk at PK 64*i) for Wasm32 --wasm-no-tail-call stack-safety regression.
+(def- mk-many-delta-chunks ((i i64) (n i64) (m (map i64 (vec (? dbt/DbRow))))) -> (map i64 (vec (? dbt/DbRow)))
+  (if (fx>= i n)
+    m
+    (let* ((pk (fxshl i 6))
+           (row (mk-row1 pk 1.0 t "a" nil))
+           (cv (vec-set (vec-make 64 nil) 0 row)))
+      (mk-many-delta-chunks (fx+ i 1) n (put m i cv)))))
+
+;; Group 7: 4,500-chunk delta checkpoint encode runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- g-multi-chunk-ckpt-stack () -> bool
+  (let* ((t1 (mk-tbl1))
+         (adsc (match (cd/adsc-encode 1 (list t1)) ((res/Ok b) b) ((res/Err _) "")))
+         (fp (match (val/schema-fingerprint (list t1)) ((res/Ok f) f) (_ "")))
+         (chunks (mk-many-delta-chunks 0 4500 (map)))
+         (src (rsv/make-ckpttablesrc 1 nil (map) chunks (map)))
+         (vc0 (vv/vv-cache-new 1)))
+    (match (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache adsc (list src) fp 1 1 1 1 vc0))
+      ((res/Err _) nil)
+      ((res/Ok raw) (fx> (len raw) 0)))))
+
 ;; Return 0 when all Wave 6 & M5 RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -566,4 +587,5 @@
     ((not (g-hostile-forged)) 4)
     ((not (g-hostile-schema-and-budgets)) 5)
     ((not (g-m5-fused-ckpt-and-wal-parity)) 6)
+    ((not (g-multi-chunk-ckpt-stack)) 7)
     (t 0)))
