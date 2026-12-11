@@ -737,10 +737,48 @@
                0)))))
       (progn (print "  [SKIP] spatial_studio_test: qemu-aarch64 unavailable") 0))))
 
+;; Adversarial check: comb-sum +Inf overflow in Freeverb must be contained at ap0 (never cascading into ap1..ap3 or wiping dry output).
+(def- test-freeverb-allpass-overflow-guard () -> i64 !io
+  (let* ((prog (nrv/w5-freeverb-program nil))
+         (kern (sc/program-kernel prog))
+         (st (car (ir/kernel-steps kern)))
+         (sl0 (ev/slab-of kern))
+         (sl1 (ev/slab-put sl0 "g_params"
+                (vec (ev/VF 1.0) (ev/VF 0.0) (ev/VF 1.0) (ev/VF 0.5) (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0))))
+         (vbig (vec-make 8192 (ev/VF (fe/f32-round 1.0e38))))
+         (sl2 (ev/slab-put (ev/slab-put (ev/slab-put (ev/slab-put sl1 "fv_cl03" vbig)
+                                                     "fv_cl47" vbig)
+                                        "fv_cr03" vbig)
+                           "fv_cr47" vbig))
+         (v25 (vec-make 2048 (ev/VF 0.25)))
+         (sl3 (ev/slab-put (ev/slab-put (ev/slab-put sl2 "fv_ap1" v25) "fv_ap2" v25) "fv_ap3" v25))
+         (r (res/ok-val (ev/eval-step kern st sl3 (ev/make-prims (list (ev/VF 0.5) (ev/VF 0.5)) nil (map)))))
+         (val-f (lambda ((v ev/Val)) -> f64 (match v ((ev/VF x) x) (_ -1.0))))
+         (o0 (funcall val-f (get (ev/run-outs r) 0)))
+         (rsl (ev/run-slab r))
+         (ap1-0
+           (if-some (v (ev/slab-get rsl "fv_ap1"))
+             (funcall val-f (at v 0))
+             -1.0))
+         (ap2-0
+           (if-some (v (ev/slab-get rsl "fv_ap2"))
+             (funcall val-f (at v 0))
+             -1.0))
+         (ap3-0
+           (if-some (v (ev/slab-get rsl "fv_ap3"))
+             (funcall val-f (at v 0))
+             -1.0))
+         (_1 (need (and (f64= (f64- o0 o0) 0.0) (f64> o0 0.4)) "Freeverb comb-sum +Inf wiped dry/wet output"))
+         (_2 (need (and (f64> ap1-0 0.05) (f64> ap2-0 0.05) (f64> ap3-0 0.05))
+                   "Freeverb comb-sum +Inf cascaded and wiped ap1..ap3 buffers")))
+    (print "  [OK] freeverb allpass4-stereo +Inf containment guard")
+    0))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_m (test-spatial-math-ir))
          (_h (test-hrir-and-game-bridge))
+         (_f (test-freeverb-allpass-overflow-guard))
          (p-hrtf-f (nsp/binaural-hrtf-program 48000 24 1 t))
          (p-hrtf-u (nsp/binaural-hrtf-program 48000 24 1 nil))
          (p-pv-f   (nsp/pitch-shift-program 48000 2 t))
