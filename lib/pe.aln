@@ -330,20 +330,40 @@
   (def- sec-va-le? ((a PeSection) (b PeSection)) -> bool
     (fx<= (pesection-virtual-address a) (pesection-virtual-address b)))
 
-  ;; Precompute prefix max(virtual-address + raw-size) in an i64-vec for O(log S) RVA lookup.
-  (def- fill-sec-max-ends ((secs (vec PeSection)) (i i64) (cur i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i (len secs))
+  ;; Compute smallest power of two >= n for bottom-up max segment tree sizing.
+  (def- rva-seg-cap ((n i64) (cur i64)) -> i64
+    (if (fx>= cur n) cur (rva-seg-cap n (fxshl cur 1))))
+
+  ;; Populate segment-tree leaf slots [cap, cap + n) with each section's file-backed RVA end.
+  (def- fill-rva-seg-leaves ((secs (vec PeSection)) (cap i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
       out
       (let* ((sc (at secs i))
-             (e (fx+ (pesection-virtual-address sc) (pesection-raw-size sc)))
-             (m (if (or (fx= i 0) (fx> e cur)) e cur)))
-        (fill-sec-max-ends secs (fx+ i 1) m (i64-vec-set out i m)))))
+             (e (fx+ (pesection-virtual-address sc) (pesection-raw-size sc))))
+        (fill-rva-seg-leaves secs cap (fx+ i 1) n (i64-vec-set out (fx+ cap i) e)))))
+
+  ;; Build internal max-end nodes [1, cap) bottom-up so out[k] = max(out[2k], out[2k+1]).
+  (def- build-rva-seg-nodes ((i i64) (out !i64-vec)) -> !i64-vec
+    (if (fx<= i 0)
+      out
+      (let* ((l (i64-vec-ref out (fxshl i 1)))
+             (r (i64-vec-ref out (fx+ (fxshl i 1) 1)))
+             (m (if (fx> l r) l r)))
+        (build-rva-seg-nodes (fx- i 1) (i64-vec-set out i m)))))
+
+  ;; Build a 1-indexed max segment tree of size 2*cap over file-backed section RVA ends.
+  (def- build-rva-seg-tree ((secs (vec PeSection))) -> i64-vec
+    (let ((n (len secs)))
+      (if (fx= n 0)
+        (i64-vec-make 0 0)
+        (let ((cap (rva-seg-cap n 1)))
+          (build-rva-seg-nodes (fx- cap 1)
+            (fill-rva-seg-leaves secs cap 0 n (i64-vec-make (fxshl cap 1) 0)))))))
 
   ;; Build an O(log S) RVA -> file offset lookup map over file-backed sections.
   (def pe-build-rva-map ((secs (vec PeSection))) -> PeRvaMap
-    (let* ((sorted (w/list-to-vec (w/sort-list (collect-backed-secs secs 0 nil) sec-va-le?)))
-           (n (len sorted)))
-      (make-pervamap sorted (fill-sec-max-ends sorted 0 0 (i64-vec-make n 0)))))
+    (let ((sorted (w/list-to-vec (w/sort-list (collect-backed-secs secs 0 nil) sec-va-le?))))
+      (make-pervamap sorted (build-rva-seg-tree sorted))))
 
   ;; Binary search for the rightmost section with virtual-address <= rva.
   (def- bsearch-rva-sec ((secs (vec PeSection)) (rva i64) (lo i64) (hi i64) (best i64)) -> i64
@@ -355,7 +375,23 @@
           (bsearch-rva-sec secs rva (fx+ mid 1) hi mid)
           (bsearch-rva-sec secs rva lo mid best)))))
 
-  ;; Walk backward while prefix max-ends[idx] > rva to handle overlapping section VAs cleanly.
+  ;; Find the rightmost index j <= pos with end[j] > rva in O(log S) time over max segment tree seg.
+  (def- rva-seg-find-rightmost ((seg i64-vec) (node i64) (nl i64) (nr i64) (pos i64) (rva i64)) -> i64
+    (cond
+      ((or (fx> nl pos) (fx<= (i64-vec-ref seg node) rva)) -1)
+      ((fx= nl nr) nl)
+      (t
+       (let* ((mid (fxshr (fx+ nl nr) 1))
+              (lc (fxshl node 1))
+              (rc (fx+ lc 1))
+              (rh (if (and (fx<= (fx+ mid 1) pos) (fx> (i64-vec-ref seg rc) rva))
+                    (rva-seg-find-rightmost seg rc (fx+ mid 1) nr pos rva)
+                    -1)))
+         (if (fx>= rh 0)
+           rh
+           (rva-seg-find-rightmost seg lc nl mid pos rva))))))
+
+  ;; Walk backward while legacy prefix max-ends[idx] > rva for manually constructed PeRvaMap values.
   (def- scan-back-rva ((secs (vec PeSection)) (max-ends i64-vec) (rva i64) (idx i64)) -> i64
     (if (or (fx< idx 0) (fx<= (i64-vec-ref max-ends idx) rva))
       -1
@@ -365,21 +401,35 @@
           (fx+ (pesection-raw-ptr sc) (fx- rva va))
           (scan-back-rva secs max-ends rva (fx- idx 1))))))
 
-  ;; Translate a PE RVA to a file offset in O(log S) using a pre-built PeRvaMap, or -1 if unmapped.
+  ;; Translate a PE RVA to a file offset in worst-case O(log S) using a pre-built PeRvaMap, or -1 if unmapped.
   (def pe-rva-map-lookup ((rmap PeRvaMap) (rva i64)) -> i64
     (let* ((secs (pervamap-secs rmap))
-           (max-ends (pervamap-max-ends rmap))
+           (seg (pervamap-max-ends rmap))
            (n (len secs)))
       (if (or (fx< rva 0) (fx= n 0))
         -1
         (let ((pos (bsearch-rva-sec secs rva 0 n -1)))
-          (if (or (fx< pos 0) (fx<= (i64-vec-ref max-ends pos) rva))
+          (if (fx< pos 0)
             -1
             (let* ((sc (at secs pos))
                    (va (pesection-virtual-address sc)))
-              (if (fx< (fx- rva va) (pesection-raw-size sc))
-                (fx+ (pesection-raw-ptr sc) (fx- rva va))
-                (scan-back-rva secs max-ends rva (fx- pos 1)))))))))
+              (cond
+                ((fx< (fx- rva va) (pesection-raw-size sc))
+                 (fx+ (pesection-raw-ptr sc) (fx- rva va)))
+                ((fx= pos 0) -1)
+                (t
+                 (let ((cap (rva-seg-cap n 1)))
+                   (cond
+                     ((fx= (len seg) (fxshl cap 1))
+                      (let ((idx (if (fx<= (i64-vec-ref seg 1) rva)
+                                   -1
+                                   (rva-seg-find-rightmost seg 1 0 (fx- cap 1) (fx- pos 1) rva))))
+                        (if (fx< idx 0)
+                          -1
+                          (let ((sc2 (at secs idx)))
+                            (fx+ (pesection-raw-ptr sc2) (fx- rva (pesection-virtual-address sc2)))))))
+                     ((fx<= (i64-vec-ref seg pos) rva) -1)
+                     (t (scan-back-rva secs seg rva (fx- pos 1)))))))))))))
 
   ;; Translate a PE Relative Virtual Address (RVA) to a file byte offset, or -1 if unmapped.
   (def pe-rva-to-offset ((secs (vec PeSection)) (rva i64)) -> i64
