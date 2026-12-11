@@ -365,29 +365,59 @@
              (fd (fd-open cand 77 420)))
         (if (fx>= fd 0) (cons fd cand) (open-sibling-tmp out-path (fx+ k 1))))))
 
-  ;; True when `sys-stat` tuple represents a regular file (S_IFREG).
+  ;; True when `sys-stat`/`sys-lstat` tuple represents a regular file (S_IFREG).
   (def- regular-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
 
-  ;; True when two `sys-stat` tuples denote the exact same inode (same path or hardlink alias).
-  (def- same-inode-p ((a (? (list i64))) (b (? (list i64)))) -> bool
-    (and (not (null a)) (not (null b)) (fx= (nth 0 a) (nth 0 b)) (fx= (nth 1 a) (nth 1 b))))
-
-  ;; True when `sys-stat` tuple represents a directory (S_IFDIR).
+  ;; True when `sys-stat`/`sys-lstat` tuple represents a directory (S_IFDIR).
   (def- dir-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+  ;; Collapse `.`, `..`, and repeated `/` segments of absolute path `p` starting at index `i`.
+  (def- norm-path-loop ((p str) (i i64) (n i64) (stk (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse stk))
+      ((fx= (byte p i) 47) (norm-path-loop p (fx+ i 1) n stk))
+      (t
+       (let* ((j0 (bytes-find-byte p i 47))
+              (j (if (fx< j0 0) n j0))
+              (seg (sub p i j))
+              (stk1 (cond
+                      ((equal seg ".") stk)
+                      ((equal seg "..") (if (null stk) nil (cdr stk)))
+                      (t (cons seg stk)))))
+         (norm-path-loop p j n stk1)))))
+
+  ;; Join normalized path segments with leading `/`.
+  (def- join-abs-segs ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (if (null acc) "/" (bytes-concat (reverse acc)))
+      (join-abs-segs (cdr xs) (cons (car xs) (cons "/" acc)))))
+
+  ;; Lexically canonical absolute path for `p` relative to current working directory.
+  (def- norm-abs-path ((p str)) -> str !fs-ro
+    (let ((ab (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (cat (sys-getcwd) (cat "/" p)))))
+      (join-abs-segs (norm-path-loop ab 0 (len ab) nil) nil)))
+
+  ;; True when `a` and `b` resolve to the same lexical path.
+  (def- same-canon-path-p ((a str) (b str)) -> bool !fs-ro
+    (or (equal a b) (equal (norm-abs-path a) (norm-abs-path b))))
 
   ;; Stream-pack an on-disk GGUF file (Llama 3.2, Qwen2.5, Qwen3, SmolLM2) to AMPK v1 with explicit
   ;; `weight-mode` (0=Layout 0, 1=Layout 1 Q4_0/Q8_0 + Layout 3 K-quant, 2=Layout 2 Q4_0/Q8_0 + Layout 3 K-quant).
   (def pack-gguf-file-ex ((in-path str) (out-path str) (weight-mode i64) (kv-fmt i64)
                           (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
-    (let ((in-st (sys-stat in-path)) (out-st (sys-stat out-path)))
+    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
       (cond
-        ((not (regular-stat-p in-st))
+        ((equal out-path "")
+         (cons nil "output AMPK path is empty"))
+        ((not (regular-stat-p in-lst))
          (cons nil (cat "input GGUF is not a regular file: " in-path)))
-        ((dir-stat-p out-st)
+        ((dir-stat-p out-lst)
          (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((or (equal in-path out-path) (same-inode-p in-st out-st))
+        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
+         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
+        ((same-canon-path-p in-path out-path)
          (cons nil "input and output paths refer to the same file"))
         (t (let ((in-fd (fd-open in-path 64 0)))
              (if (fx< in-fd 0)
@@ -714,13 +744,17 @@
   (def pack-safetensors-vision-file ((arch i64) (in-path str) (out-path str) (heads i64)
                                      (wfmt i64) (layout i64) (max-threads i64))
     -> (pair bool str) (!fs !fs-ro)
-    (let ((in-st (sys-stat in-path)) (out-st (sys-stat out-path)))
+    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
       (cond
-        ((not (regular-stat-p in-st))
+        ((equal out-path "")
+         (cons nil "output AMPK path is empty"))
+        ((not (regular-stat-p in-lst))
          (cons nil (cat "input safetensors is not a regular file: " in-path)))
-        ((dir-stat-p out-st)
+        ((dir-stat-p out-lst)
          (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((or (equal in-path out-path) (same-inode-p in-st out-st))
+        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
+         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
+        ((same-canon-path-p in-path out-path)
          (cons nil "input and output paths refer to the same file"))
         (t (let ((in-fd (fd-open in-path 64 0)))
              (if (fx< in-fd 0)
