@@ -126,11 +126,11 @@
          (ext-bytes-eq-str-at raw 0 "ADRS")
          (fx= (ext-bytes-u32-at raw 4) (ADRS-V2-VERSION))))
 
-  ;; True iff raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
+  ;; True iff raw starts with the ADRS v2 header magic and version=2 (delegates to ext-bytes sniff; guards 1 GiB limit).
   (def adrs-v2-payload-p ((raw str)) -> bool
-    (and (fx>= (len raw) (ADRS-V2-HEADER-BYTES))
-         (string-eq-at raw 0 "ADRS")
-         (fx= (bytes-u32-at raw 4) (ADRS-V2-VERSION))))
+    (if (fx> (len raw) 1073741824)
+      nil
+      (adrs-v2-payload-ext-p (ext-bytes-from-str raw))))
 
   ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B descriptor + parsed metadata for
   ;; host-mapped views, or full payload byte length for heap-backed views).
@@ -537,14 +537,10 @@
               (if (fx> ns max-skips)
                 (res/Ok (cons nil -1))
                 (merge-range-loop raw td (fx+ idx 1) dks delta tombs hi-pk limit cnt max-skips ns t spk acc))))
-           ((and (not (null dks)) (fx< (car dks) spk))
-            (let ((dk (car dks)))
-              (merge-range-loop raw td idx (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
-                                has-prev prev-pk (cons (get delta dk) acc))))
-           ((and (not (null dks)) (fx= (car dks) spk))
-            (let ((dk (car dks)))
-              (merge-range-loop raw td (fx+ idx 1) (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
-                                t spk (cons (get delta dk) acc))))
+           ((and (not (null dks)) (fx<= (car dks) spk))
+            (let* ((dk (car dks)) (eq-p (fx= dk spk)))
+              (merge-range-loop raw td (if eq-p (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk limit (fx+ cnt 1)
+                                max-skips skips (if eq-p t has-prev) (if eq-p spk prev-pk) (cons (get delta dk) acc))))
            (t
             (match (decode-row-at raw td idx)
               ((res/Err e) (res/Err e))
@@ -739,17 +735,12 @@
            ((or (not ok) (and has-prev (fx<= spk prev-pk))) (res/Err (cd/CodecBadPayload)))
            ((has tombs spk)
             (count-merged-table raw td (fx+ idx 1) dks delta tombs t spk nr-acc db-acc))
-           ((and (not (null dks)) (fx< (car dks) spk))
-            (let ((r (get delta (car dks))))
+           ((and (not (null dks)) (fx<= (car dks) spk))
+            (let* ((dk (car dks)) (eq-p (fx= dk spk)) (r (get delta dk)))
               (if (not (delta-row-valid-p td r))
                 (res/Err (cd/CodecBadArg))
-                (count-merged-table raw td idx (cdr dks) delta tombs has-prev prev-pk
-                                    (fx+ nr-acc 1) (fx+ db-acc (row-vals-enc-size r))))))
-           ((and (not (null dks)) (fx= (car dks) spk))
-            (let ((r (get delta (car dks))))
-              (if (not (delta-row-valid-p td r))
-                (res/Err (cd/CodecBadArg))
-                (count-merged-table raw td (fx+ idx 1) (cdr dks) delta tombs t spk
+                (count-merged-table raw td (if eq-p (fx+ idx 1) idx) (cdr dks) delta tombs
+                                    (if eq-p t has-prev) (if eq-p spk prev-pk)
                                     (fx+ nr-acc 1) (fx+ db-acc (row-vals-enc-size r))))))
            (t
             (bind (o0 o1 sp-ok) (read-row-span raw td idx)
@@ -779,17 +770,12 @@
            ((or (not ok) (and has-prev (fx<= spk prev-pk))) (res/Err (cd/CodecBadPayload)))
            ((has tombs spk)
             (enc-merged-loop raw td (fx+ idx 1) dks delta tombs t spk out-i rel-off pk-sb offs dat-sb))
-           ((and (not (null dks)) (fx< (car dks) spk))
-            (let* ((dk (car dks)) (r (get delta dk)) (sz (row-vals-enc-size r))
+           ((and (not (null dks)) (fx<= (car dks) spk))
+            (let* ((dk (car dks)) (eq-p (fx= dk spk)) (r (get delta dk)) (sz (row-vals-enc-size r))
                    ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                    ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-              (enc-merged-loop raw td idx (cdr dks) delta tombs has-prev prev-pk (fx+ out-i 1) (fx+ rel-off sz)
-                               pk1 (vec-set offs out-i rel-off) dat1)))
-           ((and (not (null dks)) (fx= (car dks) spk))
-            (let* ((dk (car dks)) (r (get delta dk)) (sz (row-vals-enc-size r))
-                   ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
-                   ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-              (enc-merged-loop raw td (fx+ idx 1) (cdr dks) delta tombs t spk (fx+ out-i 1) (fx+ rel-off sz)
+              (enc-merged-loop raw td (if eq-p (fx+ idx 1) idx) (cdr dks) delta tombs
+                               (if eq-p t has-prev) (if eq-p spk prev-pk) (fx+ out-i 1) (fx+ rel-off sz)
                                pk1 (vec-set offs out-i rel-off) dat1)))
            (t
             (match (decode-row-at raw td idx)

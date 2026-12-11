@@ -151,6 +151,26 @@
                                         (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
                                                       (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))))
 
+  ;; Encode sidecar as ADMH v1 snapshot when it has one clean shard and u32 IDs, else fall back to ADMV v1.
+  (def- encode-vec-sidecar-best ((tid i64) (sid i64) (vs0 vc/VecSidecar)) -> str
+    (let* ((id-u32 (and (fx<= tid 4294967295) (fx<= sid 4294967295)))
+           (shs0 (vc/vec-sidecar-shards vs0))
+           (vs
+             (cond
+               ((or (not id-u32) (and (fx= (len shs0) 1) (fx= (vc/vec-sidecar-delta-count vs0) 0)))
+                vs0)
+               ((and (fx> (vc/vec-sidecar-live-count vs0) 0)
+                     (fx<= (vc/vec-sidecar-live-count vs0)
+                           (vc/vec-shard-cap-for-dim (vc/vec-sidecar-dim vs0))))
+                (vc/vec-rebuild-shards vs0))
+               (t vs0))))
+      (if (and id-u32 (fx= (len (vc/vec-sidecar-shards vs)) 1) (fx= (vc/vec-sidecar-delta-count vs) 0))
+        (match (vseg/admv-encode-shard tid sid (vc/vec-sidecar-metric vs) (vc/vec-sidecar-dim vs)
+                                       (car (vc/vec-sidecar-shards vs)) (vc/vec-sidecar-tokens vs))
+          ((res/Ok b) b)
+          ((res/Err _) (vc/vec-seg-encode vs0)))
+        (vc/vec-seg-encode vs0))))
+
   ;; Handle vector OP-MAINTAIN actions 20..27 (requires READY & writable handle):
   ;; 20=register [20, sid, metric, dim, max-bytes, tid?]; 21=put [21, sid, pk, [f64...], tok-a, tok-b];
   ;; 22=delete [22, sid, pk]; 23=promote [23, sid]; 24=rebuild [24, sid];
@@ -231,28 +251,7 @@
          (let ((sid (sc/mv-as-int (vec-ref xs 1))))
            (if (or (null sid) (not (has vecs sid)))
              (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable")
-             (let* ((vs0 (get vecs sid))
-                    (tid (get-or vtids sid 1))
-                    (shs0 (vc/vec-sidecar-shards vs0))
-                    (id-u32 (and (fx<= tid 4294967295) (fx<= sid 4294967295)))
-                    (can-admh (and id-u32 (fx= (len shs0) 1) (fx= (vc/vec-sidecar-delta-count vs0) 0)))
-                    (raw (if can-admh
-                           (match (vseg/admv-encode-shard tid sid (vc/vec-sidecar-metric vs0) (vc/vec-sidecar-dim vs0)
-                                                          (car shs0) (vc/vec-sidecar-tokens vs0))
-                             ((res/Ok b) b)
-                             ((res/Err _) (vc/vec-seg-encode vs0)))
-                           (let ((vs1 (if (and id-u32 (fx> (vc/vec-sidecar-live-count vs0) 0)
-                                               (fx<= (vc/vec-sidecar-live-count vs0)
-                                                     (vc/vec-shard-cap-for-dim (vc/vec-sidecar-dim vs0))))
-                                        (vc/vec-rebuild-shards vs0)
-                                        vs0)))
-                             (if (and id-u32 (fx= (len (vc/vec-sidecar-shards vs1)) 1)
-                                      (fx= (vc/vec-sidecar-delta-count vs1) 0))
-                               (match (vseg/admv-encode-shard tid sid (vc/vec-sidecar-metric vs1) (vc/vec-sidecar-dim vs1)
-                                                              (car (vc/vec-sidecar-shards vs1)) (vc/vec-sidecar-tokens vs1))
-                                 ((res/Ok b) b)
-                                 ((res/Err _) (vc/vec-seg-encode vs0)))
-                               (vc/vec-seg-encode vs0))))))
+             (let ((raw (encode-vec-sidecar-best (get-or vtids sid 1) sid (get vecs sid))))
                (ok-out st (pr/MvList (vec (pr/MvBytes raw))))))))
         ((and (fx= act 26) (or (fx= (vec-len xs) 4) (fx= (vec-len xs) 5)))
          (if (not (core/core-state-quiescent-p c))
