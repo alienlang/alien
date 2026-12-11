@@ -1535,7 +1535,7 @@
          (f-vp8r-b (def-body-expr f-vp8r))
          (f-vp8l (parse-def-form mt "(def- decode-webp-vp8l-region-rw "))
          (f-vp8p (def-body-expr (parse-def-form vp8 "(def vp8-decode-yuv-prefix ")))
-         (f-vp8m (def-body-expr (parse-def-form vp8 "(def- decode-mbs-prefix! ")))
+         (f-vp8m (def-body-expr (parse-def-form vp8 "(def- decode-mbs-tile! ")))
          (prog-pat (list "and" "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
          (checks
            (list
@@ -1558,8 +1558,8 @@
                    (exact-guard-branch? f-vp8r (list "mtg/tile-vp8-work-ok?" "mb-w" "mb-end" (list "tilelimits-max-working-bytes" "lim"))))
              (list "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok"
                    (exact-guard-branch? f-vp8l (list "mtg/tile-vp8l-work-ok?" "w" "h" "may-unbundle" (list "tilelimits-max-working-bytes" "lim"))))
-             (list "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter"
-                   (and (live-call-in-expr? f-vp8p "decode-mbs-prefix!")
+             (list "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter"
+                   (and (live-call-in-expr? f-vp8p "decode-mbs-tile!")
                         (vp8-prefix-lf-ok? f-vp8m))))))
     (missing-checks checks nil)))
 
@@ -1598,10 +1598,10 @@
          (mt52 (replace-once mt "(mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim))"
                              "(mtg/tile-vp8l-work-ok? w h nil (tilelimits-max-working-bytes lim))"))
          (miss52 (check-w13-caller-links jp jt mt52 vp8))
-         ;; 53) Removed VP8 Y loop-filter call in decode-mbs-prefix!
+         ;; 53) Removed VP8 Y loop-filter call in decode-mbs-tile!
          (vp53 (replace-once vp8 "(lf/vp8-loop-filter-y! y-pl lm-ro mb-w mb-end simple?)" "y-pl"))
          (miss53 (check-w13-caller-links jp jt mt vp53))
-         ;; 54) Removed VP8 UV loop-filter call in decode-mbs-prefix!
+         ;; 54) Removed VP8 UV loop-filter call in decode-mbs-tile!
          (vp54 (replace-once vp8 "(lf/vp8-loop-filter-uv! u-pl lm-ro mb-w mb-end)" "u-pl"))
          (miss54 (check-w13-caller-links jp jt mt vp54))
          ;; 55) Prohibited media_resize import in lib/jpeg.aln (decode-only closure violation)
@@ -1629,10 +1629,10 @@
        (progn (print-err "[FAIL] media proof self-test 51: literal 67108864 arg in tile-vp8-work-ok? was accepted") 1))
       ((not (str-in-list? "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok" miss52))
        (progn (print-err "[FAIL] media proof self-test 52: substituted nil for may-unbundle in vp8l-work-ok? was accepted") 1))
-      ((not (str-in-list? "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter" miss53))
-       (progn (print-err "[FAIL] media proof self-test 53: removed VP8 Y loop-filter in decode-mbs-prefix! was accepted") 1))
-      ((not (str-in-list? "webp_vp8_decode:vp8-decode-yuv-prefix:loop-filter" miss54))
-       (progn (print-err "[FAIL] media proof self-test 54: removed VP8 UV loop-filter in decode-mbs-prefix! was accepted") 1))
+      ((not (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss53))
+       (progn (print-err "[FAIL] media proof self-test 53: removed VP8 Y loop-filter in decode-mbs-tile! was accepted") 1))
+      ((not (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss54))
+       (progn (print-err "[FAIL] media proof self-test 54: removed VP8 UV loop-filter in decode-mbs-tile! was accepted") 1))
       ((not (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize"))
        (progn (print-err "[FAIL] media proof self-test 55: prohibited media_resize import in jpeg was accepted") 1))
       ((not (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb"))
@@ -1733,7 +1733,7 @@
              (mfw (read-file "lib/media_ffi_decode_wasm.aln"))
              (jt (read-file "lib/jpeg_thumb.aln"))
              (mt (read-file "lib/media_tile.aln"))
-             (vp8 (read-file "lib/webp_vp8_decode.aln"))
+             (vp8 (read-file "lib/webp_vp8_tile.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
@@ -1884,7 +1884,7 @@
                                         (append
                                           (check-w13-caller-links
                                             (read-file "lib/jpeg.aln") (read-file "lib/jpeg_thumb.aln")
-                                            (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_decode.aln"))
+                                            (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_tile.aln"))
                                           (check-decode-import-closure (decode-only-roots) "" "" nil)))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
