@@ -178,6 +178,11 @@ export class AlienVaultBridge {
     this.wasmBytesLen = 0;
     this.wasmBytes = null;
     this.wasmModule = null;
+    this.v2WasmBytes = null;
+    this.v2WasmModule = null;
+    this.v2VerifiedCid = '';
+    this.v2FetchCount = 0;
+    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null };
     this.worker = null;
     this.port = null;
     this.inProc = null;
@@ -223,7 +228,9 @@ export class AlienVaultBridge {
       wipeAcked: this.wipeAcked,
       loaded: this.loaded,
       fetchCount: this.fetchCount,
+      v2FetchCount: this.v2FetchCount,
       verifiedCid: this.verifiedCid,
+      v2VerifiedCid: this.v2VerifiedCid,
       vaultGen: this.vaultGen,
       entryCount: this.entries.length,
       activeLeases: this.leases.filter((l) => l.active).length,
@@ -481,7 +488,7 @@ export class AlienVaultBridge {
       return { ok: false, error: 'ERR_REVOKED: epoch changed before worker dispatch' };
     }
     let seedHex = '';
-    if (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'BLIND_EXEC') {
+    if (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'BLIND_EXEC' || op === 'RUN_V2_LAB') {
       try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
     }
     const reqId = this.reqSeq++;
@@ -746,6 +753,93 @@ export class AlienVaultBridge {
     this._emitChange();
   }
 
+  // Lazy SHA-256-verified loader for AlienKey v2 Lab (`vaultd_v2.wasm`: 0 imports, 0 cold boot fetch!).
+  async ensureV2Loaded() {
+    if (this.v2WasmBytes && this.v2WasmModule) {
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
+    }
+    const spec = this.manifest?.vaultd_v2;
+    if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
+      throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
+    }
+    this.v2FetchCount++;
+    const resp = await this.fetchFn('./vaultd_v2.wasm');
+    if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_v2.wasm fetch failed (${resp?.status || 0})`);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    const gotCid = await sha256HexBrowser(buf);
+    if (gotCid !== spec.cid) {
+      throw new Error(`ERR_CORRUPT: vaultd_v2.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+    }
+    const mod = await WebAssembly.compile(buf);
+    const imps = WebAssembly.Module.imports(mod);
+    if (imps.length !== 0) {
+      throw new Error(`ERR_POLICY: vaultd_v2.wasm must have 0 imports (got ${imps.length})`);
+    }
+    this.v2WasmBytes = buf;
+    this.v2WasmModule = mod;
+    this.v2VerifiedCid = gotCid;
+    return { ok: true, cid: gotCid, bytes: buf.byteLength };
+  }
+
+  async runV2Lab(demoKind) {
+    return this._enqueue(async () => {
+      if (this.locked) return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
+      try {
+        await this.ensureV2Loaded();
+      } catch (err) {
+        this.lastStatus = String(err?.message || err);
+        this._emitChange();
+        return { ok: false, error: this.lastStatus };
+      }
+      let r;
+      if (this.port) {
+        const copyV2 = this.v2WasmBytes.slice();
+        const capLock = this.lockEpoch;
+        const capAuth = this.authEpoch;
+        let seedHex = '';
+        try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
+        const reqId = this.reqSeq++;
+        r = await new Promise((resolve) => {
+          const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: v2 lab timed out' }); }, 15000);
+          this.pending.set(reqId, { resolve: (d) => { clearTimeout(timer); resolve(d); } });
+          this.port.postMessage({
+            reqId, op: 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
+            authEpoch: capAuth, lockEpoch: capLock, demoKind, seedHex, v2WasmBytes: copyV2,
+          }, [copyV2.buffer]);
+        });
+      } else {
+        const inst = new WebAssembly.Instance(this.v2WasmModule, {});
+        const ex = inst.exports;
+        if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
+        const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
+          : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
+            : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
+        if (!fnName || typeof ex[fnName] !== 'function') {
+          r = { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
+        } else {
+          const sb = TE.encode(randomHex(32));
+          const sp = Number(ex.alien_wasm_alloc(sb.length || 1));
+          const op2 = Number(ex.alien_wasm_alloc(32768));
+          new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
+          const n2 = Number(ex[fnName](sp, BigInt(sb.length), op2, 32768n));
+          r = n2 >= 0 ? JSON.parse(TD.decode(new Uint8Array(ex.memory.buffer, op2, n2).slice()))
+            : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+          try { new Uint8Array(ex.memory.buffer, sp, sb.length).fill(0); ex.alien_wasm_free(sp); } catch (_) {}
+          try { new Uint8Array(ex.memory.buffer, op2, 32768).fill(0); ex.alien_wasm_free(op2); } catch (_) {}
+        }
+      }
+      if (r && r.ok) {
+        this.v2Results[demoKind] = r;
+        this._pushAudit('V2-LAB', `${demoKind} PASS (0-import vaultd_v2.wasm)`);
+        this.lastStatus = `AlienKey v2 Lab (${demoKind}): PASS`;
+      } else {
+        this.lastStatus = String(r?.error || 'ERR_STATE: v2 lab failed');
+      }
+      this._emitChange();
+      return r;
+    });
+  }
+
   // Interactive Vault Attack Lab probes driving REAL compiled vaultd.wasm!
   async runVaultProbe(probeId) {
     if (this.locked) return { ok: false, blocked: false, error: 'Unlock AlienKey first' };
@@ -780,6 +874,7 @@ export class AlienVaultBridge {
     this._clearRevealTimers();
     this.revealedMap.clear();
     this.consentModal = null;
+    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null };
     for (const l of this.leases) l.active = false;
     for (const [, p] of this.pending) p.resolve({ ok: false, error: 'ERR_REVOKED: lock fence' });
     this.pending.clear();
@@ -905,7 +1000,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
 
     const tabs = el('div', 'ak-tabs');
     const liveLeases = vault.leases.filter((l) => l.active).length;
-    for (const [key, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Sites'], ['LEASES', `Agents (${liveLeases})`]]) {
+    for (const [key, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Sites'], ['LEASES', `Agents (${liveLeases})`], ['V2LAB', 'v2 Lab']]) {
       const tb = el('button', vault.activeTab === key ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
       tb.type = 'button'; tb.dataset.akTab = key;
       trustedClick(tb, () => { vault.clearReveals(); vault.activeTab = key; render(); });
@@ -956,6 +1051,53 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         au.appendChild(el('div', 'ak-audit-row', `[${ev.ts}] [${ev.tag}] ${ev.detail}`));
       }
       sec.appendChild(au);
+      container.appendChild(sec);
+    } else if (vault.activeTab === 'V2LAB') {
+      const sec = el('div', 'ak-list');
+      const hdrCard = el('div', 'ak-card');
+      hdrCard.appendChild(el('div', 'ak-card-title', 'AlienKey v2 Lab (Lazy 0-Import vaultd_v2.wasm)'));
+      hdrCard.appendChild(el('div', 'ak-muted', vault.v2VerifiedCid
+        ? `SHA-256 verified: ${vault.v2VerifiedCid.slice(0, 16)}... (0 imports)`
+        : 'Not loaded yet (0 cold boot fetches). Click below to lazy-load & verify SHA-256.'));
+      const bRow = el('div', 'ak-btn-row');
+      for (const [dk, dlbl] of [['rk1', 'RK1 + Backup'], ['hw_uv1', 'HW + UV=1 (0x05)'], ['sync_relay', '2-Dev E2E Sync']]) {
+        const b = el('button', 'ak-btn ak-btn-violet', dlbl);
+        b.type = 'button'; b.dataset.akV2 = dk;
+        trustedClick(b, () => vault.runV2Lab(dk));
+        bRow.appendChild(b);
+      }
+      const bAll = el('button', 'ak-btn ak-btn-teal', 'Run All v2');
+      bAll.type = 'button'; bAll.id = 'ak-btn-v2-all';
+      trustedClick(bAll, async () => {
+        await vault.runV2Lab('rk1');
+        await vault.runV2Lab('hw_uv1');
+        await vault.runV2Lab('sync_relay');
+      });
+      bRow.appendChild(bAll);
+      hdrCard.appendChild(bRow);
+      sec.appendChild(hdrCard);
+      const r1 = vault.v2Results.rk1;
+      if (r1) {
+        const c1 = el('div', 'ak-entry');
+        c1.appendChild(el('div', 'ak-entry-top', '1. AOSVLT-RK1 & Encrypted AOSVLTBK1 Backup'));
+        c1.appendChild(el('div', 'ak-secret', r1.rk1_kit));
+        c1.appendChild(el('div', 'ak-muted', `1-char typo caught=${r1.typo_blocked} | CSV+TOTP imported=${r1.imported_count} (delegable=0=${r1.delegable_zero}) | CAT-OS blocked=${r1.cat_os_blocked} | tamper blocked=${r1.tamper_blocked} | backup=${r1.backup_bytes} B`));
+        sec.appendChild(c1);
+      }
+      const r2 = vault.v2Results.hw_uv1;
+      if (r2) {
+        const c2 = el('div', 'ak-entry');
+        c2.appendChild(el('div', 'ak-entry-top', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey'));
+        c2.appendChild(el('div', 'ak-muted', `HW sign_count=${r2.hw_sc_after} | AOSVLT2=${r2.aosvlt2_bytes} B (header_tag=${r2.header_tag_verified}) | Passkey flags=0x0${r2.passkey_flags} (UP=1|UV=1) | sc=${r2.passkey_sign_count} | UV copy replay blocked=${r2.uv_copy_replay_blocked}`));
+        sec.appendChild(c2);
+      }
+      const r3 = vault.v2Results.sync_relay;
+      if (r3) {
+        const c3 = el('div', 'ak-entry');
+        c3.appendChild(el('div', 'ak-entry-top', '3. 2-Device AOSVLTSYNC1 + Hostile Dumb Relay'));
+        c3.appendChild(el('div', 'ak-muted', `0-plaintext wire=${r3.relay_zero_plaintext} | hostile rejected=${r3.hostile_rejected_a}/${r3.hostile_rejected_b} | converged=${r3.converged} (${r3.digest_prefix}) | X25519 revoke=${r3.x25519_revoke_blocked}`));
+        sec.appendChild(c3);
+      }
       container.appendChild(sec);
     } else {
       const list = el('div', 'ak-list');
