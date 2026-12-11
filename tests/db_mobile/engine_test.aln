@@ -1542,6 +1542,168 @@
        (chk "premature finish-open-phase, stale segment cut gap, and 'int/'text alias migration replay"
             (check-open-phase-and-type-alias))))
 
+;; Build dense range of OpPut ops [lo..hi] for table tid (tail-rec).
+(def- mk-put-ops-range ((tid i64) (lo i64) (hi i64) (tag str) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> lo hi)
+    (reverse acc)
+    (mk-put-ops-range tid (fx+ lo 1) hi tag (cons (cd/OpPut tid (mk-row2 lo tag)) acc))))
+
+;; Build OpDel ops for [lo..hi] on table tid (tail-rec).
+(def- mk-del-ops-range ((tid i64) (lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> lo hi)
+    (reverse acc)
+    (mk-del-ops-range tid (fx+ lo 1) hi (cons (cd/OpDel tid lo) acc))))
+
+;; Commit one write batch cleanly (stage -> append -> flush) on a FULL durability engine.
+(def- commit-ops-ok ((e en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
+  (match (en/eng-stage-write e ops 67108864)
+    ((res/Err err) (res/Err err))
+    ((res/Ok sr)
+     (let ((lsn (en/stageresult-lsn sr)))
+       (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
+         ((res/Err err) (res/Err err))
+         ((res/Ok e1) (en/eng-on-flush-ok e1 lsn)))))))
+
+;; Sum packed-chunk bytes across packed-chunks keys (tail-rec).
+(def- sum-pchunk-bytes ((ks (list i64)) (pc (map i64 cd/PackedChunk)) (acc i64)) -> i64
+  (if (null ks) acc (sum-pchunk-bytes (cdr ks) pc (fx+ acc (cd/packed-chunk-bytes (get pc (car ks)))))))
+
+;; Sum exact expected chunk-heap-bytes across all entries in delta-chunks and packed-chunks.
+(def- exact-ts-chunk-bytes ((ts en/TableSnap)) -> i64
+  (let ((dc (en/tablesnap-delta-chunks ts))
+        (pc (en/tablesnap-packed-chunks ts)))
+    (sum-pchunk-bytes (map-keys pc) pc (fx* (map-len dc) (cd/CHUNK-VEC-BYTES)))))
+
+;; Verify tablesnap-get-row agrees with tablesnap-rows-checked for every pk in [lo..hi].
+(def- diff-check-range ((ts en/TableSnap) (rmap (map i64 dbt/DbRow)) (pk i64) (hi i64)) -> bool
+  (if (fx> pk hi)
+    t
+    (match (en/tablesnap-get-row ts pk)
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (if (equal r (get-or rmap pk nil))
+         (diff-check-range ts rmap (fx+ pk 1) hi)
+         nil)))))
+
+;; Run n randomized batches of puts/deletes/overwrites and check exact equivalence & chunk accounting each step.
+(def- rand-diff-loop ((e en/Engine) (step i64) (n i64) (seed i64)) -> bool
+  (if (fx>= step n)
+    t
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+           (kind (fxmod s1 4))
+           (ops
+             (cond
+               ((fx= kind 0)
+                (let ((base (fx* (fxmod (fxshr s1 4) 4) 64)))
+                  (mk-put-ops-range 1 base (fx+ base 15) "dense" nil)))
+               ((fx= kind 1)
+                (let ((base (fx* (fxmod (fxshr s1 4) 4) 64)))
+                  (mk-del-ops-range 1 base (fx+ base 15) nil)))
+               ((fx= kind 2)
+                (let ((p1 (fx- (fxmod (fxshr s1 3) 266) 10))
+                      (p2 (fx- (fxmod (fxshr s1 7) 266) 10)))
+                  (list (cd/OpPut 1 (mk-row2 p1 "randA")) (cd/OpDel 1 p2) (cd/OpPut 1 (mk-row2 p1 "randB")))))
+               (t
+                (let ((p1 (fxmod (fxshr s1 5) 256)))
+                  (list (cd/OpDel 1 p1) (cd/OpPut 1 (mk-row2 p1 "reput")) (cd/OpDel 1 p1)))))))
+      (match (commit-ops-ok e ops)
+        ((res/Err _) nil)
+        ((res/Ok e1)
+         (let ((ts (get (en/dbsnap-tables (en/engine-pub-snap e1)) 1)))
+           (match (en/tablesnap-rows-checked ts)
+             ((res/Err _) nil)
+             ((res/Ok rmap)
+              (if (and (fx= (en/tablesnap-chunk-heap-bytes ts) (exact-ts-chunk-bytes ts))
+                       (diff-check-range ts rmap -10 256))
+                (rand-diff-loop e1 (fx+ step 1) n s1)
+                nil)))))))))
+
+;; Group 9: Wave 4A chunk eviction, honest chunk-heap accounting, tight heap budget, shuffled & differential parity.
+(def- g-chunk-accounting-and-diff () -> bool
+  (let ((t1 (mk-tbl 1 "items" (val/SyncLocal) 'local 256))
+        (t2 (mk-tbl 2 "other" (val/SyncLocal) 'local 256)))
+    (and
+      ;; 1. Empty-chunk eviction on delete churn (both single batch delete and rising queue chunks):
+      (chk "empty-chunk eviction frees delta-chunks, packed-chunks, and chunk-heap-bytes on delete churn"
+           (match (en/eng-create (list t1) 1 2 2 16777216 0 7 "SALT0001")
+             ((res/Err _) nil)
+             ((res/Ok cr)
+              (match (commit-ops-ok (en/createresult-engine cr) (mk-put-ops-range 1 0 15 "v1" nil))
+                ((res/Err _) nil)
+                ((res/Ok e1)
+                 (let ((ts1 (get (en/dbsnap-tables (en/engine-pub-snap e1)) 1)))
+                   (match (commit-ops-ok e1 (mk-del-ops-range 1 0 15 nil))
+                     ((res/Err _) nil)
+                     ((res/Ok e2)
+                      (let ((ts2 (get (en/dbsnap-tables (en/engine-pub-snap e2)) 1)))
+                        (match (commit-ops-ok e2 (mk-put-ops-range 1 640 655 "q2" nil))
+                          ((res/Err _) nil)
+                          ((res/Ok e3)
+                           (match (commit-ops-ok e3 (mk-del-ops-range 1 640 655 nil))
+                             ((res/Err _) nil)
+                             ((res/Ok e4)
+                              (let ((ts4 (get (en/dbsnap-tables (en/engine-pub-snap e4)) 1)))
+                                (and (fx= (map-len (en/tablesnap-delta-chunks ts1)) 1)
+                                     (fx= (map-len (en/tablesnap-packed-chunks ts1)) 1)
+                                     (fx> (en/tablesnap-chunk-heap-bytes ts1) 0)
+                                     (fx= (en/tablesnap-chunk-heap-bytes ts1) (exact-ts-chunk-bytes ts1))
+                                     (fx= (map-len (en/tablesnap-delta-chunks ts2)) 0)
+                                     (fx= (map-len (en/tablesnap-packed-chunks ts2)) 0)
+                                     (fx= (en/tablesnap-chunk-heap-bytes ts2) 0)
+                                     (fx= (map-len (en/tablesnap-delta-chunks ts4)) 0)
+                                     (fx= (map-len (en/tablesnap-packed-chunks ts4)) 0)
+                                     (fx= (en/tablesnap-chunk-heap-bytes ts4) 0))))))))))))))))
+      ;; 2. Sparse PKs stay out of chunk index; dense chunks charge heap ledger & enforce tight heap budget:
+      (chk "sparse PKs skip chunks; dense chunk-heap-bytes charged in HeapLedger and enforced under tight budget"
+           (match (en/eng-create (list t1) 1 2 2 16777216 0 7 "SALT0001")
+             ((res/Err _) nil)
+             ((res/Ok cr)
+              (let ((sp-ops (list (cd/OpPut 1 (mk-row2 1000003 "s1"))
+                                  (cd/OpPut 1 (mk-row2 2000006 "s2"))
+                                  (cd/OpPut 1 (mk-row2 3000009 "s3")))))
+                (match (commit-ops-ok (en/createresult-engine cr) sp-ops)
+                  ((res/Err _) nil)
+                  ((res/Ok es)
+                   (let ((tss (get (en/dbsnap-tables (en/engine-pub-snap es)) 1)))
+                     (match (commit-ops-ok es (mk-put-ops-range 1 0 63 "dense-row-payload" nil))
+                       ((res/Err _) nil)
+                       ((res/Ok ed)
+                        (let* ((tsd (get (en/dbsnap-tables (en/engine-pub-snap ed)) 1))
+                               (hl-live (ad/heapledger-live-bytes (en/engine-heap-ledger ed)))
+                               (chb (en/tablesnap-chunk-heap-bytes tsd))
+                               (logical-live (en/dbsnap-total-live-bytes (en/engine-pub-snap ed)))
+                               (tight-b (fx+ (fx+ logical-live (en/snap-ckpt-est (en/engine-pub-snap ed))) 512)))
+                          (and (fx= (map-len (en/tablesnap-delta-chunks tss)) 0)
+                               (fx= (en/tablesnap-chunk-heap-bytes tss) 0)
+                               (fx= (map-len (en/tablesnap-delta-chunks tsd)) 1)
+                               (fx= (map-len (en/tablesnap-packed-chunks tsd)) 1)
+                               (fx> chb 2000)
+                               (fx= chb (exact-ts-chunk-bytes tsd))
+                               (fx>= hl-live (fx+ logical-live chb))
+                               (match (en/eng-create (list t1) 1 2 2 tight-b 0 7 "SALT0001")
+                                 ((res/Err _) nil)
+                                 ((res/Ok crt)
+                                  (fx= (err-code (en/eng-stage-write (en/createresult-engine crt)
+                                                   (mk-put-ops-range 1 0 63 "dense-row-payload" nil) 67108864))
+                                       11))))))))))))))
+      ;; 3. Interleaved multi-table batch + randomized differential check against tablesnap-rows-checked:
+      (chk "interleaved multi-table batch & 40-step randomized differential parity"
+           (match (en/eng-create (list t1 t2) 1 2 2 16777216 0 7 "SALT0001")
+             ((res/Err _) nil)
+             ((res/Ok cr)
+              (let ((mix (list (cd/OpPut 1 (mk-row2 1 "a")) (cd/OpPut 2 (mk-row2 10 "b"))
+                               (cd/OpPut 1 (mk-row2 2 "c")) (cd/OpDel 1 1) (cd/OpPut 1 (mk-row2 1 "a2")))))
+                (match (commit-ops-ok (en/createresult-engine cr) mix)
+                  ((res/Err _) nil)
+                  ((res/Ok e1)
+                   (and (match (en/eng-get-row e1 1 1)
+                          ((res/Ok r) (and (not (null r)) (equal r (mk-row2 1 "a2"))))
+                          (_ nil))
+                        (match (en/eng-get-row e1 2 10)
+                          ((res/Ok r) (and (not (null r)) (equal r (mk-row2 10 "b"))))
+                          (_ nil))
+                        (rand-diff-loop e1 0 40 424242)))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1553,4 +1715,5 @@
     ((not (g-c2-regressions)) 6)
     ((not (g-c3-regressions)) 7)
     ((not (g-c4-regressions)) 8)
+    ((not (g-chunk-accounting-and-diff)) 9)
     (t 0)))
