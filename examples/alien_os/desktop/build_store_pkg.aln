@@ -21,13 +21,23 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "build_store_pkg: " msg))))
 
-;; Minimal JSON string literal quoting for output metadata files.
+;; Lowercase hex digit byte for nibble 0..15.
+(def- hex-ch ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Encode a single byte as a JSON \u00XX escape.
+(def- json-u00xx ((c i64)) -> str
+  (cat "\\u00"
+       (bytes-byte (hex-ch (fxand (fxshr c 4) 15)))
+       (bytes-byte (hex-ch (fxand c 15)))))
+
+;; Minimal JSON string literal quoting escaping quotes, backslashes, control (< 0x20), and non-ASCII (>= 0x7f).
 (def- qstr-loop ((s0 str) (i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
     (let ((ch (byte s0 i)))
       (cond ((fx= ch 34) (qstr-loop s0 (fx+ i 1) n (cons "\\\"" acc)))
             ((fx= ch 92) (qstr-loop s0 (fx+ i 1) n (cons "\\\\" acc)))
-            ((fx< ch 32) (qstr-loop s0 (fx+ i 1) n (cons " " acc)))
+            ((or (fx< ch 32) (fx>= ch 127)) (qstr-loop s0 (fx+ i 1) n (cons (json-u00xx ch) acc)))
             (t (qstr-loop s0 (fx+ i 1) n (cons (bytes-byte ch) acc)))))))
 
 ;; Quote string s0 as a JSON string literal.
@@ -126,18 +136,38 @@
       (need (fx>= (at ti 0) 0) "bad function typeidx")
       (tc1-parse-fns b (at ti 1) end (fx- rem 1) (vec-push fns (at ti 0))))))
 
-;; Parse Section 7 (Export) entries capturing alien_lib_init and worker_step FUNC indices.
-(def- tc1-parse-exps ((b str) (p i64) (end i64) (rem i64) (st Tc1Check)) -> Tc1Check
+;; Parse Section 4 (Table) entries enforcing <= 1 funcref table with bounded max <= 4096.
+(def- tc1-parse-tables ((b str) (p i64) (end i64) (rem i64)) -> bool
+  (if (fx= rem 0) (need (fx= p end) "table section trailing bytes")
+    (progn
+      (need (and (fx< (fx+ p 1) end) (fx= (byte b p) 112) (fx= (byte b (fx+ p 1)) 1))
+            "table must be funcref (0x70) with bounded max (flags=0x01)")
+      (let* ((mnr (leb-u32 b (fx+ p 2) end 0 0)) (tmin (at mnr 0))
+             (mxr (leb-u32 b (at mnr 1) end 0 0)) (tmax (at mxr 0)))
+        (need (and (fx>= tmin 0) (fx>= tmax tmin) (fx<= tmax 4096)) "table limits exceed 4096 cap")
+        (tc1-parse-tables b (at mxr 1) end (fx- rem 1))))))
+
+;; Parse Section 10 (Code) body sizes to verify framing and exact section end.
+(def- tc1-parse-code-bodies ((b str) (p i64) (end i64) (rem i64)) -> bool
+  (if (fx= rem 0) (need (fx= p end) "code section trailing bytes")
+    (let* ((sr (leb-u32 b p end 0 0)) (bsz (at sr 0)) (bp (at sr 1)))
+      (need (and (fx>= bsz 0) (fx<= bsz (fx- end bp))) "truncated code body")
+      (tc1-parse-code-bodies b (fx+ bp bsz) end (fx- rem 1)))))
+
+;; Parse Section 7 (Export) entries verifying valid kinds, unique names, and alien_lib_init / worker_step FUNC indices.
+(def- tc1-parse-exps ((b str) (p i64) (end i64) (rem i64) (seen (map str bool)) (st Tc1Check)) -> Tc1Check
   (if (fx= rem 0) (progn (need (fx= p end) "export section trailing bytes") st)
     (let* ((nl (leb-u32 b p end 0 0)) (nlen (at nl 0)) (np (at nl 1))
            (_n1 (need (and (fx>= nlen 0) (fx< (fx+ np nlen) end)) "truncated export name"))
            (nm (sub b np (fx+ np nlen))) (kp (fx+ np nlen)) (kind (byte b kp))
            (ir (leb-u32 b (fx+ kp 1) end 0 0)) (idx (at ir 0)) (nxt (at ir 1)))
+      (need (and (fx>= kind 0) (fx<= kind 3)) "invalid export kind")
       (need (fx>= idx 0) "bad export index")
+      (need (not (has seen nm)) (cat "duplicate export name: " nm))
       (cond
         ((equal nm "alien_lib_init")
          (need (fx= kind 0) "alien_lib_init export must be FUNC")
-         (tc1-parse-exps b nxt end (fx- rem 1)
+         (tc1-parse-exps b nxt end (fx- rem 1) (put seen nm t)
            (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st) (tc1check-fn-tidxs st)
                           (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
                           (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
@@ -145,13 +175,13 @@
                           idx (tc1check-step-idx st))))
         ((equal nm "worker_step")
          (need (fx= kind 0) "worker_step export must be FUNC")
-         (tc1-parse-exps b nxt end (fx- rem 1)
+         (tc1-parse-exps b nxt end (fx- rem 1) (put seen nm t)
            (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st) (tc1check-fn-tidxs st)
                           (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
                           (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
                           (tc1check-mem-cnt st) (tc1check-mem-min st) (tc1check-mem-max st)
                           (tc1check-init-idx st) idx)))
-        (t (tc1-parse-exps b nxt end (fx- rem 1) st))))))
+        (t (tc1-parse-exps b nxt end (fx- rem 1) (put seen nm t) st))))))
 
 ;; Scan all Wasm 1.0 sections in strict ascending order 1..11 for pre-sign TC1 verification.
 (def- tc1-scan-secs ((b str) (pos i64) (n i64) (st Tc1Check)) -> Tc1Check
@@ -191,13 +221,19 @@
                                     (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
                                     (tc1check-mem-cnt st1) (tc1check-mem-min st1) (tc1check-mem-max st1)
                                     (tc1check-init-idx st1) (tc1check-step-idx st1))))
+                  ((fx= id 4)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (and (fx>= (at c 0) 0) (fx<= (at c 0) 1)) "table section count must be <= 1")
+                     (tc1-parse-tables b (at c 1) be (at c 0))
+                     st1))
                   ((fx= id 7)
                    (let ((c (leb-u32 b bs be 0 0)))
                      (need (fx>= (at c 0) 0) "bad export count")
-                     (tc1-parse-exps b (at c 1) be (at c 0) st1)))
+                     (tc1-parse-exps b (at c 1) be (at c 0) (map) st1)))
                   ((fx= id 10)
                    (let ((c (leb-u32 b bs be 0 0)))
                      (need (fx>= (at c 0) 0) "bad code count")
+                     (tc1-parse-code-bodies b (at c 1) be (at c 0))
                      (make-tc1check lsec (tc1check-type-tags st1) (tc1check-fn-tidxs st1)
                                     (tc1check-nimp st1) (tc1check-ndef st1) (at c 0)
                                     (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
@@ -206,7 +242,13 @@
                   (t st1))))
       (tc1-scan-secs b be n st2))))
 
-;; Verify full pre-sign TC1 Wasm 1.0 ABI (imports, env.memory <= 64p, no Sec 5/8, defined exports).
+;; Verify all function type indices lie within the Type section bounds.
+(def- tc1-fidxs-valid-p ((fidxs (vec i64)) (ntypes i64) (i i64)) -> bool
+  (if (fx>= i (vec-len fidxs)) t
+    (let ((ti (at fidxs i)))
+      (and (fx>= ti 0) (fx< ti ntypes) (tc1-fidxs-valid-p fidxs ntypes (fx+ i 1))))))
+
+;; Verify full pre-sign TC1 Wasm 1.0 ABI (imports, env.memory <= 64p, table <= 4096, no Sec 5/8, defined exports).
 (def- check-wasm-tc1-presign ((b str)) -> bool
   (need (and (fx>= (len b) 8) (fx= (byte b 0) 0) (fx= (byte b 1) 97)
              (fx= (byte b 2) 115) (fx= (byte b 3) 109)
@@ -214,13 +256,17 @@
              (fx= (byte b 6) 0) (fx= (byte b 7) 0))
         "invalid wasm 1.0 magic/version")
   (let* ((st (tc1-scan-secs b 8 (len b) (make-tc1check 0 (vec) (vec) 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1)))
-         (tags (tc1check-type-tags st)) (fidxs (tc1check-fn-tidxs st))
+         (tags (tc1check-type-tags st)) (fidxs (tc1check-fn-tidxs st)) (nt (vec-len tags))
          (nimp (tc1check-nimp st)) (iidx (tc1check-init-idx st)) (sidx (tc1check-step-idx st)))
     (need (fx= (tc1check-mem-cnt st) 1) "TC1 requires exactly 1 env.memory import")
     (need (and (fx= (tc1check-fn-mask st) 7) (fx= nimp 3)) "TC1 requires env.{port_exec,port_read,port_wait}")
-    (need (fx= (at tags (tc1check-pe-ti st)) 2) "env.port_exec signature must be (i64,i64)->i64")
-    (need (fx= (at tags (tc1check-pr-ti st)) 3) "env.port_read signature must be (i64)->i64")
-    (need (fx= (at tags (tc1check-pw-ti st)) 3) "env.port_wait signature must be (i64)->i64")
+    (need (tc1-fidxs-valid-p fidxs nt 0) "wasm function typeidx out of range")
+    (need (and (fx>= (tc1check-pe-ti st) 0) (fx< (tc1check-pe-ti st) nt) (fx= (at tags (tc1check-pe-ti st)) 2))
+          "env.port_exec signature must be (i64,i64)->i64")
+    (need (and (fx>= (tc1check-pr-ti st) 0) (fx< (tc1check-pr-ti st) nt) (fx= (at tags (tc1check-pr-ti st)) 3))
+          "env.port_read signature must be (i64)->i64")
+    (need (and (fx>= (tc1check-pw-ti st) 0) (fx< (tc1check-pw-ti st) nt) (fx= (at tags (tc1check-pw-ti st)) 3))
+          "env.port_wait signature must be (i64)->i64")
     (need (fx= (tc1check-code-cnt st) (tc1check-ndef st)) "wasm code section count mismatch")
     (need (and (fx>= iidx nimp) (fx< iidx (vec-len fidxs)) (fx= (at tags (at fidxs iidx)) 1))
           "alien_lib_init must be defined FUNC ()->i32")
