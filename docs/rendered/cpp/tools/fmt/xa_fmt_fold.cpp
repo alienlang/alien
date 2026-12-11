@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 153 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 
 #include <any>
@@ -474,7 +474,6 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 [[nodiscard]] AlVal xaf_ast_node_count(auto nd);
 [[nodiscard]] AlVal xaf_cst_node_cmts_acc(auto nd, auto acc);
 [[nodiscard]] AlVal xaf_cst_has_cmts_p(auto nd);
-[[nodiscard]] AlVal xaf_pat_binders_mod_ok_p(auto pat_nd, auto fctx);
 [[nodiscard]] AlVal xaf_expr_pure_p(auto nd, auto bound, auto fctx);
 [[nodiscard]] AlVal xaf_bind_pat_vars(auto pat_nd, auto bound);
 [[nodiscard]] AlVal xaf_t2_quote_literal_ok_p(auto nd);
@@ -1078,58 +1077,18 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   }
 }
 
-/// Check that all sub-patterns in a list avoid module-unsafe binder shadowing.
-[[nodiscard]] AlVal xaf_pat_binders_mod_ok_items(auto items, auto fctx) {
-  if (al_is_null(items)) {
-    return true;
-  } else if (al_truthy(xaf_pat_binders_mod_ok_p(xaf_item_node(al_head(items)), fctx))) {
-    return xaf_pat_binders_mod_ok_items(al_tail(items), fctx);
-  } else {
-    return nullptr;
-  }
-}
-
-/// Verify a `match` pattern binds no symbol that collides with module-local or imported names.
+/// Verify a `match` pattern binds no symbol (including Wave-T18 record puns and typed patterns)
+/// that collides with module-local or imported names.
 [[nodiscard]] AlVal xaf_pat_binders_mod_ok_p(auto pat_nd, auto fctx) {
   if (al_is_null(fctx)) {
     return true;
   } else {
-    const auto k = al_at_c<0>(pat_nd);
-    if (al_eq(k, al_sym("atom"))) {
-      if (al_truthy(xaf_is_sym_node(pat_nd))) {
-        const auto low = al_at_c<2>(pat_nd);
-        if (al_equal(low, "_") ||
-          al_equal(low, "nil") ||
-          al_equal(low, "t") ||
-          ((al_len(low) > int64_t{0}) && (al_at_c<0>(low) == int64_t{58}))) {
-          return true;
-        } else {
-          return (!(al_truthy(xaf_binder_mod_unsafe_p(low, fctx))));
-        }
-      } else {
-        return true;
+    return xaf_all_p(
+      al_map_keys(xaf_bind_pat_vars(pat_nd, AlMap{})),
+      [=](auto v) -> AlVal {
+        return (al_equal(v, "t") || (!(al_truthy(xaf_binder_mod_unsafe_p(v, fctx)))));
       }
-    } else if (al_eq(k, al_sym("quote"))) {
-      return true;
-    } else if (al_eq(k, al_sym("vec"))) {
-      return xaf_pat_binders_mod_ok_items(al_at_c<1>(pat_nd), fctx);
-    } else if (al_eq(k, al_sym("dot"))) {
-      return al_and(
-        xaf_pat_binders_mod_ok_items(al_at_c<1>(pat_nd), fctx),
-        [&]() -> AlVal {
-          return xaf_pat_binders_mod_ok_p(xaf_item_node(al_at_c<2>(pat_nd)), fctx);
-        }
-      );
-    } else if (al_eq(k, al_sym("list"))) {
-      const auto items = al_at_c<1>(pat_nd);
-      if (al_is_null(items) || al_equal(xaf_sym_low(xaf_item_node(al_head(items))), "quote")) {
-        return true;
-      } else {
-        return xaf_pat_binders_mod_ok_items(al_tail(items), fctx);
-      }
-    } else {
-      return true;
-    }
+    );
   }
 }
 
