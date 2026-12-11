@@ -598,3 +598,67 @@ theorem gp18_jni_sfx_clamp_bounds (id : Int) (h0 : -10000 ≤ id) (h1 : id ≤ 1
 theorem gp18_jni_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 1000000) :
     8000 ≤ game_android_jni_guard_g18_jni_sr_clamp_typed sr ∧
     game_android_jni_guard_g18_jni_sr_clamp_typed sr ≤ 96000
+
+theorem gp19_u32_no_wrap_bounds (iv endb : Int)
+    (hi0 : -1000000 ≤ iv) (hi1 : iv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_u32_no_wrap_p_typed iv endb = 1 →
+      (0 ≤ iv ∧ iv + 16 ≤ 2147483648 ∧ 0 ≤ endb ∧ endb ≤ 2147483632)
+
+theorem gp19_tlim_safe_no_underflow (tiv endb : Int)
+    (hi0 : -1000000 ≤ tiv) (hi1 : tiv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_tlim_safe_p_typed tiv endb = 1 →
+      (0 ≤ tiv ∧ 0 ≤ endb - 16 ∧ tiv ≤ endb - 16)
+
+theorem gp19_bitmask_hit_offset_exact (tiv m : Int)
+    (ht0 : 0 ≤ tiv) (ht1 : tiv ≤ 2147483616) (hm0 : 1 ≤ m) (hm1 : m ≤ 3) :
+    let hit := game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed tiv m
+    (m = 1 → hit = tiv) ∧ (m = 3 → hit = tiv) ∧ (m = 2 → hit = tiv + 8) ∧
+    (tiv ≤ hit ∧ hit < tiv + 16)
+
+theorem gp19_lane_pair_in_bounds_both_lanes (tiv endb vlen : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000)
+    (hv0 : 0 ≤ vlen) (hv1 : vlen ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p_typed tiv endb vlen = 1 →
+      (0 ≤ tiv / 8 ∧ tiv / 8 < vlen ∧ (tiv + 8) / 8 < vlen)
+
+theorem gp19_tail_at_most_one_elem (tiv endb : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_tail_at_most_one_p_typed tiv endb = 1 →
+      (endb - tiv = 0 ∨ endb - tiv = 8)
+
+theorem gp20_ro_callee_preserves_pwf_iff (w a c h : Int)
+    (hw0 : -1000 ≤ w) (hw1 : w ≤ 1000) (ha0 : -1000 ≤ a) (ha1 : a ≤ 1000)
+    (hc0 : -1000 ≤ c) (hc1 : c ≤ 1000) (hh0 : -1000 ≤ h) (hh1 : h ≤ 1000) :
+    game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed w a c h = 1 ↔
+      (w = 0 ∧ a = 0 ∧ c = 0 ∧ h = 0)
+
+theorem gp20_ptw_two_param_ok_iff (sb t0 s0 w0 t1 s1 w1 sub : Int)
+    (hsb0 : -1000 ≤ sb) (hsb1 : sb ≤ 1000)
+    (ht0a : -1000 ≤ t0) (ht0b : t0 ≤ 1000) (hs0a : -1000 ≤ s0) (hs0b : s0 ≤ 1000)
+    (hw0a : -1000 ≤ w0) (hw0b : w0 ≤ 1000) (ht1a : -1000 ≤ t1) (ht1b : t1 ≤ 1000)
+    (hs1a : -1000 ≤ s1) (hs1b : s1 ≤ 1000) (hw1a : -1000 ≤ w1) (hw1b : w1 ≤ 1000)
+    (hsuba : -1000 ≤ sub) (hsubb : sub ≤ 1000) :
+    game_ptw_ipa_guard_g20_ptw_two_param_ok_p_typed sb t0 s0 w0 t1 s1 w1 sub = 1 ↔
+      (sb ≠ 2 ∧ t0 = 5 ∧ s0 = sub ∧ w0 ≠ 0 ∧ t1 = 5 ∧ s1 = sub ∧ w1 ≠ 0)
+
+theorem gp20_ptw_ext_tailcall_clears_retk (inCands rk : Int)
+    (hc0 : -1000 ≤ inCands) (hc1 : inCands ≤ 1000) :
+    (inCands ≠ 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = 0) ∧
+    (inCands = 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = rk)
+
+theorem gp20_lpres_len_sound (lpres alen rlen : Int)
+    (hl0 : -1000 ≤ lpres) (hl1 : lpres ≤ 1000)
+    (ha0 : -1000000 ≤ alen) (ha1 : alen ≤ 1000000)
+    (hr0 : -1000000 ≤ rlen) (hr1 : rlen ≤ 1000000) :
+    game_ptw_ipa_guard_g20_lpres_len_ok_p_typed lpres alen rlen = 1 →
+      (lpres = 1 ∧ 0 ≤ alen ∧ rlen = alen)
+
+theorem gp20_widen_hi_thresh_sound (hi : Int)
+    (h0 : -10000000 ≤ hi) (h1 : hi ≤ 10000000) :
+    let w := game_ptw_ipa_guard_g20_widen_hi_thresh_typed hi
+    (hi ≤ 1048576 → w = 1048576 ∧ hi ≤ w ∧ w * 8 + 8 ≤ 4611686018427387903) ∧
+    (hi > 1048576 → w = -1)

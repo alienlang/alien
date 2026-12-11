@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-AlienGames is Alien's pure, deterministic, mobile-first 2D and 3D game SDK (`lib/game/`), zero-dependency WebGL2 HDR-bloom Web host (`ext/game/web/`), and zero-server WebAssembly showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique SoA simulation kernels (`lib/game/soa.aln`), pure-Alien 3D projection and lighting (`lib/game/math3d.aln`), formally verified rollback netcode (`lib/game/rollback.aln`), real-time `audio_rt` WebAudio synthesis, 40/40 Lean 4 formal proofs, and sub-frame live mid-gameplay `.aln` code mutation.
+AlienGames is Alien's pure, deterministic, mobile-first 2D and 3D game SDK (`lib/game/`), zero-dependency WebGL2 HDR-bloom Web host (`ext/game/web/`), and zero-server WebAssembly showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique SoA simulation kernels (`lib/game/soa.aln`), pure-Alien 3D projection and lighting (`lib/game/math3d.aln`), formally verified rollback netcode (`lib/game/rollback.aln`), real-time `audio_rt` WebAudio synthesis, 140/140 Lean 4 formal proofs, and sub-2 ms live mid-gameplay `.aln` code mutation.
 
 ## Architecture Overview
 
@@ -27,7 +27,7 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 9 games (including *Aether Drift 3D* and *Void Sentinel 3D*) with `AGMP v2` reactive presets (`when`/`cond`/`pulse`/`lerp`/named `(tel ...)`), auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
   - `manifest.webmanifest` + `sw.js`: Zero-dependency offline-first Mobile PWA caching all 9 Wasm32 games, WebGL2 Z-buffer renderer, `AudioWorklet`, and `AGMP v2` compiler for instant offline iOS/Android play.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
-  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`44.4 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
+  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`30.0 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`/`v2`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
 
 ## Playable Showcase Games
 
@@ -147,6 +147,8 @@ Nineteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `
 - **Wasm32 `b32`/`tiv32` Hoist & Differential Oracle Guards (`G-P16`):** Proves preheader `i32` base-ptr hoist slot cap `[0, 2]`, stride-8 byte-offset `i32` non-overflow (`idx <= 268435455 -> idx * 8 <= 2147483640`), power-of-two strides `{1, 2, 4, 8}`, memarg inline offset `[0, 4096]`, null-guard page bias `[4096, 1 GiB]`, differential oracle suite size `[1000, 20000]`, and zero-mismatch acceptance.
 - **Wasm32 `nogc` Frame-Elision & Compact BFS Grid Guards (`G-P17`):** Proves `nogc` shadow-frame elision soundness preconditions (`k = s = r = nat = eh = 0` and `nogc_callees = 1`), compact `grid_path.aln` BFS dimensions `w * h <= 4096`, flat tile-index in-bounds `0 <= y * w + x < w * h`, unit cardinal step Manhattan distance `|dx| + |dy| = 1`, and per-game gzip-9 ceiling `[1 KiB, 64 KiB]`.
 - **Android JNI Bridge & AudioTrack PCM Guards (`G-P18`):** Proves `AGIN` `[64, 128]` and `AGOV` `{0} U [16, 2320]` JNI input bounds, `AGDL` heap-resize retry ceiling `[40, 512 KiB]`, `AudioTrack` PCM burst length `[64, 16384]`, deterministic SFX ID clamp `[0, 32]`, and sample-rate clamp `[8000, 96000]` Hz.
+- **Wasm32 SIMD128 `f64x2` Distance Pre-Loop Soundness (`G-P19`):** Proves `u32` non-wrapping index/bound guards (`0 <= iv, end <= 2^31 - 16`), hoisted `tlim = end - 16` non-underflow, exact 2-bit `i64x2.bitmask` hit-offset decoding (`tiv` vs `tiv + 8`), 8-byte aligned lane-pair bounds (`tiv / 8, (tiv + 8) / 8 < vlen`), and post-loop scalar tail bound (`<= 1` element remaining).
+- **AIR-L 2-Param PTW, Read-Only PWF & IPA Widening Guards (`G-P20`):** Proves strictly read-only leaf callees (`writes = allocs = calls = handlers = 0`) preserve PWF writability proofs, 2-param PTW entry guard fail-closed acceptance (`sandbox != 2` and both containers tagged, subtag-matched, and writable), external tailcall exit return-kind clearing, polymorphic `lpres` length equality, and Cousot threshold widening (`hi <= 1048576 -> 1048576`, no `i64` shift-add overflow).
 
 ## Writing a New Game
 

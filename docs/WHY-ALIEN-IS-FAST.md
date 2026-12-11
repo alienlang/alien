@@ -346,11 +346,11 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
   - Live frames & PWA footprint: **24 us** iOS / **277 us** Android gesture p50 (**0.00%** 120 Hz jank, `2.72 ms` max scroll), **64.54 KiB** gz9 cold PWA shell, and **475 public / 504 total** Lean 4 proofs.
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
-- **AlienGames:**
-  - Two-pass branch-free + 4x-unrolled read-only fast-reject `!f64-vec` SoA simulation over hoisted FBIP and Wasm32 SIMD128 SLP.
-  - `G1` (6,512 entities x 300 ticks): **9.08 ms** on Node V8 (**1.26x** JS, **1.52x** Go) and **9.33 ms** on Bun JSC (**1.26x** JS, **1.48x** Go).
-  - `G2A` (200 circles): **13.14 ms** on Node V8 (**1.08x** JS, **1.34x** Go); on Bun JSC, Alien runs **14.00 ms** (**1.26x** Go, `0.79x` JS `11.06 ms`).
-  - Footprint & live coding: **22.4 KiB** gz9 kernel (**26.02x** smaller than Go), 9 live 2D/3D games in **40.3-52.6 KiB** gz9, **35.4 KiB** gz9 in-browser `livec` Wasm compiler (**1.72 ms** p50 / `2.81 ms` max E2E mid-frame hot reload), and **130 public / 137 total** Lean 4 proofs.
+- **AlienGames (4/4 = 100% #1):**
+  - Two-pass branch-free + Wasm32 SIMD128 `f64x2` early-exit distance pre-loop over `!f64-vec` SoA simulation, 2-param PTW + read-only PWF zero-alloc frameless twins, and polymorphic `lpres`/return-range/Cousot-threshold IPA.
+  - `G1` (6,512 entities x 300 ticks): **8.27 ms** on Node V8 (**1.36x** JS, **1.65x** Go) and **9.30 ms** on Bun JSC (**1.20x** JS, **1.46x** Go).
+  - `G2A` (200 circles): **9.85 ms** on Bun JSC (**1.09x** JS, **1.78x** Go) and **10.17 ms** on Node V8 (**1.37x** JS, **1.72x** Go).
+  - Footprint & live coding: **21.9 KiB** gz9 kernel (**26.59x** smaller than Go), 9 live 2D/3D games in **35.5-43.6 KiB** gz9, **30.0 KiB** gz9 in-browser `livec` Wasm compiler (**1.76 ms** p50 / `6.08 ms` max E2E mid-frame hot reload), and **140 public / 148 total** Lean 4 proofs.
 
 ### AlienAudio (`audio_rt`) and Mobile Media ([`AUDIO-DSP.md`](AUDIO-DSP.md), [`MEDIA-GUIDE.md`](MEDIA-GUIDE.md))
 
@@ -427,7 +427,6 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
 
 - **Irregular pointer-chasing and data-dependent indirect indices:**
   - **WIP (optimization in progress):** Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`), DLX exact cover (`187.9 ms` vs C `97.0 ms`), `bench/xlang` (`deflate`, `base64`, `csv`, `url` and Unicode `nfc-from-nfd`/`casefold`/`upper` `1.32x-3.09x` vs `c-icu`), and `u64` scalar-vs-AVX2 auto-vec rows (`sm64` `89.0` vs GCC `68.5 ms` while beating Clang `134.5 ms` by **1.51x**; `pair` `6.79` vs GCC `4.15` / Clang `6.04 ms`) expose gaps in indirect-index BCE and single-pass linear-scan RA.
-  - **WIP (optimization in progress):** On AlienGames `G2A`, Alien leads Node V8 (**1.08x** JS, **13.14 ms**) and runs Bun JSC in **14.00 ms** (**1.26x** Go), while Bun JSC's JS `Float64Array` JIT still leads Bun (`11.06` vs `14.00 ms`, `0.79x`).
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
   - **WIP (optimization in progress):** In `bench/media/results.json` (`publishable: false` exploratory snapshot), lossy `VP8` decode (`3.38x` vs SIMD `libwebp`), lossless `VP8L` decode (`1.43x-1.66x` `libwebp`), PNG decode (`0.79x-1.21x` vs `libpng`), JPEG decode (`3.31x-4.98x` vs `libjpeg-turbo`), and matched-mode JPEG encode (`2.25x-2.91x` optimized / `4.65x-6.36x` fast vs `libjpeg-turbo`) still trail hand-written C/assembly loops (`1080p` camera `libyuv` rows in `results.json` are reference-only without matched Alien comparator rows).
   - **WIP (optimization in progress):** In `bench/audio_rt/results.json` (`phase3_linux_x64`), while Opus SILK polyphase resamplers already beat `libopus 1.5.2` AVX2 by **1.51x-2.50x**, three audited Opus DSP kernels still trail `libopus_avx2`: `celt_imdct_960` (`12.0 us` direct x86-64 / `4.60 us` C11 vs `3.68 us`), `celt_mdct_960` (`10.74` / `4.66` vs `3.78 us`), and `pitch_xcorr` (`6.58` / `12.98` vs `2.01 us`).

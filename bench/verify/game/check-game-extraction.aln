@@ -88,5 +88,5 @@
                  (if (not (fx= st 0))
                    st
                    (progn
-                     (print "[PASS] verify-game: GameExtracted fresh + 130/130 GameProofs theorems (G-P1..G-P18) verified by canonical run_verify gate + clean-scope GameContract.txt")
+                     (print "[PASS] verify-game: GameExtracted fresh + 140/140 GameProofs theorems (G-P1..G-P20) verified by canonical run_verify gate + clean-scope GameContract.txt")
                      0)))))))))))
