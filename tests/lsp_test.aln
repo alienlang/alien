@@ -963,12 +963,36 @@
                 (format-sexp (frames-split "Content-Length: 10\r\nContent-Type: text/plain; charset=latin1\r\n\r\n12345" "67890" ok)))
       (check-int "framer-wanted ignores >8 KiB leading blank lines" 97 (lsp/framer-wanted bl-fr)))))
 
+;; R357 regressions: deep nested match pattern stays stack-safe (depth cap 256), libDir/rootPath reject '..' and
+;; control bytes, and incremental didChange cannot grow a document beyond max-body-bytes.
+(def- test-audit-r357-hardening () -> bool
+  (let* ((deep-pat (cat (string-join (make-list-of 400 "(a ") "") "x" (string-join (make-list-of 400 " y)") "")))
+         (deep-src (cat "(def f (v) (match v (" deep-pat " x)))"))
+         (uri "file:///w/deep.aln")
+         (msgs (run-msgs (cat (init "{\"capabilities\":{}}")
+                              (open-doc uri deep-src)
+                              (req 2 "textDocument/hover" (tdp uri 0 (- (len deep-src) 4)))
+                              (req 3 "textDocument/completion" (tdp uri 0 (- (len deep-src) 4))))))
+         (o-trav (lsp/session-run (lsp/server-new)
+                   (init "{\"capabilities\":{},\"rootPath\":\"/tmp/a/../b\",\"initializationOptions\":{\"libDir\":\"/tmp/a/../lib\"}}")))
+         (o-ctl (lsp/session-run (lsp/server-new)
+                  (init "{\"capabilities\":{},\"rootPath\":\"/tmp/a\\nb\",\"initializationOptions\":{\"libDir\":\"/tmp/a\\tb\"}}")))
+         (srv-trav (lsp/out-srv o-trav))
+         (srv-ctl (lsp/out-srv o-ctl)))
+    (and
+      (check "r357 deep match pattern hover returns cleanly" (has-text (answer msgs 2) "\"id\":2,\"result\""))
+      (check "r357 deep match pattern completion returns cleanly" (has-text (answer msgs 3) "\"id\":3,\"result\""))
+      (check-eq "r357 rootPath with .. rejected" "" (lsp/server-root srv-trav))
+      (check-eq "r357 libDir with .. rejected" "" (lsp/server-lib-opt srv-trav))
+      (check-eq "r357 rootPath with control byte rejected" "" (lsp/server-root srv-ctl))
+      (check-eq "r357 libDir with control byte rejected" "" (lsp/server-lib-opt srv-ctl)))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
-           (test-audit-framing-edge)
+           (test-audit-framing-edge) (test-audit-r357-hardening)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

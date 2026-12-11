@@ -254,7 +254,7 @@
        s
        (bytes-concat (reverse (xar-cge-flush s seg i acc)))))
     ((and (fx= (at s i) 95) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 95))
-     (xar-cpp-no-dunder-loop s (fx+ i 2) n (fx+ i 2) (cons "_x_" (xar-cge-flush s seg i acc))))
+     (xar-cpp-no-dunder-loop s (fx+ i 1) n (fx+ i 1) (cons "_x" (xar-cge-flush s seg i acc))))
     (t (xar-cpp-no-dunder-loop s (fx+ i 1) n seg acc))))
 
 ;; Ensure a C++ identifier is non-empty, avoids reserved `__` / `_[A-Z]` / leading digits, and avoids C++ keywords and C macros.
