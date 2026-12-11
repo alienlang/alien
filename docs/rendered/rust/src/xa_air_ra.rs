@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 290 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 302 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -17,6 +17,7 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -3065,7 +3066,7 @@ pub fn xa_air_ra_tgt_cold_calls_p(target: Val) -> Val {
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 2 calls, or it has a
 /// handler, catch or arena region.
 pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
@@ -3263,11 +3264,10 @@ pub fn xa_air_ra_ecw_blks(ord: Val, blks: Val, dv: Val, m: Val) -> Val {
     }
 }
 
-/// The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
-/// weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
-/// an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
-/// slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
-pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, nv: Val, ivs: Val) -> Val {
+/// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
+/// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
+/// active-range spill density).
+pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, blk_spans: Val, nv: Val, ivs: Val) -> Val {
     if ((nv >= 16777216) || (!(al_truthy(&(xa_air_ra_has_any_ecs_p(ord, blks)))))) {
         cx
     } else {
@@ -3290,75 +3290,85 @@ pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, nv: Val, 
             xa_air_ra_ecw_blks(ord, blks, xa_air_ra_loop_depths(ord, blks), HashMap::new()),
             (!(xa_air_ra_tgt_name(target) == "x86-64")),
             head(ch),
-            tail(ch)
+            tail(ch),
+            xa_air_ra_hot_end(ord, blks, blk_spans, -1)
         ]
     }
 }
 
-/// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
-/// parameters it is edge-copied into (only for vregs with some).
+/// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose primary or commutative tie hint names it, and
+/// vreg -> the block parameters it is edge-copied into (only for vregs with some).
 pub fn xa_air_ra_chain_maps(ivs: Val, ch: Val, eo: Val) -> Val {
     if ivs.is_none() {
         cons(ch, eo)
     } else {
         let iv = head(ivs);
+        let vid = iv[0];
         let t0 = iv[7];
+        let t2 = xa_air_ra_iv_tied2(iv);
+        let ch1 = (if numberp(t0) { map_put(ch, t0, cons(vid, ch.get(t0))) } else { ch });
+        let ch2 = (if (numberp(t2) && (!(t2 == t0))) { map_put(ch1, t2, cons(vid, ch1.get(t2))) } else { ch1 });
         let out = xa_air_ra_iv_eout(iv);
-        xa_air_ra_chain_maps(tail(ivs), (if numberp(t0) { map_put(ch, t0, cons(iv[0], ch.get(t0))) } else { ch }), (if out.is_none() { eo } else { map_put(eo, iv[0], out) }))
+        xa_air_ra_chain_maps(tail(ivs), ch2, (if out.is_none() { eo } else { map_put(eo, vid, out) }))
     }
 }
 
-/// Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
-/// a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
-/// eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+/// Lookahead coalescing hint for `iv`: the register of the heaviest already-allocated block parameter reachable from `iv`
+/// via tie hints and multi-hop edge-copy chains (breadth first, up to 12 visits) that `iv` fits in and is eligible; -1 if none.
 pub fn xa_air_ra_lx_chain_partner(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val, cx: Val) -> Val {
     if (cx.len() < 18) {
         -1
     } else {
         let eligible = xa_air_ra_bm_andnot(cmask, cm);
-        let ch = cx[16];
-        if ((eligible == 0) || ch.get(iv[0]).is_none()) {
+        if (eligible == 0) {
             -1
         } else {
-            xa_air_ra_chain_walk(ch.get(iv[0]), None, 12, ch, cx[17], eligible, active, rs, s, loc_map, idx_m)
+            xa_air_ra_lx_chain_partner_core(iv, iv[0], eligible, active, rs, s, loc_map, idx_m, cx)
         }
     }
 }
 
-/// Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
-pub fn xa_air_ra_chain_walk(q: Val, nq: Val, k: Val, ch: Val, eo: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val) -> Val {
+/// Breadth-first walk of xa-air-ra-lx-chain-partner over queue `q` (then `nq`), skipping visited vregs in `seen`.
+pub fn xa_air_ra_chain_walk(q: Val, nq: Val, seen: Val, k: Val, ch: Val, eo: Val, ecw: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val) -> Val {
     if (k <= 0) {
         -1
     } else if q.is_none() {
         if nq.is_none() {
             -1
         } else {
-            xa_air_ra_chain_walk(reverse(nq), None, k, ch, eo, eligible, active, rs, s, loc_map, idx_m)
+            xa_air_ra_chain_walk(reverse(nq), None, seen, k, ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
         }
+    } else if al_truthy(&(xa_air_ra_memq_int(head(q), seen))) {
+        xa_air_ra_chain_walk(tail(q), nq, seen, k, ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
     } else {
         let v = head(q);
-        let r = xa_air_ra_chain_fit(eo.get(v), eligible, active, rs, s, loc_map, idx_m);
+        let outs = eo.get(v);
+        let r = xa_air_ra_chain_fit(outs, v, ecw, eligible, active, rs, s, loc_map, idx_m, -1, 0);
         if (r >= 0) {
             r
         } else {
-            xa_air_ra_chain_walk(tail(q), xa_rev_prepend(ch.get(v), nq), al_wrap((k - 1)), ch, eo, eligible, active, rs, s, loc_map, idx_m)
+            xa_air_ra_chain_walk(tail(q), xa_rev_prepend(ch.get(v), xa_rev_prepend(outs, nq)), cons(v, seen), al_wrap((k - 1)), ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
         }
     }
 }
 
-/// First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
-pub fn xa_air_ra_chain_fit(ps: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val) -> Val {
+/// Heaviest eligible register held by an allocated parameter in `ps` (copied from `src`) that ranges `rs` fit in, or -1.
+pub fn xa_air_ra_chain_fit(ps: Val, src: Val, ecw: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val, best: Val, best_w: Val) -> Val {
     if ps.is_none() {
-        -1
+        best
     } else {
-        let l = loc_map.get(head(ps));
+        let q = head(ps);
+        let l = loc_map.get(q);
         let i = (if stringp(l) { idx_m.get(l) } else { None });
+        let w0 = (if ecw.is_none() { 1 } else { ecw.get(xa_air_ra_ecw_key(q, src)) });
+        let w = (if w0.is_none() { 1 } else { w0 });
         if ((!i.is_none()) &&
+            (w > best_w) &&
             (!((eligible & al_wrap((1 << (i & 63)))) == 0)) &&
             al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
-            i
+            xa_air_ra_chain_fit(tail(ps), src, ecw, eligible, active, rs, s, loc_map, idx_m, i, w)
         } else {
-            xa_air_ra_chain_fit(tail(ps), eligible, active, rs, s, loc_map, idx_m)
+            xa_air_ra_chain_fit(tail(ps), src, ecw, eligible, active, rs, s, loc_map, idx_m, best, best_w)
         }
     }
 }
@@ -4158,7 +4168,7 @@ fn xa_air_ra_lx_refill_pick(cands: Val, elig: i64, occ: Val, rs: Val) -> i64 {
 // local
 fn xa_air_ra_lx_refill_loop(pairs: Val, cx: Val, loc_map: Val, occ: Val, used: i64, rem: Val) -> Val {
     if pairs.is_none() {
-        vec![loc_map, rem, used]
+        vec![loc_map, rem, used, occ]
     } else {
         let p = head(pairs);
         let w = al_wrap((0 - head(p)));
@@ -4179,11 +4189,13 @@ fn xa_air_ra_lx_refill_loop(pairs: Val, cx: Val, loc_map: Val, occ: Val, used: i
             let code = (if al_truthy(&(hot)) { 9 } else { code0 });
             let cands = al_vec_ref(cx[6], code);
             let pmask = cx[7];
-            let cmask = (if al_truthy(&(hot)) { pmask[0] } else { (if (al_truthy(&(val_p)) && cx[13].contains_key(xa_air_ra_iv_class(iv))) { xa_air_ra_bm_andnot(pmask[1], pmask[0]) } else { al_vec_ref(pmask, code) }) });
+            let cmask = (if al_truthy(&(hot)) { pmask[1] } else { (if (al_truthy(&(val_p)) && cx[13].contains_key(xa_air_ra_iv_class(iv))) { xa_air_ra_bm_andnot(pmask[1], pmask[0]) } else { al_vec_ref(pmask, code) }) });
             let elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx));
             let elig1 = (elig & (cx[10] | used));
             let fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1);
-            let r0 = (if ((fi >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs)))) { fi } else { (if (!(elig1 == 0)) { xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) } else { -1 }) });
+            let tl = (if iv[7].is_none() { None } else { loc_map.get(iv[7]) });
+            let ti = (if stringp(tl) { xa_air_ra_lx_cand_idx(tl, cx[5], elig1) } else { -1 });
+            let r0 = (if ((fi >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs)))) { fi } else { (if ((ti >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs)))) { ti } else { (if (!(elig1 == 0)) { xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) } else { -1 }) }) });
             let r = if ((r0 < 0) && (w >= 40) && (!(elig == elig1))) {
                 xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
             } else {
@@ -4209,7 +4221,8 @@ pub fn xa_air_ra_lx_refill_spills(sorted_ivs: Val, cx: Val, st: Val) -> Val {
         let n = cx[4].len();
         let occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)));
         let res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None);
-        vec![nth(0, res), st[1], nth(1, res), wm, nth(2, res), st[5]]
+        let lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, nth(0, res), nth(3, res), nth(2, res));
+        vec![lm1, st[1], nth(1, res), wm, nth(2, res), st[5]]
     }
 }
 
@@ -4351,6 +4364,245 @@ pub fn xa_air_ra_remat_presplit_keep_blks(split: Val, defs: Val, target: Val, ai
                 xa_air_ra_remat_prune_rip_uses(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, HashMap::new()), 3, split)
             }
         }
+    }
+}
+
+/// True when `op dsts args` is a spilled-only rematerializable `i64` constant `(l.add (i K) (i 0))` (any 64-bit `K` on
+/// x86-64 via single-insn `mov`/`movabs`; 16-bit single-insn `movz`/`movn` range on AArch64).
+pub fn xa_air_ra_remat_i64_p(op: Val, dsts: Val, args: Val, tname: Val) -> Val {
+    if (op == "l.add") {
+        if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if ((nth(1, head(dsts))).to_string() == "i64") {
+                    if pairp(args) {
+                        if pairp(tail(args)) {
+                            if tail(tail(args)).is_none() {
+                                if pairp(head(args)) {
+                                    if al_eq(head(head(args)), sym("imm-i")) {
+                                        if pairp(tail(head(args))) {
+                                            if pairp(nth(1, args)) {
+                                                if al_eq(head(nth(1, args)), sym("imm-i")) {
+                                                    if pairp(tail(nth(1, args))) {
+                                                        if (nth(1, nth(1, args)) == 0) {
+                                                            {
+                                                                let k = nth(1, head(args));
+                                                                (numberp(k) && ((!f64p(k)) && ((tname == "x86-64") || ((k >= -65536) && (k < 65536)))))
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
+// local
+fn xa_air_ra_remat_wide_i64_p(ins: Val) -> Val {
+    if (!ins.is_none()) {
+        if (xa_air_inst_op(ins).to_string() == "l.add") {
+            {
+                let args = xa_air_inst_args(ins);
+                if pairp(args) {
+                    if pairp(head(args)) {
+                        if al_eq(head(head(args)), sym("imm-i")) {
+                            {
+                                let k = nth(1, head(args));
+                                ((k < -2147483648) || (k >= 2147483648))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Drops wide 64-bit `i64` constants with more than `max-uses` uses from `split` to avoid code bloat.
+// local
+fn xa_air_ra_remat_prune_wide_i64(ks: Val, defs: Val, cnts: Val, max_uses: i64, split: Val) -> Val {
+    if ks.is_none() {
+        split
+    } else if (al_truthy(&(xa_air_ra_remat_wide_i64_p(defs.get(head(ks))))) &&
+        al_truthy(&({
+            let c = cnts.get(head(ks));
+            ((!c.is_none()) && (c > max_uses))
+        }))) {
+        xa_air_ra_remat_prune_wide_i64(tail(ks), defs, cnts, max_uses, map_del(split, head(ks)))
+    } else {
+        xa_air_ra_remat_prune_wide_i64(tail(ks), defs, cnts, max_uses, split)
+    }
+}
+
+/// True when any key of `ks` maps in `defs` to a wide 64-bit `i64` constant.
+// local
+fn xa_air_ra_remat_any_wide_i64_p(ks: Val, defs: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xa_air_ra_remat_wide_i64_p(defs.get(head(ks))))) {
+        true
+    } else {
+        xa_air_ra_remat_any_wide_i64_p(tail(ks), defs)
+    }
+}
+
+/// Prunes high-fanout wide 64-bit `i64` constants (> 8 uses) from spill-driven rematerialization set `split`.
+pub fn xa_air_ra_remat_filter_i64(blocks: Val, nb: i64, defs: Val, split: Val) -> Val {
+    let ks = map_keys(split);
+    if (!(al_truthy(&(xa_air_ra_remat_any_wide_i64_p(ks, defs))))) {
+        split
+    } else {
+        xa_air_ra_remat_prune_wide_i64(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, HashMap::new()), 8, split)
+    }
+}
+
+/// End position of the last non-cold block in `ord`, or -1 when `blk-spans` is nil or every block is cold.
+pub fn xa_air_ra_hot_end(ord: Val, blks: Val, blk_spans: Val, hi: i64) -> i64 {
+    if (ord.is_none() || blk_spans.is_none()) {
+        hi
+    } else if al_truthy(&((al_vec_ref(blks, head(ord)))[2])) {
+        xa_air_ra_hot_end(tail(ord), blks, blk_spans, hi)
+    } else {
+        let sp = blk_spans.get(head(ord));
+        xa_air_ra_hot_end(tail(ord), blks, blk_spans, (if sp.is_none() { hi } else { xa_air_ra_max2(hi, tail(sp)) }))
+    }
+}
+
+/// Core lookahead walk for `xa-air-ra-lx-chain-partner`, restricting non-crossing multi-hop edge-copy chains to caller-saved.
+// local
+fn xa_air_ra_lx_chain_partner_core(iv: Val, vid: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val, cx: Val) -> Val {
+    let ch = cx[16];
+    let eo = cx[17];
+    let q_ch = ch.get(vid);
+    let r0 = if q_ch.is_none() {
+        -1
+    } else {
+        xa_air_ra_chain_walk(q_ch, None, vec![vid], 12, ch, eo, cx[14], eligible, active, rs, s, loc_map, idx_m)
+    };
+    if (r0 >= 0) {
+        r0
+    } else {
+        let q_eo = eo.get(vid);
+        let e_elig = (if al_truthy(&(xa_air_ra_iv_crosses_any_p(iv))) { eligible } else { (eligible & cx[10]) });
+        if ((e_elig == 0) || q_eo.is_none()) {
+            -1
+        } else {
+            xa_air_ra_chain_walk(q_eo, None, vec![vid], 12, ch, eo, cx[14], e_elig, active, rs, s, loc_map, idx_m)
+        }
+    }
+}
+
+/// Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
+// local
+fn xa_air_ra_prio_run(xs: Val, s: i64, hi: Val, lo: Val) -> Val {
+    if (pairp(xs) && (head(xs)[2] == s)) {
+        let iv = head(xs);
+        if (!xa_air_ra_iv_eout(iv).is_none()) {
+            xa_air_ra_prio_run(tail(xs), s, cons(iv, hi), lo)
+        } else {
+            xa_air_ra_prio_run(tail(xs), s, hi, cons(iv, lo))
+        }
+    } else {
+        cons(xa_rev_prepend(hi, reverse(lo)), xs)
+    }
+}
+
+/// Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
+pub fn xa_air_ra_prio_same_start(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (tail(xs).is_none() || (head(xs)[2] < 0) || (!(head(xs)[2] == head(tail(xs))[2]))) {
+        xa_air_ra_prio_same_start(tail(xs), cons(head(xs), acc))
+    } else {
+        let pr = xa_air_ra_prio_run(xs, head(xs)[2], None, None);
+        xa_air_ra_prio_same_start(tail(pr), xa_rev_prepend(head(pr), acc))
+    }
+}
+
+/// Total active positions in ascending closed ranges `rs` at or after `from-s`.
+pub fn xa_air_ra_ranges_len_from(rs: Val, from_s: i64, acc: i64) -> i64 {
+    if rs.is_none() {
+        acc
+    } else {
+        let r = head(rs);
+        let hi = tail(r);
+        if (hi < from_s) {
+            xa_air_ra_ranges_len_from(tail(rs), from_s, acc)
+        } else {
+            let lo = (if (head(r) < from_s) { from_s } else { head(r) });
+            xa_air_ra_ranges_len_from(tail(rs), from_s, al_wrap((acc + al_wrap((al_wrap((hi - lo)) + 1)))))
+        }
+    }
+}
+
+/// Smoothed spill density `w * 1024 / (16 + max(0, rlen))` over active register-time `rlen`.
+pub fn xa_air_ra_density_len(w: i64, rlen: i64) -> i64 {
+    if (w <= 0) {
+        0
+    } else {
+        al_wrap(al_div(al_wrap((w * 1024)), (if (rlen > 0) { al_wrap((16 + rlen)) } else { 16 })))
+    }
+}
+
+/// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
+/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+pub fn xa_air_ra_evict_one_w(ent: Val, s: i64, hot_end: i64, iv_len: i64, iv_d: i64, iv_w: i64, weight_m: Val) -> i64 {
+    let other = tail(tail(ent));
+    let w = xa_air_ra_iv_weight(other[0], weight_m);
+    let olen = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end);
+    let ow = xa_air_ra_density_len(w, olen);
+    if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
+        ow
+    } else if ((w <= al_wrap((iv_w * 2))) && (olen > iv_len) && (al_wrap((ow * 2)) < iv_d)) {
+        ow
+    } else {
+        -1
     }
 }
 

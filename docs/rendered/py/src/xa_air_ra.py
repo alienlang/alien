@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 290 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 302 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2712,7 +2712,7 @@ def xa_air_ra_tgt_cold_calls_p(target):
     )
 
 # `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
+# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 2 calls, or it has a
 # handler, catch or arena region.
 def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     blocks = xa_air_fn_blocks(air_fn)
@@ -2877,11 +2877,10 @@ def xa_air_ra_ecw_blks(ord, blks, dv, m):
             else xa_air_ra_ecw_ecs(blk[6], xa_air_ra_w_blk_bw(blk, head(ord), dv), m)
         ))
 
-# The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
-# weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
-# an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
-# slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
-def xa_air_ra_lx_loop_cx(cx, target, ord, blks, nv, ivs):
+# Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
+# slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
+# active-range spill density).
+def xa_air_ra_lx_loop_cx(cx, target, ord, blks, blk_spans, nv, ivs):
     if ((nv >= 16777216) or (not al_truthy(xa_air_ra_has_any_ecs_p(ord, blks)))):
         return cx
     else:
@@ -2904,64 +2903,74 @@ def xa_air_ra_lx_loop_cx(cx, target, ord, blks, nv, ivs):
             xa_air_ra_ecw_blks(ord, blks, xa_air_ra_loop_depths(ord, blks), {}),
             al_bool((not al_equal(xa_air_ra_tgt_name(target), "x86-64"))),
             head(ch),
-            tail(ch)
+            tail(ch),
+            xa_air_ra_hot_end(ord, blks, blk_spans, -1)
         ]
 
-# `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
-# parameters it is edge-copied into (only for vregs with some).
+# `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose primary or commutative tie hint names it, and
+# vreg -> the block parameters it is edge-copied into (only for vregs with some).
 def xa_air_ra_chain_maps(ivs, ch, eo):
     if (ivs is None):
         return cons(ch, eo)
     else:
         iv = head(ivs)
+        vid = iv[0]
         t0 = iv[7]
+        t2 = xa_air_ra_iv_tied2(iv)
+        ch1 = (map_put(ch, t0, cons(vid, ch.get(t0))) if numberp(t0) else ch)
+        ch2 = (map_put(ch1, t2, cons(vid, ch1.get(t2))) if (numberp(t2) and (not al_equal(t2, t0))) else ch1)
         out = xa_air_ra_iv_eout(iv)
-        return xa_air_ra_chain_maps(tail(ivs), (map_put(ch, t0, cons(iv[0], ch.get(t0))) if numberp(t0) else ch), (eo if (out is None) else map_put(eo, iv[0], out)))
+        return xa_air_ra_chain_maps(tail(ivs), ch2, (eo if (out is None) else map_put(eo, vid, out)))
 
-# Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
-# a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
-# eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+# Lookahead coalescing hint for `iv`: the register of the heaviest already-allocated block parameter reachable from `iv`
+# via tie hints and multi-hop edge-copy chains (breadth first, up to 12 visits) that `iv` fits in and is eligible; -1 if none.
 def xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx):
     if (al_len(cx) < 18):
         return -1
     else:
         eligible = xa_air_ra_bm_andnot(cmask, cm)
-        ch = cx[16]
-        if (al_num_eq(eligible, 0) or (ch.get(iv[0]) is None)):
+        if al_num_eq(eligible, 0):
             return -1
         else:
-            return xa_air_ra_chain_walk(ch.get(iv[0]), None, 12, ch, cx[17], eligible, active, rs, s, loc_map, idx_m)
+            return xa_air_ra_lx_chain_partner_core(iv, iv[0], eligible, active, rs, s, loc_map, idx_m, cx)
 
-# Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
-def xa_air_ra_chain_walk(q, nq, k, ch, eo, eligible, active, rs, s, loc_map, idx_m):
+# Breadth-first walk of xa-air-ra-lx-chain-partner over queue `q` (then `nq`), skipping visited vregs in `seen`.
+def xa_air_ra_chain_walk(q, nq, seen, k, ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m):
     if (k <= 0):
         return -1
     elif (q is None):
         if (nq is None):
             return -1
         else:
-            return xa_air_ra_chain_walk(reverse(nq), None, k, ch, eo, eligible, active, rs, s, loc_map, idx_m)
+            return xa_air_ra_chain_walk(reverse(nq), None, seen, k, ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
+    elif al_truthy(xa_air_ra_memq_int(head(q), seen)):
+        return xa_air_ra_chain_walk(tail(q), nq, seen, k, ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
     else:
         v = head(q)
-        r = xa_air_ra_chain_fit(eo.get(v), eligible, active, rs, s, loc_map, idx_m)
+        outs = eo.get(v)
+        r = xa_air_ra_chain_fit(outs, v, ecw, eligible, active, rs, s, loc_map, idx_m, -1, 0)
         if (r >= 0):
             return r
         else:
-            return xa_air_ra_chain_walk(tail(q), xa_rev_prepend(ch.get(v), nq), al_wrap((k - 1)), ch, eo, eligible, active, rs, s, loc_map, idx_m)
+            return xa_air_ra_chain_walk(tail(q), xa_rev_prepend(ch.get(v), xa_rev_prepend(outs, nq)), cons(v, seen), al_wrap((k - 1)), ch, eo, ecw, eligible, active, rs, s, loc_map, idx_m)
 
-# First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
-def xa_air_ra_chain_fit(ps, eligible, active, rs, s, loc_map, idx_m):
+# Heaviest eligible register held by an allocated parameter in `ps` (copied from `src`) that ranges `rs` fit in, or -1.
+def xa_air_ra_chain_fit(ps, src, ecw, eligible, active, rs, s, loc_map, idx_m, best, best_w):
     if (ps is None):
-        return -1
+        return best
     else:
-        l = loc_map.get(head(ps))
+        q = head(ps)
+        l = loc_map.get(q)
         i = (idx_m.get(l) if stringp(l) else None)
+        w0 = (1 if (ecw is None) else ecw.get(xa_air_ra_ecw_key(q, src)))
+        w = (1 if (w0 is None) else w0)
         if ((not (i is None)) and
+            (w > best_w) and
             (not al_num_eq((eligible & al_wrap((1 << (i & 63)))), 0)) and
             al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
-            return i
+            return xa_air_ra_chain_fit(tail(ps), src, ecw, eligible, active, rs, s, loc_map, idx_m, i, w)
         else:
-            return xa_air_ra_chain_fit(tail(ps), eligible, active, rs, s, loc_map, idx_m)
+            return xa_air_ra_chain_fit(tail(ps), src, ecw, eligible, active, rs, s, loc_map, idx_m, best, best_w)
 
 # True when the context ranks edge-copy partners above soft copy hints (xa-air-ra-lx-loop-cx slot 15).
 def xa_air_ra_lx_partner_first_p(cx):
@@ -3665,7 +3674,7 @@ def xa_air_ra_lx_refill_pick(cands, elig: int, occ, rs) -> int:
 # local
 def xa_air_ra_lx_refill_loop(pairs, cx, loc_map, occ, used: int, rem):
     if (pairs is None):
-        return [loc_map, rem, used]
+        return [loc_map, rem, used, occ]
     else:
         p = head(pairs)
         w = al_wrap((0 - head(p)))
@@ -3682,11 +3691,13 @@ def xa_air_ra_lx_refill_loop(pairs, cx, loc_map, occ, used: int, rem):
             code = (9 if al_truthy(hot) else code0)
             cands = al_vec_ref(cx[6], code)
             pmask = cx[7]
-            cmask = (pmask[0] if al_truthy(hot) else (xa_air_ra_bm_andnot(pmask[1], pmask[0]) if (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])) else al_vec_ref(pmask, code)))
+            cmask = (pmask[1] if al_truthy(hot) else (xa_air_ra_bm_andnot(pmask[1], pmask[0]) if (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])) else al_vec_ref(pmask, code)))
             elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx))
             elig1 = (elig & (cx[10] | used))
             fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1)
-            r0 = (fi if ((fi >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) else (xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) if (not al_num_eq(elig1, 0)) else -1))
+            tl = (None if (iv[7] is None) else loc_map.get(iv[7]))
+            ti = (xa_air_ra_lx_cand_idx(tl, cx[5], elig1) if stringp(tl) else -1)
+            r0 = (fi if ((fi >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) else (ti if ((ti >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs))) else (xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) if (not al_num_eq(elig1, 0)) else -1)))
             r = (
                 xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
                 if ((r0 < 0) and (w >= 40) and (not al_num_eq(elig, elig1)))
@@ -3708,7 +3719,8 @@ def xa_air_ra_lx_refill_spills(sorted_ivs, cx, st):
         n = al_len(cx[4])
         occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)))
         res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None)
-        return [nth(0, res), st[1], nth(1, res), wm, nth(2, res), st[5]]
+        lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, nth(0, res), nth(3, res), nth(2, res))
+        return [lm1, st[1], nth(1, res), wm, nth(2, res), st[5]]
 
 # True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
 # local
@@ -3827,4 +3839,218 @@ def xa_air_ra_remat_presplit_keep_blks(split, defs, target, air_fn):
                 return xa_air_ra_remat_drop_rips(ks, defs, split)
             else:
                 return xa_air_ra_remat_prune_rip_uses(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, {}), 3, split)
+
+# True when `op dsts args` is a spilled-only rematerializable `i64` constant `(l.add (i K) (i 0))` (any 64-bit `K` on
+# x86-64 via single-insn `mov`/`movabs`; 16-bit single-insn `movz`/`movn` range on AArch64).
+def xa_air_ra_remat_i64_p(op, dsts, args, tname):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                lambda k:
+                                                                    (
+                                                                        numberp(k) and
+                                                                        (
+                                                                            al_bool((not f64p(k))) and
+                                                                            (al_equal(tname, "x86-64") or (al_bool((k >= -65536)) and al_bool((k < 65536))))
+                                                                        )
+                                                                    )
+                                                            )(nth(1, head(args)))
+                                                            if al_equal(nth(1, nth(1, args)), 0)
+                                                            else None
+                                                        )
+                                                        if pairp(tail(nth(1, args)))
+                                                        else None
+                                                    )
+                                                    if al_eq(head(nth(1, args)), sym("imm-i"))
+                                                    else None
+                                                )
+                                                if pairp(nth(1, args))
+                                                else None
+                                            )
+                                            if pairp(tail(head(args)))
+                                            else None
+                                        )
+                                        if al_eq(head(head(args)), sym("imm-i"))
+                                        else None
+                                    )
+                                    if pairp(head(args))
+                                    else None
+                                )
+                                if (tail(tail(args)) is None)
+                                else None
+                            )
+                            if pairp(tail(args))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+                    if al_equal(str(nth(1, head(dsts))), "i64")
+                    else None
+                )
+                if (tail(dsts) is None)
+                else None
+            )
+            if pairp(dsts)
+            else None
+        )
+        if al_equal(op, "l.add")
+        else None
+    )
+
+# True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
+# local
+def xa_air_ra_remat_wide_i64_p(ins):
+    return (
+        (
+            (
+                lambda args:
+                    (
+                        (
+                            (
+                                (lambda k: (al_bool((k < -2147483648)) or al_bool((k >= 2147483648))))(nth(1, head(args)))
+                                if al_eq(head(head(args)), sym("imm-i"))
+                                else None
+                            )
+                            if pairp(head(args))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+            )(xa_air_inst_args(ins))
+            if al_equal(str(xa_air_inst_op(ins)), "l.add")
+            else None
+        )
+        if (not (ins is None))
+        else None
+    )
+
+# Drops wide 64-bit `i64` constants with more than `max-uses` uses from `split` to avoid code bloat.
+# local
+def xa_air_ra_remat_prune_wide_i64(ks, defs, cnts, max_uses: int, split):
+    if (ks is None):
+        return split
+    elif (al_truthy(xa_air_ra_remat_wide_i64_p(defs.get(head(ks)))) and
+        al_truthy((lambda c: (al_bool((not (c is None))) and al_bool((c > max_uses))))(cnts.get(head(ks))))):
+        return xa_air_ra_remat_prune_wide_i64(tail(ks), defs, cnts, max_uses, map_del(split, head(ks)))
+    else:
+        return xa_air_ra_remat_prune_wide_i64(tail(ks), defs, cnts, max_uses, split)
+
+# True when any key of `ks` maps in `defs` to a wide 64-bit `i64` constant.
+# local
+def xa_air_ra_remat_any_wide_i64_p(ks, defs):
+    if (ks is None):
+        return None
+    elif al_truthy(xa_air_ra_remat_wide_i64_p(defs.get(head(ks)))):
+        return True
+    else:
+        return xa_air_ra_remat_any_wide_i64_p(tail(ks), defs)
+
+# Prunes high-fanout wide 64-bit `i64` constants (> 8 uses) from spill-driven rematerialization set `split`.
+def xa_air_ra_remat_filter_i64(blocks, nb: int, defs, split):
+    ks = map_keys(split)
+    if (not al_truthy(xa_air_ra_remat_any_wide_i64_p(ks, defs))):
+        return split
+    else:
+        return xa_air_ra_remat_prune_wide_i64(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, {}), 8, split)
+
+# End position of the last non-cold block in `ord`, or -1 when `blk-spans` is nil or every block is cold.
+def xa_air_ra_hot_end(ord, blks, blk_spans, hi: int) -> int:
+    if ((ord is None) or (blk_spans is None)):
+        return hi
+    elif al_truthy((al_vec_ref(blks, head(ord)))[2]):
+        return xa_air_ra_hot_end(tail(ord), blks, blk_spans, hi)
+    else:
+        sp = blk_spans.get(head(ord))
+        return xa_air_ra_hot_end(tail(ord), blks, blk_spans, (hi if (sp is None) else xa_air_ra_max2(hi, tail(sp))))
+
+# Core lookahead walk for `xa-air-ra-lx-chain-partner`, restricting non-crossing multi-hop edge-copy chains to caller-saved.
+# local
+def xa_air_ra_lx_chain_partner_core(iv, vid, eligible, active, rs, s, loc_map, idx_m, cx):
+    ch = cx[16]
+    eo = cx[17]
+    q_ch = ch.get(vid)
+    r0 = (
+        -1
+        if (q_ch is None)
+        else xa_air_ra_chain_walk(q_ch, None, [vid], 12, ch, eo, cx[14], eligible, active, rs, s, loc_map, idx_m)
+    )
+    if (r0 >= 0):
+        return r0
+    else:
+        q_eo = eo.get(vid)
+        e_elig = (eligible if al_truthy(xa_air_ra_iv_crosses_any_p(iv)) else (eligible & cx[10]))
+        if (al_num_eq(e_elig, 0) or (q_eo is None)):
+            return -1
+        else:
+            return xa_air_ra_chain_walk(q_eo, None, [vid], 12, ch, eo, cx[14], e_elig, active, rs, s, loc_map, idx_m)
+
+# Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
+# local
+def xa_air_ra_prio_run(xs, s: int, hi, lo):
+    if (pairp(xs) and al_num_eq(head(xs)[2], s)):
+        iv = head(xs)
+        if (not (xa_air_ra_iv_eout(iv) is None)):
+            return xa_air_ra_prio_run(tail(xs), s, cons(iv, hi), lo)
+        else:
+            return xa_air_ra_prio_run(tail(xs), s, hi, cons(iv, lo))
+    else:
+        return cons(xa_rev_prepend(hi, reverse(lo)), xs)
+
+# Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
+def xa_air_ra_prio_same_start(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif ((tail(xs) is None) or (head(xs)[2] < 0) or (not al_num_eq(head(xs)[2], head(tail(xs))[2]))):
+        return xa_air_ra_prio_same_start(tail(xs), cons(head(xs), acc))
+    else:
+        pr = xa_air_ra_prio_run(xs, head(xs)[2], None, None)
+        return xa_air_ra_prio_same_start(tail(pr), xa_rev_prepend(head(pr), acc))
+
+# Total active positions in ascending closed ranges `rs` at or after `from-s`.
+def xa_air_ra_ranges_len_from(rs, from_s: int, acc: int) -> int:
+    if (rs is None):
+        return acc
+    else:
+        r = head(rs)
+        hi = tail(r)
+        if (hi < from_s):
+            return xa_air_ra_ranges_len_from(tail(rs), from_s, acc)
+        else:
+            lo = (from_s if (head(r) < from_s) else head(r))
+            return xa_air_ra_ranges_len_from(tail(rs), from_s, al_wrap((acc + al_wrap((al_wrap((hi - lo)) + 1)))))
+
+# Smoothed spill density `w * 1024 / (16 + max(0, rlen))` over active register-time `rlen`.
+def xa_air_ra_density_len(w: int, rlen: int) -> int:
+    if (w <= 0):
+        return 0
+    else:
+        return al_wrap((al_wrap((w * 1024)) // (al_wrap((16 + rlen)) if (rlen > 0) else 16)))
+
+# Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
+# too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+def xa_air_ra_evict_one_w(ent, s: int, hot_end: int, iv_len: int, iv_d: int, iv_w: int, weight_m) -> int:
+    other = tail(tail(ent))
+    w = xa_air_ra_iv_weight(other[0], weight_m)
+    olen = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end)
+    ow = xa_air_ra_density_len(w, olen)
+    if ((w < iv_w) and ((ow < iv_d) or ((olen >= iv_len) and (ow <= iv_d)))):
+        return ow
+    elif ((w <= al_wrap((iv_w * 2))) and (olen > iv_len) and (al_wrap((ow * 2)) < iv_d)):
+        return ow
+    else:
+        return -1
 

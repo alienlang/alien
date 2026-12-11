@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4200,6 +4200,215 @@ func xavA64GcAirFnMasks(afns any, acc XaiStrIntMap) XaiStrIntMap {
 	}
 }
 
+// Record one incoming block-param edge `(tgt args)` into `jmap` (`nil` for bare-label edges so mixed edges fail closed).
+// local
+func xavA64GcAddBparamEdge(arm any, jmap map[any]any) map[any]any {
+	if pairp(arm) {
+		tn := xavAirId(alHead(arm))
+		if stringp(tn) {
+			return alNarrow[map[any]any](alPut(jmap, tn, alCons(alTail(arm), alMapGetOr(jmap, tn, nil))))
+		} else {
+			return jmap
+		}
+	} else {
+		tn := xavAirId(arm)
+		if stringp(tn) {
+			return alNarrow[map[any]any](alPut(jmap, tn, alCons(nil, alMapGetOr(jmap, tn, nil))))
+		} else {
+			return jmap
+		}
+	}
+}
+
+// Record all switch `(case k arm)` edges into `jmap`.
+// local
+func xavA64GcAddSwEdges(arms any, jmap map[any]any) map[any]any {
+	if (!pairp(arms)) {
+		return jmap
+	} else {
+		a := alHead(arms)
+		j1 := func() any { if (pairp(a) && (xavListLen(a) >= 3)) { return xavA64GcAddBparamEdge(nth(2, a), jmap) }; return jmap }()
+		return xavA64GcAddSwEdges(alTail(arms), j1)
+	}
+}
+
+// Collect incoming block-param edge argument lists across all `jump`/`br`/`switch` terminators in `blks`.
+// local
+func xavA64GcCollectBparamEdges(blks any, jmap map[any]any) map[any]any {
+	if (!pairp(blks)) {
+		return jmap
+	} else {
+		b := alHead(blks)
+		if (!(pairp(b) && alEqual(xavAirId(alHead(b)), "block") && (xavListLen(b) >= 4))) {
+			return xavA64GcCollectBparamEdges(alTail(blks), jmap)
+		} else {
+			tm := xavA64GcLastElem(alTail(alTail(alTail(b))))
+			top := func() any { if pairp(tm) { return xavAirId(alHead(tm)) }; return "" }()
+			j1 := func() any {
+				if (alEqual(top, "jump") && (xavListLen(tm) >= 2)) {
+					if pairp(nth(1, tm)) {
+						return xavA64GcAddBparamEdge(nth(1, tm), jmap)
+					} else {
+						tn := xavAirId(nth(1, tm))
+						if stringp(tn) {
+							return alPut(jmap, tn, alCons(alTail(alTail(tm)), alMapGetOr(jmap, tn, nil)))
+						} else {
+							return jmap
+						}
+					}
+				} else if (alEqual(top, "br") && (xavListLen(tm) >= 4)) {
+					return xavA64GcAddBparamEdge(nth(3, tm), xavA64GcAddBparamEdge(nth(2, tm), jmap))
+				} else if (alEqual(top, "switch") && (xavListLen(tm) >= 3)) {
+					return xavA64GcAddSwEdges(alTail(alTail(alTail(tm))), xavA64GcAddBparamEdge(nth(2, tm), jmap))
+				} else {
+					return jmap
+				}
+			}()
+			return xavA64GcCollectBparamEdges(alTail(blks), j1)
+		}
+	}
+}
+
+// True when every incoming edge in `edges` supplies a proven-fixnum operand (`(i ...)` or in `fvars`) at slot `idx`.
+// local
+func xavA64GcEdgesAllFixP(edges any, idx int64, fvars XaiStrSet) bool {
+	if (!pairp(edges)) {
+		return true
+	} else {
+		args := alHead(edges)
+		if (pairp(args) && (xavListLen(args) > idx)) {
+			arg := nth(idx, args)
+			ok := alOr(
+				(pairp(arg) && alEqual(xavAirId(alHead(arg)), "i")),
+				func() any {
+					return func() any {
+						vn := xavAirId(arg)
+						return (stringp(vn) && alHas(fvars, vn))
+					}()
+				},
+			)
+			if alTruthy(ok) {
+				return xavA64GcEdgesAllFixP(alTail(edges), idx, fvars)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Add block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
+// local
+func xavA64GcBparamFixPs(ps any, idx int64, edges any, fvars XaiStrSet, chg bool) (XaiStrSet, bool) {
+	if (!pairp(ps)) {
+		return fvars, chg
+	} else {
+		p := alHead(ps)
+		nm := func() any { if pairp(p) { return xavAirId(alHead(p)) }; return nil }()
+		add := alAnd(
+			stringp(nm),
+			func() any {
+				return alAnd((!(alHas(fvars, nm))), func() any { return xavA64GcEdgesAllFixP(edges, idx, fvars) })
+			},
+		)
+		return xavA64GcBparamFixPs(
+			alTail(ps),
+			alWrap((idx + 1)),
+			edges,
+			func() any { if alTruthy(add) { return alPut(fvars, nm, true) }; return fvars }(),
+			alOr(chg, func() any { return add }),
+		)
+	}
+}
+
+// True when AIR-L block `b` carries a `(attrs ... handler ...)` clause.
+// local
+func xavA64GcBlkHandlerP(b any) bool {
+	body := func() any { if (pairp(b) && (xavListLen(b) >= 4)) { return alTail(alTail(alTail(b))) }; return nil }()
+	return (pairp(body) &&
+		pairp(alHead(body)) &&
+		alEqual(xavAirId(alHead(alHead(body))), "attrs") &&
+		alTruthy(xavA64GcAttrsHasP(alTail(alHead(body)), "handler")))
+}
+
+// local
+func xavA64GcAttrsHasP(xs any, want string) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if alEqual(xavAirId(alHead(xs)), want) {
+		return true
+	} else {
+		return xavA64GcAttrsHasP(alTail(xs), want)
+	}
+}
+
+// One monotone sweep promoting parameterized non-entry block params in `blks` whose incoming edges are all fixnum.
+// local
+func xavA64GcBparamFixSweep(blks any, jmap map[any]any, fvars XaiStrSet, chg bool) (XaiStrSet, bool) {
+	if (!pairp(blks)) {
+		return fvars, chg
+	} else {
+		b := alHead(blks)
+		if (pairp(b) &&
+			alEqual(xavAirId(alHead(b)), "block") &&
+			(xavListLen(b) >= 4) &&
+			pairp(nth(2, b)) &&
+			(!alTruthy(xavA64GcBlkHandlerP(b)))) {
+			bn := xavAirId(nth(1, b))
+			edges := func() any { if stringp(bn) { return alMapGetOr(jmap, bn, nil) }; return nil }()
+			if pairp(edges) {
+				fv1, c1 := xavA64GcBparamFixPs(nth(2, b), 0, edges, fvars, chg)
+				return xavA64GcBparamFixSweep(alTail(blks), jmap, fv1, c1)
+			} else {
+				return xavA64GcBparamFixSweep(alTail(blks), jmap, fvars, chg)
+			}
+		} else {
+			return xavA64GcBparamFixSweep(alTail(blks), jmap, fvars, chg)
+		}
+	}
+}
+
+// True when any block in `blks` declares at least one block parameter.
+// local
+func xavA64GcAnyBparamsP(blks any) bool {
+	if (!pairp(blks)) {
+		return nil
+	} else if (pairp(alHead(blks)) &&
+		alEqual(xavAirId(alHead(alHead(blks))), "block") &&
+		(xavListLen(alHead(blks)) >= 4) &&
+		pairp(nth(2, alHead(blks)))) {
+		return true
+	} else {
+		return xavA64GcAnyBparamsP(alTail(blks))
+	}
+}
+
+// Inductive least-fixpoint closure of `fvars` across non-entry block parameters (bounded to 8 rounds).
+// local
+func xavA64GcBparamFixLoop(blks any, jmap map[any]any, fvars XaiStrSet, rem int64) XaiStrSet {
+	if (rem <= 0) {
+		return fvars
+	} else {
+		fv1, chg := xavA64GcBparamFixSweep(blks, jmap, fvars, nil)
+		if (!alTruthy(chg)) {
+			return fv1
+		} else {
+			return xavA64GcBparamFixLoop(blks, jmap, fv1, alWrap((rem - 1)))
+		}
+	}
+}
+
+// local
+func xavA64GcBparamFixClose(blks any, fvars XaiStrSet) XaiStrSet {
+	rest := func() any { if pairp(blks) { return alTail(blks) }; return nil }()
+	if (!alTruthy(xavA64GcAnyBparamsP(rest))) {
+		return fvars
+	} else {
+		return xavA64GcBparamFixLoop(rest, xavA64GcCollectBparamEdges(blks, map[any]any{}), fvars, 8)
+	}
+}
+
 // One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
 // local
 func xavA64GcGfpFixretPass(afns any, cand XaiStrIntMap, acc XaiStrIntMap, chg bool) (XaiStrIntMap, bool) {
@@ -4212,7 +4421,8 @@ func xavA64GcGfpFixretPass(afns any, cand XaiStrIntMap, acc XaiStrIntMap, chg bo
 			old := func() any { if stringp(fnm) { return alMapGetOr(cand, fnm, 0) }; return 0 }()
 			if (old > 0) {
 				blks := alTail(alTail(alTail(alTail(f))))
-				fvars := xavA64GcFnFixVarsBlks(blks, xavA64GcFnFixVarsParams(nth(2, f), map[any]any{}))
+				fvars0 := xavA64GcFnFixVarsBlks(blks, xavA64GcFnFixVarsParams(nth(2, f), map[any]any{}))
+				fvars := xavA64GcBparamFixClose(blks, fvars0)
 				nm := (old & xavA64GcFnRetsFixMask(blks, fvars, cand, old))
 				return xavA64GcGfpFixretPass(
 					alTail(afns),
@@ -4878,6 +5088,7 @@ func xavA64GcStepCall(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 				(!(alTruthy(xavStrStartsWithP(tgt, "rt_")))) ||
 				alEqual(tgt, "rt_call_clo") ||
 				alEqual(tgt, "rt_call_clo_vec") ||
+				alEqual(tgt, "rt_b_funcall") ||
 				alEqual(tgt, "rt_b_apply")))
 		rr0 := func() any { if alTruthy(isMv) { return ((rr & (254 ^ -1)) | 261888) }; return (rr | 262142) }()
 		rr1 := xavA64GcBset(
