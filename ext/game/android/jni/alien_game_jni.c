@@ -88,12 +88,13 @@ static jbyteArray step_and_render_impl(JNIEnv *env, jbyteArray aginArr, jbyteArr
     (*env)->GetByteArrayRegion(env, aginArr, 0, inLen, (jbyte *)inBuf);
     if ((*env)->ExceptionCheck(env)) return NULL;
 
-    uint8_t ovrBuf[528];
+    uint8_t ovrBuf[2320];
     const uint8_t *ovrPtr = NULL;
     int32_t ovrLen = 0;
     if (agovArr != NULL) {
         jsize ol = (*env)->GetArrayLength(env, agovArr);
-        if (ol >= 16 && ol <= 528) {
+        if (ol > 0) {
+            if (ol < 16 || ol > 2320) return NULL;
             (*env)->GetByteArrayRegion(env, agovArr, 0, ol, (jbyte *)ovrBuf);
             if ((*env)->ExceptionCheck(env)) return NULL;
             ovrPtr = ovrBuf;
